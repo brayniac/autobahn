@@ -12,7 +12,7 @@ handoffs and the MCP tool list.
 | Crate | Role |
 |---|---|
 | `crates/autobahn-server` | Shared team server: MCP, JSON API, storage, lease sweeper. Binary `autobahn-server`. |
-| `crates/autobahn-client` | Local MCP for one person's agent sessions: subscriptions, git checkpoint and pickup, dispatch. Not yet implemented. |
+| `crates/autobahn-client` | Local stdio MCP for one agent on one machine: git checkpoint and pickup coupled with the server. Binary `autobahn-client`. Subscriptions and dispatch are planned. |
 | `crates/autobahn-types` | Types both sides serialize. |
 
 ## Quickstart
@@ -36,6 +36,16 @@ Connect Claude Code:
 ```sh
 claude mcp add --transport http autobahn http://127.0.0.1:7400/mcp \
   --header "Authorization: Bearer <token>"
+```
+
+Each agent also gets the local client, registered with that agent's token.
+It runs in the agent's working directory and handles `checkpoint` (commit,
+push, record a handoff) and `pickup` (claim, fetch and check out the
+handoff's commit):
+
+```sh
+claude mcp add autobahn-client -e AUTOBAHN_TOKEN=<token> \
+  -e AUTOBAHN_URL=http://127.0.0.1:7400 -- autobahn-client --agent claude-code
 ```
 
 When serving on a hostname other than localhost, pass it with

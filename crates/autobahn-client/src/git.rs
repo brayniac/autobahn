@@ -1,0 +1,503 @@
+//! Git operations, run through the `git` binary in a given directory.
+//!
+//! Interactive prompts are suppressed where git allows it: the terminal
+//! credential prompt is disabled, and unless the user configured their own
+//! ssh command, ssh runs with `BatchMode=yes` so a passphrase or host-key
+//! prompt fails instead of waiting. Every command also has a timeout, which
+//! bounds anything that still blocks (a gpg pinentry for signed commits, a
+//! hook).
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use autobahn_types::{redact_repo_url, valid_branch_name, valid_commit_sha};
+use tokio::process::Command;
+
+/// Upper bound on any one git command.
+const GIT_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Branches a checkpoint refuses to commit to or push.
+const PROTECTED: &[&str] = &["main", "master"];
+
+/// How many untracked paths an error lists before summarizing.
+const LIST_LIMIT: usize = 20;
+
+/// A working tree, addressed by its top-level directory.
+#[derive(Debug, Clone)]
+pub struct Repo {
+    pub root: PathBuf,
+    /// Set `GIT_SSH_COMMAND` to batch mode (the user has not configured an
+    /// ssh command of their own).
+    batch_ssh: bool,
+}
+
+/// Where a checkpoint pushes: the remote name, its URL with credentials
+/// removed, and the remote branch.
+#[derive(Debug, Clone)]
+pub struct PushTarget {
+    pub remote: String,
+    pub url: String,
+    pub remote_branch: String,
+    /// Whether the push should set the upstream (the branch had none).
+    pub set_upstream: bool,
+}
+
+impl Repo {
+    /// The repository containing `dir`.
+    pub async fn open(dir: &Path) -> Result<Self> {
+        let root = run(dir, &["rev-parse", "--show-toplevel"], false)
+            .await
+            .with_context(|| format!("{} is not inside a git repository", dir.display()))?;
+        let root = PathBuf::from(root);
+        let user_ssh = std::env::var_os("GIT_SSH_COMMAND").is_some()
+            || std::env::var_os("GIT_SSH").is_some()
+            || run(&root, &["config", "--get", "core.sshCommand"], false)
+                .await
+                .is_ok_and(|v| !v.is_empty());
+        Ok(Self {
+            root,
+            batch_ssh: !user_ssh,
+        })
+    }
+
+    pub async fn git(&self, args: &[&str]) -> Result<String> {
+        run(&self.root, args, self.batch_ssh).await
+    }
+
+    async fn git_ok(&self, args: &[&str]) -> bool {
+        self.git(args).await.is_ok()
+    }
+
+    async fn config(&self, key: &str) -> Option<String> {
+        self.git(&["config", "--get", key])
+            .await
+            .ok()
+            .filter(|v| !v.is_empty())
+    }
+
+    /// The checked-out branch. Fails on a detached HEAD.
+    pub async fn branch(&self) -> Result<String> {
+        self.git(&["symbolic-ref", "--short", "-q", "HEAD"])
+            .await
+            .context("HEAD is detached; switch to a branch first")
+    }
+
+    pub async fn head(&self) -> Result<String> {
+        self.git(&["rev-parse", "--verify", "HEAD"]).await
+    }
+
+    /// Fail if a merge, cherry-pick, revert or rebase is in progress, or
+    /// the index has unmerged paths. Committing then would conclude the
+    /// operation with whatever is in the tree, conflict markers included.
+    async fn ensure_no_operation_in_progress(&self) -> Result<()> {
+        for (head, op) in [
+            ("MERGE_HEAD", "merge"),
+            ("CHERRY_PICK_HEAD", "cherry-pick"),
+            ("REVERT_HEAD", "revert"),
+            ("REBASE_HEAD", "rebase"),
+        ] {
+            if self.git_ok(&["rev-parse", "-q", "--verify", head]).await {
+                bail!("a {op} is in progress; finish or abort it before checkpointing");
+            }
+        }
+        if !self
+            .git(&["diff", "--name-only", "--diff-filter=U"])
+            .await?
+            .is_empty()
+        {
+            bail!("the index has unmerged paths; resolve them before checkpointing");
+        }
+        Ok(())
+    }
+
+    /// Tracked files with changes, and untracked files not ignored.
+    pub async fn status(&self) -> Result<Status> {
+        // -z: NUL-separated, paths unquoted, so spaces and unusual
+        // characters come through as they are.
+        let out = self
+            .git(&["status", "--porcelain=v1", "-z", "--untracked-files=all"])
+            .await?;
+        let mut st = Status::default();
+        let mut entries = out.split('\0').filter(|e| !e.is_empty());
+        while let Some(e) = entries.next() {
+            let (code, path) = e.split_at(e.len().min(3));
+            if code == "?? " {
+                st.untracked.push(path.to_string());
+            } else {
+                st.tracked_changes = true;
+                // A rename or copy is followed by its source path.
+                if code.starts_with('R') || code.starts_with('C') {
+                    entries.next();
+                }
+            }
+        }
+        Ok(st)
+    }
+
+    /// Where `branch` pushes, following git's own precedence:
+    /// `branch.<b>.pushRemote`, then `remote.pushDefault`, then
+    /// `branch.<b>.remote`, then `origin`. When pushing to the branch's
+    /// upstream remote, the upstream's branch name is used.
+    pub async fn push_target(&self, branch: &str) -> Result<PushTarget> {
+        let upstream_remote = self.config(&format!("branch.{branch}.remote")).await;
+        let push_remote = match self.config(&format!("branch.{branch}.pushRemote")).await {
+            Some(r) => Some(r),
+            None => self.config("remote.pushDefault").await,
+        };
+        let remote = push_remote
+            .clone()
+            .or_else(|| upstream_remote.clone())
+            .unwrap_or_else(|| "origin".to_string());
+        if remote == "." {
+            bail!("branch {branch} tracks a local branch; set an upstream on a remote first");
+        }
+        let url = self
+            .git(&["remote", "get-url", &remote])
+            .await
+            .with_context(|| format!("no remote named {remote:?}"))?;
+        if PROTECTED.contains(&branch) {
+            bail!("refusing to checkpoint on {branch}; create a branch for this task first");
+        }
+        let merge = self
+            .config(&format!("branch.{branch}.merge"))
+            .await
+            .map(|m| m.strip_prefix("refs/heads/").unwrap_or(&m).to_string());
+        let to_upstream = upstream_remote.as_deref() == Some(remote.as_str());
+        // Push to the upstream's branch when it is a task branch. A branch
+        // created from main can inherit main's upstream
+        // (branch.autoSetupMerge=inherit); then it gets its own remote
+        // branch under its own name instead, and that becomes its upstream.
+        let (remote_branch, set_upstream) = match merge {
+            Some(m) if to_upstream && !PROTECTED.contains(&m.as_str()) => (m, false),
+            Some(_) if to_upstream => (branch.to_string(), true),
+            _ => (branch.to_string(), upstream_remote.is_none()),
+        };
+        if !valid_branch_name(&remote_branch) {
+            bail!("upstream branch name {remote_branch:?} is not usable");
+        }
+        Ok(PushTarget {
+            remote,
+            url: redact_repo_url(&url),
+            remote_branch,
+            set_upstream,
+        })
+    }
+
+    /// Commit everything a checkpoint should include. Returns the new HEAD
+    /// if a commit was made, or `None` if there was nothing to commit.
+    ///
+    /// Refuses protected branches, operations in progress, and untracked
+    /// files unless `include_untracked`, so a checkpoint never publishes a
+    /// file nobody decided to add. If the commit fails (a hook rejects it),
+    /// the untracked files it staged are unstaged again.
+    pub async fn commit_all(
+        &self,
+        branch: &str,
+        message: &str,
+        include_untracked: bool,
+    ) -> Result<Option<String>> {
+        if PROTECTED.contains(&branch) {
+            bail!("refusing to checkpoint on {branch}; create a branch for this task first");
+        }
+        self.ensure_no_operation_in_progress().await?;
+        let st = self.status().await?;
+        if !st.untracked.is_empty() && !include_untracked {
+            bail!(
+                "untracked files would be left out of the checkpoint: {}. Add them to .gitignore, \
+                 or pass include_untracked=true to commit them",
+                summarize(&st.untracked)
+            );
+        }
+        if !st.tracked_changes && st.untracked.is_empty() {
+            return Ok(None);
+        }
+        self.git(&["add", "--all"]).await?;
+        if self.git_ok(&["diff", "--cached", "--quiet"]).await {
+            // Status showed changes but nothing could be staged: content
+            // inside a submodule, which has to be committed there.
+            bail!(
+                "there are changes git cannot stage from here (usually uncommitted work inside a \
+                 submodule); commit them in the submodule first"
+            );
+        }
+        if let Err(e) = self.git(&["commit", "--quiet", "--message", message]).await {
+            if !st.untracked.is_empty() {
+                let mut args = vec!["reset", "--quiet", "--"];
+                args.extend(st.untracked.iter().map(String::as_str));
+                let _ = self.git(&args).await;
+            }
+            return Err(e.context("commit failed"));
+        }
+        Ok(Some(self.head().await?))
+    }
+
+    /// Push HEAD to the target, then confirm the remote has HEAD by asking
+    /// the remote directly (not a remote-tracking ref, which may not exist).
+    pub async fn push(&self, t: &PushTarget) -> Result<()> {
+        let refspec = format!("HEAD:refs/heads/{}", t.remote_branch);
+        let mut args = vec!["push", "--quiet"];
+        if t.set_upstream {
+            args.push("--set-upstream");
+        }
+        args.extend(["--", &t.remote, &refspec]);
+        self.git(&args)
+            .await
+            .with_context(|| format!("push to {}/{} failed", t.remote, t.remote_branch))?;
+        let head = self.head().await?;
+        let remote_ref = format!("refs/heads/{}", t.remote_branch);
+        let listed = self
+            .git(&["ls-remote", "--", &t.remote, &remote_ref])
+            .await?;
+        let pushed = listed.split_whitespace().next().unwrap_or("");
+        if pushed != head {
+            bail!(
+                "{}/{} is at {pushed:?} after push, not HEAD {head}",
+                t.remote,
+                t.remote_branch
+            );
+        }
+        Ok(())
+    }
+
+    /// Check out `commit` for a pickup. With a branch, the local branch is
+    /// created at the commit, or fast-forwarded to it; a local branch that
+    /// has diverged from it is an error, so no local commits are lost.
+    /// Without a branch, HEAD is detached at the commit. On failure, HEAD is
+    /// left where it was.
+    pub async fn checkout_handoff(
+        &self,
+        remote: &str,
+        branch: Option<&str>,
+        commit: &str,
+    ) -> Result<()> {
+        if !valid_commit_sha(commit) {
+            bail!("handoff commit {commit:?} is not a commit id");
+        }
+        if let Some(b) = branch
+            && !valid_branch_name(b)
+        {
+            bail!("handoff branch {b:?} is not a valid branch name");
+        }
+        if self.status().await?.tracked_changes {
+            bail!("the working tree has uncommitted changes; commit or stash them before pickup");
+        }
+        self.fetch_containing(remote, branch, commit).await?;
+        let full = self
+            .git(&[
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                &format!("{commit}^{{commit}}"),
+            ])
+            .await?;
+        let Some(b) = branch else {
+            self.git(&["switch", "--quiet", "--detach", &full]).await?;
+            return Ok(());
+        };
+        let local = format!("refs/heads/{b}");
+        if !self
+            .git_ok(&["show-ref", "--verify", "--quiet", &local])
+            .await
+        {
+            self.git(&["switch", "--quiet", "-c", b, &full]).await?;
+            let upstream = format!("{remote}/{b}");
+            // Tracking is a convenience: the remote branch may have been
+            // deleted since the handoff, so its failure is ignored.
+            let _ = self
+                .git(&["branch", "--quiet", "--set-upstream-to", &upstream, b])
+                .await;
+            return Ok(());
+        }
+        if self.is_ancestor(&local, &full).await {
+            let before = self.head().await?;
+            let prev = self.branch().await.ok();
+            self.git(&["switch", "--quiet", b]).await?;
+            if let Err(e) = self.git(&["merge", "--quiet", "--ff-only", &full]).await {
+                // Put HEAD back where it was before reporting the failure.
+                let _ = match prev {
+                    Some(p) => self.git(&["switch", "--quiet", &p]).await,
+                    None => self.git(&["switch", "--quiet", "--detach", &before]).await,
+                };
+                return Err(e.context(format!("could not fast-forward {b}")));
+            }
+        } else if self.is_ancestor(&full, &local).await {
+            // The local branch already contains the commit.
+            self.git(&["switch", "--quiet", b]).await?;
+        } else {
+            bail!(
+                "local branch {b} has diverged from the handoff commit {commit}; \
+                 reconcile it by hand (the handoff commit is fetched)"
+            );
+        }
+        Ok(())
+    }
+
+    async fn is_ancestor(&self, a: &str, d: &str) -> bool {
+        self.git_ok(&["merge-base", "--is-ancestor", a, d]).await
+    }
+
+    /// Fetch so that `commit` is present and reachable from a ref on
+    /// `remote`. Tries the named branch first, then the whole remote (the
+    /// branch may have been deleted after the handoff). A commit that is
+    /// only present locally is not enough: the next person could not fetch
+    /// it either.
+    async fn fetch_containing(
+        &self,
+        remote: &str,
+        branch: Option<&str>,
+        commit: &str,
+    ) -> Result<()> {
+        if let Some(b) = branch {
+            let refspec = format!("+refs/heads/{b}:refs/remotes/{remote}/{b}");
+            if self
+                .git_ok(&["fetch", "--quiet", "--", remote, &refspec])
+                .await
+                && self.on_remote(remote, commit).await
+            {
+                return Ok(());
+            }
+        }
+        self.git(&["fetch", "--quiet", "--", remote]).await?;
+        if !self.on_remote(remote, commit).await {
+            bail!("commit {commit} is not on any branch of {remote}; was it pushed?");
+        }
+        Ok(())
+    }
+
+    async fn on_remote(&self, remote: &str, commit: &str) -> bool {
+        let pattern = format!("refs/remotes/{remote}/");
+        self.git(&[
+            "for-each-ref",
+            "--count=1",
+            "--format=%(refname)",
+            "--contains",
+            commit,
+            &pattern,
+        ])
+        .await
+        .is_ok_and(|out| !out.is_empty())
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct Status {
+    pub tracked_changes: bool,
+    pub untracked: Vec<String>,
+}
+
+fn summarize(paths: &[String]) -> String {
+    if paths.len() <= LIST_LIMIT {
+        paths.join(", ")
+    } else {
+        format!(
+            "{} and {} more",
+            paths[..LIST_LIMIT].join(", "),
+            paths.len() - LIST_LIMIT
+        )
+    }
+}
+
+async fn run(dir: &Path, args: &[&str], batch_ssh: bool) -> Result<String> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    if batch_ssh {
+        cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+    }
+    let out = tokio::time::timeout(GIT_TIMEOUT, cmd.output())
+        .await
+        .with_context(|| format!("git {} timed out after {GIT_TIMEOUT:?}", args.join(" ")))?
+        .context("could not run git")?;
+    if !out.status.success() {
+        // Some commands (commit) explain themselves on stdout.
+        let mut msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if msg.is_empty() {
+            msg = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        }
+        bail!("git {} failed: {msg}", args.join(" "));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
+}
+
+/// Reduce a repository URL to a comparable form so SSH and HTTPS forms of
+/// the same hosted repository compare equal: `git@github.com:a/b.git`,
+/// `ssh://git@github.com:22/a/b`, and `https://github.com/a/b.git` all
+/// become `github.com/a/b`. Host forms are lowercased (hosts and the common
+/// forges are case-insensitive). Local paths and `file://` URLs become the
+/// path without a trailing slash or `.git`, case preserved.
+pub fn normalize_url(url: &str) -> String {
+    let u = url.trim();
+    let trim = |s: &str| -> String {
+        let s = s.trim_end_matches('/');
+        s.strip_suffix(".git").unwrap_or(s).to_string()
+    };
+    if let Some(path) = u.strip_prefix("file://") {
+        return trim(path);
+    }
+    if u.starts_with('/') || u.starts_with('.') {
+        return trim(u);
+    }
+    let (rest, scp) = match u.split_once("://") {
+        Some((_, rest)) => (rest.to_string(), false),
+        None => (u.to_string(), true),
+    };
+    // Drop userinfo.
+    let rest = match rest.split_once('@') {
+        Some((userinfo, r)) if !userinfo.contains('/') => r.to_string(),
+        _ => rest,
+    };
+    let hostpath = if scp {
+        // host:path. scp syntax has no port, so the path is kept whole.
+        match rest.split_once(':') {
+            Some((host, path)) => format!("{host}/{}", path.trim_start_matches('/')),
+            None => rest,
+        }
+    } else {
+        // host[:port]/path
+        let (authority, path) = match rest.find('/') {
+            Some(i) => rest.split_at(i),
+            None => (rest.as_str(), ""),
+        };
+        let host = authority.split(':').next().unwrap_or(authority);
+        format!("{host}{path}")
+    };
+    trim(&hostpath).to_ascii_lowercase()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_url;
+
+    #[test]
+    fn ssh_and_https_forms_compare_equal() {
+        let want = "github.com/acme/web";
+        for u in [
+            "git@github.com:acme/web.git",
+            "git@github.com:Acme/Web",
+            "ssh://git@github.com/acme/web.git",
+            "ssh://git@github.com:22/acme/web.git",
+            "https://github.com/acme/web.git",
+            "https://user:tok@github.com/acme/web/",
+        ] {
+            assert_eq!(normalize_url(u), want, "{u}");
+        }
+        assert_ne!(normalize_url("git@github.com:acme/api.git"), want);
+    }
+
+    #[test]
+    fn local_paths_keep_case_and_match_file_urls() {
+        assert_eq!(normalize_url("/tmp/Remote.git/"), "/tmp/Remote");
+        assert_eq!(normalize_url("file:///tmp/Remote.git"), "/tmp/Remote");
+        assert_ne!(normalize_url("/tmp/Repo"), normalize_url("/tmp/repo"));
+    }
+
+    #[test]
+    fn scp_form_has_no_port() {
+        assert_eq!(normalize_url("host:2222/a/b"), "host/2222/a/b");
+    }
+}

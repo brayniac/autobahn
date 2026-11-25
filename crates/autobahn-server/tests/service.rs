@@ -1251,3 +1251,23 @@ async fn project_repo_can_be_set_and_cleared() {
         Err(Error::Invalid(_))
     ));
 }
+
+#[tokio::test]
+async fn handoff_rejects_unsafe_branch_names_and_credentialed_urls() {
+    let w = world().await;
+    let r = task(&w, "add login").await;
+    w.svc.claim_task(&w.bob, &r, None, None).await.unwrap();
+    let mut evil = handoff("x", "abc1234");
+    evil.code.as_mut().unwrap().branch = Some("--upload-pack=touch /tmp/x".into());
+    let mut creds = handoff("x", "abc1234");
+    creds.code.as_mut().unwrap().repo = "https://user:ghp_secret@github.com/acme/web".into();
+    for h in [&evil, &creds] {
+        assert!(
+            matches!(
+                w.svc.write_handoff(&w.bob, &r, h).await,
+                Err(Error::Invalid(_))
+            ),
+            "{h:?}"
+        );
+    }
+}

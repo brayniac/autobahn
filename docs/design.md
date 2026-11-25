@@ -20,9 +20,11 @@ same audit record whichever interface it came through.
 
 - `autobahn-server` is the shared, multi-tenant server described in this
   document. It is passive: people and agents move state forward by calling it.
-- `autobahn-client` runs on each person's machine as a local MCP server. It
-  knows that person's AI subscriptions and preferences, does git checkpoint
-  and pickup, and dispatches headless workers. It is not yet implemented.
+- `autobahn-client` runs on each person's machine as a local stdio MCP
+  server, one registration per agent, each with that agent's token. It does
+  git checkpoint and pickup (see "Local client" below). It will also hold
+  the person's AI subscriptions and preferences and dispatch headless
+  workers; neither exists yet.
 - `autobahn-types` holds the types both serialize.
 
 ## Data model
@@ -100,6 +102,53 @@ The server stores the commit reference only; it never reads the repository.
 `claim_task` and `complete_task` also accept `agent`, which is recorded in the
 event data. That is the raw material for comparing outcomes across agents and
 models.
+
+## Local client
+
+`autobahn-client` couples git with the server so an agent makes one call.
+
+`checkpoint`:
+
+- Refuses before committing if the branch is `main` or `master`, HEAD is
+  detached, a merge, cherry-pick, revert or rebase is in progress, or the
+  index has unmerged paths.
+- Commits the working tree. Untracked files are an error unless
+  `include_untracked` is set. If the commit fails (a hook rejects it), the
+  untracked files it staged are unstaged again. Changes git cannot stage
+  from the top level (uncommitted work inside a submodule) are an error.
+- Pushes HEAD following git's remote precedence (`branch.<b>.pushRemote`,
+  `remote.pushDefault`, `branch.<b>.remote`, `origin`). When pushing to
+  the upstream remote it uses the upstream's branch name, unless that is
+  `main` or `master` (a branch that inherited main's upstream), in which
+  case it pushes to a branch of its own name and makes that the upstream.
+  It confirms with `git ls-remote` that the remote has HEAD.
+- Records the handoff with `write_handoff`, or `release_task` when
+  `release` is set. The repo URL is recorded with credentials removed, and
+  the server rejects a URL that still contains them. If the server call
+  fails after the push, the error says the commit is pushed and that the
+  handoff may or may not be recorded.
+
+`pickup`:
+
+- Calls `claim_task`. If the latest handoff has a commit, it finds the local
+  remote whose URL matches the handoff's repo (SSH and HTTPS forms of a
+  hosted repository compare equal; local paths compare case-sensitively),
+  fetches, checks the commit is reachable from a branch on that remote, and
+  checks it out: creating the branch, fast-forwarding it, or leaving it if
+  it already contains the commit.
+- A dirty tree, no matching remote, a diverged local branch, or a commit not
+  on the remote skips the checkout and leaves HEAD where it was; the claim
+  stands and `checkout_skipped` says why.
+- Branch names and commit ids from a handoff are validated before any git
+  command uses them (the server validates them on write as well), so a
+  handoff cannot inject git options.
+
+Git runs with the terminal credential prompt disabled and, unless the user
+configured their own ssh command, with ssh in batch mode. Every git command
+has a five-minute timeout, which bounds anything else that blocks, such as a
+gpg pinentry. The server connection is opened on first use and reopened once
+if a call fails at the transport level. The client never handles vendor
+credentials.
 
 ## Docs and concurrency
 

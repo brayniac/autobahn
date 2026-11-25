@@ -113,8 +113,13 @@ fn validate(h: &NewHandoff) -> Result<NewHandoff> {
             let repo = normalize_repo(Some(&c.repo))?
                 .ok_or_else(|| Error::Invalid("code.repo is required".into()))?;
             check_len("code.repo", &repo)?;
+            if autobahn_types::redact_repo_url(&repo) != repo {
+                return Err(Error::Invalid(
+                    "code.repo contains credentials; remove them from the URL".into(),
+                ));
+            }
             let commit = c.commit.trim().to_ascii_lowercase();
-            if !(7..=64).contains(&commit.len()) || !commit.chars().all(|c| c.is_ascii_hexdigit()) {
+            if !autobahn_types::valid_commit_sha(&commit) {
                 return Err(Error::Invalid(format!(
                     "code.commit must be 7-64 hex characters: {:?}",
                     c.commit
@@ -126,8 +131,12 @@ fn validate(h: &NewHandoff) -> Result<NewHandoff> {
                 .map(str::trim)
                 .filter(|b| !b.is_empty())
                 .map(String::from);
-            if let Some(b) = &branch {
-                check_len("code.branch", b)?;
+            if let Some(b) = &branch
+                && !autobahn_types::valid_branch_name(b)
+            {
+                return Err(Error::Invalid(format!(
+                    "code.branch is not a valid branch name: {b:?}"
+                )));
             }
             Some(CodeRef {
                 repo,

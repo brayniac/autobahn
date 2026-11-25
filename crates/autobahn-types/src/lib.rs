@@ -107,3 +107,115 @@ pub struct Handoff {
     /// RFC 3339.
     pub created_at: String,
 }
+
+/// Whether `name` is a safe branch name to pass to git. A subset of
+/// `git check-ref-format --branch`, plus a ban on a leading `-` so the name
+/// can never be read as a command-line option.
+pub fn valid_branch_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && !name.starts_with('-')
+        && !name.starts_with('/')
+        && !name.ends_with('/')
+        && !name.ends_with('.')
+        && !name.ends_with(".lock")
+        && name != "@"
+        && !name.contains("..")
+        && !name.contains("//")
+        && !name.contains("@{")
+        && !name.contains("/.")
+        && !name.starts_with('.')
+        && !name
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || "~^:?*[\\".contains(c))
+}
+
+/// Whether `sha` is 7-64 hex characters.
+pub fn valid_commit_sha(sha: &str) -> bool {
+    (7..=64).contains(&sha.len()) && sha.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// Remove credentials from a repository URL: all userinfo from http(s)
+/// URLs (a token is often the user name), and the password from other
+/// `scheme://user:password@` URLs. scp-style `user@host:path` is unchanged.
+pub fn redact_repo_url(url: &str) -> String {
+    let url = url.trim();
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(i) => rest.split_at(i),
+        None => (rest, ""),
+    };
+    let Some((userinfo, host)) = authority.rsplit_once('@') else {
+        return url.to_string();
+    };
+    let http = scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https");
+    let kept = if http {
+        String::new()
+    } else {
+        match userinfo.split_once(':') {
+            Some((user, _)) => format!("{user}@"),
+            None => format!("{userinfo}@"),
+        }
+    };
+    format!("{scheme}://{kept}{host}{path}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn branch_names() {
+        for ok in ["login", "feat/login", "wip-1", "a.b", "user/feat_2"] {
+            assert!(valid_branch_name(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "--upload-pack=touch x",
+            "-b",
+            "a..b",
+            "a b",
+            "a~1",
+            "a^",
+            "a:b",
+            "x.lock",
+            "/a",
+            "a/",
+            "a//b",
+            "@",
+            "a@{1}",
+            ".hidden",
+            "a/.b",
+            "a.",
+            "tab\tname",
+        ] {
+            assert!(!valid_branch_name(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn credentials_are_removed() {
+        assert_eq!(
+            redact_repo_url("https://user:ghp_x@github.com/a/b.git"),
+            "https://github.com/a/b.git"
+        );
+        assert_eq!(
+            redact_repo_url("https://ghp_x@github.com/a/b"),
+            "https://github.com/a/b"
+        );
+        assert_eq!(
+            redact_repo_url("ssh://git:pw@host:22/a/b"),
+            "ssh://git@host:22/a/b"
+        );
+        for same in [
+            "ssh://git@host/a/b",
+            "git@github.com:a/b.git",
+            "/srv/git/a.git",
+            "https://github.com/a/b",
+        ] {
+            assert_eq!(redact_repo_url(same), same);
+        }
+    }
+}

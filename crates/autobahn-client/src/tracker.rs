@@ -1,0 +1,88 @@
+//! Connection to autobahn-server's MCP endpoint, authenticated as one actor.
+//! The connection is made on first use and remade once if a call fails at
+//! the transport level, so a server restart does not leave the client
+//! unusable for the rest of the agent's session.
+
+use anyhow::{Context, Result, anyhow};
+use rmcp::ServiceExt;
+use rmcp::model::{CallToolRequestParams, CallToolResult, ClientConfig};
+use rmcp::service::RunningService;
+use rmcp::transport::StreamableHttpClientTransport;
+use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use serde::de::DeserializeOwned;
+use serde_json::{Map, Value};
+use tokio::sync::Mutex;
+
+type Peer = RunningService<rmcp::RoleClient, ClientConfig>;
+
+pub struct Tracker {
+    uri: String,
+    token: String,
+    peer: Mutex<Option<Peer>>,
+}
+
+impl Tracker {
+    /// A tracker for `base` (e.g. `http://127.0.0.1:7400`) with a bearer
+    /// token. Nothing is sent until the first call.
+    pub fn new(base: &str, token: &str) -> Self {
+        Self {
+            uri: format!("{}/mcp", base.trim_end_matches('/')),
+            token: token.to_string(),
+            peer: Mutex::new(None),
+        }
+    }
+
+    async fn connect(&self) -> Result<Peer> {
+        let cfg = StreamableHttpClientTransportConfig::with_uri(self.uri.clone())
+            .auth_header(self.token.clone());
+        ClientConfig::default()
+            .serve(StreamableHttpClientTransport::from_config(cfg))
+            .await
+            .with_context(|| format!("could not connect to autobahn at {}", self.uri))
+    }
+
+    async fn call_raw(&self, params: CallToolRequestParams) -> Result<CallToolResult> {
+        let mut guard = self.peer.lock().await;
+        for attempt in 0..2 {
+            if guard.is_none() {
+                *guard = Some(self.connect().await?);
+            }
+            let peer = guard.as_ref().expect("connected above");
+            match peer.call_tool(params.clone()).await {
+                Ok(r) => return Ok(r),
+                Err(e) if attempt == 0 => {
+                    tracing::warn!("autobahn call failed, reconnecting: {e}");
+                    *guard = None;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        unreachable!("the loop returns on its second attempt")
+    }
+
+    /// Call a server tool and deserialize its structured result. A tool
+    /// error comes back as `Err` carrying the server's message.
+    pub async fn call<T: DeserializeOwned>(&self, tool: &str, args: Value) -> Result<T> {
+        let Value::Object(args) = args else {
+            return Err(anyhow!("tool arguments must be a JSON object"));
+        };
+        let args: Map<String, Value> = args;
+        let params = CallToolRequestParams::new(tool.to_string()).with_arguments(args);
+        let r = self
+            .call_raw(params)
+            .await
+            .with_context(|| format!("autobahn {tool} call failed"))?;
+        if r.is_error == Some(true) {
+            let msg: Vec<String> = r
+                .content
+                .iter()
+                .filter_map(|c| c.as_text().map(|t| t.text.clone()))
+                .collect();
+            return Err(anyhow!("autobahn {tool}: {}", msg.join(" ")));
+        }
+        let v = r
+            .structured_content
+            .ok_or_else(|| anyhow!("autobahn {tool} returned no structured content"))?;
+        serde_json::from_value(v).with_context(|| format!("unexpected {tool} result shape"))
+    }
+}
