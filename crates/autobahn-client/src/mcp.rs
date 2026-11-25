@@ -12,6 +12,7 @@ use serde::Deserialize;
 
 use autobahn_types::TaskState;
 
+use crate::dispatch::{Dispatcher, Job, WorkerInfo};
 use crate::{CheckpointArgs, CheckpointResult, Client, PickupArgs, PickupResult};
 
 const INSTRUCTIONS: &str = "autobahn-client couples git with the autobahn tracker on this machine.
@@ -20,21 +21,59 @@ To start or resume a task, call pickup. It claims the task and, if the task has 
 
 To save your state, call checkpoint with a handoff body. It commits the working tree, pushes the branch, and records the handoff against the pushed commit. Set release=true when you are stopping, so someone else can pick the task up. Never commit to main or master; create a branch for the task first.
 
-The handoff body is markdown with these sections: Goal, Done, Decisions (and why), Ruled out, Left to do, Open questions, How to verify. Write it for a reader with none of your context, who may be a different agent on a different machine. Pass your model and session id on both calls.";
+The handoff body is markdown with these sections: Goal, Done, Decisions (and why), Ruled out, Left to do, Open questions, How to verify. Write it for a reader with none of your context, who may be a different agent on a different machine. Pass your model and session id on both calls.
+
+To hand a task to a headless worker, call list_workers to see which are configured and allowed to run headless (and what each is good at), then dispatch. It returns a job id at once; the worker runs in its own git worktree on this machine. Use wait_job to wait for it (up to 10 minutes per call) or job_status to check. When the job finishes, the task is in review (or ready, if the worker failed) with the worker's handoff and pushed commit; review the work before completing the task.";
 
 #[derive(Clone)]
 pub struct Mcp {
     client: Arc<Client>,
+    dispatcher: Arc<Dispatcher>,
     tool_router: ToolRouter<Self>,
 }
 
 impl Mcp {
-    pub fn new(client: Client) -> Self {
+    pub fn new(client: Client, dispatcher: Arc<Dispatcher>) -> Self {
         Self {
             client: Arc::new(client),
+            dispatcher,
             tool_router: Self::tool_router(),
         }
     }
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct DispatchParams {
+    /// Task reference, e.g. "WEB-12". It must be claimable (no live lease).
+    pub task: String,
+    /// Worker name from list_workers.
+    pub worker: String,
+    /// Repository directory to make the worktree from. Default: the
+    /// directory the server started in.
+    pub repo_path: Option<PathBuf>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct JobParams {
+    pub job: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct JobStatusParams {
+    /// A job id. Omit to list every job in this session.
+    pub job: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct WaitParams {
+    pub job: String,
+    /// Seconds to wait, 1-600. Default 300.
+    pub timeout_seconds: Option<u64>,
+}
+
+#[derive(serde::Serialize, JsonSchema)]
+pub struct Items<T> {
+    pub items: Vec<T>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -106,6 +145,63 @@ impl Mcp {
                 repo_path: p.repo_path,
             })
             .await)
+    }
+
+    #[tool(
+        description = "Headless workers configured on this machine: agent, model, billing, whether policy allows dispatching them, and notes on what each is good at."
+    )]
+    async fn list_workers(&self) -> Result<Json<Items<WorkerInfo>>, String> {
+        Ok(Json(Items {
+            items: self.dispatcher.workers(),
+        }))
+    }
+
+    #[tool(
+        description = "Start a headless worker on a task. The worker claims the task under its own identity and runs in a new git worktree; returns a job id immediately. Refused if the worker is interactive-only or would bill per token."
+    )]
+    async fn dispatch(
+        &self,
+        Parameters(p): Parameters<DispatchParams>,
+    ) -> Result<Json<Job>, String> {
+        let dir = p
+            .repo_path
+            .unwrap_or_else(|| self.client.default_dir.clone());
+        out(self.dispatcher.dispatch(&p.task, &p.worker, &dir).await)
+    }
+
+    #[tool(description = "A job's state, or every job in this session if job is omitted.")]
+    async fn job_status(
+        &self,
+        Parameters(p): Parameters<JobStatusParams>,
+    ) -> Result<Json<Items<Job>>, String> {
+        let items = match p.job {
+            Some(id) => vec![
+                self.dispatcher
+                    .job(&id)
+                    .await
+                    .map_err(|e| format!("{e:#}"))?,
+            ],
+            None => self.dispatcher.jobs().await,
+        };
+        Ok(Json(Items { items }))
+    }
+
+    #[tool(
+        description = "Wait for a job to finish, up to timeout_seconds (max 600), then return its state."
+    )]
+    async fn wait_job(&self, Parameters(p): Parameters<WaitParams>) -> Result<Json<Job>, String> {
+        let secs = p.timeout_seconds.unwrap_or(300).clamp(1, 600);
+        out(self
+            .dispatcher
+            .wait(&p.job, std::time::Duration::from_secs(secs))
+            .await)
+    }
+
+    #[tool(
+        description = "Stop a running job. What the worker left is still pushed and handed off."
+    )]
+    async fn cancel_job(&self, Parameters(p): Parameters<JobParams>) -> Result<Json<Job>, String> {
+        out(self.dispatcher.cancel(&p.job).await)
     }
 
     #[tool(

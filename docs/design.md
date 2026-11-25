@@ -22,9 +22,8 @@ same audit record whichever interface it came through.
   document. It is passive: people and agents move state forward by calling it.
 - `autobahn-client` runs on each person's machine as a local stdio MCP
   server, one registration per agent, each with that agent's token. It does
-  git checkpoint and pickup (see "Local client" below). It will also hold
-  the person's AI subscriptions and preferences and dispatch headless
-  workers; neither exists yet.
+  git checkpoint and pickup, and dispatches headless workers under the
+  person's billing policy (see "Local client" and "Dispatch" below).
 - `autobahn-types` holds the types both serialize.
 
 ## Data model
@@ -149,6 +148,72 @@ has a five-minute timeout, which bounds anything else that blocks, such as a
 gpg pinentry. The server connection is opened on first use and reopened once
 if a call fails at the transport level. The client never handles vendor
 credentials.
+
+## Dispatch
+
+An interactive session can hand a task to a headless worker configured in
+the person's `client.toml`. Each worker entry names the agent, model,
+billing (`subscription`, `local` or `api`), whether it may run headless, the
+command line, and a token for the worker's own agent actor.
+
+Policy, checked before anything is claimed:
+
+- `headless = false` refuses. An agent+model pair whose headless use would
+  not bill against a subscription is configured this way and stays
+  interactive-only.
+- `billing = "api"` refuses unless the config sets `allow_api_billing`.
+- A non-API worker may not pass a billing variable through or use an
+  argument known to force API billing (`--bare`). Billing variables are the
+  known names (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and so on) plus
+  anything matching `*_API_KEY`, `*_BASE_URL`, `*_AUTH_TOKEN`, `ANTHROPIC_*`,
+  `AWS_*`, `AZURE_*` and Google credential variables. The list errs toward
+  dropping.
+- The task must have no lease, and no job for it may be running in this
+  client.
+
+A worker runs with its environment cleared and rebuilt from an allowlist
+(PATH, HOME, locale, XDG dirs, and names the worker config lists). Billing
+variables are dropped for non-API workers even if listed. Claude Code uses
+`ANTHROPIC_API_KEY` ahead of a subscription login in `-p` mode, which is why
+this matters. The client holds its own environment in memory but never
+passes vendor credentials to a non-API worker; each CLI uses its own login.
+Git commands the client runs in a worker's worktree (where the worker
+controls the hooks) also run without billing variables. Out of scope: an
+agent's own config files, such as a repository's `.claude/settings.json`,
+can select API billing regardless of the environment.
+
+Each worker runs as its own process group. Exit, timeout and cancel kill
+the whole group, so children of a wrapper script do not outlive the job.
+
+`dispatch` claims the task as the worker's actor (recording agent and
+model), adds a git worktree under the state directory, and starts the worker
+with a
+prompt built from the task, its latest handoff, and instructions to commit
+locally and write a handoff to `$AUTOBAHN_HANDOFF_PATH`. It returns a job id
+at once. The worktree starts from the latest handoff's commit and pushes to
+the handoff's branch, so successive workers extend one branch (the local
+branch gets a suffix if the name is taken by an earlier job's worktree).
+Without a handoff it starts from the repository's HEAD and pushes to
+`task/<ref>` on the current branch's upstream remote (else the only remote,
+else `origin`); the job reports what it started from and warns if the
+repository had uncommitted changes the worker does not see. A prompt goes
+to the command line through `{prompt}`, or to stdin when the command has no
+`{prompt}`; a prompt over 96 KiB is refused as an argument.
+
+A background task renews the lease every 10 minutes while the worker
+runs and kills it at its timeout or on `cancel_job`. When the worker exits,
+the client commits what it left, pushes, and releases the task with the
+worker's handoff (or the tail of its log if it wrote none): to `review` if it
+exited 0, else `ready`. If the push fails, the client releases the task
+with a handoff that says where the worktree is; handoff bodies are capped
+under the server's size limit so that release is not rejected for length.
+If dispatch fails after claiming, the task is released in the state it was
+in.
+
+Jobs live in the client process. If the client exits normally its workers
+are killed; if it is killed outright they are orphaned. Either way the
+lease expires and the task returns to `ready`. Worktrees and logs stay on
+disk and are not cleaned up yet.
 
 ## Docs and concurrency
 

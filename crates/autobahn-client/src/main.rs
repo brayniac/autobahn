@@ -5,6 +5,8 @@ use clap::Parser;
 use rmcp::ServiceExt;
 
 use autobahn_client::Client;
+use autobahn_client::config::Config;
+use autobahn_client::dispatch::Dispatcher;
 use autobahn_client::mcp::Mcp;
 use autobahn_client::tracker::Tracker;
 
@@ -19,9 +21,17 @@ struct Cli {
     /// Agent program this server acts for, e.g. claude-code, codex, pi.
     #[arg(long, env = "AUTOBAHN_AGENT")]
     agent: String,
-    /// autobahn-server base URL.
-    #[arg(long, env = "AUTOBAHN_URL", default_value = "http://127.0.0.1:7400")]
-    server: String,
+    /// autobahn-server base URL. Default: the config file's `server`, else
+    /// http://127.0.0.1:7400.
+    #[arg(long, env = "AUTOBAHN_URL")]
+    server: Option<String>,
+    /// Client config (workers and billing policy). Default:
+    /// $AUTOBAHN_CONFIG, else ~/.config/autobahn/client.toml.
+    #[arg(long)]
+    config: Option<PathBuf>,
+    /// Where job worktrees and logs go. Default: ~/.local/state/autobahn.
+    #[arg(long, env = "AUTOBAHN_STATE_DIR")]
+    state_dir: Option<PathBuf>,
     /// Bearer token for this agent's actor on the server.
     #[arg(long, env = "AUTOBAHN_TOKEN", hide_env_values = true)]
     token: String,
@@ -50,14 +60,34 @@ async fn main() -> Result<()> {
         Some(m) => Some(m),
         None => hostname().await,
     };
-    let tracker = Tracker::new(&cli.server, &cli.token);
+    let config = match cli.config.or_else(Config::default_path) {
+        Some(p) => Config::load(&p)?,
+        None => Config::default(),
+    };
+    let server = cli
+        .server
+        .or_else(|| config.server.clone())
+        .unwrap_or_else(|| "http://127.0.0.1:7400".to_string());
+    let state_dir = match cli.state_dir {
+        Some(d) => d,
+        None => PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?)
+            .join(".local/state/autobahn"),
+    };
+    let dispatcher = Dispatcher::new(
+        config,
+        server.clone(),
+        state_dir,
+        std::env::vars().collect(),
+        machine.clone(),
+    );
+    let tracker = Tracker::new(&server, &cli.token);
     let client = Client {
         tracker,
         agent: cli.agent,
         default_dir,
         machine,
     };
-    let service = Mcp::new(client)
+    let service = Mcp::new(client, dispatcher)
         .serve(rmcp::transport::stdio())
         .await
         .context("MCP stdio setup failed")?;

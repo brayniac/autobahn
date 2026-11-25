@@ -1,0 +1,292 @@
+//! The person's local configuration: which headless workers exist, how
+//! each is billed, and whether it may run headless at all.
+//!
+//! ```toml
+//! # ~/.config/autobahn/client.toml
+//! server = "http://127.0.0.1:7400"
+//!
+//! [workers.pi-local]
+//! agent = "pi"
+//! model = "qwen3-coder"
+//! billing = "local"
+//! headless = true
+//! command = ["pi", "-p", "--model", "{model}", "{prompt}"]
+//! token_env = "AUTOBAHN_TOKEN_PI_LOCAL"
+//! notes = "Small edits and test scaffolding. Weak at multi-file refactors."
+//! ```
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+
+/// Environment variables that switch an agent CLI to per-token API billing
+/// or to a different provider. Never passed to a worker unless its billing
+/// is `api`. (Claude Code uses `ANTHROPIC_API_KEY` ahead of a subscription
+/// login in `-p` mode without asking.)
+pub const BILLING_ENV_VARS: &[&str] = &[
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "AWS_BEARER_TOKEN_BEDROCK",
+    "OPENAI_API_KEY",
+    "CODEX_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+];
+
+/// Whether an environment variable can route an agent CLI to per-token
+/// billing or another provider: the names above, anything ending in
+/// `_API_KEY`, cloud credentials (`AWS_*`, `GOOGLE_APPLICATION_CREDENTIALS`,
+/// `AZURE_*`), and endpoint overrides (`*_BASE_URL`). The list cannot be
+/// complete; it errs toward dropping a variable.
+pub fn is_billing_var(name: &str) -> bool {
+    BILLING_ENV_VARS.contains(&name)
+        || name.ends_with("_API_KEY")
+        || name.ends_with("_BASE_URL")
+        || name.ends_with("_AUTH_TOKEN")
+        || name.starts_with("AWS_")
+        || name.starts_with("AZURE_")
+        || name.starts_with("ANTHROPIC_")
+        || name.starts_with("CLAUDE_CODE_USE_")
+        || name == "GOOGLE_APPLICATION_CREDENTIALS"
+        || name == "GOOGLE_GENAI_USE_VERTEXAI"
+        || name == "OPENROUTER_API_KEY"
+}
+
+/// Arguments known to force API billing on a subscription-billed CLI.
+/// `claude --bare` skips the OAuth login and requires an API key.
+const API_BILLING_ARGS: &[&str] = &["--bare"];
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    /// autobahn-server base URL. The command line and AUTOBAHN_URL win.
+    pub server: Option<String>,
+    /// Allow workers with `billing = "api"`. Off by default.
+    #[serde(default)]
+    pub allow_api_billing: bool,
+    #[serde(default)]
+    pub workers: BTreeMap<String, WorkerConfig>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Billing {
+    /// A monthly subscription the CLI is logged in to.
+    Subscription,
+    /// A model running on this machine or network; no vendor billing.
+    Local,
+    /// Per-token API billing.
+    Api,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerConfig {
+    /// Agent program, recorded in events and handoffs: "claude-code", "codex", "pi".
+    pub agent: String,
+    pub model: Option<String>,
+    pub billing: Billing,
+    /// Whether this agent+model may run headless at all. A pair whose
+    /// headless use would not bill against a subscription stays false and
+    /// is interactive-only.
+    #[serde(default)]
+    pub headless: bool,
+    /// Program and arguments. `{prompt}` is replaced by the task prompt and
+    /// `{model}` by `model`. Without `{prompt}`, the prompt goes to stdin.
+    pub command: Vec<String>,
+    /// autobahn token for this worker's actor, inline or from an environment
+    /// variable of the client process.
+    pub token: Option<String>,
+    pub token_env: Option<String>,
+    /// Extra environment variables passed through to the worker, beyond the
+    /// base allowlist.
+    #[serde(default)]
+    pub env: Vec<String>,
+    /// Kill the worker after this long, 1-1440. Default 60.
+    pub timeout_minutes: Option<u64>,
+    /// What this worker is good and bad at, shown to the dispatching session.
+    pub notes: Option<String>,
+}
+
+impl Config {
+    /// `$AUTOBAHN_CONFIG`, else `$XDG_CONFIG_HOME/autobahn/client.toml`, else
+    /// `~/.config/autobahn/client.toml`.
+    pub fn default_path() -> Option<PathBuf> {
+        if let Some(p) = std::env::var_os("AUTOBAHN_CONFIG") {
+            return Some(PathBuf::from(p));
+        }
+        let base = match std::env::var_os("XDG_CONFIG_HOME") {
+            Some(x) => PathBuf::from(x),
+            None => PathBuf::from(std::env::var_os("HOME")?).join(".config"),
+        };
+        Some(base.join("autobahn").join("client.toml"))
+    }
+
+    /// Load the file at `path`; a missing file is an empty config.
+    pub fn load(path: &Path) -> Result<Self> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        };
+        let cfg: Config =
+            toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        #[cfg(unix)]
+        if cfg.workers.values().any(|w| w.token.is_some()) {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(path)?.permissions().mode();
+            if mode & 0o077 != 0 {
+                bail!(
+                    "{} holds tokens but is readable by others (mode {:o}); chmod 600 it",
+                    path.display(),
+                    mode & 0o777
+                );
+            }
+        }
+        Ok(cfg)
+    }
+
+    /// Why `name` may not be dispatched, or `Ok` if it may.
+    pub fn check_dispatch(&self, name: &str) -> Result<&WorkerConfig> {
+        let w = self
+            .workers
+            .get(name)
+            .with_context(|| format!("no worker named {name:?} in the client config"))?;
+        w.check(name, self.allow_api_billing)?;
+        Ok(w)
+    }
+}
+
+impl WorkerConfig {
+    /// The billing and safety policy for running this worker headless.
+    pub fn check(&self, name: &str, allow_api_billing: bool) -> Result<()> {
+        if !self.headless {
+            bail!("worker {name} is interactive-only (headless = false)");
+        }
+        if self.billing == Billing::Api && !allow_api_billing {
+            bail!(
+                "worker {name} bills per token through an API; set allow_api_billing = true to permit it"
+            );
+        }
+        if self.command.is_empty() {
+            bail!("worker {name} has an empty command");
+        }
+        if self.billing != Billing::Api {
+            if let Some(a) = self
+                .command
+                .iter()
+                .find(|a| API_BILLING_ARGS.contains(&a.as_str()))
+            {
+                bail!("worker {name} passes {a}, which forces API billing");
+            }
+            if let Some(v) = self.env.iter().find(|v| is_billing_var(v)) {
+                bail!("worker {name} passes {v} through, which can switch it to API billing");
+            }
+        }
+        if self.command.iter().any(|a| a.contains("{model}")) && self.model.is_none() {
+            bail!("worker {name} uses {{model}} but sets no model");
+        }
+        Ok(())
+    }
+
+    /// The worker's autobahn token.
+    pub fn resolve_token(&self, name: &str, env: &[(String, String)]) -> Result<String> {
+        if let Some(t) = &self.token {
+            return Ok(t.clone());
+        }
+        if let Some(var) = &self.token_env {
+            return env
+                .iter()
+                .find(|(k, _)| k == var)
+                .map(|(_, v)| v.clone())
+                .with_context(|| format!("worker {name}: {var} is not set"));
+        }
+        bail!("worker {name} has neither token nor token_env")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn worker() -> WorkerConfig {
+        WorkerConfig {
+            agent: "claude-code".into(),
+            model: None,
+            billing: Billing::Subscription,
+            headless: true,
+            command: vec!["claude".into(), "-p".into(), "{prompt}".into()],
+            token: Some("t".into()),
+            token_env: None,
+            env: vec![],
+            timeout_minutes: None,
+            notes: None,
+        }
+    }
+
+    #[test]
+    fn policy() {
+        assert!(worker().check("w", false).is_ok());
+
+        let mut w = worker();
+        w.headless = false;
+        assert!(
+            w.check("w", false)
+                .unwrap_err()
+                .to_string()
+                .contains("interactive-only")
+        );
+
+        let mut w = worker();
+        w.billing = Billing::Api;
+        assert!(w.check("w", false).is_err());
+        assert!(w.check("w", true).is_ok());
+
+        let mut w = worker();
+        w.command.push("--bare".into());
+        assert!(
+            w.check("w", false)
+                .unwrap_err()
+                .to_string()
+                .contains("--bare")
+        );
+
+        let mut w = worker();
+        w.env.push("ANTHROPIC_API_KEY".into());
+        assert!(w.check("w", false).is_err());
+
+        let mut w = worker();
+        w.command.push("{model}".into());
+        assert!(w.check("w", false).is_err());
+    }
+
+    #[test]
+    fn parses_example() {
+        let cfg: Config = toml::from_str(
+            r#"
+            server = "http://x"
+            [workers.pi-local]
+            agent = "pi"
+            model = "qwen3-coder"
+            billing = "local"
+            headless = true
+            command = ["pi", "-p", "--model", "{model}", "{prompt}"]
+            token_env = "T"
+            "#,
+        )
+        .unwrap();
+        assert!(cfg.check_dispatch("pi-local").is_ok());
+        assert!(cfg.check_dispatch("nope").is_err());
+        let env = vec![("T".to_string(), "tok".to_string())];
+        assert_eq!(
+            cfg.workers["pi-local"]
+                .resolve_token("pi-local", &env)
+                .unwrap(),
+            "tok"
+        );
+    }
+}

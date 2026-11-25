@@ -7,10 +7,14 @@
 //! - `pickup` claims a task, then fetches and checks out the commit its
 //!   latest handoff points at.
 //!
+//! - `dispatch` starts a configured headless worker on a task in its own
+//!   worktree, subject to the billing policy in [`config`]; see [`dispatch`].
+//!
 //! Doing both halves in one call means a handoff is never recorded for a
-//! commit that was not pushed. Later this crate will also hold the person's
-//! subscription and billing policy and dispatch headless workers.
+//! commit that was not pushed.
 
+pub mod config;
+pub mod dispatch;
 pub mod git;
 pub mod mcp;
 pub mod tracker;

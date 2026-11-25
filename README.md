@@ -12,7 +12,7 @@ handoffs and the MCP tool list.
 | Crate | Role |
 |---|---|
 | `crates/autobahn-server` | Shared team server: MCP, JSON API, storage, lease sweeper. Binary `autobahn-server`. |
-| `crates/autobahn-client` | Local stdio MCP for one agent on one machine: git checkpoint and pickup coupled with the server. Binary `autobahn-client`. Subscriptions and dispatch are planned. |
+| `crates/autobahn-client` | Local stdio MCP for one agent on one machine: git checkpoint and pickup coupled with the server, and dispatch of headless workers under a billing policy. Binary `autobahn-client`. |
 | `crates/autobahn-types` | Types both sides serialize. |
 
 ## Quickstart
@@ -47,6 +47,43 @@ handoff's commit):
 claude mcp add autobahn-client -e AUTOBAHN_TOKEN=<token> \
   -e AUTOBAHN_URL=http://127.0.0.1:7400 -- autobahn-client --agent claude-code
 ```
+
+### Headless workers
+
+The client can start headless workers on a task (`list_workers`, `dispatch`,
+`wait_job`, `job_status`, `cancel_job`). Workers are configured per person in
+`~/.config/autobahn/client.toml` (or `$AUTOBAHN_CONFIG`), each with its own
+agent actor token:
+
+```toml
+server = "http://127.0.0.1:7400"
+
+[workers.pi-local]
+agent = "pi"
+model = "qwen3-coder"
+billing = "local"          # subscription | local | api
+headless = true            # false = interactive-only; dispatch refuses it
+command = ["pi", "-p", "--model", "{model}", "{prompt}"]
+token_env = "AUTOBAHN_TOKEN_PI_LOCAL"
+notes = "Small edits and test scaffolding."
+
+[workers.claude]
+agent = "claude-code"
+billing = "subscription"
+headless = true
+command = ["claude", "-p", "{prompt}"]
+token_env = "AUTOBAHN_TOKEN_CLAUDE_WORKER"
+```
+
+The command lines above are examples. A headless agent usually also needs a
+flag that lets it edit files and run commands without asking; check each
+CLI's documentation. Workers run in their own git worktree under
+`~/.local/state/autobahn/jobs/`, with an environment rebuilt from an
+allowlist. Variables that can switch a CLI to API billing (`*_API_KEY`,
+`ANTHROPIC_*`, `AWS_*` and others; see `is_billing_var`) are dropped for
+subscription- and locally-billed workers. That covers the environment
+only: an agent's own config files, such as a repository's
+`.claude/settings.json`, can still select API billing. See the design doc.
 
 When serving on a hostname other than localhost, pass it with
 `--allowed-host autobahn.example.internal`; `/mcp` rejects requests whose

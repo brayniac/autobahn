@@ -30,6 +30,9 @@ pub struct Repo {
     /// Set `GIT_SSH_COMMAND` to batch mode (the user has not configured an
     /// ssh command of their own).
     batch_ssh: bool,
+    /// Remove billing variables from git's environment. Set when git runs
+    /// over a worker's worktree, where hooks are under the worker's control.
+    strip_billing_env: bool,
 }
 
 /// Where a checkpoint pushes: the remote name, its URL with credentials
@@ -46,23 +49,31 @@ pub struct PushTarget {
 impl Repo {
     /// The repository containing `dir`.
     pub async fn open(dir: &Path) -> Result<Self> {
-        let root = run(dir, &["rev-parse", "--show-toplevel"], false)
+        let root = run(dir, &["rev-parse", "--show-toplevel"], false, false)
             .await
             .with_context(|| format!("{} is not inside a git repository", dir.display()))?;
         let root = PathBuf::from(root);
         let user_ssh = std::env::var_os("GIT_SSH_COMMAND").is_some()
             || std::env::var_os("GIT_SSH").is_some()
-            || run(&root, &["config", "--get", "core.sshCommand"], false)
+            || run(&root, &["config", "--get", "core.sshCommand"], false, false)
                 .await
                 .is_ok_and(|v| !v.is_empty());
         Ok(Self {
             root,
             batch_ssh: !user_ssh,
+            strip_billing_env: false,
         })
     }
 
+    /// Run git without billing variables in its environment (see
+    /// [`crate::config::is_billing_var`]).
+    pub fn without_billing_env(mut self) -> Self {
+        self.strip_billing_env = true;
+        self
+    }
+
     pub async fn git(&self, args: &[&str]) -> Result<String> {
-        run(&self.root, args, self.batch_ssh).await
+        run(&self.root, args, self.batch_ssh, self.strip_billing_env).await
     }
 
     async fn git_ok(&self, args: &[&str]) -> bool {
@@ -398,7 +409,12 @@ fn summarize(paths: &[String]) -> String {
     }
 }
 
-async fn run(dir: &Path, args: &[&str], batch_ssh: bool) -> Result<String> {
+async fn run(
+    dir: &Path,
+    args: &[&str],
+    batch_ssh: bool,
+    strip_billing_env: bool,
+) -> Result<String> {
     let mut cmd = Command::new("git");
     cmd.arg("-C")
         .arg(dir)
@@ -408,6 +424,13 @@ async fn run(dir: &Path, args: &[&str], batch_ssh: bool) -> Result<String> {
         .kill_on_drop(true);
     if batch_ssh {
         cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+    }
+    if strip_billing_env {
+        for (k, _) in std::env::vars_os() {
+            if k.to_str().is_some_and(crate::config::is_billing_var) {
+                cmd.env_remove(k);
+            }
+        }
     }
     let out = tokio::time::timeout(GIT_TIMEOUT, cmd.output())
         .await
