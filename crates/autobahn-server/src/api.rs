@@ -15,7 +15,8 @@ use serde::Deserialize;
 use crate::error::{Error, Result};
 use crate::mcp::{Mcp, WhoAmI};
 use crate::model::{
-    Actor, Doc, DocHit, DocSummary, Event, Project, ProjectBrief, Task, TaskDetail, TaskState,
+    Actor, Doc, DocHit, DocSummary, Event, Handoff, Project, ProjectBrief, Task, TaskDetail,
+    TaskState,
 };
 use crate::service::{DocScope, Service, TaskFilter};
 
@@ -41,6 +42,7 @@ pub fn router(svc: Service, config: Config) -> Router {
         .route("/projects/{key}", get(project_brief))
         .route("/tasks", get(tasks))
         .route("/tasks/{reference}", get(task))
+        .route("/tasks/{reference}/handoffs", get(handoffs))
         .route("/docs", get(docs))
         .route("/docs/read", get(read_doc))
         .route("/search", get(search))
@@ -157,6 +159,23 @@ async fn task(
     Path(reference): Path<String>,
 ) -> Result<Json<TaskDetail>> {
     Ok(Json(svc.get_task(&a, &reference).await?))
+}
+
+#[derive(Deserialize)]
+struct LimitQ {
+    limit: Option<i64>,
+}
+
+async fn handoffs(
+    State(svc): State<Service>,
+    axum::Extension(a): Me,
+    Path(reference): Path<String>,
+    Query(q): Query<LimitQ>,
+) -> Result<Json<Vec<Handoff>>> {
+    Ok(Json(
+        svc.list_handoffs(&a, &reference, q.limit.unwrap_or(10))
+            .await?,
+    ))
 }
 
 #[derive(Deserialize)]

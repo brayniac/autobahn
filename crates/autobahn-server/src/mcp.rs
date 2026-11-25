@@ -12,8 +12,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
-    Actor, Customer, Doc, DocHit, DocSummary, Event, Project, ProjectBrief, ProjectStatus, Task,
-    TaskDetail, TaskState,
+    Actor, AgentInfo, Customer, Doc, DocHit, DocSummary, Event, Handoff, NewHandoff, Project,
+    ProjectBrief, ProjectStatus, Task, TaskDetail, TaskState,
 };
 use crate::service::{DocScope, NewTask, Service, TaskFilter, TaskPatch};
 
@@ -21,7 +21,9 @@ const INSTRUCTIONS: &str = "autobahn tracks tasks and project knowledge for a te
 
 Orient first: call project_brief for the project you are working on. It returns the summary, open tasks, recent activity and the doc index.
 
-To work on a task: claim_task, then log_progress as you go (each call extends your lease), then complete_task with a summary of what you did. If you stop without finishing, release_task with a note. A lease expires after 30 minutes without progress and the task returns to ready.
+To work on a task: claim_task, then log_progress as you go (each call extends your lease), then complete_task with a summary of what you did. A lease expires after 30 minutes without progress and the task returns to ready.
+
+Handoffs: claim_task returns the task's latest handoff. Read it before doing anything else; it is the previous worker's account of what is done, what was decided and what is left, and code.commit is where their work is. If you stop without finishing, push your work and call release_task with a handoff, so the next person (or agent, possibly a different one) can continue. To save a checkpoint without stopping, call write_handoff. A handoff body is markdown with these sections: Goal, Done, Decisions (and why), Ruled out, Left to do, Open questions, How to verify. Write it for a reader with none of your context. Set code to the pushed commit, and agent to your agent name, model and session id.
 
 Before starting work, search_knowledge for relevant context. When you learn something the next person needs (a decision, a gotcha, how to run something), write it to a doc with write_doc. Always pass base_version when updating a doc.
 
@@ -103,6 +105,8 @@ pub struct CreateProjectArgs {
     /// What the project is and what done looks like. Markdown.
     #[serde(default)]
     pub summary: String,
+    /// Repository URL as given to `git clone`.
+    pub repo: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -112,6 +116,8 @@ pub struct UpdateProjectArgs {
     /// Replaces the summary. Markdown.
     pub summary: Option<String>,
     pub status: Option<ProjectStatus>,
+    /// Repository URL. Empty string clears it.
+    pub repo: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -175,6 +181,30 @@ pub struct ClaimArgs {
     pub task: String,
     /// Lease length, 1-480 minutes. Default 30.
     pub lease_minutes: Option<i64>,
+    /// Your agent name, model and session id.
+    pub agent: Option<AgentInfo>,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct Claim {
+    pub task: Task,
+    /// The newest handoff for this task. Read it before starting.
+    pub latest_handoff: Option<Handoff>,
+}
+
+/// A checkpoint for a task you hold: the task reference plus the handoff fields.
+#[derive(Deserialize, JsonSchema)]
+pub struct WriteHandoffArgs {
+    pub task: String,
+    #[serde(flatten)]
+    pub handoff: NewHandoff,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct ListHandoffsArgs {
+    pub task: String,
+    /// Default 10.
+    pub limit: Option<i64>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -189,8 +219,10 @@ pub struct ReleaseArgs {
     pub task: String,
     /// State to leave the task in. Default ready.
     pub state: Option<TaskState>,
-    /// Why you stopped and what the next person needs to know.
+    /// One line on why you stopped.
     pub note: Option<String>,
+    /// Your handoff for the next worker. Strongly recommended.
+    pub handoff: Option<NewHandoff>,
     /// Release a lease held by another actor.
     #[serde(default)]
     pub force: bool,
@@ -203,6 +235,8 @@ pub struct CompleteArgs {
     pub summary: String,
     /// done (default) or review.
     pub state: Option<TaskState>,
+    /// Your agent name, model and session id.
+    pub agent: Option<AgentInfo>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -331,11 +365,18 @@ impl Mcp {
         let a = actor(&parts)?;
         out(self
             .svc
-            .create_project(&a, &p.customer, &p.key, &p.name, &p.summary)
+            .create_project(
+                &a,
+                &p.customer,
+                &p.key,
+                &p.name,
+                &p.summary,
+                p.repo.as_deref(),
+            )
             .await)
     }
 
-    #[tool(description = "Change a project's name, summary or status.")]
+    #[tool(description = "Change a project's name, summary, status or repo.")]
     async fn update_project(
         &self,
         Extension(parts): Extension<Parts>,
@@ -350,6 +391,7 @@ impl Mcp {
                 p.name.as_deref(),
                 p.summary.as_deref(),
                 p.status,
+                p.repo.as_deref(),
             )
             .await)
     }
@@ -434,15 +476,48 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Take the lease on a task before working on it. Moves backlog/ready to in_progress and assigns it to you. Fails if someone else holds a live lease. Calling it again on your own lease renews it."
+        description = "Take the lease on a task before working on it. Moves backlog/ready to in_progress and assigns it to you. Fails if someone else holds a live lease. Calling it again on your own lease renews it. Returns the task's latest handoff; read it first."
     )]
     async fn claim_task(
         &self,
         Extension(parts): Extension<Parts>,
         Parameters(p): Parameters<ClaimArgs>,
-    ) -> Out<Task> {
+    ) -> Out<Claim> {
         let a = actor(&parts)?;
-        out(self.svc.claim_task(&a, &p.task, p.lease_minutes).await)
+        out(self
+            .svc
+            .claim_task_with_handoff(&a, &p.task, p.lease_minutes, p.agent.as_ref())
+            .await
+            .map(|(task, latest_handoff)| Claim {
+                task,
+                latest_handoff,
+            }))
+    }
+
+    #[tool(
+        description = "Save a handoff (checkpoint) for a task you hold the lease on, without releasing it. Push your work first and set code to the pushed commit. Extends your lease."
+    )]
+    async fn write_handoff(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<WriteHandoffArgs>,
+    ) -> Out<Handoff> {
+        let a = actor(&parts)?;
+        out(self.svc.write_handoff(&a, &p.task, &p.handoff).await)
+    }
+
+    #[tool(description = "A task's handoffs, newest first.")]
+    async fn list_handoffs(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<ListHandoffsArgs>,
+    ) -> Out<List<Handoff>> {
+        let a = actor(&parts)?;
+        list(
+            self.svc
+                .list_handoffs(&a, &p.task, p.limit.unwrap_or(10))
+                .await,
+        )
     }
 
     #[tool(
@@ -458,7 +533,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Stop working on a task without finishing it. Clears your lease and moves it to state (default ready). Leave a note for whoever picks it up."
+        description = "Stop working on a task without finishing it. Clears your lease and moves it to state (default ready). Push your work and pass a handoff so whoever picks it up can continue."
     )]
     async fn release_task(
         &self,
@@ -468,7 +543,14 @@ impl Mcp {
         let a = actor(&parts)?;
         out(self
             .svc
-            .release_task(&a, &p.task, p.state, p.note.as_deref(), p.force)
+            .release_task(
+                &a,
+                &p.task,
+                p.state,
+                p.note.as_deref(),
+                p.handoff.as_ref(),
+                p.force,
+            )
             .await)
     }
 
@@ -483,7 +565,7 @@ impl Mcp {
         let a = actor(&parts)?;
         out(self
             .svc
-            .complete_task(&a, &p.task, &p.summary, p.state)
+            .complete_task(&a, &p.task, &p.summary, p.state, p.agent.as_ref())
             .await)
     }
 

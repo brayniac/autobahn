@@ -3,6 +3,7 @@
 
 mod auth;
 mod docs;
+mod handoffs;
 mod projects;
 mod tasks;
 

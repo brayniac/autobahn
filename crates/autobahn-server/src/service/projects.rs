@@ -9,7 +9,7 @@ use super::{EventScope, Service, TaskFilter, new_id, push_visible, unique_to_con
 use crate::error::{Error, Result};
 use crate::model::{Actor, Customer, Project, ProjectBrief, ProjectStatus, ts};
 
-const PROJECT_SELECT: &str = "SELECT p.id, c.slug AS customer, p.key, p.name, p.summary, p.status, \
+const PROJECT_SELECT: &str = "SELECT p.id, c.slug AS customer, p.key, p.name, p.summary, p.repo, p.status, \
     (SELECT COUNT(*) FROM tasks t WHERE t.project_id = p.id AND t.state NOT IN ('done', 'canceled')) AS open_tasks, \
     p.created_at, p.updated_at \
     FROM projects p JOIN customers c ON c.id = p.customer_id WHERE 1=1";
@@ -47,6 +47,17 @@ fn validate_slug(slug: &str) -> Result<()> {
         Err(Error::Invalid(format!(
             "customer slug must be 1-40 characters of a-z, 0-9 or '-': {slug:?}"
         )))
+    }
+}
+
+/// Trim a repository URL; empty means none. Rejects whitespace inside it.
+pub(crate) fn normalize_repo(repo: Option<&str>) -> Result<Option<String>> {
+    match repo.map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(r) if r.chars().any(char::is_whitespace) => Err(Error::Invalid(format!(
+            "repo must not contain whitespace: {r:?}"
+        ))),
+        Some(r) => Ok(Some(r.to_string())),
     }
 }
 
@@ -136,21 +147,24 @@ impl Service {
         key: &str,
         name: &str,
         summary: &str,
+        repo: Option<&str>,
     ) -> Result<Project> {
         let key = key.to_ascii_uppercase();
         validate_key(&key)?;
+        let repo = normalize_repo(repo)?;
         let c = self.resolve_customer(actor, customer).await?;
         let mut tx = self.write_tx().await?;
         let id = new_id();
         let now = ts::now();
         sqlx::query(
-            "INSERT INTO projects (id, customer_id, key, name, summary, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO projects (id, customer_id, key, name, summary, repo, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(&c.id)
         .bind(&key)
         .bind(name)
         .bind(summary)
+        .bind(&repo)
         .bind(now)
         .bind(now)
         .execute(&mut *tx)
@@ -180,16 +194,25 @@ impl Service {
         name: Option<&str>,
         summary: Option<&str>,
         status: Option<ProjectStatus>,
+        repo: Option<&str>,
     ) -> Result<Project> {
         let p = self.resolve_project(actor, key).await?;
+        // Some("") clears the repo; None leaves it unchanged.
+        let new_repo = match repo {
+            None => None,
+            Some(r) => Some(normalize_repo(Some(r))?),
+        };
         let mut tx = self.write_tx().await?;
         sqlx::query(
             "UPDATE projects SET name = COALESCE(?, name), summary = COALESCE(?, summary), \
-             status = COALESCE(?, status), updated_at = ? WHERE id = ?",
+             status = COALESCE(?, status), repo = CASE WHEN ? THEN ? ELSE repo END, \
+             updated_at = ? WHERE id = ?",
         )
         .bind(name)
         .bind(summary)
         .bind(status.map(ProjectStatus::as_str))
+        .bind(new_repo.is_some())
+        .bind(new_repo.clone().flatten())
         .bind(ts::now())
         .bind(&p.id)
         .execute(&mut *tx)
@@ -203,6 +226,9 @@ impl Service {
         }
         if let Some(s) = status {
             changed.insert("status".into(), json!(s.as_str()));
+        }
+        if let Some(r) = &new_repo {
+            changed.insert("repo".into(), json!(r));
         }
         let scope = EventScope {
             customer_id: &p.customer_id,

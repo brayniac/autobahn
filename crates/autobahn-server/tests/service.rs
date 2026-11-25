@@ -1,5 +1,5 @@
 use autobahn_server::error::Error;
-use autobahn_server::model::{Actor, TaskState};
+use autobahn_server::model::{Actor, AgentInfo, CodeRef, NewHandoff, TaskDetail, TaskState};
 use autobahn_server::service::{DocScope, NewTask, Service, TaskFilter, TaskPatch};
 
 struct World {
@@ -31,10 +31,10 @@ async fn world() -> World {
     svc.add_member("acme", "alice").await.unwrap();
     svc.add_member("acme", "bob").await.unwrap();
     svc.add_member("globex", "carol").await.unwrap();
-    svc.create_project(&alice, "acme", "web", "Website", "The marketing site")
+    svc.create_project(&alice, "acme", "web", "Website", "The marketing site", None)
         .await
         .unwrap();
-    svc.create_project(&carol, "globex", "OPS", "Ops", "")
+    svc.create_project(&carol, "globex", "OPS", "Ops", "", None)
         .await
         .unwrap();
     World {
@@ -194,45 +194,56 @@ async fn claim_is_exclusive_until_released() {
     let w = world().await;
     let r = task(&w, "build it").await;
 
-    let t = w.svc.claim_task(&w.alice_bot, &r, None).await.unwrap();
+    let t = w
+        .svc
+        .claim_task(&w.alice_bot, &r, None, None)
+        .await
+        .unwrap();
     assert_eq!(t.state, "in_progress");
     assert_eq!(t.assignee.as_deref(), Some("alice/claude-code"));
     assert_eq!(t.lease_holder.as_deref(), Some("alice/claude-code"));
 
     // A second actor, even the same user's human actor, cannot claim it.
-    let err = w.svc.claim_task(&w.bob, &r, None).await.unwrap_err();
+    let err = w.svc.claim_task(&w.bob, &r, None, None).await.unwrap_err();
     assert!(
         matches!(&err, Error::Conflict(m) if m.contains("leased by alice/claude-code")),
         "{err}"
     );
     assert!(matches!(
-        w.svc.claim_task(&w.alice, &r, None).await,
+        w.svc.claim_task(&w.alice, &r, None, None).await,
         Err(Error::Conflict(_))
     ));
 
     // The holder can renew.
-    assert!(w.svc.claim_task(&w.alice_bot, &r, Some(60)).await.is_ok());
+    assert!(
+        w.svc
+            .claim_task(&w.alice_bot, &r, Some(60), None)
+            .await
+            .is_ok()
+    );
 
     // Bob cannot release or complete it.
     assert!(matches!(
-        w.svc.release_task(&w.bob, &r, None, None, false).await,
+        w.svc
+            .release_task(&w.bob, &r, None, None, None, false)
+            .await,
         Err(Error::Conflict(_))
     ));
     assert!(matches!(
-        w.svc.complete_task(&w.bob, &r, "done", None).await,
+        w.svc.complete_task(&w.bob, &r, "done", None, None).await,
         Err(Error::Conflict(_))
     ));
 
     let t = w
         .svc
-        .release_task(&w.alice_bot, &r, None, Some("stuck on auth"), false)
+        .release_task(&w.alice_bot, &r, None, Some("stuck on auth"), None, false)
         .await
         .unwrap();
     assert_eq!(t.state, "ready");
     assert_eq!(t.assignee, None);
     assert_eq!(t.lease_holder, None);
 
-    let t = w.svc.claim_task(&w.bob, &r, None).await.unwrap();
+    let t = w.svc.claim_task(&w.bob, &r, None, None).await.unwrap();
     assert_eq!(t.lease_holder.as_deref(), Some("bob"));
 
     let kinds: Vec<String> = w
@@ -260,11 +271,14 @@ async fn claim_is_exclusive_until_released() {
 async fn expired_lease_can_be_taken_and_is_swept() {
     let w = world().await;
     let r = task(&w, "build it").await;
-    w.svc.claim_task(&w.alice_bot, &r, None).await.unwrap();
+    w.svc
+        .claim_task(&w.alice_bot, &r, None, None)
+        .await
+        .unwrap();
     expire_lease(&w, &r).await;
 
     // Bob can take an expired lease before the sweeper runs.
-    let t = w.svc.claim_task(&w.bob, &r, None).await.unwrap();
+    let t = w.svc.claim_task(&w.bob, &r, None, None).await.unwrap();
     assert_eq!(t.lease_holder.as_deref(), Some("bob"));
 
     // The sweeper returns an expired in_progress task to ready, unassigned.
@@ -281,7 +295,7 @@ async fn expired_lease_can_be_taken_and_is_swept() {
 
     // Nothing left to sweep; a live lease is untouched.
     assert_eq!(w.svc.sweep_expired_leases().await.unwrap(), 0);
-    w.svc.claim_task(&w.alice, &r, None).await.unwrap();
+    w.svc.claim_task(&w.alice, &r, None, None).await.unwrap();
     assert_eq!(w.svc.sweep_expired_leases().await.unwrap(), 0);
 }
 
@@ -301,7 +315,7 @@ async fn sweeper_keeps_state_of_a_task_not_in_progress() {
         .await
         .unwrap();
     // Claiming a review task keeps it in review.
-    let t = w.svc.claim_task(&w.bob, &r, None).await.unwrap();
+    let t = w.svc.claim_task(&w.bob, &r, None, None).await.unwrap();
     assert_eq!(t.state, "review");
     expire_lease(&w, &r).await;
     assert_eq!(w.svc.sweep_expired_leases().await.unwrap(), 1);
@@ -317,7 +331,7 @@ async fn log_progress_extends_but_never_shortens_the_lease() {
     let r = task(&w, "x").await;
     let long = w
         .svc
-        .claim_task(&w.alice, &r, Some(240))
+        .claim_task(&w.alice, &r, Some(240), None)
         .await
         .unwrap()
         .lease_expires_at
@@ -350,7 +364,10 @@ async fn log_progress_extends_but_never_shortens_the_lease() {
 async fn update_respects_lease_unless_forced() {
     let w = world().await;
     let r = task(&w, "x").await;
-    w.svc.claim_task(&w.alice_bot, &r, None).await.unwrap();
+    w.svc
+        .claim_task(&w.alice_bot, &r, None, None)
+        .await
+        .unwrap();
 
     let patch = TaskPatch {
         state: Some(TaskState::Blocked),
@@ -429,17 +446,17 @@ async fn complete_records_summary_and_closes() {
     // Completing an unleased task is allowed and assigns it to the completer.
     let t = w
         .svc
-        .complete_task(&w.bob, &r, "fixed in #12", None)
+        .complete_task(&w.bob, &r, "fixed in #12", None, None)
         .await
         .unwrap();
     assert_eq!(t.state, "done");
     assert_eq!(t.assignee.as_deref(), Some("bob"));
     assert!(matches!(
-        w.svc.complete_task(&w.bob, &r, "again", None).await,
+        w.svc.complete_task(&w.bob, &r, "again", None, None).await,
         Err(Error::Conflict(_))
     ));
     assert!(matches!(
-        w.svc.claim_task(&w.bob, &r, None).await,
+        w.svc.claim_task(&w.bob, &r, None, None).await,
         Err(Error::Conflict(_))
     ));
     let last = w
@@ -492,7 +509,10 @@ async fn search_and_mine() {
     }
 
     // "mine" includes tasks held by any of the user's actors.
-    w.svc.claim_task(&w.alice_bot, &a, None).await.unwrap();
+    w.svc
+        .claim_task(&w.alice_bot, &a, None, None)
+        .await
+        .unwrap();
     let mine = w
         .svc
         .search_tasks(
@@ -717,7 +737,7 @@ async fn project_brief_collects_state() {
     let w = world().await;
     let a = task(&w, "a").await;
     task(&w, "b").await;
-    w.svc.claim_task(&w.alice, &a, None).await.unwrap();
+    w.svc.claim_task(&w.alice, &a, None, None).await.unwrap();
     w.svc
         .write_doc(
             &w.alice,
@@ -820,4 +840,414 @@ async fn export_writes_current_versions_and_removes_stale_files() {
         "{deploy}"
     );
     assert!(!dir.path().join("acme/docs/stale.md").exists());
+}
+
+fn handoff(body: &str, commit: &str) -> NewHandoff {
+    NewHandoff {
+        body: body.into(),
+        code: Some(CodeRef {
+            repo: "git@github.com:acme/web.git".into(),
+            branch: Some("login".into()),
+            commit: commit.into(),
+        }),
+        agent: Some(AgentInfo {
+            agent: "claude-code".into(),
+            model: Some("claude-opus-5-5".into()),
+            session_id: Some("s-1".into()),
+            machine: Some("laptop".into()),
+        }),
+    }
+}
+
+#[tokio::test]
+async fn handoff_passes_from_one_worker_to_the_next() {
+    let w = world().await;
+    let r = task(&w, "add login").await;
+    w.svc
+        .claim_task(&w.alice_bot, &r, None, None)
+        .await
+        .unwrap();
+
+    // A checkpoint keeps the lease.
+    let cp = w
+        .svc
+        .write_handoff(&w.alice_bot, &r, &handoff("## Goal\ncheckpoint", "abc1234"))
+        .await
+        .unwrap();
+    assert_eq!(cp.author, "alice/claude-code");
+    assert_eq!(cp.task, r);
+    let t = w.svc.resolve_task(&w.alice, &r).await.unwrap();
+    assert_eq!(t.lease_holder.as_deref(), Some("alice/claude-code"));
+
+    // Releasing with a handoff stores it; the commit is normalized to lowercase.
+    w.svc
+        .release_task(
+            &w.alice_bot,
+            &r,
+            None,
+            Some("out of time"),
+            Some(&handoff("## Goal\nfinal", "DEF5678")),
+            false,
+        )
+        .await
+        .unwrap();
+
+    // The next worker gets the newest handoff on claim and in get_task.
+    let (t, latest) = w
+        .svc
+        .claim_task_with_handoff(&w.bob, &r, None, None)
+        .await
+        .unwrap();
+    assert_eq!(t.lease_holder.as_deref(), Some("bob"));
+    let latest = latest.unwrap();
+    assert_eq!(latest.body, "## Goal\nfinal");
+    let code = latest.code.as_ref().unwrap();
+    assert_eq!(code.commit, "def5678");
+    assert_eq!(code.branch.as_deref(), Some("login"));
+    assert_eq!(
+        latest.agent.as_ref().unwrap().model.as_deref(),
+        Some("claude-opus-5-5")
+    );
+    let detail = w.svc.get_task(&w.bob, &r).await.unwrap();
+    assert_eq!(detail.latest_handoff, Some(latest.clone()));
+
+    let all = w.svc.list_handoffs(&w.bob, &r, 10).await.unwrap();
+    let bodies: Vec<&str> = all.iter().map(|h| h.body.as_str()).collect();
+    assert_eq!(bodies, ["## Goal\nfinal", "## Goal\ncheckpoint"]);
+
+    // The release event points at the handoff it stored.
+    let released = detail
+        .history
+        .iter()
+        .find(|e| e.kind == "task_released")
+        .unwrap();
+    assert_eq!(released.data["handoff_id"], latest.id.as_str());
+
+    // Another customer's member cannot see the handoffs.
+    assert!(matches!(
+        w.svc.list_handoffs(&w.carol, &r, 10).await,
+        Err(Error::NotFound(_))
+    ));
+}
+
+#[tokio::test]
+async fn write_handoff_requires_a_live_lease() {
+    let w = world().await;
+    let r = task(&w, "add login").await;
+    let h = handoff("notes", "abc1234");
+
+    // No lease at all.
+    assert!(matches!(
+        w.svc.write_handoff(&w.alice_bot, &r, &h).await,
+        Err(Error::Conflict(_))
+    ));
+    // Someone else's lease.
+    w.svc
+        .claim_task(&w.alice_bot, &r, None, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        w.svc.write_handoff(&w.bob, &r, &h).await,
+        Err(Error::Conflict(_))
+    ));
+    assert!(
+        w.svc
+            .list_handoffs(&w.alice, &r, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Your own lease after it expired and was swept: the last holder can
+    // still save its handoff, without getting the lease back.
+    expire_lease(&w, &r).await;
+    w.svc.sweep_expired_leases().await.unwrap();
+    w.svc.write_handoff(&w.alice_bot, &r, &h).await.unwrap();
+    let t = w.svc.resolve_task(&w.alice, &r).await.unwrap();
+    assert_eq!(t.lease_holder, None);
+    assert_eq!(t.state, "ready");
+
+    // Once someone else claims it, the previous holder cannot write.
+    w.svc.claim_task(&w.bob, &r, None, None).await.unwrap();
+    assert!(matches!(
+        w.svc.write_handoff(&w.alice_bot, &r, &h).await,
+        Err(Error::Conflict(_))
+    ));
+    // Nor after bob's lease lapses: bob is now the last claimant.
+    expire_lease(&w, &r).await;
+    w.svc.sweep_expired_leases().await.unwrap();
+    assert!(matches!(
+        w.svc.write_handoff(&w.alice_bot, &r, &h).await,
+        Err(Error::Conflict(_))
+    ));
+}
+
+#[tokio::test]
+async fn closed_tasks_cannot_be_released() {
+    let w = world().await;
+    let r = task(&w, "add login").await;
+    w.svc.claim_task(&w.bob, &r, None, None).await.unwrap();
+    w.svc
+        .complete_task(&w.bob, &r, "done", None, None)
+        .await
+        .unwrap();
+    let h = handoff("x", "abc1234");
+    assert!(matches!(
+        w.svc
+            .release_task(&w.alice, &r, None, None, Some(&h), true)
+            .await,
+        Err(Error::Conflict(_))
+    ));
+    let t = w.svc.resolve_task(&w.alice, &r).await.unwrap();
+    assert_eq!(t.state, "done");
+    assert!(
+        w.svc
+            .list_handoffs(&w.alice, &r, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn oversized_handoff_and_agent_fields_are_rejected() {
+    let w = world().await;
+    let r = task(&w, "add login").await;
+    let long = "x".repeat(300);
+    let bad_agent = AgentInfo {
+        agent: "pi".into(),
+        model: Some(long.clone()),
+        session_id: None,
+        machine: None,
+    };
+    let empty_agent = AgentInfo::default();
+    for a in [&bad_agent, &empty_agent] {
+        assert!(matches!(
+            w.svc.claim_task(&w.bob, &r, None, Some(a)).await,
+            Err(Error::Invalid(_))
+        ));
+    }
+    w.svc.claim_task(&w.bob, &r, None, None).await.unwrap();
+    let big = handoff(&"y".repeat(64 * 1024 + 1), "abc1234");
+    let mut long_branch = handoff("x", "abc1234");
+    long_branch.code.as_mut().unwrap().branch = Some(long.clone());
+    for h in [&big, &long_branch] {
+        assert!(matches!(
+            w.svc.write_handoff(&w.bob, &r, h).await,
+            Err(Error::Invalid(_))
+        ));
+    }
+    assert!(matches!(
+        w.svc
+            .complete_task(&w.bob, &r, "done", None, Some(&bad_agent))
+            .await,
+        Err(Error::Invalid(_))
+    ));
+    // Exactly at the limit is accepted.
+    let max = handoff(&"y".repeat(64 * 1024), "abc1234");
+    w.svc.write_handoff(&w.bob, &r, &max).await.unwrap();
+}
+
+#[tokio::test]
+async fn reclaiming_an_expired_lease_is_a_new_claim() {
+    let w = world().await;
+    let r = task(&w, "add login").await;
+    w.svc.claim_task(&w.bob, &r, None, None).await.unwrap();
+    w.svc
+        .write_handoff(&w.bob, &r, &handoff("cp", "abc1234"))
+        .await
+        .unwrap();
+    // Expired but not yet swept; bob claims again, then abandons it.
+    expire_lease(&w, &r).await;
+    w.svc.claim_task(&w.bob, &r, None, None).await.unwrap();
+    expire_lease(&w, &r).await;
+    w.svc.sweep_expired_leases().await.unwrap();
+    let d = w.svc.get_task(&w.bob, &r).await.unwrap();
+    let claims = d
+        .history
+        .iter()
+        .filter(|e| e.kind == "task_claimed")
+        .count();
+    assert_eq!(claims, 2);
+    let exp = d
+        .history
+        .iter()
+        .rfind(|e| e.kind == "lease_expired")
+        .unwrap();
+    assert_eq!(exp.data["handoff_since_claim"], false);
+}
+
+#[tokio::test]
+async fn invalid_handoff_is_rejected_and_release_is_rolled_back() {
+    let w = world().await;
+    let r = task(&w, "add login").await;
+    w.svc
+        .claim_task(&w.alice_bot, &r, None, None)
+        .await
+        .unwrap();
+
+    let empty = handoff("  ", "abc1234");
+    let short_sha = handoff("x", "abc12");
+    let not_hex = handoff("x", "zzzzzzz");
+    let mut no_agent_name = handoff("x", "abc1234");
+    no_agent_name.agent.as_mut().unwrap().agent = " ".into();
+    let mut no_repo = handoff("x", "abc1234");
+    no_repo.code.as_mut().unwrap().repo = "".into();
+    for h in [&empty, &short_sha, &not_hex, &no_agent_name, &no_repo] {
+        assert!(
+            matches!(
+                w.svc.write_handoff(&w.alice_bot, &r, h).await,
+                Err(Error::Invalid(_))
+            ),
+            "{h:?}"
+        );
+    }
+
+    // A release whose handoff is invalid leaves the task leased.
+    assert!(matches!(
+        w.svc
+            .release_task(&w.alice_bot, &r, None, None, Some(&not_hex), false)
+            .await,
+        Err(Error::Invalid(_))
+    ));
+    let t = w.svc.resolve_task(&w.alice, &r).await.unwrap();
+    assert_eq!(t.lease_holder.as_deref(), Some("alice/claude-code"));
+    assert!(
+        w.svc
+            .list_handoffs(&w.alice, &r, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // A handoff with no code reference is allowed (non-code tasks).
+    let plain = NewHandoff {
+        body: "talked to the customer".into(),
+        code: None,
+        agent: None,
+    };
+    let h = w.svc.write_handoff(&w.alice_bot, &r, &plain).await.unwrap();
+    assert_eq!(h.code, None);
+    assert_eq!(h.agent, None);
+}
+
+#[tokio::test]
+async fn lease_expiry_records_whether_the_holder_left_a_handoff() {
+    let w = world().await;
+    let r = task(&w, "add login").await;
+    let last_expiry = |d: TaskDetail| {
+        d.history
+            .iter()
+            .rev()
+            .find(|e| e.kind == "lease_expired")
+            .unwrap()
+            .data["handoff_since_claim"]
+            .clone()
+    };
+
+    // Claimed, abandoned with no handoff.
+    w.svc
+        .claim_task(&w.alice_bot, &r, None, None)
+        .await
+        .unwrap();
+    expire_lease(&w, &r).await;
+    w.svc.sweep_expired_leases().await.unwrap();
+    assert_eq!(
+        last_expiry(w.svc.get_task(&w.alice, &r).await.unwrap()),
+        false
+    );
+
+    // Claimed, checkpointed, then abandoned.
+    w.svc
+        .claim_task(&w.alice_bot, &r, None, None)
+        .await
+        .unwrap();
+    w.svc
+        .write_handoff(&w.alice_bot, &r, &handoff("cp", "abc1234"))
+        .await
+        .unwrap();
+    expire_lease(&w, &r).await;
+    w.svc.sweep_expired_leases().await.unwrap();
+    assert_eq!(
+        last_expiry(w.svc.get_task(&w.alice, &r).await.unwrap()),
+        true
+    );
+
+    // The same actor claims again and abandons it: the earlier handoff
+    // belongs to the earlier claim and does not count.
+    w.svc
+        .claim_task(&w.alice_bot, &r, None, None)
+        .await
+        .unwrap();
+    expire_lease(&w, &r).await;
+    w.svc.sweep_expired_leases().await.unwrap();
+    assert_eq!(
+        last_expiry(w.svc.get_task(&w.alice, &r).await.unwrap()),
+        false
+    );
+}
+
+#[tokio::test]
+async fn agent_info_is_recorded_on_claim_and_complete() {
+    let w = world().await;
+    let r = task(&w, "add login").await;
+    let agent = AgentInfo {
+        agent: "pi".into(),
+        model: Some("qwen3-coder".into()),
+        session_id: None,
+        machine: None,
+    };
+    w.svc
+        .claim_task(&w.alice_bot, &r, None, Some(&agent))
+        .await
+        .unwrap();
+    w.svc
+        .complete_task(&w.alice_bot, &r, "done", None, Some(&agent))
+        .await
+        .unwrap();
+    let d = w.svc.get_task(&w.alice, &r).await.unwrap();
+    for kind in ["task_claimed", "task_completed"] {
+        let e = d.history.iter().find(|e| e.kind == kind).unwrap();
+        assert_eq!(e.data["agent"]["agent"], "pi", "{kind}");
+        assert_eq!(e.data["agent"]["model"], "qwen3-coder", "{kind}");
+    }
+}
+
+#[tokio::test]
+async fn project_repo_can_be_set_and_cleared() {
+    let w = world().await;
+    let p = w
+        .svc
+        .create_project(
+            &w.alice,
+            "acme",
+            "API",
+            "API",
+            "",
+            Some(" git@github.com:acme/api.git "),
+        )
+        .await
+        .unwrap();
+    assert_eq!(p.repo.as_deref(), Some("git@github.com:acme/api.git"));
+
+    // None leaves it alone; an empty string clears it.
+    let p = w
+        .svc
+        .update_project(&w.alice, "API", Some("API v2"), None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(p.repo.as_deref(), Some("git@github.com:acme/api.git"));
+    let p = w
+        .svc
+        .update_project(&w.alice, "API", None, None, None, Some(""))
+        .await
+        .unwrap();
+    assert_eq!(p.repo, None);
+
+    assert!(matches!(
+        w.svc
+            .update_project(&w.alice, "API", None, None, None, Some("a b"))
+            .await,
+        Err(Error::Invalid(_))
+    ));
 }

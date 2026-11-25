@@ -1,0 +1,301 @@
+//! Handoffs: the outgoing actor's summary of a task, with the pushed commit
+//! it refers to. Handoffs are append-only; the newest one is current.
+
+use serde_json::json;
+use sqlx::{QueryBuilder, Sqlite, SqliteConnection};
+
+use super::tasks::{fetch_task, scope};
+use super::{Service, new_id};
+use crate::error::{Error, Result};
+use crate::model::{Actor, AgentInfo, CodeRef, Handoff, NewHandoff, Task, ts};
+use crate::service::projects::normalize_repo;
+use crate::service::tasks::{DEFAULT_LEASE_MINUTES, MINUTE_MS};
+
+const HANDOFF_SELECT: &str = "SELECT h.id, p.key || '-' || t.number AS task, an.display AS author, \
+    h.body, h.repo, h.branch, h.commit_sha, h.agent, h.model, h.session_id, h.machine, h.created_at \
+    FROM handoffs h JOIN tasks t ON t.id = h.task_id JOIN projects p ON p.id = t.project_id \
+    JOIN actor_names an ON an.id = h.actor_id WHERE 1=1";
+
+#[derive(sqlx::FromRow)]
+struct HandoffRow {
+    id: String,
+    task: String,
+    author: String,
+    body: String,
+    repo: Option<String>,
+    branch: Option<String>,
+    commit_sha: Option<String>,
+    agent: Option<String>,
+    model: Option<String>,
+    session_id: Option<String>,
+    machine: Option<String>,
+    created_at: i64,
+}
+
+impl From<HandoffRow> for Handoff {
+    fn from(r: HandoffRow) -> Self {
+        let code = match (r.repo, r.commit_sha) {
+            (Some(repo), Some(commit)) => Some(CodeRef {
+                repo,
+                branch: r.branch,
+                commit,
+            }),
+            _ => None,
+        };
+        let agent = r.agent.map(|agent| AgentInfo {
+            agent,
+            model: r.model,
+            session_id: r.session_id,
+            machine: r.machine,
+        });
+        Handoff {
+            id: r.id,
+            task: r.task,
+            author: r.author,
+            body: r.body,
+            code,
+            agent,
+            created_at: ts::fmt(r.created_at),
+        }
+    }
+}
+
+/// Largest handoff body accepted, in bytes. Every claim returns the latest
+/// handoff, so an unbounded body would be paid for on every pickup.
+pub const MAX_HANDOFF_BYTES: usize = 64 * 1024;
+/// Largest agent, model, session id, machine, repo or branch string.
+const MAX_FIELD_BYTES: usize = 256;
+
+fn check_len(name: &str, v: &str) -> Result<()> {
+    if v.len() > MAX_FIELD_BYTES {
+        return Err(Error::Invalid(format!(
+            "{name} is longer than {MAX_FIELD_BYTES} bytes"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate agent info from a claim, completion or handoff.
+pub(crate) fn validate_agent(a: Option<&AgentInfo>) -> Result<()> {
+    let Some(a) = a else { return Ok(()) };
+    if a.agent.trim().is_empty() {
+        return Err(Error::Invalid(
+            "agent.agent is required when agent is set".into(),
+        ));
+    }
+    check_len("agent.agent", &a.agent)?;
+    for (name, v) in [
+        ("agent.model", &a.model),
+        ("agent.session_id", &a.session_id),
+        ("agent.machine", &a.machine),
+    ] {
+        if let Some(v) = v {
+            check_len(name, v)?;
+        }
+    }
+    Ok(())
+}
+
+/// Validate and normalize a handoff before storing it.
+fn validate(h: &NewHandoff) -> Result<NewHandoff> {
+    if h.body.trim().is_empty() {
+        return Err(Error::Invalid("handoff body is required".into()));
+    }
+    if h.body.len() > MAX_HANDOFF_BYTES {
+        return Err(Error::Invalid(format!(
+            "handoff body is {} bytes; the limit is {MAX_HANDOFF_BYTES}. Put longer material in a doc and link it",
+            h.body.len()
+        )));
+    }
+    let code = match &h.code {
+        None => None,
+        Some(c) => {
+            let repo = normalize_repo(Some(&c.repo))?
+                .ok_or_else(|| Error::Invalid("code.repo is required".into()))?;
+            check_len("code.repo", &repo)?;
+            let commit = c.commit.trim().to_ascii_lowercase();
+            if !(7..=64).contains(&commit.len()) || !commit.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Err(Error::Invalid(format!(
+                    "code.commit must be 7-64 hex characters: {:?}",
+                    c.commit
+                )));
+            }
+            let branch = c
+                .branch
+                .as_deref()
+                .map(str::trim)
+                .filter(|b| !b.is_empty())
+                .map(String::from);
+            if let Some(b) = &branch {
+                check_len("code.branch", b)?;
+            }
+            Some(CodeRef {
+                repo,
+                branch,
+                commit,
+            })
+        }
+    };
+    validate_agent(h.agent.as_ref())?;
+    Ok(NewHandoff {
+        body: h.body.clone(),
+        code,
+        agent: h.agent.clone(),
+    })
+}
+
+/// The `agent` value recorded in event data.
+pub(crate) fn agent_json(agent: Option<&AgentInfo>) -> serde_json::Value {
+    match agent {
+        Some(a) => json!(a),
+        None => serde_json::Value::Null,
+    }
+}
+
+async fn fetch_handoff(conn: &mut SqliteConnection, id: &str) -> Result<Handoff> {
+    let mut qb = QueryBuilder::<Sqlite>::new(HANDOFF_SELECT);
+    qb.push(" AND h.id = ").push_bind(id.to_string());
+    let row: HandoffRow = qb.build_query_as().fetch_one(conn).await?;
+    Ok(row.into())
+}
+
+/// Insert a validated handoff for `task` and record a `handoff_written`
+/// event. The caller checks the lease and owns the transaction.
+pub(crate) async fn insert_handoff(
+    conn: &mut SqliteConnection,
+    actor: &Actor,
+    task: &Task,
+    h: &NewHandoff,
+) -> Result<Handoff> {
+    let h = validate(h)?;
+    let id = new_id();
+    let code = h.code.as_ref();
+    let agent = h.agent.as_ref();
+    sqlx::query(
+        "INSERT INTO handoffs (id, task_id, actor_id, body, repo, branch, commit_sha, agent, model, \
+         session_id, machine, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(&task.id)
+    .bind(&actor.id)
+    .bind(&h.body)
+    .bind(code.map(|c| c.repo.as_str()))
+    .bind(code.and_then(|c| c.branch.as_deref()))
+    .bind(code.map(|c| c.commit.as_str()))
+    .bind(agent.map(|a| a.agent.as_str()))
+    .bind(agent.and_then(|a| a.model.as_deref()))
+    .bind(agent.and_then(|a| a.session_id.as_deref()))
+    .bind(agent.and_then(|a| a.machine.as_deref()))
+    .bind(ts::now())
+    .execute(&mut *conn)
+    .await?;
+    Service::record(
+        conn,
+        Some(actor),
+        scope(task),
+        "handoff_written",
+        json!({ "handoff_id": id, "code": code, "agent": agent_json(agent) }),
+    )
+    .await?;
+    fetch_handoff(conn, &id).await
+}
+
+/// Whether `actor` made the most recent claim on `task` and nobody holds a
+/// live lease now. This lets a worker whose lease expired (and was possibly
+/// swept) still save its handoff, as long as no one else has claimed the
+/// task since.
+async fn last_claimant_without_successor(
+    conn: &mut SqliteConnection,
+    task: &Task,
+    actor: &Actor,
+    now: i64,
+) -> Result<bool> {
+    if task.lease_actor_id.is_some() && task.lease_expires_at.is_some_and(|e| e > now) {
+        return Ok(false);
+    }
+    let last: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT actor_id FROM events WHERE task_id = ? AND kind = 'task_claimed' \
+         ORDER BY id DESC LIMIT 1",
+    )
+    .bind(&task.id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(last.flatten().as_deref() == Some(actor.id.as_str()))
+}
+
+impl Service {
+    /// Write a handoff for a task the caller holds the lease on, without
+    /// releasing it (a checkpoint). Extends the lease like `log_progress`.
+    pub async fn write_handoff(
+        &self,
+        actor: &Actor,
+        reference: &str,
+        handoff: &NewHandoff,
+    ) -> Result<Handoff> {
+        let id = self.resolve_task(actor, reference).await?.id;
+        let mut tx = self.write_tx().await?;
+        let task = fetch_task(&mut tx, &id).await?;
+        let now = ts::now();
+        let holds = task.lease_actor_id.as_deref() == Some(actor.id.as_str())
+            && task.lease_expires_at.is_some_and(|e| e > now);
+        if holds {
+            sqlx::query(
+                "UPDATE tasks SET lease_expires_at = MAX(lease_expires_at, ?) WHERE id = ?",
+            )
+            .bind(now + DEFAULT_LEASE_MINUTES * MINUTE_MS)
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+        } else if !last_claimant_without_successor(&mut tx, &task, actor, now).await? {
+            return Err(Error::Conflict(format!(
+                "you do not hold the lease on {} and were not its last holder; claim_task first",
+                task.reference
+            )));
+        }
+        let h = insert_handoff(&mut tx, actor, &task, handoff).await?;
+        tx.commit().await?;
+        Ok(h)
+    }
+
+    /// `claim_task`, then the task's newest handoff.
+    pub async fn claim_task_with_handoff(
+        &self,
+        actor: &Actor,
+        reference: &str,
+        lease_minutes: Option<i64>,
+        agent: Option<&AgentInfo>,
+    ) -> Result<(Task, Option<Handoff>)> {
+        let task = self
+            .claim_task(actor, reference, lease_minutes, agent)
+            .await?;
+        let handoff = self.latest_handoff(&task.id).await?;
+        Ok((task, handoff))
+    }
+
+    /// Handoffs for a task, newest first.
+    pub async fn list_handoffs(
+        &self,
+        actor: &Actor,
+        reference: &str,
+        limit: i64,
+    ) -> Result<Vec<Handoff>> {
+        let task = self.resolve_task(actor, reference).await?;
+        let mut qb = QueryBuilder::<Sqlite>::new(HANDOFF_SELECT);
+        qb.push(" AND h.task_id = ")
+            .push_bind(task.id)
+            .push(" ORDER BY h.created_at DESC, h.id DESC LIMIT ")
+            .push_bind(limit.clamp(1, 100));
+        let rows: Vec<HandoffRow> = qb.build_query_as().fetch_all(&self.pool).await?;
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    /// The newest handoff for a task id. Visibility is the caller's job.
+    pub(crate) async fn latest_handoff(&self, task_id: &str) -> Result<Option<Handoff>> {
+        let mut qb = QueryBuilder::<Sqlite>::new(HANDOFF_SELECT);
+        qb.push(" AND h.task_id = ")
+            .push_bind(task_id.to_string())
+            .push(" ORDER BY h.created_at DESC, h.id DESC LIMIT 1");
+        let row: Option<HandoffRow> = qb.build_query_as().fetch_optional(&self.pool).await?;
+        Ok(row.map(Into::into))
+    }
+}

@@ -41,7 +41,7 @@ pub struct Actor {
     pub is_admin: bool,
 }
 
-pub use autobahn_types::{ProjectStatus, TaskState};
+pub use autobahn_types::{AgentInfo, CodeRef, Handoff, NewHandoff, ProjectStatus, TaskState};
 
 #[derive(Debug, Clone, Serialize, JsonSchema, sqlx::FromRow)]
 pub struct Customer {
@@ -60,6 +60,8 @@ pub struct Project {
     pub key: String,
     pub name: String,
     pub summary: String,
+    /// Repository URL, if the project has one.
+    pub repo: Option<String>,
     pub status: String,
     /// Tasks not in `done` or `canceled`.
     pub open_tasks: i64,
@@ -168,5 +170,7 @@ pub struct ProjectBrief {
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct TaskDetail {
     pub task: Task,
+    /// The newest handoff, if any. Read this before starting work.
+    pub latest_handoff: Option<Handoff>,
     pub history: Vec<Event>,
 }

@@ -4,8 +4,8 @@ A project tracker and knowledge base for a team of people and agents. Agents
 work through an MCP server; people will use a web UI (milestone 2). Both go
 through the same service layer and every change is recorded in an event log.
 
-See [docs/design.md](docs/design.md) for the data model, task leases and the
-MCP tool list.
+See [docs/design.md](docs/design.md) for the data model, task leases,
+handoffs and the MCP tool list.
 
 ## Layout
 
@@ -61,7 +61,8 @@ All routes need `Authorization: Bearer <token>`.
 | `GET /api/projects?customer=&include_inactive=` | Projects |
 | `GET /api/projects/{KEY}` | Project brief |
 | `GET /api/tasks?query=&project=&customer=&states=a,b&all=&mine=&limit=` | Tasks |
-| `GET /api/tasks/{KEY-N}` | Task and history |
+| `GET /api/tasks/{KEY-N}` | Task, latest handoff and history |
+| `GET /api/tasks/{KEY-N}/handoffs?limit=` | Handoffs, newest first |
 | `GET /api/docs?customer=&project=` | Doc index |
 | `GET /api/docs/read?project=&customer=&path=&version=` | One doc |
 | `GET /api/search?q=&customer=&project=` | Doc search hits |

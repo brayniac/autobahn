@@ -107,6 +107,8 @@ async fn agents_coordinate_through_leases() {
     for t in [
         "project_brief",
         "claim_task",
+        "write_handoff",
+        "list_handoffs",
         "write_doc",
         "search_knowledge",
     ] {
@@ -156,6 +158,63 @@ async fn agents_coordinate_through_leases() {
     assert_eq!(b["counts"]["done"], 1);
     assert_eq!(b["recent_events"][0]["kind"], "task_completed");
     assert_eq!(b["recent_events"][0]["actor"], "alice/claude-code");
+
+    // Handoff between agents of different users: alice's agent releases
+    // with a handoff, bob's agent gets it back from claim_task.
+    call(
+        &alice,
+        "create_task",
+        json!({ "project": "WEB", "title": "Add logout", "state": "ready" }),
+    )
+    .await;
+    let c = call(
+        &alice,
+        "claim_task",
+        json!({ "task": "WEB-2", "agent": { "agent": "claude-code", "model": "claude-opus-5-5" } }),
+    )
+    .await;
+    assert_eq!(
+        c.structured_content.as_ref().unwrap()["latest_handoff"],
+        Value::Null
+    );
+    let rel = call(
+        &alice,
+        "release_task",
+        json!({
+            "task": "WEB-2",
+            "handoff": {
+                "body": "## Left to do\nwire the button",
+                "code": { "repo": "git@github.com:acme/web.git", "branch": "logout", "commit": "0123abcd" },
+                "agent": { "agent": "claude-code", "model": "claude-opus-5-5", "session_id": "s-9" }
+            }
+        }),
+    )
+    .await;
+    assert_ne!(rel.is_error, Some(true), "{}", text(&rel));
+    let c = call(
+        &bob,
+        "claim_task",
+        json!({ "task": "WEB-2", "agent": { "agent": "codex" } }),
+    )
+    .await;
+    let h = &c.structured_content.as_ref().unwrap()["latest_handoff"];
+    assert_eq!(h["body"], "## Left to do\nwire the button");
+    assert_eq!(h["author"], "alice/claude-code");
+    assert_eq!(h["code"]["commit"], "0123abcd");
+    assert_eq!(h["agent"]["session_id"], "s-9");
+
+    // A checkpoint through write_handoff, with the fields flattened.
+    let cp = call(
+        &bob,
+        "write_handoff",
+        json!({ "task": "WEB-2", "body": "## Done\nbutton wired" }),
+    )
+    .await;
+    assert_ne!(cp.is_error, Some(true), "{}", text(&cp));
+    let l = call(&bob, "list_handoffs", json!({ "task": "WEB-2" })).await;
+    let items = &l.structured_content.as_ref().unwrap()["items"];
+    assert_eq!(items[0]["body"], "## Done\nbutton wired");
+    assert_eq!(items[1]["author"], "alice/claude-code");
 
     // Bad input comes back as a tool error, not a protocol error.
     let bad = call(

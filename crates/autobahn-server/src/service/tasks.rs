@@ -3,9 +3,10 @@
 use serde_json::json;
 use sqlx::{QueryBuilder, Sqlite, SqliteConnection};
 
+use super::handoffs::{agent_json, insert_handoff, validate_agent};
 use super::{EventScope, Service, fts_query, new_id, push_visible};
 use crate::error::{Error, Result};
-use crate::model::{Actor, Task, TaskDetail, TaskState, ts};
+use crate::model::{Actor, AgentInfo, NewHandoff, Task, TaskDetail, TaskState, ts};
 
 const TASK_SELECT: &str = "SELECT p.key || '-' || t.number AS ref, t.id, t.project_id, p.customer_id, \
     p.key AS project, t.title, t.body, t.acceptance, t.state, t.priority, \
@@ -19,7 +20,7 @@ const TASK_SELECT: &str = "SELECT p.key || '-' || t.number AS ref, t.id, t.proje
 
 pub const DEFAULT_LEASE_MINUTES: i64 = 30;
 const MAX_LEASE_MINUTES: i64 = 8 * 60;
-const MINUTE_MS: i64 = 60_000;
+pub(crate) const MINUTE_MS: i64 = 60_000;
 
 #[derive(Debug, Default, Clone)]
 pub struct NewTask {
@@ -79,7 +80,7 @@ fn foreign_lease(task: &Task, actor: &Actor, now: i64) -> Option<String> {
     }
 }
 
-async fn fetch_task(conn: &mut SqliteConnection, id: &str) -> Result<Task> {
+pub(crate) async fn fetch_task(conn: &mut SqliteConnection, id: &str) -> Result<Task> {
     let mut qb = QueryBuilder::<Sqlite>::new(TASK_SELECT);
     qb.push(" AND t.id = ").push_bind(id.to_string());
     Ok(qb.build_query_as().fetch_one(conn).await?)
@@ -97,7 +98,7 @@ async fn refresh_fts(conn: &mut SqliteConnection, task_id: &str) -> Result<()> {
     Ok(())
 }
 
-fn scope(t: &Task) -> EventScope<'_> {
+pub(crate) fn scope(t: &Task) -> EventScope<'_> {
     EventScope {
         customer_id: &t.customer_id,
         project_id: Some(&t.project_id),
@@ -127,7 +128,12 @@ impl Service {
     pub async fn get_task(&self, actor: &Actor, reference: &str) -> Result<TaskDetail> {
         let task = self.resolve_task(actor, reference).await?;
         let history = self.task_history(&task.id).await?;
-        Ok(TaskDetail { task, history })
+        let latest_handoff = self.latest_handoff(&task.id).await?;
+        Ok(TaskDetail {
+            task,
+            latest_handoff,
+            history,
+        })
     }
 
     pub async fn create_task(&self, actor: &Actor, new: NewTask) -> Result<Task> {
@@ -304,16 +310,19 @@ impl Service {
 
     /// Take or renew the lease on a task. Moves `backlog`/`ready` tasks to
     /// `in_progress` and assigns the task to the caller. Fails if another
-    /// actor holds a live lease or the task is closed.
+    /// actor holds a live lease or the task is closed. `agent` says which
+    /// agent and model is doing the work; it is recorded in the event.
     pub async fn claim_task(
         &self,
         actor: &Actor,
         reference: &str,
         lease_minutes: Option<i64>,
+        agent: Option<&AgentInfo>,
     ) -> Result<Task> {
         let minutes = lease_minutes
             .unwrap_or(DEFAULT_LEASE_MINUTES)
             .clamp(1, MAX_LEASE_MINUTES);
+        validate_agent(agent)?;
         let id = self.resolve_task(actor, reference).await?.id;
         let mut tx = self.write_tx().await?;
         let before = fetch_task(&mut tx, &id).await?;
@@ -337,7 +346,10 @@ impl Service {
             return Err(Error::Conflict(reason));
         }
         let task = fetch_task(&mut tx, &id).await?;
-        let renewed = before.lease_actor_id.as_deref() == Some(actor.id.as_str());
+        // Reclaiming your own lease after it expired is a new claim, not a
+        // renewal: work after the gap is a separate stretch.
+        let renewed = before.lease_actor_id.as_deref() == Some(actor.id.as_str())
+            && before.lease_expires_at.is_some_and(|e| e > now);
         Self::record(
             &mut tx,
             Some(actor),
@@ -347,7 +359,7 @@ impl Service {
             } else {
                 "task_claimed"
             },
-            json!({ "lease_minutes": minutes, "from_state": before.state }),
+            json!({ "lease_minutes": minutes, "from_state": before.state, "agent": agent_json(agent) }),
         )
         .await?;
         tx.commit().await?;
@@ -384,12 +396,14 @@ impl Service {
 
     /// Give up the lease without finishing. The task moves to `state`
     /// (default `ready`); moving to `ready` or `backlog` also unassigns it.
+    /// A `handoff`, if given, is stored in the same transaction.
     pub async fn release_task(
         &self,
         actor: &Actor,
         reference: &str,
         state: Option<TaskState>,
         note: Option<&str>,
+        handoff: Option<&NewHandoff>,
         force: bool,
     ) -> Result<Task> {
         let state = state.unwrap_or(TaskState::Ready);
@@ -401,6 +415,12 @@ impl Service {
         let id = self.resolve_task(actor, reference).await?.id;
         let mut tx = self.write_tx().await?;
         let before = fetch_task(&mut tx, &id).await?;
+        if matches!(before.state.as_str(), "done" | "canceled") {
+            return Err(Error::Conflict(format!(
+                "{} is {}; use update_task to reopen it",
+                before.reference, before.state
+            )));
+        }
         let mine = before.lease_actor_id.as_deref() == Some(actor.id.as_str());
         if !mine && !force {
             let msg = match &before.lease_holder {
@@ -412,6 +432,10 @@ impl Service {
             };
             return Err(Error::Conflict(msg));
         }
+        let handoff_id = match handoff {
+            Some(h) => Some(insert_handoff(&mut tx, actor, &before, h).await?.id),
+            None => None,
+        };
         sqlx::query(
             "UPDATE tasks SET lease_actor_id = NULL, lease_expires_at = NULL, state = ?1, \
              assignee_actor_id = CASE WHEN ?1 IN ('ready', 'backlog') THEN NULL ELSE assignee_actor_id END, \
@@ -428,7 +452,7 @@ impl Service {
             Some(actor),
             scope(&task),
             "task_released",
-            json!({ "state": state.as_str(), "note": note, "forced_over": if mine { None } else { before.lease_holder } }),
+            json!({ "state": state.as_str(), "note": note, "handoff_id": handoff_id, "forced_over": if mine { None } else { before.lease_holder } }),
         )
         .await?;
         tx.commit().await?;
@@ -443,6 +467,7 @@ impl Service {
         reference: &str,
         summary: &str,
         state: Option<TaskState>,
+        agent: Option<&AgentInfo>,
     ) -> Result<Task> {
         let state = state.unwrap_or(TaskState::Done);
         if !matches!(state, TaskState::Done | TaskState::Review) {
@@ -453,6 +478,7 @@ impl Service {
         if summary.trim().is_empty() {
             return Err(Error::Invalid("summary is required".into()));
         }
+        validate_agent(agent)?;
         let id = self.resolve_task(actor, reference).await?.id;
         let mut tx = self.write_tx().await?;
         let before = fetch_task(&mut tx, &id).await?;
@@ -482,7 +508,7 @@ impl Service {
             Some(actor),
             scope(&task),
             "task_completed",
-            json!({ "state": state.as_str(), "summary": summary }),
+            json!({ "state": state.as_str(), "summary": summary, "agent": agent_json(agent) }),
         )
         .await?;
         tx.commit().await?;
@@ -503,6 +529,20 @@ impl Service {
         .await?;
         for id in &expired {
             let before = fetch_task(&mut tx, id).await?;
+            // Whether the holder left a handoff after their claim. If not,
+            // whoever picks the task up next starts without one, and any
+            // unpushed work is only on the holder's machine. Event ids are
+            // compared rather than timestamps, which can tie within a
+            // millisecond.
+            let handoff_since_claim: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM events WHERE task_id = ?1 AND actor_id = ?2 \
+                 AND kind = 'handoff_written' AND id > \
+                 COALESCE((SELECT MAX(id) FROM events WHERE task_id = ?1 AND kind = 'task_claimed'), 0))",
+            )
+            .bind(id)
+            .bind(&before.lease_actor_id)
+            .fetch_one(&mut *tx)
+            .await?;
             sqlx::query(
                 "UPDATE tasks SET lease_actor_id = NULL, lease_expires_at = NULL, \
                  assignee_actor_id = CASE WHEN state = 'in_progress' THEN NULL ELSE assignee_actor_id END, \
@@ -517,7 +557,7 @@ impl Service {
                 None,
                 scope(&before),
                 "lease_expired",
-                json!({ "holder": before.lease_holder, "state": before.state }),
+                json!({ "holder": before.lease_holder, "state": before.state, "handoff_since_claim": handoff_since_claim }),
             )
             .await?;
         }
