@@ -193,10 +193,11 @@ locally and write a handoff to `$AUTOBAHN_HANDOFF_PATH`. It returns a job id
 at once. The worktree starts from the latest handoff's commit and pushes to
 the handoff's branch, so successive workers extend one branch (the local
 branch gets a suffix if the name is taken by an earlier job's worktree).
-Without a handoff it starts from the repository's HEAD and pushes to
-`task/<ref>` on the current branch's upstream remote (else the only remote,
-else `origin`); the job reports what it started from and warns if the
-repository had uncommitted changes the worker does not see. A prompt goes
+Without a handoff it starts from the remote's default branch (not the
+repository's HEAD, which a pickup may have left on another task's branch)
+and pushes to `task/<ref>` on the current branch's upstream remote (else the
+only remote, else `origin`). If the default branch cannot be found it falls
+back to HEAD and says so in the job's warnings. A prompt goes
 to the command line through `{prompt}`, or to stdin when the command has no
 `{prompt}`; a prompt over 96 KiB is refused as an argument.
 
@@ -210,10 +211,15 @@ under the server's size limit so that release is not rejected for length.
 If dispatch fails after claiming, the task is released in the state it was
 in.
 
+When a job succeeds, its work is pushed, so the client removes the worktree
+and the local branch it created; otherwise that branch could not be checked
+out in the main repository (git refuses a branch checked out in another
+worktree). A failed job keeps its worktree for inspection.
+
 Jobs live in the client process. If the client exits normally its workers
 are killed; if it is killed outright they are orphaned. Either way the
-lease expires and the task returns to `ready`. Worktrees and logs stay on
-disk and are not cleaned up yet.
+lease expires and the task returns to `ready`. Logs, and the worktrees of
+failed jobs, stay on disk.
 
 ## Docs and concurrency
 

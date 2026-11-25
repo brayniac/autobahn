@@ -83,13 +83,21 @@ pub struct Job {
     pub state: JobState,
     /// Local branch in the worktree.
     pub branch: String,
-    /// What the worktree started from: the handoff commit, or the
-    /// repository's HEAD (with its branch name) when there was no handoff.
+    /// What the worktree started from: the handoff commit, or the remote's
+    /// default branch when there was no handoff (HEAD, with a warning, if the
+    /// default branch could not be found).
     pub base: String,
     /// Things the dispatching session should know, such as uncommitted
     /// changes that the worker does not see.
     pub warnings: Vec<String>,
+    /// The job's worktree. Removed, with its local branch, once the job
+    /// succeeds and its work is pushed (see `cleaned_up`); kept when the job
+    /// fails, for inspection.
     pub worktree: PathBuf,
+    /// Whether the worktree and local branch were removed.
+    pub cleaned_up: bool,
+    /// The repository the worktree belongs to.
+    pub repo: PathBuf,
     pub log: PathBuf,
     pub exit_code: Option<i32>,
     /// Why the job failed, if it did.
@@ -292,6 +300,8 @@ impl Dispatcher {
             base,
             warnings,
             worktree: worktree.clone(),
+            cleaned_up: false,
+            repo: repo.root.clone(),
             log: log.clone(),
             exit_code: None,
             error: None,
@@ -355,20 +365,36 @@ impl Dispatcher {
             }
         } else {
             remote = default_remote(repo).await?;
-            if repo.status().await?.tracked_changes {
-                warnings.push(format!(
-                    "{} has uncommitted changes; the worker starts from HEAD without them",
-                    repo.root.display()
-                ));
-            }
         }
         let base_desc = match &code {
             Some(c) => format!("handoff commit {}", c.commit),
             None => {
-                let sha = repo.head().await?;
-                match repo.branch().await {
-                    Ok(b) => format!("HEAD of {b} ({sha})"),
-                    Err(_) => format!("detached HEAD ({sha})"),
+                // A new task starts from the remote's default branch, not
+                // from whatever the repository has checked out: a pickup
+                // leaves it on the previous task's branch, and starting
+                // there would stack unrelated work on it.
+                match remote_default_branch(repo, &remote).await {
+                    Ok((name, sha)) => {
+                        base = sha.clone();
+                        format!("{remote}/{name} ({sha})")
+                    }
+                    Err(e) => {
+                        let sha = repo.head().await?;
+                        let at = match repo.branch().await {
+                            Ok(b) => format!("HEAD of {b} ({sha})"),
+                            Err(_) => format!("detached HEAD ({sha})"),
+                        };
+                        warnings.push(format!(
+                            "could not find {remote}'s default branch ({e:#}); starting from {at}"
+                        ));
+                        if repo.status().await?.tracked_changes {
+                            warnings.push(format!(
+                                "{} has uncommitted changes; the worker starts without them",
+                                repo.root.display()
+                            ));
+                        }
+                        at
+                    }
                 }
             }
         };
@@ -463,10 +489,16 @@ impl Dispatcher {
         mut cancel: tokio::sync::oneshot::Receiver<()>,
         handoff_path: PathBuf,
     ) {
-        let (task, worktree, log) = {
+        let (task, worktree, log, repo_root, branch) = {
             let jobs = self.jobs.lock().await;
             let j = &jobs[&id].job;
-            (j.task.clone(), j.worktree.clone(), j.log.clone())
+            (
+                j.task.clone(),
+                j.worktree.clone(),
+                j.log.clone(),
+                j.repo.clone(),
+                j.branch.clone(),
+            )
         };
         let deadline = tokio::time::sleep(timeout);
         tokio::pin!(deadline);
@@ -502,8 +534,19 @@ impl Dispatcher {
 
         let body = handoff_body(&handoff_path, &log, error.as_deref());
         let finished = finish(&worktree, &task, &tracker, &agent, body, error.is_none()).await;
+        let mut cleaned_up = false;
         let (code, handoff) = match finished {
-            Ok(x) => (Some(x.0), x.1),
+            Ok(x) => {
+                // The work is pushed, so the worktree and the local branch
+                // made for it are no longer needed. Leaving them would stop
+                // anyone checking that branch out in the main repository.
+                if error.is_none() {
+                    cleaned_up = remove_worktree(&repo_root, &worktree, &branch)
+                        .await
+                        .is_ok();
+                }
+                (Some(x.0), x.1)
+            }
             Err(e) => {
                 let msg = match error {
                     Some(prev) => format!("{prev}; then {e:#}"),
@@ -544,6 +587,7 @@ impl Dispatcher {
                 JobState::Failed
             };
             j.error = error;
+            j.cleaned_up = cleaned_up;
             j.code = code;
             j.handoff = handoff;
         }
@@ -701,6 +745,50 @@ struct Spawned {
     warnings: Vec<String>,
 }
 
+/// The default branch of `remote` and its commit, after fetching it. Uses
+/// `refs/remotes/<remote>/HEAD` when the clone recorded it, else asks the
+/// remote with `ls-remote --symref`.
+async fn remote_default_branch(repo: &Repo, remote: &str) -> Result<(String, String)> {
+    let name = match repo
+        .git(&[
+            "symbolic-ref",
+            "--short",
+            "-q",
+            &format!("refs/remotes/{remote}/HEAD"),
+        ])
+        .await
+    {
+        Ok(r) if !r.is_empty() => r
+            .strip_prefix(&format!("{remote}/"))
+            .unwrap_or(&r)
+            .to_string(),
+        _ => {
+            let out = repo
+                .git(&["ls-remote", "--symref", "--", remote, "HEAD"])
+                .await?;
+            out.lines()
+                .find_map(|l| l.strip_prefix("ref: refs/heads/"))
+                .and_then(|l| l.split_whitespace().next())
+                .map(String::from)
+                .context("the remote reports no default branch")?
+        }
+    };
+    if !autobahn_types::valid_branch_name(&name) {
+        bail!("default branch name {name:?} is not usable");
+    }
+    let refspec = format!("+refs/heads/{name}:refs/remotes/{remote}/{name}");
+    repo.git(&["fetch", "--quiet", "--", remote, &refspec])
+        .await?;
+    let sha = repo
+        .git(&[
+            "rev-parse",
+            "--verify",
+            &format!("refs/remotes/{remote}/{name}"),
+        ])
+        .await?;
+    Ok((name, sha))
+}
+
 /// The remote a worker with no handoff pushes to: the upstream remote of
 /// the repository's current branch, else its only remote, else `origin`.
 async fn default_remote(repo: &Repo) -> Result<String> {
@@ -731,6 +819,15 @@ async fn default_remote(repo: &Repo) -> Result<String> {
             repo.root.display()
         ),
     }
+}
+
+/// Remove a job's worktree and the local branch it was created with.
+async fn remove_worktree(repo_root: &Path, worktree: &Path, branch: &str) -> Result<()> {
+    let repo = Repo::open(repo_root).await?;
+    let wt = worktree.to_str().context("worktree path is not UTF-8")?;
+    repo.git(&["worktree", "remove", "--force", wt]).await?;
+    repo.git(&["branch", "--quiet", "-D", branch]).await?;
+    Ok(())
 }
 
 async fn find_remote(repo: &Repo, url: &str) -> Result<String> {

@@ -201,6 +201,13 @@ async fn worker_runs_and_hands_off_for_review() {
     let claim = t.history.iter().find(|e| e.kind == "task_claimed").unwrap();
     assert_eq!(claim.data["agent"]["model"], "qwen3-coder");
 
+    // The worktree and its local branch are gone, so the branch can be
+    // checked out in the main repository.
+    assert!(job.cleaned_up);
+    assert!(!job.worktree.exists());
+    git(&s.repo, &["fetch", "--quiet", "origin"]);
+    git(&s.repo, &["switch", "--quiet", "task/web-1"]);
+
     // The worker saw the task in its prompt and a filtered environment.
     let job_dir = job.log.parent().unwrap();
     let prompt = std::fs::read_to_string(job_dir.join("prompt.txt")).unwrap();
@@ -276,6 +283,9 @@ async fn failed_worker_returns_the_task_to_ready_with_its_output() {
     assert!(h.body.contains("compiler exploded"), "{}", h.body);
     let t = s.svc.resolve_task(&s.admin, "WEB-1").await.unwrap();
     assert_eq!(t.state, "ready");
+    // A failed job keeps its worktree for inspection.
+    assert!(!job.cleaned_up);
+    assert!(job.worktree.exists());
 }
 
 #[tokio::test]
@@ -320,13 +330,9 @@ async fn second_dispatch_continues_from_the_handoff_branch() {
     );
     let d2 = dispatcher(&s, vec![("pi-local", worker(&more))]);
     let second = d2.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    // The first job's worktree holds task/web-1, so this one gets its own
-    // local branch name; it still starts from the handoff commit.
-    assert!(
-        second.branch.starts_with("task/web-1-"),
-        "{}",
-        second.branch
-    );
+    // The first job's worktree was removed when it succeeded, so this one
+    // reuses the branch name and starts from the handoff commit.
+    assert_eq!(second.branch, "task/web-1");
     let second = d2.wait(&second.id, Duration::from_secs(30)).await.unwrap();
     assert_eq!(second.state, JobState::Succeeded, "{:?}", second.error);
     let code2 = second.code.unwrap();
@@ -464,17 +470,28 @@ async fn a_large_stdin_prompt_does_not_block_dispatch() {
 }
 
 #[tokio::test]
-async fn dirty_repo_is_reported_as_a_warning() {
+async fn a_new_task_starts_from_the_remote_default_branch() {
     let s = setup().await;
+    // The repository is left on another task's branch with uncommitted
+    // changes, as a pickup would leave it.
+    git(&s.repo, &["switch", "--quiet", "-c", "task/other"]);
+    std::fs::write(s.repo.join("other.txt"), "x\n").unwrap();
+    git(&s.repo, &["add", "other.txt"]);
+    git(&s.repo, &["commit", "--quiet", "-m", "other work"]);
     std::fs::write(s.repo.join("README.md"), "uncommitted\n").unwrap();
+    let main = git(&s.remote, &["rev-parse", "refs/heads/main"]);
+
     let good = script(&s, "good.sh", GOOD);
     let d = dispatcher(&s, vec![("pi-local", worker(&good))]);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    assert!(job.base.starts_with("HEAD of main"), "{}", job.base);
-    assert!(
-        job.warnings.iter().any(|w| w.contains("uncommitted")),
-        "{:?}",
-        job.warnings
+    assert_eq!(job.base, format!("origin/main ({main})"));
+    assert!(job.warnings.is_empty(), "{:?}", job.warnings);
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    // The other task's commit is not in the worker's branch.
+    let files = git(
+        &s.remote,
+        &["ls-tree", "--name-only", "refs/heads/task/web-1"],
     );
-    d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert!(!files.contains("other.txt"), "{files}");
 }
