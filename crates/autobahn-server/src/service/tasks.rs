@@ -1,0 +1,567 @@
+//! Tasks and task leases.
+
+use serde_json::json;
+use sqlx::{QueryBuilder, Sqlite, SqliteConnection};
+
+use super::{EventScope, Service, fts_query, new_id, push_visible};
+use crate::error::{Error, Result};
+use crate::model::{Actor, Task, TaskDetail, TaskState, ts};
+
+const TASK_SELECT: &str = "SELECT p.key || '-' || t.number AS ref, t.id, t.project_id, p.customer_id, \
+    p.key AS project, t.title, t.body, t.acceptance, t.state, t.priority, \
+    an.display AS assignee, ln.display AS lease_holder, t.lease_actor_id, t.lease_expires_at, \
+    cn.display AS created_by, t.created_at, t.updated_at \
+    FROM tasks t JOIN projects p ON p.id = t.project_id \
+    LEFT JOIN actor_names an ON an.id = t.assignee_actor_id \
+    LEFT JOIN actor_names ln ON ln.id = t.lease_actor_id \
+    JOIN actor_names cn ON cn.id = t.created_by \
+    WHERE 1=1";
+
+pub const DEFAULT_LEASE_MINUTES: i64 = 30;
+const MAX_LEASE_MINUTES: i64 = 8 * 60;
+const MINUTE_MS: i64 = 60_000;
+
+#[derive(Debug, Default, Clone)]
+pub struct NewTask {
+    pub project: String,
+    pub title: String,
+    pub body: String,
+    pub acceptance: String,
+    pub priority: Option<i64>,
+    pub state: Option<TaskState>,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct TaskPatch {
+    pub title: Option<String>,
+    pub body: Option<String>,
+    pub acceptance: Option<String>,
+    pub priority: Option<i64>,
+    pub state: Option<TaskState>,
+    /// Actor display name ("alice" or "alice/claude-code"); empty string unassigns.
+    pub assignee: Option<String>,
+    /// Override a lease held by another actor.
+    pub force: bool,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct TaskFilter {
+    pub query: Option<String>,
+    pub customer: Option<String>,
+    pub project: Option<String>,
+    pub states: Vec<TaskState>,
+    pub open_only: bool,
+    /// Tasks assigned to or leased by any actor of the caller's user.
+    pub mine: bool,
+    pub limit: Option<i64>,
+}
+
+fn check_priority(p: Option<i64>) -> Result<()> {
+    match p {
+        Some(p) if !(0..=3).contains(&p) => {
+            Err(Error::Invalid(format!("priority must be 0-3, got {p}")))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// If a live lease held by someone other than `actor` covers `task`, return
+/// a description of it.
+fn foreign_lease(task: &Task, actor: &Actor, now: i64) -> Option<String> {
+    match (&task.lease_actor_id, task.lease_expires_at) {
+        (Some(holder), Some(exp)) if holder != &actor.id && exp > now => Some(format!(
+            "{} is leased by {} until {}",
+            task.reference,
+            task.lease_holder.as_deref().unwrap_or("?"),
+            ts::fmt(exp)
+        )),
+        _ => None,
+    }
+}
+
+async fn fetch_task(conn: &mut SqliteConnection, id: &str) -> Result<Task> {
+    let mut qb = QueryBuilder::<Sqlite>::new(TASK_SELECT);
+    qb.push(" AND t.id = ").push_bind(id.to_string());
+    Ok(qb.build_query_as().fetch_one(conn).await?)
+}
+
+async fn refresh_fts(conn: &mut SqliteConnection, task_id: &str) -> Result<()> {
+    sqlx::query("DELETE FROM tasks_fts WHERE task_id = ?")
+        .bind(task_id)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query("INSERT INTO tasks_fts (task_id, title, body, acceptance) SELECT id, title, body, acceptance FROM tasks WHERE id = ?")
+        .bind(task_id)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+fn scope(t: &Task) -> EventScope<'_> {
+    EventScope {
+        customer_id: &t.customer_id,
+        project_id: Some(&t.project_id),
+        task_id: Some(&t.id),
+        doc_id: None,
+    }
+}
+
+impl Service {
+    /// Look up a task by reference ("WEB-12"), checking visibility.
+    pub async fn resolve_task(&self, actor: &Actor, reference: &str) -> Result<Task> {
+        let not_found = || Error::NotFound(format!("task {reference:?}"));
+        let (key, number) = reference.rsplit_once('-').ok_or_else(not_found)?;
+        let number: i64 = number.parse().map_err(|_| not_found())?;
+        let mut qb = QueryBuilder::<Sqlite>::new(TASK_SELECT);
+        qb.push(" AND p.key = ")
+            .push_bind(key.to_ascii_uppercase())
+            .push(" AND t.number = ")
+            .push_bind(number);
+        push_visible(&mut qb, actor, "p.customer_id");
+        qb.build_query_as()
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or_else(not_found)
+    }
+
+    pub async fn get_task(&self, actor: &Actor, reference: &str) -> Result<TaskDetail> {
+        let task = self.resolve_task(actor, reference).await?;
+        let history = self.task_history(&task.id).await?;
+        Ok(TaskDetail { task, history })
+    }
+
+    pub async fn create_task(&self, actor: &Actor, new: NewTask) -> Result<Task> {
+        if new.title.trim().is_empty() {
+            return Err(Error::Invalid("title is required".into()));
+        }
+        check_priority(new.priority)?;
+        let state = new.state.unwrap_or(TaskState::Backlog);
+        if state == TaskState::InProgress {
+            return Err(Error::Invalid(
+                "create the task, then use claim_task to start it".into(),
+            ));
+        }
+        let p = self.resolve_project(actor, &new.project).await?;
+        let mut tx = self.write_tx().await?;
+        let number: i64 = sqlx::query_scalar(
+            "UPDATE projects SET next_number = next_number + 1, updated_at = ? WHERE id = ? RETURNING next_number - 1",
+        )
+        .bind(ts::now())
+        .bind(&p.id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let id = new_id();
+        let now = ts::now();
+        sqlx::query(
+            "INSERT INTO tasks (id, project_id, number, title, body, acceptance, state, priority, created_by, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(&p.id)
+        .bind(number)
+        .bind(new.title.trim())
+        .bind(&new.body)
+        .bind(&new.acceptance)
+        .bind(state.as_str())
+        .bind(new.priority.unwrap_or(2))
+        .bind(&actor.id)
+        .bind(now)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        refresh_fts(&mut tx, &id).await?;
+        let task = fetch_task(&mut tx, &id).await?;
+        Self::record(
+            &mut tx,
+            Some(actor),
+            scope(&task),
+            "task_created",
+            json!({ "title": task.title, "state": task.state }),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(task)
+    }
+
+    pub async fn update_task(
+        &self,
+        actor: &Actor,
+        reference: &str,
+        patch: TaskPatch,
+    ) -> Result<Task> {
+        check_priority(patch.priority)?;
+        if patch.state == Some(TaskState::InProgress) {
+            return Err(Error::Invalid(
+                "use claim_task to move a task to in_progress".into(),
+            ));
+        }
+        if let Some(t) = &patch.title
+            && t.trim().is_empty()
+        {
+            return Err(Error::Invalid("title cannot be empty".into()));
+        }
+        let id = self.resolve_task(actor, reference).await?.id;
+        let mut tx = self.write_tx().await?;
+        let before = fetch_task(&mut tx, &id).await?;
+        let now = ts::now();
+        let overridden = foreign_lease(&before, actor, now);
+        if let Some(msg) = &overridden
+            && !patch.force
+        {
+            return Err(Error::Conflict(format!(
+                "{msg}; pass force=true to override"
+            )));
+        }
+
+        let assignee_id = match patch.assignee.as_deref() {
+            None => None,
+            Some("") => Some(None),
+            Some(name) => Some(Some(
+                self.assignable_actor(&mut tx, &before.customer_id, name)
+                    .await?,
+            )),
+        };
+
+        let mut qb = QueryBuilder::<Sqlite>::new("UPDATE tasks SET updated_at = ");
+        qb.push_bind(now);
+        let mut changed = serde_json::Map::new();
+        if let Some(v) = &patch.title {
+            qb.push(", title = ").push_bind(v.trim().to_string());
+            changed.insert("title".into(), json!(v.trim()));
+        }
+        if let Some(v) = &patch.body {
+            qb.push(", body = ").push_bind(v.clone());
+            changed.insert("body".into(), json!(true));
+        }
+        if let Some(v) = &patch.acceptance {
+            qb.push(", acceptance = ").push_bind(v.clone());
+            changed.insert("acceptance".into(), json!(true));
+        }
+        if let Some(v) = patch.priority {
+            qb.push(", priority = ").push_bind(v);
+            changed.insert(
+                "priority".into(),
+                json!({ "from": before.priority, "to": v }),
+            );
+        }
+        if let Some(s) = patch.state {
+            // Leaving in_progress (or any explicit state change) ends the lease.
+            qb.push(", state = ")
+                .push_bind(s.as_str())
+                .push(", lease_actor_id = NULL, lease_expires_at = NULL");
+            changed.insert(
+                "state".into(),
+                json!({ "from": before.state, "to": s.as_str() }),
+            );
+        }
+        if let Some(a) = &assignee_id {
+            qb.push(", assignee_actor_id = ").push_bind(a.clone());
+            changed.insert("assignee".into(), json!(patch.assignee));
+        }
+        if overridden.is_some() {
+            changed.insert("forced_over_lease".into(), json!(before.lease_holder));
+        }
+        qb.push(" WHERE id = ").push_bind(id.clone());
+        qb.build().execute(&mut *tx).await?;
+        refresh_fts(&mut tx, &id).await?;
+        let task = fetch_task(&mut tx, &id).await?;
+        Self::record(
+            &mut tx,
+            Some(actor),
+            scope(&task),
+            "task_updated",
+            changed.into(),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(task)
+    }
+
+    /// Resolve an actor display name to an id, checking that its user can
+    /// see the task's customer.
+    async fn assignable_actor(
+        &self,
+        conn: &mut SqliteConnection,
+        customer_id: &str,
+        display: &str,
+    ) -> Result<String> {
+        let row: Option<(String, bool, bool)> = sqlx::query_as(
+            "SELECT an.id, u.is_admin, EXISTS (SELECT 1 FROM customer_members m WHERE m.user_id = u.id AND m.customer_id = ?) \
+             FROM actor_names an JOIN actors a ON a.id = an.id JOIN users u ON u.id = a.user_id WHERE an.display = ?",
+        )
+        .bind(customer_id)
+        .bind(display)
+        .fetch_optional(&mut *conn)
+        .await?;
+        match row {
+            None => Err(Error::NotFound(format!("actor {display:?}"))),
+            Some((_, false, false)) => Err(Error::Invalid(format!(
+                "{display} has no access to this customer"
+            ))),
+            Some((id, _, _)) => Ok(id),
+        }
+    }
+
+    /// Take or renew the lease on a task. Moves `backlog`/`ready` tasks to
+    /// `in_progress` and assigns the task to the caller. Fails if another
+    /// actor holds a live lease or the task is closed.
+    pub async fn claim_task(
+        &self,
+        actor: &Actor,
+        reference: &str,
+        lease_minutes: Option<i64>,
+    ) -> Result<Task> {
+        let minutes = lease_minutes
+            .unwrap_or(DEFAULT_LEASE_MINUTES)
+            .clamp(1, MAX_LEASE_MINUTES);
+        let id = self.resolve_task(actor, reference).await?.id;
+        let mut tx = self.write_tx().await?;
+        let before = fetch_task(&mut tx, &id).await?;
+        let now = ts::now();
+        let n = sqlx::query(
+            "UPDATE tasks SET lease_actor_id = ?1, lease_expires_at = ?2, assignee_actor_id = ?1, \
+             state = CASE WHEN state IN ('backlog', 'ready') THEN 'in_progress' ELSE state END, updated_at = ?3 \
+             WHERE id = ?4 AND state NOT IN ('done', 'canceled') \
+             AND (lease_actor_id IS NULL OR lease_expires_at <= ?3 OR lease_actor_id = ?1)",
+        )
+        .bind(&actor.id)
+        .bind(now + minutes * MINUTE_MS)
+        .bind(now)
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if n == 0 {
+            let reason = foreign_lease(&before, actor, now)
+                .unwrap_or_else(|| format!("{} is {}", before.reference, before.state));
+            return Err(Error::Conflict(reason));
+        }
+        let task = fetch_task(&mut tx, &id).await?;
+        let renewed = before.lease_actor_id.as_deref() == Some(actor.id.as_str());
+        Self::record(
+            &mut tx,
+            Some(actor),
+            scope(&task),
+            if renewed {
+                "lease_renewed"
+            } else {
+                "task_claimed"
+            },
+            json!({ "lease_minutes": minutes, "from_state": before.state }),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(task)
+    }
+
+    /// Record a progress note. If the caller holds the lease, extend it to at
+    /// least the default lease length from now.
+    pub async fn log_progress(&self, actor: &Actor, reference: &str, note: &str) -> Result<Task> {
+        if note.trim().is_empty() {
+            return Err(Error::Invalid("note is required".into()));
+        }
+        let id = self.resolve_task(actor, reference).await?.id;
+        let mut tx = self.write_tx().await?;
+        let now = ts::now();
+        sqlx::query("UPDATE tasks SET lease_expires_at = MAX(lease_expires_at, ?) WHERE id = ? AND lease_actor_id = ?")
+            .bind(now + DEFAULT_LEASE_MINUTES * MINUTE_MS)
+            .bind(&id)
+            .bind(&actor.id)
+            .execute(&mut *tx)
+            .await?;
+        let task = fetch_task(&mut tx, &id).await?;
+        Self::record(
+            &mut tx,
+            Some(actor),
+            scope(&task),
+            "progress",
+            json!({ "note": note }),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(task)
+    }
+
+    /// Give up the lease without finishing. The task moves to `state`
+    /// (default `ready`); moving to `ready` or `backlog` also unassigns it.
+    pub async fn release_task(
+        &self,
+        actor: &Actor,
+        reference: &str,
+        state: Option<TaskState>,
+        note: Option<&str>,
+        force: bool,
+    ) -> Result<Task> {
+        let state = state.unwrap_or(TaskState::Ready);
+        if state == TaskState::InProgress {
+            return Err(Error::Invalid(
+                "release to a state other than in_progress".into(),
+            ));
+        }
+        let id = self.resolve_task(actor, reference).await?.id;
+        let mut tx = self.write_tx().await?;
+        let before = fetch_task(&mut tx, &id).await?;
+        let mine = before.lease_actor_id.as_deref() == Some(actor.id.as_str());
+        if !mine && !force {
+            let msg = match &before.lease_holder {
+                Some(h) => format!(
+                    "{} is leased by {h}, not you; pass force=true to override",
+                    before.reference
+                ),
+                None => format!("{} has no lease to release", before.reference),
+            };
+            return Err(Error::Conflict(msg));
+        }
+        sqlx::query(
+            "UPDATE tasks SET lease_actor_id = NULL, lease_expires_at = NULL, state = ?1, \
+             assignee_actor_id = CASE WHEN ?1 IN ('ready', 'backlog') THEN NULL ELSE assignee_actor_id END, \
+             updated_at = ?2 WHERE id = ?3",
+        )
+        .bind(state.as_str())
+        .bind(ts::now())
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
+        let task = fetch_task(&mut tx, &id).await?;
+        Self::record(
+            &mut tx,
+            Some(actor),
+            scope(&task),
+            "task_released",
+            json!({ "state": state.as_str(), "note": note, "forced_over": if mine { None } else { before.lease_holder } }),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(task)
+    }
+
+    /// Finish a task: move it to `done` (or `review`), clear the lease and
+    /// record the summary.
+    pub async fn complete_task(
+        &self,
+        actor: &Actor,
+        reference: &str,
+        summary: &str,
+        state: Option<TaskState>,
+    ) -> Result<Task> {
+        let state = state.unwrap_or(TaskState::Done);
+        if !matches!(state, TaskState::Done | TaskState::Review) {
+            return Err(Error::Invalid(
+                "complete_task moves a task to done or review".into(),
+            ));
+        }
+        if summary.trim().is_empty() {
+            return Err(Error::Invalid("summary is required".into()));
+        }
+        let id = self.resolve_task(actor, reference).await?.id;
+        let mut tx = self.write_tx().await?;
+        let before = fetch_task(&mut tx, &id).await?;
+        let now = ts::now();
+        if let Some(msg) = foreign_lease(&before, actor, now) {
+            return Err(Error::Conflict(msg));
+        }
+        if matches!(before.state.as_str(), "done" | "canceled") {
+            return Err(Error::Conflict(format!(
+                "{} is already {}",
+                before.reference, before.state
+            )));
+        }
+        sqlx::query(
+            "UPDATE tasks SET lease_actor_id = NULL, lease_expires_at = NULL, state = ?, \
+             assignee_actor_id = COALESCE(assignee_actor_id, ?), updated_at = ? WHERE id = ?",
+        )
+        .bind(state.as_str())
+        .bind(&actor.id)
+        .bind(now)
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
+        let task = fetch_task(&mut tx, &id).await?;
+        Self::record(
+            &mut tx,
+            Some(actor),
+            scope(&task),
+            "task_completed",
+            json!({ "state": state.as_str(), "summary": summary }),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(task)
+    }
+
+    /// Clear expired leases. `in_progress` tasks go back to `ready` and are
+    /// unassigned; tasks in other states keep their state. Returns the number
+    /// of leases cleared.
+    pub async fn sweep_expired_leases(&self) -> Result<u64> {
+        let mut tx = self.write_tx().await?;
+        let now = ts::now();
+        let expired: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM tasks WHERE lease_actor_id IS NOT NULL AND lease_expires_at <= ?",
+        )
+        .bind(now)
+        .fetch_all(&mut *tx)
+        .await?;
+        for id in &expired {
+            let before = fetch_task(&mut tx, id).await?;
+            sqlx::query(
+                "UPDATE tasks SET lease_actor_id = NULL, lease_expires_at = NULL, \
+                 assignee_actor_id = CASE WHEN state = 'in_progress' THEN NULL ELSE assignee_actor_id END, \
+                 state = CASE WHEN state = 'in_progress' THEN 'ready' ELSE state END, updated_at = ? WHERE id = ?",
+            )
+            .bind(now)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+            Self::record(
+                &mut tx,
+                None,
+                scope(&before),
+                "lease_expired",
+                json!({ "holder": before.lease_holder, "state": before.state }),
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(expired.len() as u64)
+    }
+
+    pub async fn search_tasks(&self, actor: &Actor, f: &TaskFilter) -> Result<Vec<Task>> {
+        let mut qb = QueryBuilder::<Sqlite>::new(TASK_SELECT);
+        push_visible(&mut qb, actor, "p.customer_id");
+        if let Some(key) = &f.project {
+            let p = self.resolve_project(actor, key).await?;
+            qb.push(" AND t.project_id = ").push_bind(p.id);
+        } else if let Some(slug) = &f.customer {
+            let c = self.resolve_customer(actor, slug).await?;
+            qb.push(" AND p.customer_id = ").push_bind(c.id);
+        }
+        if let Some(q) = f.query.as_deref().and_then(fts_query) {
+            qb.push(" AND t.id IN (SELECT task_id FROM tasks_fts WHERE tasks_fts MATCH ")
+                .push_bind(q)
+                .push(")");
+        }
+        if !f.states.is_empty() {
+            qb.push(" AND t.state IN (");
+            let mut sep = qb.separated(", ");
+            for s in &f.states {
+                sep.push_bind(s.as_str());
+            }
+            qb.push(")");
+        } else if f.open_only {
+            qb.push(" AND t.state NOT IN ('done', 'canceled')");
+        }
+        if f.mine {
+            qb.push(" AND (t.assignee_actor_id IN (SELECT id FROM actors WHERE user_id = ")
+                .push_bind(actor.user_id.clone())
+                .push(") OR t.lease_actor_id IN (SELECT id FROM actors WHERE user_id = ")
+                .push_bind(actor.user_id.clone())
+                .push("))");
+        }
+        qb.push(
+            " ORDER BY CASE t.state WHEN 'in_progress' THEN 0 WHEN 'review' THEN 1 WHEN 'blocked' THEN 2 \
+             WHEN 'ready' THEN 3 WHEN 'backlog' THEN 4 ELSE 5 END, t.priority, t.updated_at DESC LIMIT ",
+        )
+        .push_bind(f.limit.unwrap_or(50).clamp(1, 500));
+        Ok(qb.build_query_as().fetch_all(&self.pool).await?)
+    }
+}

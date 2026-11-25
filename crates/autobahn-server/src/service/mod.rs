@@ -1,0 +1,181 @@
+//! The service layer. The MCP server and the HTTP API both call these methods;
+//! every access check and every event write happens here.
+
+mod auth;
+mod docs;
+mod projects;
+mod tasks;
+
+pub use docs::DocScope;
+pub use tasks::{NewTask, TaskFilter, TaskPatch};
+
+use std::str::FromStr;
+use std::time::Duration;
+
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+use sqlx::{QueryBuilder, Sqlite, SqliteConnection, SqlitePool};
+
+use crate::error::{Error, Result};
+use crate::model::{Actor, Event, ts};
+
+#[derive(Clone)]
+pub struct Service {
+    pool: SqlitePool,
+}
+
+/// Columns for [`Event`]. Callers append `AND ...` filters.
+const EVENT_SELECT: &str = "SELECT e.id, e.at, an.display AS actor, e.kind, c.slug AS customer, \
+    p.key AS project, \
+    CASE WHEN t.id IS NULL THEN NULL ELSE tp.key || '-' || t.number END AS task, \
+    d.path AS doc, e.data \
+    FROM events e JOIN customers c ON c.id = e.customer_id \
+    LEFT JOIN actor_names an ON an.id = e.actor_id \
+    LEFT JOIN projects p ON p.id = e.project_id \
+    LEFT JOIN tasks t ON t.id = e.task_id LEFT JOIN projects tp ON tp.id = t.project_id \
+    LEFT JOIN docs d ON d.id = e.doc_id \
+    WHERE 1=1";
+
+/// What an event is about. `customer_id` is required; the rest narrow it.
+#[derive(Default)]
+pub(crate) struct EventScope<'a> {
+    pub customer_id: &'a str,
+    pub project_id: Option<&'a str>,
+    pub task_id: Option<&'a str>,
+    pub doc_id: Option<&'a str>,
+}
+
+impl Service {
+    /// Open (creating if needed) the database at `url` and run migrations.
+    /// `url` is a sqlx SQLite URL such as `sqlite://autobahn.db` or `sqlite::memory:`.
+    pub async fn open(url: &str) -> Result<Self> {
+        let in_memory = url.contains(":memory:");
+        let mut opts = SqliteConnectOptions::from_str(url)?
+            .create_if_missing(true)
+            .foreign_keys(true)
+            .busy_timeout(Duration::from_secs(5));
+        if !in_memory {
+            opts = opts.journal_mode(SqliteJournalMode::Wal);
+        }
+        // An in-memory database exists per connection, so tests use one connection.
+        let max = if in_memory { 1 } else { 8 };
+        let pool = SqlitePoolOptions::new()
+            .max_connections(max)
+            .connect_with(opts)
+            .await?;
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .map_err(|e| Error::Other(e.into()))?;
+        Ok(Self { pool })
+    }
+
+    pub fn pool(&self) -> &SqlitePool {
+        &self.pool
+    }
+
+    /// Begin a write transaction. `BEGIN IMMEDIATE` takes the write lock up
+    /// front, so two writers wait on `busy_timeout` instead of one failing
+    /// with SQLITE_BUSY when it upgrades from a read.
+    pub(crate) async fn write_tx(&self) -> Result<sqlx::Transaction<'static, Sqlite>> {
+        Ok(self.pool.begin_with("BEGIN IMMEDIATE").await?)
+    }
+
+    pub(crate) async fn record(
+        conn: &mut SqliteConnection,
+        actor: Option<&Actor>,
+        scope: EventScope<'_>,
+        kind: &str,
+        data: serde_json::Value,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO events (at, actor_id, customer_id, project_id, task_id, doc_id, kind, data) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(ts::now())
+        .bind(actor.map(|a| a.id.as_str()))
+        .bind(scope.customer_id)
+        .bind(scope.project_id)
+        .bind(scope.task_id)
+        .bind(scope.doc_id)
+        .bind(kind)
+        .bind(data.to_string())
+        .execute(&mut *conn)
+        .await?;
+        Ok(())
+    }
+
+    /// Recent events visible to `actor`, newest first.
+    pub async fn recent_activity(
+        &self,
+        actor: &Actor,
+        customer: Option<&str>,
+        project: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<Event>> {
+        let mut qb = QueryBuilder::<Sqlite>::new(EVENT_SELECT);
+        push_visible(&mut qb, actor, "e.customer_id");
+        if let Some(project) = project {
+            let p = self.resolve_project(actor, project).await?;
+            qb.push(" AND (e.project_id = ")
+                .push_bind(p.id.clone())
+                .push(" OR t.project_id = ")
+                .push_bind(p.id)
+                .push(")");
+        } else if let Some(customer) = customer {
+            let c = self.resolve_customer(actor, customer).await?;
+            qb.push(" AND e.customer_id = ").push_bind(c.id);
+        }
+        qb.push(" ORDER BY e.id DESC LIMIT ")
+            .push_bind(limit.clamp(1, 500));
+        Ok(qb.build_query_as().fetch_all(&self.pool).await?)
+    }
+
+    pub(crate) async fn task_history(&self, task_id: &str) -> Result<Vec<Event>> {
+        let mut qb = QueryBuilder::<Sqlite>::new(EVENT_SELECT);
+        qb.push(" AND e.task_id = ")
+            .push_bind(task_id.to_string())
+            .push(" ORDER BY e.id ASC");
+        Ok(qb.build_query_as().fetch_all(&self.pool).await?)
+    }
+}
+
+/// Restrict a query to customers `actor` can see. `customer_col` names the
+/// column holding the customer id.
+pub(crate) fn push_visible(qb: &mut QueryBuilder<Sqlite>, actor: &Actor, customer_col: &str) {
+    if actor.is_admin {
+        return;
+    }
+    qb.push(" AND ")
+        .push(customer_col)
+        .push(" IN (SELECT customer_id FROM customer_members WHERE user_id = ")
+        .push_bind(actor.user_id.clone())
+        .push(")");
+}
+
+/// Turn free text into an FTS5 query: each word becomes a quoted prefix
+/// term, and all terms must match. Quoting means user input cannot produce
+/// an FTS5 syntax error.
+pub(crate) fn fts_query(text: &str) -> Option<String> {
+    let terms: Vec<String> = text
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|w| !w.is_empty())
+        .map(|w| format!("\"{w}\"*"))
+        .collect();
+    if terms.is_empty() {
+        None
+    } else {
+        Some(terms.join(" "))
+    }
+}
+
+pub(crate) fn new_id() -> String {
+    uuid::Uuid::now_v7().to_string()
+}
+
+/// Map a unique-constraint violation to a conflict with `msg`.
+pub(crate) fn unique_to_conflict(e: sqlx::Error, msg: impl FnOnce() -> String) -> Error {
+    match &e {
+        sqlx::Error::Database(db) if db.is_unique_violation() => Error::Conflict(msg()),
+        _ => Error::Db(e),
+    }
+}

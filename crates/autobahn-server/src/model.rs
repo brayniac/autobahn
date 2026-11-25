@@ -1,0 +1,172 @@
+use schemars::JsonSchema;
+use serde::Serialize;
+
+/// Timestamps are stored as Unix milliseconds and serialized as RFC 3339.
+pub mod ts {
+    use chrono::{DateTime, SecondsFormat};
+    use serde::Serializer;
+
+    pub fn now() -> i64 {
+        chrono::Utc::now().timestamp_millis()
+    }
+
+    pub fn fmt(ms: i64) -> String {
+        DateTime::from_timestamp_millis(ms)
+            .map(|t| t.to_rfc3339_opts(SecondsFormat::Secs, true))
+            .unwrap_or_default()
+    }
+
+    pub fn ser<S: Serializer>(ms: &i64, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&fmt(*ms))
+    }
+
+    pub fn ser_opt<S: Serializer>(ms: &Option<i64>, s: S) -> Result<S::Ok, S::Error> {
+        match ms {
+            Some(ms) => s.serialize_str(&fmt(*ms)),
+            None => s.serialize_none(),
+        }
+    }
+}
+
+/// The authenticated caller. Every service call takes one.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct Actor {
+    pub id: String,
+    pub user_id: String,
+    pub handle: String,
+    /// "human" or "agent".
+    pub kind: String,
+    /// Display name: the user's handle for a human, "handle/agent" for an agent.
+    pub display: String,
+    pub is_admin: bool,
+}
+
+pub use autobahn_types::{ProjectStatus, TaskState};
+
+#[derive(Debug, Clone, Serialize, JsonSchema, sqlx::FromRow)]
+pub struct Customer {
+    pub id: String,
+    pub slug: String,
+    pub name: String,
+    #[serde(serialize_with = "ts::ser")]
+    #[schemars(with = "String")]
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema, sqlx::FromRow)]
+pub struct Project {
+    pub id: String,
+    pub customer: String,
+    pub key: String,
+    pub name: String,
+    pub summary: String,
+    pub status: String,
+    /// Tasks not in `done` or `canceled`.
+    pub open_tasks: i64,
+    #[serde(serialize_with = "ts::ser")]
+    #[schemars(with = "String")]
+    pub created_at: i64,
+    #[serde(serialize_with = "ts::ser")]
+    #[schemars(with = "String")]
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema, sqlx::FromRow)]
+pub struct Task {
+    /// Reference such as "WEB-12". Use this to address the task.
+    #[sqlx(rename = "ref")]
+    #[serde(rename = "ref")]
+    pub reference: String,
+    #[serde(skip)]
+    pub id: String,
+    #[serde(skip)]
+    pub project_id: String,
+    #[serde(skip)]
+    pub customer_id: String,
+    pub project: String,
+    pub title: String,
+    pub body: String,
+    pub acceptance: String,
+    pub state: String,
+    /// 0 = urgent, 1 = high, 2 = normal, 3 = low.
+    pub priority: i64,
+    pub assignee: Option<String>,
+    pub lease_holder: Option<String>,
+    #[serde(skip)]
+    pub lease_actor_id: Option<String>,
+    #[serde(serialize_with = "ts::ser_opt")]
+    #[schemars(with = "Option<String>")]
+    pub lease_expires_at: Option<i64>,
+    pub created_by: String,
+    #[serde(serialize_with = "ts::ser")]
+    #[schemars(with = "String")]
+    pub created_at: i64,
+    #[serde(serialize_with = "ts::ser")]
+    #[schemars(with = "String")]
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema, sqlx::FromRow)]
+pub struct Event {
+    pub id: i64,
+    #[serde(serialize_with = "ts::ser")]
+    #[schemars(with = "String")]
+    pub at: i64,
+    pub actor: Option<String>,
+    pub kind: String,
+    pub customer: String,
+    pub project: Option<String>,
+    pub task: Option<String>,
+    pub doc: Option<String>,
+    #[sqlx(json)]
+    pub data: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema, sqlx::FromRow)]
+pub struct DocSummary {
+    pub customer: String,
+    /// Project key, or null for a customer-level doc.
+    pub project: Option<String>,
+    pub path: String,
+    pub title: String,
+    pub version: i64,
+    pub updated_by: String,
+    #[serde(serialize_with = "ts::ser")]
+    #[schemars(with = "String")]
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema, sqlx::FromRow)]
+pub struct Doc {
+    #[serde(flatten)]
+    #[sqlx(flatten)]
+    pub summary: DocSummary,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema, sqlx::FromRow)]
+pub struct DocHit {
+    pub customer: String,
+    pub project: Option<String>,
+    pub path: String,
+    pub title: String,
+    /// Matching excerpt with hits wrapped in [ ].
+    pub snippet: String,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct ProjectBrief {
+    pub project: Project,
+    /// Count of tasks in each state.
+    pub counts: std::collections::BTreeMap<String, i64>,
+    /// Open tasks ordered by state then priority.
+    pub open_tasks: Vec<Task>,
+    pub recent_events: Vec<Event>,
+    pub docs: Vec<DocSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct TaskDetail {
+    pub task: Task,
+    pub history: Vec<Event>,
+}

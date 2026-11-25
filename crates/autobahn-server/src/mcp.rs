@@ -1,0 +1,594 @@
+//! MCP server. Each tool resolves the calling [`Actor`] from the HTTP request
+//! (inserted by the bearer-token middleware in `api.rs`) and calls the
+//! service layer. Errors are returned as tool errors with the message text,
+//! so the model can read why a call failed.
+
+use axum::http::request::Parts;
+use rmcp::handler::server::router::tool::ToolRouter;
+use rmcp::handler::server::tool::Extension;
+use rmcp::handler::server::wrapper::{Json, Parameters};
+use rmcp::{ServerHandler, tool, tool_handler, tool_router};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::model::{
+    Actor, Customer, Doc, DocHit, DocSummary, Event, Project, ProjectBrief, ProjectStatus, Task,
+    TaskDetail, TaskState,
+};
+use crate::service::{DocScope, NewTask, Service, TaskFilter, TaskPatch};
+
+const INSTRUCTIONS: &str = "autobahn tracks tasks and project knowledge for a team of people and agents.
+
+Orient first: call project_brief for the project you are working on. It returns the summary, open tasks, recent activity and the doc index.
+
+To work on a task: claim_task, then log_progress as you go (each call extends your lease), then complete_task with a summary of what you did. If you stop without finishing, release_task with a note. A lease expires after 30 minutes without progress and the task returns to ready.
+
+Before starting work, search_knowledge for relevant context. When you learn something the next person needs (a decision, a gotcha, how to run something), write it to a doc with write_doc. Always pass base_version when updating a doc.
+
+Tasks are referenced as KEY-N, e.g. WEB-12. Priority: 0 urgent, 1 high, 2 normal, 3 low.";
+
+#[derive(Clone)]
+pub struct Mcp {
+    svc: Service,
+    tool_router: ToolRouter<Self>,
+}
+
+impl Mcp {
+    pub fn new(svc: Service) -> Self {
+        Self {
+            svc,
+            tool_router: Self::tool_router(),
+        }
+    }
+}
+
+fn actor(parts: &Parts) -> Result<Actor, String> {
+    parts
+        .extensions
+        .get::<Actor>()
+        .cloned()
+        .ok_or_else(|| "unauthenticated".to_string())
+}
+
+type Out<T> = Result<Json<T>, String>;
+
+fn out<T>(r: crate::error::Result<T>) -> Out<T> {
+    r.map(Json).map_err(|e| e.to_string())
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct List<T> {
+    pub items: Vec<T>,
+}
+
+fn list<T>(r: crate::error::Result<Vec<T>>) -> Out<List<T>> {
+    out(r.map(|items| List { items }))
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct WhoAmI {
+    pub actor: Actor,
+    pub customers: Vec<Customer>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct ListProjectsArgs {
+    /// Customer slug to filter by.
+    pub customer: Option<String>,
+    /// Include paused and done projects.
+    #[serde(default)]
+    pub include_inactive: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct ProjectArg {
+    /// Project key, e.g. "WEB".
+    pub project: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct CreateCustomerArgs {
+    /// Lowercase slug, e.g. "acme".
+    pub slug: String,
+    pub name: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct CreateProjectArgs {
+    /// Customer slug the project belongs to.
+    pub customer: String,
+    /// Short uppercase key used in task references, e.g. "WEB".
+    pub key: String,
+    pub name: String,
+    /// What the project is and what done looks like. Markdown.
+    #[serde(default)]
+    pub summary: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct UpdateProjectArgs {
+    pub project: String,
+    pub name: Option<String>,
+    /// Replaces the summary. Markdown.
+    pub summary: Option<String>,
+    pub status: Option<ProjectStatus>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct SearchTasksArgs {
+    /// Words to match in title, body or acceptance criteria.
+    pub query: Option<String>,
+    pub project: Option<String>,
+    pub customer: Option<String>,
+    /// Only these states. If empty, see open_only.
+    #[serde(default)]
+    pub states: Vec<TaskState>,
+    /// Exclude done and canceled tasks. Default true.
+    pub open_only: Option<bool>,
+    /// Only tasks assigned to or leased by you (any of your user's actors).
+    #[serde(default)]
+    pub mine: bool,
+    /// Default 50.
+    pub limit: Option<i64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct TaskRef {
+    /// Task reference, e.g. "WEB-12".
+    pub task: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct CreateTaskArgs {
+    pub project: String,
+    pub title: String,
+    /// Context and details. Markdown.
+    #[serde(default)]
+    pub body: String,
+    /// How to tell the task is done. Markdown.
+    #[serde(default)]
+    pub acceptance: String,
+    /// 0 urgent, 1 high, 2 normal (default), 3 low.
+    pub priority: Option<i64>,
+    /// Default backlog. Use ready if someone can pick it up now.
+    pub state: Option<TaskState>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct UpdateTaskArgs {
+    pub task: String,
+    pub title: Option<String>,
+    pub body: Option<String>,
+    pub acceptance: Option<String>,
+    pub priority: Option<i64>,
+    /// New state. Setting a state clears any lease. Use claim_task for in_progress.
+    pub state: Option<TaskState>,
+    /// Actor name ("alice" or "alice/claude-code"). Empty string unassigns.
+    pub assignee: Option<String>,
+    /// Edit even though another actor holds the lease. Recorded in the history.
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct ClaimArgs {
+    pub task: String,
+    /// Lease length, 1-480 minutes. Default 30.
+    pub lease_minutes: Option<i64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct ProgressArgs {
+    pub task: String,
+    /// What you did, found or decided. Markdown.
+    pub note: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct ReleaseArgs {
+    pub task: String,
+    /// State to leave the task in. Default ready.
+    pub state: Option<TaskState>,
+    /// Why you stopped and what the next person needs to know.
+    pub note: Option<String>,
+    /// Release a lease held by another actor.
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct CompleteArgs {
+    pub task: String,
+    /// What was done, where the change is (PR, commit, doc), anything left over.
+    pub summary: String,
+    /// done (default) or review.
+    pub state: Option<TaskState>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct DocScopeArgs {
+    /// Project key. Set this for a project doc.
+    pub project: Option<String>,
+    /// Customer slug. Set this (and not project) for a customer-wide doc.
+    pub customer: Option<String>,
+}
+
+impl From<DocScopeArgs> for DocScope {
+    fn from(a: DocScopeArgs) -> Self {
+        DocScope {
+            customer: a.customer,
+            project: a.project,
+        }
+    }
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct SearchKnowledgeArgs {
+    pub query: String,
+    /// Restrict to one project's docs.
+    pub project: Option<String>,
+    /// Restrict to a customer's docs, including its projects.
+    pub customer: Option<String>,
+    /// Default 10.
+    pub limit: Option<i64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct ReadDocArgs {
+    #[serde(flatten)]
+    pub scope: DocScopeArgs,
+    /// Doc path, e.g. "architecture/overview".
+    pub path: String,
+    /// A past version. Default current.
+    pub version: Option<i64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct WriteDocArgs {
+    #[serde(flatten)]
+    pub scope: DocScopeArgs,
+    /// Lowercase '/'-separated path, e.g. "runbooks/deploy".
+    pub path: String,
+    pub title: String,
+    /// Full markdown body. Replaces the previous version.
+    pub body: String,
+    /// One line describing the change.
+    #[serde(default)]
+    pub message: String,
+    /// Version you read before editing (0 for a new doc). The write fails if
+    /// the doc changed since. Always set this when updating.
+    pub base_version: Option<i64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct ActivityArgs {
+    pub project: Option<String>,
+    pub customer: Option<String>,
+    /// Default 50.
+    pub limit: Option<i64>,
+}
+
+#[tool_router]
+impl Mcp {
+    #[tool(description = "Show the calling actor and the customers it can see.")]
+    async fn whoami(&self, Extension(parts): Extension<Parts>) -> Out<WhoAmI> {
+        let a = actor(&parts)?;
+        let customers = self
+            .svc
+            .list_customers(&a)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(Json(WhoAmI {
+            actor: a,
+            customers,
+        }))
+    }
+
+    #[tool(
+        description = "List projects you can see, with open task counts. Active projects only unless include_inactive."
+    )]
+    async fn list_projects(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<ListProjectsArgs>,
+    ) -> Out<List<Project>> {
+        let a = actor(&parts)?;
+        list(
+            self.svc
+                .list_projects(&a, p.customer.as_deref(), p.include_inactive)
+                .await,
+        )
+    }
+
+    #[tool(
+        description = "Orientation for a project in one call: summary, task counts by state, open tasks, the last 20 events and the doc index. Call this before working on a project."
+    )]
+    async fn project_brief(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<ProjectArg>,
+    ) -> Out<ProjectBrief> {
+        let a = actor(&parts)?;
+        out(self.svc.project_brief(&a, &p.project).await)
+    }
+
+    #[tool(description = "Create a customer (admins only).")]
+    async fn create_customer(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<CreateCustomerArgs>,
+    ) -> Out<Customer> {
+        let a = actor(&parts)?;
+        out(self.svc.create_customer(Some(&a), &p.slug, &p.name).await)
+    }
+
+    #[tool(description = "Create a project under a customer.")]
+    async fn create_project(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<CreateProjectArgs>,
+    ) -> Out<Project> {
+        let a = actor(&parts)?;
+        out(self
+            .svc
+            .create_project(&a, &p.customer, &p.key, &p.name, &p.summary)
+            .await)
+    }
+
+    #[tool(description = "Change a project's name, summary or status.")]
+    async fn update_project(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<UpdateProjectArgs>,
+    ) -> Out<Project> {
+        let a = actor(&parts)?;
+        out(self
+            .svc
+            .update_project(
+                &a,
+                &p.project,
+                p.name.as_deref(),
+                p.summary.as_deref(),
+                p.status,
+            )
+            .await)
+    }
+
+    #[tool(
+        description = "Find tasks by text, project, customer, state or assignment. Results are ordered in_progress, review, blocked, ready, backlog, then by priority."
+    )]
+    async fn search_tasks(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<SearchTasksArgs>,
+    ) -> Out<List<Task>> {
+        let a = actor(&parts)?;
+        let f = TaskFilter {
+            query: p.query,
+            customer: p.customer,
+            project: p.project,
+            states: p.states,
+            open_only: p.open_only.unwrap_or(true),
+            mine: p.mine,
+            limit: p.limit,
+        };
+        list(self.svc.search_tasks(&a, &f).await)
+    }
+
+    #[tool(
+        description = "Get a task and its full history (claims, progress notes, state changes, completion summary)."
+    )]
+    async fn get_task(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<TaskRef>,
+    ) -> Out<TaskDetail> {
+        let a = actor(&parts)?;
+        out(self.svc.get_task(&a, &p.task).await)
+    }
+
+    #[tool(
+        description = "Create a task. Write the body so someone with no context can start, and give acceptance criteria."
+    )]
+    async fn create_task(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<CreateTaskArgs>,
+    ) -> Out<Task> {
+        let a = actor(&parts)?;
+        out(self
+            .svc
+            .create_task(
+                &a,
+                NewTask {
+                    project: p.project,
+                    title: p.title,
+                    body: p.body,
+                    acceptance: p.acceptance,
+                    priority: p.priority,
+                    state: p.state,
+                },
+            )
+            .await)
+    }
+
+    #[tool(
+        description = "Edit a task's fields, state or assignee. Fails if another actor holds the lease unless force is set."
+    )]
+    async fn update_task(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<UpdateTaskArgs>,
+    ) -> Out<Task> {
+        let a = actor(&parts)?;
+        let patch = TaskPatch {
+            title: p.title,
+            body: p.body,
+            acceptance: p.acceptance,
+            priority: p.priority,
+            state: p.state,
+            assignee: p.assignee,
+            force: p.force,
+        };
+        out(self.svc.update_task(&a, &p.task, patch).await)
+    }
+
+    #[tool(
+        description = "Take the lease on a task before working on it. Moves backlog/ready to in_progress and assigns it to you. Fails if someone else holds a live lease. Calling it again on your own lease renews it."
+    )]
+    async fn claim_task(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<ClaimArgs>,
+    ) -> Out<Task> {
+        let a = actor(&parts)?;
+        out(self.svc.claim_task(&a, &p.task, p.lease_minutes).await)
+    }
+
+    #[tool(
+        description = "Add a progress note to a task. If you hold the lease, it is extended to at least 30 minutes from now."
+    )]
+    async fn log_progress(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<ProgressArgs>,
+    ) -> Out<Task> {
+        let a = actor(&parts)?;
+        out(self.svc.log_progress(&a, &p.task, &p.note).await)
+    }
+
+    #[tool(
+        description = "Stop working on a task without finishing it. Clears your lease and moves it to state (default ready). Leave a note for whoever picks it up."
+    )]
+    async fn release_task(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<ReleaseArgs>,
+    ) -> Out<Task> {
+        let a = actor(&parts)?;
+        out(self
+            .svc
+            .release_task(&a, &p.task, p.state, p.note.as_deref(), p.force)
+            .await)
+    }
+
+    #[tool(
+        description = "Finish a task: move it to done (or review), clear the lease and record a summary of what was done."
+    )]
+    async fn complete_task(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<CompleteArgs>,
+    ) -> Out<Task> {
+        let a = actor(&parts)?;
+        out(self
+            .svc
+            .complete_task(&a, &p.task, &p.summary, p.state)
+            .await)
+    }
+
+    #[tool(
+        description = "Full-text search over knowledge docs. Returns matching docs with an excerpt; use read_doc for the full text."
+    )]
+    async fn search_knowledge(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<SearchKnowledgeArgs>,
+    ) -> Out<List<DocHit>> {
+        let a = actor(&parts)?;
+        let scope = DocScope {
+            customer: p.customer,
+            project: p.project,
+        };
+        list(
+            self.svc
+                .search_knowledge(&a, &p.query, &scope, p.limit.unwrap_or(10))
+                .await,
+        )
+    }
+
+    #[tool(
+        description = "List docs for a project or customer. With neither set, lists every doc you can see."
+    )]
+    async fn list_docs(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<DocScopeArgs>,
+    ) -> Out<List<DocSummary>> {
+        let a = actor(&parts)?;
+        list(self.svc.list_docs(&a, &p.into()).await)
+    }
+
+    #[tool(
+        description = "Read a doc. Note the version; pass it as base_version if you then write_doc."
+    )]
+    async fn read_doc(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<ReadDocArgs>,
+    ) -> Out<Doc> {
+        let a = actor(&parts)?;
+        out(self
+            .svc
+            .read_doc(&a, &p.scope.into(), &p.path, p.version)
+            .await)
+    }
+
+    #[tool(
+        description = "Create or replace a doc. Each write is a new version. Set base_version to the version you read (0 for a new doc) so concurrent edits are detected."
+    )]
+    async fn write_doc(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<WriteDocArgs>,
+    ) -> Out<DocSummary> {
+        let a = actor(&parts)?;
+        out(self
+            .svc
+            .write_doc(
+                &a,
+                &p.scope.into(),
+                &p.path,
+                &p.title,
+                &p.body,
+                &p.message,
+                p.base_version,
+            )
+            .await)
+    }
+
+    #[tool(description = "Recent events, newest first, optionally for one project or customer.")]
+    async fn recent_activity(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<ActivityArgs>,
+    ) -> Out<List<Event>> {
+        let a = actor(&parts)?;
+        list(
+            self.svc
+                .recent_activity(
+                    &a,
+                    p.customer.as_deref(),
+                    p.project.as_deref(),
+                    p.limit.unwrap_or(50),
+                )
+                .await,
+        )
+    }
+}
+
+#[tool_handler(router = self.tool_router)]
+impl ServerHandler for Mcp {
+    fn get_info(&self) -> rmcp::model::ServerConfig {
+        rmcp::model::ServerConfig::new(
+            rmcp::model::ServerCapabilities::builder()
+                .enable_tools()
+                .build(),
+        )
+        .with_server_info(rmcp::model::Implementation::new(
+            "autobahn",
+            env!("CARGO_PKG_VERSION"),
+        ))
+        .with_instructions(INSTRUCTIONS.to_string())
+    }
+}

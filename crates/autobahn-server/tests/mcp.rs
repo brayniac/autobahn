@@ -1,0 +1,168 @@
+//! End to end: real HTTP server, real MCP client, bearer-token auth.
+
+use rmcp::ServiceExt;
+use rmcp::model::{CallToolRequestParams, CallToolResult, ClientConfig};
+use rmcp::service::RunningService;
+use rmcp::transport::StreamableHttpClientTransport;
+use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use serde_json::{Value, json};
+
+use autobahn_server::api;
+use autobahn_server::service::Service;
+
+async fn serve() -> (Service, String) {
+    let svc = Service::open("sqlite::memory:").await.unwrap();
+    let app = api::router(
+        svc.clone(),
+        api::Config {
+            allowed_hosts: vec![],
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (svc, format!("http://{addr}"))
+}
+
+async fn connect(base: &str, token: &str) -> RunningService<rmcp::RoleClient, ClientConfig> {
+    let cfg =
+        StreamableHttpClientTransportConfig::with_uri(format!("{base}/mcp")).auth_header(token);
+    ClientConfig::default()
+        .serve(StreamableHttpClientTransport::from_config(cfg))
+        .await
+        .unwrap()
+}
+
+async fn call(
+    c: &RunningService<rmcp::RoleClient, ClientConfig>,
+    tool: &'static str,
+    args: Value,
+) -> CallToolResult {
+    let params = CallToolRequestParams::new(tool).with_arguments(args.as_object().unwrap().clone());
+    c.call_tool(params).await.unwrap()
+}
+
+fn text(r: &CallToolResult) -> String {
+    serde_json::to_string(&r.content).unwrap()
+}
+
+#[tokio::test]
+async fn mcp_requires_a_token() {
+    let (_svc, base) = serve().await;
+    let http = reqwest::Client::new();
+    let r = http
+        .post(format!("{base}/mcp"))
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
+    let r = http
+        .post(format!("{base}/mcp"))
+        .header("authorization", "Bearer ab_nope")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
+    let r = http.get(format!("{base}/healthz")).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+}
+
+#[tokio::test]
+async fn agents_coordinate_through_leases() {
+    let (svc, base) = serve().await;
+    svc.create_user("alice", "Alice", false).await.unwrap();
+    svc.create_user("bob", "Bob", false).await.unwrap();
+    svc.create_customer(None, "acme", "Acme").await.unwrap();
+    svc.add_member("acme", "alice").await.unwrap();
+    svc.add_member("acme", "bob").await.unwrap();
+    let (_, alice_tok) = svc
+        .create_token("alice", Some("claude-code"), "")
+        .await
+        .unwrap();
+    let (_, bob_tok) = svc
+        .create_token("bob", Some("claude-code"), "")
+        .await
+        .unwrap();
+
+    let alice = connect(&base, &alice_tok).await;
+    let bob = connect(&base, &bob_tok).await;
+
+    let info = alice.peer_info().unwrap();
+    assert!(
+        info.instructions
+            .as_deref()
+            .unwrap_or("")
+            .contains("claim_task")
+    );
+    assert_eq!(info.server_info.as_ref().unwrap().name, "autobahn");
+    let tools: Vec<String> = alice
+        .list_all_tools()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|t| t.name.to_string())
+        .collect();
+    for t in [
+        "project_brief",
+        "claim_task",
+        "write_doc",
+        "search_knowledge",
+    ] {
+        assert!(tools.contains(&t.to_string()), "missing {t}: {tools:?}");
+    }
+
+    let who = call(&alice, "whoami", json!({})).await;
+    assert_eq!(
+        who.structured_content.as_ref().unwrap()["actor"]["display"],
+        "alice/claude-code"
+    );
+
+    call(
+        &alice,
+        "create_project",
+        json!({ "customer": "acme", "key": "WEB", "name": "Website" }),
+    )
+    .await;
+    let t = call(
+        &alice,
+        "create_task",
+        json!({ "project": "WEB", "title": "Add login", "state": "ready" }),
+    )
+    .await;
+    assert_eq!(t.structured_content.as_ref().unwrap()["ref"], "WEB-1");
+
+    let claimed = call(&alice, "claim_task", json!({ "task": "WEB-1" })).await;
+    assert_ne!(claimed.is_error, Some(true), "{}", text(&claimed));
+
+    // Bob's agent is refused, and the refusal says why.
+    let refused = call(&bob, "claim_task", json!({ "task": "WEB-1" })).await;
+    assert_eq!(refused.is_error, Some(true));
+    assert!(
+        text(&refused).contains("leased by alice/claude-code"),
+        "{}",
+        text(&refused)
+    );
+
+    call(
+        &alice,
+        "complete_task",
+        json!({ "task": "WEB-1", "summary": "Shipped in PR 4" }),
+    )
+    .await;
+    let brief = call(&bob, "project_brief", json!({ "project": "WEB" })).await;
+    let b = brief.structured_content.unwrap();
+    assert_eq!(b["counts"]["done"], 1);
+    assert_eq!(b["recent_events"][0]["kind"], "task_completed");
+    assert_eq!(b["recent_events"][0]["actor"], "alice/claude-code");
+
+    // Bad input comes back as a tool error, not a protocol error.
+    let bad = call(
+        &bob,
+        "write_doc",
+        json!({ "project": "WEB", "path": "../x", "title": "t", "body": "b" }),
+    )
+    .await;
+    assert_eq!(bad.is_error, Some(true));
+}
