@@ -1,0 +1,14 @@
+{
+  "name": "autobahn",
+  "description": "Skills for working with autobahn, served from the autobahn repository.",
+  "owner": {
+    "name": "Brian Martin"
+  },
+  "plugins": [
+    {
+      "name": "autobahn-skills",
+      "source": "./plugins/autobahn-skills",
+      "description": "How agents work on autobahn tasks: pick up, checkpoint, write handoffs, delegate to headless workers, and review their results."
+    }
+  ]
+}

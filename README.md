@@ -14,6 +14,7 @@ handoffs and the MCP tool list.
 | `crates/autobahn-server` | Shared team server: MCP, JSON API, storage, lease sweeper. Binary `autobahn-server`. |
 | `crates/autobahn-client` | Local stdio MCP for one agent on one machine: git checkpoint and pickup coupled with the server, and dispatch of headless workers under a billing policy. Binary `autobahn-client`. |
 | `crates/autobahn-types` | Types both sides serialize. |
+| `plugins/autobahn-skills` | The `autobahn` agent skill, packaged for Claude Code, pi and Codex. |
 
 ## Quickstart
 
@@ -84,6 +85,29 @@ allowlist. Variables that can switch a CLI to API billing (`*_API_KEY`,
 subscription- and locally-billed workers. That covers the environment
 only: an agent's own config files, such as a repository's
 `.claude/settings.json`, can still select API billing. See the design doc.
+
+### The autobahn skill
+
+`plugins/autobahn-skills` holds the `autobahn` skill: the procedure agents
+follow to pick up, checkpoint, hand off, delegate and review. The servers'
+own instructions and tool descriptions are the fallback for an agent
+without it. Install it in each agent (paths are relative to a checkout of
+this repository):
+
+```sh
+# Claude Code
+claude plugin marketplace add ./
+claude plugin install autobahn-skills@autobahn
+
+# pi (the root package.json points pi at the skills directory)
+pi install ./
+
+# Codex
+ln -s "$PWD/plugins/autobahn-skills/skills/autobahn" ~/.codex/skills/autobahn
+```
+
+A test (`crates/autobahn-client/tests/skill.rs`) fails if the skill's tool
+table names a tool that neither server has, or leaves out a client tool.
 
 When serving on a hostname other than localhost, pass it with
 `--allowed-host autobahn.example.internal`; `/mcp` rejects requests whose

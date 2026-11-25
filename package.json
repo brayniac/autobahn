@@ -1,0 +1,9 @@
+{
+  "name": "autobahn-skills",
+  "private": true,
+  "description": "The autobahn-skills plugin as a pi package",
+  "keywords": ["pi-package"],
+  "pi": {
+    "skills": ["./plugins/autobahn-skills/skills"]
+  }
+}

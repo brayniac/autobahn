@@ -121,6 +121,18 @@ fn out<T>(r: anyhow::Result<T>) -> Result<Json<T>, String> {
     r.map(Json).map_err(|e| format!("{e:#}"))
 }
 
+impl Mcp {
+    /// The names of the tools this server exposes. Used by the test that
+    /// keeps the autobahn-skills plugin in step with the servers.
+    pub fn tool_names() -> Vec<String> {
+        Self::tool_router()
+            .list_all()
+            .into_iter()
+            .map(|t| t.name.to_string())
+            .collect()
+    }
+}
+
 #[tool_router]
 impl Mcp {
     #[tool(
