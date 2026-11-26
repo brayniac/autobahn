@@ -134,7 +134,10 @@ supply.
    acceptance criteria, the latest handoff, and the code; nothing else.
 3. The task must not be leased, including by you. If you picked it up,
    `checkpoint` with `release` first.
-4. `dispatch`, then `wait_job` until the job is no longer running. Jobs
+4. `dispatch`, then `wait_job` until the job is no longer running. Claude
+   Code moves a tool call that runs longer than 120 seconds to the
+   background and reports its result later; pass a `timeout_seconds`
+   under 120 and call `wait_job` again to keep waiting in the foreground. Jobs
    exist only inside this client process: if the client restarts, the job
    is gone, its worker is killed, and the task returns to `ready` when the
    lease expires.

@@ -155,10 +155,23 @@ impl Client {
                 )
                 .await
                 .map_err(recorded)?;
+            // release_task returns the task, not the handoff it recorded.
+            // Fetch the newest one, and return it only if it is this one.
+            let handoff = self
+                .tracker
+                .call::<Value>("list_handoffs", json!({ "task": a.task, "limit": 1 }))
+                .await
+                .ok()
+                .and_then(|v| serde_json::from_value::<Vec<Handoff>>(v["items"].clone()).ok())
+                .and_then(|v| v.into_iter().next())
+                .filter(|h| {
+                    h.code.as_ref().map(|c| &c.commit) == Some(&code.commit)
+                        && h.body == handoff.body
+                });
             Ok(CheckpointResult {
                 committed,
                 code,
-                handoff: None,
+                handoff,
                 task: Some(task),
             })
         } else {

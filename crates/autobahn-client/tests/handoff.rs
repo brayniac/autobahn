@@ -233,6 +233,10 @@ async fn handoff_across_users_agents_and_clones() {
         .unwrap();
     assert_eq!(rel.committed, None);
     assert_eq!(rel.task.as_ref().unwrap()["state"], "ready");
+    assert_eq!(
+        rel.handoff.unwrap().body,
+        "## Goal\nlogin\n## Left to do\nlogout button"
+    );
 
     // bob, on another clone with a different agent, picks it up.
     let p = s

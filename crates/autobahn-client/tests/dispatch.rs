@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use autobahn_client::config::{Billing, Config, WorkerConfig};
-use autobahn_client::dispatch::{Dispatcher, JobState};
+use autobahn_client::dispatch::{Dispatcher, HANDOFF_FILE, JobState};
 use autobahn_server::api;
 use autobahn_server::model::{Actor, TaskState};
 use autobahn_server::service::{NewTask, Service};
@@ -155,8 +155,8 @@ fn dispatcher(s: &Setup, workers: Vec<(&str, WorkerConfig)>) -> Arc<Dispatcher> 
 }
 
 const GOOD: &str = r#"
-env > "$(dirname "$AUTOBAHN_HANDOFF_PATH")/env.txt"
-printf '%s' "$1" > "$(dirname "$AUTOBAHN_HANDOFF_PATH")/prompt.txt"
+env > "$AUTOBAHN_JOB_DIR/env.txt"
+printf '%s' "$1" > "$AUTOBAHN_JOB_DIR/prompt.txt"
 echo feature > feature.txt
 git add feature.txt && git commit -q -m "add feature"
 echo notes > notes.txt
@@ -190,6 +190,8 @@ async fn worker_runs_and_hands_off_for_review() {
         files.contains("feature.txt") && files.contains("notes.txt"),
         "{files}"
     );
+    // The handoff file was read, then removed before the commit.
+    assert!(!files.contains(HANDOFF_FILE), "{files}");
 
     // The handoff is the worker's, and the task waits for review.
     let h = job.handoff.unwrap();
@@ -212,6 +214,7 @@ async fn worker_runs_and_hands_off_for_review() {
     let job_dir = job.log.parent().unwrap();
     let prompt = std::fs::read_to_string(job_dir.join("prompt.txt")).unwrap();
     assert!(prompt.contains("WEB-1: Add feature") && prompt.contains("Create feature.txt."));
+    assert!(prompt.contains(HANDOFF_FILE), "{prompt}");
     let env = std::fs::read_to_string(job_dir.join("env.txt")).unwrap();
     assert!(env.contains("PATH="));
     assert!(
@@ -373,7 +376,7 @@ async fn cancel_kills_the_workers_children() {
     let slow = script(
         &s,
         "spawner.sh",
-        "sleep 60 &\necho $! > \"$(dirname \"$AUTOBAHN_HANDOFF_PATH\")/child.pid\"\nwait",
+        "sleep 60 &\necho $! > \"$AUTOBAHN_JOB_DIR/child.pid\"\nwait",
     );
     let d = dispatcher(&s, vec![("pi-local", worker(&slow))]);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
@@ -494,4 +497,29 @@ async fn a_new_task_starts_from_the_remote_default_branch() {
         &["ls-tree", "--name-only", "refs/heads/task/web-1"],
     );
     assert!(!files.contains("other.txt"), "{files}");
+}
+
+/// A worker that commits its handoff file along with its work. The file is
+/// still read as the handoff, and the branch tip does not contain it.
+#[tokio::test]
+async fn a_committed_handoff_file_is_read_and_removed() {
+    let s = setup().await;
+    let sloppy = script(
+        &s,
+        "sloppy.sh",
+        "echo feature > feature.txt\n\
+         printf '## Goal\\nfeature\\n## Done\\nsloppy\\n' > \"$AUTOBAHN_HANDOFF_PATH\"\n\
+         git add -A && git commit -q -m everything",
+    );
+    let d = dispatcher(&s, vec![("pi-local", worker(&sloppy))]);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    assert!(job.handoff.unwrap().body.contains("sloppy"));
+    let files = git(
+        &s.remote,
+        &["ls-tree", "--name-only", "refs/heads/task/web-1"],
+    );
+    assert!(files.contains("feature.txt"), "{files}");
+    assert!(!files.contains(HANDOFF_FILE), "{files}");
 }

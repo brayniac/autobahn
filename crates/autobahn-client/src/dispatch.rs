@@ -60,6 +60,11 @@ const MAX_BODY: usize = 62 * 1024;
 /// Largest prompt passed as a command-line argument. Linux limits a single
 /// argument to 128 KiB; a longer prompt needs a stdin-mode command.
 const MAX_ARG_PROMPT: usize = 96 * 1024;
+/// Where the worker writes its handoff, relative to the worktree root. The
+/// supervisor reads it and deletes it before committing, so it never lands
+/// in the task's branch. A relative name, because a model given an absolute
+/// path outside its working directory has written it as a relative one.
+pub const HANDOFF_FILE: &str = ".autobahn-handoff.md";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -248,7 +253,7 @@ impl Dispatcher {
             )
             .await?;
         let worktree = job_dir.join("worktree");
-        let handoff_path = job_dir.join("HANDOFF.md");
+        let handoff_path = worktree.join(HANDOFF_FILE);
         let log = job_dir.join("worker.log");
 
         let started = self
@@ -420,6 +425,12 @@ impl Dispatcher {
         let wt = worktree.to_str().context("worktree path is not UTF-8")?;
         repo.git(&["worktree", "add", "--quiet", "-b", &branch, wt, &base])
             .await?;
+        if handoff_path.exists() {
+            bail!(
+                "{base} already has a file named {HANDOFF_FILE}; dispatch uses that name for the \
+                 worker's handoff and deletes it before committing"
+            );
+        }
         repo.git(&["config", &format!("branch.{branch}.remote"), &remote])
             .await?;
         repo.git(&[
@@ -451,6 +462,10 @@ impl Dispatcher {
             .env_clear()
             .envs(self.worker_env(w))
             .env("AUTOBAHN_HANDOFF_PATH", handoff_path)
+            .env(
+                "AUTOBAHN_JOB_DIR",
+                worktree.parent().context("worktree has no parent")?,
+            )
             .stdout(Stdio::from(log_file.try_clone()?))
             .stderr(Stdio::from(log_file))
             .stdin(if stdin_prompt {
@@ -532,7 +547,10 @@ impl Dispatcher {
             }
         };
 
-        let body = handoff_body(&handoff_path, &log, error.as_deref());
+        // Take the handoff out of the worktree before anything is committed.
+        let written = std::fs::read_to_string(&handoff_path).ok();
+        let _ = std::fs::remove_file(&handoff_path);
+        let body = handoff_body(written.as_deref(), &log, error.as_deref());
         let finished = finish(&worktree, &task, &tracker, &agent, body, error.is_none()).await;
         let mut cleaned_up = false;
         let (code, handoff) = match finished {
@@ -562,7 +580,7 @@ impl Dispatcher {
                         truncated(&msg, 2048),
                         worktree.display(),
                         self.machine.as_deref().unwrap_or("this machine"),
-                        handoff_body(&handoff_path, &log, None)
+                        handoff_body(written.as_deref(), &log, None)
                     )),
                     code: None,
                     agent: Some(agent.clone()),
@@ -684,9 +702,9 @@ async fn finish(
 
 /// The handoff the worker wrote, or the tail of its log if it wrote none.
 /// Capped at the server's limit.
-fn handoff_body(path: &Path, log: &Path, error: Option<&str>) -> String {
-    let mut body = match std::fs::read_to_string(path) {
-        Ok(s) if !s.trim().is_empty() => s,
+fn handoff_body(written: Option<&str>, log: &Path, error: Option<&str>) -> String {
+    let mut body = match written {
+        Some(s) if !s.trim().is_empty() => s.to_string(),
         _ => {
             let log = std::fs::read(log).unwrap_or_default();
             let tail = &log[log.len().saturating_sub(LOG_TAIL_BYTES)..];
@@ -870,9 +888,10 @@ pub fn render_prompt(
         "You are in a git worktree on branch {branch}. Commit your work with git as you go; \
          anything left uncommitted when you exit is committed for you. Do not push and do not \
          switch branches.\n\n\
-         When you finish or stop, write a handoff to {}: markdown with the sections Goal, Done, \
-         Decisions (and why), Ruled out, Left to do, Open questions, How to verify. Write it for \
-         a reader with none of your context.\n",
+         When you finish or stop, write a handoff to the file {HANDOFF_FILE} in the root of this \
+         worktree ({}): markdown with the sections Goal, Done, Decisions (and why), Ruled out, \
+         Left to do, Open questions, How to verify. Write it for a reader with none of your \
+         context. Do not commit it; it is read and removed when you exit.\n",
         handoff_path.display()
     ));
     p
