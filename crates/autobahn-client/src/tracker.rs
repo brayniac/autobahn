@@ -9,13 +9,19 @@ use rmcp::model::{CallToolRequestParams, CallToolResult, ClientConfig};
 use rmcp::service::RunningService;
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 use tokio::sync::Mutex;
 
 type Peer = RunningService<rmcp::RoleClient, ClientConfig>;
 
+/// Total time allowed for one HTTP API request, upload included. A job's
+/// completion waits on its attempt upload, so this bounds that wait.
+const POST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
 pub struct Tracker {
+    base: String,
     uri: String,
     token: String,
     peer: Mutex<Option<Peer>>,
@@ -25,8 +31,10 @@ impl Tracker {
     /// A tracker for `base` (e.g. `http://127.0.0.1:7400`) with a bearer
     /// token. Nothing is sent until the first call.
     pub fn new(base: &str, token: &str) -> Self {
+        let base = base.trim_end_matches('/').to_string();
         Self {
-            uri: format!("{}/mcp", base.trim_end_matches('/')),
+            uri: format!("{base}/mcp"),
+            base,
             token: token.to_string(),
             peer: Mutex::new(None),
         }
@@ -58,6 +66,34 @@ impl Tracker {
             }
         }
         unreachable!("the loop returns on its second attempt")
+    }
+
+    /// POST a JSON body to the server's HTTP API (`path` like
+    /// `/api/attempts`), for payloads too large for an MCP call.
+    pub async fn post<T: DeserializeOwned>(&self, path: &str, body: &impl Serialize) -> Result<T> {
+        let url = format!("{}{path}", self.base);
+        let client = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(POST_TIMEOUT)
+            .build()
+            .context("building the HTTP client")?;
+        let resp = client
+            .post(&url)
+            .bearer_auth(&self.token)
+            .json(body)
+            .send()
+            .await
+            .with_context(|| format!("POST {url}"))?;
+        let status = resp.status();
+        let text = resp.text().await.with_context(|| format!("POST {url}"))?;
+        if !status.is_success() {
+            let msg = serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|v| v["error"].as_str().map(String::from))
+                .unwrap_or(text);
+            return Err(anyhow!("POST {path}: {status}: {msg}"));
+        }
+        serde_json::from_str(&text).with_context(|| format!("unexpected POST {path} result shape"))
     }
 
     /// Call a server tool and deserialize its structured result. A tool

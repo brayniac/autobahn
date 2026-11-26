@@ -6,9 +6,13 @@ mod docs;
 mod handoffs;
 mod projects;
 mod tasks;
+mod training;
 
 pub use docs::DocScope;
 pub use tasks::{NewTask, TaskFilter, TaskPatch};
+pub use training::{
+    MAX_DIFF_BYTES, MAX_PROMPT_BYTES, MAX_TRAJECTORY_BYTES, TrainingAttempt, unsupported,
+};
 
 use std::str::FromStr;
 use std::time::Duration;

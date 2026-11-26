@@ -10,7 +10,8 @@
 //! model = "qwen3-coder"
 //! billing = "local"
 //! headless = true
-//! command = ["pi", "-p", "--model", "{model}", "{prompt}"]
+//! command = ["pi", "-p", "--no-skills", "--no-extensions", "--no-mcp", "--no-prompt-templates", "--no-context-files", "--session-dir", "{trajectory_dir}", "--model", "{model}", "{prompt}"]
+//! trajectory_format = "pi-session-jsonl"
 //! token_env = "AUTOBAHN_TOKEN_PI_LOCAL"
 //! notes = "Small edits and test scaffolding. Weak at multi-file refactors."
 //! ```
@@ -110,6 +111,10 @@ pub struct WorkerConfig {
     pub timeout_minutes: Option<u64>,
     /// What this worker is good and bad at, shown to the dispatching session.
     pub notes: Option<String>,
+    /// Format of the session record the agent writes to `{trajectory_dir}`,
+    /// uploaded with each attempt: "pi-session-jsonl" for pi run with
+    /// `--session-dir {trajectory_dir}`.
+    pub trajectory_format: Option<String>,
 }
 
 impl Config {
@@ -225,6 +230,7 @@ mod tests {
             env: vec![],
             timeout_minutes: None,
             notes: None,
+            trajectory_format: None,
         }
     }
 

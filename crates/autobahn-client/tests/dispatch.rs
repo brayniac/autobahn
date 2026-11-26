@@ -132,6 +132,7 @@ fn worker(script: &Path) -> WorkerConfig {
         env: vec![],
         timeout_minutes: Some(1),
         notes: Some("test worker".into()),
+        trajectory_format: None,
     }
 }
 
@@ -522,4 +523,220 @@ async fn a_committed_handoff_file_is_read_and_removed() {
     );
     assert!(files.contains("feature.txt"), "{files}");
     assert!(!files.contains(HANDOFF_FILE), "{files}");
+}
+
+/// A worker that writes a pi-style session to {trajectory_dir}. The job
+/// records an attempt with its prompt, trajectory and diff (the customer is
+/// opted in), and a review of it makes it exportable.
+#[tokio::test]
+async fn attempt_is_recorded_and_exported() {
+    let s = setup().await;
+    s.svc.set_training_opt_in("acme", true).await.unwrap();
+    let session = r#"{"type":"message","id":"1","parentId":null,"message":{"role":"user","content":"go"}}
+{"type":"message","id":"2","parentId":"1","message":{"role":"assistant","content":[{"type":"text","text":"done"}]}}"#;
+    let body = format!(
+        "printf '{{\"type\":\"session\",\"cwd\":\"%s\",\"real\":\"%s\",\"job\":\"%s\",\"jobreal\":\"%s\"}}\\n' \"$PWD\" \"$(pwd -P)\" \"$AUTOBAHN_JOB_DIR\" \"$(cd \"$AUTOBAHN_JOB_DIR\" && pwd -P)\" > \"$2/session.jsonl\"\n\
+         echo 'secret outside the job' > \"$AUTOBAHN_JOB_DIR/../secret.txt\"\n\
+         ln -s \"$AUTOBAHN_JOB_DIR/../secret.txt\" \"$2/link.jsonl\"\n\
+         printf '%s\\n' '{session}' >> \"$2/session.jsonl\"\n\
+         echo feature > feature.txt\n\
+         printf '## Done\\nadded feature.txt\\n' > \"$AUTOBAHN_HANDOFF_PATH\""
+    );
+    let traj = script(&s, "traj.sh", &body);
+    let mut w = worker(&traj);
+    w.command.push("{trajectory_dir}".into());
+    w.trajectory_format = Some(autobahn_server::dataset::PI_SESSION.into());
+    let d = dispatcher(&s, vec![("pi-local", w)]);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    assert!(job.warnings.is_empty(), "{:?}", job.warnings);
+    let id = job.attempt.clone().expect("attempt recorded");
+    assert_eq!(job.base_commit, git(&s.repo, &["rev-parse", "main"]));
+
+    let attempts = s.svc.list_attempts(&s.admin, "WEB-1").await.unwrap();
+    assert_eq!(attempts.len(), 1);
+    let a = &attempts[0];
+    assert_eq!(a.id, id);
+    assert!(a.content_stored);
+    assert_eq!(a.recorded_by, "alice/pi-local");
+    assert_eq!(a.worker.as_deref(), Some("pi-local"));
+    assert_eq!(a.handoff_id, job.handoff.as_ref().map(|h| h.id.clone()));
+    assert_eq!(
+        a.code.as_ref().map(|c| &c.commit),
+        job.code.as_ref().map(|c| &c.commit)
+    );
+
+    s.svc
+        .review_attempt(
+            &s.admin,
+            "WEB-1",
+            &id,
+            &autobahn_server::model::NewReview {
+                verdict: autobahn_server::model::Verdict::Accept,
+                findings: vec![],
+                claims: vec![autobahn_server::model::ClaimCheck {
+                    claim: "added feature.txt".into(),
+                    supported: true,
+                    evidence: Some("feature.txt in the diff".into()),
+                }],
+                corrected_handoff: None,
+                corrected_by: None,
+                agent: Some(autobahn_server::model::AgentInfo {
+                    agent: "claude-code".into(),
+                    model: Some("claude-opus-5-5".into()),
+                    ..Default::default()
+                }),
+            },
+        )
+        .await
+        .unwrap();
+    let out = s.tmp.path().join("dataset");
+    let opts = autobahn_server::dataset::Options {
+        exclude_models: vec![],
+        check_prompts: true,
+    };
+    let c = autobahn_server::dataset::export(&s.svc, &out, &opts)
+        .await
+        .unwrap();
+    assert_eq!(c.sft, 1, "{:?}", c.skipped);
+    let line = std::fs::read_to_string(out.join("sft.jsonl")).unwrap();
+    let rec: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+    assert_eq!(rec["messages"][1]["content"], "done");
+    assert_eq!(rec["model"], "qwen3-coder");
+
+    // The prompt and the diff went up with the trajectory. The prompt names
+    // no job path, so attempts at the same task state share it.
+    let stored = s.svc.training_attempts().await.unwrap();
+    let t = &stored[0];
+    assert!(t.prompt.contains("WEB-1: Add feature"), "{}", t.prompt);
+    assert!(
+        !t.prompt.contains(&job.id) && !t.prompt.contains("/jobs/"),
+        "{}",
+        t.prompt
+    );
+    // The task was created by root, a person.
+    assert_eq!(t.prompt_sources.len(), 1);
+    assert_eq!(t.prompt_sources[0].author, "root");
+    let diff = t.diff.as_deref().unwrap();
+    assert!(
+        diff.contains("+++ b/feature.txt") && diff.contains("+feature"),
+        "{diff}"
+    );
+    assert!(
+        !diff.contains(autobahn_client::dispatch::HANDOFF_FILE),
+        "{diff}"
+    );
+    assert_eq!(t.handoff.as_deref(), Some("## Done\nadded feature.txt\n"));
+    // Both spellings of the worktree's path are replaced.
+    let traj = t.trajectory.as_deref().unwrap();
+    let wt = job.worktree.to_str().unwrap();
+    let real = std::fs::canonicalize(s.tmp.path()).unwrap();
+    assert!(!traj.contains(wt), "{traj}");
+    assert!(!traj.contains(real.to_str().unwrap()), "{traj}");
+    assert!(
+        traj.contains(r#""cwd":"/workspace","real":"/workspace","job":"/job","jobreal":"/job""#),
+        "{traj}"
+    );
+    // A symlink in the trajectory directory is not followed.
+    assert!(!traj.contains("secret outside the job"), "{traj}");
+}
+
+/// Without opt-in the attempt is still recorded, without its content.
+#[tokio::test]
+async fn attempt_without_opt_in_keeps_no_content() {
+    let s = setup().await;
+    let good = script(&s, "good.sh", GOOD);
+    let d = dispatcher(&s, vec![("pi-local", worker(&good))]);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    assert!(job.attempt.is_some(), "{:?}", job.warnings);
+    let a = &s.svc.list_attempts(&s.admin, "WEB-1").await.unwrap()[0];
+    assert!(!a.content_stored);
+}
+
+/// A handoff the supervisor wrote (no handoff from the worker, or a failed
+/// job) is recorded on the task but not attributed to the model in the
+/// attempt.
+#[tokio::test]
+async fn supervisor_written_handoffs_are_not_the_attempts() {
+    let s = setup().await;
+    let silent = script(
+        &s,
+        "silent.sh",
+        "echo feature > feature.txt\necho 'all done'",
+    );
+    let d = dispatcher(&s, vec![("pi-local", worker(&silent))]);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    let h = job.handoff.as_ref().expect("fallback handoff recorded");
+    assert!(h.body.contains("wrote no handoff"), "{}", h.body);
+    let a = &s.svc.list_attempts(&s.admin, "WEB-1").await.unwrap()[0];
+    assert_eq!(a.handoff_id, None);
+
+    let s = setup().await;
+    let bad = script(
+        &s,
+        "bad.sh",
+        "printf '## Done\\nnothing\\n' > \"$AUTOBAHN_HANDOFF_PATH\"\nexit 3",
+    );
+    let d = dispatcher(&s, vec![("pi-local", worker(&bad))]);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Failed);
+    let h = job.handoff.as_ref().expect("handoff recorded");
+    assert!(h.body.contains("did not finish cleanly"), "{}", h.body);
+    let a = &s.svc.list_attempts(&s.admin, "WEB-1").await.unwrap()[0];
+    assert_eq!(a.handoff_id, None);
+}
+
+/// When the worker's output cannot be committed, its untracked files are
+/// in the attempt's diff, and the worktree kept for inspection still shows
+/// them as untracked.
+#[tokio::test]
+async fn the_diff_of_uncommitted_work_leaves_the_index_alone() {
+    let s = setup().await;
+    s.svc.set_training_opt_in("acme", true).await.unwrap();
+    let body = "echo wip > untracked.txt\n\
+                mkdir -p \"$AUTOBAHN_JOB_DIR/hooks\"\n\
+                printf '#!/bin/sh\\nexit 1\\n' > \"$AUTOBAHN_JOB_DIR/hooks/pre-commit\"\n\
+                chmod +x \"$AUTOBAHN_JOB_DIR/hooks/pre-commit\"\n\
+                git config core.hooksPath \"$AUTOBAHN_JOB_DIR/hooks\"";
+    let hook = script(&s, "hook.sh", body);
+    let d = dispatcher(&s, vec![("pi-local", worker(&hook))]);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Failed);
+    assert!(job.code.is_none(), "{:?}", job.code);
+    let status = git(&job.worktree, &["status", "--porcelain"]);
+    assert!(status.contains("?? untracked.txt"), "{status}");
+    let stored = s.svc.training_attempts().await.unwrap();
+    let diff = stored[0].diff.as_deref().unwrap();
+    assert!(diff.contains("+++ b/untracked.txt"), "{diff}");
+}
+
+/// A trajectory that cannot be uploaded whole is left out with a warning.
+#[tokio::test]
+async fn an_unreadable_trajectory_is_a_warning() {
+    let s = setup().await;
+    s.svc.set_training_opt_in("acme", true).await.unwrap();
+    let body = "printf '\\377\\376' > \"$2/session.jsonl\"\n\
+                printf '## Done\\nx\\n' > \"$AUTOBAHN_HANDOFF_PATH\"";
+    let bin = script(&s, "bin.sh", body);
+    let mut w = worker(&bin);
+    w.command.push("{trajectory_dir}".into());
+    let d = dispatcher(&s, vec![("pi-local", w)]);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    assert!(job.attempt.is_some());
+    assert!(
+        job.warnings
+            .iter()
+            .any(|w| w.contains("trajectory was left out")),
+        "{:?}",
+        job.warnings
+    );
 }

@@ -36,6 +36,8 @@ recorded for a commit that was not pushed.
 | `search_tasks` | autobahn | find a task |
 | `get_task` | autobahn | a task, its latest handoff and its history |
 | `list_handoffs` | autobahn | earlier handoffs, newest first |
+| `list_attempts` | autobahn | a task's worker runs and their reviews |
+| `review_attempt` | autobahn | record your verdict on a worker's run, claim by claim |
 | `log_progress` | autobahn | a note on the task; extends your lease |
 | `complete_task` | autobahn | finish a task |
 | `create_task` | autobahn | add a task |
@@ -157,6 +159,22 @@ Do not complete a task on the worker's word.
    Check every Done item in the worker's handoff against the diff; small
    models in particular claim work they did not do.
 3. Run the commands under How to verify, and the acceptance criteria.
-4. If it passes, `complete_task` with a summary that says what you checked.
+4. Record the review with `review_attempt`, before step 5. It is the
+   label that decides whether the run becomes training data, so be exact:
+   - `verdict`: `accept` if the work meets the acceptance criteria, else
+     `reject` with one `findings` entry per problem.
+   - `claims`: every Done and Decisions claim in the worker's handoff, one
+     entry each, `supported` true or false, and `evidence` (a file and
+     line, or a command and its output). Accepted code with a false claim
+     is still `accept`, with that claim marked unsupported.
+   - `corrected_handoff`, when any claim is unsupported: the worker's
+     handoff with every false claim removed or fixed, otherwise unchanged.
+     If another model wrote it, set `corrected_by` to that model.
+   - `agent`: your agent and model. The model is required: exports use it
+     to leave out a model's claim checks and corrections.
+   - `attempt`: the job's `attempt` id, from `wait_job` or `job_status`.
+     If the job has none (its upload failed, with a warning saying so), the
+     run cannot be reviewed; do not review another attempt in its place.
+5. If it passes, `complete_task` with a summary that says what you checked.
    If not, `checkpoint` with `release` and a handoff whose Left to do lists
    each finding, then dispatch again or leave it for someone else.

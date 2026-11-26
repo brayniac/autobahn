@@ -1,0 +1,693 @@
+use autobahn_server::dataset::{self, Options};
+use autobahn_server::error::Error;
+use autobahn_server::model::{
+    Actor, AgentInfo, AttemptOutcome, ClaimCheck, NewAttempt, NewHandoff, NewReview, TaskState,
+    TextSource, Verdict,
+};
+use autobahn_server::service::{NewTask, Service, TaskPatch};
+use serde_json::Value;
+
+struct World {
+    svc: Service,
+    /// A person; creates the tasks.
+    alice: Actor,
+    /// The worker's actor (alice's pi agent).
+    worker: Actor,
+    /// alice's interactive agent, the reviewer.
+    reviewer: Actor,
+    /// Member of another customer only.
+    carol: Actor,
+}
+
+async fn world() -> World {
+    let svc = Service::open("sqlite::memory:").await.unwrap();
+    let alice = svc.create_user("alice", "Alice", false).await.unwrap();
+    let (worker, _) = svc.create_token("alice", Some("pi"), "").await.unwrap();
+    let (reviewer, _) = svc
+        .create_token("alice", Some("claude-code"), "")
+        .await
+        .unwrap();
+    let carol = svc.create_user("carol", "Carol", false).await.unwrap();
+    svc.create_customer(None, "acme", "Acme").await.unwrap();
+    svc.create_customer(None, "globex", "Globex").await.unwrap();
+    svc.add_member("acme", "alice").await.unwrap();
+    svc.add_member("globex", "carol").await.unwrap();
+    svc.create_project(&alice, "acme", "WEB", "Website", "", None)
+        .await
+        .unwrap();
+    World {
+        svc,
+        alice,
+        worker,
+        reviewer,
+        carol,
+    }
+}
+
+async fn task(w: &World, title: &str) -> String {
+    w.svc
+        .create_task(
+            &w.alice,
+            NewTask {
+                project: "WEB".into(),
+                title: title.into(),
+                state: Some(TaskState::Ready),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .reference
+}
+
+/// A minimal pi session: system, user, one assistant turn.
+fn session(answer: &str) -> String {
+    [
+        r#"{"type":"session","version":3,"id":"s"}"#.to_string(),
+        r#"{"type":"message","id":"1","parentId":null,"message":{"role":"system","content":"You are pi."}}"#.to_string(),
+        r#"{"type":"message","id":"2","parentId":"1","message":{"role":"user","content":[{"type":"text","text":"Do the task."}]}}"#.to_string(),
+        format!(
+            r#"{{"type":"message","id":"3","parentId":"2","message":{{"role":"assistant","content":[{{"type":"text","text":"{answer}"}}]}}}}"#
+        ),
+    ]
+    .join("\n")
+}
+
+/// Claim, write a handoff and release as the worker, then record an
+/// attempt pointing at that handoff.
+async fn attempt(w: &World, reference: &str, prompt: &str, answer: &str, handoff: &str) -> String {
+    attempt_with(w, reference, prompt, answer, handoff, |_| {}).await
+}
+
+/// `attempt`, with `edit` applied to the attempt before it is recorded.
+async fn attempt_with(
+    w: &World,
+    reference: &str,
+    prompt: &str,
+    answer: &str,
+    handoff: &str,
+    edit: impl FnOnce(&mut NewAttempt),
+) -> String {
+    w.svc
+        .claim_task(&w.worker, reference, None, None)
+        .await
+        .unwrap();
+    let h = w
+        .svc
+        .write_handoff(
+            &w.worker,
+            reference,
+            &NewHandoff {
+                body: handoff.into(),
+                code: None,
+                agent: None,
+            },
+        )
+        .await
+        .unwrap();
+    w.svc
+        .release_task(&w.worker, reference, None, None, None, false)
+        .await
+        .unwrap();
+    let mut a = NewAttempt {
+        task: reference.into(),
+        agent: AgentInfo {
+            agent: "pi".into(),
+            model: Some("Qwen3.5-9B".into()),
+            ..Default::default()
+        },
+        worker: Some("pi-local".into()),
+        outcome: AttemptOutcome::Succeeded,
+        error: None,
+        base_commit: "93d4dfc".into(),
+        code: None,
+        handoff_id: Some(h.id),
+        duration_ms: Some(1000),
+        prompt: prompt.into(),
+        prompt_sources: vec![TextSource {
+            author: "alice".into(),
+            model: None,
+        }],
+        trajectory: Some(session(answer)),
+        trajectory_format: Some(dataset::PI_SESSION.into()),
+        diff: Some("+def f(): pass".into()),
+    };
+    edit(&mut a);
+    w.svc.record_attempt(&w.worker, &a).await.unwrap().id
+}
+
+fn reviewer_agent() -> Option<AgentInfo> {
+    Some(AgentInfo {
+        agent: "claude-code".into(),
+        model: Some("claude-opus-5-5".into()),
+        ..Default::default()
+    })
+}
+
+fn accept() -> NewReview {
+    NewReview {
+        verdict: Verdict::Accept,
+        findings: vec![],
+        claims: vec![ClaimCheck {
+            claim: "Added f".into(),
+            supported: true,
+            evidence: Some("text_utils.py:1".into()),
+        }],
+        corrected_handoff: None,
+        corrected_by: None,
+        agent: reviewer_agent(),
+    }
+}
+
+fn reject(finding: &str) -> NewReview {
+    NewReview {
+        verdict: Verdict::Reject,
+        findings: vec![finding.into()],
+        claims: vec![],
+        corrected_handoff: None,
+        corrected_by: None,
+        agent: reviewer_agent(),
+    }
+}
+
+fn lines(dir: &std::path::Path, name: &str) -> Vec<Value> {
+    std::fs::read_to_string(dir.join(name))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+async fn export(w: &World, exclude: &[&str]) -> (tempfile::TempDir, dataset::Counts) {
+    export_with(w, exclude, true).await
+}
+
+async fn export_with(
+    w: &World,
+    exclude: &[&str],
+    check_prompts: bool,
+) -> (tempfile::TempDir, dataset::Counts) {
+    let dir = tempfile::tempdir().unwrap();
+    let opts = Options {
+        exclude_models: exclude.iter().map(|s| s.to_string()).collect(),
+        check_prompts,
+    };
+    let counts = dataset::export(&w.svc, dir.path(), &opts).await.unwrap();
+    (dir, counts)
+}
+
+#[tokio::test]
+async fn content_is_kept_only_while_the_customer_is_opted_in() {
+    let w = world().await;
+    let t = task(&w, "One").await;
+    let before = attempt(&w, &t, "p1", "a", "## Done\n- f").await;
+    w.svc.set_training_opt_in("acme", true).await.unwrap();
+    let after = attempt(&w, &t, "p2", "b", "## Done\n- f").await;
+
+    let list = w.svc.list_attempts(&w.reviewer, &t).await.unwrap();
+    let stored = |id: &str| list.iter().find(|a| a.id == id).unwrap().content_stored;
+    assert!(!stored(&before));
+    assert!(stored(&after));
+
+    for id in [&before, &after] {
+        w.svc
+            .review_attempt(&w.reviewer, &t, id, &accept())
+            .await
+            .unwrap();
+    }
+    // Only the attempt stored while opted in is exported.
+    let (dir, c) = export(&w, &[]).await;
+    assert_eq!(c.attempts, 1);
+    let sft = lines(dir.path(), "sft.jsonl");
+    assert_eq!(sft.len(), 1);
+    assert_eq!(sft[0]["id"], after.as_str());
+    assert_eq!(sft[0]["messages"][2]["content"], "b");
+    assert_eq!(sft[0]["labeled_by"], "claude-opus-5-5");
+
+    // Opting out excludes the customer from exports.
+    w.svc.set_training_opt_in("acme", false).await.unwrap();
+    let (_, c) = export(&w, &[]).await;
+    assert_eq!(c.attempts, 0);
+}
+
+#[tokio::test]
+async fn review_rules() {
+    let w = world().await;
+    let t = task(&w, "One").await;
+    let err = w
+        .svc
+        .review_attempt(&w.reviewer, &t, "no-such-attempt", &accept())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::NotFound(_)), "{err}");
+
+    let a = attempt(&w, &t, "p", "a", "## Done\n- f").await;
+    // No reviewing your own attempt.
+    let err = w
+        .svc
+        .review_attempt(&w.worker, &t, &a, &accept())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Forbidden(_)), "{err}");
+    // A reject must say why.
+    let mut r = reject("x");
+    r.findings.clear();
+    let err = w
+        .svc
+        .review_attempt(&w.reviewer, &t, &a, &r)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Invalid(_)), "{err}");
+    // Someone outside the customer cannot see the task.
+    assert!(
+        w.svc
+            .review_attempt(&w.carol, &t, &a, &accept())
+            .await
+            .is_err()
+    );
+    // An attempt of another task is not found.
+    let other = task(&w, "Two").await;
+    let err = w
+        .svc
+        .review_attempt(&w.reviewer, &other, &a, &accept())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::NotFound(_)), "{err}");
+
+    // Reviews accumulate.
+    let b = attempt(&w, &t, "p", "b", "## Done\n- f").await;
+    let r = w
+        .svc
+        .review_attempt(&w.reviewer, &t, &b, &reject("crashes on empty input"))
+        .await
+        .unwrap();
+    assert_eq!(r.attempt, b);
+    assert_eq!(r.reviewer, "alice/claude-code");
+    let list = w.svc.list_attempts(&w.reviewer, &t).await.unwrap();
+    assert_eq!(list[0].id, b);
+    assert_eq!(list[0].reviews.len(), 1);
+    assert_eq!(list[0].reviews[0].findings, ["crashes on empty input"]);
+    assert!(list[1].reviews.is_empty());
+}
+
+#[tokio::test]
+async fn export_builds_pairs_and_honours_exclusions() {
+    let w = world().await;
+    w.svc.set_training_opt_in("acme", true).await.unwrap();
+    let t = task(&w, "One").await;
+
+    // Two attempts at the same prompt: one rejected, one accepted.
+    let bad = attempt(&w, &t, "same prompt", "wrong", "## Done\n- f").await;
+    w.svc
+        .review_attempt(&w.reviewer, &t, &bad, &reject("wrong answer"))
+        .await
+        .unwrap();
+    let good = attempt(&w, &t, "same prompt", "right", "## Done\n- f").await;
+    w.svc
+        .review_attempt(&w.reviewer, &t, &good, &accept())
+        .await
+        .unwrap();
+
+    // Accepted code, but a false claim in the handoff, corrected by a
+    // local teacher model.
+    let t2 = task(&w, "Two").await;
+    let liar = attempt(
+        &w,
+        &t2,
+        "other prompt",
+        "ok",
+        "## Done\n- f\n- wrote the tests",
+    )
+    .await;
+    let mut r = accept();
+    r.claims.push(ClaimCheck {
+        claim: "wrote the tests".into(),
+        supported: false,
+        evidence: Some("test file is unchanged".into()),
+    });
+    r.corrected_handoff = Some("## Done\n- f".into());
+    r.corrected_by = Some(AgentInfo {
+        agent: "ferallm".into(),
+        model: Some("Qwen3.5-122B".into()),
+        ..Default::default()
+    });
+    w.svc
+        .review_attempt(&w.reviewer, &t2, &liar, &r)
+        .await
+        .unwrap();
+
+    let (dir, c) = export(&w, &[]).await;
+    assert_eq!(c.attempts, 3);
+    // SFT: only the clean accept. The liar's code was accepted, but its
+    // handoff has an unsupported claim.
+    let sft = lines(dir.path(), "sft.jsonl");
+    assert_eq!(sft.len(), 1);
+    assert_eq!(sft[0]["id"], good.as_str());
+
+    let pairs = lines(dir.path(), "dpo_attempts.jsonl");
+    assert_eq!(pairs.len(), 1);
+    assert_eq!(pairs[0]["chosen_attempt"], good.as_str());
+    assert_eq!(pairs[0]["rejected_attempt"], bad.as_str());
+    assert_eq!(pairs[0]["prompt"][1]["content"], "Do the task.");
+    assert_eq!(pairs[0]["chosen"][0]["content"], "right");
+    assert_eq!(pairs[0]["rejected"][0]["content"], "wrong");
+
+    let h = lines(dir.path(), "dpo_handoff.jsonl");
+    assert_eq!(h.len(), 1);
+    assert_eq!(h[0]["chosen"][0]["content"], "## Done\n- f");
+    assert_eq!(
+        h[0]["rejected"][0]["content"],
+        "## Done\n- f\n- wrote the tests"
+    );
+    assert_eq!(h[0]["corrected_by"], "Qwen3.5-122B");
+    let prompt = h[0]["prompt"][0]["content"].as_str().unwrap();
+    assert!(prompt.starts_with("other prompt") && prompt.contains("+def f(): pass"));
+
+    let claims = lines(dir.path(), "claims.jsonl");
+    assert_eq!(claims.len(), 3);
+    assert!(
+        claims
+            .iter()
+            .any(|c| c["claim"] == "wrote the tests" && c["supported"] == false)
+    );
+
+    // Excluding the reviewer's model drops the claim labels (its evidence
+    // text is in them) but not the teacher-corrected handoff or the
+    // worker's own trajectories.
+    let (_, c) = export(&w, &["claude-*"]).await;
+    assert_eq!(
+        (c.sft, c.dpo_attempts, c.dpo_handoff, c.claims),
+        (1, 1, 1, 0)
+    );
+    // Excluding the teacher drops the corrected handoff.
+    let (_, c) = export(&w, &["qwen3.5-122b"]).await;
+    assert_eq!(
+        (c.sft, c.dpo_attempts, c.dpo_handoff, c.claims),
+        (1, 1, 0, 3)
+    );
+    // Excluding the worker's model drops everything it wrote.
+    let (dir, c) = export(&w, &["Qwen3.5-9*"]).await;
+    assert_eq!(
+        (c.sft, c.dpo_attempts, c.dpo_handoff, c.claims),
+        (0, 0, 0, 0)
+    );
+    let manifest: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.path().join("manifest.json")).unwrap())
+            .unwrap();
+    assert_eq!(manifest["exclude_models"][0], "Qwen3.5-9*");
+}
+
+#[tokio::test]
+async fn attempt_validation() {
+    let w = world().await;
+    let t = task(&w, "One").await;
+    w.svc.claim_task(&w.worker, &t, None, None).await.unwrap();
+    let mut a = NewAttempt {
+        task: t.clone(),
+        agent: AgentInfo {
+            agent: "pi".into(),
+            ..Default::default()
+        },
+        worker: None,
+        outcome: AttemptOutcome::Failed,
+        error: Some("timed out".into()),
+        base_commit: "not-a-sha".into(),
+        code: None,
+        handoff_id: None,
+        duration_ms: None,
+        prompt: "p".into(),
+        prompt_sources: vec![],
+        trajectory: None,
+        trajectory_format: None,
+        diff: None,
+    };
+    assert!(matches!(
+        w.svc.record_attempt(&w.worker, &a).await.unwrap_err(),
+        Error::Invalid(_)
+    ));
+    a.base_commit = "93d4dfc".into();
+    a.handoff_id = Some("no-such-handoff".into());
+    assert!(matches!(
+        w.svc.record_attempt(&w.worker, &a).await.unwrap_err(),
+        Error::Invalid(_)
+    ));
+    a.handoff_id = None;
+    let rec = w.svc.record_attempt(&w.worker, &a).await.unwrap();
+    assert_eq!(rec.outcome, AttemptOutcome::Failed);
+    assert_eq!(rec.recorded_by, "alice/pi");
+    assert!(w.svc.record_attempt(&w.carol, &a).await.is_err());
+}
+
+/// With any exclusion set, text by an agent whose model was not recorded
+/// is left out.
+#[tokio::test]
+async fn unknown_models_count_as_excluded() {
+    let w = world().await;
+    w.svc.set_training_opt_in("acme", true).await.unwrap();
+    let t = task(&w, "One").await;
+    let a = attempt_with(&w, &t, "p", "a", "## Done\n- f", |a| a.agent.model = None).await;
+    w.svc
+        .review_attempt(&w.reviewer, &t, &a, &accept())
+        .await
+        .unwrap();
+    assert_eq!(export(&w, &[]).await.1.sft, 1);
+    let (_, c) = export(&w, &["claude-*"]).await;
+    assert_eq!(c.sft, 0);
+    assert_eq!(c.skipped["sft: worker model excluded"], 1);
+}
+
+/// A prompt carrying an excluded model's text (a task body or handoff it
+/// wrote) drops the record, unless prompts are not checked. A person's
+/// text never does.
+#[tokio::test]
+async fn prompt_sources_are_checked() {
+    let w = world().await;
+    w.svc.set_training_opt_in("acme", true).await.unwrap();
+    let t = task(&w, "One").await;
+    let a = attempt_with(&w, &t, "p", "a", "## Done\n- f", |a| {
+        a.prompt_sources.push(TextSource {
+            author: "alice/claude-code".into(),
+            model: Some("claude-opus-5-5".into()),
+        })
+    })
+    .await;
+    w.svc
+        .review_attempt(&w.reviewer, &t, &a, &accept())
+        .await
+        .unwrap();
+    let t2 = task(&w, "Two").await;
+    // Only a person's text in the prompt.
+    let b = attempt(&w, &t2, "p2", "b", "## Done\n- f").await;
+    w.svc
+        .review_attempt(&w.reviewer, &t2, &b, &accept())
+        .await
+        .unwrap();
+
+    let (_, c) = export(&w, &["claude-*"]).await;
+    assert_eq!(c.sft, 1);
+    assert_eq!(c.skipped["sft: prompt has excluded text"], 1);
+    let (_, c) = export_with(&w, &["claude-*"], false).await;
+    assert_eq!(c.sft, 2);
+}
+
+/// A model named on an assistant turn counts, not only the configured one.
+#[tokio::test]
+async fn models_on_assistant_turns_are_checked() {
+    let w = world().await;
+    w.svc.set_training_opt_in("acme", true).await.unwrap();
+    let t = task(&w, "One").await;
+    let a = attempt_with(&w, &t, "p", "a", "## Done\n- f", |a| {
+        a.trajectory = Some(a.trajectory.take().unwrap().replace(
+            r#""role":"assistant","#,
+            r#""role":"assistant","model":"claude-opus-5-5","#,
+        ))
+    })
+    .await;
+    w.svc
+        .review_attempt(&w.reviewer, &t, &a, &accept())
+        .await
+        .unwrap();
+    assert_eq!(export(&w, &["gpt-*"]).await.1.sft, 1);
+    assert_eq!(export(&w, &["claude-*"]).await.1.sft, 0);
+}
+
+/// Content over the size limits is dropped with a note; the attempt is
+/// still recorded.
+#[tokio::test]
+async fn oversized_content_is_dropped_not_rejected() {
+    let w = world().await;
+    w.svc.set_training_opt_in("acme", true).await.unwrap();
+    let t = task(&w, "One").await;
+    let big = "x".repeat(autobahn_server::service::MAX_DIFF_BYTES + 1);
+    attempt_with(&w, &t, "p", "a", "## Done\n- f", |a| a.diff = Some(big)).await;
+    let a = &w.svc.list_attempts(&w.reviewer, &t).await.unwrap()[0];
+    assert!(a.content_stored);
+    assert_eq!(a.content_notes.len(), 1);
+    assert!(
+        a.content_notes[0].starts_with("diff dropped"),
+        "{:?}",
+        a.content_notes
+    );
+    let stored = w.svc.training_attempts().await.unwrap();
+    assert!(stored[0].diff.is_none() && stored[0].trajectory.is_some());
+
+    // Without its prompt, the rest of the content cannot be exported.
+    let t2 = task(&w, "Two").await;
+    let big = "x".repeat(autobahn_server::service::MAX_PROMPT_BYTES + 1);
+    attempt_with(&w, &t2, "p", "a", "## Done\n- f", |a| a.prompt = big).await;
+    let a = &w.svc.list_attempts(&w.reviewer, &t2).await.unwrap()[0];
+    assert!(!a.content_stored);
+    assert_eq!(a.content_notes.len(), 2, "{:?}", a.content_notes);
+}
+
+/// SFT needs the handoff's claims checked; a review needs a model.
+#[tokio::test]
+async fn sft_needs_checked_claims_and_reviews_need_a_model() {
+    let w = world().await;
+    w.svc.set_training_opt_in("acme", true).await.unwrap();
+    let t = task(&w, "One").await;
+    let a = attempt(&w, &t, "p", "a", "## Done\n- f").await;
+    let mut r = accept();
+    r.agent = None;
+    let err = w
+        .svc
+        .review_attempt(&w.reviewer, &t, &a, &r)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Invalid(_)), "{err}");
+    let mut r = accept();
+    r.claims.clear();
+    w.svc.review_attempt(&w.reviewer, &t, &a, &r).await.unwrap();
+    let (_, c) = export(&w, &[]).await;
+    assert_eq!(c.sft, 0);
+    assert_eq!(c.skipped["sft: handoff claims not checked"], 1);
+}
+
+/// Only an actor that claimed the task records attempts at it, with its
+/// own handoff. The task's editors are added to the prompt's sources from
+/// the tracker's records, whatever the client sent.
+#[tokio::test]
+async fn recording_rules_and_task_editors() {
+    let w = world().await;
+    w.svc.set_training_opt_in("acme", true).await.unwrap();
+    let t = task(&w, "One").await;
+    // An agent rewrites the body before the run.
+    w.svc
+        .update_task(
+            &w.reviewer,
+            &t,
+            TaskPatch {
+                body: Some("rewritten by an agent".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let a = attempt(&w, &t, "p", "a", "## Done\n- f").await;
+    let stored = w.svc.training_attempts().await.unwrap();
+    let authors: Vec<&str> = stored[0]
+        .prompt_sources
+        .iter()
+        .map(|s| s.author.as_str())
+        .collect();
+    assert_eq!(authors, ["alice", "alice/claude-code"]);
+    w.svc
+        .review_attempt(&w.reviewer, &t, &a, &accept())
+        .await
+        .unwrap();
+    assert_eq!(export(&w, &[]).await.1.sft, 1);
+    let (_, c) = export(&w, &["gpt-*"]).await;
+    assert_eq!(c.skipped["sft: prompt has excluded text"], 1);
+
+    // The reviewer never claimed the task.
+    let mut n = new_attempt(&t);
+    let err = w.svc.record_attempt(&w.reviewer, &n).await.unwrap_err();
+    assert!(matches!(err, Error::Forbidden(_)), "{err}");
+    // A handoff someone else wrote.
+    w.svc.claim_task(&w.reviewer, &t, None, None).await.unwrap();
+    let theirs = w.svc.list_handoffs(&w.reviewer, &t, 1).await.unwrap()[0]
+        .id
+        .clone();
+    n.handoff_id = Some(theirs);
+    let err = w.svc.record_attempt(&w.reviewer, &n).await.unwrap_err();
+    assert!(matches!(err, Error::Invalid(_)), "{err}");
+}
+
+/// A failed attempt with no content, for testing what record_attempt refuses.
+fn new_attempt(task: &str) -> NewAttempt {
+    NewAttempt {
+        task: task.into(),
+        agent: AgentInfo {
+            agent: "claude-code".into(),
+            ..Default::default()
+        },
+        worker: None,
+        outcome: AttemptOutcome::Failed,
+        error: None,
+        base_commit: "93d4dfc".into(),
+        code: None,
+        handoff_id: None,
+        duration_ms: None,
+        prompt: "p".into(),
+        prompt_sources: vec![],
+        trajectory: None,
+        trajectory_format: None,
+        diff: None,
+    }
+}
+
+/// A preference pair is written only for attempts that answered the same
+/// input: one task, one base commit, one prompt, and conversations that
+/// start with the same system prompt and tools.
+#[tokio::test]
+async fn pairs_need_the_same_input() {
+    let w = world().await;
+    w.svc.set_training_opt_in("acme", true).await.unwrap();
+    let pair = |edit: fn(&mut NewAttempt)| {
+        let w = &w;
+        async move {
+            let t = task(w, "T").await;
+            let good = attempt(w, &t, "same", "right", "## Done\n- f").await;
+            let bad = attempt_with(w, &t, "same", "wrong", "## Done\n- f", edit).await;
+            w.svc
+                .review_attempt(&w.reviewer, &t, &good, &accept())
+                .await
+                .unwrap();
+            w.svc
+                .review_attempt(&w.reviewer, &t, &bad, &reject("wrong answer"))
+                .await
+                .unwrap();
+        }
+    };
+    // The control: identical input.
+    pair(|_| {}).await;
+    let (_, c) = export(&w, &[]).await;
+    assert_eq!(c.dpo_attempts, 1, "{:?}", c.skipped);
+
+    // Started from another commit.
+    pair(|a| a.base_commit = "aaaaaaa".into()).await;
+    // Another system prompt.
+    pair(|a| {
+        a.trajectory = Some(
+            a.trajectory
+                .take()
+                .unwrap()
+                .replace("You are pi.", "You are pi, again."),
+        )
+    })
+    .await;
+    // Other tools.
+    pair(|a| {
+        a.trajectory = Some(a.trajectory.take().unwrap().replace(
+            r#""content":"You are pi."}"#,
+            r#""content":"You are pi.","toolsAdded":[{"name":"bash"}]}"#,
+        ))
+    })
+    .await;
+    let (_, c) = export(&w, &[]).await;
+    assert_eq!(c.dpo_attempts, 1, "{:?}", c.skipped);
+    assert_eq!(
+        c.skipped["dpo_attempts: same prompt, different system prompt or tools"],
+        2
+    );
+}

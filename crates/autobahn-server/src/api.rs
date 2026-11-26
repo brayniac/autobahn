@@ -1,12 +1,14 @@
-//! HTTP server: bearer-token auth, the MCP endpoint at `/mcp`, and a
-//! read-only JSON API at `/api` for the web UI.
+//! HTTP server: bearer-token auth, the MCP endpoint at `/mcp`, and a JSON
+//! API at `/api`. The API is read-only for the web UI, except
+//! `POST /api/attempts`, which autobahn-client uses to record a worker run
+//! (too large for an MCP call, with its trajectory).
 
 use std::sync::Arc;
 
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::middleware::{self, Next};
 use axum::response::Response;
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::{StreamableHttpServerConfig, StreamableHttpService};
@@ -15,10 +17,14 @@ use serde::Deserialize;
 use crate::error::{Error, Result};
 use crate::mcp::{Mcp, WhoAmI};
 use crate::model::{
-    Actor, Doc, DocHit, DocSummary, Event, Handoff, Project, ProjectBrief, Task, TaskDetail,
-    TaskState,
+    Actor, Attempt, Doc, DocHit, DocSummary, Event, Handoff, NewAttempt, Project, ProjectBrief,
+    Task, TaskDetail, TaskState,
 };
 use crate::service::{DocScope, Service, TaskFilter};
+
+/// Request body limit for `POST /api/attempts`: the largest trajectory,
+/// diff and prompt the server keeps, plus room for JSON escaping.
+const ATTEMPT_BODY_LIMIT: usize = 48 * 1024 * 1024;
 
 pub struct Config {
     /// Hostnames accepted in the `Host` header on `/mcp`. Loopback names are
@@ -43,6 +49,10 @@ pub fn router(svc: Service, config: Config) -> Router {
         .route("/tasks", get(tasks))
         .route("/tasks/{reference}", get(task))
         .route("/tasks/{reference}/handoffs", get(handoffs))
+        .route(
+            "/attempts",
+            post(record_attempt).layer(DefaultBodyLimit::max(ATTEMPT_BODY_LIMIT)),
+        )
         .route("/docs", get(docs))
         .route("/docs/read", get(read_doc))
         .route("/search", get(search))
@@ -176,6 +186,14 @@ async fn handoffs(
         svc.list_handoffs(&a, &reference, q.limit.unwrap_or(10))
             .await?,
     ))
+}
+
+async fn record_attempt(
+    State(svc): State<Service>,
+    axum::Extension(a): Me,
+    Json(body): Json<NewAttempt>,
+) -> Result<Json<Attempt>> {
+    Ok(Json(svc.record_attempt(&a, &body).await?))
 }
 
 #[derive(Deserialize)]

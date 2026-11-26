@@ -41,7 +41,10 @@ pub struct Actor {
     pub is_admin: bool,
 }
 
-pub use autobahn_types::{AgentInfo, CodeRef, Handoff, NewHandoff, ProjectStatus, TaskState};
+pub use autobahn_types::{
+    AgentInfo, Attempt, AttemptOutcome, ClaimCheck, CodeRef, Handoff, NewAttempt, NewHandoff,
+    NewReview, ProjectStatus, Review, TaskState, TextSource, Verdict,
+};
 
 #[derive(Debug, Clone, Serialize, JsonSchema, sqlx::FromRow)]
 pub struct Customer {

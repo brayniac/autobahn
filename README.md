@@ -64,7 +64,8 @@ agent = "pi"
 model = "qwen3-coder"
 billing = "local"          # subscription | local | api
 headless = true            # false = interactive-only; dispatch refuses it
-command = ["pi", "-p", "--model", "{model}", "{prompt}"]
+command = ["pi", "-p", "--no-skills", "--no-extensions", "--no-mcp", "--no-prompt-templates", "--no-context-files", "--session-dir", "{trajectory_dir}", "--model", "{model}", "{prompt}"]
+trajectory_format = "pi-session-jsonl"   # upload pi's session with each attempt
 token_env = "AUTOBAHN_TOKEN_PI_LOCAL"
 notes = "Small edits and test scaffolding."
 
@@ -75,6 +76,14 @@ headless = true
 command = ["claude", "-p", "{prompt}"]
 token_env = "AUTOBAHN_TOKEN_CLAUDE_WORKER"
 ```
+
+Without the `--no-*` flags, pi's system prompt lists the skills,
+extensions and prompt templates installed on the machine, with their
+paths, and includes one context file (the first of AGENTS.override.md,
+AGENTS.md and CLAUDE.md) from pi's agent directory, the worktree, and each
+directory above the worktree. That text goes into every recorded
+trajectory. `--no-context-files` also leaves out the repository's own
+context file; drop that flag if the worker needs it.
 
 The command lines above are examples. A headless agent usually also needs a
 flag that lets it edit files and run commands without asking; check each
@@ -117,10 +126,12 @@ When serving on a hostname other than localhost, pass it with
 
 | Command | Purpose |
 |---|---|
-| `serve` | HTTP server: MCP at `/mcp`, read-only JSON API at `/api`, `/healthz`. Also runs the lease sweeper. |
+| `serve` | HTTP server: MCP at `/mcp`, JSON API at `/api`, `/healthz`. Also runs the lease sweeper. |
 | `user-add`, `token-create`, `token-revoke` | Users and bearer tokens. |
 | `customer-add`, `member-add` | Customers and who can see them. Non-admin users see only customers they are members of. |
 | `export DIR [--commit]` | Write every doc's current version to `DIR` as markdown and optionally commit it. |
+| `training-opt-in CUSTOMER [--off]` | Opt a customer in to (or out of) training. Only while on are attempt prompts, trajectories and diffs stored. |
+| `training-export DIR [--exclude-model GLOB]...` | Write reviewed attempts from opted-in customers to `DIR` as JSONL for SFT and DPO. See the design doc. |
 
 ## JSON API
 
@@ -138,6 +149,7 @@ All routes need `Authorization: Bearer <token>`.
 | `GET /api/docs/read?project=&customer=&path=&version=` | One doc |
 | `GET /api/search?q=&customer=&project=` | Doc search hits |
 | `GET /api/activity?customer=&project=&limit=` | Events, newest first |
+| `POST /api/attempts` | Record a worker run (autobahn-client calls this; body up to 48 MiB) |
 
 ## Development
 

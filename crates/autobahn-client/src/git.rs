@@ -33,6 +33,8 @@ pub struct Repo {
     /// Remove billing variables from git's environment. Set when git runs
     /// over a worker's worktree, where hooks are under the worker's control.
     strip_billing_env: bool,
+    /// Use this index file instead of the repository's (`GIT_INDEX_FILE`).
+    index_file: Option<PathBuf>,
 }
 
 /// Where a checkpoint pushes: the remote name, its URL with credentials
@@ -49,19 +51,26 @@ pub struct PushTarget {
 impl Repo {
     /// The repository containing `dir`.
     pub async fn open(dir: &Path) -> Result<Self> {
-        let root = run(dir, &["rev-parse", "--show-toplevel"], false, false)
+        let root = run(dir, &["rev-parse", "--show-toplevel"], false, false, None)
             .await
             .with_context(|| format!("{} is not inside a git repository", dir.display()))?;
         let root = PathBuf::from(root);
         let user_ssh = std::env::var_os("GIT_SSH_COMMAND").is_some()
             || std::env::var_os("GIT_SSH").is_some()
-            || run(&root, &["config", "--get", "core.sshCommand"], false, false)
-                .await
-                .is_ok_and(|v| !v.is_empty());
+            || run(
+                &root,
+                &["config", "--get", "core.sshCommand"],
+                false,
+                false,
+                None,
+            )
+            .await
+            .is_ok_and(|v| !v.is_empty());
         Ok(Self {
             root,
             batch_ssh: !user_ssh,
             strip_billing_env: false,
+            index_file: None,
         })
     }
 
@@ -72,8 +81,21 @@ impl Repo {
         self
     }
 
+    /// Run git against `index` instead of the repository's index.
+    pub fn with_index_file(mut self, index: PathBuf) -> Self {
+        self.index_file = Some(index);
+        self
+    }
+
     pub async fn git(&self, args: &[&str]) -> Result<String> {
-        run(&self.root, args, self.batch_ssh, self.strip_billing_env).await
+        run(
+            &self.root,
+            args,
+            self.batch_ssh,
+            self.strip_billing_env,
+            self.index_file.as_deref(),
+        )
+        .await
     }
 
     async fn git_ok(&self, args: &[&str]) -> bool {
@@ -414,6 +436,7 @@ async fn run(
     args: &[&str],
     batch_ssh: bool,
     strip_billing_env: bool,
+    index_file: Option<&Path>,
 ) -> Result<String> {
     let mut cmd = Command::new("git");
     cmd.arg("-C")
@@ -424,6 +447,9 @@ async fn run(
         .kill_on_drop(true);
     if batch_ssh {
         cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+    }
+    if let Some(i) = index_file {
+        cmd.env("GIT_INDEX_FILE", i);
     }
     if strip_billing_env {
         for (k, _) in std::env::vars_os() {

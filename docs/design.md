@@ -221,6 +221,141 @@ are killed; if it is killed outright they are orphaned. Either way the
 lease expires and the task returns to `ready`. Logs, and the worktrees of
 failed jobs, stay on disk.
 
+## Training data
+
+Each dispatched job is recorded as an attempt when it ends, and the
+reviewing session records a review of it. Reviewed attempts are exported
+as fine-tuning data. The aim is data for SFT and DPO on the failures
+review catches: code that does not meet the acceptance criteria, and
+handoffs that claim work the diff does not contain.
+
+### Recording an attempt
+
+The client sends the attempt to `POST /api/attempts` as the worker's actor
+after the job's handoff is recorded. It carries:
+
+- agent, model, worker name, outcome, error and run time;
+- the commit the worktree started from and the pushed commit;
+- the worker's handoff, only when the worker wrote it and the job
+  succeeded. Otherwise the task's handoff is text the client wrote (the
+  end of the worker's log, or a note that the job failed), and the attempt
+  has none;
+- who wrote text in the prompt. The client reports the latest handoff's
+  author and model; the server adds the task's creator and every actor
+  that changed its title, body or acceptance criteria, from its own
+  records. Those actors' models are not recorded;
+- three pieces of content, described below.
+
+The server accepts an attempt only from an actor that has claimed the
+task, and only with a handoff that actor wrote. Everything else in it,
+including the model and the content, is as the client reports it: an actor
+that can claim a task on an opted-in customer can add training data under
+any model name.
+
+The content:
+
+- The prompt the worker was started with, as held in the client's memory
+  (a copy is saved as `prompt.txt` in the job directory). It depends only
+  on the task and its latest handoff, with no paths, job ids or branch
+  names, so attempts at the same task state share it.
+- The agent's own session record, read from regular files in
+  `{trajectory_dir}`, with its format from the worker's
+  `trajectory_format`. pi writes one there with `--session-dir
+  {trajectory_dir}`. The worker writes this file, so it is the agent's
+  own account.
+- `git diff` from the start commit to the worktree's files, untracked
+  ones included, taken before the worktree is removed and cut to 2 MiB.
+  Prefixes, colour, rename detection, algorithm, context, file order, path
+  quoting, file modes, blob ids, submodules and external drivers are set
+  on the command line rather than taken from git config. File modes are
+  compared even where the repository sets `core.fileMode=false`, so a
+  state directory on a filesystem without exec bits shows mode changes.
+  Untracked files are added to a copy of the index, so a worktree kept for
+  inspection keeps its own.
+
+The trajectory is left out, with a job warning, when its files total over
+16 MiB, when one is not UTF-8, or when the request would be over 44 MiB
+once JSON-escaped. In it, the worktree's path is replaced with
+`/workspace` and the job directory's with `/job`, each as given and
+canonical, since they differ for every job and name local directories.
+Other local paths the agent reads or prints stay in. Run pi with
+`--no-skills --no-extensions --no-mcp --no-prompt-templates
+--no-context-files`, or its system prompt lists the skills, extensions and
+prompt templates installed on the machine and includes one context file
+(the first of AGENTS.override.md, AGENTS.md and CLAUDE.md) from pi's agent
+directory, the worktree, and each directory above the worktree.
+`--no-context-files` also leaves out the repository's own context file.
+
+The request has a two-minute timeout. Recording does not fail the job: if
+the request fails, the attempt is not recorded and the job's warnings say
+why. The client does not retry it, and a client that restarts before
+sending it loses it; in both cases the task is already in review. The
+server drops (does not reject) a prompt, trajectory or diff over its
+limits and lists what it dropped in the attempt's `content_notes`; a
+dropped prompt takes the trajectory and diff with it, since an export
+cannot use them without it.
+
+The content is stored only while the customer is opted in
+(`training-opt-in`, CLI only, so no agent can change it). For other
+customers the attempt is stored without it, which still allows comparing
+outcomes across models. Opting out stops new content being stored and
+excludes the customer from exports. Content already stored stays in the
+database; there is no delete command.
+
+### Reviewing
+
+`review_attempt` takes the attempt's id, a verdict (`accept` or `reject`,
+with findings for a reject), a check of each claim in the worker's handoff
+(`supported`, with evidence), optionally a corrected handoff with the
+model that wrote it, and the reviewer's agent and model. The id is
+required: the task is in review before the attempt is recorded, so the
+task's newest attempt can be an earlier run than the one reviewed. An
+actor cannot review its own attempt. The skill's review procedure asks for
+all of it.
+
+### Exporting
+
+`training-export DIR` writes JSON Lines from opted-in customers, labelled
+by each attempt's newest review:
+
+| File | Record |
+| --- | --- |
+| `sft.jsonl` | The trajectory of an attempt that succeeded, was accepted, had its handoff's claims checked and has no unsupported claim, as OpenAI-style chat messages (`reasoning_content` for thinking, `tool_calls`, `tool` results) with the offered `tools`. |
+| `dpo_attempts.jsonl` | An accepted and a rejected attempt at the same task from the same commit with the same prompt (by sha256), whose conversations start with the same system prompt, user message and tools: `prompt` is the messages up to the task, `chosen` and `rejected` the rest. At most four pairs per prompt. |
+| `dpo_handoff.jsonl` | The worker's handoff (rejected) against the corrected one (chosen). The prompt is the task prompt plus the diff, not the worker's trajectory, so it approximates the situation the handoff was written in. |
+| `claims.jsonl` | One checked claim per line, with the handoff and diff; an evaluation set for handoff accuracy. |
+| `manifest.json` | Counts, options, and why records were skipped. |
+
+`--exclude-model GLOB` drops a record when a matching model wrote any of:
+the worker's trajectory (the configured model, or a model named on an
+assistant turn), its handoff, the corrected handoff, the claim evidence
+(the reviewer's model), or text in the prompt (the task's authors and the
+handoff it carries). Once any exclusion is set, an agent whose model was
+not recorded counts as excluded; a person never does. Reviews must name
+the reviewer's model for this reason. Tool output in a trajectory, such as
+a file the agent read, is not checked.
+
+`--prompts-may-contain-excluded` stops checking the prompt, for when a
+model's output is acceptable as input but not as a training target. Each
+record names the model whose review selected it (`labeled_by`); that is
+not filtered. Use exclusions for models whose terms do not allow training
+on their output. With Claude as the dispatching session, task bodies and
+review handoffs are usually Claude's, so excluding `claude-*` without
+`--prompts-may-contain-excluded` leaves out most records.
+
+Only pi trajectories are converted. A trajectory is skipped when it has
+more than one root entry (two sessions, or a session pi reset), has a
+`parentId` that names no entry, has an entry type or message role the
+conversion does not model (compaction, context edits, extension
+messages), has a system message after the first or one that removes
+tools, has no user message, or has an assistant turn that errored, was
+aborted or hit the length limit.
+
+Same-prompt pairs need several attempts at one task state. The client
+cannot produce them: every job ends with a handoff, which goes into the
+next job's prompt, so no two jobs share a prompt and `dpo_attempts.jsonl`
+is empty for attempts the client records.
+
 ## Docs and concurrency
 
 `write_doc` takes an optional `base_version`. If it is given and does not
@@ -240,6 +375,7 @@ must re-read. Agents are told to always pass it.
 | `create_task`, `update_task` | Task edits. |
 | `claim_task`, `log_progress`, `release_task`, `complete_task` | Work on a task under a lease. `claim_task` returns the latest handoff; `release_task` accepts one. |
 | `write_handoff`, `list_handoffs` | Checkpoint a task you hold, and read a task's handoffs. |
+| `list_attempts`, `review_attempt` | A task's worker runs, and a structured review of one. |
 | `search_knowledge`, `list_docs`, `read_doc`, `write_doc` | Knowledge base. |
 | `recent_activity` | Event feed, filtered by customer or project. |
 

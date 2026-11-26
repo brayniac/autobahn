@@ -66,7 +66,7 @@ pub const MAX_HANDOFF_BYTES: usize = 64 * 1024;
 /// Largest agent, model, session id, machine, repo or branch string.
 const MAX_FIELD_BYTES: usize = 256;
 
-fn check_len(name: &str, v: &str) -> Result<()> {
+pub(crate) fn check_len(name: &str, v: &str) -> Result<()> {
     if v.len() > MAX_FIELD_BYTES {
         return Err(Error::Invalid(format!(
             "{name} is longer than {MAX_FIELD_BYTES} bytes"
@@ -107,49 +107,49 @@ fn validate(h: &NewHandoff) -> Result<NewHandoff> {
             h.body.len()
         )));
     }
-    let code = match &h.code {
-        None => None,
-        Some(c) => {
-            let repo = normalize_repo(Some(&c.repo))?
-                .ok_or_else(|| Error::Invalid("code.repo is required".into()))?;
-            check_len("code.repo", &repo)?;
-            if autobahn_types::redact_repo_url(&repo) != repo {
-                return Err(Error::Invalid(
-                    "code.repo contains credentials; remove them from the URL".into(),
-                ));
-            }
-            let commit = c.commit.trim().to_ascii_lowercase();
-            if !autobahn_types::valid_commit_sha(&commit) {
-                return Err(Error::Invalid(format!(
-                    "code.commit must be 7-64 hex characters: {:?}",
-                    c.commit
-                )));
-            }
-            let branch = c
-                .branch
-                .as_deref()
-                .map(str::trim)
-                .filter(|b| !b.is_empty())
-                .map(String::from);
-            if let Some(b) = &branch
-                && !autobahn_types::valid_branch_name(b)
-            {
-                return Err(Error::Invalid(format!(
-                    "code.branch is not a valid branch name: {b:?}"
-                )));
-            }
-            Some(CodeRef {
-                repo,
-                branch,
-                commit,
-            })
-        }
-    };
+    let code = h.code.as_ref().map(validate_code).transpose()?;
     validate_agent(h.agent.as_ref())?;
     Ok(NewHandoff {
         body: h.body.clone(),
         code,
         agent: h.agent.clone(),
+    })
+}
+
+/// Validate and normalize a code reference from a handoff or an attempt.
+pub(crate) fn validate_code(c: &CodeRef) -> Result<CodeRef> {
+    let repo = normalize_repo(Some(&c.repo))?
+        .ok_or_else(|| Error::Invalid("code.repo is required".into()))?;
+    check_len("code.repo", &repo)?;
+    if autobahn_types::redact_repo_url(&repo) != repo {
+        return Err(Error::Invalid(
+            "code.repo contains credentials; remove them from the URL".into(),
+        ));
+    }
+    let commit = c.commit.trim().to_ascii_lowercase();
+    if !autobahn_types::valid_commit_sha(&commit) {
+        return Err(Error::Invalid(format!(
+            "code.commit must be 7-64 hex characters: {:?}",
+            c.commit
+        )));
+    }
+    let branch = c
+        .branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+        .map(String::from);
+    if let Some(b) = &branch
+        && !autobahn_types::valid_branch_name(b)
+    {
+        return Err(Error::Invalid(format!(
+            "code.branch is not a valid branch name: {b:?}"
+        )));
+    }
+    Ok(CodeRef {
+        repo,
+        branch,
+        commit,
     })
 }
 

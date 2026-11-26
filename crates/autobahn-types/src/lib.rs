@@ -108,6 +108,177 @@ pub struct Handoff {
     pub created_at: String,
 }
 
+/// How a headless worker's run ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AttemptOutcome {
+    /// The worker exited 0 and its work was pushed.
+    Succeeded,
+    /// The worker failed, timed out or was canceled, or its push failed.
+    Failed,
+}
+
+impl AttemptOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AttemptOutcome::Succeeded => "succeeded",
+            AttemptOutcome::Failed => "failed",
+        }
+    }
+}
+
+/// One headless worker run on a task, as autobahn-client records it when
+/// the job ends. `prompt`, `trajectory` and `diff` are kept only for
+/// customers opted in to training; for others the server drops them.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct NewAttempt {
+    /// Task reference, e.g. "WEB-12".
+    pub task: String,
+    /// The worker's agent and model.
+    pub agent: AgentInfo,
+    /// Worker name from the client config.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<String>,
+    pub outcome: AttemptOutcome,
+    /// Why it failed, if it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// The commit the worker started from.
+    pub base_commit: String,
+    /// The pushed commit, if the push succeeded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<CodeRef>,
+    /// The handoff the worker wrote, if it wrote one and the job
+    /// succeeded. Not set when the task's handoff is text the client wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_id: Option<String>,
+    /// Wall-clock run time of the worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    /// The prompt the worker was started with.
+    pub prompt: String,
+    /// Who wrote the text the prompt includes, as the client reports it:
+    /// the task's creator and the author of the handoff it carries. The
+    /// server adds the task's creator and editors from its own records.
+    /// Lets an export leave out prompts containing a given model's output.
+    #[serde(default)]
+    pub prompt_sources: Vec<TextSource>,
+    /// The agent's own session record, as written by the agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trajectory: Option<String>,
+    /// What `trajectory` is, e.g. "pi-session-jsonl".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trajectory_format: Option<String>,
+    /// `git diff` from `base_commit` to the worktree's files when the job
+    /// ended, uncommitted and untracked files included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<String>,
+}
+
+/// The author of a piece of text: an actor's display name ("alice" for a
+/// person, "alice/claude-code" for an agent) and, if known, the model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TextSource {
+    pub author: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+/// A recorded attempt, without its prompt, trajectory or diff.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct Attempt {
+    pub id: String,
+    pub task: String,
+    /// The actor that recorded it (the worker's).
+    pub recorded_by: String,
+    pub agent: AgentInfo,
+    pub worker: Option<String>,
+    pub outcome: AttemptOutcome,
+    pub error: Option<String>,
+    pub base_commit: String,
+    pub code: Option<CodeRef>,
+    pub handoff_id: Option<String>,
+    pub duration_ms: Option<u64>,
+    /// Whether any of the prompt, trajectory and diff was kept. False when
+    /// the customer was not opted in to training, or when the prompt was
+    /// dropped for size, which drops the other two; `content_notes` says
+    /// what was dropped.
+    pub content_stored: bool,
+    /// Content the server dropped and why, e.g. a trajectory over the size
+    /// limit.
+    pub content_notes: Vec<String>,
+    pub created_at: String,
+    /// Reviews of this attempt, oldest first.
+    pub reviews: Vec<Review>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    /// The work meets the task's acceptance criteria.
+    Accept,
+    /// It does not; `findings` say why.
+    Reject,
+}
+
+impl Verdict {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Verdict::Accept => "accept",
+            Verdict::Reject => "reject",
+        }
+    }
+}
+
+/// One claim from the worker's handoff, checked against the code.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ClaimCheck {
+    /// The claim, quoted or closely paraphrased from the handoff.
+    pub claim: String,
+    /// Whether the diff, the tests or the repository support it.
+    pub supported: bool,
+    /// What shows it: a file and line, a command and its output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<String>,
+}
+
+/// A reviewer's judgement of an attempt.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct NewReview {
+    pub verdict: Verdict,
+    /// Each problem found, one per entry, specific enough to act on.
+    #[serde(default)]
+    pub findings: Vec<String>,
+    /// Each Done and Decisions claim in the worker's handoff, checked.
+    #[serde(default)]
+    pub claims: Vec<ClaimCheck>,
+    /// The worker's handoff rewritten so that every claim in it is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corrected_handoff: Option<String>,
+    /// Who wrote `corrected_handoff`, if not the reviewer (e.g. a local
+    /// teacher model).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corrected_by: Option<AgentInfo>,
+    /// The reviewer's agent and model. Required, with `model` set: an
+    /// export uses it to leave out a model's claim checks and corrections.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct Review {
+    pub id: String,
+    pub attempt: String,
+    pub reviewer: String,
+    pub agent: Option<AgentInfo>,
+    pub verdict: Verdict,
+    pub findings: Vec<String>,
+    pub claims: Vec<ClaimCheck>,
+    pub corrected_handoff: Option<String>,
+    pub corrected_by: Option<AgentInfo>,
+    pub created_at: String,
+}
+
 /// Whether `name` is a safe branch name to pass to git. A subset of
 /// `git check-ref-format --branch`, plus a ban on a leading `-` so the name
 /// can never be read as a command-line option.

@@ -12,8 +12,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
-    Actor, AgentInfo, Customer, Doc, DocHit, DocSummary, Event, Handoff, NewHandoff, Project,
-    ProjectBrief, ProjectStatus, Task, TaskDetail, TaskState,
+    Actor, AgentInfo, Attempt, Customer, Doc, DocHit, DocSummary, Event, Handoff, NewHandoff,
+    NewReview, Project, ProjectBrief, ProjectStatus, Review, Task, TaskDetail, TaskState,
 };
 use crate::service::{DocScope, NewTask, Service, TaskFilter, TaskPatch};
 
@@ -198,6 +198,23 @@ pub struct WriteHandoffArgs {
     pub task: String,
     #[serde(flatten)]
     pub handoff: NewHandoff,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct TaskArg {
+    /// Task reference, e.g. "WEB-12".
+    pub task: String,
+}
+
+/// A review of one of a task's attempts.
+#[derive(Deserialize, JsonSchema)]
+pub struct ReviewAttemptArgs {
+    /// Task reference, e.g. "WEB-12".
+    pub task: String,
+    /// Attempt id: the job's `attempt`, or one from list_attempts.
+    pub attempt: String,
+    #[serde(flatten)]
+    pub review: NewReview,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -516,6 +533,33 @@ impl Mcp {
     ) -> Out<Handoff> {
         let a = actor(&parts)?;
         out(self.svc.write_handoff(&a, &p.task, &p.handoff).await)
+    }
+
+    #[tool(
+        description = "A task's attempts (headless worker runs), newest first, with their reviews."
+    )]
+    async fn list_attempts(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<TaskArg>,
+    ) -> Out<List<Attempt>> {
+        let a = actor(&parts)?;
+        list(self.svc.list_attempts(&a, &p.task).await)
+    }
+
+    #[tool(
+        description = "Record your review of a worker's attempt at a task, before completing the task or sending it back. verdict: accept if it meets the acceptance criteria, else reject with findings. claims: check every Done and Decisions claim in the worker's handoff against the diff and the tests, one entry each, with supported true or false and the evidence. corrected_handoff: optionally, the handoff rewritten so every claim in it is true; set corrected_by if another model wrote it. You cannot review your own attempt."
+    )]
+    async fn review_attempt(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<ReviewAttemptArgs>,
+    ) -> Out<Review> {
+        let a = actor(&parts)?;
+        out(self
+            .svc
+            .review_attempt(&a, &p.task, &p.attempt, &p.review)
+            .await)
     }
 
     #[tool(description = "A task's handoffs, newest first.")]

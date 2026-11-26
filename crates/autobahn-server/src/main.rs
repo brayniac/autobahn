@@ -65,6 +65,28 @@ enum Cmd {
     },
     /// Give a user access to a customer.
     MemberAdd { customer: String, handle: String },
+    /// Opt a customer in to training (or out, with --off). While on, worker
+    /// attempts' prompts, trajectories and diffs are stored, and
+    /// training-export includes the customer.
+    TrainingOptIn {
+        customer: String,
+        #[arg(long)]
+        off: bool,
+    },
+    /// Write reviewed attempts from opted-in customers as fine-tuning data
+    /// (JSON Lines) to a directory.
+    TrainingExport {
+        dir: PathBuf,
+        /// Drop records containing text written by a model matching this
+        /// glob, e.g. 'claude-*'. Repeatable.
+        #[arg(long = "exclude-model")]
+        exclude_models: Vec<String>,
+        /// Keep records whose prompt (the task body, or a handoff it
+        /// carries) was written by an excluded model, as long as no
+        /// completion was. By default they are dropped too.
+        #[arg(long)]
+        prompts_may_contain_excluded: bool,
+    },
     /// Write all docs to a directory as markdown.
     Export {
         dir: PathBuf,
@@ -135,6 +157,34 @@ async fn main() -> anyhow::Result<()> {
         Cmd::MemberAdd { customer, handle } => {
             svc.add_member(&customer, &handle).await?;
             println!("{handle} can now see {customer}");
+        }
+        Cmd::TrainingOptIn { customer, off } => {
+            svc.set_training_opt_in(&customer, !off).await?;
+            let state = if off { "opted out of" } else { "opted in to" };
+            println!("{customer} is {state} training");
+        }
+        Cmd::TrainingExport {
+            dir,
+            exclude_models,
+            prompts_may_contain_excluded,
+        } => {
+            let opts = autobahn_server::dataset::Options {
+                exclude_models,
+                check_prompts: !prompts_may_contain_excluded,
+            };
+            let c = autobahn_server::dataset::export(&svc, &dir, &opts).await?;
+            println!(
+                "{} attempts: {} sft, {} dpo_attempts, {} dpo_handoff, {} claims written to {}",
+                c.attempts,
+                c.sft,
+                c.dpo_attempts,
+                c.dpo_handoff,
+                c.claims,
+                dir.display()
+            );
+            for (why, n) in &c.skipped {
+                println!("  skipped {n}: {why}");
+            }
         }
         Cmd::Export { dir, commit } => {
             let n = autobahn_server::export::export(&svc, &dir, commit).await?;

@@ -20,7 +20,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use autobahn_types::{AgentInfo, CodeRef, Handoff, NewHandoff};
+use autobahn_types::{
+    AgentInfo, Attempt, AttemptOutcome, CodeRef, Handoff, NewAttempt, NewHandoff, TextSource,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
@@ -65,6 +67,25 @@ const MAX_ARG_PROMPT: usize = 96 * 1024;
 /// in the task's branch. A relative name, because a model given an absolute
 /// path outside its working directory has written it as a relative one.
 pub const HANDOFF_FILE: &str = ".autobahn-handoff.md";
+
+/// What the worktree's path is replaced with in a recorded trajectory.
+pub const WORKDIR_PLACEHOLDER: &str = "/workspace";
+
+/// What the job directory's path (`AUTOBAHN_JOB_DIR`, which holds the
+/// worktree and the trajectory directory) is replaced with in a recorded
+/// trajectory.
+pub const JOBDIR_PLACEHOLDER: &str = "/job";
+/// The rendered prompt, in the job directory.
+pub const PROMPT_FILE: &str = "prompt.txt";
+/// Directory in the job directory for the agent's own session record; the
+/// worker command gets it as `{trajectory_dir}`.
+pub const TRAJECTORY_DIR: &str = "trajectory";
+/// Largest diff uploaded with an attempt.
+const MAX_ATTEMPT_DIFF: usize = 2 * 1024 * 1024;
+/// Largest trajectory uploaded with an attempt.
+const MAX_ATTEMPT_TRAJECTORY: usize = 16 * 1024 * 1024;
+/// Largest attempt request body, under the server's 48 MiB limit.
+const MAX_ATTEMPT_BODY: usize = 44 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -111,6 +132,11 @@ pub struct Job {
     pub code: Option<CodeRef>,
     /// The handoff recorded when the job finished.
     pub handoff: Option<Handoff>,
+    /// The commit the worktree started from: diff from here to review.
+    pub base_commit: String,
+    /// The attempt recorded on the server when the job finished, for
+    /// `review_attempt`.
+    pub attempt: Option<String>,
 }
 
 /// What `list_workers` shows: the config entry and whether policy lets it
@@ -131,6 +157,11 @@ struct Entry {
     job: Job,
     done: watch::Receiver<bool>,
     cancel: Option<tokio::sync::oneshot::Sender<()>>,
+    /// The prompt as sent, kept here rather than read back from the job
+    /// directory, which the worker can write to.
+    prompt: String,
+    /// Who wrote the text in the prompt.
+    prompt_sources: Vec<TextSource>,
 }
 
 pub struct Dispatcher {
@@ -273,7 +304,9 @@ impl Dispatcher {
             child,
             branch,
             base,
+            base_commit,
             warnings,
+            prompt,
         } = match started {
             Ok(x) => x,
             Err(e) => {
@@ -303,6 +336,7 @@ impl Dispatcher {
             state: JobState::Running,
             branch,
             base,
+            base_commit,
             warnings,
             worktree: worktree.clone(),
             cleaned_up: false,
@@ -312,7 +346,22 @@ impl Dispatcher {
             error: None,
             code: None,
             handoff: None,
+            attempt: None,
         };
+        // The prompt carries the task body and the latest handoff.
+        let mut prompt_sources = Vec::new();
+        if let Some(author) = claim.task["created_by"].as_str() {
+            prompt_sources.push(TextSource {
+                author: author.to_string(),
+                model: None,
+            });
+        }
+        if let Some(h) = &claim.latest_handoff {
+            prompt_sources.push(TextSource {
+                author: h.author.clone(),
+                model: h.agent.as_ref().and_then(|a| a.model.clone()),
+            });
+        }
         let (done_tx, done_rx) = watch::channel(false);
         let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
         self.jobs.lock().await.insert(
@@ -321,6 +370,8 @@ impl Dispatcher {
                 job: job.clone(),
                 done: done_rx,
                 cancel: Some(cancel_tx),
+                prompt,
+                prompt_sources,
             },
         );
         let timeout = Duration::from_secs(60 * w.timeout_minutes.unwrap_or(60).clamp(1, 24 * 60));
@@ -440,14 +491,13 @@ impl Dispatcher {
         ])
         .await?;
 
-        let prompt = render_prompt(
-            task,
-            &claim.task,
-            claim.latest_handoff.as_ref(),
-            &branch,
-            handoff_path,
-        );
-        let (program, args, stdin_prompt) = render_command(w, &prompt);
+        let prompt = render_prompt(task, &claim.task, claim.latest_handoff.as_ref());
+        let job_dir = worktree.parent().context("worktree has no parent")?;
+        let trajectory_dir = job_dir.join(TRAJECTORY_DIR);
+        std::fs::create_dir_all(&trajectory_dir)?;
+        std::fs::write(job_dir.join(PROMPT_FILE), &prompt)?;
+        let base_commit = Repo::open(worktree).await?.head().await?;
+        let (program, args, stdin_prompt) = render_command(w, &prompt, &trajectory_dir);
         if !stdin_prompt && prompt.len() > MAX_ARG_PROMPT {
             bail!(
                 "the prompt is {} bytes, too long for a command-line argument; configure worker \
@@ -462,10 +512,7 @@ impl Dispatcher {
             .env_clear()
             .envs(self.worker_env(w))
             .env("AUTOBAHN_HANDOFF_PATH", handoff_path)
-            .env(
-                "AUTOBAHN_JOB_DIR",
-                worktree.parent().context("worktree has no parent")?,
-            )
+            .env("AUTOBAHN_JOB_DIR", job_dir)
             .stdout(Stdio::from(log_file.try_clone()?))
             .stderr(Stdio::from(log_file))
             .stdin(if stdin_prompt {
@@ -481,15 +528,18 @@ impl Dispatcher {
         // Written in the background: a worker that does not read stdin
         // would otherwise block dispatch once the pipe buffer fills.
         if stdin_prompt && let Some(mut si) = child.stdin.take() {
+            let p = prompt.clone();
             tokio::spawn(async move {
-                let _ = si.write_all(prompt.as_bytes()).await;
+                let _ = si.write_all(p.as_bytes()).await;
             });
         }
         Ok(Spawned {
             child,
             branch,
             base: base_desc,
+            base_commit,
             warnings,
+            prompt,
         })
     }
 
@@ -504,7 +554,11 @@ impl Dispatcher {
         mut cancel: tokio::sync::oneshot::Receiver<()>,
         handoff_path: PathBuf,
     ) {
-        let (task, worktree, log, repo_root, branch) = {
+        let (prompt, prompt_sources) = {
+            let jobs = self.jobs.lock().await;
+            (jobs[&id].prompt.clone(), jobs[&id].prompt_sources.clone())
+        };
+        let (task, worktree, log, repo_root, branch, base_commit, worker) = {
             let jobs = self.jobs.lock().await;
             let j = &jobs[&id].job;
             (
@@ -513,8 +567,11 @@ impl Dispatcher {
                 j.log.clone(),
                 j.repo.clone(),
                 j.branch.clone(),
+                j.base_commit.clone(),
+                j.worker.clone(),
             )
         };
+        let started = std::time::Instant::now();
         let deadline = tokio::time::sleep(timeout);
         tokio::pin!(deadline);
         let mut renew = tokio::time::interval(RENEW_EVERY);
@@ -547,11 +604,24 @@ impl Dispatcher {
             }
         };
 
+        let duration = started.elapsed();
         // Take the handoff out of the worktree before anything is committed.
         let written = std::fs::read_to_string(&handoff_path).ok();
         let _ = std::fs::remove_file(&handoff_path);
+        // While the worktree still exists: it is removed below on success.
+        let worktree_real = worktree.canonicalize().ok();
+        let job_dir_real = worktree.parent().and_then(|p| p.canonicalize().ok());
+        // Whether the recorded handoff is the worker's text alone. If the
+        // worker wrote none, or the job failed, the body is (or starts with)
+        // text this supervisor wrote, which must not be attributed to the
+        // model in the attempt.
+        let handoff_is_workers =
+            error.is_none() && written.as_deref().is_some_and(|s| !s.trim().is_empty());
         let body = handoff_body(written.as_deref(), &log, error.as_deref());
         let finished = finish(&worktree, &task, &tracker, &agent, body, error.is_none()).await;
+        // Before the worktree is removed. Against the working tree, so work
+        // that could not be committed is included.
+        let diff = worktree_diff(&worktree, &base_commit).await;
         let mut cleaned_up = false;
         let (code, handoff) = match finished {
             Ok(x) => {
@@ -595,6 +665,61 @@ impl Dispatcher {
                 (None, None)
             }
         };
+
+        let job_dir = worktree.parent().map(Path::to_path_buf).unwrap_or_default();
+        let mut attempt = NewAttempt {
+            task: task.clone(),
+            agent: agent.clone(),
+            worker: Some(worker.clone()),
+            outcome: if error.is_none() {
+                AttemptOutcome::Succeeded
+            } else {
+                AttemptOutcome::Failed
+            },
+            error: error.as_deref().map(|e| truncated(e, 4000).to_string()),
+            base_commit,
+            code: code.clone(),
+            handoff_id: handoff
+                .as_ref()
+                .filter(|_| handoff_is_workers)
+                .map(|h| h.id.clone()),
+            duration_ms: Some(duration.as_millis().min(u64::MAX as u128) as u64),
+            prompt,
+            prompt_sources,
+            trajectory: None,
+            trajectory_format: self
+                .config
+                .workers
+                .get(&worker)
+                .and_then(|w| w.trajectory_format.clone()),
+            diff,
+        };
+        let mut notes = Vec::new();
+        match read_trajectory(
+            &job_dir.join(TRAJECTORY_DIR),
+            &[
+                (Some(worktree.clone()), WORKDIR_PLACEHOLDER),
+                (worktree_real, WORKDIR_PLACEHOLDER),
+                (Some(job_dir.clone()), JOBDIR_PLACEHOLDER),
+                (job_dir_real, JOBDIR_PLACEHOLDER),
+            ],
+        ) {
+            Ok(t) => attempt.trajectory = t,
+            Err(why) => notes.push(why),
+        }
+        // JSON escaping can grow a trajectory several times over (control
+        // bytes become \u00XX); drop it rather than lose the whole attempt
+        // to the server's body limit.
+        let size = serde_json::to_vec(&attempt).map(|v| v.len()).unwrap_or(0);
+        if size > MAX_ATTEMPT_BODY && attempt.trajectory.is_some() {
+            attempt.trajectory = None;
+            notes.push(format!(
+                "the trajectory was left out of the attempt: the request would be {size} bytes, \
+                 over {MAX_ATTEMPT_BODY}"
+            ));
+        }
+        let recorded: Result<Attempt> = tracker.post("/api/attempts", &attempt).await;
+
         let mut jobs = self.jobs.lock().await;
         if let Some(entry) = jobs.get_mut(&id) {
             let j = &mut entry.job;
@@ -608,6 +733,13 @@ impl Dispatcher {
             j.cleaned_up = cleaned_up;
             j.code = code;
             j.handoff = handoff;
+            match recorded {
+                Ok(a) => j.attempt = Some(a.id),
+                Err(e) => j
+                    .warnings
+                    .push(format!("the attempt was not recorded on the server: {e:#}")),
+            }
+            j.warnings.extend(notes);
         }
     }
 
@@ -680,7 +812,7 @@ async fn finish(
         commit: repo.head().await?,
     };
     let handoff = NewHandoff {
-        body,
+        body: body.clone(),
         code: Some(code.clone()),
         agent: Some(agent.clone()),
     };
@@ -691,13 +823,150 @@ async fn finish(
             json!({ "task": task, "state": state, "handoff": handoff }),
         )
         .await?;
+    // release_task returns the task, not the handoff; take the newest one
+    // only if it is the one just written.
     let latest: Vec<Handoff> = tracker
         .call::<Value>("list_handoffs", json!({ "task": task, "limit": 1 }))
         .await
         .ok()
         .and_then(|v| serde_json::from_value(v["items"].clone()).ok())
         .unwrap_or_default();
-    Ok((code, latest.into_iter().next()))
+    let mine = latest
+        .into_iter()
+        .next()
+        .filter(|h| h.body == body && h.code.as_ref().map(|c| &c.commit) == Some(&code.commit));
+    Ok((code, mine))
+}
+
+/// `git diff` from `base` to the worktree's files, capped. External diff
+/// drivers and textconv are off: the worker controls the worktree's config.
+async fn worktree_diff(worktree: &Path, base: &str) -> Option<String> {
+    let repo = Repo::open(worktree).await.ok()?.without_billing_env();
+    // Untracked files left behind when finish could not commit would not
+    // show otherwise. They are added as intent-to-add to a copy of the
+    // index, so a worktree kept for inspection keeps its index as it was.
+    let index = repo
+        .git(&["rev-parse", "--path-format=absolute", "--git-path", "index"])
+        .await
+        .ok()?;
+    // Absolute: git resolves GIT_INDEX_FILE after `-C <worktree>`.
+    let copy = std::path::absolute(worktree.parent()?.join("diff.index")).ok()?;
+    std::fs::copy(&index, &copy).ok()?;
+    let repo = repo.with_index_file(copy.clone());
+    let _ = repo.git(&["add", "--all", "--intent-to-add"]).await;
+    // Prefixes, colour, rename detection, algorithm, context, file order,
+    // path quoting, file modes, blob ids, submodules and external drivers
+    // are set here rather than taken from the user's or the worktree's
+    // config.
+    let d = repo
+        .git(&[
+            "-c",
+            "diff.noprefix=false",
+            "-c",
+            "diff.relative=false",
+            "-c",
+            "diff.mnemonicPrefix=false",
+            "-c",
+            "diff.suppressBlankEmpty=false",
+            "-c",
+            "core.quotePath=true",
+            "-c",
+            "core.fileMode=true",
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--diff-algorithm=myers",
+            "--indent-heuristic",
+            "--unified=3",
+            "--inter-hunk-context=0",
+            "--submodule=short",
+            "--ignore-submodules=none",
+            "--full-index",
+            "-O/dev/null",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            base,
+            "--",
+        ])
+        .await;
+    let _ = std::fs::remove_file(&copy);
+    let mut d = d.ok()?;
+    if !d.is_empty() {
+        d.push('\n');
+    }
+    const MARK: &str = "\n[diff truncated]\n";
+    if d.len() > MAX_ATTEMPT_DIFF {
+        d = format!("{}{MARK}", truncated(&d, MAX_ATTEMPT_DIFF - MARK.len()));
+    }
+    Some(d)
+}
+
+/// The files the agent wrote to the trajectory directory, in name order,
+/// joined. `Ok(None)` if there are none; `Err` with the reason if they
+/// cannot be uploaded whole (too large, or not UTF-8), since a cut
+/// trajectory would not parse.
+///
+/// Each spelling of a path in `paths` is replaced by its placeholder: the
+/// worktree by [`WORKDIR_PLACEHOLDER`] and the job directory by
+/// [`JOBDIR_PLACEHOLDER`]. Every job runs in its own directory under this
+/// machine's state directory, so these paths would otherwise put a local,
+/// per-job path into the system prompt and tool calls of every record.
+fn read_trajectory(
+    dir: &Path,
+    paths: &[(Option<PathBuf>, &str)],
+) -> std::result::Result<Option<String>, String> {
+    // Regular files only: the worker controls this directory, and a symlink
+    // could point anywhere the user can read.
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Ok(None);
+    };
+    let mut files: Vec<(PathBuf, u64)> = entries
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let m = std::fs::symlink_metadata(e.path()).ok()?;
+            m.file_type().is_file().then(|| (e.path(), m.len()))
+        })
+        .collect();
+    files.sort();
+    let total: u64 = files.iter().map(|(_, n)| n).sum();
+    if total > MAX_ATTEMPT_TRAJECTORY as u64 {
+        return Err(format!(
+            "the trajectory was left out of the attempt: {total} bytes, over \
+             {MAX_ATTEMPT_TRAJECTORY}"
+        ));
+    }
+    let mut out = String::new();
+    for (f, _) in files {
+        let text = std::fs::read_to_string(&f).map_err(|e| {
+            format!(
+                "the trajectory was left out of the attempt: {}: {e}",
+                f.file_name().unwrap_or_default().to_string_lossy()
+            )
+        })?;
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&text);
+    }
+    if out.is_empty() {
+        return Ok(None);
+    }
+    // Longest first: the worktree is inside the job directory, and the
+    // canonical path can be a longer spelling of the same directory
+    // (/private/tmp for /tmp on macOS).
+    let mut spellings: Vec<(String, &str)> = paths
+        .iter()
+        .filter_map(|(p, to)| Some((p.as_ref()?.to_str()?.to_string(), *to)))
+        .filter(|(p, _)| p.len() > 1)
+        .collect();
+    spellings.sort_by_key(|(p, _)| std::cmp::Reverse(p.len()));
+    spellings.dedup();
+    for (p, to) in spellings {
+        out = out.replace(&p, to);
+    }
+    Ok(Some(out))
 }
 
 /// The handoff the worker wrote, or the tail of its log if it wrote none.
@@ -760,7 +1029,9 @@ struct Spawned {
     child: tokio::process::Child,
     branch: String,
     base: String,
+    base_commit: String,
     warnings: Vec<String>,
+    prompt: String,
 }
 
 /// The default branch of `remote` and its commit, after fetching it. Uses
@@ -858,13 +1129,10 @@ async fn find_remote(repo: &Repo, url: &str) -> Result<String> {
     bail!("no remote of {} points at {url}", repo.root.display())
 }
 
-pub fn render_prompt(
-    reference: &str,
-    task: &Value,
-    handoff: Option<&Handoff>,
-    branch: &str,
-    handoff_path: &Path,
-) -> String {
+/// The worker's prompt. It depends only on the task and its latest
+/// handoff, not on the job (no paths, ids or branch names), so attempts at
+/// the same task state share a prompt and can be compared as alternatives.
+pub fn render_prompt(reference: &str, task: &Value, handoff: Option<&Handoff>) -> String {
     let field = |k: &str| task[k].as_str().unwrap_or("").trim().to_string();
     let mut p = format!(
         "You are working on task {reference}: {}\n\n",
@@ -885,26 +1153,33 @@ pub fn render_prompt(
         ));
     }
     p.push_str(&format!(
-        "You are in a git worktree on branch {branch}. Commit your work with git as you go; \
+        "You are in a git worktree on a branch of your own. Commit your work with git as you go; \
          anything left uncommitted when you exit is committed for you. Do not push and do not \
          switch branches.\n\n\
          When you finish or stop, write a handoff to the file {HANDOFF_FILE} in the root of this \
-         worktree ({}): markdown with the sections Goal, Done, Decisions (and why), Ruled out, \
-         Left to do, Open questions, How to verify. Write it for a reader with none of your \
-         context. Do not commit it; it is read and removed when you exit.\n",
-        handoff_path.display()
+         worktree, your current directory: markdown with the sections Goal, Done, Decisions (and \
+         why), Ruled out, Left to do, Open questions, How to verify. Write it for a reader with \
+         none of your context. Do not commit it; it is read and removed when you exit.\n"
     ));
     p
 }
 
 /// The program, its arguments, and whether the prompt goes to stdin.
-pub fn render_command(w: &WorkerConfig, prompt: &str) -> (String, Vec<String>, bool) {
+/// `{prompt}` is replaced last, so placeholder text inside the prompt is
+/// left alone.
+pub fn render_command(
+    w: &WorkerConfig,
+    prompt: &str,
+    trajectory_dir: &Path,
+) -> (String, Vec<String>, bool) {
     let has_prompt = w.command.iter().any(|a| a.contains("{prompt}"));
     let model = w.model.clone().unwrap_or_default();
-    let mut parts = w
-        .command
-        .iter()
-        .map(|a| a.replace("{model}", &model).replace("{prompt}", prompt));
+    let tdir = trajectory_dir.display().to_string();
+    let mut parts = w.command.iter().map(|a| {
+        a.replace("{model}", &model)
+            .replace("{trajectory_dir}", &tdir)
+            .replace("{prompt}", prompt)
+    });
     let program = parts.next().unwrap_or_default();
     (program, parts.collect(), !has_prompt)
 }

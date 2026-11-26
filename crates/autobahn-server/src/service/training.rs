@@ -1,0 +1,643 @@
+//! Attempts and reviews: the record of each headless worker run and of the
+//! reviewer's judgement of it. Together they are the training data that
+//! `training-export` writes out.
+//!
+//! An attempt's prompt, trajectory and diff are stored only when its
+//! customer is opted in to training at the time it is recorded. The rest
+//! (agent, model, outcome, commits) is kept for every customer, so outcomes
+//! can be compared across models without holding anyone's code.
+
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use sqlx::{QueryBuilder, Sqlite};
+
+use super::handoffs::{MAX_HANDOFF_BYTES, check_len, validate_agent, validate_code};
+use super::tasks::scope;
+use super::{Service, new_id};
+use crate::error::{Error, Result};
+use crate::model::{
+    Actor, AgentInfo, Attempt, AttemptOutcome, ClaimCheck, CodeRef, Customer, NewAttempt,
+    NewReview, Review, TextSource, Verdict, ts,
+};
+
+/// Largest prompt kept, in bytes.
+pub const MAX_PROMPT_BYTES: usize = 256 * 1024;
+/// Largest trajectory kept, in bytes.
+pub const MAX_TRAJECTORY_BYTES: usize = 16 * 1024 * 1024;
+/// Largest diff kept, in bytes.
+pub const MAX_DIFF_BYTES: usize = 2 * 1024 * 1024;
+/// Largest error message, finding, claim or evidence string, in bytes.
+const MAX_TEXT_BYTES: usize = 4 * 1024;
+const MAX_FINDINGS: usize = 100;
+const MAX_PROMPT_SOURCES: usize = 16;
+/// Attempt ids bound per review query, under SQLite's variable limit.
+const IDS_PER_QUERY: usize = 500;
+const MAX_CLAIMS: usize = 200;
+
+const ATTEMPT_SELECT: &str = "SELECT a.id, p.key || '-' || t.number AS task, an.display AS recorded_by, \
+    a.agent, a.model, a.machine, a.worker, a.outcome, a.error, a.base_commit, a.repo, a.branch, \
+    a.commit_sha, a.handoff_id, a.duration_ms, (a.prompt IS NOT NULL OR a.trajectory IS NOT NULL OR a.diff IS NOT NULL) AS content_stored, \
+    a.content_notes, a.created_at \
+    FROM attempts a JOIN tasks t ON t.id = a.task_id JOIN projects p ON p.id = t.project_id \
+    JOIN actor_names an ON an.id = a.actor_id WHERE 1=1";
+
+const REVIEW_SELECT: &str = "SELECT r.id, r.attempt_id, an.display AS reviewer, r.agent, r.model, \
+    r.verdict, r.findings, r.claims, r.corrected_handoff, r.corrected_by_agent, r.corrected_by_model, \
+    r.created_at FROM reviews r JOIN actor_names an ON an.id = r.actor_id WHERE 1=1";
+
+#[derive(sqlx::FromRow)]
+struct AttemptRow {
+    id: String,
+    task: String,
+    recorded_by: String,
+    agent: String,
+    model: Option<String>,
+    machine: Option<String>,
+    worker: Option<String>,
+    outcome: String,
+    error: Option<String>,
+    base_commit: String,
+    repo: Option<String>,
+    branch: Option<String>,
+    commit_sha: Option<String>,
+    handoff_id: Option<String>,
+    duration_ms: Option<i64>,
+    content_stored: bool,
+    content_notes: String,
+    created_at: i64,
+}
+
+impl AttemptRow {
+    fn into_attempt(self, reviews: Vec<Review>) -> Attempt {
+        let code = match (self.repo, self.commit_sha) {
+            (Some(repo), Some(commit)) => Some(CodeRef {
+                repo,
+                branch: self.branch,
+                commit,
+            }),
+            _ => None,
+        };
+        Attempt {
+            id: self.id,
+            task: self.task,
+            recorded_by: self.recorded_by,
+            agent: AgentInfo {
+                agent: self.agent,
+                model: self.model,
+                session_id: None,
+                machine: self.machine,
+            },
+            worker: self.worker,
+            outcome: parse_outcome(&self.outcome),
+            error: self.error,
+            base_commit: self.base_commit,
+            code,
+            handoff_id: self.handoff_id,
+            duration_ms: self.duration_ms.map(|d| d.max(0) as u64),
+            content_stored: self.content_stored,
+            content_notes: serde_json::from_str(&self.content_notes).unwrap_or_default(),
+            created_at: ts::fmt(self.created_at),
+            reviews,
+        }
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct ReviewRow {
+    id: String,
+    attempt_id: String,
+    reviewer: String,
+    agent: Option<String>,
+    model: Option<String>,
+    verdict: String,
+    findings: String,
+    claims: String,
+    corrected_handoff: Option<String>,
+    corrected_by_agent: Option<String>,
+    corrected_by_model: Option<String>,
+    created_at: i64,
+}
+
+impl From<ReviewRow> for Review {
+    fn from(r: ReviewRow) -> Self {
+        Review {
+            id: r.id,
+            attempt: r.attempt_id,
+            reviewer: r.reviewer,
+            agent: r.agent.map(|agent| AgentInfo {
+                agent,
+                model: r.model,
+                ..Default::default()
+            }),
+            verdict: if r.verdict == "accept" {
+                Verdict::Accept
+            } else {
+                Verdict::Reject
+            },
+            findings: serde_json::from_str(&r.findings).unwrap_or_default(),
+            claims: serde_json::from_str(&r.claims).unwrap_or_default(),
+            corrected_handoff: r.corrected_handoff,
+            corrected_by: r.corrected_by_agent.map(|agent| AgentInfo {
+                agent,
+                model: r.corrected_by_model,
+                ..Default::default()
+            }),
+            created_at: ts::fmt(r.created_at),
+        }
+    }
+}
+
+fn parse_outcome(s: &str) -> AttemptOutcome {
+    if s == "succeeded" {
+        AttemptOutcome::Succeeded
+    } else {
+        AttemptOutcome::Failed
+    }
+}
+
+fn check_size(name: &str, v: &str, max: usize) -> Result<()> {
+    if v.len() > max {
+        return Err(Error::Invalid(format!(
+            "{name} is {} bytes; the limit is {max}",
+            v.len()
+        )));
+    }
+    Ok(())
+}
+
+fn sha256_hex(s: &str) -> String {
+    hex::encode(Sha256::digest(s.as_bytes()))
+}
+
+/// An attempt with everything `training-export` needs: its text, the
+/// worker's handoff, and its reviews.
+pub struct TrainingAttempt {
+    pub id: String,
+    pub task: String,
+    pub customer: String,
+    pub agent: String,
+    pub model: Option<String>,
+    pub outcome: AttemptOutcome,
+    pub prompt: String,
+    pub prompt_sha256: String,
+    pub prompt_sources: Vec<TextSource>,
+    pub base_commit: String,
+    pub trajectory: Option<String>,
+    pub trajectory_format: Option<String>,
+    pub diff: Option<String>,
+    pub handoff: Option<String>,
+    pub reviews: Vec<Review>,
+}
+
+impl Service {
+    /// Record a headless worker's run. The caller must be able to see the
+    /// task; autobahn-client records it as the worker's actor.
+    pub async fn record_attempt(&self, actor: &Actor, a: &NewAttempt) -> Result<Attempt> {
+        let task = self.resolve_task(actor, &a.task).await?;
+        validate_agent(Some(&a.agent))?;
+        let code = a.code.as_ref().map(validate_code).transpose()?;
+        let base = a.base_commit.trim().to_ascii_lowercase();
+        if !autobahn_types::valid_commit_sha(&base) {
+            return Err(Error::Invalid(format!(
+                "base_commit must be 7-64 hex characters: {:?}",
+                a.base_commit
+            )));
+        }
+        for (name, v) in [
+            ("worker", &a.worker),
+            ("trajectory_format", &a.trajectory_format),
+            ("handoff_id", &a.handoff_id),
+        ] {
+            if let Some(v) = v {
+                check_len(name, v)?;
+            }
+        }
+        if let Some(e) = &a.error {
+            check_size("error", e, MAX_TEXT_BYTES)?;
+        }
+        if a.prompt_sources.len() > MAX_PROMPT_SOURCES {
+            return Err(Error::Invalid(format!(
+                "at most {MAX_PROMPT_SOURCES} prompt_sources"
+            )));
+        }
+        for src in &a.prompt_sources {
+            check_len("prompt_sources.author", &src.author)?;
+            if let Some(m) = &src.model {
+                check_len("prompt_sources.model", m)?;
+            }
+        }
+        // Oversized content is dropped, not rejected, so the attempt's
+        // outcome is still recorded. A trajectory is never cut: a partial
+        // one would not parse.
+        let mut notes = Vec::new();
+        let mut fit = |name: &str, v: Option<&str>, max: usize| -> Option<String> {
+            let v = v?;
+            if v.len() > max {
+                notes.push(format!(
+                    "{name} dropped: {} bytes, over the {max}-byte limit",
+                    v.len()
+                ));
+                return None;
+            }
+            Some(v.to_string())
+        };
+        let prompt = fit("prompt", Some(&a.prompt), MAX_PROMPT_BYTES);
+        let mut trajectory = fit("trajectory", a.trajectory.as_deref(), MAX_TRAJECTORY_BYTES);
+        let mut diff = fit("diff", a.diff.as_deref(), MAX_DIFF_BYTES);
+        // An export needs the prompt to use either of the others.
+        if prompt.is_none() && (trajectory.is_some() || diff.is_some()) {
+            notes.push("trajectory and diff dropped with the prompt".into());
+            trajectory = None;
+            diff = None;
+        }
+
+        let mut tx = self.write_tx().await?;
+        // The attempt's model and content are as reported by the recording
+        // actor. The server checks only that the actor has claimed the task
+        // and wrote the handoff it names.
+        let claimed: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM events WHERE task_id = ? AND actor_id = ? AND kind = 'task_claimed' \
+             LIMIT 1",
+        )
+        .bind(&task.id)
+        .bind(&actor.id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if claimed.is_none() {
+            return Err(Error::Forbidden(format!(
+                "only an actor that has claimed {} can record an attempt at it",
+                task.reference
+            )));
+        }
+        if let Some(h) = &a.handoff_id {
+            let ok: Option<i64> = sqlx::query_scalar(
+                "SELECT 1 FROM handoffs WHERE id = ? AND task_id = ? AND actor_id = ?",
+            )
+            .bind(h)
+            .bind(&task.id)
+            .bind(&actor.id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if ok.is_none() {
+                return Err(Error::Invalid(format!(
+                    "handoff {h} is not a handoff of {} by {}",
+                    task.reference, actor.display
+                )));
+            }
+        }
+        // Who wrote the task's text, from the tracker's own records: its
+        // creator and every actor that changed its title, body or
+        // acceptance criteria. Their models are not recorded, so an agent
+        // among them counts as unknown in an export.
+        let task_authors: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT n.display FROM ( \
+               SELECT created_by AS actor_id FROM tasks WHERE id = ? \
+               UNION SELECT actor_id FROM events WHERE task_id = ? AND kind = 'task_updated' \
+                 AND actor_id IS NOT NULL \
+                 AND (json_extract(data, '$.title') IS NOT NULL \
+                   OR json_extract(data, '$.body') IS NOT NULL \
+                   OR json_extract(data, '$.acceptance') IS NOT NULL) \
+             ) x JOIN actor_names n ON n.id = x.actor_id ORDER BY n.display",
+        )
+        .bind(&task.id)
+        .bind(&task.id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut sources = a.prompt_sources.clone();
+        for author in task_authors {
+            let s = TextSource {
+                author,
+                model: None,
+            };
+            if !sources.contains(&s) {
+                sources.push(s);
+            }
+        }
+        let opted_in: bool =
+            sqlx::query_scalar("SELECT training_opt_in != 0 FROM customers WHERE id = ?")
+                .bind(&task.customer_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        let keep = |v: Option<String>| if opted_in { v } else { None };
+        let id = new_id();
+        sqlx::query(
+            "INSERT INTO attempts (id, task_id, actor_id, agent, model, machine, worker, outcome, \
+             error, base_commit, repo, branch, commit_sha, handoff_id, duration_ms, prompt, \
+             prompt_sha256, prompt_sources, content_notes, trajectory, trajectory_format, diff, \
+             created_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(&task.id)
+        .bind(&actor.id)
+        .bind(&a.agent.agent)
+        .bind(&a.agent.model)
+        .bind(&a.agent.machine)
+        .bind(&a.worker)
+        .bind(a.outcome.as_str())
+        .bind(&a.error)
+        .bind(&base)
+        .bind(code.as_ref().map(|c| c.repo.as_str()))
+        .bind(code.as_ref().and_then(|c| c.branch.as_deref()))
+        .bind(code.as_ref().map(|c| c.commit.as_str()))
+        .bind(&a.handoff_id)
+        .bind(a.duration_ms.map(|d| d.min(i64::MAX as u64) as i64))
+        .bind(keep(prompt))
+        .bind(sha256_hex(&a.prompt))
+        .bind(serde_json::to_string(&sources).map_err(anyhow::Error::from)?)
+        .bind(serde_json::to_string(&notes).map_err(anyhow::Error::from)?)
+        .bind(keep(trajectory))
+        .bind(keep(a.trajectory_format.clone()))
+        .bind(keep(diff))
+        .bind(ts::now())
+        .execute(&mut *tx)
+        .await?;
+        Service::record(
+            &mut tx,
+            Some(actor),
+            scope(&task),
+            "attempt_recorded",
+            json!({
+                "attempt_id": id,
+                "outcome": a.outcome.as_str(),
+                "agent": a.agent,
+                "content_stored": opted_in,
+            }),
+        )
+        .await?;
+        tx.commit().await?;
+        self.fetch_attempt(&id).await
+    }
+
+    async fn fetch_attempt(&self, id: &str) -> Result<Attempt> {
+        let mut qb = QueryBuilder::<Sqlite>::new(ATTEMPT_SELECT);
+        qb.push(" AND a.id = ").push_bind(id.to_string());
+        let row: AttemptRow = qb
+            .build_query_as()
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or_else(|| Error::NotFound(format!("attempt {id}")))?;
+        let reviews = self.reviews_of(&[id.to_string()]).await?;
+        Ok(row.into_attempt(reviews))
+    }
+
+    async fn reviews_of(&self, attempt_ids: &[String]) -> Result<Vec<Review>> {
+        let mut out = Vec::new();
+        for chunk in attempt_ids.chunks(IDS_PER_QUERY) {
+            let mut qb = QueryBuilder::<Sqlite>::new(REVIEW_SELECT);
+            qb.push(" AND r.attempt_id IN (");
+            let mut sep = qb.separated(", ");
+            for id in chunk {
+                sep.push_bind(id.clone());
+            }
+            qb.push(") ORDER BY r.created_at ASC, r.id ASC");
+            let rows: Vec<ReviewRow> = qb.build_query_as().fetch_all(&self.pool).await?;
+            out.extend(rows.into_iter().map(Review::from));
+        }
+        Ok(out)
+    }
+
+    /// A task's attempts, newest first, each with its reviews.
+    pub async fn list_attempts(&self, actor: &Actor, reference: &str) -> Result<Vec<Attempt>> {
+        let task = self.resolve_task(actor, reference).await?;
+        let mut qb = QueryBuilder::<Sqlite>::new(ATTEMPT_SELECT);
+        qb.push(" AND a.task_id = ")
+            .push_bind(task.id)
+            .push(" ORDER BY a.created_at DESC, a.id DESC LIMIT 100");
+        let rows: Vec<AttemptRow> = qb.build_query_as().fetch_all(&self.pool).await?;
+        let ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
+        let mut reviews = self.reviews_of(&ids).await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let mine: Vec<Review> = reviews.extract_if(.., |rv| rv.attempt == r.id).collect();
+                r.into_attempt(mine)
+            })
+            .collect())
+    }
+
+    /// Record a review of `attempt`, one of `reference`'s attempts. An
+    /// attempt cannot be reviewed by the actor that made it.
+    pub async fn review_attempt(
+        &self,
+        actor: &Actor,
+        reference: &str,
+        attempt: &str,
+        r: &NewReview,
+    ) -> Result<Review> {
+        let task = self.resolve_task(actor, reference).await?;
+        if r.agent
+            .as_ref()
+            .and_then(|a| a.model.as_deref())
+            .is_none_or(|m| m.trim().is_empty())
+        {
+            return Err(Error::Invalid(
+                "agent with model is required: exports use it to leave out a model's claim checks"
+                    .into(),
+            ));
+        }
+        validate_agent(r.agent.as_ref())?;
+        validate_agent(r.corrected_by.as_ref())?;
+        if r.findings.len() > MAX_FINDINGS {
+            return Err(Error::Invalid(format!(
+                "at most {MAX_FINDINGS} findings per review"
+            )));
+        }
+        for f in &r.findings {
+            check_size("finding", f, MAX_TEXT_BYTES)?;
+        }
+        if r.claims.len() > MAX_CLAIMS {
+            return Err(Error::Invalid(format!(
+                "at most {MAX_CLAIMS} claims per review"
+            )));
+        }
+        for c in &r.claims {
+            if c.claim.trim().is_empty() {
+                return Err(Error::Invalid("a claim's text is empty".into()));
+            }
+            check_size("claim", &c.claim, MAX_TEXT_BYTES)?;
+            if let Some(e) = &c.evidence {
+                check_size("evidence", e, MAX_TEXT_BYTES)?;
+            }
+        }
+        if let Some(h) = &r.corrected_handoff {
+            if h.trim().is_empty() {
+                return Err(Error::Invalid("corrected_handoff is empty".into()));
+            }
+            check_size("corrected_handoff", h, MAX_HANDOFF_BYTES)?;
+        }
+        if r.corrected_by.is_some() && r.corrected_handoff.is_none() {
+            return Err(Error::Invalid(
+                "corrected_by is set but corrected_handoff is not".into(),
+            ));
+        }
+        if r.verdict == Verdict::Reject && r.findings.is_empty() {
+            return Err(Error::Invalid(
+                "a reject verdict needs at least one finding".into(),
+            ));
+        }
+
+        let mut tx = self.write_tx().await?;
+        // The caller names the attempt. The client records an attempt after
+        // the task is in review, so the task's newest attempt can be an
+        // earlier run than the one reviewed.
+        let found: Option<(String, String)> =
+            sqlx::query_as("SELECT id, actor_id FROM attempts WHERE id = ? AND task_id = ?")
+                .bind(attempt)
+                .bind(&task.id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some((attempt_id, attempt_actor)) = found else {
+            return Err(Error::NotFound(format!(
+                "attempt {attempt} of {}",
+                task.reference
+            )));
+        };
+        if attempt_actor == actor.id {
+            return Err(Error::Forbidden(
+                "an attempt cannot be reviewed by the actor that made it".into(),
+            ));
+        }
+        let id = new_id();
+        // The corrected handoff is the reviewer's own unless it says otherwise.
+        let corrected_by = match (&r.corrected_handoff, &r.corrected_by) {
+            (None, _) => None,
+            (Some(_), Some(c)) => Some(c.clone()),
+            (Some(_), None) => r.agent.clone(),
+        };
+        sqlx::query(
+            "INSERT INTO reviews (id, attempt_id, actor_id, agent, model, verdict, findings, claims, \
+             corrected_handoff, corrected_by_agent, corrected_by_model, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(&attempt_id)
+        .bind(&actor.id)
+        .bind(r.agent.as_ref().map(|a| a.agent.as_str()))
+        .bind(r.agent.as_ref().and_then(|a| a.model.as_deref()))
+        .bind(r.verdict.as_str())
+        .bind(serde_json::to_string(&r.findings).map_err(anyhow::Error::from)?)
+        .bind(serde_json::to_string(&r.claims).map_err(anyhow::Error::from)?)
+        .bind(&r.corrected_handoff)
+        .bind(corrected_by.as_ref().map(|a| a.agent.as_str()))
+        .bind(corrected_by.as_ref().and_then(|a| a.model.as_deref()))
+        .bind(ts::now())
+        .execute(&mut *tx)
+        .await?;
+        let unsupported = r.claims.iter().filter(|c| !c.supported).count();
+        Service::record(
+            &mut tx,
+            Some(actor),
+            scope(&task),
+            "attempt_reviewed",
+            json!({
+                "attempt_id": attempt_id,
+                "review_id": id,
+                "verdict": r.verdict.as_str(),
+                "findings": r.findings.len(),
+                "claims": r.claims.len(),
+                "unsupported_claims": unsupported,
+            }),
+        )
+        .await?;
+        tx.commit().await?;
+        let mut qb = QueryBuilder::<Sqlite>::new(REVIEW_SELECT);
+        qb.push(" AND r.id = ").push_bind(id);
+        let row: ReviewRow = qb.build_query_as().fetch_one(&self.pool).await?;
+        Ok(row.into())
+    }
+
+    /// Opt a customer in to or out of training. CLI only: it decides whether
+    /// the customer's code is kept and exported, so no agent can change it.
+    /// Opting out stops new content being stored and excludes the customer
+    /// from exports; it does not delete what is already stored.
+    pub async fn set_training_opt_in(&self, slug: &str, on: bool) -> Result<Customer> {
+        let mut tx = self.write_tx().await?;
+        let c: Option<Customer> =
+            sqlx::query_as("SELECT id, slug, name, created_at FROM customers WHERE slug = ?")
+                .bind(slug)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let c = c.ok_or_else(|| Error::NotFound(format!("customer {slug}")))?;
+        sqlx::query("UPDATE customers SET training_opt_in = ? WHERE id = ?")
+            .bind(on)
+            .bind(&c.id)
+            .execute(&mut *tx)
+            .await?;
+        Service::record(
+            &mut tx,
+            None,
+            super::EventScope {
+                customer_id: &c.id,
+                ..Default::default()
+            },
+            "training_opt_in_changed",
+            json!({ "training_opt_in": on }),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(c)
+    }
+
+    /// Every attempt with stored content from a customer opted in to
+    /// training now, oldest first.
+    pub async fn training_attempts(&self) -> Result<Vec<TrainingAttempt>> {
+        #[allow(clippy::type_complexity)]
+        let rows: Vec<(
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            String,
+        )> = sqlx::query_as(
+            "SELECT a.id, p.key || '-' || t.number, c.slug, a.agent, a.model, a.outcome, a.prompt, \
+             a.prompt_sha256, a.prompt_sources, a.trajectory, a.trajectory_format, a.diff, h.body, \
+             a.base_commit \
+             FROM attempts a JOIN tasks t ON t.id = a.task_id JOIN projects p ON p.id = t.project_id \
+             JOIN customers c ON c.id = p.customer_id LEFT JOIN handoffs h ON h.id = a.handoff_id \
+             WHERE c.training_opt_in != 0 AND a.prompt IS NOT NULL \
+             ORDER BY a.created_at ASC, a.id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let ids: Vec<String> = rows.iter().map(|r| r.0.clone()).collect();
+        let mut reviews = self.reviews_of(&ids).await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let mine: Vec<Review> = reviews.extract_if(.., |rv| rv.attempt == r.0).collect();
+                TrainingAttempt {
+                    id: r.0,
+                    task: r.1,
+                    customer: r.2,
+                    agent: r.3,
+                    model: r.4,
+                    outcome: parse_outcome(&r.5),
+                    prompt: r.6,
+                    prompt_sha256: r.7,
+                    prompt_sources: serde_json::from_str(&r.8).unwrap_or_default(),
+                    trajectory: r.9,
+                    trajectory_format: r.10,
+                    diff: r.11,
+                    handoff: r.12,
+                    base_commit: r.13,
+                    reviews: mine,
+                }
+            })
+            .collect())
+    }
+}
+
+/// Claims marked unsupported in a review.
+pub fn unsupported(r: &Review) -> impl Iterator<Item = &ClaimCheck> {
+    r.claims.iter().filter(|c| !c.supported)
+}
