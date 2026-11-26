@@ -1,6 +1,6 @@
 [package]
 name = "autobahn-server"
-version = "0.1.0"
+version = "0.1.1"
 edition.workspace = true
 description = "Project tracker and knowledge base for people and agents, served as MCP over HTTP"
 publish = false
@@ -9,7 +9,7 @@ publish = false
 maintainer = "Brian Martin <brian@brayniac.com>"
 section = "net"
 priority = "optional"
-depends = "libc6 (>= 2.36), adduser"
+depends = "libc6 (>= 2.39), adduser"
 # autobahn-admin export --commit runs git.
 recommends = "git"
 assets = [

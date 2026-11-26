@@ -160,11 +160,11 @@ cargo build --release -p autobahn-server
 cargo deb -p autobahn-server --no-build
 ```
 
-From macOS, cross-build with cargo-zigbuild against glibc 2.36, the floor the
+From macOS, cross-build with cargo-zigbuild against glibc 2.39, the floor the
 package declares:
 
 ```sh
-cargo zigbuild --release -p autobahn-server --target x86_64-unknown-linux-gnu.2.36
+cargo zigbuild --release -p autobahn-server --target x86_64-unknown-linux-gnu.2.39
 cargo deb -p autobahn-server --target x86_64-unknown-linux-gnu --no-build --no-strip
 ```
 
