@@ -1,0 +1,39 @@
+#!/bin/sh
+# Run any autobahn-server subcommand except serve (user-add, token-create,
+# token-revoke, customer-add, member-add, training-opt-in, training-export,
+# export) against the service's database, as the service user.
+#
+#   sudo autobahn-admin user-add brian --name "Brian" --admin
+#   sudo autobahn-admin token-create brian --agent claude-code
+#
+# export and training-export take DIR as their first argument. DIR must be an
+# absolute path the autobahn user can write, for example one made with
+# `sudo install -d -o autobahn -g autobahn /srv/autobahn-export`. The files
+# written there are owned by autobahn. `export --commit` needs git.
+set -e
+if [ "$(id -u)" -ne 0 ]; then
+    echo "autobahn-admin: run as root (sudo autobahn-admin ...)" >&2
+    exit 1
+fi
+case "${1:-}" in
+    -h | --help | -V | --version) ;;
+    -*)
+        echo "autobahn-admin: put the subcommand first" >&2
+        exit 2
+        ;;
+    serve)
+        echo "autobahn-admin: serve runs from the systemd unit" >&2
+        exit 2
+        ;;
+    export | training-export)
+        case "${2:-}" in
+            /* | -h | --help) ;;
+            *)
+                echo "autobahn-admin: $1 needs DIR first, as an absolute path the autobahn user can write" >&2
+                exit 2
+                ;;
+        esac
+        ;;
+esac
+db=/var/lib/autobahn/autobahn.db
+exec runuser -u autobahn -- env AUTOBAHN_DB="$db" /usr/bin/autobahn-server "$@"

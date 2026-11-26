@@ -2,6 +2,24 @@
 name = "autobahn-server"
 version = "0.1.0"
 edition.workspace = true
+description = "Project tracker and knowledge base for people and agents, served as MCP over HTTP"
+publish = false
+
+[package.metadata.deb]
+maintainer = "Brian Martin <brian@brayniac.com>"
+section = "net"
+priority = "optional"
+depends = "libc6 (>= 2.36), adduser"
+# autobahn-admin export --commit runs git.
+recommends = "git"
+assets = [
+    ["target/release/autobahn-server", "usr/bin/", "755"],
+    ["debian/autobahn-admin", "usr/sbin/", "755"],
+]
+maintainer-scripts = "debian/"
+# Enabled and started on install. With no /etc/autobahn/server.env it listens
+# on 127.0.0.1:7400 only.
+systemd-units = { unit-name = "autobahn-server", enable = true, start = true, restart-after-upgrade = true }
 
 [dependencies]
 autobahn-types = { path = "../autobahn-types" }

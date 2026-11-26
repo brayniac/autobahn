@@ -151,6 +151,67 @@ All routes need `Authorization: Bearer <token>`.
 | `GET /api/activity?customer=&project=&limit=` | Events, newest first |
 | `POST /api/attempts` | Record a worker run (autobahn-client calls this; body up to 48 MiB) |
 
+## Debian package
+
+`autobahn-server` builds as a `.deb` with cargo-deb. On a Debian host:
+
+```sh
+cargo build --release -p autobahn-server
+cargo deb -p autobahn-server --no-build
+```
+
+From macOS, cross-build with cargo-zigbuild against glibc 2.36, the floor the
+package declares:
+
+```sh
+cargo zigbuild --release -p autobahn-server --target x86_64-unknown-linux-gnu.2.36
+cargo deb -p autobahn-server --target x86_64-unknown-linux-gnu --no-build --no-strip
+```
+
+The package installs:
+
+| Path | What |
+|---|---|
+| `/usr/bin/autobahn-server` | The server binary |
+| `/usr/sbin/autobahn-admin` | Runs an admin command (`user-add`, `token-create`, ...) as the service user against the service's database |
+| `/usr/lib/systemd/system/autobahn-server.service` | The unit, enabled and started on install |
+
+The postinst creates the `autobahn` system user. systemd creates
+`/var/lib/autobahn`, which holds `autobahn.db`. Without further
+configuration the service listens on `127.0.0.1:7400`. Host settings go in
+`/etc/autobahn/server.env`, which the package does not ship, so an upgrade
+never overwrites it:
+
+```sh
+AUTOBAHN_LISTEN=0.0.0.0:7400
+AUTOBAHN_ALLOWED_HOSTS=autobahn,autobahn.localdomain
+```
+
+`AUTOBAHN_ALLOWED_HOSTS` is the `--allowed-host` list above.
+
+The server speaks plain HTTP. On `0.0.0.0`, bearer tokens cross the network
+in cleartext, so listen there only on a trusted LAN or put a TLS-terminating
+proxy in front.
+
+Admin commands, on the server host:
+
+```sh
+sudo autobahn-admin user-add brian --name "Brian" --admin
+sudo autobahn-admin token-create brian --agent claude-code --label laptop
+```
+
+`export` and `training-export` take, as their first argument, an absolute
+`DIR` that the `autobahn` user can write, and the files they write are owned
+by `autobahn`.
+
+`apt purge autobahn-server` leaves `/var/lib/autobahn` (the database,
+including token records), `/etc/autobahn` and the `autobahn` user and group.
+Remove them by hand to delete the data.
+
+Once rack-ci's configuration on delta lists `brayniac/autobahn` with
+`release = true`, a `v*` tag builds the package on rack-ci (`.rack-ci.toml`,
+`.rack-release.sh`) and publishes it to the rack's internal apt repository.
+
 ## Development
 
 ```sh

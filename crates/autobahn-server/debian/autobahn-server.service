@@ -1,0 +1,39 @@
+[Unit]
+Description=autobahn tracker (MCP at /mcp, JSON API at /api)
+Documentation=https://github.com/brayniac/autobahn
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=autobahn
+Group=autobahn
+# /var/lib/autobahn, created by systemd and owned by the service user.
+StateDirectory=autobahn
+StateDirectoryMode=0750
+Environment=AUTOBAHN_DB=/var/lib/autobahn/autobahn.db
+Environment=AUTOBAHN_LISTEN=127.0.0.1:7400
+Environment=RUST_LOG=info
+# Host-specific settings (AUTOBAHN_LISTEN, AUTOBAHN_ALLOWED_HOSTS). Not shipped
+# by the package, so upgrades never touch it.
+EnvironmentFile=-/etc/autobahn/server.env
+ExecStart=/usr/bin/autobahn-server serve
+Restart=on-failure
+RestartSec=2
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,25 @@
+# What rack-ci does with this repository. The rack config on delta defines the
+# targets (pi, x86, gpu); this file picks. See brayniac/infra
+# docs/guides/ci.md.
+#
+# fmt and clippy run in one check, and clippy runs even when fmt fails.
+
+[checks.lint]
+target = "pi"
+run = """
+bad=0
+cargo fmt --all -- --check || bad=1
+cargo clippy --workspace --all-targets -- -D warnings || bad=1
+exit $bad
+"""
+
+[checks.test]
+target = "pi"
+run = "cargo test --workspace --all-targets"
+
+# v* tags only: build autobahn-server's .deb into dist/ for the [release] job
+# to publish to delta's internal apt repo. Only the server is packaged; the
+# client runs on the agent's machine.
+[release]
+target = "x86"
+run = "bash .rack-release.sh"

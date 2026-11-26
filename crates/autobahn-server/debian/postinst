@@ -1,0 +1,15 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = "configure" ]; then
+    if ! getent passwd autobahn >/dev/null; then
+        adduser --system --group --home /var/lib/autobahn --no-create-home \
+            --shell /usr/sbin/nologin autobahn
+    fi
+    # systemd's StateDirectory also creates it, but only when the unit
+    # starts; autobahn-admin needs it before that.
+    install -d -o autobahn -g autobahn -m 0750 /var/lib/autobahn
+    install -d -m 0755 /etc/autobahn
+fi
+
+#DEBHELPER#
