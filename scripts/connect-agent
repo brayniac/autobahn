@@ -1,0 +1,196 @@
+#!/bin/bash
+# Connect one agent profile on this machine to an autobahn server: create a
+# token for it, register the `autobahn` (HTTP) and `autobahn-client` (stdio)
+# MCP servers, and install the autobahn skill. See docs/agents.md.
+#
+#   scripts/connect-agent claude <label>                      # default profile
+#   CLAUDE_CONFIG_DIR=~/.claude-work scripts/connect-agent claude <label>
+#   CODEX_HOME=~/.codex-work scripts/connect-agent codex <label>
+#   scripts/connect-agent pi <label>
+#
+# <label> is stored with the token on the server and names the machine and
+# profile that hold it, e.g. laptop-work.
+#
+# The token goes from token-create into the agent's config. A token this
+# profile already had is revoked once the new one is in place. If the script
+# fails before finishing, it revokes the new token, and also the previous one
+# when the previous registrations were already removed.
+#
+# Environment:
+#   AUTOBAHN_URL          server base URL (default http://autobahn:7400)
+#   AUTOBAHN_ADMIN_HOST   ssh host that runs autobahn-admin with passwordless
+#                         sudo (default autobahn)
+#   AUTOBAHN_USER         autobahn user handle the token is for; it must exist
+#                         on the server (default $USER)
+#   AUTOBAHN_CLIENT       autobahn-client binary (default: from PATH)
+set -euo pipefail
+
+usage() { echo "usage: $0 claude|codex|pi <label>" >&2; exit 2; }
+[[ $# -eq 2 ]] || usage
+agent=$1
+label=$2
+
+case "$agent" in
+    claude) actor=claude-code ;;
+    codex) actor=codex ;;
+    pi) actor=pi ;;
+    *) usage ;;
+esac
+
+url=${AUTOBAHN_URL:-http://autobahn:7400}
+admin_host=${AUTOBAHN_ADMIN_HOST:-autobahn}
+user=${AUTOBAHN_USER:-${USER:-}}
+client=${AUTOBAHN_CLIENT:-$(command -v autobahn-client || true)}
+repo=$(cd "$(dirname "$0")/.." && pwd)
+
+# Both go through the remote shell on $admin_host, so only plain words.
+[[ $label =~ ^[A-Za-z0-9._-]+$ ]] || { echo "error: label must match [A-Za-z0-9._-]+" >&2; exit 2; }
+[[ $user =~ ^[A-Za-z0-9._-]+$ ]] || { echo "error: set AUTOBAHN_USER to your autobahn handle" >&2; exit 2; }
+if [[ -z $client ]]; then
+    echo "error: autobahn-client not found; run: cargo install --path $repo/crates/autobahn-client" >&2
+    exit 1
+fi
+client=$(cd "$(dirname "$client")" && pwd)/$(basename "$client")
+[[ -x $client ]] || { echo "error: $client is not executable" >&2; exit 1; }
+command -v "$agent" >/dev/null || { echo "error: $agent is not on PATH" >&2; exit 1; }
+
+# Tokens are ab_ followed by 64 hex digits (autobahn-server service/auth.rs).
+token_re='ab_[0-9a-f]{64}'
+
+# The token autobahn-client is registered with in this profile, if any.
+current_token() {
+    case "$agent" in
+    claude)
+        python3 - "${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json" <<'EOF' 2>/dev/null || true
+import json, sys
+try:
+    d = json.load(open(sys.argv[1]))
+except OSError:
+    sys.exit(0)
+print(d.get("mcpServers", {}).get("autobahn-client", {}).get("env", {}).get("AUTOBAHN_TOKEN", ""))
+EOF
+        ;;
+    codex)
+        # AUTOBAHN_TOKEN in the [mcp_servers.autobahn-client.env] table only.
+        # ab_[0-9a-f]+, not {64}: older mawk has no intervals. The caller
+        # checks the full form.
+        awk -v re='^AUTOBAHN_TOKEN = "ab_[0-9a-f]+"$' '
+            /^\[/ { in_env = ($0 == "[mcp_servers.autobahn-client.env]") }
+            in_env && $0 ~ re { sub(/^AUTOBAHN_TOKEN = "/, ""); sub(/"$/, ""); print; exit }
+        ' "${CODEX_HOME:-$HOME/.codex}/config.toml" 2>/dev/null || true
+        ;;
+    pi)
+        python3 - "${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/mcp.json" <<'EOF' 2>/dev/null || true
+import json, sys
+try:
+    d = json.load(open(sys.argv[1]))
+except OSError:
+    sys.exit(0)
+print(d.get("mcpServers", {}).get("autobahn-client", {}).get("env", {}).get("AUTOBAHN_TOKEN", ""))
+EOF
+        ;;
+    esac
+}
+
+# Reads the token on stdin, so it is not in this machine's process list.
+revoke() {
+    ssh "$admin_host" 'read -r t; sudo autobahn-admin token-revoke "$t"' >/dev/null
+}
+
+if [[ $agent != codex ]] && ! python3 -c 'import json' >/dev/null 2>&1; then
+    echo "warning: python3 not found; a token this profile already has will not be revoked" >&2
+fi
+old=$(current_token)
+[[ $old =~ ^$token_re$ ]] || old=""
+
+echo "==> creating a token for $user/$actor ($label) on $admin_host"
+token=$(ssh "$admin_host" sudo autobahn-admin token-create "$user" --agent "$actor" --label "$label")
+if [[ ! $token =~ ^$token_re$ ]]; then
+    echo "error: token-create printed something other than a token" >&2
+    exit 1
+fi
+# An EXIT trap, not ERR: ERR does not fire for a failure inside a function
+# under set -e without -E, and does not fire on a signal.
+# Once the old registrations are removed (removed=1), the old token is stored
+# nowhere, so a failure revokes it too and the profile needs a re-run.
+finished=0
+removed=0
+on_exit() {
+    [[ $finished = 1 ]] && return
+    echo "error: failed; revoking the new token" >&2
+    printf '%s\n' "$token" | revoke || true
+    if [[ $removed = 1 && -n $old ]]; then
+        echo "error: the previous registration was removed; revoking its token too. Re-run to connect this profile." >&2
+        printf '%s\n' "$old" | revoke || true
+    fi
+}
+trap on_exit EXIT
+
+case "$agent" in
+claude)
+    echo "==> registering MCP servers (CLAUDE_CONFIG_DIR=${CLAUDE_CONFIG_DIR:-unset})"
+    # add-json refuses stdin (-) inside a Claude Code session, so the JSON
+    # goes in argv when stdin is refused.
+    add_json() {
+        printf '%s' "$2" | claude mcp add-json -s user "$1" - >/dev/null 2>&1 \
+            || claude mcp add-json -s user "$1" "$2" >/dev/null
+    }
+    claude mcp remove -s user autobahn >/dev/null 2>&1 || true
+    claude mcp remove -s user autobahn-client >/dev/null 2>&1 || true
+    removed=1
+    add_json autobahn "$(printf '{"type":"http","url":"%s/mcp","headers":{"Authorization":"Bearer %s"}}' "$url" "$token")"
+    add_json autobahn-client "$(printf '{"type":"stdio","command":"%s","args":["--agent","%s"],"env":{"AUTOBAHN_TOKEN":"%s","AUTOBAHN_URL":"%s"}}' \
+        "$client" "$actor" "$token" "$url")"
+    echo "==> installing the autobahn-skills plugin"
+    # Re-adding points the marketplace at this checkout if it was added from
+    # another path.
+    claude plugin marketplace add "$repo" >/dev/null
+    claude plugin install autobahn-skills@autobahn >/dev/null
+    for s in autobahn autobahn-client; do
+        if ! claude mcp get "$s" 2>/dev/null | grep -Ei 'scope: *user' >/dev/null; then
+            echo "warning: another scope's $s registration overrides the user one in $PWD; check 'claude mcp get $s'" >&2
+        fi
+    done
+    claude mcp list 2>/dev/null | grep -E '^autobahn(-client)?:' || true
+    ;;
+codex)
+    home=${CODEX_HOME:-$HOME/.codex}
+    echo "==> registering MCP servers (CODEX_HOME=$home)"
+    # codex refuses to run with a CODEX_HOME that does not exist.
+    mkdir -p "$home"
+    codex mcp remove autobahn >/dev/null 2>&1 || true
+    codex mcp remove autobahn-client >/dev/null 2>&1 || true
+    removed=1
+    codex mcp add autobahn --url "$url/mcp" >/dev/null
+    codex mcp add autobahn-client -- "$client" --agent "$actor" >/dev/null
+    # codex mcp add has no option for a static header, and --env would put the
+    # token in argv. Both go into config.toml as subtables, which TOML allows
+    # after their parent table. printf is a builtin, so no process sees them.
+    printf '\n[mcp_servers.autobahn.http_headers]\nAuthorization = "Bearer %s"\n' "$token" >> "$home/config.toml"
+    printf '\n[mcp_servers.autobahn-client.env]\nAUTOBAHN_TOKEN = "%s"\nAUTOBAHN_URL = "%s"\n' "$token" "$url" >> "$home/config.toml"
+    echo "==> linking the autobahn skill into $home/skills"
+    mkdir -p "$home/skills"
+    ln -sfn "$repo/plugins/autobahn-skills/skills/autobahn" "$home/skills/autobahn"
+    codex mcp list 2>/dev/null | grep -E '^autobahn' || true
+    ;;
+pi)
+    dir=${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}
+    echo "==> registering MCP servers in $dir/mcp.json"
+    mkdir -p "$dir"
+    # pi mcp add has no stdin form, so the token is in these two processes'
+    # arguments while they run.
+    pi mcp add autobahn --url "$url/mcp" --header "Authorization=Bearer $token" >/dev/null
+    pi mcp add autobahn-client --env "AUTOBAHN_TOKEN=$token" --env "AUTOBAHN_URL=$url" \
+        -- "$client" --agent "$actor" >/dev/null
+    echo "==> installing the autobahn skill package"
+    pi list 2>/dev/null | grep -F "$repo" >/dev/null || pi install "$repo" >/dev/null
+    pi mcp list 2>/dev/null | grep -E 'autobahn' || true
+    ;;
+esac
+finished=1
+
+if [[ -n $old && $old != "$token" ]]; then
+    echo "==> revoking the token this profile had before"
+    printf '%s\n' "$old" | revoke || echo "warning: could not revoke the previous token" >&2
+fi
+echo "done: $agent ($actor) connected to $url as $user, token label $label"

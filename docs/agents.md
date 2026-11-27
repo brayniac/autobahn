@@ -1,0 +1,221 @@
+# Connecting agents
+
+How to connect Claude Code, Codex and pi on a machine to the autobahn
+server, and how to use autobahn from them once connected. For running the
+server, see the README's "Debian package" section.
+
+## What an agent needs
+
+Each agent profile needs three things:
+
+| Piece | What it is |
+|---|---|
+| `autobahn` MCP server | The shared server over HTTP (`http://autobahn:7400/mcp`): tasks, leases, handoffs, docs, history |
+| `autobahn-client` MCP server | A stdio process on the agent's machine: git checkpoint and pickup, and dispatch of headless workers |
+| The `autobahn` skill | The procedure the agent follows to pick up, checkpoint, hand off, delegate and review |
+
+Both MCP servers authenticate with a bearer token. A token belongs to one
+autobahn user acting through one agent (`claude-code`, `codex` or `pi`),
+and its label records which machine and profile holds it. Give each profile
+its own token, so one can be revoked without touching the others.
+
+## Before you start
+
+- A checkout of this repository on the machine. The skill is installed from
+  it.
+- `autobahn-client` on `PATH`:
+  `cargo install --path crates/autobahn-client`
+- SSH to the server host (`autobahn`), with passwordless sudo for
+  `autobahn-admin`, which the script runs without a terminal.
+- An autobahn user for you on the server
+  (`sudo autobahn-admin user-add <handle> --name <name>`).
+
+## Connecting a profile
+
+`scripts/connect-agent` does all three steps for one agent profile. It
+creates a token on the server over SSH, registers both MCP servers with it,
+and installs the skill. The token goes straight into the agent's config and
+is not printed.
+
+```sh
+scripts/connect-agent claude <label>
+scripts/connect-agent codex <label>
+scripts/connect-agent pi <label>
+```
+
+`<label>` names the machine and profile, for example `laptop-work`, using
+letters, digits, `.`, `_` and `-`. The script reads:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `AUTOBAHN_URL` | `http://autobahn:7400` | Server base URL |
+| `AUTOBAHN_ADMIN_HOST` | `autobahn` | SSH host that runs `autobahn-admin` |
+| `AUTOBAHN_USER` | `$USER` | Your autobahn user handle, which must already exist |
+| `AUTOBAHN_CLIENT` | `autobahn-client` on `PATH` | Client binary to register |
+
+Running it again for the same profile replaces the registrations with a new
+token and revokes the token the profile had before. If the script fails
+after creating a token, it revokes that token; if it fails after removing
+the profile's previous registrations, it also revokes the previous token,
+and the profile needs another run.
+
+For Codex the script writes the token with a shell builtin, and for Claude
+Code through stdin, so it is not in any process's arguments. Two cases do
+put it there while the command runs: the `pi mcp add` commands, which cannot
+read it from stdin, and `claude mcp add-json` when the script runs inside a
+Claude Code session, which refuses stdin.
+
+### Several Claude Code profiles
+
+Claude Code keeps MCP servers in `.claude.json` inside `CLAUDE_CONFIG_DIR`,
+or in `~/.claude.json` when `CLAUDE_CONFIG_DIR` is unset. Run the script
+once per profile, with `CLAUDE_CONFIG_DIR` set or unset exactly as that
+profile starts:
+
+```sh
+scripts/connect-agent claude laptop-main                                  # started without CLAUDE_CONFIG_DIR
+CLAUDE_CONFIG_DIR=~/.claude-work scripts/connect-agent claude laptop-work
+```
+
+`CLAUDE_CONFIG_DIR=~/.claude` is a different profile from an unset
+`CLAUDE_CONFIG_DIR`: it reads `~/.claude/.claude.json`, not
+`~/.claude.json`.
+
+The script registers both servers at user scope. A local- or project-scope
+registration of the same name overrides it in that directory; the script
+warns when one does in the directory it runs from.
+
+### Several Codex profiles
+
+Codex keeps its configuration in `CODEX_HOME` (default `~/.codex`). Run the
+script once per `CODEX_HOME`. A `codex -p <name>` profile layers
+`$CODEX_HOME/<name>.config.toml` over that directory's `config.toml`, so it
+gets the MCP servers registered there unless its own file changes them.
+
+### pi
+
+pi keeps MCP servers in `mcp.json` inside `PI_CODING_AGENT_DIR` (default
+`~/.pi/agent`). Run the script once per value.
+
+## Doing it by hand
+
+The commands the script runs, for connecting without it or finding where
+each piece is stored. `$T` is the token, which `token-create` prints once on
+stdout.
+
+```sh
+T=$(ssh autobahn sudo autobahn-admin token-create <handle> --agent <claude-code|codex|pi> --label <label>)
+```
+
+Claude Code (user scope; set `CLAUDE_CONFIG_DIR` for a profile that uses
+it). Run these from a terminal: inside a Claude Code session, `add-json`
+refuses `-`, and the JSON has to be passed as an argument instead.
+
+```sh
+claude mcp remove -s user autobahn; claude mcp remove -s user autobahn-client
+printf '{"type":"http","url":"http://autobahn:7400/mcp","headers":{"Authorization":"Bearer %s"}}' "$T" \
+  | claude mcp add-json -s user autobahn -
+printf '{"type":"stdio","command":"%s","args":["--agent","claude-code"],"env":{"AUTOBAHN_TOKEN":"%s","AUTOBAHN_URL":"http://autobahn:7400"}}' \
+  "$(command -v autobahn-client)" "$T" | claude mcp add-json -s user autobahn-client -
+claude plugin marketplace add /path/to/autobahn
+claude plugin install autobahn-skills@autobahn
+```
+
+Codex. `codex mcp add` has no option for a static header, so the header and
+the client's environment go into `config.toml` directly:
+
+```sh
+C=${CODEX_HOME:-$HOME/.codex}
+mkdir -p "$C"    # codex refuses to run with a CODEX_HOME that does not exist
+codex mcp add autobahn --url http://autobahn:7400/mcp
+codex mcp add autobahn-client -- "$(command -v autobahn-client)" --agent codex
+printf '\n[mcp_servers.autobahn.http_headers]\nAuthorization = "Bearer %s"\n' "$T" >> "$C/config.toml"
+printf '\n[mcp_servers.autobahn-client.env]\nAUTOBAHN_TOKEN = "%s"\nAUTOBAHN_URL = "http://autobahn:7400"\n' "$T" >> "$C/config.toml"
+mkdir -p "$C/skills"
+ln -sfn /path/to/autobahn/plugins/autobahn-skills/skills/autobahn "$C/skills/autobahn"
+```
+
+A later `codex mcp add autobahn ...` or `codex mcp add autobahn-client ...`
+replaces the entry and drops the table appended to it (`http_headers` or
+`env`); append it again afterwards.
+
+pi:
+
+```sh
+pi mcp add autobahn --url http://autobahn:7400/mcp --header "Authorization=Bearer $T"
+pi mcp add autobahn-client --env AUTOBAHN_TOKEN="$T" --env AUTOBAHN_URL=http://autobahn:7400 \
+  -- "$(command -v autobahn-client)" --agent pi
+pi install /path/to/autobahn
+```
+
+Then `unset T`.
+
+## Checking a connection
+
+| Agent | Command | Expect |
+|---|---|---|
+| Claude Code | `claude mcp list` | `autobahn` and `autobahn-client` both `Connected` |
+| pi | `pi mcp list` | `autobahn: connected, 23 tools` and `autobahn-client: connected, 7 tools` |
+| Codex | `codex mcp list` | Both servers `enabled`, `autobahn` with `Bearer token` auth. This lists the config and does not connect. |
+
+A 401 from `autobahn` means the token is wrong or revoked.
+
+## Names
+
+| Thing | Name |
+|---|---|
+| Claude Code marketplace | `autobahn` (this repository's `.claude-plugin/marketplace.json`) |
+| Claude Code plugin | installed as `autobahn-skills@autobahn`; its skills use the prefix `au` |
+| Skill | `autobahn`; in Claude Code, `au:autobahn` |
+| Skill source | `plugins/autobahn-skills/skills/autobahn/SKILL.md` |
+| pi package | this repository; the root `package.json` points pi at the skills directory |
+| MCP servers | `autobahn` (shared server) and `autobahn-client` (local) |
+| Tools in Claude Code | `mcp__autobahn__<tool>` and `mcp__autobahn-client__<tool>` |
+
+The prefix comes from the `name` in `plugins/autobahn-skills/.claude-plugin/plugin.json`;
+the install name comes from the marketplace entry.
+
+## Using it
+
+The agent loads the skill when a request matches its description: picking
+up, resuming or starting a task (references like `WEB-12`), checkpointing,
+handing off, ending a session with work in progress, delegating to a
+headless worker, or reviewing a finished job. In Claude Code you can also
+run it directly with `/au:autobahn`.
+
+Requests and the tools they lead to. These have been used from Claude Code
+and pi; no Codex session has been tried yet.
+
+| Request | What the agent does |
+|---|---|
+| "Create an autobahn project WEB for customer brayniac, named Website" | `create_project` |
+| "Add a task to WEB: ..." | `create_task` |
+| "What's open in WEB?" | `project_brief` |
+| "Pick up WEB-12" | `pickup`: claims the task, fetches and checks out the latest handoff's commit, then reads the handoff |
+| "Checkpoint" | `checkpoint`: commits, pushes and records a handoff, keeping the task |
+| "Hand off WEB-12" / "I'm stopping for today" | `checkpoint` with `release`: the handoff, then the task goes back to ready |
+| "Dispatch WEB-14 to a local worker" | `list_workers`, `dispatch`, then `wait_job` and a review of the result |
+| "WEB-12 is done" | `complete_task` |
+
+A task belongs to a project, and a project to a customer. Create customers
+with `sudo autobahn-admin customer-add <slug> --name <name>` and give users
+access with `sudo autobahn-admin member-add <slug> <handle>` on the server
+host.
+
+Headless workers are configured per machine in
+`~/.config/autobahn/client.toml`; see "Headless workers" in the README.
+
+## Tokens
+
+On the server host:
+
+```sh
+sudo autobahn-admin token-create <handle> --agent <agent> --label <label>   # prints the token once
+sudo autobahn-admin token-revoke <token>
+```
+
+`token-revoke` takes the token itself. The script revokes a profile's
+previous token when it replaces it. To revoke one by hand, read it from
+`AUTOBAHN_TOKEN` in the `autobahn-client` entry: in Claude Code's
+`.claude.json`, Codex's `config.toml`, or pi's `mcp.json`. There is no
+command yet that lists tokens or revokes one by label.

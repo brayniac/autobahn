@@ -18,6 +18,9 @@ handoffs and the MCP tool list.
 
 ## Quickstart
 
+To connect Claude Code, Codex or pi to a running server, see
+[docs/agents.md](docs/agents.md).
+
 ```sh
 cargo build --release
 export AUTOBAHN_DB=autobahn.db
