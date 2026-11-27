@@ -55,8 +55,26 @@ enum Cmd {
         #[arg(long, default_value = "")]
         label: String,
     },
-    /// Revoke a bearer token.
-    TokenRevoke { token: String },
+    /// List tokens: id, user, agent, label and times. Never prints a token.
+    TokenList {
+        /// Only this user's tokens.
+        #[arg(long)]
+        user: Option<String>,
+        /// Include revoked tokens.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Revoke a bearer token, given the token itself, its id or its label.
+    #[command(group(clap::ArgGroup::new("which").required(true).args(["token", "id", "label"])))]
+    TokenRevoke {
+        token: Option<String>,
+        /// The token's id, from token-list.
+        #[arg(long)]
+        id: Option<String>,
+        /// The token's label; refused if more than one active token has it.
+        #[arg(long)]
+        label: Option<String>,
+    },
     /// Create a customer.
     CustomerAdd {
         slug: String,
@@ -146,9 +164,23 @@ async fn main() -> anyhow::Result<()> {
             eprintln!("token for {} (shown once):", actor.display);
             println!("{token}");
         }
-        Cmd::TokenRevoke { token } => {
-            svc.revoke_token(&token).await?;
-            println!("revoked");
+        Cmd::TokenList { user, all } => {
+            print!(
+                "{}",
+                format_tokens(&svc.list_tokens(user.as_deref(), all).await?)
+            );
+        }
+        Cmd::TokenRevoke { token, id, label } => {
+            if let Some(token) = token {
+                svc.revoke_token(&token).await?;
+                println!("revoked");
+            } else if let Some(id) = id {
+                svc.revoke_token_by_id(&id).await?;
+                println!("revoked {id}");
+            } else if let Some(label) = label {
+                let t = svc.revoke_token_by_label(&label).await?;
+                println!("revoked {} ({}/{}, {label})", t.id, t.handle, t.actor);
+            }
         }
         Cmd::CustomerAdd { slug, name } => {
             svc.create_customer(None, &slug, &name).await?;
@@ -192,4 +224,26 @@ async fn main() -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// token-list's output: a header and one tab-separated line per token.
+/// Every field is non-empty: `-` stands for no label and for a time that has
+/// not happened.
+fn format_tokens(tokens: &[autobahn_server::service::TokenInfo]) -> String {
+    use autobahn_server::model::ts;
+    let opt = |t: Option<i64>| t.map(ts::fmt).unwrap_or_else(|| "-".into());
+    let mut out = String::from("id\tuser\tagent\tlabel\tcreated\tlast_used\trevoked\n");
+    for t in tokens {
+        out.push_str(&format!(
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            t.id,
+            t.handle,
+            t.actor,
+            if t.label.is_empty() { "-" } else { &t.label },
+            ts::fmt(t.created_at),
+            opt(t.last_used_at),
+            opt(t.revoked_at),
+        ));
+    }
+    out
 }

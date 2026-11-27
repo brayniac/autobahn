@@ -230,11 +230,19 @@ On the server host:
 
 ```sh
 sudo autobahn-admin token-create <handle> --agent <agent> --label <label>   # prints the token once
+sudo autobahn-admin token-list [--user <handle>] [--all]
+sudo autobahn-admin token-revoke --label <label>
+sudo autobahn-admin token-revoke --id <id>
 sudo autobahn-admin token-revoke <token>
 ```
 
-`token-revoke` takes the token itself. The script revokes a profile's
-previous token when it replaces it. To revoke one by hand, read it from
-`AUTOBAHN_TOKEN` in the `autobahn-client` entry: in Claude Code's
-`.claude.json`, Codex's `config.toml`, or pi's `mcp.json`. There is no
-command yet that lists tokens or revokes one by label.
+`token-list` prints a header line, then one tab-separated line per active
+token (with `--all`, revoked ones too): its id, user, agent (`human` for
+the user's own token), label, and when it was created, last used and
+revoked. `-` stands for no label and for a time that has not happened. It
+never prints a token.
+
+`token-revoke --label` refuses an empty label, and refuses when more than
+one active token has the label, listing their ids. Revoke those by
+`--id`. The script revokes a profile's previous token when it replaces it,
+passing the token itself.

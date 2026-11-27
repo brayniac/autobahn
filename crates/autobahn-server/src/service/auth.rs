@@ -11,6 +11,44 @@ const ACTOR_SELECT: &str = "SELECT a.id, u.id AS user_id, u.handle, a.kind, an.d
 
 type ActorRow = (String, String, String, String, String, bool);
 
+type TokenRow = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    i64,
+    Option<i64>,
+    Option<i64>,
+);
+
+/// A token as `token-list` shows it: everything but the secret.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TokenInfo {
+    pub id: String,
+    pub handle: String,
+    /// `human`, or the agent's name, e.g. `claude-code`.
+    pub actor: String,
+    pub label: String,
+    pub created_at: i64,
+    pub last_used_at: Option<i64>,
+    pub revoked_at: Option<i64>,
+}
+
+impl From<TokenRow> for TokenInfo {
+    fn from(r: TokenRow) -> Self {
+        TokenInfo {
+            id: r.0,
+            handle: r.1,
+            actor: if r.2 == "human" { "human".into() } else { r.3 },
+            label: r.4,
+            created_at: r.5,
+            last_used_at: r.6,
+            revoked_at: r.7,
+        }
+    }
+}
+
 fn actor_from_row(r: ActorRow) -> Actor {
     Actor {
         id: r.0,
@@ -97,6 +135,17 @@ impl Service {
         agent: Option<&str>,
         label: &str,
     ) -> Result<(Actor, String)> {
+        if label.chars().any(char::is_control) {
+            return Err(Error::Invalid(format!(
+                "label must not contain control characters: {label:?}"
+            )));
+        }
+        // token-list prints `-` for a token without a label.
+        if label == "-" {
+            return Err(Error::Invalid(
+                "label \"-\" is reserved; omit --label for a token without one".into(),
+            ));
+        }
         let mut tx = self.write_tx().await?;
         let user_id: String = sqlx::query_scalar("SELECT id FROM users WHERE handle = ?")
             .bind(handle)
@@ -106,6 +155,13 @@ impl Service {
         let (kind, name) = match agent {
             Some(a) => {
                 validate_name("agent name", a)?;
+                // token-list shows a user's own token as `human`.
+                if a == "human" {
+                    return Err(Error::Invalid(
+                        "agent name \"human\" is reserved; omit --agent for the user's own token"
+                            .into(),
+                    ));
+                }
                 ("agent", a)
             }
             None => ("human", handle),
@@ -162,6 +218,81 @@ impl Service {
             .execute(&self.pool)
             .await?;
         Ok(actor)
+    }
+
+    /// Tokens with their owner and agent, newest first. Active tokens only
+    /// unless `include_revoked`. Never returns the token or its hash.
+    pub async fn list_tokens(
+        &self,
+        handle: Option<&str>,
+        include_revoked: bool,
+    ) -> Result<Vec<TokenInfo>> {
+        if let Some(h) = handle {
+            let known: Option<String> = sqlx::query_scalar("SELECT id FROM users WHERE handle = ?")
+                .bind(h)
+                .fetch_optional(&self.pool)
+                .await?;
+            if known.is_none() {
+                return Err(Error::NotFound(format!("user {h:?}")));
+            }
+        }
+        let rows: Vec<TokenRow> = sqlx::query_as(
+            "SELECT t.id, u.handle, a.kind, a.name, t.label, t.created_at, t.last_used_at, \
+             t.revoked_at FROM tokens t JOIN actors a ON a.id = t.actor_id \
+             JOIN users u ON u.id = a.user_id \
+             WHERE (?1 IS NULL OR u.handle = ?1) AND (?2 OR t.revoked_at IS NULL) \
+             ORDER BY t.created_at DESC, t.id",
+        )
+        .bind(handle)
+        .bind(include_revoked)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(TokenInfo::from).collect())
+    }
+
+    /// Revoke the active token with this id.
+    pub async fn revoke_token_by_id(&self, id: &str) -> Result<()> {
+        let n = sqlx::query("UPDATE tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL")
+            .bind(ts::now())
+            .bind(id)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        if n == 0 {
+            return Err(Error::NotFound(format!("active token with id {id:?}")));
+        }
+        Ok(())
+    }
+
+    /// Revoke the one active token with this label, and return it. Refuses
+    /// when more than one active token has the label, listing their ids.
+    pub async fn revoke_token_by_label(&self, label: &str) -> Result<TokenInfo> {
+        if label.is_empty() {
+            return Err(Error::Invalid(
+                "label is empty; use --id for a token without a label".into(),
+            ));
+        }
+        let matches: Vec<TokenInfo> = self
+            .list_tokens(None, false)
+            .await?
+            .into_iter()
+            .filter(|t| t.label == label)
+            .collect();
+        match matches.as_slice() {
+            [] => Err(Error::NotFound(format!("active token labelled {label:?}"))),
+            [t] => {
+                self.revoke_token_by_id(&t.id).await?;
+                Ok(t.clone())
+            }
+            many => Err(Error::Conflict(format!(
+                "{} active tokens are labelled {label:?}; revoke one with --id: {}",
+                many.len(),
+                many.iter()
+                    .map(|t| format!("{} ({}/{})", t.id, t.handle, t.actor))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))),
+        }
     }
 
     pub async fn revoke_token(&self, token: &str) -> Result<()> {

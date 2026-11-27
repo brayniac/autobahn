@@ -780,6 +780,102 @@ async fn tokens_authenticate_until_revoked() {
 }
 
 #[tokio::test]
+async fn tokens_list_and_revoke_by_id_or_label() {
+    let w = world().await;
+    let (_, bob_cli) = w.svc.create_token("bob", None, "cli").await.unwrap();
+    w.svc
+        .create_token("bob", Some("pi"), "shared")
+        .await
+        .unwrap();
+    w.svc
+        .create_token("carol", Some("codex"), "shared")
+        .await
+        .unwrap();
+
+    // world() made alice's laptop token; four in all, bob's two by user.
+    let all = w.svc.list_tokens(None, false).await.unwrap();
+    assert_eq!(all.len(), 4, "{all:?}");
+    let bobs = w.svc.list_tokens(Some("bob"), false).await.unwrap();
+    let mut actors: Vec<&str> = bobs.iter().map(|t| t.actor.as_str()).collect();
+    actors.sort();
+    assert_eq!(actors, ["human", "pi"]);
+    assert!(bobs.iter().all(|t| t.handle == "bob"));
+
+    // An ambiguous label is refused and names both ids.
+    let err = w.svc.revoke_token_by_label("shared").await.unwrap_err();
+    let shared: Vec<String> = all
+        .iter()
+        .filter(|t| t.label == "shared")
+        .map(|t| t.id.clone())
+        .collect();
+    match err {
+        Error::Conflict(msg) => assert!(shared.iter().all(|id| msg.contains(id)), "{msg}"),
+        other => panic!("expected a conflict, got {other:?}"),
+    }
+    assert_eq!(w.svc.list_tokens(None, false).await.unwrap().len(), 4);
+
+    // A unique label revokes that token only.
+    let t = w.svc.revoke_token_by_label("cli").await.unwrap();
+    assert_eq!((t.handle.as_str(), t.actor.as_str()), ("bob", "human"));
+    assert!(matches!(
+        w.svc.authenticate(&bob_cli).await,
+        Err(Error::Unauthorized)
+    ));
+    assert!(matches!(
+        w.svc.revoke_token_by_label("cli").await,
+        Err(Error::NotFound(_))
+    ));
+
+    // By id; revoked tokens show only with include_revoked.
+    w.svc.revoke_token_by_id(&shared[0]).await.unwrap();
+    assert!(matches!(
+        w.svc.revoke_token_by_id(&shared[0]).await,
+        Err(Error::NotFound(_))
+    ));
+    assert_eq!(w.svc.list_tokens(None, false).await.unwrap().len(), 2);
+    let with_revoked = w.svc.list_tokens(None, true).await.unwrap();
+    assert_eq!(with_revoked.len(), 4);
+    assert_eq!(
+        with_revoked
+            .iter()
+            .filter(|t| t.revoked_at.is_some())
+            .count(),
+        2
+    );
+    // The remaining shared token can now be revoked by label.
+    w.svc.revoke_token_by_label("shared").await.unwrap();
+
+    // An empty label never matches the tokens created without one.
+    w.svc.create_token("carol", None, "").await.unwrap();
+    assert!(matches!(
+        w.svc.revoke_token_by_label("").await,
+        Err(Error::Invalid(_))
+    ));
+    assert_eq!(
+        w.svc.list_tokens(Some("carol"), false).await.unwrap().len(),
+        1
+    );
+    // An unknown user is an error, not an empty list.
+    assert!(matches!(
+        w.svc.list_tokens(Some("nobody"), false).await,
+        Err(Error::NotFound(_))
+    ));
+    // Labels with control characters, and an agent named human, are refused.
+    assert!(matches!(
+        w.svc.create_token("bob", Some("pi"), "a\tb").await,
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        w.svc.create_token("bob", Some("human"), "x").await,
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        w.svc.create_token("bob", Some("pi"), "-").await,
+        Err(Error::Invalid(_))
+    ));
+}
+
+#[tokio::test]
 async fn export_writes_current_versions_and_removes_stale_files() {
     let w = world().await;
     let dir = tempfile::tempdir().unwrap();

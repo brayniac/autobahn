@@ -8,6 +8,7 @@ mod projects;
 mod tasks;
 mod training;
 
+pub use auth::TokenInfo;
 pub use docs::DocScope;
 pub use tasks::{NewTask, TaskFilter, TaskPatch};
 pub use training::{

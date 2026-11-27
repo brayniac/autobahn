@@ -134,7 +134,7 @@ When serving on a hostname other than localhost, pass it with
 | Command | Purpose |
 |---|---|
 | `serve` | HTTP server: MCP at `/mcp`, JSON API at `/api`, `/healthz`. Also runs the lease sweeper. |
-| `user-add`, `token-create`, `token-revoke` | Users and bearer tokens. |
+| `user-add`, `token-create`, `token-list`, `token-revoke` | Users and bearer tokens. `token-list` shows each token's id, user, agent, label and times, never the token; `token-revoke` takes the token, `--id` or a unique `--label`. |
 | `customer-add`, `member-add` | Customers and who can see them. Non-admin users see only customers they are members of. |
 | `export DIR [--commit]` | Write every doc's current version to `DIR` as markdown and optionally commit it. |
 | `training-opt-in CUSTOMER [--off]` | Opt a customer in to (or out of) training. Only while on are attempt prompts, trajectories and diffs stored. |
