@@ -11,10 +11,13 @@
 # <label> is stored with the token on the server and names the machine and
 # profile that hold it, e.g. laptop-work.
 #
-# The token goes from token-create into the agent's config. A token this
-# profile already had is revoked once the new one is in place. If the script
-# fails before finishing, it revokes the new token, and also the previous one
-# when the previous registrations were already removed.
+# The token goes from token-create into the agent's config. Each agent's
+# skills are installed before its registrations are replaced, so a failed
+# skill install leaves the previous registrations and token working. A token
+# this profile already had is revoked once the new one is in place. If the
+# script fails before finishing, it revokes the new token, and also the
+# previous one when the previous registrations were already removed (claude
+# and codex remove them before adding; pi mcp add overwrites in place).
 #
 # Environment:
 #   AUTOBAHN_URL          server base URL (default http://autobahn:7400)
@@ -111,8 +114,10 @@ if [[ ! $token =~ ^$token_re$ ]]; then
 fi
 # An EXIT trap, not ERR: ERR does not fire for a failure inside a function
 # under set -e without -E, and does not fire on a signal.
-# Once the old registrations are removed (removed=1), the old token is stored
-# nowhere, so a failure revokes it too and the profile needs a re-run.
+# Skills are installed before the registrations are touched, so a failure there
+# revokes only the new token. Once the old registrations are removed
+# (removed=1), the old token is stored nowhere, so a failure revokes it too and
+# the profile needs a re-run.
 finished=0
 removed=0
 on_exit() {
@@ -128,6 +133,14 @@ trap on_exit EXIT
 
 case "$agent" in
 claude)
+    echo "==> installing the autobahn-skills plugin"
+    # Re-adding points the marketplace at this checkout if it was added from
+    # another path.
+    claude plugin marketplace add "$repo" >/dev/null
+    claude plugin install autobahn-skills@autobahn >/dev/null
+    # install leaves an older installed version in place; update copies the
+    # checkout's version into the profile's plugin cache.
+    claude plugin update autobahn-skills@autobahn >/dev/null
     echo "==> registering MCP servers (CLAUDE_CONFIG_DIR=${CLAUDE_CONFIG_DIR:-unset})"
     # add-json refuses stdin (-) inside a Claude Code session, so the JSON
     # goes in argv when stdin is refused.
@@ -141,14 +154,6 @@ claude)
     add_json autobahn "$(printf '{"type":"http","url":"%s/mcp","headers":{"Authorization":"Bearer %s"}}' "$url" "$token")"
     add_json autobahn-client "$(printf '{"type":"stdio","command":"%s","args":["--agent","%s"],"env":{"AUTOBAHN_TOKEN":"%s","AUTOBAHN_URL":"%s"}}' \
         "$client" "$actor" "$token" "$url")"
-    echo "==> installing the autobahn-skills plugin"
-    # Re-adding points the marketplace at this checkout if it was added from
-    # another path.
-    claude plugin marketplace add "$repo" >/dev/null
-    claude plugin install autobahn-skills@autobahn >/dev/null
-    # install leaves an older installed version in place; update copies the
-    # checkout's version into the profile's plugin cache.
-    claude plugin update autobahn-skills@autobahn >/dev/null
     for s in autobahn autobahn-client; do
         if ! claude mcp get "$s" 2>/dev/null | grep -Ei 'scope: *user' >/dev/null; then
             echo "warning: another scope's $s registration overrides the user one in $PWD; check 'claude mcp get $s'" >&2
@@ -158,9 +163,15 @@ claude)
     ;;
 codex)
     home=${CODEX_HOME:-$HOME/.codex}
-    echo "==> registering MCP servers (CODEX_HOME=$home)"
     # codex refuses to run with a CODEX_HOME that does not exist.
     mkdir -p "$home"
+    echo "==> linking the autobahn skills into $home/skills"
+    mkdir -p "$home/skills"
+    for s in "$repo"/plugins/autobahn-skills/skills/*/; do
+        s=${s%/}
+        ln -sfn "$s" "$home/skills/$(basename "$s")"
+    done
+    echo "==> registering MCP servers (CODEX_HOME=$home)"
     codex mcp remove autobahn >/dev/null 2>&1 || true
     codex mcp remove autobahn-client >/dev/null 2>&1 || true
     removed=1
@@ -171,25 +182,19 @@ codex)
     # after their parent table. printf is a builtin, so no process sees them.
     printf '\n[mcp_servers.autobahn.http_headers]\nAuthorization = "Bearer %s"\n' "$token" >> "$home/config.toml"
     printf '\n[mcp_servers.autobahn-client.env]\nAUTOBAHN_TOKEN = "%s"\nAUTOBAHN_URL = "%s"\n' "$token" "$url" >> "$home/config.toml"
-    echo "==> linking the autobahn skills into $home/skills"
-    mkdir -p "$home/skills"
-    for s in "$repo"/plugins/autobahn-skills/skills/*/; do
-        s=${s%/}
-        ln -sfn "$s" "$home/skills/$(basename "$s")"
-    done
     codex mcp list 2>/dev/null | grep -E '^autobahn' || true
     ;;
 pi)
     dir=${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}
-    echo "==> registering MCP servers in $dir/mcp.json"
     mkdir -p "$dir"
+    echo "==> installing the autobahn skills package"
+    pi list 2>/dev/null | grep -F "$repo" >/dev/null || pi install "$repo" >/dev/null
+    echo "==> registering MCP servers in $dir/mcp.json"
     # pi mcp add has no stdin form, so the token is in these two processes'
     # arguments while they run.
     pi mcp add autobahn --url "$url/mcp" --header "Authorization=Bearer $token" >/dev/null
     pi mcp add autobahn-client --env "AUTOBAHN_TOKEN=$token" --env "AUTOBAHN_URL=$url" \
         -- "$client" --agent "$actor" >/dev/null
-    echo "==> installing the autobahn skills package"
-    pi list 2>/dev/null | grep -F "$repo" >/dev/null || pi install "$repo" >/dev/null
     pi mcp list 2>/dev/null | grep -E 'autobahn' || true
     ;;
 esac

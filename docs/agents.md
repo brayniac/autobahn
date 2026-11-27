@@ -54,10 +54,14 @@ letters, digits, `.`, `_` and `-`. The script reads:
 | `AUTOBAHN_CLIENT` | `autobahn-client` on `PATH` | Client binary to register |
 
 Running it again for the same profile replaces the registrations with a new
-token and revokes the token the profile had before. If the script fails
-after creating a token, it revokes that token; if it fails after removing
-the profile's previous registrations, it also revokes the previous token,
-and the profile needs another run.
+token and revokes the token the profile had before. After creating the
+token, the script installs the skills, then replaces the registrations. If
+any step fails, the script revokes the new token. A failure while installing
+the skills leaves the previous registrations and token working. A failure
+while replacing the registrations leaves the profile partly registered, and
+it needs another run; for Claude Code and Codex, which remove the old
+registrations before adding new ones, the script also revokes the previous
+token.
 
 For Codex the script writes the token with a shell builtin, and for Claude
 Code through stdin, so it is not in any process's arguments. Two cases do
