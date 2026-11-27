@@ -216,6 +216,11 @@ async fn worker_runs_and_hands_off_for_review() {
     let prompt = std::fs::read_to_string(job_dir.join("prompt.txt")).unwrap();
     assert!(prompt.contains("WEB-1: Add feature") && prompt.contains("Create feature.txt."));
     assert!(prompt.contains(HANDOFF_FILE), "{prompt}");
+    assert!(
+        prompt.contains("You are a headless worker started by autobahn-client's dispatch")
+            && prompt.contains("your handoff goes only in the file above"),
+        "{prompt}"
+    );
     let env = std::fs::read_to_string(job_dir.join("env.txt")).unwrap();
     assert!(env.contains("PATH="));
     assert!(

@@ -1159,7 +1159,12 @@ pub fn render_prompt(reference: &str, task: &Value, handoff: Option<&Handoff>) -
          When you finish or stop, write a handoff to the file {HANDOFF_FILE} in the root of this \
          worktree, your current directory: markdown with the sections Goal, Done, Decisions (and \
          why), Ruled out, Left to do, Open questions, How to verify. Write it for a reader with \
-         none of your context. Do not commit it; it is read and removed when you exit.\n"
+         none of your context. Do not commit it; it is read and removed when you exit.\n\n\
+         You are a headless worker started by autobahn-client's dispatch. The process that \
+         started you holds this task's lease and records your handoff when you exit. Do not \
+         call claim_task, write_handoff, release_task, complete_task, pickup, checkpoint or \
+         dispatch for this task; your handoff goes only in the file above. Do not follow the \
+         autobahn skill's pickup or checkpoint steps.\n"
     ));
     p
 }

@@ -90,12 +90,20 @@ async fn agents_coordinate_through_leases() {
     let bob = connect(&base, &bob_tok).await;
 
     let info = alice.peer_info().unwrap();
-    assert!(
-        info.instructions
-            .as_deref()
-            .unwrap_or("")
-            .contains("claim_task")
-    );
+    // The instructions send an agent working in a git repository to the
+    // client's pickup and checkpoint, and keep a headless worker off the
+    // lease.
+    let instructions = info.instructions.as_deref().unwrap_or("");
+    for rule in [
+        "Do not call claim_task, write_handoff or release_task yourself",
+        "Do not call claim_task, write_handoff, release_task or complete_task",
+        "call complete_task with a summary",
+    ] {
+        assert!(
+            instructions.contains(rule),
+            "missing {rule:?}: {instructions}"
+        );
+    }
     assert_eq!(info.server_info.as_ref().unwrap().name, "autobahn");
     let tools: Vec<String> = alice
         .list_all_tools()
@@ -104,6 +112,22 @@ async fn agents_coordinate_through_leases() {
         .into_iter()
         .map(|t| t.name.to_string())
         .collect();
+    let all = alice.list_all_tools().await.unwrap();
+    for (tool, client_tool) in [
+        ("claim_task", "pickup"),
+        ("write_handoff", "checkpoint"),
+        ("release_task", "checkpoint with release"),
+    ] {
+        let desc = all
+            .iter()
+            .find(|t| t.name == tool)
+            .and_then(|t| t.description.as_deref())
+            .unwrap_or("");
+        assert!(
+            desc.contains(&format!("autobahn-client's {client_tool}")),
+            "{tool}: {desc}"
+        );
+    }
     for t in [
         "project_brief",
         "claim_task",

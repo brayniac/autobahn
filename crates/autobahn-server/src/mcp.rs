@@ -21,9 +21,15 @@ const INSTRUCTIONS: &str = "autobahn tracks tasks and project knowledge for a te
 
 Orient first: call project_brief for the project you are working on. It returns the summary, open tasks, recent activity and the doc index.
 
-To work on a task: claim_task, then log_progress as you go (each call extends your lease), then complete_task with a summary of what you did. A lease expires after 30 minutes without progress and the task returns to ready.
+For a task you pick up or claim: call log_progress as you go (each call extends your lease; a lease expires after 30 minutes without progress and the task returns to ready), and call complete_task with a summary of what you did when the task is done.
 
-Handoffs: claim_task returns the task's latest handoff. Read it before doing anything else; it is the previous worker's account of what is done, what was decided and what is left, and code.commit is where their work is. If you stop without finishing, push your work and call release_task with a handoff, so the next person (or agent, possibly a different one) can continue. To save a checkpoint without stopping, call write_handoff. A handoff body is markdown with these sections: Goal, Done, Decisions (and why), Ruled out, Left to do, Open questions, How to verify. Write it for a reader with none of your context. Set code to the pushed commit, and agent to your agent name, model and session id.
+For a task whose work is in a git repository, use the autobahn-client MCP server when it is connected. Its pickup claims the task and checks out the latest handoff's commit. Its checkpoint commits, pushes and records the handoff against the pushed commit; with release, it also gives the task up. Do not call claim_task, write_handoff or release_task yourself for such a task: write_handoff does not check that the commit was pushed.
+
+Without autobahn-client, or for a task with no git repository: claim_task to take the lease. To save a checkpoint, push any work and call write_handoff. To stop without finishing, push and call release_task with a handoff.
+
+Handoffs: pickup and claim_task return the task's latest handoff. Read it before doing anything else; it is the previous worker's account of what is done, what was decided and what is left, and code.commit is where their work is. A handoff body is markdown with these sections: Goal, Done, Decisions (and why), Ruled out, Left to do, Open questions, How to verify. Write it for a reader with none of your context, who may be a different agent. Set code to the pushed commit, and agent to your agent name, model and session id.
+
+If you are a headless worker started by autobahn-client's dispatch, the dispatching process holds the task's lease and records your handoff. Do not call claim_task, write_handoff, release_task or complete_task, and do not call the client's pickup, checkpoint or dispatch.
 
 Before starting work, search_knowledge for relevant context. When you learn something the next person needs (a decision, a gotcha, how to run something), write it to a doc with write_doc. Always pass base_version when updating a doc.
 
@@ -505,7 +511,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Take the lease on a task before working on it. Moves backlog/ready to in_progress and assigns it to you. Fails if someone else holds a live lease. Calling it again on your own lease renews it. Returns the task's latest handoff; read it first."
+        description = "Take the lease on a task before working on it. Moves backlog/ready to in_progress and assigns it to you. Fails if someone else holds a live lease. Calling it again on your own lease renews it. Returns the task's latest handoff; read it first. For a task whose work is in a git repository, use autobahn-client's pickup instead when it is connected."
     )]
     async fn claim_task(
         &self,
@@ -524,7 +530,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Save a handoff (checkpoint) for a task you hold the lease on, without releasing it. Push your work first and set code to the pushed commit. Extends your lease."
+        description = "Save a handoff (checkpoint) for a task you hold the lease on, without releasing it. Push your work first and set code to the pushed commit. Extends your lease. For a task whose work is in a git repository, use autobahn-client's checkpoint instead when it is connected."
     )]
     async fn write_handoff(
         &self,
@@ -589,7 +595,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Stop working on a task without finishing it. Clears your lease and moves it to state (default ready). Push your work and pass a handoff so whoever picks it up can continue."
+        description = "Stop working on a task without finishing it. Clears your lease and moves it to state (default ready). Push your work and pass a handoff so whoever picks it up can continue. For a task whose work is in a git repository, use autobahn-client's checkpoint with release instead when it is connected."
     )]
     async fn release_task(
         &self,
