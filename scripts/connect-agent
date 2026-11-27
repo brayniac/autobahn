@@ -1,7 +1,7 @@
 #!/bin/bash
 # Connect one agent profile on this machine to an autobahn server: create a
 # token for it, register the `autobahn` (HTTP) and `autobahn-client` (stdio)
-# MCP servers, and install the autobahn skill. See docs/agents.md.
+# MCP servers, and install the autobahn and delegate skills. See docs/agents.md.
 #
 #   scripts/connect-agent claude <label>                      # default profile
 #   CLAUDE_CONFIG_DIR=~/.claude-work scripts/connect-agent claude <label>
@@ -146,6 +146,9 @@ claude)
     # another path.
     claude plugin marketplace add "$repo" >/dev/null
     claude plugin install autobahn-skills@autobahn >/dev/null
+    # install leaves an older installed version in place; update copies the
+    # checkout's version into the profile's plugin cache.
+    claude plugin update autobahn-skills@autobahn >/dev/null
     for s in autobahn autobahn-client; do
         if ! claude mcp get "$s" 2>/dev/null | grep -Ei 'scope: *user' >/dev/null; then
             echo "warning: another scope's $s registration overrides the user one in $PWD; check 'claude mcp get $s'" >&2
@@ -168,9 +171,12 @@ codex)
     # after their parent table. printf is a builtin, so no process sees them.
     printf '\n[mcp_servers.autobahn.http_headers]\nAuthorization = "Bearer %s"\n' "$token" >> "$home/config.toml"
     printf '\n[mcp_servers.autobahn-client.env]\nAUTOBAHN_TOKEN = "%s"\nAUTOBAHN_URL = "%s"\n' "$token" "$url" >> "$home/config.toml"
-    echo "==> linking the autobahn skill into $home/skills"
+    echo "==> linking the autobahn skills into $home/skills"
     mkdir -p "$home/skills"
-    ln -sfn "$repo/plugins/autobahn-skills/skills/autobahn" "$home/skills/autobahn"
+    for s in "$repo"/plugins/autobahn-skills/skills/*/; do
+        s=${s%/}
+        ln -sfn "$s" "$home/skills/$(basename "$s")"
+    done
     codex mcp list 2>/dev/null | grep -E '^autobahn' || true
     ;;
 pi)
@@ -182,7 +188,7 @@ pi)
     pi mcp add autobahn --url "$url/mcp" --header "Authorization=Bearer $token" >/dev/null
     pi mcp add autobahn-client --env "AUTOBAHN_TOKEN=$token" --env "AUTOBAHN_URL=$url" \
         -- "$client" --agent "$actor" >/dev/null
-    echo "==> installing the autobahn skill package"
+    echo "==> installing the autobahn skills package"
     pi list 2>/dev/null | grep -F "$repo" >/dev/null || pi install "$repo" >/dev/null
     pi mcp list 2>/dev/null | grep -E 'autobahn' || true
     ;;

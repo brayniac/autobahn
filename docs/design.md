@@ -310,8 +310,8 @@ with findings for a reject), a check of each claim in the worker's handoff
 model that wrote it, and the reviewer's agent and model. The id is
 required: the task is in review before the attempt is recorded, so the
 task's newest attempt can be an earlier run than the one reviewed. An
-actor cannot review its own attempt. The skill's review procedure asks for
-all of it.
+actor cannot review its own attempt. The `delegate` skill's review
+procedure asks for all of it.
 
 ### Exporting
 

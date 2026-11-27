@@ -14,7 +14,7 @@ handoffs and the MCP tool list.
 | `crates/autobahn-server` | Shared team server: MCP, JSON API, storage, lease sweeper. Binary `autobahn-server`. |
 | `crates/autobahn-client` | Local stdio MCP for one agent on one machine: git checkpoint and pickup coupled with the server, and dispatch of headless workers under a billing policy. Binary `autobahn-client`. |
 | `crates/autobahn-types` | Types both sides serialize. |
-| `plugins/autobahn-skills` | The `autobahn` agent skill, packaged for Claude Code, pi and Codex. |
+| `plugins/autobahn-skills` | The `autobahn` and `delegate` agent skills, packaged for Claude Code, pi and Codex. |
 
 ## Quickstart
 
@@ -98,13 +98,15 @@ subscription- and locally-billed workers. That covers the environment
 only: an agent's own config files, such as a repository's
 `.claude/settings.json`, can still select API billing. See the design doc.
 
-### The autobahn skill
+### The skills
 
-`plugins/autobahn-skills` holds the `autobahn` skill: the procedure agents
-follow to pick up, checkpoint, hand off, delegate and review. The servers'
-own instructions and tool descriptions are the fallback for an agent
-without it. Install it in each agent (paths are relative to a checkout of
-this repository):
+`plugins/autobahn-skills` holds two skills. `autobahn` is the procedure
+agents follow to pick up a task, checkpoint and hand off; `delegate` is the
+procedure for dispatching a task to a headless worker and reviewing the
+result. The servers' own instructions and tool descriptions are the
+fallback for an agent without them. In Claude Code they are `au:autobahn`
+and `au:delegate`; docs/agents.md has the details. Install them in each
+agent (paths are relative to a checkout of this repository):
 
 ```sh
 # Claude Code
@@ -115,11 +117,13 @@ claude plugin install autobahn-skills@autobahn
 pi install ./
 
 # Codex
-ln -s "$PWD/plugins/autobahn-skills/skills/autobahn" ~/.codex/skills/autobahn
+mkdir -p ~/.codex/skills
+for s in "$PWD"/plugins/autobahn-skills/skills/*/; do ln -sfn "${s%/}" ~/.codex/skills/; done
 ```
 
-A test (`crates/autobahn-client/tests/skill.rs`) fails if the skill's tool
-table names a tool that neither server has, or leaves out a client tool.
+A test (`crates/autobahn-client/tests/skill.rs`) fails if either skill's
+tool table names a tool its server does not have, or if the `autobahn`
+skill's table leaves out a client tool.
 
 When serving on a hostname other than localhost, pass it with
 `--allowed-host autobahn.example.internal`; `/mcp` rejects requests whose

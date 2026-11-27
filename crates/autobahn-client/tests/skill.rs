@@ -1,60 +1,79 @@
-//! Keeps the autobahn-skills plugin in step with the servers: every tool the
+//! Keeps the autobahn-skills plugin in step with the servers: every tool a
 //! skill's tool table names must exist on the server it is listed under.
 
 use std::collections::BTreeSet;
 
 const SKILL: &str = include_str!("../../../plugins/autobahn-skills/skills/autobahn/SKILL.md");
+const DELEGATE: &str = include_str!("../../../plugins/autobahn-skills/skills/delegate/SKILL.md");
 
-/// Rows of the form "| `tool` | server | ..." from the skill's tool table.
-fn table_rows() -> Vec<(String, String)> {
-    SKILL
-        .lines()
-        .filter_map(|l| {
-            let cells: Vec<&str> = l.split('|').map(str::trim).collect();
-            // ["", "`tool`", "server", "use", ""]
-            if cells.len() < 4 {
-                return None;
-            }
-            let tool = cells[1].strip_prefix('`')?.strip_suffix('`')?;
-            let server = cells[2];
-            matches!(server, "autobahn" | "autobahn-client")
-                .then(|| (tool.to_string(), server.to_string()))
-        })
-        .collect()
+/// Each skill's directory name and its SKILL.md.
+const SKILLS: [(&str, &str); 2] = [("autobahn", SKILL), ("delegate", DELEGATE)];
+
+/// Rows of the form "| `tool` | server | ..." from a skill's tool tables:
+/// every row whose first cell is a backticked name, in a table headed
+/// "| Tool | Server | Use |".
+fn table_rows(skill: &str) -> Vec<(String, String)> {
+    let mut rows = Vec::new();
+    let mut in_table = false;
+    for l in skill.lines() {
+        if !l.starts_with('|') {
+            in_table = false;
+            continue;
+        }
+        if l == "| Tool | Server | Use |" {
+            in_table = true;
+            continue;
+        }
+        if !in_table {
+            continue;
+        }
+        let cells: Vec<&str> = l.split('|').map(str::trim).collect();
+        // ["", "`tool`", "server", "use", ""]
+        if cells.len() < 4 {
+            continue;
+        }
+        if let Some(tool) = cells[1].strip_prefix('`').and_then(|c| c.strip_suffix('`')) {
+            rows.push((tool.to_string(), cells[2].to_string()));
+        }
+    }
+    rows
 }
 
 #[test]
-fn every_tool_in_the_skill_exists() {
+fn every_tool_in_the_skills_exists() {
     let server: BTreeSet<String> = autobahn_server::mcp::Mcp::tool_names()
         .into_iter()
         .collect();
     let client: BTreeSet<String> = autobahn_client::mcp::Mcp::tool_names()
         .into_iter()
         .collect();
-    let rows = table_rows();
-    assert!(
-        rows.len() >= 10,
-        "tool table not found or too short: {rows:?}"
-    );
-    let missing: Vec<String> = rows
-        .iter()
-        .filter(|(tool, srv)| {
-            let set = if srv == "autobahn" { &server } else { &client };
-            !set.contains(tool)
-        })
-        .map(|(tool, srv)| format!("{tool} on {srv}"))
-        .collect();
-    assert!(
-        missing.is_empty(),
-        "the skill names tools that do not exist: {missing:?}"
-    );
+    for (name, skill) in SKILLS {
+        let rows = table_rows(skill);
+        assert!(
+            rows.len() >= 10,
+            "{name}: tool table not found or too short: {rows:?}"
+        );
+        let missing: Vec<String> = rows
+            .iter()
+            .filter(|(tool, srv)| match srv.as_str() {
+                "autobahn" => !server.contains(tool),
+                "autobahn-client" => !client.contains(tool),
+                _ => true,
+            })
+            .map(|(tool, srv)| format!("{tool} on {srv}"))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "{name} names tools that do not exist: {missing:?}"
+        );
+    }
 }
 
 #[test]
 fn every_client_tool_is_in_the_skill() {
     // The client is small and every tool is part of the procedure, so a new
     // client tool without a line in the skill is probably an omission.
-    let listed: BTreeSet<String> = table_rows()
+    let listed: BTreeSet<String> = table_rows(SKILL)
         .into_iter()
         .filter(|(_, s)| s == "autobahn-client")
         .map(|(t, _)| t)
@@ -70,12 +89,14 @@ fn every_client_tool_is_in_the_skill() {
 }
 
 #[test]
-fn frontmatter_names_the_skill() {
-    let fm = SKILL
-        .strip_prefix("---\n")
-        .and_then(|s| s.split_once("\n---\n"))
-        .map(|(f, _)| f);
-    let fm = fm.expect("SKILL.md starts with a frontmatter block");
-    assert!(fm.lines().any(|l| l == "name: autobahn"), "{fm}");
-    assert!(fm.lines().any(|l| l.starts_with("description: ")), "{fm}");
+fn frontmatter_names_each_skill() {
+    for (name, skill) in SKILLS {
+        let fm = skill
+            .strip_prefix("---\n")
+            .and_then(|s| s.split_once("\n---\n"))
+            .map(|(f, _)| f);
+        let fm = fm.unwrap_or_else(|| panic!("{name}: SKILL.md starts with a frontmatter block"));
+        assert!(fm.lines().any(|l| l == format!("name: {name}")), "{fm}");
+        assert!(fm.lines().any(|l| l.starts_with("description: ")), "{fm}");
+    }
 }

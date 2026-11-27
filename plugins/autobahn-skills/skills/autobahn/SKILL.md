@@ -1,6 +1,6 @@
 ---
 name: autobahn
-description: Work on a task tracked in autobahn so another person or agent can continue it — pick the task up (claim it and check out the code its last handoff points at), read the handoff before doing anything, checkpoint (commit, push and write a handoff) at milestones and before stopping, write handoffs for a reader with none of your context, hand well-specified tasks to headless workers and review what they return before completing the task. Use when asked to pick up, resume, continue or start an autobahn task (references like WEB-12), when ending a session or running low on context with work in progress, when asked to hand off, checkpoint or write a handoff, when asked to delegate or dispatch a task to another agent or a local model, and when a dispatched job finishes.
+description: Work on a task tracked in autobahn so another person or agent can continue it — pick the task up (claim it and check out the code its last handoff points at), read the handoff before doing anything, checkpoint (commit, push and write a handoff) at milestones and before stopping, and write handoffs for a reader with none of your context. Use when asked to pick up, resume, continue or start an autobahn task (references like WEB-12), when ending a session or running low on context with work in progress on one, and when asked to hand off, checkpoint or write a handoff. Not for a headless worker whose prompt tells it to write its handoff to .autobahn-handoff.md; for dispatching a task or reviewing a worker's result, use the delegate skill.
 ---
 
 # autobahn
@@ -10,7 +10,14 @@ workers through handoffs: the outgoing worker pushes its code and writes a
 summary; the next worker, possibly a different agent on a different
 machine, reads that summary and the pushed commit and carries on. The
 summary is the only context the next worker gets. This skill is the
-procedure for picking work up, saving it, handing it off, and delegating it.
+procedure for picking work up, saving it and handing it off. Dispatching a
+task to a headless worker, and reviewing what the worker returns, are in the
+`delegate` skill.
+
+If your prompt tells you to write your handoff to `.autobahn-handoff.md`,
+you are a headless worker started by `dispatch`. Do not follow this skill:
+the process that dispatched you holds the task's lease and records your
+handoff. Follow the instructions in your prompt.
 
 ## The two servers
 
@@ -45,9 +52,13 @@ recorded for a commit that was not pushed.
 | `search_knowledge` | autobahn | search project docs |
 | `write_doc` | autobahn | record something the next person needs beyond this task |
 
+`list_workers`, `dispatch`, `wait_job`, `job_status`, `cancel_job`,
+`list_attempts` and `review_attempt` are for delegating; see the `delegate`
+skill.
+
 Do not call `claim_task`, `release_task` or `write_handoff` on the server
-directly for a task with code. The client's `pickup` and `checkpoint` call
-them for you after the git step succeeds.
+directly for a task whose work is in a git repository. The client's
+`pickup` and `checkpoint` call them for you after the git step succeeds.
 
 The client's git tools act on the repository given as `repo_path`, else on
 the directory the client was started in. Changing directory in your shell
@@ -120,61 +131,3 @@ Rules:
   tells the next worker nothing they can check.
 - State uncertainty directly: "I don't know whether X".
 - No secrets. Every member of the customer can read a handoff.
-
-## 4. Delegate
-
-A headless worker suits a task that is well specified and checkable: the
-body says what to change and the acceptance criteria name a command that
-passes. It does not suit a task that needs judgement the task body does not
-supply.
-
-1. `list_workers`. Pick one whose `notes` fit the task. A worker with
-   `dispatchable` false cannot run headless (interactive-only, or it would
-   bill per token); do not try to work around that.
-2. If the task body would not let a stranger start, improve it with
-   `update_task` first. The worker sees the task's title, body and
-   acceptance criteria, the latest handoff, and the code; nothing else.
-3. The task must not be leased, including by you. If you picked it up,
-   `checkpoint` with `release` first.
-4. `dispatch`, then `wait_job` until the job is no longer running. Claude
-   Code moves a tool call that runs longer than 120 seconds to the
-   background and reports its result later; pass a `timeout_seconds`
-   under 120 and call `wait_job` again to keep waiting in the foreground. Jobs
-   exist only inside this client process: if the client restarts, the job
-   is gone, its worker is killed, and the task returns to `ready` when the
-   lease expires.
-5. A job that succeeded leaves the task in `review` with the worker's
-   handoff and pushed commit. A job that failed, timed out or was canceled
-   leaves it in `ready`, with a handoff that says what happened; if the
-   push also failed, there is no commit, and the handoff names the worktree
-   on this machine that holds the work.
-
-## 5. Review a worker's result
-
-Do not complete a task on the worker's word.
-
-1. `pickup` the task to check out the worker's commit.
-2. Read the diff from the commit the worker started from: the job's `base`
-   (from `wait_job` or `job_status`), or the previous handoff's commit.
-   Check every Done item in the worker's handoff against the diff; small
-   models in particular claim work they did not do.
-3. Run the commands under How to verify, and the acceptance criteria.
-4. Record the review with `review_attempt`, before step 5. It is the
-   label that decides whether the run becomes training data, so be exact:
-   - `verdict`: `accept` if the work meets the acceptance criteria, else
-     `reject` with one `findings` entry per problem.
-   - `claims`: every Done and Decisions claim in the worker's handoff, one
-     entry each, `supported` true or false, and `evidence` (a file and
-     line, or a command and its output). Accepted code with a false claim
-     is still `accept`, with that claim marked unsupported.
-   - `corrected_handoff`, when any claim is unsupported: the worker's
-     handoff with every false claim removed or fixed, otherwise unchanged.
-     If another model wrote it, set `corrected_by` to that model.
-   - `agent`: your agent and model. The model is required: exports use it
-     to leave out a model's claim checks and corrections.
-   - `attempt`: the job's `attempt` id, from `wait_job` or `job_status`.
-     If the job has none (its upload failed, with a warning saying so), the
-     run cannot be reviewed; do not review another attempt in its place.
-5. If it passes, `complete_task` with a summary that says what you checked.
-   If not, `checkpoint` with `release` and a handoff whose Left to do lists
-   each finding, then dispatch again or leave it for someone else.

@@ -12,7 +12,7 @@ Each agent profile needs three things:
 |---|---|
 | `autobahn` MCP server | The shared server over HTTP (`http://autobahn:7400/mcp`): tasks, leases, handoffs, docs, history |
 | `autobahn-client` MCP server | A stdio process on the agent's machine: git checkpoint and pickup, and dispatch of headless workers |
-| The `autobahn` skill | The procedure the agent follows to pick up, checkpoint, hand off, delegate and review |
+| The `autobahn` and `delegate` skills | The procedures the agent follows: `autobahn` to pick up, checkpoint and hand off; `delegate` to dispatch a task to a headless worker and review the result |
 
 Both MCP servers authenticate with a bearer token. A token belongs to one
 autobahn user acting through one agent (`claude-code`, `codex` or `pi`),
@@ -21,8 +21,8 @@ its own token, so one can be revoked without touching the others.
 
 ## Before you start
 
-- A checkout of this repository on the machine. The skill is installed from
-  it.
+- A checkout of this repository on the machine. The skills are installed
+  from it.
 - `autobahn-client` on `PATH`:
   `cargo install --path crates/autobahn-client`
 - SSH to the server host (`autobahn`), with passwordless sudo for
@@ -34,7 +34,7 @@ its own token, so one can be revoked without touching the others.
 
 `scripts/connect-agent` does all three steps for one agent profile. It
 creates a token on the server over SSH, registers both MCP servers with it,
-and installs the skill. The token goes straight into the agent's config and
+and installs the skills. The token goes straight into the agent's config and
 is not printed.
 
 ```sh
@@ -133,6 +133,7 @@ printf '\n[mcp_servers.autobahn.http_headers]\nAuthorization = "Bearer %s"\n' "$
 printf '\n[mcp_servers.autobahn-client.env]\nAUTOBAHN_TOKEN = "%s"\nAUTOBAHN_URL = "http://autobahn:7400"\n' "$T" >> "$C/config.toml"
 mkdir -p "$C/skills"
 ln -sfn /path/to/autobahn/plugins/autobahn-skills/skills/autobahn "$C/skills/autobahn"
+ln -sfn /path/to/autobahn/plugins/autobahn-skills/skills/delegate "$C/skills/delegate"
 ```
 
 A later `codex mcp add autobahn ...` or `codex mcp add autobahn-client ...`
@@ -166,8 +167,8 @@ A 401 from `autobahn` means the token is wrong or revoked.
 |---|---|
 | Claude Code marketplace | `autobahn` (this repository's `.claude-plugin/marketplace.json`) |
 | Claude Code plugin | installed as `autobahn-skills@autobahn`; its skills use the prefix `au` |
-| Skill | `autobahn`; in Claude Code, `au:autobahn` |
-| Skill source | `plugins/autobahn-skills/skills/autobahn/SKILL.md` |
+| Skills | `autobahn` and `delegate`; in Claude Code, `au:autobahn` and `au:delegate` |
+| Skill source | `plugins/autobahn-skills/skills/<name>/SKILL.md` |
 | pi package | this repository; the root `package.json` points pi at the skills directory |
 | MCP servers | `autobahn` (shared server) and `autobahn-client` (local) |
 | Tools in Claude Code | `mcp__autobahn__<tool>` and `mcp__autobahn-client__<tool>` |
@@ -175,13 +176,31 @@ A 401 from `autobahn` means the token is wrong or revoked.
 The prefix comes from the `name` in `plugins/autobahn-skills/.claude-plugin/plugin.json`;
 the install name comes from the marketplace entry.
 
+After a `git pull` that changes the skills:
+
+- Claude Code keeps a copy of each plugin version under
+  `plugins/cache/` in the profile. When the pull raises the version in
+  `plugin.json`, run `claude plugin update autobahn-skills@autobahn` in
+  each profile (with `CLAUDE_CONFIG_DIR=<dir>` for a profile other than
+  the default), then start a new session.
+- Codex follows the symlinks, so edits to an existing skill take effect.
+  When a skill is added, link it by running the `ln` lines above again.
+  `scripts/connect-agent codex` also links it, but it replaces the
+  profile's token.
+- pi records the checkout's path, so a pull is enough.
+
 ## Using it
 
-The agent loads the skill when a request matches its description: picking
-up, resuming or starting a task (references like `WEB-12`), checkpointing,
-handing off, ending a session with work in progress, delegating to a
-headless worker, or reviewing a finished job. In Claude Code you can also
-run it directly with `/au:autobahn`.
+The agent loads a skill when a request matches its description. It loads
+`autobahn` for picking up, resuming or starting a task (references like
+`WEB-12`), checkpointing, handing off, or ending a session with work in
+progress. It loads `delegate` for dispatching a task to a headless worker,
+a dispatched job finishing, or reviewing a worker's attempt. In Claude Code
+you can also run them directly with `/au:autobahn` and `/au:delegate`.
+
+A headless worker started by `dispatch` follows its prompt, not either
+skill: the dispatching process holds the task's lease and records the
+worker's handoff.
 
 Requests and the tools they lead to. These have been used from Claude Code
 and pi; no Codex session has been tried yet.
