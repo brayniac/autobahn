@@ -14,6 +14,16 @@
 //! trajectory_format = "pi-session-jsonl"
 //! token_env = "AUTOBAHN_TOKEN_PI_LOCAL"
 //! notes = "Small edits and test scaffolding. Weak at multi-file refactors."
+//!
+//! [workers.claude]
+//! agent = "claude-code"
+//! model = "claude-sonnet-5-5"
+//! billing = "subscription"
+//! headless = true
+//! command = ["claude", "-p", "--output-format", "stream-json", "--verbose", "--model", "{model}", "{prompt}"]
+//! trajectory_format = "claude-stream-json"
+//! trajectory_stdout = true
+//! token_env = "AUTOBAHN_TOKEN_CLAUDE_WORKER"
 //! ```
 
 use std::collections::BTreeMap;
@@ -113,8 +123,17 @@ pub struct WorkerConfig {
     pub notes: Option<String>,
     /// Format of the session record the agent writes to `{trajectory_dir}`,
     /// uploaded with each attempt: "pi-session-jsonl" for pi run with
-    /// `--session-dir {trajectory_dir}`.
+    /// `--session-dir {trajectory_dir}`, "claude-stream-json" for Claude
+    /// Code run with `--output-format stream-json --verbose` and
+    /// `trajectory_stdout = true`.
     pub trajectory_format: Option<String>,
+    /// Write the worker's stdout to `stdout.jsonl` in `{trajectory_dir}`
+    /// instead of the job's log, for an agent that prints its session
+    /// record. stderr still goes to the log. Only that file is uploaded;
+    /// other files the worker writes to `{trajectory_dir}` are not.
+    /// Requires `trajectory_format`.
+    #[serde(default)]
+    pub trajectory_stdout: bool,
 }
 
 impl Config {
@@ -192,6 +211,9 @@ impl WorkerConfig {
                 bail!("worker {name} passes {v} through, which can switch it to API billing");
             }
         }
+        if self.trajectory_stdout && self.trajectory_format.is_none() {
+            bail!("worker {name} sets trajectory_stdout but no trajectory_format");
+        }
         if self.command.iter().any(|a| a.contains("{model}")) && self.model.is_none() {
             bail!("worker {name} uses {{model}} but sets no model");
         }
@@ -231,6 +253,7 @@ mod tests {
             timeout_minutes: None,
             notes: None,
             trajectory_format: None,
+            trajectory_stdout: false,
         }
     }
 
@@ -268,6 +291,12 @@ mod tests {
         let mut w = worker();
         w.command.push("{model}".into());
         assert!(w.check("w", false).is_err());
+
+        let mut w = worker();
+        w.trajectory_stdout = true;
+        assert!(w.check("w", false).is_err());
+        w.trajectory_format = Some("claude-stream-json".into());
+        assert!(w.check("w", false).is_ok());
     }
 
     #[test]

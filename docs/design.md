@@ -204,10 +204,15 @@ to the command line through `{prompt}`, or to stdin when the command has no
 A background task renews the lease every 10 minutes while the worker
 runs and kills it at its timeout or on `cancel_job`. When the worker exits,
 the client commits what it left, pushes, and releases the task with the
-worker's handoff (or the tail of its log if it wrote none): to `review` if it
-exited 0, else `ready`. If the push fails, the client releases the task
-with a handoff that says where the worktree is; handoff bodies are capped
-under the server's size limit so that release is not rejected for length.
+worker's handoff: to `review` if it exited 0, else `ready`. If the worker
+wrote no handoff, the client writes one from the tail of its log. For a
+worker with `trajectory_stdout` the log holds only stderr, and its tail
+follows the `result` text of the last `result` line in `stdout.jsonl`,
+or that line's `subtype` if it has no `result`, or the tail of
+`stdout.jsonl` if there is no `result` line. If the push fails, the
+client releases the task with a handoff that says where the worktree is;
+handoff bodies are capped under the server's size limit so that release
+is not rejected for length.
 If dispatch fails after claiming, the task is released in the state it was
 in.
 
@@ -261,8 +266,16 @@ The content:
 - The agent's own session record, read from regular files in
   `{trajectory_dir}`, with its format from the worker's
   `trajectory_format`. pi writes one there with `--session-dir
-  {trajectory_dir}`. The worker writes this file, so it is the agent's
-  own account.
+  {trajectory_dir}`. Claude Code prints one on stdout with
+  `--output-format stream-json --verbose`; a worker with
+  `trajectory_stdout = true` has its stdout written to `stdout.jsonl` in
+  `{trajectory_dir}`, only its stderr goes to the job's log, and only
+  that file is uploaded. That stream starts with a `system` `init` line
+  listing the installed plugins and the auto-memory directory, with their
+  paths, and does not repeat the prompt. In a job's worktree the
+  auto-memory directory is the main checkout's, the one interactive
+  sessions in that repository use. The worker writes
+  these files, so they are the agent's own account.
 - `git diff` from the start commit to the worktree's files, untracked
   ones included, taken before the worktree is removed and cut to 2 MiB.
   Prefixes, colour, rename detection, algorithm, context, file order, path
@@ -277,7 +290,11 @@ The trajectory is left out, with a job warning, when its files total over
 16 MiB, when one is not UTF-8, or when the request would be over 44 MiB
 once JSON-escaped. In it, the worktree's path is replaced with
 `/workspace` and the job directory's with `/job`, each as given and
-canonical, since they differ for every job and name local directories.
+canonical, and also in the form Claude Code names a project directory
+with (each UTF-16 code unit other than an ASCII letter or digit as `-`,
+giving `-workspace` and `-job`), since they differ for every job and name local
+directories. A name Claude Code cuts at 200 characters and suffixes with
+a hash is not replaced.
 Other local paths the agent reads or prints stay in. Run pi with
 `--no-skills --no-extensions --no-mcp --no-prompt-templates
 --no-context-files`, or its system prompt lists the skills, extensions and
@@ -343,7 +360,8 @@ on their output. With Claude as the dispatching session, task bodies and
 review handoffs are usually Claude's, so excluding `claude-*` without
 `--prompts-may-contain-excluded` leaves out most records.
 
-Only pi trajectories are converted. A trajectory is skipped when it has
+Only pi trajectories are converted; a Claude Code trajectory is stored
+but not exported. A trajectory is skipped when it has
 more than one root entry (two sessions, or a session pi reset), has a
 `parentId` that names no entry, has an entry type or message role the
 conversion does not model (compaction, context edits, extension

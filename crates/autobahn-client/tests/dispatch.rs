@@ -133,6 +133,7 @@ fn worker(script: &Path) -> WorkerConfig {
         timeout_minutes: Some(1),
         notes: Some("test worker".into()),
         trajectory_format: None,
+        trajectory_stdout: false,
     }
 }
 
@@ -744,4 +745,100 @@ async fn an_unreadable_trajectory_is_a_warning() {
         "{:?}",
         job.warnings
     );
+}
+
+/// A worker with `trajectory_stdout` (Claude Code's `--output-format
+/// stream-json`) has its stdout recorded as the trajectory, with job paths
+/// replaced in both spellings, and its stderr kept in the log. Other files
+/// in the trajectory directory are not uploaded.
+#[tokio::test]
+async fn stdout_is_the_trajectory_when_configured() {
+    let s = setup().await;
+    s.svc.set_training_opt_in("acme", true).await.unwrap();
+    // memory_paths as Claude Code builds it: the project directory named
+    // after the working directory with non-alphanumerics as '-'.
+    let body = r#"slug=$(printf '%s' "$PWD" | tr -c 'A-Za-z0-9' -)
+printf '{"type":"system","cwd":"%s","memory":"/home/.claude/projects/%s/memory"}\n' "$PWD" "$slug"
+printf '{"type":"result","result":"all done"}\n'
+echo other > "$AUTOBAHN_JOB_DIR/trajectory/a-session.jsonl"
+echo 'warning on stderr' >&2
+echo feature > feature.txt
+printf '## Done\nadded feature.txt\n' > "$AUTOBAHN_HANDOFF_PATH""#;
+    let sj = script(&s, "sj.sh", body);
+    let mut w = worker(&sj);
+    w.agent = "claude-code".into();
+    w.trajectory_format = Some("claude-stream-json".into());
+    w.trajectory_stdout = true;
+    let d = dispatcher(&s, vec![("claude", w)]);
+    let job = d.dispatch("WEB-1", "claude", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    assert!(job.warnings.is_empty(), "{:?}", job.warnings);
+    let stored = s.svc.training_attempts().await.unwrap();
+    let t = &stored[0];
+    assert_eq!(t.trajectory_format.as_deref(), Some("claude-stream-json"));
+    assert_eq!(
+        t.trajectory.as_deref(),
+        Some(
+            "{\"type\":\"system\",\"cwd\":\"/workspace\",\"memory\":\"/home/.claude/projects/-workspace/memory\"}\n\
+             {\"type\":\"result\",\"result\":\"all done\"}\n"
+        )
+    );
+    let log = std::fs::read_to_string(&job.log).unwrap();
+    assert!(log.contains("warning on stderr"), "{log}");
+    assert!(!log.contains("\"result\""), "{log}");
+}
+
+/// A `trajectory_stdout` worker that writes no handoff is handed off with
+/// the stream's final result and its stderr.
+#[tokio::test]
+async fn stdout_worker_without_handoff_hands_off_its_result() {
+    let s = setup().await;
+    let body = r#"printf '{"type":"assistant"}\n{"type":"result","result":"I added feature.txt"}\n'
+echo 'note on stderr' >&2
+echo feature > feature.txt"#;
+    let sj = script(&s, "sj.sh", body);
+    let mut w = worker(&sj);
+    w.trajectory_format = Some("claude-stream-json".into());
+    w.trajectory_stdout = true;
+    let d = dispatcher(&s, vec![("claude", w)]);
+    let job = d.dispatch("WEB-1", "claude", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    let h = job.handoff.as_ref().expect("fallback handoff recorded");
+    assert!(h.body.contains("wrote no handoff"), "{}", h.body);
+    assert!(h.body.contains("I added feature.txt"), "{}", h.body);
+    assert!(h.body.contains("note on stderr"), "{}", h.body);
+    assert!(!h.body.contains("\"type\""), "{}", h.body);
+}
+
+/// A stream whose last result line has no `result` text (Claude Code's
+/// error results) is handed off with its subtype, and a symlinked
+/// stdout.jsonl is not read.
+#[tokio::test]
+async fn stdout_worker_error_result_and_symlink() {
+    let s = setup().await;
+    let body = r#"printf '{"type":"result","result":"earlier"}\n{"type":"result","subtype":"error_max_turns"}\n'"#;
+    let sj = script(&s, "sj.sh", body);
+    let mut w = worker(&sj);
+    w.trajectory_format = Some("claude-stream-json".into());
+    w.trajectory_stdout = true;
+    let d = dispatcher(&s, vec![("claude", w.clone())]);
+    let job = d.dispatch("WEB-1", "claude", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let h = job.handoff.as_ref().expect("fallback handoff recorded");
+    assert!(h.body.contains("ended with error_max_turns"), "{}", h.body);
+    assert!(!h.body.contains("earlier"), "{}", h.body);
+
+    let s = setup().await;
+    let body = r#"echo 'secret outside the job' > "$AUTOBAHN_JOB_DIR/../secret.txt"
+rm "$AUTOBAHN_JOB_DIR/trajectory/stdout.jsonl"
+ln -s "$AUTOBAHN_JOB_DIR/../secret.txt" "$AUTOBAHN_JOB_DIR/trajectory/stdout.jsonl""#;
+    let sj = script(&s, "sj.sh", body);
+    w.command[1] = sj.display().to_string();
+    let d = dispatcher(&s, vec![("claude", w)]);
+    let job = d.dispatch("WEB-1", "claude", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let h = job.handoff.as_ref().expect("fallback handoff recorded");
+    assert!(!h.body.contains("secret outside the job"), "{}", h.body);
 }

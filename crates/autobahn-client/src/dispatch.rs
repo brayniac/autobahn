@@ -80,6 +80,9 @@ pub const PROMPT_FILE: &str = "prompt.txt";
 /// Directory in the job directory for the agent's own session record; the
 /// worker command gets it as `{trajectory_dir}`.
 pub const TRAJECTORY_DIR: &str = "trajectory";
+/// The file in [`TRAJECTORY_DIR`] that holds the worker's stdout when its
+/// config sets `trajectory_stdout`.
+pub const TRAJECTORY_STDOUT_FILE: &str = "stdout.jsonl";
 /// Largest diff uploaded with an attempt.
 const MAX_ATTEMPT_DIFF: usize = 2 * 1024 * 1024;
 /// Largest trajectory uploaded with an attempt.
@@ -506,6 +509,11 @@ impl Dispatcher {
             );
         }
         let log_file = std::fs::File::create(log)?;
+        let stdout = if w.trajectory_stdout {
+            std::fs::File::create(trajectory_dir.join(TRAJECTORY_STDOUT_FILE))?
+        } else {
+            log_file.try_clone()?
+        };
         let mut cmd = Command::new(&program);
         cmd.args(&args)
             .current_dir(worktree)
@@ -513,7 +521,7 @@ impl Dispatcher {
             .envs(self.worker_env(w))
             .env("AUTOBAHN_HANDOFF_PATH", handoff_path)
             .env("AUTOBAHN_JOB_DIR", job_dir)
-            .stdout(Stdio::from(log_file.try_clone()?))
+            .stdout(Stdio::from(stdout))
             .stderr(Stdio::from(log_file))
             .stdin(if stdin_prompt {
                 Stdio::piped()
@@ -611,13 +619,25 @@ impl Dispatcher {
         // While the worktree still exists: it is removed below on success.
         let worktree_real = worktree.canonicalize().ok();
         let job_dir_real = worktree.parent().and_then(|p| p.canonicalize().ok());
+        let job_dir = worktree.parent().map(Path::to_path_buf).unwrap_or_default();
         // Whether the recorded handoff is the worker's text alone. If the
         // worker wrote none, or the job failed, the body is (or starts with)
         // text this supervisor wrote, which must not be attributed to the
         // model in the attempt.
         let handoff_is_workers =
             error.is_none() && written.as_deref().is_some_and(|s| !s.trim().is_empty());
-        let body = handoff_body(written.as_deref(), &log, error.as_deref());
+        let stdout_file = self
+            .config
+            .workers
+            .get(&worker)
+            .filter(|w| w.trajectory_stdout)
+            .map(|_| job_dir.join(TRAJECTORY_DIR).join(TRAJECTORY_STDOUT_FILE));
+        let body = handoff_body(
+            written.as_deref(),
+            &log,
+            stdout_file.as_deref(),
+            error.as_deref(),
+        );
         let finished = finish(&worktree, &task, &tracker, &agent, body, error.is_none()).await;
         // Before the worktree is removed. Against the working tree, so work
         // that could not be committed is included.
@@ -650,7 +670,7 @@ impl Dispatcher {
                         truncated(&msg, 2048),
                         worktree.display(),
                         self.machine.as_deref().unwrap_or("this machine"),
-                        handoff_body(written.as_deref(), &log, None)
+                        handoff_body(written.as_deref(), &log, stdout_file.as_deref(), None)
                     )),
                     code: None,
                     agent: Some(agent.clone()),
@@ -666,7 +686,6 @@ impl Dispatcher {
             }
         };
 
-        let job_dir = worktree.parent().map(Path::to_path_buf).unwrap_or_default();
         let mut attempt = NewAttempt {
             task: task.clone(),
             agent: agent.clone(),
@@ -697,6 +716,7 @@ impl Dispatcher {
         let mut notes = Vec::new();
         match read_trajectory(
             &job_dir.join(TRAJECTORY_DIR),
+            stdout_file.as_ref().map(|_| TRAJECTORY_STDOUT_FILE),
             &[
                 (Some(worktree.clone()), WORKDIR_PLACEHOLDER),
                 (worktree_real, WORKDIR_PLACEHOLDER),
@@ -904,17 +924,21 @@ async fn worktree_diff(worktree: &Path, base: &str) -> Option<String> {
 }
 
 /// The files the agent wrote to the trajectory directory, in name order,
-/// joined. `Ok(None)` if there are none; `Err` with the reason if they
-/// cannot be uploaded whole (too large, or not UTF-8), since a cut
-/// trajectory would not parse.
+/// joined, or only the file named `only`. `Ok(None)` if there are none;
+/// `Err` with the reason if they cannot be uploaded whole (too large, or
+/// not UTF-8), since a cut trajectory would not parse.
 ///
 /// Each spelling of a path in `paths` is replaced by its placeholder: the
 /// worktree by [`WORKDIR_PLACEHOLDER`] and the job directory by
 /// [`JOBDIR_PLACEHOLDER`]. Every job runs in its own directory under this
 /// machine's state directory, so these paths would otherwise put a local,
 /// per-job path into the system prompt and tool calls of every record.
+/// The spellings include each path in the form Claude Code names a
+/// project's directory under its config directory with (see
+/// [`dash_encoded`]).
 fn read_trajectory(
     dir: &Path,
+    only: Option<&str>,
     paths: &[(Option<PathBuf>, &str)],
 ) -> std::result::Result<Option<String>, String> {
     // Regular files only: the worker controls this directory, and a symlink
@@ -925,6 +949,9 @@ fn read_trajectory(
     let mut files: Vec<(PathBuf, u64)> = entries
         .filter_map(|e| e.ok())
         .filter_map(|e| {
+            if only.is_some_and(|n| e.file_name() != n) {
+                return None;
+            }
             let m = std::fs::symlink_metadata(e.path()).ok()?;
             m.file_type().is_file().then(|| (e.path(), m.len()))
         })
@@ -956,31 +983,108 @@ fn read_trajectory(
     // Longest first: the worktree is inside the job directory, and the
     // canonical path can be a longer spelling of the same directory
     // (/private/tmp for /tmp on macOS).
-    let mut spellings: Vec<(String, &str)> = paths
+    let mut spellings: Vec<(String, String)> = paths
         .iter()
-        .filter_map(|(p, to)| Some((p.as_ref()?.to_str()?.to_string(), *to)))
+        .filter_map(|(p, to)| Some((p.as_ref()?.to_str()?.to_string(), to.to_string())))
         .filter(|(p, _)| p.len() > 1)
+        .flat_map(|(p, to)| {
+            let slug = (dash_encoded(&p), dash_encoded(&to));
+            [(p, to), slug]
+        })
         .collect();
     spellings.sort_by_key(|(p, _)| std::cmp::Reverse(p.len()));
     spellings.dedup();
     for (p, to) in spellings {
-        out = out.replace(&p, to);
+        out = out.replace(&p, &to);
     }
     Ok(Some(out))
 }
 
-/// The handoff the worker wrote, or the tail of its log if it wrote none.
-/// Capped at the server's limit.
-fn handoff_body(written: Option<&str>, log: &Path, error: Option<&str>) -> String {
+/// `s` with every UTF-16 code unit other than an ASCII letter or digit
+/// turned into `-`, as Claude Code names a project directory. Claude Code
+/// cuts a name over 200 characters and appends a hash; that form is not
+/// produced here.
+fn dash_encoded(s: &str) -> String {
+    s.encode_utf16()
+        .map(|u| match u8::try_from(u) {
+            Ok(b) if b.is_ascii_alphanumeric() => b as char,
+            _ => '-',
+        })
+        .collect()
+}
+
+/// The contents of `p` if it is a regular file. The worker controls the
+/// job directory, and a symlink could point anywhere the user can read.
+fn read_regular(p: &Path) -> Option<Vec<u8>> {
+    let m = std::fs::symlink_metadata(p).ok()?;
+    if !m.file_type().is_file() {
+        return None;
+    }
+    std::fs::read(p).ok()
+}
+
+/// The last `LOG_TAIL_BYTES` of a regular file, empty if it cannot be read.
+fn file_tail(p: &Path) -> String {
+    let b = read_regular(p).unwrap_or_default();
+    String::from_utf8_lossy(&b[b.len().saturating_sub(LOG_TAIL_BYTES)..]).into_owned()
+}
+
+/// From the last `{"type":"result"}` line in a Claude Code stream-json
+/// file: its `result` text, or, if it has none, its `subtype`.
+fn stream_result(p: &Path) -> Option<String> {
+    let b = read_regular(p)?;
+    let text = String::from_utf8_lossy(&b);
+    let v = text.lines().rev().find_map(|l| {
+        let v: serde_json::Value = serde_json::from_str(l).ok()?;
+        (v["type"] == "result").then_some(v)
+    })?;
+    Some(match v["result"].as_str() {
+        Some(r) => r.to_string(),
+        None => format!(
+            "Claude Code ended with {}",
+            v["subtype"].as_str().unwrap_or("no subtype")
+        ),
+    })
+}
+
+/// The handoff the worker wrote. If it wrote none: the tail of `log`,
+/// preceded, when `stdout` is given, by the `result` text of its last
+/// result line, or `Claude Code ended with <subtype>` if that line has no
+/// `result`, or the tail of `stdout` if it has no result line or is not a
+/// regular file. Capped at the server's limit.
+fn handoff_body(
+    written: Option<&str>,
+    log: &Path,
+    stdout: Option<&Path>,
+    error: Option<&str>,
+) -> String {
     let mut body = match written {
         Some(s) if !s.trim().is_empty() => s.to_string(),
         _ => {
-            let log = std::fs::read(log).unwrap_or_default();
-            let tail = &log[log.len().saturating_sub(LOG_TAIL_BYTES)..];
-            format!(
-                "The worker wrote no handoff. The end of its output:\n\n```\n{}\n```\n",
-                String::from_utf8_lossy(tail)
-            )
+            let mut parts = Vec::new();
+            if let Some(out) = stdout {
+                let r = stream_result(out).unwrap_or_else(|| file_tail(out));
+                if !r.trim().is_empty() {
+                    parts.push(format!(
+                        "The end of its output:\n\n```\n{}\n```\n",
+                        truncated(&r, LOG_TAIL_BYTES)
+                    ));
+                }
+            }
+            let tail = file_tail(log);
+            if !tail.trim().is_empty() {
+                let what = if stdout.is_some() {
+                    "The end of its stderr"
+                } else {
+                    "The end of its output"
+                };
+                parts.push(format!("{what}:\n\n```\n{tail}\n```\n"));
+            }
+            if parts.is_empty() {
+                "The worker wrote no handoff and no output.\n".to_string()
+            } else {
+                format!("The worker wrote no handoff.\n\n{}", parts.join("\n"))
+            }
         }
     };
     if let Some(e) = error {
@@ -1201,4 +1305,17 @@ fn new_job_id() -> String {
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dash_encoded_matches_claude_code() {
+        assert_eq!(dash_encoded("/a.b_c/D9"), "-a-b-c-D9");
+        // Per UTF-16 code unit: a character outside the BMP is two.
+        assert_eq!(dash_encoded("/a\u{1F600}b"), "-a--b");
+        assert_eq!(dash_encoded("/\u{e9}"), "--");
+    }
 }
