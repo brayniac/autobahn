@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# PATH-shim test of connect-agent's codex branch: which tokens the EXIT trap
+# revokes when codex mcp remove and codex mcp add fail.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+old=ab_$(printf 'a%.0s' {1..64})
+new=ab_$(printf 'b%.0s' {1..64})
+mkdir "$tmp/bin"
+
+# ssh: token-create prints $new; a revoke appends its token (stdin) to $REVOKED.
+cat >"$tmp/bin/ssh" <<SH
+#!/usr/bin/env bash
+case "\$*" in
+    *token-create*) echo $new ;;
+    *token-revoke*) read -r t; echo "\$t" >>"\$REVOKED" ;;
+esac
+SH
+# codex: remove deletes the tables unless REMOVE_FAILS; add always fails.
+cat >"$tmp/bin/codex" <<'SH'
+#!/usr/bin/env bash
+case "$2" in
+    remove) [[ ${REMOVE_FAILS:-} ]] && exit 1; : >"$CODEX_HOME/config.toml" ;;
+    add) exit 1 ;;
+esac
+SH
+printf '#!/bin/sh\n' >"$tmp/bin/autobahn-client"
+chmod +x "$tmp/bin/"*
+
+fail=0
+run() { # name remove_fails expected_revoked...
+    local name=$1 rf=$2; shift 2
+    export CODEX_HOME=$tmp/home REVOKED=$tmp/revoked
+    rm -rf "$CODEX_HOME" "$REVOKED"; mkdir "$CODEX_HOME"; : >"$REVOKED"
+    printf '[mcp_servers.autobahn-client]\ncommand = "x"\n\n[mcp_servers.autobahn-client.env]\nAUTOBAHN_TOKEN = "%s"\n' "$old" >"$CODEX_HOME/config.toml"
+    if PATH=$tmp/bin:$PATH REMOVE_FAILS=$rf AUTOBAHN_USER=t AUTOBAHN_CLIENT=$tmp/bin/autobahn-client \
+        "$here/connect-agent" codex lbl >/dev/null 2>&1; then
+        echo "FAIL $name: script succeeded"; fail=1; return
+    fi
+    local got want
+    got=$(sort "$REVOKED" | tr '\n' ' ')
+    want=$(printf '%s\n' "$@" | sort | tr '\n' ' ')
+    if [[ $got = "$want" ]]; then echo "ok   $name"; else echo "FAIL $name: revoked [$got] want [$want]"; fail=1; fi
+}
+run "failed remove, failed add: old token kept" 1 "$new"
+run "clean remove, failed add: both revoked" "" "$new" "$old"
+exit $fail

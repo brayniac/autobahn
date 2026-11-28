@@ -17,8 +17,9 @@
 # token this profile already had is revoked once the new one is in place. If
 # the script fails after creating the token, it revokes the new token, and also
 # the previous one once the previous registrations are gone: codex counts its
-# removes as done, claude counts them only when neither entry remains in user
-# scope, and pi mcp add overwrites in place.
+# removes as done only when neither table remains in config.toml, claude only
+# when neither entry remains in the profile's user scope in .claude.json, and
+# pi mcp add overwrites in place.
 #
 # Environment:
 #   AUTOBAHN_URL          server base URL (default http://autobahn:7400)
@@ -208,7 +209,12 @@ codex)
     echo "==> registering MCP servers (CODEX_HOME=$home)"
     codex mcp remove autobahn >/dev/null 2>&1 || true
     codex mcp remove autobahn-client >/dev/null 2>&1 || true
-    removed=1
+    # A failed remove (config.toml that does not parse, say) leaves the old
+    # registration, and its token, in use. Count the old token as gone only
+    # when neither table remains in the file current_token read.
+    if ! grep -Eq '^\[mcp_servers\.autobahn(-client)?([].]|$)' "$home/config.toml" 2>/dev/null; then
+        removed=1
+    fi
     codex mcp add autobahn --url "$url/mcp" >/dev/null
     codex mcp add autobahn-client -- "$client" --agent "$actor" >/dev/null
     # codex mcp add has no option for a static header, and --env would put the

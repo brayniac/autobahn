@@ -59,10 +59,14 @@ skills first and creates the token after, so a failed skill install creates no
 token and leaves the previous registrations and token working. If a later
 step fails, the script revokes the new token. A failure while replacing the
 registrations leaves the profile partly registered, and it needs another run.
-For Codex, which removes the old registrations before adding new ones, the
-script then also revokes the previous token. For Claude Code it does so only
-if neither old registration remains in the profile's user scope; if a remove
-failed, the old registration still holds the previous token, which stays
+For Codex and Claude Code, which remove the old registrations before adding
+new ones, a failure also revokes the previous token, but only if neither old
+registration remains: for Codex, no `[mcp_servers.autobahn…]` or
+`[mcp_servers.autobahn-client…]` table header (subtables included) in
+`config.toml` under `CODEX_HOME` (default `~/.codex`); for Claude Code,
+neither entry in the profile's user scope. If a remove failed, the old
+registration still holds the previous token, which stays valid. For pi,
+`pi mcp add` overwrites in place, so a failure leaves the previous token
 valid. `autobahn-admin token-list` shows a profile's tokens, and
 `token-revoke --id` revokes one left behind.
 
