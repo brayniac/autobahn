@@ -972,10 +972,77 @@ async fn worktree_diff(worktree: &Path, base: &str) -> Option<String> {
     Some(d)
 }
 
+/// The regular files in `dir`, in name order, as (path, size in bytes), or
+/// only the file named `only`. Sizes come from `symlink_metadata` at listing
+/// time; a process that left the worker's process group can grow one after
+/// it is listed, so [`read_trajectory_files`] bounds the read again.
+fn list_trajectory_files(dir: &Path, only: Option<&str>) -> Vec<(PathBuf, u64)> {
+    // Regular files only: the worker controls this directory, and a symlink
+    // could point anywhere the user can read.
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<(PathBuf, u64)> = entries
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            if only.is_some_and(|n| e.file_name() != n) {
+                return None;
+            }
+            let m = std::fs::symlink_metadata(e.path()).ok()?;
+            m.file_type().is_file().then(|| (e.path(), m.len()))
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+/// Joins the regular files in `files` (already listed, in order) into one
+/// string, bounded on the total bytes actually read by `cap`. Each file is
+/// read with `take(cap - read_so_far + 1)`, one byte more than the remaining
+/// budget, so if the files grew after listing and the bytes read pass
+/// `cap`, the whole trajectory is refused with the over-the-limit warning
+/// rather than cut. Empty files contribute nothing; files are joined with a
+/// newline, which the caller counts against the limit.
+fn read_trajectory_files(
+    files: &[(PathBuf, u64)],
+    cap: usize,
+) -> std::result::Result<String, String> {
+    let mut out = String::new();
+    let mut read_so_far: u64 = 0;
+    for (f, _) in files {
+        let name = f.file_name().unwrap_or_default().to_string_lossy();
+        let remaining = (cap as u64).saturating_sub(read_so_far);
+        let bytes = read_regular_limited(f, remaining + 1).ok_or_else(|| {
+            format!(
+                "the trajectory was left out of the attempt: {name}: not a regular file, or \
+                 unreadable"
+            )
+        })?;
+        if (bytes.len() as u64) > remaining {
+            return Err(format!(
+                "the trajectory was left out of the attempt: its files grew after they were \
+                 listed, over the limit of {cap} bytes (reading {name})"
+            ));
+        }
+        read_so_far += bytes.len() as u64;
+        let text = String::from_utf8(bytes).map_err(|_| {
+            format!("the trajectory was left out of the attempt: {name}: not UTF-8")
+        })?;
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&text);
+    }
+    Ok(out)
+}
+
 /// The files the agent wrote to the trajectory directory, in name order,
 /// joined, or only the file named `only`. `Ok(None)` if there are none;
-/// `Err` with the reason if they cannot be uploaded whole (too large, or
-/// not UTF-8), since a cut trajectory would not parse.
+/// `Err` with the reason if they cannot be uploaded whole (too large, not
+/// UTF-8, or not readable as a regular file), since a cut trajectory would
+/// not parse. Too large is checked on the listed sizes, on the bytes read,
+/// and on the final text, which the joining newlines and the placeholders
+/// can make longer than the bytes read.
 ///
 /// Each spelling of a path in `paths` is replaced by its placeholder: the
 /// worktree by [`WORKDIR_PLACEHOLDER`] and the job directory by
@@ -990,22 +1057,7 @@ fn read_trajectory(
     only: Option<&str>,
     paths: &[(Option<PathBuf>, &str)],
 ) -> std::result::Result<Option<String>, String> {
-    // Regular files only: the worker controls this directory, and a symlink
-    // could point anywhere the user can read.
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Ok(None);
-    };
-    let mut files: Vec<(PathBuf, u64)> = entries
-        .filter_map(|e| e.ok())
-        .filter_map(|e| {
-            if only.is_some_and(|n| e.file_name() != n) {
-                return None;
-            }
-            let m = std::fs::symlink_metadata(e.path()).ok()?;
-            m.file_type().is_file().then(|| (e.path(), m.len()))
-        })
-        .collect();
-    files.sort();
+    let files = list_trajectory_files(dir, only);
     let total: u64 = files.iter().map(|(_, n)| n).sum();
     if total > MAX_ATTEMPT_TRAJECTORY as u64 {
         return Err(format!(
@@ -1013,23 +1065,7 @@ fn read_trajectory(
              {MAX_ATTEMPT_TRAJECTORY}"
         ));
     }
-    let mut out = String::new();
-    for (f, _) in files {
-        let name = f.file_name().unwrap_or_default().to_string_lossy();
-        let bytes = read_regular(&f).ok_or_else(|| {
-            format!(
-                "the trajectory was left out of the attempt: {name}: not a regular file, or \
-                 unreadable"
-            )
-        })?;
-        let text = String::from_utf8(bytes).map_err(|_| {
-            format!("the trajectory was left out of the attempt: {name}: not UTF-8")
-        })?;
-        if !out.is_empty() && !out.ends_with('\n') {
-            out.push('\n');
-        }
-        out.push_str(&text);
-    }
+    let mut out = read_trajectory_files(&files, MAX_ATTEMPT_TRAJECTORY)?;
     if out.is_empty() {
         return Ok(None);
     }
@@ -1049,6 +1085,14 @@ fn read_trajectory(
     spellings.dedup();
     for (p, to) in spellings {
         out = out.replace(&p, &to);
+    }
+    if out.len() > MAX_ATTEMPT_TRAJECTORY {
+        return Err(format!(
+            "the trajectory was left out of the attempt: {} bytes once joined and with \
+             paths replaced, over \
+             {MAX_ATTEMPT_TRAJECTORY}",
+            out.len()
+        ));
     }
     Ok(Some(out))
 }
@@ -1072,9 +1116,17 @@ fn dash_encoded(s: &str) -> String {
 /// FIFO would otherwise block the open), and its type is checked on the
 /// open handle, so a swap after the check cannot change what is read.
 fn read_regular(p: &Path) -> Option<Vec<u8>> {
+    read_regular_limited(p, u64::MAX)
+}
+
+/// The first `limit` bytes of `p` if it is a regular file, else `None`. The
+/// file is opened without following a symlink and without blocking (a FIFO
+/// would otherwise block the open), and its type is checked on the open
+/// handle, so a swap after the check cannot change what is read.
+fn read_regular_limited(p: &Path, limit: u64) -> Option<Vec<u8>> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
-    let mut f = std::fs::OpenOptions::new()
+    let f = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(p)
@@ -1083,7 +1135,7 @@ fn read_regular(p: &Path) -> Option<Vec<u8>> {
         return None;
     }
     let mut b = Vec::new();
-    f.read_to_end(&mut b).ok()?;
+    f.take(limit).read_to_end(&mut b).ok()?;
     Some(b)
 }
 
@@ -1381,5 +1433,79 @@ mod tests {
         // Per UTF-16 code unit: a character outside the BMP is two.
         assert_eq!(dash_encoded("/a\u{1F600}b"), "-a--b");
         assert_eq!(dash_encoded("/\u{e9}"), "--");
+    }
+
+    #[test]
+    fn a_trajectory_of_exactly_the_cap_is_accepted_and_one_byte_over_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        std::fs::write(&a, b"abcd\n").unwrap();
+        std::fs::write(&b, b"efg\n").unwrap();
+        let files = vec![(a, 5), (b, 4)];
+        assert_eq!(read_trajectory_files(&files, 9).unwrap(), "abcd\nefg\n");
+        assert!(
+            read_trajectory_files(&files, 8)
+                .unwrap_err()
+                .contains("over the limit")
+        );
+    }
+
+    #[test]
+    fn a_one_file_trajectory_of_exactly_the_cap_is_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a"), vec![b'x'; MAX_ATTEMPT_TRAJECTORY]).unwrap();
+        let t = read_trajectory(dir.path(), None, &[]).unwrap().unwrap();
+        assert_eq!(t.len(), MAX_ATTEMPT_TRAJECTORY);
+    }
+
+    #[test]
+    fn a_joining_newline_that_passes_the_cap_is_refused() {
+        // Two files that together are exactly the cap, neither ending in a
+        // newline: the newline between them makes the text one byte over.
+        let dir = tempfile::tempdir().unwrap();
+        let half = vec![b'x'; MAX_ATTEMPT_TRAJECTORY / 2];
+        std::fs::write(dir.path().join("a"), &half).unwrap();
+        std::fs::write(dir.path().join("b"), &half).unwrap();
+        let err = read_trajectory(dir.path(), None, &[]).unwrap_err();
+        assert!(err.contains("once joined"), "{err}");
+    }
+
+    #[test]
+    fn growth_spread_over_files_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        // Listed 3 + 3 under a cap of 8; each grew to 5, within the cap alone.
+        std::fs::write(&a, b"aaaa\n").unwrap();
+        std::fs::write(&b, b"bbbb\n").unwrap();
+        let err = read_trajectory_files(&[(a, 3), (b, 3)], 8).unwrap_err();
+        assert!(err.contains("over the limit"), "{err}");
+    }
+
+    #[test]
+    fn a_limited_read_stops_at_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("big");
+        std::fs::write(&f, vec![b'x'; 64]).unwrap();
+        assert_eq!(read_regular_limited(&f, 9).unwrap().len(), 9);
+        assert_eq!(read_regular_limited(&f, 100).unwrap().len(), 64);
+    }
+
+    #[test]
+    fn trajectory_refuses_a_file_grown_past_its_listed_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("t.jsonl");
+        // List a small file, then grow it well past both the listed size and
+        // the cap, as a process that left the worker's process group could.
+        std::fs::write(&f, b"abcde").unwrap();
+        let listed = std::fs::symlink_metadata(&f).unwrap().len();
+        let grown = vec![b'x'; 64];
+        std::fs::write(&f, &grown).unwrap();
+        assert!(grown.len() as u64 > listed);
+        let files = vec![(f, listed)];
+        let err = read_trajectory_files(&files, 8).unwrap_err();
+        assert!(
+            err.contains("over the limit"),
+            "expected the size warning, got: {err}"
+        );
     }
 }

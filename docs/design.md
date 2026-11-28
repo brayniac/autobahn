@@ -321,9 +321,11 @@ The content:
   Untracked files are added to a copy of the index, so a worktree kept for
   inspection keeps its own.
 
-The trajectory is left out, with a job warning, when its files total over
-16 MiB, when one is not UTF-8, or when the request would be over 44 MiB
-once JSON-escaped. In it, the worktree's path is replaced with
+The trajectory is left out, with a job warning, when it is over 16 MiB
+(counting its files as listed, as read, and once joined with newlines and
+with paths replaced), when one of its files is not UTF-8 or cannot be read
+as a regular file, or when the request would be over 44 MiB once
+JSON-escaped. In it, the worktree's path is replaced with
 `/workspace` and the job directory's with `/job`, each as given and
 canonical, and also in the form Claude Code names a project directory
 with (each UTF-16 code unit other than an ASCII letter or digit as `-`,
