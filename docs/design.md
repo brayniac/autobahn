@@ -347,6 +347,10 @@ by each attempt's newest review:
 | `claims.jsonl` | One checked claim per line, with the handoff and diff; an evaluation set for handoff accuracy. |
 | `manifest.json` | Counts, options, and why records were skipped. |
 
+A later review replaces an earlier one for the label, the claims and the
+corrected handoff, including a reviewer's correction of its own earlier
+review; `list_attempts` still returns every review.
+
 `--exclude-model GLOB` drops a record when a matching model wrote any of:
 the worker's trajectory (the configured model, or a model named on an
 assistant turn), its handoff, the corrected handoff, the claim evidence

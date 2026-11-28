@@ -691,3 +691,68 @@ async fn pairs_need_the_same_input() {
         2
     );
 }
+
+/// An attempt's newest review decides its label, including the same
+/// reviewer's later review. Older reviews stay in `list_attempts`.
+#[tokio::test]
+async fn the_newest_review_decides_the_label() {
+    let w = world().await;
+    w.svc.set_training_opt_in("acme", true).await.unwrap();
+    let t = task(&w, "One").await;
+    let accepted_then_rejected = attempt(&w, &t, "p", "a", "## Done\n- f").await;
+    let rejected_then_accepted = attempt(&w, &t, "p", "b", "## Done\n- f").await;
+
+    let mut second = reject("crashes on empty input");
+    second.claims = vec![ClaimCheck {
+        claim: "Second review's claim".into(),
+        supported: false,
+        evidence: Some("text_utils.py:2".into()),
+    }];
+    let review = |a: &str, r: NewReview| {
+        let (w, t, a) = (&w, &t, a.to_string());
+        async move { w.svc.review_attempt(&w.reviewer, t, &a, &r).await.unwrap() }
+    };
+    review(&accepted_then_rejected, accept()).await;
+    review(&accepted_then_rejected, second).await;
+    review(&rejected_then_accepted, reject("first look")).await;
+    review(&rejected_then_accepted, accept()).await;
+
+    let (dir, c) = export(&w, &[]).await;
+    // Only the attempt whose newest review accepts is an SFT example.
+    assert_eq!(c.sft, 1);
+    let sft = lines(dir.path(), "sft.jsonl");
+    assert_eq!(sft.len(), 1);
+    assert_eq!(sft[0]["id"], rejected_then_accepted.as_str());
+    // Claims come from each attempt's newest review only.
+    let mut claims: Vec<(String, String)> = lines(dir.path(), "claims.jsonl")
+        .iter()
+        .map(|c| {
+            (
+                c["attempt"].as_str().unwrap().to_string(),
+                c["claim"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    claims.sort();
+    let mut want = vec![
+        (
+            accepted_then_rejected.clone(),
+            "Second review's claim".to_string(),
+        ),
+        (rejected_then_accepted.clone(), "Added f".to_string()),
+    ];
+    want.sort();
+    assert_eq!(claims, want);
+
+    // History is kept.
+    let list = w.svc.list_attempts(&w.reviewer, &t).await.unwrap();
+    for a in &list {
+        assert_eq!(a.reviews.len(), 2);
+    }
+    let first = list
+        .iter()
+        .find(|a| a.id == accepted_then_rejected)
+        .unwrap();
+    assert_eq!(first.reviews[0].verdict, Verdict::Accept);
+    assert_eq!(first.reviews[1].findings, ["crashes on empty input"]);
+}
