@@ -497,6 +497,45 @@ by each attempt's newest review:
 | `claims.jsonl` | One checked claim per line, with the handoff and diff; an evaluation set for handoff accuracy. |
 | `manifest.json` | Counts, options, and why records were skipped. |
 
+The manifest's `skipped` field counts records left out, by reason. For
+`sft.jsonl`, each attempt is either written or counted under exactly one
+of these keys:
+
+- `not reviewed`: it has no review, so no one has labelled it (this also
+  ends its processing for every other file);
+- `sft: rejected`: its newest review rejects it;
+- `sft: the attempt did not succeed`: the run failed, timed out, was
+  canceled or its push failed, even though its review accepts;
+- `sft: handoff claims not checked`: accepted and succeeded, but the
+  attempt has a handoff and the review checked none of its claims, so it
+  is unverified;
+- `sft: a handoff claim is unsupported`: accepted and succeeded, and the
+  review marks a claim of its handoff unsupported;
+- `sft: worker model excluded` and `sft: prompt has excluded text`: it
+  would be a positive, but `--exclude-model` or the prompt check left it
+  out;
+- `sft: <why>`: it would be a positive, but its trajectory could not be
+  converted. `<why>` is `no trajectory`, `trajectory format not
+  supported`, `trajectory has no assistant turns` or `trajectory not
+  convertible (unparseable, unsupported entries or errored turns)`; the
+  trajectory sections below list what makes a conversion fail.
+
+The keys for the other files count a reviewed attempt that did not
+contribute to that file, so one attempt can appear under several of them
+and under its `sft:` key. Their units differ:
+
+- `dpo_handoff:` counts attempts that have a corrected handoff, one per
+  attempt: `attempt has no handoff`, `corrected handoff is unchanged`
+  (equal to the worker's after trimming), `worker model excluded`,
+  `prompt has excluded text` and `corrector model excluded`.
+- `claims:` counts attempts whose review checked claims, one per attempt
+  and not per claim (`counts.claims` counts claims written):
+  `worker model excluded`, `reviewer model excluded` and
+  `attempt has no handoff`.
+- `dpo_attempts: same prompt, different system prompt or tools` counts
+  candidate pairs, one per pair. Candidates with no partner, and pairs
+  beyond four per prompt, are not counted.
+
 A later review replaces an earlier one for the label, the claims and the
 corrected handoff, including a reviewer's correction of its own earlier
 review; `list_attempts` still returns every review.

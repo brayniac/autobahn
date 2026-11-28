@@ -722,12 +722,16 @@ pub async fn export(svc: &Service, dir: &Path, opts: &Options) -> Result<Counts>
                     Err(why) => counts.skip(&format!("sft: {why}")),
                 }
             }
-        } else if a.outcome == AttemptOutcome::Succeeded
-            && review.verdict == Verdict::Accept
-            && a.handoff.is_some()
-            && review.claims.is_empty()
-        {
+        } else if review.verdict == Verdict::Reject {
+            counts.skip("sft: rejected");
+        } else if a.outcome != AttemptOutcome::Succeeded {
+            counts.skip("sft: the attempt did not succeed");
+        } else if a.handoff.is_some() && review.claims.is_empty() {
             counts.skip("sft: handoff claims not checked");
+        } else {
+            // Accepted and succeeded with checked claims, so it is out only
+            // for an unsupported one.
+            counts.skip("sft: a handoff claim is unsupported");
         }
 
         // Handoff preference: the worker's handoff against the corrected one.

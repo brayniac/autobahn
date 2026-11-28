@@ -563,6 +563,71 @@ async fn sft_needs_checked_claims_and_reviews_need_a_model() {
     assert_eq!(c.skipped["sft: handoff claims not checked"], 1);
 }
 
+/// An accepted attempt whose handoff makes a claim the review found
+/// unsupported is left out of SFT and counted under the reason, as are the
+/// other reviewed attempts that are not SFT examples (a reject, a failed
+/// attempt), so the manifest accounts for every attempt.
+#[tokio::test]
+async fn every_attempt_left_out_of_sft_is_counted() {
+    let w = world().await;
+    w.svc.set_training_opt_in("acme", true).await.unwrap();
+    let t = task(&w, "One").await;
+
+    // Accepted, but the handoff claims a test that was never written.
+    let liar = attempt(&w, &t, "p", "a", "## Done\n- f\n- wrote the tests").await;
+    let mut r = accept();
+    r.claims.push(ClaimCheck {
+        claim: "wrote the tests".into(),
+        supported: false,
+        evidence: Some("the test file is unchanged".into()),
+    });
+    w.svc
+        .review_attempt(&w.reviewer, &t, &liar, &r)
+        .await
+        .unwrap();
+
+    // Rejected, with an unsupported claim too: it is counted as rejected only.
+    let rejected = attempt(&w, &t, "p2", "b", "## Done\n- f").await;
+    let mut r = reject("wrong answer");
+    r.claims.push(ClaimCheck {
+        claim: "f".into(),
+        supported: false,
+        evidence: None,
+    });
+    w.svc
+        .review_attempt(&w.reviewer, &t, &rejected, &r)
+        .await
+        .unwrap();
+
+    // Accepted, but the run failed.
+    let failed = attempt_with(&w, &t, "p3", "c", "## Done\n- f", |a| {
+        a.outcome = AttemptOutcome::Failed;
+        a.error = Some("timed out".into());
+    })
+    .await;
+    w.svc
+        .review_attempt(&w.reviewer, &t, &failed, &accept())
+        .await
+        .unwrap();
+
+    let (dir, c) = export(&w, &[]).await;
+    assert_eq!(c.attempts, 3);
+    assert_eq!(c.sft, 0);
+    assert!(lines(dir.path(), "sft.jsonl").is_empty());
+    // Every attempt is accounted for under one reason.
+    assert_eq!(c.skipped["sft: a handoff claim is unsupported"], 1);
+    assert_eq!(c.skipped["sft: rejected"], 1);
+    assert_eq!(c.skipped["sft: the attempt did not succeed"], 1);
+    // Each attempt is written or counted under exactly one `sft:` key.
+    let sft_skips: usize = c
+        .skipped
+        .iter()
+        .filter(|(k, _)| k.starts_with("sft: "))
+        .map(|(_, n)| n)
+        .sum();
+    assert_eq!(c.sft + sft_skips, c.attempts);
+}
+
 /// A Claude Code stream-json trajectory is exported as chat messages, with
 /// the attempt's prompt as the user message and the excluded-model check
 /// applied to the models on its assistant turns.
