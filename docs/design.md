@@ -368,14 +368,50 @@ on their output. With Claude as the dispatching session, task bodies and
 review handoffs are usually Claude's, so excluding `claude-*` without
 `--prompts-may-contain-excluded` leaves out most records.
 
-Only pi trajectories are converted; a Claude Code trajectory is stored
-but not exported. A trajectory is skipped when it has
-more than one root entry (two sessions, or a session pi reset), has a
+pi sessions (`pi-session-jsonl`) and Claude Code streams
+(`claude-stream-json`) are converted. A pi trajectory is skipped when it
+has more than one root entry (two sessions, or a session pi reset), has a
 `parentId` that names no entry, has an entry type or message role the
 conversion does not model (compaction, context edits, extension
 messages), has a system message after the first or one that removes
 tools, has no user message, or has an assistant turn that errored, was
 aborted or hit the length limit.
+
+A Claude Code stream does not carry the prompt or Claude Code's system
+prompt, so its messages start with the attempt's prompt as the user
+message, without the context Claude Code adds to that turn (CLAUDE.md
+files, the environment, MCP server instructions, the skills list), and
+have no system message. Claude Code writes each block of an API message
+on its own line and a tool's result as soon as the tool finishes; the
+lines of one message become one assistant turn followed by its `tool`
+messages. Lines from a subagent (with a `parent_tool_use_id`) are left
+out, since the model saw only the subagent's result, but their models
+count for `--exclude-model`. Thinking blocks in these streams carry only
+a signature, so there is no `reasoning_content`, and a turn with nothing
+else is left out. `tools` holds the names from the `init` line, without
+descriptions or parameters; it lists every tool the worker was offered,
+including MCP tools from the worker's profile that Claude Code offers
+only through `ToolSearch`. A `tool_reference` block, which ToolSearch
+returns for each tool it loads, becomes the text `Loaded tool <name>`.
+That text is a stand-in written by the export: the API gave the model the
+tool's definition, which the stream does not carry. The skill text Claude
+Code adds after a `Skill` tool's result becomes a `user` message after the
+turn's `tool` messages; the API received it in the same user message as
+the results.
+
+A Claude Code trajectory is skipped when it has:
+
+- a compaction boundary, or more than one `init` line;
+- a task run in the background, since Claude Code tells the model it
+  finished in text the stream does not carry;
+- a tool result with a block other than text or `tool_reference`, such as
+  an image;
+- a `tool` message that does not answer a call of the assistant turn
+  before it, or answers one twice;
+- a tool call with no answer;
+- user text after the prompt other than a skill's text, which in `-p` mode
+  is text Claude Code injected, as after an output token limit;
+- no `result` line, or an error result.
 
 Same-prompt pairs need several attempts at one task state. The client
 cannot produce them: every job ends with a handoff, which goes into the

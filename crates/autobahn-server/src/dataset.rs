@@ -40,6 +40,9 @@ use crate::service::{Service, TrainingAttempt, unsupported};
 
 /// The trajectory format autobahn-client records for pi.
 pub const PI_SESSION: &str = "pi-session-jsonl";
+/// The trajectory format autobahn-client records for Claude Code run with
+/// `--output-format stream-json --verbose`.
+pub const CLAUDE_STREAM: &str = "claude-stream-json";
 /// Preference pairs written per prompt, at most.
 const MAX_PAIRS_PER_PROMPT: usize = 4;
 
@@ -150,7 +153,7 @@ fn is_bad(a: &TrainingAttempt) -> bool {
     latest(a).is_some_and(|r| r.verdict == Verdict::Reject)
 }
 
-/// Text parts of a pi content value: a string, or an array of
+/// Text parts of a pi or Claude content value: a string, or an array of
 /// `{type: "text", text}` parts (other part types are dropped).
 fn pi_text(content: &Value) -> String {
     match content {
@@ -176,13 +179,15 @@ const PI_SKIPPABLE: &[&str] = &[
     "message",
 ];
 
-/// A pi session as chat messages, and the models named on its assistant
+/// A trajectory as chat messages, and the models named on its assistant
 /// turns.
 #[derive(Debug)]
-pub struct PiConversation {
+pub struct Conversation {
     pub messages: Vec<Value>,
     /// The tools the model was offered, as OpenAI-style function
-    /// definitions, from the system message's `toolsAdded`.
+    /// definitions: from pi's system message's `toolsAdded`, or, for
+    /// Claude Code, the names in the `init` line, without descriptions or
+    /// parameters.
     pub tools: Vec<Value>,
     pub models: Vec<String>,
 }
@@ -202,7 +207,7 @@ pub struct PiConversation {
 /// Refused because the session is not a usable example: no user message,
 /// or an assistant turn that ended in an error, was aborted or hit the
 /// length limit.
-pub fn pi_messages(session: &str) -> Result<PiConversation> {
+pub fn pi_messages(session: &str) -> Result<Conversation> {
     let mut entries: BTreeMap<String, Value> = BTreeMap::new();
     let mut last_message: Option<String> = None;
     let mut roots = 0;
@@ -347,7 +352,265 @@ pub fn pi_messages(session: &str) -> Result<PiConversation> {
     if !out.iter().any(|m| m["role"] == "user") {
         anyhow::bail!("trajectory has no user message");
     }
-    Ok(PiConversation {
+    Ok(Conversation {
+        messages: out,
+        tools,
+        models,
+    })
+}
+
+/// Convert a Claude Code stream (`--output-format stream-json --verbose`,
+/// JSON Lines) to OpenAI-style chat messages. The stream does not repeat
+/// the prompt, so `prompt` is the first message, as `user`, without the
+/// context Claude Code adds to that turn; there is no system message, since
+/// the stream does not carry Claude Code's system prompt.
+///
+/// Claude Code writes each content block of an API message on its own
+/// line and a tool's result as soon as the tool finishes, so the lines of
+/// one message (same `message.id`) can be interleaved with results. They
+/// become one assistant turn, with `tool_use` blocks as `tool_calls`,
+/// followed by its `tool` messages. Lines with a `parent_tool_use_id`
+/// belong to a subagent and are left out, since the model saw only the
+/// subagent's result, but their models are collected so the model
+/// exclusion covers the result. Thinking blocks in these streams carry
+/// only a signature, so no `reasoning_content` is written, and a turn with
+/// nothing else is left out. A `tool_reference` block (what ToolSearch
+/// returns for a tool it loads) becomes the text `Loaded tool <name>`, a
+/// stand-in written here: the API gave the model the tool's definition,
+/// which the stream does not carry. The skill text Claude Code adds as a
+/// user line after a `Skill` tool's result becomes a `user` message after
+/// the turn's `tool` messages; the API received it in the same user message
+/// as the results.
+///
+/// Refused because the messages would differ from what the model saw:
+/// - a compaction boundary;
+/// - more than one `init` line (a second run, or a turn started by a
+///   background task);
+/// - a backgrounded task, whose completion Claude Code reports to the model
+///   in text the stream does not carry;
+/// - a tool result with a block other than text or `tool_reference`, such
+///   as an image;
+/// - a `tool` message that does not answer a call of the assistant turn
+///   before it, or answers one twice.
+///
+/// Refused because the stream is not a usable example:
+/// - a tool call with no answer;
+/// - user text after the prompt other than a skill's text; in `-p` mode it
+///   is text Claude Code injected, as after an output token limit;
+/// - no `result` line, or a result that is an error.
+pub fn claude_messages(stream: &str, prompt: &str) -> Result<Conversation> {
+    let mut out = vec![json!({ "role": "user", "content": prompt })];
+    let mut tools: Vec<Value> = Vec::new();
+    let mut models: Vec<String> = Vec::new();
+    let mut tool_names: BTreeMap<String, String> = BTreeMap::new();
+    let mut inits = 0;
+    let mut result: Option<Value> = None;
+    // The assistant turn being built, its API message id, and the tool
+    // results that follow it.
+    let mut turn: Option<(String, Map<String, Value>)> = None;
+    let mut results: Vec<Value> = Vec::new();
+    // Skill text, emitted after the turn's results.
+    let mut skill_texts: Vec<Value> = Vec::new();
+    // The tool whose result came last, for the skill text that follows a
+    // Skill call.
+    let mut last_result: Option<String> = None;
+    let flush = |turn: &mut Option<(String, Map<String, Value>)>,
+                 results: &mut Vec<Value>,
+                 skill_texts: &mut Vec<Value>,
+                 out: &mut Vec<Value>| {
+        if let Some((_, msg)) = turn.take() {
+            let empty = msg["content"].as_str().is_none_or(str::is_empty)
+                && !msg.contains_key("tool_calls");
+            if !empty {
+                out.push(Value::Object(msg));
+            }
+        }
+        out.append(results);
+        out.append(skill_texts);
+    };
+    let mut add_model = |m: &Value| {
+        if let Some(model) = m["model"].as_str()
+            && !models.iter().any(|x| x == model)
+        {
+            models.push(model.to_string());
+        }
+    };
+    for (n, line) in stream.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let v: Value =
+            serde_json::from_str(line).with_context(|| format!("trajectory line {}", n + 1))?;
+        if !v["parent_tool_use_id"].is_null() {
+            if v["type"] == "assistant" {
+                add_model(&v["message"]);
+            }
+            continue;
+        }
+        match (v["type"].as_str(), v["subtype"].as_str()) {
+            (Some("system"), Some("init")) => {
+                inits += 1;
+                if inits > 1 {
+                    anyhow::bail!("trajectory has more than one init line");
+                }
+                for t in v["tools"].as_array().into_iter().flatten() {
+                    if let Some(name) = t.as_str() {
+                        tools.push(json!({ "type": "function", "function": { "name": name } }));
+                    }
+                }
+            }
+            (Some("system"), Some("compact_boundary")) => {
+                anyhow::bail!("the conversation was compacted");
+            }
+            (Some("system"), Some("task_started")) if v["is_backgrounded"] == true => {
+                anyhow::bail!("a task ran in the background");
+            }
+            (Some("assistant"), _) => {
+                let m = &v["message"];
+                add_model(m);
+                last_result = None;
+                let id = m["id"].as_str().unwrap_or("").to_string();
+                if turn.as_ref().is_none_or(|(t, _)| *t != id || id.is_empty()) {
+                    flush(&mut turn, &mut results, &mut skill_texts, &mut out);
+                    let mut msg = Map::new();
+                    msg.insert("role".into(), json!("assistant"));
+                    msg.insert("content".into(), json!(""));
+                    turn = Some((id, msg));
+                }
+                let msg = &mut turn.as_mut().expect("set above").1;
+                for b in m["content"].as_array().into_iter().flatten() {
+                    match b["type"].as_str() {
+                        Some("text") => {
+                            let mut text = msg["content"].as_str().unwrap_or("").to_string();
+                            text.push_str(b["text"].as_str().unwrap_or(""));
+                            msg.insert("content".into(), json!(text));
+                        }
+                        Some("tool_use") => {
+                            let id = b["id"].as_str().unwrap_or("").to_string();
+                            let name = b["name"].as_str().unwrap_or("").to_string();
+                            tool_names.insert(id.clone(), name.clone());
+                            let call = json!({
+                                "id": id,
+                                "type": "function",
+                                "function": {
+                                    "name": name,
+                                    "arguments": serde_json::to_string(&b["input"]).unwrap_or_default(),
+                                }
+                            });
+                            msg.entry("tool_calls")
+                                .or_insert_with(|| json!([]))
+                                .as_array_mut()
+                                .expect("an array")
+                                .push(call);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            (Some("user"), _) => {
+                let Some(blocks) = v["message"]["content"].as_array() else {
+                    anyhow::bail!("user content after the prompt");
+                };
+                let skill_text = v["isSynthetic"] == true
+                    && last_result.as_deref() == Some("Skill")
+                    && !blocks.is_empty()
+                    && blocks.iter().all(|b| b["type"] == "text");
+                if skill_text {
+                    // Claude Code runs a Skill call as soon as its block is
+                    // written, so its text can come before the message's
+                    // next block: hold it until the turn ends.
+                    skill_texts.push(
+                        json!({ "role": "user", "content": pi_text(&v["message"]["content"]) }),
+                    );
+                    last_result = None;
+                    continue;
+                }
+                for b in blocks {
+                    if b["type"] != "tool_result" {
+                        anyhow::bail!("user content after the prompt");
+                    }
+                    let content = match &b["content"] {
+                        Value::Array(parts) => {
+                            let mut text = String::new();
+                            let mut after_ref = false;
+                            for part in parts {
+                                match part["type"].as_str() {
+                                    Some("text") => {
+                                        if after_ref {
+                                            text.push('\n');
+                                        }
+                                        text.push_str(part["text"].as_str().unwrap_or(""));
+                                        after_ref = false;
+                                    }
+                                    Some("tool_reference") => {
+                                        if !text.is_empty() {
+                                            text.push('\n');
+                                        }
+                                        text.push_str("Loaded tool ");
+                                        text.push_str(part["tool_name"].as_str().unwrap_or(""));
+                                        after_ref = true;
+                                    }
+                                    _ => anyhow::bail!(
+                                        "a tool result with a block other than text or tool_reference"
+                                    ),
+                                }
+                            }
+                            text
+                        }
+                        c => pi_text(c),
+                    };
+                    let id = b["tool_use_id"].as_str().unwrap_or("");
+                    let name = tool_names.get(id).cloned().unwrap_or_default();
+                    last_result = Some(name.clone());
+                    results.push(json!({
+                        "role": "tool",
+                        "tool_call_id": id,
+                        "name": name,
+                        "content": content,
+                    }));
+                }
+            }
+            (Some("result"), _) => result = Some(v),
+            _ => {}
+        }
+    }
+    flush(&mut turn, &mut results, &mut skill_texts, &mut out);
+    // Each tool message answers a call of the assistant turn before it,
+    // once, and each call is answered.
+    let mut open: Vec<&str> = Vec::new();
+    for m in &out {
+        if m["role"] != "tool" && !open.is_empty() {
+            anyhow::bail!("a tool call with no result");
+        }
+        match m["role"].as_str() {
+            Some("assistant") => {
+                open = m["tool_calls"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|c| c["id"].as_str())
+                    .collect();
+            }
+            Some("tool") => {
+                let id = m["tool_call_id"].as_str().unwrap_or("");
+                let Some(i) = open.iter().position(|c| *c == id) else {
+                    anyhow::bail!("a tool result that answers no call of the turn before it");
+                };
+                open.remove(i);
+            }
+            _ => {}
+        }
+    }
+    if !open.is_empty() {
+        anyhow::bail!("a tool call with no result");
+    }
+    let Some(r) = result else {
+        anyhow::bail!("trajectory has no result line");
+    };
+    if r["is_error"] == true || r["subtype"] != "success" {
+        anyhow::bail!("the run ended with {}", r["subtype"]);
+    }
+    Ok(Conversation {
         messages: out,
         tools,
         models,
@@ -355,14 +618,16 @@ pub fn pi_messages(session: &str) -> Result<PiConversation> {
 }
 
 /// The attempt's trajectory as chat messages, or why it has none.
-fn messages(a: &TrainingAttempt) -> std::result::Result<PiConversation, &'static str> {
+fn messages(a: &TrainingAttempt) -> std::result::Result<Conversation, &'static str> {
     let Some(t) = &a.trajectory else {
         return Err("no trajectory");
     };
-    if a.trajectory_format.as_deref() != Some(PI_SESSION) {
-        return Err("trajectory format not supported");
-    }
-    match pi_messages(t) {
+    let conv = match a.trajectory_format.as_deref() {
+        Some(PI_SESSION) => pi_messages(t),
+        Some(CLAUDE_STREAM) => claude_messages(t, &a.prompt),
+        _ => return Err("trajectory format not supported"),
+    };
+    match conv {
         Ok(c) if c.messages.iter().any(|m| m["role"] == "assistant") => Ok(c),
         Ok(_) => Err("trajectory has no assistant turns"),
         Err(_) => {
@@ -540,7 +805,7 @@ pub async fn export(svc: &Service, dir: &Path, opts: &Options) -> Result<Counts>
     }
     for group in by_input.values() {
         // Converted, and nothing by an excluded model in it.
-        let usable = |a: &TrainingAttempt| -> Option<PiConversation> {
+        let usable = |a: &TrainingAttempt| -> Option<Conversation> {
             let c = messages(a).ok()?;
             (!opts.worker_excluded(a, &c.models) && !opts.prompt_excluded(a)).then_some(c)
         };
@@ -614,6 +879,213 @@ mod tests {
         assert!(!glob_match("claude-*", "Qwen3.5-9B"));
         assert!(glob_match("*", ""));
         assert!(!glob_match("a*b", "ac"));
+    }
+
+    // The real shape: each block of an API message on its own line, and a
+    // tool's result written before the message's next block.
+    const CLAUDE_OK: &[&str] = &[
+        r#"{"type":"system","subtype":"init","tools":["Bash","Task"]}"#,
+        r#"{"type":"assistant","message":{"id":"m1","model":"claude-sonnet-5-5","content":[{"type":"thinking","thinking":"","signature":"x"}]},"parent_tool_use_id":null}"#,
+        r#"{"type":"assistant","message":{"id":"m1","model":"claude-sonnet-5-5","content":[{"type":"text","text":"Looking."}]},"parent_tool_use_id":null}"#,
+        r#"{"type":"assistant","message":{"id":"m1","model":"claude-sonnet-5-5","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]},"parent_tool_use_id":null}"#,
+        r#"{"type":"system","subtype":"task_started","task_id":"x","is_backgrounded":false}"#,
+        r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"a.txt\n"}]},"parent_tool_use_id":null}"#,
+        r#"{"type":"assistant","message":{"id":"m1","model":"claude-sonnet-5-5","content":[{"type":"tool_use","id":"t2","name":"Task","input":{"prompt":"look"}}]},"parent_tool_use_id":null}"#,
+        r#"{"type":"system","subtype":"thinking_tokens","estimated_tokens":5}"#,
+        // A subagent's own turn: not in the main conversation.
+        r#"{"type":"assistant","message":{"id":"s1","model":"claude-haiku-5-5","content":[{"type":"text","text":"sub"}]},"parent_tool_use_id":"t2"}"#,
+        r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t2","content":[{"type":"text","text":"found"}]}]},"parent_tool_use_id":null}"#,
+        // ToolSearch loading a deferred tool.
+        r#"{"type":"assistant","message":{"id":"m4","model":"claude-sonnet-5-5","content":[{"type":"tool_use","id":"t3","name":"ToolSearch","input":{"query":"select:mcp__a__b"}}]},"parent_tool_use_id":null}"#,
+        r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t3","content":[{"type":"tool_reference","tool_name":"mcp__a__b"}]}]},"parent_tool_use_id":null}"#,
+        // A skill: its text follows the Skill tool's result.
+        // In parallel with a Bash call of the same message, whose block
+        // comes after the skill text.
+        r#"{"type":"assistant","message":{"id":"m5","model":"claude-sonnet-5-5","content":[{"type":"tool_use","id":"t4","name":"Skill","input":{"skill":"rust"}}]},"parent_tool_use_id":null}"#,
+        r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t4","content":"Launching skill: rust"}]},"parent_tool_use_id":null}"#,
+        r#"{"type":"user","isSynthetic":true,"message":{"role":"user","content":[{"type":"text","text":"Skill body."}]},"parent_tool_use_id":null}"#,
+        r#"{"type":"assistant","message":{"id":"m5","model":"claude-sonnet-5-5","content":[{"type":"tool_use","id":"t5","name":"Bash","input":{"command":"pwd"}}]},"parent_tool_use_id":null}"#,
+        r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t5","content":[{"type":"tool_reference","tool_name":"x"},{"type":"text","text":"/w"}]}]},"parent_tool_use_id":null}"#,
+        // A turn that is only thinking is left out.
+        r#"{"type":"assistant","message":{"id":"m2","model":"claude-sonnet-5-5","content":[{"type":"thinking","thinking":"","signature":"y"}]},"parent_tool_use_id":null}"#,
+        r#"{"type":"assistant","message":{"id":"m3","model":"claude-sonnet-5-5","content":[{"type":"text","text":"Done."}]},"parent_tool_use_id":null}"#,
+        r#"{"type":"result","subtype":"success","is_error":false,"result":"Done."}"#,
+    ];
+
+    #[test]
+    fn claude_stream_to_messages() {
+        let c = claude_messages(&CLAUDE_OK.join("\n"), "Do it.").unwrap();
+        assert_eq!(
+            c.tools,
+            [
+                json!({"type": "function", "function": {"name": "Bash"}}),
+                json!({"type": "function", "function": {"name": "Task"}})
+            ]
+        );
+        assert_eq!(c.models, ["claude-sonnet-5-5", "claude-haiku-5-5"]);
+        assert_eq!(
+            c.messages,
+            [
+                json!({"role": "user", "content": "Do it."}),
+                json!({"role": "assistant", "content": "Looking.", "tool_calls": [
+                    {"id": "t1", "type": "function", "function": {"name": "Bash", "arguments": "{\"command\":\"ls\"}"}},
+                    {"id": "t2", "type": "function", "function": {"name": "Task", "arguments": "{\"prompt\":\"look\"}"}}
+                ]}),
+                json!({"role": "tool", "tool_call_id": "t1", "name": "Bash", "content": "a.txt\n"}),
+                json!({"role": "tool", "tool_call_id": "t2", "name": "Task", "content": "found"}),
+                json!({"role": "assistant", "content": "", "tool_calls": [
+                    {"id": "t3", "type": "function", "function": {"name": "ToolSearch", "arguments": "{\"query\":\"select:mcp__a__b\"}"}}
+                ]}),
+                json!({"role": "tool", "tool_call_id": "t3", "name": "ToolSearch", "content": "Loaded tool mcp__a__b"}),
+                json!({"role": "assistant", "content": "", "tool_calls": [
+                    {"id": "t4", "type": "function", "function": {"name": "Skill", "arguments": "{\"skill\":\"rust\"}"}},
+                    {"id": "t5", "type": "function", "function": {"name": "Bash", "arguments": "{\"command\":\"pwd\"}"}}
+                ]}),
+                json!({"role": "tool", "tool_call_id": "t4", "name": "Skill", "content": "Launching skill: rust"}),
+                json!({"role": "tool", "tool_call_id": "t5", "name": "Bash", "content": "Loaded tool x\n/w"}),
+                json!({"role": "user", "content": "Skill body."}),
+                json!({"role": "assistant", "content": "Done."}),
+            ]
+        );
+    }
+
+    #[test]
+    fn claude_stream_refusals() {
+        let with = |extra: &str| {
+            let mut l: Vec<&str> = CLAUDE_OK[..CLAUDE_OK.len() - 1].to_vec();
+            l.push(extra);
+            l.push(CLAUDE_OK[CLAUDE_OK.len() - 1]);
+            l.join("\n")
+        };
+        let cases = [
+            (
+                with(r#"{"type":"system","subtype":"compact_boundary"}"#),
+                "compacted",
+            ),
+            (with(CLAUDE_OK[0]), "more than one init"),
+            (
+                with(
+                    r#"{"type":"system","subtype":"task_started","task_id":"b","is_backgrounded":true}"#,
+                ),
+                "background",
+            ),
+            (
+                // What Claude Code injects after an output token limit.
+                with(
+                    r#"{"type":"user","isSynthetic":true,"message":{"role":"user","content":[{"type":"text","text":"Output token limit hit. Resume directly"}]},"parent_tool_use_id":null}"#,
+                ),
+                "user content after the prompt",
+            ),
+            (
+                with(
+                    r#"{"type":"user","message":{"role":"user","content":"hello"},"parent_tool_use_id":null}"#,
+                ),
+                "user content after the prompt",
+            ),
+            (
+                // A result for a call that was never made.
+                with(
+                    r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"zz","content":"x"}]},"parent_tool_use_id":null}"#,
+                ),
+                "answers no call",
+            ),
+            (
+                // Synthetic text after a result that is not a Skill's.
+                {
+                    let mut l = CLAUDE_OK.to_vec();
+                    l.insert(
+                        6,
+                        r#"{"type":"user","isSynthetic":true,"message":{"role":"user","content":[{"type":"text","text":"x"}]},"parent_tool_use_id":null}"#,
+                    );
+                    l.join("\n")
+                },
+                "user content after the prompt",
+            ),
+            (
+                // Text after a Skill result that is not synthetic.
+                {
+                    let i = CLAUDE_OK
+                        .iter()
+                        .position(|l| l.contains("Skill body"))
+                        .unwrap();
+                    let mut l = CLAUDE_OK.to_vec();
+                    l[i] = r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"x"}]},"parent_tool_use_id":null}"#;
+                    l.join("\n")
+                },
+                "user content after the prompt",
+            ),
+            (
+                // Synthetic text after a Skill result and a later assistant
+                // line: not the skill's.
+                {
+                    let i = CLAUDE_OK
+                        .iter()
+                        .position(|l| l.contains("Skill body"))
+                        .unwrap();
+                    let mut l = CLAUDE_OK.to_vec();
+                    let syn = l.remove(i);
+                    l.insert(i + 1, syn);
+                    l.join("\n")
+                },
+                "user content after the prompt",
+            ),
+            (
+                // A call with no result.
+                {
+                    let i = CLAUDE_OK
+                        .iter()
+                        .position(|l| l.contains(r#""tool_use_id":"t5""#))
+                        .unwrap();
+                    let mut l = CLAUDE_OK.to_vec();
+                    l.remove(i);
+                    l.join("\n")
+                },
+                "no result",
+            ),
+            (
+                // The last turn's call has no result.
+                with(
+                    r#"{"type":"assistant","message":{"id":"m9","model":"claude-sonnet-5-5","content":[{"type":"tool_use","id":"t9","name":"Bash","input":{}}]},"parent_tool_use_id":null}"#,
+                ),
+                "no result",
+            ),
+            (
+                // A result for a call of an earlier turn.
+                with(
+                    r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t4","content":"again"}]},"parent_tool_use_id":null}"#,
+                ),
+                "answers no call",
+            ),
+            (
+                // The same result twice.
+                {
+                    let mut l = CLAUDE_OK.to_vec();
+                    l.insert(6, CLAUDE_OK[5]);
+                    l.join("\n")
+                },
+                "answers no call",
+            ),
+            (
+                with(
+                    r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"image","source":{}}]}]},"parent_tool_use_id":null}"#,
+                ),
+                "other than text",
+            ),
+            (
+                CLAUDE_OK[..CLAUDE_OK.len() - 1].join("\n"),
+                "no result line",
+            ),
+            (
+                CLAUDE_OK[..CLAUDE_OK.len() - 1].join("\n")
+                    + "\n"
+                    + r#"{"type":"result","subtype":"error_max_turns","is_error":true}"#,
+                "error_max_turns",
+            ),
+        ];
+        for (stream, want) in cases {
+            let e = claude_messages(&stream, "p").unwrap_err().to_string();
+            assert!(e.contains(want), "{want}: {e}");
+        }
     }
 
     #[test]

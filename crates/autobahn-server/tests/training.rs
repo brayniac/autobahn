@@ -563,6 +563,64 @@ async fn sft_needs_checked_claims_and_reviews_need_a_model() {
     assert_eq!(c.skipped["sft: handoff claims not checked"], 1);
 }
 
+/// A Claude Code stream-json trajectory is exported as chat messages, with
+/// the attempt's prompt as the user message and the excluded-model check
+/// applied to the models on its assistant turns.
+#[tokio::test]
+async fn claude_stream_trajectories_are_exported() {
+    let w = world().await;
+    w.svc.set_training_opt_in("acme", true).await.unwrap();
+    let t = task(&w, "One").await;
+    let stream = [
+        r#"{"type":"system","subtype":"init","cwd":"/workspace","tools":["Bash","Edit"]}"#,
+        r#"{"type":"assistant","message":{"id":"m1","model":"claude-sonnet-5-5","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]},"parent_tool_use_id":null}"#,
+        r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"a.py\n"}]},"parent_tool_use_id":null}"#,
+        r#"{"type":"assistant","message":{"id":"m2","model":"claude-sonnet-5-5","content":[{"type":"text","text":"Added f."}]},"parent_tool_use_id":null}"#,
+        r#"{"type":"result","subtype":"success","is_error":false,"result":"Added f."}"#,
+    ]
+    .join("\n");
+    let a = attempt_with(
+        &w,
+        &t,
+        "Do the task.",
+        "unused",
+        "## Done\n- Added f",
+        |a| {
+            // A configured model other than the one on the turns, so the
+            // exclusion below is decided by the turns.
+            a.agent = AgentInfo {
+                agent: "claude-code".into(),
+                model: Some("other".into()),
+                ..Default::default()
+            };
+            a.worker = Some("claude".into());
+            a.trajectory = Some(stream);
+            a.trajectory_format = Some(dataset::CLAUDE_STREAM.into());
+        },
+    )
+    .await;
+    w.svc
+        .review_attempt(&w.reviewer, &t, &a, &accept())
+        .await
+        .unwrap();
+    let (dir, c) = export(&w, &[]).await;
+    assert_eq!(c.sft, 1, "{:?}", c.skipped);
+    let rec = &lines(dir.path(), "sft.jsonl")[0];
+    let roles: Vec<&str> = rec["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["role"].as_str().unwrap())
+        .collect();
+    assert_eq!(roles, ["user", "assistant", "tool", "assistant"]);
+    assert_eq!(rec["messages"][0]["content"], "Do the task.");
+    assert_eq!(rec["messages"][2]["name"], "Bash");
+    assert_eq!(rec["tools"][1]["function"]["name"], "Edit");
+
+    let (_, c) = export(&w, &["claude-sonnet-*"]).await;
+    assert_eq!(c.sft, 0);
+}
+
 /// Only an actor that claimed the task records attempts at it, with its
 /// own handoff. The task's editors are added to the prompt's sources from
 /// the tracker's records, whatever the client sent.
