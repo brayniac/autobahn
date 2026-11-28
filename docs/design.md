@@ -182,6 +182,31 @@ controls the hooks) also run without billing variables. Out of scope: an
 agent's own config files, such as a repository's `.claude/settings.json`,
 can select API billing regardless of the environment.
 
+A worker gets the MCP servers and skills its agent's own configuration
+gives it, and dispatch adds none. A server that needs an environment
+variable outside the allowlist fails to start unless the worker config
+lists that variable in `env`; a billing variable cannot be listed for a
+non-API worker. A Claude Code worker reads MCP servers from
+`$CLAUDE_CONFIG_DIR/.claude.json` when the worker config lists
+`CLAUDE_CONFIG_DIR` in `env` and the dispatching session has it set, and
+from `~/.claude.json` otherwise (`CLAUDE_CONFIG_DIR=~/.claude` is a
+different profile from the default; see docs/agents.md).
+
+Job `6b0a797e-45415-0` (Claude Code 2.1.332, `CLAUDE_CONFIG_DIR=~/.claude`)
+had `autobahn` and `autobahn-client` connected and the `au:autobahn` and
+`au:delegate` skills loaded, according to the `init` line of its
+`trajectory/stdout.jsonl`; `systemslab` failed to start because
+`SYSTEMSLAB_URL` was dropped. Such a worker can call `claim_task`,
+`release_task` and `complete_task` as the profile's actor, which is a
+different actor from the worker's when their tokens were created for
+different agents (here `claude-code` and `claude-worker`). Then, while the
+worker's actor holds the lease, the server refuses all three on the
+dispatched task, except `release_task` with `force=true`; only the prompt
+stops that call. A pi worker started with the README's
+command (`--no-mcp`, `--no-skills`) has no MCP servers or skills: job
+`6b0b1bee-72276-0` (pi 1.5.0) had a system prompt listing only `read`,
+`bash`, `edit` and `write`, and called only those four.
+
 Each worker runs as its own process group. Exit, timeout and cancel kill
 the whole group, so children of a wrapper script do not outlive the job.
 On a normal exit the group is killed after the worker is reaped, using the
