@@ -3,4 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
+# One version for every crate: a v* tag names the server package and the
+# client built from the same commit.
+version = "0.1.4"
 edition = "2024"

@@ -1,6 +1,6 @@
 [package]
 name = "autobahn-server"
-version = "0.1.3"
+version.workspace = true
 edition.workspace = true
 description = "Project tracker and knowledge base for people and agents, served as MCP over HTTP"
 publish = false

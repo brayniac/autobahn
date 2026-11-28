@@ -79,7 +79,7 @@ billing = "subscription"
 headless = true
 command = ["claude", "-p", "--output-format", "stream-json", "--verbose", "--model", "{model}", "{prompt}"]
 trajectory_format = "claude-stream-json"   # the format the uploaded trajectory is labelled with
-trajectory_stdout = true                   # upload stdout as the trajectory; needs autobahn-client 0.1.2
+trajectory_stdout = true                   # upload stdout as the trajectory; needs autobahn-client 0.1.2 or later
 token_env = "AUTOBAHN_TOKEN_CLAUDE_WORKER"
 ```
 
