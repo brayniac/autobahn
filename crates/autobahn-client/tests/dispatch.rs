@@ -875,3 +875,60 @@ ln -s "$AUTOBAHN_JOB_DIR/../secret.txt" "$AUTOBAHN_JOB_DIR/trajectory/stdout.jso
     let h = job.handoff.as_ref().expect("fallback handoff recorded");
     assert!(!h.body.contains("secret outside the job"), "{}", h.body);
 }
+
+/// A worker that leaves a FIFO at the handoff path must not block the
+/// client in open(); the job finishes with the fallback handoff.
+#[test]
+fn a_fifo_at_the_handoff_path_is_no_handoff() {
+    // On its own thread: a regression blocks that thread in open(), where
+    // no tokio timer can fire, and the test fails at recv_timeout instead
+    // of hanging.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let job = rt.block_on(async {
+            let s = setup().await;
+            let w = script(
+                &s,
+                "fifo.sh",
+                "echo feature > feature.txt\nmkfifo \"$AUTOBAHN_HANDOFF_PATH\"\nexit 0",
+            );
+            let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
+            let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+            d.wait(&job.id, Duration::from_secs(30)).await.unwrap()
+        });
+        let _ = tx.send(job);
+    });
+    let job = rx
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the job did not finish: the client blocked on the FIFO");
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    let h = job.handoff.as_ref().expect("fallback handoff recorded");
+    assert!(h.body.contains("wrote no handoff"), "{}", h.body);
+}
+
+/// A symlink at the handoff path is not followed.
+#[tokio::test]
+async fn a_symlinked_handoff_is_not_followed() {
+    let s = setup().await;
+    let secret = s.repo.parent().unwrap().join("secret-target.txt");
+    std::fs::write(&secret, "TOP-SECRET-CONTENT").unwrap();
+    let w = script(
+        &s,
+        "link.sh",
+        &format!(
+            "echo feature > feature.txt\nln -s '{}' \"$AUTOBAHN_HANDOFF_PATH\"\nexit 0",
+            secret.display()
+        ),
+    );
+    let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    let h = job.handoff.as_ref().expect("fallback handoff recorded");
+    assert!(!h.body.contains("TOP-SECRET"), "{}", h.body);
+    assert!(h.body.contains("wrote no handoff"), "{}", h.body);
+}

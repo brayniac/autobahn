@@ -617,7 +617,7 @@ impl Dispatcher {
 
         let duration = started.elapsed();
         // Take the handoff out of the worktree before anything is committed.
-        let written = std::fs::read_to_string(&handoff_path).ok();
+        let written = read_regular(&handoff_path).and_then(|b| String::from_utf8(b).ok());
         let _ = std::fs::remove_file(&handoff_path);
         // While the worktree still exists: it is removed below on success.
         let worktree_real = worktree.canonicalize().ok();
@@ -969,11 +969,15 @@ fn read_trajectory(
     }
     let mut out = String::new();
     for (f, _) in files {
-        let text = std::fs::read_to_string(&f).map_err(|e| {
+        let name = f.file_name().unwrap_or_default().to_string_lossy();
+        let bytes = read_regular(&f).ok_or_else(|| {
             format!(
-                "the trajectory was left out of the attempt: {}: {e}",
-                f.file_name().unwrap_or_default().to_string_lossy()
+                "the trajectory was left out of the attempt: {name}: not a regular file, or \
+                 unreadable"
             )
+        })?;
+        let text = String::from_utf8(bytes).map_err(|_| {
+            format!("the trajectory was left out of the attempt: {name}: not UTF-8")
         })?;
         if !out.is_empty() && !out.ends_with('\n') {
             out.push('\n');
