@@ -207,6 +207,32 @@ command (`--no-mcp`, `--no-skills`) has no MCP servers or skills: job
 `6b0b1bee-72276-0` (pi 1.5.0) had a system prompt listing only `read`,
 `bash`, `edit` and `write`, and called only those four.
 
+Headless-worker guard. After the allowlist is applied, dispatch sets
+`AUTOBAHN_WORKER=<job id>` in the worker's environment. An autobahn-client
+started with that variable set refuses `pickup`, `checkpoint` and
+`dispatch` with an error saying the process was started by dispatch; the
+other tools (`list_workers`, `job_status`, `wait_job`, `cancel_job`) still
+work. The dispatcher holds the lease under the worker's actor. A worker's
+client that acts as that same actor could shorten it with `pickup` (which
+also checks out the handoff's commit in the worktree) or release it with
+`checkpoint(release=true)`. One that acts as the profile's actor is
+refused by the server on the dispatched task, but `checkpoint` commits and
+pushes before that refusal, and `pickup` or `dispatch` of another task
+succeeds at the server. The guard refuses all three before any git or
+server call.
+
+The guard does not stop a worker calling the HTTP server's `claim_task`,
+`write_handoff`, `release_task` or `complete_task` directly; only the
+worker prompt and the server's lease checks do that. It also depends on
+the variable reaching the client, which happens only if the agent passes
+its environment to stdio MCP servers. Claude Code 2.1.332 (`claude -p` and
+`claude mcp list`) and pi 1.5.0 (`pi mcp list`) pass it. Codex 0.162.1
+(`codex exec`) passes a stdio server only the variables its config lists
+in `env_vars`. A Codex worker needs
+`-c 'mcp_servers.autobahn-client.env_vars=["AUTOBAHN_WORKER"]'` in its
+`command`, or that key in the server's table in config.toml. Where the
+variable does not arrive, the guard does nothing.
+
 Each worker runs as its own process group. Exit, timeout and cancel kill
 the whole group, so children of a wrapper script do not outlive the job.
 On a normal exit the group is killed after the worker is reaped, using the

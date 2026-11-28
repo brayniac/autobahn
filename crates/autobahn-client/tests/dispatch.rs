@@ -225,6 +225,11 @@ async fn worker_runs_and_hands_off_for_review() {
     let env = std::fs::read_to_string(job_dir.join("env.txt")).unwrap();
     assert!(env.contains("PATH="));
     assert!(
+        env.lines()
+            .any(|l| l.strip_prefix("AUTOBAHN_WORKER=") == Some(job.id.as_str())),
+        "AUTOBAHN_WORKER missing or not the job id: {env}"
+    );
+    assert!(
         !env.contains("ANTHROPIC_API_KEY"),
         "billing key leaked to worker"
     );

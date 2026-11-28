@@ -31,14 +31,18 @@ If you are a headless worker started by dispatch, the dispatching process holds 
 pub struct Mcp {
     client: Arc<Client>,
     dispatcher: Arc<Dispatcher>,
+    /// The job id from `AUTOBAHN_WORKER`, when dispatch started this
+    /// process's agent. Such a process may not take the task's lease.
+    worker_job: Option<String>,
     tool_router: ToolRouter<Self>,
 }
 
 impl Mcp {
-    pub fn new(client: Client, dispatcher: Arc<Dispatcher>) -> Self {
+    pub fn new(client: Client, dispatcher: Arc<Dispatcher>, worker_job: Option<String>) -> Self {
         Self {
             client: Arc::new(client),
             dispatcher,
+            worker_job: worker_job.filter(|j| !j.is_empty()),
             tool_router: Self::tool_router(),
         }
     }
@@ -124,6 +128,20 @@ fn out<T>(r: anyhow::Result<T>) -> Result<Json<T>, String> {
 }
 
 impl Mcp {
+    /// Refuse a tool that takes, gives up or records the task's lease when
+    /// this process was started by dispatch. A check on this process only:
+    /// the worker can still call the HTTP server's tools.
+    fn refuse_in_worker(&self, tool: &str) -> Result<(), String> {
+        match &self.worker_job {
+            Some(job) => Err(format!(
+                "{tool} is refused: this process was started by dispatch (job {job}) and the \
+                 dispatcher holds the task's lease. Write your handoff to the file named in \
+                 your prompt instead."
+            )),
+            None => Ok(()),
+        }
+    }
+
     /// The names of the tools this server exposes. Used by the test that
     /// keeps the autobahn-skills plugin in step with the servers.
     pub fn tool_names() -> Vec<String> {
@@ -144,6 +162,7 @@ impl Mcp {
         &self,
         Parameters(p): Parameters<CheckpointParams>,
     ) -> Result<Json<CheckpointResult>, String> {
+        self.refuse_in_worker("checkpoint")?;
         out(self
             .client
             .checkpoint(CheckpointArgs {
@@ -177,6 +196,7 @@ impl Mcp {
         &self,
         Parameters(p): Parameters<DispatchParams>,
     ) -> Result<Json<Job>, String> {
+        self.refuse_in_worker("dispatch")?;
         let dir = p
             .repo_path
             .unwrap_or_else(|| self.client.default_dir.clone());
@@ -225,6 +245,7 @@ impl Mcp {
         &self,
         Parameters(p): Parameters<PickupParams>,
     ) -> Result<Json<PickupResult>, String> {
+        self.refuse_in_worker("pickup")?;
         out(self
             .client
             .pickup(PickupArgs {

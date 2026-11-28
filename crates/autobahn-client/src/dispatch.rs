@@ -167,6 +167,9 @@ struct Entry {
     prompt_sources: Vec<TextSource>,
 }
 
+/// Set in a dispatched worker's environment to the job id.
+pub const WORKER_ENV: &str = "AUTOBAHN_WORKER";
+
 pub struct Dispatcher {
     config: Config,
     server: String,
@@ -521,6 +524,10 @@ impl Dispatcher {
             .envs(self.worker_env(w))
             .env("AUTOBAHN_HANDOFF_PATH", handoff_path)
             .env("AUTOBAHN_JOB_DIR", job_dir)
+            // Set after the allowlist so it cannot be dropped. The client
+            // the worker starts reads it and refuses pickup, checkpoint
+            // and dispatch (see mcp.rs).
+            .env(WORKER_ENV, id)
             .stdout(Stdio::from(stdout))
             .stderr(Stdio::from(log_file))
             .stdin(if stdin_prompt {

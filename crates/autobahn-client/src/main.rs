@@ -87,10 +87,14 @@ async fn main() -> Result<()> {
         default_dir,
         machine,
     };
-    let service = Mcp::new(client, dispatcher)
-        .serve(rmcp::transport::stdio())
-        .await
-        .context("MCP stdio setup failed")?;
+    let service = Mcp::new(
+        client,
+        dispatcher,
+        std::env::var(autobahn_client::dispatch::WORKER_ENV).ok(),
+    )
+    .serve(rmcp::transport::stdio())
+    .await
+    .context("MCP stdio setup failed")?;
     service.waiting().await?;
     Ok(())
 }
