@@ -224,17 +224,30 @@ impl Repo {
     /// files unless `include_untracked`, so a checkpoint never publishes a
     /// file nobody decided to add. If the commit fails (a hook rejects it),
     /// the untracked files it staged are unstaged again.
+    ///
+    /// Paths in `exclude` (relative to the top of the tree; a directory
+    /// covers everything under it) are left out of staging, and an entry
+    /// already in the index or in HEAD is removed from the index, so the
+    /// commit deletes it. A pre-commit hook can still stage one; a caller
+    /// that must not publish it checks the commit it pushes.
     pub async fn commit_all(
         &self,
         branch: &str,
         message: &str,
         include_untracked: bool,
+        exclude: &[&str],
     ) -> Result<Option<String>> {
         if PROTECTED.contains(&branch) {
             bail!("refusing to checkpoint on {branch}; create a branch for this task first");
         }
         self.ensure_no_operation_in_progress().await?;
-        let st = self.status().await?;
+        let mut st = self.status().await?;
+        let excluded = |p: &str| {
+            exclude
+                .iter()
+                .any(|x| p == *x || p.strip_prefix(x).is_some_and(|r| r.starts_with('/')))
+        };
+        st.untracked.retain(|p| !excluded(p));
         if !st.untracked.is_empty() && !include_untracked {
             bail!(
                 "untracked files would be left out of the checkpoint: {}. Add them to .gitignore, \
@@ -242,11 +255,62 @@ impl Repo {
                 summarize(&st.untracked)
             );
         }
-        if !st.tracked_changes && st.untracked.is_empty() {
+        let mut unstage = false;
+        for x in exclude {
+            let spec = format!(":(top,literal){x}");
+            if !self
+                .git(&["ls-files", "--cached", "--", &spec])
+                .await?
+                .is_empty()
+            {
+                unstage = true;
+            }
+        }
+        if !st.tracked_changes && st.untracked.is_empty() && !unstage {
             return Ok(None);
         }
-        self.git(&["add", "--all"]).await?;
+        let mut add = vec![
+            "add".to_string(),
+            "--all".to_string(),
+            "--".to_string(),
+            ":/".to_string(),
+        ];
+        add.extend(exclude.iter().map(|x| format!(":(top,literal,exclude){x}")));
+        self.git(&add.iter().map(String::as_str).collect::<Vec<_>>())
+            .await?;
+        for x in exclude {
+            let spec = format!(":(top,literal){x}");
+            self.git(&[
+                "rm",
+                "-r",
+                "-f",
+                "--cached",
+                "--quiet",
+                "--ignore-unmatch",
+                "--",
+                &spec,
+            ])
+            .await?;
+        }
         if self.git_ok(&["diff", "--cached", "--quiet"]).await {
+            // Nothing staged. If the tree matches HEAD outside the excluded
+            // paths, only those paths had changes (status counts their own
+            // index state), and there is nothing to commit.
+            let mut same = vec![
+                "diff".to_string(),
+                "--quiet".to_string(),
+                "HEAD".to_string(),
+                "--".to_string(),
+                ":/".to_string(),
+            ];
+            same.extend(exclude.iter().map(|x| format!(":(top,literal,exclude){x}")));
+            if st.untracked.is_empty()
+                && self
+                    .git_ok(&same.iter().map(String::as_str).collect::<Vec<_>>())
+                    .await
+            {
+                return Ok(None);
+            }
             // Status showed changes but nothing could be staged: content
             // inside a submodule, which has to be committed there.
             bail!(
@@ -265,10 +329,15 @@ impl Repo {
         Ok(Some(self.head().await?))
     }
 
-    /// Push HEAD to the target, then confirm the remote has HEAD by asking
-    /// the remote directly (not a remote-tracking ref, which may not exist).
-    pub async fn push(&self, t: &PushTarget) -> Result<()> {
-        let refspec = format!("HEAD:refs/heads/{}", t.remote_branch);
+    /// Push `rev` (`HEAD`, or a commit id) to the target, then confirm the
+    /// remote has that commit by asking the remote directly (not a
+    /// remote-tracking ref, which may not exist). `--set-upstream` takes
+    /// effect only when `rev` names a branch (or is `HEAD` on one); with a
+    /// commit id the push succeeds and no upstream is set.
+    pub async fn push(&self, t: &PushTarget, rev: &str) -> Result<()> {
+        let commit = self.git(&["rev-parse", "--verify", rev]).await?;
+        let commit = commit.trim();
+        let refspec = format!("{rev}:refs/heads/{}", t.remote_branch);
         let mut args = vec!["push", "--quiet"];
         if t.set_upstream {
             args.push("--set-upstream");
@@ -277,15 +346,14 @@ impl Repo {
         self.git(&args)
             .await
             .with_context(|| format!("push to {}/{} failed", t.remote, t.remote_branch))?;
-        let head = self.head().await?;
         let remote_ref = format!("refs/heads/{}", t.remote_branch);
         let listed = self
             .git(&["ls-remote", "--", &t.remote, &remote_ref])
             .await?;
         let pushed = listed.split_whitespace().next().unwrap_or("");
-        if pushed != head {
+        if pushed != commit {
             bail!(
-                "{}/{} is at {pushed:?} after push, not HEAD {head}",
+                "{}/{} is at {pushed:?} after push, not {commit}",
                 t.remote,
                 t.remote_branch
             );

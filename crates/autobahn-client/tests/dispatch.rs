@@ -932,3 +932,174 @@ async fn a_symlinked_handoff_is_not_followed() {
     assert!(!h.body.contains("TOP-SECRET"), "{}", h.body);
     assert!(h.body.contains("wrote no handoff"), "{}", h.body);
 }
+
+/// A worker that leaves a directory at the handoff path: it is removed
+/// before the commit, and a later dispatch based on the pushed branch does
+/// not fail with "already has a file named .autobahn-handoff.md".
+#[tokio::test]
+async fn a_directory_at_the_handoff_path_is_removed() {
+    let s = setup().await;
+    let w = script(
+        &s,
+        "dir.sh",
+        "echo feature > feature.txt\n\
+         mkdir \"$AUTOBAHN_HANDOFF_PATH\"\n\
+         echo x > \"$AUTOBAHN_HANDOFF_PATH/x\"",
+    );
+    let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    let h = job.handoff.as_ref().expect("fallback handoff recorded");
+    assert!(h.body.contains("wrote no handoff"), "{}", h.body);
+    // The pushed tree has no trace of the directory.
+    let files = git(
+        &s.remote,
+        &["ls-tree", "-r", "--name-only", "refs/heads/task/web-1"],
+    );
+    assert!(files.contains("feature.txt"), "{files}");
+    assert!(!files.contains(HANDOFF_FILE), "{files}");
+
+    // A second dispatch from that branch works and writes its own
+    // handoff at the same path.
+    s.svc
+        .update_task(
+            &s.admin,
+            "WEB-1",
+            autobahn_server::service::TaskPatch {
+                state: Some(TaskState::Ready),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let again = script(
+        &s,
+        "again.sh",
+        "echo more >> feature.txt\n\
+         printf '## Done\\nmore\\n' > \"$AUTOBAHN_HANDOFF_PATH\"",
+    );
+    let d2 = dispatcher(&s, vec![("pi-local", worker(&again))]);
+    let second = d2.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let second = d2.wait(&second.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(second.state, JobState::Succeeded, "{:?}", second.error);
+    let h = second.handoff.unwrap();
+    assert!(h.body.contains("more"), "{}", h.body);
+}
+
+/// A directory at the handoff path that the client cannot remove fails the
+/// job, but the pushed tree still has nothing at that path, so the task can
+/// be dispatched again from the branch.
+#[tokio::test]
+async fn an_unremovable_handoff_directory_is_not_pushed() {
+    let s = setup().await;
+    let w = script(
+        &s,
+        "stuck.sh",
+        "echo feature > feature.txt\n\
+         mkdir -p \"$AUTOBAHN_HANDOFF_PATH/sub\"\n\
+         echo x > \"$AUTOBAHN_HANDOFF_PATH/sub/x\"\n\
+         chmod 555 \"$AUTOBAHN_HANDOFF_PATH/sub\"",
+    );
+    let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    // A failed job keeps its worktree; make it removable with the temp dir.
+    let _ = std::process::Command::new("chmod")
+        .args(["-R", "u+w"])
+        .arg(s.tmp.path())
+        .status();
+    assert_eq!(job.state, JobState::Failed);
+    assert!(
+        job.error
+            .as_deref()
+            .unwrap_or("")
+            .contains("removing the handoff directory"),
+        "{:?}",
+        job.error
+    );
+    let files = git(
+        &s.remote,
+        &["ls-tree", "-r", "--name-only", "refs/heads/task/web-1"],
+    );
+    assert!(files.contains("feature.txt"), "{files}");
+    assert!(!files.contains(HANDOFF_FILE), "{files}");
+}
+
+/// A worker that commits a directory at the handoff path itself and makes
+/// it unremovable: the client's commit takes it out of the index, so the
+/// pushed tip has nothing there even though the directory is still on disk.
+#[tokio::test]
+async fn a_committed_handoff_directory_is_removed_from_the_pushed_tip() {
+    let s = setup().await;
+    let w = script(
+        &s,
+        "commits.sh",
+        "echo feature > feature.txt\n\
+         mkdir -p \"$AUTOBAHN_HANDOFF_PATH/sub\"\n\
+         echo x > \"$AUTOBAHN_HANDOFF_PATH/sub/x\"\n\
+         git add -A && git -c user.name=w -c user.email=w@local commit -qm work\n\
+         chmod 555 \"$AUTOBAHN_HANDOFF_PATH/sub\"",
+    );
+    let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let _ = std::process::Command::new("chmod")
+        .args(["-R", "u+w"])
+        .arg(s.tmp.path())
+        .status();
+    assert_eq!(job.state, JobState::Failed);
+    let files = git(
+        &s.remote,
+        &["ls-tree", "-r", "--name-only", "refs/heads/task/web-1"],
+    );
+    assert!(files.contains("feature.txt"), "{files}");
+    assert!(!files.contains(HANDOFF_FILE), "{files}");
+}
+
+/// A pre-commit hook that stages the handoff path defeats the exclude; the
+/// client refuses to push that commit, and the job fails.
+#[tokio::test]
+async fn a_commit_with_the_handoff_path_is_not_pushed() {
+    let s = setup().await;
+    let w = script(
+        &s,
+        "hook.sh",
+        "echo feature > feature.txt\n\
+         hooks=$(git rev-parse --git-path hooks)\n\
+         mkdir -p \"$hooks\"\n\
+         printf '#!/bin/sh\\nmkdir -p .autobahn-handoff.md\\necho x > .autobahn-handoff.md/x\\ngit add -f .autobahn-handoff.md\\n' > \"$hooks/pre-commit\"\n\
+         chmod +x \"$hooks/pre-commit\"",
+    );
+    let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Failed);
+    assert!(
+        format!("{:?} {:?}", job.error, job.warnings).contains("not pushing"),
+        "{:?} {:?}",
+        job.error,
+        job.warnings
+    );
+    let branches = git(&s.remote, &["branch", "--list", "task/web-1"]);
+    assert!(branches.trim().is_empty(), "pushed: {branches}");
+}
+
+/// A worker whose only change is staging its handoff file makes no commit
+/// and succeeds; it is not mistaken for unstageable submodule content.
+#[tokio::test]
+async fn a_staged_handoff_and_no_other_change_is_nothing_to_commit() {
+    let s = setup().await;
+    let w = script(
+        &s,
+        "staged.sh",
+        "printf '## Done\\nnothing to change\\n' > \"$AUTOBAHN_HANDOFF_PATH\"\n\
+         git add -A",
+    );
+    let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    let h = job.handoff.as_ref().expect("handoff recorded");
+    assert!(h.body.contains("nothing to change"), "{}", h.body);
+}

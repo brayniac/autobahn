@@ -616,9 +616,32 @@ impl Dispatcher {
         };
 
         let duration = started.elapsed();
-        // Take the handoff out of the worktree before anything is committed.
+        // Take the handoff out of the worktree before anything is
+        // committed. A directory there is removed with its contents;
+        // remove_dir_all does not follow symlinks, at the top path or
+        // inside the tree. If removal fails, the job fails. `finish` leaves
+        // the path out of the commit either way and does not push a commit
+        // that has it.
         let written = read_regular(&handoff_path).and_then(|b| String::from_utf8(b).ok());
-        let _ = std::fs::remove_file(&handoff_path);
+        match std::fs::symlink_metadata(&handoff_path) {
+            Ok(m) if m.file_type().is_dir() => {
+                if let Err(e) = std::fs::remove_dir_all(&handoff_path) {
+                    error = Some(match error {
+                        Some(prev) => format!(
+                            "{prev}; then removing the handoff directory {}: {e}",
+                            handoff_path.display()
+                        ),
+                        None => format!(
+                            "removing the handoff directory {}: {e}",
+                            handoff_path.display()
+                        ),
+                    });
+                }
+            }
+            _ => {
+                let _ = std::fs::remove_file(&handoff_path);
+            }
+        }
         // While the worktree still exists: it is removed below on success.
         let worktree_real = worktree.canonicalize().ok();
         let job_dir_real = worktree.parent().and_then(|p| p.canonicalize().ok());
@@ -826,13 +849,36 @@ async fn finish(
     let repo = Repo::open(worktree).await?.without_billing_env();
     let branch = repo.branch().await?;
     let target = repo.push_target(&branch).await?;
-    repo.commit_all(&branch, &format!("wip({task}): worker output"), true)
-        .await?;
-    repo.push(&target).await?;
+    // Whatever is left at the handoff path (a directory the client could
+    // not remove, or one a process outside the worker's group recreated)
+    // is left out of the commit. A base containing it would make every
+    // later dispatch of the task fail, so the commit is checked, and that
+    // commit, not HEAD, is what is pushed.
+    repo.commit_all(
+        &branch,
+        &format!("wip({task}): worker output"),
+        true,
+        &[HANDOFF_FILE],
+    )
+    .await?;
+    let tip = repo.head().await?;
+    if repo
+        .git(&[
+            "--no-replace-objects",
+            "cat-file",
+            "-e",
+            &format!("{tip}:{HANDOFF_FILE}"),
+        ])
+        .await
+        .is_ok()
+    {
+        bail!("commit {tip} has {HANDOFF_FILE} (a hook or another process added it); not pushing");
+    }
+    repo.push(&target, &tip).await?;
     let code = CodeRef {
         repo: target.url.clone(),
         branch: Some(target.remote_branch.clone()),
-        commit: repo.head().await?,
+        commit: tip,
     };
     let handoff = NewHandoff {
         body: body.clone(),

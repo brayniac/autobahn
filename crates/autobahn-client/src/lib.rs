@@ -118,9 +118,9 @@ impl Client {
             .clone()
             .unwrap_or_else(|| format!("wip({}): checkpoint", a.task));
         let committed = repo
-            .commit_all(&branch, &message, a.include_untracked)
+            .commit_all(&branch, &message, a.include_untracked, &[])
             .await?;
-        repo.push(&target).await?;
+        repo.push(&target, "HEAD").await?;
         let code = CodeRef {
             repo: target.url.clone(),
             branch: Some(target.remote_branch.clone()),

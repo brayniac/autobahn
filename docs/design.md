@@ -234,7 +234,13 @@ A background task renews the lease every 10 minutes while the worker
 runs and kills it at its timeout or on `cancel_job`. When the worker exits,
 the client commits what it left, pushes, and releases the task with the
 worker's handoff: to `review` if it exited 0, else `ready`. If the worker
-wrote no handoff, the client writes one from the tail of its log. For a
+wrote no handoff, the client writes one from the tail of its log. The
+client reads `$AUTOBAHN_HANDOFF_PATH` only if it is a regular file, then
+tries to remove whatever is at that path, a directory with its contents; if a
+directory cannot be removed, the job fails. The commit leaves
+`.autobahn-handoff.md` out and deletes it if the worker committed it, and
+the client does not push a commit that still has it, because dispatch
+refuses a base that has a file at that path. For a
 worker with `trajectory_stdout` the log holds only stderr, and its tail
 follows the `result` text of the last `result` line in `stdout.jsonl`,
 or that line's `subtype` if it has no `result`, or the tail of
