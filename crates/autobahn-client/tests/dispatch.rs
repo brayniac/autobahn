@@ -411,6 +411,39 @@ async fn cancel_kills_the_workers_children() {
 }
 
 #[tokio::test]
+async fn a_normal_exit_kills_the_workers_background_children() {
+    let s = setup().await;
+    let bg = script(
+        &s,
+        "bg.sh",
+        "sleep 30 >/dev/null 2>&1 &\necho $! > \"$AUTOBAHN_JOB_DIR/child.pid\"\nexit 0",
+    );
+    let d = dispatcher(&s, vec![("pi-local", worker(&bg))]);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let pid_file = job.log.parent().unwrap().join("child.pid");
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    let pid = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .to_string();
+    // SIGKILLed and reaped by init; give it a moment.
+    for _ in 0..50 {
+        if !alive(&pid) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let survived = alive(&pid);
+    if survived {
+        let _ = std::process::Command::new("kill")
+            .args(["-9", &pid])
+            .status();
+    }
+    assert!(!survived, "worker's child {pid} survived a normal exit");
+}
+
+#[tokio::test]
 async fn a_leased_or_running_task_is_not_dispatched_twice() {
     let s = setup().await;
     let slow = script(&s, "slow.sh", "exec sleep 30");

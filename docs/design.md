@@ -184,6 +184,10 @@ can select API billing regardless of the environment.
 
 Each worker runs as its own process group. Exit, timeout and cancel kill
 the whole group, so children of a wrapper script do not outlive the job.
+On a normal exit the group is killed after the worker is reaped, using the
+group id saved at spawn, and before the worker's files are read or
+committed. A process that leaves the group (with `setsid` or `setpgid`)
+is not killed.
 
 `dispatch` claims the task as the worker's actor (recording agent and
 model), adds a git worktree under the state directory, and starts the worker

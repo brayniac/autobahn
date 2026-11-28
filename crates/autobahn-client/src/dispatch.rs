@@ -579,6 +579,9 @@ impl Dispatcher {
                 j.worker.clone(),
             )
         };
+        // tokio's Child::id() is None once the child has been waited on, so
+        // the group id is taken now, while it is still known.
+        let pgid = child.id();
         let started = std::time::Instant::now();
         let deadline = tokio::time::sleep(timeout);
         tokio::pin!(deadline);
@@ -589,7 +592,7 @@ impl Dispatcher {
                 status = child.wait() => {
                     // Anything the worker left running in its group goes too,
                     // before its files are committed.
-                    kill_group(&mut child).await;
+                    kill_group(pgid, &mut child).await;
                     break match status {
                         Ok(s) if s.success() => (s.code(), None),
                         Ok(s) => (s.code(), Some(format!("worker exited with {s}"))),
@@ -597,11 +600,11 @@ impl Dispatcher {
                     };
                 }
                 _ = &mut deadline => {
-                    kill_group(&mut child).await;
+                    kill_group(pgid, &mut child).await;
                     break (None, Some(format!("worker timed out after {timeout:?}")));
                 }
                 _ = &mut cancel => {
-                    kill_group(&mut child).await;
+                    kill_group(pgid, &mut child).await;
                     break (None, Some("canceled".to_string()));
                 }
                 _ = renew.tick() => {
@@ -1015,12 +1018,23 @@ fn dash_encoded(s: &str) -> String {
 
 /// The contents of `p` if it is a regular file. The worker controls the
 /// job directory, and a symlink could point anywhere the user can read.
+/// The file is opened without following a symlink and without blocking (a
+/// FIFO would otherwise block the open), and its type is checked on the
+/// open handle, so a swap after the check cannot change what is read.
 fn read_regular(p: &Path) -> Option<Vec<u8>> {
-    let m = std::fs::symlink_metadata(p).ok()?;
-    if !m.file_type().is_file() {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(p)
+        .ok()?;
+    if !f.metadata().ok()?.file_type().is_file() {
         return None;
     }
-    std::fs::read(p).ok()
+    let mut b = Vec::new();
+    f.read_to_end(&mut b).ok()?;
+    Some(b)
 }
 
 /// The last `LOG_TAIL_BYTES` of a regular file, empty if it cannot be read.
@@ -1118,8 +1132,8 @@ fn cap(body: String) -> String {
 
 /// SIGKILL the worker's process group (it was started as its own group
 /// leader), then reap the worker.
-async fn kill_group(child: &mut tokio::process::Child) {
-    if let Some(pid) = child.id() {
+async fn kill_group(pgid: Option<u32>, child: &mut tokio::process::Child) {
+    if let Some(pid) = pgid {
         // SAFETY: killpg has no memory-safety preconditions; a stale pid
         // fails with ESRCH, which is ignored.
         unsafe {
