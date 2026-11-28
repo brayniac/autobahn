@@ -1108,3 +1108,85 @@ async fn a_staged_handoff_and_no_other_change_is_nothing_to_commit() {
     let h = job.handoff.as_ref().expect("handoff recorded");
     assert!(h.body.contains("nothing to change"), "{}", h.body);
 }
+
+/// A handoff file one byte over the limit is not used: the body is the
+/// fallback, with the over-limit note and the log tail.
+/// A handoff file that keeps the read from finishing (1 TiB, sparse) is
+/// still answered: the read is bounded, not just the check after it. On its
+/// own thread, so a regression fails at recv_timeout instead of hanging.
+#[test]
+fn a_huge_handoff_file_is_not_read_whole() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let job = rt.block_on(async {
+            let s = setup().await;
+            let w = script(
+                &s,
+                "huge.sh",
+                "echo log line >&2\ntruncate -s 1T \"$AUTOBAHN_HANDOFF_PATH\"\nexit 0",
+            );
+            let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
+            let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+            d.wait(&job.id, Duration::from_secs(30)).await.unwrap()
+        });
+        let _ = tx.send(job);
+    });
+    let job = rx
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the job did not finish: the client read the whole handoff file");
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    let h = job.handoff.as_ref().expect("handoff recorded");
+    assert!(h.body.contains("was over 262144 bytes"), "{}", h.body);
+}
+
+#[tokio::test]
+async fn a_handoff_file_over_the_limit_gets_the_fallback_body() {
+    let s = setup().await;
+    let w = script(
+        &s,
+        "over.sh",
+        "echo feature > feature.txt\necho worker-stderr-line >&2\n\
+         head -c 262145 /dev/zero | tr '\\0' 'h' > \"$AUTOBAHN_HANDOFF_PATH\"\nexit 0",
+    );
+    let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    let h = job.handoff.as_ref().expect("fallback handoff recorded");
+    assert!(
+        h.body
+            .starts_with("The worker's handoff file was over 262144 bytes and was not used."),
+        "{}",
+        h.body
+    );
+    assert!(h.body.contains("worker-stderr-line"), "{}", h.body);
+    assert!(!h.body.contains("hhhhhhhh"), "the file's text was used");
+}
+
+/// A handoff file of exactly the limit is used, cut to the body cap.
+#[tokio::test]
+async fn a_handoff_file_at_the_limit_is_used_and_cut() {
+    let s = setup().await;
+    let w = script(
+        &s,
+        "at.sh",
+        "echo feature > feature.txt\n\
+         head -c 262144 /dev/zero | tr '\\0' 'h' > \"$AUTOBAHN_HANDOFF_PATH\"\nexit 0",
+    );
+    let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    let h = job.handoff.as_ref().expect("handoff recorded");
+    assert!(
+        h.body.starts_with("hhhhhhhh"),
+        "{}",
+        &h.body[..80.min(h.body.len())]
+    );
+    assert!(!h.body.contains("was not used"));
+    assert!(h.body.len() <= 64 * 1024, "{}", h.body.len());
+}

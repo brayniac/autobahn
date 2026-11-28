@@ -57,8 +57,17 @@ const LEASE_MINUTES: i64 = 60;
 const RENEW_EVERY: Duration = Duration::from_secs(10 * 60);
 /// How much of the worker's log is used as the handoff when it wrote none.
 const LOG_TAIL_BYTES: usize = 8 * 1024;
-/// Handoff bodies are cut to this, under the server's 64 KiB limit.
+/// The server's limit on a handoff body.
+const MAX_HANDOFF_BODY: usize = 64 * 1024;
+/// Handoff bodies are cut to this, under the server's limit.
 const MAX_BODY: usize = 62 * 1024;
+/// How much of `stdout.jsonl` is read looking for the worker's last result
+/// line. Claude Code writes its result line last; if more than a MiB follows
+/// it, it is not found and the caller uses the tail of the file.
+const STREAM_RESULT_TAIL_BYTES: u64 = 1024 * 1024;
+/// A handoff file up to this size is used and cut to MAX_BODY; a longer one
+/// is not used and the fallback body is written instead.
+const HANDOFF_FILE_BYTES: u64 = 4 * MAX_HANDOFF_BODY as u64;
 /// Largest prompt passed as a command-line argument. Linux limits a single
 /// argument to 128 KiB; a longer prompt needs a stdin-mode command.
 const MAX_ARG_PROMPT: usize = 96 * 1024;
@@ -629,7 +638,19 @@ impl Dispatcher {
         // inside the tree. If removal fails, the job fails. `finish` leaves
         // the path out of the commit either way and does not push a commit
         // that has it.
-        let written = read_regular(&handoff_path).and_then(|b| String::from_utf8(b).ok());
+        let (written, written_note) = match read_regular_limited(
+            &handoff_path,
+            HANDOFF_FILE_BYTES + 1,
+        ) {
+            Some(b) if (b.len() as u64) > HANDOFF_FILE_BYTES => (
+                None,
+                Some(format!(
+                    "The worker's handoff file was over {HANDOFF_FILE_BYTES} bytes and was not used."
+                )),
+            ),
+            Some(b) => (String::from_utf8(b).ok(), None),
+            None => (None, None),
+        };
         match std::fs::symlink_metadata(&handoff_path) {
             Ok(m) if m.file_type().is_dir() => {
                 if let Err(e) = std::fs::remove_dir_all(&handoff_path) {
@@ -670,6 +691,7 @@ impl Dispatcher {
             &log,
             stdout_file.as_deref(),
             error.as_deref(),
+            written_note.as_deref(),
         );
         let finished = finish(&worktree, &task, &tracker, &agent, body, error.is_none()).await;
         // Before the worktree is removed. Against the working tree, so work
@@ -703,7 +725,13 @@ impl Dispatcher {
                         truncated(&msg, 2048),
                         worktree.display(),
                         self.machine.as_deref().unwrap_or("this machine"),
-                        handoff_body(written.as_deref(), &log, stdout_file.as_deref(), None)
+                        handoff_body(
+                            written.as_deref(),
+                            &log,
+                            stdout_file.as_deref(),
+                            None,
+                            written_note.as_deref(),
+                        )
                     )),
                     code: None,
                     agent: Some(agent.clone()),
@@ -1117,15 +1145,6 @@ fn dash_encoded(s: &str) -> String {
         .collect()
 }
 
-/// The contents of `p` if it is a regular file. The worker controls the
-/// job directory, and a symlink could point anywhere the user can read.
-/// The file is opened without following a symlink and without blocking (a
-/// FIFO would otherwise block the open), and its type is checked on the
-/// open handle, so a swap after the check cannot change what is read.
-fn read_regular(p: &Path) -> Option<Vec<u8>> {
-    read_regular_limited(p, u64::MAX)
-}
-
 /// The first `limit` bytes of `p` if it is a regular file, else `None`. The
 /// file is opened without following a symlink and without blocking (a FIFO
 /// would otherwise block the open), and its type is checked on the open
@@ -1146,18 +1165,56 @@ fn read_regular_limited(p: &Path, limit: u64) -> Option<Vec<u8>> {
     Some(b)
 }
 
+/// The last `n` bytes of `p` if it is a regular file, else `None`. The file
+/// is opened without following a symlink and without blocking (a FIFO would
+/// otherwise block the open), and its type is checked on the open handle, so
+/// a swap after the check cannot change what is read. The seek bounds the
+/// read, so the memory used is bounded by `n` however long the file is, even
+/// if a process that left the worker's process group keeps writing to it.
+fn tail_regular(p: &Path, n: u64) -> Option<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(p)
+        .ok()?;
+    let m = f.metadata().ok()?;
+    if !m.file_type().is_file() {
+        return None;
+    }
+    f.seek(SeekFrom::Start(m.len().saturating_sub(n))).ok()?;
+    let mut b = Vec::new();
+    f.take(n).read_to_end(&mut b).ok()?;
+    Some(b)
+}
+
 /// The last `LOG_TAIL_BYTES` of a regular file, empty if it cannot be read.
 fn file_tail(p: &Path) -> String {
-    let b = read_regular(p).unwrap_or_default();
-    String::from_utf8_lossy(&b[b.len().saturating_sub(LOG_TAIL_BYTES)..]).into_owned()
+    let b = tail_regular(p, LOG_TAIL_BYTES as u64).unwrap_or_default();
+    String::from_utf8_lossy(&b).into_owned()
 }
 
 /// From the last `{"type":"result"}` line in a Claude Code stream-json
-/// file: its `result` text, or, if it has none, its `subtype`.
+/// file: its `result` text, or, if it has none, its `subtype`. Only the last
+/// `STREAM_RESULT_TAIL_BYTES` are read. Claude Code writes its result line
+/// last; if more than that follows it, it is not found and this returns None.
 fn stream_result(p: &Path) -> Option<String> {
-    let b = read_regular(p)?;
+    // One byte more than the bound: when the file is longer than the bound,
+    // the extra first byte says whether the read starts at a line start.
+    let mut b = tail_regular(p, STREAM_RESULT_TAIL_BYTES + 1)?;
+    let mut skip_first = false;
+    if b.len() as u64 > STREAM_RESULT_TAIL_BYTES {
+        let before = b.remove(0);
+        skip_first = before != b'\n';
+    }
     let text = String::from_utf8_lossy(&b);
-    let v = text.lines().rev().find_map(|l| {
+    let mut lines = text.lines();
+    // A first line that continues one before the read is a fragment.
+    if skip_first {
+        lines.next();
+    }
+    let v = lines.rev().find_map(|l| {
         let v: serde_json::Value = serde_json::from_str(l).ok()?;
         (v["type"] == "result").then_some(v)
     })?;
@@ -1170,20 +1227,24 @@ fn stream_result(p: &Path) -> Option<String> {
     })
 }
 
-/// The handoff the worker wrote. If it wrote none: the tail of `log`,
-/// preceded, when `stdout` is given, by the `result` text of its last
-/// result line, or `Claude Code ended with <subtype>` if that line has no
-/// `result`, or the tail of `stdout` if it has no result line or is not a
-/// regular file. Capped at the server's limit.
+/// The handoff the worker wrote. If it wrote none (or its handoff file was
+/// too long to use, in which case `written_note` replaces the first
+/// sentence): the tail of `log`, preceded,
+/// when `stdout` is given, by the `result` text of its last result line, or
+/// `Claude Code ended with <subtype>` if that line has no `result`, or the
+/// tail of `stdout` if it has no result line or is not a regular file.
+/// Capped at the server's limit.
 fn handoff_body(
     written: Option<&str>,
     log: &Path,
     stdout: Option<&Path>,
     error: Option<&str>,
+    written_note: Option<&str>,
 ) -> String {
     let mut body = match written {
         Some(s) if !s.trim().is_empty() => s.to_string(),
         _ => {
+            let lead = written_note.unwrap_or("The worker wrote no handoff.");
             let mut parts = Vec::new();
             if let Some(out) = stdout {
                 let r = stream_result(out).unwrap_or_else(|| file_tail(out));
@@ -1204,9 +1265,9 @@ fn handoff_body(
                 parts.push(format!("{what}:\n\n```\n{tail}\n```\n"));
             }
             if parts.is_empty() {
-                "The worker wrote no handoff and no output.\n".to_string()
+                format!("{lead} It left no output.\n")
             } else {
-                format!("The worker wrote no handoff.\n\n{}", parts.join("\n"))
+                format!("{lead}\n\n{}", parts.join("\n"))
             }
         }
     };
@@ -1495,6 +1556,140 @@ mod tests {
         std::fs::write(&f, vec![b'x'; 64]).unwrap();
         assert_eq!(read_regular_limited(&f, 9).unwrap().len(), 9);
         assert_eq!(read_regular_limited(&f, 100).unwrap().len(), 64);
+    }
+
+    #[test]
+    fn a_tail_read_reads_only_its_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("big");
+        std::fs::write(&f, vec![b'x'; 8 * 1024 * 1024]).unwrap();
+        let b = tail_regular(&f, LOG_TAIL_BYTES as u64).unwrap();
+        assert_eq!(b.len(), LOG_TAIL_BYTES);
+        assert!(b.iter().all(|&c| c == b'x'));
+        // A file shorter than the bound comes back whole.
+        let small = dir.path().join("small");
+        std::fs::write(&small, b"abcd").unwrap();
+        assert_eq!(
+            tail_regular(&small, LOG_TAIL_BYTES as u64).unwrap(),
+            b"abcd".to_vec()
+        );
+    }
+
+    /// Run `f` on its own thread and require an answer within 20 seconds. A
+    /// read of the whole of a 1 TiB sparse file cannot finish in that time
+    /// or in the memory a test has, so an unbounded read fails here.
+    fn within_time<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(Duration::from_secs(20))
+            .expect("the read did not finish: it is not bounded")
+    }
+
+    /// A 1 TiB sparse file with `tail` written at its end.
+    fn huge_file(dir: &std::path::Path, name: &str, tail: &[u8]) -> PathBuf {
+        use std::io::{Seek, SeekFrom, Write};
+        let p = dir.join(name);
+        let mut f = std::fs::File::create(&p).unwrap();
+        f.set_len(1 << 40).unwrap();
+        f.seek(SeekFrom::End(-(tail.len() as i64))).unwrap();
+        f.write_all(tail).unwrap();
+        p
+    }
+
+    #[test]
+    fn a_file_tail_of_a_huge_file_reads_only_the_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = huge_file(dir.path(), "big.log", b"the end of the log\n");
+        let t = within_time(move || file_tail(&p));
+        assert!(t.len() <= LOG_TAIL_BYTES);
+        assert!(t.ends_with("the end of the log\n"), "{t}");
+    }
+
+    #[test]
+    fn a_stream_result_of_a_huge_file_reads_only_the_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let tail = b"\n{\"type\":\"result\",\"result\":\"done\"}\n";
+        let p = huge_file(dir.path(), "stdout.jsonl", tail);
+        // The zeros before the tail are one line, then the result line.
+        assert_eq!(
+            within_time(move || stream_result(&p)).as_deref(),
+            Some("done")
+        );
+        // No result line in the last MiB: none.
+        let q = huge_file(dir.path(), "none.jsonl", b"\n{}\n");
+        assert_eq!(within_time(move || stream_result(&q)), None);
+    }
+
+    #[test]
+    fn a_stream_result_keeps_a_complete_first_line_in_the_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let n = STREAM_RESULT_TAIL_BYTES as usize;
+        let result = b"{\"type\":\"result\",\"result\":\"first\"}\n";
+        // A file of exactly the bound, whose first line is the result.
+        let mut b = result.to_vec();
+        b.resize(n, b' ');
+        *b.last_mut().unwrap() = b'\n';
+        let f = dir.path().join("exact.jsonl");
+        std::fs::write(&f, &b).unwrap();
+        assert_eq!(stream_result(&f).as_deref(), Some("first"));
+        // A longer file where the read starts exactly at a line start.
+        let mut c = b"junk\n".to_vec();
+        c.extend_from_slice(result);
+        c.resize(5 + n, b' ');
+        *c.last_mut().unwrap() = b'\n';
+        let g = dir.path().join("aligned.jsonl");
+        std::fs::write(&g, &c).unwrap();
+        assert_eq!(stream_result(&g).as_deref(), Some("first"));
+        // Starting mid-line: what follows "junk" is the tail of a longer
+        // line, not a record, though it parses as one.
+        let mut d = b"junk".to_vec();
+        d.extend_from_slice(result);
+        d.resize(4 + n, b' ');
+        *d.last_mut().unwrap() = b'\n';
+        let h = dir.path().join("mid.jsonl");
+        std::fs::write(&h, &d).unwrap();
+        assert_eq!(stream_result(&h), None);
+    }
+
+    #[test]
+    fn a_stream_result_finds_the_last_result_line_in_the_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("stdout.jsonl");
+        let mut b = Vec::new();
+        // A result line earlier than the tail must not win.
+        b.extend_from_slice(b"{\"type\":\"result\",\"result\":\"early\"}\n");
+        let line = b"{\"type\":\"assistant\",\"text\":\"x\"}\n";
+        while b.len() < STREAM_RESULT_TAIL_BYTES as usize + 4096 {
+            b.extend_from_slice(line);
+        }
+        // A result line without `result`, then the last one, which wins.
+        b.extend_from_slice(b"{\"type\":\"result\",\"subtype\":\"error_during_execution\"}\n");
+        b.extend_from_slice(b"{\"type\":\"result\",\"result\":\"the last one\"}\n");
+        std::fs::write(&f, &b).unwrap();
+        assert_eq!(stream_result(&f).as_deref(), Some("the last one"));
+    }
+
+    #[test]
+    fn a_too_long_handoff_file_gets_the_fallback_body_with_a_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("worker.log");
+        std::fs::write(&log, b"some stderr\n").unwrap();
+        let note = "The worker's handoff file was over 262144 bytes and was not used.";
+        let body = handoff_body(None, &log, None, None, Some(note));
+        assert!(body.starts_with(note), "{body}");
+        assert!(!body.contains("wrote no handoff"), "{body}");
+        assert!(body.contains(note), "{body}");
+        assert!(body.contains("some stderr"), "{body}");
+    }
+
+    #[test]
+    fn a_stream_result_of_a_file_with_no_result_line_is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("stdout.jsonl");
+        std::fs::write(&f, b"{\"type\":\"assistant\",\"text\":\"x\"}\n").unwrap();
+        assert_eq!(stream_result(&f), None);
     }
 
     #[test]

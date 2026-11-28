@@ -263,7 +263,18 @@ worker's handoff: to `review` if it exited 0, else `ready`. If the worker
 wrote no handoff, the client writes one from the tail of its log. The
 client reads `$AUTOBAHN_HANDOFF_PATH` only if it is a regular file, then
 tries to remove whatever is at that path, a directory with its contents; if a
-directory cannot be removed, the job fails. The commit leaves
+directory cannot be removed, the job fails. A process that left the worker's
+process group can keep the worker's files open and write to them, so the
+fallback's reads are bounded: the client reads at most the last 8 KiB of the
+log, at most the last MiB of `trajectory/stdout.jsonl` searching for its
+final `result` line, and at most 256 KiB of the handoff file. The
+`result` search assumes a result line is the end of the file, which a
+process that left the group and keeps writing breaks; if no result line is in
+the last MiB, the search returns nothing and the fallback uses the tail of
+`stdout.jsonl`. A handoff file up to 256 KiB is used and cut to the body cap;
+a longer one is not used and the fallback body is written instead, starting
+"The worker's handoff file was over 262144 bytes and was not used." The
+commit leaves
 `.autobahn-handoff.md` out and deletes it if the worker committed it, and
 the client does not push a commit that still has it, because dispatch
 refuses a base that has a file at that path. For a
