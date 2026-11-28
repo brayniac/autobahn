@@ -744,10 +744,10 @@ async fn the_diff_of_uncommitted_work_leaves_the_index_alone() {
     let s = setup().await;
     s.svc.set_training_opt_in("acme", true).await.unwrap();
     let body = "echo wip > untracked.txt\n\
-                mkdir -p \"$AUTOBAHN_JOB_DIR/hooks\"\n\
-                printf '#!/bin/sh\\nexit 1\\n' > \"$AUTOBAHN_JOB_DIR/hooks/pre-commit\"\n\
-                chmod +x \"$AUTOBAHN_JOB_DIR/hooks/pre-commit\"\n\
-                git config core.hooksPath \"$AUTOBAHN_JOB_DIR/hooks\"";
+                h=$(git rev-parse --git-path hooks)\n\
+                mkdir -p \"$h\"\n\
+                printf '#!/bin/sh\\nexit 1\\n' > \"$h/pre-commit\"\n\
+                chmod +x \"$h/pre-commit\"";
     let hook = script(&s, "hook.sh", body);
     let d = dispatcher(&s, vec![("pi-local", worker(&hook))]);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
@@ -1107,6 +1107,128 @@ async fn a_staged_handoff_and_no_other_change_is_nothing_to_commit() {
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     let h = job.handoff.as_ref().expect("handoff recorded");
     assert!(h.body.contains("nothing to change"), "{}", h.body);
+}
+
+/// A hook the worker installs through git lands in the job's own hooks
+/// directory: the main repository's hooks are unchanged and a commit there
+/// does not run it. The worker also sets a config key and the job says so.
+#[tokio::test]
+async fn a_workers_hook_does_not_reach_the_main_repository() {
+    let s = setup().await;
+    let marker = s.tmp.path().join("hook-ran");
+    let body = format!(
+        "h=$(git rev-parse --git-path hooks)\n\
+         mkdir -p \"$h\"\n\
+         printf '#!/bin/sh\\ntouch {}\\n' > \"$h/pre-commit\"\n\
+         chmod +x \"$h/pre-commit\"\n\
+         git config alias.zz status\n\
+         echo x > x.txt\n\
+         git add x.txt && git commit -q -m x\n\
+         printf '## Goal\\nx\\n' > \"$AUTOBAHN_HANDOFF_PATH\"",
+        marker.display()
+    );
+    let w = script(&s, "hookwriter.sh", &body);
+    let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
+    let hooks = s.repo.join(".git/hooks");
+    let before: Vec<_> = std::fs::read_dir(&hooks)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    // The worker's own commit ran its hook, from the job directory.
+    assert!(marker.exists());
+    std::fs::remove_file(&marker).unwrap();
+
+    let mut after: Vec<_> = std::fs::read_dir(&hooks)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    let mut before = before;
+    before.sort();
+    after.sort();
+    assert_eq!(before, after, "main repository's hooks changed");
+    std::fs::write(s.repo.join("y.txt"), "y").unwrap();
+    git(&s.repo, &["add", "y.txt"]);
+    git(&s.repo, &["commit", "-q", "-m", "y"]);
+    assert!(!marker.exists(), "the worker's hook ran on a user commit");
+
+    // Shared config is not isolated; the change is reported in the warnings
+    // and the recorded handoff is the worker's text alone.
+    let h = job.handoff.unwrap();
+    assert!(!h.body.contains("Shared repository state"), "{}", h.body);
+    assert!(job.warnings.iter().any(|w| w.contains("config: changed")));
+}
+
+/// A shared-state change is not recorded as the model's handoff: the
+/// attempt's handoff id stays the worker's, and its body has no client text.
+#[tokio::test]
+async fn a_shared_state_note_is_not_the_workers_handoff() {
+    let s = setup().await;
+    let w = script(
+        &s,
+        "cfg.sh",
+        "git config alias.zz status\n\
+         echo x > x.txt\n\
+         printf '## Goal\\nx\\n' > \"$AUTOBAHN_HANDOFF_PATH\"",
+    );
+    let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    let h = job.handoff.unwrap();
+    assert_eq!(h.body.trim(), "## Goal\nx");
+    assert!(job.warnings.iter().any(|w| w.contains("config: changed")));
+}
+
+/// Two jobs in one repository write and remove `branch.<b>.remote` in the
+/// shared config; neither worker touches config, so neither reports it.
+#[tokio::test]
+async fn overlapping_jobs_do_not_report_each_others_branch_config() {
+    let s = setup().await;
+    let slow = script(
+        &s,
+        "slow.sh",
+        "sleep 3\nprintf '## Goal\\nx\\n' > \"$AUTOBAHN_HANDOFF_PATH\"",
+    );
+    let d = dispatcher(&s, vec![("pi-local", worker(&slow))]);
+    let a = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let b = d.dispatch("WEB-2", "pi-local", &s.repo).await.unwrap();
+    for id in [&a.id, &b.id] {
+        let j = d.wait(id, Duration::from_secs(30)).await.unwrap();
+        assert_eq!(j.state, JobState::Succeeded, "{:?}", j.error);
+        assert!(
+            !j.warnings.iter().any(|w| w.contains("config")),
+            "{:?}",
+            j.warnings
+        );
+    }
+}
+
+/// The job's hooks are a copy of the repository's, so its commits still run
+/// them (and the originals are not touched).
+#[tokio::test]
+async fn the_repositorys_hooks_run_on_the_workers_commits_from_the_copy() {
+    let s = setup().await;
+    let marker = s.tmp.path().join("user-hook-ran");
+    let hook = s.repo.join(".git/hooks/pre-commit");
+    std::fs::write(&hook, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let w = script(
+        &s,
+        "commit.sh",
+        "echo x > x.txt\ngit add x.txt && git commit -q -m x\n\
+         printf '## Goal\\nx\\n' > \"$AUTOBAHN_HANDOFF_PATH\"",
+    );
+    let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    assert!(marker.exists(), "the repository's hook did not run");
 }
 
 /// A handoff file one byte over the limit is not used: the body is the

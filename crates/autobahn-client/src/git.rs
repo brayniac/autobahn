@@ -35,6 +35,8 @@ pub struct Repo {
     strip_billing_env: bool,
     /// Use this index file instead of the repository's (`GIT_INDEX_FILE`).
     index_file: Option<PathBuf>,
+    /// Run git with `core.hooksPath` set to this directory (`-c`).
+    hooks_path: Option<PathBuf>,
 }
 
 /// Where a checkpoint pushes: the remote name, its URL with credentials
@@ -51,9 +53,16 @@ pub struct PushTarget {
 impl Repo {
     /// The repository containing `dir`.
     pub async fn open(dir: &Path) -> Result<Self> {
-        let root = run(dir, &["rev-parse", "--show-toplevel"], false, false, None)
-            .await
-            .with_context(|| format!("{} is not inside a git repository", dir.display()))?;
+        let root = run(
+            dir,
+            &["rev-parse", "--show-toplevel"],
+            false,
+            false,
+            None,
+            None,
+        )
+        .await
+        .with_context(|| format!("{} is not inside a git repository", dir.display()))?;
         let root = PathBuf::from(root);
         let user_ssh = std::env::var_os("GIT_SSH_COMMAND").is_some()
             || std::env::var_os("GIT_SSH").is_some()
@@ -63,6 +72,7 @@ impl Repo {
                 false,
                 false,
                 None,
+                None,
             )
             .await
             .is_ok_and(|v| !v.is_empty());
@@ -71,6 +81,7 @@ impl Repo {
             batch_ssh: !user_ssh,
             strip_billing_env: false,
             index_file: None,
+            hooks_path: None,
         })
     }
 
@@ -78,6 +89,13 @@ impl Repo {
     /// [`crate::config::is_billing_var`]).
     pub fn without_billing_env(mut self) -> Self {
         self.strip_billing_env = true;
+        self
+    }
+
+    /// Run git with `core.hooksPath` set to `dir`, whatever the repository's
+    /// config says.
+    pub fn with_hooks_path(mut self, dir: PathBuf) -> Self {
+        self.hooks_path = Some(dir);
         self
     }
 
@@ -94,6 +112,7 @@ impl Repo {
             self.batch_ssh,
             self.strip_billing_env,
             self.index_file.as_deref(),
+            self.hooks_path.as_deref(),
         )
         .await
     }
@@ -505,8 +524,14 @@ async fn run(
     batch_ssh: bool,
     strip_billing_env: bool,
     index_file: Option<&Path>,
+    hooks_path: Option<&Path>,
 ) -> Result<String> {
     let mut cmd = Command::new("git");
+    if let Some(h) = hooks_path {
+        let mut kv = std::ffi::OsString::from("core.hooksPath=");
+        kv.push(h);
+        cmd.arg("-c").arg(kv);
+    }
     cmd.arg("-C")
         .arg(dir)
         .args(args)

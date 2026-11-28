@@ -31,6 +31,7 @@ use tokio::sync::{Mutex, watch};
 
 use crate::config::{Billing, Config, WorkerConfig};
 use crate::git::{Repo, normalize_url};
+use crate::shared_state::{self, Isolation, Snapshot};
 use crate::tracker::Tracker;
 
 /// Environment variables every worker gets, if set in the client process.
@@ -322,6 +323,7 @@ impl Dispatcher {
             base_commit,
             warnings,
             prompt,
+            shared_before,
         } = match started {
             Ok(x) => x,
             Err(e) => {
@@ -392,8 +394,17 @@ impl Dispatcher {
         let timeout = Duration::from_secs(60 * w.timeout_minutes.unwrap_or(60).clamp(1, 24 * 60));
         let me = Arc::clone(self);
         tokio::spawn(async move {
-            me.supervise(id, child, tracker, agent, timeout, cancel_rx, handoff_path)
-                .await;
+            me.supervise(
+                id,
+                child,
+                tracker,
+                agent,
+                timeout,
+                cancel_rx,
+                handoff_path,
+                shared_before,
+            )
+            .await;
             let _ = done_tx.send(true);
         });
         Ok(job)
@@ -497,6 +508,7 @@ impl Dispatcher {
                  worker's handoff and deletes it before committing"
             );
         }
+        shared_state::register_job_branch(&branch, &remote, &format!("refs/heads/{remote_branch}"));
         repo.git(&["config", &format!("branch.{branch}.remote"), &remote])
             .await?;
         repo.git(&[
@@ -512,6 +524,9 @@ impl Dispatcher {
         std::fs::create_dir_all(&trajectory_dir)?;
         std::fs::write(job_dir.join(PROMPT_FILE), &prompt)?;
         let base_commit = Repo::open(worktree).await?.head().await?;
+        // After the worktree exists and before the worker runs.
+        let isolation = Isolation::create(repo, job_dir).await?;
+        let shared_before = Snapshot::take(repo).await?;
         let (program, args, stdin_prompt) = render_command(w, &prompt, &trajectory_dir);
         if !stdin_prompt && prompt.len() > MAX_ARG_PROMPT {
             bail!(
@@ -531,6 +546,7 @@ impl Dispatcher {
             .current_dir(worktree)
             .env_clear()
             .envs(self.worker_env(w))
+            .envs(isolation.env())
             .env("AUTOBAHN_HANDOFF_PATH", handoff_path)
             .env("AUTOBAHN_JOB_DIR", job_dir)
             // Set after the allowlist so it cannot be dropped. The client
@@ -564,6 +580,7 @@ impl Dispatcher {
             base_commit,
             warnings,
             prompt,
+            shared_before,
         })
     }
 
@@ -577,6 +594,7 @@ impl Dispatcher {
         timeout: Duration,
         mut cancel: tokio::sync::oneshot::Receiver<()>,
         handoff_path: PathBuf,
+        shared_before: Snapshot,
     ) {
         let (prompt, prompt_sources) = {
             let jobs = self.jobs.lock().await;
@@ -674,6 +692,9 @@ impl Dispatcher {
         let worktree_real = worktree.canonicalize().ok();
         let job_dir_real = worktree.parent().and_then(|p| p.canonicalize().ok());
         let job_dir = worktree.parent().map(Path::to_path_buf).unwrap_or_default();
+        // The client's own git in the worktree uses the job's hooks, not
+        // whatever the shared config names.
+        let hooks = job_dir.join(shared_state::HOOKS_DIR);
         // Whether the recorded handoff is the worker's text alone. If the
         // worker wrote none, or the job failed, the body is (or starts with)
         // text this supervisor wrote, which must not be attributed to the
@@ -693,10 +714,31 @@ impl Dispatcher {
             error.as_deref(),
             written_note.as_deref(),
         );
-        let finished = finish(&worktree, &task, &tracker, &agent, body, error.is_none()).await;
+        // After the worker's group is gone. The note goes in the job's
+        // warnings only: the body is recorded as the worker's handoff and
+        // is already within the server's limit.
+        let mut shared_note = None;
+        if let Ok(repo) = Repo::open(&repo_root).await
+            && let Ok(after) = Snapshot::take(&repo).await
+        {
+            let changes = after.changes_since(&shared_before);
+            if !changes.is_empty() {
+                shared_note = Some(shared_state::report(&changes));
+            }
+        }
+        let finished = finish(
+            &worktree,
+            &hooks,
+            &task,
+            &tracker,
+            &agent,
+            body,
+            error.is_none(),
+        )
+        .await;
         // Before the worktree is removed. Against the working tree, so work
         // that could not be committed is included.
-        let diff = worktree_diff(&worktree, &base_commit).await;
+        let diff = worktree_diff(&worktree, &hooks, &base_commit).await;
         let mut cleaned_up = false;
         let (code, handoff) = match finished {
             Ok(x) => {
@@ -821,6 +863,7 @@ impl Dispatcher {
                     .push(format!("the attempt was not recorded on the server: {e:#}")),
             }
             j.warnings.extend(notes);
+            j.warnings.extend(shared_note);
         }
     }
 
@@ -873,6 +916,7 @@ impl Dispatcher {
 /// handoff: to `review` if the worker succeeded, else `ready`.
 async fn finish(
     worktree: &Path,
+    hooks: &Path,
     task: &str,
     tracker: &Tracker,
     agent: &AgentInfo,
@@ -881,7 +925,10 @@ async fn finish(
 ) -> Result<(CodeRef, Option<Handoff>)> {
     // The worker controls this worktree's hooks, so git runs here without
     // billing variables in its environment.
-    let repo = Repo::open(worktree).await?.without_billing_env();
+    let repo = Repo::open(worktree)
+        .await?
+        .without_billing_env()
+        .with_hooks_path(hooks.to_path_buf());
     let branch = repo.branch().await?;
     let target = repo.push_target(&branch).await?;
     // Whatever is left at the handoff path (a directory the client could
@@ -944,8 +991,12 @@ async fn finish(
 
 /// `git diff` from `base` to the worktree's files, capped. External diff
 /// drivers and textconv are off: the worker controls the worktree's config.
-async fn worktree_diff(worktree: &Path, base: &str) -> Option<String> {
-    let repo = Repo::open(worktree).await.ok()?.without_billing_env();
+async fn worktree_diff(worktree: &Path, hooks: &Path, base: &str) -> Option<String> {
+    let repo = Repo::open(worktree)
+        .await
+        .ok()?
+        .without_billing_env()
+        .with_hooks_path(hooks.to_path_buf());
     // Untracked files left behind when finish could not commit would not
     // show otherwise. They are added as intent-to-add to a copy of the
     // index, so a worktree kept for inspection keeps its index as it was.
@@ -1320,6 +1371,8 @@ struct Spawned {
     base_commit: String,
     warnings: Vec<String>,
     prompt: String,
+    /// The repository's shared state before the worker started.
+    shared_before: Snapshot,
 }
 
 /// The default branch of `remote` and its commit, after fetching it. Uses

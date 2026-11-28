@@ -182,6 +182,86 @@ controls the hooks) also run without billing variables. Out of scope: an
 agent's own config files, such as a repository's `.claude/settings.json`,
 can select API billing regardless of the environment.
 
+### Shared repository state
+
+A worker's worktree is a linked worktree. Git resolves some paths there to
+the main repository's git directory, which every worktree shares, so a write
+the worker makes through git can persist after the job and apply to the
+user's own commands in that repository.
+
+Hooks are isolated. Dispatch copies the repository's hooks (the
+`core.hooksPath` directory if set, else `.git/hooks`) into
+`<job dir>/hooks` and sets `core.hooksPath` to it through
+`GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_0`/`GIT_CONFIG_VALUE_0` in the worker's
+environment, and through `-c core.hooksPath=` on the client's own git calls
+in the worktree. Environment config outranks every config file, so the
+worker's `git config core.hooksPath` does not undo it. `git rev-parse
+--git-path hooks` in the worker therefore names the job's directory, and a
+hook written there never reaches the main repository. Hooks that do not
+depend on their own location still run on the worker's commits, from the
+copy. A hook that finds files relative to its own path, such as husky's, does
+not. Dispatch does not use `extensions.worktreeConfig`: enabling it writes to
+the user's shared config, and `git config` without `--worktree` would still
+write the shared file. The worker's git sees `GIT_CONFIG_*` in every
+repository it touches, not only the task's, so the job's hook copy also runs
+in an unrelated repository.
+
+This is not a sandbox. The worker runs as the user. It can write
+`.git/hooks` by path, unset the environment variables in a subprocess, or
+use `git config --file`.
+
+The client records `.git/config` (its `git config --list` entries, without
+the `branch.<name>.remote` and `branch.<name>.merge` entries dispatch wrote
+for the branches it created in this client process, when they still hold
+the values it wrote; any other value, and the same keys for any other
+branch, are compared), every file under the hooks directory,
+`info/attributes`, `info/exclude` and the `refs/replace` listing before the
+worker starts, and compares them after the worker's process group is
+killed. Symlinks under the hooks directory are recorded by target, not
+followed. Past 10,000 entries or 64 MiB the walk stops and `hooks` is
+recorded as `too large to compare`: crossing a limit during the job is
+reported, but a change past the cutoff, when both snapshots are over a
+limit, is not. A difference is added
+to the job's warnings. It is not added to the handoff body, which is recorded
+as the worker's own text. Nothing is restored: the user may have edited the
+same files during the job, so the report can name a change the worker did not
+make. If the client exits during a job, the snapshot is lost and nothing is
+reported.
+
+What a worker can still change in shared state, and dispatch does not
+prevent:
+
+- `.git/config` through `git config` (the default target outside
+  `--worktree`): aliases, `core.fsmonitor`, `core.sshCommand`,
+  `url.<base>.insteadOf`, `diff.*.command`, credential helpers, remotes.
+  Reported. These run on the user's later git commands in that repository.
+  The client's own git calls in the worktree read this config too.
+  This includes `core.hooksPath` and `include.path`: a plain `git config
+  core.hooksPath <dir>` makes the user's later commands in the repository run
+  `<dir>`'s hooks. Reported (config changed), not prevented, and neither
+  `--file` nor unsetting the environment is needed to do it.
+- `.git/hooks` (or the user's `core.hooksPath` directory) written by path.
+  Reported.
+- Files under the hooks directory, including subdirectories such as
+  `hooks/pre-commit.d/`. Reported.
+- `info/attributes` and `info/exclude`. Reported.
+- `info/grafts` (git still honours it), `rr-cache` (creating it enables
+  rerere for the user's merges), `shallow` and `objects/info/alternates`. Not
+  compared.
+- `refs/replace`. Reported. The client reads the pushed tip with
+  `--no-replace-objects`.
+- Other branches' refs, tags, stashes, `packed-refs`, `refs/remotes`, and
+  the object store. Not compared, because the user's own activity changes
+  them during a job. A worker that pushes or force-updates a branch other
+  than its own is visible only on the remote or in `git reflog`.
+- Files outside the repository, such as `~/.gitconfig`: out of scope here,
+  as for any process running as the user. `git config --global
+  core.hooksPath <dir>` by the worker would reach every repository the user
+  owns. Pointing `GIT_CONFIG_GLOBAL` at a copy of the
+  user's global config would stop the worker's `--global` writes reaching
+  other repositories. Dispatch does not do this. Not evaluated: relative
+  `include.path` entries, and edits the user makes during the job.
+
 A worker gets the MCP servers and skills its agent's own configuration
 gives it, and dispatch adds none. A server that needs an environment
 variable outside the allowlist fails to start unless the worker config

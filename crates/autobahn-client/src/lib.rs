@@ -17,6 +17,7 @@ pub mod config;
 pub mod dispatch;
 pub mod git;
 pub mod mcp;
+pub mod shared_state;
 pub mod tracker;
 
 use std::path::{Path, PathBuf};

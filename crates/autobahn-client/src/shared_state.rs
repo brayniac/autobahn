@@ -1,0 +1,472 @@
+//! The part of a repository that every linked worktree shares, and what a
+//! dispatched worker can do to it.
+//!
+//! A worker runs in a linked worktree, so `git rev-parse --git-path hooks`
+//! and `git config` there address the main repository's `.git/hooks` and
+//! `.git/config`. A hook or config key the worker writes outlives the job
+//! and applies to the user's own commands in that repository.
+//!
+//! Two defences, neither a sandbox (the worker runs as the user and can
+//! write any path it can name):
+//!
+//! - [`Isolation`] gives the job a private copy of the hooks and points
+//!   `core.hooksPath` at it for the worker's git and the client's git.
+//!   Hooks the worker installs through git land in the job directory.
+//! - [`Snapshot`] records the shared state before the job and reports, after
+//!   it, what differs. The report goes in the job's warnings. Nothing is restored,
+//!   because the user may have changed the same files during the job.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+
+use crate::git::Repo;
+
+/// Name of the per-job hooks directory inside the job directory.
+pub const HOOKS_DIR: &str = "hooks";
+
+/// Files in the common git directory that are compared, relative to it.
+const WATCHED_FILES: &[&str] = &["info/attributes", "info/exclude"];
+
+/// The private hooks directory of one job.
+#[derive(Debug, Clone)]
+pub struct Isolation {
+    pub hooks: PathBuf,
+}
+
+impl Isolation {
+    /// Create `<job_dir>/hooks` holding a copy of `repo`'s current hooks.
+    /// Executable bits are kept. Anything that is not a regular file is
+    /// skipped.
+    pub async fn create(repo: &Repo, job_dir: &Path) -> Result<Self> {
+        let hooks = absolute(job_dir)?.join(HOOKS_DIR);
+        std::fs::create_dir_all(&hooks)?;
+        let src = hooks_dir(repo).await?;
+        if let Ok(rd) = std::fs::read_dir(&src) {
+            for e in rd.flatten() {
+                let from = e.path();
+                if std::fs::metadata(&from).is_ok_and(|m| m.is_file()) {
+                    std::fs::copy(&from, hooks.join(e.file_name()))
+                        .with_context(|| format!("copying hook {}", from.display()))?;
+                }
+            }
+        }
+        Ok(Self { hooks })
+    }
+
+    /// Environment that makes git read `core.hooksPath` from here. Config
+    /// from the environment outranks every config file, so a worker's
+    /// `git config core.hooksPath` does not undo it.
+    pub fn env(&self) -> [(String, String); 3] {
+        [
+            ("GIT_CONFIG_COUNT".into(), "1".into()),
+            ("GIT_CONFIG_KEY_0".into(), "core.hooksPath".into()),
+            (
+                "GIT_CONFIG_VALUE_0".into(),
+                self.hooks.display().to_string(),
+            ),
+        ]
+    }
+}
+
+fn absolute(p: &Path) -> Result<PathBuf> {
+    std::path::absolute(p).with_context(|| format!("making {} absolute", p.display()))
+}
+
+async fn common_dir(repo: &Repo) -> Result<PathBuf> {
+    let d = repo
+        .git(&["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .await?;
+    Ok(PathBuf::from(d))
+}
+
+/// Where the repository's hooks are: `core.hooksPath` if set, else
+/// `<common dir>/hooks`.
+async fn hooks_dir(repo: &Repo) -> Result<PathBuf> {
+    let p = PathBuf::from(repo.git(&["rev-parse", "--git-path", "hooks"]).await?);
+    Ok(if p.is_absolute() {
+        p
+    } else {
+        repo.root.join(p)
+    })
+}
+
+/// Local branches dispatch has created in this process, with the
+/// `branch.<name>.remote` and `.merge` values it wrote for each. Dispatch
+/// removes them afterwards, so overlapping jobs in one repository would
+/// report each other if those entries were compared. An entry is skipped
+/// only when its value is the one dispatch wrote; any other value, and the
+/// same keys for any other branch, are compared.
+static JOB_BRANCHES: std::sync::Mutex<BTreeMap<String, (String, String)>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+/// Record `branch` as one dispatch creates, with the `remote` and `merge`
+/// values it writes for it. Call it before writing that config.
+pub fn register_job_branch(branch: &str, remote: &str, merge: &str) {
+    if let Ok(mut s) = JOB_BRANCHES.lock() {
+        s.insert(branch.to_string(), (remote.to_string(), merge.to_string()));
+    }
+}
+
+/// Whether a `git config --list -z` entry (`key\nvalue`) is a job branch's
+/// `remote` or `merge` with the value dispatch wrote.
+fn is_job_branch_entry(entry: &[u8]) -> bool {
+    let entry = String::from_utf8_lossy(entry);
+    let (key, value) = entry.split_once('\n').unwrap_or((&entry, ""));
+    let Some(rest) = key.strip_prefix("branch.") else {
+        return false;
+    };
+    let Ok(s) = JOB_BRANCHES.lock() else {
+        return false;
+    };
+    if let Some(name) = rest.strip_suffix(".remote") {
+        return s.get(name).is_some_and(|(remote, _)| remote == value);
+    }
+    if let Some(name) = rest.strip_suffix(".merge") {
+        return s.get(name).is_some_and(|(_, merge)| merge == value);
+    }
+    false
+}
+
+/// The entries of `<common>/config` as `git config --list -z` prints them.
+fn config_entries(common: &Path) -> Option<Vec<Vec<u8>>> {
+    let out = std::process::Command::new("git")
+        .arg("config")
+        .arg("--file")
+        .arg(common.join("config"))
+        .args(["--list", "-z"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(
+        out.stdout
+            .split(|b| *b == 0)
+            .filter(|e| !e.is_empty())
+            .map(<[u8]>::to_vec)
+            .collect(),
+    )
+}
+
+/// Most entries and most bytes read from the hooks directory.
+const MAX_ENTRIES: usize = 10_000;
+const MAX_BYTES: usize = 64 << 20;
+
+#[derive(Default)]
+struct Budget {
+    entries: usize,
+    bytes: usize,
+    exceeded: bool,
+}
+
+/// Record every entry under `dir` as `<prefix>/<relative path>`. A symlink is
+/// recorded by its target and never followed, so links back into the tree
+/// cannot make the walk loop or multiply. Past the caps the walk stops and
+/// `budget.exceeded` is set.
+fn read_tree(dir: &Path, prefix: &str, out: &mut BTreeMap<String, Vec<u8>>, budget: &mut Budget) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in rd.flatten() {
+        if budget.exceeded {
+            return;
+        }
+        budget.entries += 1;
+        if budget.entries > MAX_ENTRIES {
+            budget.exceeded = true;
+            return;
+        }
+        let name = format!("{prefix}/{}", e.file_name().to_string_lossy());
+        let path = e.path();
+        let Ok(md) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if md.is_symlink() {
+            if let Ok(t) = std::fs::read_link(&path) {
+                out.insert(
+                    format!("{name} -> link"),
+                    t.to_string_lossy().into_owned().into_bytes(),
+                );
+            }
+        } else if md.is_dir() {
+            read_tree(&path, &name, out, budget);
+        } else if md.is_file() {
+            budget.bytes = budget.bytes.saturating_add(md.len() as usize);
+            if budget.bytes > MAX_BYTES {
+                budget.exceeded = true;
+                return;
+            }
+            if let Ok(b) = std::fs::read(&path) {
+                out.insert(name, b);
+            }
+        }
+    }
+}
+
+/// The shared state of a repository at one moment.
+#[derive(Debug, Clone, Default)]
+pub struct Snapshot {
+    entries: BTreeMap<String, Vec<u8>>,
+    config: Option<Vec<Vec<u8>>>,
+}
+
+impl Snapshot {
+    /// Read the shared state of the repository `repo` belongs to. Missing
+    /// files are recorded as absent.
+    pub async fn take(repo: &Repo) -> Result<Self> {
+        let common = common_dir(repo).await?;
+        let mut entries = BTreeMap::new();
+        for f in WATCHED_FILES {
+            if let Ok(b) = std::fs::read(common.join(f)) {
+                entries.insert((*f).to_string(), b);
+            }
+        }
+        let config = config_entries(&common);
+        let mut budget = Budget::default();
+        read_tree(&hooks_dir(repo).await?, "hooks", &mut entries, &mut budget);
+        if budget.exceeded {
+            entries.insert("hooks".into(), b"too large to compare".to_vec());
+        }
+        let replace = repo
+            .git(&[
+                "for-each-ref",
+                "--format=%(refname) %(objectname)",
+                "refs/replace",
+            ])
+            .await?;
+        if !replace.is_empty() {
+            entries.insert("refs/replace".into(), replace.into_bytes());
+        }
+        Ok(Self { entries, config })
+    }
+
+    /// The config entries that are compared: all but the job branches'
+    /// `remote` and `merge`.
+    fn config_kept(&self) -> Vec<&[u8]> {
+        self.config
+            .iter()
+            .flatten()
+            .filter(|e| !is_job_branch_entry(e))
+            .map(Vec::as_slice)
+            .collect()
+    }
+
+    /// What differs from `before`, one line per path; empty if nothing.
+    pub fn changes_since(&self, before: &Snapshot) -> Vec<String> {
+        let mut out = Vec::new();
+        let keys: BTreeSet<_> = self.entries.keys().chain(before.entries.keys()).collect();
+        for k in keys {
+            match (before.entries.get(k), self.entries.get(k)) {
+                (None, Some(_)) => out.push(format!("{k}: added")),
+                (Some(_), None) => out.push(format!("{k}: removed")),
+                (Some(a), Some(b)) if a != b => out.push(format!("{k}: changed")),
+                _ => {}
+            }
+        }
+        if self.config_kept() != before.config_kept() {
+            out.push("config: changed".into());
+        }
+        out
+    }
+}
+
+/// The note for a non-empty change list. It goes in the job's warnings, not
+/// the handoff: the handoff body is the worker's text and is recorded as
+/// the model's output.
+pub fn report(changes: &[String]) -> String {
+    format!(
+        "**Shared repository state changed while the worker ran:** {}. These live in the \
+         main repository's git directory and apply to every worktree of it. They changed during \
+         the job; the worker may be the cause or someone else working in that repository. \
+         Check them before trusting hooks or config there.",
+        changes.join("; ")
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let st = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(st.success(), "git {args:?}");
+    }
+
+    async fn repo() -> (tempfile::TempDir, Repo) {
+        let t = tempfile::tempdir().unwrap();
+        git(t.path(), &["init", "-q", "-b", "main"]);
+        git(t.path(), &["config", "user.name", "t"]);
+        git(t.path(), &["config", "user.email", "t@example.com"]);
+        git(t.path(), &["commit", "-q", "--allow-empty", "-m", "i"]);
+        let r = Repo::open(t.path()).await.unwrap();
+        (t, r)
+    }
+
+    #[tokio::test]
+    async fn isolation_copies_the_existing_hooks() {
+        let (t, r) = repo().await;
+        std::fs::write(t.path().join(".git/hooks/pre-commit"), "#!/bin/sh\n").unwrap();
+        let job = tempfile::tempdir().unwrap();
+        let iso = Isolation::create(&r, job.path()).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(iso.hooks.join("pre-commit")).unwrap(),
+            "#!/bin/sh\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_reports_each_watched_kind() {
+        let (t, r) = repo().await;
+        let before = Snapshot::take(&r).await.unwrap();
+        assert!(
+            Snapshot::take(&r)
+                .await
+                .unwrap()
+                .changes_since(&before)
+                .is_empty()
+        );
+        let g = t.path().join(".git");
+        std::fs::write(g.join("hooks/pre-commit"), "x").unwrap();
+        std::fs::create_dir_all(g.join("hooks/pre-commit.d")).unwrap();
+        std::fs::write(g.join("hooks/pre-commit.d/a"), "x").unwrap();
+        std::fs::create_dir_all(g.join("info")).unwrap();
+        std::fs::write(g.join("info/attributes"), "* text\n").unwrap();
+        std::fs::write(g.join("info/exclude"), "x\n").unwrap();
+        git(t.path(), &["config", "alias.zz", "status"]);
+        let head = {
+            let o = std::process::Command::new("git")
+                .arg("-C")
+                .arg(t.path())
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap();
+            String::from_utf8(o.stdout).unwrap().trim().to_string()
+        };
+        git(
+            t.path(),
+            &[
+                "update-ref",
+                "refs/replace/0123456789012345678901234567890123456789",
+                &head,
+            ],
+        );
+        let after = Snapshot::take(&r).await.unwrap();
+        let c = after.changes_since(&before).join("\n");
+        for k in [
+            "hooks/pre-commit: added",
+            "hooks/pre-commit.d/a: added",
+            "info/attributes: added",
+            "info/exclude: changed",
+            "config: changed",
+            "refs/replace: added",
+        ] {
+            assert!(c.contains(k), "{k} not in {c}");
+        }
+    }
+
+    #[tokio::test]
+    async fn branch_remote_and_merge_are_not_a_config_change() {
+        let (t, r) = repo().await;
+        let before = Snapshot::take(&r).await.unwrap();
+        register_job_branch("task/a", "origin", "refs/heads/task/a");
+        git(t.path(), &["config", "branch.task/a.remote", "origin"]);
+        git(
+            t.path(),
+            &["config", "branch.task/a.merge", "refs/heads/task/a"],
+        );
+        assert!(
+            Snapshot::take(&r)
+                .await
+                .unwrap()
+                .changes_since(&before)
+                .is_empty()
+        );
+        // The job branch's remote changed from what dispatch wrote.
+        git(t.path(), &["config", "branch.task/a.remote", "elsewhere"]);
+        assert_eq!(
+            Snapshot::take(&r).await.unwrap().changes_since(&before),
+            vec!["config: changed".to_string()]
+        );
+        git(t.path(), &["config", "branch.task/a.remote", "origin"]);
+        // The job branch pointed somewhere other than what dispatch wrote.
+        git(
+            t.path(),
+            &[
+                "config",
+                "branch.task/a.merge",
+                "refs/heads/task/someone-else",
+            ],
+        );
+        assert_eq!(
+            Snapshot::take(&r).await.unwrap().changes_since(&before),
+            vec!["config: changed".to_string()]
+        );
+        git(
+            t.path(),
+            &["config", "branch.task/a.merge", "refs/heads/task/a"],
+        );
+        git(t.path(), &["config", "branch.task/a.rebase", "true"]);
+        assert!(
+            !Snapshot::take(&r)
+                .await
+                .unwrap()
+                .changes_since(&before)
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn other_branches_remote_is_a_config_change() {
+        let (t, r) = repo().await;
+        let before = Snapshot::take(&r).await.unwrap();
+        git(t.path(), &["config", "branch.main.remote", "/elsewhere"]);
+        let c = Snapshot::take(&r).await.unwrap().changes_since(&before);
+        assert_eq!(c, vec!["config: changed".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn self_links_in_hooks_do_not_blow_up() {
+        let (t, r) = repo().await;
+        let h = t.path().join(".git/hooks");
+        std::os::unix::fs::symlink(".", h.join("a")).unwrap();
+        std::os::unix::fs::symlink(".", h.join("b")).unwrap();
+        let start = std::time::Instant::now();
+        let before = Snapshot::take(&r).await.unwrap();
+        std::os::unix::fs::symlink(".", h.join("c")).unwrap();
+        let c = Snapshot::take(&r).await.unwrap().changes_since(&before);
+        assert!(start.elapsed().as_secs() < 10);
+        assert!(c.iter().any(|l| l.contains("hooks/c")), "{c:?}");
+    }
+
+    #[tokio::test]
+    async fn too_many_bytes_are_reported_not_read() {
+        let (t, r) = repo().await;
+        let hooks = t.path().join(".git/hooks");
+        std::fs::write(hooks.join("big"), vec![b'x'; MAX_BYTES + 1]).unwrap();
+        let s = Snapshot::take(&r).await.unwrap();
+        assert_eq!(
+            s.entries.get("hooks").map(Vec::as_slice),
+            Some(&b"too large to compare"[..])
+        );
+    }
+
+    #[test]
+    fn too_many_entries_are_reported_not_walked() {
+        let d = tempfile::tempdir().unwrap();
+        for i in 0..MAX_ENTRIES + 5 {
+            std::fs::write(d.path().join(i.to_string()), "").unwrap();
+        }
+        let mut out = BTreeMap::new();
+        let mut b = Budget::default();
+        read_tree(d.path(), "hooks", &mut out, &mut b);
+        assert!(b.exceeded);
+        assert!(out.len() <= MAX_ENTRIES);
+    }
+}
