@@ -223,7 +223,7 @@ impl Dispatcher {
                 let refused = w
                     .check(name, self.config.allow_api_billing)
                     .err()
-                    .map(|e| e.to_string());
+                    .map(|e| format!("{e:#}"));
                 WorkerInfo {
                     name: name.clone(),
                     agent: w.agent.clone(),
@@ -525,7 +525,7 @@ impl Dispatcher {
         std::fs::write(job_dir.join(PROMPT_FILE), &prompt)?;
         let base_commit = Repo::open(worktree).await?.head().await?;
         // After the worktree exists and before the worker runs.
-        let isolation = Isolation::create(repo, job_dir).await?;
+        let isolation = Isolation::create(repo, job_dir, w.attribution_line().as_deref()).await?;
         let shared_before = Snapshot::take(repo).await?;
         let (program, args, stdin_prompt) = render_command(w, &prompt, &trajectory_dir);
         if !stdin_prompt && prompt.len() > MAX_ARG_PROMPT {
@@ -726,9 +726,15 @@ impl Dispatcher {
                 shared_note = Some(shared_state::report(&changes));
             }
         }
+        let attribution = self
+            .config
+            .workers
+            .get(&worker)
+            .and_then(|w| w.attribution_line());
         let finished = finish(
             &worktree,
             &hooks,
+            attribution.as_deref(),
             &task,
             &tracker,
             &agent,
@@ -914,9 +920,11 @@ impl Dispatcher {
 
 /// Commit what the worker left, push it, and release the task with the
 /// handoff: to `review` if the worker succeeded, else `ready`.
+#[allow(clippy::too_many_arguments)]
 async fn finish(
     worktree: &Path,
     hooks: &Path,
+    attribution: Option<&str>,
     task: &str,
     tracker: &Tracker,
     agent: &AgentInfo,
@@ -936,13 +944,13 @@ async fn finish(
     // is left out of the commit. A base containing it would make every
     // later dispatch of the task fail, so the commit is checked, and that
     // commit, not HEAD, is what is pushed.
-    repo.commit_all(
-        &branch,
-        &format!("wip({task}): worker output"),
-        true,
-        &[HANDOFF_FILE],
-    )
-    .await?;
+    let mut message = format!("wip({task}): worker output");
+    if let Some(a) = attribution {
+        message.push_str("\n\n");
+        message.push_str(a);
+    }
+    repo.commit_all(&branch, &message, true, &[HANDOFF_FILE])
+        .await?;
     let tip = repo.head().await?;
     if repo
         .git(&[

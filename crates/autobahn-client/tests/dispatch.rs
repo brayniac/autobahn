@@ -134,6 +134,7 @@ fn worker(script: &Path) -> WorkerConfig {
         notes: Some("test worker".into()),
         trajectory_format: None,
         trajectory_stdout: false,
+        attribution: None,
     }
 }
 
@@ -1311,4 +1312,490 @@ async fn a_handoff_file_at_the_limit_is_used_and_cut() {
     );
     assert!(!h.body.contains("was not used"));
     assert!(h.body.len() <= 64 * 1024, "{}", h.body.len());
+}
+
+// ---- attribution trailer ----
+
+const HANDOFF: &str = r#"printf '## Goal\nx\n## Done\ny\n' > "$AUTOBAHN_HANDOFF_PATH""#;
+
+/// Commit messages on the pushed branch above main, newest first,
+/// separated by NUL.
+fn pushed_messages(s: &Setup, branch: &str) -> Vec<String> {
+    git(
+        &s.remote,
+        &[
+            "log",
+            "--format=%B%x00",
+            &format!("main..refs/heads/{branch}"),
+        ],
+    )
+    .split('\0')
+    .map(|m| m.trim().to_string())
+    .filter(|m| !m.is_empty())
+    .collect()
+}
+
+fn with_attribution(
+    s: &Setup,
+    name: &str,
+    body: &str,
+    attr: Option<&str>,
+) -> (Arc<Dispatcher>, WorkerConfig) {
+    let sh = script(s, name, body);
+    let mut w = worker(&sh);
+    w.attribution = attr.map(String::from);
+    (dispatcher(s, vec![("pi-local", w.clone())]), w)
+}
+
+async fn run(d: &Arc<Dispatcher>, s: &Setup) -> autobahn_client::dispatch::Job {
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    d.wait(&job.id, Duration::from_secs(30)).await.unwrap()
+}
+
+#[tokio::test]
+async fn worker_and_client_commits_carry_the_trailer_once() {
+    let s = setup().await;
+    let body = format!(
+        "echo feature > feature.txt\ngit add feature.txt && git commit -q -m 'add feature'\necho n > notes.txt\n{HANDOFF}"
+    );
+    let (d, _) = with_attribution(
+        &s,
+        "a.sh",
+        &body,
+        Some("Co-Authored-By: Qwen (pi, local) <noreply@qwen.ai>"),
+    );
+    let job = run(&d, &s).await;
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    let msgs = pushed_messages(&s, "task/web-1");
+    assert_eq!(msgs.len(), 2, "{msgs:?}");
+    for m in &msgs {
+        assert!(
+            m.ends_with("\n\nCo-Authored-By: Qwen (pi, local) <noreply@qwen.ai>"),
+            "{m:?}"
+        );
+        assert_eq!(m.matches("Co-Authored-By").count(), 1, "{m:?}");
+    }
+    assert!(msgs[0].starts_with("wip(WEB-1)"), "{msgs:?}");
+}
+
+#[tokio::test]
+async fn default_trailer_names_model_and_agent() {
+    let s = setup().await;
+    let body = format!("echo n > notes.txt\n{HANDOFF}");
+    let (d, _) = with_attribution(&s, "a.sh", &body, None);
+    let job = run(&d, &s).await;
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    let msgs = pushed_messages(&s, "task/web-1");
+    assert!(
+        msgs[0].ends_with("\n\nAutobahn-Worker: qwen3-coder (pi)"),
+        "{msgs:?}"
+    );
+}
+
+#[tokio::test]
+async fn repository_prepare_commit_msg_hook_still_runs() {
+    let s = setup().await;
+    let hook = s.repo.join(".git/hooks/prepare-commit-msg");
+    std::fs::write(
+        &hook,
+        "#!/bin/sh\necho 'Reviewed-By: repo hook' >> \"$1\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let body = format!("echo f > f.txt\ngit add f.txt && git commit -q -m 'one'\n{HANDOFF}");
+    let (d, _) = with_attribution(&s, "a.sh", &body, Some("Co-Authored-By: X <x@example.com>"));
+    let job = run(&d, &s).await;
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    let msgs = pushed_messages(&s, "task/web-1");
+    assert_eq!(msgs.len(), 1, "{msgs:?}");
+    assert!(msgs[0].contains("Reviewed-By: repo hook"), "{msgs:?}");
+    assert!(
+        msgs[0].contains("Co-Authored-By: X <x@example.com>"),
+        "{msgs:?}"
+    );
+}
+
+#[tokio::test]
+async fn failing_repository_prepare_commit_msg_hook_fails_the_workers_commit() {
+    let s = setup().await;
+    let hook = s.repo.join(".git/hooks/prepare-commit-msg");
+    std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let body = format!(
+        "echo f > f.txt\ngit add f.txt\ngit commit -q -m one\necho $? > \"{}/status\"\ngit reset -q --hard\ngit clean -fdq\n{HANDOFF}",
+        s.tmp.path().display()
+    );
+    let (d, _) = with_attribution(&s, "a.sh", &body, Some("Co-Authored-By: X <x@example.com>"));
+    let job = run(&d, &s).await;
+    let status = std::fs::read_to_string(s.tmp.path().join("status")).unwrap();
+    assert!(
+        status.trim() != "0",
+        "commit succeeded: {status:?} {:?}",
+        job.error
+    );
+}
+
+#[tokio::test]
+async fn awkward_attribution_lands_verbatim() {
+    let s = setup().await;
+    let attr = r"Co-Authored-By: it's $HOME \n `x` <a@b.c>";
+    let body = format!("echo f > f.txt\ngit add f.txt && git commit -q -m one\n{HANDOFF}");
+    let (d, _) = with_attribution(&s, "a.sh", &body, Some(attr));
+    let job = run(&d, &s).await;
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    let msgs = pushed_messages(&s, "task/web-1");
+    assert!(msgs[0].ends_with(&format!("\n\n{attr}")), "{msgs:?}");
+}
+
+#[tokio::test]
+async fn empty_attribution_adds_nothing_and_writes_no_hook() {
+    let s = setup().await;
+    let body = format!(
+        "ls \"$AUTOBAHN_JOB_DIR/hooks\" > \"$AUTOBAHN_JOB_DIR/hooks.txt\"; cp \"$AUTOBAHN_JOB_DIR/hooks.txt\" \"{}/hooks.txt\"\necho f > f.txt\ngit add f.txt && git commit -q -m one\necho n > notes.txt\n{HANDOFF}",
+        s.tmp.path().display()
+    );
+    let (d, _) = with_attribution(&s, "a.sh", &body, Some(""));
+    let job = run(&d, &s).await;
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    for m in pushed_messages(&s, "task/web-1") {
+        assert!(!m.contains("Co-Authored-By"), "{m:?}");
+    }
+    let listing = std::fs::read_to_string(s.tmp.path().join("hooks.txt")).unwrap();
+    assert!(
+        !listing
+            .lines()
+            .any(|l| l.starts_with("prepare-commit-msg") && !l.ends_with(".sample")),
+        "{listing:?}"
+    );
+}
+
+#[tokio::test]
+async fn client_commit_carries_the_trailer_when_the_worker_deletes_the_hook() {
+    let s = setup().await;
+    let body = format!(
+        "rm -f \"$AUTOBAHN_JOB_DIR/hooks/prepare-commit-msg\"\necho n > notes.txt\n{HANDOFF}"
+    );
+    let (d, _) = with_attribution(&s, "a.sh", &body, Some("Co-Authored-By: X <x@example.com>"));
+    let job = run(&d, &s).await;
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    let msgs = pushed_messages(&s, "task/web-1");
+    assert_eq!(msgs.len(), 1, "{msgs:?}");
+    assert!(
+        msgs[0].ends_with("\n\nCo-Authored-By: X <x@example.com>"),
+        "{msgs:?}"
+    );
+}
+
+fn install_hook(s: &Setup, name: &str, body: &str) {
+    let hook = s.repo.join(".git/hooks").join(name);
+    std::fs::write(&hook, body).unwrap();
+    std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+}
+
+#[tokio::test]
+async fn no_verify_cherry_pick_and_revert_carry_the_trailer_once() {
+    let s = setup().await;
+    let body = format!(
+        "git checkout -q -b side\n\
+         echo s > s.txt && git add s.txt && git commit -q --no-verify -m 'side'\n\
+         git checkout -q -\n\
+         git cherry-pick side >/dev/null\n\
+         git revert --no-edit HEAD >/dev/null\n\
+         {HANDOFF}"
+    );
+    let (d, _) = with_attribution(&s, "a.sh", &body, Some("Co-Authored-By: X <x@example.com>"));
+    let job = run(&d, &s).await;
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    let msgs = pushed_messages(&s, "task/web-1");
+    assert_eq!(msgs.len(), 2, "{msgs:?}");
+    for m in &msgs {
+        assert!(
+            m.ends_with("\n\nCo-Authored-By: X <x@example.com>"),
+            "{m:?}"
+        );
+        assert_eq!(m.matches("Co-Authored-By").count(), 1, "{m:?}");
+    }
+    // The --no-verify commit on `side` is checked directly.
+    let side = git(&s.repo, &["log", "-1", "--format=%B", "side"]);
+    assert_eq!(side.matches("Co-Authored-By").count(), 1, "{side:?}");
+}
+
+#[tokio::test]
+async fn husky_shaped_repository_hook_runs_beside_its_sibling() {
+    let s = setup().await;
+    install_hook(&s, "helper.sh", "echo 'Hook-Ran: sibling'\n");
+    install_hook(
+        &s,
+        "prepare-commit-msg",
+        "#!/bin/sh\nn=$(basename \"$0\")\n. \"$(dirname \"$0\")/helper.sh\" >> \"$1.tmp\"\n\
+         [ \"$n\" = prepare-commit-msg ] && cat \"$1.tmp\" >> \"$1\"\nrm -f \"$1.tmp\"\n",
+    );
+    let body = format!("echo f > f.txt\ngit add f.txt && git commit -q -m one\n{HANDOFF}");
+    let (d, _) = with_attribution(&s, "a.sh", &body, Some("Co-Authored-By: X <x@example.com>"));
+    let job = run(&d, &s).await;
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    let msgs = pushed_messages(&s, "task/web-1");
+    assert!(msgs[0].contains("Hook-Ran: sibling"), "{msgs:?}");
+    assert!(msgs[0].contains("Co-Authored-By: X"), "{msgs:?}");
+}
+
+#[tokio::test]
+async fn repository_commit_msg_hook_runs_under_its_own_name() {
+    let s = setup().await;
+    install_hook(
+        &s,
+        "commit-msg",
+        "#!/bin/sh\necho \"Name: $(basename \"$0\")\" >> \"$1\"\n",
+    );
+    let body = format!("echo f > f.txt\ngit add f.txt && git commit -q -m one\n{HANDOFF}");
+    let (d, _) = with_attribution(&s, "a.sh", &body, Some("Co-Authored-By: X <x@example.com>"));
+    let job = run(&d, &s).await;
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    let msgs = pushed_messages(&s, "task/web-1");
+    assert!(msgs[0].contains("Name: commit-msg"), "{msgs:?}");
+    assert!(msgs[0].contains("Co-Authored-By: X"), "{msgs:?}");
+}
+
+#[tokio::test]
+async fn attribution_off_leaves_the_repositorys_prepare_commit_msg_alone() {
+    let s = setup().await;
+    install_hook(
+        &s,
+        "prepare-commit-msg",
+        "#!/bin/sh\necho 'Repo: ran' >> \"$1\"\n",
+    );
+    let body =
+        format!("echo f > f.txt\ngit add f.txt && git commit -q -m one\necho n > n.txt\n{HANDOFF}");
+    let (d, _) = with_attribution(&s, "a.sh", &body, Some(""));
+    let job = run(&d, &s).await;
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    let msgs = pushed_messages(&s, "task/web-1");
+    assert!(msgs.iter().any(|m| m.contains("Repo: ran")), "{msgs:?}");
+    for m in &msgs {
+        assert!(
+            !m.contains("Co-Authored-By") && !m.contains("Autobahn-Worker"),
+            "{m:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_refused_attribution_says_why() {
+    let s = setup().await;
+    let (d, _) = with_attribution(&s, "a.sh", "true", Some("not a trailer"));
+    let info = d.workers();
+    let r = info[0].refused.clone().unwrap();
+    assert!(r.contains("attribution") && r.contains("trailer"), "{r}");
+}
+
+const ATTR: Option<&str> = Some("Co-Authored-By: X <x@example.com>");
+const TRAILER: &str = "Co-Authored-By: X <x@example.com>";
+
+fn assert_one_trailer(m: &str) {
+    assert!(m.ends_with(&format!("\n\n{TRAILER}")), "{m:?}");
+    assert_eq!(m.matches("Co-Authored-By").count(), 1, "{m:?}");
+}
+
+/// A repository laid out as husky 9 does: `core.hooksPath=.husky/_`, a
+/// small `h` dispatcher that runs `.husky/<name>`, and `_/<name>` stubs.
+fn install_husky(s: &Setup, user_hook: &str) {
+    let husky = s.repo.join(".husky");
+    std::fs::create_dir_all(husky.join("_")).unwrap();
+    let write = |p: std::path::PathBuf, body: &str| {
+        std::fs::write(&p, body).unwrap();
+        std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    };
+    write(
+        husky.join("_/h"),
+        "#!/usr/bin/env sh\nn=$(basename \"$0\")\ns=$(dirname \"$(dirname \"$0\")\")/$n\n\
+         [ ! -f \"$s\" ] && exit 0\nsh -e \"$s\" \"$@\"\n",
+    );
+    write(
+        husky.join("_/prepare-commit-msg"),
+        "#!/usr/bin/env sh\n. \"$(dirname \"$0\")/h\"\n",
+    );
+    write(husky.join("prepare-commit-msg"), user_hook);
+    git(&s.repo, &["config", "core.hooksPath", ".husky/_"]);
+}
+
+#[tokio::test]
+async fn husky_v9_layout_finishes_with_marker_and_trailer_once() {
+    let s = setup().await;
+    install_husky(&s, "echo 'Husky-Ran: yes' >> \"$1\"\n");
+    let body = format!("echo f > f.txt\ngit add f.txt && git commit -q -m one\n{HANDOFF}");
+    let (d, _) = with_attribution(&s, "a.sh", &body, ATTR);
+    let job = run(&d, &s).await;
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    let msgs = pushed_messages(&s, "task/web-1");
+    assert_eq!(msgs.len(), 1, "{msgs:?}");
+    assert_eq!(msgs[0].matches("Husky-Ran: yes").count(), 1, "{msgs:?}");
+    assert_one_trailer(&msgs[0]);
+}
+
+/// A repository hook that calls back into the job's hook, as a layout the
+/// client does not anticipate might. It bounds its own depth so a missing
+/// guard shows up as repeated markers rather than a hang.
+#[tokio::test]
+async fn a_hook_that_calls_back_into_the_wrapper_stops_after_one_level() {
+    let s = setup().await;
+    install_hook(
+        &s,
+        "prepare-commit-msg",
+        "#!/bin/sh\nD=${D:-0}\n[ \"$D\" -ge 5 ] && exit 0\nD=$((D+1)); export D\n\
+         echo 'Marker: x' >> \"$1\"\n\"$GIT_CONFIG_VALUE_0/prepare-commit-msg\" \"$@\"\n",
+    );
+    let body = format!("echo f > f.txt\ngit add f.txt && git commit -q -m one\n{HANDOFF}");
+    let (d, _) = with_attribution(&s, "a.sh", &body, ATTR);
+    let job = run(&d, &s).await;
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    let msgs = pushed_messages(&s, "task/web-1");
+    assert_eq!(msgs[0].matches("Marker: x").count(), 1, "{msgs:?}");
+    assert_one_trailer(&msgs[0]);
+}
+
+#[tokio::test]
+async fn an_empty_message_still_aborts_the_commit() {
+    let s = setup().await;
+    let body = format!(
+        "if git commit -q --allow-empty -m '' 2>/dev/null; then echo committed > committed.txt; fi\n\
+         {HANDOFF}"
+    );
+    let (d, _) = with_attribution(&s, "a.sh", &body, ATTR);
+    let job = run(&d, &s).await;
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    // The worker's empty-message commit failed, so nothing was committed.
+    assert!(pushed_messages(&s, "task/web-1").is_empty());
+    assert!(!job_file_committed(&s));
+}
+
+#[tokio::test]
+async fn editor_and_hash_subject_commits_carry_the_trailer() {
+    let s = setup().await;
+    // Git runs prepare-commit-msg before the editor, so the hook sees only
+    // the comment template. The editor writes the subject above the
+    // template, as a person editing it would.
+    let editor = script(
+        &s,
+        "ed.sh",
+        "{ printf 'edited msg\\n\\n'; cat \"$1\"; } > \"$1.new\" && mv \"$1.new\" \"$1\"\n",
+    );
+    let body = format!(
+        "echo a > a.txt && git add a.txt && GIT_EDITOR='sh {}' git commit -q\n\
+         echo b > b.txt && git add b.txt && git commit -q -m '#123 fix bug'\n\
+         {HANDOFF}",
+        editor.display()
+    );
+    let (d, _) = with_attribution(&s, "a.sh", &body, ATTR);
+    let job = run(&d, &s).await;
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    let msgs = pushed_messages(&s, "task/web-1");
+    assert_eq!(msgs.len(), 2, "{msgs:?}");
+    for m in &msgs {
+        assert_one_trailer(m);
+    }
+    assert!(msgs.iter().any(|m| m.starts_with("edited msg")), "{msgs:?}");
+    assert!(
+        msgs.iter().any(|m| m.starts_with("#123 fix bug")),
+        "{msgs:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_trailer_after_ours_does_not_duplicate_it_on_amend() {
+    let s = setup().await;
+    // The repository's hook runs before ours on every commit, so after the
+    // amend our trailer is no longer the last one. Git's default
+    // (`addIfDifferentNeighbor`) would add a second copy.
+    install_hook(
+        &s,
+        "prepare-commit-msg",
+        "#!/bin/sh\ngit interpret-trailers --in-place --trailer 'Reviewed-By: r' \"$1\"\n",
+    );
+    let body = format!(
+        "echo a > a.txt && git add a.txt && git commit -q -m one\n\
+         git commit -q --amend --no-edit\n\
+         {HANDOFF}"
+    );
+    let (d, _) = with_attribution(&s, "a.sh", &body, ATTR);
+    let job = run(&d, &s).await;
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    let msgs = pushed_messages(&s, "task/web-1");
+    assert_eq!(msgs.len(), 1, "{msgs:?}");
+    assert_eq!(msgs[0].matches(TRAILER).count(), 1, "{msgs:?}");
+}
+
+fn job_file_committed(s: &Setup) -> bool {
+    git(&s.remote, &["log", "--format=%H", "refs/heads/task/web-1"])
+        .lines()
+        .count()
+        > git(&s.remote, &["log", "--format=%H", "main"])
+            .lines()
+            .count()
+}
+
+#[tokio::test]
+async fn cherry_pick_of_a_commit_without_the_trailer_gains_it() {
+    let s = setup().await;
+    git(&s.repo, &["checkout", "-q", "-b", "other"]);
+    std::fs::write(s.repo.join("o.txt"), "o").unwrap();
+    git(&s.repo, &["add", "o.txt"]);
+    git(&s.repo, &["commit", "-q", "-m", "other work"]);
+    git(&s.repo, &["checkout", "-q", "main"]);
+    let body = format!("git cherry-pick other >/dev/null\n{HANDOFF}");
+    let (d, _) = with_attribution(&s, "a.sh", &body, ATTR);
+    let job = run(&d, &s).await;
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    let msgs = pushed_messages(&s, "task/web-1");
+    assert_eq!(msgs.len(), 1, "{msgs:?}");
+    assert!(msgs[0].starts_with("other work"), "{msgs:?}");
+    assert_one_trailer(&msgs[0]);
+}
+
+#[tokio::test]
+async fn amend_and_no_ff_merge_carry_the_trailer_once() {
+    let s = setup().await;
+    let body = format!(
+        "echo a > a.txt && git add a.txt && git commit -q -m first\n\
+         git commit -q --amend -m 'first, amended'\n\
+         git checkout -q -b side\n\
+         echo s > s.txt && git add s.txt\n\
+         git -c core.hooksPath=/dev/null commit -q -m 'side work'\n\
+         git checkout -q -\n\
+         git merge -q --no-ff -m 'merge side' side\n\
+         {HANDOFF}"
+    );
+    let (d, _) = with_attribution(&s, "a.sh", &body, ATTR);
+    let job = run(&d, &s).await;
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    let msgs = pushed_messages(&s, "task/web-1");
+    let merge = msgs.iter().find(|m| m.starts_with("merge side")).unwrap();
+    let amended = msgs
+        .iter()
+        .find(|m| m.starts_with("first, amended"))
+        .unwrap();
+    assert_one_trailer(merge);
+    assert_one_trailer(amended);
+}
+
+#[tokio::test]
+async fn rebase_adds_the_trailer_to_each_rebased_commit() {
+    let s = setup().await;
+    let body = format!(
+        "git checkout -q -b topic\n\
+         for n in 1 2; do echo $n > t$n.txt && git add t$n.txt\n\
+         git -c core.hooksPath=/dev/null commit -q -m \"topic $n\"; done\n\
+         git checkout -q task/web-1\n\
+         echo u > u.txt && git add u.txt && git commit -q -m upstream\n\
+         git rebase -q task/web-1 topic >/dev/null 2>&1\n\
+         git checkout -q task/web-1 && git merge -q --ff-only topic\n\
+         {HANDOFF}"
+    );
+    let (d, _) = with_attribution(&s, "a.sh", &body, ATTR);
+    let job = run(&d, &s).await;
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    let msgs = pushed_messages(&s, "task/web-1");
+    assert_eq!(msgs.len(), 3, "{msgs:?}");
+    for m in &msgs {
+        assert_one_trailer(m);
+    }
 }

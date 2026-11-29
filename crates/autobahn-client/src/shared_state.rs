@@ -26,6 +26,9 @@ use crate::git::Repo;
 /// Name of the per-job hooks directory inside the job directory.
 pub const HOOKS_DIR: &str = "hooks";
 
+/// The hook that adds the attribution trailer.
+const ATTRIBUTION_HOOK: &str = "prepare-commit-msg";
+
 /// Files in the common git directory that are compared, relative to it.
 const WATCHED_FILES: &[&str] = &["info/attributes", "info/exclude"];
 
@@ -39,18 +42,28 @@ impl Isolation {
     /// Create `<job_dir>/hooks` holding a copy of `repo`'s current hooks.
     /// Executable bits are kept. Anything that is not a regular file is
     /// skipped.
-    pub async fn create(repo: &Repo, job_dir: &Path) -> Result<Self> {
+    ///
+    /// With `attribution`, also writes a `prepare-commit-msg` hook that adds
+    /// it as a trailer. Git runs that hook for `git commit` (including
+    /// `--no-verify` and `--amend`), merges, cherry-picks, reverts and
+    /// `git rebase` other than `--apply`; `commit-msg` is skipped by several
+    /// of these. `git am`, `git rebase --apply` and `git commit-tree` run
+    /// neither. The hook first runs
+    /// the repository's own `prepare-commit-msg` from its original path
+    /// (hook managers such as husky locate their files from `$0`), and if that
+    /// fails, so does ours and no trailer is added. A message that is empty
+    /// or only whitespace is left as it is, so `git commit -m ''` still
+    /// aborts. Comment lines count as content: git runs the hook before the
+    /// editor opens, when the message is only the comment template.
+    /// A re-entry guard stops any hook that calls back into this one after one
+    /// level. The repository's other hooks stay in the top-level copy.
+    pub async fn create(repo: &Repo, job_dir: &Path, attribution: Option<&str>) -> Result<Self> {
         let hooks = absolute(job_dir)?.join(HOOKS_DIR);
         std::fs::create_dir_all(&hooks)?;
         let src = hooks_dir(repo).await?;
-        if let Ok(rd) = std::fs::read_dir(&src) {
-            for e in rd.flatten() {
-                let from = e.path();
-                if std::fs::metadata(&from).is_ok_and(|m| m.is_file()) {
-                    std::fs::copy(&from, hooks.join(e.file_name()))
-                        .with_context(|| format!("copying hook {}", from.display()))?;
-                }
-            }
+        copy_hooks(&src, &hooks)?;
+        if let Some(line) = attribution {
+            write_attribution_hook(&hooks, &src, line)?;
         }
         Ok(Self { hooks })
     }
@@ -68,6 +81,50 @@ impl Isolation {
             ),
         ]
     }
+}
+
+/// Single-quote `s` for sh.
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Copy the regular files of `src` into `dst`, keeping executable bits.
+fn copy_hooks(src: &Path, dst: &Path) -> Result<()> {
+    if let Ok(rd) = std::fs::read_dir(src) {
+        for e in rd.flatten() {
+            let from = e.path();
+            if std::fs::metadata(&from).is_ok_and(|m| m.is_file()) {
+                std::fs::copy(&from, dst.join(e.file_name()))
+                    .with_context(|| format!("copying hook {}", from.display()))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_attribution_hook(hooks: &Path, repo_hooks: &Path, line: &str) -> Result<()> {
+    let hook = hooks.join(ATTRIBUTION_HOOK);
+    let orig = repo_hooks.join(ATTRIBUTION_HOOK);
+    let script = format!(
+        "#!/bin/sh\n\
+         [ -n \"$AUTOBAHN_ATTRIBUTION_HOOK\" ] && exit 0\n\
+         AUTOBAHN_ATTRIBUTION_HOOK=1; export AUTOBAHN_ATTRIBUTION_HOOK\n\
+         r={}\n\
+         if [ -x \"$r\" ]; then\n\
+         \x20 \"$r\" \"$@\" || exit $?\n\
+         fi\n\
+         [ -z \"$(git stripspace < \"$1\")\" ] && exit 0\n\
+         exec git interpret-trailers --in-place --if-exists addIfDifferent --trailer {} \"$1\"\n",
+        sh_quote(&orig.display().to_string()),
+        sh_quote(line)
+    );
+    std::fs::write(&hook, script)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(())
 }
 
 fn absolute(p: &Path) -> Result<PathBuf> {
@@ -314,7 +371,7 @@ mod tests {
         let (t, r) = repo().await;
         std::fs::write(t.path().join(".git/hooks/pre-commit"), "#!/bin/sh\n").unwrap();
         let job = tempfile::tempdir().unwrap();
-        let iso = Isolation::create(&r, job.path()).await.unwrap();
+        let iso = Isolation::create(&r, job.path(), None).await.unwrap();
         assert_eq!(
             std::fs::read_to_string(iso.hooks.join("pre-commit")).unwrap(),
             "#!/bin/sh\n"

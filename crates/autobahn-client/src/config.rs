@@ -134,6 +134,14 @@ pub struct WorkerConfig {
     /// Requires `trajectory_format`.
     #[serde(default)]
     pub trajectory_stdout: bool,
+    /// The trailer line added to the job's commits, e.g.
+    /// `Co-Authored-By: Qwen3.8-27B (pi, local) <noreply@qwen.ai>`. Unset:
+    /// `Autobahn-Worker: <model> (<agent>)`, or `Autobahn-Worker: <agent>`
+    /// without a model. `""` turns it off. Added by a git hook to commits
+    /// made with `git commit` (including `--no-verify` and `--amend`),
+    /// merges, cherry-picks, reverts and `git rebase` (not `--apply`), and
+    /// by the client to its own commit.
+    pub attribution: Option<String>,
 }
 
 impl Config {
@@ -185,6 +193,35 @@ impl Config {
     }
 }
 
+/// Reject a value `git interpret-trailers --parse` does not read back as
+/// exactly this one trailer.
+fn check_trailer(line: &str) -> Result<()> {
+    use std::io::Write;
+    if line.contains(['\n', '\r']) {
+        bail!("{line:?} must be a single line");
+    }
+    let mut child = std::process::Command::new("git")
+        .args(["interpret-trailers", "--parse"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .context("running git interpret-trailers")?;
+    // A blank line first, so the line is read as a trailer block rather
+    // than as the message subject.
+    child
+        .stdin
+        .take()
+        .context("no stdin")?
+        .write_all(format!("subject\n\n{line}\n").as_bytes())?;
+    let out = child.wait_with_output()?;
+    let parsed = String::from_utf8_lossy(&out.stdout);
+    if !out.status.success() || parsed.trim_end() != line.trim_end() {
+        bail!("{line:?} is not a single `Key: value` trailer");
+    }
+    Ok(())
+}
+
 impl WorkerConfig {
     /// The billing and safety policy for running this worker headless.
     pub fn check(&self, name: &str, allow_api_billing: bool) -> Result<()> {
@@ -217,7 +254,28 @@ impl WorkerConfig {
         if self.command.iter().any(|a| a.contains("{model}")) && self.model.is_none() {
             bail!("worker {name} uses {{model}} but sets no model");
         }
+        if let Some(a) = &self.attribution
+            && !a.is_empty()
+        {
+            check_trailer(a).with_context(|| format!("worker {name}: attribution"))?;
+        }
         Ok(())
+    }
+
+    /// The trailer line for this worker's commits, or `None` when it is
+    /// turned off with `attribution = ""`.
+    pub fn attribution_line(&self) -> Option<String> {
+        match &self.attribution {
+            Some(a) if a.is_empty() => None,
+            Some(a) => Some(a.clone()),
+            None => {
+                let who = match &self.model {
+                    Some(m) => format!("{m} ({})", self.agent),
+                    None => self.agent.clone(),
+                };
+                Some(format!("Autobahn-Worker: {who}"))
+            }
+        }
     }
 
     /// The worker's autobahn token.
@@ -254,6 +312,30 @@ mod tests {
             notes: None,
             trajectory_format: None,
             trajectory_stdout: false,
+            attribution: None,
+        }
+    }
+
+    #[test]
+    fn attribution_default_off_and_validation() {
+        let mut w = worker();
+        assert_eq!(
+            w.attribution_line().unwrap(),
+            "Autobahn-Worker: claude-code"
+        );
+        w.model = Some("m".into());
+        assert_eq!(
+            w.attribution_line().unwrap(),
+            "Autobahn-Worker: m (claude-code)"
+        );
+        w.attribution = Some(String::new());
+        assert_eq!(w.attribution_line(), None);
+        assert!(w.check("w", false).is_ok());
+        w.attribution = Some("Co-Authored-By: A <a@b.c>".into());
+        assert!(w.check("w", false).is_ok());
+        for bad in ["no trailer here", "A: b\nC: d", ": x"] {
+            w.attribution = Some(bad.into());
+            assert!(w.check("w", false).is_err(), "{bad:?}");
         }
     }
 

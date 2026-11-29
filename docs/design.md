@@ -206,6 +206,66 @@ write the shared file. The worker's git sees `GIT_CONFIG_*` in every
 repository it touches, not only the task's, so the job's hook copy also runs
 in an unrelated repository.
 
+Attribution. Each worker has an optional `attribution` key, the full trailer
+line added to the job's commits, for example
+`attribution = "Co-Authored-By: Qwen3.8-27B (pi, local) <noreply@qwen.ai>"`.
+Unset, it defaults to `Autobahn-Worker: <model> (<agent>)`
+(`Autobahn-Worker: <agent>` when `model` is unset). `attribution = ""` turns
+it off. A value that `git interpret-trailers --parse`
+does not read back as one trailer is rejected when the worker is checked, and
+`list_workers` shows the reason in `refused`.
+
+`Isolation::create` writes a `prepare-commit-msg` hook into the job's hooks
+directory that runs
+`git interpret-trailers --in-place --if-exists addIfDifferent --trailer <line>`
+on the message; the line is single-quoted into the script. Git runs
+`prepare-commit-msg` for commits made with `git commit` (including
+`--no-verify` and `--amend`), merges, cherry-picks, reverts and `git rebase`
+(not `--apply`); `commit-msg` is skipped by several of these. Tests cover
+`git commit` (with `--no-verify`, `--amend`, an editor and an empty message),
+`git merge --no-ff`, cherry-pick, revert and `git rebase` (not `--apply`).
+
+The wrapper does the following, in order:
+
+1. If `AUTOBAHN_ATTRIBUTION_HOOK` is set, exit 0. The wrapper sets and
+   exports it before running anything else, so a repository hook that calls
+   back into the wrapper stops after one level. A `git commit` that the
+   repository's hook runs in another repository or a submodule inherits the
+   variable; the wrapper exits at once, so that commit gets no trailer and no
+   `prepare-commit-msg` runs for it.
+2. If the repository has a `prepare-commit-msg` hook, run it from its original
+   path with the same arguments. Hook managers such as husky find their files
+   from `$0`, so the hook must not run from a copy. If it exits non-zero, the
+   wrapper exits with that status and adds nothing.
+3. If the message is empty after `git stripspace` (whitespace removed,
+   comment lines kept), exit 0, so `git commit -m ''` still aborts. Comment
+   lines are kept because git runs the hook before the editor opens, when the
+   message is only its comment template. The trailer is in the message the
+   editor opens. An editor session that adds nothing, or a message that is
+   only comment lines under strip cleanup (for example `-e -m '#123 fix'`),
+   commits a message that is only the trailer instead of aborting. Git reads
+   that line as the subject, so `%(trailers)` and
+   `git interpret-trailers --parse` do not report it. An editor
+   that replaces the whole file removes the trailer.
+4. Add the trailer.
+
+The repository's `commit-msg` hook is not touched; it runs from the top-level
+copy. Both the worker's git and the client's commit run with this hooks
+directory. The client's `wip(<task>): worker output` commit also carries the
+line in its message, so it always has it, even if the worker deleted the hook;
+`addIfDifferent` keeps it to one copy. With attribution off no hook is written
+and the repository's hooks run unchanged.
+
+Commits made without running `prepare-commit-msg` have no trailer: `git am`,
+`git rebase --apply`, `git commit-tree` and library commits. Nor do commits
+whose message is empty or only whitespace and that git still makes
+(`--allow-empty-message -m ''`, `--cleanup=verbatim -m '   '`). `git rebase -i`
+with a squash keeps the trailer of each squashed commit. With `-m` or `-F`
+and no editor, git keeps lines starting with `#`, so a message ending in such
+lines (or a merge committed with `--no-edit` after a conflict, which keeps the
+`# Conflicts:` block) has the trailer above them. The interactive
+`checkpoint` commit is not covered.
+
 This is not a sandbox. The worker runs as the user. It can write
 `.git/hooks` by path, unset the environment variables in a subprocess, or
 use `git config --file`.
