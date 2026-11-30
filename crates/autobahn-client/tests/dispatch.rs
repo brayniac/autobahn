@@ -1688,6 +1688,52 @@ async fn husky_v9_layout_finishes_with_marker_and_trailer_once() {
     assert_one_trailer(&msgs[0]);
 }
 
+/// husky 9.1.7's layout: the user's `pre-commit` runs for the worker's commit
+/// even though the job's hooks directory is not under `.husky`.
+#[tokio::test]
+async fn husky_v9_user_pre_commit_runs_for_the_workers_commit() {
+    let s = setup().await;
+    install_husky(&s, "true\n");
+    let husky = s.repo.join(".husky");
+    let mark = s.repo.parent().unwrap().join("pre-commit-ran");
+    let write = |p: std::path::PathBuf, body: &str| {
+        std::fs::write(&p, body).unwrap();
+        std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    };
+    write(
+        husky.join("_/pre-commit"),
+        "#!/usr/bin/env sh\n. \"$(dirname \"$0\")/h\"\n",
+    );
+    write(
+        husky.join("pre-commit"),
+        &format!("echo ran >> '{}'\n", mark.display()),
+    );
+    let body = format!("echo f > f.txt\ngit add f.txt && git commit -q -m one\n{HANDOFF}");
+    let (d, _) = with_attribution(&s, "a.sh", &body, None);
+    let job = run(&d, &s).await;
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    assert_eq!(std::fs::read_to_string(&mark).unwrap(), "ran\n");
+    let _ = std::fs::remove_file(&mark);
+}
+
+/// A repository hook removed during the job is skipped, as git skips a
+/// missing hook, instead of failing the worker's commit.
+#[tokio::test]
+async fn a_hook_removed_during_the_job_is_skipped() {
+    let s = setup().await;
+    install_hook(&s, "pre-commit", "#!/bin/sh\nexit 0\n");
+    let orig = s.repo.join(".git/hooks/pre-commit");
+    let body = format!(
+        "rm '{}'\necho f > f.txt\ngit add f.txt && git commit -q -m one\n{HANDOFF}",
+        orig.display()
+    );
+    let (d, _) = with_attribution(&s, "a.sh", &body, None);
+    let job = run(&d, &s).await;
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    let msgs = pushed_messages(&s, "task/web-1");
+    assert!(msgs.iter().any(|m| m.starts_with("one")), "{msgs:?}");
+}
+
 /// A repository hook that calls back into the job's hook, as a layout the
 /// client does not anticipate might. It bounds its own depth so a missing
 /// guard shows up as repeated markers rather than a hang.

@@ -205,10 +205,13 @@ the main repository's git directory, which every worktree shares, so a write
 the worker makes through git can persist after the job and apply to the
 user's own commands in that repository.
 
-Hooks are isolated. Dispatch copies the repository's hooks (the
-`core.hooksPath` directory if set, else `.git/hooks`) into
-`<job dir>/hooks` and writes `<job dir>/hooks.gitconfig`, a config file that
-sets `core.hooksPath` to that copy. The worker's environment includes that
+Hooks are isolated. Dispatch writes `<job dir>/hooks`: for each executable
+hook in the repository's hooks directory (the `core.hooksPath` directory if
+set, else `.git/hooks`), a `/bin/sh` wrapper that runs the original by
+absolute path with the same arguments and stdin, and exits 0 if the original
+is gone or not executable. Other regular files are copied. It also writes
+`<job dir>/hooks.gitconfig`, a config file that sets `core.hooksPath` to that
+directory. The worker's environment includes that
 file through config entries:
 `GIT_CONFIG_COUNT=2`, with `GIT_CONFIG_KEY_0=includeIf.gitdir:<common>.path`
 and `GIT_CONFIG_KEY_1=includeIf.gitdir:<common>/.path` (the matching
@@ -217,15 +220,20 @@ repository's common git directory. The client's own git calls in the worktree
 use `-c core.hooksPath=`. Environment config outranks every config file, so
 the worker's `git config core.hooksPath` does not undo it. `git rev-parse
 --git-path hooks` in the worker therefore names the job's directory, and a
-hook written there never reaches the main repository. Hooks that do not
-depend on their own location still run on the worker's commits, from the
-copy. A hook that finds files relative to its own path, such as husky's, does
-not.
+hook written there never reaches the main repository. The repository's
+hooks run from their original paths, so hooks that locate files from `$0`,
+such as husky's, run. A relative `core.hooksPath` resolves against the
+working tree of the repository passed to dispatch, so that checkout's hook
+files run (for husky, `<repo>/.husky/<hook>`), not the job worktree's. If
+the worker left uncommitted changes, the client's `wip` commit runs the
+repository's commit hooks, and its push runs `pre-push`. If either hook
+fails, the job fails, nothing is pushed, and the task returns to `ready`
+with a handoff that has no commit and names the kept worktree.
 
 The `gitdir:` condition limits the setting to git whose git directory is
 `<common>` or below it: the main worktree, linked worktrees, and submodules
-whose git directory is under `<common>/modules`, which run the job's copy of
-the superproject's hooks rather than their own. A repository outside
+whose git directory is under `<common>/modules`, which run the job's wrappers
+for the superproject's hooks rather than their own. A repository outside
 `<common>`, including one the worker creates (a test that runs `git init` in
 a temporary directory), matches neither entry and runs its own hooks.
 Dispatch does not use `extensions.worktreeConfig`: enabling it writes to the
@@ -276,8 +284,8 @@ The wrapper does the following, in order:
    that replaces the whole file removes the trailer.
 4. Add the trailer.
 
-The repository's `commit-msg` hook is not touched; it runs from the top-level
-copy. Both the worker's git and the client's commit run with this hooks
+The repository's `commit-msg` hook is not touched; it runs through its
+wrapper. Both the worker's git and the client's commit run with this hooks
 directory. The client's `wip(<task>): worker output` commit also carries the
 line in its message, so it always has it, even if the worker deleted the hook;
 `addIfDifferent` keeps it to one copy. With attribution off no hook is written

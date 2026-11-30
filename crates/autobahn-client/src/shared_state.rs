@@ -9,7 +9,8 @@
 //! Two defences, neither a sandbox (the worker runs as the user and can
 //! write any path it can name):
 //!
-//! - [`Isolation`] gives the job a private copy of the hooks and points
+//! - [`Isolation`] gives the job a private hooks directory of wrappers that
+//!   run the repository's hooks from their original paths, and points
 //!   `core.hooksPath` at it for the worker's git and the client's git, in this
 //!   repository and its worktrees only.
 //!   Hooks the worker installs through git land in the job directory.
@@ -49,9 +50,9 @@ pub struct Isolation {
 }
 
 impl Isolation {
-    /// Create `<job_dir>/hooks` holding a copy of `repo`'s current hooks.
-    /// Executable bits are kept. Anything that is not a regular file is
-    /// skipped.
+    /// Create `<job_dir>/hooks` holding, for each executable hook in `repo`'s
+    /// hooks directory, a wrapper that runs the original from its own path.
+    /// Other regular files are copied; anything else is skipped.
     ///
     /// With `attribution`, also writes a `prepare-commit-msg` hook that adds
     /// it as a trailer. Git runs that hook for `git commit` (including
@@ -66,7 +67,7 @@ impl Isolation {
     /// aborts. Comment lines count as content: git runs the hook before the
     /// editor opens, when the message is only the comment template.
     /// A re-entry guard stops any hook that calls back into this one after one
-    /// level. The repository's other hooks stay in the top-level copy.
+    /// level. The repository's other hooks run through the wrappers.
     pub async fn create(repo: &Repo, job_dir: &Path, attribution: Option<&str>) -> Result<Self> {
         let hooks = absolute(job_dir)?.join(HOOKS_DIR);
         std::fs::create_dir_all(&hooks)?;
@@ -109,8 +110,8 @@ impl Isolation {
     /// Environment that makes git read `core.hooksPath` from here, but only
     /// for git whose git directory is the repository's common directory or
     /// below it: the main worktree, linked worktrees, and submodules whose
-    /// git directory is under `<common>/modules`, which run the job's copy of
-    /// the superproject's hooks rather than their own.
+    /// git directory is under `<common>/modules`, which run the job's wrappers
+    /// for the superproject's hooks rather than their own.
     ///
     /// Two `includeIf "gitdir:"` entries in the environment config include
     /// [`HOOKS_CONFIG`]. Config from the environment outranks every config
@@ -154,16 +155,62 @@ fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-/// Copy the regular files of `src` into `dst`, keeping executable bits.
+/// Populate `dst` from the regular files of `src`. An executable hook becomes
+/// a wrapper that `exec`s the original by absolute path, so the hook sees its
+/// original `$0` and finds siblings the way git would run it for the user
+/// (husky 9's `_/h` runs `$(dirname "$(dirname "$0")")/<hook>`). The wrapper
+/// exits 0 when the original is gone or no longer executable, as git skips
+/// such a hook. Other files are copied; git does not run them as hooks. A
+/// hook the worker writes into `dst` stays there.
 fn copy_hooks(src: &Path, dst: &Path) -> Result<()> {
     if let Ok(rd) = std::fs::read_dir(src) {
         for e in rd.flatten() {
             let from = e.path();
-            if std::fs::metadata(&from).is_ok_and(|m| m.is_file()) {
-                std::fs::copy(&from, dst.join(e.file_name()))
+            let Ok(meta) = std::fs::metadata(&from) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let to = dst.join(e.file_name());
+            if is_executable(&meta) {
+                let from = std::path::absolute(&from)
+                    .with_context(|| format!("making {} absolute", from.display()))?;
+                write_executable(
+                    &to,
+                    &format!(
+                        "#!/bin/sh\np={}\n[ -x \"$p\" ] || exit 0\nexec \"$p\" \"$@\"\n",
+                        sh_quote(&from.display().to_string())
+                    ),
+                )?;
+            } else {
+                std::fs::copy(&from, &to)
                     .with_context(|| format!("copying hook {}", from.display()))?;
             }
         }
+    }
+    Ok(())
+}
+
+fn is_executable(m: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        m.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = m;
+        true
+    }
+}
+
+fn write_executable(path: &Path, body: &str) -> Result<()> {
+    std::fs::write(path, body)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
     }
     Ok(())
 }
@@ -184,13 +231,7 @@ fn write_attribution_hook(hooks: &Path, repo_hooks: &Path, line: &str) -> Result
         sh_quote(&orig.display().to_string()),
         sh_quote(line)
     );
-    std::fs::write(&hook, script)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))?;
-    }
-    Ok(())
+    write_executable(&hook, &script)
 }
 
 fn absolute(p: &Path) -> Result<PathBuf> {
@@ -442,6 +483,28 @@ mod tests {
             std::fs::read_to_string(iso.hooks.join("pre-commit")).unwrap(),
             "#!/bin/sh\n"
         );
+    }
+
+    #[tokio::test]
+    async fn an_executable_hook_becomes_a_wrapper_that_runs_the_original_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let (t, r) = repo().await;
+        let orig = t.path().join(".git/hooks/pre-push");
+        std::fs::write(&orig, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&orig, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let job = tempfile::tempdir().unwrap();
+        let iso = Isolation::create(&r, job.path(), None).await.unwrap();
+        let w = std::fs::read_to_string(iso.hooks.join("pre-push")).unwrap();
+        assert!(
+            w.contains(&format!("p='{}'\n", orig.canonicalize().unwrap().display()))
+                && w.contains("exec \"$p\" \"$@\""),
+            "{w}"
+        );
+        let mode = std::fs::metadata(iso.hooks.join("pre-push"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert!(mode & 0o111 != 0);
     }
 
     #[tokio::test]
