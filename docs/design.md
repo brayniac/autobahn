@@ -226,9 +226,10 @@ such as husky's, run. A relative `core.hooksPath` resolves against the
 working tree of the repository passed to dispatch, so that checkout's hook
 files run (for husky, `<repo>/.husky/<hook>`), not the job worktree's. If
 the worker left uncommitted changes, the client's `wip` commit runs the
-repository's commit hooks, and its push runs `pre-push`. If either hook
-fails, the job fails, nothing is pushed, and the task returns to `ready`
-with a handoff that has no commit and names the kept worktree.
+repository's commit hooks; its push skips `pre-push` (`--no-verify`, below).
+If a commit hook fails, the job fails, nothing is pushed, and the task
+returns to `ready` with a handoff that has no commit and names the kept
+worktree.
 
 The `gitdir:` condition limits the setting to git whose git directory is
 `<common>` or below it: the main worktree, linked worktrees, and submodules
@@ -456,10 +457,20 @@ refuses a base that has a file at that path. For a
 worker with `trajectory_stdout` the log holds only stderr, and its tail
 follows the `result` text of the last `result` line in `stdout.jsonl`,
 or that line's `subtype` if it has no `result`, or the tail of
-`stdout.jsonl` if there is no `result` line. If the push fails, the
-client releases the task with a handoff that says where the worktree is;
-handoff bodies are capped under the server's size limit so that release
-is not rejected for length.
+`stdout.jsonl` if there is no `result` line.
+
+The client pushes the worker's commit with `git push --no-verify`, so the
+repository's `pre-push` hook does not run; `checkpoint`'s push still runs
+it. The client's commit of what the worker left still runs the
+repository's `pre-commit` and `commit-msg` hooks. Every client git command,
+the push and that commit included, has a 300 s timeout (`GIT_TIMEOUT`),
+which is not configurable. If `finish` fails (the commit, the push, or the
+release), whatever the worker's exit status, the client releases the task
+to `ready` with a handoff that starts "**The worker's output could not be
+pushed:**", gives the error, and names the kept worktree and the machine.
+The rest is the body it would otherwise have recorded (the worker's
+handoff, or the fallback from its log), cut so the whole stays under the
+server's size limit. It has no commit.
 If dispatch fails after claiming, the task is released in the state it was
 in.
 

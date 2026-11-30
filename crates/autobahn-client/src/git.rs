@@ -354,10 +354,23 @@ impl Repo {
     /// effect only when `rev` names a branch (or is `HEAD` on one); with a
     /// commit id the push succeeds and no upstream is set.
     pub async fn push(&self, t: &PushTarget, rev: &str) -> Result<()> {
+        self.push_with(t, rev, true).await
+    }
+
+    /// `push` with `--no-verify`: the repository's pre-push hook does not
+    /// run. Dispatch uses this for a worker's WIP commit.
+    pub async fn push_no_verify(&self, t: &PushTarget, rev: &str) -> Result<()> {
+        self.push_with(t, rev, false).await
+    }
+
+    async fn push_with(&self, t: &PushTarget, rev: &str, verify: bool) -> Result<()> {
         let commit = self.git(&["rev-parse", "--verify", rev]).await?;
         let commit = commit.trim();
         let refspec = format!("{rev}:refs/heads/{}", t.remote_branch);
         let mut args = vec!["push", "--quiet"];
+        if !verify {
+            args.push("--no-verify");
+        }
         if t.set_upstream {
             args.push("--set-upstream");
         }

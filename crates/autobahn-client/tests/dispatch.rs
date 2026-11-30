@@ -1901,3 +1901,50 @@ async fn rebase_adds_the_trailer_to_each_rebased_commit() {
         assert_one_trailer(m);
     }
 }
+
+/// The repository's pre-push gate does not run on the client's push, so a
+/// slow or failing gate cannot lose the worker's output.
+#[tokio::test]
+async fn a_pre_push_hook_does_not_run_on_the_dispatch_push() {
+    let s = setup().await;
+    let marker = s.tmp.path().join("pre-push-ran");
+    install_hook(
+        &s,
+        "pre-push",
+        &format!("#!/bin/sh\ntouch {}\nsleep 600\nexit 1\n", marker.display()),
+    );
+    let good = script(&s, "good.sh", GOOD);
+    let d = dispatcher(&s, vec![("pi-local", worker(&good))]);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    assert!(!marker.exists(), "the pre-push hook ran");
+    assert_eq!(
+        git(&s.remote, &["rev-parse", "refs/heads/task/web-1"]),
+        job.code.unwrap().commit
+    );
+}
+
+/// A push the remote refuses after the worker succeeded still records the
+/// worker's handoff, with the failure note, and returns the task to ready.
+#[tokio::test]
+async fn a_refused_push_records_the_workers_handoff_with_the_failure() {
+    let s = setup().await;
+    let hook = s.remote.join("hooks/pre-receive");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\necho refused-by-remote >&2\nexit 1\n").unwrap();
+    std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let good = script(&s, "good.sh", GOOD);
+    let d = dispatcher(&s, vec![("pi-local", worker(&good))]);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Failed);
+    let t = s.svc.get_task(&s.admin, "WEB-1").await.unwrap();
+    assert_eq!(t.task.state, "ready");
+    let hs = s.svc.list_handoffs(&s.admin, "WEB-1", 1).await.unwrap();
+    let body = format!("{hs:?}");
+    assert!(
+        body.contains("could not be pushed") && body.contains("added feature.txt"),
+        "{body}"
+    );
+}
