@@ -10,6 +10,7 @@ mod training;
 
 pub use auth::TokenInfo;
 pub use docs::DocScope;
+pub use projects::validate_key as validate_project_key;
 pub use tasks::{NewTask, TaskFilter, TaskPatch};
 pub use training::{
     MAX_DIFF_BYTES, MAX_PROMPT_BYTES, MAX_TRAJECTORY_BYTES, TrainingAttempt, unsupported,

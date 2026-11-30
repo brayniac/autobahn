@@ -137,12 +137,13 @@ When serving on a hostname other than localhost, pass it with
 
 | Command | Purpose |
 |---|---|
-| `serve` | HTTP server: MCP at `/mcp`, JSON API at `/api`, `/healthz`. Also runs the lease sweeper. |
+| `serve` | HTTP server: MCP at `/mcp`, JSON API at `/api`, `/healthz`, unauthenticated `/metrics`. Also runs the lease sweeper. |
 | `user-add`, `token-create`, `token-list`, `token-revoke` | Users and bearer tokens. `token-list` shows each token's id, user, agent, label and times, never the token; `token-revoke` takes the token, `--id` or a unique `--label`. |
 | `customer-add`, `member-add` | Customers and who can see them. Non-admin users see only customers they are members of. |
 | `export DIR [--commit]` | Write every doc's current version to `DIR` as markdown and optionally commit it. |
 | `training-opt-in CUSTOMER [--off]` | Opt a customer in to (or out of) training. Only while on are attempt prompts, trajectories and diffs stored. |
 | `training-export DIR [--exclude-model GLOB]...` | Write reviewed attempts from opted-in customers to `DIR` as JSONL for SFT and DPO. See the design doc. |
+| `training-backfill-usage` | Fill token, turn and timing columns of attempts that have a stored trajectory and no usage yet. `GET /metrics` (no token; see the design doc) serves them as Prometheus text. |
 
 ## JSON API
 
@@ -196,9 +197,12 @@ never overwrites it:
 ```sh
 AUTOBAHN_LISTEN=0.0.0.0:7400
 AUTOBAHN_ALLOWED_HOSTS=autobahn,autobahn.localdomain
+AUTOBAHN_METRICS_EXCLUDE_PROJECTS=KEY1,KEY2
 ```
 
 `AUTOBAHN_ALLOWED_HOSTS` is the `--allowed-host` list above.
+`AUTOBAHN_METRICS_EXCLUDE_PROJECTS` lists project keys left out of
+`GET /metrics`, which needs no token (see `docs/design.md`).
 
 The server speaks plain HTTP. On `0.0.0.0`, bearer tokens cross the network
 in cleartext, so listen there only on a trusted LAN or put a TLS-terminating

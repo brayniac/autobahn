@@ -252,6 +252,16 @@ impl Service {
             diff = None;
         }
 
+        // Usage is read from the trajectory as sent, even when it is dropped
+        // for size or because the customer is not opted in. A trajectory that
+        // does not parse leaves the columns NULL. Parsed before the write
+        // lock is taken, so a large trajectory does not hold it.
+        let usage = a
+            .trajectory
+            .as_deref()
+            .and_then(|t| crate::usage::extract(a.trajectory_format.as_deref(), t))
+            .unwrap_or_default();
+
         let mut tx = self.write_tx().await?;
         // A retry of an upload that already succeeded. The write
         // transaction is exclusive, so two concurrent retries cannot both
@@ -346,8 +356,10 @@ impl Service {
             "INSERT INTO attempts (id, task_id, actor_id, agent, model, machine, worker, outcome, \
              error, base_commit, repo, branch, commit_sha, handoff_id, duration_ms, prompt, \
              prompt_sha256, prompt_sources, content_notes, trajectory, trajectory_format, diff, \
-             created_at, idempotency_key) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             created_at, idempotency_key, input_tokens, output_tokens, cache_read_tokens, \
+             cache_write_tokens, turns, api_ms, cost_usd) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
+             ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(&task.id)
@@ -373,6 +385,13 @@ impl Service {
         .bind(keep(diff))
         .bind(ts::now())
         .bind(&a.idempotency_key)
+        .bind(usage.input_tokens)
+        .bind(usage.output_tokens)
+        .bind(usage.cache_read_tokens)
+        .bind(usage.cache_write_tokens)
+        .bind(usage.turns)
+        .bind(usage.api_ms)
+        .bind(usage.cost_usd)
         .execute(&mut *tx)
         .await?;
         Service::record(
@@ -390,6 +409,51 @@ impl Service {
         .await?;
         tx.commit().await?;
         self.fetch_attempt(&id).await
+    }
+
+    /// Fill the usage columns of attempts that have a stored trajectory and
+    /// no usage yet. Returns (attempts examined, attempts filled). An
+    /// attempt whose trajectory reports no usage stays NULL and is examined
+    /// again on the next run.
+    pub async fn backfill_usage(&self) -> Result<(usize, usize)> {
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM attempts \
+             WHERE trajectory IS NOT NULL AND input_tokens IS NULL AND output_tokens IS NULL \
+             AND cache_read_tokens IS NULL AND cache_write_tokens IS NULL AND turns IS NULL \
+             AND api_ms IS NULL AND cost_usd IS NULL",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut filled = 0;
+        for id in &ids {
+            let (format, trajectory): (Option<String>, Option<String>) =
+                sqlx::query_as("SELECT trajectory_format, trajectory FROM attempts WHERE id = ?")
+                    .bind(id)
+                    .fetch_one(&self.pool)
+                    .await?;
+            let Some(trajectory) = trajectory else {
+                continue;
+            };
+            let Some(u) = crate::usage::extract(format.as_deref(), &trajectory) else {
+                continue;
+            };
+            sqlx::query(
+                "UPDATE attempts SET input_tokens = ?, output_tokens = ?, cache_read_tokens = ?, \
+                 cache_write_tokens = ?, turns = ?, api_ms = ?, cost_usd = ? WHERE id = ?",
+            )
+            .bind(u.input_tokens)
+            .bind(u.output_tokens)
+            .bind(u.cache_read_tokens)
+            .bind(u.cache_write_tokens)
+            .bind(u.turns)
+            .bind(u.api_ms)
+            .bind(u.cost_usd)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+            filled += 1;
+        }
+        Ok((ids.len(), filled))
     }
 
     async fn fetch_attempt(&self, id: &str) -> Result<Attempt> {

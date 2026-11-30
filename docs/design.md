@@ -617,6 +617,88 @@ outcomes across models. Opting out stops new content being stored and
 excludes the customer from exports. Content already stored stays in the
 database; there is no delete command.
 
+### Usage and metrics
+
+When an attempt is recorded, the server reads usage from its trajectory
+and stores it in columns of `attempts`. The trajectory is read as sent, so
+usage is kept even when the customer is not opted in and the trajectory
+itself is dropped. Each column is NULL when the attempt has no trajectory,
+its format is not listed here, or the usage is missing or does not parse;
+none of these fails the ingest. autobahn-client leaves out a trajectory over
+16 MiB before uploading it, so those attempts have no usage.
+
+| Column | `claude-stream-json` (last `result` line) | `pi-session-jsonl` (summed over assistant messages) |
+| --- | --- | --- |
+| `input_tokens` | `usage.input_tokens` | `usage.input` |
+| `output_tokens` | `usage.output_tokens` | `usage.output` |
+| `cache_read_tokens` | `usage.cache_read_input_tokens` | `usage.cacheRead` |
+| `cache_write_tokens` | `usage.cache_creation_input_tokens` | `usage.cacheWrite` |
+| `turns` | `num_turns` | number of assistant messages with `usage` |
+| `api_ms` | `duration_api_ms` | NULL (not reported) |
+| `cost_usd` | `total_cost_usd` | sum of `usage.cost` (a number, or an object with `total`) |
+
+`cost_usd` is the agent's notional figure; for a subscription it is not a
+charge. Wall time is the existing `duration_ms`. pi's `reasoning` and
+`totalTokens` are not stored.
+
+`autobahn-admin training-backfill-usage` fills these columns for attempts
+that have a stored trajectory and no usage yet. It reaches only attempts
+whose trajectory was stored: those recorded while the customer was opted in,
+with content inside the size limits. It is safe to re-run.
+
+`GET /metrics` returns Prometheus text, computed from the database on each
+scrape. It needs no token and sits outside the authentication layer. Apart
+from `/healthz`, every other route needs a bearer token. Anyone who can reach
+the listen address can read the project keys, model names, agent names and
+counts in it.
+
+The `Host` header must be loopback, an IP literal, or one of the
+`--allowed-host` names (the list `/mcp` uses); any other request gets 403. An
+IP literal cannot be DNS-rebound, so a scraper that uses the server's address
+works without configuration.
+
+Projects whose keys are listed in `AUTOBAHN_METRICS_EXCLUDE_PROJECTS` (or
+`--metrics-exclude-project` on `serve`) are left out: their attempts, reviews
+and claims contribute to no series. Use it for projects whose key must not be
+visible on the network. The list is the union of the environment variable and
+the flag. Each value is comma-separated and the flag may be repeated. Each
+entry is trimmed, upper-cased, and dropped if empty; quotes are not stripped.
+An entry that is not a valid project key (2-10 characters, A-Z then A-Z or
+0-9) stops the server from starting, with an error naming it, and so does an
+environment variable that is not valid UTF-8. At startup the server logs the
+effective list and a warning for each entry that matches no existing project.
+The list is read once at startup. A project created while the server runs is
+left out only if its key was already in the list.
+
+Every series is labelled `model` (the attempt's model, empty if unknown),
+`agent` and `project` (key); rows are not deleted, so sums only grow and are typed
+counters.
+
+| Series | Extra label | Meaning |
+| --- | --- | --- |
+| `autobahn_attempts_total` | `outcome` | attempts by `succeeded` or `failed` |
+| `autobahn_reviews_total` | `verdict` | reviews by `accept` or `reject`; an attempt can have several |
+| `autobahn_claims_checked_total` | | claims in reviews |
+| `autobahn_claims_unsupported_total` | | claims with `supported: false` |
+| `autobahn_attempts_with_usage_total` | | attempts with any usage column set |
+| `autobahn_tokens_total` | `kind`: `input`, `output`, `cache_read`, `cache_write` | token sums |
+| `autobahn_turns_total` | | sum of `turns` |
+| `autobahn_attempt_wall_seconds_total` | | sum of `duration_ms` |
+| `autobahn_attempt_api_seconds_total` | | sum of `api_ms` (Claude Code only) |
+| `autobahn_attempt_cost_usd_total` | | sum of `cost_usd` |
+
+Sums skip NULLs. For a per-attempt token figure, divide by
+`autobahn_attempts_with_usage_total`. `autobahn_attempt_wall_seconds_total`
+covers every attempt with a `duration_ms`; `autobahn_attempt_api_seconds_total`
+covers only attempts that reported `api_ms`.
+
+A field is used only if it is a non-negative integer no larger than 10^12
+(turns, tokens, milliseconds) or a cost between 0 and 1,000,000 USD. For
+`claude-stream-json`, any other value leaves that column NULL. For
+`pi-session-jsonl`, a message's out-of-range field is left out of the sum,
+and a sum above the bound is stored as the bound. The sums use SQLite
+`TOTAL()`, so a sum cannot fail on integer overflow.
+
 ### Reviewing
 
 `review_attempt` takes the attempt's id, a verdict (`accept` or `reject`,

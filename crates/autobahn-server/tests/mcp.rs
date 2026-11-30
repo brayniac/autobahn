@@ -16,6 +16,7 @@ async fn serve() -> (Service, String) {
         svc.clone(),
         api::Config {
             allowed_hosts: vec![],
+            metrics_exclude_projects: vec![],
         },
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -249,4 +250,28 @@ async fn agents_coordinate_through_leases() {
     )
     .await;
     assert_eq!(bad.is_error, Some(true));
+}
+
+/// /metrics is outside the authentication layer: no token, or a
+/// non-admin token, gets the text.
+#[tokio::test]
+async fn metrics_is_public() {
+    let (svc, base) = serve().await;
+    svc.create_user("bob", "Bob", false).await.unwrap();
+    let (_, user) = svc.create_token("bob", None, "").await.unwrap();
+    let http = reqwest::Client::new();
+    let url = format!("{base}/metrics");
+    let anon = http.get(&url).send().await.unwrap();
+    assert_eq!(anon.status(), 200);
+    assert!(
+        anon.text()
+            .await
+            .unwrap()
+            .contains("# TYPE autobahn_attempts_total counter")
+    );
+    let with_user = http.get(&url).bearer_auth(user).send().await.unwrap();
+    assert_eq!(with_user.status(), 200);
+    // The rest of the API still needs a token.
+    let me = http.get(format!("{base}/api/me")).send().await.unwrap();
+    assert_eq!(me.status(), 401);
 }

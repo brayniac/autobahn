@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::middleware::{self, Next};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
@@ -27,14 +27,17 @@ use crate::service::{DocScope, Service, TaskFilter};
 const ATTEMPT_BODY_LIMIT: usize = 48 * 1024 * 1024;
 
 pub struct Config {
-    /// Hostnames accepted in the `Host` header on `/mcp`. Loopback names are
+    /// Hostnames accepted in the `Host` header on `/mcp` and `/metrics`. Loopback names are
     /// always accepted.
     pub allowed_hosts: Vec<String>,
+    /// Project keys left out of `/metrics` entirely.
+    pub metrics_exclude_projects: Vec<String>,
 }
 
 pub fn router(svc: Service, config: Config) -> Router {
     let mut hosts: Vec<String> = vec!["localhost".into(), "127.0.0.1".into(), "::1".into()];
     hosts.extend(config.allowed_hosts);
+    let metrics_hosts = hosts.clone();
     let mcp_svc = svc.clone();
     let mcp = StreamableHttpService::new(
         move || Ok(Mcp::new(mcp_svc.clone())),
@@ -42,6 +45,8 @@ pub fn router(svc: Service, config: Config) -> Router {
         StreamableHttpServerConfig::default().with_allowed_hosts(hosts),
     );
 
+    let exclude = Arc::new(config.metrics_exclude_projects);
+    let metrics_hosts = Arc::new(metrics_hosts);
     let api = Router::new()
         .route("/me", get(me))
         .route("/projects", get(projects))
@@ -63,6 +68,21 @@ pub fn router(svc: Service, config: Config) -> Router {
         .nest_service("/mcp", mcp)
         .layer(middleware::from_fn_with_state(svc.clone(), authenticate))
         .route("/healthz", get(|| async { "ok" }))
+        .route(
+            "/metrics",
+            get(move |State(svc): State<Service>| metrics(svc, exclude.clone())).layer(
+                middleware::from_fn(move |req: Request, next: Next| {
+                    let hosts = metrics_hosts.clone();
+                    async move {
+                        if host_allowed(req.headers(), &hosts) {
+                            next.run(req).await
+                        } else {
+                            axum::http::StatusCode::FORBIDDEN.into_response()
+                        }
+                    }
+                }),
+            ),
+        )
         .with_state(svc)
 }
 
@@ -82,6 +102,68 @@ async fn authenticate(
     let actor = svc.authenticate(token.trim()).await?;
     req.extensions_mut().insert(actor);
     Ok(next.run(req).await)
+}
+
+/// Normalise metrics exclusion entries, from `--metrics-exclude-project` and
+/// AUTOBAHN_METRICS_EXCLUDE_PROJECTS: trim, upper-case, drop empty entries, and require each to be a valid project key. An entry that is not
+/// a valid project key (quotes, spaces, a wrong separator) is an error. A
+/// valid key that matches no project is accepted, and `serve` logs a warning
+/// for it.
+pub fn normalize_exclude_projects(raw: &[String]) -> std::result::Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    for entry in raw {
+        let key = entry.trim().to_ascii_uppercase();
+        if key.is_empty() {
+            continue;
+        }
+        crate::service::validate_project_key(&key)
+            .map_err(|e| format!("metrics exclude entry {entry:?}: {e}"))?;
+        if !out.contains(&key) {
+            out.push(key);
+        }
+    }
+    Ok(out)
+}
+
+/// Whether the `Host` header (port removed) is an IP literal or one of
+/// `hosts`. IP literals cannot be DNS-rebound to a browser's origin. A request
+/// without a Host header is refused.
+fn host_allowed(headers: &axum::http::HeaderMap, hosts: &[String]) -> bool {
+    let Some(raw) = headers
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    let host = if let Some(rest) = raw.strip_prefix('[') {
+        // [::1]:7400
+        match rest.split_once(']') {
+            Some((h, _)) => h,
+            None => return false,
+        }
+    } else if raw.parse::<std::net::Ipv6Addr>().is_ok() {
+        raw
+    } else {
+        raw.rsplit_once(':').map_or(raw, |(h, _)| h)
+    };
+    host.parse::<std::net::IpAddr>().is_ok() || hosts.iter().any(|h| h.eq_ignore_ascii_case(host))
+}
+
+/// Prometheus text exposition of attempt outcomes, reviews and usage.
+/// Outside the authentication layer: anyone who can reach the port can read
+/// it, if its `Host` is an IP literal, loopback or an allowed host. Projects
+/// listed in `Config::metrics_exclude_projects` are left out.
+async fn metrics(
+    svc: Service,
+    exclude: Arc<Vec<String>>,
+) -> Result<([(axum::http::HeaderName, &'static str); 1], String)> {
+    Ok((
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        crate::metrics::render(&svc, &exclude).await?,
+    ))
 }
 
 type Me = axum::Extension<Actor>;
@@ -283,4 +365,19 @@ async fn activity(
         )
         .await?,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::{HeaderMap, HeaderValue};
+
+    #[test]
+    fn host_allowed_refuses_a_request_without_host() {
+        assert!(!host_allowed(&HeaderMap::new(), &[]));
+        assert!(!host_allowed(&HeaderMap::new(), &["autobahn".to_string()]));
+        let mut h = HeaderMap::new();
+        h.insert("host", HeaderValue::from_static("127.0.0.1:7400"));
+        assert!(host_allowed(&h, &[]));
+    }
 }

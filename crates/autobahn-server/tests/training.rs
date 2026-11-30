@@ -924,3 +924,311 @@ async fn a_key_used_for_another_task_is_a_conflict() {
             .is_empty()
     );
 }
+
+type UsageRow = (
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+    Option<f64>,
+);
+
+async fn usage_of(w: &World, id: &str) -> UsageRow {
+    sqlx::query_as(
+        "SELECT input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, turns, \
+         api_ms, cost_usd FROM attempts WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_one(w.svc.pool())
+    .await
+    .unwrap()
+}
+
+const CLAUDE_USAGE_STREAM: &str = concat!(
+    "{\"type\":\"system\",\"subtype\":\"init\"}\n",
+    "{\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}\n",
+    "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"duration_ms\":447000,",
+    "\"duration_api_ms\":48600,\"num_turns\":15,\"total_cost_usd\":0.32,\"usage\":{",
+    "\"input_tokens\":120,\"cache_creation_input_tokens\":4500,",
+    "\"cache_read_input_tokens\":668000,\"output_tokens\":9100}}"
+);
+
+fn pi_usage_session() -> String {
+    [
+        r#"{"type":"session","version":3,"id":"s"}"#,
+        r#"{"type":"message","id":"1","parentId":null,"message":{"role":"user","content":"go"}}"#,
+        r#"{"type":"message","id":"2","parentId":"1","message":{"role":"assistant","content":[{"type":"text","text":"a"}],"usage":{"input":100,"output":10,"cacheRead":1000,"cacheWrite":50,"reasoning":3,"totalTokens":1160,"cost":{"total":0.01}}}}"#,
+        r#"{"type":"message","id":"3","parentId":"2","message":{"role":"assistant","content":[{"type":"text","text":"b"}],"usage":{"input":200,"output":20,"cacheRead":2000,"cacheWrite":0,"reasoning":0,"totalTokens":2220,"cost":{"total":0.02}}}}"#,
+    ]
+    .join("\n")
+}
+
+/// Usage is read from each format at ingest, and stays NULL for a missing
+/// or malformed trajectory, without failing the ingest. Usage is kept even
+/// for a customer that is not opted in, whose trajectory is not stored.
+#[tokio::test]
+async fn usage_is_extracted_at_ingest() {
+    let w = world().await;
+    let t = task(&w, "One").await;
+    let claude = attempt_with(&w, &t, "p1", "x", "## Done\n- a", |a| {
+        a.trajectory = Some(CLAUDE_USAGE_STREAM.into());
+        a.trajectory_format = Some(dataset::CLAUDE_STREAM.into());
+    })
+    .await;
+    assert_eq!(
+        usage_of(&w, &claude).await,
+        (
+            Some(120),
+            Some(9100),
+            Some(668000),
+            Some(4500),
+            Some(15),
+            Some(48600),
+            Some(0.32)
+        )
+    );
+    let pi = attempt_with(&w, &t, "p2", "x", "## Done\n- b", |a| {
+        a.trajectory = Some(pi_usage_session());
+    })
+    .await;
+    let (i, o, cr, cw, turns, api, cost) = usage_of(&w, &pi).await;
+    assert_eq!(
+        (i, o, cr, cw, turns, api),
+        (Some(300), Some(30), Some(3000), Some(50), Some(2), None)
+    );
+    assert!((cost.unwrap() - 0.03).abs() < 1e-9);
+
+    let none = attempt_with(&w, &t, "p3", "x", "## Done\n- c", |a| {
+        a.trajectory = None;
+        a.trajectory_format = None;
+    })
+    .await;
+    assert_eq!(
+        usage_of(&w, &none).await,
+        (None, None, None, None, None, None, None)
+    );
+    let bad = attempt_with(&w, &t, "p4", "x", "## Done\n- d", |a| {
+        a.trajectory = Some("{not json\n\u{0}garbage".into());
+    })
+    .await;
+    assert_eq!(
+        usage_of(&w, &bad).await,
+        (None, None, None, None, None, None, None)
+    );
+}
+
+/// The backfill fills attempts that have a stored trajectory and no usage.
+#[tokio::test]
+async fn backfill_fills_missing_usage() {
+    let w = world().await;
+    w.svc.set_training_opt_in("acme", true).await.unwrap();
+    let t = task(&w, "One").await;
+    let id = attempt_with(&w, &t, "p1", "x", "## Done\n- a", |a| {
+        a.trajectory = Some(pi_usage_session());
+    })
+    .await;
+    sqlx::query("UPDATE attempts SET input_tokens = NULL, output_tokens = NULL, cache_read_tokens = NULL, cache_write_tokens = NULL, turns = NULL, cost_usd = NULL")
+        .execute(w.svc.pool())
+        .await
+        .unwrap();
+    assert_eq!(usage_of(&w, &id).await.0, None);
+    assert_eq!(w.svc.backfill_usage().await.unwrap(), (1, 1));
+    assert_eq!(usage_of(&w, &id).await.0, Some(300));
+    assert_eq!(w.svc.backfill_usage().await.unwrap(), (0, 0));
+}
+
+/// /metrics text for a seeded database.
+#[tokio::test]
+async fn metrics_series_for_a_seeded_database() {
+    let w = world().await;
+    let t = task(&w, "One").await;
+    let ok = attempt_with(&w, &t, "p1", "x", "## Done\n- a\n- b", |a| {
+        a.trajectory = Some(CLAUDE_USAGE_STREAM.into());
+        a.trajectory_format = Some(dataset::CLAUDE_STREAM.into());
+        a.duration_ms = Some(2000);
+    })
+    .await;
+    let failed = attempt_with(&w, &t, "p2", "x", "## Done\n- c", |a| {
+        a.outcome = AttemptOutcome::Failed;
+        a.error = Some("boom".into());
+        a.trajectory = None;
+        a.duration_ms = Some(500);
+    })
+    .await;
+    let _ = failed;
+    let mut r = accept();
+    r.claims = vec![
+        ClaimCheck {
+            claim: "a".into(),
+            supported: true,
+            evidence: None,
+        },
+        ClaimCheck {
+            claim: "b".into(),
+            supported: false,
+            evidence: None,
+        },
+    ];
+    w.svc
+        .review_attempt(&w.reviewer, &t, &ok, &r)
+        .await
+        .unwrap();
+
+    let m = autobahn_server::metrics::render(&w.svc, &[]).await.unwrap();
+    let l = r#"model="Qwen3.5-9B",agent="pi",project="WEB""#;
+    for expect in [
+        format!(r#"autobahn_attempts_total{{{l},outcome="succeeded"}} 1"#),
+        format!(r#"autobahn_attempts_total{{{l},outcome="failed"}} 1"#),
+        format!(r#"autobahn_reviews_total{{{l},verdict="accept"}} 1"#),
+        format!(r#"autobahn_claims_checked_total{{{l}}} 2"#),
+        format!(r#"autobahn_claims_unsupported_total{{{l}}} 1"#),
+        format!(r#"autobahn_attempts_with_usage_total{{{l}}} 1"#),
+        format!(r#"autobahn_tokens_total{{{l},kind="input"}} 120"#),
+        format!(r#"autobahn_tokens_total{{{l},kind="output"}} 9100"#),
+        format!(r#"autobahn_tokens_total{{{l},kind="cache_read"}} 668000"#),
+        format!(r#"autobahn_tokens_total{{{l},kind="cache_write"}} 4500"#),
+        format!(r#"autobahn_turns_total{{{l}}} 15"#),
+        format!(r#"autobahn_attempt_wall_seconds_total{{{l}}} 2.5"#),
+        format!(r#"autobahn_attempt_api_seconds_total{{{l}}} 48.6"#),
+        format!(r#"autobahn_attempt_cost_usd_total{{{l}}} 0.32"#),
+        "# TYPE autobahn_tokens_total counter".to_string(),
+    ] {
+        assert!(m.contains(&expect), "missing {expect}\n{m}");
+    }
+}
+
+/// Usage is read from a trajectory that is too big to store.
+#[tokio::test]
+async fn oversize_trajectory_is_not_stored_but_has_usage() {
+    let w = world().await;
+    w.svc.set_training_opt_in("acme", true).await.unwrap();
+    let t = task(&w, "One").await;
+    let pad = "x".repeat(autobahn_server::service::MAX_TRAJECTORY_BYTES + 1);
+    let big = format!("{{\"type\":\"system\",\"pad\":\"{pad}\"}}\n{CLAUDE_USAGE_STREAM}");
+    let id = attempt_with(&w, &t, "p1", "x", "## Done\n- a", |a| {
+        a.trajectory = Some(big);
+        a.trajectory_format = Some(dataset::CLAUDE_STREAM.into());
+    })
+    .await;
+    let stored: Option<String> = sqlx::query_scalar("SELECT trajectory FROM attempts WHERE id = ?")
+        .bind(&id)
+        .fetch_one(w.svc.pool())
+        .await
+        .unwrap();
+    assert_eq!(stored, None);
+    assert_eq!(usage_of(&w, &id).await.0, Some(120));
+}
+
+/// Label values are escaped in the exposition text.
+#[tokio::test]
+async fn metrics_escape_label_values() {
+    let w = world().await;
+    let t = task(&w, "One").await;
+    attempt_with(&w, &t, "p1", "x", "## Done\n- a", |a| {
+        a.agent.model = Some("a\"b\\c\nd".into());
+    })
+    .await;
+    let m = autobahn_server::metrics::render(&w.svc, &[]).await.unwrap();
+    assert!(m.contains(r#"model="a\"b\\c\nd""#), "{m}");
+    assert!(!m.contains("c\nd"), "raw newline in a label\n{m}");
+}
+
+/// Stored data cannot make render() fail or print a non-finite number.
+#[tokio::test]
+async fn metrics_survive_extreme_values() {
+    let w = world().await;
+    let t = task(&w, "One").await;
+    let huge = "{\"type\":\"result\",\"num_turns\":1e30,\"total_cost_usd\":1.5e308,\"usage\":{\"output_tokens\":9223372036854775807,\"input_tokens\":3}}";
+    for p in ["p1", "p2"] {
+        attempt_with(&w, &t, p, "x", "## Done\n- a", |a| {
+            a.trajectory = Some(huge.into());
+            a.trajectory_format = Some(dataset::CLAUDE_STREAM.into());
+        })
+        .await;
+    }
+    let m = autobahn_server::metrics::render(&w.svc, &[]).await.unwrap();
+    assert!(m.contains(r#"kind="input"} 6"#), "{m}");
+    assert!(m.contains(r#"kind="output"} 0"#), "{m}");
+    assert!(!m.contains("inf") && !m.contains("NaN"), "{m}");
+
+    // Values written to the table directly, not through extraction.
+    sqlx::query(
+        "UPDATE attempts SET output_tokens = 9223372036854775807, turns = 9223372036854775807",
+    )
+    .execute(w.svc.pool())
+    .await
+    .unwrap();
+    let m = autobahn_server::metrics::render(&w.svc, &[]).await.unwrap();
+    // 2 attempts at i64::MAX output tokens, summed as floats.
+    assert!(m.contains(r#"kind="output"} 18446744073709552000"#), "{m}");
+}
+
+/// An excluded project contributes to no series.
+#[tokio::test]
+async fn metrics_exclude_projects() {
+    let w = world().await;
+    w.svc
+        .create_project(&w.alice, "acme", "SECRET", "Secret", "", None)
+        .await
+        .unwrap();
+    let open = task(&w, "One").await;
+    let secret = w
+        .svc
+        .create_task(
+            &w.alice,
+            NewTask {
+                project: "SECRET".into(),
+                title: "Hidden".into(),
+                state: Some(TaskState::Ready),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .reference;
+    let mut ids = vec![];
+    for t in [&open, &secret] {
+        let id = attempt_with(&w, t, "p", "x", "## Done\n- a", |a| {
+            a.trajectory = Some(CLAUDE_USAGE_STREAM.into());
+            a.trajectory_format = Some(dataset::CLAUDE_STREAM.into());
+        })
+        .await;
+        let mut r = accept();
+        r.claims = vec![ClaimCheck {
+            claim: "a".into(),
+            supported: false,
+            evidence: None,
+        }];
+        w.svc.review_attempt(&w.reviewer, t, &id, &r).await.unwrap();
+        ids.push(id);
+    }
+
+    let all = autobahn_server::metrics::render(&w.svc, &[]).await.unwrap();
+    assert!(all.contains(r#"project="SECRET""#), "{all}");
+
+    let m = autobahn_server::metrics::render(&w.svc, &["SECRET".to_string()])
+        .await
+        .unwrap();
+    assert!(!m.contains("SECRET"), "{m}");
+    // Every count is that of the one remaining project's one attempt.
+    let l = r#"model="Qwen3.5-9B",agent="pi",project="WEB""#;
+    for expect in [
+        format!(r#"autobahn_attempts_total{{{l},outcome="succeeded"}} 1"#),
+        format!(r#"autobahn_reviews_total{{{l},verdict="accept"}} 1"#),
+        format!(r#"autobahn_claims_checked_total{{{l}}} 1"#),
+        format!(r#"autobahn_attempts_with_usage_total{{{l}}} 1"#),
+        format!(r#"autobahn_tokens_total{{{l},kind="output"}} 9100"#),
+    ] {
+        assert!(m.contains(&expect), "missing {expect}\n{m}");
+    }
+    assert_eq!(m.matches("autobahn_attempts_total{").count(), 1, "{m}");
+    assert_eq!(
+        m.lines().filter(|l| l.contains("project=")).count(),
+        all.lines()
+            .filter(|l| l.contains("project=\"WEB\""))
+            .count(),
+        "{m}"
+    );
+}

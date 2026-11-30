@@ -30,13 +30,20 @@ enum Cmd {
     Serve {
         #[arg(long, env = "AUTOBAHN_LISTEN", default_value = "127.0.0.1:7400")]
         listen: String,
-        /// Extra hostnames accepted on /mcp, e.g. autobahn.internal. Repeatable.
+        /// Extra hostnames accepted on /mcp and /metrics, e.g. autobahn.internal. Repeatable.
         #[arg(
             long = "allowed-host",
             env = "AUTOBAHN_ALLOWED_HOSTS",
             value_delimiter = ','
         )]
         allowed_hosts: Vec<String>,
+        /// Project keys left out of the unauthenticated /metrics output.
+        /// Takes comma-separated keys and may be repeated. Adds to the keys
+        /// in AUTOBAHN_METRICS_EXCLUDE_PROJECTS; it does not replace them.
+        /// Keys are trimmed and upper-cased; an entry that is not a valid
+        /// project key stops the server from starting.
+        #[arg(long = "metrics-exclude-project", value_delimiter = ',')]
+        metrics_exclude_projects: Vec<String>,
     },
     /// Create a user.
     UserAdd {
@@ -105,6 +112,9 @@ enum Cmd {
         #[arg(long)]
         prompts_may_contain_excluded: bool,
     },
+    /// Fill token, turn and timing columns for attempts that have a stored
+    /// trajectory and no usage recorded yet.
+    TrainingBackfillUsage,
     /// Write all docs to a directory as markdown.
     Export {
         dir: PathBuf,
@@ -129,6 +139,7 @@ async fn main() -> anyhow::Result<()> {
         Cmd::Serve {
             listen,
             allowed_hosts,
+            metrics_exclude_projects,
         } => {
             let sweeper = svc.clone();
             tokio::spawn(async move {
@@ -142,7 +153,19 @@ async fn main() -> anyhow::Result<()> {
                     }
                 }
             });
-            let app = api::router(svc, api::Config { allowed_hosts });
+            let config = serve_config(
+                allowed_hosts,
+                &metrics_exclude_projects,
+                env_exclude(std::env::var("AUTOBAHN_METRICS_EXCLUDE_PROJECTS"))?.as_deref(),
+            )?;
+            tracing::info!(excluded = ?config.metrics_exclude_projects, "projects left out of /metrics");
+            let known: Vec<String> = sqlx_keys(&svc).await?;
+            for k in &config.metrics_exclude_projects {
+                if !known.contains(k) {
+                    tracing::warn!(project = %k, "metrics exclusion matches no existing project");
+                }
+            }
+            let app = api::router(svc, config);
             let listener = tokio::net::TcpListener::bind(&listen).await?;
             tracing::info!(%listen, "serving");
             axum::serve(listener, app).await?;
@@ -218,12 +241,55 @@ async fn main() -> anyhow::Result<()> {
                 println!("  skipped {n}: {why}");
             }
         }
+        Cmd::TrainingBackfillUsage => {
+            let (seen, filled) = svc.backfill_usage().await?;
+            println!("{filled} of {seen} attempts without usage filled");
+        }
         Cmd::Export { dir, commit } => {
             let n = autobahn_server::export::export(&svc, &dir, commit).await?;
             println!("exported {n} docs to {}", dir.display());
         }
     }
     Ok(())
+}
+
+/// The router's configuration from the `serve` arguments. The exclusion list
+/// is the `--metrics-exclude-project` values followed by the comma-separated
+/// `env_exclude` (the value of `AUTOBAHN_METRICS_EXCLUDE_PROJECTS`), so
+/// neither source can drop a key the other lists. Fails on an entry that is
+/// not a valid project key.
+fn serve_config(
+    allowed_hosts: Vec<String>,
+    flag_exclude: &[String],
+    env_exclude: Option<&str>,
+) -> anyhow::Result<api::Config> {
+    let mut raw = flag_exclude.to_vec();
+    raw.extend(env_exclude.unwrap_or("").split(',').map(str::to_string));
+    Ok(api::Config {
+        allowed_hosts,
+        metrics_exclude_projects: api::normalize_exclude_projects(&raw)
+            .map_err(|e| anyhow::anyhow!(e))?,
+    })
+}
+
+/// The value of AUTOBAHN_METRICS_EXCLUDE_PROJECTS from `std::env::var`.
+/// A value that is not valid UTF-8 is an error rather than an unset
+/// variable, so the server does not start with the list missing.
+fn env_exclude(var: Result<String, std::env::VarError>) -> anyhow::Result<Option<String>> {
+    match var {
+        Ok(v) => Ok(Some(v)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            anyhow::bail!("AUTOBAHN_METRICS_EXCLUDE_PROJECTS is not valid UTF-8")
+        }
+    }
+}
+
+async fn sqlx_keys(svc: &Service) -> anyhow::Result<Vec<String>> {
+    let rows: Vec<(String,)> = sqlx::query_as("SELECT key FROM projects")
+        .fetch_all(svc.pool())
+        .await?;
+    Ok(rows.into_iter().map(|r| r.0).collect())
 }
 
 /// token-list's output: a header and one tab-separated line per token.
@@ -246,4 +312,89 @@ fn format_tokens(tokens: &[autobahn_server::service::TokenInfo]) -> String {
         ));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Parses `serve` arguments and builds the config the way the `Serve`
+    /// arm does, with `env` standing in for AUTOBAHN_METRICS_EXCLUDE_PROJECTS.
+    /// The arm also passes the `std::env::var` result through `env_exclude`.
+    fn excluded(args: &[&str], env: Option<&str>) -> Vec<String> {
+        let mut v = vec!["autobahn-admin", "serve"];
+        v.extend(args);
+        match Cli::try_parse_from(v).unwrap().cmd {
+            Cmd::Serve {
+                allowed_hosts,
+                metrics_exclude_projects,
+                ..
+            } => {
+                serve_config(allowed_hosts, &metrics_exclude_projects, env)
+                    .unwrap()
+                    .metrics_exclude_projects
+            }
+            _ => panic!("not serve"),
+        }
+    }
+
+    #[test]
+    fn a_non_utf8_exclusion_env_refuses_to_start() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let bad = std::env::VarError::NotUnicode(OsString::from_vec(b"SECRET\xff".to_vec()));
+        assert!(env_exclude(Err(bad)).is_err());
+        assert_eq!(
+            env_exclude(Err(std::env::VarError::NotPresent)).unwrap(),
+            None
+        );
+        assert_eq!(
+            env_exclude(Ok("SECRET".into())).unwrap().as_deref(),
+            Some("SECRET")
+        );
+    }
+
+    #[test]
+    fn exclude_flag_is_comma_separated_repeatable_and_normalised() {
+        assert_eq!(
+            excluded(&["--metrics-exclude-project", "web, secret"], None),
+            ["WEB", "SECRET"]
+        );
+        assert_eq!(
+            excluded(
+                &[
+                    "--metrics-exclude-project",
+                    "web",
+                    "--metrics-exclude-project",
+                    " secret ,,"
+                ],
+                None
+            ),
+            ["WEB", "SECRET"]
+        );
+    }
+
+    #[test]
+    fn exclude_env_and_flag_are_combined() {
+        assert_eq!(excluded(&[], Some("SECRET, web")), ["SECRET", "WEB"]);
+        assert_eq!(
+            excluded(&["--metrics-exclude-project", "web"], Some("SECRET")),
+            ["WEB", "SECRET"]
+        );
+        assert_eq!(
+            excluded(&["--metrics-exclude-project", "web,secret"], Some("secret")),
+            ["WEB", "SECRET"]
+        );
+    }
+
+    #[test]
+    fn invalid_exclude_entry_is_refused() {
+        for bad in ["\"web\"", "a", "WE B", "1AB", "TOOLONGKEY12"] {
+            assert!(
+                serve_config(vec![], &[bad.to_string()], None).is_err(),
+                "{bad}"
+            );
+            assert!(serve_config(vec![], &[], Some(bad)).is_err(), "{bad}");
+        }
+    }
 }

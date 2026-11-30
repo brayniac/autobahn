@@ -21,7 +21,7 @@ pub(crate) struct ProjectRef {
     pub customer_id: String,
 }
 
-fn validate_key(key: &str) -> Result<()> {
+pub fn validate_key(key: &str) -> Result<()> {
     let mut chars = key.chars();
     let ok = (2..=10).contains(&key.len())
         && chars.next().is_some_and(|c| c.is_ascii_uppercase())
