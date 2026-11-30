@@ -9,14 +9,22 @@ use serde_json::{Value, json};
 /// Start the client, send each `(tool, arguments)` call, and return each
 /// call's response (`result`).
 fn run(worker: Option<&str>, calls: &[(&str, Value)]) -> Vec<Value> {
+    run_with(worker, "", calls).1
+}
+
+/// Like `run`, with the client.toml text `config`; also returns the
+/// `instructions` string from the initialize response.
+fn run_with(worker: Option<&str>, config: &str, calls: &[(&str, Value)]) -> (String, Vec<Value>) {
     let tmp = tempfile::tempdir().unwrap();
+    let config_path = tmp.path().join("client.toml");
+    std::fs::write(&config_path, config).unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_autobahn-client"));
     cmd.args(["--agent", "test", "--token", "t"])
         // Nothing listens here, so a call that gets past the guard fails
         // with a connection error rather than the guard's.
         .args(["--server", "http://127.0.0.1:9"])
         .arg("--config")
-        .arg(tmp.path().join("none.toml"))
+        .arg(&config_path)
         .arg("--state-dir")
         .arg(tmp.path().join("state"))
         .arg("--repo")
@@ -45,7 +53,7 @@ fn run(worker: Option<&str>, calls: &[(&str, Value)]) -> Vec<Value> {
         "protocolVersion":"2025-03-26","capabilities":{},
         "clientInfo":{"name":"test","version":"0"}}}),
     );
-    recv(0);
+    let instructions = recv(0)["instructions"].as_str().unwrap_or("").to_string();
     send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
     let mut out = Vec::new();
     for (i, (tool, args)) in calls.iter().enumerate() {
@@ -57,7 +65,7 @@ fn run(worker: Option<&str>, calls: &[(&str, Value)]) -> Vec<Value> {
     drop(stdin);
     let _ = child.kill();
     let _ = child.wait();
-    out
+    (instructions, out)
 }
 
 fn text(r: &Value) -> String {
@@ -96,5 +104,30 @@ fn without_the_variable_the_guard_does_not_fire() {
     let r = run(None, &calls()[..3]);
     for v in r {
         assert!(!text(&v).contains("started by dispatch"), "{}", text(&v));
+    }
+}
+
+const CONFIG: &str = r#"
+dispatch_policy = "POLICYTEXT after one rejection, dispatch to claude"
+
+[workers.pi-local]
+agent = "pi"
+model = "qwen"
+billing = "local"
+headless = true
+command = ["true"]
+notes = "NOTESTEXT good at small edits"
+"#;
+
+#[test]
+fn initialize_instructions_list_workers_only_for_a_non_worker() {
+    let (s, _) = run_with(None, CONFIG, &[]);
+    for want in ["When to dispatch", "pi-local", "NOTESTEXT", "POLICYTEXT"] {
+        assert!(s.contains(want), "{want} missing: {s}");
+    }
+    let (s, _) = run_with(Some("job-1"), CONFIG, &[]);
+    assert!(s.contains("headless worker"), "{s}");
+    for not in ["When to dispatch", "pi-local", "NOTESTEXT", "POLICYTEXT"] {
+        assert!(!s.contains(not), "{not} present: {s}");
     }
 }

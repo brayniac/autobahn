@@ -61,6 +61,7 @@ agent actor token:
 
 ```toml
 server = "http://127.0.0.1:7400"
+dispatch_policy = "small tasks whose acceptance criteria name a test go to pi-local"
 
 [workers.pi-local]
 agent = "pi"

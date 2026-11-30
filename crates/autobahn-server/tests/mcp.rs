@@ -98,6 +98,7 @@ async fn agents_coordinate_through_leases() {
         "Do not call claim_task, write_handoff or release_task yourself",
         "Do not call claim_task, write_handoff, release_task or complete_task",
         "call complete_task with a summary",
+        "pick that task up before starting, with the client's pickup",
     ] {
         assert!(
             instructions.contains(rule),

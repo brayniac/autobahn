@@ -171,6 +171,22 @@ Policy, checked before anything is claimed:
 - The task must have no lease, and no job for it may be running in this
   client.
 
+The config may also set a top-level `dispatch_policy` string: free text on
+how to choose a worker, for example `dispatch_policy = "small tasks whose
+acceptance criteria name a test go to pi-local; after one rejection,
+dispatch to claude"`. The client reads client.toml once at startup, so a
+change to `dispatch_policy` or the workers takes effect when the client
+restarts. Each MCP initialize returns the static instructions. A process
+started without `AUTOBAHN_WORKER` set (or with it empty) that has at least
+one dispatchable worker also gets guidance on when to dispatch, the
+entries `list_workers` returns with `dispatchable` true (a refused worker is
+left out) with name, agent, model and `notes` each on one line, then the
+policy text. The `notes` and `dispatch_policy` text goes into every such
+session's instructions. A process with `AUTOBAHN_WORKER` set to a non-empty
+value gets the static instructions only; a dispatched worker's client has it set only when the
+agent passes its environment to stdio MCP servers (see "Headless-worker
+guard" below). Tokens, `env` and `command` are never included.
+
 A worker runs with its environment cleared and rebuilt from an allowlist
 (PATH, HOME, locale, XDG dirs, and names the worker config lists). Billing
 variables are dropped for non-API workers even if listed. Claude Code uses

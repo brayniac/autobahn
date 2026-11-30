@@ -31,6 +31,8 @@ Handoffs: pickup and claim_task return the task's latest handoff. Read it before
 
 If you are a headless worker started by autobahn-client's dispatch, the dispatching process holds the task's lease and records your handoff. Do not call claim_task, write_handoff, release_task or complete_task, and do not call the client's pickup, checkpoint or dispatch.
 
+When the work you are asked to do matches a ready task in the project (check project_brief or search_tasks), pick that task up before starting, with the client's pickup when the work is in a git repository, so the work is tracked; checkpoint before stopping so it leaves a handoff.
+
 Before starting work, search_knowledge for relevant context. When you learn something the next person needs (a decision, a gotcha, how to run something), write it to a doc with write_doc. Always pass base_version when updating a doc.
 
 Tasks are referenced as KEY-N, e.g. WEB-12. Priority: 0 urgent, 1 high, 2 normal, 3 low.";

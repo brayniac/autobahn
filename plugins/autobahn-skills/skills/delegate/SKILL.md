@@ -1,6 +1,6 @@
 ---
 name: delegate
-description: Hand an autobahn task to a headless worker on this machine and review what it returns before the task is completed — check the task suits a worker, make its body self-sufficient, dispatch it, wait for the job, then check every claim in the worker's handoff against the diff and the tests and record the verdict with review_attempt. Use when asked to delegate or dispatch an autobahn task to another agent or a local model, when a dispatched job finishes, and when asked to review a worker's attempt. Not for a headless worker whose prompt tells it to write its handoff to .autobahn-handoff.md.
+description: Hand an autobahn task to a headless worker on this machine and review what it returns before the task is completed — check the task suits a worker, make its body self-sufficient, dispatch it, wait for the job, then check every claim in the worker's handoff against the diff and the tests and record the verdict with review_attempt. Use when an autobahn task in hand is small and specified, its acceptance criteria name a test command, and the user has not asked for it to be done in the session; when asked to delegate or dispatch an autobahn task to another agent or a local model; when a dispatched job finishes; and when asked to review a worker's attempt. Not for a headless worker whose prompt tells it to write its handoff to .autobahn-handoff.md.
 ---
 
 # delegate

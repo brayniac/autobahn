@@ -27,6 +27,10 @@ To hand a task to a headless worker, call list_workers to see which are configur
 
 If you are a headless worker started by dispatch, the dispatching process holds the task's lease and records your handoff. Do not call pickup, checkpoint or dispatch, or the server's claim_task, write_handoff, release_task or complete_task.";
 
+/// Appended, with the worker list, for a process that is not a headless
+/// worker and has at least one dispatchable worker.
+const DISPATCH_GUIDANCE: &str = "When to dispatch: a task that is small, says what to change, and whose acceptance criteria name a test command that must pass is a candidate for dispatch to one of the workers below, unless the user asked you to do it in this session. Review the result with review_attempt before complete_task.";
+
 #[derive(Clone)]
 pub struct Mcp {
     client: Arc<Client>,
@@ -271,13 +275,207 @@ impl ServerHandler for Mcp {
             "autobahn-client",
             env!("CARGO_PKG_VERSION"),
         ))
-        .with_instructions(INSTRUCTIONS.to_string())
+        .with_instructions(build_instructions(
+            &self.dispatcher,
+            self.worker_job.is_some(),
+        ))
     }
+}
+
+/// The static instructions, plus for a process that is not a headless worker
+/// the dispatchable workers and the user's `dispatch_policy`. Only names,
+/// agent, model and notes are shown; never a token, env or command.
+fn build_instructions(dispatcher: &Dispatcher, is_worker: bool) -> String {
+    let mut out = INSTRUCTIONS.to_string();
+    if is_worker {
+        return out;
+    }
+    let workers: Vec<WorkerInfo> = dispatcher
+        .workers()
+        .into_iter()
+        .filter(|w| w.dispatchable)
+        .collect();
+    if workers.is_empty() {
+        return out;
+    }
+    out.push_str("\n\n");
+    out.push_str(DISPATCH_GUIDANCE);
+    out.push_str("\n\nWorkers configured on this machine that can be dispatched:");
+    for w in &workers {
+        out.push_str(&format!(
+            "\n- {}: agent {}, model {}",
+            one_line(&w.name),
+            one_line(&w.agent),
+            one_line(w.model.as_deref().unwrap_or("default"))
+        ));
+        if let Some(n) = w.notes.as_deref() {
+            let n = one_line(n);
+            if !n.is_empty() {
+                out.push_str(&format!(". {n}"));
+            }
+        }
+    }
+    if let Some(p) = dispatcher.dispatch_policy() {
+        out.push_str("\n\nThe user's dispatch policy:\n");
+        out.push_str(p);
+    }
+    out
+}
+
+/// `s` with every run of whitespace, newlines included, replaced by one
+/// space, so a config value cannot add lines to the worker list.
+fn one_line(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]
 mod tests {
-    use super::INSTRUCTIONS;
+    use super::{INSTRUCTIONS, build_instructions};
+    use crate::config::{Billing, Config, WorkerConfig};
+    use crate::dispatch::Dispatcher;
+
+    fn dispatcher_with(cfg: Config, env: Vec<(String, String)>) -> std::sync::Arc<Dispatcher> {
+        Dispatcher::new(cfg, "http://x".into(), "/tmp/x".into(), env, None)
+    }
+
+    fn worker(notes: Option<&str>) -> WorkerConfig {
+        WorkerConfig {
+            agent: "pi".into(),
+            model: Some("qwen".into()),
+            billing: Billing::Local,
+            headless: true,
+            command: vec!["SECRETCMD".into(), "{prompt}".into()],
+            token: Some("SECRETTOKEN".into()),
+            token_env: None,
+            env: vec!["SECRETENV".into()],
+            timeout_minutes: None,
+            notes: notes.map(String::from),
+            trajectory_format: None,
+            trajectory_stdout: false,
+            attribution: None,
+        }
+    }
+
+    fn dispatcher() -> std::sync::Arc<Dispatcher> {
+        let mut cfg = Config {
+            dispatch_policy: Some("after one rejection, dispatch to claude".into()),
+            ..Default::default()
+        };
+        cfg.workers
+            .insert("pi-local".into(), worker(Some("good at small edits")));
+        let mut refused = worker(Some("REFUSEDNOTE"));
+        refused.headless = false;
+        cfg.workers.insert("interactive".into(), refused);
+        Dispatcher::new(cfg, "http://x".into(), "/tmp/x".into(), vec![], None)
+    }
+
+    #[test]
+    fn instructions_list_dispatchable_workers_and_policy() {
+        let s = build_instructions(&dispatcher(), false);
+        assert!(s.contains("pi-local"), "{s}");
+        assert!(s.contains("agent pi,"), "{s}");
+        assert!(s.contains("qwen"), "{s}");
+        assert!(s.contains("good at small edits"), "{s}");
+        assert!(s.contains("after one rejection, dispatch to claude"), "{s}");
+        assert!(s.contains("small, says what to change"), "{s}");
+    }
+
+    #[test]
+    fn instructions_omit_a_refused_worker() {
+        let s = build_instructions(&dispatcher(), false);
+        assert!(!s.contains("interactive"), "{s}");
+        assert!(!s.contains("REFUSEDNOTE"), "{s}");
+    }
+
+    #[test]
+    fn worker_process_gets_static_instructions_only() {
+        let s = build_instructions(&dispatcher(), true);
+        assert_eq!(s, INSTRUCTIONS);
+        assert!(!s.contains("pi-local") && !s.contains("after one rejection"));
+        assert!(!s.contains("When to dispatch"), "{s}");
+    }
+
+    #[test]
+    fn no_dispatchable_worker_means_no_guidance_or_policy() {
+        let mut cfg = Config {
+            dispatch_policy: Some("after one rejection, dispatch to claude".into()),
+            ..Default::default()
+        };
+        let mut refused = worker(Some("REFUSEDNOTE"));
+        refused.headless = false;
+        cfg.workers.insert("interactive".into(), refused);
+        let d = Dispatcher::new(cfg, "http://x".into(), "/tmp/x".into(), vec![], None);
+        let s = build_instructions(&d, false);
+        assert_eq!(s, INSTRUCTIONS);
+    }
+
+    #[test]
+    fn worker_name_and_model_stay_on_one_line() {
+        let mut cfg = Config::default();
+        let mut w = worker(None);
+        w.model = Some("x\n- fake: agent y".into());
+        cfg.workers.insert("a\nb".into(), w);
+        let d = Dispatcher::new(cfg, "http://x".into(), "/tmp/x".into(), vec![], None);
+        let s = build_instructions(&d, false);
+        let list = s.split("can be dispatched:").nth(1).unwrap();
+        assert_eq!(
+            list.lines().filter(|l| l.starts_with("- ")).count(),
+            1,
+            "{s}"
+        );
+    }
+
+    #[test]
+    fn multi_line_notes_stay_on_one_line() {
+        let mut cfg = Config::default();
+        cfg.workers.insert(
+            "pi-local".into(),
+            worker(Some("first\n## x\n- y\n\n  last")),
+        );
+        let s = build_instructions(&dispatcher_with(cfg, vec![]), false);
+        assert!(
+            s.contains("pi-local: agent pi, model qwen. first ## x - y last"),
+            "{s}"
+        );
+        assert!(!s.contains("\n## x") && !s.contains("\n- y"), "{s}");
+    }
+
+    #[test]
+    fn blank_dispatch_policy_adds_no_section() {
+        for p in ["", "  \n\t "] {
+            let mut cfg = Config {
+                dispatch_policy: Some(p.into()),
+                ..Default::default()
+            };
+            cfg.workers.insert("pi-local".into(), worker(None));
+            let s = build_instructions(&dispatcher_with(cfg, vec![]), false);
+            assert!(s.contains("pi-local"), "{p:?}: {s}");
+            assert!(!s.contains("dispatch policy"), "{p:?}: {s}");
+        }
+    }
+
+    #[test]
+    fn instructions_never_include_secrets() {
+        let mut cfg = Config::default();
+        let mut w = worker(Some("ok"));
+        w.token = Some("SECRETTOKEN".into());
+        w.token_env = Some("MY_TOKEN_VAR".into());
+        w.env = vec!["SECRETENV".into(), "MY_TOKEN_VAR".into()];
+        cfg.workers.insert("pi-local".into(), w);
+        let env = vec![
+            ("SECRETENV".to_string(), "SECRETENVVALUE".to_string()),
+            ("MY_TOKEN_VAR".to_string(), "SECRETTOKENVALUE".to_string()),
+        ];
+        let s = build_instructions(&dispatcher_with(cfg, env), false);
+        assert!(s.contains("pi-local"), "{s}");
+        for secret in ["SECRETTOKEN", "SECRETENV", "SECRETCMD", "MY_TOKEN_VAR"] {
+            assert!(!s.contains(secret), "{secret} in {s}");
+        }
+        let s = build_instructions(&dispatcher(), false);
+        for secret in ["SECRETTOKEN", "SECRETENV", "SECRETCMD"] {
+            assert!(!s.contains(secret), "{secret} in {s}");
+        }
+    }
 
     #[test]
     fn instructions_keep_a_headless_worker_off_the_lease() {

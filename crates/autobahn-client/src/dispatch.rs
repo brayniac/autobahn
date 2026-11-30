@@ -215,6 +215,15 @@ impl Dispatcher {
         })
     }
 
+    /// The user's free-text guidance on choosing a worker, if configured.
+    pub fn dispatch_policy(&self) -> Option<&str> {
+        self.config
+            .dispatch_policy
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+    }
+
     pub fn workers(&self) -> Vec<WorkerInfo> {
         self.config
             .workers

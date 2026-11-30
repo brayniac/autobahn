@@ -234,6 +234,17 @@ host.
 
 Headless workers are configured per machine in
 `~/.config/autobahn/client.toml`; see "Headless workers" in the README.
+An optional top-level `dispatch_policy` there tells sessions how to choose a
+worker. The client puts it in its MCP instructions, after the list of
+dispatchable workers, in every session whose client has at least one
+dispatchable worker and was started without `AUTOBAHN_WORKER` set (or with
+it empty). A dispatched worker's client sees that variable only if
+its agent passes it through (see the headless-worker guard in
+docs/design.md). For example:
+
+```toml
+dispatch_policy = "small tasks whose acceptance criteria name a test go to pi-local; after one rejection, dispatch to claude; mutation-check pi's tests in review"
+```
 
 ## Tokens
 

@@ -79,6 +79,9 @@ pub struct Config {
     /// Allow workers with `billing = "api"`. Off by default.
     #[serde(default)]
     pub allow_api_billing: bool,
+    /// Free text from the user on how to choose a worker. Shown to a
+    /// non-worker session in the MCP instructions.
+    pub dispatch_policy: Option<String>,
     #[serde(default)]
     pub workers: BTreeMap<String, WorkerConfig>,
 }
@@ -382,6 +385,17 @@ mod tests {
     }
 
     #[test]
+    fn dispatch_policy_parses_and_is_optional() {
+        let cfg: Config = toml::from_str("dispatch_policy = \"small tasks to pi-local\"").unwrap();
+        assert_eq!(
+            cfg.dispatch_policy.as_deref(),
+            Some("small tasks to pi-local")
+        );
+        let cfg: Config = toml::from_str("").unwrap();
+        assert_eq!(cfg.dispatch_policy, None);
+    }
+
+    #[test]
     fn parses_example() {
         let cfg: Config = toml::from_str(
             r#"
@@ -396,6 +410,7 @@ mod tests {
             "#,
         )
         .unwrap();
+        assert_eq!(cfg.dispatch_policy, None);
         assert!(cfg.check_dispatch("pi-local").is_ok());
         assert!(cfg.check_dispatch("nope").is_err());
         let env = vec![("T".to_string(), "tok".to_string())];
