@@ -509,33 +509,33 @@ impl Dispatcher {
             bail!("cannot make a branch name from {branch:?}");
         }
         let wt = worktree.to_str().context("worktree path is not UTF-8")?;
-        repo.git(&["worktree", "add", "--quiet", "-b", &branch, wt, &base])
-            .await?;
-        if handoff_path.exists() {
-            bail!(
-                "{base} already has a file named {HANDOFF_FILE}; dispatch uses that name for the \
-                 worker's handoff and deletes it before committing"
-            );
-        }
-        shared_state::register_job_branch(&branch, &remote, &format!("refs/heads/{remote_branch}"));
-        repo.git(&["config", &format!("branch.{branch}.remote"), &remote])
-            .await?;
-        repo.git(&[
-            "config",
-            &format!("branch.{branch}.merge"),
-            &format!("refs/heads/{remote_branch}"),
-        ])
-        .await?;
-
+        // The checks that refuse a dispatch run before the worktree exists.
+        // Later failures are cleaned up below.
         let prompt = render_prompt(task, &claim.task, claim.latest_handoff.as_ref());
         let job_dir = worktree.parent().context("worktree has no parent")?;
         let trajectory_dir = job_dir.join(TRAJECTORY_DIR);
         std::fs::create_dir_all(&trajectory_dir)?;
         std::fs::write(job_dir.join(PROMPT_FILE), &prompt)?;
-        let base_commit = Repo::open(worktree).await?.head().await?;
-        // After the worktree exists and before the worker runs.
+        // The worktree would be checked out from `base`, so that commit is
+        // what the handoff-path check looks at. `rev-parse` resolves the tree
+        // entry whatever it is, a submodule included.
+        if repo
+            .git(&[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{base}:{HANDOFF_FILE}"),
+            ])
+            .await
+            .is_ok()
+        {
+            bail!(
+                "{base} already has a file named {HANDOFF_FILE}; dispatch uses that name for the \
+                 worker's handoff and deletes it before committing"
+            );
+        }
+        // Before the worktree exists and before the worker runs.
         let isolation = Isolation::create(repo, job_dir, w.attribution_line().as_deref()).await?;
-        let shared_before = Snapshot::take(repo).await?;
         let (program, args, stdin_prompt) = render_command(w, &prompt, &trajectory_dir);
         if !stdin_prompt && prompt.len() > MAX_ARG_PROMPT {
             bail!(
@@ -544,53 +544,99 @@ impl Dispatcher {
                 prompt.len()
             );
         }
-        let log_file = std::fs::File::create(log)?;
-        let stdout = if w.trajectory_stdout {
-            std::fs::File::create(trajectory_dir.join(TRAJECTORY_STDOUT_FILE))?
-        } else {
-            log_file.try_clone()?
-        };
-        let mut cmd = Command::new(&program);
-        cmd.args(&args)
-            .current_dir(worktree)
-            .env_clear()
-            .envs(self.worker_env(w))
-            .envs(isolation.env())
-            .env("AUTOBAHN_HANDOFF_PATH", handoff_path)
-            .env("AUTOBAHN_JOB_DIR", job_dir)
-            // Set after the allowlist so it cannot be dropped. The client
-            // the worker starts reads it and refuses pickup, checkpoint
-            // and dispatch (see mcp.rs).
-            .env(WORKER_ENV, id)
-            .stdout(Stdio::from(stdout))
-            .stderr(Stdio::from(log_file))
-            .stdin(if stdin_prompt {
-                Stdio::piped()
+
+        repo.git(&["worktree", "add", "--quiet", "-b", &branch, wt, &base])
+            .await?;
+        let spawned: Result<Spawned> = async {
+            shared_state::register_job_branch(
+                &branch,
+                &remote,
+                &format!("refs/heads/{remote_branch}"),
+            );
+            repo.git(&["config", &format!("branch.{branch}.remote"), &remote])
+                .await?;
+            repo.git(&[
+                "config",
+                &format!("branch.{branch}.merge"),
+                &format!("refs/heads/{remote_branch}"),
+            ])
+            .await?;
+
+            let base_commit = Repo::open(worktree).await?.head().await?;
+            let shared_before = Snapshot::take(repo).await?;
+            let log_file = std::fs::File::create(log)?;
+            let stdout = if w.trajectory_stdout {
+                std::fs::File::create(trajectory_dir.join(TRAJECTORY_STDOUT_FILE))?
             } else {
-                Stdio::null()
+                log_file.try_clone()?
+            };
+            let mut cmd = Command::new(&program);
+            cmd.args(&args)
+                .current_dir(worktree)
+                .env_clear()
+                .envs(self.worker_env(w))
+                .envs(isolation.env())
+                .env("AUTOBAHN_HANDOFF_PATH", handoff_path)
+                .env("AUTOBAHN_JOB_DIR", job_dir)
+                // Set after the allowlist so it cannot be dropped. The
+                // client the worker starts reads it and refuses pickup,
+                // checkpoint and dispatch (see mcp.rs).
+                .env(WORKER_ENV, id)
+                .stdout(Stdio::from(stdout))
+                .stderr(Stdio::from(log_file))
+                .stdin(if stdin_prompt {
+                    Stdio::piped()
+                } else {
+                    Stdio::null()
+                })
+                .process_group(0)
+                .kill_on_drop(true);
+            let mut child = cmd
+                .spawn()
+                .with_context(|| format!("starting worker {worker} ({program})"))?;
+            // Written in the background: a worker that does not read stdin
+            // would otherwise block dispatch once the pipe buffer fills.
+            if stdin_prompt && let Some(mut si) = child.stdin.take() {
+                let p = prompt.clone();
+                tokio::spawn(async move {
+                    let _ = si.write_all(p.as_bytes()).await;
+                });
+            }
+            Ok(Spawned {
+                child,
+                branch: branch.clone(),
+                base: base_desc,
+                base_commit,
+                warnings,
+                prompt,
+                shared_before,
             })
-            .process_group(0)
-            .kill_on_drop(true);
-        let mut child = cmd
-            .spawn()
-            .with_context(|| format!("starting worker {worker} ({program})"))?;
-        // Written in the background: a worker that does not read stdin
-        // would otherwise block dispatch once the pipe buffer fills.
-        if stdin_prompt && let Some(mut si) = child.stdin.take() {
-            let p = prompt.clone();
-            tokio::spawn(async move {
-                let _ = si.write_all(p.as_bytes()).await;
-            });
         }
-        Ok(Spawned {
-            child,
-            branch,
-            base: base_desc,
-            base_commit,
-            warnings,
-            prompt,
-            shared_before,
-        })
+        .await;
+        match spawned {
+            Ok(spawned) => Ok(spawned),
+            Err(e) => {
+                // A failure after the worktree exists must not leave the
+                // worktree, its branch or the branch config in the user's
+                // repository.
+                // Deleting the branch removes its config section; the unsets
+                // cover a `remove_worktree` that failed before that.
+                let cleanup = remove_worktree(&repo.root, worktree, &branch).await;
+                let _ = repo
+                    .git(&["config", "--unset", &format!("branch.{branch}.remote")])
+                    .await;
+                let _ = repo
+                    .git(&["config", "--unset", &format!("branch.{branch}.merge")])
+                    .await;
+                shared_state::forget_job_branch(&branch);
+                match cleanup {
+                    Ok(()) => Err(e),
+                    Err(c) => Err(e.context(format!(
+                        "and removing the job's worktree and branch failed: {c:#}"
+                    ))),
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

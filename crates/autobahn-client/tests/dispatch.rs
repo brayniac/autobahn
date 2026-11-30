@@ -518,6 +518,164 @@ async fn a_large_stdin_prompt_does_not_block_dispatch() {
     assert_eq!(t.state, "ready");
 }
 
+/// What a refused dispatch must not leave in the user's repository:
+/// worktrees, local branches, and branch config.
+fn repo_state(s: &Setup) -> (String, String, String) {
+    (
+        git(&s.repo, &["worktree", "list"]),
+        git(&s.repo, &["branch"]),
+        git(&s.repo, &["config", "--get-regexp", r"^branch\."]),
+    )
+}
+
+#[tokio::test]
+async fn a_base_with_a_handoff_file_is_refused_without_touching_the_repository() {
+    let s = setup().await;
+    // The remote's default branch already has the handoff file.
+    std::fs::write(s.repo.join(HANDOFF_FILE), "old notes\n").unwrap();
+    git(&s.repo, &["add", HANDOFF_FILE]);
+    git(&s.repo, &["commit", "--quiet", "-m", "handoff"]);
+    git(&s.repo, &["push", "--quiet", "origin", "main"]);
+
+    let good = script(&s, "good.sh", GOOD);
+    let d = dispatcher(&s, vec![("pi-local", worker(&good))]);
+    let before = repo_state(&s);
+    let err = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains(HANDOFF_FILE) && msg.contains("already has a file"),
+        "{msg}"
+    );
+
+    assert_eq!(
+        repo_state(&s),
+        before,
+        "refusal left the repository changed"
+    );
+    let t = s.svc.resolve_task(&s.admin, "WEB-1").await.unwrap();
+    assert_eq!(t.lease_holder, None);
+    assert_eq!(t.state, "ready");
+}
+
+#[tokio::test]
+async fn an_over_limit_prompt_is_refused_without_touching_the_repository() {
+    let s = setup().await;
+    s.svc
+        .update_task(
+            &s.admin,
+            "WEB-1",
+            autobahn_server::service::TaskPatch {
+                body: Some("x".repeat(300 * 1024)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    // Carries {prompt}, so the 300 KB body would go on the command line.
+    let deaf = script(&s, "deaf.sh", "exec sleep 30");
+    let mut w = worker(&deaf);
+    w.command.push("{prompt}".into());
+    let d = dispatcher(&s, vec![("pi-local", w)]);
+
+    let before = repo_state(&s);
+    let err = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("too long for a command-line argument"),
+        "{msg}"
+    );
+
+    assert_eq!(
+        repo_state(&s),
+        before,
+        "refusal left the repository changed"
+    );
+    let t = s.svc.resolve_task(&s.admin, "WEB-1").await.unwrap();
+    assert_eq!(t.lease_holder, None);
+    assert_eq!(t.state, "ready");
+}
+
+/// A failure after the worktree exists (the worker program is missing, so
+/// spawn fails) removes the worktree, branch and config the job made.
+#[tokio::test]
+async fn a_failed_spawn_leaves_the_repository_as_it_was() {
+    let s = setup().await;
+    let mut w = worker(Path::new("/unused"));
+    w.command = vec!["/nonexistent/program".into(), "{prompt}".into()];
+    let d = dispatcher(&s, vec![("pi-local", w)]);
+    let before = repo_state(&s);
+    let err = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap_err();
+    assert!(format!("{err:#}").contains("starting worker"), "{err:#}");
+    assert_eq!(
+        repo_state(&s),
+        before,
+        "spawn failure left the repository changed"
+    );
+    let t = s.svc.resolve_task(&s.admin, "WEB-1").await.unwrap();
+    assert_eq!(t.lease_holder, None);
+    assert_eq!(t.state, "ready");
+}
+
+/// The same failure when the user already has a branch of the job's name:
+/// the job uses a suffixed branch, and the user's branch and its config
+/// survive the cleanup.
+#[tokio::test]
+async fn a_failed_spawn_keeps_the_users_branch_of_the_same_name() {
+    let s = setup().await;
+    git(&s.repo, &["branch", "task/web-1"]);
+    git(&s.repo, &["config", "branch.task/web-1.remote", "origin"]);
+    git(
+        &s.repo,
+        &["config", "branch.task/web-1.merge", "refs/heads/task/web-1"],
+    );
+    git(
+        &s.repo,
+        &["config", "branch.task/web-1.description", "mine"],
+    );
+    let mut w = worker(Path::new("/unused"));
+    w.command = vec!["/nonexistent/program".into(), "{prompt}".into()];
+    let d = dispatcher(&s, vec![("pi-local", w)]);
+    let before = repo_state(&s);
+    d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap_err();
+    assert_eq!(
+        repo_state(&s),
+        before,
+        "spawn failure changed the user's branch"
+    );
+}
+
+#[tokio::test]
+async fn a_refused_hook_isolation_leaves_the_repository_alone() {
+    let s = setup().await;
+    // A job directory whose path has a newline cannot go into git config,
+    // so the hook isolation refuses it.
+    let good = script(&s, "good.sh", GOOD);
+    let mut cfg = Config::default();
+    cfg.workers.insert("pi-local".into(), worker(&good));
+    let mut env: Vec<(String, String)> = std::env::vars().collect();
+    env.push(("WORKER_TOKEN".into(), s.token.clone()));
+    let d = Dispatcher::new(
+        cfg,
+        s.base.clone(),
+        s.tmp.path().join("state\nnewline"),
+        env,
+        Some("box".into()),
+    );
+    let before = repo_state(&s);
+    let err = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(msg.contains("newline"), "{msg}");
+
+    assert_eq!(
+        repo_state(&s),
+        before,
+        "refusal left the repository changed"
+    );
+    let t = s.svc.resolve_task(&s.admin, "WEB-1").await.unwrap();
+    assert_eq!(t.lease_holder, None);
+    assert_eq!(t.state, "ready");
+}
+
 #[tokio::test]
 async fn a_new_task_starts_from_the_remote_default_branch() {
     let s = setup().await;

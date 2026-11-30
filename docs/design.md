@@ -472,7 +472,8 @@ The rest is the body it would otherwise have recorded (the worker's
 handoff, or the fallback from its log), cut so the whole stays under the
 server's size limit. It has no commit.
 If dispatch fails after claiming, the task is released in the state it was
-in.
+in. Dispatch removes the worktree, the local branch and the branch config it
+created; the job directory stays.
 
 When a job succeeds, its work is pushed, so the client removes the worktree
 and the local branch it created; otherwise that branch could not be checked

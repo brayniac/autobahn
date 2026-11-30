@@ -273,6 +273,14 @@ pub fn register_job_branch(branch: &str, remote: &str, merge: &str) {
     }
 }
 
+/// Remove `branch` from the branches recorded by [`register_job_branch`].
+/// Call it after removing the config dispatch wrote for it.
+pub fn forget_job_branch(branch: &str) {
+    if let Ok(mut s) = JOB_BRANCHES.lock() {
+        s.remove(branch);
+    }
+}
+
 /// Whether a `git config --list -z` entry (`key\nvalue`) is a job branch's
 /// `remote` or `merge` with the value dispatch wrote.
 fn is_job_branch_entry(entry: &[u8]) -> bool {
