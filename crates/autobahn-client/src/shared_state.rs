@@ -10,7 +10,8 @@
 //! write any path it can name):
 //!
 //! - [`Isolation`] gives the job a private copy of the hooks and points
-//!   `core.hooksPath` at it for the worker's git and the client's git.
+//!   `core.hooksPath` at it for the worker's git and the client's git, in this
+//!   repository and its worktrees only.
 //!   Hooks the worker installs through git land in the job directory.
 //! - [`Snapshot`] records the shared state before the job and reports, after
 //!   it, what differs. The report goes in the job's warnings. Nothing is restored,
@@ -26,6 +27,9 @@ use crate::git::Repo;
 /// Name of the per-job hooks directory inside the job directory.
 pub const HOOKS_DIR: &str = "hooks";
 
+/// Name of the config file, in the job directory, that sets `core.hooksPath`.
+const HOOKS_CONFIG: &str = "hooks.gitconfig";
+
 /// The hook that adds the attribution trailer.
 const ATTRIBUTION_HOOK: &str = "prepare-commit-msg";
 
@@ -36,6 +40,12 @@ const WATCHED_FILES: &[&str] = &["info/attributes", "info/exclude"];
 #[derive(Debug, Clone)]
 pub struct Isolation {
     pub hooks: PathBuf,
+    /// The repository's common git directory; `core.hooksPath` applies only
+    /// to git whose git directory is this one or below it (the main
+    /// worktree, linked worktrees, absorbed submodules).
+    common: PathBuf,
+    /// Config file that sets `core.hooksPath` to `hooks`.
+    config: PathBuf,
 }
 
 impl Isolation {
@@ -65,22 +75,78 @@ impl Isolation {
         if let Some(line) = attribution {
             write_attribution_hook(&hooks, &src, line)?;
         }
-        Ok(Self { hooks })
+        let common = common_dir(repo).await?;
+        let config = absolute(job_dir)?.join(HOOKS_CONFIG);
+        // A newline in `common` makes the `includeIf` key in `env()` invalid,
+        // and git then refuses every command. The file below writes `hooks`
+        // without escaping newlines.
+        for p in [&common, &hooks] {
+            if p.display().to_string().contains('\n') {
+                anyhow::bail!(
+                    "path has a newline, which dispatch cannot put in git config: {}",
+                    p.display()
+                );
+            }
+        }
+        std::fs::write(
+            &config,
+            format!(
+                "[core]\n\thooksPath = \"{}\"\n",
+                hooks
+                    .display()
+                    .to_string()
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\"")
+            ),
+        )?;
+        Ok(Self {
+            hooks,
+            common,
+            config,
+        })
     }
 
-    /// Environment that makes git read `core.hooksPath` from here. Config
-    /// from the environment outranks every config file, so a worker's
-    /// `git config core.hooksPath` does not undo it.
-    pub fn env(&self) -> [(String, String); 3] {
+    /// Environment that makes git read `core.hooksPath` from here, but only
+    /// for git whose git directory is the repository's common directory or
+    /// below it: the main worktree, linked worktrees, and submodules whose
+    /// git directory is under `<common>/modules`, which run the job's copy of
+    /// the superproject's hooks rather than their own.
+    ///
+    /// Two `includeIf "gitdir:"` entries in the environment config include
+    /// [`HOOKS_CONFIG`]. Config from the environment outranks every config
+    /// file, so a worker's `git config core.hooksPath` does not undo it. A
+    /// repository the worker creates elsewhere has a different git directory,
+    /// matches neither entry and keeps its own hooks.
+    pub fn env(&self) -> [(String, String); 5] {
+        let dir = glob_escape(&self.common.display().to_string());
+        let dir = dir.trim_end_matches('/');
+        let file = self.config.display().to_string();
         [
-            ("GIT_CONFIG_COUNT".into(), "1".into()),
-            ("GIT_CONFIG_KEY_0".into(), "core.hooksPath".into()),
+            ("GIT_CONFIG_COUNT".into(), "2".into()),
             (
-                "GIT_CONFIG_VALUE_0".into(),
-                self.hooks.display().to_string(),
+                "GIT_CONFIG_KEY_0".into(),
+                format!("includeIf.gitdir:{dir}.path"),
             ),
+            ("GIT_CONFIG_VALUE_0".into(), file.clone()),
+            (
+                "GIT_CONFIG_KEY_1".into(),
+                format!("includeIf.gitdir:{dir}/.path"),
+            ),
+            ("GIT_CONFIG_VALUE_1".into(), file),
         ]
     }
+}
+
+/// Escape the characters wildmatch treats as patterns.
+fn glob_escape(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    for c in s.chars() {
+        if matches!(c, '\\' | '*' | '?' | '[') {
+            o.push('\\');
+        }
+        o.push(c);
+    }
+    o
 }
 
 /// Single-quote `s` for sh.
@@ -376,6 +442,16 @@ mod tests {
             std::fs::read_to_string(iso.hooks.join("pre-commit")).unwrap(),
             "#!/bin/sh\n"
         );
+    }
+
+    #[tokio::test]
+    async fn a_job_dir_with_a_newline_is_refused() {
+        let (_t, r) = repo().await;
+        let parent = tempfile::tempdir().unwrap();
+        let job = parent.path().join("a\nb");
+        std::fs::create_dir(&job).unwrap();
+        let err = Isolation::create(&r, &job, None).await.unwrap_err();
+        assert!(err.to_string().contains("newline"), "{err:#}");
     }
 
     #[tokio::test]

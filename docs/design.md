@@ -207,20 +207,31 @@ user's own commands in that repository.
 
 Hooks are isolated. Dispatch copies the repository's hooks (the
 `core.hooksPath` directory if set, else `.git/hooks`) into
-`<job dir>/hooks` and sets `core.hooksPath` to it through
-`GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_0`/`GIT_CONFIG_VALUE_0` in the worker's
-environment, and through `-c core.hooksPath=` on the client's own git calls
-in the worktree. Environment config outranks every config file, so the
-worker's `git config core.hooksPath` does not undo it. `git rev-parse
+`<job dir>/hooks` and writes `<job dir>/hooks.gitconfig`, a config file that
+sets `core.hooksPath` to that copy. The worker's environment includes that
+file through config entries:
+`GIT_CONFIG_COUNT=2`, with `GIT_CONFIG_KEY_0=includeIf.gitdir:<common>.path`
+and `GIT_CONFIG_KEY_1=includeIf.gitdir:<common>/.path` (the matching
+`GIT_CONFIG_VALUE_n` hold the file's path), where `<common>` is the
+repository's common git directory. The client's own git calls in the worktree
+use `-c core.hooksPath=`. Environment config outranks every config file, so
+the worker's `git config core.hooksPath` does not undo it. `git rev-parse
 --git-path hooks` in the worker therefore names the job's directory, and a
 hook written there never reaches the main repository. Hooks that do not
 depend on their own location still run on the worker's commits, from the
 copy. A hook that finds files relative to its own path, such as husky's, does
-not. Dispatch does not use `extensions.worktreeConfig`: enabling it writes to
-the user's shared config, and `git config` without `--worktree` would still
-write the shared file. The worker's git sees `GIT_CONFIG_*` in every
-repository it touches, not only the task's, so the job's hook copy also runs
-in an unrelated repository.
+not.
+
+The `gitdir:` condition limits the setting to git whose git directory is
+`<common>` or below it: the main worktree, linked worktrees, and submodules
+whose git directory is under `<common>/modules`, which run the job's copy of
+the superproject's hooks rather than their own. A repository outside
+`<common>`, including one the worker creates (a test that runs `git init` in
+a temporary directory), matches neither entry and runs its own hooks.
+Dispatch does not use `extensions.worktreeConfig`: enabling it writes to the
+user's shared config, and `git config` without `--worktree` would still
+write the shared file. Dispatch refuses a repository whose git directory
+path, or a job directory whose path, contains a newline.
 
 Attribution. Each worker has an optional `attribution` key, the full trailer
 line added to the job's commits, for example

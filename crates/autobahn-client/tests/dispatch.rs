@@ -1232,6 +1232,62 @@ async fn the_repositorys_hooks_run_on_the_workers_commits_from_the_copy() {
     assert!(marker.exists(), "the repository's hook did not run");
 }
 
+/// A repository the worker creates elsewhere keeps its own hooks: the job's
+/// `core.hooksPath` applies to the task's repository only.
+#[tokio::test]
+async fn a_repository_the_worker_creates_runs_its_own_hooks() {
+    let s = setup().await;
+    let marker = s.tmp.path().join("own-hook-ran");
+    let scratch = s.tmp.path().join("scratch");
+    let w = script(
+        &s,
+        "nested.sh",
+        &format!(
+            "git init -q {scratch}\ncd {scratch}\n\
+             printf '#!/bin/sh\\ntouch {marker}\\n' > .git/hooks/pre-commit\n\
+             chmod +x .git/hooks/pre-commit\n\
+             git -c user.name=t -c user.email=t@t commit -q --allow-empty -m x\n\
+             cd - >/dev/null\n{HANDOFF}",
+            scratch = scratch.display(),
+            marker = marker.display(),
+        ),
+    );
+    let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    assert!(marker.exists(), "the new repository's own hook did not run");
+}
+
+/// git run by the worker in the user's main worktree (its git directory is
+/// `<common>` itself, matched only by the entry without a trailing slash)
+/// still resolves hooks to the job's copy, not the repository's.
+#[tokio::test]
+async fn the_users_main_worktree_resolves_hooks_to_the_job_copy() {
+    let s = setup().await;
+    let out = s.tmp.path().join("hooks-path");
+    let w = script(
+        &s,
+        "main-hooks.sh",
+        &format!(
+            "git -C {repo} rev-parse --path-format=absolute --git-path hooks > {out}\n{HANDOFF}",
+            repo = s.repo.display(),
+            out = out.display(),
+        ),
+    );
+    let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    let got = std::fs::read_to_string(&out).unwrap();
+    let want = job.worktree.parent().unwrap().join("hooks");
+    assert_eq!(
+        std::path::Path::new(got.trim_end_matches('\n')),
+        want.canonicalize().unwrap(),
+        "hooks did not resolve to the job's copy"
+    );
+}
+
 /// A handoff file one byte over the limit is not used: the body is the
 /// fallback, with the over-limit note and the log tail.
 /// A handoff file that keeps the read from finishing (1 TiB, sparse) is
@@ -1642,7 +1698,7 @@ async fn a_hook_that_calls_back_into_the_wrapper_stops_after_one_level() {
         &s,
         "prepare-commit-msg",
         "#!/bin/sh\nD=${D:-0}\n[ \"$D\" -ge 5 ] && exit 0\nD=$((D+1)); export D\n\
-         echo 'Marker: x' >> \"$1\"\n\"$GIT_CONFIG_VALUE_0/prepare-commit-msg\" \"$@\"\n",
+         echo 'Marker: x' >> \"$1\"\n\"$(git rev-parse --git-path hooks)/prepare-commit-msg\" \"$@\"\n",
     );
     let body = format!("echo f > f.txt\ngit add f.txt && git commit -q -m one\n{HANDOFF}");
     let (d, _) = with_attribution(&s, "a.sh", &body, ATTR);
