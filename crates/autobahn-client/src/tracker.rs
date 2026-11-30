@@ -16,9 +16,38 @@ use tokio::sync::Mutex;
 
 type Peer = RunningService<rmcp::RoleClient, ClientConfig>;
 
-/// Total time allowed for one HTTP API request, upload included. A job's
-/// completion waits on its attempt upload, so this bounds that wait.
+/// Total time allowed for one HTTP API request, upload included. A job stays
+/// running through each try of its attempt upload, so this bounds each try.
 const POST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// A POST the server answered with a non-success status. Kept as a typed
+/// error so a caller can tell a refusal that a retry will not change (a
+/// 4xx) from one that it may.
+#[derive(Debug)]
+pub struct PostRejected {
+    pub status: reqwest::StatusCode,
+    message: String,
+}
+
+impl std::fmt::Display for PostRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for PostRejected {}
+
+impl PostRejected {
+    /// Whether sending the same request again cannot succeed: a client
+    /// error other than a timeout, a rate limit or a 401 (a rotated or stale
+    /// token, which an operator can fix).
+    pub fn is_permanent(&self) -> bool {
+        self.status.is_client_error()
+            && self.status != reqwest::StatusCode::REQUEST_TIMEOUT
+            && self.status != reqwest::StatusCode::TOO_MANY_REQUESTS
+            && self.status != reqwest::StatusCode::UNAUTHORIZED
+    }
+}
 
 pub struct Tracker {
     base: String,
@@ -91,7 +120,11 @@ impl Tracker {
                 .ok()
                 .and_then(|v| v["error"].as_str().map(String::from))
                 .unwrap_or(text);
-            return Err(anyhow!("POST {path}: {status}: {msg}"));
+            return Err(PostRejected {
+                status,
+                message: format!("POST {path}: {status}: {msg}"),
+            }
+            .into());
         }
         serde_json::from_str(&text).with_context(|| format!("unexpected POST {path} result shape"))
     }

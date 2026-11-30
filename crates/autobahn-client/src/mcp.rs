@@ -207,7 +207,9 @@ impl Mcp {
         out(self.dispatcher.dispatch(&p.task, &p.worker, &dir).await)
     }
 
-    #[tool(description = "A job's state, or every job in this session if job is omitted.")]
+    #[tool(
+        description = "A job's state, or every job in this session if job is omitted. A job stays running after the worker exits while its work is pushed and handed off and its attempt is uploaded; the upload alone can take about nine minutes. The task is already released by then."
+    )]
     async fn job_status(
         &self,
         Parameters(p): Parameters<JobStatusParams>,
@@ -225,7 +227,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Wait for a job to finish, up to timeout_seconds (max 600), then return its state."
+        description = "Wait for a job to finish, up to timeout_seconds (max 600), then return its state. A job stays running after the worker exits while its work is pushed and handed off and its attempt is uploaded; the upload alone can take about nine minutes. The task is already released by then."
     )]
     async fn wait_job(&self, Parameters(p): Parameters<WaitParams>) -> Result<Json<Job>, String> {
         let secs = p.timeout_seconds.unwrap_or(300).clamp(1, 600);
@@ -236,7 +238,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Stop a running job. What the worker left is still pushed and handed off."
+        description = "Stop a running job. What the worker left is still pushed and handed off. It has no effect once the worker has exited."
     )]
     async fn cancel_job(&self, Parameters(p): Parameters<JobParams>) -> Result<Json<Job>, String> {
         out(self.dispatcher.cancel(&p.job).await)

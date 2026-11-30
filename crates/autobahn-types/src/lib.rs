@@ -173,6 +173,11 @@ pub struct NewAttempt {
     /// ended, uncommitted and untracked files included.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff: Option<String>,
+    /// Chosen by the client once per attempt and sent unchanged on every
+    /// retry. A second request from the same actor with the same key returns
+    /// the attempt already stored instead of recording another.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
 }
 
 /// The author of a piece of text: an actor's display name ("alice" for a

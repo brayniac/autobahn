@@ -2060,6 +2060,244 @@ async fn rebase_adds_the_trailer_to_each_rebased_commit() {
     }
 }
 
+/// How the front of the server treats `POST /api/attempts`.
+#[derive(Clone, Copy, PartialEq)]
+enum Fault {
+    None,
+    /// 503 before the request reaches the server.
+    Refuse,
+    /// The server stores the attempt, then the client is told 503, as when
+    /// a response is lost to a timeout.
+    DropResponse,
+    /// 403 before the request reaches the server.
+    Forbid,
+    /// The request is held for a second, then served.
+    Hold,
+}
+
+struct Front {
+    fault: std::sync::Mutex<Fault>,
+    /// Attempt POSTs left to fault; the fault clears after this many.
+    budget: std::sync::atomic::AtomicUsize,
+    posts: std::sync::atomic::AtomicUsize,
+    /// Directory holding the job directories, checked at each POST.
+    jobs_dir: PathBuf,
+    /// A pending file existed when the first POST arrived.
+    pending_at_first_post: std::sync::atomic::AtomicBool,
+}
+
+/// Put a fault-injecting listener in front of the setup's server and make
+/// `s.base` point at it.
+async fn with_front(s: &mut Setup, fault: Fault, budget: usize) -> Arc<Front> {
+    use axum::{extract::State, middleware, response::IntoResponse};
+    use std::sync::atomic::Ordering;
+    let front = Arc::new(Front {
+        fault: std::sync::Mutex::new(fault),
+        budget: budget.into(),
+        posts: 0.into(),
+        jobs_dir: s.tmp.path().join("state/jobs"),
+        pending_at_first_post: false.into(),
+    });
+    let app = api::router(
+        s.svc.clone(),
+        api::Config {
+            allowed_hosts: vec![],
+        },
+    )
+    .layer(middleware::from_fn_with_state(
+        front.clone(),
+        |State(f): State<Arc<Front>>, req: axum::extract::Request, next: middleware::Next| async move {
+            if req.uri().path() != "/api/attempts" {
+                return next.run(req).await;
+            }
+            if f.posts.fetch_add(1, Ordering::SeqCst) == 0 {
+                let found = std::fs::read_dir(&f.jobs_dir).is_ok_and(|d| {
+                    d.flatten().any(|e| {
+                        e.path()
+                            .join(autobahn_client::dispatch::PENDING_ATTEMPT_FILE)
+                            .exists()
+                    })
+                });
+                f.pending_at_first_post.store(found, Ordering::SeqCst);
+            }
+            let fault = *f.fault.lock().unwrap();
+            let armed = fault != Fault::None
+                && f.budget
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |b| b.checked_sub(1))
+                    .is_ok();
+            match (armed, fault) {
+                (true, Fault::Refuse) => {
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response()
+                }
+                (true, Fault::Forbid) => axum::http::StatusCode::FORBIDDEN.into_response(),
+                (true, Fault::Hold) => {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    next.run(req).await
+                }
+                (true, Fault::DropResponse) => {
+                    next.run(req).await;
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response()
+                }
+                _ => next.run(req).await,
+            }
+        },
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    s.base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    front
+}
+
+fn fast_dispatcher(s: &Setup, retries: usize) -> Arc<Dispatcher> {
+    fast_dispatcher_with_token(s, retries, &s.token)
+}
+
+fn fast_dispatcher_with_token(s: &Setup, retries: usize, token: &str) -> Arc<Dispatcher> {
+    let mut cfg = Config::default();
+    cfg.workers
+        .insert("pi-local".into(), worker(&script(s, "good.sh", GOOD)));
+    let mut env: Vec<(String, String)> = std::env::vars().collect();
+    env.push(("WORKER_TOKEN".into(), token.to_string()));
+    Dispatcher::with_retry_delays(
+        cfg,
+        s.base.clone(),
+        s.tmp.path().join("state"),
+        env,
+        Some("box".into()),
+        vec![Duration::from_millis(10); retries],
+    )
+}
+
+fn pending_files(s: &Setup) -> Vec<PathBuf> {
+    std::fs::read_dir(s.tmp.path().join("state/jobs"))
+        .unwrap()
+        .flatten()
+        .map(|e| {
+            e.path()
+                .join(autobahn_client::dispatch::PENDING_ATTEMPT_FILE)
+        })
+        .filter(|p| p.exists())
+        .collect()
+}
+
+/// Point a pending file at the setup's current server URL, as when the same
+/// server is reached again after the test's fake front is replaced.
+fn retarget(file: &Path, s: &Setup) {
+    let mut a: serde_json::Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    a["server"] = s.base.clone().into();
+    std::fs::write(file, serde_json::to_vec(&a).unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_upload_is_retried_and_stored_once() {
+    for fault in [Fault::Refuse, Fault::DropResponse] {
+        let mut s = setup().await;
+        let front = with_front(&mut s, fault, 2).await;
+        let d = fast_dispatcher(&s, 3);
+        let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+        let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+        let attempts = s.svc.list_attempts(&s.admin, "WEB-1").await.unwrap();
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(job.attempt.as_deref(), Some(attempts[0].id.as_str()));
+        assert!(job.warnings.is_empty(), "{:?}", job.warnings);
+        assert_eq!(front.posts.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert!(pending_files(&s).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_pending_attempt_is_uploaded_once_when_the_client_restarts() {
+    let mut s = setup().await;
+    let front = with_front(&mut s, Fault::DropResponse, usize::MAX).await;
+    let d = fast_dispatcher(&s, 1);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.attempt, None);
+    assert!(
+        job.warnings
+            .iter()
+            .any(|w| w.contains("attempt was not recorded")),
+        "{:?}",
+        job.warnings
+    );
+    assert_eq!(pending_files(&s).len(), 1);
+    // The lost responses did store the attempt; the server is healthy now.
+    *front.fault.lock().unwrap() = Fault::None;
+    let restarted = fast_dispatcher(&s, 1);
+    let ids = restarted.resume_pending_attempts().await;
+    assert_eq!(ids.len(), 1);
+    assert!(pending_files(&s).is_empty());
+    assert!(restarted.resume_pending_attempts().await.is_empty());
+    let attempts = s.svc.list_attempts(&s.admin, "WEB-1").await.unwrap();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].id, ids[0]);
+}
+
+#[tokio::test]
+async fn a_pending_attempt_the_server_refuses_is_set_aside() {
+    let mut s = setup().await;
+    let _front = with_front(&mut s, Fault::Refuse, usize::MAX).await;
+    let d = fast_dispatcher(&s, 0);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let file = pending_files(&s).pop().expect("pending file");
+    // A payload no retry can fix: a malformed base commit.
+    let mut a: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    a["attempt"]["base_commit"] = "zz".into();
+    std::fs::write(&file, serde_json::to_vec(&a).unwrap()).unwrap();
+    let healthy = with_front(&mut s, Fault::None, 0).await;
+    retarget(&file, &s);
+    let restarted = fast_dispatcher(&s, 0);
+    assert!(restarted.resume_pending_attempts().await.is_empty());
+    assert_eq!(healthy.posts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(!file.exists());
+    assert!(file.with_file_name("attempt.rejected.json").exists());
+}
+
+#[tokio::test]
+async fn the_pending_file_exists_before_the_first_upload() {
+    let mut s = setup().await;
+    let front = with_front(&mut s, Fault::None, 0).await;
+    let d = fast_dispatcher(&s, 0);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert!(job.attempt.is_some(), "{:?}", job.warnings);
+    assert!(
+        front
+            .pending_at_first_post
+            .load(std::sync::atomic::Ordering::SeqCst)
+    );
+    assert!(pending_files(&s).is_empty());
+}
+
+#[tokio::test]
+async fn a_pending_attempt_stays_when_the_server_rejects_the_token() {
+    let mut s = setup().await;
+    let _front = with_front(&mut s, Fault::Refuse, usize::MAX).await;
+    let d = fast_dispatcher(&s, 0);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let file = pending_files(&s).pop().expect("pending file");
+    let healthy = with_front(&mut s, Fault::None, 0).await;
+    retarget(&file, &s);
+    let restarted = fast_dispatcher_with_token(&s, 0, "not-a-token");
+    assert!(restarted.resume_pending_attempts().await.is_empty());
+    assert_eq!(healthy.posts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(file.exists());
+    assert!(!file.with_file_name("attempt.rejected.json").exists());
+    assert!(
+        s.svc
+            .list_attempts(&s.admin, "WEB-1")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // With the right token the same file uploads.
+    let fixed = fast_dispatcher(&s, 0);
+    assert_eq!(fixed.resume_pending_attempts().await.len(), 1);
+}
+
 /// The repository's pre-push gate does not run on the client's push, so a
 /// slow or failing gate cannot lose the worker's output.
 #[tokio::test]
@@ -2105,4 +2343,132 @@ async fn a_refused_push_records_the_workers_handoff_with_the_failure() {
         body.contains("could not be pushed") && body.contains("added feature.txt"),
         "{body}"
     );
+}
+
+#[tokio::test]
+async fn a_job_stays_running_while_its_attempt_is_uploading() {
+    let mut s = setup().await;
+    let front = with_front(&mut s, Fault::Hold, 1).await;
+    let d = fast_dispatcher(&s, 0);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    // Wait until the first POST is in flight (its pending file exists).
+    let t = std::time::Instant::now();
+    while front.posts.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        assert!(t.elapsed() < Duration::from_secs(30), "no upload started");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mid = d.job(&job.id).await.unwrap();
+    assert_eq!(mid.state, JobState::Running);
+    assert_eq!(mid.attempt, None);
+    assert_eq!(pending_files(&s).len(), 1);
+    let done = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(done.state, JobState::Succeeded, "{:?}", done.error);
+    assert!(done.attempt.is_some(), "{:?}", done.warnings);
+    assert!(pending_files(&s).is_empty());
+}
+
+#[tokio::test]
+async fn a_pending_file_for_another_server_is_left_alone() {
+    let mut s = setup().await;
+    let _front = with_front(&mut s, Fault::Refuse, usize::MAX).await;
+    let d = fast_dispatcher(&s, 0);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let file = pending_files(&s).pop().expect("pending file");
+    let mut a: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    a["server"] = "http://elsewhere.invalid".into();
+    let bytes = serde_json::to_vec(&a).unwrap();
+    std::fs::write(&file, &bytes).unwrap();
+    let healthy = with_front(&mut s, Fault::None, 0).await;
+    let restarted = fast_dispatcher(&s, 0);
+    assert!(restarted.resume_pending_attempts().await.is_empty());
+    assert_eq!(healthy.posts.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+}
+
+/// A trailing `/` on either URL does not strand a pending file.
+#[tokio::test]
+async fn a_trailing_slash_on_the_server_url_still_matches() {
+    let mut s = setup().await;
+    let _front = with_front(&mut s, Fault::Refuse, usize::MAX).await;
+    let d = fast_dispatcher(&s, 0);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let file = pending_files(&s).pop().expect("pending file");
+    let _healthy = with_front(&mut s, Fault::None, 0).await;
+    let mut a: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    a["server"] = format!("{}/", s.base).into();
+    std::fs::write(&file, serde_json::to_vec(&a).unwrap()).unwrap();
+    let restarted = fast_dispatcher(&s, 0);
+    assert_eq!(restarted.resume_pending_attempts().await.len(), 1);
+}
+
+/// A client configured with a trailing `/` resumes a file written without.
+#[tokio::test]
+async fn a_client_url_with_a_trailing_slash_still_matches() {
+    let mut s = setup().await;
+    let _front = with_front(&mut s, Fault::Refuse, usize::MAX).await;
+    let d = fast_dispatcher(&s, 0);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let file = pending_files(&s).pop().expect("pending file");
+    let _healthy = with_front(&mut s, Fault::None, 0).await;
+    retarget(&file, &s);
+    let mut cfg = Config::default();
+    cfg.workers
+        .insert("pi-local".into(), worker(&script(&s, "good.sh", GOOD)));
+    let mut env: Vec<(String, String)> = std::env::vars().collect();
+    env.push(("WORKER_TOKEN".into(), s.token.clone()));
+    let restarted = Dispatcher::with_retry_delays(
+        cfg,
+        format!("{}/", s.base),
+        s.tmp.path().join("state"),
+        env,
+        Some("box".into()),
+        vec![],
+    );
+    assert_eq!(restarted.resume_pending_attempts().await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_resume_that_gets_403_leaves_the_pending_file() {
+    let mut s = setup().await;
+    let _front = with_front(&mut s, Fault::Refuse, usize::MAX).await;
+    let d = fast_dispatcher(&s, 0);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let file = pending_files(&s).pop().expect("pending file");
+    let forbidding = with_front(&mut s, Fault::Forbid, usize::MAX).await;
+    retarget(&file, &s);
+    let restarted = fast_dispatcher(&s, 0);
+    assert!(restarted.resume_pending_attempts().await.is_empty());
+    assert_eq!(
+        forbidding.posts.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    assert!(file.exists());
+    assert!(!file.with_file_name("attempt.rejected.json").exists());
+}
+
+#[tokio::test]
+async fn a_stale_temporary_pending_file_is_removed_at_resume() {
+    let s = setup().await;
+    let dir = s.tmp.path().join("state/jobs/j1");
+    std::fs::create_dir_all(&dir).unwrap();
+    // No pending file: a writer that died before its first rename leaves
+    // only the temporary file.
+    let old = dir.join("attempt.pending.json.1.tmp");
+    let fresh = dir.join("attempt.pending.json.2.tmp");
+    std::fs::write(&old, "x").unwrap();
+    std::fs::write(&fresh, "x").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&old)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
+        .unwrap();
+    let d = fast_dispatcher(&s, 0);
+    d.resume_pending_attempts().await;
+    assert!(!old.exists());
+    assert!(fresh.exists());
 }

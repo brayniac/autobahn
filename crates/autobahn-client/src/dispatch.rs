@@ -53,6 +53,18 @@ const BASE_ENV: &[&str] = &[
     "XDG_STATE_HOME",
 ];
 
+/// Where an attempt that could not be uploaded is kept, in its job directory.
+pub const PENDING_ATTEMPT_FILE: &str = "attempt.pending.json";
+/// Where a pending attempt the server refused for good is moved, so later
+/// client starts do not send it again.
+pub const REJECTED_ATTEMPT_FILE: &str = "attempt.rejected.json";
+/// Waits between the retries of an attempt upload, after the first try.
+const DEFAULT_UPLOAD_RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_secs(2),
+    Duration::from_secs(10),
+    Duration::from_secs(30),
+];
+
 /// Lease taken for a worker; renewed while it runs.
 const LEASE_MINUTES: i64 = 60;
 const RENEW_EVERY: Duration = Duration::from_secs(10 * 60);
@@ -147,8 +159,10 @@ pub struct Job {
     pub handoff: Option<Handoff>,
     /// The commit the worktree started from: diff from here to review.
     pub base_commit: String,
-    /// The attempt recorded on the server when the job finished, for
-    /// `review_attempt`.
+    /// The attempt recorded on the server, for `review_attempt`. The job
+    /// stays running until the upload succeeds or its tries end (at most
+    /// 42 s of waits plus four requests of up to 120 s each), so a job that
+    /// is no longer running has its attempt id, or a warning saying why not.
     pub attempt: Option<String>,
 }
 
@@ -188,6 +202,8 @@ pub struct Dispatcher {
     /// filtered copy.
     parent_env: Vec<(String, String)>,
     machine: Option<String>,
+    /// Waits between retries of an attempt upload.
+    retry_delays: Vec<Duration>,
     jobs: Mutex<BTreeMap<String, Entry>>,
 }
 
@@ -205,12 +221,33 @@ impl Dispatcher {
         parent_env: Vec<(String, String)>,
         machine: Option<String>,
     ) -> Arc<Self> {
-        Arc::new(Self {
+        Self::with_retry_delays(
             config,
             server,
             state_dir,
             parent_env,
             machine,
+            DEFAULT_UPLOAD_RETRY_DELAYS.to_vec(),
+        )
+    }
+
+    /// Like `new`, with the waits between attempt upload retries given.
+    pub fn with_retry_delays(
+        config: Config,
+        server: String,
+        state_dir: PathBuf,
+        parent_env: Vec<(String, String)>,
+        machine: Option<String>,
+        retry_delays: Vec<Duration>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            config,
+            // Compared with the server a pending file names, so one spelling.
+            server: server.trim_end_matches('/').to_string(),
+            state_dir,
+            parent_env,
+            machine,
+            retry_delays,
             jobs: Mutex::new(BTreeMap::new()),
         })
     }
@@ -876,6 +913,13 @@ impl Dispatcher {
                 .get(&worker)
                 .and_then(|w| w.trajectory_format.clone()),
             diff,
+            idempotency_key: Some(format!(
+                "{id}-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            )),
         };
         let mut notes = Vec::new();
         match read_trajectory(
@@ -902,8 +946,17 @@ impl Dispatcher {
                  over {MAX_ATTEMPT_BODY}"
             ));
         }
-        let recorded: Result<Attempt> = tracker.post("/api/attempts", &attempt).await;
-
+        // The job stays running until the upload succeeds or its tries end,
+        // so "not running" means the attempt id is known.
+        let recorded = upload_attempt(
+            &tracker,
+            &self.server,
+            &attempt,
+            &job_dir,
+            &self.retry_delays,
+            UploadMode::InJob,
+        )
+        .await;
         let mut jobs = self.jobs.lock().await;
         if let Some(entry) = jobs.get_mut(&id) {
             let j = &mut entry.job;
@@ -926,6 +979,79 @@ impl Dispatcher {
             j.warnings.extend(notes);
             j.warnings.extend(shared_note);
         }
+    }
+
+    /// Upload every pending attempt under the state directory: ones an
+    /// earlier run could not upload, and ones another client on this
+    /// directory is uploading now (the idempotency key makes the second send
+    /// return the stored attempt). Returns the ids recorded. A file that
+    /// still fails, one written for another server, and one the server
+    /// answers 403 or 404 (it may be the wrong server or token) stay for a
+    /// later start; one that does not parse, or that the server refuses for
+    /// good, is moved to `attempt.rejected.json`.
+    pub async fn resume_pending_attempts(&self) -> Vec<String> {
+        let mut recorded = Vec::new();
+        let Ok(dirs) = std::fs::read_dir(self.state_dir.join("jobs")) else {
+            return recorded;
+        };
+        for dir in dirs.flatten().map(|e| e.path()) {
+            clean_stale_tmp(&dir);
+            let file = dir.join(PENDING_ATTEMPT_FILE);
+            if !file.is_file() {
+                continue;
+            }
+            let attempt = match std::fs::read(&file)
+                .map_err(anyhow::Error::from)
+                .and_then(|b| parse_pending(&b))
+            {
+                Ok((server, a)) => {
+                    if server.trim_end_matches('/') != self.server {
+                        tracing::warn!(
+                            "{}: written for {server}, this client uses {}; left",
+                            file.display(),
+                            self.server
+                        );
+                        continue;
+                    }
+                    a
+                }
+                Err(e) => {
+                    tracing::warn!("{}: unreadable pending attempt: {e:#}", file.display());
+                    let _ = std::fs::rename(&file, dir.join(REJECTED_ATTEMPT_FILE));
+                    continue;
+                }
+            };
+            let token = attempt
+                .worker
+                .as_deref()
+                .and_then(|w| self.config.workers.get(w).map(|cfg| (w, cfg)))
+                .map(|(w, cfg)| cfg.resolve_token(w, &self.parent_env));
+            let tracker = match token {
+                Some(Ok(t)) => Tracker::new(&self.server, &t),
+                Some(Err(e)) => {
+                    tracing::warn!("{}: no token for the worker: {e:#}", file.display());
+                    continue;
+                }
+                None => {
+                    tracing::warn!("{}: its worker is not in the config", file.display());
+                    continue;
+                }
+            };
+            match upload_attempt(
+                &tracker,
+                &self.server,
+                &attempt,
+                &dir,
+                &self.retry_delays,
+                UploadMode::Resume,
+            )
+            .await
+            {
+                Ok(a) => recorded.push(a.id),
+                Err(e) => tracing::warn!("{}: still not recorded: {e:#}", file.display()),
+            }
+        }
+        recorded
     }
 
     pub async fn job(&self, id: &str) -> Result<Job> {
@@ -971,6 +1097,139 @@ impl Dispatcher {
         }
         self.wait(id, Duration::from_secs(60)).await
     }
+}
+
+/// Where an upload is made from: the finishing job, or the resume at client
+/// start.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UploadMode {
+    InJob,
+    Resume,
+}
+
+/// The pending file: the server it is for, and the payload.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PendingFile {
+    server: String,
+    attempt: NewAttempt,
+}
+
+/// Parse a pending file: the server it was written for, and the payload.
+fn parse_pending(bytes: &[u8]) -> Result<(String, NewAttempt)> {
+    let f: PendingFile = serde_json::from_slice(bytes)?;
+    Ok((f.server, f.attempt))
+}
+
+/// Remove `attempt.pending.json.*.tmp` files older than ten minutes (a
+/// writer that died between write and rename; a live writer's is seconds
+/// old).
+fn clean_stale_tmp(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        if !(name.starts_with("attempt.pending.json.") && name.ends_with(".tmp")) {
+            continue;
+        }
+        let old = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > Duration::from_secs(600));
+        if old {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+/// Send `attempt` to the server. The payload is first written to
+/// `PENDING_ATTEMPT_FILE` in `job_dir` (unless it is already there), so a
+/// client that exits during the upload leaves it for the next start. After a
+/// failure it is sent again after each of `delays`; the file is removed once
+/// the server has it. Every request carries the attempt's idempotency key,
+/// so a retry after a timeout that did reach the server returns the attempt
+/// already stored. A refusal a retry cannot change moves the file to
+/// `REJECTED_ATTEMPT_FILE`.
+async fn upload_attempt(
+    tracker: &Tracker,
+    server: &str,
+    attempt: &NewAttempt,
+    job_dir: &Path,
+    delays: &[Duration],
+    mode: UploadMode,
+) -> Result<Attempt> {
+    let pending = job_dir.join(PENDING_ATTEMPT_FILE);
+    let save_error = if pending.exists() {
+        None
+    } else {
+        write_pending(&pending, server, attempt).err()
+    };
+    if let Some(w) = &save_error {
+        tracing::warn!("could not save {}: {w:#}", pending.display());
+    }
+    let mut tries = 0;
+    loop {
+        let err = match tracker.post("/api/attempts", attempt).await {
+            Ok(a) => {
+                let _ = std::fs::remove_file(&pending);
+                return Ok(a);
+            }
+            Err(e) => e,
+        };
+        let rejected = err.downcast_ref::<crate::tracker::PostRejected>();
+        // At resume a 403 or 404 may mean the file belongs to another
+        // server or token, so the file is left.
+        if mode == UploadMode::Resume
+            && rejected.is_some_and(|r| {
+                r.status == reqwest::StatusCode::FORBIDDEN
+                    || r.status == reqwest::StatusCode::NOT_FOUND
+            })
+        {
+            return Err(err);
+        }
+        if rejected.is_some_and(|r| r.is_permanent()) {
+            let _ = std::fs::rename(&pending, job_dir.join(REJECTED_ATTEMPT_FILE));
+            return Err(err.context(format!(
+                "moved to {}; not sent again",
+                job_dir.join(REJECTED_ATTEMPT_FILE).display()
+            )));
+        }
+        let Some(delay) = delays.get(tries) else {
+            return Err(match &save_error {
+                None => err.context(format!(
+                    "kept in {}, and sent again when the client next starts",
+                    pending.display()
+                )),
+                Some(w) => err.context(format!(
+                    "could not be saved to {} ({w:#}), so it is not kept",
+                    pending.display()
+                )),
+            });
+        };
+        tracing::warn!("attempt upload failed, retrying in {delay:?}: {err:#}");
+        tokio::time::sleep(*delay).await;
+        tries += 1;
+    }
+}
+
+/// Write the payload next to its destination, then rename it into place,
+/// so a crash leaves no half-written file. The temporary name includes the
+/// process id, so two clients on one state directory do not share it.
+fn write_pending(path: &Path, server: &str, attempt: &NewAttempt) -> Result<()> {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{}.tmp", std::process::id()));
+    let tmp = path.with_file_name(name);
+    let result = serde_json::to_vec(&json!({ "server": server, "attempt": attempt }))
+        .map_err(anyhow::Error::from)
+        .and_then(|b| std::fs::write(&tmp, b).map_err(Into::into))
+        .and_then(|()| std::fs::rename(&tmp, path).map_err(Into::into));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 /// Commit what the worker left, push it, and release the task with the
@@ -1613,6 +1872,31 @@ fn new_job_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_pending_write_leaves_no_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        // A non-empty directory at the destination makes the rename fail
+        // after the temporary file was written.
+        let dest = dir.path().join(PENDING_ATTEMPT_FILE);
+        std::fs::create_dir(&dest).unwrap();
+        std::fs::write(dest.join("x"), b"x").unwrap();
+        let attempt: NewAttempt = serde_json::from_value(serde_json::json!({
+            "task": "WEB-1",
+            "agent": {"agent": "a"},
+            "outcome": "succeeded",
+            "base_commit": "abc",
+            "prompt": "p",
+        }))
+        .unwrap();
+        assert!(write_pending(&dest, "http://s", &attempt).is_err());
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(names, [std::ffi::OsString::from(PENDING_ATTEMPT_FILE)]);
+    }
 
     #[test]
     fn dash_encoded_matches_claude_code() {

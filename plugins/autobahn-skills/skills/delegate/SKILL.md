@@ -92,8 +92,10 @@ Do not complete a task on the worker's word.
    - `agent`: your agent and model. The model is required: exports use it
      to leave out a model's claim checks and corrections.
    - `attempt`: the job's `attempt` id, from `wait_job` or `job_status`.
-     If the job has none (its upload failed, with a warning saying so), the
-     run cannot be reviewed; do not review another attempt in its place.
+     If the job has none and its warning says the attempt was kept, it is
+     uploaded when the client next starts and then appears in
+     `list_attempts`; otherwise the run cannot be reviewed. Do not review
+     another attempt in its place.
 5. If it passes, `complete_task` with a summary that says what you checked.
    If not, `checkpoint` with `release` and a handoff (the format in the
    `autobahn` skill) whose Left to do lists each finding, then dispatch

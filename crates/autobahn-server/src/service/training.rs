@@ -207,6 +207,7 @@ impl Service {
             ("worker", &a.worker),
             ("trajectory_format", &a.trajectory_format),
             ("handoff_id", &a.handoff_id),
+            ("idempotency_key", &a.idempotency_key),
         ] {
             if let Some(v) = v {
                 check_len(name, v)?;
@@ -252,6 +253,27 @@ impl Service {
         }
 
         let mut tx = self.write_tx().await?;
+        // A retry of an upload that already succeeded. The write
+        // transaction is exclusive, so two concurrent retries cannot both
+        // pass this check.
+        if let Some(key) = &a.idempotency_key {
+            let prior: Option<(String, String)> = sqlx::query_as(
+                "SELECT id, task_id FROM attempts WHERE actor_id = ? AND idempotency_key = ?",
+            )
+            .bind(&actor.id)
+            .bind(key)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some((id, task_id)) = prior {
+                drop(tx);
+                if task_id != task.id {
+                    return Err(Error::Conflict(
+                        "idempotency_key was already used for an attempt on another task".into(),
+                    ));
+                }
+                return self.fetch_attempt(&id).await;
+            }
+        }
         // The attempt's model and content are as reported by the recording
         // actor. The server checks only that the actor has claimed the task
         // and wrote the handoff it names.
@@ -324,8 +346,8 @@ impl Service {
             "INSERT INTO attempts (id, task_id, actor_id, agent, model, machine, worker, outcome, \
              error, base_commit, repo, branch, commit_sha, handoff_id, duration_ms, prompt, \
              prompt_sha256, prompt_sources, content_notes, trajectory, trajectory_format, diff, \
-             created_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             created_at, idempotency_key) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(&task.id)
@@ -350,6 +372,7 @@ impl Service {
         .bind(keep(a.trajectory_format.clone()))
         .bind(keep(diff))
         .bind(ts::now())
+        .bind(&a.idempotency_key)
         .execute(&mut *tx)
         .await?;
         Service::record(

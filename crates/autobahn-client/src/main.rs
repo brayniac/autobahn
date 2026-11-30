@@ -80,6 +80,18 @@ async fn main() -> Result<()> {
         std::env::vars().collect(),
         machine.clone(),
     );
+    // Upload every pending attempt under the state directory: ones an earlier
+    // run could not upload, and ones another client on this directory is
+    // uploading now (the idempotency key makes the second send return the
+    // stored attempt). Runs in the background so a down server does not delay
+    // the MCP handshake.
+    let resumed = dispatcher.clone();
+    tokio::spawn(async move {
+        let ids = resumed.resume_pending_attempts().await;
+        if !ids.is_empty() {
+            tracing::info!("recorded {} pending attempt(s): {ids:?}", ids.len());
+        }
+    });
     let tracker = Tracker::new(&server, &cli.token);
     let client = Client {
         tracker,

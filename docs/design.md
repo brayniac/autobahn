@@ -564,11 +564,48 @@ prompt templates installed on the machine and includes one context file
 directory, the worktree, and each directory above the worktree.
 `--no-context-files` also leaves out the repository's own context file.
 
-The request has a two-minute timeout. Recording does not fail the job: if
-the request fails, the attempt is not recorded and the job's warnings say
-why. The client does not retry it, and a client that restarts before
-sending it loses it; in both cases the task is already in review. The
-server drops (does not reject) a prompt, trajectory or diff over its
+Each request has a two-minute timeout. Recording does not fail the job, and
+the task has already been released (to review, or to ready if the job
+failed) when it runs. Each attempt carries an `idempotency_key` the client
+chooses once and sends unchanged on every try. The server keeps it with the
+attempt (unique per actor) and, for a repeated key, returns the stored
+attempt instead of recording another, so a retry after a timeout that did
+reach the server adds nothing. A repeated key on a different task is a 409.
+
+Before the first request the client writes the payload to
+`attempt.pending.json` in the job directory, so a client that exits during
+the upload leaves the file for its next start. If the request fails, the
+client sends it again after 2, 10 and 30 seconds. On success the file is
+removed. If every try fails, the file stays, the job's warnings say why, and
+the job has no attempt id. If the file cannot be written, the warning says so
+and the attempt is not kept past the client's run.
+
+The job stays running until the upload succeeds or its tries end, and then
+gets its final state and attempt id together, so a job that is no longer
+running has its attempt id or a warning saying why not. That wait is at most
+the three delays (42 seconds) plus four requests of up to two minutes each.
+
+When the client starts, it uploads each `attempt.pending.json` under the
+state directory's `jobs/`, in the background, as the worker the attempt
+names. This includes files another client on the same directory is uploading
+at that moment; the idempotency key makes the second send return the stored
+attempt. The file records the server URL it was written for, and a file for
+another server is left untouched and logged with both URLs; a trailing `/`
+is ignored in the comparison. To send it, start a client with that URL or
+edit the file's `server` field. Stale `attempt.pending.json.*.tmp` files
+(over ten minutes old) in a job directory are deleted, whether or not a
+pending file is there. A file that
+still fails stays for the next start, as does one whose worker is no longer
+in the config or whose token cannot be resolved. A file that does not parse
+is renamed `attempt.rejected.json`. A 4xx answer other than 401, 408 and 429
+will not change on a retry, so during the job the file is renamed
+`attempt.rejected.json` and not sent again. At client start, a 403 or 404
+leaves the file instead (the server or token may be wrong), as does a 401
+(a rotated or stale worker token), so it is sent once that is fixed; until
+then a 403 or 404 is sent once per client start, and a 401 is sent with the
+full retry schedule.
+
+The server drops (does not reject) a prompt, trajectory or diff over its
 limits and lists what it dropped in the attempt's `content_notes`; a
 dropped prompt takes the trajectory and diff with it, since an export
 cannot use them without it.

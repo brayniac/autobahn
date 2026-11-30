@@ -131,6 +131,7 @@ async fn attempt_with(
         trajectory: Some(session(answer)),
         trajectory_format: Some(dataset::PI_SESSION.into()),
         diff: Some("+def f(): pass".into()),
+        idempotency_key: None,
     };
     edit(&mut a);
     w.svc.record_attempt(&w.worker, &a).await.unwrap().id
@@ -420,6 +421,7 @@ async fn attempt_validation() {
         trajectory: None,
         trajectory_format: None,
         diff: None,
+        idempotency_key: None,
     };
     assert!(matches!(
         w.svc.record_attempt(&w.worker, &a).await.unwrap_err(),
@@ -756,6 +758,7 @@ fn new_attempt(task: &str) -> NewAttempt {
         trajectory: None,
         trajectory_format: None,
         diff: None,
+        idempotency_key: None,
     }
 }
 
@@ -878,4 +881,46 @@ async fn the_newest_review_decides_the_label() {
         .unwrap();
     assert_eq!(first.reviews[0].verdict, Verdict::Accept);
     assert_eq!(first.reviews[1].findings, ["crashes on empty input"]);
+}
+
+#[tokio::test]
+async fn a_repeated_idempotency_key_returns_the_stored_attempt() {
+    let w = world().await;
+    let t = task(&w, "One").await;
+    w.svc.claim_task(&w.worker, &t, None, None).await.unwrap();
+    let mut a = new_attempt(&t);
+    a.idempotency_key = Some("k1".into());
+    let first = w.svc.record_attempt(&w.worker, &a).await.unwrap();
+    let again = w.svc.record_attempt(&w.worker, &a).await.unwrap();
+    assert_eq!(first.id, again.id);
+    // A different key, and no key, each record a new attempt.
+    a.idempotency_key = Some("k2".into());
+    let other = w.svc.record_attempt(&w.worker, &a).await.unwrap();
+    assert_ne!(first.id, other.id);
+    a.idempotency_key = None;
+    w.svc.record_attempt(&w.worker, &a).await.unwrap();
+    w.svc.record_attempt(&w.worker, &a).await.unwrap();
+    assert_eq!(w.svc.list_attempts(&w.worker, &t).await.unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn a_key_used_for_another_task_is_a_conflict() {
+    let w = world().await;
+    let (t1, t2) = (task(&w, "One").await, task(&w, "Two").await);
+    w.svc.claim_task(&w.worker, &t1, None, None).await.unwrap();
+    w.svc.claim_task(&w.worker, &t2, None, None).await.unwrap();
+    let mut a = new_attempt(&t1);
+    a.idempotency_key = Some("k".into());
+    w.svc.record_attempt(&w.worker, &a).await.unwrap();
+    let mut b = new_attempt(&t2);
+    b.idempotency_key = Some("k".into());
+    let err = w.svc.record_attempt(&w.worker, &b).await.unwrap_err();
+    assert!(matches!(err, Error::Conflict(_)), "{err}");
+    assert!(
+        w.svc
+            .list_attempts(&w.worker, &t2)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
