@@ -22,6 +22,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use autobahn_types::{
     AgentInfo, Attempt, AttemptOutcome, CodeRef, Handoff, NewAttempt, NewHandoff, TextSource,
+    redact_repo_url,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -30,7 +31,7 @@ use tokio::process::Command;
 use tokio::sync::{Mutex, watch};
 
 use crate::config::{Billing, Config, WorkerConfig};
-use crate::git::{Repo, normalize_url};
+use crate::git::{PushTarget, Repo, normalize_url};
 use crate::shared_state::{self, Isolation, Snapshot};
 use crate::tracker::Tracker;
 
@@ -370,6 +371,7 @@ impl Dispatcher {
             warnings,
             prompt,
             shared_before,
+            push_target,
         } = match started {
             Ok(x) => x,
             Err(e) => {
@@ -449,6 +451,7 @@ impl Dispatcher {
                 cancel_rx,
                 handoff_path,
                 shared_before,
+                push_target,
             )
             .await;
             let _ = done_tx.send(true);
@@ -545,6 +548,12 @@ impl Dispatcher {
         if !autobahn_types::valid_branch_name(&branch) {
             bail!("cannot make a branch name from {branch:?}");
         }
+        if branch.len() > shared_state::MAX_JOB_BRANCH_LEN {
+            bail!(
+                "branch name {branch:?} is over {} bytes; dispatch names a file after the branch's bytes in hex and must fit the 255-byte file name limit",
+                shared_state::MAX_JOB_BRANCH_LEN
+            );
+        }
         let wt = worktree.to_str().context("worktree path is not UTF-8")?;
         // The checks that refuse a dispatch run before the worktree exists.
         // Later failures are cleaned up below.
@@ -586,10 +595,12 @@ impl Dispatcher {
             .await?;
         let spawned: Result<Spawned> = async {
             shared_state::register_job_branch(
+                repo,
                 &branch,
                 &remote,
                 &format!("refs/heads/{remote_branch}"),
-            );
+            )
+            .await?;
             repo.git(&["config", &format!("branch.{branch}.remote"), &remote])
                 .await?;
             repo.git(&[
@@ -599,6 +610,9 @@ impl Dispatcher {
             ])
             .await?;
 
+            // Fixed here, with git's normal precedence, before the worker can
+            // change any config: finish pushes to this target.
+            let push_target = repo.push_target(&branch).await?;
             let base_commit = Repo::open(worktree).await?.head().await?;
             let shared_before = Snapshot::take(repo).await?;
             let log_file = std::fs::File::create(log)?;
@@ -647,6 +661,7 @@ impl Dispatcher {
                 warnings,
                 prompt,
                 shared_before,
+                push_target,
             })
         }
         .await;
@@ -659,13 +674,12 @@ impl Dispatcher {
                 // Deleting the branch removes its config section; the unsets
                 // cover a `remove_worktree` that failed before that.
                 let cleanup = remove_worktree(&repo.root, worktree, &branch).await;
-                let _ = repo
-                    .git(&["config", "--unset", &format!("branch.{branch}.remote")])
-                    .await;
-                let _ = repo
-                    .git(&["config", "--unset", &format!("branch.{branch}.merge")])
-                    .await;
-                shared_state::forget_job_branch(&branch);
+                for key in ["remote", "merge"] {
+                    let _ = repo
+                        .git(&["config", "--unset", &format!("branch.{branch}.{key}")])
+                        .await;
+                }
+                forget_if_no_entries(repo, &branch).await;
                 match cleanup {
                     Ok(()) => Err(e),
                     Err(c) => Err(e.context(format!(
@@ -687,6 +701,7 @@ impl Dispatcher {
         mut cancel: tokio::sync::oneshot::Receiver<()>,
         handoff_path: PathBuf,
         shared_before: Snapshot,
+        push_target: PushTarget,
     ) {
         let (prompt, prompt_sources) = {
             let jobs = self.jobs.lock().await;
@@ -809,13 +824,21 @@ impl Dispatcher {
         // After the worker's group is gone. The note goes in the job's
         // warnings only: the body is recorded as the worker's handoff and
         // is already within the server's limit.
-        let mut shared_note = None;
+        let mut shared_notes = Vec::new();
         if let Ok(repo) = Repo::open(&repo_root).await
             && let Ok(after) = Snapshot::take(&repo).await
         {
             let changes = after.changes_since(&shared_before);
             if !changes.is_empty() {
-                shared_note = Some(shared_state::report(&changes));
+                shared_notes.push(shared_state::report(&changes));
+            }
+            let recorded = after.record_only_since(&shared_before);
+            if !recorded.is_empty() {
+                shared_notes.push(shared_state::report_recorded(&recorded));
+            }
+            let removed = after.removed_since(&shared_before);
+            if !removed.is_empty() {
+                shared_notes.push(shared_state::report_removed(&removed));
             }
         }
         let attribution = self
@@ -832,6 +855,7 @@ impl Dispatcher {
             &agent,
             body,
             error.is_none(),
+            push_target,
         )
         .await;
         // Before the worktree is removed. Against the working tree, so work
@@ -847,6 +871,9 @@ impl Dispatcher {
                     cleaned_up = remove_worktree(&repo_root, &worktree, &branch)
                         .await
                         .is_ok();
+                    if cleaned_up && let Ok(repo) = Repo::open(&repo_root).await {
+                        shared_state::forget_job_branch(&repo, &branch).await;
+                    }
                 }
                 (Some(x.0), x.1)
             }
@@ -977,7 +1004,7 @@ impl Dispatcher {
                     .push(format!("the attempt was not recorded on the server: {e:#}")),
             }
             j.warnings.extend(notes);
-            j.warnings.extend(shared_note);
+            j.warnings.extend(shared_notes);
         }
     }
 
@@ -1244,6 +1271,7 @@ async fn finish(
     agent: &AgentInfo,
     body: String,
     succeeded: bool,
+    target: PushTarget,
 ) -> Result<(CodeRef, Option<Handoff>)> {
     // The worker controls this worktree's hooks, so git runs here without
     // billing variables in its environment.
@@ -1252,7 +1280,6 @@ async fn finish(
         .without_billing_env()
         .with_hooks_path(hooks.to_path_buf());
     let branch = repo.branch().await?;
-    let target = repo.push_target(&branch).await?;
     // Whatever is left at the handoff path (a directory the client could
     // not remove, or one a process outside the worker's group recreated)
     // is left out of the commit. A base containing it would make every
@@ -1281,6 +1308,19 @@ async fn finish(
     // The commit is WIP on a task branch; review and CI gate the merge. The
     // repository's pre-push gate (a cold build in a fresh worktree can pass
     // the git timeout) is not run here.
+    // `target` (remote name and branch) was fixed at spawn; the remote's URL
+    // is checked against the one read then before pushing.
+    let url_now = repo
+        .git(&["remote", "get-url", &target.remote])
+        .await
+        .map(|u| redact_repo_url(&u))
+        .ok();
+    if url_now.as_deref() != Some(target.url.as_str()) {
+        bail!(
+            "remote {} is gone or its URL changed during the job; not pushing",
+            target.remote
+        );
+    }
     repo.push_no_verify(&target, &tip).await?;
     let code = CodeRef {
         repo: target.url.clone(),
@@ -1698,6 +1738,8 @@ struct Spawned {
     prompt: String,
     /// The repository's shared state before the worker started.
     shared_before: Snapshot,
+    /// Where the job's work is pushed, computed when the job started.
+    push_target: PushTarget,
 }
 
 /// The default branch of `remote` and its commit, after fetching it. Uses
@@ -1855,6 +1897,25 @@ pub fn render_command(
     (program, parts.collect(), !has_prompt)
 }
 
+/// Remove the job branch's record unless `branch.<branch>.remote` or `.merge`
+/// is still in the config. The record changes how another process's job
+/// reports the entries, whether it was running when they were written or
+/// started while they remain: with it they are on the informational line,
+/// without it they are "config: changed". An unset of an absent key fails, so
+/// this checks the keys, not the unsets.
+async fn forget_if_no_entries(repo: &Repo, branch: &str) {
+    let mut left = false;
+    for key in ["remote", "merge"] {
+        left |= repo
+            .git(&["config", "--get", &format!("branch.{branch}.{key}")])
+            .await
+            .is_ok();
+    }
+    if !left {
+        shared_state::forget_job_branch(repo, branch).await;
+    }
+}
+
 fn new_job_id() -> String {
     use std::sync::atomic::{AtomicU32, Ordering};
     static N: AtomicU32 = AtomicU32::new(0);
@@ -1872,6 +1933,66 @@ fn new_job_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A failed spawn whose cleanup left config entries keeps its record, so
+    /// other processes still match the leftover entries.
+    #[tokio::test]
+    async fn a_record_stays_while_entries_remain() {
+        let t = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            assert!(
+                std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(t.path())
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["remote", "add", "origin", "https://example.invalid/x"]);
+        let repo = Repo::open(t.path()).await.unwrap();
+        shared_state::register_job_branch(&repo, "task/k", "origin", "refs/heads/task/k")
+            .await
+            .unwrap();
+        git(&["config", "branch.task/k.remote", "origin"]);
+        let rec = t
+            .path()
+            .join(".git/autobahn-job-branches")
+            .read_dir()
+            .unwrap()
+            .count();
+        forget_if_no_entries(&repo, "task/k").await;
+        let kept = t
+            .path()
+            .join(".git/autobahn-job-branches")
+            .read_dir()
+            .unwrap()
+            .count();
+        assert_eq!((rec, kept), (1, 1), "an entry remains: keep the record");
+        git(&["config", "--unset", "branch.task/k.remote"]);
+        forget_if_no_entries(&repo, "task/k").await;
+        let gone = t
+            .path()
+            .join(".git/autobahn-job-branches")
+            .read_dir()
+            .unwrap()
+            .count();
+        assert_eq!(gone, 0);
+        assert!(
+            shared_state::job_branch_values(&repo, "task/k")
+                .await
+                .is_none()
+        );
+    }
+
+    /// `new_job_id` has the form `shared_state` matches suffixes against.
+    #[test]
+    fn a_job_id_is_a_job_branch_suffix() {
+        let id = new_job_id();
+        assert!(shared_state::is_job_id(&id), "{id}");
+    }
 
     #[test]
     fn a_failed_pending_write_leaves_no_temporary_file() {

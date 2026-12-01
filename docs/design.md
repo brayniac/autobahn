@@ -306,13 +306,10 @@ This is not a sandbox. The worker runs as the user. It can write
 `.git/hooks` by path, unset the environment variables in a subprocess, or
 use `git config --file`.
 
-The client records `.git/config` (its `git config --list` entries, without
-the `branch.<name>.remote` and `branch.<name>.merge` entries dispatch wrote
-for the branches it created in this client process, when they still hold
-the values it wrote; any other value, and the same keys for any other
-branch, are compared), every file under the hooks directory,
-`info/attributes`, `info/exclude` and the `refs/replace` listing before the
-worker starts, and compares them after the worker's process group is
+The client records `.git/config` (its `git config --list` entries, except
+the job-branch entries described below), every file under the hooks
+directory, `info/attributes`, `info/exclude` and the `refs/replace` listing
+before the worker starts, and compares them after the worker's process group is
 killed. Symlinks under the hooks directory are recorded by target, not
 followed. Past 10,000 entries or 64 MiB the walk stops and `hooks` is
 recorded as `too large to compare`: crossing a limit during the job is
@@ -323,6 +320,70 @@ as the worker's own text. Nothing is restored: the user may have edited the
 same files during the job, so the report can name a change the worker did not
 make. If the client exits during a job, the snapshot is lost and nothing is
 reported.
+
+Job-branch entries: dispatch writes `branch.<b>.remote` and `branch.<b>.merge`
+for each job branch. Several client processes can dispatch into one repository
+at once, so one process's job would otherwise report another's entries.
+
+Before writing the config, dispatch writes a record file (remote and merge) for
+the branch in `autobahn-job-branches` in the repository's common git
+directory, and it removes the file after removing the config. A job whose
+worktree is kept (the worker failed, or the push or cleanup failed) keeps its
+record. So does a failed spawn whose cleanup left entries behind. Nothing
+removes the record when that branch is deleted later.
+
+A worker can write record files, so a record never makes a change silent.
+Entries are handled by who created the branch:
+
+- A branch this process created is compared against the values held in this
+  process's memory, which a worker cannot change. When they match, the entries
+  are not reported, whatever the branch's name or merge is. Only branches this
+  process created are silent; entries matching only a record are listed on the
+  informational line.
+- Another process's branch is matched against its record. An entry that
+  appeared during the job and matches is not reported as "config: changed".
+  It is listed on its own warning line: "Branch upstreams set during the job
+  that match another autobahn job's record (check if you did not expect
+  another dispatch): `<branch> -> <remote> <merge>`". A branch with only one
+  of the two keys is labelled ("remote <r>, merge not set"). If the local
+  branch already existed before the job, the entry is reported as "config:
+  changed" instead, because dispatch writes upstreams only for branches it
+  has just created.
+- A `branch.<b>.remote` or `.merge` key present both before and after with a
+  different value is reported as "config: changed", whatever the records say.
+  So is the removal of a key that is not in this process's memory, with one
+  exception: if every entry the branch had before was matched only by a record,
+  and after the job both keys, the record file and the local branch are all
+  gone, that matches what another job's cleanup does. It is listed on its own line:
+  "Job-branch upstreams removed during the job that matched another autobahn
+  job's record: `<branch> (<remote> <merge>)`". A worker can forge such a
+  removal, and it then appears on that line. Any part left (one key, the
+  record or the branch) is "config: changed".
+  Dispatch never changes an existing value.
+
+A record matches only when the recorded merge is `refs/heads/<branch>` or the
+branch is `<merge branch>-<job id>`, where the job id is dispatch's, in the
+form `<unix seconds in hex>-<pid>-<counter>`. The merge branch is not `main` or
+`master`, and the recorded remote is a configured remote name
+(`remote.<name>.url` is in the same config). Any other entry, other key and
+other value is compared.
+
+The push target is fixed at spawn, right after dispatch writes the branch's
+config and before the worker starts: git's normal precedence
+(`branch.<b>.pushRemote`, `remote.pushDefault`, `branch.<b>.remote`, then
+`origin`), and a merge of `main` or `master` is pushed to a branch named after
+the job's local branch. At the end of the job the client pushes there, not to
+what the branch's config says by then. Before pushing, the remote's URL
+(`git remote get-url`, credentials removed) is compared with the one read at
+spawn; if it differs or the remote is gone, the job fails with "remote <r> is
+gone or its URL changed during the job; not pushing", keeps its worktree and
+pushes nothing. An `insteadOf` change alters what `git remote get-url` prints
+and is refused the same way. `pushurl` and `pushInsteadOf` are read when the
+push runs; a change to them in the repository config is reported as "config:
+changed" and not checked.
+
+At most the first 1 KiB of a record file is read; anything that is not a
+regular file is skipped.
 
 What a worker can still change in shared state, and dispatch does not
 prevent:
@@ -344,6 +405,12 @@ prevent:
 - `info/grafts` (git still honours it), `rr-cache` (creating it enables
   rerere for the user's merges), `shallow` and `objects/info/alternates`. Not
   compared.
+- Records in `autobahn-job-branches`: a worker can write a record and the
+  config for a branch this process did not create, tied to its merge as
+  described above (not `main` or `master`) with a configured remote name. That
+  makes the branch's upstream appear in the informational warning line, never
+  silently. Branches this process created are compared against memory, and
+  nothing else is exempted.
 - `refs/replace`. Reported. The client reads the pushed tip with
   `--no-replace-objects`.
 - Other branches' refs, tags, stashes, `packed-refs`, `refs/remotes`, and

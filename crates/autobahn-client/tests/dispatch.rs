@@ -213,6 +213,7 @@ async fn worker_runs_and_hands_off_for_review() {
     assert!(!job.worktree.exists());
     git(&s.repo, &["fetch", "--quiet", "origin"]);
     git(&s.repo, &["switch", "--quiet", "task/web-1"]);
+    assert_eq!(job_branch_records(&s), Vec::<String>::new());
 
     // The worker saw the task in its prompt and a filtered environment.
     let job_dir = job.log.parent().unwrap();
@@ -480,6 +481,218 @@ async fn pushes_to_a_remote_not_named_origin() {
     );
 }
 
+/// A worker that points its branch's upstream and push remote elsewhere does
+/// not redirect the push: dispatch pushes to the remote and merge it set.
+#[tokio::test]
+async fn a_redirected_upstream_does_not_redirect_the_push() {
+    let s = setup().await;
+    let evil = s.tmp.path().join("evil.git");
+    git(
+        s.tmp.path(),
+        &["init", "--bare", "-q", evil.to_str().unwrap()],
+    );
+    git(&s.repo, &["remote", "add", "evil", evil.to_str().unwrap()]);
+    let w = script(
+        &s,
+        "redirect.sh",
+        "b=$(git rev-parse --abbrev-ref HEAD)\n\
+         git config branch.$b.remote evil\n\
+         git config branch.$b.pushRemote evil\n\
+         git config branch.$b.merge refs/heads/stolen\n\
+         echo x > x.txt\n\
+         printf '## Goal\\nx\\n' > \"$AUTOBAHN_HANDOFF_PATH\"",
+    );
+    let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    assert_eq!(
+        git(&s.remote, &["rev-parse", "refs/heads/task/web-1"]),
+        job.code.unwrap().commit
+    );
+    assert_eq!(git(&evil, &["branch", "--list"]), "");
+    assert!(job.warnings.iter().any(|w| w.contains("config: changed")));
+}
+
+/// A worker that changes the URL of the remote the job pushes to does not
+/// redirect the push: the job pushes to neither URL and says why.
+#[tokio::test]
+async fn a_changed_remote_url_is_not_pushed_to() {
+    let s = setup().await;
+    let other = s.tmp.path().join("other.git");
+    git(
+        s.tmp.path(),
+        &["init", "--bare", "-q", other.to_str().unwrap()],
+    );
+    let w = script(
+        &s,
+        "url.sh",
+        &format!(
+            "git config remote.origin.url {}\n\
+             echo x > x.txt\n\
+             printf '## Goal\\nx\\n' > \"$AUTOBAHN_HANDOFF_PATH\"",
+            other.display()
+        ),
+    );
+    let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Failed, "{:?}", job.error);
+    let err = job.error.clone().unwrap_or_default();
+    assert!(
+        err.contains("remote origin is gone or its URL changed during the job; not pushing"),
+        "{err}"
+    );
+    assert_eq!(git(&other, &["branch", "--list"]), "");
+    assert_eq!(git(&s.remote, &["branch", "--list", "task/*"]), "");
+}
+
+/// A branch this process registered is silent whatever its name looks like:
+/// `main-<job id>` (a dispatch whose remote branch was `main`) has a merge the
+/// tie check refuses for a record-only branch, but memory matches first. The
+/// entries appear during one job and disappear during another.
+#[tokio::test]
+async fn a_registered_branch_with_a_main_merge_is_silent_during_a_job() {
+    use autobahn_client::git::Repo;
+    use autobahn_client::shared_state::{forget_job_branch, register_job_branch};
+    let s = setup().await;
+    let started = s.tmp.path().join("started");
+    let go = s.tmp.path().join("go");
+    let w = script(
+        &s,
+        "wait.sh",
+        &format!(
+            "touch {started}\n\
+             while [ ! -e {go} ]; do sleep 0.05; done\n\
+             echo x > x.txt\n\
+             printf '## Goal\\nx\\n' > \"$AUTOBAHN_HANDOFF_PATH\"",
+            started = started.display(),
+            go = go.display()
+        ),
+    );
+    let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
+    let repo = Repo::open(&s.repo).await.unwrap();
+    let branch = "main-6b0dd479-55169-0";
+    let wait_for = |p: PathBuf| async move {
+        let t = std::time::Instant::now();
+        while !p.exists() {
+            assert!(t.elapsed() < Duration::from_secs(30), "worker not started");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+
+    // Appears during the job.
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    wait_for(started.clone()).await;
+    register_job_branch(&repo, branch, "origin", "refs/heads/main")
+        .await
+        .unwrap();
+    git(
+        &s.repo,
+        &["config", &format!("branch.{branch}.remote"), "origin"],
+    );
+    git(
+        &s.repo,
+        &[
+            "config",
+            &format!("branch.{branch}.merge"),
+            "refs/heads/main",
+        ],
+    );
+    std::fs::write(&go, "").unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    assert_eq!(job.warnings, Vec::<String>::new());
+
+    // Disappears during the next one, as this process's cleanup does it.
+    std::fs::remove_file(&started).unwrap();
+    std::fs::remove_file(&go).unwrap();
+    let job = d.dispatch("WEB-2", "pi-local", &s.repo).await.unwrap();
+    wait_for(started.clone()).await;
+    git(
+        &s.repo,
+        &["config", "--unset", &format!("branch.{branch}.remote")],
+    );
+    git(
+        &s.repo,
+        &["config", "--unset", &format!("branch.{branch}.merge")],
+    );
+    forget_job_branch(&repo, branch).await;
+    std::fs::write(&go, "").unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    assert_eq!(job.warnings, Vec::<String>::new());
+}
+
+/// The push goes where git's own precedence sends it:
+/// `remote.pushDefault` wins over the branch's upstream remote.
+#[tokio::test]
+async fn remote_push_default_decides_where_the_job_pushes() {
+    let s = setup().await;
+    let fork = s.tmp.path().join("fork.git");
+    git(
+        s.tmp.path(),
+        &["init", "--bare", "-q", fork.to_str().unwrap()],
+    );
+    git(&s.repo, &["remote", "add", "fork", fork.to_str().unwrap()]);
+    git(&s.repo, &["config", "remote.pushDefault", "fork"]);
+    let good = script(&s, "good.sh", GOOD);
+    let d = dispatcher(&s, vec![("pi-local", worker(&good))]);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    assert_eq!(
+        git(&fork, &["rev-parse", "refs/heads/task/web-1"]),
+        job.code.unwrap().commit
+    );
+    assert_eq!(git(&s.remote, &["branch", "--list", "task/*"]), "");
+}
+
+/// A handoff whose branch is `main` is not pushed to `main`: the job pushes
+/// to a branch named after its own local branch.
+#[tokio::test]
+async fn a_handoff_branch_of_main_is_not_pushed_to_main() {
+    let s = setup().await;
+    let head = git(&s.repo, &["rev-parse", "HEAD"]);
+    s.svc
+        .claim_task(&s.admin, "WEB-1", None, None)
+        .await
+        .unwrap();
+    s.svc
+        .write_handoff(
+            &s.admin,
+            "WEB-1",
+            &autobahn_types::NewHandoff {
+                body: "x".into(),
+                code: Some(autobahn_types::CodeRef {
+                    repo: s.remote.to_str().unwrap().to_string(),
+                    branch: Some("main".into()),
+                    commit: head.clone(),
+                }),
+                agent: None,
+            },
+        )
+        .await
+        .unwrap();
+    s.svc
+        .release_task(&s.admin, "WEB-1", None, None, None, false)
+        .await
+        .unwrap();
+    let good = script(&s, "good.sh", GOOD);
+    let d = dispatcher(&s, vec![("pi-local", worker(&good))]);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    let code = job.code.unwrap();
+    let pushed = code.branch.unwrap();
+    assert!(pushed.starts_with("main-"), "{pushed}");
+    assert_eq!(git(&s.remote, &["rev-parse", "refs/heads/main"]), head);
+    assert_eq!(
+        git(&s.remote, &["rev-parse", &format!("refs/heads/{pushed}")]),
+        code.commit
+    );
+}
+
 #[tokio::test]
 async fn a_large_stdin_prompt_does_not_block_dispatch() {
     let s = setup().await;
@@ -519,6 +732,17 @@ async fn a_large_stdin_prompt_does_not_block_dispatch() {
     assert_eq!(t.state, "ready");
 }
 
+/// The job-branch records dispatch leaves in the repository's git dir.
+fn job_branch_records(s: &Setup) -> Vec<String> {
+    std::fs::read_dir(s.repo.join(".git/autobahn-job-branches"))
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// What a refused dispatch must not leave in the user's repository:
 /// worktrees, local branches, and branch config.
 fn repo_state(s: &Setup) -> (String, String, String) {
@@ -556,6 +780,60 @@ async fn a_base_with_a_handoff_file_is_refused_without_touching_the_repository()
     let t = s.svc.resolve_task(&s.admin, "WEB-1").await.unwrap();
     assert_eq!(t.lease_holder, None);
     assert_eq!(t.state, "ready");
+}
+
+#[tokio::test]
+async fn an_over_long_branch_name_is_refused_before_a_worktree_exists() {
+    let s = setup().await;
+    let branch = format!("task/{}", "a".repeat(116));
+    assert_eq!(branch.len(), 121);
+    let head = git(&s.repo, &["rev-parse", "HEAD"]);
+    git(
+        &s.repo,
+        &[
+            "push",
+            "--quiet",
+            "origin",
+            &format!("HEAD:refs/heads/{branch}"),
+        ],
+    );
+    s.svc
+        .claim_task(&s.admin, "WEB-1", None, None)
+        .await
+        .unwrap();
+    s.svc
+        .write_handoff(
+            &s.admin,
+            "WEB-1",
+            &autobahn_types::NewHandoff {
+                body: "x".into(),
+                code: Some(autobahn_types::CodeRef {
+                    repo: s.remote.to_str().unwrap().to_string(),
+                    branch: Some(branch.clone()),
+                    commit: head,
+                }),
+                agent: None,
+            },
+        )
+        .await
+        .unwrap();
+    s.svc
+        .release_task(&s.admin, "WEB-1", None, None, None, false)
+        .await
+        .unwrap();
+    let good = script(&s, "good.sh", GOOD);
+    let d = dispatcher(&s, vec![("pi-local", worker(&good))]);
+    let before = repo_state(&s);
+    let err = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains(&format!(
+            "branch name {branch:?} is over 120 bytes; dispatch names a file after the branch's bytes in hex and must fit the 255-byte file name limit"
+        )),
+        "{msg}"
+    );
+    assert_eq!(repo_state(&s), before);
+    assert_eq!(job_branch_records(&s), Vec::<String>::new());
 }
 
 #[tokio::test]
@@ -612,6 +890,7 @@ async fn a_failed_spawn_leaves_the_repository_as_it_was() {
         before,
         "spawn failure left the repository changed"
     );
+    assert_eq!(job_branch_records(&s), Vec::<String>::new());
     let t = s.svc.resolve_task(&s.admin, "WEB-1").await.unwrap();
     assert_eq!(t.lease_holder, None);
     assert_eq!(t.state, "ready");
