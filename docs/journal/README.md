@@ -62,7 +62,9 @@ replaced it.
 
 - Every claim cites a PR, commit, file or a command with its result. If a
   figure is not in the tree, say so.
-- Record ruled-out options with the reason and a reopen condition.
+- Record ruled-out options (alternatives that were considered) under "Ruled
+  out", with the reason and a reopen condition. A defect found in a rejected
+  attempt goes under "Review findings" and needs no reopen condition.
 - An entry closes in the change that ships the work: set the state, update
   `updated`, and update the index row in the same change. `prs` is filled by
   whoever opens the pull request.
@@ -86,4 +88,4 @@ Newest first. Entries dated 2026-11-30 are retrospective, reconstructed on
 | 2026-12-01 | [Adopt an engineering journal](2026-12-01-adopt-journal.md) | shipped | Convention, `AGENTS.md` section, three seed entries; worker prompt change left to do |
 | 2026-11-30 | [Per-attempt usage and a public `/metrics`](2026-11-30-usage-and-metrics.md) | shipped | Usage columns filled at ingest; unauthenticated `/metrics` behind a Host check, with a project exclusion list |
 | 2026-11-30 | [Concurrent dispatches stop warning about each other](2026-11-30-concurrent-dispatch-warnings.md) | shipped | Job-branch record files plus in-memory entries; a record never makes a change silent |
-| 2026-11-30 | [Retry and resume attempt uploads](2026-11-30-attempt-upload-retry.md) | shipped | Idempotency key, pending file, resume at client start; 188 tests passed |
+| 2026-11-30 | [Retry and resume attempt uploads](2026-11-30-attempt-upload-retry.md) | shipped | Idempotency key, pending file, resume at client start |

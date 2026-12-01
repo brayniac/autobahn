@@ -68,8 +68,6 @@ considered alternative, and the final code does not have it:
 - A stale CodeRef URL (hence the URL check in `finish`).
 - Noise for same-process `main-<id>` jobs.
 
-
-
 ## Verification
 
 From the pull request body behind 6e358ba (not public): the final review of the branch head said merge; its mutations were

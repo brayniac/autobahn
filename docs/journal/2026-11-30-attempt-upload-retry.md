@@ -62,15 +62,16 @@ All from 937b1f5 (subject `(#31)`) and the pull request body (not public):
 - Setting the job's final state before the upload (above). Reopen if a consumer
   needs the final state before the upload ends; that consumer would also need
   to handle a job with no attempt id yet.
+## Review findings
+
 - The bare pending-file form (no `server` field). It was written only by an
-  unmerged attempt and is no longer read (937b1f5, fifth commit message). No
-  reopen condition: no merged client wrote it.
+  unmerged attempt and is no longer read (937b1f5, fifth commit message).
 
 ## Verification
 
 From the pull request body behind 937b1f5 (not public): `cargo fmt --all -- --check`,
 `cargo clippy --workspace --all-targets -- -D warnings` and
-`cargo test --workspace` (188 tests, merged with main at #30) passed. Each test
+`cargo test --workspace` (188 tests, merged with main at 013a5bb, subject `(#30)`) passed. Each test
 was seen failing under a mutation of the code it covers. Reviews checked
 concurrent resumes of one file and a resume during the owner's upload: each
 records once. I did not re-run these for this entry.
@@ -79,4 +80,4 @@ records once. I did not re-run these for this entry.
 
 - Upgrade the server before clients. An old server ignores the key, so a retry
   after a lost response there records a duplicate (pull request body behind 937b1f5, "Deploy
-  order"). The migration is additive.
+  order", not public). The migration is additive.
