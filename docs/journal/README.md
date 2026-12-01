@@ -3,7 +3,7 @@
 One in-repo record per non-trivial effort: the goal, the decisions, what was
 ruled out and why, what shipped, and what is left. The convention follows the
 `journal` skill in brayniac/custom-skills (`skills/journal/SKILL.md` and
-`references/entry-format.md`). Entry frontmatter is authoritative for state;
+`skills/journal/references/entry-format.md`). Entry frontmatter is authoritative for state;
 this index is kept by hand and is checked against the entries when either
 changes.
 
@@ -36,9 +36,13 @@ opened: YYYY-MM-DD
 updated: YYYY-MM-DD
 task: AB-N              # autobahn task key
 branch: task/ab-n
-prs: [123]
+prs: [123]           # pull requests in this repository
+commits: [abc1234]   # optional; commits that shipped the work
 ---
 ```
+
+A retrospective entry is dated, and its `opened` set, to the merge date of the
+work it records; its first line says it was reconstructed and on what date.
 
 `superseded_by: <slug>` is required with `superseded`. `issues: [N]` is
 optional.
@@ -59,27 +63,27 @@ replaced it.
 - Every claim cites a PR, commit, file or a command with its result. If a
   figure is not in the tree, say so.
 - Record ruled-out options with the reason and a reopen condition.
-- An entry closes in the PR that ships the work: set the state, update
-  `updated`, and update the index row in the same PR.
+- An entry closes in the change that ships the work: set the state, update
+  `updated`, and update the index row in the same change. `prs` is filled by
+  whoever opens the pull request.
 - An entry reconstructed from history says so in its first line.
-- PR numbers in entries seeded from history are those in the commit subjects
-  (`(#NN)`). They are not guaranteed to resolve to the same pull request in the
-  public repository.
-- No separate backlog file is kept. An entry's "Left to do" section and the
+- Entries seeded from history before the repository was public cite the public
+  squash commit and give the earlier PR number only as it appears in that
+  commit's subject, e.g. "937b1f5 (subject `(#31)`)". Those pull requests are in
+  a private repository, so a claim sourced only to one says "from the pull
+  request body (not public)". `prs:` lists only pull requests in this
+  repository.
+- No separate backlog file is kept. Every entry uses the heading "Left to do"; that section and the
   `no-go` entries are the backlog.
 
 ## Entries
 
-Newest first.
+Newest first. Entries dated 2026-11-30 are retrospective, reconstructed on
+2026-12-01.
 
 | Opened | Effort | Status | Result |
 | --- | --- | --- | --- |
-| 2026-12-01 | [Adopt an engineering journal](2026-12-01-adopt-journal.md) | shipped | Convention, `AGENTS.md` section, three seed entries; worker prompt change deferred |
+| 2026-12-01 | [Adopt an engineering journal](2026-12-01-adopt-journal.md) | shipped | Convention, `AGENTS.md` section, three seed entries; worker prompt change left to do |
 | 2026-11-30 | [Per-attempt usage and a public `/metrics`](2026-11-30-usage-and-metrics.md) | shipped | Usage columns filled at ingest; unauthenticated `/metrics` behind a Host check, with a project exclusion list |
 | 2026-11-30 | [Concurrent dispatches stop warning about each other](2026-11-30-concurrent-dispatch-warnings.md) | shipped | Job-branch record files plus in-memory entries; a record never makes a change silent |
 | 2026-11-30 | [Retry and resume attempt uploads](2026-11-30-attempt-upload-retry.md) | shipped | Idempotency key, pending file, resume at client start; 188 tests passed |
-
-## Follow-ups
-
-The dispatched worker prompt does not yet mention the journal; the reason and
-the open design question are in the AB-46 entry.

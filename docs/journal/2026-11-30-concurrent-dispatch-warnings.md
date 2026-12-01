@@ -4,12 +4,14 @@ opened: 2026-11-30
 updated: 2026-12-01
 task: AB-35
 branch: task/ab-35
-prs: [34]
+prs: []
+commits: [6e358ba]
 ---
 # Concurrent dispatches from separate processes stop warning about each other
 
-Status: shipped. Retrospective entry, reconstructed from the body of PR #34 and
-its commit message (6e358ba); opened is the merge date.
+Status: shipped. Retrospective entry, reconstructed on 2026-12-01 from the body of the
+pull request behind 6e358ba (subject `(#34)`, not public) and its commit message;
+opened is the merge date.
 
 ## Goal
 
@@ -19,11 +21,11 @@ the user repository's config. After the worker exits,
 snapshot taken before the job. Those keys were exempt only for branches in the
 process's in-memory map, so a job in one autobahn-client process warned
 "config: changed" whenever another process dispatched in the same repository
-(PR #34 body).
+(pull request body behind 6e358ba, not public).
 
 ## What landed
 
-All from PR #34 (6e358ba):
+All from 6e358ba (subject `(#34)`) and the pull request body (not public):
 
 - Each process writes a record file per job branch at
   `<git common dir>/autobahn-job-branches/<hex of branch>` and keeps the same
@@ -49,12 +51,13 @@ Code: `crates/autobahn-client/src/shared_state.rs` (`classify_entry`,
 ## Decisions
 
 - A record never makes a change silent, because the worker can write record
-  files (PR #34 body). Only the process's own memory silences an entry.
+  files (pull request body behind 6e358ba, not public). Only the process's own memory silences an entry.
 
-## Ruled out
+## Review findings
 
-PR #34 body lists the failures that rejected worker attempts 1-6; each is a
-design the final code does not use:
+The pull request body behind 6e358ba (not public) lists the failures that rejected
+worker attempts 1-6. Each describes a defect in a rejected attempt, not a
+considered alternative, and the final code does not have it:
 
 - A record for `main` that could redirect `git push` silently.
 - A worker rewriting its own job's record.
@@ -65,17 +68,16 @@ design the final code does not use:
 - A stale CodeRef URL (hence the URL check in `finish`).
 - Noise for same-process `main-<id>` jobs.
 
-The PR body gives no reopen conditions for these.
+
 
 ## Verification
 
-From PR #34 body: the final review of 841527c said merge; its mutations were
-all caught; the gates passed on the branch and on its merge with main
-(c65fe62). I did not re-run them for this entry.
+From the pull request body behind 6e358ba (not public): the final review of the branch head said merge; its mutations were
+all caught; the gates passed on the branch and on its merge with main. I did not re-run them for this entry.
 
 ## Left to do
 
-PR #34 body ("Not covered") lists three items and says they were filed as a
+The pull request body behind 6e358ba (not public) ("Not covered") lists three items and says they were filed as a
 follow-up task; the task key is not in the PR body:
 
 - `pushurl` and `pushInsteadOf` are read at push time and not compared, so a

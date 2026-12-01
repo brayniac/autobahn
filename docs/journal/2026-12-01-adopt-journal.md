@@ -8,8 +8,8 @@ prs: []
 ---
 # Adopt an engineering journal in docs/journal
 
-Status: shipped with one part deferred (the worker prompt). The PR number is
-not known when this is written; fill `prs` when the PR is opened.
+Status: shipped with one part left to do (the worker prompt). `prs` is empty;
+the dispatcher adds the pull request number when it opens the PR.
 
 ## Goal
 
@@ -22,7 +22,8 @@ convention of the `journal` skill in brayniac/custom-skills.
   index table, newest first, and no separate backlog file.
 - `AGENTS.md` with an "Engineering journal" section; `CLAUDE.md` imports it
   with `@AGENTS.md`. Neither file existed before.
-- Three retrospective entries, from the bodies of PR #31, #33 and #34.
+- Three retrospective entries, from the squash commits 937b1f5, 83eef78 and
+  6e358ba and the bodies of the pull requests behind them (not public).
 
 ## Decisions
 
@@ -32,13 +33,21 @@ convention of the `journal` skill in brayniac/custom-skills.
   compared (doc comment on `render_prompt`). Adding text only when the
   worktree has `docs/journal` makes the prompt depend on the repository, which
   changes that property and the sentinel renders behind
-  `prompt_template_version` (test `template_version_is_pinned`). The worker
-  already reads the repository's `AGENTS.md`/`CLAUDE.md`, which now carries the
-  instruction, so the gap is small.
+  `prompt_template_version` (test `template_version_is_pinned`). A
+  claude-code worker reads `CLAUDE.md`, which imports `AGENTS.md`, so it gets the
+  instruction. A pi worker run with `--no-context-files`
+  (`crates/autobahn-client/src/config.rs:13`, `README.md:71`) reads neither
+  file, so it does not.
 
-## Deferred
+## Left to do
 
 Decide how a repository-dependent prompt part is versioned and recorded on the
 attempt (`prompt_template`), then add a tail part naming `docs/journal` when
-the worktree contains it. Reopen when a dispatched worker on this repository
+the worktree contains it. The prompt change is also needed for pi workers run with `--no-context-files`.
+Reopen when a dispatched worker on this repository
 finishes a non-trivial task without touching `docs/journal` despite `AGENTS.md`.
+
+## Verification
+
+`cargo test --workspace` passed on the branch head when this entry was closed;
+docs-only change.

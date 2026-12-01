@@ -4,16 +4,18 @@ opened: 2026-11-30
 updated: 2026-12-01
 task: AB-33
 branch: task/ab-33
-prs: [33]
+prs: []
+commits: [83eef78]
 ---
 # Per-attempt usage and a public Prometheus /metrics
 
-Status: shipped. Retrospective entry, reconstructed from the body of PR #33 and
-its commit message (83eef78); opened is the merge date.
+Status: shipped. Retrospective entry, reconstructed on 2026-12-01 from the body of the
+pull request behind 83eef78 (subject `(#33)`, not public) and its commit message;
+opened is the merge date.
 
 ## What landed
 
-All from PR #33 (83eef78):
+All from 83eef78 (subject `(#33)`) and the pull request body (not public):
 
 - Migration 0005 adds usage columns to `attempts`: input, output, cache-read
   and cache-write tokens, turns, API ms and notional cost.
@@ -38,17 +40,17 @@ All from PR #33 (83eef78):
 ## Decisions
 
 - `/metrics` needs no token, because the server is on the local network and
-  the series are counts (PR #33 body).
+  the series are counts (pull request body behind 83eef78, not public).
 - `/metrics` has a Host check: the Host must be an IP literal, loopback, or an
   `--allowed-host` name, otherwise 403. This stops a web page using DNS
-  rebinding to read it (PR #33 body).
-- The exclusion filter is on all six queries in `metrics.rs` (PR #33 body).
+  rebinding to read it (pull request body behind 83eef78, not public).
+- The exclusion filter is on all five queries in `metrics.rs` (pull request body behind 83eef78, not public).
 
-## Ruled out
+## Review findings
 
-Findings that rejected earlier review rounds (PR #33 body, "Review"). Each
-describes a defect, not a considered alternative, and the PR gives no reopen
-conditions:
+Findings that rejected earlier review rounds (pull request body behind 83eef78, "Review", not public). Each
+describes a defect in a rejected attempt, not a considered alternative, and the
+final code does not have it:
 
 - Unchecked `SUM` overflow made `/metrics` return 500 permanently; the bounds
   above are the fix.
@@ -58,13 +60,13 @@ conditions:
 
 ## Verification
 
-From PR #33 body: six review rounds; the final review of 2d97bf6 said merge,
+From the pull request body behind 83eef78 (not public): six review rounds; the final review of the branch head said merge,
 every mutation it ran was caught, and the branch merged cleanly onto main. I
 did not re-run them for this entry.
 
 ## Left to do
 
-PR #33 body ("Not covered"); it says the first three were filed as a follow-up
+The pull request body behind 83eef78 (not public, "Not covered"); it says the first three were filed as a follow-up
 task, with no key given:
 
 - An attempt whose trajectory is over 16 MiB has no usage, because
@@ -76,4 +78,4 @@ task, with no key given:
   checked against a real capture.
 
 After deploy, run `sudo autobahn-admin training-backfill-usage` once on the VM
-(PR #33 body). Migration 0005 is additive.
+(pull request body behind 83eef78, not public). Migration 0005 is additive.
