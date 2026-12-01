@@ -1357,7 +1357,7 @@ async fn prompt_template_fields_are_validated() {
     let w = world().await;
     let t = task(&w, "One").await;
     w.svc.claim_task(&w.worker, &t, None, None).await.unwrap();
-    let bad_values: [(&str, Option<String>, Option<String>, &str); 9] = [
+    let bad_values: [(&str, Option<String>, Option<String>, &str); 12] = [
         ("long version", None, Some("a".repeat(257)), "longer than"),
         ("long name", Some("n".repeat(257)), None, "longer than"),
         ("empty name", Some("".into()), None, "must not be empty"),
@@ -1368,10 +1368,18 @@ async fn prompt_template_fields_are_validated() {
             None,
             "leading or trailing",
         ),
+        (
+            "trailing space",
+            Some("x ".into()),
+            None,
+            "leading or trailing",
+        ),
         ("empty version", None, Some("".into()), "64 lowercase hex"),
         ("label", None, Some("v1".into()), "64 lowercase hex"),
         ("upper", None, Some("A".repeat(64)), "64 lowercase hex"),
         ("short", None, Some("a".repeat(63)), "64 lowercase hex"),
+        ("long", None, Some("a".repeat(65)), "64 lowercase hex"),
+        ("not hex", None, Some("g".repeat(64)), "64 lowercase hex"),
     ];
     let good = attempt(&w, &t, "p", "a", "## Done\n- f").await;
     for (what, name, version, msg) in bad_values {

@@ -94,9 +94,10 @@ Do not complete a task on the worker's word.
    - `prompt_template` and `prompt_template_version`: for
      reviewer comparison by (model, prompt). If your review brief comes
      from a fixed file, `prompt_template` is that file's name and
-     `prompt_template_version` is the output of `shasum -a 256 <file>` on
-     the file as committed. Otherwise omit both; do not send empty
-     strings.
+     `prompt_template_version` is the 64-character hash printed by
+     `git show HEAD:<file> | shasum -a 256 | cut -d' ' -f1` (the file as
+     committed, without the trailing file name `shasum` adds). Otherwise
+     omit both; do not send empty strings.
    - `attempt`: the job's `attempt` id, from `wait_job` or `job_status`.
      If the job has none and its warning says the attempt was kept, it is
      uploaded when the client next starts and then appears in

@@ -1843,7 +1843,8 @@ async fn find_remote(repo: &Repo, url: &str) -> Result<String> {
 pub const PROMPT_TEMPLATE_NAME: &str = "autobahn-dispatch";
 
 // The worker prompt template, in the parts `render_prompt` fills in. Each
-// `{name}` is replaced by the task's own text. The version identifies the
+// `{name}` is replaced by the task's text, its latest handoff, or (for
+// `{handoff_file}`) `HANDOFF_FILE`. The version identifies the
 // template: a sha256 computed from sentinel renders of these parts, not
 // from the task (see `prompt_template_version` and docs/design.md).
 const TPL_HEAD: &str = "You are working on task {reference}: {title}\n\n";
@@ -1864,16 +1865,18 @@ const TPL_TAIL: &str = "You are in a git worktree on a branch of your own. Commi
      autobahn skill's pickup or checkpoint steps.\n";
 
 /// Version of the worker prompt template: the sha256 (64 lowercase hex) of
-/// `render_prompt`'s output for all 8 combinations of (body, acceptance,
-/// handoff) present or absent, each length-prefixed. Every sentinel value is
-/// padded with whitespace and newlines, so the trimming of task fields is
-/// covered. The task's text never reaches it, so two attempts from the same
-/// template share a version while their `prompt_sha256` differs.
+/// `render_prompt`'s output for sentinel tasks, each render length-prefixed.
+/// The sentinels take every combination of: title present or absent; body
+/// and acceptance each absent, whitespace only, or a value padded with
+/// whitespace and newlines; handoff present or absent (36 renders). The
+/// task's text never reaches it, so two attempts from the same template
+/// share a version while their `prompt_sha256` differs.
 ///
-/// The version covers the template strings, the 8 combinations of optional
-/// parts, the trimming, and `HANDOFF_FILE`. A new branch that depends on a
-/// field's value (for example an empty author) changes the version only if
-/// a sentinel reaches it; whoever adds such a branch must add a sentinel.
+/// The version covers the template strings, those combinations, the
+/// trimming of task fields, and `HANDOFF_FILE`. A new branch that depends on
+/// a field's value in another way (for example an empty author) changes the
+/// version only if a sentinel reaches it; whoever adds such a branch must
+/// add a sentinel.
 pub fn prompt_template_version() -> String {
     use sha2::{Digest, Sha256};
     let pad = |s: &str| format!(" \n\u{1}{s}\u{1} \n");
@@ -1886,19 +1889,29 @@ pub fn prompt_template_version() -> String {
         agent: None,
         created_at: String::new(),
     };
+    // An optional field is absent (None), whitespace only, or a padded value.
+    let states = |k: &str| [None, Some(" \n\t ".to_string()), Some(pad(k))];
     let mut h = Sha256::new();
-    for mask in 0..8u8 {
-        let mut task = serde_json::json!({"title": pad("title")});
-        if mask & 1 != 0 {
-            task["body"] = pad("body").into();
+    for title in [Some(pad("title")), None] {
+        for body in states("body") {
+            for acceptance in states("acceptance") {
+                for ho in [None, Some(&handoff)] {
+                    let mut task = serde_json::json!({});
+                    for (k, v) in [
+                        ("title", &title),
+                        ("body", &body),
+                        ("acceptance", &acceptance),
+                    ] {
+                        if let Some(v) = v {
+                            task[k] = v.clone().into();
+                        }
+                    }
+                    let p = render_prompt(&pad("reference"), &task, ho);
+                    h.update((p.len() as u64).to_le_bytes());
+                    h.update(p.as_bytes());
+                }
+            }
         }
-        if mask & 2 != 0 {
-            task["acceptance"] = pad("acceptance").into();
-        }
-        let ho = (mask & 4 != 0).then_some(&handoff);
-        let p = render_prompt(&pad("reference"), &task, ho);
-        h.update((p.len() as u64).to_le_bytes());
-        h.update(p.as_bytes());
     }
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -2044,7 +2057,7 @@ mod tests {
     fn template_version_is_pinned() {
         assert_eq!(
             prompt_template_version(),
-            "93b1fa687ef8edea031e1aad2b550004aa23dd723a8952ed687bab86b2bd9113"
+            "d63e7f5996d616d30e99e5e28a3caf5a0054ffdf551f6dc30b70a076cb5d2e16"
         );
     }
 

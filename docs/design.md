@@ -593,12 +593,12 @@ The content:
   for the client's dispatch prompt) and `prompt_template_version`. The
   version is the sha256 (64 lowercase hex) of the client's
   `render_prompt` output for sentinel values in place of the task's text,
-  one render for each of the 8 combinations of body, acceptance criteria
-  and handoff present or absent, each length-prefixed. Every sentinel is
-  padded with whitespace and newlines, so the trimming of task fields is
-  covered. The hash is of the unsubstituted template: it covers the
-  template text, those 8 combinations, the trimming and the handoff file
-  name, and nothing from the task. Every attempt from one template has
+  each render length-prefixed. The sentinels take every combination of:
+  title present or absent; body and acceptance criteria each absent,
+  whitespace only, or a value padded with whitespace and newlines; and
+  handoff present or absent. The hash covers the template text, those
+  combinations, the trimming of task fields and the handoff file name,
+  and nothing from the task. Every attempt from one template has
   the same version. A new branch that depends on a field's value (an
   empty author, say) changes the version only if a sentinel reaches it,
   so whoever adds such a branch must add a sentinel. The version is not
@@ -797,8 +797,9 @@ procedure asks for all of it.
 
 A review can also carry `prompt_template` and `prompt_template_version`
 for the reviewer's own prompt (its brief). When the brief comes from a
-fixed file, the name is the file's name and the version is the output of
-`shasum -a 256 <file>` on the file as committed. Both are optional and
+fixed file, the name is the file's name and the version is the hash
+printed by `git show HEAD:<file> | shasum -a 256 | cut -d' ' -f1`, the
+sha256 of the file as committed. Both are optional and
 stored on the review, and NULL on reviews recorded without them. The
 server checks the format only and cannot verify the hash: it refuses an
 empty name, a name with leading or trailing whitespace, a version that is

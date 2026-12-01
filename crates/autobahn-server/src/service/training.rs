@@ -752,7 +752,8 @@ pub fn unsupported(r: &Review) -> impl Iterator<Item = &ClaimCheck> {
 
 /// Check a prompt template name and version. Empty strings are rejected, not
 /// stored as NULL, so a client that sends one learns it sent nothing useful.
-/// The version is a sha256 of the template text, as 64 lowercase hex digits.
+/// The version must be a sha256 as 64 lowercase hex digits; the server cannot
+/// check what was hashed.
 fn validate_template(name: &Option<String>, version: &Option<String>) -> Result<()> {
     if let Some(n) = name {
         if n.trim().is_empty() {
@@ -769,7 +770,7 @@ fn validate_template(name: &Option<String>, version: &Option<String>) -> Result<
         check_len("prompt_template_version", v)?;
         if v.len() != 64 || !v.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
             return Err(Error::Invalid(
-                "prompt_template_version must be the sha256 of the template text, 64 lowercase hex characters".into(),
+                "prompt_template_version must be a sha256 as 64 lowercase hex characters".into(),
             ));
         }
     }

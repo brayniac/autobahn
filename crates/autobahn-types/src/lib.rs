@@ -170,8 +170,7 @@ pub struct NewAttempt {
     /// Version of that template: a sha256 (64 lowercase hex) identifying
     /// it, computed by the dispatch client from sentinel renders (see
     /// docs/design.md). Attempts from the same template share it;
-    /// `prompt_sha256` (of the rendered prompt) differs. On a review, the
-    /// reviewer's own value, whose hash the server cannot verify.
+    /// `prompt_sha256` (of the rendered prompt) differs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_template_version: Option<String>,
     /// The agent's own session record, as written by the agent.
@@ -288,7 +287,7 @@ pub struct NewReview {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_template: Option<String>,
     /// Version of that template: the sha256 (64 lowercase hex characters) of
-    /// the brief's template text before task-specific substitution.
+    /// the brief file as committed. The server checks the format only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_template_version: Option<String>,
 }
