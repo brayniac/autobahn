@@ -2,11 +2,13 @@
 name = "autobahn-server"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "Project tracker and knowledge base for people and agents, served as MCP over HTTP"
 publish = false
 
 [package.metadata.deb]
 maintainer = "Brian Martin <brian@brayniac.com>"
+copyright = "2026, Brian Martin"
 section = "net"
 priority = "optional"
 depends = "libc6 (>= 2.39), adduser"

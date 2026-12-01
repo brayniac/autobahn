@@ -84,7 +84,7 @@ once per profile, with `CLAUDE_CONFIG_DIR` set or unset exactly as that
 profile starts:
 
 ```sh
-scripts/connect-agent claude laptop-main                                  # started without CLAUDE_CONFIG_DIR
+scripts/connect-agent claude laptop-main                                 # started without CLAUDE_CONFIG_DIR
 CLAUDE_CONFIG_DIR=~/.claude-work scripts/connect-agent claude laptop-work
 ```
 
