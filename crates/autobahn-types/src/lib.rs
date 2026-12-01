@@ -215,7 +215,8 @@ pub struct Attempt {
     pub handoff_id: Option<String>,
     pub duration_ms: Option<u64>,
     /// The worker prompt template's name and version, as the client sent
-    /// them. None for attempts recorded before they were kept.
+    /// them. None when the client did not send them, including attempts
+    /// recorded before they were kept.
     pub prompt_template: Option<String>,
     pub prompt_template_version: Option<String>,
     /// Whether any of the prompt, trajectory and diff was kept. False when
@@ -282,8 +283,8 @@ pub struct NewReview {
     /// export uses it to leave out a model's claim checks and corrections.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<AgentInfo>,
-    /// Name of the template the reviewer's own prompt (its brief) was
-    /// written from, e.g. "cs-review".
+    /// A short name for the reviewer's own prompt (its brief), such as the
+    /// skill name "cs-review".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_template: Option<String>,
     /// Version of that template: the sha256 (64 lowercase hex characters) of

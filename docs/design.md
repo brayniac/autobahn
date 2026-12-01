@@ -596,15 +596,15 @@ The content:
   each render length-prefixed. The sentinels take every combination of:
   title present or absent; body and acceptance criteria each absent,
   whitespace only, or a value padded with whitespace and newlines; and
-  handoff present or absent. The hash covers the template text, those
-  combinations, the trimming of task fields and the handoff file name,
-  and nothing from the task. Every attempt from one template has
+  handoff present or absent. The title sentinel contains `{reference}`.
+  The hash covers the template text, those combinations, the trimming of
+  task fields, single-pass substitution and the handoff file name, and
+  nothing from the task. Every attempt from one template has
   the same version. A new branch that depends on a field's value (an
   empty author, say) changes the version only if a sentinel reaches it,
   so whoever adds such a branch must add a sentinel. The version is not
   `prompt_sha256`, which hashes the rendered prompt and differs between
-  tasks. The two fields are kept
-  for every customer, opted in or not, and are NULL on attempts recorded
+  tasks. The two fields are kept for every customer, opted in or not, and are NULL on attempts recorded
   before they existed. They are what lets workers be compared by
   (model, prompt template version).
 - The agent's own session record, read from regular files in
@@ -797,13 +797,18 @@ procedure asks for all of it.
 
 A review can also carry `prompt_template` and `prompt_template_version`
 for the reviewer's own prompt (its brief). When the brief comes from a
-fixed file, the name is the file's name and the version is the hash
-printed by `git show HEAD:<file> | shasum -a 256 | cut -d' ' -f1`, the
-sha256 of the file as committed. Both are optional and
-stored on the review, and NULL on reviews recorded without them. The
-server checks the format only and cannot verify the hash: it refuses an
-empty name, a name with leading or trailing whitespace, a version that is
-not 64 lowercase hex characters, and either field over 256 bytes. Attempts follow the same
+fixed file committed in a git repository, the name is a short name for
+the brief (the skill name, such as `cs-review`) and the version is the
+sha256 of the file as committed, printed by
+`git cat-file -e HEAD:<path> && git diff --quiet HEAD -- <path> && git show HEAD:<path> | shasum -a 256 | cut -d' ' -f1`
+from the repository root. The command prints no hash when the file is
+missing, uncommitted or modified, and the reviewer then omits both
+fields. Both are optional and stored on the review, and NULL on reviews
+recorded without them. The server checks the format only and cannot
+verify the hash: it refuses an empty name, a name with leading or
+trailing whitespace, a version that is not 64 lowercase hex characters,
+the sha256 of empty input (what a hash command prints when it read
+nothing), and either field over 256 bytes. Attempts follow the same
 rules.
 
 ### Exporting

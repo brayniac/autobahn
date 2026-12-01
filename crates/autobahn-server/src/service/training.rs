@@ -755,6 +755,8 @@ pub fn unsupported(r: &Review) -> impl Iterator<Item = &ClaimCheck> {
 /// The version must be a sha256 as 64 lowercase hex digits; the server cannot
 /// check what was hashed.
 fn validate_template(name: &Option<String>, version: &Option<String>) -> Result<()> {
+    // sha256 of no bytes: what a hash command prints when its input was empty.
+    const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
     if let Some(n) = name {
         if n.trim().is_empty() {
             return Err(Error::Invalid("prompt_template must not be empty".into()));
@@ -771,6 +773,11 @@ fn validate_template(name: &Option<String>, version: &Option<String>) -> Result<
         if v.len() != 64 || !v.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
             return Err(Error::Invalid(
                 "prompt_template_version must be a sha256 as 64 lowercase hex characters".into(),
+            ));
+        }
+        if v == EMPTY_SHA256 {
+            return Err(Error::Invalid(
+                "prompt_template_version is the sha256 of empty input: the hash command read nothing".into(),
             ));
         }
     }
