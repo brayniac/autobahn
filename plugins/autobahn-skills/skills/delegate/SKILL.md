@@ -91,6 +91,17 @@ Do not complete a task on the worker's word.
      If another model wrote it, set `corrected_by` to that model.
    - `agent`: your agent and model. The model is required: exports use it
      to leave out a model's claim checks and corrections.
+   - `prompt_template` and `prompt_template_version`: for
+     reviewer comparison by (model, prompt). If your review brief comes
+     from a fixed file committed in a git repository, `prompt_template`
+     is the skill's name as listed (for example `cs:review`) and
+     `prompt_template_version` is the 64-character hash printed by
+     `(cd "$(git rev-parse --show-toplevel)" && git cat-file -e HEAD:<path> && git diff --quiet HEAD -- <path> && git show HEAD:<path> | shasum -a 256 | cut -d' ' -f1)`,
+     run anywhere in the repository with `<path>` relative to its root
+     (`sha256sum` in place of `shasum -a 256` prints the same hash). If
+     it prints no hash, the file is missing, uncommitted or modified:
+     omit both. Omit both too when the brief is not a fixed file. Do not
+     send empty strings.
    - `attempt`: the job's `attempt` id, from `wait_job` or `job_status`.
      If the job has none and its warning says the attempt was kept, it is
      uploaded when the client next starts and then appears in

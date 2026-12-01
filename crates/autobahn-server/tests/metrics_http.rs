@@ -48,6 +48,8 @@ async fn serve(exclude: Vec<String>, allowed_hosts: Vec<String>) -> String {
                 trajectory: None,
                 trajectory_format: None,
                 diff: None,
+                prompt_template: None,
+                prompt_template_version: None,
                 idempotency_key: None,
             },
         )

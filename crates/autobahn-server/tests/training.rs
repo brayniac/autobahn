@@ -131,6 +131,8 @@ async fn attempt_with(
         trajectory: Some(session(answer)),
         trajectory_format: Some(dataset::PI_SESSION.into()),
         diff: Some("+def f(): pass".into()),
+        prompt_template: None,
+        prompt_template_version: None,
         idempotency_key: None,
     };
     edit(&mut a);
@@ -157,6 +159,8 @@ fn accept() -> NewReview {
         corrected_handoff: None,
         corrected_by: None,
         agent: reviewer_agent(),
+        prompt_template: None,
+        prompt_template_version: None,
     }
 }
 
@@ -168,6 +172,8 @@ fn reject(finding: &str) -> NewReview {
         corrected_handoff: None,
         corrected_by: None,
         agent: reviewer_agent(),
+        prompt_template: None,
+        prompt_template_version: None,
     }
 }
 
@@ -421,6 +427,8 @@ async fn attempt_validation() {
         trajectory: None,
         trajectory_format: None,
         diff: None,
+        prompt_template: None,
+        prompt_template_version: None,
         idempotency_key: None,
     };
     assert!(matches!(
@@ -758,6 +766,8 @@ fn new_attempt(task: &str) -> NewAttempt {
         trajectory: None,
         trajectory_format: None,
         diff: None,
+        prompt_template: None,
+        prompt_template_version: None,
         idempotency_key: None,
     }
 }
@@ -1231,4 +1241,167 @@ async fn metrics_exclude_projects() {
             .count(),
         "{m}"
     );
+}
+
+const WORKER_V: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+const REVIEW_V: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+const OTHER_V: &str = "3333333333333333333333333333333333333333333333333333333333333333";
+
+/// An attempt's and a review's template name and version are stored, listed
+/// and exported with the records that use them. Rows without them read back
+/// as None and export as null.
+#[tokio::test]
+async fn prompt_template_fields_are_stored_and_exported() {
+    let w = world().await;
+    w.svc.set_training_opt_in("acme", true).await.unwrap();
+    let t = task(&w, "t").await;
+    let with = attempt_with(&w, &t, "p1", "a", "## Done\n- f", |a| {
+        a.prompt_template = Some("autobahn-dispatch".into());
+        a.prompt_template_version = Some(WORKER_V.into());
+    })
+    .await;
+    let t2 = task(&w, "t2").await;
+    let without = attempt(&w, &t2, "p2", "a", "## Done\n- f").await;
+    let mut r = accept();
+    r.prompt_template = Some("cs-review".into());
+    r.prompt_template_version = Some(REVIEW_V.into());
+    let rv = w
+        .svc
+        .review_attempt(&w.reviewer, &t, &with, &r)
+        .await
+        .unwrap();
+    assert_eq!(rv.prompt_template.as_deref(), Some("cs-review"));
+    assert_eq!(rv.prompt_template_version.as_deref(), Some(REVIEW_V));
+    w.svc
+        .review_attempt(&w.reviewer, &t2, &without, &accept())
+        .await
+        .unwrap();
+
+    let a = &w.svc.list_attempts(&w.alice, &t).await.unwrap()[0];
+    assert_eq!(a.prompt_template.as_deref(), Some("autobahn-dispatch"));
+    assert_eq!(a.prompt_template_version.as_deref(), Some(WORKER_V));
+    assert_eq!(a.reviews[0].prompt_template.as_deref(), Some("cs-review"));
+    let b = &w.svc.list_attempts(&w.alice, &t2).await.unwrap()[0];
+    assert_eq!(b.prompt_template, None);
+    assert_eq!(b.prompt_template_version, None);
+    assert_eq!(b.reviews[0].prompt_template, None);
+
+    let (dir, _) = export(&w, &[]).await;
+    let sft = lines(dir.path(), "sft.jsonl");
+    assert_eq!(sft.len(), 2);
+    let find = |id: &str| sft.iter().find(|r| r["id"] == id).unwrap();
+    assert_eq!(find(&with)["prompt_template"]["name"], "autobahn-dispatch");
+    assert_eq!(find(&with)["prompt_template"]["version"], WORKER_V);
+    assert_eq!(find(&with)["labeler_prompt_template"]["name"], "cs-review");
+    assert_eq!(find(&with)["labeler_prompt_template"]["version"], REVIEW_V);
+    assert!(find(&without)["prompt_template"]["version"].is_null());
+    assert!(find(&without)["labeler_prompt_template"]["name"].is_null());
+    let claims = lines(dir.path(), "claims.jsonl");
+    let c = claims
+        .iter()
+        .find(|r| r["attempt"] == with.as_str())
+        .unwrap();
+    assert_eq!(c["labeler_prompt_template"]["version"], REVIEW_V);
+    assert_eq!(c["prompt_template"]["version"], WORKER_V);
+}
+
+/// Pair exports carry the worker template of each side and the labeler
+/// template of each side's newest review.
+#[tokio::test]
+async fn dpo_pairs_export_template_fields() {
+    let w = world().await;
+    w.svc.set_training_opt_in("acme", true).await.unwrap();
+    let t = task(&w, "One").await;
+    let bad = attempt_with(&w, &t, "same prompt", "wrong", "## Done\n- f", |a| {
+        a.prompt_template = Some("rejected-tpl".into());
+        a.prompt_template_version = Some(OTHER_V.into());
+    })
+    .await;
+    let mut r = reject("wrong answer");
+    r.prompt_template = Some("bad-labeler".into());
+    r.prompt_template_version = Some(OTHER_V.into());
+    w.svc
+        .review_attempt(&w.reviewer, &t, &bad, &r)
+        .await
+        .unwrap();
+    let good = attempt_with(&w, &t, "same prompt", "right", "## Done\n- f", |a| {
+        a.prompt_template = Some("chosen-tpl".into());
+        a.prompt_template_version = Some(WORKER_V.into());
+    })
+    .await;
+    let mut r = accept();
+    r.prompt_template = Some("good-labeler".into());
+    r.prompt_template_version = Some(REVIEW_V.into());
+    w.svc
+        .review_attempt(&w.reviewer, &t, &good, &r)
+        .await
+        .unwrap();
+    let (dir, _) = export(&w, &[]).await;
+    let pairs = lines(dir.path(), "dpo_attempts.jsonl");
+    assert_eq!(pairs.len(), 1);
+    let p = &pairs[0];
+    assert_eq!(p["chosen_prompt_template"]["name"], "chosen-tpl");
+    assert_eq!(p["chosen_prompt_template"]["version"], WORKER_V);
+    assert_eq!(p["rejected_prompt_template"]["name"], "rejected-tpl");
+    assert_eq!(p["rejected_prompt_template"]["version"], OTHER_V);
+    assert_eq!(p["labeler_prompt_templates"][0]["name"], "good-labeler");
+    assert_eq!(p["labeler_prompt_templates"][0]["version"], REVIEW_V);
+    assert_eq!(p["labeler_prompt_templates"][1]["name"], "bad-labeler");
+    assert_eq!(p["labeler_prompt_templates"][1]["version"], OTHER_V);
+}
+
+/// Names and versions are length-limited, empty or whitespace-padded names are refused, and a
+/// version must be a lowercase hex sha256, on attempts and on reviews.
+#[tokio::test]
+async fn prompt_template_fields_are_validated() {
+    let w = world().await;
+    let t = task(&w, "One").await;
+    w.svc.claim_task(&w.worker, &t, None, None).await.unwrap();
+    let bad_values: [(&str, Option<String>, Option<String>, &str); 13] = [
+        ("long version", None, Some("a".repeat(257)), "longer than"),
+        ("long name", Some("n".repeat(257)), None, "longer than"),
+        ("empty name", Some("".into()), None, "must not be empty"),
+        ("blank name", Some("   ".into()), None, "must not be empty"),
+        (
+            "padded name",
+            Some(" x".into()),
+            None,
+            "leading or trailing",
+        ),
+        (
+            "trailing space",
+            Some("x ".into()),
+            None,
+            "leading or trailing",
+        ),
+        ("empty version", None, Some("".into()), "64 lowercase hex"),
+        ("label", None, Some("v1".into()), "64 lowercase hex"),
+        ("upper", None, Some("A".repeat(64)), "64 lowercase hex"),
+        ("short", None, Some("a".repeat(63)), "64 lowercase hex"),
+        ("long", None, Some("a".repeat(65)), "64 lowercase hex"),
+        ("not hex", None, Some("g".repeat(64)), "64 lowercase hex"),
+        (
+            "empty input",
+            None,
+            Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into()),
+            "empty input",
+        ),
+    ];
+    let good = attempt(&w, &t, "p", "a", "## Done\n- f").await;
+    for (what, name, version, msg) in bad_values {
+        let mut a = new_attempt(&t);
+        a.prompt_template = name.clone();
+        a.prompt_template_version = version.clone();
+        let e = w.svc.record_attempt(&w.worker, &a).await.unwrap_err();
+        assert!(e.to_string().contains(msg), "attempt {what}: {e}");
+        let mut r = accept();
+        r.prompt_template = name;
+        r.prompt_template_version = version;
+        let e = w
+            .svc
+            .review_attempt(&w.reviewer, &t, &good, &r)
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains(msg), "review {what}: {e}");
+    }
 }

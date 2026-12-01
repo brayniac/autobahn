@@ -1008,6 +1008,36 @@ async fn a_committed_handoff_file_is_read_and_removed() {
     assert!(!files.contains(HANDOFF_FILE), "{files}");
 }
 
+/// Two tasks rendered from the same template record the same template name
+/// and version and different prompt hashes. The version is a sha256 computed
+/// from sentinel renders of the template, so it does not follow the task text.
+#[tokio::test]
+async fn attempts_from_one_template_share_a_template_version() {
+    let s = setup().await;
+    s.svc.set_training_opt_in("acme", true).await.unwrap();
+    let quick = script(
+        &s,
+        "quick.sh",
+        "printf '## Done\\nnothing\\n' > \"$AUTOBAHN_HANDOFF_PATH\"",
+    );
+    let d = dispatcher(&s, vec![("pi-local", worker(&quick))]);
+    for task in ["WEB-1", "WEB-2"] {
+        let job = d.dispatch(task, "pi-local", &s.repo).await.unwrap();
+        let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    }
+    let rows = s.svc.training_attempts().await.unwrap();
+    assert_eq!(rows.len(), 2);
+    let version = autobahn_client::dispatch::prompt_template_version();
+    for r in &rows {
+        assert_eq!(r.prompt_template.as_deref(), Some("autobahn-dispatch"));
+        assert_eq!(r.prompt_template_version.as_deref(), Some(version.as_str()));
+    }
+    assert_ne!(rows[0].prompt_sha256, rows[1].prompt_sha256);
+    let a = &s.svc.list_attempts(&s.admin, "WEB-1").await.unwrap()[0];
+    assert_eq!(a.prompt_template_version.as_deref(), Some(version.as_str()));
+}
+
 /// A worker that writes a pi-style session to {trajectory_dir}. The job
 /// records an attempt with its prompt, trajectory and diff (the customer is
 /// opted in), and a review of it makes it exportable.
@@ -1070,6 +1100,8 @@ async fn attempt_is_recorded_and_exported() {
                     model: Some("claude-opus-5-5".into()),
                     ..Default::default()
                 }),
+                prompt_template: None,
+                prompt_template_version: None,
             },
         )
         .await
