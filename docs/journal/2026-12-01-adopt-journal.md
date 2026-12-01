@@ -4,7 +4,7 @@ opened: 2026-12-01
 updated: 2026-12-01
 task: AB-46
 branch: task/ab-46
-prs: []
+prs: [3]
 ---
 # Adopt an engineering journal in docs/journal
 
