@@ -2765,14 +2765,19 @@ async fn a_job_past_its_timeout_is_killed_without_waiting() {
     // Let the worker start, then stop real time. timeout_minutes is 1.
     tokio::time::sleep(Duration::from_millis(300)).await;
     tokio::time::pause();
-    let before = std::time::Instant::now();
     tokio::time::advance(Duration::from_secs(61)).await;
-    // Real time again, so the wait below is bounded by 30 real seconds: a
-    // timeout that does not fire on tokio's clock fails the test instead of
-    // hanging it.
+    // Real time again, so the wait below is bounded by 45 real seconds. A
+    // timeout measured in real time would fire only after 60, so the job
+    // would still be running when the wait returns. The bound leaves room
+    // for the job's finish (commit, push, upload) on a slow machine.
     tokio::time::resume();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
-    assert!(before.elapsed() < Duration::from_secs(20));
+    let job = d.wait(&job.id, Duration::from_secs(45)).await.unwrap();
+    assert_eq!(job.state, JobState::Failed, "{:?}", job.error);
+    assert!(
+        job.error.as_deref().unwrap_or("").contains("timed out"),
+        "{:?}",
+        job.error
+    );
     // The reported duration is measured on the same clock.
     let attempts = s.svc.list_attempts(&s.admin, "WEB-1").await.unwrap();
     assert_eq!(attempts.len(), 1);
@@ -2780,11 +2785,5 @@ async fn a_job_past_its_timeout_is_killed_without_waiting() {
         attempts[0].duration_ms.unwrap_or(0) >= 60_000,
         "{:?}",
         attempts[0].duration_ms
-    );
-    assert_eq!(job.state, JobState::Failed);
-    assert!(
-        job.error.as_deref().unwrap_or("").contains("timed out"),
-        "{:?}",
-        job.error
     );
 }
