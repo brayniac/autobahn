@@ -19,17 +19,33 @@ globals in both crates are listed with whether parallel tests can interfere.
 
 - `test-support/hygiene.rs`, included by every test binary in both crates
   (`#[path]` module; `crates/*/tests/*.rs`, `tests/sim/main.rs`, and the
-  `cfg(test)` unit-test binaries). Before `main` it removes `GIT_CONFIG_*`,
+  `cfg(test)` unit-test binaries, except the autobahn-types unit tests, which
+  are pure and do not include it). Before `main` it removes `GIT_CONFIG_*`,
   `GIT_DIR`-style variables and `AUTOBAHN_*`, and points `TMPDIR`, `HOME`,
   `XDG_CONFIG_HOME` and `XDG_STATE_HOME` into one sandbox directory. At exit it
   fails the run (exit 101, with a report) if the sandbox temp, home or XDG
   directories are not empty, the real repository has a worktree registered inside
-  the sandbox or a config line naming it, or a process is alive that descends
-  from the test process or has the sandbox path in its command line. It then
-  kills, unregisters and deletes what it found.
+  the sandbox or a config line naming it, or a non-zombie process is alive that
+  descends from the test process or has the sandbox path in its command line.
+  The sandbox name is `autobahn-test-<pid>-<random>` and a path matches only
+  when the next character is not part of a file name, so a sibling sandbox
+  does not match. It then kills what it found, runs `git worktree remove
+  --force` for worktrees inside the sandbox (it never prunes the repository's
+  other entries) and deletes the sandbox.
+- On Linux, `init` sets `PR_SET_CHILD_SUBREAPER`, so a `nohup`/double-forked
+  child that does not name the sandbox is re-parented to the test process and
+  found. macOS has no subreaper: there a detached child that does not name the
+  sandbox in its arguments is re-parented to launchd and is not detected. The
+  Linux `detached` probe is `cfg(target_os = "linux")`; the worker could only
+  type-check the module for `x86_64-unknown-linux-gnu`, not run it, so CI is
+  its first run.
 - `crates/autobahn-client/tests/leftovers.rs` runs a test binary again for each
-  kind of leak (tmpdir, HOME, XDG_STATE_HOME, worktree, detached child) and
-  asserts the run fails with the matching message. This is the mutation check, kept as a test.
+  kind of leak (tmpdir, HOME, XDG_STATE_HOME, worktree, child; detached on
+  Linux) and asserts the run fails with the matching message. This is the
+  mutation check, kept as a test. The worktree probe uses a scratch repository
+  named by `HYGIENE_REPO`, so no test touches the developer's repository.
+  `a_sibling_sandbox_is_not_a_leak` checks the process selection against a
+  sibling sandbox with a longer name.
 - Test `git` helpers use `hygiene::git_command`, which calls `Command::env_remove` for every
   git-affecting variable.
 
@@ -74,8 +90,7 @@ Searched for: `static`, `OnceLock`, `LazyLock`, `lazy_static`, `thread_local`,
   finished in 6.1 s at 50 seeds, 13.2 s at 100 and 15.1 s at 200 (one run each).
   The reported 110 s on rack-ci at 200 seeds is the only rack-ci number; I did not run on rack-ci
   (the systemslab MCP failed to connect), so the expected 25 to 30 s at 50 seeds is
-  inferred, not measured. The runner caps at 8 threads, so wall time is not
-  linear in seeds.
+  inferred, not measured.
 
 ## Ruled out
 

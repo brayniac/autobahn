@@ -18,24 +18,36 @@
 //! - points `TMPDIR`, `HOME`, `XDG_CONFIG_HOME` and `XDG_STATE_HOME` at
 //!   directories inside one sandbox directory, so a test that writes to
 //!   `~/.config`, `~/.local/state` or the system temp dir lands in the
-//!   sandbox, and sets `GIT_CONFIG_NOSYSTEM=1` so no global git config applies.
+//!   sandbox;
+//! - sets `GIT_CONFIG_NOSYSTEM=1` so the system git config does not apply; the
+//!   redirected `HOME` and `XDG_CONFIG_HOME` exclude the global one;
+//! - on Linux, makes this process a child subreaper (`prctl(PR_SET_CHILD_SUBREAPER)`),
+//!   so a descendant whose parent exits is re-parented to this process
+//!   instead of to init, and the process scan below still reaches it.
 //!
 //! At process exit it checks, and exits 101 with a report if
 //!
 //! - `TMPDIR` is not empty (a temp directory was leaked);
 //! - `HOME` or an XDG directory is not empty (a test wrote outside its temp
 //!   dir);
-//! - the repository the crate is built in has a worktree registered inside
-//!   the sandbox, or a config line naming it (a test used the real repository
-//!   instead of a temp one);
-//! - a process started by the run is still alive: a descendant of this
-//!   process, or any process whose command line names the sandbox (a worker
-//!   that detached from its parent still has the sandbox path in its
-//!   arguments).
+//! - the repository the crate is built in (or the one named by
+//!   `HYGIENE_REPO`, which the tests of this module use) has a worktree
+//!   registered inside the sandbox, or a config line naming it (a test used
+//!   the real repository instead of a temp one);
+//! - a process is still alive that is a descendant of this process, or whose
+//!   command line names the sandbox directory (a path bounded by a non-name
+//!   character, so a sibling sandbox with a longer name does not match), and
+//!   is not a zombie.
 //!
-//! The report is followed by cleanup: registered worktrees are removed, the
-//! processes are killed and the sandbox is deleted, so a failing run does not
-//! leave the leak behind.
+//! Limitation: a process that detaches from this one (double fork, `nohup`,
+//! `setsid`) and does not name the sandbox in its arguments is found on Linux
+//! only, through the subreaper. macOS has no subreaper, so there such a
+//! process is re-parented to launchd and is not detected.
+//!
+//! The report is followed by cleanup: worktrees registered inside the sandbox
+//! are removed (`git worktree remove --force <path>`; the check never prunes
+//! other entries of the repository), the processes are killed and the sandbox
+//! is deleted, so a failing run does not leave the leak behind.
 //!
 //! `scrub_git_env` is for a `Command` the test builds itself; the process-wide
 //! scrub above already covers it, and the call keeps a helper correct if it is
@@ -57,7 +69,12 @@ unsafe extern "C" {
     fn atexit(cb: extern "C" fn()) -> i32;
     fn _exit(code: i32) -> !;
     fn kill(pid: i32, sig: i32) -> i32;
+    #[cfg(target_os = "linux")]
+    fn prctl(option: i32, ...) -> i32;
 }
+
+#[cfg(target_os = "linux")]
+const PR_SET_CHILD_SUBREAPER: i32 = 36;
 
 /// Names git reads from the environment that change which repository or
 /// config a command uses. `GIT_CONFIG_KEY_n` and `GIT_CONFIG_VALUE_n` are
@@ -131,7 +148,10 @@ extern "C" fn init() {
         unsafe { std::env::remove_var(k) };
     }
     let base = std::env::temp_dir();
-    let root = base.join(format!("autobahn-test-{}", std::process::id()));
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos() ^ (d.as_secs() as u32));
+    let root = base.join(format!("autobahn-test-{}-{nanos:08x}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let mk = |n: &str| {
         let p = root.join(n);
@@ -148,9 +168,17 @@ extern "C" fn init() {
         std::env::set_var("XDG_STATE_HOME", &state);
         std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
     }
-    let real_common_dir = option_env!("CARGO_MANIFEST_DIR").and_then(|d| {
+    // SAFETY: `PR_SET_CHILD_SUBREAPER` takes one integer argument.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        prctl(PR_SET_CHILD_SUBREAPER, 1_u64);
+    }
+    let repo = std::env::var_os("HYGIENE_REPO")
+        .map(PathBuf::from)
+        .or_else(|| option_env!("CARGO_MANIFEST_DIR").map(PathBuf::from));
+    let real_common_dir = repo.and_then(|d| {
         let out = git_command(
-            Path::new(d),
+            &d,
             &["rev-parse", "--path-format=absolute", "--git-common-dir"],
         )
         .stderr(Stdio::null())
@@ -227,6 +255,83 @@ fn real_worktrees(sb: &Sandbox) -> Vec<PathBuf> {
         .collect()
 }
 
+/// True if `text` contains `path` as a whole path: the next character is not
+/// part of a file name, so `/tmp/autobahn-test-12-ab` does not match
+/// `/tmp/autobahn-test-12-abc/x`.
+fn mentions(text: &str, path: &str) -> bool {
+    let mut from = 0;
+    while let Some(i) = text[from..].find(path) {
+        let end = from + i + path.len();
+        match text[end..].chars().next() {
+            Some(c) if c.is_alphanumeric() || c == '-' || c == '_' || c == '.' => {}
+            _ => return true,
+        }
+        from = end;
+    }
+    false
+}
+
+fn names_sandbox(text: &str, sb: &Sandbox) -> bool {
+    mentions(text, &sb.root.display().to_string())
+        || mentions(text, &sb.canonical.display().to_string())
+}
+
+/// One `ps` row.
+struct Row {
+    pid: i32,
+    ppid: i32,
+    stat: String,
+    cmd: String,
+}
+
+fn parse_ps(text: &str) -> Vec<Row> {
+    let mut rows = Vec::new();
+    for l in text.lines() {
+        let mut it = l.split_whitespace();
+        let (Some(p), Some(pp), Some(stat)) = (it.next(), it.next(), it.next()) else {
+            continue;
+        };
+        let (Ok(pid), Ok(ppid)) = (p.parse::<i32>(), pp.parse::<i32>()) else {
+            continue;
+        };
+        rows.push(Row {
+            pid,
+            ppid,
+            stat: stat.to_string(),
+            cmd: it.collect::<Vec<_>>().join(" "),
+        });
+    }
+    rows
+}
+
+/// Rows that are `me`'s descendants or name the sandbox (or are descendants
+/// of such a process), excluding `me`, `ps_pid` and zombies (which are
+/// already dead and only need their parent to reap them).
+fn leaked(rows: &[Row], me: i32, ps_pid: i32, names: impl Fn(&str) -> bool) -> Vec<(i32, String)> {
+    let mut family: BTreeSet<i32> = BTreeSet::from([me]);
+    for r in rows {
+        if r.pid != ps_pid && names(&r.cmd) {
+            family.insert(r.pid);
+        }
+    }
+    loop {
+        let before = family.len();
+        for r in rows {
+            if family.contains(&r.ppid) {
+                family.insert(r.pid);
+            }
+        }
+        if family.len() == before {
+            break;
+        }
+    }
+    rows.iter()
+        .filter(|r| r.pid != me && r.pid != ps_pid && !r.stat.starts_with('Z'))
+        .filter(|r| family.contains(&r.pid))
+        .map(|r| (r.pid, r.cmd.clone()))
+        .collect()
+}
+
 /// Config lines of the real repository that name the sandbox.
 fn real_config_lines(sb: &Sandbox) -> Vec<String> {
     let Some(common) = &sb.real_common_dir else {
@@ -235,12 +340,8 @@ fn real_config_lines(sb: &Sandbox) -> Vec<String> {
     let Ok(text) = std::fs::read_to_string(common.join("config")) else {
         return vec![];
     };
-    let (a, b) = (
-        sb.root.display().to_string(),
-        sb.canonical.display().to_string(),
-    );
     text.lines()
-        .filter(|l| l.contains(&a) || l.contains(&b))
+        .filter(|l| names_sandbox(l, sb))
         .map(|l| l.trim().to_string())
         .collect()
 }
@@ -249,7 +350,7 @@ fn real_config_lines(sb: &Sandbox) -> Vec<String> {
 fn live_children(sb: &Sandbox) -> Vec<(i32, String)> {
     let me = std::process::id() as i32;
     let Ok(ps) = Command::new("ps")
-        .args(["-A", "-ww", "-o", "pid=,ppid=,command="])
+        .args(["-A", "-ww", "-o", "pid=,ppid=,stat=,command="])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -261,45 +362,15 @@ fn live_children(sb: &Sandbox) -> Vec<(i32, String)> {
     let Ok(out) = ps.wait_with_output() else {
         return vec![];
     };
-    let mut rows = Vec::new();
-    for l in String::from_utf8_lossy(&out.stdout).lines() {
-        let mut it = l.split_whitespace();
-        let (Some(p), Some(pp)) = (it.next(), it.next()) else {
-            continue;
-        };
-        let (Ok(p), Ok(pp)) = (p.parse::<i32>(), pp.parse::<i32>()) else {
-            continue;
-        };
-        let cmd = it.collect::<Vec<_>>().join(" ");
-        rows.push((p, pp, cmd));
-    }
-    let (a, b) = (
-        sb.root.display().to_string(),
-        sb.canonical.display().to_string(),
-    );
-    // This process, any process that names the sandbox, and everything
-    // started by either.
-    let mut family: BTreeSet<i32> = BTreeSet::from([me]);
-    for (p, _, cmd) in &rows {
-        if *p != ps_pid && (cmd.contains(&a) || cmd.contains(&b)) {
-            family.insert(*p);
-        }
-    }
-    loop {
-        let before = family.len();
-        for (p, pp, _) in &rows {
-            if family.contains(pp) {
-                family.insert(*p);
-            }
-        }
-        if family.len() == before {
-            break;
-        }
-    }
-    rows.into_iter()
-        .filter(|(p, _, _)| *p != me && *p != ps_pid && family.contains(p))
-        .map(|(p, _, cmd)| (p, cmd))
-        .collect()
+    let rows = parse_ps(&String::from_utf8_lossy(&out.stdout));
+    leaked(&rows, me, ps_pid, |cmd| names_sandbox(cmd, sb))
+}
+
+/// Selection logic of the process scan, for the tests of this module: the
+/// `(pid, command)` of each leaked process in `ps_text` (columns
+/// `pid ppid stat command`) for a sandbox at `root`.
+pub fn leaked_in(ps_text: &str, me: i32, root: &str) -> Vec<(i32, String)> {
+    leaked(&parse_ps(ps_text), me, -1, |cmd| mentions(cmd, root))
 }
 
 extern "C" fn check() {
@@ -347,9 +418,6 @@ extern "C" fn check() {
             )
             .stderr(Stdio::null())
             .status();
-        }
-        if !worktrees.is_empty() {
-            let _ = git_command(common, &["worktree", "prune"]).status();
         }
     }
     let _ = std::fs::remove_dir_all(&sb.root);

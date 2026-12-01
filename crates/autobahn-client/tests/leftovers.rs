@@ -29,17 +29,29 @@ fn leak_probe() {
             std::fs::write(d.join("autobahn-probe"), "x").unwrap();
         }
         "worktree" => {
-            // A worktree of the real repository, inside the temp dir.
-            let manifest = env!("CARGO_MANIFEST_DIR");
+            // A worktree of the repository named by HYGIENE_REPO (a scratch
+            // repository made by the outer test), inside the temp dir.
+            let repo = std::env::var("HYGIENE_REPO").unwrap();
             let wt = tmp.join("probe-worktree");
-            hygiene::git_command(
-                std::path::Path::new(manifest),
+            let st = hygiene::git_command(
+                std::path::Path::new(&repo),
                 &["worktree", "add", "--detach", wt.to_str().unwrap(), "HEAD"],
             )
-            .output()
+            .status()
             .unwrap();
+            assert!(st.success(), "git worktree add failed");
             // Remove the checkout but leave the registration behind.
             std::fs::remove_dir_all(&wt).unwrap();
+        }
+        #[cfg(target_os = "linux")]
+        "detached" => {
+            // Detached with nothing of the sandbox in its arguments; found
+            // only because orphans are re-parented to this process.
+            Command::new("sh")
+                .arg("-c")
+                .arg("nohup sleep 62 >/dev/null 2>&1 &")
+                .status()
+                .unwrap();
         }
         "child" => {
             // Detached from this process's children by a double fork, with
@@ -57,9 +69,28 @@ fn leak_probe() {
 }
 
 fn probe(kind: &str) -> (bool, String) {
+    // The worktree probe needs a repository that is not the developer's.
+    let repo = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let st = hygiene::git_command(repo.path(), args).output().unwrap();
+        assert!(st.status.success(), "git {args:?} failed");
+    };
+    git(&["init", "-q"]);
+    git(&[
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.com",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "init",
+    ]);
     let out = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "leak_probe", "--test-threads=1"])
         .env("HYGIENE_PROBE", kind)
+        .env("HYGIENE_REPO", repo.path())
         .output()
         .unwrap();
     (
@@ -89,6 +120,8 @@ fn each_kind_of_leak_fails_the_run() {
         ("state", "test wrote to XDG_STATE_HOME"),
         ("worktree", "registered in the real repository"),
         ("child", "still running"),
+        #[cfg(target_os = "linux")]
+        ("detached", "still running"),
     ] {
         let (ok, stderr) = probe(kind);
         assert!(!ok, "{kind}: the run passed\n{stderr}");
@@ -97,4 +130,21 @@ fn each_kind_of_leak_fails_the_run() {
             "{kind}: no {expect:?} in\n{stderr}"
         );
     }
+}
+
+#[test]
+fn a_sibling_sandbox_is_not_a_leak() {
+    let ps = "\
+ 100 1 S sh -c sleep 60 /tmp/autobahn-test-12-ab/tmp/x
+ 101 1 S sh -c sleep 60 /tmp/autobahn-test-12-abc/tmp/x
+ 102 1 S sh -c sleep 60 /tmp/autobahn-test-123-ab/tmp/x
+ 103 100 S sleep 60
+ 104 101 S sleep 60
+ 105 1 Z (sh)
+ 106 12 Z (sh)
+ 107 12 S sleep 5
+";
+    let found = hygiene::leaked_in(ps, 12, "/tmp/autobahn-test-12-ab");
+    let pids: Vec<i32> = found.iter().map(|(p, _)| *p).collect();
+    assert_eq!(pids, [100, 103, 107], "{found:?}");
 }
