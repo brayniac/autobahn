@@ -2,7 +2,7 @@
 
 Status: design (AB-43). Nothing here is implemented. It builds on AB-42
 (`prompt_template` and `prompt_template_version` on attempts and reviews,
-merged). References of the form `path:line` are to origin/main at 24595c4. Bare
+merged). References of the form `path:line` are to origin/main at 3920717. Bare
 names: `dispatch.rs`, `mcp.rs`, `config.rs` and `main.rs` are in
 `crates/autobahn-client/src`; `tasks.rs`, `training.rs` and `handoffs.rs` are in
 `crates/autobahn-server/src/service`; `dataset.rs` and `metrics.rs` are in
@@ -47,10 +47,13 @@ Inputs:
   no network tools (no gh, web fetch or git remotes; the model API is the only
   network use), and a prompt with task references and titles removed and a
   neutral description of the change. The handoff is kept with its task and
-  branch references removed, so its claims can be checked. Otherwise a reviewer could look the defect
+  branch references removed, so its claims can be checked; for a re-inserted
+  real defect its description of that fix and of the removed test are also
+  removed, and the per-copy note records the edit. Otherwise a reviewer could look the defect
   up in the tracker or on public GitHub. Canaries (task 6) run the same way.
-- Prompts: the round 1 prompts of two methods and the exchange prompt come from
-  task 1 (see "Reviewer prompts").
+- Prompts: the adversarial round 1 prompt and the exchange prompt come from task
+  1 (see "Reviewer prompts"); production Opus and Sonnet panels run the same
+  adversarial prompt, so the result covers the default panel.
 - Reviewers: Claude Opus and Claude Sonnet, both with the adversarial method
   prompt, so the single arms compare models, not methods. The checklist method
   is for same-model panels and is not measured here.
@@ -316,7 +319,7 @@ All run in the client with the panel's actor and token.
 - accept: `complete_task` (state `done`).
 - reject: record a handoff with the corrected handoff text, the confirmed
   findings in full (scenario and evidence), and the attempt's code reference
-  (`repo`, `branch`, `commit_sha`), so the redispatched worker starts from the
+  (`CodeRef`: `repo`, `branch`, `commit`), so the redispatched worker starts from the
   rejected commit and its push fast-forwards the task branch; without a code
   reference dispatch starts from the default branch (`dispatch.rs:497-511`) and
   the push to `task/<id>` is refused. The handoff goes to every project, like any handoff
@@ -341,8 +344,10 @@ All run in the client with the panel's actor and token.
   configured worker by an integer `rank` on `WorkerConfig` (`config.rs:102`) in the
   client's config (the lowest rank above the current one among headless-allowed
   workers; none: escalate). Third: escalate. Before acting the client records
-  `panels.redispatch` (`reject_count`, `decision`, `worker`, `done`, `next_panel`)
-  and sets `done`
+  `panels.redispatch` (`reject_count`, `decision`, `worker`, `done`,
+  `dispatched_at`, `next_panel`) in the same update as the reject result, so a
+  crash cannot leave a reject with no record; creating the next panel and setting
+  `next_panel` are one server operation. It sets `done`
   after `dispatch` returns a job id. A runner resuming a panel whose `redispatch` is
   recorded and not `done`, with the task still `ready` and no newer job, follows
   the recorded worker, and escalates if that worker is not in its local config.
@@ -411,7 +416,8 @@ task stays in `review` and the next runner resumes the panel.
 
 A reviewer job reuses dispatch's process handling: process group and environment
 clearing (`dispatch.rs:627-643`), the allowlist (`BASE_ENV`, `dispatch.rs:40-55`;
-`worker_env`, `dispatch.rs:290`), timeout, billing and token resolution, from an
+`worker_env`, `dispatch.rs:290`) with `HOME` replaced by a reviewer profile that
+has no autobahn MCP registration and can still bill, timeout, billing and token resolution, from an
 entry shaped like `WorkerConfig` (`config.rs:102`). It differs from a worker job:
 no `claim_task` (the panel holds the lease), branch, push, handoff file or upload;
 jobs are keyed by (panel, slot), since dispatch allows one job per task
@@ -432,7 +438,7 @@ the review records the general prompt in `prompt_template` and
 `AUTOBAHN_WORKER` makes the client refuse `pickup`, `checkpoint` and `dispatch`
 (`mcp.rs:169,203,254`); reviewer jobs get it and it also refuses `review_panel`.
 The client cannot stop an agent calling the server with its own profile's token
-(`docs/design.md:467-469`), and today any actor can force `release_task`
+(`docs/design.md:472-474`), and today any actor can force `release_task`
 (`tasks.rs:438-439`) and force `update_task` over a lease, including to `done`
 (`tasks.rs:213-220`). Server rules for a task with a `running` panel:
 
@@ -479,10 +485,10 @@ out of reviewer environments.
 
 Each is a committed file under `prompts/review/`, and its version is the sha256 of
 the file as committed (not the dispatch-prompt sentinel rule, which is for
-`render_prompt`). Task 1 writes the round 1 prompts of two methods (adversarial
-"break this change"; checklist of the handoff's claims and failure modes) and the
-exchange prompt, because the experiment needs them; task 4 adds the third-method
-tiebreak prompt. The second method's prompt is written by a different model than
+`render_prompt`). Task 1 writes the adversarial "break this change" round 1
+prompt and the exchange prompt, because the experiment needs them; task 4 adds
+the checklist prompt (the handoff's claims and the failure modes of the change's
+language and files) for same-model panels and the third-method tiebreak prompt. The second method's prompt is written by a different model than
 the first, and each file records `method` and `written_by`.
 
 ## Change tags and prompts
@@ -634,8 +640,8 @@ the flip report.
 
 All depend on AB-42 (merged).
 
-1. **Experiment** (arms, bars, budget above), including the round 1 prompts of two
-   methods, the exchange prompt and the isolation harness. Depends on: none.
+1. **Experiment** (arms, bars, budget above), including the adversarial round 1
+   prompt, the exchange prompt and the isolation harness. Depends on: none.
 2. **Schema, types, export.** Migration 0007 (detail below), types, `record_panel`,
    `record_panel_review`, `list_panels`, guard rules, human-actor relaxation, label
    resolution, `--min-agreement`, metrics, summary and privacy rules; old reviews
