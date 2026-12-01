@@ -12,8 +12,8 @@ Today one reviewer, usually the dispatching interactive session, follows the
 `delegate` skill and records one `review_attempt` (`training.rs:521`), and the
 export labels an attempt by its newest review (`dataset.rs:132`). One review has no
 error estimate, cannot be compared with another model on the same change, and its
-misses are not measured. The panel produces a verdict, findings backed by a second
-reviewer or by reproduction, and data on which (model, prompt) pairs review well
+misses are not measured. The panel produces a verdict, findings confirmed by a second
+reviewer, by exchange evidence or by a tiebreaker ruling, and data on which (model, prompt) pairs review well
 on which kinds of change.
 
 ## Success criterion and non-goals
@@ -34,11 +34,22 @@ Inputs:
   review and finding and how it was re-inserted (file, hunk). It is topped up with
   defects written by Claude Opus from a fixed class list (missing check,
   off-by-one, wrong error path, race, doc/code mismatch), each a bug a test could
-  catch. The result records the count of each origin.
+  catch. When a real defect is re-inserted, the regression test the accepted
+  version added for it is removed and the per-copy note says so, because a real
+  defect arrives without a test that catches it. The result records the count of
+  each origin.
 - Isolation: each original and copy is reviewed in a fresh single-commit
-  repository holding the change's tree, with no remote and no history containing
-  the original, so a reviewer cannot diff against the clean version. Canaries
-  (task 6) run the same way.
+  repository holding the changed tree, with no remote and no history containing
+  the original, so a reviewer cannot diff against the clean version. The
+  experiment gives each reviewer the base-to-change diff as a file named in the
+  prompt, since the repository has no base. Reviewers run with no tracker access
+  (no token, no MCP registration: an empty HOME or a profile without autobahn),
+  no network tools (no gh, web fetch or git remotes; the model API is the only
+  network use), and a prompt with task references, titles and handoffs removed and
+  a neutral description of the change. Otherwise a reviewer could look the defect
+  up in the tracker or on public GitHub. Canaries (task 6) run the same way.
+- Prompts: the round 1 prompts of two methods and the exchange prompt come from
+  task 1 (see "Reviewer prompts").
 - Reviewers: Claude Opus and Claude Sonnet.
 
 Arms. Each reviewer reviews every original and copy three times (runs 1 to 3):
@@ -51,22 +62,29 @@ Arms. Each reviewer reviews every original and copy three times (runs 1 to 3):
 
 Scale: about 70 changes x 2 reviewers x 3 runs, about 420 round 1 reviews, plus up
 to 420 exchange reviews. The experiment matches by exact range only (the version 1
-rule in "Agreement"), so most copies reach round 2; bar d therefore depends on
-which single reviewer is best, since a cheaper one makes the 3x limit harder.
+rule in "Agreement"), so most copies reach round 2. Bar d depends on
+which single reviewer is best: a cheaper one makes the 3x limit harder.
 
 Measures, per run:
 
 - Caught: a copy is caught when the arm's final result has a finding in the
   planted file whose line range, in the new file's numbering at the copy's
-  `commit_sha`, overlaps the planted range. For the panel it must be confirmed; for
-  a single reviewer or the control any finding counts.
+  `commit_sha`, overlaps the planted range. A defect made by deleting lines is
+  located at the line before and the line after the deletion in the new file; a
+  finding overlapping either counts. For the panel the finding must be confirmed;
+  for a single reviewer or the control any finding counts. A copy whose panel is
+  still disputed after the exchange (no tiebreaker) is not caught, and neither is
+  a copy whose review in the single or control arm is invalid or failed.
 - False rejects: originals on which the arm's verdict is reject, plus originals
   on which the panel has no verdict (still disagreeing after the exchange, no
-  tiebreaker). Unresolved originals count as false rejects in every arm.
+  tiebreaker) or the review is invalid or failed. Unresolved originals count as
+  false rejects in every arm.
 - Cost: input, output, cache read and cache write tokens per arm in USD at list
   price on the run date (cache at its own rates; prices recorded). Panel cost is
   both round 1 runs plus the exchange runs.
-- Also reported: wall time, flips and the evidence each cited.
+- Also reported: wall time, flips and the evidence each cited. "Cites evidence"
+  is mechanical: a non-empty evidence field containing a `path:line` that exists in
+  the change's tree, or a command plus its output. Nothing else counts.
 
 Noise, per measure (caught, false rejects, cost): the largest spread (highest
 minus lowest of the 3 runs) over all arms, with a floor of 1 for the two counts.
@@ -106,8 +124,8 @@ model is the cheap model that matches findings and classifies changes.
 
 A reviewer can change its vote because of the other's confidence rather than its
 evidence. The rule, in the experiment and later: a stance or verdict change
-confirms a finding only when it cites evidence (a file and line, or a command and
-its output). A flip or `agree` without evidence is a `panel_changes` row and
+confirms a finding only when it cites evidence (the mechanical test in "Success
+criterion"). A flip or `agree` without evidence is a `panel_changes` row and
 confirms nothing. A flip's `toward_final` is set later from the first available
 truth (a human review, the tiebreaker, a later miss, or a clean maturity window):
 toward it is right, away from it wrong. The report (task 11) shows, per (model,
@@ -139,10 +157,11 @@ selection logic.
 
 With one strong model the panel runs it twice with prompts of materially
 different method: an adversarial "break this change" prompt and a checklist of
-the handoff's claims and the change class's failure modes. Reordering instructions
+the handoff's claims and the failure modes of the change's language and files. Reordering instructions
 does not count. The second prompt is written by a different model than the first;
 each template records `method` and `written_by`, and the client refuses a
-same-model panel whose templates share either. The panel records `same_model=true`
+same-model panel whose templates share either. The prompts are in "Reviewer
+prompts". The panel records `same_model=true`
 and its agreement rates are reported separately.
 
 Each review is structured; the client re-asks once if it is malformed:
@@ -242,11 +261,14 @@ It is never the same (model, prompt) as a member of the panel it decides.
 Choice, in order:
 
 1. a strong model that is not a member's model, from another provider than the
-   members' where one is configured; Claude Opus until there is accuracy data,
-   then rotated among eligible strong models by measured accuracy;
-2. if the only strong model is a member's, that model with a third prompt of a
-   method neither member used. The panel records `tiebreak_same_model=true`; those
-   decisions are reported separately, scored like any other, and always audited;
+   members' where one is configured; where several are eligible, rotated by
+   measured accuracy (Claude Opus is the default when it is not a member);
+2. if every strong model is a member's, such as the default Opus and Sonnet pair
+   (only Opus is strong), Opus with the third-method prompt. The panel records
+   `tiebreak_same_model=true`; those decisions are reported separately, scored like
+   any other, and always audited, meaning counted in the reviewer report against
+   human and miss outcomes (no second tiebreaker run). This is the version 1
+   default;
 3. with no third-method prompt, the panel goes to `needs_human`.
 
 ### 6. Result
@@ -271,7 +293,7 @@ an `agreed` or `tiebroken` panel is a result, and at most one exists per attempt
 
 Every member review keeps all its claim checks in `reviews.claims`, as today:
 `is_good` needs the handoff's claims checked (`dataset.rs:153-160`) and
-`claims.jsonl` writes one row per check (`dataset.rs:787-800`). An unsupported
+`claims.jsonl` writes one row per check (`dataset.rs:784-800`). An unsupported
 check is also a `claim` finding, so it can be disputed. One raised by a reviewer
 forces the exchange and the other answers with a stance and evidence. The attempt
 stays out of `sft.jsonl` (today's rule: no unsupported claim) unless the other
@@ -294,7 +316,11 @@ All run in the client with the panel's actor and token.
   exports. Release the lease to state `ready` (`claim_task` moves only `backlog`
   and `ready` tasks to `in_progress`, `tasks.rs:332`), then redispatch; the
   dispatch prompt includes the latest handoff (`dispatch.rs:560`). The redispatch
-  uses a tracker client built from the panel token, not the session's.
+  releases the lease first and `dispatch` proceeds as today: it builds its tracker
+  from the worker's token and claims as the worker (`dispatch.rs:308-309`,
+  `343-347`).
+- The panel that redispatches also waits on that job and panels its attempt, until
+  accept or escalation. The runner owns the chain, not the session.
 - Redispatch rule. `reject_count` is the number of result-`reject` panels on the
   task's attempts. First reject: the same worker. Second: the next stronger
   configured worker by an integer `rank` on `WorkerConfig` (`config.rs:102`) in the
@@ -332,7 +358,7 @@ after `failed`, `needs_human` or `superseded` is a new row.
 The attempt id exists only after the upload succeeds. A job stays `running` until
 the upload succeeds or its tries end (`dispatch.rs:978`); a failed upload leaves
 `attempt.pending.json` (`dispatch.rs:58`), retried at the next client start
-(`dispatch.rs:1021`, `main.rs:90-96`). Jobs are in memory (`dispatch.rs:208`), so
+(`dispatch.rs:1021`, `main.rs:88-94`). Jobs are in memory (`dispatch.rs:208`), so
 after a restart the session finds the attempt with `list_attempts`
 (`training.rs:501`): the newest with no panel and no review. Within one session,
 `wait_job` reporting an `attempt` id is the trigger; with none, `review_panel`
@@ -341,6 +367,9 @@ with no lease (`dispatch.rs:1337`).
 
 ### One runner and resume
 
+Panels store the repository identity (the task's repo remote URL, as dispatch
+records on attempts and handoffs). A runner runs or takes over only panels whose
+repository it has locally, matched by remote URL, and leaves the others.
 `panels.runner` (a random token) and `panels.heartbeat_at` are set by
 `record_panel`; the runner writes a heartbeat every minute. A client takes over a
 `running` panel with one conditional update that succeeds when `runner` is null or
@@ -382,16 +411,15 @@ review records the general prompt in `prompt_template` and
 ### Reviewer guard
 
 `AUTOBAHN_WORKER` makes the client refuse `pickup`, `checkpoint` and `dispatch`
-(`mcp.rs:169,203,254`); reviewer jobs get it and the guard also refuses
-`review_panel`. The client cannot stop an agent calling the server with its own
-profile's token (`docs/design.md:467-469`; `HOME` is in the allowlist,
-`dispatch.rs:42`), and today any actor can force `release_task`
+(`mcp.rs:169,203,254`); reviewer jobs get it and it also refuses `review_panel`.
+The client cannot stop an agent calling the server with its own profile's token
+(`docs/design.md:467-469`), and today any actor can force `release_task`
 (`tasks.rs:424-425`) and force `update_task` over a lease, including to `done`
 (`tasks.rs:213-220`). Server rules for a task with a `running` panel:
 
 - `release_task` and `update_task` with `force=true` are refused for every actor
   except the panel's actor and a human actor (`actors.kind`, `0001_init.sql:14`),
-  checked where the force flags are read (`tasks.rs:215`, `tasks.rs:425`).
+  checked where the flags are read (`tasks.rs:215`, `tasks.rs:425`).
 - `review_attempt` on a panel's attempt is refused for non-human actors while the
   panel is `running`. Members post only through `record_panel_review`, which
   accepts a review from the actor registered for that slot; `record_panel` accepts
@@ -400,10 +428,9 @@ profile's token (`docs/design.md:467-469`; `HOME` is in the allowlist,
   claimant with no successor (`handoffs.rs:253-262`); the panel actor is the
   successor.
 
-Rule: reviewer profiles hold agent tokens (`docs/design.md:24`). A human-kind token
-is exempt from the rules above and its reviews count as human, so the client
-refuses to start a reviewer job whose token belongs to a human actor. The panel
-actor's token stays out of reviewer environments.
+A human-kind token is exempt and its reviews count as human, so the client refuses
+to start a reviewer job whose token belongs to a human actor. The panel token stays
+out of reviewer environments.
 
 ### Failure handling
 
@@ -429,6 +456,16 @@ actor's token stays out of reviewer environments.
   database with an applied migration the binary lacks (`service/mod.rs:79-82`).
   Panel rows written since are lost.
 
+## Reviewer prompts
+
+Each is a committed file under `prompts/review/`, and its version is the sha256 of
+the file as committed (not the dispatch-prompt sentinel rule, which is for
+`render_prompt`). Task 1 writes the round 1 prompts of two methods (adversarial
+"break this change"; checklist of the handoff's claims and failure modes) and the
+exchange prompt, because the experiment needs them; task 4 adds the third-method
+tiebreak prompt. The second method's prompt is written by a different model than
+the first, and each file records `method` and `written_by`.
+
 ## Change tags and prompts
 
 Each attempt is tagged when its panel starts and can be re-tagged. Languages come
@@ -451,31 +488,28 @@ separately (task 12).
 ## Outcomes recorded from day one
 
 Per finding, as append-only `finding_outcomes`: `reproduced` / `not_reproduced`
-with a source (`self`, the weakest; `peer`, the other reviewer or the tiebreaker;
-`client`, a later re-run of `repro.command`); `confirmed` with basis
-`independent` or `exchange`; `upheld` / `refuted` by the tiebreaker;
-`human_upheld` / `human_refuted`. Misses (a defect in code the panel passed) need
-a link from a later event to the attempt:
+with a source (`self`, the weakest; `peer`; `client`, a later re-run of
+`repro.command`); `confirmed` with basis `independent` or `exchange`; `upheld` /
+`refuted` by the tiebreaker; `human_upheld` / `human_refuted`. Misses (a defect in
+code the panel passed) need a link from a later event to the attempt:
 
-- `attempts.landed_sha` and `landed_at` hold the commit on the default branch that
-  contains the change (the squash commit for a squash merge). The columns are in
-  migration 0007 (task 2); the client records them when the task completes or when
-  it sees the branch merged (task 4).
-- A `miss` is written only for a revert whose message `This reverts commit X` names
-  a commit in the attempt, or a fix task whose handoff or description names the
+- `attempts.landed_sha` and `landed_at` (migration 0007) hold the default-branch
+  commit containing the change (the squash commit for a squash merge); the client
+  records them when the task completes or the branch is seen merged (task 4).
+- A `miss` is written only for a revert whose `This reverts commit X` names a
+  commit in the attempt, or a fix task whose handoff or description names the
   earlier task or attempt. Blame-only overlaps are not recorded. A post-merge CI
-  failure at `landed_sha` is a `ci_failure` and counts as a miss only together with
-  one of those two.
+  failure at `landed_sha` is a `ci_failure` and counts as a miss only with one of
+  those two.
 - Credit is derived: every member whose final verdict was `accept` missed it; on a
   rejected attempt, the members that did not report a finding at the lines the fix
   touches.
-- An accepted attempt is clean after a maturity window (config `maturity_days`,
-  recorded on each label) with no miss, 30 days after `landed_sha` at first and
-  later set from the observed time to a fix or revert. Until then the outcome is
-  pending.
+- An accepted attempt is clean after `maturity_days` (config, recorded on each
+  label) with no miss: 30 days after `landed_sha` at first, later set from the
+  observed time to a fix or revert. Until then the outcome is pending.
 
-The miss rate is a lower bound: a defect nobody finds produces no event, and a fix
-is linkable only if the project runs its fixes through autobahn.
+The miss rate is a lower bound: an unfound defect produces no event, and a fix is
+linkable only if the project runs its fixes through autobahn.
 
 ## Selection
 
@@ -493,22 +527,21 @@ The project's effective training setting decides what is stored; until the
 per-project setting exists (AB-49) it is the customer's (`training_opt_in`,
 `training.rs:360`).
 
-Stored for every customer: finding `summary`, claim text, `supported`, severity,
-class, file and line range, stance and proposed severity, outcomes, tags,
-selections and member rows. None carries code. The server refuses a `summary` that
-contains a backtick or a newline or exceeds 300 characters; the reviewer prompt
-says to describe the defect without quoting code and the client strips backticks.
+Stored for every customer, none carrying code: finding `summary`, claim text,
+`supported`, severity, class, file and line range, stance and proposed severity,
+outcomes, tags, selections and member rows. The server refuses a `summary` with a
+backtick or newline or over 300 characters; the prompt says not to quote code and
+the client strips backticks.
 
 Stored only when the setting is in: `evidence`, `scenario`, `repro.output`, claim
 `evidence`, stance `evidence` and `corrected_handoff`. When it is out each is
-dropped and `reviews.content_notes` (new; `reviews` has none today,
-`0003_training.sql`) records the field names. No attempt is made to detect code in
-free text. The redispatch handoff is outside this rule: it carries the full
-findings and is stored like any handoff.
+dropped and `reviews.content_notes` (new, `0003_training.sql` has none) records the
+field names. Code in free text is not detected. The redispatch handoff is outside
+this rule and is stored like any handoff.
 
 This tightens today's handling: claim `evidence` and `corrected_handoff` are
 stored for every customer now (`training.rs:622-623`). Existing rows keep their
-text, and the export reads opted-in customers only (`training.rs:713`). Experiment
+text and the export reads opted-in customers only (`training.rs:713`). Experiment
 inputs and canaries come only from projects where the setting is in.
 
 ## Human review
@@ -582,7 +615,8 @@ the flip report.
 
 All depend on AB-42 (merged).
 
-1. **Experiment** (arms, bars, budget above). Depends on: none.
+1. **Experiment** (arms, bars, budget above), including the round 1 prompts of two
+   methods, the exchange prompt and the isolation harness. Depends on: none.
 2. **Schema, types, export.** Migration 0007 (detail below), types, `record_panel`,
    `record_panel_review`, `list_panels`, guard rules, human-actor relaxation, label
    resolution, `--min-agreement`, metrics, summary and privacy rules; old reviews
@@ -593,7 +627,8 @@ All depend on AB-42 (merged).
 4. **Client orchestrator.** `[reviewers.*]` (with `strong`), `[panel]`, `rank`,
    reviewer jobs and guard, rounds 1 to 3, failures, runner and resume, lease
    timer, `review_panel`, uniform selection, language tags, post-verdict actions,
-   `landed_sha` recording, `delegate` skill change. Depends on: 2, 3; AB-44 before
+   `landed_sha` recording, the third-method tiebreak prompt, repository identity
+   on panels, the redispatch chain, `delegate` skill change. Depends on: 2, 3; AB-44 before
    or alongside.
 5. **Per-project training setting** (AB-49, filed). Depends on: none.
 6. **Canaries** in fresh single-commit repositories, opted-in projects only.
@@ -641,15 +676,13 @@ each finding an identity; `reviews.claims` keeps every check.
   `kind`, `tag`, `weight`) and `selections` (`attempt_id`, `role`, `policy`,
   `cell`, `candidates` JSON, `seed`).
 
-Metrics keep the project exclusion (`NOT_EXCLUDED`, `metrics.rs:19`):
-`autobahn_reviews_total` counts every `reviews` row (`metrics.rs:73-95`) and gains
-`WHERE r.panel_id IS NULL`. `autobahn_claims_checked_total` and
-`autobahn_claims_unsupported_total` (`metrics.rs:97-131`) sum `json_each(r.claims)`
-over every review and gain `AND (r.panel_id IS NULL OR r.id IN (SELECT
-claims_review_id FROM panels WHERE status IN ('agreed','tiebroken')))`, so a panel
-adds its claims member's final review once. New: `autobahn_panels_total` (by status
-and agreement path) and `autobahn_panel_changes_total` (flips with and without
-cited evidence).
+Metrics keep the project exclusion (`NOT_EXCLUDED`, `metrics.rs:19`).
+`autobahn_reviews_total` (`metrics.rs:73-95`) gains `WHERE r.panel_id IS NULL`. The
+claims counters (`metrics.rs:97-131`) gain `AND (r.panel_id IS NULL OR r.id IN
+(SELECT claims_review_id FROM panels WHERE status IN ('agreed','tiebroken')))`, so a
+panel adds its claims member's final review once. New: `autobahn_panels_total` (by
+status and agreement path) and `autobahn_panel_changes_total` (flips with and
+without cited evidence).
 
 ## Open questions for the owner
 
