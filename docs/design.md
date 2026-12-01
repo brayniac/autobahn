@@ -604,9 +604,9 @@ The content:
   empty author, say) changes the version only if a sentinel reaches it,
   so whoever adds such a branch must add a sentinel. The version is not
   `prompt_sha256`, which hashes the rendered prompt and differs between
-  tasks. The two fields are kept for every customer, opted in or not, and are NULL on attempts recorded
-  before they existed. They are what lets workers be compared by
-  (model, prompt template version).
+  tasks. The two fields are kept for every customer, opted in or not,
+  and are NULL on attempts recorded before they existed. They are what
+  lets workers be compared by (model, prompt template version).
 - The agent's own session record, read from regular files in
   `{trajectory_dir}`, with its format from the worker's
   `trajectory_format`. pi writes one there with `--session-dir
@@ -800,9 +800,9 @@ for the reviewer's own prompt (its brief). When the brief comes from a
 fixed file committed in a git repository, the name is a short name for
 the brief (the skill's name as listed, for example `cs:review`) and the
 version is the sha256 of the file as committed, printed by
-`git cat-file -e HEAD:<path> && git diff --quiet HEAD -- :/<path> && git show HEAD:<path> | shasum -a 256 | cut -d' ' -f1`
-(or `sha256sum` in place of `shasum -a 256`), run inside the repository
-with `<path>` relative to its root. The command prints no hash when the file is
+`(cd "$(git rev-parse --show-toplevel)" && git cat-file -e HEAD:<path> && git diff --quiet HEAD -- <path> && git show HEAD:<path> | shasum -a 256 | cut -d' ' -f1)`
+(or `sha256sum` in place of `shasum -a 256`), run anywhere in the
+repository with `<path>` relative to its root. The command prints no hash when the file is
 missing, uncommitted or modified, and the reviewer then omits both
 fields. Both are optional and stored on the review, and NULL on reviews
 recorded without them. The server checks the format only and cannot
