@@ -213,16 +213,13 @@ pub(crate) async fn insert_handoff(
 /// Whether `actor` made the most recent claim on `task` and nobody holds a
 /// live lease now. This lets a worker whose lease expired (and was possibly
 /// swept) still save its handoff, as long as no one else has claimed the
-/// task since. A `done` or `canceled` task takes no handoff from anyone.
+/// task since.
 async fn last_claimant_without_successor(
     conn: &mut SqliteConnection,
     task: &Task,
     actor: &Actor,
     now: i64,
 ) -> Result<bool> {
-    if matches!(task.state.as_str(), "done" | "canceled") {
-        return Ok(false);
-    }
     if task.lease_actor_id.is_some() && task.lease_expires_at.is_some_and(|e| e > now) {
         return Ok(false);
     }
@@ -248,6 +245,12 @@ impl Service {
         let id = self.resolve_task(actor, reference).await?.id;
         let mut tx = self.write_tx().await?;
         let task = fetch_task(&mut tx, &id).await?;
+        if matches!(task.state.as_str(), "done" | "canceled") {
+            return Err(Error::Conflict(format!(
+                "{} is {}; a closed task takes no handoff. Reopen it with update_task",
+                task.reference, task.state
+            )));
+        }
         let now = self.clock.now();
         let holds = task.lease_actor_id.as_deref() == Some(actor.id.as_str())
             && task.lease_expires_at.is_some_and(|e| e > now);

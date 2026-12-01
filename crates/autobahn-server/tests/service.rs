@@ -1383,10 +1383,13 @@ async fn write_handoff_refused_on_a_closed_task() {
         .complete_task(&w.alice_bot, &r, "done", None, None)
         .await
         .unwrap();
-    assert!(matches!(
-        w.svc.write_handoff(&w.alice_bot, &r, &h).await,
-        Err(Error::Conflict(_))
-    ));
+    match w.svc.write_handoff(&w.alice_bot, &r, &h).await {
+        Err(Error::Conflict(m)) => assert_eq!(
+            m,
+            format!("{r} is done; a closed task takes no handoff. Reopen it with update_task")
+        ),
+        other => panic!("{other:?}"),
+    }
     assert!(
         w.svc
             .list_handoffs(&w.alice, &r, 10)

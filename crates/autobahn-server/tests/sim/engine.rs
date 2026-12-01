@@ -79,12 +79,14 @@ pub enum Ev {
         key: Option<u8>,
         handoff: bool,
     },
-    /// `which` picks one of the task's attempts; `bogus` names none.
+    /// `which` picks one of the task's attempts; `bogus` names none; `other`
+    /// names an attempt of a different task, which must be NotFound.
     Review {
         actor: u8,
         task: u8,
         which: u8,
         bogus: bool,
+        other: bool,
     },
     NewToken {
         actor: u8,
@@ -186,6 +188,7 @@ pub fn generate(seed: u64, len: usize) -> Vec<Ev> {
                 task,
                 which: r.u8(4),
                 bogus: r.coin(8),
+                other: r.coin(5),
             },
             83..=85 => Ev::NewToken { actor },
             86..=88 => Ev::UseToken {
@@ -257,12 +260,18 @@ struct Sim {
     tokens: Vec<Vec<(String, bool)>>,
     tasks: Vec<MTask>,
     keys: HashMap<(usize, u8), (usize, String)>,
-    reviews: usize,
+    /// (id, attempt id, reviewer id) of every review the model accepted.
+    reviews: BTreeSet<(String, String, String)>,
     last_event_at: i64,
     last_event_id: i64,
 }
 
 type Outcome<T> = Result<T, Error>;
+
+/// A harness query failed: report it as a failure with a seed, not a panic.
+fn db(e: sqlx::Error) -> (&'static str, String) {
+    ("internal-error", format!("harness query: {e}"))
+}
 
 fn fail<T>(kind: &'static str, msg: impl Into<String>) -> Result<T, (&'static str, String)> {
     Err((kind, msg.into()))
@@ -327,7 +336,7 @@ impl Sim {
             tokens,
             tasks: Vec::new(),
             keys: HashMap::new(),
-            reviews: 0,
+            reviews: BTreeSet::new(),
             last_event_at: 0,
             last_event_id: 0,
         };
@@ -374,14 +383,15 @@ impl Sim {
         Ok(())
     }
 
-    async fn rows(&self) -> HashMap<String, Row> {
+    async fn rows(&self) -> Result<HashMap<String, Row>, (&'static str, String)> {
         let rows: Vec<TaskRow> = sqlx::query_as(
             "SELECT id, state, lease_actor_id, lease_expires_at, assignee_actor_id FROM tasks",
         )
         .fetch_all(self.svc.pool())
         .await
-        .unwrap();
-        rows.into_iter()
+        .map_err(db)?;
+        Ok(rows
+            .into_iter()
             .map(|(id, state, lease_actor, lease_exp, assignee)| {
                 (
                     id,
@@ -393,7 +403,7 @@ impl Sim {
                     },
                 )
             })
-            .collect()
+            .collect())
     }
 
     /// Apply one event: check the service's answer against the model, update
@@ -444,6 +454,9 @@ impl Sim {
                     .await;
                 expect("log_progress", true, &r)?;
                 let t = &mut self.tasks[ti];
+                // Matches current service behaviour; docs/design.md does not
+                // specify it. A holder whose lease expired but was not swept
+                // gets it extended again.
                 if let Some((h, exp)) = t.lease
                     && h == a
                 {
@@ -456,8 +469,9 @@ impl Sim {
                 let t = &self.tasks[ti];
                 let holds = t.live_lease(now).is_some_and(|(h, _)| h == a);
                 // Documented: the holder of a live lease, or the last
-                // claimant while nobody holds one. A finished task takes no
-                // further handoff.
+                // claimant while nobody holds one. The `!closed` condition
+                // matches current service behaviour; docs/design.md does not
+                // specify it.
                 let late = !t.closed() && t.live_lease(now).is_none() && t.last_claimant == Some(a);
                 let want = holds || late;
                 let r = self
@@ -484,6 +498,9 @@ impl Sim {
                 let (a, ti) = (actor as usize % ACTORS, pick(task));
                 let target = STATES[state as usize % STATES.len()];
                 let t = &self.tasks[ti];
+                // Matches current service behaviour; docs/design.md does not
+                // specify it. `mine` ignores expiry, so the holder of an
+                // expired, unswept lease can release it without force.
                 let mine = t.lease.is_some_and(|(h, _)| h == a);
                 let want = !t.closed() && (mine || force);
                 let h = handoff.then(handoff_body);
@@ -507,14 +524,24 @@ impl Sim {
                         t.assignee = None;
                     }
                     if handoff {
-                        // The handoff's id is not returned; find it.
-                        let id: String = sqlx::query_scalar(
-                            "SELECT id FROM handoffs WHERE task_id = ? ORDER BY rowid DESC LIMIT 1",
+                        // The handoff's id is not returned; take it from the
+                        // task_released event, not from the handoffs table,
+                        // so a release that drops its handoff is caught.
+                        let id: Option<String> = sqlx::query_scalar(
+                            "SELECT json_extract(data, '$.handoff_id') FROM events \
+                             WHERE task_id = ? AND kind = 'task_released' ORDER BY id DESC LIMIT 1",
                         )
                         .bind(&t.id)
-                        .fetch_one(self.svc.pool())
+                        .fetch_optional(self.svc.pool())
                         .await
-                        .unwrap();
+                        .map_err(db)?
+                        .flatten();
+                        let Some(id) = id else {
+                            return fail(
+                                "internal-error",
+                                format!("{}: release with a handoff recorded none", t.reference),
+                            );
+                        };
                         t.handoffs.push((id, a));
                     }
                 }
@@ -680,12 +707,23 @@ impl Sim {
                 task,
                 which,
                 bogus,
+                other,
             } => {
                 let (a, ti) = (actor as usize % ACTORS, pick(task));
                 let t = &self.tasks[ti];
-                let (id, want) = if bogus || t.attempts.is_empty() {
+                // An attempt of another task, if any task has one.
+                let foreign = (1..ntasks)
+                    .map(|d| &self.tasks[(ti + d) % ntasks])
+                    .find(|o| !o.attempts.is_empty())
+                    .map(|o| o.attempts[which as usize % o.attempts.len()].0.clone());
+                // An attempt that is not this task's must be NotFound.
+                let mut not_found = true;
+                let (id, want) = if other && let Some(id) = foreign {
+                    (id, false)
+                } else if bogus || t.attempts.is_empty() {
                     ("no-such-attempt".to_string(), false)
                 } else {
+                    not_found = false;
                     let (id, by) = &t.attempts[which as usize % t.attempts.len()];
                     (id.clone(), *by != a)
                 };
@@ -708,8 +746,12 @@ impl Sim {
                     .review_attempt(&self.actors[a], &t.reference, &id, &review)
                     .await;
                 expect("review_attempt", want, &r)?;
-                if want {
-                    self.reviews += 1;
+                if not_found && !matches!(r, Err(Error::NotFound(_))) {
+                    return fail("review-scope", format!("review of {id}: {r:?}"));
+                }
+                if let Ok(rv) = &r {
+                    self.reviews
+                        .insert((rv.id.clone(), id.clone(), self.actors[a].id.clone()));
                 }
                 "review"
             }
@@ -767,9 +809,11 @@ impl Sim {
         before: &HashMap<String, Row>,
     ) -> Result<(), (&'static str, String)> {
         let now = self.clock.now();
-        let after = self.rows().await;
+        let after = self.rows().await?;
         for t in &self.tasks {
-            let row = &after[&t.id];
+            let Some(row) = after.get(&t.id) else {
+                return fail("internal-error", format!("{} has no task row", t.reference));
+            };
             let r = &t.reference;
             // The lease columns are set together, so at most one lease exists.
             if row.lease_actor.is_some() != row.lease_exp.is_some() {
@@ -797,13 +841,9 @@ impl Sim {
             if *row != want {
                 return fail("model-diverged", format!("{r}: db {row:?}, model {want:?}"));
             }
-            // Unexpired leases: the model's holder is the only one.
-            if let Some(holder) = &row.lease_actor
-                && row.lease_exp.is_some_and(|e| e > now)
-                && t.live_lease(now).map(|(h, _)| &self.actors[h].id) != Some(holder)
-            {
-                return fail("two-leases", format!("{r}: live lease held by {holder}"));
-            }
+            // At most one unexpired lease per task: the lease is one pair of
+            // columns, and exclusivity is checked by the equality above
+            // against the model plus the claim_task accept/reject prediction.
             // State machine.
             if let Some(b) = before.get(&t.id) {
                 let (from, to) = (b.state.as_str(), row.state.as_str());
@@ -828,34 +868,66 @@ impl Sim {
                 }
             }
         }
-        // Handoffs, attempts and reviews: counts match the model, and each
-        // retried upload is stored once.
+        // Handoffs, attempts and reviews: stored content matches the model
+        // (id, task, author), and each retried upload is stored once.
         let pool = self.svc.pool().clone();
+        let triples = |sql: &'static str| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_as::<_, (String, String, String)>(sql)
+                    .fetch_all(&pool)
+                    .await
+                    .map(|v| v.into_iter().collect::<BTreeSet<_>>())
+                    .map_err(db)
+            }
+        };
+        let who = |a: usize| self.actors[a].id.clone();
+        let mut handoffs = BTreeSet::new();
+        let mut attempts = BTreeSet::new();
+        for t in &self.tasks {
+            for (id, a) in &t.handoffs {
+                handoffs.insert((id.clone(), t.id.clone(), who(*a)));
+            }
+            for (id, a) in &t.attempts {
+                attempts.insert((id.clone(), t.id.clone(), who(*a)));
+            }
+        }
+        let stored = triples("SELECT id, task_id, actor_id FROM handoffs").await?;
+        if stored != handoffs {
+            return fail(
+                "handoff-content",
+                format!("stored handoffs {stored:?}, model {handoffs:?}"),
+            );
+        }
+        let stored = triples("SELECT id, task_id, actor_id FROM attempts").await?;
+        if stored != attempts {
+            return fail(
+                "attempt-dup",
+                format!("stored attempts {stored:?}, model {attempts:?}"),
+            );
+        }
+        let stored = triples("SELECT id, attempt_id, actor_id FROM reviews").await?;
+        if stored != self.reviews {
+            return fail(
+                "review-content",
+                format!("stored reviews {stored:?}, model {:?}", self.reviews),
+            );
+        }
         let n = |sql: &'static str| {
             let pool = pool.clone();
             async move {
                 sqlx::query_scalar::<_, i64>(sql)
                     .fetch_one(&pool)
                     .await
-                    .unwrap() as usize
+                    .map(|n| n as usize)
+                    .map_err(db)
             }
         };
-        let handoffs: usize = self.tasks.iter().map(|t| t.handoffs.len()).sum();
-        if n("SELECT COUNT(*) FROM handoffs").await != handoffs {
-            return fail("handoff-count", "stored handoffs differ from the model");
-        }
-        let attempts: usize = self.tasks.iter().map(|t| t.attempts.len()).sum();
-        if n("SELECT COUNT(*) FROM attempts").await != attempts {
-            return fail(
-                "attempt-dup",
-                "stored attempts differ from the model's distinct uploads",
-            );
-        }
         let dup = n(
             "SELECT COUNT(*) FROM (SELECT 1 FROM attempts WHERE idempotency_key IS NOT NULL \
                      GROUP BY actor_id, idempotency_key HAVING COUNT(*) > 1)",
         )
-        .await;
+        .await?;
         if dup != 0 {
             return fail(
                 "attempt-dup",
@@ -866,15 +938,12 @@ impl Sim {
             "SELECT COUNT(*) FROM reviews r LEFT JOIN attempts a ON a.id = r.attempt_id \
                          WHERE a.id IS NULL OR a.actor_id = r.actor_id",
         )
-        .await;
+        .await?;
         if orphans != 0 {
             return fail(
                 "review-orphan",
                 format!("{orphans} reviews of a missing or own attempt"),
             );
-        }
-        if n("SELECT COUNT(*) FROM reviews").await != self.reviews {
-            return fail("review-count", "stored reviews differ from the model");
         }
         // The event log only moves forward: events added by this step are no
         // older than the newest one before it.
@@ -885,7 +954,7 @@ impl Sim {
         .bind(self.last_event_id)
         .fetch_one(self.svc.pool())
         .await
-        .unwrap();
+        .map_err(db)?;
         if oldest_new.is_some_and(|o| o < self.last_event_at) {
             return fail("event-order", "event timestamps went backwards");
         }
@@ -907,9 +976,11 @@ fn handoff_body() -> NewHandoff {
 pub async fn run(events: &[Ev]) -> Result<(), Failure> {
     let mut sim = Sim::new().await;
     for (step, ev) in events.iter().enumerate() {
-        let before = sim.rows().await;
-        let res = match sim.apply(ev).await {
-            Ok(kind) => sim.check(kind, &before).await,
+        let res = match sim.rows().await {
+            Ok(before) => match sim.apply(ev).await {
+                Ok(kind) => sim.check(kind, &before).await,
+                Err(e) => Err(e),
+            },
             Err(e) => Err(e),
         };
         if let Err((kind, msg)) = res {

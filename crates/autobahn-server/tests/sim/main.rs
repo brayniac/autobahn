@@ -41,7 +41,17 @@ fn run_seed_list(seeds: Vec<u64>) {
     let rt = rt();
     for seed in seeds {
         let events = generate(seed, EVENTS_PER_SEED);
-        if let Err(f) = rt.block_on(run(&events)) {
+        // A panic in the service or the harness still names its seed.
+        let res =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rt.block_on(run(&events))));
+        let res = match res {
+            Ok(r) => r,
+            Err(p) => {
+                eprintln!("simulation panicked: seed {seed}");
+                std::panic::resume_unwind(p);
+            }
+        };
+        if let Err(f) = res {
             let small = rt.block_on(shrink(events, f.kind));
             let again = rt.block_on(run(&small)).unwrap_err();
             panic!(
