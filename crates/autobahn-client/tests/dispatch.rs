@@ -2787,23 +2787,27 @@ async fn a_stale_temporary_pending_file_is_removed_at_resume() {
 }
 
 /// The job timeout runs on tokio's clock, so a test pauses it and advances
-/// past the limit instead of waiting a minute.
+/// past the limit instead of waiting for it.
 #[tokio::test]
 async fn a_job_past_its_timeout_is_killed_without_waiting() {
     let s = setup().await;
     let slow = script(&s, "slow.sh", "echo started\nexec sleep 300");
-    let d = dispatcher(&s, vec![("pi-local", worker(&slow))]);
+    let mut w = worker(&slow);
+    w.timeout_minutes = Some(3);
+    let d = dispatcher(&s, vec![("pi-local", w)]);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    // Let the worker start, then stop real time. timeout_minutes is 1.
+    // Let the worker start, then stop real time and move past the limit.
+    // The advance stays under the in-process server's 300 s session
+    // keep-alive and the 600 s lease renewal, which run on the same clock.
     tokio::time::sleep(Duration::from_millis(300)).await;
     tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(61)).await;
-    // Real time again, so the wait below is bounded by 45 real seconds. A
-    // timeout measured in real time would fire only after 60, so the job
+    tokio::time::advance(Duration::from_secs(181)).await;
+    // Real time again, so the wait below is bounded by 150 real seconds. A
+    // timeout measured in real time would fire only after 180, so the job
     // would still be running when the wait returns. The bound leaves room
     // for the job's finish (commit, push, upload) on a slow machine.
     tokio::time::resume();
-    let job = d.wait(&job.id, Duration::from_secs(45)).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(150)).await.unwrap();
     assert_eq!(job.state, JobState::Failed, "{:?}", job.error);
     assert!(
         job.error.as_deref().unwrap_or("").contains("timed out"),
@@ -2814,7 +2818,7 @@ async fn a_job_past_its_timeout_is_killed_without_waiting() {
     let attempts = s.svc.list_attempts(&s.admin, "WEB-1").await.unwrap();
     assert_eq!(attempts.len(), 1);
     assert!(
-        attempts[0].duration_ms.unwrap_or(0) >= 60_000,
+        attempts[0].duration_ms.unwrap_or(0) >= 180_000,
         "{:?}",
         attempts[0].duration_ms
     );
