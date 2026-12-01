@@ -383,7 +383,7 @@ impl Service {
         .bind(keep(trajectory))
         .bind(keep(a.trajectory_format.clone()))
         .bind(keep(diff))
-        .bind(ts::now())
+        .bind(self.clock.now())
         .bind(&a.idempotency_key)
         .bind(usage.input_tokens)
         .bind(usage.output_tokens)
@@ -394,7 +394,7 @@ impl Service {
         .bind(usage.cost_usd)
         .execute(&mut *tx)
         .await?;
-        Service::record(
+        self.record(
             &mut tx,
             Some(actor),
             scope(&task),
@@ -608,11 +608,11 @@ impl Service {
         .bind(&r.corrected_handoff)
         .bind(corrected_by.as_ref().map(|a| a.agent.as_str()))
         .bind(corrected_by.as_ref().and_then(|a| a.model.as_deref()))
-        .bind(ts::now())
+        .bind(self.clock.now())
         .execute(&mut *tx)
         .await?;
         let unsupported = r.claims.iter().filter(|c| !c.supported).count();
-        Service::record(
+        self.record(
             &mut tx,
             Some(actor),
             scope(&task),
@@ -651,7 +651,7 @@ impl Service {
             .bind(&c.id)
             .execute(&mut *tx)
             .await?;
-        Service::record(
+        self.record(
             &mut tx,
             None,
             super::EventScope {

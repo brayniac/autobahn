@@ -91,7 +91,10 @@ fn git_commit(dir: &Path) -> anyhow::Result<()> {
     if status.stdout.is_empty() {
         return Ok(());
     }
-    let msg = format!("autobahn export {}", ts::fmt(ts::now()));
+    let msg = format!(
+        "autobahn export {}",
+        ts::fmt(crate::clock::Clock::System.now())
+    );
     let out = git(&["commit", "-q", "-m", &msg])?;
     if !out.status.success() {
         bail!(

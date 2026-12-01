@@ -171,6 +171,7 @@ async fn fetch_handoff(conn: &mut SqliteConnection, id: &str) -> Result<Handoff>
 /// Insert a validated handoff for `task` and record a `handoff_written`
 /// event. The caller checks the lease and owns the transaction.
 pub(crate) async fn insert_handoff(
+    svc: &Service,
     conn: &mut SqliteConnection,
     actor: &Actor,
     task: &Task,
@@ -195,10 +196,10 @@ pub(crate) async fn insert_handoff(
     .bind(agent.and_then(|a| a.model.as_deref()))
     .bind(agent.and_then(|a| a.session_id.as_deref()))
     .bind(agent.and_then(|a| a.machine.as_deref()))
-    .bind(ts::now())
+    .bind(svc.clock.now())
     .execute(&mut *conn)
     .await?;
-    Service::record(
+    svc.record(
         conn,
         Some(actor),
         scope(task),
@@ -244,7 +245,7 @@ impl Service {
         let id = self.resolve_task(actor, reference).await?.id;
         let mut tx = self.write_tx().await?;
         let task = fetch_task(&mut tx, &id).await?;
-        let now = ts::now();
+        let now = self.clock.now();
         let holds = task.lease_actor_id.as_deref() == Some(actor.id.as_str())
             && task.lease_expires_at.is_some_and(|e| e > now);
         if holds {
@@ -261,7 +262,7 @@ impl Service {
                 task.reference
             )));
         }
-        let h = insert_handoff(&mut tx, actor, &task, handoff).await?;
+        let h = insert_handoff(self, &mut tx, actor, &task, handoff).await?;
         tx.commit().await?;
         Ok(h)
     }

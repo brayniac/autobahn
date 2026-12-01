@@ -353,7 +353,7 @@ async fn log_progress_extends_but_never_shortens_the_lease() {
         .unwrap()
         .lease_expires_at
         .unwrap();
-    assert!(renewed > autobahn_server::model::ts::now() + 29 * 60_000);
+    assert!(renewed > w.svc.clock().now() + 29 * 60_000);
 
     // A note from a non-holder does not touch the lease.
     let t = w.svc.log_progress(&w.bob, &r, "fyi").await.unwrap();

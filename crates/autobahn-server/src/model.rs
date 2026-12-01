@@ -6,10 +6,6 @@ pub mod ts {
     use chrono::{DateTime, SecondsFormat};
     use serde::Serializer;
 
-    pub fn now() -> i64 {
-        chrono::Utc::now().timestamp_millis()
-    }
-
     pub fn fmt(ms: i64) -> String {
         DateTime::from_timestamp_millis(ms)
             .map(|t| t.to_rfc3339_opts(SecondsFormat::Secs, true))

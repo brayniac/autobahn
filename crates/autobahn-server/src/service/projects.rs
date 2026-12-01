@@ -7,7 +7,7 @@ use sqlx::{QueryBuilder, Sqlite};
 
 use super::{EventScope, Service, TaskFilter, new_id, push_visible, unique_to_conflict};
 use crate::error::{Error, Result};
-use crate::model::{Actor, Customer, Project, ProjectBrief, ProjectStatus, ts};
+use crate::model::{Actor, Customer, Project, ProjectBrief, ProjectStatus};
 
 const PROJECT_SELECT: &str = "SELECT p.id, c.slug AS customer, p.key, p.name, p.summary, p.repo, p.status, \
     (SELECT COUNT(*) FROM tasks t WHERE t.project_id = p.id AND t.state NOT IN ('done', 'canceled')) AS open_tasks, \
@@ -82,7 +82,7 @@ impl Service {
             .bind(&id)
             .bind(slug)
             .bind(name)
-            .bind(ts::now())
+            .bind(self.clock.now())
             .execute(&mut *tx)
             .await
             .map_err(|e| unique_to_conflict(e, || format!("customer {slug:?} already exists")))?;
@@ -90,7 +90,7 @@ impl Service {
             customer_id: &id,
             ..Default::default()
         };
-        Self::record(
+        self.record(
             &mut tx,
             actor,
             scope,
@@ -155,7 +155,7 @@ impl Service {
         let c = self.resolve_customer(actor, customer).await?;
         let mut tx = self.write_tx().await?;
         let id = new_id();
-        let now = ts::now();
+        let now = self.clock.now();
         sqlx::query(
             "INSERT INTO projects (id, customer_id, key, name, summary, repo, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         )
@@ -175,7 +175,7 @@ impl Service {
             project_id: Some(&id),
             ..Default::default()
         };
-        Self::record(
+        self.record(
             &mut tx,
             Some(actor),
             scope,
@@ -213,7 +213,7 @@ impl Service {
         .bind(status.map(ProjectStatus::as_str))
         .bind(new_repo.is_some())
         .bind(new_repo.clone().flatten())
-        .bind(ts::now())
+        .bind(self.clock.now())
         .bind(&p.id)
         .execute(&mut *tx)
         .await?;
@@ -235,7 +235,7 @@ impl Service {
             project_id: Some(&p.id),
             ..Default::default()
         };
-        Self::record(
+        self.record(
             &mut tx,
             Some(actor),
             scope,

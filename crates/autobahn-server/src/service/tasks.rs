@@ -152,12 +152,12 @@ impl Service {
         let number: i64 = sqlx::query_scalar(
             "UPDATE projects SET next_number = next_number + 1, updated_at = ? WHERE id = ? RETURNING next_number - 1",
         )
-        .bind(ts::now())
+        .bind(self.clock.now())
         .bind(&p.id)
         .fetch_one(&mut *tx)
         .await?;
         let id = new_id();
-        let now = ts::now();
+        let now = self.clock.now();
         sqlx::query(
             "INSERT INTO tasks (id, project_id, number, title, body, acceptance, state, priority, created_by, created_at, updated_at) \
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -177,7 +177,7 @@ impl Service {
         .await?;
         refresh_fts(&mut tx, &id).await?;
         let task = fetch_task(&mut tx, &id).await?;
-        Self::record(
+        self.record(
             &mut tx,
             Some(actor),
             scope(&task),
@@ -209,7 +209,7 @@ impl Service {
         let id = self.resolve_task(actor, reference).await?.id;
         let mut tx = self.write_tx().await?;
         let before = fetch_task(&mut tx, &id).await?;
-        let now = ts::now();
+        let now = self.clock.now();
         let overridden = foreign_lease(&before, actor, now);
         if let Some(msg) = &overridden
             && !patch.force
@@ -271,7 +271,7 @@ impl Service {
         qb.build().execute(&mut *tx).await?;
         refresh_fts(&mut tx, &id).await?;
         let task = fetch_task(&mut tx, &id).await?;
-        Self::record(
+        self.record(
             &mut tx,
             Some(actor),
             scope(&task),
@@ -326,7 +326,7 @@ impl Service {
         let id = self.resolve_task(actor, reference).await?.id;
         let mut tx = self.write_tx().await?;
         let before = fetch_task(&mut tx, &id).await?;
-        let now = ts::now();
+        let now = self.clock.now();
         let n = sqlx::query(
             "UPDATE tasks SET lease_actor_id = ?1, lease_expires_at = ?2, assignee_actor_id = ?1, \
              state = CASE WHEN state IN ('backlog', 'ready') THEN 'in_progress' ELSE state END, updated_at = ?3 \
@@ -350,7 +350,7 @@ impl Service {
         // renewal: work after the gap is a separate stretch.
         let renewed = before.lease_actor_id.as_deref() == Some(actor.id.as_str())
             && before.lease_expires_at.is_some_and(|e| e > now);
-        Self::record(
+        self.record(
             &mut tx,
             Some(actor),
             scope(&task),
@@ -374,7 +374,7 @@ impl Service {
         }
         let id = self.resolve_task(actor, reference).await?.id;
         let mut tx = self.write_tx().await?;
-        let now = ts::now();
+        let now = self.clock.now();
         sqlx::query("UPDATE tasks SET lease_expires_at = MAX(lease_expires_at, ?) WHERE id = ? AND lease_actor_id = ?")
             .bind(now + DEFAULT_LEASE_MINUTES * MINUTE_MS)
             .bind(&id)
@@ -382,7 +382,7 @@ impl Service {
             .execute(&mut *tx)
             .await?;
         let task = fetch_task(&mut tx, &id).await?;
-        Self::record(
+        self.record(
             &mut tx,
             Some(actor),
             scope(&task),
@@ -433,7 +433,7 @@ impl Service {
             return Err(Error::Conflict(msg));
         }
         let handoff_id = match handoff {
-            Some(h) => Some(insert_handoff(&mut tx, actor, &before, h).await?.id),
+            Some(h) => Some(insert_handoff(self, &mut tx, actor, &before, h).await?.id),
             None => None,
         };
         sqlx::query(
@@ -442,12 +442,12 @@ impl Service {
              updated_at = ?2 WHERE id = ?3",
         )
         .bind(state.as_str())
-        .bind(ts::now())
+        .bind(self.clock.now())
         .bind(&id)
         .execute(&mut *tx)
         .await?;
         let task = fetch_task(&mut tx, &id).await?;
-        Self::record(
+        self.record(
             &mut tx,
             Some(actor),
             scope(&task),
@@ -482,7 +482,7 @@ impl Service {
         let id = self.resolve_task(actor, reference).await?.id;
         let mut tx = self.write_tx().await?;
         let before = fetch_task(&mut tx, &id).await?;
-        let now = ts::now();
+        let now = self.clock.now();
         if let Some(msg) = foreign_lease(&before, actor, now) {
             return Err(Error::Conflict(msg));
         }
@@ -503,7 +503,7 @@ impl Service {
         .execute(&mut *tx)
         .await?;
         let task = fetch_task(&mut tx, &id).await?;
-        Self::record(
+        self.record(
             &mut tx,
             Some(actor),
             scope(&task),
@@ -520,7 +520,7 @@ impl Service {
     /// of leases cleared.
     pub async fn sweep_expired_leases(&self) -> Result<u64> {
         let mut tx = self.write_tx().await?;
-        let now = ts::now();
+        let now = self.clock.now();
         let expired: Vec<String> = sqlx::query_scalar(
             "SELECT id FROM tasks WHERE lease_actor_id IS NOT NULL AND lease_expires_at <= ?",
         )
@@ -552,7 +552,7 @@ impl Service {
             .bind(id)
             .execute(&mut *tx)
             .await?;
-            Self::record(
+            self.record(
                 &mut tx,
                 None,
                 scope(&before),

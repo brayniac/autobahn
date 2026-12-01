@@ -1,0 +1,84 @@
+//! Time decisions driven by a manual clock: no sleeping.
+
+use autobahn_server::clock::Clock;
+use autobahn_server::error::Error;
+use autobahn_server::model::TaskState;
+use autobahn_server::service::{NewTask, Service};
+
+const START: i64 = 1_700_000_000_000;
+const MINUTE: i64 = 60_000;
+
+#[tokio::test]
+async fn lease_expires_when_the_clock_passes_it() {
+    let clock = Clock::manual(START);
+    let svc = Service::open_with_clock("sqlite::memory:", clock.clone())
+        .await
+        .unwrap();
+    let alice = svc.create_user("alice", "Alice", false).await.unwrap();
+    let bob = svc.create_user("bob", "Bob", false).await.unwrap();
+    svc.create_customer(None, "acme", "Acme").await.unwrap();
+    svc.add_member("acme", "alice").await.unwrap();
+    svc.add_member("acme", "bob").await.unwrap();
+    svc.create_project(&alice, "acme", "web", "Website", "", None)
+        .await
+        .unwrap();
+    let r = svc
+        .create_task(
+            &alice,
+            NewTask {
+                project: "WEB".into(),
+                title: "t".into(),
+                state: Some(TaskState::Ready),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .reference;
+
+    svc.claim_task(&alice, &r, Some(10), None).await.unwrap();
+    clock.advance(9 * MINUTE);
+    let err = svc.claim_task(&bob, &r, None, None).await.unwrap_err();
+    assert!(matches!(err, Error::Conflict(_)), "{err:?}");
+
+    clock.advance(2 * MINUTE);
+    let t = svc.claim_task(&bob, &r, None, None).await.unwrap();
+    assert_eq!(t.lease_holder.as_deref(), Some("bob"));
+}
+
+#[tokio::test]
+async fn expired_token_is_refused() {
+    let clock = Clock::manual(START);
+    let svc = Service::open_with_clock("sqlite::memory:", clock.clone())
+        .await
+        .unwrap();
+    svc.create_user("alice", "Alice", false).await.unwrap();
+    let (_, token) = svc
+        .create_token_expiring("alice", None, "short", Some(START + 5 * MINUTE))
+        .await
+        .unwrap();
+    let (_, forever) = svc.create_token("alice", None, "forever").await.unwrap();
+
+    svc.authenticate(&token).await.unwrap();
+    clock.advance(5 * MINUTE);
+    assert!(matches!(
+        svc.authenticate(&token).await,
+        Err(Error::Unauthorized)
+    ));
+    svc.authenticate(&forever).await.unwrap();
+}
+
+#[tokio::test]
+async fn two_services_hold_different_times() {
+    let a = Clock::manual(1);
+    let b = Clock::manual(2);
+    let sa = Service::open_with_clock("sqlite::memory:", a.clone())
+        .await
+        .unwrap();
+    let sb = Service::open_with_clock("sqlite::memory:", b.clone())
+        .await
+        .unwrap();
+    a.advance(100);
+    assert_eq!(sa.clock().now(), 101);
+    assert_eq!(sb.clock().now(), 2);
+}
