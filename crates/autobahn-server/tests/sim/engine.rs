@@ -448,17 +448,19 @@ impl Sim {
             Ev::Progress { actor, task } => {
                 let (a, ti) = (actor as usize % ACTORS, pick(task));
                 let t = &self.tasks[ti];
+                // A holder whose expired lease is still on the row (not yet
+                // swept) is refused; a live holder's lease is extended;
+                // anyone else, including a holder already swept, only logs.
+                let expired_holder = t.lease.is_some_and(|(h, exp)| h == a && exp <= now);
                 let r = self
                     .svc
                     .log_progress(&self.actors[a], &t.reference, "note")
                     .await;
-                expect("log_progress", true, &r)?;
+                expect("log_progress", !expired_holder, &r)?;
                 let t = &mut self.tasks[ti];
-                // Matches current service behaviour; docs/design.md does not
-                // specify it. A holder whose lease expired but was not swept
-                // gets it extended again.
                 if let Some((h, exp)) = t.lease
                     && h == a
+                    && exp > now
                 {
                     t.lease = Some((h, exp.max(now + DEFAULT_LEASE * MINUTE)));
                 }

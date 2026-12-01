@@ -375,6 +375,18 @@ impl Service {
         let id = self.resolve_task(actor, reference).await?.id;
         let mut tx = self.write_tx().await?;
         let now = self.clock.now();
+        // A holder whose lease has expired takes the task back with
+        // claim_task, which records the claim; progress does not revive it,
+        // whether or not the sweeper has run yet.
+        let before = fetch_task(&mut tx, &id).await?;
+        if before.lease_actor_id.as_deref() == Some(actor.id.as_str())
+            && before.lease_expires_at.is_some_and(|e| e <= now)
+        {
+            return Err(Error::Conflict(format!(
+                "your lease on {} expired; claim_task again",
+                before.reference
+            )));
+        }
         sqlx::query("UPDATE tasks SET lease_expires_at = MAX(lease_expires_at, ?) WHERE id = ? AND lease_actor_id = ?")
             .bind(now + DEFAULT_LEASE_MINUTES * MINUTE_MS)
             .bind(&id)
