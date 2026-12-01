@@ -326,7 +326,7 @@ async fn sweeper_keeps_state_of_a_task_not_in_progress() {
 }
 
 #[tokio::test]
-async fn log_progress_extends_but_never_shortens_the_lease() {
+async fn log_progress_extends_but_never_shortens_or_revives_the_lease() {
     let w = world().await;
     let r = task(&w, "x").await;
     let long = w
@@ -345,19 +345,18 @@ async fn log_progress_extends_but_never_shortens_the_lease() {
         .unwrap();
     assert_eq!(after, long);
 
+    // A note from a non-holder does not touch the lease.
+    let t = w.svc.log_progress(&w.bob, &r, "fyi").await.unwrap();
+    assert_eq!(t.lease_expires_at, Some(long));
+
+    // Once the lease has expired, progress does not revive it.
     expire_lease(&w, &r).await;
-    let renewed = w
+    let err = w
         .svc
         .log_progress(&w.alice, &r, "still going")
         .await
-        .unwrap()
-        .lease_expires_at
-        .unwrap();
-    assert!(renewed > w.svc.clock().now() + 29 * 60_000);
-
-    // A note from a non-holder does not touch the lease.
-    let t = w.svc.log_progress(&w.bob, &r, "fyi").await.unwrap();
-    assert_eq!(t.lease_expires_at, Some(renewed));
+        .unwrap_err();
+    assert!(err.to_string().contains("claim_task again"), "{err}");
 }
 
 #[tokio::test]
