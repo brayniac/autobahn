@@ -201,15 +201,18 @@ pub fn generate(seed: u64, len: usize) -> Vec<Ev> {
             },
             _ => Ev::Advance {
                 // Straddles the 30 minute default lease and the 1-30 minute
-                // leases claims ask for.
+                // leases claims ask for. One and thirty minutes land exactly
+                // on a lease's expiry, so the expiry boundary is exercised.
                 ms: [
                     1_000,
+                    MINUTE,
                     4 * MINUTE,
                     9 * MINUTE,
                     29 * MINUTE,
+                    30 * MINUTE,
                     31 * MINUTE,
                     600 * MINUTE,
-                ][r.below(6) as usize],
+                ][r.below(8) as usize],
             },
         };
         out.push(ev);
@@ -471,9 +474,8 @@ impl Sim {
                 let t = &self.tasks[ti];
                 let holds = t.live_lease(now).is_some_and(|(h, _)| h == a);
                 // Documented: the holder of a live lease, or the last
-                // claimant while nobody holds one. The `!closed` condition
-                // matches current service behaviour; docs/design.md does not
-                // specify it.
+                // claimant while nobody holds one. Closed tasks take no
+                // handoff (docs/design.md, Handoffs).
                 let late = !t.closed() && t.live_lease(now).is_none() && t.last_claimant == Some(a);
                 let want = holds || late;
                 let r = self

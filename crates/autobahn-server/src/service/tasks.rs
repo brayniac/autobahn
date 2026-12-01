@@ -366,8 +366,10 @@ impl Service {
         Ok(task)
     }
 
-    /// Record a progress note. If the caller holds the lease, extend it to at
-    /// least the default lease length from now.
+    /// Record a progress note. If the caller holds a live lease, extend it to
+    /// at least the default lease length from now. A holder whose lease has
+    /// expired but not yet been swept is refused (claim_task again); after
+    /// the sweep the call only records the note.
     pub async fn log_progress(&self, actor: &Actor, reference: &str, note: &str) -> Result<Task> {
         if note.trim().is_empty() {
             return Err(Error::Invalid("note is required".into()));

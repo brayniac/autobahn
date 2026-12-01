@@ -59,7 +59,9 @@ An actor claims a task before working on it. A claim sets
 `UPDATE`; it succeeds only if there is no lease, the lease has expired, or the
 caller already holds it. `log_progress` by the holder renews a live lease;
 once the lease has expired, the holder must `claim_task` again, whether or
-not the sweeper has run.
+not the sweeper has run. Before the sweep the call is refused with a
+conflict; after it, the call records the note and leaves the task without a
+lease.
 
 A sweeper runs every 60 seconds. For each `in_progress` task whose lease has
 expired, it clears the lease, sets the state back to `ready` and records a
