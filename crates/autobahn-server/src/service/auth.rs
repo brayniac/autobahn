@@ -135,18 +135,6 @@ impl Service {
         agent: Option<&str>,
         label: &str,
     ) -> Result<(Actor, String)> {
-        self.create_token_expiring(handle, agent, label, None).await
-    }
-
-    /// Like [`Service::create_token`]; with `expires_at` (Unix milliseconds)
-    /// the token is refused from that instant on.
-    pub async fn create_token_expiring(
-        &self,
-        handle: &str,
-        agent: Option<&str>,
-        label: &str,
-        expires_at: Option<i64>,
-    ) -> Result<(Actor, String)> {
         if label.chars().any(char::is_control) {
             return Err(Error::Invalid(format!(
                 "label must not contain control characters: {label:?}"
@@ -202,13 +190,12 @@ impl Service {
             }
         };
         let token = format!("ab_{}", hex::encode(rand::random::<[u8; 32]>()));
-        sqlx::query("INSERT INTO tokens (id, actor_id, token_hash, label, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)")
+        sqlx::query("INSERT INTO tokens (id, actor_id, token_hash, label, created_at) VALUES (?, ?, ?, ?, ?)")
             .bind(new_id())
             .bind(&actor_id)
             .bind(hash_token(&token))
             .bind(label)
             .bind(self.clock.now())
-            .bind(expires_at)
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
@@ -219,9 +206,7 @@ impl Service {
     pub async fn authenticate(&self, token: &str) -> Result<Actor> {
         let hash = hash_token(token);
         let row: Option<ActorRow> = sqlx::QueryBuilder::new(ACTOR_SELECT)
-            .push(" JOIN tokens k ON k.actor_id = a.id WHERE k.revoked_at IS NULL AND (k.expires_at IS NULL OR k.expires_at > ")
-            .push_bind(self.clock.now())
-            .push(") AND k.token_hash = ")
+            .push(" JOIN tokens k ON k.actor_id = a.id WHERE k.revoked_at IS NULL AND k.token_hash = ")
             .push_bind(&hash)
             .build_query_as()
             .fetch_optional(&self.pool)

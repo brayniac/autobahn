@@ -2766,9 +2766,35 @@ async fn a_job_past_its_timeout_is_killed_without_waiting() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     tokio::time::pause();
     let before = std::time::Instant::now();
+    // With tokio's time paused, a regression to a real-time wait would block
+    // for the full minute; a std thread ends the process instead of hanging.
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watchdog = {
+        let done = done.clone();
+        std::thread::spawn(move || {
+            for _ in 0..200 {
+                std::thread::sleep(Duration::from_millis(100));
+                if done.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
+            }
+            eprintln!("job timeout did not fire on tokio's clock within 20 s");
+            std::process::exit(1);
+        })
+    };
     tokio::time::advance(Duration::from_secs(61)).await;
     let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    done.store(true, std::sync::atomic::Ordering::SeqCst);
+    watchdog.join().unwrap();
     assert!(before.elapsed() < Duration::from_secs(20));
+    // The reported duration is measured on the same clock.
+    let attempts = s.svc.list_attempts(&s.admin, "WEB-1").await.unwrap();
+    assert_eq!(attempts.len(), 1);
+    assert!(
+        attempts[0].duration_ms.unwrap_or(0) >= 60_000,
+        "{:?}",
+        attempts[0].duration_ms
+    );
     assert_eq!(job.state, JobState::Failed);
     assert!(
         job.error.as_deref().unwrap_or("").contains("timed out"),

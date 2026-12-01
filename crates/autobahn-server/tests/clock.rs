@@ -47,28 +47,6 @@ async fn lease_expires_when_the_clock_passes_it() {
 }
 
 #[tokio::test]
-async fn expired_token_is_refused() {
-    let clock = Clock::manual(START);
-    let svc = Service::open_with_clock("sqlite::memory:", clock.clone())
-        .await
-        .unwrap();
-    svc.create_user("alice", "Alice", false).await.unwrap();
-    let (_, token) = svc
-        .create_token_expiring("alice", None, "short", Some(START + 5 * MINUTE))
-        .await
-        .unwrap();
-    let (_, forever) = svc.create_token("alice", None, "forever").await.unwrap();
-
-    svc.authenticate(&token).await.unwrap();
-    clock.advance(5 * MINUTE);
-    assert!(matches!(
-        svc.authenticate(&token).await,
-        Err(Error::Unauthorized)
-    ));
-    svc.authenticate(&forever).await.unwrap();
-}
-
-#[tokio::test]
 async fn two_services_hold_different_times() {
     let a = Clock::manual(1);
     let b = Clock::manual(2);

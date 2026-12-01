@@ -38,7 +38,7 @@ pub async fn export(svc: &Service, dir: &Path, commit: bool) -> anyhow::Result<u
         std::fs::write(&file, text).with_context(|| format!("writing {}", file.display()))?;
     }
     if commit {
-        git_commit(dir)?;
+        git_commit(dir, svc.clock().now())?;
     }
     Ok(docs.len())
 }
@@ -75,7 +75,7 @@ fn prepare(dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn git_commit(dir: &Path) -> anyhow::Result<()> {
+fn git_commit(dir: &Path, now: i64) -> anyhow::Result<()> {
     let git = |args: &[&str]| -> anyhow::Result<std::process::Output> {
         let out = Command::new("git").arg("-C").arg(dir).args(args).output()?;
         Ok(out)
@@ -91,10 +91,7 @@ fn git_commit(dir: &Path) -> anyhow::Result<()> {
     if status.stdout.is_empty() {
         return Ok(());
     }
-    let msg = format!(
-        "autobahn export {}",
-        ts::fmt(crate::clock::Clock::System.now())
-    );
+    let msg = format!("autobahn export {}", ts::fmt(now));
     let out = git(&["commit", "-q", "-m", &msg])?;
     if !out.status.success() {
         bail!(

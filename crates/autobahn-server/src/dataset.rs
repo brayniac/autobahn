@@ -858,7 +858,7 @@ pub async fn export(svc: &Service, dir: &Path, opts: &Options) -> Result<Counts>
         o.file.flush()?;
     }
     let manifest = json!({
-        "generated_at": ts::fmt(crate::clock::Clock::System.now()),
+        "generated_at": ts::fmt(svc.clock().now()),
         "exclude_models": opts.exclude_models,
         "counts": counts,
     });

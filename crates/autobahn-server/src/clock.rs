@@ -1,5 +1,5 @@
-//! The source of every time decision on the server: lease expiry, token
-//! expiry and the timestamps stored with each row.
+//! The source of every time decision on the server: lease expiry and the
+//! timestamps stored with each row.
 //!
 //! A [`Clock`] is a value carried by [`crate::service::Service`], not a
 //! process-global, so two services in one test process can hold different
