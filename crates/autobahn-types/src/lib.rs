@@ -163,6 +163,15 @@ pub struct NewAttempt {
     /// Lets an export leave out prompts containing a given model's output.
     #[serde(default)]
     pub prompt_sources: Vec<TextSource>,
+    /// Name of the template the prompt was rendered from, e.g.
+    /// "autobahn-dispatch".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_template: Option<String>,
+    /// Version of that template: a sha256 (hex) of the template text before
+    /// the task's own text was substituted into it. Attempts from the same
+    /// template share it; `prompt_sha256` (of the rendered prompt) differs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_template_version: Option<String>,
     /// The agent's own session record, as written by the agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trajectory: Option<String>,
@@ -204,6 +213,10 @@ pub struct Attempt {
     pub code: Option<CodeRef>,
     pub handoff_id: Option<String>,
     pub duration_ms: Option<u64>,
+    /// The worker prompt template's name and version, as the client sent
+    /// them. None for attempts recorded before they were kept.
+    pub prompt_template: Option<String>,
+    pub prompt_template_version: Option<String>,
     /// Whether any of the prompt, trajectory and diff was kept. False when
     /// the customer was not opted in to training, or when the prompt was
     /// dropped for size, which drops the other two; `content_notes` says
@@ -268,6 +281,14 @@ pub struct NewReview {
     /// export uses it to leave out a model's claim checks and corrections.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<AgentInfo>,
+    /// Name of the template the reviewer's own prompt (its brief) was
+    /// written from, e.g. "cs-review".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_template: Option<String>,
+    /// Version of that template: a sha256 (hex) of the template text before
+    /// task-specific substitution, or a version label the reviewer keeps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_template_version: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -281,6 +302,9 @@ pub struct Review {
     pub claims: Vec<ClaimCheck>,
     pub corrected_handoff: Option<String>,
     pub corrected_by: Option<AgentInfo>,
+    /// The reviewer's prompt template name and version, if it gave them.
+    pub prompt_template: Option<String>,
+    pub prompt_template_version: Option<String>,
     pub created_at: String,
 }
 

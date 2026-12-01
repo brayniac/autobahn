@@ -131,6 +131,8 @@ async fn attempt_with(
         trajectory: Some(session(answer)),
         trajectory_format: Some(dataset::PI_SESSION.into()),
         diff: Some("+def f(): pass".into()),
+        prompt_template: None,
+        prompt_template_version: None,
         idempotency_key: None,
     };
     edit(&mut a);
@@ -157,6 +159,8 @@ fn accept() -> NewReview {
         corrected_handoff: None,
         corrected_by: None,
         agent: reviewer_agent(),
+        prompt_template: None,
+        prompt_template_version: None,
     }
 }
 
@@ -168,6 +172,8 @@ fn reject(finding: &str) -> NewReview {
         corrected_handoff: None,
         corrected_by: None,
         agent: reviewer_agent(),
+        prompt_template: None,
+        prompt_template_version: None,
     }
 }
 
@@ -421,6 +427,8 @@ async fn attempt_validation() {
         trajectory: None,
         trajectory_format: None,
         diff: None,
+        prompt_template: None,
+        prompt_template_version: None,
         idempotency_key: None,
     };
     assert!(matches!(
@@ -758,6 +766,8 @@ fn new_attempt(task: &str) -> NewAttempt {
         trajectory: None,
         trajectory_format: None,
         diff: None,
+        prompt_template: None,
+        prompt_template_version: None,
         idempotency_key: None,
     }
 }
@@ -1231,4 +1241,65 @@ async fn metrics_exclude_projects() {
             .count(),
         "{m}"
     );
+}
+
+/// An attempt's and a review's template name and version are stored, listed
+/// and exported with the records that use them. Rows without them read back
+/// as None and export as null.
+#[tokio::test]
+async fn prompt_template_fields_are_stored_and_exported() {
+    let w = world().await;
+    w.svc.set_training_opt_in("acme", true).await.unwrap();
+    let t = task(&w, "t").await;
+    let with = attempt_with(&w, &t, "p1", "a", "## Done\n- f", |a| {
+        a.prompt_template = Some("autobahn-dispatch".into());
+        a.prompt_template_version = Some("v-worker".into());
+    })
+    .await;
+    let t2 = task(&w, "t2").await;
+    let without = attempt(&w, &t2, "p2", "a", "## Done\n- f").await;
+    let mut r = accept();
+    r.prompt_template = Some("cs-review".into());
+    r.prompt_template_version = Some("v-review".into());
+    let rv = w
+        .svc
+        .review_attempt(&w.reviewer, &t, &with, &r)
+        .await
+        .unwrap();
+    assert_eq!(rv.prompt_template.as_deref(), Some("cs-review"));
+    assert_eq!(rv.prompt_template_version.as_deref(), Some("v-review"));
+    w.svc
+        .review_attempt(&w.reviewer, &t2, &without, &accept())
+        .await
+        .unwrap();
+
+    let a = &w.svc.list_attempts(&w.alice, &t).await.unwrap()[0];
+    assert_eq!(a.prompt_template.as_deref(), Some("autobahn-dispatch"));
+    assert_eq!(a.prompt_template_version.as_deref(), Some("v-worker"));
+    assert_eq!(a.reviews[0].prompt_template.as_deref(), Some("cs-review"));
+    let b = &w.svc.list_attempts(&w.alice, &t2).await.unwrap()[0];
+    assert_eq!(b.prompt_template, None);
+    assert_eq!(b.prompt_template_version, None);
+    assert_eq!(b.reviews[0].prompt_template, None);
+
+    let (dir, _) = export(&w, &[]).await;
+    let sft = lines(dir.path(), "sft.jsonl");
+    assert_eq!(sft.len(), 2);
+    let find = |id: &str| sft.iter().find(|r| r["id"] == id).unwrap();
+    assert_eq!(find(&with)["prompt_template"]["name"], "autobahn-dispatch");
+    assert_eq!(find(&with)["prompt_template"]["version"], "v-worker");
+    assert_eq!(find(&with)["labeler_prompt_template"]["name"], "cs-review");
+    assert_eq!(
+        find(&with)["labeler_prompt_template"]["version"],
+        "v-review"
+    );
+    assert!(find(&without)["prompt_template"]["version"].is_null());
+    assert!(find(&without)["labeler_prompt_template"]["name"].is_null());
+    let claims = lines(dir.path(), "claims.jsonl");
+    let c = claims
+        .iter()
+        .find(|r| r["attempt"] == with.as_str())
+        .unwrap();
+    assert_eq!(c["labeler_prompt_template"]["version"], "v-review");
+    assert_eq!(c["prompt_template"]["version"], "v-worker");
 }

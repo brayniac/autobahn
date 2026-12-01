@@ -36,14 +36,14 @@ const MAX_CLAIMS: usize = 200;
 
 const ATTEMPT_SELECT: &str = "SELECT a.id, p.key || '-' || t.number AS task, an.display AS recorded_by, \
     a.agent, a.model, a.machine, a.worker, a.outcome, a.error, a.base_commit, a.repo, a.branch, \
-    a.commit_sha, a.handoff_id, a.duration_ms, (a.prompt IS NOT NULL OR a.trajectory IS NOT NULL OR a.diff IS NOT NULL) AS content_stored, \
+    a.commit_sha, a.handoff_id, a.duration_ms, a.prompt_template, a.prompt_template_version, (a.prompt IS NOT NULL OR a.trajectory IS NOT NULL OR a.diff IS NOT NULL) AS content_stored, \
     a.content_notes, a.created_at \
     FROM attempts a JOIN tasks t ON t.id = a.task_id JOIN projects p ON p.id = t.project_id \
     JOIN actor_names an ON an.id = a.actor_id WHERE 1=1";
 
 const REVIEW_SELECT: &str = "SELECT r.id, r.attempt_id, an.display AS reviewer, r.agent, r.model, \
     r.verdict, r.findings, r.claims, r.corrected_handoff, r.corrected_by_agent, r.corrected_by_model, \
-    r.created_at FROM reviews r JOIN actor_names an ON an.id = r.actor_id WHERE 1=1";
+    r.prompt_template, r.prompt_template_version, r.created_at FROM reviews r JOIN actor_names an ON an.id = r.actor_id WHERE 1=1";
 
 #[derive(sqlx::FromRow)]
 struct AttemptRow {
@@ -62,6 +62,8 @@ struct AttemptRow {
     commit_sha: Option<String>,
     handoff_id: Option<String>,
     duration_ms: Option<i64>,
+    prompt_template: Option<String>,
+    prompt_template_version: Option<String>,
     content_stored: bool,
     content_notes: String,
     created_at: i64,
@@ -94,6 +96,8 @@ impl AttemptRow {
             code,
             handoff_id: self.handoff_id,
             duration_ms: self.duration_ms.map(|d| d.max(0) as u64),
+            prompt_template: self.prompt_template,
+            prompt_template_version: self.prompt_template_version,
             content_stored: self.content_stored,
             content_notes: serde_json::from_str(&self.content_notes).unwrap_or_default(),
             created_at: ts::fmt(self.created_at),
@@ -115,6 +119,8 @@ struct ReviewRow {
     corrected_handoff: Option<String>,
     corrected_by_agent: Option<String>,
     corrected_by_model: Option<String>,
+    prompt_template: Option<String>,
+    prompt_template_version: Option<String>,
     created_at: i64,
 }
 
@@ -142,6 +148,8 @@ impl From<ReviewRow> for Review {
                 model: r.corrected_by_model,
                 ..Default::default()
             }),
+            prompt_template: r.prompt_template,
+            prompt_template_version: r.prompt_template_version,
             created_at: ts::fmt(r.created_at),
         }
     }
@@ -180,6 +188,8 @@ pub struct TrainingAttempt {
     pub outcome: AttemptOutcome,
     pub prompt: String,
     pub prompt_sha256: String,
+    pub prompt_template: Option<String>,
+    pub prompt_template_version: Option<String>,
     pub prompt_sources: Vec<TextSource>,
     pub base_commit: String,
     pub trajectory: Option<String>,
@@ -208,6 +218,8 @@ impl Service {
             ("trajectory_format", &a.trajectory_format),
             ("handoff_id", &a.handoff_id),
             ("idempotency_key", &a.idempotency_key),
+            ("prompt_template", &a.prompt_template),
+            ("prompt_template_version", &a.prompt_template_version),
         ] {
             if let Some(v) = v {
                 check_len(name, v)?;
@@ -357,9 +369,9 @@ impl Service {
              error, base_commit, repo, branch, commit_sha, handoff_id, duration_ms, prompt, \
              prompt_sha256, prompt_sources, content_notes, trajectory, trajectory_format, diff, \
              created_at, idempotency_key, input_tokens, output_tokens, cache_read_tokens, \
-             cache_write_tokens, turns, api_ms, cost_usd) \
+             cache_write_tokens, turns, api_ms, cost_usd, prompt_template, prompt_template_version) \
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
-             ?, ?, ?, ?, ?, ?, ?)",
+             ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(&task.id)
@@ -392,6 +404,8 @@ impl Service {
         .bind(usage.turns)
         .bind(usage.api_ms)
         .bind(usage.cost_usd)
+        .bind(&a.prompt_template)
+        .bind(&a.prompt_template_version)
         .execute(&mut *tx)
         .await?;
         Service::record(
@@ -525,6 +539,14 @@ impl Service {
         }
         validate_agent(r.agent.as_ref())?;
         validate_agent(r.corrected_by.as_ref())?;
+        for (name, v) in [
+            ("prompt_template", &r.prompt_template),
+            ("prompt_template_version", &r.prompt_template_version),
+        ] {
+            if let Some(v) = v {
+                check_len(name, v)?;
+            }
+        }
         if r.findings.len() > MAX_FINDINGS {
             return Err(Error::Invalid(format!(
                 "at most {MAX_FINDINGS} findings per review"
@@ -594,8 +616,9 @@ impl Service {
         };
         sqlx::query(
             "INSERT INTO reviews (id, attempt_id, actor_id, agent, model, verdict, findings, claims, \
-             corrected_handoff, corrected_by_agent, corrected_by_model, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             corrected_handoff, corrected_by_agent, corrected_by_model, prompt_template, \
+             prompt_template_version, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(&attempt_id)
@@ -608,6 +631,8 @@ impl Service {
         .bind(&r.corrected_handoff)
         .bind(corrected_by.as_ref().map(|a| a.agent.as_str()))
         .bind(corrected_by.as_ref().and_then(|a| a.model.as_deref()))
+        .bind(&r.prompt_template)
+        .bind(&r.prompt_template_version)
         .bind(ts::now())
         .execute(&mut *tx)
         .await?;
@@ -685,10 +710,12 @@ impl Service {
             Option<String>,
             Option<String>,
             String,
+            Option<String>,
+            Option<String>,
         )> = sqlx::query_as(
             "SELECT a.id, p.key || '-' || t.number, c.slug, a.agent, a.model, a.outcome, a.prompt, \
              a.prompt_sha256, a.prompt_sources, a.trajectory, a.trajectory_format, a.diff, h.body, \
-             a.base_commit \
+             a.base_commit, a.prompt_template, a.prompt_template_version \
              FROM attempts a JOIN tasks t ON t.id = a.task_id JOIN projects p ON p.id = t.project_id \
              JOIN customers c ON c.id = p.customer_id LEFT JOIN handoffs h ON h.id = a.handoff_id \
              WHERE c.training_opt_in != 0 AND a.prompt IS NOT NULL \
@@ -717,6 +744,8 @@ impl Service {
                     diff: r.11,
                     handoff: r.12,
                     base_commit: r.13,
+                    prompt_template: r.14,
+                    prompt_template_version: r.15,
                     reviews: mine,
                 }
             })

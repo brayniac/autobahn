@@ -589,6 +589,16 @@ The content:
   (a copy is saved as `prompt.txt` in the job directory). It depends only
   on the task and its latest handoff, with no paths, job ids or branch
   names, so attempts at the same task state share it.
+- The prompt template, as `prompt_template` (a name, `autobahn-dispatch`
+  for the client's dispatch prompt) and `prompt_template_version`. The
+  version is the sha256 (hex) of the template text before the task's title,
+  body, acceptance criteria and handoff are substituted into it, so every
+  attempt from one template has the same version and any edit to the
+  template text gives a new one. It is not `prompt_sha256`, which hashes
+  the rendered prompt and differs between tasks. The two fields are kept
+  for every customer, opted in or not, and are NULL on attempts recorded
+  before they existed. They are what lets workers be compared by
+  (model, prompt template version).
 - The agent's own session record, read from regular files in
   `{trajectory_dir}`, with its format from the worker's
   `trajectory_format`. pi writes one there with `--session-dir
@@ -777,6 +787,12 @@ task's newest attempt can be an earlier run than the one reviewed. An
 actor cannot review its own attempt. The `delegate` skill's review
 procedure asks for all of it.
 
+A review can also carry `prompt_template` and `prompt_template_version`
+for the reviewer's own prompt (its brief): a name, and a version that is
+a sha256 of the template text before task-specific substitution or a
+label the reviewer keeps. Both are optional, stored on the review, and
+NULL on reviews recorded without them.
+
 ### Exporting
 
 `training-export DIR` writes JSON Lines from opted-in customers, labelled
@@ -788,6 +804,13 @@ by each attempt's newest review:
 | `dpo_attempts.jsonl` | An accepted and a rejected attempt at the same task from the same commit with the same prompt (by sha256), whose conversations start with the same system prompt, user message and tools: `prompt` is the messages up to the task, `chosen` and `rejected` the rest. At most four pairs per prompt. |
 | `dpo_handoff.jsonl` | The worker's handoff (rejected) against the corrected one (chosen). The prompt is the task prompt plus the diff, not the worker's trajectory, so it approximates the situation the handoff was written in. |
 | `claims.jsonl` | One checked claim per line, with the handoff and diff; an evaluation set for handoff accuracy. |
+
+`sft.jsonl`, `dpo_handoff.jsonl` and `claims.jsonl` records carry
+`prompt_template` (the worker's, as `{name, version}`) and
+`labeler_prompt_template` (the labelling review's, same shape).
+`dpo_attempts.jsonl` carries `chosen_prompt_template`,
+`rejected_prompt_template` and `labeler_prompt_templates`. Missing values
+are null.
 | `manifest.json` | Counts, options, and why records were skipped. |
 
 The manifest's `skipped` field counts records left out, by reason. For

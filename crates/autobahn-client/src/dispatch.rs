@@ -933,6 +933,8 @@ impl Dispatcher {
             duration_ms: Some(duration.as_millis().min(u64::MAX as u128) as u64),
             prompt,
             prompt_sources,
+            prompt_template: Some(PROMPT_TEMPLATE_NAME.to_string()),
+            prompt_template_version: Some(prompt_template_version()),
             trajectory: None,
             trajectory_format: self
                 .config
@@ -1837,43 +1839,98 @@ async fn find_remote(repo: &Repo, url: &str) -> Result<String> {
     bail!("no remote of {} points at {url}", repo.root.display())
 }
 
+/// Name of the worker prompt template, recorded on each attempt.
+pub const PROMPT_TEMPLATE_NAME: &str = "autobahn-dispatch";
+
+// The worker prompt template, in the parts `render_prompt` fills in. Each
+// `{name}` is replaced by the task's own text. The version of the template
+// is the hash of these parts as written, before any substitution.
+const TPL_HEAD: &str = "You are working on task {reference}: {title}\n\n";
+const TPL_BODY: &str = "{body}\n\n";
+const TPL_ACCEPTANCE: &str = "Acceptance criteria:\n{acceptance}\n\n";
+const TPL_HANDOFF: &str = "The previous worker ({author}) left this handoff. Read it before doing anything else.\n\n{handoff}\n\n";
+const TPL_TAIL: &str = "You are in a git worktree on a branch of your own. Commit your work with git as you go; \
+     anything left uncommitted when you exit is committed for you. Do not push and do not \
+     switch branches.\n\n\
+     When you finish or stop, write a handoff to the file {handoff_file} in the root of this \
+     worktree, your current directory: markdown with the sections Goal, Done, Decisions (and \
+     why), Ruled out, Left to do, Open questions, How to verify. Write it for a reader with \
+     none of your context. Do not commit it; it is read and removed when you exit.\n\n\
+     You are a headless worker started by autobahn-client's dispatch. The process that \
+     started you holds this task's lease and records your handoff when you exit. Do not \
+     call claim_task, write_handoff, release_task, complete_task, pickup, checkpoint or \
+     dispatch for this task; your handoff goes only in the file above. Do not follow the \
+     autobahn skill's pickup or checkpoint steps.\n";
+
+/// Version of the worker prompt template: the sha256 (hex) of its parts
+/// with their `{placeholders}` unfilled. It changes when the template text
+/// changes and not with the task, so two attempts from the same template
+/// share it while their `prompt_sha256` differs.
+pub fn prompt_template_version() -> String {
+    template_version(&[TPL_HEAD, TPL_BODY, TPL_ACCEPTANCE, TPL_HANDOFF, TPL_TAIL])
+}
+
+fn template_version(parts: &[&str]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for part in parts {
+        // Length-prefixed so moving text between parts changes the hash.
+        h.update((part.len() as u64).to_le_bytes());
+        h.update(part.as_bytes());
+    }
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Replace each `{key}` in `tpl` with its value in one pass, so a value
+/// containing `{other}` is left as written.
+fn fill(tpl: &str, vars: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(tpl.len());
+    let mut rest = tpl;
+    while let Some(i) = rest.find('{') {
+        out.push_str(&rest[..i]);
+        rest = &rest[i..];
+        match vars
+            .iter()
+            .find(|(k, _)| rest[1..].starts_with(k) && rest[1 + k.len()..].starts_with('}'))
+        {
+            Some((k, v)) => {
+                out.push_str(v);
+                rest = &rest[k.len() + 2..];
+            }
+            None => {
+                out.push('{');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// The worker's prompt. It depends only on the task and its latest
 /// handoff, not on the job (no paths, ids or branch names), so attempts at
 /// the same task state share a prompt and can be compared as alternatives.
 pub fn render_prompt(reference: &str, task: &Value, handoff: Option<&Handoff>) -> String {
     let field = |k: &str| task[k].as_str().unwrap_or("").trim().to_string();
-    let mut p = format!(
-        "You are working on task {reference}: {}\n\n",
-        field("title")
+    let mut p = fill(
+        TPL_HEAD,
+        &[("reference", reference), ("title", &field("title"))],
     );
     let body = field("body");
     if !body.is_empty() {
-        p.push_str(&format!("{body}\n\n"));
+        p.push_str(&fill(TPL_BODY, &[("body", &body)]));
     }
     let acc = field("acceptance");
     if !acc.is_empty() {
-        p.push_str(&format!("Acceptance criteria:\n{acc}\n\n"));
+        p.push_str(&fill(TPL_ACCEPTANCE, &[("acceptance", &acc)]));
     }
     if let Some(h) = handoff {
-        p.push_str(&format!(
-            "The previous worker ({}) left this handoff. Read it before doing anything else.\n\n{}\n\n",
-            h.author, h.body
+        p.push_str(&fill(
+            TPL_HANDOFF,
+            &[("author", &h.author), ("handoff", &h.body)],
         ));
     }
-    p.push_str(&format!(
-        "You are in a git worktree on a branch of your own. Commit your work with git as you go; \
-         anything left uncommitted when you exit is committed for you. Do not push and do not \
-         switch branches.\n\n\
-         When you finish or stop, write a handoff to the file {HANDOFF_FILE} in the root of this \
-         worktree, your current directory: markdown with the sections Goal, Done, Decisions (and \
-         why), Ruled out, Left to do, Open questions, How to verify. Write it for a reader with \
-         none of your context. Do not commit it; it is read and removed when you exit.\n\n\
-         You are a headless worker started by autobahn-client's dispatch. The process that \
-         started you holds this task's lease and records your handoff when you exit. Do not \
-         call claim_task, write_handoff, release_task, complete_task, pickup, checkpoint or \
-         dispatch for this task; your handoff goes only in the file above. Do not follow the \
-         autobahn skill's pickup or checkpoint steps.\n"
-    ));
+    p.push_str(&fill(TPL_TAIL, &[("handoff_file", HANDOFF_FILE)]));
     p
 }
 
@@ -1933,6 +1990,40 @@ fn new_job_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The template version ignores the task's text and follows the
+    /// template's: different tasks render different prompts from one
+    /// version, and any change to a part changes it.
+    #[test]
+    fn template_version_follows_the_template_not_the_task() {
+        let t1 = serde_json::json!({"title": "A", "body": "one"});
+        let t2 = serde_json::json!({"title": "B", "body": "two {title}"});
+        let p1 = render_prompt("WEB-1", &t1, None);
+        let p2 = render_prompt("WEB-2", &t2, None);
+        assert_ne!(p1, p2);
+        // A placeholder inside a task's text is not substituted again.
+        assert!(p2.contains("two {title}"), "{p2}");
+        assert!(p1.contains(".autobahn-handoff.md"), "{p1}");
+        assert!(p1.starts_with("You are working on task WEB-1: A\n\none\n\n"));
+        let v = prompt_template_version();
+        assert_eq!(v.len(), 64);
+        assert_eq!(v, prompt_template_version());
+        let base = [TPL_HEAD, TPL_BODY, TPL_ACCEPTANCE, TPL_HANDOFF, TPL_TAIL];
+        assert_eq!(template_version(&base), v);
+        let mut changed = base.map(str::to_string);
+        changed[4].push_str("Be brief.\n");
+        let changed: Vec<&str> = changed.iter().map(String::as_str).collect();
+        assert_ne!(template_version(&changed), v);
+        // Text moved between parts is a different template.
+        let moved = [
+            "You are working on task {reference}: {title}\n",
+            "\n{body}\n\n",
+            TPL_ACCEPTANCE,
+            TPL_HANDOFF,
+            TPL_TAIL,
+        ];
+        assert_ne!(template_version(&moved), v);
+    }
 
     /// A failed spawn whose cleanup left config entries keeps its record, so
     /// other processes still match the leftover entries.
