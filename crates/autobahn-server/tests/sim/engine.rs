@@ -808,7 +808,6 @@ impl Sim {
         kind: &'static str,
         before: &HashMap<String, Row>,
     ) -> Result<(), (&'static str, String)> {
-        let now = self.clock.now();
         let after = self.rows().await?;
         for t in &self.tasks {
             let Some(row) = after.get(&t.id) else {
