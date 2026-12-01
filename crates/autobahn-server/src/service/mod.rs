@@ -22,12 +22,14 @@ use std::time::Duration;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::{QueryBuilder, Sqlite, SqliteConnection, SqlitePool};
 
+use crate::clock::Clock;
 use crate::error::{Error, Result};
-use crate::model::{Actor, Event, ts};
+use crate::model::{Actor, Event};
 
 #[derive(Clone)]
 pub struct Service {
     pool: SqlitePool,
+    clock: Clock,
 }
 
 /// Columns for [`Event`]. Callers append `AND ...` filters.
@@ -55,6 +57,11 @@ impl Service {
     /// Open (creating if needed) the database at `url` and run migrations.
     /// `url` is a sqlx SQLite URL such as `sqlite://autobahn.db` or `sqlite::memory:`.
     pub async fn open(url: &str) -> Result<Self> {
+        Self::open_with_clock(url, Clock::System).await
+    }
+
+    /// Like [`Service::open`], with `clock` supplying every time decision.
+    pub async fn open_with_clock(url: &str, clock: Clock) -> Result<Self> {
         let in_memory = url.contains(":memory:");
         let mut opts = SqliteConnectOptions::from_str(url)?
             .create_if_missing(true)
@@ -73,7 +80,11 @@ impl Service {
             .run(&pool)
             .await
             .map_err(|e| Error::Other(e.into()))?;
-        Ok(Self { pool })
+        Ok(Self { pool, clock })
+    }
+
+    pub fn clock(&self) -> &Clock {
+        &self.clock
     }
 
     pub fn pool(&self) -> &SqlitePool {
@@ -88,6 +99,7 @@ impl Service {
     }
 
     pub(crate) async fn record(
+        &self,
         conn: &mut SqliteConnection,
         actor: Option<&Actor>,
         scope: EventScope<'_>,
@@ -98,7 +110,7 @@ impl Service {
             "INSERT INTO events (at, actor_id, customer_id, project_id, task_id, doc_id, kind, data) \
              VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         )
-        .bind(ts::now())
+        .bind(self.clock.now())
         .bind(actor.map(|a| a.id.as_str()))
         .bind(scope.customer_id)
         .bind(scope.project_id)

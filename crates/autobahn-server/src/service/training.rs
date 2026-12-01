@@ -394,7 +394,7 @@ impl Service {
         .bind(keep(trajectory))
         .bind(keep(a.trajectory_format.clone()))
         .bind(keep(diff))
-        .bind(ts::now())
+        .bind(self.clock.now())
         .bind(&a.idempotency_key)
         .bind(usage.input_tokens)
         .bind(usage.output_tokens)
@@ -407,7 +407,7 @@ impl Service {
         .bind(&a.prompt_template_version)
         .execute(&mut *tx)
         .await?;
-        Service::record(
+        self.record(
             &mut tx,
             Some(actor),
             scope(&task),
@@ -625,11 +625,11 @@ impl Service {
         .bind(corrected_by.as_ref().and_then(|a| a.model.as_deref()))
         .bind(&r.prompt_template)
         .bind(&r.prompt_template_version)
-        .bind(ts::now())
+        .bind(self.clock.now())
         .execute(&mut *tx)
         .await?;
         let unsupported = r.claims.iter().filter(|c| !c.supported).count();
-        Service::record(
+        self.record(
             &mut tx,
             Some(actor),
             scope(&task),
@@ -668,7 +668,7 @@ impl Service {
             .bind(&c.id)
             .execute(&mut *tx)
             .await?;
-        Service::record(
+        self.record(
             &mut tx,
             None,
             super::EventScope {
