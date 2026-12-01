@@ -45,12 +45,15 @@ Inputs:
   prompt, since the repository has no base. Reviewers run with no tracker access
   (no token, no MCP registration: an empty HOME or a profile without autobahn),
   no network tools (no gh, web fetch or git remotes; the model API is the only
-  network use), and a prompt with task references, titles and handoffs removed and
-  a neutral description of the change. Otherwise a reviewer could look the defect
+  network use), and a prompt with task references and titles removed and a
+  neutral description of the change. The handoff is kept with its task and
+  branch references removed, so its claims can be checked. Otherwise a reviewer could look the defect
   up in the tracker or on public GitHub. Canaries (task 6) run the same way.
 - Prompts: the round 1 prompts of two methods and the exchange prompt come from
   task 1 (see "Reviewer prompts").
-- Reviewers: Claude Opus and Claude Sonnet.
+- Reviewers: Claude Opus and Claude Sonnet, both with the adversarial method
+  prompt, so the single arms compare models, not methods. The checklist method
+  is for same-model panels and is not measured here.
 
 Arms. Each reviewer reviews every original and copy three times (runs 1 to 3):
 
@@ -83,8 +86,9 @@ Measures, per run:
   price on the run date (cache at its own rates; prices recorded). Panel cost is
   both round 1 runs plus the exchange runs.
 - Also reported: wall time, flips and the evidence each cited. "Cites evidence"
-  is mechanical: a non-empty evidence field containing a `path:line` that exists in
-  the change's tree, or a command plus its output. Nothing else counts.
+  is mechanical: a non-empty `evidence` field containing a `path:line` that exists
+  in the change's tree, or a non-empty structured `repro` (`command` and
+  `output`). Nothing else counts. Findings and stances both carry `repro`.
 
 Noise, per measure (caught, false rejects, cost): the largest spread (highest
 minus lowest of the 3 runs) over all arms, with a floor of 1 for the two counts.
@@ -155,8 +159,8 @@ the attempt's model where an alternative exists; the server cannot enforce this
 (its self-review check compares actors only, `training.rs:597`), so it is client
 selection logic.
 
-With one strong model the panel runs it twice with prompts of materially
-different method: an adversarial "break this change" prompt and a checklist of
+With one configured reviewer model the panel runs it twice with prompts of
+materially different method: an adversarial "break this change" prompt and a checklist of
 the handoff's claims and the failure modes of the change's language and files. Reordering instructions
 does not count. The second prompt is written by a different model than the first;
 each template records `method` and `written_by`, and the client refuses a
@@ -310,8 +314,12 @@ needed.
 All run in the client with the panel's actor and token.
 
 - accept: `complete_task` (state `done`).
-- reject: record a handoff with the corrected handoff text and the confirmed
-  findings in full (scenario and evidence), for every project, like any handoff
+- reject: record a handoff with the corrected handoff text, the confirmed
+  findings in full (scenario and evidence), and the attempt's code reference
+  (`repo`, `branch`, `commit_sha`), so the redispatched worker starts from the
+  rejected commit and its push fast-forwards the task branch; without a code
+  reference dispatch starts from the default branch (`dispatch.rs:497-511`) and
+  the push to `task/<id>` is refused. The handoff goes to every project, like any handoff
   today; the training opt-in rule governs only the panel's own stored evidence and
   exports. Release the lease to state `ready` (`claim_task` moves only `backlog`
   and `ready` tasks to `in_progress`, `tasks.rs:332`), then redispatch; the
@@ -320,13 +328,21 @@ All run in the client with the panel's actor and token.
   from the worker's token and claims as the worker (`dispatch.rs:308-309`,
   `343-347`).
 - The panel that redispatches also waits on that job and panels its attempt, until
-  accept or escalation. The runner owns the chain, not the session.
+  accept or escalation. The runner owns the chain, not the session. The rejecting
+  panel keeps its status; its `redispatch` record has `next_panel` null, and its
+  runner keeps the heartbeat, until a panel exists on the redispatched attempt, so
+  resume finds an open chain like a `running` panel.
+  A resumed runner without the job in memory finds the attempt with
+  `list_attempts`; if the job failed (task back in `ready`, `dispatch.rs:1337`)
+  or no attempt appears within the worker's timeout, it escalates with the job's
+  error.
 - Redispatch rule. `reject_count` is the number of result-`reject` panels on the
   task's attempts. First reject: the same worker. Second: the next stronger
   configured worker by an integer `rank` on `WorkerConfig` (`config.rs:102`) in the
   client's config (the lowest rank above the current one among headless-allowed
   workers; none: escalate). Third: escalate. Before acting the client records
-  `panels.redispatch` (`reject_count`, `decision`, `worker`, `done`) and sets `done`
+  `panels.redispatch` (`reject_count`, `decision`, `worker`, `done`, `next_panel`)
+  and sets `done`
   after `dispatch` returns a job id. A runner resuming a panel whose `redispatch` is
   recorded and not `done`, with the task still `ready` and no newer job, follows
   the recorded worker, and escalates if that worker is not in its local config.
@@ -375,7 +391,8 @@ repository it has locally, matched by remote URL, and leaves the others.
 `running` panel with one conditional update that succeeds when `runner` is null or
 its own, or `heartbeat_at` is older than 5 minutes, so two clients on the panel
 actor cannot both run it. At start it lists `running` panels, takes over stale
-ones and continues from the last completed round; a posted review is not requested
+ones (and panels with an open redispatch chain, the same way) and continues from
+the last completed round; a posted review is not requested
 again.
 
 ### Task ownership and lease
@@ -385,8 +402,8 @@ panel claims the lease as a dedicated panel actor (token in the client's `[panel
 config) for 60 minutes and renews it on a 10-minute timer for the whole panel, as
 dispatch does (`dispatch.rs:70-71`, `751-753`), since a round with the tiebreaker
 can outlast a lease. While it is held, `complete_task` from another actor is
-refused (`tasks.rs:486`), and so is `release_task` without `force=true`
-(`tasks.rs:425`). `dispatch` refuses a leased task (`dispatch.rs:331-333`), so the
+refused (`tasks.rs:500`), and so is `release_task` without `force=true`
+(`tasks.rs:439`). `dispatch` refuses a leased task (`dispatch.rs:331-333`), so the
 panel releases before redispatching. If the client stops, the lease expires, the
 task stays in `review` and the next runner resumes the panel.
 
@@ -400,12 +417,14 @@ no `claim_task` (the panel holds the lease), branch, push, handoff file or uploa
 jobs are keyed by (panel, slot), since dispatch allows one job per task
 (`dispatch.rs:321-329`); it runs in a detached worktree at `commit_sha` with
 remotes removed, source files read-only and build output in the job directory, and
-a modified tracked tree (`git status --porcelain`) invalidates the review; the
+a modified tracked tree (`git status --porcelain`) invalidates the review. Reviewer
+jobs get the experiment's isolation: no tracker token or autobahn MCP registration
+(they need none, since they only write a file), so neither member can read the
+other's posted review before its own is done. The
 reviewer writes its structured review to a file named in the prompt and the client
 validates it and posts it with `record_panel_review` under the reviewer's own actor
-token. Prompt versions follow the AB-42 rule (`docs/design.md:592-600`), or the
-file-hash rule for a session following a skill (`docs/design.md:798-806`); the
-review records the general prompt in `prompt_template` and
+token. Prompt versions follow "Reviewer prompts" (sha256 of the committed file);
+the review records the general prompt in `prompt_template` and
 `prompt_template_version` and the sections in `prompt_sections`.
 
 ### Reviewer guard
@@ -414,18 +433,18 @@ review records the general prompt in `prompt_template` and
 (`mcp.rs:169,203,254`); reviewer jobs get it and it also refuses `review_panel`.
 The client cannot stop an agent calling the server with its own profile's token
 (`docs/design.md:467-469`), and today any actor can force `release_task`
-(`tasks.rs:424-425`) and force `update_task` over a lease, including to `done`
+(`tasks.rs:438-439`) and force `update_task` over a lease, including to `done`
 (`tasks.rs:213-220`). Server rules for a task with a `running` panel:
 
 - `release_task` and `update_task` with `force=true` are refused for every actor
   except the panel's actor and a human actor (`actors.kind`, `0001_init.sql:14`),
-  checked where the flags are read (`tasks.rs:215`, `tasks.rs:425`).
+  checked where the flags are read (`tasks.rs:215`, `tasks.rs:439`).
 - `review_attempt` on a panel's attempt is refused for non-human actors while the
   panel is `running`. Members post only through `record_panel_review`, which
   accepts a review from the actor registered for that slot; `record_panel` accepts
   only the panel actor.
 - `write_handoff` by a non-holder is refused unless that actor was the last
-  claimant with no successor (`handoffs.rs:253-262`); the panel actor is the
+  claimant with no successor (`handoffs.rs:255-270`); the panel actor is the
   successor.
 
 A human-kind token is exempt and its reviews count as human, so the client refuses
@@ -655,6 +674,7 @@ each finding an identity; `reviews.claims` keeps every check.
 
 - `panels`: `attempt_id`, `status`, `agreement`, `result_verdict`, `same_model`,
   `tiebreak_same_model`, `claims_review_id`, `audit`, `redispatch` (JSON), `policy`,
+  `repo` (matched with the client's URL normalisation, `dispatch.rs:1832-1840`),
   `runner`, `heartbeat_at`, `started_at`, `finished_at`; `panel_members`: `panel_id`,
   `slot`, `actor_id`, `agent`, `model`, prompt name, version and sections,
   `selection_id`, `replaced`, the four token counts, `duration_ms`.
@@ -665,7 +685,7 @@ each finding an identity; `reviews.claims` keeps every check.
   (independent, exchange, tiebreak, human, none), `severity` (null while split);
   `finding_cluster_members` has `matched_by` (`code` or
   `light:<model>:<template version>`); `finding_stances`: `review_id` (round 2),
-  `finding_id`, `stance`, proposed `severity`, `evidence`.
+  `finding_id`, `stance`, proposed `severity`, `evidence`, `repro`.
 - `panel_changes`: `panel_id`, `member_id`, `subject` (`verdict`, `withdrew_own`,
   `agreed_other`), `finding_id`, `from_value`, `to_value`, `new_evidence` (null:
   none cited), `toward_final`, `truth_basis`. `finding_outcomes`: `finding_id`
