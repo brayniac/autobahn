@@ -2753,3 +2753,26 @@ async fn a_stale_temporary_pending_file_is_removed_at_resume() {
     assert!(!old.exists());
     assert!(fresh.exists());
 }
+
+/// The job timeout runs on tokio's clock, so a test pauses it and advances
+/// past the limit instead of waiting a minute.
+#[tokio::test]
+async fn a_job_past_its_timeout_is_killed_without_waiting() {
+    let s = setup().await;
+    let slow = script(&s, "slow.sh", "echo started\nexec sleep 300");
+    let d = dispatcher(&s, vec![("pi-local", worker(&slow))]);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    // Let the worker start, then stop real time. timeout_minutes is 1.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    tokio::time::pause();
+    let before = std::time::Instant::now();
+    tokio::time::advance(Duration::from_secs(61)).await;
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert!(before.elapsed() < Duration::from_secs(20));
+    assert_eq!(job.state, JobState::Failed);
+    assert!(
+        job.error.as_deref().unwrap_or("").contains("timed out"),
+        "{:?}",
+        job.error
+    );
+}

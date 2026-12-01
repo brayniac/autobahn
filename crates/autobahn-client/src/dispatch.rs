@@ -723,7 +723,7 @@ impl Dispatcher {
         // tokio's Child::id() is None once the child has been waited on, so
         // the group id is taken now, while it is still known.
         let pgid = child.id();
-        let started = std::time::Instant::now();
+        let started = tokio::time::Instant::now();
         let deadline = tokio::time::sleep(timeout);
         tokio::pin!(deadline);
         let mut renew = tokio::time::interval(RENEW_EVERY);
