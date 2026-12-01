@@ -5,7 +5,7 @@ use sqlx::{QueryBuilder, Sqlite};
 
 use super::{EventScope, Service, fts_query, new_id, push_visible};
 use crate::error::{Error, Result};
-use crate::model::{Actor, Doc, DocHit, DocSummary, ts};
+use crate::model::{Actor, Doc, DocHit, DocSummary};
 
 const DOC_SELECT: &str = "SELECT c.slug AS customer, p.key AS project, d.path, d.title, \
     d.current_version AS version, an.display AS updated_by, d.updated_at \
@@ -152,7 +152,7 @@ impl Service {
                 "doc {path:?} is at version {current}, not {base}; re-read it and merge your change"
             )));
         }
-        let now = ts::now();
+        let now = self.clock.now();
         let version = current + 1;
         let doc_id = match existing {
             Some((id, _)) => {
@@ -214,7 +214,7 @@ impl Service {
             task_id: None,
             doc_id: Some(&doc_id),
         };
-        Self::record(
+        self.record(
             &mut tx,
             Some(actor),
             scope,

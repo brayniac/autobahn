@@ -585,7 +585,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Add a progress note to a task. If you hold the lease, it is extended to at least 30 minutes from now."
+        description = "Add a progress note to a task. If you hold the lease, it is extended to at least 30 minutes from now. If your lease has expired but not yet been swept, the call is refused; claim_task again. After the sweep it only records the note."
     )]
     async fn log_progress(
         &self,

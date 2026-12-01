@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 
 use super::{Service, new_id, unique_to_conflict};
 use crate::error::{Error, Result};
-use crate::model::{Actor, Customer, ts};
+use crate::model::{Actor, Customer};
 
 const ACTOR_SELECT: &str = "SELECT a.id, u.id AS user_id, u.handle, a.kind, an.display, u.is_admin \
     FROM actors a JOIN users u ON u.id = a.user_id JOIN actor_names an ON an.id = a.id";
@@ -89,7 +89,7 @@ impl Service {
         validate_name("handle", handle)?;
         let mut tx = self.write_tx().await?;
         let user_id = new_id();
-        let now = ts::now();
+        let now = self.clock.now();
         sqlx::query(
             "INSERT INTO users (id, handle, display_name, is_admin, created_at) VALUES (?, ?, ?, ?, ?)",
         )
@@ -182,7 +182,7 @@ impl Service {
                     .bind(&user_id)
                     .bind(kind)
                     .bind(name)
-                    .bind(ts::now())
+                    .bind(self.clock.now())
                     .execute(&mut *tx)
                     .await
                     .map_err(|e| unique_to_conflict(e, || format!("actor name {name:?} is taken")))?;
@@ -195,7 +195,7 @@ impl Service {
             .bind(&actor_id)
             .bind(hash_token(&token))
             .bind(label)
-            .bind(ts::now())
+            .bind(self.clock.now())
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
@@ -213,7 +213,7 @@ impl Service {
             .await?;
         let actor = row.map(actor_from_row).ok_or(Error::Unauthorized)?;
         sqlx::query("UPDATE tokens SET last_used_at = ? WHERE token_hash = ?")
-            .bind(ts::now())
+            .bind(self.clock.now())
             .bind(&hash)
             .execute(&self.pool)
             .await?;
@@ -253,7 +253,7 @@ impl Service {
     /// Revoke the active token with this id.
     pub async fn revoke_token_by_id(&self, id: &str) -> Result<()> {
         let n = sqlx::query("UPDATE tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL")
-            .bind(ts::now())
+            .bind(self.clock.now())
             .bind(id)
             .execute(&self.pool)
             .await?
@@ -299,7 +299,7 @@ impl Service {
         let n = sqlx::query(
             "UPDATE tokens SET revoked_at = ? WHERE token_hash = ? AND revoked_at IS NULL",
         )
-        .bind(ts::now())
+        .bind(self.clock.now())
         .bind(hash_token(token))
         .execute(&self.pool)
         .await?
