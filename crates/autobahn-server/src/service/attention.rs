@@ -24,9 +24,12 @@ pub const DEFAULT_CATCH_UP_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
 
 const MAX_DETAIL_CHARS: usize = 2000;
 
-/// Event kinds `catch_up` reports. Progress notes, lease renewals and doc
-/// edits are left out: they are frequent and say little about what changed.
-const CATCH_UP_KINDS: [&str; 9] = [
+/// Event kinds `catch_up` reports. Progress notes and customer creation are
+/// left out: progress notes are frequent and say little about what changed.
+const CATCH_UP_KINDS: [&str; 12] = [
+    "project_created",
+    "project_updated",
+    "doc_written",
     "task_created",
     "task_claimed",
     "task_released",
@@ -65,7 +68,7 @@ pub struct HandoffSummary {
     pub left_to_do: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, JsonSchema, sqlx::FromRow)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct CatchUpEvent {
     pub id: i64,
     #[serde(serialize_with = "ts::ser")]
@@ -78,11 +81,43 @@ pub struct CatchUpEvent {
     pub task_title: Option<String>,
     /// Event payload. attempt_recorded carries the outcome, attempt_reviewed
     /// the verdict, task_updated the changed fields.
-    #[sqlx(json)]
     pub data: serde_json::Value,
     /// For handoff_written, what the handoff says.
-    #[sqlx(skip)]
     pub handoff: Option<HandoffSummary>,
+}
+
+#[derive(sqlx::FromRow)]
+struct EventRow {
+    id: i64,
+    at: i64,
+    actor: Option<String>,
+    kind: String,
+    project: Option<String>,
+    task: Option<String>,
+    task_title: Option<String>,
+    #[sqlx(json)]
+    data: serde_json::Value,
+    handoff_body: Option<String>,
+}
+
+impl From<EventRow> for CatchUpEvent {
+    fn from(r: EventRow) -> Self {
+        let handoff = r.handoff_body.map(|b| HandoffSummary {
+            title: handoff_title(&b),
+            left_to_do: section(&b, "Left to do").map(|s| clip(&s)),
+        });
+        CatchUpEvent {
+            id: r.id,
+            at: r.at,
+            actor: r.actor,
+            kind: r.kind,
+            project: r.project,
+            task: r.task,
+            task_title: r.task_title,
+            data: r.data,
+            handoff,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema, sqlx::FromRow)]
@@ -98,12 +133,18 @@ pub struct Holding {
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct CatchUp {
-    #[serde(serialize_with = "ts::ser")]
-    #[schemars(with = "String")]
-    pub since: i64,
+    /// Start of the window as a time. Set for an explicit `since` and for the
+    /// default 24-hour window; absent when the window starts at the caller's
+    /// last catch-up, which is a position in the event log, not a time.
+    #[serde(serialize_with = "ts::ser_opt")]
+    #[schemars(with = "Option<String>")]
+    pub since: Option<i64>,
     /// "explicit", "last_catch_up" or "default_window" (the last 24 hours,
     /// used when the caller has never caught up).
     pub since_source: String,
+    /// Id of the last event the window can contain: the newest event when
+    /// the call read it.
+    pub through_event: i64,
     #[serde(serialize_with = "ts::ser")]
     #[schemars(with = "String")]
     pub until: i64,
@@ -142,19 +183,37 @@ fn clip(s: &str) -> String {
 
 /// The text under the markdown heading named `name` (case-insensitive,
 /// optional trailing colon), up to the next heading of the same or a higher
-/// level. None if there is no such heading.
+/// level. A bold label line (`**Name:**`) also counts as a heading. None if
+/// there is no such heading.
 pub(crate) fn section(body: &str, name: &str) -> Option<String> {
     let mut level = None;
     let mut out: Vec<&str> = Vec::new();
     for line in body.lines() {
         let trimmed = line.trim_start();
-        let hashes = trimmed.chars().take_while(|&c| c == '#').count();
-        if hashes > 0 && trimmed[hashes..].starts_with(' ') {
+        let mut hashes = trimmed.chars().take_while(|&c| c == '#').count();
+        let mut heading = hashes > 0 && trimmed[hashes..].starts_with(' ');
+        let mut text = if heading {
+            trimmed[hashes..].trim()
+        } else {
+            ""
+        };
+        // A line that is only a bold label, `**Open questions:**`, counts as
+        // a heading below every `#` level.
+        let t = trimmed.trim_end().trim_end_matches(':');
+        if !heading && t.starts_with("**") && t.len() > 4 {
+            let inner = t.trim_start_matches('*').trim_end_matches('*');
+            if !inner.contains("**") && t.ends_with("**") {
+                heading = true;
+                hashes = 7;
+                text = inner.trim_end_matches(':');
+            }
+        }
+        if heading {
             match level {
                 Some(l) if hashes <= l => break,
                 Some(_) => {}
                 None => {
-                    let text = trimmed[hashes..].trim().trim_end_matches(':').trim();
+                    let text = text.trim_end_matches(':').trim();
                     if text.eq_ignore_ascii_case(name) {
                         level = Some(hashes);
                     }
@@ -169,22 +228,33 @@ pub(crate) fn section(body: &str, name: &str) -> Option<String> {
     level.map(|_| out.join("\n").trim().to_string())
 }
 
-/// Whether section text says there is nothing in it.
-fn is_blank_answer(text: &str) -> bool {
-    text.lines()
-        .map(|l| {
-            l.trim()
-                .trim_start_matches(['-', '*', '+', '•'])
-                .trim()
-                .trim_end_matches('.')
-                .to_ascii_lowercase()
-        })
-        .all(|l| {
-            matches!(
-                l.as_str(),
-                "" | "none" | "n/a" | "na" | "nothing" | "no open questions" | "no"
-            )
-        })
+/// Whether section text says there is nothing in it: every line is empty or
+/// starts with "none", "nothing", "n/a", "no questions" or "no open
+/// questions" followed by the end of the line or a non-alphanumeric
+/// character. Markers (`-*+•_()`) and a trailing '.' are ignored. A line such
+/// as "None of the options work; which?" counts as blank (false negative).
+pub(crate) fn is_blank_answer(text: &str) -> bool {
+    const BLANK: [&str; 5] = [
+        "none",
+        "nothing",
+        "n/a",
+        "no questions",
+        "no open questions",
+    ];
+    text.lines().all(|l| {
+        let l = l
+            .trim()
+            .trim_matches(|c: char| "-*+•_()".contains(c) || c.is_whitespace())
+            .trim_end_matches('.')
+            .trim()
+            .to_ascii_lowercase();
+        l.is_empty()
+            || l == "no"
+            || BLANK.iter().any(|b| {
+                l.strip_prefix(b)
+                    .is_some_and(|rest| !rest.starts_with(|c: char| c.is_alphanumeric()))
+            })
+    })
 }
 
 fn handoff_title(body: &str) -> String {
@@ -366,42 +436,69 @@ impl Service {
         Ok(items)
     }
 
-    /// Events in a window for `q.projects` (all visible projects if empty),
-    /// oldest first, plus who holds which task now. A call with no
-    /// `q.since` starts at the caller's previous such call and records this
-    /// one as the new mark; a call with `since` leaves the mark alone. If
-    /// the result is truncated the mark moves only to just before the last
-    /// returned event, so the next call may repeat events from that
-    /// millisecond but loses none.
+    /// Events for `q.projects` (all visible projects if empty), oldest
+    /// first, plus who holds which task now.
+    ///
+    /// The window is chosen by `q.since`:
+    /// - a timestamp: events after it, and the caller's mark is untouched;
+    /// - none, with a mark: events with an id above the caller's mark;
+    /// - none, no mark: the last 24 hours.
+    ///
+    /// A call with no `since` that covers every visible project (no
+    /// `q.projects`) moves the mark: to the last returned event's id if the
+    /// result is truncated, otherwise to the newest event id read in the same
+    /// transaction as the query. A call naming projects leaves the mark, so a
+    /// later all-projects call still sees what the narrower call skipped.
+    /// Event ids are assigned in commit order (writes are serialised), so
+    /// paging by id repeats nothing and loses nothing, including events in
+    /// the same millisecond.
     pub async fn catch_up(&self, actor: &Actor, q: &CatchUpQuery) -> Result<CatchUp> {
         let projects = self.scope_projects(actor, &q.projects).await?;
+        let limit = q.limit.unwrap_or(200).clamp(1, 1000);
+        let moves_mark = q.since.is_none() && projects.is_none();
+
+        let mut tx = self.pool.begin().await?;
         let until = self.clock.now();
-        let (since, since_source) = match q.since {
-            Some(s) => (s, "explicit"),
+        let max_id: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM events")
+            .fetch_one(&mut *tx)
+            .await?;
+        let (since, since_source, after_id) = match q.since {
+            Some(s) => (Some(s), "explicit", None),
             None => {
                 let mark: Option<i64> =
-                    sqlx::query_scalar("SELECT at FROM catchup_marks WHERE actor_id = ?")
+                    sqlx::query_scalar("SELECT event_id FROM catchup_marks WHERE actor_id = ?")
                         .bind(&actor.id)
-                        .fetch_optional(&self.pool)
+                        .fetch_optional(&mut *tx)
                         .await?;
                 match mark {
-                    Some(m) => (m, "last_catch_up"),
-                    None => (until - DEFAULT_CATCH_UP_WINDOW_MS, "default_window"),
+                    Some(m) => (None, "last_catch_up", Some(m)),
+                    None => (
+                        Some(until - DEFAULT_CATCH_UP_WINDOW_MS),
+                        "default_window",
+                        None,
+                    ),
                 }
             }
         };
-        let limit = q.limit.unwrap_or(200).clamp(1, 1000);
 
         let mut qb = QueryBuilder::<Sqlite>::new(
             "SELECT e.id, e.at, an.display AS actor, e.kind, p.key AS project, \
              CASE WHEN t.id IS NULL THEN NULL ELSE p.key || '-' || t.number END AS task, \
-             t.title AS task_title, e.data \
+             t.title AS task_title, e.data, h.body AS handoff_body \
              FROM events e LEFT JOIN actor_names an ON an.id = e.actor_id \
              LEFT JOIN tasks t ON t.id = e.task_id \
              LEFT JOIN projects p ON p.id = COALESCE(t.project_id, e.project_id) \
-             WHERE e.at > ",
+             LEFT JOIN handoffs h ON e.kind = 'handoff_written' \
+                 AND h.id = json_extract(e.data, '$.handoff_id') \
+             WHERE e.id <= ",
         );
-        qb.push_bind(since).push(" AND e.at <= ").push_bind(until);
+        qb.push_bind(max_id);
+        if let Some(s) = since {
+            qb.push(" AND e.at > ").push_bind(s);
+        }
+        if let Some(id) = after_id {
+            qb.push(" AND e.id > ").push_bind(id);
+        }
         qb.push(" AND e.kind IN (");
         let mut sep = qb.separated(", ");
         for k in CATCH_UP_KINDS {
@@ -411,26 +508,10 @@ impl Service {
         push_visible(&mut qb, actor, "e.customer_id");
         push_projects(&mut qb, &projects, "COALESCE(t.project_id, e.project_id)");
         qb.push(" ORDER BY e.id ASC LIMIT ").push_bind(limit + 1);
-        let mut events: Vec<CatchUpEvent> = qb.build_query_as().fetch_all(&self.pool).await?;
-        let truncated = events.len() as i64 > limit;
-        events.truncate(limit as usize);
-
-        for ev in &mut events {
-            if ev.kind != "handoff_written" {
-                continue;
-            }
-            let Some(id) = ev.data.get("handoff_id").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            let body: Option<String> = sqlx::query_scalar("SELECT body FROM handoffs WHERE id = ?")
-                .bind(id)
-                .fetch_optional(&self.pool)
-                .await?;
-            ev.handoff = body.map(|b| HandoffSummary {
-                title: handoff_title(&b),
-                left_to_do: section(&b, "Left to do").map(|s| clip(&s)),
-            });
-        }
+        let mut rows: Vec<EventRow> = qb.build_query_as().fetch_all(&mut *tx).await?;
+        let truncated = rows.len() as i64 > limit;
+        rows.truncate(limit as usize);
+        let events: Vec<CatchUpEvent> = rows.into_iter().map(Into::into).collect();
 
         let mut qb = QueryBuilder::<Sqlite>::new(
             "SELECT p.key AS project, p.key || '-' || t.number AS task, t.title AS title, \
@@ -443,19 +524,20 @@ impl Service {
         push_visible(&mut qb, actor, "p.customer_id");
         push_projects(&mut qb, &projects, "t.project_id");
         qb.push(" ORDER BY p.key, t.number");
-        let holding: Vec<Holding> = qb.build_query_as().fetch_all(&self.pool).await?;
+        let holding: Vec<Holding> = qb.build_query_as().fetch_all(&mut *tx).await?;
+        tx.commit().await?;
 
-        if q.since.is_none() {
-            let mark = match (truncated, events.last()) {
-                (true, Some(last)) => last.at - 1,
-                _ => until,
-            };
+        let through_event = match (truncated, events.last()) {
+            (true, Some(last)) => last.id,
+            _ => max_id,
+        };
+        if moves_mark {
             sqlx::query(
-                "INSERT INTO catchup_marks (actor_id, at) VALUES (?, ?) \
-                 ON CONFLICT (actor_id) DO UPDATE SET at = excluded.at",
+                "INSERT INTO catchup_marks (actor_id, event_id) VALUES (?, ?) \
+                 ON CONFLICT (actor_id) DO UPDATE SET event_id = excluded.event_id",
             )
             .bind(&actor.id)
-            .bind(mark)
+            .bind(through_event)
             .execute(&self.pool)
             .await?;
         }
@@ -463,6 +545,7 @@ impl Service {
         Ok(CatchUp {
             since,
             since_source: since_source.into(),
+            through_event,
             until,
             events,
             truncated,
@@ -520,6 +603,37 @@ mod tests {
         assert!(is_blank_answer("None."));
         assert!(is_blank_answer("- none"));
         assert!(!is_blank_answer("- should we keep X?"));
+        for t in [
+            "None so far.",
+            "_None._",
+            "*None*",
+            "(none)",
+            "None; everything was decided above.",
+            "No questions.",
+            "Nothing open.",
+            "None at this time.",
+            "- N/A",
+            "None\n\nNothing",
+        ] {
+            assert!(is_blank_answer(t), "{t}");
+        }
+        for t in [
+            "Nonetheless, which?",
+            "Notable: should we?",
+            "None\nShould we keep X?",
+        ] {
+            assert!(!is_blank_answer(t), "{t}");
+        }
+        // Known false negative: a sentence that starts with "None".
+        assert!(is_blank_answer("None of the options work; which?"));
+    }
+
+    #[test]
+    fn bold_label_starts_a_section() {
+        let b = "Done\n\n**Open questions:**\n- keep X?\n\n**How to verify:**\nrun\n";
+        assert_eq!(section(b, "Open questions").as_deref(), Some("- keep X?"));
+        let b = "**Open questions**:\nnone\n## Next\n";
+        assert_eq!(section(b, "open questions").as_deref(), Some("none"));
     }
 
     #[test]

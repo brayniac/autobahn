@@ -459,6 +459,10 @@ async fn catch_up_windows_events_and_reports_holders() {
     assert!(all.events.len() > c.events.len());
 }
 
+fn task_events(c: &autobahn_server::service::CatchUp) -> usize {
+    c.events.iter().filter(|e| e.task.is_some()).count()
+}
+
 #[tokio::test]
 async fn catch_up_scopes_to_projects_and_visibility() {
     let w = world().await;
@@ -468,9 +472,14 @@ async fn catch_up_scopes_to_projects_and_visibility() {
 
     let all = w.svc.catch_up(&w.alice, &since(0)).await.unwrap();
     assert_eq!(
-        all.events.len(),
+        task_events(&all),
         2,
         "carol's project is not visible: {all:?}"
+    );
+    assert!(
+        all.events
+            .iter()
+            .all(|e| e.project.as_deref() != Some("OPS"))
     );
     let one = w
         .svc
@@ -484,8 +493,16 @@ async fn catch_up_scopes_to_projects_and_visibility() {
         )
         .await
         .unwrap();
-    assert_eq!(one.events.len(), 1);
-    assert_eq!(one.events[0].task.as_deref(), Some(web.as_str()));
+    assert_eq!(task_events(&one), 1);
+    assert!(
+        one.events
+            .iter()
+            .all(|e| e.project.as_deref() == Some("WEB"))
+    );
+    assert_eq!(
+        one.events.last().unwrap().task.as_deref(),
+        Some(web.as_str())
+    );
     let two = w
         .svc
         .catch_up(
@@ -501,8 +518,13 @@ async fn catch_up_scopes_to_projects_and_visibility() {
     let tasks: Vec<_> = two.events.iter().filter_map(|e| e.task.clone()).collect();
     assert_eq!(tasks, [web, api]);
     let carol = w.svc.catch_up(&w.carol, &since(0)).await.unwrap();
-    assert_eq!(carol.events.len(), 1);
-    assert_eq!(carol.events[0].project.as_deref(), Some("OPS"));
+    assert_eq!(task_events(&carol), 1);
+    assert!(
+        carol
+            .events
+            .iter()
+            .all(|e| e.project.as_deref() == Some("OPS"))
+    );
 }
 
 #[tokio::test]
@@ -517,7 +539,7 @@ async fn catch_up_without_since_starts_at_the_previous_catch_up() {
         .await
         .unwrap();
     assert_eq!(first.since_source, "default_window");
-    assert_eq!(first.events.len(), 1);
+    assert_eq!(task_events(&first), 1);
 
     w.clock.advance(MINUTE);
     task(&w, "two").await;
@@ -528,7 +550,8 @@ async fn catch_up_without_since_starts_at_the_previous_catch_up() {
         .await
         .unwrap();
     assert_eq!(second.since_source, "last_catch_up");
-    assert_eq!(second.since, first.until);
+    assert_eq!(second.since, None);
+    assert_eq!(first.through_event, second.events[0].id - 1);
     assert_eq!(second.events.len(), 1);
     assert_eq!(second.events[0].task_title.as_deref(), Some("two"));
 
@@ -539,13 +562,14 @@ async fn catch_up_without_since_starts_at_the_previous_catch_up() {
         .catch_up(&w.alice, &CatchUpQuery::default())
         .await
         .unwrap();
-    assert_eq!(third.since, second.until);
+    assert_eq!(third.through_event, second.through_event);
     assert!(third.events.is_empty());
 }
 
 #[tokio::test]
 async fn truncated_catch_up_does_not_skip_events() {
     let w = world().await;
+    w.svc.catch_up(&w.alice, &all(None)).await.unwrap();
     for i in 0..3 {
         task(&w, &format!("t{i}")).await;
         w.clock.advance(MINUTE);
@@ -566,4 +590,112 @@ async fn truncated_catch_up_does_not_skip_events() {
         .filter_map(|e| e.task_title.clone())
         .collect();
     assert!(titles.contains(&"t2".to_string()), "{titles:?}");
+}
+
+fn all(limit: Option<i64>) -> CatchUpQuery {
+    CatchUpQuery {
+        limit,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn same_millisecond_events_beyond_the_limit_page_through_completely() {
+    let w = world().await;
+    // The clock does not move: every event has the same timestamp.
+    let mut want = Vec::new();
+    for i in 0..7 {
+        want.push(task(&w, &format!("t{i}")).await);
+    }
+    // Drain the project_created events first.
+    let mut got: Vec<String> = Vec::new();
+    for _ in 0..10 {
+        let page = w.svc.catch_up(&w.alice, &all(Some(3))).await.unwrap();
+        got.extend(page.events.iter().filter_map(|e| e.task.clone()));
+        if !page.truncated {
+            break;
+        }
+    }
+    assert_eq!(got, want);
+    let again = w.svc.catch_up(&w.alice, &all(Some(3))).await.unwrap();
+    assert!(again.events.is_empty() && !again.truncated);
+}
+
+#[tokio::test]
+async fn an_event_committed_after_the_snapshot_is_not_skipped() {
+    let w = world().await;
+    task(&w, "one").await;
+    let first = w.svc.catch_up(&w.alice, &all(None)).await.unwrap();
+    // Same millisecond as the previous call.
+    let two = task(&w, "two").await;
+    let second = w.svc.catch_up(&w.alice, &all(None)).await.unwrap();
+    assert_eq!(second.events.len(), 1);
+    assert_eq!(second.events[0].task.as_deref(), Some(two.as_str()));
+    assert!(second.through_event > first.through_event);
+}
+
+#[tokio::test]
+async fn a_project_scoped_catch_up_leaves_the_mark() {
+    let w = world().await;
+    w.svc.catch_up(&w.alice, &all(None)).await.unwrap();
+    let api = task_in(&w, &w.alice, "API", "a").await;
+    let narrow = w
+        .svc
+        .catch_up(
+            &w.alice,
+            &CatchUpQuery {
+                projects: vec!["web".into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(narrow.events.is_empty());
+    let wide = w.svc.catch_up(&w.alice, &all(None)).await.unwrap();
+    let tasks: Vec<_> = wide.events.iter().filter_map(|e| e.task.clone()).collect();
+    assert_eq!(tasks, [api]);
+}
+
+#[tokio::test]
+async fn catch_up_includes_doc_and_project_events() {
+    let w = world().await;
+    let c = w.svc.catch_up(&w.alice, &since(0)).await.unwrap();
+    let kinds: Vec<_> = c.events.iter().map(|e| e.kind.as_str()).collect();
+    assert_eq!(kinds, ["project_created", "project_created"]);
+    assert!(c.events.iter().all(|e| e.project.is_some()));
+}
+
+#[tokio::test]
+async fn swept_then_released_to_ready_is_not_an_expired_lease() {
+    let w = world().await;
+    let r = task(&w, "login").await;
+    w.svc
+        .claim_task(&w.alice, &r, Some(10), None)
+        .await
+        .unwrap();
+    w.clock.advance(11 * MINUTE);
+    w.svc.sweep_expired_leases().await.unwrap();
+    assert_eq!(
+        of_kind(&attention(&w, &w.alice).await, "lease_expired").len(),
+        1
+    );
+    w.clock.advance(MINUTE);
+    w.svc.claim_task(&w.alice, &r, None, None).await.unwrap();
+    w.svc
+        .release_task(&w.alice, &r, Some(TaskState::Ready), None, None, false)
+        .await
+        .unwrap();
+    let items = attention(&w, &w.alice).await;
+    assert!(of_kind(&items, "lease_expired").is_empty(), "{items:?}");
+}
+
+#[tokio::test]
+async fn holding_lists_only_visible_leases() {
+    let w = world().await;
+    let o = task_in(&w, &w.carol, "OPS", "o").await;
+    w.svc.claim_task(&w.carol, &o, None, None).await.unwrap();
+    let a = w.svc.catch_up(&w.alice, &since(0)).await.unwrap();
+    assert!(a.holding.is_empty(), "{:?}", a.holding);
+    let c = w.svc.catch_up(&w.carol, &since(0)).await.unwrap();
+    assert_eq!(c.holding.len(), 1);
 }

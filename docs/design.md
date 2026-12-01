@@ -983,8 +983,12 @@ Limits of what the server knows:
   listed; the reader decides whether it needs a decision.
 - A section is "Open questions" if a markdown heading of any level has that
   text (case-insensitive, optional trailing colon). The section is empty if
-  every line is blank, "none", "n/a", "nothing" or "no open questions", with or
-  without a list marker.
+  every line is empty or starts with "none", "nothing", "n/a", "no questions"
+  or "no open questions" followed by the end of the line or a non-alphanumeric
+  character, ignoring list markers, `_`, `*`, parentheses and a trailing '.'.
+  A bold label line (`**Open questions:**`) also starts a section. False
+  negative: "None of the options work; which?" starts with "none" and is
+  treated as empty, so that task is not listed.
 
 ### catch_up
 
@@ -995,22 +999,39 @@ and finds themes. Event kinds included: `task_created`, `task_claimed`,
 `task_released`, `task_completed`, `task_updated`, `handoff_written` (with
 `handoff.title`, the first line that is not a heading, and
 `handoff.left_to_do`), `attempt_recorded` (outcome in `data`),
-`attempt_reviewed` (verdict in `data`) and `lease_expired`. Progress notes,
-lease renewals and doc events are left out. `holding` lists tasks with a live
+`attempt_reviewed` (verdict in `data`), `lease_expired`, `doc_written`,
+`project_created` and `project_updated`. Progress notes and lease renewals are
+left out. `holding` lists tasks with a live
 lease at `until`, with the holder.
 
-The window is `since < at <= until`, where `until` is the server's clock at
-the call. With `since` given the window is explicit and nothing is stored.
-Without it, the window starts at the actor's `catchup_marks` row, or 24 hours
-back if there is none, and the call moves the mark to `until`. The mark is per
-actor, so a user's human token and each agent token have separate marks. If
-the result hits `limit` (default 200, at most 1000), `truncated` is true and
-the mark moves to one millisecond before the last returned event, so the next
-call can repeat events from that millisecond and loses none.
+The window depends on `since`:
 
-`catch_up` replaces the MCP tool `recent_activity`. The service method
-`recent_activity` and `GET /api/activity` stay: `project_brief` and the HTTP
-feed use them, and they filter by customer, which `catch_up` does not.
+- With `since` (a timestamp), events with `at > since` up to the newest event
+  at the time of the call. The mark is not read or changed.
+- Without it, events with an id above the actor's `catchup_marks.event_id`,
+  or, if there is no mark, events from the last 24 hours.
+
+The mark is the id of the last event delivered, not a time. Event ids are
+assigned in commit order because writers are serialised, so paging by id
+repeats nothing and skips nothing, including events that share a millisecond
+or commit while the query runs. The query reads the newest event id in the
+same transaction as the events (`through_event`) and returns nothing above it.
+
+A call with no `since` that names no projects moves the mark: to the last
+returned event's id if the result hit `limit` (default 200, at most 1000;
+`truncated` is true), otherwise to `through_event`. A call that names
+projects leaves the mark, so a later all-projects call still returns events
+the narrower call did not cover. The mark is per actor; tokens and sessions
+of the same actor share it.
+
+Event kinds in `catch_up` include `doc_written`, `project_created` and
+`project_updated`, so it shows everything the old `recent_activity` MCP tool
+did except progress notes and customer creation.
+
+`catch_up` replaces the MCP tool `recent_activity`, which is removed. The
+service method `recent_activity` and `GET /api/activity` stay: `project_brief`
+and the HTTP feed use them, and they filter by customer, which `catch_up`
+does not.
 
 There is no CLI subcommand for either query. `autobahn-server`'s CLI
 administers the database and has no caller identity; use the MCP tools or the
@@ -1038,7 +1059,7 @@ must re-read. Agents are told to always pass it.
 | `list_attempts`, `review_attempt` | A task's worker runs, and a structured review of one. |
 | `search_knowledge`, `list_docs`, `read_doc`, `write_doc` | Knowledge base. |
 | `attention` | Everything waiting on a person across visible projects. See "Attention and catch-up". |
-| `catch_up` | Structured events in a time window, plus who holds what. Replaces `recent_activity`. |
+| `catch_up` | Structured events since a time or your last catch-up, plus who holds what. Replaces `recent_activity`. |
 
 ## Milestones
 

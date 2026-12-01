@@ -737,7 +737,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Structured events in a time window for one project, a list of projects or every project you can see: tasks created, claimed, released, completed or updated, handoffs (title line and Left to do), attempts and review verdicts, expired leases; plus which tasks are held now and by whom. Events are oldest first. This returns data only: summarise it and pick out themes yourself. With no since, the window starts at your last catch-up without since (24 hours back the first time) and the call moves that mark to now; with since, the mark is untouched. Replaces recent_activity."
+        description = "Structured events in a time window for one project, a list of projects or every project you can see: tasks created, claimed, released, completed or updated, handoffs (title line and Left to do), attempts and review verdicts, expired leases; plus which tasks are held now and by whom. Events are oldest first. This returns data only: summarise it and pick out themes yourself. With no since, the window starts after the last event your previous all-projects catch-up returned (24 hours back the first time). A call with no since over all visible projects moves that mark: to the last event returned if the result is truncated (call again for the rest), otherwise to the newest event. A call that names projects, or that gives since, leaves the mark alone. Event kinds also include doc_written, project_created and project_updated."
     )]
     async fn catch_up(
         &self,

@@ -18,8 +18,8 @@ respecting per-token project visibility.
 
 - `crates/autobahn-server/src/service/attention.rs`: `Service::attention` and
   `Service::catch_up`.
-- Migration `0007_catchup_marks.sql`: one row per actor holding the end of the
-  actor's last catch-up that had no explicit start.
+- Migration `0007_catchup_marks.sql`: one row per actor holding the id of the last
+  event delivered to the actor's last all-projects catch-up with no start.
 - MCP tools `attention` and `catch_up` (`src/mcp.rs`); JSON API
   `GET /api/attention` and `GET /api/catchup` (`src/api.rs`).
 - Tests in `crates/autobahn-server/tests/attention.rs`; the behaviour is
@@ -34,8 +34,11 @@ respecting per-token project visibility.
 - The catch-up mark is stored per actor, not per scope. One mark is enough for
   "since my last catch-up"; per-scope marks would need a key design for
   project lists.
-- A truncated catch-up moves the mark to one millisecond before its last
-  event. Moving it to `until` would drop the events past the limit.
+- The mark is an event id, not a timestamp (changed after the first review
+  of the first attempt). A timestamp mark repeated same-millisecond events
+  after a truncated page and could skip events committing during the query. A truncated call moves the mark to the last returned id; a
+  complete call moves it to the newest id read in the query's transaction.
+  A call naming projects leaves the mark, since it did not cover everything.
 - Lease expiry is detected both before the sweep (`lease_expires_at` in the
   past on an `in_progress` task) and after it (newest `lease_expired` event
   recorded `in_progress`, task now `ready`, no claim since). After the sweep
