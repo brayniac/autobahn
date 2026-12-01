@@ -596,10 +596,10 @@ The content:
   each render length-prefixed. The sentinels take every combination of:
   title present or absent; body and acceptance criteria each absent,
   whitespace only, or a value padded with whitespace and newlines; and
-  handoff present or absent. The title sentinel contains `{reference}`.
-  The hash covers the template text, those combinations, the trimming of
-  task fields, single-pass substitution and the handoff file name, and
-  nothing from the task. Every attempt from one template has
+  handoff present or absent. Every sentinel contains every placeholder
+  name. The hash covers the template text, those combinations, the
+  trimming of task fields, single-pass substitution and the handoff file
+  name, and nothing from the task. Every attempt from one template has
   the same version. A new branch that depends on a field's value (an
   empty author, say) changes the version only if a sentinel reaches it,
   so whoever adds such a branch must add a sentinel. The version is not
@@ -798,10 +798,11 @@ procedure asks for all of it.
 A review can also carry `prompt_template` and `prompt_template_version`
 for the reviewer's own prompt (its brief). When the brief comes from a
 fixed file committed in a git repository, the name is a short name for
-the brief (the skill name, such as `cs-review`) and the version is the
-sha256 of the file as committed, printed by
-`git cat-file -e HEAD:<path> && git diff --quiet HEAD -- <path> && git show HEAD:<path> | shasum -a 256 | cut -d' ' -f1`
-from the repository root. The command prints no hash when the file is
+the brief (the skill's name as listed, for example `cs:review`) and the
+version is the sha256 of the file as committed, printed by
+`git cat-file -e HEAD:<path> && git diff --quiet HEAD -- :/<path> && git show HEAD:<path> | shasum -a 256 | cut -d' ' -f1`
+(or `sha256sum` in place of `shasum -a 256`), run inside the repository
+with `<path>` relative to its root. The command prints no hash when the file is
 missing, uncommitted or modified, and the reviewer then omits both
 fields. Both are optional and stored on the review, and NULL on reviews
 recorded without them. The server checks the format only and cannot

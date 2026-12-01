@@ -1872,15 +1872,21 @@ const TPL_TAIL: &str = "You are in a git worktree on a branch of your own. Commi
 /// task's text never reaches it, so two attempts from the same template
 /// share a version while their `prompt_sha256` differs.
 ///
-/// The title sentinel contains `{reference}`, the other placeholder of its
-/// part. The version covers the template strings, those combinations, the
-/// trimming of task fields, single-pass substitution, and `HANDOFF_FILE`. A new branch that depends on
-/// a field's value in another way (for example an empty author) changes the
-/// version only if a sentinel reaches it; whoever adds such a branch must
-/// add a sentinel.
+/// Every sentinel contains every placeholder name, so a fill that
+/// substituted inside values, in any order, changes the renders. The
+/// version covers the template strings, those combinations, the trimming
+/// of task fields, single-pass substitution, and `HANDOFF_FILE`. A new
+/// branch that depends on a field's value in another way (for example an
+/// empty author) changes the version only if a sentinel reaches it;
+/// whoever adds such a branch must add a sentinel.
 pub fn prompt_template_version() -> String {
     use sha2::{Digest, Sha256};
-    let pad = |s: &str| format!(" \n\u{1}{s}\u{1} \n");
+    let pad = |s: &str| {
+        format!(
+            " \n\u{1}{s} {{reference}}{{title}}{{body}}{{acceptance}}\
+             {{author}}{{handoff}}{{handoff_file}}\u{1} \n"
+        )
+    };
     let handoff = Handoff {
         id: String::new(),
         task: String::new(),
@@ -1893,9 +1899,7 @@ pub fn prompt_template_version() -> String {
     // An optional field is absent (None), whitespace only, or a padded value.
     let states = |k: &str| [None, Some(" \n\t ".to_string()), Some(pad(k))];
     let mut h = Sha256::new();
-    // The title names the other placeholder of its part, so a fill that
-    // substituted inside values would change the renders.
-    for title in [Some(pad("title {reference}")), None] {
+    for title in [Some(pad("title")), None] {
         for body in states("body") {
             for acceptance in states("acceptance") {
                 for ho in [None, Some(&handoff)] {
@@ -2060,7 +2064,7 @@ mod tests {
     fn template_version_is_pinned() {
         assert_eq!(
             prompt_template_version(),
-            "644ad58f77c6de63068770d9fb208a05c39a1682bc81280b1c245685135141da"
+            "ac84ec060de4626eb88c17a7413946fe083ef4844e703d3d6e49b97b65e36a6d"
         );
     }
 

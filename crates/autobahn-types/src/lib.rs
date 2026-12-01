@@ -284,7 +284,7 @@ pub struct NewReview {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<AgentInfo>,
     /// A short name for the reviewer's own prompt (its brief), such as the
-    /// skill name "cs-review".
+    /// skill's name as listed, "cs:review".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_template: Option<String>,
     /// Version of that template: the sha256 (64 lowercase hex characters) of

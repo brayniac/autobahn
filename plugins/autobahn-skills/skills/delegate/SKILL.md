@@ -94,10 +94,10 @@ Do not complete a task on the worker's word.
    - `prompt_template` and `prompt_template_version`: for
      reviewer comparison by (model, prompt). If your review brief comes
      from a fixed file committed in a git repository, `prompt_template`
-     is a short name for the brief (the skill name, such as `cs-review`)
-     and `prompt_template_version` is the 64-character hash printed by
-     `git cat-file -e HEAD:<path> && git diff --quiet HEAD -- <path> && git show HEAD:<path> | shasum -a 256 | cut -d' ' -f1`,
-     run from the repository root with `<path>` relative to it
+     is the skill's name as listed (for example `cs:review`) and
+     `prompt_template_version` is the 64-character hash printed by
+     `git cat-file -e HEAD:<path> && git diff --quiet HEAD -- :/<path> && git show HEAD:<path> | shasum -a 256 | cut -d' ' -f1`,
+     run inside the repository with `<path>` relative to its root
      (`sha256sum` in place of `shasum -a 256` prints the same hash). If
      it prints no hash, the file is missing, uncommitted or modified:
      omit both. Omit both too when the brief is not a fixed file. Do not
