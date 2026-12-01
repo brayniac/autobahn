@@ -547,10 +547,499 @@ and the local branch it created; otherwise that branch could not be checked
 out in the main repository (git refuses a branch checked out in another
 worktree). A failed job keeps its worktree for inspection.
 
-Jobs live in the client process. If the client exits normally its workers
-are killed; if it is killed outright they are orphaned. Either way the
-lease expires and the task returns to `ready`. Logs, and the worktrees of
-failed jobs, stay on disk.
+### Job supervisors
+
+Status: proposed in AB-48, agreed design pending; not implemented. Until it
+is implemented, jobs live in the client process: if the client exits
+normally its workers are killed, and if it is killed outright they are
+orphaned. Either way the lease expires and the task returns to `ready`.
+Logs, and the worktrees of failed jobs, stay on disk.
+
+#### Current behaviour
+
+File and line references are to `crates/autobahn-client/src` at the commit
+this section was written against.
+
+- A job is an `Entry` in `Dispatcher::jobs`, a `Mutex<BTreeMap>` in the MCP
+  process (`dispatch.rs:184-209`). `dispatch` claims the task, spawns the
+  worker, inserts the entry and starts `supervise` with `tokio::spawn`
+  (`dispatch.rs:430-458`). `job`, `jobs`, `wait` and `cancel` read that map
+  and fail with "no job ... in this session" for any other id
+  (`dispatch.rs:1086-1128`). The MCP tools say so too: `job_status` without
+  an id lists "every job in this session" (`mcp.rs:73-74`, `mcp.rs:210-227`).
+- `wait` waits on a `watch` channel set when `supervise` returns
+  (`dispatch.rs:430`, `dispatch.rs:457`, `dispatch.rs:1104-1115`); `cancel`
+  sends on a `oneshot` and waits up to 60 s (`dispatch.rs:1117-1128`).
+- The worker is spawned with `process_group(0)` and `kill_on_drop(true)`
+  (`dispatch.rs:643-644`). When the MCP process exits normally the runtime
+  drops the `Child`, which kills the worker's pid; the rest of its group is
+  not signalled, because `kill_group` (`dispatch.rs:1723-1731`) runs only
+  from the `supervise` loop. A SIGKILL to the MCP process leaves the whole
+  group running.
+- The lease is taken for `LEASE_MINUTES = 60` (`dispatch.rs:70`,
+  `dispatch.rs:343-348`) and renewed with `log_progress` every
+  `RENEW_EVERY` = 10 minutes (`dispatch.rs:71`, `dispatch.rs:751-755`). The
+  server extends a renewed lease to at least 30 minutes from now
+  (`crates/autobahn-server/src/service/tasks.rs:378`), so a lease nobody
+  renews expires within 60 minutes of the claim, or 30 minutes of the last
+  renewal, whichever is later.
+- The "one job per task" check reads the in-process map
+  (`dispatch.rs:318-329`). The server-side check that refuses a task with a
+  lease holder (`dispatch.rs:330-333`) covers other actors, but two clients
+  dispatching to workers that share an actor both pass it, which is the case
+  the in-process check exists for.
+- Nothing caps the number of jobs, per worker or in total. `dispatch` has no
+  semaphore or counter; the only refusal for a running job is the per-task
+  check above.
+- The worker's environment is the client's environment captured at startup
+  (`main.rs:76-82`), filtered by `worker_env` (`dispatch.rs:290-297`) and set
+  with `env_clear` (`dispatch.rs:624-635`). The worker's token is resolved at
+  dispatch time from the worker's `token` or from `token_env` in the client's
+  environment (`dispatch.rs:308`, `config.rs:285-297`). client.toml is read
+  once, at startup (`main.rs:63-66`).
+- The client's own git commands, including the push in `finish`, inherit the
+  client process's full environment (`git.rs:67-68`, `git.rs:551-565`),
+  minus billing variables where `without_billing_env` is set
+  (`dispatch.rs:1278-1283`, `dispatch.rs:1365`). An ssh push therefore uses the client's
+  `SSH_AUTH_SOCK`, which is not in the worker allowlist (`dispatch.rs:40-55`).
+- The prompt is kept in memory, not read back from `prompt.txt`, because the
+  worker can write to the job directory (`dispatch.rs:188-190`,
+  `dispatch.rs:631`).
+- Job ids are `<unix seconds hex>-<pid>-<counter>` (`dispatch.rs:2018-2031`),
+  unique across processes on one machine.
+- At startup the client uploads every `attempt.pending.json` under the jobs
+  directory, resolving the worker's token from its own config
+  (`main.rs:88-94`, `dispatch.rs:1021-1084`).
+
+#### Overview
+
+`dispatch` does what it does now up to the last check that can refuse
+without touching the repository (`dispatch.rs:307-592`: policy, token,
+locks, lease check, claim, prompt, handoff-path check, hook isolation,
+command and prompt-size checks). It then starts a supervisor process,
+`autobahn-client run-job <job-id> --state-dir <dir>`, in a new session
+(`setsid` in `pre_exec`), and waits until the supervisor reports the worker
+started or the start failed. The supervisor runs everything from
+`dispatch.rs:594` on: `git worktree add`, the branch config, the push
+target, the base commit and the shared-state snapshot, the worker spawn,
+the cleanup on a failed start (`dispatch.rs:668-690`), and all of
+`supervise` (`dispatch.rs:694-1011`).
+
+The split at the worktree is forced in part: a process can only wait for
+its own children, so the process that spawns the worker has to be the
+supervisor. Keeping the refusals in `dispatch` keeps their errors
+synchronous and keeps the rule that the checks that refuse a dispatch run
+before the worktree exists (`dispatch.rs:557-559`).
+
+`setsid` puts the supervisor in its own session and process group. A
+signal to the MCP server's process group (an agent ending its stdio
+servers) or a terminal hangup does not reach it. The MCP process keeps the
+supervisor's `Child` in a task that only awaits it, so no zombie is left
+while the MCP process lives; if the MCP process exits, the supervisor is
+reparented to init or launchd. `kill_on_drop` is off for the supervisor.
+
+The supervisor's stdin is a pipe that carries the job spec (below) and is
+then closed. Its stdout and stderr go to `supervisor.log` in the job
+directory; they must not be the MCP process's stdout, which carries the
+MCP protocol.
+
+`main.rs` gains a hidden `run-job` subcommand. Today `--agent` and
+`--token` are required (`main.rs:20-44`); they become required only for
+the MCP server mode, since a supervisor uses the worker's token.
+
+#### Files
+
+Per job, in `~/.local/state/autobahn/jobs/<id>/` (the existing job
+directory):
+
+| File | Written by | Purpose |
+|---|---|---|
+| `state.json` | the holder of `supervisor.lock` | the job's phase and result |
+| `supervisor.lock` | created by `dispatch` | `flock` held for the supervisor's life |
+| `cancel` | any client | a cancel request |
+| `supervisor.log` | the supervisor | its tracing output |
+| `worktree/`, `worker.log`, `prompt.txt`, `trajectory/`, `hooks/`, `attempt.pending.json` | as now | unchanged |
+
+Per machine, in `~/.local/state/autobahn/locks/` (outside `jobs/`, so a
+scan of job directories does not see them):
+
+- `task-<hex of the upper-cased task reference>.lock`, held for the life of
+  a job on that task;
+- `worker-<hex of the worker name>-<n>.lock`, `n` in `0..max_jobs`, held
+  while a job's worker runs (question 4).
+
+Names are hex-encoded as `shared_state` does for branch records, because
+task references and worker names are arbitrary strings. Task references
+are upper-cased because dispatch compares them case-insensitively
+(`dispatch.rs:326`).
+
+All locks are `flock(2)` locks, not `fcntl`/`lockf` locks. A `flock` lock
+belongs to the open file description: it is shared by a `dup`'d or
+inherited descriptor and released when the last descriptor closes,
+including when the holder is killed with SIGKILL. An `fcntl` lock is
+released when the process closes any descriptor for the file. The state
+directory is assumed to be on a local filesystem.
+
+#### 1. The state file
+
+`state.json` is one JSON object:
+
+```json
+{
+  "schema": 1,
+  "client_version": "0.1.7",
+  "phase": "running",
+  "end": null,
+  "supervisor": { "pid": 81234, "started_at_ms": 1764590000000 },
+  "worker": { "pid": 81240, "start_time": "1764590001.123456" },
+  "updated_at_ms": 1764590001200,
+  "job": { "id": "...", "task": "WEB-12", "state": "running", "...": "the Job fields" }
+}
+```
+
+`job` is the existing `Job` (`dispatch.rs:127-168`), so `wait_job` and
+`job_status` return what they return now: `base`, `base_commit`, `branch`,
+`warnings`, `worktree`, `cleaned_up`, `exit_code`, `error`, `code`,
+`handoff` and `attempt`. `Job` gains two optional fields, `phase` and
+`end`, copied from the top level.
+
+`phase` is one of:
+
+- `starting`: the supervisor is making the worktree and spawning the
+  worker.
+- `running`: the worker is running. Written after the spawn, with the
+  worker's pid and start time.
+- `finishing`: the worker's group is dead; the supervisor is reading the
+  handoff, committing, pushing and releasing the task (`finish`,
+  `dispatch.rs:849-915`).
+- `uploading`: the task is released and the job's result (`exit_code`,
+  `error`, `code`, `handoff`, `cleaned_up`) is written; the attempt is being
+  uploaded (`dispatch.rs:978-988`).
+- `done`: terminal. `job.state` is `succeeded` or `failed`.
+
+`end` is null until `done`, then one of `succeeded`, `failed` (worker exit
+status or a finish error), `timed_out`, `canceled`, `start_failed`, or
+`supervisor_lost` (question 2). `job.error` keeps the text it has today,
+for example "canceled" (`dispatch.rs:747-749`).
+
+Recommendation: keep `JobState` as `running`, `succeeded`, `failed`
+(`dispatch.rs:116-125`) and carry the cancel/timeout distinction in `end`,
+so callers that match on `state` see no change. Alternative: add
+`JobState::Canceled`, which is what the task text lists, at the cost of a
+new value in the `wait_job` and `job_status` output schema.
+
+Writing: the supervisor serializes the whole object, writes it to
+`state.json.<pid>.tmp` in the job directory, `fsync`s the file, and renames
+it over `state.json`; on the write to `done` it also `fsync`s the
+directory. This is the pattern `write_pending` uses (`dispatch.rs:1247-1263`)
+plus the `fsync`s. Stale `state.json.*.tmp` files are removed by the same
+rule as `clean_stale_tmp` (`dispatch.rs:1152-1176`). The file is rewritten
+on each phase change and when a warning is added. Only the process holding
+`supervisor.lock` writes it: the supervisor while it lives, a recovering
+client after it has died (question 2).
+
+Reading: read the whole file and parse. A rename is atomic, so a reader
+sees the old file or the new one. A file that does not parse is reported
+as "state unreadable" with the parse error; it is not repaired.
+
+The worker runs as the same user and is told the job directory
+(`dispatch.rs:631`), so it can overwrite `state.json`. A forged file can
+mislead `job_status`, but the supervisor records the handoff and the attempt
+from its own memory, and rewrites `state.json` at each transition. Keeping
+the prompt in memory follows the existing rule (`dispatch.rs:188-190`): the
+supervisor gets it from the spec on stdin, not from `prompt.txt`.
+
+The spec: a JSON object `dispatch` writes to the supervisor's stdin, with
+`spec_version`, the job id, task, worker name, the `WorkerConfig` as loaded
+at dispatch, server URL, machine, token, rendered prompt and its sources,
+the worker's environment (already filtered by `worker_env` and with
+`isolation.env()`, `AUTOBAHN_HANDOFF_PATH`, `AUTOBAHN_JOB_DIR` and
+`AUTOBAHN_WORKER` added), the rendered command, the repository root, base,
+branch names and remote, the warnings so far, the task's prior state (for
+releasing on a failed start, `dispatch.rs:378-390`), and the upload retry
+delays (`dispatch.rs:206-207`, which tests set short). The spec is not
+written to disk, so the token in it never is.
+
+`dispatch` returns after `state.json` reaches `running` (it returns the
+`Job` from that file, as today) or `done` with `end = start_failed` (it
+returns the error). It polls every 100 ms and has no timeout of its own: it
+stops waiting when the supervisor's lock is released, which covers a
+supervisor that dies before writing anything. `git worktree add` can take
+up to the 300 s git timeout, as it can now.
+
+#### 2. A dead supervisor
+
+Liveness is the `flock` on `supervisor.lock`, not the pid. `dispatch`
+creates the job directory, opens `supervisor.lock` and locks it before
+claiming, and the supervisor inherits the descriptor (see question 5 for
+how). A reader tries `flock(LOCK_EX | LOCK_NB)`:
+
+- it fails with `EWOULDBLOCK`: the supervisor is alive;
+- it succeeds and `phase` is `done`: the job is over; unlock;
+- it succeeds and `phase` is not `done`, or there is no `state.json`: the
+  supervisor died. The reader keeps the lock and recovers the job.
+
+Recovery, by the client holding the lock:
+
+1. Kill the worker's process group if it is still the job's group
+   (question 3 gives the rule).
+2. Release the task to `ready` with a handoff saying the supervisor for job
+   `<id>` died in phase `<phase>`, nothing was pushed by recovery, and the
+   worktree is `<path>` on `<machine>`, followed by the tail of
+   `worker.log`. Only in phases `starting`, `running` and `finishing`, and
+   only if `get_task` shows the lease still held by the worker's actor
+   (`finishing` may have released it already). In `starting`, also run the
+   failed-start cleanup (`dispatch.rs:668-690`) and release into the prior
+   state.
+3. In `uploading`, the result is already in `state.json` and the payload in
+   `attempt.pending.json`; upload it with `UploadMode::Resume`, as
+   `resume_pending_attempts` would.
+4. Write `state.json` with `phase = done`; `end = supervisor_lost` and
+   `job.state = failed` with `error = "supervisor <pid> exited without
+   finishing, in phase <phase>"`, except in `uploading`, where `job.state`
+   and `end` keep the recorded result and a warning says the supervisor
+   died during the upload.
+
+The token for steps 2 and 3 comes from the recovering client's own config,
+as `resume_pending_attempts` does (`dispatch.rs:1053-1068`). If the worker
+is no longer configured or its `token_env` is unset, recovery writes the
+terminal state with that reason in `error` and leaves the lease to expire
+(within the bounds in Current behaviour).
+
+Who recovers: any client that finds a dead job. That happens in
+`job_status`, `wait_job` and `cancel_job` for the job asked about, in
+`dispatch` for every job on the same task (so a new job never starts beside
+an orphaned worker), and in the startup scan next to
+`resume_pending_attempts` (`main.rs:88-94`). The lock makes recovery run
+once. The startup scan also skips `attempt.pending.json` in a job whose
+supervisor lock is held, since that supervisor is uploading it.
+
+The worktree is kept, as for any failed job (`dispatch.rs:864-877`).
+
+Recommendation: recovery does not commit or push what the worker left.
+The worker may have been killed mid-write, and the handoff file, if any, may
+be partial. Alternative: run `finish` from recovery, which saves a
+completed worker's work when the supervisor dies after the worker exits, at
+the cost of pushing a possibly inconsistent tree. Recovery does not upload
+an attempt for a job that died before `uploading`, because the prompt is
+only available from `prompt.txt`, which the worker can write
+(`dispatch.rs:188-190`).
+
+#### 3. Cancelling
+
+`cancel_job` creates `cancel` in the job directory, then waits up to 60 s
+for `phase = done`, as `cancel` does now (`dispatch.rs:1117-1128`). The
+supervisor checks for the file once a second in its `select!` loop
+(`dispatch.rs:731-757`), in place of the `oneshot`, and when it is there
+kills the group and continues as today with `error = "canceled"` and
+`end = canceled`. A cancel after the worker exited has no effect, as the
+tool description says (`mcp.rs:240-241`). If the supervisor is dead,
+`cancel_job` recovers the job (question 2) instead.
+
+Recommendation: no signal from `cancel_job` to the supervisor, so a reused
+pid can never receive one. The cost is up to a second of latency.
+Alternative: SIGTERM to the recorded pid after checking that
+`supervisor.lock` is held and that the pid's start time matches
+`supervisor.started_at_ms`; a window between check and `kill` remains.
+
+The supervisor also handles SIGTERM, SIGINT and SIGHUP as a cancel, so a
+person's `kill <pid>` or a logout ends the job with a handoff. SIGKILL is
+the dead-supervisor path.
+
+Killing the worker's group, by the supervisor or by recovery, uses the
+worker's pid (its group id, from `process_group(0)`) and its start time as
+recorded in `state.json` (from `proc_pidinfo` on macOS, field 22 of
+`/proc/<pid>/stat` on Linux). The rule: send SIGKILL to the group unless a
+process with the worker's pid is alive with a different start time. A pid
+is not reused as a process group id while any process is in that group, so
+if the group exists and its leader is gone or matches, it is the job's
+group; if the leader pid is alive with another start time, the id belongs
+to a new group and is left alone. The supervisor's own `kill_group` keeps
+using the `Child`, as now (`dispatch.rs:1723-1731`).
+
+#### 4. Per-machine concurrency
+
+Today nothing caps jobs (see Current behaviour). Recommendation: an
+optional `max_jobs` per worker in client.toml, default unlimited, so
+existing configs behave as now. `pi-local` with one llama-server slot would
+set `max_jobs = 1`.
+
+`dispatch` tries each `worker-<hex>-<n>.lock` with `LOCK_NB` before
+claiming. If all are held, it refuses with "worker pi-local is at its limit
+of 1 running job (job <id>)", naming the jobs from a scan of `state.json`,
+and the task is untouched. The descriptor of the slot it got is passed to
+the supervisor with the others, and the supervisor closes it when the
+worker's group is dead, so the next job can start while this one pushes and
+uploads.
+
+Alternative: queue the dispatch until a slot frees. That needs a waiting
+supervisor holding a claimed lease, or a scheduler; refusing keeps the
+decision with the dispatching session. A machine-wide total cap is not
+proposed.
+
+#### 5. One running job per task, machine-wide
+
+`dispatch` takes `task-<hex>.lock` with `LOCK_NB` before the server lease
+check and the claim (`dispatch.rs:330-348`). If it is held, it refuses with
+"<task> already has a running job on this machine (job <id>, phase
+<phase>)". Before trying it, `dispatch` recovers any dead job on the same
+task (question 2), since a dead supervisor's lock is already free but its
+worker may still run.
+
+Holding the lock from before the claim until the supervisor exits makes
+the check and the claim one step: a second dispatch, from this client or
+another, cannot pass the check between the first one's check and its
+claim. That replaces the in-process check (`dispatch.rs:318-329`) and
+covers workers that share an actor.
+
+Passing the locks: `dispatch` holds `supervisor.lock`, `task-<hex>.lock`
+and the slot lock, and the supervisor must hold the same open file
+descriptions. In `pre_exec`, `dup2` them to descriptors 3, 4 and 5, which
+clears `FD_CLOEXEC` on the copies; the supervisor marks 3, 4 and 5
+`FD_CLOEXEC` at startup so the worker does not inherit them. After the
+spawn, `dispatch` closes its own descriptors; the locks stay held by the
+supervisor's. If the spawn fails, `dispatch` still holds them, releases the
+task as now (`dispatch.rs:378-390`), and closes them.
+
+A client from before this change does not take these locks and keeps its
+jobs in memory, so during an upgrade its jobs are not visible to new
+clients. The server's lease check (`dispatch.rs:330-333`) still refuses a
+task an older client's worker holds, unless the actors match.
+
+#### 6. Upgrades
+
+A running supervisor keeps the binary it was started from: replacing the
+file (dpkg and `cargo install` write a new file and rename it) does not
+change a running process.
+
+`dispatch` starts the supervisor from the same binary as the MCP process:
+`/proc/self/exe` on Linux, which still works after the file was replaced,
+and `std::env::current_exe()` on macOS. On macOS, after an upgrade, an old
+MCP process starts a new supervisor, so the spec needs compatibility: the
+supervisor accepts any `spec_version` up to its own and refuses a newer one
+with "restart the client: its spec version N is newer than this binary's
+M". The spec only gains optional fields within a version.
+
+The state file:
+
+- `schema` is 1. A reader accepts any schema up to its own.
+- New fields are optional with a default; readers ignore unknown fields
+  (no `deny_unknown_fields`).
+- `phase` and `end` deserialize unknown values into an `unknown` variant,
+  which `job_status` shows with the raw string. A job in an unknown phase
+  is not recovered by that reader; a newer client recovers it.
+- A file with a newer `schema` is shown with its `job` object, if that
+  parses, and a warning naming both versions. That reader does not recover
+  or cancel it.
+- `client_version` records which client wrote the file, for those
+  messages.
+- A job directory with no `state.json` and no `supervisor.lock` predates
+  this change and is not listed. `resume_pending_attempts` still uploads its
+  pending attempt.
+
+Bumping `schema` is for a change an old reader would misread, such as a
+change to the meaning of an existing field.
+
+#### 7. Environment and config
+
+The worker gets what it gets now: the allowlist from `worker_env`
+(`dispatch.rs:290-297`) plus the isolation variables, the handoff path, the
+job directory and `AUTOBAHN_WORKER` (`dispatch.rs:624-635`). `dispatch`
+computes it from the MCP process's environment and puts it in the spec; the
+supervisor spawns the worker with `env_clear` and exactly that list. The
+supervisor does not re-filter, so the filter is in one place.
+
+The supervisor itself inherits the MCP process's full environment, not the
+worker allowlist. Its git commands, the push included, read the process
+environment (`git.rs:67-68`, `git.rs:551-565`), so with only the allowlist
+an ssh push would lose `SSH_AUTH_SOCK` and `GIT_SSH_COMMAND`. Billing
+variables stay out of the worktree's git commands through
+`without_billing_env`, as now. This differs from the task text, which
+suggested the allowlist for the supervisor too; listed under open
+questions.
+
+Config is a snapshot taken at dispatch: the `WorkerConfig`, server URL,
+machine label and resolved token go in the spec, and the supervisor never
+reads client.toml. A config change affects the next dispatch from a
+client that has reloaded it. Because jobs no longer die with the MCP
+process, `/mcp` reconnect is enough to pick up a change; re-reading
+client.toml on each `dispatch` is not proposed here.
+
+The token is resolved in `dispatch` as now (`dispatch.rs:308`) and passed on
+stdin, never in argv (visible in `ps`) or on disk.
+
+#### Waiting and listing
+
+`wait_job` polls `state.json` every 250 ms until `phase = done`, the
+supervisor is found dead (it then recovers the job and returns the result),
+or the timeout passes (still 1-600 s, `mcp.rs:229-238`). `job_status` with
+an id reads that job's file and checks liveness. Ids are already unique
+across processes (`dispatch.rs:2018-2031`).
+
+Recommendation: `job_status` without an id lists every job on the machine
+that is not `done`, plus jobs that reached `done` in the last 24 hours,
+newest first. Alternative: list only jobs this MCP process dispatched,
+which is what "in this session" means now (`mcp.rs:73-74`). The tool
+descriptions in `mcp.rs` change to say "on this machine".
+
+#### 8. Tests
+
+The existing tests in `crates/autobahn-client/tests/dispatch.rs` run a real
+server on a local port, a bare remote, and shell scripts as workers
+(`tests/dispatch.rs:41-140`). They keep that shape. `Dispatcher` gains a
+`supervisor_program` field, defaulting to the running binary; integration
+tests set it to `env!("CARGO_BIN_EXE_autobahn-client")`, so every existing
+test goes through a real supervisor process.
+
+A gated worker script waits for a file the test creates
+(`while [ ! -f "$AUTOBAHN_JOB_DIR/go" ]; do sleep 0.1; done`), so the test
+decides when the worker finishes.
+
+New tests:
+
+- The dispatching client exits: start `autobahn-client` as an MCP server
+  over stdio, in its own process group, driven by an `rmcp` client (the
+  crate already has rmcp's `client` feature). Dispatch the gated worker,
+  then SIGKILL that client's whole process group. Create `go`. Start a
+  second `autobahn-client` and call `wait_job` and `job_status`: the job is
+  `succeeded` with an attempt id; `git ls-remote` shows the pushed commit;
+  the task is in `review` with the worker's handoff; the server has the
+  attempt. A second variant ends the first client by closing its stdin.
+- Cancel from another client: two `Dispatcher` instances on one state
+  directory (they share nothing in memory, and the supervisor is a separate
+  process either way). The first dispatches a worker that starts
+  `sleep 60 &`; the second cancels. The child pid is gone (`alive`,
+  `tests/dispatch.rs:380-386`), `end` is `canceled`, and the task is
+  released with a handoff.
+- SIGKILL the supervisor: read its pid from `state.json`, `kill -9` it.
+  `job_status` from a second `Dispatcher` reports `failed`, `end =
+  supervisor_lost`, and an error naming the phase; the worker's child is
+  gone; the task is `ready` with the recovery handoff; the worktree still
+  exists.
+- One job per task across clients: a second `Dispatcher` dispatching the
+  same task while the gated job runs is refused, naming the first job, and
+  nothing is claimed.
+- `max_jobs = 1`: a second task dispatched to the same worker is refused
+  before the claim, so the task has no lease; after the first job's worker
+  exits, a dispatch succeeds.
+- State-file compatibility: a committed `schema: 1` fixture with an extra
+  field and an unknown `phase` parses; a `schema: 2` fixture is shown with
+  a warning and not recovered.
+- The group-kill rule as a unit test, with the start-time lookup injected:
+  leader alive and matching, leader gone, leader alive with another start
+  time.
+
+Each new test is checked by breaking what it covers: dropping `setsid`
+must fail the first test, removing the recovery step must fail the
+SIGKILL test, and skipping the task lock must fail the per-task test.
+
+#### Docs to change with the implementation
+
+The paragraph at the top of this section, the "background task" paragraph
+in Dispatch, the module comment at `dispatch.rs:11-14`, the `job_status`,
+`wait_job` and `cancel_job` descriptions in `mcp.rs`, and the README's
+"Headless workers" section, which should say that jobs run in a supervisor
+process and survive the client.
 
 ## Training data
 
