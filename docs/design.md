@@ -589,6 +589,24 @@ The content:
   (a copy is saved as `prompt.txt` in the job directory). It depends only
   on the task and its latest handoff, with no paths, job ids or branch
   names, so attempts at the same task state share it.
+- The prompt template, as `prompt_template` (a name, `autobahn-dispatch`
+  for the client's dispatch prompt) and `prompt_template_version`. The
+  version is the sha256 (64 lowercase hex) of the client's
+  `render_prompt` output for sentinel values in place of the task's text,
+  each render length-prefixed. The sentinels take every combination of:
+  title present or absent; body and acceptance criteria each absent,
+  whitespace only, or a value padded with whitespace and newlines; and
+  handoff present or absent. Every sentinel contains every placeholder
+  name. The hash covers the template text, those combinations, the
+  trimming of task fields, single-pass substitution and the handoff file
+  name, and nothing from the task. Every attempt from one template has
+  the same version. A new branch that depends on a field's value (an
+  empty author, say) changes the version only if a sentinel reaches it,
+  so whoever adds such a branch must add a sentinel. The version is not
+  `prompt_sha256`, which hashes the rendered prompt and differs between
+  tasks. The two fields are kept for every customer, opted in or not,
+  and are NULL on attempts recorded before they existed. They are what
+  lets workers be compared by (model, prompt template version).
 - The agent's own session record, read from regular files in
   `{trajectory_dir}`, with its format from the worker's
   `trajectory_format`. pi writes one there with `--session-dir
@@ -777,6 +795,23 @@ task's newest attempt can be an earlier run than the one reviewed. An
 actor cannot review its own attempt. The `delegate` skill's review
 procedure asks for all of it.
 
+A review can also carry `prompt_template` and `prompt_template_version`
+for the reviewer's own prompt (its brief). When the brief comes from a
+fixed file committed in a git repository, the name is a short name for
+the brief (the skill's name as listed, for example `cs:review`) and the
+version is the sha256 of the file as committed, printed by
+`(cd "$(git rev-parse --show-toplevel)" && git cat-file -e HEAD:<path> && git diff --quiet HEAD -- <path> && git show HEAD:<path> | shasum -a 256 | cut -d' ' -f1)`
+(or `sha256sum` in place of `shasum -a 256`), run anywhere in the
+repository with `<path>` relative to its root. The command prints no hash when the file is
+missing, uncommitted or modified, and the reviewer then omits both
+fields. Both are optional and stored on the review, and NULL on reviews
+recorded without them. The server checks the format only and cannot
+verify the hash: it refuses an empty name, a name with leading or
+trailing whitespace, a version that is not 64 lowercase hex characters,
+the sha256 of empty input (what a hash command prints when it read
+nothing), and either field over 256 bytes. Attempts follow the same
+rules.
+
 ### Exporting
 
 `training-export DIR` writes JSON Lines from opted-in customers, labelled
@@ -789,6 +824,13 @@ by each attempt's newest review:
 | `dpo_handoff.jsonl` | The worker's handoff (rejected) against the corrected one (chosen). The prompt is the task prompt plus the diff, not the worker's trajectory, so it approximates the situation the handoff was written in. |
 | `claims.jsonl` | One checked claim per line, with the handoff and diff; an evaluation set for handoff accuracy. |
 | `manifest.json` | Counts, options, and why records were skipped. |
+
+`sft.jsonl`, `dpo_handoff.jsonl` and `claims.jsonl` records carry
+`prompt_template` (the worker's, as `{name, version}`) and
+`labeler_prompt_template` (the labelling review's, same shape).
+`dpo_attempts.jsonl` carries `chosen_prompt_template`,
+`rejected_prompt_template` and `labeler_prompt_templates`. Missing values
+are null.
 
 The manifest's `skipped` field counts records left out, by reason. For
 `sft.jsonl`, each attempt is either written or counted under exactly one

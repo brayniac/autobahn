@@ -133,6 +133,16 @@ fn latest(a: &TrainingAttempt) -> Option<&Review> {
     a.reviews.last()
 }
 
+/// The reviewer's prompt template, as `{name, version}`.
+fn labeler_template(r: &Review) -> Value {
+    json!({ "name": r.prompt_template, "version": r.prompt_template_version })
+}
+
+/// The worker's prompt template, as `{name, version}`.
+fn worker_template(a: &TrainingAttempt) -> Value {
+    json!({ "name": a.prompt_template, "version": a.prompt_template_version })
+}
+
 fn labeled_by(r: &Review) -> Value {
     json!(r.agent.as_ref().and_then(|a| a.model.clone()))
 }
@@ -714,6 +724,8 @@ pub async fn export(svc: &Service, dir: &Path, opts: &Options) -> Result<Counts>
                             "agent": a.agent,
                             "model": a.model,
                             "labeled_by": labeled_by(review),
+                            "prompt_template": worker_template(a),
+                            "labeler_prompt_template": labeler_template(review),
                             "messages": c.messages,
                             "tools": c.tools,
                         }))?;
@@ -758,6 +770,8 @@ pub async fn export(svc: &Service, dir: &Path, opts: &Options) -> Result<Counts>
                         "model": a.model,
                         "corrected_by": corrector,
                         "labeled_by": labeled_by(review),
+                        "prompt_template": worker_template(a),
+                        "labeler_prompt_template": labeler_template(review),
                         "prompt": [{ "role": "user", "content": handoff_prompt(a) }],
                         "chosen": [{ "role": "assistant", "content": corrected }],
                         "rejected": [{ "role": "assistant", "content": h }],
@@ -782,6 +796,8 @@ pub async fn export(svc: &Service, dir: &Path, opts: &Options) -> Result<Counts>
                         "customer": a.customer,
                         "model": a.model,
                         "labeled_by": reviewer,
+                        "prompt_template": worker_template(a),
+                        "labeler_prompt_template": labeler_template(review),
                         "handoff": h,
                         "diff": a.diff,
                         "claim": c.claim,
@@ -840,6 +856,12 @@ pub async fn export(svc: &Service, dir: &Path, opts: &Options) -> Result<Counts>
                     "chosen_model": g.model,
                     "rejected_model": b.model,
                     "labeled_by": [latest(g).map(labeled_by), latest(b).map(labeled_by)],
+                    "chosen_prompt_template": worker_template(g),
+                    "rejected_prompt_template": worker_template(b),
+                    "labeler_prompt_templates": [
+                        latest(g).map(labeler_template),
+                        latest(b).map(labeler_template),
+                    ],
                     "prompt": prompt,
                     "tools": gm.tools,
                     "chosen": chosen,
