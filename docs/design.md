@@ -57,7 +57,11 @@ An actor claims a task before working on it. A claim sets
 `lease_actor_id` and `lease_expires_at` (default 30 minutes) and moves a
 `backlog`/`ready` task to `in_progress`. The claim is a single conditional
 `UPDATE`; it succeeds only if there is no lease, the lease has expired, or the
-caller already holds it. `log_progress` by the holder renews the lease.
+caller already holds it. `log_progress` by the holder renews a live lease;
+once the lease has expired, the holder must `claim_task` again, whether or
+not the sweeper has run. Before the sweep the call is refused with a
+conflict; after it, the call records the note and leaves the task without a
+lease.
 
 A sweeper runs every 60 seconds. For each `in_progress` task whose lease has
 expired, it clears the lease, sets the state back to `ready` and records a
@@ -86,6 +90,7 @@ questions and How to verify, plus `code` (repo, branch, commit) and `agent`
   actor who made the most recent claim can also call it after their lease
   expired, as long as nobody holds a live lease; this lets a worker that went
   quiet past its lease still save its state. It does not give the lease back.
+  A `done` or `canceled` task takes no handoff from anyone.
 - `release_task` refuses `done` and `canceled` tasks; reopen them with
   `update_task`.
 - Bodies are limited to 64 KiB, since every claim returns the latest one.

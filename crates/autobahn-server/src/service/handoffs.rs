@@ -245,6 +245,12 @@ impl Service {
         let id = self.resolve_task(actor, reference).await?.id;
         let mut tx = self.write_tx().await?;
         let task = fetch_task(&mut tx, &id).await?;
+        if matches!(task.state.as_str(), "done" | "canceled") {
+            return Err(Error::Conflict(format!(
+                "{} is {}; a closed task takes no handoff. Reopen it with update_task",
+                task.reference, task.state
+            )));
+        }
         let now = self.clock.now();
         let holds = task.lease_actor_id.as_deref() == Some(actor.id.as_str())
             && task.lease_expires_at.is_some_and(|e| e > now);

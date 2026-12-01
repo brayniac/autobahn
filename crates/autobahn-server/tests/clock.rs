@@ -83,3 +83,35 @@ async fn the_sweeper_clears_a_lease_once_the_clock_passes_it() {
 fn advancing_the_system_clock_panics() {
     Clock::System.advance(1);
 }
+
+#[tokio::test]
+async fn progress_does_not_revive_an_expired_lease() {
+    let (clock, svc, alice, bob, r) = setup().await;
+    svc.claim_task(&alice, &r, Some(10), None).await.unwrap();
+    clock.advance(5 * MINUTE);
+    let t = svc.log_progress(&alice, &r, "working").await.unwrap();
+    assert!(t.lease_expires_at.unwrap() > START + 10 * MINUTE);
+    // Past the renewed lease, before any sweep.
+    clock.advance(31 * MINUTE);
+    let err = svc
+        .log_progress(&alice, &r, "still here")
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("claim_task again"), "{err}");
+    // The lease is free for someone else.
+    let t = svc.claim_task(&bob, &r, None, None).await.unwrap();
+    assert_eq!(t.lease_holder.as_deref(), Some("bob"));
+}
+
+#[tokio::test]
+async fn a_lease_is_expired_at_exactly_its_expiry_time() {
+    let (clock, svc, alice, bob, r) = setup().await;
+    svc.claim_task(&alice, &r, Some(10), None).await.unwrap();
+    clock.advance(10 * MINUTE);
+    // At the expiry instant the holder can no longer renew it...
+    let err = svc.log_progress(&alice, &r, "late").await.unwrap_err();
+    assert!(err.to_string().contains("claim_task again"), "{err}");
+    // ...and someone else can claim it.
+    let t = svc.claim_task(&bob, &r, None, None).await.unwrap();
+    assert_eq!(t.lease_holder.as_deref(), Some("bob"));
+}
