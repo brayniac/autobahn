@@ -86,6 +86,7 @@ questions and How to verify, plus `code` (repo, branch, commit) and `agent`
   actor who made the most recent claim can also call it after their lease
   expired, as long as nobody holds a live lease; this lets a worker that went
   quiet past its lease still save its state. It does not give the lease back.
+  A `done` or `canceled` task takes no handoff from anyone.
 - `release_task` refuses `done` and `canceled` tasks; reopen them with
   `update_task`.
 - Bodies are limited to 64 KiB, since every claim returns the latest one.

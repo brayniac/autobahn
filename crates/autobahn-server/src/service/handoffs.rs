@@ -213,13 +213,16 @@ pub(crate) async fn insert_handoff(
 /// Whether `actor` made the most recent claim on `task` and nobody holds a
 /// live lease now. This lets a worker whose lease expired (and was possibly
 /// swept) still save its handoff, as long as no one else has claimed the
-/// task since.
+/// task since. A `done` or `canceled` task takes no handoff from anyone.
 async fn last_claimant_without_successor(
     conn: &mut SqliteConnection,
     task: &Task,
     actor: &Actor,
     now: i64,
 ) -> Result<bool> {
+    if matches!(task.state.as_str(), "done" | "canceled") {
+        return Ok(false);
+    }
     if task.lease_actor_id.is_some() && task.lease_expires_at.is_some_and(|e| e > now) {
         return Ok(false);
     }

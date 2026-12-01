@@ -1367,3 +1367,31 @@ async fn handoff_rejects_unsafe_branch_names_and_credentialed_urls() {
         );
     }
 }
+
+/// Found by the simulator (tests/sim/regressions.rs): the last claimant could
+/// write a handoff onto a task that had since been completed.
+#[tokio::test]
+async fn write_handoff_refused_on_a_closed_task() {
+    let w = world().await;
+    let r = task(&w, "add login").await;
+    let h = handoff("notes", "abc1234");
+    w.svc
+        .claim_task(&w.alice_bot, &r, None, None)
+        .await
+        .unwrap();
+    w.svc
+        .complete_task(&w.alice_bot, &r, "done", None, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        w.svc.write_handoff(&w.alice_bot, &r, &h).await,
+        Err(Error::Conflict(_))
+    ));
+    assert!(
+        w.svc
+            .list_handoffs(&w.alice, &r, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
