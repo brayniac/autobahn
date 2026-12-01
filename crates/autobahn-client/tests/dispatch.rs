@@ -1009,8 +1009,8 @@ async fn a_committed_handoff_file_is_read_and_removed() {
 }
 
 /// Two tasks rendered from the same template record the same template name
-/// and version and different prompt hashes. The version is a hash of the
-/// unsubstituted template, so it does not follow the task text.
+/// and version and different prompt hashes. The version is a sha256 computed
+/// from sentinel renders of the template, so it does not follow the task text.
 #[tokio::test]
 async fn attempts_from_one_template_share_a_template_version() {
     let s = setup().await;

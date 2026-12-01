@@ -758,6 +758,11 @@ fn validate_template(name: &Option<String>, version: &Option<String>) -> Result<
         if n.trim().is_empty() {
             return Err(Error::Invalid("prompt_template must not be empty".into()));
         }
+        if n.trim() != n {
+            return Err(Error::Invalid(
+                "prompt_template must not have leading or trailing whitespace".into(),
+            ));
+        }
         check_len("prompt_template", n)?;
     }
     if let Some(v) = version {

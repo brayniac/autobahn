@@ -591,15 +591,19 @@ The content:
   names, so attempts at the same task state share it.
 - The prompt template, as `prompt_template` (a name, `autobahn-dispatch`
   for the client's dispatch prompt) and `prompt_template_version`. The
-  version is the sha256 (hex) of the client's `render_prompt` output for
-  two fixed sentinel tasks (one with title, body, acceptance criteria and
-  a handoff, one with only a title), each length-prefixed. The sentinels
-  stand in for the task's text, so the hash covers the template text, the
-  order and conditions in which its parts are included, and the handoff
-  file name, and nothing from the task. Every attempt from one template
-  has the same version and any edit to the template or to `render_prompt`
-  gives a new one. It is not `prompt_sha256`, which hashes the rendered
-  prompt and differs between tasks. The two fields are kept
+  version is the sha256 (64 lowercase hex) of the client's
+  `render_prompt` output for sentinel values in place of the task's text,
+  one render for each of the 8 combinations of body, acceptance criteria
+  and handoff present or absent, each length-prefixed. Every sentinel is
+  padded with whitespace and newlines, so the trimming of task fields is
+  covered. The hash is of the unsubstituted template: it covers the
+  template text, those 8 combinations, the trimming and the handoff file
+  name, and nothing from the task. Every attempt from one template has
+  the same version. A new branch that depends on a field's value (an
+  empty author, say) changes the version only if a sentinel reaches it,
+  so whoever adds such a branch must add a sentinel. The version is not
+  `prompt_sha256`, which hashes the rendered prompt and differs between
+  tasks. The two fields are kept
   for every customer, opted in or not, and are NULL on attempts recorded
   before they existed. They are what lets workers be compared by
   (model, prompt template version).
@@ -792,12 +796,13 @@ actor cannot review its own attempt. The `delegate` skill's review
 procedure asks for all of it.
 
 A review can also carry `prompt_template` and `prompt_template_version`
-for the reviewer's own prompt (its brief): a name, and a version that is
-the sha256 of the brief's template text before task-specific
-substitution, as 64 lowercase hex characters. Both are optional and
+for the reviewer's own prompt (its brief). When the brief comes from a
+fixed file, the name is the file's name and the version is the output of
+`shasum -a 256 <file>` on the file as committed. Both are optional and
 stored on the review, and NULL on reviews recorded without them. The
-server refuses an empty name, a version that is not 64 lowercase hex
-characters, and either field over 256 bytes. Attempts follow the same
+server checks the format only and cannot verify the hash: it refuses an
+empty name, a name with leading or trailing whitespace, a version that is
+not 64 lowercase hex characters, and either field over 256 bytes. Attempts follow the same
 rules.
 
 ### Exporting

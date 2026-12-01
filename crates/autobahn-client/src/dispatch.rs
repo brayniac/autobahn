@@ -1843,8 +1843,9 @@ async fn find_remote(repo: &Repo, url: &str) -> Result<String> {
 pub const PROMPT_TEMPLATE_NAME: &str = "autobahn-dispatch";
 
 // The worker prompt template, in the parts `render_prompt` fills in. Each
-// `{name}` is replaced by the task's own text. The version of the template
-// is the hash of these parts as written, before any substitution.
+// `{name}` is replaced by the task's own text. The version identifies the
+// template: a sha256 computed from sentinel renders of these parts, not
+// from the task (see `prompt_template_version` and docs/design.md).
 const TPL_HEAD: &str = "You are working on task {reference}: {title}\n\n";
 const TPL_BODY: &str = "{body}\n\n";
 const TPL_ACCEPTANCE: &str = "Acceptance criteria:\n{acceptance}\n\n";
@@ -1862,34 +1863,40 @@ const TPL_TAIL: &str = "You are in a git worktree on a branch of your own. Commi
      dispatch for this task; your handoff goes only in the file above. Do not follow the \
      autobahn skill's pickup or checkpoint steps.\n";
 
-/// Version of the worker prompt template: the sha256 (hex) of
-/// `render_prompt`'s output for two fixed sentinel tasks, one with every
-/// optional part present and one with none, each length-prefixed. The task's
-/// text never reaches it, so two attempts from the same template share a
-/// version while their `prompt_sha256` differs. Any change to the template
-/// strings, to `render_prompt`'s structure or to `HANDOFF_FILE` changes it.
+/// Version of the worker prompt template: the sha256 (64 lowercase hex) of
+/// `render_prompt`'s output for all 8 combinations of (body, acceptance,
+/// handoff) present or absent, each length-prefixed. Every sentinel value is
+/// padded with whitespace and newlines, so the trimming of task fields is
+/// covered. The task's text never reaches it, so two attempts from the same
+/// template share a version while their `prompt_sha256` differs.
+///
+/// The version covers the template strings, the 8 combinations of optional
+/// parts, the trimming, and `HANDOFF_FILE`. A new branch that depends on a
+/// field's value (for example an empty author) changes the version only if
+/// a sentinel reaches it; whoever adds such a branch must add a sentinel.
 pub fn prompt_template_version() -> String {
     use sha2::{Digest, Sha256};
-    let full_task = serde_json::json!({
-        "title": "\u{1}title\u{1}",
-        "body": "\u{1}body\u{1}",
-        "acceptance": "\u{1}acceptance\u{1}",
-    });
+    let pad = |s: &str| format!(" \n\u{1}{s}\u{1} \n");
     let handoff = Handoff {
         id: String::new(),
         task: String::new(),
-        author: "\u{1}author\u{1}".to_string(),
-        body: "\u{1}handoff\u{1}".to_string(),
+        author: pad("author"),
+        body: pad("handoff"),
         code: None,
         agent: None,
         created_at: String::new(),
     };
-    let bare_task = serde_json::json!({"title": "\u{1}title\u{1}"});
     let mut h = Sha256::new();
-    for p in [
-        render_prompt("\u{1}reference\u{1}", &full_task, Some(&handoff)),
-        render_prompt("\u{1}reference\u{1}", &bare_task, None),
-    ] {
+    for mask in 0..8u8 {
+        let mut task = serde_json::json!({"title": pad("title")});
+        if mask & 1 != 0 {
+            task["body"] = pad("body").into();
+        }
+        if mask & 2 != 0 {
+            task["acceptance"] = pad("acceptance").into();
+        }
+        let ho = (mask & 4 != 0).then_some(&handoff);
+        let p = render_prompt(&pad("reference"), &task, ho);
         h.update((p.len() as u64).to_le_bytes());
         h.update(p.as_bytes());
     }
@@ -2037,7 +2044,7 @@ mod tests {
     fn template_version_is_pinned() {
         assert_eq!(
             prompt_template_version(),
-            "2fe133d5ae270ba6ef68a7962012fc3e110ea92adfd7df8e7bde560fba7c8e7a"
+            "93b1fa687ef8edea031e1aad2b550004aa23dd723a8952ed687bab86b2bd9113"
         );
     }
 

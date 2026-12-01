@@ -167,9 +167,11 @@ pub struct NewAttempt {
     /// "autobahn-dispatch".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_template: Option<String>,
-    /// Version of that template: a sha256 (hex) of the template text before
-    /// the task's own text was substituted into it. Attempts from the same
-    /// template share it; `prompt_sha256` (of the rendered prompt) differs.
+    /// Version of that template: a sha256 (64 lowercase hex) identifying
+    /// it, computed by the dispatch client from sentinel renders (see
+    /// docs/design.md). Attempts from the same template share it;
+    /// `prompt_sha256` (of the rendered prompt) differs. On a review, the
+    /// reviewer's own value, whose hash the server cannot verify.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_template_version: Option<String>,
     /// The agent's own session record, as written by the agent.

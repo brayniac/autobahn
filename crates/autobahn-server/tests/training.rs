@@ -1350,17 +1350,24 @@ async fn dpo_pairs_export_template_fields() {
     assert_eq!(p["labeler_prompt_templates"][1]["version"], OTHER_V);
 }
 
-/// Names and versions are length-limited, empty names are refused, and a
+/// Names and versions are length-limited, empty or whitespace-padded names are refused, and a
 /// version must be a lowercase hex sha256, on attempts and on reviews.
 #[tokio::test]
 async fn prompt_template_fields_are_validated() {
     let w = world().await;
     let t = task(&w, "One").await;
     w.svc.claim_task(&w.worker, &t, None, None).await.unwrap();
-    let bad_values: [(&str, Option<String>, Option<String>, &str); 7] = [
+    let bad_values: [(&str, Option<String>, Option<String>, &str); 9] = [
         ("long version", None, Some("a".repeat(257)), "longer than"),
         ("long name", Some("n".repeat(257)), None, "longer than"),
         ("empty name", Some("".into()), None, "must not be empty"),
+        ("blank name", Some("   ".into()), None, "must not be empty"),
+        (
+            "padded name",
+            Some(" x".into()),
+            None,
+            "leading or trailing",
+        ),
         ("empty version", None, Some("".into()), "64 lowercase hex"),
         ("label", None, Some("v1".into()), "64 lowercase hex"),
         ("upper", None, Some("A".repeat(64)), "64 lowercase hex"),
