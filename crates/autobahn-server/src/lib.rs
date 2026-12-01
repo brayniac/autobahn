@@ -8,3 +8,7 @@ pub mod metrics;
 pub mod model;
 pub mod service;
 pub mod usage;
+
+#[cfg(test)]
+#[path = "../../../test-support/hygiene.rs"]
+mod hygiene;

@@ -14,12 +14,7 @@ use autobahn_server::model::{Actor, TaskState};
 use autobahn_server::service::{NewTask, Service};
 
 fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .unwrap();
+    let out = hygiene::git_command(dir, args).output().unwrap();
     assert!(
         out.status.success(),
         "git {args:?}: {}",
@@ -2823,3 +2818,6 @@ async fn a_job_past_its_timeout_is_killed_without_waiting() {
         attempts[0].duration_ms
     );
 }
+
+#[path = "../../../test-support/hygiene.rs"]
+mod hygiene;

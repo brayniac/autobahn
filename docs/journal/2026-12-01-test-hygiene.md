@@ -1,0 +1,95 @@
+---
+status: shipped
+opened: 2026-12-01
+updated: 2026-12-01
+task: AB-45
+branch: task/ab-45
+prs: []
+---
+# Test hygiene: fail on leftovers, audit process-global state
+
+## Goal
+
+A test run fails if it leaves a temp directory, a registered worktree or a
+child process behind, or writes outside its temp dir. Plain `cargo test
+--workspace` passes on a machine whose environment sets `GIT_CONFIG_*`. The
+globals in both crates are listed with whether parallel tests can interfere.
+
+## What landed
+
+- `test-support/hygiene.rs`, included by every test binary in both crates
+  (`#[path]` module; `crates/*/tests/*.rs`, `tests/sim/main.rs`, and the
+  `cfg(test)` unit-test binaries). Before `main` it removes `GIT_CONFIG_*`,
+  `GIT_DIR`-style variables and `AUTOBAHN_*`, and points `TMPDIR`, `HOME`,
+  `XDG_CONFIG_HOME` and `XDG_STATE_HOME` into one sandbox directory. At exit it
+  fails the run (exit 101, with a report) if the sandbox temp, home or XDG
+  directories are not empty, the real repository has a worktree registered inside
+  the sandbox or a config line naming it, or a process is alive that descends
+  from the test process or has the sandbox path in its command line. It then
+  kills, unregisters and deletes what it found.
+- `crates/autobahn-client/tests/leftovers.rs` runs a test binary again for each
+  kind of leak (tmpdir, HOME, XDG_STATE_HOME, worktree, detached child) and
+  asserts the run fails with the matching message. This is the mutation check, kept as a test.
+- Test `git` helpers use `hygiene::git_command`, which calls `Command::env_remove` for every
+  git-affecting variable.
+
+## Globals
+
+| Where | What | Parallel tests can interfere? | Disposition |
+| --- | --- | --- | --- |
+| `shared_state.rs` `JOB_BRANCHES` | `Mutex<BTreeMap<(common git dir, branch), values>>` | No: the key includes the repository's common git dir, and every test uses its own temp repository. Entries are removed by `forget_job_branch`; unforgotten ones stay for the process. | Kept; test `job_branch_memory_is_per_repository` pins the keying. |
+| `dispatch.rs` `new_job_id` `static N: AtomicU32` | Job id counter | No: ids also carry the time and pid; only uniqueness matters. | Kept. |
+| `config.rs` `Config::default_path`: `AUTOBAHN_CONFIG`, `XDG_CONFIG_HOME`, `HOME` | Env read | Only if a test sets them (none does); an unset one would read the developer's real file. | `hygiene.rs` points `HOME`/`XDG_CONFIG_HOME` into the sandbox and clears `AUTOBAHN_*`; a write there fails the run. |
+| `git.rs` `Repo::open`: `GIT_SSH_COMMAND`, `GIT_SSH` | Env read | Process env is constant during a run. | Kept. |
+| `git.rs` `run`: `std::env::vars_os()` for billing variables | Env read | Same. | Kept. |
+| `git.rs`/`config.rs` git subprocesses inherit `GIT_CONFIG_*` | Inherited env | Yes across machines, not between tests: `core.hooksPath` from the dispatcher overrode the repository's hooks in 15 tests. | Cleared once before `main` by `hygiene.rs`; production code is unchanged (it must honour the user's git env). |
+| `main.rs` (client): `HOME`, `current_dir`, `vars`, `WORKER_ENV` | Env read | Binary entry point; tests run the binary with an explicit env. | Kept. |
+| server `main.rs`: `AUTOBAHN_METRICS_EXCLUDE_PROJECTS` | Env read | Unit tests call `env_exclude` with a value, not the environment. | Kept. |
+| server `tests/sim/main.rs`: `SIM_SEEDS`, `SIM_SEED` | Env read | Read-only; set by the person or CI. | Kept. |
+| `tracing_subscriber ... .init()` in both `main.rs` | Global subscriber | Only in the binaries; tests do not call `main`. | Kept. |
+| `dispatch.rs`, `tracker.rs` `Mutex::new` | Fields of `Dispatcher`/`Tracker` | No: per instance, not static. | n/a |
+| `&'static str` returns in both crates | Not state | n/a | n/a |
+
+Searched for: `static`, `OnceLock`, `LazyLock`, `lazy_static`, `thread_local`,
+`Once`, `set_var`, `remove_var`, `set_current_dir`, `env::var`, `vars`. No
+`OnceLock`, `LazyLock`, `thread_local`, `set_var` or `set_current_dir` outside
+`hygiene.rs`. No test needed its own binary.
+
+## Decisions
+
+- One process-wide scrub before `main`, not only `Command::env_remove` in the test
+  helpers: the failing tests run git through autobahn-client's own
+  `Repo`, which inherits the test process's environment. `env_remove` in the
+  helpers alone left 15 tests failing. The start-up hook is a hand-written
+  `.init_array` / `__mod_init_func` entry, so no new dependency; `remove_var`
+  is only sound while the process has one thread.
+- The sandbox replaces the real `HOME`. Tests passed with no global git
+  config, so none relied on one.
+- Real-repository checks look only for things that name the sandbox
+  (worktree paths, config lines). Comparing the whole worktree list or job
+  records would fail whenever another autobahn job changes that repository
+  during a run, which happens in this repository.
+- Simulator seeds: CI sets `SIM_SEEDS=50` (`.rack-ci.toml`); the default stays
+  200. On a 16-core Mac, `cargo test -p autobahn-server --test sim default_seeds`
+  finished in 6.1 s at 50 seeds, 13.2 s at 100 and 15.1 s at 200 (one run each).
+  The reported 110 s on rack-ci at 200 seeds is the only rack-ci number; I did not run on rack-ci
+  (the systemslab MCP failed to connect), so the expected 25 to 30 s at 50 seeds is
+  inferred, not measured. The runner caps at 8 threads, so wall time is not
+  linear in seeds.
+
+## Ruled out
+
+- Stripping `GIT_CONFIG_*` in `git.rs` for production: it would ignore
+  config the user passes on purpose.
+- Comparing the real repository's `git status` before and after: a person or
+  another job editing files during the run causes false failures. Writes to
+  the real working tree are therefore not detected. Reopen if a test is found
+  writing there.
+- A per-test (rather than per-binary) leftover check: the exit check names
+  the leaked paths but not the test. Reopen if the paths do not identify the
+  culprit in practice.
+
+## Left to do
+
+- Run the simulator on rack-ci at 50 seeds and record the time.
+- Windows is not supported by `hygiene.rs` (Unix only, like the tests).

@@ -112,3 +112,6 @@ async fn metrics_checks_host() {
         assert_eq!(get(&base, Some(bad)).await.status(), 403, "{bad}");
     }
 }
+
+#[path = "../../../test-support/hygiene.rs"]
+mod hygiene;

@@ -115,3 +115,6 @@ async fn a_lease_is_expired_at_exactly_its_expiry_time() {
     let t = svc.claim_task(&bob, &r, None, None).await.unwrap();
     assert_eq!(t.lease_holder.as_deref(), Some("bob"));
 }
+
+#[path = "../../../test-support/hygiene.rs"]
+mod hygiene;
