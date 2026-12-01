@@ -31,17 +31,28 @@ impl Clock {
         }
     }
 
-    /// Move a manual clock forward by `ms`. Does nothing on the system clock.
+    /// Move a manual clock forward by `ms`.
+    ///
+    /// # Panics
+    /// On the system clock, so a test that opened its service without a
+    /// manual clock fails instead of passing with time unchanged.
     pub fn advance(&self, ms: i64) {
-        if let Clock::Manual(t) = self {
-            t.fetch_add(ms, Ordering::SeqCst);
+        match self {
+            Clock::Manual(t) => {
+                t.fetch_add(ms, Ordering::SeqCst);
+            }
+            Clock::System => panic!("Clock::advance on the system clock"),
         }
     }
 
-    /// Set a manual clock. Does nothing on the system clock.
+    /// Set a manual clock.
+    ///
+    /// # Panics
+    /// On the system clock, as [`Clock::advance`] does.
     pub fn set(&self, ms: i64) {
-        if let Clock::Manual(t) = self {
-            t.store(ms, Ordering::SeqCst);
+        match self {
+            Clock::Manual(t) => t.store(ms, Ordering::SeqCst),
+            Clock::System => panic!("Clock::set on the system clock"),
         }
     }
 }

@@ -2,14 +2,15 @@
 
 use autobahn_server::clock::Clock;
 use autobahn_server::error::Error;
-use autobahn_server::model::TaskState;
+use autobahn_server::model::{Actor, TaskState};
 use autobahn_server::service::{NewTask, Service};
 
 const START: i64 = 1_700_000_000_000;
 const MINUTE: i64 = 60_000;
 
-#[tokio::test]
-async fn lease_expires_when_the_clock_passes_it() {
+/// A service on a manual clock at `START`, users alice and bob in one
+/// project, and a ready task in it.
+async fn setup() -> (Clock, Service, Actor, Actor, String) {
     let clock = Clock::manual(START);
     let svc = Service::open_with_clock("sqlite::memory:", clock.clone())
         .await
@@ -36,6 +37,12 @@ async fn lease_expires_when_the_clock_passes_it() {
         .unwrap()
         .reference;
 
+    (clock, svc, alice, bob, r)
+}
+
+#[tokio::test]
+async fn lease_expires_when_the_clock_passes_it() {
+    let (clock, svc, alice, bob, r) = setup().await;
     svc.claim_task(&alice, &r, Some(10), None).await.unwrap();
     clock.advance(9 * MINUTE);
     let err = svc.claim_task(&bob, &r, None, None).await.unwrap_err();
@@ -59,4 +66,20 @@ async fn two_services_hold_different_times() {
     a.advance(100);
     assert_eq!(sa.clock().now(), 101);
     assert_eq!(sb.clock().now(), 2);
+}
+
+#[tokio::test]
+async fn the_sweeper_clears_a_lease_once_the_clock_passes_it() {
+    let (clock, svc, alice, _bob, r) = setup().await;
+    svc.claim_task(&alice, &r, Some(10), None).await.unwrap();
+    clock.advance(9 * MINUTE);
+    assert_eq!(svc.sweep_expired_leases().await.unwrap(), 0);
+    clock.advance(2 * MINUTE);
+    assert_eq!(svc.sweep_expired_leases().await.unwrap(), 1);
+}
+
+#[test]
+#[should_panic(expected = "system clock")]
+fn advancing_the_system_clock_panics() {
+    Clock::System.advance(1);
 }
