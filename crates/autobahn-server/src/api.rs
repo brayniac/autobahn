@@ -61,7 +61,9 @@ pub fn router(svc: Service, config: Config) -> Router {
         .route("/docs", get(docs))
         .route("/docs/read", get(read_doc))
         .route("/search", get(search))
-        .route("/activity", get(activity));
+        .route("/activity", get(activity))
+        .route("/attention", get(attention))
+        .route("/catchup", get(catch_up));
 
     Router::new()
         .nest("/api", api)
@@ -365,6 +367,54 @@ async fn activity(
         )
         .await?,
     ))
+}
+
+#[derive(Deserialize)]
+struct AttentionQ {
+    project: Option<String>,
+}
+
+async fn attention(
+    State(svc): State<Service>,
+    axum::Extension(a): Me,
+    Query(q): Query<AttentionQ>,
+) -> Result<Json<Vec<crate::service::AttentionItem>>> {
+    Ok(Json(svc.attention(&a, q.project.as_deref()).await?))
+}
+
+#[derive(Deserialize)]
+struct CatchUpQ {
+    /// RFC 3339.
+    since: Option<String>,
+    /// Comma-separated project keys.
+    projects: Option<String>,
+    limit: Option<i64>,
+}
+
+async fn catch_up(
+    State(svc): State<Service>,
+    axum::Extension(a): Me,
+    Query(q): Query<CatchUpQ>,
+) -> Result<Json<crate::service::CatchUp>> {
+    let since = q
+        .since
+        .as_deref()
+        .map(crate::mcp::parse_since)
+        .transpose()
+        .map_err(Error::Invalid)?;
+    let projects = q
+        .projects
+        .iter()
+        .flat_map(|s| s.split(','))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let query = crate::service::CatchUpQuery {
+        since,
+        projects,
+        limit: q.limit,
+    };
+    Ok(Json(svc.catch_up(&a, &query).await?))
 }
 
 #[cfg(test)]

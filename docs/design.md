@@ -947,6 +947,75 @@ cannot produce them: every job ends with a handoff, which goes into the
 next job's prompt, so no two jobs share a prompt and `dpo_attempts.jsonl`
 is empty for attempts the client records.
 
+## Attention and catch-up
+
+Two read-only queries for someone returning to the tracker. Both are scoped
+per token: they read only customers the calling actor's user is a member of
+(every customer for an admin). Naming a project the caller cannot see fails
+with the same not-found error as a project that does not exist. Results are
+returned to the caller and written nowhere else; the one thing stored is a
+per-actor catch-up mark (below).
+
+### attention
+
+`attention` (MCP tool, `GET /api/attention?project=`) returns one list of
+items, each with `kind`, `project`, `task`, `title`, `why`, `since` and an
+optional `detail`. Order is fixed: kind in the order below, then `since`
+ascending (oldest first), then task reference.
+
+| Kind | An item exists while | `since` |
+|---|---|---|
+| `review` | the task is in state `review` | the task's last update |
+| `failed_attempt` | the task is open, its newest attempt has outcome `failed`, and no `task_claimed` event followed the attempt | the attempt's creation time |
+| `open_questions` | the task is open and its newest handoff has a non-empty "Open questions" section | the handoff's creation time |
+| `lease_expired` | the task is `in_progress` with a lease past its expiry (not yet swept), or the newest `lease_expired` event for the task recorded `in_progress`, the task is `ready` and no claim followed | the lease expiry, or the event time |
+| `blocked` | the task is in state `blocked` | the task's last update |
+
+Limits of what the server knows:
+
+- Attempts are stored as `succeeded` or `failed` only. The server has no job
+  table: jobs live in autobahn-client. A timed-out or canceled worker run
+  appears as `failed_attempt` only if the client recorded an attempt for it
+  with outcome `failed`; the error text is in `detail`.
+- "Redispatched" means a `task_claimed` event after the attempt. Renewing a
+  live lease records `lease_renewed`, which does not count.
+- There is no "blocked on a decision" state or tag. Every `blocked` task is
+  listed; the reader decides whether it needs a decision.
+- A section is "Open questions" if a markdown heading of any level has that
+  text (case-insensitive, optional trailing colon). The section is empty if
+  every line is blank, "none", "n/a", "nothing" or "no open questions", with or
+  without a list marker.
+
+### catch_up
+
+`catch_up` (MCP tool, `GET /api/catchup?since=&projects=&limit=`) returns the
+events in a window, oldest first, for the named projects or, with none named,
+every visible project. It returns data only; the calling agent summarises it
+and finds themes. Event kinds included: `task_created`, `task_claimed`,
+`task_released`, `task_completed`, `task_updated`, `handoff_written` (with
+`handoff.title`, the first line that is not a heading, and
+`handoff.left_to_do`), `attempt_recorded` (outcome in `data`),
+`attempt_reviewed` (verdict in `data`) and `lease_expired`. Progress notes,
+lease renewals and doc events are left out. `holding` lists tasks with a live
+lease at `until`, with the holder.
+
+The window is `since < at <= until`, where `until` is the server's clock at
+the call. With `since` given the window is explicit and nothing is stored.
+Without it, the window starts at the actor's `catchup_marks` row, or 24 hours
+back if there is none, and the call moves the mark to `until`. The mark is per
+actor, so a user's human token and each agent token have separate marks. If
+the result hits `limit` (default 200, at most 1000), `truncated` is true and
+the mark moves to one millisecond before the last returned event, so the next
+call can repeat events from that millisecond and loses none.
+
+`catch_up` replaces the MCP tool `recent_activity`. The service method
+`recent_activity` and `GET /api/activity` stay: `project_brief` and the HTTP
+feed use them, and they filter by customer, which `catch_up` does not.
+
+There is no CLI subcommand for either query. `autobahn-server`'s CLI
+administers the database and has no caller identity; use the MCP tools or the
+JSON API with a token.
+
 ## Docs and concurrency
 
 `write_doc` takes an optional `base_version`. If it is given and does not
@@ -968,7 +1037,8 @@ must re-read. Agents are told to always pass it.
 | `write_handoff`, `list_handoffs` | Checkpoint a task you hold, and read a task's handoffs. |
 | `list_attempts`, `review_attempt` | A task's worker runs, and a structured review of one. |
 | `search_knowledge`, `list_docs`, `read_doc`, `write_doc` | Knowledge base. |
-| `recent_activity` | Event feed, filtered by customer or project. |
+| `attention` | Everything waiting on a person across visible projects. See "Attention and catch-up". |
+| `catch_up` | Structured events in a time window, plus who holds what. Replaces `recent_activity`. |
 
 ## Milestones
 

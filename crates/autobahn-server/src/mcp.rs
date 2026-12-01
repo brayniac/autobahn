@@ -12,10 +12,12 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
-    Actor, AgentInfo, Attempt, Customer, Doc, DocHit, DocSummary, Event, Handoff, NewHandoff,
-    NewReview, Project, ProjectBrief, ProjectStatus, Review, Task, TaskDetail, TaskState,
+    Actor, AgentInfo, Attempt, Customer, Doc, DocHit, DocSummary, Handoff, NewHandoff, NewReview,
+    Project, ProjectBrief, ProjectStatus, Review, Task, TaskDetail, TaskState,
 };
-use crate::service::{DocScope, NewTask, Service, TaskFilter, TaskPatch};
+use crate::service::{
+    AttentionItem, CatchUp, CatchUpQuery, DocScope, NewTask, Service, TaskFilter, TaskPatch,
+};
 
 const INSTRUCTIONS: &str = "autobahn tracks tasks and project knowledge for a team of people and agents.
 
@@ -320,11 +322,30 @@ pub struct WriteDocArgs {
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub struct ActivityArgs {
+pub struct AttentionArgs {
+    /// Project key. Omit for every project you can see.
     pub project: Option<String>,
-    pub customer: Option<String>,
-    /// Default 50.
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct CatchUpArgs {
+    /// Start of the window, RFC 3339 (e.g. 2026-12-01T09:00:00Z). Omit to
+    /// start where your previous catch-up without `since` ended; the first
+    /// such call covers the last 24 hours. A call with `since` does not move
+    /// that mark.
+    pub since: Option<String>,
+    /// Project keys. Omit or leave empty for every project you can see.
+    #[serde(default)]
+    pub projects: Vec<String>,
+    /// Most events to return, oldest first. Default 200, at most 1000.
     pub limit: Option<i64>,
+}
+
+/// Parse an RFC 3339 timestamp into Unix milliseconds.
+pub fn parse_since(s: &str) -> Result<i64, String> {
+    chrono::DateTime::parse_from_rfc3339(s)
+        .map(|t| t.timestamp_millis())
+        .map_err(|e| format!("since must be RFC 3339, e.g. 2026-12-01T09:00:00Z: {e}"))
 }
 
 impl Mcp {
@@ -703,23 +724,39 @@ impl Mcp {
             .await)
     }
 
-    #[tool(description = "Recent events, newest first, optionally for one project or customer.")]
-    async fn recent_activity(
+    #[tool(
+        description = "Everything waiting on a person, across every project you can see (or one project). Each item has kind, project, task, title, why it is waiting and since when (RFC 3339). Order is fixed: kind in the order review (tasks in review), failed_attempt (the latest attempt failed and the task was not redispatched), open_questions (the latest handoff has a non-empty Open questions section; detail holds it), lease_expired (an in-progress task whose lease ran out), blocked (tasks in state blocked; there is no separate blocked-on-a-decision state); within a kind, oldest first."
+    )]
+    async fn attention(
         &self,
         Extension(parts): Extension<Parts>,
-        Parameters(p): Parameters<ActivityArgs>,
-    ) -> Out<List<Event>> {
+        Parameters(p): Parameters<AttentionArgs>,
+    ) -> Out<List<AttentionItem>> {
         let a = actor(&parts)?;
-        list(
-            self.svc
-                .recent_activity(
-                    &a,
-                    p.customer.as_deref(),
-                    p.project.as_deref(),
-                    p.limit.unwrap_or(50),
-                )
-                .await,
-        )
+        list(self.svc.attention(&a, p.project.as_deref()).await)
+    }
+
+    #[tool(
+        description = "Structured events in a time window for one project, a list of projects or every project you can see: tasks created, claimed, released, completed or updated, handoffs (title line and Left to do), attempts and review verdicts, expired leases; plus which tasks are held now and by whom. Events are oldest first. This returns data only: summarise it and pick out themes yourself. With no since, the window starts at your last catch-up without since (24 hours back the first time) and the call moves that mark to now; with since, the mark is untouched. Replaces recent_activity."
+    )]
+    async fn catch_up(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<CatchUpArgs>,
+    ) -> Out<CatchUp> {
+        let a = actor(&parts)?;
+        let since = p.since.as_deref().map(parse_since).transpose()?;
+        out(self
+            .svc
+            .catch_up(
+                &a,
+                &CatchUpQuery {
+                    since,
+                    projects: p.projects,
+                    limit: p.limit,
+                },
+            )
+            .await)
     }
 }
 

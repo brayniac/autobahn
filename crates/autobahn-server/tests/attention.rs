@@ -1,0 +1,569 @@
+//! `attention` and `catch_up`, on a manual clock.
+
+use autobahn_server::clock::Clock;
+use autobahn_server::error::Error;
+use autobahn_server::model::{
+    Actor, AgentInfo, AttemptOutcome, CodeRef, NewAttempt, NewHandoff, TaskState,
+};
+use autobahn_server::service::{AttentionItem, CatchUpQuery, NewTask, Service, TaskPatch};
+
+const START: i64 = 1_700_000_000_000;
+const MINUTE: i64 = 60_000;
+
+struct W {
+    clock: Clock,
+    svc: Service,
+    /// Member of acme (projects WEB and API).
+    alice: Actor,
+    /// Member of globex only (project OPS).
+    carol: Actor,
+}
+
+async fn world() -> W {
+    let clock = Clock::manual(START);
+    let svc = Service::open_with_clock("sqlite::memory:", clock.clone())
+        .await
+        .unwrap();
+    let alice = svc.create_user("alice", "Alice", false).await.unwrap();
+    let carol = svc.create_user("carol", "Carol", false).await.unwrap();
+    svc.create_customer(None, "acme", "Acme").await.unwrap();
+    svc.create_customer(None, "globex", "Globex").await.unwrap();
+    svc.add_member("acme", "alice").await.unwrap();
+    svc.add_member("globex", "carol").await.unwrap();
+    for key in ["web", "api"] {
+        svc.create_project(&alice, "acme", key, key, "", None)
+            .await
+            .unwrap();
+    }
+    svc.create_project(&carol, "globex", "ops", "Ops", "", None)
+        .await
+        .unwrap();
+    W {
+        clock,
+        svc,
+        alice,
+        carol,
+    }
+}
+
+async fn task_in(w: &W, who: &Actor, project: &str, title: &str) -> String {
+    w.svc
+        .create_task(
+            who,
+            NewTask {
+                project: project.into(),
+                title: title.into(),
+                state: Some(TaskState::Ready),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .reference
+}
+
+async fn task(w: &W, title: &str) -> String {
+    task_in(w, &w.alice, "WEB", title).await
+}
+
+async fn set_state(w: &W, who: &Actor, r: &str, state: TaskState) {
+    w.svc
+        .update_task(
+            who,
+            r,
+            TaskPatch {
+                state: Some(state),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+}
+
+fn handoff(body: &str) -> NewHandoff {
+    NewHandoff {
+        body: body.into(),
+        code: Some(CodeRef {
+            repo: "git@github.com:acme/web.git".into(),
+            branch: None,
+            commit: "abc1234".into(),
+        }),
+        agent: None,
+    }
+}
+
+fn failed_attempt(task: &str, outcome: AttemptOutcome, error: Option<&str>) -> NewAttempt {
+    NewAttempt {
+        task: task.into(),
+        agent: AgentInfo {
+            agent: "pi".into(),
+            ..Default::default()
+        },
+        worker: None,
+        outcome,
+        error: error.map(Into::into),
+        base_commit: "abc1234".into(),
+        code: None,
+        handoff_id: None,
+        duration_ms: None,
+        prompt: "p".into(),
+        prompt_sources: vec![],
+        trajectory: None,
+        trajectory_format: None,
+        diff: None,
+        prompt_template: None,
+        prompt_template_version: None,
+        idempotency_key: None,
+    }
+}
+
+async fn attention(w: &W, who: &Actor) -> Vec<AttentionItem> {
+    w.svc.attention(who, None).await.unwrap()
+}
+
+fn of_kind<'a>(items: &'a [AttentionItem], kind: &str) -> Vec<&'a AttentionItem> {
+    items.iter().filter(|i| i.kind == kind).collect()
+}
+
+#[tokio::test]
+async fn review_tasks_are_listed_until_they_leave_review() {
+    let w = world().await;
+    let r = task(&w, "login").await;
+    assert!(of_kind(&attention(&w, &w.alice).await, "review").is_empty());
+
+    w.clock.advance(MINUTE);
+    set_state(&w, &w.alice, &r, TaskState::Review).await;
+    let items = attention(&w, &w.alice).await;
+    let got = of_kind(&items, "review");
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].task, r);
+    assert_eq!(got[0].project, "WEB");
+    assert_eq!(got[0].since, START + MINUTE);
+
+    set_state(&w, &w.alice, &r, TaskState::Done).await;
+    assert!(attention(&w, &w.alice).await.is_empty());
+}
+
+#[tokio::test]
+async fn failed_attempt_waits_until_redispatched_or_closed() {
+    let w = world().await;
+    let r = task(&w, "login").await;
+    // A succeeded attempt is not an item.
+    w.svc.claim_task(&w.alice, &r, None, None).await.unwrap();
+    w.svc
+        .record_attempt(
+            &w.alice,
+            &failed_attempt(&r, AttemptOutcome::Succeeded, None),
+        )
+        .await
+        .unwrap();
+    assert!(of_kind(&attention(&w, &w.alice).await, "failed_attempt").is_empty());
+
+    w.clock.advance(MINUTE);
+    w.svc
+        .record_attempt(
+            &w.alice,
+            &failed_attempt(&r, AttemptOutcome::Failed, Some("timed out after 30m")),
+        )
+        .await
+        .unwrap();
+    let items = attention(&w, &w.alice).await;
+    let got = of_kind(&items, "failed_attempt");
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].task, r);
+    assert_eq!(got[0].since, START + MINUTE);
+    assert_eq!(got[0].detail.as_deref(), Some("timed out after 30m"));
+
+    // Releasing and claiming again is a redispatch: the failure no longer
+    // waits on anyone. (Renewing a live lease is not.)
+    w.clock.advance(MINUTE);
+    w.svc
+        .release_task(&w.alice, &r, None, None, None, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        of_kind(&attention(&w, &w.alice).await, "failed_attempt").len(),
+        1
+    );
+    w.svc.claim_task(&w.alice, &r, None, None).await.unwrap();
+    assert!(of_kind(&attention(&w, &w.alice).await, "failed_attempt").is_empty());
+
+    // The same holds for a failure on a task that was then closed.
+    w.svc
+        .record_attempt(&w.alice, &failed_attempt(&r, AttemptOutcome::Failed, None))
+        .await
+        .unwrap();
+    assert_eq!(
+        of_kind(&attention(&w, &w.alice).await, "failed_attempt").len(),
+        1
+    );
+    set_state(&w, &w.alice, &r, TaskState::Canceled).await;
+    assert!(of_kind(&attention(&w, &w.alice).await, "failed_attempt").is_empty());
+}
+
+#[tokio::test]
+async fn open_questions_come_from_the_latest_handoff_only() {
+    let w = world().await;
+    let r = task(&w, "login").await;
+    w.svc.claim_task(&w.alice, &r, None, None).await.unwrap();
+
+    // No section, and an empty "None" section: nothing waits.
+    w.svc
+        .write_handoff(&w.alice, &r, &handoff("## Goal\nx\n## How to verify\nrun"))
+        .await
+        .unwrap();
+    assert!(of_kind(&attention(&w, &w.alice).await, "open_questions").is_empty());
+    w.clock.advance(MINUTE);
+    w.svc
+        .write_handoff(
+            &w.alice,
+            &r,
+            &handoff("## Open questions\nNone.\n## Left to do\nx"),
+        )
+        .await
+        .unwrap();
+    assert!(of_kind(&attention(&w, &w.alice).await, "open_questions").is_empty());
+
+    w.clock.advance(MINUTE);
+    w.svc
+        .write_handoff(
+            &w.alice,
+            &r,
+            &handoff("## Goal\nx\n## Open questions\n- Keep the old API?\n## Left to do\ny"),
+        )
+        .await
+        .unwrap();
+    let items = attention(&w, &w.alice).await;
+    let got = of_kind(&items, "open_questions");
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].since, START + 2 * MINUTE);
+    assert_eq!(got[0].detail.as_deref(), Some("- Keep the old API?"));
+
+    // A later handoff that answers them clears the item.
+    w.clock.advance(MINUTE);
+    w.svc
+        .write_handoff(
+            &w.alice,
+            &r,
+            &handoff("## Open questions\n\n## Left to do\nz"),
+        )
+        .await
+        .unwrap();
+    assert!(of_kind(&attention(&w, &w.alice).await, "open_questions").is_empty());
+}
+
+#[tokio::test]
+async fn expired_lease_on_an_in_progress_task_is_listed_swept_or_not() {
+    let w = world().await;
+    let r = task(&w, "login").await;
+    w.svc
+        .claim_task(&w.alice, &r, Some(10), None)
+        .await
+        .unwrap();
+    w.clock.advance(9 * MINUTE);
+    assert!(of_kind(&attention(&w, &w.alice).await, "lease_expired").is_empty());
+
+    // Expired, not yet swept.
+    w.clock.advance(2 * MINUTE);
+    let items = attention(&w, &w.alice).await;
+    let got = of_kind(&items, "lease_expired");
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].since, START + 10 * MINUTE);
+    assert!(got[0].why.contains("alice"), "{}", got[0].why);
+
+    // Swept back to ready: still listed, since the sweep time.
+    w.svc.sweep_expired_leases().await.unwrap();
+    let items = attention(&w, &w.alice).await;
+    let got = of_kind(&items, "lease_expired");
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].since, START + 11 * MINUTE);
+
+    // Claimed again: gone.
+    w.svc.claim_task(&w.alice, &r, None, None).await.unwrap();
+    assert!(of_kind(&attention(&w, &w.alice).await, "lease_expired").is_empty());
+}
+
+#[tokio::test]
+async fn an_expired_lease_on_a_task_in_review_is_not_a_stalled_task() {
+    let w = world().await;
+    let r = task(&w, "login").await;
+    w.svc
+        .claim_task(&w.alice, &r, Some(10), None)
+        .await
+        .unwrap();
+    set_state(&w, &w.alice, &r, TaskState::Review).await;
+    w.clock.advance(20 * MINUTE);
+    w.svc.sweep_expired_leases().await.unwrap();
+    let items = attention(&w, &w.alice).await;
+    assert!(of_kind(&items, "lease_expired").is_empty(), "{items:?}");
+    assert_eq!(of_kind(&items, "review").len(), 1);
+}
+
+#[tokio::test]
+async fn blocked_tasks_are_listed() {
+    let w = world().await;
+    let r = task(&w, "login").await;
+    assert!(of_kind(&attention(&w, &w.alice).await, "blocked").is_empty());
+    set_state(&w, &w.alice, &r, TaskState::Blocked).await;
+    let items = attention(&w, &w.alice).await;
+    assert_eq!(of_kind(&items, "blocked").len(), 1);
+}
+
+#[tokio::test]
+async fn order_is_kind_then_oldest_first() {
+    let w = world().await;
+    let a = task(&w, "a").await;
+    let b = task_in(&w, &w.alice, "API", "b").await;
+    let c = task(&w, "c").await;
+    set_state(&w, &w.alice, &c, TaskState::Blocked).await;
+    w.clock.advance(MINUTE);
+    set_state(&w, &w.alice, &b, TaskState::Review).await;
+    w.clock.advance(MINUTE);
+    set_state(&w, &w.alice, &a, TaskState::Review).await;
+
+    let items = attention(&w, &w.alice).await;
+    let order: Vec<(&str, &str)> = items
+        .iter()
+        .map(|i| (i.kind.as_str(), i.task.as_str()))
+        .collect();
+    // b entered review before a; blocked sorts after review.
+    assert_eq!(
+        order,
+        vec![
+            ("review", b.as_str()),
+            ("review", a.as_str()),
+            ("blocked", c.as_str())
+        ]
+    );
+
+    // One project only.
+    let only = w.svc.attention(&w.alice, Some("api")).await.unwrap();
+    assert_eq!(only.len(), 1);
+    assert_eq!(only[0].task, b);
+}
+
+#[tokio::test]
+async fn attention_respects_project_visibility() {
+    let w = world().await;
+    let secret = task_in(&w, &w.carol, "OPS", "ops review").await;
+    set_state(&w, &w.carol, &secret, TaskState::Review).await;
+    let mine = task(&w, "web review").await;
+    set_state(&w, &w.alice, &mine, TaskState::Review).await;
+
+    let alice = attention(&w, &w.alice).await;
+    assert_eq!(alice.len(), 1);
+    assert_eq!(alice[0].task, mine);
+    let carol = attention(&w, &w.carol).await;
+    assert_eq!(carol.len(), 1);
+    assert_eq!(carol[0].task, secret);
+
+    // Naming a project the caller cannot see fails the way a missing one does.
+    assert!(matches!(
+        w.svc.attention(&w.alice, Some("OPS")).await,
+        Err(Error::NotFound(_))
+    ));
+    assert!(matches!(
+        w.svc
+            .catch_up(
+                &w.alice,
+                &CatchUpQuery {
+                    projects: vec!["OPS".into()],
+                    ..Default::default()
+                }
+            )
+            .await,
+        Err(Error::NotFound(_))
+    ));
+}
+
+fn since(ms: i64) -> CatchUpQuery {
+    CatchUpQuery {
+        since: Some(ms),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn catch_up_windows_events_and_reports_holders() {
+    let w = world().await;
+    let old = task(&w, "before the window").await;
+    w.clock.advance(10 * MINUTE);
+    let window_start = w.clock.now();
+    w.clock.advance(MINUTE);
+    let r = task(&w, "in the window").await;
+    w.svc
+        .claim_task(&w.alice, &r, Some(60), None)
+        .await
+        .unwrap();
+    w.svc
+        .write_handoff(
+            &w.alice,
+            &r,
+            &handoff("## Goal\nAdd login\n## Left to do\n- wire the form\n## Open questions\nNone"),
+        )
+        .await
+        .unwrap();
+    w.svc
+        .record_attempt(
+            &w.alice,
+            &failed_attempt(&r, AttemptOutcome::Failed, Some("boom")),
+        )
+        .await
+        .unwrap();
+    w.clock.advance(MINUTE);
+
+    let c = w
+        .svc
+        .catch_up(&w.alice, &since(window_start))
+        .await
+        .unwrap();
+    assert_eq!(c.since_source, "explicit");
+    assert!(c.events.iter().all(|e| e.at > window_start));
+    assert!(
+        c.events
+            .iter()
+            .all(|e| e.task.as_deref() != Some(old.as_str()))
+    );
+    let kinds: Vec<&str> = c.events.iter().map(|e| e.kind.as_str()).collect();
+    assert_eq!(
+        kinds,
+        [
+            "task_created",
+            "task_claimed",
+            "handoff_written",
+            "attempt_recorded"
+        ]
+    );
+    assert!(
+        c.events.windows(2).all(|p| p[0].id < p[1].id),
+        "oldest first"
+    );
+    let h = c.events[2].handoff.as_ref().unwrap();
+    assert_eq!(h.title, "Add login");
+    assert_eq!(h.left_to_do.as_deref(), Some("- wire the form"));
+    assert_eq!(c.events[3].data["outcome"], "failed");
+    assert_eq!(c.events[0].task_title.as_deref(), Some("in the window"));
+    assert_eq!(c.holding.len(), 1);
+    assert_eq!(c.holding[0].task, r);
+    assert_eq!(c.holding[0].holder, "alice");
+
+    // A window that starts after everything is empty.
+    let none = w
+        .svc
+        .catch_up(&w.alice, &since(w.clock.now()))
+        .await
+        .unwrap();
+    assert!(none.events.is_empty());
+    // The window includes everything from the start of time.
+    let all = w.svc.catch_up(&w.alice, &since(0)).await.unwrap();
+    assert!(all.events.len() > c.events.len());
+}
+
+#[tokio::test]
+async fn catch_up_scopes_to_projects_and_visibility() {
+    let w = world().await;
+    let web = task(&w, "w").await;
+    let api = task_in(&w, &w.alice, "API", "a").await;
+    task_in(&w, &w.carol, "OPS", "o").await;
+
+    let all = w.svc.catch_up(&w.alice, &since(0)).await.unwrap();
+    assert_eq!(
+        all.events.len(),
+        2,
+        "carol's project is not visible: {all:?}"
+    );
+    let one = w
+        .svc
+        .catch_up(
+            &w.alice,
+            &CatchUpQuery {
+                since: Some(0),
+                projects: vec!["web".into()],
+                limit: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(one.events.len(), 1);
+    assert_eq!(one.events[0].task.as_deref(), Some(web.as_str()));
+    let two = w
+        .svc
+        .catch_up(
+            &w.alice,
+            &CatchUpQuery {
+                since: Some(0),
+                projects: vec!["web".into(), "api".into()],
+                limit: None,
+            },
+        )
+        .await
+        .unwrap();
+    let tasks: Vec<_> = two.events.iter().filter_map(|e| e.task.clone()).collect();
+    assert_eq!(tasks, [web, api]);
+    let carol = w.svc.catch_up(&w.carol, &since(0)).await.unwrap();
+    assert_eq!(carol.events.len(), 1);
+    assert_eq!(carol.events[0].project.as_deref(), Some("OPS"));
+}
+
+#[tokio::test]
+async fn catch_up_without_since_starts_at_the_previous_catch_up() {
+    let w = world().await;
+    task(&w, "one").await;
+    w.clock.advance(MINUTE);
+
+    let first = w
+        .svc
+        .catch_up(&w.alice, &CatchUpQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(first.since_source, "default_window");
+    assert_eq!(first.events.len(), 1);
+
+    w.clock.advance(MINUTE);
+    task(&w, "two").await;
+    w.clock.advance(MINUTE);
+    let second = w
+        .svc
+        .catch_up(&w.alice, &CatchUpQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(second.since_source, "last_catch_up");
+    assert_eq!(second.since, first.until);
+    assert_eq!(second.events.len(), 1);
+    assert_eq!(second.events[0].task_title.as_deref(), Some("two"));
+
+    // An explicit start does not move the mark; another actor has its own.
+    w.svc.catch_up(&w.alice, &since(0)).await.unwrap();
+    let third = w
+        .svc
+        .catch_up(&w.alice, &CatchUpQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(third.since, second.until);
+    assert!(third.events.is_empty());
+}
+
+#[tokio::test]
+async fn truncated_catch_up_does_not_skip_events() {
+    let w = world().await;
+    for i in 0..3 {
+        task(&w, &format!("t{i}")).await;
+        w.clock.advance(MINUTE);
+    }
+    let q = CatchUpQuery {
+        limit: Some(2),
+        ..Default::default()
+    };
+    let first = w.svc.catch_up(&w.alice, &q).await.unwrap();
+    assert!(first.truncated);
+    assert_eq!(first.events.len(), 2);
+    let second = w.svc.catch_up(&w.alice, &q).await.unwrap();
+    assert!(!second.truncated);
+    let titles: Vec<_> = first
+        .events
+        .iter()
+        .chain(&second.events)
+        .filter_map(|e| e.task_title.clone())
+        .collect();
+    assert!(titles.contains(&"t2".to_string()), "{titles:?}");
+}
