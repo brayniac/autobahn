@@ -285,8 +285,8 @@ pub struct NewReview {
     /// written from, e.g. "cs-review".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_template: Option<String>,
-    /// Version of that template: a sha256 (hex) of the template text before
-    /// task-specific substitution, or a version label the reviewer keeps.
+    /// Version of that template: the sha256 (64 lowercase hex characters) of
+    /// the brief's template text before task-specific substitution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_template_version: Option<String>,
 }

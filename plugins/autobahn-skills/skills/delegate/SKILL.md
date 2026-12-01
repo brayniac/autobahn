@@ -91,6 +91,11 @@ Do not complete a task on the worker's word.
      If another model wrote it, set `corrected_by` to that model.
    - `agent`: your agent and model. The model is required: exports use it
      to leave out a model's claim checks and corrections.
+   - `prompt_template` and `prompt_template_version`: a name for your
+     review brief and the sha256 (64 lowercase hex characters) of the
+     brief's template text before this task's details were put into it.
+     They let reviewers be compared by (model, prompt). Omit both if you
+     have no fixed brief; do not send empty strings.
    - `attempt`: the job's `attempt` id, from `wait_job` or `job_status`.
      If the job has none and its warning says the attempt was kept, it is
      uploaded when the client next starts and then appears in

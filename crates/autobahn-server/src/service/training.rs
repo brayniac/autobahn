@@ -218,13 +218,12 @@ impl Service {
             ("trajectory_format", &a.trajectory_format),
             ("handoff_id", &a.handoff_id),
             ("idempotency_key", &a.idempotency_key),
-            ("prompt_template", &a.prompt_template),
-            ("prompt_template_version", &a.prompt_template_version),
         ] {
             if let Some(v) = v {
                 check_len(name, v)?;
             }
         }
+        validate_template(&a.prompt_template, &a.prompt_template_version)?;
         if let Some(e) = &a.error {
             check_size("error", e, MAX_TEXT_BYTES)?;
         }
@@ -539,14 +538,7 @@ impl Service {
         }
         validate_agent(r.agent.as_ref())?;
         validate_agent(r.corrected_by.as_ref())?;
-        for (name, v) in [
-            ("prompt_template", &r.prompt_template),
-            ("prompt_template_version", &r.prompt_template_version),
-        ] {
-            if let Some(v) = v {
-                check_len(name, v)?;
-            }
-        }
+        validate_template(&r.prompt_template, &r.prompt_template_version)?;
         if r.findings.len() > MAX_FINDINGS {
             return Err(Error::Invalid(format!(
                 "at most {MAX_FINDINGS} findings per review"
@@ -756,4 +748,25 @@ impl Service {
 /// Claims marked unsupported in a review.
 pub fn unsupported(r: &Review) -> impl Iterator<Item = &ClaimCheck> {
     r.claims.iter().filter(|c| !c.supported)
+}
+
+/// Check a prompt template name and version. Empty strings are rejected, not
+/// stored as NULL, so a client that sends one learns it sent nothing useful.
+/// The version is a sha256 of the template text, as 64 lowercase hex digits.
+fn validate_template(name: &Option<String>, version: &Option<String>) -> Result<()> {
+    if let Some(n) = name {
+        if n.trim().is_empty() {
+            return Err(Error::Invalid("prompt_template must not be empty".into()));
+        }
+        check_len("prompt_template", n)?;
+    }
+    if let Some(v) = version {
+        check_len("prompt_template_version", v)?;
+        if v.len() != 64 || !v.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return Err(Error::Invalid(
+                "prompt_template_version must be the sha256 of the template text, 64 lowercase hex characters".into(),
+            ));
+        }
+    }
+    Ok(())
 }

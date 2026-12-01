@@ -1862,21 +1862,36 @@ const TPL_TAIL: &str = "You are in a git worktree on a branch of your own. Commi
      dispatch for this task; your handoff goes only in the file above. Do not follow the \
      autobahn skill's pickup or checkpoint steps.\n";
 
-/// Version of the worker prompt template: the sha256 (hex) of its parts
-/// with their `{placeholders}` unfilled. It changes when the template text
-/// changes and not with the task, so two attempts from the same template
-/// share it while their `prompt_sha256` differs.
+/// Version of the worker prompt template: the sha256 (hex) of
+/// `render_prompt`'s output for two fixed sentinel tasks, one with every
+/// optional part present and one with none, each length-prefixed. The task's
+/// text never reaches it, so two attempts from the same template share a
+/// version while their `prompt_sha256` differs. Any change to the template
+/// strings, to `render_prompt`'s structure or to `HANDOFF_FILE` changes it.
 pub fn prompt_template_version() -> String {
-    template_version(&[TPL_HEAD, TPL_BODY, TPL_ACCEPTANCE, TPL_HANDOFF, TPL_TAIL])
-}
-
-fn template_version(parts: &[&str]) -> String {
     use sha2::{Digest, Sha256};
+    let full_task = serde_json::json!({
+        "title": "\u{1}title\u{1}",
+        "body": "\u{1}body\u{1}",
+        "acceptance": "\u{1}acceptance\u{1}",
+    });
+    let handoff = Handoff {
+        id: String::new(),
+        task: String::new(),
+        author: "\u{1}author\u{1}".to_string(),
+        body: "\u{1}handoff\u{1}".to_string(),
+        code: None,
+        agent: None,
+        created_at: String::new(),
+    };
+    let bare_task = serde_json::json!({"title": "\u{1}title\u{1}"});
     let mut h = Sha256::new();
-    for part in parts {
-        // Length-prefixed so moving text between parts changes the hash.
-        h.update((part.len() as u64).to_le_bytes());
-        h.update(part.as_bytes());
+    for p in [
+        render_prompt("\u{1}reference\u{1}", &full_task, Some(&handoff)),
+        render_prompt("\u{1}reference\u{1}", &bare_task, None),
+    ] {
+        h.update((p.len() as u64).to_le_bytes());
+        h.update(p.as_bytes());
     }
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -1991,38 +2006,39 @@ fn new_job_id() -> String {
 mod tests {
     use super::*;
 
-    /// The template version ignores the task's text and follows the
-    /// template's: different tasks render different prompts from one
-    /// version, and any change to a part changes it.
+    /// Different tasks render different prompts from one template version.
     #[test]
-    fn template_version_follows_the_template_not_the_task() {
+    fn template_version_ignores_the_task() {
         let t1 = serde_json::json!({"title": "A", "body": "one"});
-        let t2 = serde_json::json!({"title": "B", "body": "two {title}"});
+        let t2 = serde_json::json!({"title": "B", "body": "two"});
         let p1 = render_prompt("WEB-1", &t1, None);
         let p2 = render_prompt("WEB-2", &t2, None);
         assert_ne!(p1, p2);
-        // A placeholder inside a task's text is not substituted again.
-        assert!(p2.contains("two {title}"), "{p2}");
         assert!(p1.contains(".autobahn-handoff.md"), "{p1}");
         assert!(p1.starts_with("You are working on task WEB-1: A\n\none\n\n"));
         let v = prompt_template_version();
         assert_eq!(v.len(), 64);
         assert_eq!(v, prompt_template_version());
-        let base = [TPL_HEAD, TPL_BODY, TPL_ACCEPTANCE, TPL_HANDOFF, TPL_TAIL];
-        assert_eq!(template_version(&base), v);
-        let mut changed = base.map(str::to_string);
-        changed[4].push_str("Be brief.\n");
-        let changed: Vec<&str> = changed.iter().map(String::as_str).collect();
-        assert_ne!(template_version(&changed), v);
-        // Text moved between parts is a different template.
-        let moved = [
-            "You are working on task {reference}: {title}\n",
-            "\n{body}\n\n",
-            TPL_ACCEPTANCE,
-            TPL_HANDOFF,
-            TPL_TAIL,
-        ];
-        assert_ne!(template_version(&moved), v);
+    }
+
+    /// A placeholder in a task's text is left as written, not substituted
+    /// again from another variable of the same part.
+    #[test]
+    fn placeholders_in_task_text_are_not_substituted() {
+        let t = serde_json::json!({"title": "x {reference}", "body": "y {title}"});
+        let p = render_prompt("WEB-1", &t, None);
+        assert!(p.contains("task WEB-1: x {reference}\n"), "{p}");
+        assert!(p.contains("y {title}"), "{p}");
+    }
+
+    /// Pins the version. A change to the template, to `render_prompt` or to
+    /// `HANDOFF_FILE` changes the hash; update this value on purpose.
+    #[test]
+    fn template_version_is_pinned() {
+        assert_eq!(
+            prompt_template_version(),
+            "2fe133d5ae270ba6ef68a7962012fc3e110ea92adfd7df8e7bde560fba7c8e7a"
+        );
     }
 
     /// A failed spawn whose cleanup left config entries keeps its record, so

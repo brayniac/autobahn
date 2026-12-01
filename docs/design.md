@@ -591,11 +591,15 @@ The content:
   names, so attempts at the same task state share it.
 - The prompt template, as `prompt_template` (a name, `autobahn-dispatch`
   for the client's dispatch prompt) and `prompt_template_version`. The
-  version is the sha256 (hex) of the template text before the task's title,
-  body, acceptance criteria and handoff are substituted into it, so every
-  attempt from one template has the same version and any edit to the
-  template text gives a new one. It is not `prompt_sha256`, which hashes
-  the rendered prompt and differs between tasks. The two fields are kept
+  version is the sha256 (hex) of the client's `render_prompt` output for
+  two fixed sentinel tasks (one with title, body, acceptance criteria and
+  a handoff, one with only a title), each length-prefixed. The sentinels
+  stand in for the task's text, so the hash covers the template text, the
+  order and conditions in which its parts are included, and the handoff
+  file name, and nothing from the task. Every attempt from one template
+  has the same version and any edit to the template or to `render_prompt`
+  gives a new one. It is not `prompt_sha256`, which hashes the rendered
+  prompt and differs between tasks. The two fields are kept
   for every customer, opted in or not, and are NULL on attempts recorded
   before they existed. They are what lets workers be compared by
   (model, prompt template version).
@@ -789,9 +793,12 @@ procedure asks for all of it.
 
 A review can also carry `prompt_template` and `prompt_template_version`
 for the reviewer's own prompt (its brief): a name, and a version that is
-a sha256 of the template text before task-specific substitution or a
-label the reviewer keeps. Both are optional, stored on the review, and
-NULL on reviews recorded without them.
+the sha256 of the brief's template text before task-specific
+substitution, as 64 lowercase hex characters. Both are optional and
+stored on the review, and NULL on reviews recorded without them. The
+server refuses an empty name, a version that is not 64 lowercase hex
+characters, and either field over 256 bytes. Attempts follow the same
+rules.
 
 ### Exporting
 
@@ -804,6 +811,7 @@ by each attempt's newest review:
 | `dpo_attempts.jsonl` | An accepted and a rejected attempt at the same task from the same commit with the same prompt (by sha256), whose conversations start with the same system prompt, user message and tools: `prompt` is the messages up to the task, `chosen` and `rejected` the rest. At most four pairs per prompt. |
 | `dpo_handoff.jsonl` | The worker's handoff (rejected) against the corrected one (chosen). The prompt is the task prompt plus the diff, not the worker's trajectory, so it approximates the situation the handoff was written in. |
 | `claims.jsonl` | One checked claim per line, with the handoff and diff; an evaluation set for handoff accuracy. |
+| `manifest.json` | Counts, options, and why records were skipped. |
 
 `sft.jsonl`, `dpo_handoff.jsonl` and `claims.jsonl` records carry
 `prompt_template` (the worker's, as `{name, version}`) and
@@ -811,7 +819,6 @@ by each attempt's newest review:
 `dpo_attempts.jsonl` carries `chosen_prompt_template`,
 `rejected_prompt_template` and `labeler_prompt_templates`. Missing values
 are null.
-| `manifest.json` | Counts, options, and why records were skipped. |
 
 The manifest's `skipped` field counts records left out, by reason. For
 `sft.jsonl`, each attempt is either written or counted under exactly one
