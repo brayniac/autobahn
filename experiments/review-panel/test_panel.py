@@ -1,4 +1,4 @@
-"""Tests for the evidence resolver (AB-53).
+"""Tests for the evidence resolver and the planted-defect check (AB-53).
 
   cd experiments/review-panel && python3 -m unittest test_panel
 """
@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import corpus
 import panel
 
 
@@ -56,6 +57,70 @@ class Resolver(unittest.TestCase):
                                              self.files, rule="root"))
         self.assertFalse(panel.cites_evidence("tests/guard.rs:1", None, self.tree,
                                               self.files, rule="root"))
+
+
+# A change that adds lines 3-4 of f.rs (base: a, b, e; tree: a, b, c, d, e).
+CHANGE = """diff --git a/f.rs b/f.rs
+--- a/f.rs
++++ b/f.rs
+@@ -1,3 +1,5 @@
+ a
+ b
++c
++d
+ e
+"""
+BASE = {"f.rs": "a\nb\ne\n"}
+
+
+def patch(start, minus, plus):
+    body = "".join("-" + x + "\n" for x in minus) + "".join("+" + x + "\n" for x in plus)
+    return (f"diff --git a/f.rs b/f.rs\n--- a/f.rs\n+++ b/f.rs\n"
+            f"@@ -{start},{len(minus)} +{start},{len(plus)} @@\n{body}")
+
+
+class PlantedCheck(unittest.TestCase):
+    def check(self, defect, start, end, omission=False):
+        return corpus.planted_problems(CHANGE, defect, {"file": "f.rs", "start": start,
+                                                        "end": end}, omission,
+                                       lambda f: BASE.get(f, ""))
+
+    def test_defect_in_added_lines(self):
+        # The defect rewrites an added line ("c" was "c0" before planting).
+        self.assertEqual(self.check(patch(3, ["c0"], ["c"]), 3, 3), [])
+
+    def test_defect_outside_the_diff(self):
+        # The defect is at line 1, which the change does not touch, and its
+        # text "a" is also in the base: only the range rule catches it.
+        probs = self.check(patch(1, ["a0"], ["a"]), 1, 1)
+        self.assertEqual(len(probs), 1)
+        self.assertIn("touches no line", probs[0])
+
+    def test_omission_is_exempt_from_the_range_rule(self):
+        # The defect drops a guard the change added; the planted line (1) is
+        # where the guard belonged, and the diff does not touch it.
+        self.assertEqual(self.check(patch(5, ["guard"], []), 1, 1, omission=True), [])
+        self.assertEqual(len(self.check(patch(5, ["guard"], []), 1, 1)), 1)
+
+    def test_a_deletion_in_the_diff_counts(self):
+        # The change deletes base line 2 ("b"); the defect is that deletion,
+        # planted at new-side line 2 where it sits.
+        change = ("diff --git a/f.rs b/f.rs\n--- a/f.rs\n+++ b/f.rs\n"
+                  "@@ -1,3 +1,2 @@\n a\n-b\n e\n")
+        probs = corpus.planted_problems(change, patch(2, ["b"], []),
+                                        {"file": "f.rs", "start": 2, "end": 2},
+                                        False, lambda f: BASE.get(f, ""))
+        self.assertEqual(probs, [])
+
+    def test_restoring_base_text_is_allowed(self):
+        # The defect also writes base text ("b") at line 5, which the change
+        # does not add: it undoes part of a change, so it is allowed.
+        self.assertEqual(self.check(patch(5, ["e"], ["b"]), 3, 5), [])
+        # The same edit with text the base lacks is not: the defect's line is
+        # neither shown by the diff nor base text.
+        probs = self.check(patch(5, ["e"], ["zz"]), 3, 5)
+        self.assertEqual(len(probs), 1)
+        self.assertIn("defect adds lines the diff does not", probs[0])
 
 
 if __name__ == "__main__":

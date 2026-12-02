@@ -263,6 +263,7 @@ class Batch:
         with open(self.root / "summary.json", "w") as f:
             json.dump(summary, f, indent=2)
         self.say(json.dumps(summary))
+        return self.stop_reason
 
 
 def main():
@@ -276,7 +277,8 @@ def main():
     changes = json.loads(Path(a.batch_file).read_text())
     name = Path(a.batch_file).stem
     (RUNS / name).mkdir(parents=True, exist_ok=True)
-    Batch(name, changes, a.runs, a.concurrency, a.cap_usd, a.prior_usd).go()
+    # Non-zero when the batch stopped early (a rate limit or the cost cap).
+    return 1 if Batch(name, changes, a.runs, a.concurrency, a.cap_usd, a.prior_usd).go() else 0
 
 
 if __name__ == "__main__":

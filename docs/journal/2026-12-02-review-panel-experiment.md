@@ -91,22 +91,37 @@ and the log had one commit; `cargo` and `rustc` ran.
 - Reviewers may edit their tree copy (scratch tests); `git status` is
   recorded per review and does not invalidate it.
 - The reviewed diff runs from the task's base, not the accepted attempt's
-  base (decided after batch 1). 19 of the 38 tasks with a built change
-  have an accepted attempt that starts at the commit of an earlier attempt of
-  the same task (a fix-up of a rejected attempt). With the attempt's base,
-  `change.diff` held only the fix-up, and a real defect re-inserted from the
-  rejected attempt sat in the base: 10 of the 25 copies built then had their
-  planted range outside the diff for this reason. `corpus.py build` now follows the chain back to the
-  first attempt's base (`task_base_of`) and records it in `meta.json`
-  (`task_base`, `chained_via`). Seven of batch 1's ten changes had a chained
-  original, so their diffs changed; their batch-1 reviews were set aside and
-  the seven were reviewed again. Reopen if the fix-up delta, not the whole
-  change, is the thing a reviewer should judge.
-- `corpus.py check` requires each planted copy's range to touch a line the
-  diff adds or deletes, or the line next to one. Three copies are omissions:
+  base. This fixes a bug found after batch 1. 19 of the 38 tasks with a
+  built change have an accepted attempt that starts at the commit of an
+  earlier attempt of the same task (a fix-up of a rejected attempt).
+  `corpus.py build` diffed from the attempt's own base, so `change.diff` held
+  only the fix-up, and a real defect re-inserted from the rejected attempt
+  sat in the base, where the reviewer was not shown it: 10 of the 25 copies
+  built at that point had their planted range outside the diff for this
+  reason (one batch-1 copy among them). `build` now follows the chain back to
+  the first attempt's base (`task_base_of`) and records it in `meta.json`
+  (`task_base`, `chained_via`). Every batch uses this one diff definition.
+  Seven of batch 1's ten changes had a chained original, so their diffs
+  changed. Their batch-1 reviews (72 reviews, $17.56) were set aside in
+  `$AB53_DATA/runs/batch1-superseded/` and the seven were reviewed again;
+  the other three changes' reviews ($7.10) were kept. The $17.56 counts
+  against the ceiling. The batch-1 figures below under "Batch 1" are from the
+  old diffs and are kept for reference; the scored batch 1 is the re-run.
+  Reopen if the fix-up delta, not the whole change, is what a reviewer should
+  judge.
+- `corpus.py check`, and `build` for each planted copy, refuse a defect that
+  is not in the reviewed diff (`planted_problems`, tested in
+  `test_panel.py`, mutation-checked by `mutate_resolver.py`). Every line the
+  defect patch adds must be a line the diff adds, or base text (the defect
+  undoing part of the change). The planted range must touch a line the diff
+  adds or deletes, or the line next to one, unless the copy is an omission:
   the defect is a line the change needed and left out (a guard added to two
   of three tools, a check the rejected attempt lacked), so the planted line
-  is one the diff does not touch. Their specs carry `"omission": true`.
+  is one the diff does not touch. Three copies are omissions; their specs
+  carry `"omission": true`. On the batch-1 copy whose defect was in the base,
+  rebuilt with the old diff (635 lines from the attempt's base), the check
+  reports "planted range touches no line of the diff"; on the current diff
+  (992 lines from the task's base) it passes.
 - One real copy was dropped: its planted range was 262 lines, too wide for
   the overlap test to mean the reviewer found the defect.
 

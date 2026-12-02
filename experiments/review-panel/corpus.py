@@ -193,33 +193,104 @@ def task_base_of(a, rows):
         chain.append(cur["id"])
 
 
-def added_lines(diff):
-    """{file: set of new-side line numbers the diff adds, plus, for each line
-    it deletes, the new-side line where the deletion sits}."""
+def diff_lines(diff):
+    """{file: (added, touched)}: the new-side line numbers a unified diff
+    adds, and those plus, for each deleted line, the new-side line where the
+    deletion sits."""
     out, cur, n = {}, None, 0
     for line in diff.splitlines():
         if line.startswith("+++ "):
             cur = line[6:] if line.startswith("+++ b/") else None
             continue
+        if line.startswith(("--- ", "diff ", "index ")):
+            continue
         m = re.match(r"@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@", line)
         if m:
             n = int(m.group(1))
             continue
-        if cur is None or line.startswith(("---", "\\")):
+        if cur is None or line.startswith("\\"):
             continue
+        added, touched = out.setdefault(cur, (set(), set()))
         if line.startswith("+"):
-            out.setdefault(cur, set()).add(n)
+            added.add(n)
+            touched.add(n)
             n += 1
         elif line.startswith("-"):
-            out.setdefault(cur, set()).add(n)
+            touched.add(n)
         else:
             n += 1
     return out
 
 
+def split_patch(patch):
+    """{file: the patch's lines for that file}."""
+    out, cur = {}, None
+    for line in patch.splitlines():
+        if line.startswith("diff --git "):
+            cur = None
+        elif line.startswith("+++ b/"):
+            cur = line[6:]
+            out[cur] = []
+        elif cur is not None:
+            out[cur].append(line)
+    return {f: "\n".join(v) for f, v in out.items()}
+
+
+def added_text(body):
+    """{new-side line number: text} for the lines one file's hunks add."""
+    out, n = {}, 0
+    for line in body.splitlines():
+        m = re.match(r"@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@", line)
+        if m:
+            n = int(m.group(1))
+        elif line.startswith("+"):
+            out[n] = line[1:]
+            n += 1
+        elif not line.startswith(("-", "\\")):
+            n += 1
+    return out
+
+
+def planted_problems(change_diff, defect_patch, planted, omission=False, base_text=None):
+    """Why a planted copy's defect is not in its reviewed diff ([] if it is).
+
+    - Every line the defect patch adds must be a line the diff adds, or a
+      line of the base's version of the file (`base_text(file)`, the defect
+      undoing part of the change, which the reviewer sees as an edit the
+      change did not make). Otherwise the defect's text sits in the base
+      unchanged, where a reviewer of the diff is not shown it.
+    - The planted range must touch a line the diff adds or deletes (or the
+      line next to one), unless the copy is an omission: the change leaves
+      out a line it needed, such as a guard it adds to two of three tools, so
+      the planted line is one the diff does not touch.
+
+    Lines the defect patch deletes are not checked one by one: deleting a
+    base line shows in the diff as a deleted line, and deleting a line the
+    change added (a removed regression test) leaves nothing in the diff."""
+    probs = []
+    have = diff_lines(change_diff)
+    plines = {}
+    for f, body in split_patch(defect_patch).items():
+        plines[f] = body
+    for f, (dadd, _) in diff_lines(defect_patch).items():
+        missing = sorted(dadd - have.get(f, (set(), set()))[0])
+        if missing and base_text is not None:
+            base = set(base_text(f).splitlines())
+            text = added_text(plines.get(f, ""))
+            missing = [n for n in missing if text.get(n) not in base]
+        if missing:
+            probs.append(f"{f}: defect adds lines the diff does not: {missing[:5]}")
+    touched = have.get(planted["file"], (set(), set()))[1]
+    if not omission and not any(planted["start"] - 1 <= n <= planted["end"] + 1
+                                for n in touched):
+        probs.append(f"{planted['file']}:{planted['start']}-{planted['end']}: "
+                     "planted range touches no line of the diff")
+    return probs
+
+
 def cmd_check():
-    """Each built planted copy's range must touch the reviewed diff: a line
-    in the range, or next to it, that the diff adds or deletes."""
+    """Every built planted copy's defect must be in its reviewed diff
+    (planted_problems). Returns the number of copies that fail."""
     bad = 0
     for meta_path in sorted(CHANGES.glob("*/meta.json")):
         meta = json.loads(meta_path.read_text())
@@ -227,19 +298,20 @@ def cmd_check():
             continue
         pl = meta["planted"]
         diff = (meta_path.parent / "change.diff").read_text()
-        added = added_lines(diff).get(pl["file"], set())
-        hit = any(pl["start"] - 1 <= n <= pl["end"] + 1 for n in added)
-        # An omission (the change leaves out a line it needed, such as a
-        # guard it adds to two of three tools) sits at a line the diff does
-        # not touch; its spec says so.
-        if hit:
-            state = "in diff"
-        elif meta.get("omission"):
-            state = "in diff (omission)"
-        else:
-            state = "NOT IN DIFF"
-            bad += 1
+        m = mirror_path(meta["repo"])
+        base = meta.get("task_base") or meta["base_commit"]
+
+        def base_text(f, m=m, base=base):
+            r = git(["show", f"{base}:{f}"], cwd=m, check=False)
+            return r.stdout if r.returncode == 0 else ""
+        probs = planted_problems(diff, meta.get("defect_patch", ""), pl,
+                                 meta.get("omission", False), base_text)
+        bad += bool(probs)
+        state = "NOT IN DIFF" if probs else (
+            "in diff (omission)" if meta.get("omission") else "in diff")
         print(f"{meta['id']:18} {pl['file']}:{pl['start']}-{pl['end']} {state}")
+        for p in probs:
+            print("    " + p)
     return bad
 
 
@@ -334,6 +406,12 @@ def cmd_build(spec_path):
     if spec.get("defect_patch"):
         meta["defect_patch"] = Path(spec["defect_patch"]).read_text()
     (d / "meta.json").write_text(json.dumps(meta, indent=2))
+    if meta.get("kind") == "planted":
+        probs = planted_problems(
+            diff, meta.get("defect_patch", ""), meta["planted"], meta.get("omission", False),
+            lambda f: git(["show", f"{task_base}:{f}"], cwd=m, check=False).stdout)
+        if probs:
+            raise SystemExit(f"{d}: defect not in the reviewed diff: " + "; ".join(probs))
     print(d, commit, meta["diff_lines"], "diff lines")
 
 

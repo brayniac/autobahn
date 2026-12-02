@@ -15,6 +15,12 @@ import sys
 from common import RUNS
 
 
+def batch_usd(name):
+    """USD of every review recorded in a batch (re-asks included)."""
+    return sum(json.loads(p.read_text())["usd"]
+               for p in (RUNS / name).glob("*/run*/*/result.json"))
+
+
 def main():
     root = RUNS / sys.argv[1]
     agg = collections.defaultdict(collections.Counter)
