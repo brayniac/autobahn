@@ -22,6 +22,7 @@ import json
 import random
 import re
 import shutil
+import tempfile
 import sys
 from pathlib import Path
 
@@ -74,10 +75,10 @@ def has_commit(slug, sha):
 def applies(a):
     """True if the attempt's diff applies cleanly at its base commit."""
     m = mirror_path(a["slug"])
-    tmp = DATA / "tmp-apply"
-    if tmp.exists():
-        shutil.rmtree(tmp)
-    git(["worktree", "prune"], cwd=m, check=False)
+    # A directory per call, so two processes can run this at once.
+    DATA.mkdir(parents=True, exist_ok=True)
+    tmp = Path(tempfile.mkdtemp(prefix="tmp-apply-", dir=DATA))
+    tmp.rmdir()
     git(["worktree", "add", "-q", "--detach", str(tmp), a["base_commit"]], cwd=m)
     try:
         p = git(["apply", "--check", *APPLY_FLAGS, "-"], cwd=tmp,
@@ -174,6 +175,74 @@ def cmd_sources():
               [(a["id"], len(a["reviews"][-1]["findings"])) for a in rej])
 
 
+def task_base_of(a, rows):
+    """The base the task's work started from: follow attempts of the same task
+    whose commit is this attempt's base (a fix-up of a rejected attempt), back
+    to the first. Returns (base commit, ids of the attempts followed)."""
+    by_commit = {}
+    for r in rows:
+        if r["commit_sha"] and r["ref"] == a["ref"]:
+            by_commit.setdefault(r["commit_sha"], []).append(r)
+    cur, seen, chain = a, {a["id"]}, []
+    while True:
+        prev = [p for p in by_commit.get(cur["base_commit"], []) if p["id"] not in seen]
+        if not prev:
+            return cur["base_commit"], chain
+        cur = prev[0]
+        seen.add(cur["id"])
+        chain.append(cur["id"])
+
+
+def added_lines(diff):
+    """{file: set of new-side line numbers the diff adds, plus, for each line
+    it deletes, the new-side line where the deletion sits}."""
+    out, cur, n = {}, None, 0
+    for line in diff.splitlines():
+        if line.startswith("+++ "):
+            cur = line[6:] if line.startswith("+++ b/") else None
+            continue
+        m = re.match(r"@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@", line)
+        if m:
+            n = int(m.group(1))
+            continue
+        if cur is None or line.startswith(("---", "\\")):
+            continue
+        if line.startswith("+"):
+            out.setdefault(cur, set()).add(n)
+            n += 1
+        elif line.startswith("-"):
+            out.setdefault(cur, set()).add(n)
+        else:
+            n += 1
+    return out
+
+
+def cmd_check():
+    """Each built planted copy's range must touch the reviewed diff: a line
+    in the range, or next to it, that the diff adds or deletes."""
+    bad = 0
+    for meta_path in sorted(CHANGES.glob("*/meta.json")):
+        meta = json.loads(meta_path.read_text())
+        if meta.get("kind") != "planted":
+            continue
+        pl = meta["planted"]
+        diff = (meta_path.parent / "change.diff").read_text()
+        added = added_lines(diff).get(pl["file"], set())
+        hit = any(pl["start"] - 1 <= n <= pl["end"] + 1 for n in added)
+        # An omission (the change leaves out a line it needed, such as a
+        # guard it adds to two of three tools) sits at a line the diff does
+        # not touch; its spec says so.
+        if hit:
+            state = "in diff"
+        elif meta.get("omission"):
+            state = "in diff (omission)"
+        else:
+            state = "NOT IN DIFF"
+            bad += 1
+        print(f"{meta['id']:18} {pl['file']}:{pl['start']}-{pl['end']} {state}")
+    return bad
+
+
 def cmd_originals():
     for i, a in enumerate(originals()):
         print(i, a["ref"], a["id"], a["slug"], len(a["diff"]))
@@ -222,7 +291,15 @@ def cmd_build(spec_path):
     if spec.get("defect_patch"):
         git(["apply", "--whitespace=nowarn", str(Path(spec["defect_patch"]).resolve())], cwd=work)
     git(["add", "-A"], cwd=work)
-    diff = git(["diff", "--cached", "--no-color", a["base_commit"]], cwd=work).stdout
+    # The reviewed diff runs from the task's base, not the attempt's: an
+    # attempt that fixed up a rejected one starts at the rejected commit, and a
+    # defect re-inserted from that rejected attempt would sit in the base and
+    # outside the diff.
+    rows = load_attempts()
+    task_base, chain = task_base_of(a, rows)
+    if not has_commit(a["slug"], task_base):
+        raise SystemExit(f"task base {task_base} not in the mirror")
+    diff = git(["diff", "--cached", "--no-color", task_base], cwd=work).stdout
     (d / "change.diff").write_text(diff)
     # Replace the worktree with a fresh single-commit repository: no remote, no
     # history, no link back to the mirror.
@@ -251,6 +328,7 @@ def cmd_build(spec_path):
     (d / "handoff.md").write_text(handoff)
     meta = {k: v for k, v in spec.items() if k not in ("defect_patch",)}
     meta.update({"ref": a["ref"], "repo": a["slug"], "base_commit": a["base_commit"],
+                 "task_base": task_base, "chained_via": chain,
                  "commit_sha": commit, "handoff_notes": hnotes,
                  "diff_lines": diff.count("\n")})
     if spec.get("defect_patch"):
@@ -267,6 +345,8 @@ if __name__ == "__main__":
         cmd_inventory()
     elif cmd == "originals":
         cmd_originals()
+    elif cmd == "check":
+        sys.exit(1 if cmd_check() else 0)
     elif cmd == "sources":
         cmd_sources()
     elif cmd == "build":

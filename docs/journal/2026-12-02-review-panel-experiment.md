@@ -90,6 +90,25 @@ and the log had one commit; `cargo` and `rustc` ran.
   for a pure deletion, the line before and the line after.
 - Reviewers may edit their tree copy (scratch tests); `git status` is
   recorded per review and does not invalidate it.
+- The reviewed diff runs from the task's base, not the accepted attempt's
+  base (decided after batch 1). 19 of the 38 tasks with a built change
+  have an accepted attempt that starts at the commit of an earlier attempt of
+  the same task (a fix-up of a rejected attempt). With the attempt's base,
+  `change.diff` held only the fix-up, and a real defect re-inserted from the
+  rejected attempt sat in the base: 10 of the 25 copies built then had their
+  planted range outside the diff for this reason. `corpus.py build` now follows the chain back to the
+  first attempt's base (`task_base_of`) and records it in `meta.json`
+  (`task_base`, `chained_via`). Seven of batch 1's ten changes had a chained
+  original, so their diffs changed; their batch-1 reviews were set aside and
+  the seven were reviewed again. Reopen if the fix-up delta, not the whole
+  change, is the thing a reviewer should judge.
+- `corpus.py check` requires each planted copy's range to touch a line the
+  diff adds or deletes, or the line next to one. Three copies are omissions:
+  the defect is a line the change needed and left out (a guard added to two
+  of three tools, a check the rejected attempt lacked), so the planted line
+  is one the diff does not touch. Their specs carry `"omission": true`.
+- One real copy was dropped: its planted range was 262 lines, too wide for
+  the overlap test to mean the reviewer found the defect.
 
 ## Batch 1
 
@@ -144,16 +163,34 @@ Problems found:
   before batch 2, is to require repository-root `path:line` in the exchange
   prompt (a new prompt version). It is not applied, because it changes the
   measured prompt mid-experiment.
+- Evidence checker changed after batch 1 (tech lead's decision, 2026-12-02).
+  The exchange prompt is unchanged, so every batch measures one prompt.
+  `panel.cites_evidence` now accepts a cited path that resolves to exactly one
+  file in the tree, either as a repository-root path or as a path suffix that
+  matches one file (`panel.resolve_path`). A suffix that matches two or more
+  files, or one that matches none, still fails, and the line must exist in the
+  file. `test_panel.py` covers the root path, a unique suffix, an ambiguous
+  suffix and a missing file. `mutate_resolver.py` applies five mutations to
+  the resolver and the tests failed under every one. `score.py
+  --evidence-rule root` reproduces the check batch 1 ran with. Batch 1 under
+  both checkers:
+
+  | Checker | `agree` stances failing | Panels agreed | Panel caught (mean) | Panel false rejects (mean) |
+  | --- | --- | --- | --- | --- |
+  | root path only | 34 of 77 | 21 of 30 | 1.00 | 1.67 |
+  | root or unique suffix | 14 of 77 | 23 of 30 | 1.00 | 1.67 |
+
+  The remaining 14 cite no `path:line` at all (for example "mcp.rs ... at 165
+  and 247"). Two more panels agree under the new checker, but neither changes
+  a caught or false-reject count. The single and control arms do not use the
+  checker.
 - The smoke unit (`p-ab25` run 1) ran before `RUSTC_WRAPPER` was cleared in
   the reviewer environment; its Sonnet reviewer cleared it by hand. Every
   other review had it cleared.
 
 ## Left to do
 
-- Owner: set the cost ceiling from batch 1's numbers.
-- Decide, before batch 2, whether the exchange prompt requires
-  repository-root `path:line` evidence. If it does, re-run batch 1's
-  exchanges with the new prompt version so every batch uses one prompt.
+- Ceiling set by the owner on 2026-12-02: $300 list-price equivalent for the whole run, batch 1 included; stop and report if the projection passes it.
 - Build batches 2-7 (the rest of the 30 originals and 40 copies), run them
   within the ceiling, compute bars a-d with `score.py` over all batches, and
   record GO or NO-GO here and in `docs/review-panel.md`.

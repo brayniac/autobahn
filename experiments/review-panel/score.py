@@ -37,7 +37,7 @@ def load(batch, change, run, tag):
     return panel.load_json(RUNS / batch / change / f"run{run}" / tag / "result.json")
 
 
-def score_unit(batch, change, run, meta):
+def score_unit(batch, change, run, meta, rule="suffix"):
     """Per-arm outcome for one change and run."""
     ra, rb = load(batch, change, run, "r1-a"), load(batch, change, run, "r1-b")
     xa, xb = load(batch, change, run, "x-a"), load(batch, change, run, "x-b")
@@ -77,7 +77,7 @@ def score_unit(batch, change, run, meta):
         else:
             tree = CHANGES / change / "tree"
             res = panel.panel_result(ra["review"], rb["review"],
-                                     xra if needed else None, xrb if needed else None, tree)
+                                     xra if needed else None, xrb if needed else None, tree, rule)
         if res["status"] == "not run":
             out["panel"] = None
         else:
@@ -99,6 +99,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("batches", nargs="+")
     ap.add_argument("--json")
+    ap.add_argument("--evidence-rule", choices=["root", "suffix"], default="suffix",
+                    help="root: batch 1 as run; suffix: unique path-suffix match (default)")
     a = ap.parse_args()
 
     units = []
@@ -108,7 +110,7 @@ def main():
             meta = json.loads((CHANGES / cdir.name / "meta.json").read_text())
             for rdir in sorted(cdir.glob("run*")):
                 run = int(rdir.name[3:])
-                u = score_unit(batch, cdir.name, run, meta)
+                u = score_unit(batch, cdir.name, run, meta, a.evidence_rule)
                 if u is not None:
                     units.append({"batch": batch, "change": cdir.name, "run": run,
                                   "kind": meta["kind"], "origin": meta.get("origin"), "arms": u})
@@ -156,7 +158,7 @@ def main():
         if u["kind"] == "planted" and u["run"] == runs[0]:
             origins[u["origin"]] = origins.get(u["origin"], 0) + 1
     report = {
-        "batches": a.batches, "runs": runs, "originals": n_orig, "planted": n_planted,
+        "batches": a.batches, "evidence_rule": a.evidence_rule, "runs": runs, "originals": n_orig, "planted": n_planted,
         "planted_origins": origins,
         "per_run": per_run, "means": means, "noise": noise, "best_single": S,
         "bars": bars, "go": all(bars.values()),

@@ -158,18 +158,52 @@ def exchange_blocking(x, other_r1):
     return b
 
 
-def cites_evidence(evidence, repro, tree):
+def tree_files(tree):
+    """Repository-root paths of the files in a tree (no .git)."""
+    tree = Path(tree)
+    return [str(p.relative_to(tree)) for p in tree.rglob("*")
+            if p.is_file() and ".git" not in p.relative_to(tree).parts]
+
+
+def resolve_path(path, files):
+    """The one file `path` names: the repository-root path itself, else the
+    single file whose path ends with "/<path>". None when nothing matches or
+    the suffix matches two or more files."""
+    if path.startswith("./"):
+        path = path[2:]
+    if path in files:
+        return path
+    hits = [f for f in files if f.endswith("/" + path)]
+    return hits[0] if len(hits) == 1 else None
+
+
+def cites_evidence(evidence, repro, tree, files=None, rule="suffix"):
     """The mechanical test: a path:line that exists in the change's tree, or
-    a non-empty repro with command and output."""
+    a non-empty repro with command and output.
+
+    rule "root" (batch 1 as run): the path must be repository-root relative.
+    rule "suffix" (from 2026-12-02, tech lead's decision): the path may also
+    be a suffix that matches exactly one file in the tree (resolve_path).
+    """
     if isinstance(repro, dict) and repro.get("command") and repro.get("output"):
         return True
     if not isinstance(evidence, str) or not evidence:
         return False
     tree = Path(tree)
+    if files is None:
+        files = tree_files(tree)
+    fileset = set(files)
     for path, line in PATH_LINE.findall(evidence):
-        p = tree / path.lstrip("./")
+        if rule == "root":
+            # Exactly the check batch 1 ran with.
+            rel = path.lstrip("./")
+            rel = rel if rel in fileset else None
+        else:
+            rel = resolve_path(path, files)
+        if rel is None:
+            continue
         try:
-            if p.is_file() and 1 <= int(line) <= len(p.read_bytes().splitlines()):
+            if 1 <= int(line) <= len((tree / rel).read_bytes().splitlines()):
                 return True
         except OSError:
             continue
@@ -218,7 +252,7 @@ def agreed_after_round1(a, b):
     return True
 
 
-def panel_result(a, b, xa, xb, tree):
+def panel_result(a, b, xa, xb, tree, rule="suffix"):
     """Panel result for one change and run.
 
     a, b: valid round 1 reviews; xa, xb: valid exchange reviews or None (no
@@ -238,6 +272,7 @@ def panel_result(a, b, xa, xb, tree):
         return {"status": "disputed", "agreement": None, "verdict": None, "confirmed": [],
                 "reason": "a member's exchange failed"}
 
+    files = tree_files(tree)
     members = {"a": (a, xa, b), "b": (b, xb, a)}
     # Final findings per member: kept round 1 findings (with final severity)
     # and new findings.
@@ -291,7 +326,7 @@ def panel_result(a, b, xa, xb, tree):
             if s and s.get("proposed_severity"):
                 sevs.add(s["proposed_severity"])
             ok = (s is not None and s.get("stance") == "agree"
-                  and cites_evidence(s.get("evidence"), s.get("repro"), tree))
+                  and cites_evidence(s.get("evidence"), s.get("repro"), tree, files, rule))
             if s is not None and s.get("stance") == "disagree":
                 reasons.append(f"{m}:{f['id']} kept against a disagree stance")
             if f["final_severity"] == "blocking" and not ok:

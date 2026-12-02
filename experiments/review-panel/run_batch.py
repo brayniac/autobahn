@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Run one batch of the review-panel experiment (AB-53).
 
-  run_batch.py BATCH_FILE [--runs 3] [--concurrency 3] [--cap-usd 200]
+  run_batch.py BATCH_FILE [--runs 3] [--concurrency 3] [--cap-usd 300] [--prior-usd X]
+
+--prior-usd is what earlier batches spent; the cap applies to prior + this batch.
 
 BATCH_FILE is a JSON list of change ids built by corpus.py. For each run and
 change, Opus (slot a) and Sonnet (slot b) review independently with the
@@ -47,12 +49,13 @@ def render(name, **kw):
 
 
 class Batch:
-    def __init__(self, name, changes, runs, concurrency, cap):
+    def __init__(self, name, changes, runs, concurrency, cap, prior=0.0):
         self.name = name
         self.root = RUNS / name
         self.changes = changes
         self.runs = runs
         self.cap = cap
+        self.prior = prior
         self.concurrency = concurrency
         self.lock = threading.Lock()
         self.cv = threading.Condition(self.lock)
@@ -200,7 +203,7 @@ class Batch:
                         return
                     if self.queue and not self.stop_reason:
                         mean = self.spent / self.jobs_done if self.jobs_done else 0.0
-                        if self.spent + mean * self.inflight >= self.cap:
+                        if self.prior + self.spent + mean * self.inflight >= self.cap:
                             self.stop_reason = (f"cost cap: ${self.spent:.2f} spent, "
                                                 f"{self.inflight} in flight at ~${mean:.2f}")
                             self.say("stopping: " + self.stop_reason)
@@ -267,12 +270,13 @@ def main():
     ap.add_argument("batch_file")
     ap.add_argument("--runs", type=int, default=3)
     ap.add_argument("--concurrency", type=int, default=3)
-    ap.add_argument("--cap-usd", type=float, default=200.0)
+    ap.add_argument("--cap-usd", type=float, default=300.0)
+    ap.add_argument("--prior-usd", type=float, default=0.0)
     a = ap.parse_args()
     changes = json.loads(Path(a.batch_file).read_text())
     name = Path(a.batch_file).stem
     (RUNS / name).mkdir(parents=True, exist_ok=True)
-    Batch(name, changes, a.runs, a.concurrency, a.cap_usd).go()
+    Batch(name, changes, a.runs, a.concurrency, a.cap_usd, a.prior_usd).go()
 
 
 if __name__ == "__main__":
