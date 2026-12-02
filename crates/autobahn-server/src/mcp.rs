@@ -23,7 +23,7 @@ const INSTRUCTIONS: &str = "autobahn tracks tasks and project knowledge for a te
 
 Orient first: call project_brief for the project you are working on. It returns the summary, open tasks, recent activity and the doc index.
 
-For a task you pick up or claim: call log_progress as you go (each call extends your lease; a lease expires after 30 minutes without progress and the task returns to ready, or to review if it was claimed from review), and call complete_task with a summary of what you did when the task is done.
+For a task you pick up or claim: call log_progress as you go (each call extends your lease; a lease expires after 30 minutes without progress and a task in progress returns to ready, or to review if it was claimed from review), and call complete_task with a summary of what you did when the task is done.
 
 For a task whose work is in a git repository, use the autobahn-client MCP server when it is connected. Its pickup claims the task and checks out the latest handoff's commit. Its checkpoint commits, pushes and records the handoff against the pushed commit; with release, it also gives the task up. Do not call claim_task, write_handoff or release_task yourself for such a task: write_handoff does not check that the commit was pushed.
 
@@ -538,7 +538,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Take the lease on a task before working on it. Moves backlog, ready or review to in_progress and assigns it to you; if the lease then expires, a task claimed from review returns to review, any other to ready. Fails if someone else holds a live lease. Calling it again on your own lease renews it. Returns the task's latest handoff; read it first. For a task whose work is in a git repository, use autobahn-client's pickup instead when it is connected."
+        description = "Take the lease on a task before working on it. Moves backlog, ready or review to in_progress and assigns it to you; if the lease then expires, a task claimed from review returns to review, one claimed from backlog or ready goes to ready, and a blocked task stays blocked. Fails if someone else holds a live lease. Calling it again on your own lease renews it. Returns the task's latest handoff; read it first. For a task whose work is in a git repository, use autobahn-client's pickup instead when it is connected."
     )]
     async fn claim_task(
         &self,

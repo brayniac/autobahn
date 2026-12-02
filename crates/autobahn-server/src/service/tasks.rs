@@ -573,12 +573,17 @@ impl Service {
             .bind(id)
             .execute(&mut *tx)
             .await?;
+            let to: String = sqlx::query_scalar("SELECT state FROM tasks WHERE id = ?")
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await?;
+            // `state` is the state before the sweep and `to` the state after.
             self.record(
                 &mut tx,
                 None,
                 scope(&before),
                 "lease_expired",
-                json!({ "holder": before.lease_holder, "state": before.state, "handoff_since_claim": handoff_since_claim }),
+                json!({ "holder": before.lease_holder, "state": before.state, "to": to, "handoff_since_claim": handoff_since_claim }),
             )
             .await?;
         }

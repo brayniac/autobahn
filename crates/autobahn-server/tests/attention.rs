@@ -908,6 +908,49 @@ async fn after_event_pages_an_explicit_window_without_touching_the_mark() {
     assert_eq!(first.since_source, "default_window");
 }
 
+/// A reviewer's claim on a task in review expires: listed as an expired lease
+/// until swept, then as a review again. Moving it to ready afterwards does
+/// not turn the old sweep into an expired-lease item, because that sweep sent
+/// the task to review.
+#[tokio::test]
+async fn an_expired_review_claim_is_listed_once_and_not_after_moving_to_ready() {
+    let w = world().await;
+    let r = task(&w, "login").await;
+    set_state(&w, &w.alice, &r, TaskState::Review).await;
+    w.svc
+        .claim_task(&w.alice, &r, Some(10), None)
+        .await
+        .unwrap();
+    let items = attention(&w, &w.alice).await;
+    assert!(of_kind(&items, "review").is_empty(), "{items:?}");
+    assert!(of_kind(&items, "lease_expired").is_empty(), "{items:?}");
+
+    w.clock.advance(11 * MINUTE);
+    let items = attention(&w, &w.alice).await;
+    assert_eq!(of_kind(&items, "lease_expired").len(), 1, "{items:?}");
+    assert!(of_kind(&items, "review").is_empty(), "{items:?}");
+
+    w.svc.sweep_expired_leases().await.unwrap();
+    let items = attention(&w, &w.alice).await;
+    assert!(of_kind(&items, "lease_expired").is_empty(), "{items:?}");
+    assert_eq!(of_kind(&items, "review").len(), 1, "{items:?}");
+    let last = w
+        .svc
+        .get_task(&w.alice, &r)
+        .await
+        .unwrap()
+        .history
+        .pop()
+        .unwrap();
+    assert_eq!(last.kind, "lease_expired");
+    assert_eq!(last.data["state"], "in_progress");
+    assert_eq!(last.data["to"], "review");
+
+    set_state(&w, &w.alice, &r, TaskState::Ready).await;
+    let items = attention(&w, &w.alice).await;
+    assert!(of_kind(&items, "lease_expired").is_empty(), "{items:?}");
+}
+
 #[tokio::test]
 async fn swept_then_released_to_ready_is_not_an_expired_lease() {
     let w = world().await;

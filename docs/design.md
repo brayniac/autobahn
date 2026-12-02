@@ -129,7 +129,8 @@ state keeps its state and assignee. A crashed agent therefore leaves its
 task in the queue instead of in progress indefinitely, and a reviewer who
 goes quiet leaves the worker's attempt still awaiting review.
 
-The `lease_expired` event's `handoff_since_claim` says whether the holder
+The `lease_expired` event records `state`, the state before the sweep, and
+`to`, the state after it. Its `handoff_since_claim` says whether the holder
 wrote a handoff after their most recent claim (claiming your own lease again
 after it expired counts as a new claim); when it is false, the next worker
 starts without one and any unpushed work is only on the previous holder's
@@ -637,8 +638,9 @@ worktree). A failed job keeps its worktree for inspection.
 
 Jobs live in the client process. If the client exits normally its workers
 are killed; if it is killed outright they are orphaned. Either way the
-lease expires and the sweeper returns the task to `ready`, or to `review` if
-it was dispatched from `review`. Logs, and the worktrees of failed jobs, stay
+lease expires and the sweeper returns the task to `review` if it was
+dispatched from `review`, leaves a `blocked` task `blocked`, and otherwise
+returns it to `ready`. Logs, and the worktrees of failed jobs, stay
 on disk.
 
 ## Training data
@@ -1056,7 +1058,7 @@ kind, so under several kinds at once (for example `review` and
 | `review` | the task is in state `review` | the task's last update |
 | `failed_attempt` | the task is open, no `task_claimed` event followed the `attempt_recorded` event of its newest attempt with outcome `failed`, and no lease on the task is live | the attempt's creation time |
 | `open_questions` | the task is open and its newest handoff has a non-empty "Open questions" section | the handoff's creation time |
-| `lease_expired` | the task is `in_progress` with a lease past its expiry (not yet swept), or the newest `lease_expired` event for the task recorded `in_progress`, the task is `ready` and no claim followed | the lease expiry, or the event time |
+| `lease_expired` | the task is `in_progress` with a lease past its expiry (not yet swept), or the newest `lease_expired` event for the task recorded `in_progress` and sent the task to `ready` (events from before `to` was recorded count as sent to `ready`), the task is `ready` and no claim followed | the lease expiry, or the event time |
 | `blocked` | the task is in state `blocked` | the task's last update |
 
 Limits of what the server knows:

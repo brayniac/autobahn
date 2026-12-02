@@ -26,7 +26,16 @@ checking read as waiting for a reviewer in list views (AB-50).
 - `sweep_expired_leases` returns an expired `in_progress` task to `review`,
   keeping its assignee, when `in_progress_from = 'review'`; otherwise to
   `ready`, unassigned, as before. A NULL column (rows claimed before the
-  migration) takes the `ready` path.
+  migration) takes the `ready` path. The `lease_expired` event records `to`,
+  the state after the sweep, next to `state`, the state before it.
+- `attention` (AB-44) lists a swept lease as `lease_expired` only when the
+  sweep sent the task to `ready` (`to`, or no `to` in older events). Without
+  this, a review claim swept back to `review` and later moved to `ready` by
+  `update_task` was listed as a lease that expired while in progress.
+  Test: `an_expired_review_claim_is_listed_once_and_not_after_moving_to_ready`
+  (`crates/autobahn-server/tests/attention.rs`).
+- `docs/review-panel.md` (the AB-43 design) no longer says a claim leaves a
+  task in `review`.
 - `release_task` and `complete_task` are unchanged: release defaults to
   `ready` and accepts `review`; complete goes to `done` or `review`.
 - `docs/design.md` "Task leases" gains a transition table. The `claim_task`
@@ -59,7 +68,7 @@ checking read as waiting for a reviewer in list views (AB-50).
 ## Ruled out
 
 - Showing the lease holder as working while the state stays `review`. Every
-  list and the planned attention view would need a lease check. Reopen if a
+  list and the attention view (AB-44) would need a lease check. Reopen if a
   consumer needs to tell "being reviewed" apart from "being worked on" and
   the history's `from_state` is not enough.
 
@@ -76,6 +85,4 @@ AB-66 (0008) merged first. New tests in
 
 ## Left to do
 
-- `lease_expired` events record only the state before the sweep
-  (`in_progress`); they do not say whether the task went to `ready` or
-  `review`.
+- Nothing for this effort.

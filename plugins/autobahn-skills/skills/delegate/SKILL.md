@@ -61,8 +61,8 @@ supply.
    `timeout_seconds` under 120 and call `wait_job` again to keep waiting in
    the foreground. Jobs exist only inside this client process: if the
    client restarts, the job is gone, its worker is killed, and the task
-   returns to `ready` (or to `review`, if it was dispatched from `review`)
-   when the lease expires.
+   returns to `ready` when the lease expires (to `review` if it was
+   dispatched from `review`; a `blocked` task stays `blocked`).
 5. A job that succeeded leaves the task in `review` with the worker's
    handoff and pushed commit. A job that failed, timed out or was canceled
    leaves it in `ready`, with a handoff that says what happened; if the

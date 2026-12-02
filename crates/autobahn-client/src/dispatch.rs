@@ -10,8 +10,9 @@
 //!
 //! Jobs live in this process. If the client exits normally, running workers
 //! are killed; if it is killed outright, they are orphaned. Either way the
-//! lease expires and the task returns to ready (to review, if it was
-//! dispatched from review); the worktree and log stay on disk.
+//! lease expires and the task returns to ready (to review if it was
+//! dispatched from review; a blocked task stays blocked); the worktree and
+//! log stay on disk.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
