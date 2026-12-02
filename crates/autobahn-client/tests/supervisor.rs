@@ -975,7 +975,9 @@ async fn a_supervisor_dead_before_the_byte_starts_no_worker() {
     let s = setup().await;
     let mut b = D::new(gated(&s));
     b.hooks.exit_after = Some("after_running".into());
-    b.dhooks.dispatch_wait_ms = Some(1000);
+    // No short dispatch wait: one that expires before the supervisor reaches
+    // `after_running` (a busy machine) writes the cancel file, and the job
+    // ends `canceled`.
     let d = b.build(&s);
     let _ = d.dispatch("WEB-1", "pi-local", &s.repo).await;
     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -1259,7 +1261,9 @@ async fn slots_are_per_worker() {
     let a = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
     wait_file(&job_dir(&s, &a.id).join("started"), 30).await;
     let bj = d.dispatch("WEB-2", "pi-b", &s.repo).await.unwrap();
-    wait_file(&job_dir(&s, &bj.id).join("started"), 3).await;
+    // Dispatch returns a queued job as `queued`; this one has its own slot.
+    assert_eq!(bj.phase.as_deref(), Some("running"), "{bj:?}");
+    wait_file(&job_dir(&s, &bj.id).join("started"), 30).await;
     // Row 30.
     let q = d.dispatch("WEB-3", "pi-local", &s.repo).await.unwrap();
     let v = d.job(&q.id).await.unwrap();

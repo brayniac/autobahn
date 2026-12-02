@@ -151,6 +151,14 @@ interactive session then:
   which `sh` runs as a program named `VAR=value`, so the process exited at
   once and row 19 passed with the owner kill removed.
 
+Two more test races appeared in repeated runs of `tests/supervisor.rs`
+under load (other builds on the machine): row 18 set a 1 s dispatch wait,
+and when it expired before the supervisor reached `after_running`, the
+cancel request made the job end `canceled`; row 29 allowed 3 s for
+`started`. Row 18 now uses the normal wait; row 29 checks the phase
+`dispatch` returned and waits 30 s. Both still go red under their
+mutations.
+
 Gates: `cargo fmt --all -- --check`, `cargo clippy --workspace
 --all-targets -- -D warnings`, `cargo test --workspace --all-targets`.
 
@@ -163,10 +171,10 @@ design names unless noted.
 
 | Rows | Result |
 |---|---|
-| 1-4, 6, 7, 9, 11-17, 20-22, 25-32, 34-39, 41-43, 45, 48, 49, 50a, 50b, 51-54, 57-61 | red |
+| 1-4, 6, 7, 9, 11-17, 20-22, 25-32 (29 rechecked after its fix), 34-39, 41-43, 45, 48, 49, 50a, 50b, 51-54, 57-61 | red |
 | 5 | red (both `tests/dispatch.rs` failed-spawn tests) |
 | 10 | red after 8506547 (before it, the mutated test waited forever) |
-| 18 | red, on `end` (`canceled`, not `supervisor_lost`) rather than on `started` |
+| 18 | red on `started` (before the row 18 change above, on `end`) |
 | 19 | red after 8506547 (before it, green: the sleeper never ran) |
 | 23 | green: the mutation has no effect. The side push names a commit id, and `git push --set-upstream` sets no upstream for a commit id (`git.rs`, `push`). With `HEAD` pushed and `set_upstream = true`, the test goes red on `branch.<b>.merge`. |
 | 24 | red after 8506547, on the attempt check (a queued job has no push target, so the `side_branch` check cannot see the mutation) |
