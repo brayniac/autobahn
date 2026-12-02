@@ -1062,12 +1062,11 @@ error (subsection 1). `dispatch`'s own release, when a check in its steps
 (`dispatch.rs:751-755`, `dispatch.rs:1267-1357`). Two exceptions in stage
 1: a job leaving the queue requires a successful `log_progress` that
 reports `worker_actor` as the holder (subsection 4), and a live supervisor
-whose lease was swept while its worker ran writes its fallback handoff
-with `write_handoff` when the fallback release is refused or gets no
-response and the lease check reports that only the lease expired
-(subsection 1, "After the worker", step 3). The other lease rules for a
-live supervisor
-are stage 2 (Not in stage 1).
+writes its fallback handoff with `write_handoff` when the fallback release
+is refused or gets no response and the lease check then reports that only
+the lease expired, or passes after a refusal of a release whose push was
+made (subsection 1, "After the worker", step 3). The other lease rules for
+a live supervisor are stage 2 (Not in stage 1).
 
 `released` is recorded in `state.json` by every path that releases the
 task, in the write that follows `release_task` returning. Once it is true,
@@ -1093,6 +1092,7 @@ is retried once when it gets no response and the lease check then passes
   "slot": 0,
   "released": false,
   "finish_returned": false,
+  "push_check": null,
   "handoff_written": false,
   "recovering_from": null,
   "stopped_by": null,
@@ -1214,6 +1214,9 @@ Other fields:
   together with `job.code` and the merged `job.error`. That write comes
   before any fallback release, so a supervisor that dies during the
   fallback leaves `finish_returned` true.
+- `push_check`: null, or the result of the `ls-remote` that follows a
+  push error in step 3 (`made`, `not_made` or `failed`), recorded by the
+  first step-3 write.
 - `handoff_written`: false until the write that follows the fallback
   release (step 3, the second write), which sets it to whether the
   supervisor's `write_handoff` succeeded.
@@ -1423,7 +1426,10 @@ exist:
    false`.
 4. After that write has been renamed into place, write the byte to the gate
    pipe and close the write end.
-5. Read the status pipe until end of file. Zero bytes means the worker
+5. Read the status pipe until end of file, into a buffer. The pipe's read
+   end and the buffer are owned outside the worker stage's future
+   (subsection 3, stop path step 2), and each read writes straight into
+   the buffer. Zero bytes means the worker
    program is running: write `worker.exec_ok = true`, and continue as
    `supervise` does. Four bytes are an `exec` error: reap the child, run
    the failed-start cleanup, release the task into `prior_state` under the
@@ -1480,8 +1486,10 @@ and orders its writes so that a recovery can tell what is done:
    Today all three return only the error, and `supervise` records `code =
    None` (`dispatch.rs:880-913`). A push error does not mean the remote
    lacks the commit (Current behaviour), so after one the supervisor runs
-   `git ls-remote -- <remote> refs/heads/<remote_branch>` once, with the
-   push target's remote and branch:
+   `git ls-remote -- <remote> refs/heads/<remote_branch>` with the push
+   target's remote and branch. A failed `ls-remote` is retried after each
+   of the upload retry delays (the spec, above), and the result is that of
+   the first try that does not fail, or a failure if every try fails:
    - it shows the tip: the push was made, and the pushed `CodeRef` is the
      tip on `<remote_branch>` with the push target's URL, as `finish`
      builds it (`dispatch.rs:1327-1331`);
@@ -1493,7 +1501,9 @@ and orders its writes so that a recovery can tell what is done:
    Then the first write, which records `finish`'s result: merge `finish`'s
    failure into the error as today (`dispatch.rs:880-884`), and write
    `job.error` (the merged error), `job.code` (the pushed `CodeRef` if the
-   push was made, else null), `job.exit_code` and `finish_returned = true`.
+   push was made, else null), `job.exit_code`, `push_check` (`made`,
+   `not_made` or `failed`, the result of the `ls-remote` above; null when
+   `finish` returned no push error) and `finish_returned = true`.
    If `finish` succeeded, the same write also sets `job.handoff` and
    `released = true`, and step 3 ends there. The phase stays `finishing`.
 
@@ -1512,14 +1522,19 @@ and orders its writes so that a recovery can tell what is done:
    If the fallback release is refused, or gets no response (a transport
    error or a timeout, as opposed to an error returned by the server), run
    the lease check ("The worker's actor and the lease check"):
-   - It passes after a release that got no response: the release did not
-     take effect, because a release that took effect records
-     `task_released`, which fails condition 3. Retry `release_task` once
-     with the same handoff. Without the retry the task would keep the
-     job's lease, with no handoff for the pushed commit, until the lease
-     expired.
-   - It passes after a refusal: write nothing, and add the server's error
-     to the job's error.
+   - It passes after a release that got no response: the release has not
+     taken effect yet, because a release that took effect records
+     `task_released`, which fails condition 3; if it does take effect
+     later, the second release is refused. Retry `release_task` once with
+     the same handoff. Without the retry the task would keep the job's
+     lease, with no handoff for the pushed commit, until the lease expired.
+   - It passes after a refusal: add the server's error to the job's error.
+     If the push was made, call `write_handoff` once with the same
+     handoff, so the pushed commit is in a handoff; the job still holds
+     the lease, so the server accepts it (`handoffs.rs:255-265`). If the
+     push was not made, write nothing. A server-side error on the release
+     comes back as a tool error (`crates/autobahn-server/src/mcp.rs:63-66`)
+     and counts as a refusal here.
    - It reports that only the lease expired: call `write_handoff` once
      with the same handoff. When the job's lease was swept while the
      worker ran, `release_task` refuses because there is no lease
@@ -1578,26 +1593,36 @@ says what recovery does then.
 A handoff without the job's commit. Decided: every handoff the job writes
 without a pushed commit of its own has `code` set to `base_code` (the spec,
 above). Those are the fallback handoff when the push was not made (step 3),
-the stop path's handoff in every stage (subsection 3, step 3), and the
-recovery handoff unless it carries a pushed commit (subsection 2). Each
-becomes the task's latest handoff, and `dispatch` takes the next job's base
-and push branch from the latest handoff's `code` alone (Current
-behaviour). With `base_code`, the next job starts from the commit the
-failed job started from and pushes to the same branch. That branch is
-still at that commit unless the failed job's push reached it, so the next
-push is a fast-forward. Without `code`, the next job would start from the
-remote's default branch, and its push to `task/<task>` would be rejected
-whenever that branch has commits from earlier jobs. A null `base_code`
-means the failed job also started from the default branch, so null is
-correct then. This also fixes today's "could not be pushed" fallback, which
-has `code: None` (`dispatch.rs:888-905`).
+the stop path's handoff in the worker stage (subsection 3, step 3; outside
+the worker stage the stop path writes no handoff), and the recovery handoff
+unless it carries a pushed commit (subsection 2). Each becomes the task's
+latest handoff, and `dispatch` takes the next job's base and push branch
+from the latest handoff's `code` alone (Current behaviour). With
+`base_code`, the next job starts from the commit the failed job started
+from and pushes to the same branch. Its push is a fast-forward unless that
+branch has moved since the failed job started, for example because the
+failed job's push reached it. If the branch moved, the push is rejected as
+a non-fast-forward, that job's handoff carries the same `base_code`, and
+every later job is rejected the same way. Without `code`, the next job
+would start from the remote's default branch, and its push to `task/<task>`
+would be rejected whenever that branch has commits from earlier jobs. A
+null `base_code` means the failed job also started from the default branch,
+so null is correct then. For a job that started from a handoff with `code`,
+this also fixes today's "could not be pushed" fallback, which has `code:
+None` (`dispatch.rs:888-905`); for a job that started from the default
+branch, `base_code` is null and the fallback is as today.
 
-Two cases stay unfixed. When the `ls-remote` after a push error fails and
-the push did reach the remote, the next job's push is rejected as a
-non-fast-forward; the fallback handoff says the push may have reached the
-branch, so a reader can find the commit. And the next job's prompt renders
-only the latest handoff (`dispatch.rs:560`), so it has the failed job's
-handoff and not the one before it, as today.
+Two cases stay unfixed. When every `ls-remote` after a push error fails and
+the push did reach the remote, the fallback handoff has `base_code`, and
+the task branch has moved to the job's commit. The next job starts from
+`base_code` and its push is rejected as a non-fast-forward; its own
+fallback handoff carries the same `base_code`, so every later job on the
+task fails the same way until someone records a handoff with the pushed
+commit. The fallback handoff says the push may have reached the branch, so
+a reader can find the commit, and `push_check = failed` in `state.json`
+records the case. And the next job's prompt renders only the latest
+handoff (`dispatch.rs:560`), so it has the failed job's handoff and not
+the one before it, as today.
 
 #### 2. A dead supervisor
 
@@ -1724,7 +1749,9 @@ Then, by `recovering_from`:
   before the supervisor runs. Otherwise it removes `jobs/<id>/` and
   releases into `prior_state` under the lease check, as a failed dispatch
   does today (`dispatch.rs:378-390`).
-- `queued`: no worker ran. Release into `prior_state` under the lease check.
+- `queued`: no worker ran. Release into `prior_state` under the lease check,
+  with a `note` naming the job and no handoff, as a failed dispatch does
+  today (`dispatch.rs:378-390`).
 - `starting`: no worker program ran (the start gate). Run the failed-start
   cleanup (`dispatch.rs:668-690`: remove the worktree and branch, unset the
   branch config, forget the record), which does nothing for parts that do
@@ -1828,28 +1855,33 @@ so it also runs in no-token mode.
 The recovery handoff's `code` ("A handoff without the job's commit", in
 subsection 1):
 
-- `finishing` with `finish_returned` true: `job.code` when it is recorded
-  (the push was made and the release was not), else `base_code`.
-- `finishing` with `finish_returned` false: the dead supervisor may have
-  pushed before it died. If `git rev-parse HEAD` in the worktree differs
-  from `base_commit`, recovery makes the read-only check of step 3: `git
-  ls-remote -- <remote> refs/heads/<remote_branch>` with the `push_target`
-  recorded in `state.json`. If it shows `HEAD`, `code` is `HEAD` on
+- `job.code` recorded (only in `finishing` with `finish_returned` true,
+  when the push was made and the release was not): `job.code`.
+- `job.code` null and `git rev-parse HEAD` in the worktree differs from
+  `base_commit`, in any phase: the dead supervisor may have pushed before
+  it died, or its `ls-remote` after a push error may have failed
+  (`push_check = failed`). Recovery makes the read-only check of step 3:
+  `git ls-remote -- <remote> refs/heads/<remote_branch>` with the
+  `push_target` recorded in `state.json`, retried after each of the upload
+  retry delays while it fails. If it shows `HEAD`, `code` is `HEAD` on
   `<remote_branch>` with the push target's URL. If it shows another commit
-  or no ref, or `HEAD` equals `base_commit`, `code` is `base_code`. If it
-  fails, `code` is `base_code` and the handoff says the push may have
-  reached `<remote>/<remote_branch>` at `HEAD`.
-- every other phase: `base_code`.
+  or no ref, `code` is `base_code`. If every try fails, `code` is
+  `base_code` and the handoff says the push may have reached
+  `<remote>/<remote_branch>` at `HEAD`. Without a recorded `push_target`
+  (the dead supervisor never computed it) the check is skipped and `code`
+  is `base_code`.
+- otherwise (`HEAD` equals `base_commit`, or there is no worktree):
+  `base_code`.
 
 It says, in this order: the supervisor for job `<id>` died in phase
 `<phase>`; recovery pushed nothing; whether recovery killed processes of
 the worker's group (`kill_reason` set) or found none; the worktree `<path>`
 on `<machine>` is kept; the worker's last commit, if `git rev-parse HEAD`
 in the worktree differs from `base_commit`, with a note that it is not
-pushed unless the handoff's `code` is that commit. In `finishing` with
-`finish_returned` false it adds, by the check's result, that the dead
-supervisor had pushed the work at that commit, that it had not, or that
-the push may have reached `<remote>/<remote_branch>`. With
+pushed unless the handoff's `code` is that commit. When the `ls-remote`
+check above ran, it adds, by the check's result, that the dead supervisor
+had pushed the work at that commit, that it had not, or that the push may
+have reached `<remote>/<remote_branch>`. With
 `finish_returned` true it adds `finish`'s error from `job.error` and, when
 `job.code` is recorded, that the work was pushed at that commit. In
 `stopping`, if `side_branch.pushed` is true, it adds that the worker's
@@ -2004,33 +2036,40 @@ stages the stop path does the fast parts first:
    spawned, kill it and reap it; it has not been sent the byte, so it has
    not run the worker program. Write `worker = null` and run the
    failed-start cleanup (`dispatch.rs:668-690`). In the worker stage, kill
-   the worker's group. Then, if `worker.exec_ok` is not yet recorded,
-   read the status pipe to end of file; the kill closed the child's write
-   end. Step 5 of the supervisor's order reads the pipe into a buffer that
-   the supervisor owns outside the worker stage's future, so bytes read
-   before the future was dropped are kept, and this read appends to the
-   same buffer. If the buffer then holds the four bytes of an `exec` errno,
-   the worker program never ran: reap the child, write `worker = null`,
-   run the failed-start cleanup, and go on as in the start stage, so steps
-   3 to 5 do what they do outside the worker stage. Zero bytes mean the
-   worker program was executed. Otherwise, in the worker stage, read `HANDOFF_FILE` from
-   the worktree as `supervise` does (`read_regular_limited` with the cap
+   the worker's group. Then, if `worker.exec_ok` is not yet recorded, read
+   the status pipe to end of file; the kill closed the child's write end.
+   The status pipe's read end and the buffer step 5 of the supervisor's
+   order reads into are both owned by the supervisor outside the worker
+   stage's future, and each read writes straight into the buffer, so bytes
+   read before the future was dropped are kept and the pipe is still open
+   for this read, which appends to the same buffer. If the buffer then
+   holds the four bytes of an `exec` errno, the worker program never ran:
+   reap the child, write `worker = null`, run the failed-start cleanup,
+   and go on as in the start stage, so steps 3 to 5 do what they do
+   outside the worker stage. Zero bytes mean the worker program was
+   executed; then, in the worker stage, read `HANDOFF_FILE` from the
+   worktree as `supervise` does (`read_regular_limited` with the cap
    `HANDOFF_FILE_BYTES + 1`, a file over `HANDOFF_FILE_BYTES` not used,
    `dispatch.rs:766-777`), after the group kill, so no worker process can
-   still be writing it.
+   still be writing it. When `worker.exec_ok` was already recorded, read
+   `HANDOFF_FILE` the same way without reading the pipe.
 3. Unless `released` is set, run the lease check once. If it passes,
-   release the task, into `prior_state` outside the worker stage, else
-   `ready`, and record `released`. If `get_task` or the release gets no
-   response, or the check fails, release nothing; this path does not retry,
-   since it may have seconds left. In every stage the handoff has `code`
-   set to `base_code` ("A handoff without the job's commit", subsection
-   1). Outside the worker stage, it says the job was stopped by the signal
-   before its worker started. In the worker stage, it says: the signal,
-   the job id, "the worker's output is being pushed to
-   `<remote>/<remote_branch>-<job id>`; that branch has it if the push
-   completed, otherwise worktree `<path>` on `<machine>` has it", then the
-   worker's handoff text read in step 2, or else the tail of `worker.log`,
-   as `handoff_body` takes them (`dispatch.rs:1655-1683`).
+   release the task and record `released`. If `get_task` or the release
+   gets no response, or the check fails, release nothing; this path does
+   not retry, since it may have seconds left. Outside the worker stage,
+   release into `prior_state` with a `note` saying the job was stopped by
+   the signal before its worker started, and no handoff, as recovery from
+   `queued` or `starting` does and as a failed dispatch does today
+   (`dispatch.rs:378-390`), so the task's latest handoff stays as it was
+   and the next job starts from the same place (`dispatch.rs:477`,
+   `dispatch.rs:560`). In the worker stage, release to `ready` with a
+   handoff whose `code` is `base_code` ("A handoff without the job's
+   commit", subsection 1). It says: the signal, the job id, "the worker's
+   output is being pushed to `<remote>/<remote_branch>-<job id>`; that
+   branch has it if the push completed, otherwise worktree `<path>` on
+   `<machine>` has it", then the worker's handoff text read in step 2, or
+   else the tail of `worker.log`, as `handoff_body` takes them
+   (`dispatch.rs:1655-1683`).
 4. Only in the worker stage: commit what the worker left and push it to
    the side branch. The commit leaves out `HANDOFF_FILE` and the pushed
    commit is checked for it, as `finish` does (`dispatch.rs:1295-1309`).
@@ -2435,6 +2474,9 @@ finder passes its own hooks on.
     first write when `finish` succeeded, and after the second write when
     it failed, whether `released` is true or false; before the diff and
     `attempt.pending.json`;
+  - `after_push`: in the supervisor, inside `finish`, after its push and
+    the `ls-remote` that confirms it return success and before its
+    `release_task`, so before the first step-3 write;
   - `after_fallback_handoff`: in the supervisor, after the `write_handoff`
     of step 3 returns and before the second step-3 write;
   - `after_upload`: after the server returns the attempt, before
@@ -2593,17 +2635,19 @@ New tests, each with the mutation that must turn it red and why it does:
 | 56 | The next job after the stop path starts from the job's base: dispatch a worker that writes `a.txt` and its handoff and exits 0; it ends `succeeded` with handoff `code.commit` = C1 on the task branch. Move the task to `ready` with `update_task`. Dispatch the gated worker as job B and SIGTERM its supervisor while it waits; B ends `terminated` and the task's newest handoff has `code.commit` = C1. Dispatch job C with a worker that writes `c.txt` and its handoff and exits 0. C's `base_commit` is C1; C ends `succeeded`; the remote task branch's tip is C's commit and its parent (`git rev-parse <tip>^`) is C1. | The stop path's handoff has no `code`, as e5e8fc2 did. | C's latest handoff has no `code`, so its base is the remote default branch's tip (`dispatch.rs:500-510`), not C1, and its push goes to `task/<task>` (`dispatch.rs:480`). That branch is at C1, which is not an ancestor of C's commit, and the push is not forced (`git.rs:366-392`), so it is rejected; C ends `failed` with "could not be pushed", and its `base_commit` is not C1. |
 | 57 | Dying after the fallback handoff: as row 51, with `exit_after = after_fallback_handoff`. Recovery runs from `finishing` with `finish_returned` true and `released` false; the lease check finds only `lease_expired` after the claim, and the history has the supervisor's `handoff_written` by the worker's actor after the claim, so recovery writes no handoff. Exactly one handoff follows the job's claim: by the worker's actor, with `code.commit` equal to the remote task branch's tip. The server has exactly one attempt for the job, with `outcome = failed` and `code.commit` equal to that tip; `end = failed`. | (a) `finish_returned` and `job.code` are recorded in the write after the fallback, with `released` and `handoff_written`, as e5e8fc2 did. (b) Recovery drops the history test in the swept case. | (a) The state on disk is `finishing` with `finish_returned` false. That branch's swept case writes the recovery handoff, so two handoffs follow the claim, and it uploads no attempt. (b) The swept case writes the recovery handoff on top of the supervisor's, so two handoffs follow the claim. |
 | 58 | A push error after the remote took the commit: a worker that writes its handoff and exits 0, on a task with no handoff (so `base_code` is null); `push_error_after_push`. The `ls-remote` after the error shows the tip, so the push counts as made, and the fallback release to `ready` succeeds. The task is `ready`; its newest handoff has `code.commit` equal to the remote task branch's tip and ends with the worker's handoff text; `job.code.commit` equals that tip; `end = failed`. | Treat every push error as a push not made. | The fallback handoff's `code` is `base_code`, null here, and `job.code` is null. |
-| 59 | A fallback release with no response is retried: as row 58, with `fallback_release_no_response` as well. No event follows the job's claim and the holder is the worker's actor, so the lease check passes and the retry releases. The task is `ready` with the fallback handoff, `code.commit` equal to the remote tip; `state.json` has `released = true`. | No retry: a fallback release with no response is treated like a refusal. | Nothing releases the task: it stays `in_progress`, leased by the worker's actor, and no handoff follows the job's claim. |
+| 59 | A fallback release with no response is retried: as row 58, with `fallback_release_no_response` as well. No event that fails the check follows the job's claim and the holder is the worker's actor, so the lease check passes and the retry releases. The task is `ready` with the fallback handoff, `code.commit` equal to the remote tip; `state.json` has `released = true`. | No retry: a fallback release with no response is treated like a refusal. | Nothing releases the task: it stays `in_progress`, leased by the worker's actor, and no handoff follows the job's claim. |
 | 60 | Recovery keeps the worker's handoff text: as row 43, with the worker's handoff file containing a line the script does not print. Recovery runs from `running`; the task's newest handoff is by the worker's actor and contains the line. | Recovery does not read `HANDOFF_FILE` in step 2. | `finish_input.body` is not recorded in `running`, so the handoff ends with the tail of `worker.log`, which holds only the script's output and not the line. |
+| 61 | Recovery finds a push the dead supervisor made: a worker that writes `a.txt` and its handoff and exits 0, on a task with no handoff (so `base_code` is null); `exit_after = after_push`. Recovery runs from `finishing` with `finish_returned` false; worktree `HEAD` differs from `base_commit`, so it runs the `ls-remote` check, which shows `HEAD`. The lease check passes and recovery releases to `ready`; the task's newest handoff is by the worker's actor and has `code.commit` equal to the remote task branch's tip (`git ls-remote`); `end = supervisor_lost`. | Recovery uses `base_code` there. | `base_code` is null, so the recovery handoff has no `code`. |
 
 Not tested: the laptop-sleep behaviour of the timers, which needs a
 suspend; a kill of the MCP process's descendants by the agent harness,
 whose behaviour I don't know (row 41 checks the supervisor is not a
 descendant); and a `write_handoff` refused after a swept lease, which
 needs a claim between recovery's check and its write; the `ls-remote`
-after a push error failing; and a signal that drops the worker stage's
-future after a status-pipe read returned bytes and before they were
-handled, a window of one await. Condition 3 of the
+after a push error failing; and a fallback release that the server refuses
+while the job still holds the lease, after which the supervisor writes the
+fallback handoff with `write_handoff` (subsection 1, step 3), which needs a
+server that refuses a holder's release. Condition 3 of the
 lease check has no row of its own: every state change clears the lease,
 so condition 4 or the server's own refusal gives the same outcome without
 it (rows 14 and 20 check the reported reason and the branch taken).

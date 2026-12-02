@@ -51,11 +51,15 @@ The main ones:
   (`failed` after a worker that succeeded, otherwise
   `finish_input.worker_end`) and `finish`'s error, not `supervisor_lost`
   (third-round owner answer, subsection 2, "The result").
-- After a refused fallback release, the live supervisor writes a handoff only
-  when the lease check reports that only the lease expired, and the handoff
+- After a fallback release that was refused or got no response, the live
+  supervisor runs the lease check. It retries the release once when the
+  release got no response and the check passes. It writes a handoff with
+  `write_handoff` when the check reports that only the lease expired, or
+  when the check passes after a refusal and the push was made. The handoff
   carries the pushed commit when `finish`'s push succeeded ("After the
-  worker", step 3). A push error is followed by an `ls-remote`, so a push
-  that reached the remote counts as made.
+  worker", step 3). A push error is followed by an `ls-remote`, retried
+  with the upload retry delays, so a push that reached the remote counts
+  as made; its result is recorded as `push_check`.
 - Every handoff the job writes without a pushed commit of its own (the
   stop path, recovery, and the fallback when the push was not made) has
   `code` set to `base_code`, the `CodeRef` the job started from, recorded
@@ -63,8 +67,10 @@ The main ones:
   the latest handoff's `code` alone (`dispatch.rs:477-510`), so without it
   the next job starts from the default branch and its push to the task
   branch is rejected. Today's "could not be pushed" fallback has the same
-  problem (`dispatch.rs:888-905`), and this fixes it too (subsection 1, "A
-  handoff without the job's commit").
+  problem (`dispatch.rs:888-905`); this fixes it for jobs that started
+  from a handoff with `code` (subsection 1, "A handoff without the job's
+  commit"). The stop path outside the worker stage writes no handoff, so
+  the latest handoff stays as it was.
 - Step 3 records `finish_returned` and `job.code` in a write before the
   fallback release, and `released` and `handoff_written` in a write after
   it. A supervisor that dies after its `write_handoff` then leaves
@@ -113,10 +119,15 @@ Each draft had a design review. The leading findings of each, one line each
   sent the next job to the default branch, where its push was rejected;
   recovery's duplicate-handoff skip was in the `finish_returned` true
   branch, which a supervisor dying before its step-3 write never reached.
+- c1251e0 (approved by the owner on 2026-12-02 with eight non-blocking
+  items): a refused fallback release after a push left the pushed commit
+  out of every handoff; a failed `ls-remote` after a push that landed made
+  every later job fail; the stop path outside the worker stage replaced
+  the latest handoff; recovery's `ls-remote` rule had no test (row 61).
 
 ## Left to do
 
 - Owner review of the design. No question for the owner is open; "Open
   questions" in the section lists what was not measured.
-- The implementation, its tests (subsection 8, rows 1-60), and the docs
+- The implementation, its tests (subsection 8, rows 1-61), and the docs
   listed under "Docs to change with the implementation".
