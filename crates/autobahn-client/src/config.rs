@@ -124,7 +124,7 @@ pub struct WorkerConfig {
     pub timeout_minutes: Option<u64>,
     /// At most this many jobs of this worker run at once on this machine
     /// (per state directory); further dispatches are queued. Unset:
-    /// unlimited. A client.toml with this key is refused by clients from
+    /// unlimited. 0 counts as 1. A client.toml with this key is refused by clients from
     /// before it was added.
     #[serde(default)]
     pub max_jobs: Option<u32>,

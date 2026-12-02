@@ -379,8 +379,9 @@ after `failed`, `needs_human` or `superseded` is a new row.
 The attempt id exists only after the upload succeeds. A job stays `running` until
 the upload succeeds or its tries end (`dispatch.rs:978`); a failed upload leaves
 `attempt.pending.json` (`dispatch.rs:58`), retried at the next client start
-(`dispatch.rs:1021`, `main.rs:88-94`). Jobs are in memory (`dispatch.rs:208`), so
-after a restart the session finds the attempt with `list_attempts`
+(`dispatch.rs:1021`, `main.rs:88-94`). Since AB-48 a job and its attempt id are in
+the job's `state.json`, so after a restart `job_status` still reports the
+attempt; a session that lost the job id finds the attempt with `list_attempts`
 (`training.rs:501`): the newest with no panel and no review. Within one session,
 `wait_job` reporting an `attempt` id is the trigger; with none, `review_panel`
 refuses and says the upload is pending. A successful job's task is in `review`

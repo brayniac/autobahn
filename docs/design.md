@@ -506,10 +506,12 @@ back to HEAD and says so in the job's warnings. A prompt goes
 to the command line through `{prompt}`, or to stdin when the command has no
 `{prompt}`; a prompt over 96 KiB is refused as an argument.
 
-A background task renews the lease every 10 minutes while the worker
-runs and kills it at its timeout or on `cancel_job`. When the worker exits,
-the client commits what it left, pushes, and releases the task with the
-worker's handoff: to `review` if it exited 0, else `ready`. If the worker
+Each job runs in its own supervisor process, detached from the client
+(Job supervisors), so it survives the client exiting or being killed. The
+supervisor renews the lease every 10 minutes while the worker runs and kills
+it at its timeout or when any client on the machine calls `cancel_job`.
+When the worker exits, the supervisor commits what it left, pushes, and
+releases the task with the worker's handoff: to `review` if it exited 0, else `ready`. If the worker
 wrote no handoff, the client writes one from the tail of its log. The
 client reads `$AUTOBAHN_HANDOFF_PATH` only if it is a regular file, then
 tries to remove whatever is at that path, a directory with its contents; if a
@@ -556,7 +558,9 @@ worktree). A failed job keeps its worktree for inspection.
 
 ### Job supervisors
 
-Status: stage 1 is designed in AB-48 and not implemented. Stage 1 covers
+Status: stage 1 is implemented in AB-48 (`supervisor.rs`, `jobfiles.rs`,
+`procs.rs`); "Deviations in the implementation" at the end of this section
+lists where the code differs from this text. Stage 1 covers
 detached supervisors, the state files, cancel and the queue; its recovery
 kills what is left of a dead job and releases the task. Stage 2 (AB-52)
 adds recovery that finishes jobs and watches live workers; "Not in stage
@@ -564,12 +568,12 @@ adds recovery that finishes jobs and watches live workers; "Not in stage
 made are marked "Decided". What is still undecided is listed under Open
 questions.
 
-Until this is implemented, jobs live in the client process. If the client
-exits normally, each worker's pid is killed and the rest of its process
-group keeps running; if the client is killed outright, every worker and
-its group keep running (Current behaviour). Either way nobody renews the
-lease, so it expires and the task returns to `ready`. Logs, and the
-worktrees of failed jobs, stay on disk.
+Before stage 1, jobs lived in the client process. If the client exited
+normally, each worker's pid was killed and the rest of its process group
+kept running; if the client was killed outright, every worker and its group
+kept running (Current behaviour, which describes the code before AB-48).
+Either way nobody renewed the lease, so it expired and the task returned to
+`ready`.
 
 The numbered subsections cover, in order: the state file, a dead
 supervisor, cancelling and signals, per-worker concurrency, one job per
@@ -2737,6 +2741,36 @@ named `<remote_branch>-<job id>` are deleted by hand.
 and that a restarted session finds the attempt with `list_attempts`; with
 supervisors the job and its attempt id are in `state.json`, which
 `job_status` reads after a restart.
+
+#### Deviations in the implementation
+
+Where the AB-48 code differs from the text above, and why.
+
+- Environment of platform binaries on macOS. On macOS 27.2,
+  `KERN_PROCARGS2` returns the arguments of an Apple platform binary
+  (`/bin/sleep`, `/bin/sh`, `/usr/bin/git`) but no environment; for a binary
+  built locally it returns the whole environment. A group member that is a
+  platform binary therefore cannot be matched by `AUTOBAHN_WORKER` or
+  `AUTOBAHN_SUPERVISOR`. `kill_group_matching` counts it as unreadable: it
+  is not killed, the rounds run out after 5 s, and its pid is named in a
+  job warning. The worker itself is still matched by pid and start time.
+  The tests use the test binary as the sleeping child for this reason.
+  Linux reads `/proc/<pid>/environ` and is not affected.
+- Recovery from `dispatching` has no `spec.json`, because `dispatch` writes
+  it in step 7. Recovery builds the fields it uses (task, `worker_actor`,
+  `prior_state`, the job directory) from `state.json`
+  (`Spec::from_dispatching_state`), and takes the server from the finder in
+  the recovery payload's `server` field.
+- The random part of the job id comes from `getentropy`, which libc exposes
+  on both macOS and Linux.
+- `state.json` has one field the text does not list, `shared_compared`:
+  whether the supervisor made the shared repository state comparison, so
+  recovery can warn that none was made.
+- `max_jobs = 0` counts as 1.
+- Test hooks: `exit_after` fires once per job (a marker file
+  `hook-exited-<point>` in the control directory), because a recovery
+  started with the same hooks must get past the point the supervisor died
+  at; `sleep_command` replaces `sleep 60` in the `in_finishing_git` hook.
 
 ## Training data
 
