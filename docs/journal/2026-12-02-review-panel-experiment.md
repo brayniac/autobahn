@@ -93,11 +93,67 @@ and the log had one commit; `cargo` and `rustc` ran.
 
 ## Batch 1
 
-(filled after the run)
+Run 2026-12-02 on the Claude subscription (headless `claude -p`),
+concurrency 3. Ten changes: the first four originals in the seeded order; four
+real defects re-inserted from the first four source tasks with a re-insertable
+defect (`corpus.py sources`: correctness x2, concurrency, docs); two
+Opus-written defects (missing check x2). Each copy's note (source review and
+finding, file and lines, test removed, handoff edits) is in its spec in
+`$AB53_DATA/specs/`. All 60 round 1 reviews and 48 exchange reviews (24 of
+30 change-runs needed one) were valid; one review was re-asked once.
+
+Usage, from each review's stream-json `modelUsage`, priced at the list prices
+recorded in `reviewer.py` (`PRICES`, dated 2026-12-02):
+
+| Model, round | Reviews | Output | Cache read | Cache write | Input | USD | Mean wall |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Opus, round 1 | 30 | 337,363 | 16,814,076 | 1,289,885 | 952 | 16.56 | 199 s |
+| Sonnet, round 1 | 30 | 113,157 | 6,235,550 | 750,254 | 556 | 3.63 | 69 s |
+| Opus, exchange | 24 | 52,474 | 1,710,284 | 355,129 | 232 | 3.17 | 30 s |
+| Sonnet, exchange | 24 | 33,473 | 1,414,710 | 327,574 | 200 | 1.30 | 14 s |
+| Total | 108 | 536,467 | 26,174,620 | 2,722,842 | 1,940 | 24.66 | |
+
+Per arm over the three runs: single Opus $16.56, single Sonnet $3.63,
+control $20.20, panel $24.66. Wall time was 55 minutes of running (57 minutes
+from the first start to the end, including a 41 s pause after a false stop).
+For seven batches (30 originals and 40 copies) the projection is
+7 x $24.66 = $172.6.
+
+Provisional measures on 4 originals and 6 copies (`score.py batch1`; one
+batch is too few changes for the bars to mean anything yet). Means over the
+three runs: caught single Opus 2.33, single Sonnet 1.33, control 2.67, panel
+1.00 of 6; false rejects 2.00, 0.67, 2.33 and 1.67 of 4. Panels agreed in 21
+of 30 change-runs.
+
+Problems found:
+
+- A false stop. The first launch stopped after 5 jobs ($2.42) because the
+  rate-limit detector searched the whole result event, and a successful
+  Sonnet review's text matched one of the limit strings. The detector now
+  looks for limit strings only when the result has `is_error` set or an
+  `api_error_status` (429 or 529). The 9 results finished before the stop
+  were kept and reused, and their cost is in the totals above, so nothing was
+  lost.
+- 34 of the 77 `agree` stances in the exchanges fail the mechanical evidence
+  test, in 17 of 30 change-runs. Most cite a path relative to a crate
+  (`tests/worker_guard.rs:84`) or a bare file name (`mcp.rs ... 165`)
+  instead of a `path:line` from the repository root. Under the doc's rule
+  those agreements confirm nothing. This is why the panel catches less than
+  either single reviewer here. Example: in `w-ab2` run 2 both reviewers
+  found the planted defect, but the panel was disputed. A possible fix,
+  before batch 2, is to require repository-root `path:line` in the exchange
+  prompt (a new prompt version). It is not applied, because it changes the
+  measured prompt mid-experiment.
+- The smoke unit (`p-ab25` run 1) ran before `RUSTC_WRAPPER` was cleared in
+  the reviewer environment; its Sonnet reviewer cleared it by hand. Every
+  other review had it cleared.
 
 ## Left to do
 
 - Owner: set the cost ceiling from batch 1's numbers.
+- Decide, before batch 2, whether the exchange prompt requires
+  repository-root `path:line` evidence. If it does, re-run batch 1's
+  exchanges with the new prompt version so every batch uses one prompt.
 - Build batches 2-7 (the rest of the 30 originals and 40 copies), run them
   within the ceiling, compute bars a-d with `score.py` over all batches, and
   record GO or NO-GO here and in `docs/review-panel.md`.

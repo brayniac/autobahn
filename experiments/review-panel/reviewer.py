@@ -117,10 +117,15 @@ def parse_stream(path):
 
 
 def rate_limited(parsed, stderr_text=""):
+    """True only for a run that ended in an error naming a limit. A
+    successful result's text is the review, which can mention limits."""
     r = parsed.get("result") or {}
-    text = json.dumps(r).lower() + stderr_text.lower()
-    return any(s in text for s in ("rate limit", "rate_limit", "usage limit", "429",
-                                   "overloaded", "limit reached", "quota"))
+    if r and not r.get("is_error") and not r.get("api_error_status"):
+        return False
+    text = (json.dumps(r) + stderr_text).lower()
+    return r.get("api_error_status") in (429, 529) or any(
+        s in text for s in ("rate limit", "rate_limit", "usage limit", "overloaded",
+                            "limit reached", "quota"))
 
 
 def run(job, cwd, prompt, model, timeout_s=2400, resume=None, add_dirs=()):
