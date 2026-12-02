@@ -475,8 +475,9 @@ worker prompt and the server's lease checks do that. It also depends on
 the variable reaching the client, which happens only if the agent passes
 its environment to stdio MCP servers. Claude Code 2.1.332 (`claude -p` and
 `claude mcp list`) and pi 1.5.0 (`pi mcp list`) pass it. Codex 0.162.1
-(`codex exec`) passes a stdio server only the variables its config lists
-in `env_vars`. A Codex worker needs
+and 0.173.0 (`codex exec`) pass a stdio server only the variables its config
+lists in `env_vars`; on 0.173.0, `checkpoint` ran unguarded without the key
+and was refused with it (AB-10). A Codex worker needs
 `-c 'mcp_servers.autobahn-client.env_vars=["AUTOBAHN_WORKER"]'` in its
 `command`, or that key in the server's table in config.toml. Where the
 variable does not arrive, the guard does nothing.

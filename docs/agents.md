@@ -101,7 +101,9 @@ warns when one does in the directory it runs from.
 Codex keeps its configuration in `CODEX_HOME` (default `~/.codex`). Run the
 script once per `CODEX_HOME`. A `codex -p <name>` profile layers
 `$CODEX_HOME/<name>.config.toml` over that directory's `config.toml`, so it
-gets the MCP servers registered there unless its own file changes them. To check a profile, run `codex mcp list` with `CODEX_HOME` set or unset as that profile starts; it lists the servers in that directory's `config.toml`.
+gets the MCP servers registered there unless its own file changes them. To
+check a profile, run `codex mcp list` with `CODEX_HOME` set or unset as that
+profile starts; it lists the servers in that directory's `config.toml`.
 
 ### pi
 
@@ -214,7 +216,8 @@ skill: the dispatching process holds the task's lease and records the
 worker's handoff.
 
 Requests and the tools they lead to. These have been used from Claude Code
-and pi; no Codex session has been tried yet.
+and pi. From Codex, only pick up, checkpoint with release and `get_task`
+have been used, in one headless run (see "Codex headless" below).
 
 | Request | What the agent does |
 |---|---|
@@ -245,6 +248,36 @@ docs/design.md). For example:
 ```toml
 dispatch_policy = "small tasks whose acceptance criteria name a test go to pi-local; after one rejection, dispatch to claude; mutation-check pi's tests in review"
 ```
+
+### Codex headless
+
+One task has gone from a `codex exec` session to Claude Code (AB-10, with
+codex-cli 0.173.0): Codex picked up AB-68, committed on `task/AB-68`, and
+checkpointed with release; Claude Code's `pickup` then checked out the
+handoff's commit. The run used a profile connected with
+`scripts/connect-agent codex` and these overrides:
+
+```sh
+codex exec -s workspace-write -c approval_policy='"never"' \
+  -c 'mcp_servers.autobahn.default_tools_approval_mode="approve"' \
+  -c 'mcp_servers.autobahn-client.default_tools_approval_mode="approve"' \
+  -c 'sandbox_workspace_write.network_access=true' \
+  --add-dir "$PWD/.git" \
+  '<prompt>'
+```
+
+| Without | What happens |
+|---|---|
+| `default_tools_approval_mode="approve"` | Every MCP tool call fails with `MCP tool call requires approval, but approval policy is never` (AB-69) |
+| `--add-dir "$PWD/.git"` | The sandbox keeps `.git` read-only. The agent's `git fetch` failed with `cannot open '.git/FETCH_HEAD': Operation not permitted`, and it could not have created the task branch either (AB-73) |
+| `network_access=true` | Not tested separately, so it may not be needed. It was added for the agent's `git fetch` before branching |
+
+`autobahn-client` runs outside Codex's sandbox: its `checkpoint` pushed from
+a `-s read-only` session. Codex passes no session id to `pickup` or
+`checkpoint`, so its handoffs have none (AB-71). It passes a stdio server
+only the variables listed in `env_vars`, so `AUTOBAHN_WORKER` reaches the
+client only with `mcp_servers.autobahn-client.env_vars=["AUTOBAHN_WORKER"]`
+(AB-70; see "Dispatch" in docs/design.md).
 
 ## Tokens
 
