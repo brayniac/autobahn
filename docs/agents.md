@@ -103,7 +103,8 @@ script once per `CODEX_HOME`. A `codex -p <name>` profile layers
 `$CODEX_HOME/<name>.config.toml` over that directory's `config.toml`, so it
 gets the MCP servers registered there unless its own file changes them. To
 check a profile, run `codex mcp list` with `CODEX_HOME` set or unset as that
-profile starts; it lists the servers in that directory's `config.toml`.
+profile starts; it lists the servers in that directory's `config.toml`, and
+does not show changes made by a `-p` profile's own file.
 
 ### pi
 
@@ -216,8 +217,8 @@ skill: the dispatching process holds the task's lease and records the
 worker's handoff.
 
 Requests and the tools they lead to. These have been used from Claude Code
-and pi. From Codex, only pick up, checkpoint with release and `get_task`
-have been used, in one headless run (see "Codex headless" below).
+and pi. From Codex, pick up, checkpoint with release and `get_task` have been
+used in `codex exec`; see "Codex headless" below.
 
 | Request | What the agent does |
 |---|---|
@@ -251,11 +252,9 @@ dispatch_policy = "small tasks whose acceptance criteria name a test go to pi-lo
 
 ### Codex headless
 
-One task has gone from a `codex exec` session to Claude Code (AB-10, with
-codex-cli 0.173.0): Codex picked up AB-68, committed on `task/AB-68`, and
-checkpointed with release; Claude Code's `pickup` then checked out the
-handoff's commit. The run used a profile connected with
-`scripts/connect-agent codex` and these overrides:
+`codex exec` (codex-cli 0.173.0), from the root of a clone and with a profile
+connected by `scripts/connect-agent codex`, can pick up a task, commit on its
+branch and checkpoint with release when given these overrides:
 
 ```sh
 codex exec -s workspace-write -c approval_policy='"never"' \
@@ -266,18 +265,29 @@ codex exec -s workspace-write -c approval_policy='"never"' \
   '<prompt>'
 ```
 
-| Without | What happens |
-|---|---|
-| `default_tools_approval_mode="approve"` | Every MCP tool call fails with `MCP tool call requires approval, but approval policy is never` (AB-69) |
-| `--add-dir "$PWD/.git"` | The sandbox keeps `.git` read-only. The agent's `git fetch` failed with `cannot open '.git/FETCH_HEAD': Operation not permitted`, and it could not have created the task branch either (AB-73) |
-| `network_access=true` | Not tested separately, so it may not be needed. It was added for the agent's `git fetch` before branching |
+In a git worktree `.git` is a file, so `--add-dir "$PWD/.git"` does not cover
+the repository's git directory; `--add-dir "$(git rev-parse --git-common-dir)"`
+may, but has not been tried.
 
-`autobahn-client` runs outside Codex's sandbox: its `checkpoint` pushed from
-a `-s read-only` session. Codex passes no session id to `pickup` or
-`checkpoint`, so its handoffs have none (AB-71). It passes a stdio server
-only the variables listed in `env_vars`, so `AUTOBAHN_WORKER` reaches the
-client only with `mcp_servers.autobahn-client.env_vars=["AUTOBAHN_WORKER"]`
-(AB-70; see "Dispatch" in docs/design.md).
+| Override | Without it |
+|---|---|
+| `default_tools_approval_mode="approve"` | Every MCP tool call fails with `MCP tool call requires approval, but approval policy is never` (tracked as AB-69) |
+| `--add-dir "$PWD/.git"` | The sandbox keeps `.git` read-only, and the agent's `git fetch` fails with `cannot open '.git/FETCH_HEAD': Operation not permitted`. Creating the task branch also writes to `.git` (not tested on its own; AB-73) |
+| `network_access=true` | Not tested on its own; added so the agent's `git fetch` can reach the remote |
+
+`autobahn-client` is not under the sandbox's network block: from a
+`-s read-only` session its `checkpoint` ran `git push` and `git ls-remote`
+against the remote. That commit was already pushed, so whether the client can
+write to `.git` under the sandbox is untested.
+
+In the tested run the model passed no session id to `pickup` or
+`checkpoint`; it did not know its thread id, so the handoff has none. Whether
+Codex exposes the id is open (AB-71).
+
+Codex does not pass `AUTOBAHN_WORKER` to a stdio MCP server unless the
+server's `env_vars` lists it, for example
+`-c 'mcp_servers.autobahn-client.env_vars=["AUTOBAHN_WORKER"]'` (AB-70; see
+the headless-worker guard in docs/design.md).
 
 ## Tokens
 

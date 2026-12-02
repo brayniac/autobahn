@@ -21,9 +21,8 @@ release, and leave a handoff that a different agent can pick up (AB-10).
 ## What was run
 
 - Codex: codex-cli 0.173.0, `CODEX_HOME=~/.codex`, connected with
-  `scripts/connect-agent codex codex-ab10-test` (token id
-  01a23825-3266-77ef-9437-9f4869ef9223, revoked after the test, and the
-  registration removed).
+  `scripts/connect-agent codex codex-ab10-test`. The token was revoked and
+  the registration and skill links removed after the test.
 - Test task AB-68: add one sentence to "Several Codex profiles" in
   `docs/agents.md`.
 - `codex exec` from a fresh clone of this repository, three times. The final
@@ -44,9 +43,12 @@ id, code `task/AB-68` at 0e5f48d8621e7a428e6dc79355e0d95fa4cf1e8d, which
 A further probe set `AUTOBAHN_WORKER=envprobe` and asked Codex for one
 `checkpoint` call on a nonexistent task. Without
 `mcp_servers.autobahn-client.env_vars=["AUTOBAHN_WORKER"]` the guard did not
-fire and the client pushed before the server call failed; with it, the client
-refused. The push came from a `-s read-only` session, so the client's git runs
-outside Codex's sandbox.
+fire and the client ran its push (a no-op: the commit was already on origin)
+before the server call failed; with it, the client refused. The push and the
+client's `git ls-remote` reached origin from a `-s read-only` session, so the
+client is not under the sandbox's network block. No commit or branch was
+created, so whether the client can write to `.git` under the sandbox is
+untested.
 
 ## Decisions
 
@@ -74,7 +76,8 @@ Filed from this run:
 - AB-71: Codex handoffs carry no session id.
 - AB-72: `checkpoint` pushes before checking that the task exists and is
   leased to the caller.
-- AB-73: `pickup` could create the task branch, so a sandboxed agent needs no
-  write access to `.git`.
+- AB-73: `pickup` could create the task branch, so a sandboxed agent would
+  need no write access to `.git`, if the client's git can write it under the
+  sandbox (untested).
 - AB-74: one `create_task` returned SQLITE_BUSY (`database is locked`) during
   this run.
