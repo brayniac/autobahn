@@ -9,8 +9,7 @@
 //! A supervisor that dies is found by the next client that looks (the
 //! `flock` on `supervisor.lock` is free and the phase is not `done`), which
 //! starts `run-job <id> --recover`: recovery kills what is left of the job,
-//! may release the task, and finishes the upload when the worker's outcome
-//! is known.
+//! and may release the task and upload the attempt.
 
 use std::fs::File;
 use std::future::Future;

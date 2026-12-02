@@ -1746,7 +1746,7 @@ Liveness is the `flock` on `supervisor.lock`, not the pid. A reader tries
   finder) keeps the lock and starts recovery.
 
 Decided for stage 1: recovery kills a live worker, pushes nothing and
-finishes nothing. The state it releases into, and whether it writes a
+does not run `finish`. The state it releases into, and whether it writes a
 handoff, depend on the phase it recovers from (below). Stage 2 (AB-52)
 replaces the kill with watching the worker and finishing the job.
 
@@ -2184,7 +2184,8 @@ stages the stop path does the fast parts first:
    ("A handoff without the job's commit", subsection 1). It says: the
    signal, the job id, "the worker's output is being pushed to
    `<remote>/<remote_branch>-<job id>`; that branch has it if the push
-   completed, otherwise worktree `<path>` on `<machine>` has it", then the worker's handoff text read in step 2, or
+   completed, otherwise worktree `<path>` on `<machine>` has it", then the
+   worker's handoff text read in step 2, or
    else the tail of `worker.log`, as `handoff_body` takes them
    (`dispatch.rs:1655-1683`).
 4. Only in the worker stage: commit what the worker left and push it to

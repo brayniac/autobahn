@@ -15,9 +15,9 @@
 //! the state directory can see, wait on and cancel them, and they survive
 //! the client that dispatched them. A supervisor that dies is found by the
 //! next client that looks; a recovery process kills what is left of the job
-//! and may release the task. The state it releases into depends on the phase the supervisor died in and on the
-//! state the task was dispatched from (`docs/design.md`, "Job
-//! supervisors", subsection 2).
+//! and may release the task. The state it releases into depends on the
+//! phase the supervisor died in and on the state the task was dispatched
+//! from (`docs/design.md`, "Job supervisors", subsection 2).
 
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
