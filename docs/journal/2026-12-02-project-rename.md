@@ -20,7 +20,7 @@ records, config).
 
 ## What landed
 
-- Migration `0007_project_key_aliases.sql`: `project_key_aliases (key PRIMARY
+- Migration `0008_project_key_aliases.sql`: `project_key_aliases (key PRIMARY
   KEY, project_id, created_at)`.
 - `Service::rename_project` in `crates/autobahn-server/src/service/projects.rs`
   and the `project-rename` subcommand in `crates/autobahn-server/src/main.rs`.
@@ -82,4 +82,4 @@ fails three of the four service tests; disabling it in `NOT_EXCLUDED` fails
 
 - Rename the live `AB` project. An operational step after this is deployed;
   out of scope for AB-66.
-- AB-49 takes the migration number after 0007.
+- Migration numbers after this one: AB-50 takes 0009 and AB-49 takes 0010.
