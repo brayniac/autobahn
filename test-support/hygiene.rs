@@ -66,6 +66,12 @@
 //! there are none, so in a binary that includes this module it changes
 //! nothing; `scrub_git_env` is the same removal for any `Command`.
 //!
+//! A test that runs its own binary again as a helper process (a sleeper, for
+//! example) sets `HYGIENE_SKIP` in the helper's environment. Then `init`
+//! returns at once: no scrub, no sandbox of its own and no exit check. The
+//! helper inherits the parent's scrubbed environment and sandbox
+//! directories, and the parent's exit check covers it.
+//!
 //! The scrub, the redirected directories and the checks are for Unix. The
 //! start-up hook is `.init_array` (ELF) or `__mod_init_func` (macOS).
 
@@ -152,6 +158,9 @@ static SANDBOX: OnceLock<Sandbox> = OnceLock::new();
 static INIT: extern "C" fn() = init;
 
 extern "C" fn init() {
+    if std::env::var_os("HYGIENE_SKIP").is_some() {
+        return;
+    }
     let scrub: Vec<OsString> = std::env::vars_os()
         .filter_map(|(k, _)| {
             let s = k.to_str()?;

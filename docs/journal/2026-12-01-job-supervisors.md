@@ -190,6 +190,23 @@ one process), red with the worker loop's cancel check removed; and
 `the_slot_check_does_not_recover_an_unknown_phase`, red with that check
 removed.
 
+Merging main after AB-45 (`test-support/hygiene.rs`) and AB-66 (project
+rename) needed three changes:
+
+- `tests/supervisor.rs` includes the hygiene module. Its sleeper is the
+  test binary run again, and hygiene's start-up scrub removed
+  `AUTOBAHN_TEST_SLEEP`, so the sleeper exited at once: rows 36 and 39
+  failed, and each killed sleeper left its own sandbox in the parent's
+  temp dir. The sleeper now sets `HYGIENE_SKIP`, which makes hygiene's
+  `init` return before the scrub, the sandbox and the exit check.
+- The test helper `alive` counts a zombie as gone, as `tests/dispatch.rs`
+  does, because under hygiene's Linux subreaper a killed grandchild stays a
+  zombie child of the test process.
+- `dispatch` resolves the typed task ref to the server's current ref before
+  taking the task lock, so a former project key and the current one take
+  the same lock. AB-66's in-session running-job check is not kept; the task
+  lock covers it across processes.
+
 ## Left to do
 
 - Stage 2 (AB-52).

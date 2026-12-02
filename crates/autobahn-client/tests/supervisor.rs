@@ -155,7 +155,9 @@ fn worker(script: &Path) -> WorkerConfig {
 /// binary, running only [`sleeper`]. The tests use it in place of
 /// `/bin/sleep` because on macOS the kernel does not return the environment
 /// of an Apple platform binary, so a group kill cannot match one by
-/// `AUTOBAHN_WORKER` or `AUTOBAHN_SUPERVISOR`.
+/// `AUTOBAHN_WORKER` or `AUTOBAHN_SUPERVISOR`. [`sleeper_sh`] sets
+/// `HYGIENE_SKIP`, so the copy does not scrub `AUTOBAHN_*` or make a sandbox
+/// of its own (test-support/hygiene.rs).
 fn sleeper_argv() -> Vec<String> {
     vec![
         std::env::current_exe().unwrap().display().to_string(),
@@ -169,7 +171,7 @@ fn sleeper_argv() -> Vec<String> {
 /// The sleeper as a shell command line.
 fn sleeper_sh() -> String {
     let argv: Vec<String> = sleeper_argv().iter().map(|a| format!("'{a}'")).collect();
-    format!("AUTOBAHN_TEST_SLEEP=1 {}", argv.join(" "))
+    format!("AUTOBAHN_TEST_SLEEP=1 HYGIENE_SKIP=1 {}", argv.join(" "))
 }
 
 /// The body of [`sleeper_argv`]'s process.
@@ -278,22 +280,26 @@ async fn wait_file(p: &Path, secs: u64) {
     }
 }
 
+/// Whether `pid` is a running process. A zombie counts as gone: on Linux the
+/// test binary is a child subreaper (test-support/hygiene.rs), so a killed
+/// grandchild becomes this process's child and stays unreaped, and `kill -0`
+/// still succeeds on it.
 fn alive(pid: i32) -> bool {
     // SAFETY: kill with signal 0 only checks.
-    unsafe { libc::kill(pid, 0) == 0 }
-}
-
-/// Whether `pid` is gone or a zombie.
-fn gone(pid: i32) -> bool {
-    if !alive(pid) {
-        return true;
+    if unsafe { libc::kill(pid, 0) } != 0 {
+        return false;
     }
     let out = Command::new("ps")
         .args(["-o", "stat=", "-p", &pid.to_string()])
         .output()
         .unwrap();
     let st = String::from_utf8_lossy(&out.stdout);
-    st.trim().is_empty() || st.trim().starts_with('Z')
+    !st.trim().is_empty() && !st.trim().starts_with('Z')
+}
+
+/// Whether `pid` is gone or a zombie.
+fn gone(pid: i32) -> bool {
+    !alive(pid)
 }
 
 async fn wait_gone(pid: i32, secs: u64) -> bool {
@@ -1002,7 +1008,7 @@ async fn recovery_kills_the_dead_owners_git_in_flight() {
         "-c".into(),
         // `exec VAR=value cmd` makes sh look for a program named
         // `VAR=value`; the assignment goes before `exec`.
-        sleeper_sh().replacen("AUTOBAHN_TEST_SLEEP=1 ", "AUTOBAHN_TEST_SLEEP=1 exec ", 1),
+        sleeper_sh().replacen("HYGIENE_SKIP=1 ", "HYGIENE_SKIP=1 exec ", 1),
     ]);
     let d = b.build(&s);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await;
@@ -1404,7 +1410,7 @@ fn the_worker_group_kill_takes_only_the_jobs_processes() {
     // A group with no matching member is left alone.
     let other = std::process::Command::new("/bin/sh")
         .arg("-c")
-        .arg(sl.replacen("AUTOBAHN_TEST_SLEEP=1 ", "AUTOBAHN_TEST_SLEEP=1 exec ", 1))
+        .arg(sl.replacen("HYGIENE_SKIP=1 ", "HYGIENE_SKIP=1 exec ", 1))
         .env_remove("AUTOBAHN_WORKER")
         .process_group(0)
         .spawn()
