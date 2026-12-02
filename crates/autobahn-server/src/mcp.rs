@@ -729,7 +729,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Everything waiting on a person, across every project you can see (or one project). Each item has kind, project, task, title, why it is waiting and since when (RFC 3339). Order is fixed: kind in the order review (tasks in review), failed_attempt (the latest attempt failed and the task was not claimed after the run ended), open_questions (the latest handoff has a non-empty Open questions section; detail holds it), lease_expired (an in-progress task whose lease ran out), blocked (tasks in state blocked; there is no separate blocked-on-a-decision state); within a kind, oldest first. A task can appear under several kinds."
+        description = "Everything waiting on a person, across every project you can see (or one project). Each item has kind, project, task, title, why it is waiting and since when (RFC 3339). Order is fixed: kind in the order review (tasks in review), failed_attempt (the latest attempt failed and the task was not claimed after the run ended; if the run's release failed, listed once its lease is gone), open_questions (the latest handoff has a non-empty Open questions section; detail holds it), lease_expired (an in-progress task whose lease ran out), blocked (tasks in state blocked; there is no separate blocked-on-a-decision state); within a kind, oldest first. A task can appear under several kinds."
     )]
     async fn attention(
         &self,

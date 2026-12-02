@@ -53,7 +53,12 @@ respecting per-token project visibility.
   so an attempt can be recorded after the next claim. Counting from the
   attempt's own event listed that task while it was being worked (found by
   the pre-PR review). A live-lease condition was tried next and ruled out:
-  the late failure came back once the later lease was released.
+  the late failure came back once the later lease was released. Counting
+  only from a release hid a run whose own release failed (the run's claim
+  then counted as the redispatch), so such a run is also listed once nothing
+  claimed or released the task after its attempt and no lease is live. Also
+  treating `lease_expired` as the end of a run changed no outcome once that
+  second branch existed (the mutation survived), so it is not in the query.
 - An "Open questions" `#` heading takes precedence over a bold label, and a
   label followed by text needs a colon. Accepting any line that starts with
   `**Open questions**` matched sentences such as "**Open questions** from
@@ -87,7 +92,7 @@ respecting per-token project visibility.
 
 ## Verification
 
-`cargo test -p autobahn-server --test attention` (20 tests). Mutations seen
+`cargo test -p autobahn-server --test attention` (21 tests). Mutations seen
 failing: removing the visibility filter from `Service::rows`
 (`attention_respects_project_visibility`) or from the holding query
 (`holding_lists_only_visible_leases`); dropping the "no claim since" clause

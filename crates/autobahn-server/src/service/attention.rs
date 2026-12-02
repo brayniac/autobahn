@@ -196,7 +196,8 @@ fn clip(s: &str) -> String {
 /// below every `#` level: a line that is only `**Name**` or `**Name:**`, or
 /// that starts with `**Name:**` or `**Name**:` followed by text, which is the
 /// first line of the section. A bold-label section ends at the next heading or
-/// bold label. None if there is no such heading.
+/// bold label. Lines inside fenced code blocks are not headings. None if there
+/// is no such heading.
 pub(crate) fn section(body: &str, name: &str) -> Option<String> {
     section_in(body, name, false).or_else(|| section_in(body, name, true))
 }
@@ -204,8 +205,23 @@ pub(crate) fn section(body: &str, name: &str) -> Option<String> {
 fn section_in(body: &str, name: &str, bold_labels: bool) -> Option<String> {
     let mut level = None;
     let mut out: Vec<&str> = Vec::new();
+    let mut fence = false;
     for line in body.lines() {
         let trimmed = line.trim_start();
+        // Lines inside a fenced code block are never headings.
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            fence = !fence;
+            if level.is_some() {
+                out.push(line);
+            }
+            continue;
+        }
+        if fence {
+            if level.is_some() {
+                out.push(line);
+            }
+            continue;
+        }
         let mut hashes = trimmed.chars().take_while(|&c| c == '#').count();
         let mut heading = hashes > 0 && trimmed[hashes..].starts_with(' ');
         let mut text = if heading {
@@ -341,10 +357,12 @@ impl Service {
     /// [`ATTENTION_KINDS`], then oldest `since` first, then task reference.
     ///
     /// - `review`: tasks in state `review`; since is the task's last update.
-    /// - `failed_attempt`: the task's newest attempt failed and no claim
-    ///   followed the last release before its `attempt_recorded` event. The server records attempts only as succeeded or
-    ///   failed, so a timed-out or canceled run appears here only if the
-    ///   client recorded it as failed.
+    /// - `failed_attempt`: the task's newest attempt failed, and either no
+    ///   claim followed the last release before its
+    ///   `attempt_recorded` event, or no claim or release followed that
+    ///   event and no lease is live. The server records attempts only as
+    ///   succeeded or failed, so a timed-out or canceled run appears here
+    ///   only if the client recorded it as failed.
     /// - `open_questions`: the newest handoff of an open task has a
     ///   non-empty "Open questions" section.
     /// - `lease_expired`: an in_progress task whose lease ran out, either
@@ -379,15 +397,25 @@ impl Service {
             "{TASK_COLS}, a.created_at AS since, COALESCE(a.error, '') AS extra{TASK_FROM} \
              JOIN attempts a ON a.task_id = t.id"
         );
+        // `rec` is the attempt's attempt_recorded event. The client releases
+        // the task before the attempt is recorded, so a claim after that
+        // release is a redispatch even when the upload lands later. If the
+        // release failed, the run's own claim follows the last release; then
+        // the run is listed once nothing followed `rec` and no lease is live.
+        let rec = "COALESCE((SELECT MAX(r.id) FROM events r WHERE r.task_id = t.id \
+                   AND r.kind = 'attempt_recorded' \
+                   AND json_extract(r.data, '$.attempt_id') = a.id), 0)";
         let cond = format!(
             "{open} AND a.outcome = 'failed' \
              AND a.id = (SELECT a2.id FROM attempts a2 WHERE a2.task_id = t.id \
                          ORDER BY a2.created_at DESC, a2.rowid DESC LIMIT 1) \
-             AND NOT EXISTS (SELECT 1 FROM events c WHERE c.task_id = t.id AND c.kind = 'task_claimed' \
-                 AND c.id > COALESCE((SELECT MAX(x.id) FROM events x WHERE x.task_id = t.id \
-                     AND x.kind = 'task_released' AND x.id < COALESCE((SELECT MAX(r.id) FROM events r \
-                         WHERE r.task_id = t.id AND r.kind = 'attempt_recorded' \
-                         AND json_extract(r.data, '$.attempt_id') = a.id), 0)), 0))"
+             AND (NOT EXISTS (SELECT 1 FROM events c WHERE c.task_id = t.id \
+                     AND c.kind = 'task_claimed' \
+                     AND c.id > COALESCE((SELECT MAX(x.id) FROM events x WHERE x.task_id = t.id \
+                         AND x.kind = 'task_released' AND x.id < {rec}), 0)) \
+                  OR (NOT EXISTS (SELECT 1 FROM events y WHERE y.task_id = t.id \
+                         AND y.kind IN ('task_claimed', 'task_released') AND y.id > {rec}) \
+                      AND NOT (t.lease_actor_id IS NOT NULL AND t.lease_expires_at > {now})))"
         );
         for r in self.rows(actor, &projects, &sel, &cond).await? {
             let detail = r.extra.as_deref().filter(|e| !e.is_empty()).map(clip);
@@ -693,6 +721,14 @@ mod tests {
         assert_eq!(section(b, "Open questions").as_deref(), Some("None"));
         let b = "## Done\n**Open questions:** resolved.\n## Open questions\n- Ship?\n";
         assert_eq!(section(b, "Open questions").as_deref(), Some("- Ship?"));
+        // A heading inside a fenced code block does not count.
+        let b = "## Goal\n```\n## Open questions\nfake\n```\n## Open questions\nreal\n";
+        assert_eq!(section(b, "Open questions").as_deref(), Some("real"));
+        let b = "## Open questions\n```\n# not a heading\n```\n## Next\n";
+        assert_eq!(
+            section(b, "Open questions").as_deref(),
+            Some("```\n# not a heading\n```")
+        );
         // Without a colon, bold text followed by a sentence is not a label.
         assert_eq!(
             section("**Open questions** were all answered.\n", "Open questions"),

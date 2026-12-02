@@ -214,6 +214,52 @@ async fn failed_attempt_waits_until_redispatched_or_closed() {
 }
 
 #[tokio::test]
+async fn failed_attempt_whose_release_failed_is_listed_once_the_lease_is_gone() {
+    let w = world().await;
+    // The run's release never happened: claim, then the failed attempt.
+    let r = task(&w, "login").await;
+    w.svc
+        .claim_task(&w.alice, &r, Some(10), None)
+        .await
+        .unwrap();
+    w.svc
+        .record_attempt(&w.alice, &failed_attempt(&r, AttemptOutcome::Failed, None))
+        .await
+        .unwrap();
+    assert!(of_kind(&attention(&w, &w.alice).await, "failed_attempt").is_empty());
+    w.clock.advance(11 * MINUTE);
+    assert_eq!(
+        of_kind(&attention(&w, &w.alice).await, "failed_attempt").len(),
+        1
+    );
+    w.svc.sweep_expired_leases().await.unwrap();
+    assert_eq!(
+        of_kind(&attention(&w, &w.alice).await, "failed_attempt").len(),
+        1
+    );
+
+    // The lease was swept during the run, so the release was refused.
+    let s = task(&w, "signup").await;
+    w.svc
+        .claim_task(&w.alice, &s, Some(10), None)
+        .await
+        .unwrap();
+    w.clock.advance(11 * MINUTE);
+    w.svc.sweep_expired_leases().await.unwrap();
+    w.svc
+        .record_attempt(&w.alice, &failed_attempt(&s, AttemptOutcome::Failed, None))
+        .await
+        .unwrap();
+    let items = attention(&w, &w.alice).await;
+    assert!(
+        of_kind(&items, "failed_attempt")
+            .iter()
+            .any(|i| i.task == s),
+        "{items:?}"
+    );
+}
+
+#[tokio::test]
 async fn open_questions_come_from_the_latest_handoff_only() {
     let w = world().await;
     let r = task(&w, "login").await;
