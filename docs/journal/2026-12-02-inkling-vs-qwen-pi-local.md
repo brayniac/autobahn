@@ -95,3 +95,70 @@ A difference under about 1% in decode or pp512, or under about 2% in the
 30k-token prefill, is inside the floor. An earlier run with the first script
 (`01a23814-e5a4-718d-e454-6b2dc8ba784f`, `tput-v1.sh`) gave the same tok/s
 but sampled memory wrongly and is left out.
+
+## Throughput and memory
+
+Eight configurations, four rounds, one run of each configuration per round in
+an order rotated by three places each round (`submit-matrix.sh` logic; the
+experiment names are `ab67-tput-r<round>-<config>`). Every run hashed its
+model file before measuring. Values are the mean of 4 runs, with the spread
+(max - min) / mean in brackets; the A-vs-A floor is above. pp512 and tg128
+are from `llama-bench -p 512 -n 128 -r 3`; "pp 30k" and "tg at 30k" are the
+llama-server timings for a 30,000-token prompt followed by 128 generated
+tokens; "tg at 512" is the same after a 512-token prompt. Server settings:
+`-ngl 999 -c 65536 -np 1 --jinja --metrics`. MTL0 memory is llama.cpp's own
+breakdown at load (`common_memory_breakdown_print`): model + context (KV) +
+compute buffers, MiB. RSS is the peak llama-server RSS from a 1 s sampler.
+
+| Config | pp512 | tg128 | pp 30k | tg at 30k | tg at 512 | MTL0 MiB (model + ctx + compute) | RSS GiB |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Qwen q8_0, b12774, fa on (baseline) | 418.3 (0.4%) | 10.2 (0.5%) | 302.3 (5.1%) | 9.4 (0.2%) | 10.2 (0.4%) | 30651 = 25972 + 4245 + 433 | 31.7 |
+| Qwen q8_0, b10502, fa on | 387.3 (0.1%) | 9.9 (0.2%) | 247.8 (3.8%) | 8.9 (0.2%) | 9.9 (0.7%) | 31714 = 27260 + 4245 + 208 | 31.7 |
+| Inkling UD-Q4_K_XL, fa on | 554.1 (0.2%) | 36.5 (0.2%) | 270.5 (0.2%) | 29.8 (2.0%) | 35.8 (0.5%) | 25301 = 16332 + 2291 + 6677 | 21.3 |
+| Inkling UD-Q4_K_XL, fa off | 562.3 (0.2%) | 36.4 (0.2%) | 302.2 (0.2%) | 26.0 (0.3%) | 35.2 (0.3%) | 28314 = 16332 + 2291 + 9690 | 21.3 |
+| Inkling Q6_K, fa on | 552.8 (0.2%) | 36.1 (0.1%) | 268.7 (0.6%) | 29.8 (0.2%) | 35.5 (0.2%) | 30996 = 22027 + 2291 + 6677 | 26.7 |
+| Inkling Q6_K, fa off | 561.9 (0.1%) | 36.0 (0.1%) | 299.7 (1.1%) | 25.7 (0.1%) | 34.8 (0.2%) | 34009 = 22027 + 2291 + 9690 | 26.8 |
+| Inkling Q8_0, fa on | 571.0 (0.3%) | 32.8 (0.2%) | 272.4 (2.0%) | 27.5 (0.2%) | 32.4 (0.2%) | 35019 = 26050 + 2291 + 6677 | 30.8 |
+| Inkling Q8_0, fa off | 581.3 (0.4%) | 32.8 (0.2%) | 305.9 (0.8%) | 24.1 (0.2%) | 31.8 (0.4%) | 38032 = 26050 + 2291 + 9690 | 30.8 |
+
+Ratios to the baseline (measured on macmini only):
+
+| Config | pp512 | tg128 | pp 30k | tg at 30k |
+| --- | --- | --- | --- | --- |
+| Inkling UD-Q4_K_XL, fa on | 1.32x | 3.57x | 0.89x | 3.17x |
+| Inkling Q6_K, fa on | 1.32x | 3.53x | 0.89x | 3.17x |
+| Inkling Q8_0, fa on | 1.36x | 3.21x | 0.90x | 2.93x |
+| Qwen b10502 (build change only) | 0.93x | 0.97x | 0.82x | 0.95x |
+
+The per-run numbers with experiment ids are in the appendix. All 32 matrix
+runs ended `success`; each checked after stopping its server that no
+`llama-server` or `llama-bench` process was left (`leftover.txt` = `none` in
+every run).
+
+What the numbers say:
+
+- P1 (decode) holds: Inkling decodes 3.2x to 3.6x faster than Qwen q8_0 at
+  short context and 2.9x to 3.2x at 30k. The mechanism is not the one the
+  prediction assumed. UD-Q4_K_XL (16.3 GB of weights) and Q6_K (22.0 GB) decode
+  at the same 36 tok/s, so decode is not limited by weight bandwidth on this
+  host; Q8_0 (26.1 GB) is 10% slower. I did not profile what limits it; the
+  graph has about 11,500 nodes per token (`sched_reserve` lines in
+  `server.log`).
+- P2 (prefill) is refuted: pp512 is 1.32x to 1.39x, and prefill of a 30k
+  prompt is 0.89x to 1.01x, no faster than Qwen.
+- P3 (flash attention): `-fa on` works and stays on the GPU (2 graph splits,
+  the same as `-fa off`; no fallback or error line in `server.log` or
+  `bench.stderr`). Metal reports `FLASH_ATTN_EXT` with an indexed bias as
+  unsupported (`ggml/src/ggml-metal/ggml-metal-device.m:1749`), so
+  `src/llama-graph.cpp:3219-3225` drops the indexed bias and passes a dense
+  bias mask to ordinary flash attention. Against `-fa off`, `-fa on` is 10.3%
+  to 10.9% slower at 30k prefill and 14.3% to 15.7% faster at decode after a
+  30k prompt, and saves 3 GiB of compute buffer. The prediction "no speedup"
+  is right for prefill and wrong for long-context decode.
+- P4 (build) is refuted: b10502 is 18% slower than b12774 at 30k prefill,
+  7% at pp512 and 3% at decode, all outside the floor.
+- P5 (memory) holds: the largest configuration, Inkling Q8_0 with `-fa off`,
+  takes 38.0 GiB of the 56 GiB Metal limit. Every configuration loaded.
+  Inkling's KV cache at 64k context is 2.3 GiB against Qwen's 4.2 GiB (20 of
+  Inkling's 24 layers use a 1,024-token sliding window, `config.json`
+  `local_layer_ids`).
