@@ -223,15 +223,21 @@ the sweeper would have put it. Test
 `recovery_releases_into_review_or_blocked_when_dispatched_from_it`, red
 when `lost_state` always returns `ready`. A job that ran to the end keeps
 the rule `finish` had before AB-48: `review` after exit 0, else `ready`.
+`dispatch`'s step 3 also resolves the recorded ref of a job on a task
+number it is dispatching, so a job started before a rename is found
+(test `a_job_under_a_former_key_is_found_by_the_task_scan`, red with the
+string-compare scan).
 
 ## Left to do
 
 - Stage 2 (AB-52).
-- A job started before a project rename holds its task lock and job record
-  under the old key, so a dispatch under the new key does not see it until
-  step 4's lease check (design.md, project rename, "Not rewritten"). A fix
-  needs a rename-stable task id from the server (`Task.id` is not
-  serialised, `model.rs`). Reopen if a rename happens while jobs run.
+- A job started before a project rename is found by `dispatch`'s step 3,
+  which resolves its recorded ref with `get_task`
+  (`unfinished_on_resolved_task`). If that call fails the job is not
+  counted, and only step 4's lease check can refuse. A rename-stable task
+  id from the server would remove the call (`Task.id` is not serialised,
+  `model.rs`). Reopen if a rename happens while a job's server is
+  unreachable.
 - Not changed from main and listed in the design's Deviations: `Tracker`
   resends a tool call once after a transport error, and tool calls have no
   timeout.

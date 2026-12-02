@@ -443,6 +443,48 @@ impl Dispatcher {
             .collect()
     }
 
+    /// As [`Self::unfinished_on_task`], with `task` the server's current ref,
+    /// and also jobs recorded under a former ref of the same task (a job
+    /// dispatched as AB-12 before AB was renamed). A recorded ref that
+    /// differs from `task` but has the same number is resolved with
+    /// `get_task`; one that cannot be resolved is not counted.
+    async fn unfinished_on_resolved_task(
+        &self,
+        task: &str,
+        tracker: &Tracker,
+    ) -> Vec<(String, Phase)> {
+        let number = |r: &str| r.rsplit_once('-').map(|(_, n)| n.to_string());
+        let layout = self.layout();
+        let mut out = Vec::new();
+        for id in layout.job_ids() {
+            let Ok(s) = jobfiles::read_state(&layout.ctl(&id)) else {
+                continue;
+            };
+            if s.phase == Phase::Done {
+                continue;
+            }
+            let same = if s.job.task.eq_ignore_ascii_case(task) {
+                true
+            } else if number(&s.job.task) == number(task) {
+                match tracker
+                    .call::<Value>("get_task", json!({ "task": s.job.task }))
+                    .await
+                {
+                    Ok(v) => v["task"]["ref"]
+                        .as_str()
+                        .is_some_and(|r| r.eq_ignore_ascii_case(task)),
+                    Err(_) => false,
+                }
+            } else {
+                false
+            };
+            if same {
+                out.push((id, s.phase));
+            }
+        }
+        out
+    }
+
     /// Claim `task` as `worker` and start its supervisor, which makes a
     /// worktree of the repository at `repo_dir` and runs the worker there.
     /// Returns once the job is queued, its worker started, or its start
@@ -484,7 +526,7 @@ impl Dispatcher {
             }
         };
         // 3.
-        for (id, phase) in self.unfinished_on_task(task) {
+        for (id, phase) in self.unfinished_on_resolved_task(task, &tracker).await {
             let ctl = layout.ctl(&id);
             match procs::try_lock_existing(&ctl.join(LOCK_FILE))? {
                 Some(lock) => {

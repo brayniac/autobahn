@@ -101,9 +101,8 @@ Not rewritten:
   only for a task with no handoff branch. Remote branches are not renamed.
 - The client's job records and job-branch registry, which hold the ref the
   job started under. A job started under the old key holds its task lock
-  and job record under that key, so a dispatch under the new key does not
-  find it in steps 2 and 3 of `dispatch` (Job supervisors); only step 4's
-  lease check refuses it, while the job's lease is held.
+  under that key, so step 2 of `dispatch` (Job supervisors) does not see
+  it; step 3 resolves the job's recorded ref with `get_task` and finds it.
 - External configuration and scripts: `--metrics-exclude-project` values
   (matched through the alias, but not changed), shell scripts, notes.
 - `/metrics` series, which are labelled with the current key. Series under the
@@ -1346,7 +1345,10 @@ What `dispatch` does, in order:
    none, which is a `dispatch` between this step and step 5. Nothing has
    been created yet, so a refusal leaves nothing behind.
 3. With the task lock held, scan the control directories for jobs on the
-   same task that are not `done`. For each whose `supervisor.lock` is free,
+   same task that are not `done`. A job recorded under a different ref with
+   the same number (a job started before a project rename) is resolved
+   with `get_task` and counts when the server returns the current ref; one
+   that cannot be resolved does not count. For each whose `supervisor.lock` is free,
    start its recovery (subsection 2), passing the task lock to the recovery
    process, and refuse with "job <id> on <task> is being recovered;
    dispatch again when it is done". For each whose lock is held, refuse

@@ -1608,6 +1608,31 @@ async fn an_intermediate_that_exits_early_does_not_release_a_live_job() {
     assert_eq!(task(&s, "WEB-1").await["task"]["state"], "review");
 }
 
+/// A dead job dispatched as WEB-1 is found by a dispatch of SITE-1 after WEB
+/// is renamed to SITE, with no lease left for step 4 to refuse on: step 3
+/// resolves the job's recorded ref and starts its recovery.
+#[tokio::test]
+async fn a_job_under_a_former_key_is_found_by_the_task_scan() {
+    let s = setup().await;
+    let d = D::new(gated(&s)).build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    kill_supervisor(&s, &job.id).await;
+    s.svc.rename_project("WEB", "SITE", true).await.unwrap();
+    expire_leases(&s).await;
+    s.svc.sweep_expired_leases().await.unwrap();
+    let d2 = D::new(gated(&s)).build(&s);
+    let err = d2
+        .dispatch("SITE-1", "pi-local", &s.repo)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains(&format!("job {} on SITE-1 is being recovered", job.id)),
+        "{err:#}"
+    );
+    let j = wait_done(&d2, &job.id, 60).await;
+    assert_eq!(j.end.as_deref(), Some("supervisor_lost"), "{j:?}");
+}
+
 /// Row 51: a live supervisor whose lease was swept records the pushed
 /// commit with write_handoff.
 #[tokio::test]
