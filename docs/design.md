@@ -786,9 +786,16 @@ limits and lists what it dropped in the attempt's `content_notes`; a
 dropped prompt takes the trajectory and diff with it, since an export
 cannot use them without it.
 
-The content is stored only while the customer is opted in
-(`training-opt-in`, CLI only, so no agent can change it). For other
-customers the attempt is stored without it, which still allows comparing
+The content is stored only while the project is opted in. A project's
+setting is its own (`project-training PROJECT in|out|inherit`) or, when it
+has none, its customer's (`training-opt-in`, the default for the customer's
+projects). Both are CLI only, so no agent can change them. A project's
+setting overrides the customer's in either direction. It is
+`projects.training` (NULL inherits, 1 in, 0 out), keyed by project id, so a
+key rename (including via a former key) does not affect it; each change
+records `training_changed` with `{from, to}`. `get_project` and
+`list_projects` report the effective `training` and its `training_source`
+(`project` or `customer`). For other projects the attempt is stored without it, which still allows comparing
 outcomes across models. Opting out stops new content being stored and
 excludes the customer from exports. Content already stored stays in the
 database; there is no delete command.
@@ -907,7 +914,7 @@ rules.
 
 ### Exporting
 
-`training-export DIR` writes JSON Lines from opted-in customers, labelled
+`training-export DIR` writes JSON Lines from opted-in projects (the effective setting above), labelled
 by each attempt's newest review:
 
 | File | Record |

@@ -17,7 +17,7 @@ use super::{Service, new_id};
 use crate::error::{Error, Result};
 use crate::model::{
     Actor, AgentInfo, Attempt, AttemptOutcome, ClaimCheck, CodeRef, Customer, NewAttempt,
-    NewReview, Review, TextSource, Verdict, ts,
+    NewReview, Project, Review, TextSource, Verdict, ts,
 };
 
 /// Largest prompt kept, in bytes.
@@ -356,11 +356,13 @@ impl Service {
                 sources.push(s);
             }
         }
-        let opted_in: bool =
-            sqlx::query_scalar("SELECT training_opt_in != 0 FROM customers WHERE id = ?")
-                .bind(&task.customer_id)
-                .fetch_one(&mut *tx)
-                .await?;
+        let opted_in: bool = sqlx::query_scalar(
+            "SELECT COALESCE(p.training, c.training_opt_in) != 0 \
+             FROM projects p JOIN customers c ON c.id = p.customer_id WHERE p.id = ?",
+        )
+        .bind(&task.project_id)
+        .fetch_one(&mut *tx)
+        .await?;
         let keep = |v: Option<String>| if opted_in { v } else { None };
         let id = new_id();
         sqlx::query(
@@ -683,8 +685,53 @@ impl Service {
         Ok(c)
     }
 
-    /// Every attempt with stored content from a customer opted in to
-    /// training now, oldest first.
+    /// Set a project's training setting: `Some(true)` opts it in and
+    /// `Some(false)` out whatever its customer's setting is, `None` makes it
+    /// follow the customer. `project` is a key or a former key. CLI only, like
+    /// `set_training_opt_in`. Records `training_changed`. Returns the project
+    /// with its effective setting.
+    pub async fn set_project_training(
+        &self,
+        project: &str,
+        setting: Option<bool>,
+    ) -> Result<Project> {
+        let key = project.to_ascii_uppercase();
+        let mut tx = self.write_tx().await?;
+        let mut qb = QueryBuilder::<Sqlite>::new(
+            "SELECT p.id, p.customer_id, p.training FROM projects p WHERE ",
+        );
+        super::projects::push_key_match(&mut qb, &key);
+        let (id, customer_id, before): (String, String, Option<bool>) = qb
+            .build_query_as()
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| Error::NotFound(format!("project {key:?}")))?;
+        sqlx::query("UPDATE projects SET training = ? WHERE id = ?")
+            .bind(setting)
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+        self.record(
+            &mut tx,
+            None,
+            super::EventScope {
+                customer_id: &customer_id,
+                project_id: Some(&id),
+                ..Default::default()
+            },
+            "training_changed",
+            json!({ "from": before, "to": setting }),
+        )
+        .await?;
+        let mut qb = QueryBuilder::<Sqlite>::new(super::projects::PROJECT_SELECT);
+        qb.push(" AND p.id = ").push_bind(&id);
+        let p = qb.build_query_as().fetch_one(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(p)
+    }
+
+    /// Every attempt with stored content from a project opted in to
+    /// training now (its own setting, else its customer's), oldest first.
     pub async fn training_attempts(&self) -> Result<Vec<TrainingAttempt>> {
         #[allow(clippy::type_complexity)]
         let rows: Vec<(
@@ -710,7 +757,7 @@ impl Service {
              a.base_commit, a.prompt_template, a.prompt_template_version \
              FROM attempts a JOIN tasks t ON t.id = a.task_id JOIN projects p ON p.id = t.project_id \
              JOIN customers c ON c.id = p.customer_id LEFT JOIN handoffs h ON h.id = a.handoff_id \
-             WHERE c.training_opt_in != 0 AND a.prompt IS NOT NULL \
+             WHERE COALESCE(p.training, c.training_opt_in) != 0 AND a.prompt IS NOT NULL \
              ORDER BY a.created_at ASC, a.id ASC",
         )
         .fetch_all(&self.pool)

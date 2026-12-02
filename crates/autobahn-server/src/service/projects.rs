@@ -9,9 +9,11 @@ use super::{EventScope, Service, TaskFilter, new_id, push_visible, unique_to_con
 use crate::error::{Error, Result};
 use crate::model::{Actor, Customer, Project, ProjectBrief, ProjectRename, ProjectStatus};
 
-const PROJECT_SELECT: &str = "SELECT p.id, c.slug AS customer, p.key, p.name, p.summary, p.repo, p.status, \
+pub(super) const PROJECT_SELECT: &str = "SELECT p.id, c.slug AS customer, p.key, p.name, p.summary, p.repo, p.status, \
     (SELECT COUNT(*) FROM tasks t WHERE t.project_id = p.id AND t.state NOT IN ('done', 'canceled')) AS open_tasks, \
-    p.created_at, p.updated_at \
+    p.created_at, p.updated_at, \
+    COALESCE(p.training, c.training_opt_in) != 0 AS training, \
+    CASE WHEN p.training IS NULL THEN 'customer' ELSE 'project' END AS training_source \
     FROM projects p JOIN customers c ON c.id = p.customer_id WHERE 1=1";
 
 /// Push a condition matching the project whose current key, or one of whose

@@ -1421,3 +1421,106 @@ async fn prompt_template_fields_are_validated() {
 
 #[path = "../../../test-support/hygiene.rs"]
 mod hygiene;
+
+/// Record, review and export one attempt on `t`; returns whether its content
+/// was stored and how many attempts the export holds.
+async fn stored_and_exported(w: &World, t: &str, tag: &str) -> (bool, usize) {
+    let id = attempt(w, t, tag, "a", "## Done\n- f").await;
+    w.svc
+        .review_attempt(&w.reviewer, t, &id, &accept())
+        .await
+        .unwrap();
+    let list = w.svc.list_attempts(&w.reviewer, t).await.unwrap();
+    let stored = list.iter().find(|a| a.id == id).unwrap().content_stored;
+    let (_dir, c) = export(w, &[]).await;
+    (stored, c.attempts)
+}
+
+#[tokio::test]
+async fn project_in_overrides_customer_out() {
+    let w = world().await;
+    let t = task(&w, "One").await;
+    let p = w.svc.set_project_training("WEB", Some(true)).await.unwrap();
+    assert!(p.training);
+    assert_eq!(p.training_source, "project");
+    assert_eq!(stored_and_exported(&w, &t, "p1").await, (true, 1));
+}
+
+#[tokio::test]
+async fn project_out_overrides_customer_in() {
+    let w = world().await;
+    let t = task(&w, "One").await;
+    w.svc.set_training_opt_in("acme", true).await.unwrap();
+    let p = w
+        .svc
+        .set_project_training("WEB", Some(false))
+        .await
+        .unwrap();
+    assert!(!p.training);
+    assert_eq!(p.training_source, "project");
+    assert_eq!(stored_and_exported(&w, &t, "p1").await, (false, 0));
+}
+
+#[tokio::test]
+async fn project_inherit_follows_the_customer() {
+    let w = world().await;
+    let t = task(&w, "One").await;
+    let p = w.svc.get_project(&w.alice, "WEB").await.unwrap();
+    assert!(!p.training);
+    assert_eq!(p.training_source, "customer");
+    w.svc
+        .set_project_training("WEB", Some(false))
+        .await
+        .unwrap();
+    w.svc.set_training_opt_in("acme", true).await.unwrap();
+    let p = w.svc.set_project_training("WEB", None).await.unwrap();
+    assert!(p.training);
+    assert_eq!(p.training_source, "customer");
+    assert_eq!(stored_and_exported(&w, &t, "p1").await, (true, 1));
+    w.svc.set_training_opt_in("acme", false).await.unwrap();
+    let p = w.svc.get_project(&w.alice, "WEB").await.unwrap();
+    assert!(!p.training);
+}
+
+#[tokio::test]
+async fn project_setting_is_per_project_and_survives_a_rename() {
+    let w = world().await;
+    w.svc
+        .create_project(&w.alice, "acme", "API", "Api", "", None)
+        .await
+        .unwrap();
+    w.svc.set_project_training("WEB", Some(true)).await.unwrap();
+    w.svc.rename_project("WEB", "SITE", false).await.unwrap();
+    // The former key resolves, and the setting stayed with the project.
+    let p = w.svc.set_project_training("web", Some(true)).await.unwrap();
+    assert_eq!(p.key, "SITE");
+    assert!(p.training);
+    let api = w.svc.get_project(&w.alice, "API").await.unwrap();
+    assert!(!api.training);
+    assert_eq!(api.training_source, "customer");
+    assert!(matches!(
+        w.svc.set_project_training("NOPE", None).await,
+        Err(Error::NotFound(_))
+    ));
+}
+
+#[tokio::test]
+async fn changing_a_project_setting_records_an_event() {
+    let w = world().await;
+    w.svc.set_project_training("WEB", Some(true)).await.unwrap();
+    w.svc.set_project_training("WEB", None).await.unwrap();
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT e.kind, e.data FROM events e JOIN projects p ON p.id = e.project_id \
+         WHERE p.key = 'WEB' AND e.kind = 'training_changed' ORDER BY e.id",
+    )
+    .fetch_all(w.svc.pool())
+    .await
+    .unwrap();
+    let data: Vec<Value> = rows
+        .iter()
+        .map(|r| serde_json::from_str(&r.1).unwrap())
+        .collect();
+    assert_eq!(data.len(), 2);
+    assert_eq!(data[0], serde_json::json!({ "from": null, "to": true }));
+    assert_eq!(data[1], serde_json::json!({ "from": true, "to": null }));
+}

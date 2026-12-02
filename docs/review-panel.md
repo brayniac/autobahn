@@ -549,9 +549,9 @@ sample count before data decides) is task 13; its reward is not designed here.
 
 ## Privacy
 
-The project's effective training setting decides what is stored; until the
-per-project setting exists (AB-49) it is the customer's (`training_opt_in`,
-`training.rs:360`).
+The project's effective training setting decides what is stored: its own
+`projects.training` when set, else the customer's `training_opt_in` (AB-49;
+`record_attempt` in `training.rs`).
 
 Stored for every customer, none carrying code: finding `summary`, claim text,
 `supported`, severity, class, file and line range, stance and proposed severity,

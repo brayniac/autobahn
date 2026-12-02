@@ -70,6 +70,11 @@ pub struct Project {
     #[serde(serialize_with = "ts::ser")]
     #[schemars(with = "String")]
     pub updated_at: i64,
+    /// Whether worker attempt content is stored and exported for this
+    /// project: the project's own setting if it has one, else its customer's.
+    pub training: bool,
+    /// Where `training` comes from: `project` or `customer`.
+    pub training_source: String,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema, sqlx::FromRow)]

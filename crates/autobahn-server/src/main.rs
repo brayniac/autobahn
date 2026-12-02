@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 
 use autobahn_server::api;
 use autobahn_server::service::Service;
@@ -22,6 +22,13 @@ struct Cli {
     db: PathBuf,
     #[command(subcommand)]
     cmd: Cmd,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum TrainingMode {
+    In,
+    Out,
+    Inherit,
 }
 
 #[derive(Subcommand)]
@@ -97,6 +104,14 @@ enum Cmd {
         customer: String,
         #[arg(long)]
         off: bool,
+    },
+    /// Set a project's training setting: in, out, or inherit (follow its
+    /// customer). A project's own setting overrides the customer's in either
+    /// direction. PROJECT may be a former key. Prints the effective value.
+    ProjectTraining {
+        project: String,
+        #[arg(value_enum)]
+        mode: TrainingMode,
     },
     /// Write reviewed attempts from opted-in customers as fine-tuning data
     /// (JSON Lines) to a directory.
@@ -230,6 +245,16 @@ async fn main() -> anyhow::Result<()> {
             svc.set_training_opt_in(&customer, !off).await?;
             let state = if off { "opted out of" } else { "opted in to" };
             println!("{customer} is {state} training");
+        }
+        Cmd::ProjectTraining { project, mode } => {
+            let setting = match mode {
+                TrainingMode::In => Some(true),
+                TrainingMode::Out => Some(false),
+                TrainingMode::Inherit => None,
+            };
+            let p = svc.set_project_training(&project, setting).await?;
+            let state = if p.training { "in" } else { "out" };
+            println!("{} training: {state} (from {})", p.key, p.training_source);
         }
         Cmd::TrainingExport {
             dir,
