@@ -101,7 +101,7 @@ warns when one does in the directory it runs from.
 Codex keeps its configuration in `CODEX_HOME` (default `~/.codex`). Run the
 script once per `CODEX_HOME`. A `codex -p <name>` profile layers
 `$CODEX_HOME/<name>.config.toml` over that directory's `config.toml`, so it
-gets the MCP servers registered there unless its own file changes them.
+gets the MCP servers registered there unless its own file changes them. To check a profile, run `codex mcp list` with `CODEX_HOME` set or unset as that profile starts; it lists the servers in that directory's `config.toml`.
 
 ### pi
 
