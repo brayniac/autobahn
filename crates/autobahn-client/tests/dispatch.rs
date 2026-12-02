@@ -359,6 +359,59 @@ async fn second_dispatch_continues_from_the_handoff_branch() {
     );
 }
 
+/// After the project key changes (WEB to SITE), a dispatch of the task by
+/// either ref continues on the handoff's branch task/web-1 from the handoff
+/// commit, and task/site-1 is never created.
+#[tokio::test]
+async fn dispatch_after_a_project_rename_continues_the_old_branch() {
+    let s = setup().await;
+    let good = script(&s, "good.sh", GOOD);
+    let d = dispatcher(&s, vec![("pi-local", worker(&good))]);
+    let first = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let first = d.wait(&first.id, Duration::from_secs(30)).await.unwrap();
+    let mut prev = first.code.unwrap().commit;
+
+    s.svc.rename_project("WEB", "SITE", false).await.unwrap();
+
+    for (n, reference) in ["SITE-1", "web-1"].into_iter().enumerate() {
+        s.svc
+            .update_task(
+                &s.admin,
+                "SITE-1",
+                autobahn_server::service::TaskPatch {
+                    state: Some(TaskState::Ready),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let more = script(
+            &s,
+            &format!("more{n}.sh"),
+            "echo more >> feature.txt\nprintf 'more' > \"$AUTOBAHN_HANDOFF_PATH\"",
+        );
+        let d2 = dispatcher(&s, vec![("pi-local", worker(&more))]);
+        let job = d2.dispatch(reference, "pi-local", &s.repo).await.unwrap();
+        assert_eq!(job.task, "SITE-1", "{reference}");
+        assert_eq!(job.branch, "task/web-1", "{reference}");
+        assert_eq!(job.base_commit, prev, "{reference}");
+        let job = d2.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+        let code = job.code.unwrap();
+        assert_eq!(code.branch.as_deref(), Some("task/web-1"));
+        git(&s.repo, &["fetch", "--quiet", "origin"]);
+        git(
+            &s.repo,
+            &["merge-base", "--is-ancestor", &prev, &code.commit],
+        );
+        prev = code.commit;
+    }
+    assert_eq!(
+        git(&s.remote, &["branch", "--list", "task/*"]),
+        "task/web-1"
+    );
+}
+
 #[tokio::test]
 async fn billing_keys_are_dropped_even_if_a_config_lists_them() {
     // check() refuses this config; worker_env must still not leak the key

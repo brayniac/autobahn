@@ -315,19 +315,22 @@ impl Dispatcher {
             machine: self.machine.clone(),
         };
 
+        let current: Value = tracker.call("get_task", json!({ "task": task })).await?;
+        // The server's ref for the task. It differs from `task` when `task`
+        // uses a former project key (after `project-rename`) or other case;
+        // the job, the prompt and a new branch's name use the current one.
+        let typed = task;
+        let task = current["task"]["ref"].as_str().unwrap_or(typed).to_string();
+        let task = task.as_str();
         // One job per task. The server lets an actor renew its own lease,
         // so two dispatches of a task to workers sharing an actor would
         // both "claim" it; refuse here instead.
-        if self
-            .jobs
-            .lock()
-            .await
-            .values()
-            .any(|e| e.job.task.eq_ignore_ascii_case(task) && e.job.state == JobState::Running)
-        {
+        if self.jobs.lock().await.values().any(|e| {
+            e.job.state == JobState::Running
+                && (e.job.task.eq_ignore_ascii_case(task) || e.job.task.eq_ignore_ascii_case(typed))
+        }) {
             bail!("{task} already has a running job in this session");
         }
-        let current: Value = tracker.call("get_task", json!({ "task": task })).await?;
         if let Some(holder) = current["task"]["lease_holder"].as_str() {
             bail!("{task} is leased by {holder}; it can be dispatched once released");
         }
@@ -473,7 +476,10 @@ impl Dispatcher {
         log: &Path,
     ) -> Result<Spawned> {
         // Start from the latest handoff's commit when it is in this
-        // repository, else from HEAD.
+        // repository, else from HEAD. The handoff's branch, when it names
+        // one, is kept even if the task's ref has changed since (a project
+        // rename turns AB-12 into AUTOBAHN-12, and the work stays on
+        // task/ab-12); only a task without one gets task/<current ref>.
         let code = claim.latest_handoff.as_ref().and_then(|h| h.code.clone());
         let mut warnings = Vec::new();
         let mut base = "HEAD".to_string();
