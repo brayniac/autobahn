@@ -324,8 +324,7 @@ All run in the client with the panel's actor and token.
   reference dispatch starts from the default branch (`dispatch.rs:497-511`) and
   the push to `task/<id>` is refused. The handoff goes to every project, like any handoff
   today; the training opt-in rule governs only the panel's own stored evidence and
-  exports. Release the lease to state `ready` (`claim_task` moves only `backlog`
-  and `ready` tasks to `in_progress`, `tasks.rs:332`), then redispatch; the
+  exports. Release the lease to state `ready`, then redispatch; the
   dispatch prompt includes the latest handoff (`dispatch.rs:560`). The redispatch
   releases the lease first and `dispatch` proceeds as today: it builds its tracker
   from the worker's token and claims as the worker (`dispatch.rs:308-309`,
@@ -354,7 +353,8 @@ All run in the client with the panel's actor and token.
 - Escalation goes to the attention list, AB-44 (done), ordered before or alongside
   task 4. If it is absent when task 4 ships, the panel releases the task to
   `blocked` with a note naming the panels; no other channel is added.
-- `needs_human`: the task stays in `review` and the lease is released with a note.
+- `needs_human`: the lease is released with `state=review` and a note, so the
+  task is back in `review`.
 - A human closes the task mid-panel: the runner checks the task state at each
   heartbeat and round boundary, stops its jobs and sets the panel to `superseded`,
   with no action. Its reviews stay and are scored against the human decision.
@@ -404,7 +404,8 @@ again.
 
 ### Task ownership and lease
 
-`claim_task` works on a task in `review` and leaves the state (`tasks.rs:332`). The
+`claim_task` moves a task in `review` to `in_progress`, and lease expiry returns
+it to `review` (AB-50). The
 panel claims the lease as a dedicated panel actor (token in the client's `[panel]`
 config) for 60 minutes and renews it on a 10-minute timer for the whole panel, as
 dispatch does (`dispatch.rs:70-71`, `751-753`), since a round with the tiebreaker
@@ -412,7 +413,7 @@ can outlast a lease. While it is held, `complete_task` from another actor is
 refused (`tasks.rs:500`), and so is `release_task` without `force=true`
 (`tasks.rs:439`). `dispatch` refuses a leased task (`dispatch.rs:331-333`), so the
 panel releases before redispatching. If the client stops, the lease expires, the
-task stays in `review` and the next runner resumes the panel.
+sweeper returns the task to `review` and the next runner resumes the panel.
 
 ### Reviewer jobs
 

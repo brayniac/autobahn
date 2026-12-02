@@ -417,7 +417,10 @@ impl Service {
     /// - `open_questions`: the newest handoff of an open task has a
     ///   non-empty "Open questions" section.
     /// - `lease_expired`: an in_progress task whose lease ran out, either
-    ///   not yet swept or swept back to ready with no claim since.
+    ///   not yet swept or swept to ready (the event's `to`, or no `to` in an
+    ///   event recorded before it existed) and still ready with no claim
+    ///   since. A review claim swept back to review is listed under
+    ///   `review`.
     /// - `blocked`: tasks in state `blocked`. The server has no separate
     ///   "blocked on a decision" state or tag, so every blocked task is listed.
     pub async fn attention(
@@ -514,6 +517,7 @@ impl Service {
         );
         let cond = "t.state = 'ready' AND e.kind = 'lease_expired' \
              AND json_extract(e.data, '$.state') = 'in_progress' \
+             AND COALESCE(json_extract(e.data, '$.to'), 'ready') = 'ready' \
              AND e.id = (SELECT MAX(x.id) FROM events x WHERE x.task_id = t.id AND x.kind = 'lease_expired') \
              AND NOT EXISTS (SELECT 1 FROM events c WHERE c.task_id = t.id \
                  AND c.kind = 'task_claimed' AND c.id > e.id)";

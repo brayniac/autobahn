@@ -4,7 +4,7 @@ opened: 2026-12-02
 updated: 2026-12-02
 task: AB-66
 branch: task/ab-66
-prs: []
+prs: [11]
 ---
 # Rename a project's key, with former keys kept as aliases
 
@@ -88,5 +88,5 @@ fails four of the five rename tests in `tests/service.rs`,
 - Rename the live `AB` project. An operational step after this is deployed;
   out of scope for AB-66.
 - Migration numbers after this one, in the merge order set for these tasks:
-  AB-50 (`0007_in_progress_from.sql` on `task/ab-50`) takes 0009 and AB-49
+  AB-50 (`0009_in_progress_from.sql`) takes 0009 and AB-49
   takes 0010.
