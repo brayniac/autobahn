@@ -4,7 +4,7 @@ opened: 2026-12-02
 updated: 2026-12-02
 task: AB-10
 branch: task/AB-68
-prs: []
+prs: [9]
 ---
 # One task end to end through Codex
 
