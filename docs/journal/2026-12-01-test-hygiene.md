@@ -4,7 +4,7 @@ opened: 2026-12-01
 updated: 2026-12-02
 task: AB-45
 branch: task/ab-45
-prs: []
+prs: [6]
 ---
 # Test hygiene: fail on leftovers, audit process-global state
 
