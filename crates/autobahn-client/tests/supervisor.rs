@@ -1003,7 +1003,9 @@ async fn recovery_kills_the_dead_owners_git_in_flight() {
     b.hooks.sleep_command = Some(vec![
         "/bin/sh".into(),
         "-c".into(),
-        format!("exec {}", sleeper_sh()),
+        // `exec VAR=value cmd` makes sh look for a program named
+        // `VAR=value`; the assignment goes before `exec`.
+        sleeper_sh().replacen("AUTOBAHN_TEST_SLEEP=1 ", "AUTOBAHN_TEST_SLEEP=1 exec ", 1),
     ]);
     let d = b.build(&s);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await;
@@ -1403,7 +1405,7 @@ fn the_worker_group_kill_takes_only_the_jobs_processes() {
     // A group with no matching member is left alone.
     let other = std::process::Command::new("/bin/sh")
         .arg("-c")
-        .arg(format!("exec {sl}"))
+        .arg(sl.replacen("AUTOBAHN_TEST_SLEEP=1 ", "AUTOBAHN_TEST_SLEEP=1 exec ", 1))
         .env_remove("AUTOBAHN_WORKER")
         .process_group(0)
         .spawn()
@@ -1411,7 +1413,10 @@ fn the_worker_group_kill_takes_only_the_jobs_processes() {
     std::thread::sleep(Duration::from_millis(300));
     let r = kill_worker_group(other.id() as i32, &start, id, || {});
     assert!(!r.matched);
-    assert!(alive(other.id() as i32));
+    assert!(
+        !gone(other.id() as i32),
+        "the unmatched group's process is gone"
+    );
     let mut other = other;
     let _ = other.kill();
     let _ = other.wait();
@@ -1682,9 +1687,12 @@ async fn the_finder_does_not_wait_for_recovery() {
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
     kill_supervisor(&s, &job.id).await;
     let wp = worker_pid(&s, &job.id);
-    let t = std::time::Instant::now();
-    let j = d2.job(&job.id).await.unwrap();
-    assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    // With a timeout, so a finder that waited for the paused recovery fails
+    // here instead of waiting for the pause path forever.
+    let j = tokio::time::timeout(Duration::from_secs(1), d2.job(&job.id))
+        .await
+        .expect("job_status waited for the recovery")
+        .unwrap();
     assert_eq!(j.phase.as_deref(), Some("recovering"));
     assert!(alive(wp));
     tokio::time::sleep(Duration::from_secs(3)).await;
@@ -1750,8 +1758,18 @@ async fn sigterm_while_queued_releases_into_the_prior_state() {
     assert!(state(&s, &b.id)["side_branch"].is_null());
     // Steps 4 and 5 run only in the worker stage. A queued job has no push
     // target yet, so a step 4 run here pushes nothing and records no
-    // `side_branch`; a step 5 run uploads an attempt.
+    // `side_branch`; a step 5 run builds an attempt, writes it to the
+    // control directory and uploads it (the server refuses it: a queued job
+    // has no base commit).
     assert!(attempts(&s, "WEB-2").await.is_empty());
+    for f in ["attempt.pending.json", "attempt.rejected.json"] {
+        assert!(!ctl(&s, &b.id).join(f).exists(), "{f}");
+    }
+    assert!(
+        !j.warnings.iter().any(|w| w.contains("attempt")),
+        "{:?}",
+        j.warnings
+    );
     std::fs::write(job_dir(&s, &a.id).join("go"), "").unwrap();
     wait_done(&d, &a.id, 60).await;
 }
