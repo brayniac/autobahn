@@ -4,7 +4,7 @@ opened: 2026-12-01
 updated: 2026-12-02
 task: AB-44
 branch: task/ab-44
-prs: []
+prs: [10]
 ---
 # Attention and catch-up queries across projects
 
