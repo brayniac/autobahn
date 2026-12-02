@@ -372,12 +372,18 @@ async fn billing_keys_are_dropped_even_if_a_config_lists_them() {
     assert!(!we.iter().any(|(k, _)| k == "ANTHROPIC_API_KEY"));
 }
 
+/// Whether `pid` is a running process. A zombie counts as gone: on Linux the
+/// test binary is a child subreaper (test-support/hygiene.rs), so a killed
+/// grandchild becomes this process's child and stays unreaped, and `kill -0`
+/// still succeeds on it.
 fn alive(pid: &str) -> bool {
-    Command::new("kill")
-        .args(["-0", pid])
-        .status()
-        .unwrap()
-        .success()
+    let out = Command::new("ps")
+        .args(["-o", "stat=", "-p", pid])
+        .output()
+        .unwrap();
+    let stat = String::from_utf8_lossy(&out.stdout);
+    let stat = stat.trim();
+    !stat.is_empty() && !stat.starts_with('Z')
 }
 
 #[tokio::test]
@@ -403,7 +409,8 @@ async fn cancel_kills_the_workers_children() {
         .to_string();
     assert!(alive(&pid));
     d.cancel(&job.id).await.unwrap();
-    // Reaped by init after SIGKILL; give it a moment.
+    // SIGKILLed; it may take a moment to die. On Linux it then stays a
+    // zombie of this process, which `alive` counts as gone.
     for _ in 0..50 {
         if !alive(&pid) {
             break;
@@ -430,7 +437,8 @@ async fn a_normal_exit_kills_the_workers_background_children() {
         .unwrap()
         .trim()
         .to_string();
-    // SIGKILLed and reaped by init; give it a moment.
+    // SIGKILLed; it may take a moment to die. On Linux it then stays a
+    // zombie of this process, which `alive` counts as gone.
     for _ in 0..50 {
         if !alive(&pid) {
             break;

@@ -37,18 +37,29 @@ globals in both crates are listed with whether parallel tests can interfere.
   child that does not name the sandbox is re-parented to the test process and
   found. macOS has no subreaper: there a detached child that does not name the
   sandbox in its arguments is re-parented to launchd and is not detected. The
-  Linux `detached` probe is `cfg(target_os = "linux")`; the worker could only
-  type-check the module for `x86_64-unknown-linux-gnu`, not run it, so CI is
-  its first run.
+  Linux `detached` probe is `cfg(target_os = "linux")`. Before CI, the module
+  was only type-checked for Linux (`rustc --edition 2024 --target
+  aarch64-unknown-linux-gnu --crate-type lib --emit=metadata
+  test-support/hygiene.rs -D warnings`, exit 0).
+- The subreaper keeps a killed grandchild as an unreaped zombie of the test
+  process, and `kill -0` succeeds on a zombie. The `alive` helper in
+  `crates/autobahn-client/tests/dispatch.rs` therefore reads `ps -o stat=`
+  and counts a zombie as gone; with `kill -0`,
+  `cancel_kills_the_workers_children` and
+  `a_normal_exit_kills_the_workers_background_children` would fail on Linux.
+  Checked on macOS with an unwaited child: `kill -0` succeeded and `alive`
+  returned false.
 - `crates/autobahn-client/tests/leftovers.rs` runs a test binary again for each
-  kind of leak (tmpdir, HOME, XDG_STATE_HOME, worktree, child; detached on
-  Linux) and asserts the run fails with the matching message. This is the
+  kind of leak (tmpdir, HOME, XDG_STATE_HOME, worktree, an unwaited direct
+  child, a double-forked process that names the sandbox; a `nohup`'d process
+  that does not, on Linux) and asserts the run fails with the matching message. This is the
   mutation check, kept as a test. The worktree probe uses a scratch repository
   named by `HYGIENE_REPO`, so no test touches the developer's repository.
   `a_sibling_sandbox_is_not_a_leak` checks the process selection against a
   sibling sandbox with a longer name.
-- Test `git` helpers use `hygiene::git_command`, which calls `Command::env_remove` for every
-  git-affecting variable.
+- Test `git` helpers use `hygiene::git_command`. The variables are already
+  removed process-wide before `main`, so its `env_remove` calls find nothing
+  to remove in these binaries.
 
 ## Globals
 
@@ -61,6 +72,7 @@ globals in both crates are listed with whether parallel tests can interfere.
 | `git.rs` `run`: `std::env::vars_os()` for billing variables | Env read | Same. | Kept. |
 | `git.rs`/`config.rs` git subprocesses inherit `GIT_CONFIG_*` | Inherited env | Yes across machines, not between tests: `core.hooksPath` from the dispatcher overrode the repository's hooks in 15 tests. | Cleared once before `main` by `hygiene.rs`; production code is unchanged (it must honour the user's git env). |
 | `main.rs` (client): `HOME`, `current_dir`, `vars`, `WORKER_ENV` | Env read | Binary entry point; tests run the binary with an explicit env. | Kept. |
+| server `main.rs` `Cli` (clap `env =`): `AUTOBAHN_DB`, `AUTOBAHN_LISTEN`, `AUTOBAHN_ALLOWED_HOSTS` | Env read in `Cli::try_parse_from` (unit test) | Only if set in the developer's environment. | `hygiene.rs` clears `AUTOBAHN_*`. |
 | server `main.rs`: `AUTOBAHN_METRICS_EXCLUDE_PROJECTS` | Env read | Unit tests call `env_exclude` with a value, not the environment. | Kept. |
 | server `tests/sim/main.rs`: `SIM_SEEDS`, `SIM_SEED` | Env read | Read-only; set by the person or CI. | Kept. |
 | `tracing_subscriber ... .init()` in both `main.rs` | Global subscriber | Only in the binaries; tests do not call `main`. | Kept. |
@@ -89,7 +101,7 @@ Searched for: `static`, `OnceLock`, `LazyLock`, `lazy_static`, `thread_local`,
 - Simulator seeds: CI sets `SIM_SEEDS=50` (`.rack-ci.toml`); the default stays
   200. On a 16-core Mac, `cargo test -p autobahn-server --test sim default_seeds`
   finished in 6.1 s at 50 seeds, 13.2 s at 100 and 15.1 s at 200 (one run each).
-  The reported 110 s on rack-ci at 200 seeds is the only rack-ci number; I did not run on rack-ci
+  The 110 s on rack-ci at 200 seeds is from the AB-45 task body and is the only rack-ci number; I did not run on rack-ci
   (the systemslab MCP failed to connect), so the expected 25 to 30 s at 50 seeds is
   inferred, not measured.
 
@@ -116,7 +128,13 @@ fixed them and the review of that attempt reproduced each fix on macOS.
   global one; an unsupported explanation of the simulator timings). Fixed.
 
 The review of the second attempt found that a failed `ps` made the process
-check pass with nothing checked; the check now reports it.
+check pass with nothing checked; the check now reports it. The pre-merge
+review found that the subreaper would make two dispatch tests fail on Linux
+(the zombie entry above), that the `child` probe passed even with the
+command-line match disabled because it also spawned a direct child (split
+into `child` and `named`; with the match disabled, `named` fails on macOS),
+that the sandbox directory was removed and re-created rather than created
+exclusively (now `create_dir`), and several doc errors in `hygiene.rs`.
 
 ## Ruled out
 

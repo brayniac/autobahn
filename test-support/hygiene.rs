@@ -36,23 +36,35 @@
 //!   the real repository instead of a temp one);
 //! - a process is still alive that is a descendant of this process, or whose
 //!   command line names the sandbox directory (a path bounded by a non-name
-//!   character, so a sibling sandbox with a longer name does not match), and
-//!   is not a zombie;
+//!   character, so a sibling sandbox with a longer name does not match), or
+//!   that descends from such a process, and is not a zombie;
 //! - `ps` cannot be run, so the process check could not be made.
 //!
-//! Limitation: a process that detaches from this one (double fork, `nohup`,
-//! `setsid`) and does not name the sandbox in its arguments is found on Linux
-//! only, through the subreaper. macOS has no subreaper, so there such a
-//! process is re-parented to launchd and is not detected.
+//! Then, whether or not anything was found, worktrees registered inside the
+//! sandbox are removed (`git worktree remove --force <path>`; the check never
+//! prunes other entries of the repository), the processes are killed and the
+//! sandbox is deleted, so a failing run does not leave the leak behind.
 //!
-//! The report is followed by cleanup: worktrees registered inside the sandbox
-//! are removed (`git worktree remove --force <path>`; the check never prunes
-//! other entries of the repository), the processes are killed and the sandbox
-//! is deleted, so a failing run does not leave the leak behind.
+//! Limitations:
 //!
-//! `scrub_git_env` is for a `Command` the test builds itself; the process-wide
-//! scrub above already covers it, and the call keeps a helper correct if it is
-//! copied into a test that does not include this module.
+//! - A process that detaches from this one (double fork, `nohup`, `setsid`)
+//!   and does not name the sandbox in its arguments is found on Linux only,
+//!   through the subreaper. macOS has no subreaper, so there such a process
+//!   is re-parented to launchd and is not detected.
+//! - On Linux, because of the subreaper, a descendant whose parent exits
+//!   becomes a child of the test process, and when it exits it stays a zombie
+//!   until the test process exits. `kill -0` succeeds on a zombie; a test that
+//!   checks a pid is gone must treat a zombie as gone.
+//! - If `git rev-parse` fails in the repository (not a checkout, or git
+//!   refuses the directory as owned by another user), the repository checks
+//!   are skipped without a report.
+//! - A run ended by a signal skips the check and leaves its sandbox behind.
+//! - If the sandbox cannot be created, the binary aborts before `main`.
+//!
+//! `git_command` builds `git -C dir args...` and calls `env_remove` for the
+//! git variables still set in this process. After the scrub before `main`
+//! there are none, so in a binary that includes this module it changes
+//! nothing; `scrub_git_env` is the same removal for any `Command`.
 //!
 //! The scrub, the redirected directories and the checks are for Unix. The
 //! start-up hook is `.init_array` (ELF) or `__mod_init_func` (macOS).
@@ -78,7 +90,7 @@ unsafe extern "C" {
 const PR_SET_CHILD_SUBREAPER: i32 = 36;
 
 /// Names git reads from the environment that change which repository or
-/// config a command uses. `GIT_CONFIG_KEY_n` and `GIT_CONFIG_VALUE_n` are
+/// config a command uses, or how it finds the repository. `GIT_CONFIG_KEY_n` and `GIT_CONFIG_VALUE_n` are
 /// matched by prefix.
 const GIT_VARS: &[&str] = &[
     "GIT_CONFIG_COUNT",
@@ -93,6 +105,8 @@ const GIT_VARS: &[&str] = &[
     "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_NAMESPACE",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
 ];
 
 fn is_git_var(k: &str) -> bool {
@@ -153,10 +167,12 @@ extern "C" fn init() {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.subsec_nanos() ^ (d.as_secs() as u32));
     let root = base.join(format!("autobahn-test-{}-{nanos:08x}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
+    // `create_dir`, not `create_dir_all`: fail rather than reuse a directory
+    // that already exists, which another user could have prepared.
+    std::fs::create_dir(&root).expect("creating the test sandbox");
     let mk = |n: &str| {
         let p = root.join(n);
-        std::fs::create_dir_all(&p).expect("creating the test sandbox");
+        std::fs::create_dir(&p).expect("creating the test sandbox");
         p
     };
     let (tmp, home, config, state) = (mk("tmp"), mk("home"), mk("config"), mk("state"));

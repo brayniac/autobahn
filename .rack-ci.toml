@@ -13,9 +13,9 @@ cargo clippy --workspace --all-targets -- -D warnings || bad=1
 exit $bad
 """
 
-# The AB-41 simulator defaults to 200 seeds (about 15 s on a 16-core Mac, 110 s
-# on the pi target). CI runs 50; `cargo test -p autobahn-server --test sim --
-# --ignored` runs 5000. See docs/journal/2026-12-01-test-hygiene.md.
+# The simulator's default of 200 seeds is slow on the pi target, so CI runs 50.
+# `cargo test -p autobahn-server --test sim -- --ignored` runs 5000. See
+# docs/journal/2026-12-01-test-hygiene.md.
 [checks.test]
 target = "pi"
 run = "SIM_SEEDS=50 cargo test --workspace --all-targets"

@@ -54,15 +54,20 @@ fn leak_probe() {
                 .unwrap();
         }
         "child" => {
+            // A direct child that is never waited for.
+            std::mem::forget(Command::new("sleep").arg("61").spawn().unwrap());
+        }
+        "named" => {
             // Detached from this process's children by a double fork, with
-            // the sandbox in its arguments like a worker's script path.
+            // the sandbox in its arguments like a worker's script path. On
+            // macOS only the command-line match finds it; on Linux the
+            // subreaper also makes it a descendant.
             Command::new("sh")
                 .arg("-c")
                 .arg("sh -c 'sleep 60; :' \"$0\" >/dev/null 2>&1 &")
                 .arg(&tmp)
                 .status()
                 .unwrap();
-            std::mem::forget(Command::new("sleep").arg("61").spawn().unwrap());
         }
         other => panic!("unknown probe {other}"),
     }
@@ -119,7 +124,8 @@ fn each_kind_of_leak_fails_the_run() {
         ("home", "test wrote to HOME"),
         ("state", "test wrote to XDG_STATE_HOME"),
         ("worktree", "registered in the real repository"),
-        ("child", "still running"),
+        ("child", "still running: sleep 61"),
+        ("named", "still running: sh -c sleep 60; :"),
         #[cfg(target_os = "linux")]
         ("detached", "still running"),
     ] {
