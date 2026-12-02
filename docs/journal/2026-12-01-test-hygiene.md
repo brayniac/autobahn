@@ -40,7 +40,11 @@ globals in both crates are listed with whether parallel tests can interfere.
   Linux `detached` probe is `cfg(target_os = "linux")`. Before CI, the module
   was only type-checked for Linux (`rustc --edition 2024 --target
   aarch64-unknown-linux-gnu --crate-type lib --emit=metadata
-  test-support/hygiene.rs -D warnings`, exit 0).
+  test-support/hygiene.rs -D warnings`, exit 0). The first Linux run was
+  rack-ci on PR #6 (pi target, aarch64), at 49445ed: `rack-ci/test` passed,
+  including `each_kind_of_leak_fails_the_run` with the `detached` probe and
+  both dispatch kill tests (systemslab experiment
+  01a237ea-6cc6-7165-f0e5-1d58f59f1f11).
 - The subreaper keeps a killed grandchild as an unreaped zombie of the test
   process, and `kill -0` succeeds on a zombie. The `alive` helper in
   `crates/autobahn-client/tests/dispatch.rs` therefore reads `ps -o stat=`
@@ -103,7 +107,8 @@ Searched for: `static`, `OnceLock`, `LazyLock`, `lazy_static`, `thread_local`,
   finished in 6.1 s at 50 seeds, 13.2 s at 100 and 15.1 s at 200 (one run each).
   The 110 s on rack-ci at 200 seeds is from the AB-45 task body and is the only rack-ci number; I did not run on rack-ci
   (the systemslab MCP failed to connect), so the expected 25 to 30 s at 50 seeds is
-  inferred, not measured.
+  inferred, not measured. On rack-ci at 50 seeds the `sim` binary finished
+  in 26.60 s (one run, same experiment as above).
 
 ## Review findings
 
@@ -150,5 +155,4 @@ exclusively (now `create_dir`), and several doc errors in `hygiene.rs`.
 
 ## Left to do
 
-- Run the simulator on rack-ci at 50 seeds and record the time.
 - Windows is not supported by `hygiene.rs` (Unix only, like the tests).
