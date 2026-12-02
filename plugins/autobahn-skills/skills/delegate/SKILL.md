@@ -62,16 +62,16 @@ supply.
    the foreground. A job runs in its own supervisor process and keeps
    running when this client exits; after a restart, `job_status` lists it
    and `wait_job` waits on it. If its supervisor died, the first client
-   that looks at the job kills what is left of it and releases the task,
-   with a handoff naming the kept worktree if its worker had started.
+   that looks at the job starts a recovery process, which kills what is
+   left of it and, if the job still holds the task's lease, releases the
+   task (`docs/design.md`, "Job supervisors", subsection 2).
 5. A job that succeeded leaves the task in `review` with the worker's
-   handoff and pushed commit. A job that failed after its worker started
-   leaves a handoff that says what happened; if the push also failed,
-   there is no commit, and the handoff names the worktree on this machine
-   that holds the work. Read the task's state with `get_task` rather than
-   assuming it: depending on where the job stopped and the state it was
-   dispatched from, it is `ready`, `review`, `blocked` or the state it was
-   in before the dispatch (`docs/design.md`, "Job supervisors").
+   handoff and pushed commit. For any other job, read the task's state
+   with `get_task` and its handoffs with `list_handoffs` rather than
+   assuming them; they depend on where the job stopped, the state it was
+   dispatched from, and whether the job still held the lease
+   (`docs/design.md`, "Job supervisors"). A handoff written after a failed
+   push names the worktree on this machine that holds the work.
 
 ## 2. Review the result
 

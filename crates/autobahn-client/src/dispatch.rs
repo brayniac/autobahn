@@ -15,7 +15,7 @@
 //! the state directory can see, wait on and cancel them, and they survive
 //! the client that dispatched them. A supervisor that dies is found by the
 //! next client that looks; a recovery process kills what is left of the job
-//! and, unless the task was already released, releases it. The state it
+//! and, if the job still holds the task's lease, releases it. The state it
 //! releases into depends on the phase the supervisor died in and on the
 //! state the task was dispatched from (`docs/design.md`, "Job
 //! supervisors", subsection 2).

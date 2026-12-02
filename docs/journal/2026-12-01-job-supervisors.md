@@ -239,12 +239,14 @@ string-compare scan).
 
 ## Left to do
 
-- A supervisor stopped by a signal while queued or starting writes phase
-  `stopping`. If it dies before its release, recovery treats it like a
-  job whose worker ran (`lost_state` and a recovery handoff naming a
-  worktree that may not exist), not like recovery from `queued`. This
-  predates the AB-50 merge, when the release went to `ready`. Reopen with
-  AB-52, which rewrites recovery.
+- A supervisor stopped by a signal before its worker ran (queued,
+  starting, or a worker stage whose exec failed) writes phase `stopping`.
+  If it dies before its release, recovery treats it like a job whose
+  worker ran: `lost_state`, and a recovery handoff that says a worker ran
+  and names a worktree that may not exist. Recovery from `queued` would
+  release into the prior state with no handoff. The same happened before
+  the AB-50 merge, when recovery released this case to `ready`. Reopen
+  with AB-52, which rewrites recovery.
 - Stage 2 (AB-52).
 - A job started before a project rename is found by `dispatch`'s step 3,
   which resolves its recorded ref with `get_task`
