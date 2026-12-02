@@ -1624,6 +1624,22 @@ fn remote_branches(s: &Setup) -> String {
     git(&s.remote, &["branch", "--list"])
 }
 
+/// Move a task to `backlog`, so a release into its prior state can be told
+/// apart from a release into `ready`.
+async fn to_backlog(s: &Setup, t: &str) {
+    s.svc
+        .update_task(
+            &s.admin,
+            t,
+            autobahn_server::service::TaskPatch {
+                state: Some(TaskState::Backlog),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+}
+
 /// Row 10: a finder starts recovery and returns without waiting for it.
 #[tokio::test]
 async fn the_finder_does_not_wait_for_recovery() {
@@ -1870,6 +1886,7 @@ fn the_owner_group_kill_skips_another_boot() {
 #[tokio::test]
 async fn sigterm_before_the_byte_takes_the_start_path() {
     let s = setup().await;
+    to_backlog(&s, "WEB-1").await;
     let p = s.tmp.path().join("pause");
     let mut b = D::new(gated(&s));
     b.hooks.pause = Some(("before_byte".into(), p.clone()));
@@ -1889,7 +1906,7 @@ async fn sigterm_before_the_byte_takes_the_start_path() {
     assert!(wait_gone(gate, 5).await);
     assert!(!j.worktree.exists());
     assert!(!branch_exists(&s, &j.branch));
-    assert_eq!(task(&s, "WEB-1").await["task"]["state"], "ready");
+    assert_eq!(task(&s, "WEB-1").await["task"]["state"], "backlog");
     assert!(!remote_branches(&s).contains(&id));
     assert!(attempts(&s, "WEB-1").await.is_empty());
 }
@@ -2055,6 +2072,7 @@ async fn the_workers_text_survives_a_death_after_the_handoff_file_is_removed() {
 #[tokio::test]
 async fn sigterm_before_exec_ok_with_an_unexecutable_program() {
     let s = setup().await;
+    to_backlog(&s, "WEB-1").await;
     let mut w = gated(&s);
     w.command = vec!["/nonexistent/program".into()];
     let p = s.tmp.path().join("pause");
@@ -2075,7 +2093,7 @@ async fn sigterm_before_exec_ok_with_an_unexecutable_program() {
     assert!(state(&s, &id)["worker"].is_null());
     assert!(!j.worktree.exists());
     assert!(!branch_exists(&s, &j.branch));
-    assert_eq!(task(&s, "WEB-1").await["task"]["state"], "ready");
+    assert_eq!(task(&s, "WEB-1").await["task"]["state"], "backlog");
     assert!(!remote_branches(&s).contains(&id));
     assert!(attempts(&s, "WEB-1").await.is_empty());
 }
