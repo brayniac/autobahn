@@ -59,9 +59,11 @@ supply.
    is no longer running. Claude Code moves a tool call that runs longer
    than 120 seconds to the background and reports its result later; pass a
    `timeout_seconds` under 120 and call `wait_job` again to keep waiting in
-   the foreground. Jobs exist only inside this client process: if the
-   client restarts, the job is gone, its worker is killed, and the task
-   returns to `ready` when the lease expires.
+   the foreground. A job runs in its own supervisor process and keeps
+   running when this client exits; after a restart, `job_status` lists it
+   and `wait_job` waits on it. If its supervisor died, the first client
+   that looks at the job kills what is left of it and releases the task
+   with a handoff naming the kept worktree.
 5. A job that succeeded leaves the task in `review` with the worker's
    handoff and pushed commit. A job that failed, timed out or was canceled
    leaves it in `ready`, with a handoff that says what happened; if the

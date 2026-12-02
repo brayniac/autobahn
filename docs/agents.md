@@ -210,7 +210,7 @@ a dispatched job finishing, or reviewing a worker's attempt. In Claude Code
 you can also run them directly with `/au:autobahn` and `/au:delegate`.
 
 A headless worker started by `dispatch` follows its prompt, not either
-skill: the dispatching process holds the task's lease and records the
+skill: the job's supervisor holds the task's lease and records the
 worker's handoff.
 
 Requests and the tools they lead to. These have been used from Claude Code

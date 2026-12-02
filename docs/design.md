@@ -560,7 +560,9 @@ worktree). A failed job keeps its worktree for inspection.
 
 Status: stage 1 is implemented in AB-48 (`supervisor.rs`, `jobfiles.rs`,
 `procs.rs`); "Deviations in the implementation" at the end of this section
-lists where the code differs from this text. Stage 1 covers
+lists where the code differs from this text. Line references to
+`crates/autobahn-client/src` in this section are to commit 3920717, as in
+"Current behaviour", not to the code after AB-48. Stage 1 covers
 detached supervisors, the state files, cancel and the queue; its recovery
 kills what is left of a dead job and releases the task. Stage 2 (AB-52)
 adds recovery that finishes jobs and watches live workers; "Not in stage
@@ -1288,7 +1290,9 @@ and exits between the two steps is seen as `done`, not as dead.
 
 In `done`, whoever holds the lock:
 
-- `end = start_failed`: return `job.error` as the error. A worker program
+- `end = start_failed`: return `job.error` as the error. For a worker
+  without `max_jobs` (a job of a worker with `max_jobs` is first `queued`,
+  and `dispatch` returns then; subsection 4), a worker program
   that cannot be executed is still a synchronous `dispatch` error with the
   text "starting worker <name> (<program>): <errno text>", as today
   (`dispatch.rs:645-647`). So is a preparation step that moved into the
@@ -2784,9 +2788,9 @@ Where the AB-48 code differs from the text above, and why.
   lost-response path would but records `released = false`. Tool calls have
   no timeout, so a server that accepts the connection and never answers
   holds the supervisor, and its lock, in the phase it is in.
-- Row 29's test waits up to 30 s for B's `started`, not 3 s; 3 s failed
-  on a loaded machine. A's job holds its slot until the test lets it
-  finish, so the mutation still keeps B from starting.
+- Row 29's test waits up to 30 s for B's `started`, not 3 s. A's job
+  holds its slot until the test lets it finish, so under the mutation B
+  never starts.
 - Row 23's mutation has no effect: the side push names a commit id, and
   `git push --set-upstream` sets no upstream for a commit id. The test goes
   red when the side push names `HEAD` with `set_upstream`.

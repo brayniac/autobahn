@@ -335,7 +335,7 @@ All run in the client with the panel's actor and token.
   panel keeps its status; its `redispatch` record has `next_panel` null, and its
   runner keeps the heartbeat, until a panel exists on the redispatched attempt, so
   resume finds an open chain like a `running` panel.
-  A resumed runner without the job in memory finds the attempt with
+  A runner that does not have the job id finds the attempt with
   `list_attempts`; if the job failed (task back in `ready`, `dispatch.rs:1337`)
   or no attempt appears within the worker's timeout, it escalates with the job's
   error.
@@ -380,7 +380,7 @@ The attempt id exists only after the upload succeeds. A job stays `running` unti
 the upload succeeds or its tries end (`after_worker` in `supervisor.rs`); a failed
 upload leaves `attempt.pending.json` in the job's control directory, retried at
 the next client start (`resume_pending_attempts` in `dispatch.rs`, called from
-`main.rs`). Since AB-48 a job and its attempt id are in
+`main.rs`). A job and its attempt id are in
 the job's `state.json`, so after a restart `job_status` still reports the
 attempt; a session that lost the job id finds the attempt with `list_attempts`
 (`training.rs:501`): the newest with no panel and no review. Within one session,
