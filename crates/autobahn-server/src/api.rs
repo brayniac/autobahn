@@ -386,6 +386,8 @@ async fn attention(
 struct CatchUpQ {
     /// RFC 3339.
     since: Option<String>,
+    /// Event id; only events above it.
+    after_event: Option<i64>,
     /// Comma-separated project keys.
     projects: Option<String>,
     limit: Option<i64>,
@@ -411,6 +413,7 @@ async fn catch_up(
         .collect();
     let query = crate::service::CatchUpQuery {
         since,
+        after_event: q.after_event,
         projects,
         limit: q.limit,
     };

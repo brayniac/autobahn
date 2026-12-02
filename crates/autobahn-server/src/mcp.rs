@@ -329,11 +329,16 @@ pub struct AttentionArgs {
 
 #[derive(Deserialize, JsonSchema)]
 pub struct CatchUpArgs {
-    /// Start of the window, RFC 3339 (e.g. 2026-12-01T09:00:00Z). Omit to
-    /// start where your previous catch-up without `since` ended; the first
-    /// such call covers the last 24 hours. A call with `since` does not move
-    /// that mark.
+    /// Start of the window, RFC 3339 (e.g. 2026-12-01T09:00:00Z). Omit both
+    /// this and `after_event` to start after the last event your previous
+    /// all-projects catch-up without them returned; the first such call
+    /// covers the last 24 hours. A call with `since` or `after_event` does
+    /// not read or move that mark.
     pub since: Option<String>,
+    /// Only events with an id above this. To continue a truncated result
+    /// from a call with `since` or `projects`, repeat the call with this set
+    /// to the id of its last event.
+    pub after_event: Option<i64>,
     /// Project keys. Omit or leave empty for every project you can see.
     #[serde(default)]
     pub projects: Vec<String>,
@@ -737,7 +742,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Structured events in a time window for one project, a list of projects or every project you can see: tasks created, claimed, released, completed or updated, handoffs (title line and Left to do), attempts and review verdicts, expired leases; plus which tasks are held now and by whom. Events are oldest first. This returns data only: summarise it and pick out themes yourself. With no since, the window starts after the last event your previous all-projects catch-up returned (24 hours back the first time). A call with no since over all visible projects moves that mark: to the last event returned if the result is truncated (call again for the rest), otherwise to the newest event. A call that names projects, or that gives since, leaves the mark alone. Event kinds also include doc_written, project_created and project_updated."
+        description = "Structured events in a time window for one project, a list of projects or every project you can see: tasks created, claimed, released, completed or updated, handoffs (title line and Left to do), attempts and review verdicts, expired leases; plus which tasks are held now and by whom. Events are oldest first. This returns data only: summarise it and pick out themes yourself. With no since, the window starts after the last event your previous all-projects catch-up returned (24 hours back the first time). A call with no since and no after_event over all visible projects moves that mark: to the last event returned if the result is truncated (call again for the rest), otherwise to the newest event. A call that names projects, or gives since or after_event, leaves the mark alone; continue a truncated one by repeating it with after_event set to the last event's id. Event kinds also include doc_written, project_created and project_updated."
     )]
     async fn catch_up(
         &self,
@@ -752,6 +757,7 @@ impl Mcp {
                 &a,
                 &CatchUpQuery {
                     since,
+                    after_event: p.after_event,
                     projects: p.projects,
                     limit: p.limit,
                 },

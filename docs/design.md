@@ -1004,11 +1004,12 @@ and finds themes. Event kinds included: `task_created`, `task_claimed`,
 left out. `holding` lists tasks with a live
 lease at `until`, with the holder.
 
-The window depends on `since`:
+The window depends on `since` and `after_event`:
 
-- With `since` (a timestamp), events with `at > since` up to the newest event
-  at the time of the call. The mark is not read or changed.
-- Without it, events with an id above the actor's `catchup_marks.event_id`,
+- With `since` (a timestamp), `after_event` (an event id) or both, events
+  with `at > since` and `id > after_event`, up to the newest event at the time
+  of the call. The mark is not read or changed.
+- With neither, events with an id above the actor's `catchup_marks.event_id`,
   or, if there is no mark, events from the last 24 hours.
 
 The mark is the id of the last event delivered, not a time. Event ids are
@@ -1017,12 +1018,25 @@ repeats nothing and skips nothing, including events that share a millisecond
 or commit while the query runs. The query reads the newest event id in the
 same transaction as the events (`through_event`) and returns nothing above it.
 
-A call with no `since` that names no projects moves the mark: to the last
-returned event's id if the result hit `limit` (default 200, at most 1000;
-`truncated` is true), otherwise to `through_event`. A call that names
-projects leaves the mark, so a later all-projects call still returns events
-the narrower call did not cover. The mark is per actor; tokens and sessions
-of the same actor share it.
+A call with neither `since` nor `after_event` that names no projects moves
+the mark: to the last returned event's id if the result hit `limit` (default
+200, at most 1000; `truncated` is true), otherwise to `through_event`. The
+update keeps the larger of the stored and new id, so two concurrent calls by
+one actor cannot move the mark backwards. A call that names projects leaves
+the mark, so a later all-projects call still returns events the narrower call
+did not cover. The mark is per actor; tokens and sessions of the same actor
+share it.
+
+A truncated call that moves the mark continues by calling again. Any other
+truncated call continues by repeating it with `after_event` set to the id of
+its last event; resuming by time instead would skip or repeat events that
+share a millisecond.
+
+The `since` and default-window paths filter on `events.at`, which has no
+index, so they read every event of the caller's visible customers up to
+`through_event`. An index on `at` alone does not change the plan: with no
+`ANALYZE` statistics SQLite keeps `events_customer` for the `ORDER BY id`. The
+mark and `after_event` paths are id ranges on that index.
 
 Event kinds in `catch_up` include `doc_written`, `project_created` and
 `project_updated`, so it shows everything the old `recent_activity` MCP tool

@@ -135,12 +135,14 @@ pub struct Holding {
 pub struct CatchUp {
     /// Start of the window as a time. Set for an explicit `since` and for the
     /// default 24-hour window; absent when the window starts at the caller's
-    /// last catch-up, which is a position in the event log, not a time.
+    /// last catch-up or at `after_event`, which are positions in the event
+    /// log, not times.
     #[serde(serialize_with = "ts::ser_opt")]
     #[schemars(with = "Option<String>")]
     pub since: Option<i64>,
-    /// "explicit", "last_catch_up" or "default_window" (the last 24 hours,
-    /// used when the caller has never caught up).
+    /// "explicit", "last_catch_up", "default_window" (the last 24 hours,
+    /// used when the caller has never caught up) or "after_event" (only
+    /// `after_event` was given).
     pub since_source: String,
     /// Id of the last event the window can contain: the newest event when
     /// the call read it.
@@ -150,8 +152,10 @@ pub struct CatchUp {
     pub until: i64,
     /// Oldest first.
     pub events: Vec<CatchUpEvent>,
-    /// True if the window held more events than `limit`; the rest are later
-    /// than the last one returned.
+    /// True if the window held more events than `limit`; the rest have
+    /// larger ids than the last one returned. A call without `since` or
+    /// `after_event` over all projects continues from the mark; any other
+    /// call continues by repeating it with `after_event` set to the last id.
     pub truncated: bool,
     /// Live leases in scope as of `until`.
     pub holding: Vec<Holding>,
@@ -162,6 +166,9 @@ pub struct CatchUpQuery {
     /// Start of the window. None means since the caller's last catch-up
     /// that also had no start time.
     pub since: Option<i64>,
+    /// Only events with an id above this, such as the last event of a
+    /// truncated result. Neither reads nor moves the mark.
+    pub after_event: Option<i64>,
     /// Project keys. Empty means every project the caller can see.
     pub projects: Vec<String>,
     /// Default 200, at most 1000.
@@ -439,12 +446,13 @@ impl Service {
     /// Events for `q.projects` (all visible projects if empty), oldest
     /// first, plus who holds which task now.
     ///
-    /// The window is chosen by `q.since`:
-    /// - a timestamp: events after it, and the caller's mark is untouched;
-    /// - none, with a mark: events with an id above the caller's mark;
-    /// - none, no mark: the last 24 hours.
+    /// The window is chosen by `q.since` and `q.after_event`:
+    /// - either given: events after the time and above the id, and the
+    ///   caller's mark is neither read nor moved;
+    /// - neither, with a mark: events with an id above the caller's mark;
+    /// - neither, no mark: the last 24 hours.
     ///
-    /// A call with no `since` that covers every visible project (no
+    /// A call with neither that covers every visible project (no
     /// `q.projects`) moves the mark: to the last returned event's id if the
     /// result is truncated, otherwise to the newest event id read in the same
     /// transaction as the query. A call naming projects leaves the mark, so a
@@ -455,16 +463,18 @@ impl Service {
     pub async fn catch_up(&self, actor: &Actor, q: &CatchUpQuery) -> Result<CatchUp> {
         let projects = self.scope_projects(actor, &q.projects).await?;
         let limit = q.limit.unwrap_or(200).clamp(1, 1000);
-        let moves_mark = q.since.is_none() && projects.is_none();
+        let explicit = q.since.is_some() || q.after_event.is_some();
+        let moves_mark = !explicit && projects.is_none();
 
         let mut tx = self.pool.begin().await?;
         let until = self.clock.now();
         let max_id: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM events")
             .fetch_one(&mut *tx)
             .await?;
-        let (since, since_source, after_id) = match q.since {
-            Some(s) => (Some(s), "explicit", None),
-            None => {
+        let (since, since_source, after_id) = match (q.since, q.after_event) {
+            (Some(s), after) => (Some(s), "explicit", after),
+            (None, Some(after)) => (None, "after_event", Some(after)),
+            (None, None) => {
                 let mark: Option<i64> =
                     sqlx::query_scalar("SELECT event_id FROM catchup_marks WHERE actor_id = ?")
                         .bind(&actor.id)
@@ -531,10 +541,13 @@ impl Service {
             (true, Some(last)) => last.id,
             _ => max_id,
         };
+        // MAX: a concurrent call by the same actor that read a newer
+        // snapshot may already have moved the mark further.
         if moves_mark {
             sqlx::query(
                 "INSERT INTO catchup_marks (actor_id, event_id) VALUES (?, ?) \
-                 ON CONFLICT (actor_id) DO UPDATE SET event_id = excluded.event_id",
+                 ON CONFLICT (actor_id) DO UPDATE \
+                 SET event_id = MAX(event_id, excluded.event_id)",
             )
             .bind(&actor.id)
             .bind(through_event)

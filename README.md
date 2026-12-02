@@ -162,7 +162,7 @@ All routes need `Authorization: Bearer <token>`.
 | `GET /api/search?q=&customer=&project=` | Doc search hits |
 | `GET /api/activity?customer=&project=&limit=` | Events, newest first |
 | `GET /api/attention?project=` | What is waiting on a person, across visible projects |
-| `GET /api/catchup?since=&projects=&limit=` | Events in a window (RFC 3339 `since`, comma-separated project keys), oldest first, and current lease holders |
+| `GET /api/catchup?since=&after_event=&projects=&limit=` | Events in a window (RFC 3339 `since`, an event id `after_event`, comma-separated project keys), oldest first, and current lease holders |
 | `POST /api/attempts` | Record a worker run (autobahn-client calls this; body up to 48 MiB) |
 
 ## Debian package

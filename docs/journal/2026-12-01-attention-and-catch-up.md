@@ -1,7 +1,7 @@
 ---
 status: shipped
 opened: 2026-12-01
-updated: 2026-12-01
+updated: 2026-12-02
 task: AB-44
 branch: task/ab-44
 prs: []
@@ -34,11 +34,18 @@ respecting per-token project visibility.
 - The catch-up mark is stored per actor, not per scope. One mark is enough for
   "since my last catch-up"; per-scope marks would need a key design for
   project lists.
-- The mark is an event id, not a timestamp (changed after the first review
-  of the first attempt). A timestamp mark repeated same-millisecond events
-  after a truncated page and could skip events committing during the query. A truncated call moves the mark to the last returned id; a
+- The mark is an event id, not a timestamp. The first attempt used a
+  timestamp; review showed it repeated same-millisecond events forever after a
+  truncated page and could skip an event stamped before, but committed after,
+  a catch-up read. A truncated call moves the mark to the last returned id; a
   complete call moves it to the newest id read in the query's transaction.
   A call naming projects leaves the mark, since it did not cover everything.
+  The upsert keeps `MAX(event_id, excluded.event_id)` so concurrent calls by
+  one actor cannot move it backwards; no test covers this, because the
+  backwards case needs two calls interleaved between read and write.
+- `after_event` (an event id lower bound) continues a truncated call that does
+  not move the mark (one with `since` or `projects`). Without it such a call
+  could only resume by time, which has the same-millisecond problem.
 - Lease expiry is detected both before the sweep (`lease_expires_at` in the
   past on an `in_progress` task) and after it (newest `lease_expired` event
   recorded `in_progress`, task now `ready`, no claim since). After the sweep
@@ -51,6 +58,11 @@ respecting per-token project visibility.
 - Reporting timed-out and canceled jobs as their own kinds. The server stores
   attempts as `succeeded` or `failed` (`migrations/0003_training.sql`) and has
   no job table. Reopen if the client records the cause as a structured field.
+- An index on `events.at` for the `since` path. `EXPLAIN QUERY PLAN` on the
+  schema without `ANALYZE` still chooses `events_customer (customer_id, id)`
+  for the `ORDER BY id`, so the index would cost writes and change nothing.
+  The scan reads the visible customers' events; at a few thousand events that
+  is cheap. Reopen if catch-up with `since` shows up in latency.
 - A "blocked on a decision" kind. No such state or tag exists; every `blocked`
   task is listed. Reopen if a tag or reason field is added.
 
@@ -63,6 +75,10 @@ respecting per-token project visibility.
 
 ## Verification
 
-`cargo test -p autobahn-server --test attention` (12 tests). Removing the
-visibility filter from `Service::rows` makes
-`attention_respects_project_visibility` fail.
+`cargo test -p autobahn-server --test attention` (19 tests). Mutations seen
+failing: removing the visibility filter from `Service::rows`
+(`attention_respects_project_visibility`) or from the holding query
+(`holding_lists_only_visible_leases`); dropping the "no claim since" clause
+from the swept-lease query; letting project-scoped calls move the mark;
+setting a truncated call's mark to the newest id; removing `doc_written` or
+`project_updated` from `CATCH_UP_KINDS`; ignoring `after_event`.

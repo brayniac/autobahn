@@ -5,7 +5,9 @@ use autobahn_server::error::Error;
 use autobahn_server::model::{
     Actor, AgentInfo, AttemptOutcome, CodeRef, NewAttempt, NewHandoff, TaskState,
 };
-use autobahn_server::service::{AttentionItem, CatchUpQuery, NewTask, Service, TaskPatch};
+use autobahn_server::service::{
+    AttentionItem, CatchUpQuery, DocScope, NewTask, Service, TaskPatch,
+};
 
 const START: i64 = 1_700_000_000_000;
 const MINUTE: i64 = 60_000;
@@ -488,7 +490,7 @@ async fn catch_up_scopes_to_projects_and_visibility() {
             &CatchUpQuery {
                 since: Some(0),
                 projects: vec!["web".into()],
-                limit: None,
+                ..Default::default()
             },
         )
         .await
@@ -510,7 +512,7 @@ async fn catch_up_scopes_to_projects_and_visibility() {
             &CatchUpQuery {
                 since: Some(0),
                 projects: vec!["web".into(), "api".into()],
-                limit: None,
+                ..Default::default()
             },
         )
         .await
@@ -659,10 +661,84 @@ async fn a_project_scoped_catch_up_leaves_the_mark() {
 #[tokio::test]
 async fn catch_up_includes_doc_and_project_events() {
     let w = world().await;
+    w.svc
+        .write_doc(
+            &w.alice,
+            &DocScope {
+                project: Some("WEB".into()),
+                customer: None,
+            },
+            "notes",
+            "Notes",
+            "body",
+            "",
+            None,
+        )
+        .await
+        .unwrap();
+    w.svc
+        .update_project(&w.alice, "API", None, Some("new summary"), None, None)
+        .await
+        .unwrap();
     let c = w.svc.catch_up(&w.alice, &since(0)).await.unwrap();
     let kinds: Vec<_> = c.events.iter().map(|e| e.kind.as_str()).collect();
-    assert_eq!(kinds, ["project_created", "project_created"]);
-    assert!(c.events.iter().all(|e| e.project.is_some()));
+    assert_eq!(
+        kinds,
+        [
+            "project_created",
+            "project_created",
+            "doc_written",
+            "project_updated"
+        ]
+    );
+    let projects: Vec<_> = c.events.iter().map(|e| e.project.as_deref()).collect();
+    assert_eq!(
+        projects,
+        [Some("WEB"), Some("API"), Some("WEB"), Some("API")]
+    );
+}
+
+#[tokio::test]
+async fn after_event_pages_an_explicit_window_without_touching_the_mark() {
+    let w = world().await;
+    // Every event has the same timestamp, more of them than the limit.
+    let mut want = Vec::new();
+    for i in 0..5 {
+        want.push(task(&w, &format!("t{i}")).await);
+    }
+    let mut q = CatchUpQuery {
+        since: Some(START - 1),
+        projects: vec!["WEB".into()],
+        limit: Some(2),
+        ..Default::default()
+    };
+    let mut got: Vec<String> = Vec::new();
+    for _ in 0..10 {
+        let page = w.svc.catch_up(&w.alice, &q).await.unwrap();
+        got.extend(page.events.iter().filter_map(|e| e.task.clone()));
+        if !page.truncated {
+            break;
+        }
+        q.after_event = Some(page.events.last().unwrap().id);
+    }
+    assert_eq!(got, want);
+
+    // after_event alone: no time bound, mark neither read nor moved.
+    let only = w
+        .svc
+        .catch_up(
+            &w.alice,
+            &CatchUpQuery {
+                after_event: Some(0),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(only.since_source, "after_event");
+    assert_eq!(only.since, None);
+    let first = w.svc.catch_up(&w.alice, &all(None)).await.unwrap();
+    assert_eq!(first.since_source, "default_window");
 }
 
 #[tokio::test]
