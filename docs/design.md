@@ -86,8 +86,8 @@ project excluded as `AB` stays excluded after it becomes `AUTOBAHN`.
 
 The rename is an admin CLI command only. There is no MCP tool or HTTP route
 for it: it is rare, it changes names that people and scripts outside the
-database use, and the operator commands `member-add` and `training-opt-in`
-are CLI-only for the same reason. Running it needs access
+database use, and the operator commands `member-add`, `training-opt-in` and
+`project-training` are CLI-only for the same reason. Running it needs access
 to the database file.
 
 Not rewritten:
@@ -671,7 +671,7 @@ after the job's handoff is recorded. It carries:
 The server accepts an attempt only from an actor that has claimed the
 task, and only with a handoff that actor wrote. Everything else in it,
 including the model and the content, is as the client reports it: an actor
-that can claim a task on an opted-in customer can add training data under
+that can claim a task in an opted-in project can add training data under
 any model name.
 
 The content:
@@ -790,9 +790,9 @@ The content is stored only while the project is opted in. A project's
 setting is its own (`project-training PROJECT in|out|inherit`) or, when it
 has none, its customer's (`training-opt-in`, the default for the customer's
 projects). Both are CLI only, so no agent can change them. A project's
-setting overrides the customer's in either direction. It is
+setting overrides the customer's in either direction. It is stored in
 `projects.training` (NULL inherits, 1 in, 0 out), keyed by project id, so a
-key rename does not affect it, and PROJECT may be a former key. Each change
+key rename does not affect it. PROJECT may be a former key. Each change
 records `training_changed` with `{from, to}` (null for inherit).
 `get_project` and `list_projects` report the effective `training` and its
 `training_source` (`project` or `customer`). For projects that are not

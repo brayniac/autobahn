@@ -3,8 +3,10 @@
 //! `training-export` writes out.
 //!
 //! An attempt's prompt, trajectory and diff are stored only when its
-//! customer is opted in to training at the time it is recorded. The rest
-//! (agent, model, outcome, commits) is kept for every customer, so outcomes
+//! project is opted in to training at the time it is recorded: the
+//! project's `projects.training` if set, else its customer's
+//! `training_opt_in`. The rest (agent, model, outcome, commits) is kept for
+//! every project, so outcomes
 //! can be compared across models without holding anyone's code.
 
 use serde_json::json;
@@ -264,7 +266,7 @@ impl Service {
         }
 
         // Usage is read from the trajectory as sent, even when it is dropped
-        // for size or because the customer is not opted in. A trajectory that
+        // for size or because the project is not opted in. A trajectory that
         // does not parse leaves the columns NULL. Parsed before the write
         // lock is taken, so a large trajectory does not hold it.
         let usage = a
@@ -706,8 +708,9 @@ impl Service {
             .fetch_optional(&mut *tx)
             .await?
             .ok_or_else(|| Error::NotFound(format!("project {key:?}")))?;
-        sqlx::query("UPDATE projects SET training = ? WHERE id = ?")
+        sqlx::query("UPDATE projects SET training = ?, updated_at = ? WHERE id = ?")
             .bind(setting)
+            .bind(self.clock.now())
             .bind(&id)
             .execute(&mut *tx)
             .await?;

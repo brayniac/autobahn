@@ -63,4 +63,7 @@ wanted (AB-49, task 5 of `docs/review-panel.md`).
 - The AB-53 experiment's `experiments/review-panel/export.sql` (branch
   `task/ab-53`, not on main) selects `c.training_opt_in AS training_in` and
   says it is the effective setting until AB-49. Once this is deployed it
-  should select `COALESCE(p.training, c.training_opt_in)`. Noted on AB-53.
+  should select `COALESCE(p.training, c.training_opt_in)`, and
+  `experiments/review-panel/corpus.py:11` on the same branch, which says the
+  customer's setting is the effective one until AB-49, should change with it.
+  Noted on AB-53.

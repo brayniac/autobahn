@@ -566,8 +566,9 @@ field names. Code in free text is not detected. The redispatch handoff is outsid
 this rule and is stored like any handoff.
 
 This tightens today's handling: claim `evidence` and `corrected_handoff` are
-stored for every customer now (`training.rs:622-623`). Existing rows keep their
-text and the export reads opted-in customers only (`training.rs:713`). Experiment
+stored for every customer now (`review_attempt` in `training.rs`). Existing rows
+keep their text and the export reads opted-in projects only (`training_attempts`
+in `training.rs`). Experiment
 inputs and canaries come only from projects where the setting is in.
 
 ## Human review
@@ -656,7 +657,7 @@ All depend on AB-42 (merged).
    `landed_sha` recording, the third-method tiebreak prompt, repository identity
    on panels, the redispatch chain, `delegate` skill change. Depends on: 2, 3; AB-44 before
    or alongside.
-5. **Per-project training setting** (AB-49, filed). Depends on: none.
+5. **Per-project training setting** (AB-49, done). Depends on: none.
 6. **Canaries** in fresh single-commit repositories, opted-in projects only.
    Depends on: 4, 5.
 7. **Miss detectors**, maturity window and calibration. Depends on: 4.
