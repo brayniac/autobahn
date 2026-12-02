@@ -299,28 +299,173 @@ async fn expired_lease_can_be_taken_and_is_swept() {
     assert_eq!(w.svc.sweep_expired_leases().await.unwrap(), 0);
 }
 
+/// A task in `review` after a worker (alice) claimed it and released it to
+/// review, as autobahn-client's dispatch does when a job succeeds.
+async fn task_in_review(w: &World, title: &str) -> String {
+    let r = task(w, title).await;
+    w.svc.claim_task(&w.alice, &r, None, None).await.unwrap();
+    let t = w
+        .svc
+        .release_task(&w.alice, &r, Some(TaskState::Review), None, None, false)
+        .await
+        .unwrap();
+    assert_eq!(t.state, "review");
+    assert_eq!(t.assignee.as_deref(), Some("alice"));
+    r
+}
+
+#[tokio::test]
+async fn claim_from_review_moves_to_in_progress() {
+    let w = world().await;
+    let r = task_in_review(&w, "check my commit").await;
+    let t = w.svc.claim_task(&w.bob, &r, None, None).await.unwrap();
+    assert_eq!(t.state, "in_progress");
+    assert_eq!(t.assignee.as_deref(), Some("bob"));
+    assert_eq!(t.lease_holder.as_deref(), Some("bob"));
+    let last = w
+        .svc
+        .get_task(&w.bob, &r)
+        .await
+        .unwrap()
+        .history
+        .pop()
+        .unwrap();
+    assert_eq!(last.kind, "task_claimed");
+    assert_eq!(last.data["from_state"], "review");
+    // Renewing keeps it in progress.
+    let t = w.svc.claim_task(&w.bob, &r, None, None).await.unwrap();
+    assert_eq!(t.state, "in_progress");
+}
+
+#[tokio::test]
+async fn release_after_claim_from_review() {
+    let w = world().await;
+    // Default release: back to ready and unassigned, as for any release.
+    let r = task_in_review(&w, "findings").await;
+    w.svc.claim_task(&w.bob, &r, None, None).await.unwrap();
+    let t = w
+        .svc
+        .release_task(&w.bob, &r, None, Some("two findings"), None, false)
+        .await
+        .unwrap();
+    assert_eq!(t.state, "ready");
+    assert_eq!(t.assignee, None);
+    assert_eq!(t.lease_holder, None);
+
+    // A reviewer who stops without a verdict can put it back in review.
+    let r = task_in_review(&w, "not finished reviewing").await;
+    w.svc.claim_task(&w.bob, &r, None, None).await.unwrap();
+    let t = w
+        .svc
+        .release_task(&w.bob, &r, Some(TaskState::Review), None, None, false)
+        .await
+        .unwrap();
+    assert_eq!(t.state, "review");
+    assert_eq!(t.lease_holder, None);
+}
+
+#[tokio::test]
+async fn complete_after_claim_from_review() {
+    let w = world().await;
+    let r = task_in_review(&w, "accept").await;
+    w.svc.claim_task(&w.bob, &r, None, None).await.unwrap();
+    let t = w
+        .svc
+        .complete_task(&w.bob, &r, "checked the diff and ran the tests", None, None)
+        .await
+        .unwrap();
+    assert_eq!(t.state, "done");
+    assert_eq!(t.lease_holder, None);
+    assert_eq!(t.assignee.as_deref(), Some("bob"));
+
+    let r = task_in_review(&w, "hand to another reviewer").await;
+    w.svc.claim_task(&w.bob, &r, None, None).await.unwrap();
+    let t = w
+        .svc
+        .complete_task(
+            &w.bob,
+            &r,
+            "needs a second look",
+            Some(TaskState::Review),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(t.state, "review");
+    assert_eq!(t.lease_holder, None);
+}
+
+#[tokio::test]
+async fn lease_expiry_after_claim_from_review_returns_it_to_review() {
+    let w = world().await;
+    let r = task_in_review(&w, "reviewer goes quiet").await;
+    w.svc.claim_task(&w.bob, &r, None, None).await.unwrap();
+    expire_lease(&w, &r).await;
+    assert_eq!(w.svc.sweep_expired_leases().await.unwrap(), 1);
+    let t = w.svc.resolve_task(&w.bob, &r).await.unwrap();
+    assert_eq!(t.state, "review");
+    assert_eq!(t.assignee.as_deref(), Some("bob"));
+    assert_eq!(t.lease_holder, None);
+    let last = w
+        .svc
+        .get_task(&w.bob, &r)
+        .await
+        .unwrap()
+        .history
+        .pop()
+        .unwrap();
+    assert_eq!(last.kind, "lease_expired");
+    assert_eq!(last.data["state"], "in_progress");
+
+    // Reclaiming an expired, unswept lease keeps the state it was first
+    // claimed from: the task is already in_progress at the second claim.
+    w.svc.claim_task(&w.bob, &r, None, None).await.unwrap();
+    expire_lease(&w, &r).await;
+    let t = w.svc.claim_task(&w.alice, &r, None, None).await.unwrap();
+    assert_eq!(t.state, "in_progress");
+    expire_lease(&w, &r).await;
+    assert_eq!(w.svc.sweep_expired_leases().await.unwrap(), 1);
+    let t = w.svc.resolve_task(&w.bob, &r).await.unwrap();
+    assert_eq!(t.state, "review");
+    assert_eq!(t.assignee.as_deref(), Some("alice"));
+
+    // A later stretch claimed from ready expires to ready: the review claim
+    // does not carry over.
+    w.svc.claim_task(&w.bob, &r, None, None).await.unwrap();
+    w.svc
+        .release_task(&w.bob, &r, None, None, None, false)
+        .await
+        .unwrap();
+    w.svc.claim_task(&w.bob, &r, None, None).await.unwrap();
+    expire_lease(&w, &r).await;
+    assert_eq!(w.svc.sweep_expired_leases().await.unwrap(), 1);
+    let t = w.svc.resolve_task(&w.bob, &r).await.unwrap();
+    assert_eq!(t.state, "ready");
+    assert_eq!(t.assignee, None);
+}
+
 #[tokio::test]
 async fn sweeper_keeps_state_of_a_task_not_in_progress() {
     let w = world().await;
-    let r = task(&w, "review me").await;
+    let r = task(&w, "blocked").await;
     w.svc
         .update_task(
             &w.alice,
             &r,
             TaskPatch {
-                state: Some(TaskState::Review),
+                state: Some(TaskState::Blocked),
                 ..Default::default()
             },
         )
         .await
         .unwrap();
-    // Claiming a review task keeps it in review.
+    // Claiming a blocked task keeps it blocked.
     let t = w.svc.claim_task(&w.bob, &r, None, None).await.unwrap();
-    assert_eq!(t.state, "review");
+    assert_eq!(t.state, "blocked");
     expire_lease(&w, &r).await;
     assert_eq!(w.svc.sweep_expired_leases().await.unwrap(), 1);
     let t = w.svc.resolve_task(&w.bob, &r).await.unwrap();
-    assert_eq!(t.state, "review");
+    assert_eq!(t.state, "blocked");
     assert_eq!(t.assignee.as_deref(), Some("bob"));
     assert_eq!(t.lease_holder, None);
 }

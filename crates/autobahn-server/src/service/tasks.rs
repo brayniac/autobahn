@@ -310,8 +310,9 @@ impl Service {
         }
     }
 
-    /// Take or renew the lease on a task. Moves `backlog`/`ready` tasks to
-    /// `in_progress` and assigns the task to the caller. Fails if another
+    /// Take or renew the lease on a task. Moves `backlog`, `ready` and
+    /// `review` tasks to `in_progress`, remembering which of those it came
+    /// from, and assigns the task to the caller. Fails if another
     /// actor holds a live lease or the task is closed. `agent` says which
     /// agent and model is doing the work; it is recorded in the event.
     pub async fn claim_task(
@@ -331,7 +332,8 @@ impl Service {
         let now = self.clock.now();
         let n = sqlx::query(
             "UPDATE tasks SET lease_actor_id = ?1, lease_expires_at = ?2, assignee_actor_id = ?1, \
-             state = CASE WHEN state IN ('backlog', 'ready') THEN 'in_progress' ELSE state END, updated_at = ?3 \
+             in_progress_from = CASE WHEN state IN ('backlog', 'ready', 'review') THEN state ELSE in_progress_from END, \
+             state = CASE WHEN state IN ('backlog', 'ready', 'review') THEN 'in_progress' ELSE state END, updated_at = ?3 \
              WHERE id = ?4 AND state NOT IN ('done', 'canceled') \
              AND (lease_actor_id IS NULL OR lease_expires_at <= ?3 OR lease_actor_id = ?1)",
         )
@@ -531,9 +533,10 @@ impl Service {
         Ok(task)
     }
 
-    /// Clear expired leases. `in_progress` tasks go back to `ready` and are
-    /// unassigned; tasks in other states keep their state. Returns the number
-    /// of leases cleared.
+    /// Clear expired leases. An `in_progress` task claimed from `review` goes
+    /// back to `review` and keeps its assignee; other `in_progress` tasks go
+    /// back to `ready` and are unassigned; tasks in other states keep their
+    /// state. Returns the number of leases cleared.
     pub async fn sweep_expired_leases(&self) -> Result<u64> {
         let mut tx = self.write_tx().await?;
         let now = self.clock.now();
@@ -561,19 +564,26 @@ impl Service {
             .await?;
             sqlx::query(
                 "UPDATE tasks SET lease_actor_id = NULL, lease_expires_at = NULL, \
-                 assignee_actor_id = CASE WHEN state = 'in_progress' THEN NULL ELSE assignee_actor_id END, \
-                 state = CASE WHEN state = 'in_progress' THEN 'ready' ELSE state END, updated_at = ? WHERE id = ?",
+                 assignee_actor_id = CASE WHEN state = 'in_progress' AND in_progress_from IS NOT 'review' \
+                 THEN NULL ELSE assignee_actor_id END, \
+                 state = CASE WHEN state != 'in_progress' THEN state \
+                 WHEN in_progress_from = 'review' THEN 'review' ELSE 'ready' END, updated_at = ? WHERE id = ?",
             )
             .bind(now)
             .bind(id)
             .execute(&mut *tx)
             .await?;
+            let to: String = sqlx::query_scalar("SELECT state FROM tasks WHERE id = ?")
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await?;
+            // `state` is the state before the sweep and `to` the state after.
             self.record(
                 &mut tx,
                 None,
                 scope(&before),
                 "lease_expired",
-                json!({ "holder": before.lease_holder, "state": before.state, "handoff_since_claim": handoff_since_claim }),
+                json!({ "holder": before.lease_holder, "state": before.state, "to": to, "handoff_since_claim": handoff_since_claim }),
             )
             .await?;
         }
