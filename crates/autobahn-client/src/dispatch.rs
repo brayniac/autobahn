@@ -2075,10 +2075,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let git = |args: &[&str]| {
             assert!(
-                std::process::Command::new("git")
-                    .arg("-C")
-                    .arg(t.path())
-                    .args(args)
+                crate::hygiene::git_command(t.path(), args)
                     .status()
                     .unwrap()
                     .success()

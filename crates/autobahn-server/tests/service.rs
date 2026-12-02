@@ -1397,3 +1397,6 @@ async fn write_handoff_refused_on_a_closed_task() {
             .is_empty()
     );
 }
+
+#[path = "../../../test-support/hygiene.rs"]
+mod hygiene;

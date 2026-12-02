@@ -275,3 +275,6 @@ async fn metrics_is_public() {
     let me = http.get(format!("{base}/api/me")).send().await.unwrap();
     assert_eq!(me.status(), 401);
 }
+
+#[path = "../../../test-support/hygiene.rs"]
+mod hygiene;
