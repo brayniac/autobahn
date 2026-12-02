@@ -7,6 +7,33 @@ set -uo pipefail
 
 log() { echo "===> $*"; }
 
+# Which tag named this commit. rack-ci hands the ref over as RACK_CI_REF
+# (refs/tags/v0.1.6 for a release); outside rack-ci, ask the checkout.
+release_tag() {
+    local ref="${RACK_CI_REF:-}"
+    case "${ref#refs/tags/}" in
+        v*) echo "${ref#refs/tags/}"; return ;;
+    esac
+    git describe --exact-match --tags HEAD
+}
+
+# Refuse to release a tag that does not name the workspace version, so a
+# mistagged commit cannot publish a .deb whose name lies about its version.
+check_tag_matches_workspace() {
+    local tag="$1" version
+    version=$(sed -n 's/^version = "\([0-9][0-9.]*\)".*/\1/p' Cargo.toml | head -1)
+    [ -n "$version" ] || { log "cannot read the workspace version from Cargo.toml"; exit 1; }
+    if [ "v$version" != "$tag" ]; then
+        log "tag $tag does not match workspace version $version (expected v$version); refusing to release"
+        exit 1
+    fi
+    log "tag $tag matches workspace version $version"
+}
+
+tag=$(release_tag) || tag=""
+[ -n "$tag" ] || { log "no v* tag names this commit; refusing to release"; exit 1; }
+check_tag_matches_workspace "$tag"
+
 # Every current target image has cargo; the bootstrap covers one that does not.
 if ! command -v cargo >/dev/null 2>&1 && [ -f "$HOME/.cargo/env" ]; then
     . "$HOME/.cargo/env"
@@ -30,8 +57,9 @@ command -v cargo-deb >/dev/null 2>&1 || {
 
 rm -rf dist && mkdir -p dist
 
-log "cargo build --release -p autobahn-server"
-cargo build --release -p autobahn-server || { log "build FAILED"; exit 1; }
+# --locked: a release must build the exact dependency set the tag committed.
+log "cargo build --release --locked -p autobahn-server"
+cargo build --release --locked -p autobahn-server || { log "build FAILED"; exit 1; }
 
 # Fail if this build needs newer glibc symbols than the libc6 floor in the
 # package's depends, since Depends would then be wrong.
@@ -45,7 +73,9 @@ if [ "$(printf '%s\n%s\n' "$floor" "$need" | sort -V | tail -1)" != "$floor" ]; 
     exit 1
 fi
 
-log "cargo deb -p autobahn-server"
+# --no-build: package the binary the --locked build produced; cargo-deb must
+# not resolve dependencies or rebuild on its own.
+log "cargo deb -p autobahn-server --no-build --output dist/"
 cargo deb -p autobahn-server --no-build --output dist/ || { log "package FAILED"; exit 1; }
 
 shopt -s nullglob
