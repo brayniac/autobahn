@@ -909,3 +909,6 @@ async fn an_expired_lease_on_a_blocked_task_is_not_an_in_progress_expiry() {
     let items = attention(&w, &w.alice).await;
     assert!(of_kind(&items, "lease_expired").is_empty(), "{items:?}");
 }
+
+#[path = "../../../test-support/hygiene.rs"]
+mod hygiene;

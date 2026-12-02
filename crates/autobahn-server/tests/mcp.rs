@@ -354,3 +354,6 @@ async fn catch_up_arguments_reach_the_query() {
     };
     assert!(refused, "an unparseable since is refused");
 }
+
+#[path = "../../../test-support/hygiene.rs"]
+mod hygiene;

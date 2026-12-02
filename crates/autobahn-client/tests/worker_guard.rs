@@ -131,3 +131,6 @@ fn initialize_instructions_list_workers_only_for_a_non_worker() {
         assert!(!s.contains(not), "{not} present: {s}");
     }
 }
+
+#[path = "../../../test-support/hygiene.rs"]
+mod hygiene;
