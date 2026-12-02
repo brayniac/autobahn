@@ -4,7 +4,7 @@ opened: 2026-12-02
 updated: 2026-12-02
 task: AB-50
 branch: task/ab-50
-prs: []
+prs: [13]
 ---
 # Claiming a task in review moves it to in_progress
 
