@@ -1120,11 +1120,6 @@ async fn sigterm_stops_the_job_and_pushes_a_side_branch() {
         git(&s.repo, &["config", &format!("branch.{}.merge", j.branch)]),
         "refs/heads/task/web-1"
     );
-    // Row 53.
-    assert!(
-        body.contains("UNPRINTED-LINE") || !body.contains("UNPRINTED"),
-        "{body}"
-    );
 }
 
 /// Row 26 is a unit test in procs (descriptor passing).
@@ -1799,13 +1794,14 @@ async fn sigterm_while_uploading_only_records_it() {
     assert_eq!(task(&s, "WEB-1").await["task"]["state"], "review");
 }
 
-/// Row 38: the SIGTERM commit leaves out the handoff file.
+/// Row 38: the SIGTERM commit leaves out the handoff file. Row 53: the
+/// stop path's handoff keeps the worker's text.
 #[tokio::test]
 async fn the_sigterm_commit_leaves_out_the_handoff_file() {
     let s = setup().await;
     let body = gated_script().replace(
         "touch \"$AUTOBAHN_JOB_DIR/started\"",
-        "printf '## Goal\\nx\\n' > \"$AUTOBAHN_HANDOFF_PATH\"\ntouch \"$AUTOBAHN_JOB_DIR/started\"",
+        "printf '## Goal\\nx\\nUNPRINTED-LINE\\n' > \"$AUTOBAHN_HANDOFF_PATH\"\ntouch \"$AUTOBAHN_JOB_DIR/started\"",
     );
     let d = D::new(worker(&script(&s, "gated-handoff.sh", &body))).build(&s);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
@@ -1821,6 +1817,12 @@ async fn the_sigterm_commit_leaves_out_the_handoff_file() {
     );
     assert!(files.contains("work.txt"), "{files}");
     assert!(!files.contains(".autobahn-handoff.md"), "{files}");
+    // Row 53.
+    let body = task(&s, "WEB-1").await["latest_handoff"]["body"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(body.contains("UNPRINTED-LINE"), "{body}");
 }
 
 /// Row 40: the owner-group kill skips a leader from another boot.
