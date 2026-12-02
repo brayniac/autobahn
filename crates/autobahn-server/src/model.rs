@@ -155,6 +155,19 @@ pub struct DocHit {
     pub snippet: String,
 }
 
+/// The result of `Service::rename_project`.
+#[derive(Debug, Clone, Serialize)]
+pub struct ProjectRename {
+    pub from: String,
+    pub to: String,
+    /// Every former key of the project after the rename, sorted.
+    pub aliases: Vec<String>,
+    /// Refs (under the old key) of tasks that held a live lease.
+    pub leased: Vec<String>,
+    /// Whether `--force` was given.
+    pub forced: bool,
+}
+
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct ProjectBrief {
     pub project: Project,

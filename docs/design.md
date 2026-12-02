@@ -36,7 +36,9 @@ same audit record whichever interface it came through.
 - **customer**: the top-level access boundary. A non-admin user sees a customer
   only if they are in `customer_members`.
 - **project**: belongs to one customer. Has a globally unique short `key`
-  (`WEB`, `INFRA`) used in task references. May name a `repo` URL.
+  (`WEB`, `INFRA`) used in task references. May name a `repo` URL. The key
+  can be changed with `project-rename`; its former keys stay usable as
+  aliases. See "Renaming a project" below.
 - **task**: `<KEY>-<n>`, numbered per project. States: `backlog`, `ready`,
   `in_progress`, `review`, `blocked`, `done`, `canceled`.
 - **handoff**: the outgoing worker's markdown summary of a task, with an
@@ -51,11 +53,67 @@ same audit record whichever interface it came through.
 All timestamps are stored as integer Unix milliseconds so comparisons in SQL
 are numeric.
 
+## Renaming a project
+
+`autobahn-server project-rename OLD NEW [--force]` changes a project's key, for
+example from `AB` to `AUTOBAHN`. Tasks, events and docs reference the project
+by id, attempts reference the task, and a task's ref is computed from the
+project's key and the task's number, so every ref changes with the key
+(`AB-12` becomes `AUTOBAHN-12`) and no task row is rewritten.
+
+- NEW follows the key rules of project creation (2-10 characters, A-Z then A-Z
+  or 0-9, upper-cased). The rename is refused if NEW is another project's key
+  or former key, or if it is already the project's key.
+- OLD may be the current key or any former key.
+- The rename is refused while any task in the project holds a live lease, and
+  the error lists those tasks. `--force` renames anyway. The lease holders keep
+  working: their refs under the old key still resolve.
+- It runs in one transaction and records a `project_renamed` event with
+  `{from, to, forced, leased}`: `forced` is whether `--force` was given and
+  `leased` lists the refs (under the old key) that held a live lease.
+
+The key the project leaves is stored in `project_key_aliases` (migration
+0008). Every MCP tool and JSON API route that looks up an existing project by
+key or a task by ref (`project_brief`, `search_tasks`, `get_task`,
+`claim_task`, `log_progress`, `write_doc`, `catch_up` and the rest) goes
+through `resolve_project` or `resolve_task`, which accept a former key.
+`project` and `task` fields in responses use the current key, and new tasks
+get it. An event's `data` keeps the keys and refs it was recorded with.
+`create_project` refuses a former key.
+Renaming back to a former key removes that alias, so a project never has its
+own key as an alias. The metrics exclusion list also matches former keys, so a
+project excluded as `AB` stays excluded after it becomes `AUTOBAHN`.
+
+The rename is an admin CLI command only. There is no MCP tool or HTTP route
+for it: it is rare, it changes names that people and scripts outside the
+database use, and the operator commands `member-add` and `training-opt-in`
+are CLI-only for the same reason. Running it needs access
+to the database file.
+
+Not rewritten:
+
+- Text that mentions an old ref: task bodies, handoff bodies, docs, commit
+  messages. Those refs still resolve when looked up.
+- Git branches. A task that has a handoff keeps its branch: pickup checks out
+  the handoff's `code.branch` (`task/ab-12`) and checkpoint pushes to that
+  branch's upstream, and dispatch uses the handoff's `code.branch` as the push
+  target. Dispatch names a branch from the current ref (`task/autobahn-12`)
+  only for a task with no handoff branch. Remote branches are not renamed.
+- The client's job records and job-branch registry, which hold the ref the
+  job started under.
+- External configuration and scripts: `--metrics-exclude-project` values
+  (matched through the alias, but not changed), shell scripts, notes.
+- `/metrics` series, which are labelled with the current key. Series under the
+  old key stop, and series under the new key start with the project's full
+  totals.
+
 ## Task leases
 
 An actor claims a task before working on it. A claim sets
 `lease_actor_id` and `lease_expires_at` (default 30 minutes) and moves a
-`backlog`/`ready` task to `in_progress`. The claim is a single conditional
+`backlog`, `ready` or `review` task to `in_progress`, recording the state it
+came from in `in_progress_from`. A claim on a `blocked` or `in_progress` task
+leaves the state alone. The claim is a single conditional
 `UPDATE`; it succeeds only if there is no lease, the lease has expired, or the
 caller already holds it. `log_progress` by the holder renews a live lease;
 once the lease has expired, the holder must `claim_task` again, whether or
@@ -63,14 +121,40 @@ not the sweeper has run. Before the sweep the call is refused with a
 conflict; after it, the call records the note and leaves the task without a
 lease.
 
-A sweeper runs every 60 seconds. For each `in_progress` task whose lease has
-expired, it clears the lease, sets the state back to `ready` and records a
-`lease_expired` event. A crashed agent therefore leaves its task in the queue
-instead of in progress indefinitely. The event's `handoff_since_claim` says
-whether the holder wrote a handoff after their most recent claim (claiming
-your own lease again after it expired counts as a new claim); when it is
-false, the next worker starts without one and any unpushed work is only on
-the previous holder's machine.
+A sweeper runs every 60 seconds. For each task whose lease has expired, it
+clears the lease and records a `lease_expired` event. An `in_progress` task
+claimed from `review` goes back to `review` and keeps its assignee; any other
+`in_progress` task goes back to `ready` and is unassigned; a task in another
+state keeps its state and assignee. A crashed agent therefore leaves its
+task in the queue instead of in progress indefinitely, and a reviewer who
+goes quiet leaves the worker's attempt still awaiting review.
+
+The `lease_expired` event records `state`, the state before the sweep, and
+`to`, the state after it. Its `handoff_since_claim` says whether the holder
+wrote a handoff after their most recent claim (claiming your own lease again
+after it expired counts as a new claim); when it is false, the next worker
+starts without one and any unpushed work is only on the previous holder's
+machine.
+
+Claiming a task in `review` (a reviewer picking it up to check a worker's
+commit) moves it to `in_progress`, so list views show someone working on it
+rather than a task waiting for a reviewer. The reviewer then either calls
+`complete_task` (to `done`, or back to `review`), or releases it with a
+handoff; `release_task` defaults to `ready` and takes any state other than
+`in_progress`, `review` included.
+
+State transitions, by call:
+
+| From | Call | To |
+|------|------|----|
+| `backlog`, `ready`, `review` | `claim_task` | `in_progress` |
+| `blocked`, `in_progress` | `claim_task` | unchanged |
+| any open state | `release_task` | the given state, default `ready`; never `in_progress` |
+| any open state | `complete_task` | `done` (default) or `review` |
+| `in_progress`, claimed from `review` | lease expiry (sweeper) | `review` |
+| `in_progress`, otherwise | lease expiry (sweeper) | `ready` |
+| any other state | lease expiry (sweeper) | unchanged |
+| any | `update_task` with a state | that state; never `in_progress` |
 
 Leases apply to humans too. Once the web UI accepts writes, it will renew a
 lease while the task is open and assigned to the viewer.
@@ -556,8 +640,10 @@ worktree). A failed job keeps its worktree for inspection.
 
 Jobs live in the client process. If the client exits normally its workers
 are killed; if it is killed outright they are orphaned. Either way the
-lease expires and the task returns to `ready`. Logs, and the worktrees of
-failed jobs, stay on disk.
+lease expires and the sweeper returns the task to `review` if it was
+dispatched from `review`, leaves a `blocked` task `blocked`, and otherwise
+returns it to `ready`. Logs, and the worktrees of failed jobs, stay
+on disk.
 
 ## Training data
 
@@ -760,7 +846,9 @@ An entry that is not a valid project key (2-10 characters, A-Z then A-Z or
 environment variable that is not valid UTF-8. At startup the server logs the
 effective list and a warning for each entry that matches no existing project.
 The list is read once at startup. A project created while the server runs is
-left out only if its key was already in the list.
+left out only if its key was already in the list. An entry also matches a
+project's former key (see "Renaming a project"), so a rename does not expose
+an excluded project.
 
 Every series is labelled `model` (the attempt's model, empty if unknown),
 `agent` and `project` (key); rows are not deleted, so sums only grow and are typed
@@ -949,6 +1037,139 @@ cannot produce them: every job ends with a handoff, which goes into the
 next job's prompt, so no two jobs share a prompt and `dpo_attempts.jsonl`
 is empty for attempts the client records.
 
+## Attention and catch-up
+
+Two queries for someone returning to the tracker. Both are scoped
+per token: they read only customers the calling actor's user is a member of
+(every customer for an admin). Naming a project the caller cannot see fails
+with the same not-found error as a project that does not exist. Results are
+returned to the caller and written nowhere else; the one thing stored is a
+per-actor catch-up mark (below).
+
+### attention
+
+`attention` (MCP tool, `GET /api/attention?project=`) returns one list of
+items, each with `kind`, `project`, `task`, `title`, `why`, `since` and an
+optional `detail`. Order is fixed: kind in the order below, then `since`
+ascending (oldest first), then task reference. A task can appear once per
+kind, so under several kinds at once (for example `review` and
+`open_questions`).
+
+| Kind | An item exists while | `since` |
+|---|---|---|
+| `review` | the task is in state `review` | the task's last update |
+| `failed_attempt` | the task is open, no `task_claimed` event followed the `attempt_recorded` event of its newest attempt with outcome `failed`, and no lease on the task is live | the attempt's creation time |
+| `open_questions` | the task is open and its newest handoff has a non-empty "Open questions" section | the handoff's creation time |
+| `lease_expired` | the task is `in_progress` with a lease past its expiry (not yet swept), or the newest `lease_expired` event for the task recorded `in_progress` and sent the task to `ready` (events from before `to` was recorded count as sent to `ready`), the task is `ready` and no claim followed | the lease expiry, or the event time |
+| `blocked` | the task is in state `blocked` | the task's last update |
+
+Limits of what the server knows:
+
+- Attempts are stored as `succeeded` or `failed` only. The server has no job
+  table: jobs live in autobahn-client. A timed-out or canceled worker run
+  appears as `failed_attempt` only if the client recorded an attempt for it
+  with outcome `failed`; the error text is in `detail`.
+- A claim here is a `task_claimed` event after the failed attempt's
+  `attempt_recorded` event. Renewing a live lease records `lease_renewed`,
+  which does not count. A task with a live lease is not listed, since
+  someone holds it.
+- The events do not record which run an attempt belongs to, and the attempt's
+  time is when the server received it. The client releases the task before
+  it uploads the attempt and retries a failed upload, so an upload can land
+  after the next claim. Such a failure is hidden while the later lease is
+  live and listed after it ends, until the task is claimed again. The newest
+  failed attempt is the one the server recorded last, so a late failure from
+  an earlier run is treated as the newest.
+- Only a claim clears a failure. A succeeded attempt does not: a failure
+  followed by a success with no claim between them stays listed (for
+  example the run's actor renewed its live lease with `claim_task`, which
+  records `lease_renewed`; autobahn-client's dispatch refuses a leased task
+  and does not produce this). Nor does a state change: a task completed
+  without a claim and later reopened, or moved to `backlog`, is listed
+  again with its old failure.
+- There is no "blocked on a decision" state or tag. Every `blocked` task is
+  listed; the reader decides whether it needs a decision.
+- A section is "Open questions" if a `#` heading (one or more `#`, then a
+  space or tab) has that text (case-insensitive, optional trailing colon and
+  closing `#`s). Setext headings and headings nested in list items are not
+  recognised. If no heading has it, a
+  bold label counts: a line that is only `**Open questions**` or
+  `**Open questions:**`, or that starts with `**Open questions:**` or
+  `**Open questions**:` followed by text, which is then the section's first
+  line. A bold-label section ends at the next heading or the next line that
+  starts with a bold label, so questions written as bold lines under a bold
+  label are cut off. Lines inside fenced code blocks are never headings; a
+  fence closes only on a line of the same character, at least as long, with
+  nothing after it. A line indented more than three spaces or by a tab is
+  never a heading. The section is empty if every line is empty, is "no", or
+  starts with "none", "nothing", "n/a", "no questions" or "no open
+  questions" followed by the end of the line or a non-alphanumeric
+  character, ignoring list markers (`-`, `*`, `+`, `•`, `1.`, `1)`), `_`,
+  parentheses and a trailing '.'. False
+  negative: "None of the options work; which?" starts with "none" and is
+  treated as empty, so that task is not listed.
+
+### catch_up
+
+`catch_up` (MCP tool,
+`GET /api/catchup?since=&after_event=&projects=&limit=`) returns the events
+in a window, oldest first, for the named projects or, with none named, every
+visible project. It returns data only; the calling agent summarises it
+and finds themes. Event kinds included: `task_created`, `task_claimed`,
+`task_released`, `task_completed`, `task_updated`, `handoff_written` (with
+`handoff.title`, the first line that is not a heading, and
+`handoff.left_to_do`), `attempt_recorded` (outcome in `data`),
+`attempt_reviewed` (verdict in `data`), `lease_expired`, `doc_written`,
+`project_created`, `project_updated` and `project_renamed`. The other
+recorded kinds, `progress`, `lease_renewed`, `customer_created` and
+`training_opt_in_changed`, are left out. `holding`
+lists tasks with a live lease at `until`, with the holder.
+
+The window depends on `since` and `after_event`:
+
+- With `since` (a timestamp), `after_event` (an event id) or both, events
+  with `at > since` and `id > after_event`, up to the newest event at the time
+  of the call. The mark is not read or changed.
+- With neither, events with an id above the actor's `catchup_marks.event_id`,
+  or, if there is no mark, events from the last 24 hours.
+
+The mark is an event id. Event ids are assigned in commit order: SQLite
+allows one write transaction at a time, and an id is taken from the
+`AUTOINCREMENT` key inside that transaction. Paging by id therefore repeats
+nothing and skips nothing, including events that share a millisecond or
+commit while the query runs. The query reads the newest event id in the
+same transaction as the events and returns nothing above it. `through_event`
+is that id, or the last returned event's id if `truncated`.
+
+A call with neither `since` nor `after_event` that names no projects moves
+the mark to `through_event`: the last returned event's id if the result hit
+`limit` (default 200, at most 1000; `truncated` is true), otherwise the newest
+event id read, which can belong to an event the caller cannot see. The
+update keeps the larger of the stored and new id, so two concurrent calls by
+one actor cannot move the mark backwards. A call that names projects leaves
+the mark, so a later all-projects call still returns events the narrower call
+did not cover. The mark is per actor; tokens and sessions of the same actor
+share it, so one session's catch-up moves it for the others. Events of a
+customer the actor joins later whose ids are below the mark are not returned
+by a mark call; use `since`.
+
+A truncated call that moves the mark continues by calling again. Any other
+truncated call continues by repeating it with `after_event` set to the id of
+its last event; resuming by time instead would skip or repeat events that
+share a millisecond.
+
+The `since` and default-window paths read every event of the caller's
+visible customers up to the newest id. The mark and `after_event` paths read
+an id range.
+
+There is no `recent_activity` MCP tool. The newest events of a customer or
+project, newest first and including progress notes, are in
+`GET /api/activity?customer=&project=&limit=` and in `project_brief`.
+
+There is no CLI subcommand for either query. `autobahn-server`'s CLI
+administers the database and has no caller identity; use the MCP tools or the
+JSON API with a token.
+
 ## Docs and concurrency
 
 `write_doc` takes an optional `base_version`. If it is given and does not
@@ -970,7 +1191,10 @@ must re-read. Agents are told to always pass it.
 | `write_handoff`, `list_handoffs` | Checkpoint a task you hold, and read a task's handoffs. |
 | `list_attempts`, `review_attempt` | A task's worker runs, and a structured review of one. |
 | `search_knowledge`, `list_docs`, `read_doc`, `write_doc` | Knowledge base. |
-| `recent_activity` | Event feed, filtered by customer or project. |
+| `attention` | Everything waiting on a person across visible projects. See "Attention and catch-up". |
+| `catch_up` | Structured events since a time, an event id or your last catch-up, plus who holds what. See "Attention and catch-up". |
+
+Renaming a project's key is not an MCP tool; see "Renaming a project".
 
 ## Milestones
 

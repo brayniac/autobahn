@@ -15,8 +15,12 @@ const ATTEMPT_LABELS: &str = "COALESCE(a.model, '') AS model, a.agent AS agent, 
 const ATTEMPT_JOIN: &str =
     "FROM attempts a JOIN tasks t ON t.id = a.task_id JOIN projects p ON p.id = t.project_id";
 
-/// Binds one parameter: a JSON array of excluded project keys.
-const NOT_EXCLUDED: &str = "p.key NOT IN (SELECT value FROM json_each(?))";
+/// Binds one parameter (`?1`, used twice): a JSON array of excluded project
+/// keys. A key matches the project's current key or a former key, so an
+/// exclusion survives `project-rename`.
+const NOT_EXCLUDED: &str = "p.key NOT IN (SELECT value FROM json_each(?1)) \
+    AND p.id NOT IN (SELECT project_id FROM project_key_aliases \
+    WHERE key IN (SELECT value FROM json_each(?1)))";
 
 /// Escape a label value per the text exposition format.
 fn esc(v: &str) -> String {
