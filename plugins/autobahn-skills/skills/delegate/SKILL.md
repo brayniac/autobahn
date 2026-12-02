@@ -63,15 +63,21 @@ supply.
    running when this client exits; after a restart, `job_status` lists it
    and `wait_job` waits on it. If its supervisor died, the first client
    that looks at the job kills what is left of it and releases the task:
-   into its prior state if no worker had run; otherwise with a handoff
-   naming the kept worktree, to `review` or `blocked` if it was dispatched
-   from that state, else to `ready`.
+   into its prior state, with no handoff, if the supervisor died before the
+   worker stage; otherwise with a handoff naming the kept worktree, to
+   `review` or `blocked` if it was dispatched from that state, else to
+   `ready` (a job whose `finish` had already returned goes to `ready`).
 5. A job that succeeded leaves the task in `review` with the worker's
-   handoff and pushed commit. A job that failed, timed out or was canceled
-   leaves it in `ready`, with a handoff that says what happened; if the
-   push also failed, there is no commit, and the handoff names the worktree
-   on this machine that holds the work. A job canceled before its worker
-   started returns the task to the state it was in, with no handoff.
+   handoff and pushed commit. A job whose `end` is `failed`, `timed_out` or
+   `canceled` after its worker started leaves it in `ready`, with a
+   handoff that says what happened; if the push also failed, there is no
+   commit, and the handoff names the worktree on this machine that holds
+   the work. A job whose `end` is `terminated` (a signal to its
+   supervisor) or `supervisor_lost` leaves it in `review` or `blocked` if
+   it was dispatched from that state, else in `ready`, with such a
+   handoff. A job canceled or failed before its worker started
+   (`start_failed`) returns the task to the state it was in, with no
+   handoff.
 
 ## 2. Review the result
 

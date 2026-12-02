@@ -227,7 +227,8 @@ red when it keeps `backlog`) and
 `a_sigterm_releases_into_review_when_dispatched_from_it` (red when the
 stop path releases to `ready`). A job that ran to the end, a canceled one
 included, keeps the rule `finish` had before AB-48: `review` after exit 0,
-else `ready`. `HYGIENE_SKIP`'s scope has a test in `tests/leftovers.rs`
+else `ready`, and so does recovery after `finish` returned, which
+releases to `ready` as the live fallback release does. `HYGIENE_SKIP`'s scope has a test in `tests/leftovers.rs`
 (`hygiene_skip_is_honoured_only_in_a_sandbox_tmp`, red without the sandbox
 check and red without the scrub).
 `dispatch`'s step 3 also resolves the recorded ref of a job on a task

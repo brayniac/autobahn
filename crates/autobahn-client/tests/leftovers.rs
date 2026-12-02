@@ -167,7 +167,24 @@ fn hygiene_skip_is_honoured_only_in_a_sandbox_tmp() {
     assert!(stderr.contains("temp dir leaked"), "{stderr}");
     let (ok, stderr) = run("skip_scrubbed", outside.path());
     assert!(ok, "{stderr}");
+    // Each half of the sandbox check alone: a directory named `tmp` whose
+    // parent is not a sandbox (as `/tmp` is), and a sandbox's other
+    // directory.
+    let named_tmp = outside.path().join("tmp");
+    std::fs::create_dir(&named_tmp).unwrap();
+    let (ok, stderr) = run("tmpdir", &named_tmp);
+    assert!(
+        !ok,
+        "the leak was not reported in a non-sandbox tmp\n{stderr}"
+    );
     let base = tempfile::tempdir().unwrap();
+    let other = base.path().join("autobahn-test-1-probe").join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let (ok, stderr) = run("tmpdir", &other);
+    assert!(
+        !ok,
+        "the leak was not reported in a sandbox's other dir\n{stderr}"
+    );
     let sandbox_tmp = base.path().join("autobahn-test-1-probe").join("tmp");
     std::fs::create_dir_all(&sandbox_tmp).unwrap();
     let (ok, stderr) = run("tmpdir", &sandbox_tmp);
