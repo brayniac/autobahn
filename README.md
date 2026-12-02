@@ -109,12 +109,17 @@ state is in `~/.local/state/autobahn/supervisors/<job id>/state.json`, and
 that uses the same state directory find it. If a supervisor dies, the next
 client to look at the job kills what is left of its worker and releases the
 task with a handoff that names the job, the kept worktree and the machine.
-On macOS, members of the worker's process group that are system binaries,
-such as a shell or `git`, are not killed by that recovery, because macOS
-does not show their environment; their pids are listed in the job's
-warnings. Job ids have four parts; a client from before job supervisors
-reports the branch config of a newer client's job as an unexpected change
-to the shared repository state, in its job warnings.
+On macOS, recovery does not kill members of the worker's process group,
+other than the worker itself, that are Apple platform binaries such as
+`/bin/sh` or `/usr/bin/git`, because macOS does not return their
+environment; their pids are listed in the job's warnings.
+
+A client from before job supervisors does not recognise a newer client's
+four-part job ids. When a newer client's job gets the branch name
+`<remote_branch>-<job id>` because the plain name was taken, an older
+client whose own job is running at the time reports that branch's
+`remote`/`merge` config as an unexpected change to the shared repository
+state, in that job's warnings.
 
 A worker may set `max_jobs = 1` (or more) to run at most that many of its
 jobs at once on the machine; further dispatches are claimed and queued, and

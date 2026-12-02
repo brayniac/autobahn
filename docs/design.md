@@ -1290,16 +1290,18 @@ and exits between the two steps is seen as `done`, not as dead.
 
 In `done`, whoever holds the lock:
 
-- `end = start_failed`: return `job.error` as the error. For a worker
-  without `max_jobs` (a job of a worker with `max_jobs` is first `queued`,
-  and `dispatch` returns then; subsection 4), a worker program
+- `end = start_failed`: return `job.error` as the error. A worker program
   that cannot be executed is still a synchronous `dispatch` error with the
   text "starting worker <name> (<program>): <errno text>", as today
   (`dispatch.rs:645-647`). So is a preparation step that moved into the
   supervisor and fails, such as `git worktree add` or `push_target`'s "no
   remote named <remote>" (`git.rs:210`): the supervisor ends those with
   `end = start_failed` and today's error text (subsection 1, "The
-  supervisor's order", step 0).
+  supervisor's order", step 0). The exception is a job `dispatch` saw in
+  phase `queued` and returned for: every job of a worker with `max_jobs`
+  passes through `queued` (subsection 4), so this happens when its slots
+  are taken and can happen when one is free; `wait_job` and `job_status`
+  then report the failure.
 - any other `end`: return the `Job`.
 
 In any other phase, with the lock held by someone else (an owner is
