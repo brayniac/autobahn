@@ -1,0 +1,1637 @@
+//! Job supervisors (docs/design.md, "Job supervisors", subsection 8): jobs
+//! that outlive the client that dispatched them, cancel from another
+//! client, recovery of a dead supervisor, signals, and the queue. Each test
+//! names its row in the design's table.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
+
+use autobahn_client::config::{Billing, Config, WorkerConfig};
+use autobahn_client::dispatch::{DispatchHooks, Dispatcher, JobState, Options};
+use autobahn_client::supervisor::Hooks;
+use autobahn_client::tracker::Tracker;
+use autobahn_server::api;
+use autobahn_server::model::{Actor, TaskState};
+use autobahn_server::service::{NewTask, Service};
+use serde_json::{Value, json};
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+struct Setup {
+    svc: Service,
+    admin: Actor,
+    tmp: tempfile::TempDir,
+    remote: PathBuf,
+    repo: PathBuf,
+    base: String,
+    token: String,
+    other_token: String,
+}
+
+async fn setup() -> Setup {
+    let tmp = tempfile::tempdir().unwrap();
+    // A file database: these tests kill clients mid-request, and a dropped
+    // query can close the pool's one in-memory connection, which takes the
+    // database with it.
+    let svc = Service::open(&format!(
+        "sqlite://{}",
+        tmp.path().join("db.sqlite").display()
+    ))
+    .await
+    .unwrap();
+    let app = api::router(
+        svc.clone(),
+        api::Config {
+            allowed_hosts: vec![],
+            metrics_exclude_projects: vec![],
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let admin = svc.create_user("root", "Root", true).await.unwrap();
+    svc.create_user("alice", "Alice", false).await.unwrap();
+    svc.create_customer(None, "acme", "Acme").await.unwrap();
+    svc.add_member("acme", "alice").await.unwrap();
+    svc.create_project(&admin, "acme", "WEB", "Website", "", None)
+        .await
+        .unwrap();
+    for title in [
+        "First", "Second", "Third", "Fourth", "Fifth", "Sixth", "Seventh",
+    ] {
+        svc.create_task(
+            &admin,
+            NewTask {
+                project: "WEB".into(),
+                title: title.into(),
+                body: "Do it.".into(),
+                state: Some(TaskState::Ready),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let (_, token) = svc
+        .create_token("alice", Some("pi-local"), "")
+        .await
+        .unwrap();
+    let (_, other_token) = svc.create_token("alice", Some("other"), "").await.unwrap();
+    let remote = tmp.path().join("remote.git");
+    let repo = tmp.path().join("repo");
+    git(
+        tmp.path(),
+        &[
+            "init",
+            "-q",
+            "--bare",
+            "-b",
+            "main",
+            remote.to_str().unwrap(),
+        ],
+    );
+    git(
+        tmp.path(),
+        &["init", "-q", "-b", "main", repo.to_str().unwrap()],
+    );
+    git(&repo, &["config", "user.name", "alice"]);
+    git(&repo, &["config", "user.email", "alice@example.com"]);
+    std::fs::write(repo.join("README.md"), "web\n").unwrap();
+    git(&repo, &["add", "README.md"]);
+    git(&repo, &["commit", "-q", "-m", "init"]);
+    git(
+        &repo,
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+    git(&repo, &["push", "-q", "-u", "origin", "main"]);
+    Setup {
+        svc,
+        admin,
+        tmp,
+        remote,
+        repo,
+        base,
+        token,
+        other_token,
+    }
+}
+
+fn script(s: &Setup, name: &str, body: &str) -> PathBuf {
+    let p = s.tmp.path().join(name);
+    std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+    p
+}
+
+fn worker(script: &Path) -> WorkerConfig {
+    WorkerConfig {
+        agent: "pi".into(),
+        model: Some("qwen3-coder".into()),
+        billing: Billing::Local,
+        headless: true,
+        command: vec!["sh".into(), script.display().to_string(), "{prompt}".into()],
+        token: None,
+        token_env: Some("WORKER_TOKEN".into()),
+        env: vec![],
+        timeout_minutes: Some(5),
+        max_jobs: None,
+        notes: None,
+        trajectory_format: None,
+        trajectory_stdout: false,
+        attribution: None,
+    }
+}
+
+/// A process that sleeps 60 s when `AUTOBAHN_TEST_SLEEP` is set: this test
+/// binary, running only [`sleeper`]. The tests use it in place of
+/// `/bin/sleep` because on macOS the kernel does not return the environment
+/// of an Apple platform binary, so a group kill cannot match one by
+/// `AUTOBAHN_WORKER` or `AUTOBAHN_SUPERVISOR`.
+fn sleeper_argv() -> Vec<String> {
+    vec![
+        std::env::current_exe().unwrap().display().to_string(),
+        "--exact".into(),
+        "sleeper".into(),
+        "--ignored".into(),
+        "--quiet".into(),
+    ]
+}
+
+/// The sleeper as a shell command line.
+fn sleeper_sh() -> String {
+    let argv: Vec<String> = sleeper_argv().iter().map(|a| format!("'{a}'")).collect();
+    format!("AUTOBAHN_TEST_SLEEP=1 {}", argv.join(" "))
+}
+
+/// The body of [`sleeper_argv`]'s process.
+#[test]
+#[ignore]
+fn sleeper() {
+    if std::env::var_os("AUTOBAHN_TEST_SLEEP").is_some() {
+        std::thread::sleep(Duration::from_secs(60));
+    }
+}
+
+/// The gated worker: `work.txt`, a sleeper child whose pid is in
+/// `child.pid`, then `started`, then a wait for `go`, then the handoff.
+const GATED: &str = r#"
+echo work > work.txt
+SLEEPER &
+echo $! > "$AUTOBAHN_JOB_DIR/child.pid"
+touch "$AUTOBAHN_JOB_DIR/started"
+while [ ! -f "$AUTOBAHN_JOB_DIR/go" ]; do sleep 0.1; done
+printf '## Goal\nx\n## Done\nwork\nUNPRINTED-LINE\n' > "$AUTOBAHN_HANDOFF_PATH"
+echo gated worker done
+"#;
+
+/// A worker that writes its handoff and exits 0.
+const QUICK: &str = r#"
+echo quick > quick.txt
+printf '## Goal\nq\n## Done\nquick\nUNPRINTED-LINE\n' > "$AUTOBAHN_HANDOFF_PATH"
+echo quick worker done
+"#;
+
+struct D {
+    hooks: Hooks,
+    dhooks: DispatchHooks,
+    workers: Vec<(String, WorkerConfig)>,
+    state: Option<PathBuf>,
+}
+
+impl D {
+    fn new(w: WorkerConfig) -> Self {
+        Self {
+            hooks: Hooks::default(),
+            dhooks: DispatchHooks::default(),
+            workers: vec![("pi-local".into(), w)],
+            state: None,
+        }
+    }
+
+    fn build(self, s: &Setup) -> Arc<Dispatcher> {
+        let mut cfg = Config::default();
+        for (n, w) in self.workers {
+            cfg.workers.insert(n, w);
+        }
+        let mut env: Vec<(String, String)> = std::env::vars()
+            .filter(|(k, _)| k != "AUTOBAHN_WORKER")
+            .collect();
+        env.push(("WORKER_TOKEN".into(), s.token.clone()));
+        Dispatcher::with_options(
+            cfg,
+            s.base.clone(),
+            self.state.unwrap_or_else(|| s.tmp.path().join("state")),
+            env,
+            Some("box".into()),
+            Options {
+                retry_delays: Some(vec![Duration::from_millis(10); 2]),
+                supervisor_program: Some(PathBuf::from(env!("CARGO_BIN_EXE_autobahn-client"))),
+                hooks: self.hooks,
+                dispatch_hooks: self.dhooks,
+            },
+        )
+    }
+}
+
+fn gated_script() -> String {
+    GATED.replace("SLEEPER", &sleeper_sh())
+}
+
+fn gated(s: &Setup) -> WorkerConfig {
+    worker(&script(s, "gated.sh", &gated_script()))
+}
+
+fn quick(s: &Setup) -> WorkerConfig {
+    worker(&script(s, "quick.sh", QUICK))
+}
+
+fn job_dir(s: &Setup, id: &str) -> PathBuf {
+    s.tmp.path().join("state/jobs").join(id)
+}
+
+fn ctl(s: &Setup, id: &str) -> PathBuf {
+    s.tmp.path().join("state/supervisors").join(id)
+}
+
+fn state(s: &Setup, id: &str) -> Value {
+    serde_json::from_slice(&std::fs::read(ctl(s, id).join("state.json")).unwrap()).unwrap()
+}
+
+async fn wait_file(p: &Path, secs: u64) {
+    let t = std::time::Instant::now();
+    while !p.exists() {
+        assert!(
+            t.elapsed() < Duration::from_secs(secs),
+            "{} did not appear",
+            p.display()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn alive(pid: i32) -> bool {
+    // SAFETY: kill with signal 0 only checks.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+/// Whether `pid` is gone or a zombie.
+fn gone(pid: i32) -> bool {
+    if !alive(pid) {
+        return true;
+    }
+    let out = Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    let st = String::from_utf8_lossy(&out.stdout);
+    st.trim().is_empty() || st.trim().starts_with('Z')
+}
+
+async fn wait_gone(pid: i32, secs: u64) -> bool {
+    let t = std::time::Instant::now();
+    while t.elapsed() < Duration::from_secs(secs) {
+        if gone(pid) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    false
+}
+
+fn read_pid(p: &Path) -> i32 {
+    std::fs::read_to_string(p).unwrap().trim().parse().unwrap()
+}
+
+fn kill(pid: i32, sig: i32) {
+    // SAFETY: kill has no memory-safety preconditions.
+    unsafe {
+        libc::kill(pid, sig);
+    }
+}
+
+fn owner_pid(s: &Setup, id: &str) -> i32 {
+    state(s, id)["owner"]["pid"].as_i64().unwrap() as i32
+}
+
+/// SIGKILL a job's supervisor once its gated worker has started.
+async fn kill_supervisor(s: &Setup, id: &str) -> i32 {
+    wait_file(&job_dir(s, id).join("started"), 30).await;
+    let pid = owner_pid(s, id);
+    kill(pid, libc::SIGKILL);
+    assert!(wait_gone(pid, 5).await, "supervisor {pid} survived SIGKILL");
+    pid
+}
+
+/// Wait until a job's supervisor lock is free and its phase is done.
+async fn wait_done(d: &Dispatcher, id: &str, secs: u64) -> autobahn_client::dispatch::Job {
+    let j = d.wait(id, Duration::from_secs(secs)).await.unwrap();
+    if j.phase.as_deref() != Some("done") {
+        // `log` is <state>/jobs/<id>/worker.log.
+        let state = j.log.ancestors().nth(3).unwrap();
+        let log =
+            std::fs::read_to_string(state.join("supervisors").join(id).join("supervisor.log"))
+                .unwrap_or_default();
+        let tail: String = log
+            .chars()
+            .skip(log.chars().count().saturating_sub(3000))
+            .collect();
+        eprintln!("supervisor.log ends:\n{tail}");
+    }
+    assert_eq!(j.phase.as_deref(), Some("done"), "{j:?}");
+    j
+}
+
+async fn task(s: &Setup, t: &str) -> Value {
+    let d = s.svc.get_task(&s.admin, t).await.unwrap();
+    serde_json::to_value(d).unwrap()
+}
+
+/// Events after the job's claim (by `session_id`).
+fn after_claim(task: &Value, id: &str) -> Vec<Value> {
+    let h = task["history"].as_array().unwrap();
+    let i = h
+        .iter()
+        .position(|e| e["kind"] == "task_claimed" && e["data"]["agent"]["session_id"] == id)
+        .expect("the job's claim");
+    h[i + 1..].to_vec()
+}
+
+fn worker_tracker(s: &Setup) -> Tracker {
+    Tracker::new(&s.base, &s.token)
+}
+
+fn other_tracker(s: &Setup) -> Tracker {
+    Tracker::new(&s.base, &s.other_token)
+}
+
+async fn expire_leases(s: &Setup) {
+    sqlx_exec(
+        s,
+        "UPDATE tasks SET lease_expires_at = 1 WHERE lease_expires_at IS NOT NULL",
+    )
+    .await;
+}
+
+async fn sqlx_exec(s: &Setup, q: &'static str) {
+    use sqlx::Executor;
+    s.svc.pool().execute(q).await.unwrap();
+}
+
+async fn attempts(s: &Setup, t: &str) -> Vec<autobahn_server::model::Attempt> {
+    s.svc.list_attempts(&s.admin, t).await.unwrap()
+}
+
+fn remote_tip(s: &Setup, branch: &str) -> String {
+    git(&s.remote, &["rev-parse", &format!("refs/heads/{branch}")])
+}
+
+// ---------------------------------------------------------------------------
+// An MCP client process over stdio, for rows 1 and 2.
+
+struct McpProc {
+    child: tokio::process::Child,
+    stdin: Option<tokio::process::ChildStdin>,
+    stdout: tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
+    next: u64,
+}
+
+impl McpProc {
+    async fn start(s: &Setup, config: &Path) -> Self {
+        Self::start_env(s, config, None).await
+    }
+
+    async fn start_env(s: &Setup, config: &Path, worker_job: Option<&str>) -> Self {
+        use tokio::io::AsyncBufReadExt;
+        let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_autobahn-client"));
+        cmd.args(["--agent", "test", "--token", &s.token])
+            .args(["--server", &s.base])
+            .arg("--config")
+            .arg(config)
+            .arg("--state-dir")
+            .arg(s.tmp.path().join("state"))
+            .arg("--repo")
+            .arg(&s.repo)
+            .env_remove("AUTOBAHN_WORKER")
+            .env("WORKER_TOKEN", &s.token)
+            .envs(worker_job.map(|j| ("AUTOBAHN_WORKER", j)))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .process_group(0);
+        let mut child = cmd.spawn().unwrap();
+        let stdin = child.stdin.take();
+        let stdout = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+        let mut p = Self {
+            child,
+            stdin,
+            stdout,
+            next: 1,
+        };
+        p.send(
+            json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{
+            "protocolVersion":"2025-03-26","capabilities":{},
+            "clientInfo":{"name":"test","version":"0"}}}),
+        )
+        .await;
+        p.recv(0).await;
+        p.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+            .await;
+        p
+    }
+
+    async fn send(&mut self, v: Value) {
+        use tokio::io::AsyncWriteExt;
+        let si = self.stdin.as_mut().unwrap();
+        si.write_all(format!("{v}\n").as_bytes()).await.unwrap();
+        si.flush().await.unwrap();
+    }
+
+    async fn recv(&mut self, id: u64) -> Value {
+        loop {
+            let line = self
+                .stdout
+                .next_line()
+                .await
+                .unwrap()
+                .expect("client exited");
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if v["id"] == id {
+                return v["result"].clone();
+            }
+        }
+    }
+
+    /// Call a tool and return its raw result.
+    async fn call_raw(&mut self, tool: &str, args: Value) -> Value {
+        let id = self.next;
+        self.next += 1;
+        self.send(json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+            "params":{"name":tool,"arguments":args}}))
+            .await;
+        self.recv(id).await
+    }
+
+    /// Call a tool and return its structured result.
+    async fn call(&mut self, tool: &str, args: Value) -> Value {
+        let r = self.call_raw(tool, args).await;
+        assert_ne!(r["isError"], true, "{tool}: {r}");
+        r["structuredContent"].clone()
+    }
+}
+
+fn client_toml(s: &Setup) -> PathBuf {
+    let p = s.tmp.path().join("client.toml");
+    std::fs::write(
+        &p,
+        format!(
+            "[workers.pi-local]\nagent = \"pi\"\nmodel = \"qwen3-coder\"\nbilling = \"local\"\n\
+             headless = true\ncommand = [\"sh\", {:?}, \"{{prompt}}\"]\ntoken_env = \"WORKER_TOKEN\"\n",
+            script(s, "gated.sh", &gated_script()).display().to_string()
+        ),
+    )
+    .unwrap();
+    p
+}
+
+/// Rows 1 and 2: the dispatching client ends; the job completes and a
+/// second client process reports it.
+async fn job_outlives_client(kill_group: bool) {
+    let s = setup().await;
+    let cfg = client_toml(&s);
+    let mut first = McpProc::start(&s, &cfg).await;
+    let job = first
+        .call(
+            "dispatch",
+            json!({ "task": "WEB-1", "worker": "pi-local", "repo_path": s.repo }),
+        )
+        .await;
+    let id = job["id"].as_str().unwrap().to_string();
+    wait_file(&job_dir(&s, &id).join("started"), 30).await;
+    if kill_group {
+        let pg = first.child.id().unwrap() as i32;
+        // SAFETY: killpg has no memory-safety preconditions.
+        unsafe {
+            libc::killpg(pg, libc::SIGKILL);
+        }
+    } else {
+        first.stdin = None;
+    }
+    let _ = first.child.wait().await;
+    std::fs::write(job_dir(&s, &id).join("go"), "").unwrap();
+    let mut second = McpProc::start(&s, &cfg).await;
+    let done = second
+        .call("wait_job", json!({ "job": id, "timeout_seconds": 60 }))
+        .await;
+    assert_eq!(done["state"], "succeeded", "{done}");
+    assert_eq!(done["end"], "succeeded", "{done}");
+    assert!(done["attempt"].is_string(), "{done}");
+    let listed = second.call("job_status", json!({ "job": id })).await;
+    assert_eq!(listed["items"][0]["end"], "succeeded");
+    let commit = done["code"]["commit"].as_str().unwrap();
+    assert_eq!(remote_tip(&s, "task/web-1"), commit);
+    let t = task(&s, "WEB-1").await;
+    assert_eq!(t["task"]["state"], "review");
+    assert!(
+        t["latest_handoff"]["body"]
+            .as_str()
+            .unwrap()
+            .contains("UNPRINTED-LINE")
+    );
+    assert_eq!(attempts(&s, "WEB-1").await.len(), 1);
+    second.stdin = None;
+    let _ = second.child.wait().await;
+}
+
+/// Row 1.
+#[tokio::test]
+async fn a_job_survives_its_client_being_killed() {
+    job_outlives_client(true).await;
+}
+
+/// Row 2.
+#[tokio::test]
+async fn a_job_survives_its_client_exiting() {
+    job_outlives_client(false).await;
+}
+
+/// Row 41: the supervisor is not a descendant of the dispatching process.
+#[tokio::test]
+async fn the_supervisor_is_not_a_child_of_the_dispatcher() {
+    let s = setup().await;
+    let d = D::new(gated(&s)).build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let pid = owner_pid(&s, &job.id);
+    assert!(alive(pid));
+    let out = Command::new("ps")
+        .args(["-o", "ppid=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    let ppid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    assert!(!ppid.is_empty());
+    assert_ne!(ppid, std::process::id().to_string());
+    std::fs::write(job_dir(&s, &job.id).join("go"), "").unwrap();
+    wait_done(&d, &job.id, 60).await;
+}
+
+/// Row 7: cancel from another client.
+#[tokio::test]
+async fn cancel_from_another_client_stops_the_worker_group() {
+    let s = setup().await;
+    let d = D::new(gated(&s)).build(&s);
+    let d2 = D::new(gated(&s)).build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    wait_file(&job_dir(&s, &job.id).join("started"), 30).await;
+    let child = read_pid(&job_dir(&s, &job.id).join("child.pid"));
+    let j = d2.cancel(&job.id).await.unwrap();
+    assert_eq!(j.end.as_deref(), Some("canceled"), "{j:?}");
+    assert!(wait_gone(child, 5).await, "the worker's child survived");
+    let t = task(&s, "WEB-1").await;
+    assert_eq!(t["task"]["state"], "ready");
+    assert!(t["latest_handoff"].is_object());
+}
+
+/// Row 9: recovery kills a live worker and releases with a handoff.
+#[tokio::test]
+async fn recovery_kills_a_live_worker_and_releases() {
+    let s = setup().await;
+    let d = D::new(gated(&s)).build(&s);
+    let d2 = D::new(gated(&s)).build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let base_tip = git(&s.remote, &["branch", "--list"]);
+    kill_supervisor(&s, &job.id).await;
+    let worker_pid = state(&s, &job.id)["worker"]["pid"].as_i64().unwrap() as i32;
+    let child = read_pid(&job_dir(&s, &job.id).join("child.pid"));
+    d2.job(&job.id).await.unwrap();
+    assert!(wait_gone(worker_pid, 2).await, "worker survived");
+    assert!(wait_gone(child, 2).await, "worker's child survived");
+    let j = wait_done(&d2, &job.id, 60).await;
+    assert_eq!(j.state, JobState::Failed);
+    assert_eq!(j.end.as_deref(), Some("supervisor_lost"), "{j:?}");
+    let t = task(&s, "WEB-1").await;
+    assert_eq!(t["task"]["state"], "ready");
+    let h = &t["latest_handoff"];
+    assert_eq!(h["author"], "alice/pi-local");
+    let body = h["body"].as_str().unwrap();
+    assert!(body.contains(&job.id), "{body}");
+    assert!(body.contains("phase running"), "{body}");
+    assert!(body.contains(&job.worktree.display().to_string()), "{body}");
+    assert!(body.contains("box"), "{body}");
+    assert!(body.contains("pushed nothing"), "{body}");
+    assert!(job.worktree.exists());
+    assert_eq!(git(&s.remote, &["branch", "--list"]), base_tip);
+    assert!(attempts(&s, "WEB-1").await.is_empty());
+}
+
+/// Row 43: recovery kills a dead worker's leftover group. Row 60: and
+/// keeps the worker's handoff text.
+#[tokio::test]
+async fn recovery_kills_a_dead_workers_leftover_group() {
+    let s = setup().await;
+    let d = D::new(gated(&s)).build(&s);
+    let d2 = D::new(gated(&s)).build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    kill_supervisor(&s, &job.id).await;
+    let worker_pid = state(&s, &job.id)["worker"]["pid"].as_i64().unwrap() as i32;
+    let child = read_pid(&job_dir(&s, &job.id).join("child.pid"));
+    std::fs::write(job_dir(&s, &job.id).join("go"), "").unwrap();
+    assert!(wait_gone(worker_pid, 10).await);
+    assert!(alive(child));
+    d2.job(&job.id).await.unwrap();
+    assert!(wait_gone(child, 2).await, "the leftover child survived");
+    let j = wait_done(&d2, &job.id, 60).await;
+    assert_eq!(j.end.as_deref(), Some("supervisor_lost"));
+    assert_eq!(state(&s, &job.id)["kill_reason"], "supervisor_lost");
+    let t = task(&s, "WEB-1").await;
+    let body = t["latest_handoff"]["body"].as_str().unwrap();
+    assert!(body.contains("Recovery killed processes"), "{body}");
+    // Row 60.
+    assert!(body.contains("UNPRINTED-LINE"), "{body}");
+}
+
+/// Row 3: a fast worker that is already finishing when dispatch first
+/// polls.
+#[tokio::test]
+async fn dispatch_returns_a_job_already_finishing() {
+    let s = setup().await;
+    let p = s.tmp.path().join("pause");
+    let mut b = D::new(quick(&s));
+    b.hooks.pause = Some(("in_finishing".into(), p.clone()));
+    b.dhooks.dispatch_first_poll_after = Some(s.tmp.path().join("pause.paused"));
+    b.dhooks.dispatch_wait_ms = Some(2000);
+    let d = b.build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    assert_eq!(job.phase.as_deref(), Some("finishing"));
+    std::fs::write(&p, "").unwrap();
+    let j = wait_done(&d, &job.id, 60).await;
+    assert_eq!(j.end.as_deref(), Some("succeeded"), "{j:?}");
+}
+
+/// Row 4: the supervisor dies after the gate byte.
+#[tokio::test]
+async fn a_supervisor_dead_after_the_gate_byte_is_recovered_by_dispatch() {
+    let s = setup().await;
+    let mut b = D::new(gated(&s));
+    b.hooks.exit_after = Some("after_gate".into());
+    let d = b.build(&s);
+    let err = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(msg.contains("wait_job"), "{msg}");
+    let id = msg
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .trim_end_matches(':')
+        .to_string();
+    let phase = state(&s, &id)["phase"].as_str().unwrap().to_string();
+    assert!(phase == "recovering" || phase == "done", "{phase}");
+    let j = wait_done(&d, &id, 60).await;
+    assert_eq!(j.end.as_deref(), Some("supervisor_lost"));
+    let cp = job_dir(&s, &id).join("child.pid");
+    if cp.exists() {
+        assert!(wait_gone(read_pid(&cp), 5).await);
+    }
+}
+
+/// Row 6: an unexecutable worker program writes the gate's line to the log.
+#[tokio::test]
+async fn an_unexecutable_program_is_named_in_the_log() {
+    let s = setup().await;
+    let mut w = gated(&s);
+    w.command = vec!["/nonexistent/program".into()];
+    let d = D::new(w).build(&s);
+    let err = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("starting worker pi-local (/nonexistent/program): "),
+        "{msg}"
+    );
+    let logs: Vec<String> = std::fs::read_dir(s.tmp.path().join("state/jobs"))
+        .unwrap()
+        .flatten()
+        .filter_map(|e| std::fs::read_to_string(e.path().join("worker.log")).ok())
+        .collect();
+    assert!(
+        logs.iter()
+            .any(|l| l.contains("exec /nonexistent/program: ")),
+        "{logs:?}"
+    );
+}
+
+/// Row 8: cancel before the gate.
+#[tokio::test]
+async fn cancel_before_the_gate_starts_no_worker() {
+    let s = setup().await;
+    let p = s.tmp.path().join("pause");
+    let mut b = D::new(gated(&s));
+    b.hooks.pause = Some(("before_gate".into(), p.clone()));
+    let d = b.build(&s);
+    let d2 = D::new(gated(&s)).build(&s);
+    let dd = d.clone();
+    let repo = s.repo.clone();
+    let h = tokio::spawn(async move { dd.dispatch("WEB-1", "pi-local", &repo).await });
+    wait_file(&s.tmp.path().join("pause.paused"), 30).await;
+    let id = std::fs::read_dir(s.tmp.path().join("state/supervisors"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .find(|n| !n.starts_with('.'))
+        .unwrap();
+    let c = tokio::spawn(async move { d2.cancel(&id).await });
+    let ids: Vec<_> = std::fs::read_dir(s.tmp.path().join("state/supervisors"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    wait_file(&ids[0].join("cancel"), 10).await;
+    std::fs::write(&p, "").unwrap();
+    let job = h.await.unwrap().unwrap();
+    let _ = c.await;
+    assert_eq!(job.end.as_deref(), Some("canceled"), "{job:?}");
+    let st = state(&s, &job.id);
+    assert!(st["worker"].is_null());
+    assert!(!job_dir(&s, &job.id).join("started").exists());
+    assert!(!job.worktree.exists());
+    assert_eq!(task(&s, "WEB-1").await["task"]["state"], "ready");
+}
+
+/// Row 12: the worker's actor renewed the lease from another session.
+#[tokio::test]
+async fn a_lease_renewed_by_the_same_actor_is_not_released() {
+    let s = setup().await;
+    let d = D::new(gated(&s)).build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    kill_supervisor(&s, &job.id).await;
+    let _: Value = worker_tracker(&s)
+        .call("claim_task", json!({ "task": "WEB-1" }))
+        .await
+        .unwrap();
+    let d2 = D::new(gated(&s)).build(&s);
+    let j = {
+        d2.job(&job.id).await.unwrap();
+        wait_done(&d2, &job.id, 60).await
+    };
+    let t = task(&s, "WEB-1").await;
+    assert_eq!(t["task"]["state"], "in_progress");
+    assert_eq!(t["task"]["lease_holder"], "alice/pi-local");
+    assert!(
+        !after_claim(&t, &job.id)
+            .iter()
+            .any(|e| e["kind"] == "task_released")
+    );
+    assert!(
+        j.error.as_deref().unwrap_or("").contains("lease_renewed"),
+        "{:?}",
+        j.error
+    );
+}
+
+/// Row 13: the worker's actor re-claimed after the job's lease expired.
+#[tokio::test]
+async fn a_lease_reclaimed_by_the_same_actor_is_not_released() {
+    let s = setup().await;
+    let d = D::new(gated(&s)).build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    kill_supervisor(&s, &job.id).await;
+    expire_leases(&s).await;
+    let _: Value = worker_tracker(&s)
+        .call("claim_task", json!({ "task": "WEB-1" }))
+        .await
+        .unwrap();
+    let d2 = D::new(gated(&s)).build(&s);
+    d2.job(&job.id).await.unwrap();
+    let j = wait_done(&d2, &job.id, 60).await;
+    let t = task(&s, "WEB-1").await;
+    assert_eq!(t["task"]["state"], "in_progress");
+    assert_eq!(t["task"]["lease_holder"], "alice/pi-local");
+    assert!(
+        j.error.as_deref().unwrap_or("").contains("task_claimed"),
+        "{:?}",
+        j.error
+    );
+}
+
+/// Row 14: another actor released with force and claimed.
+#[tokio::test]
+async fn a_task_taken_by_another_actor_names_the_release() {
+    let s = setup().await;
+    let d = D::new(gated(&s)).build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    kill_supervisor(&s, &job.id).await;
+    let o = other_tracker(&s);
+    let _: Value = o
+        .call("release_task", json!({ "task": "WEB-1", "force": true }))
+        .await
+        .unwrap();
+    let _: Value = o
+        .call("claim_task", json!({ "task": "WEB-1" }))
+        .await
+        .unwrap();
+    let rel_id = after_claim(&task(&s, "WEB-1").await, &job.id)
+        .iter()
+        .find(|e| e["kind"] == "task_released")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let d2 = D::new(gated(&s)).build(&s);
+    d2.job(&job.id).await.unwrap();
+    let j = wait_done(&d2, &job.id, 60).await;
+    let t = task(&s, "WEB-1").await;
+    assert_eq!(t["task"]["lease_holder"], "alice/other");
+    let err = j.error.unwrap_or_default();
+    assert!(
+        err.contains(&format!("event {rel_id} (task_released")),
+        "{err}"
+    );
+    let after: Vec<Value> = after_claim(&t, &job.id);
+    let other_claim = after
+        .iter()
+        .position(|e| e["kind"] == "task_claimed")
+        .unwrap();
+    assert!(
+        !after[other_claim..]
+            .iter()
+            .any(|e| e["kind"] == "handoff_written")
+    );
+}
+
+/// Row 15: dispatch stops after its claim.
+#[tokio::test]
+async fn a_dispatch_that_stopped_after_its_claim_is_released() {
+    let s = setup().await;
+    let mut b = D::new(gated(&s));
+    b.dhooks.stop_after_claim = true;
+    let d = b.build(&s);
+    d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap_err();
+    let id = d.jobs().await.first().map(|j| j.id.clone());
+    // The first `jobs` call above is itself a finder.
+    let id = id.unwrap_or_else(|| {
+        std::fs::read_dir(s.tmp.path().join("state/supervisors"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .find(|n| !n.starts_with('.'))
+            .unwrap()
+    });
+    let d2 = D::new(gated(&s)).build(&s);
+    d2.job(&id).await.unwrap();
+    wait_done(&d2, &id, 60).await;
+    assert_eq!(task(&s, "WEB-1").await["task"]["state"], "ready");
+    assert!(!job_dir(&s, &id).exists());
+}
+
+/// Row 16: dispatch stops before its claim; the worker's actor claims.
+#[tokio::test]
+async fn a_dispatch_that_stopped_before_its_claim_releases_nothing() {
+    let s = setup().await;
+    let mut b = D::new(gated(&s));
+    b.dhooks.stop_before_claim = true;
+    let d = b.build(&s);
+    d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap_err();
+    let id = std::fs::read_dir(s.tmp.path().join("state/supervisors"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .find(|n| !n.starts_with('.'))
+        .unwrap();
+    let _: Value = worker_tracker(&s)
+        .call("claim_task", json!({ "task": "WEB-1" }))
+        .await
+        .unwrap();
+    let d2 = D::new(gated(&s)).build(&s);
+    d2.job(&id).await.unwrap();
+    wait_done(&d2, &id, 60).await;
+    let t = task(&s, "WEB-1").await;
+    assert_eq!(t["task"]["state"], "in_progress");
+    assert_eq!(t["task"]["lease_holder"], "alice/pi-local");
+    assert!(!job_dir(&s, &id).exists());
+    assert!(
+        !t["history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "task_released")
+    );
+}
+
+/// Row 17: dying between the spawn and the `running` write.
+#[tokio::test]
+async fn a_supervisor_dead_before_running_starts_no_worker() {
+    let s = setup().await;
+    let mut b = D::new(gated(&s));
+    b.hooks.exit_after = Some("after_spawn".into());
+    let d = b.build(&s);
+    let err = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap_err();
+    let id = format!("{err:#}")
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .trim_end_matches(':')
+        .to_string();
+    let j = wait_done(&d, &id, 60).await;
+    assert!(!j.worktree.exists());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!job_dir(&s, &id).join("started").exists());
+    assert_eq!(task(&s, "WEB-1").await["task"]["state"], "ready");
+}
+
+/// Row 18: dying after the `running` write, before the gate byte.
+#[tokio::test]
+async fn a_supervisor_dead_before_the_byte_starts_no_worker() {
+    let s = setup().await;
+    let mut b = D::new(gated(&s));
+    b.hooks.exit_after = Some("after_running".into());
+    b.dhooks.dispatch_wait_ms = Some(1000);
+    let d = b.build(&s);
+    let _ = d.dispatch("WEB-1", "pi-local", &s.repo).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let id = std::fs::read_dir(s.tmp.path().join("state/supervisors"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .find(|n| !n.starts_with('.'))
+        .unwrap();
+    let j = {
+        d.job(&id).await.unwrap();
+        wait_done(&d, &id, 60).await
+    };
+    assert!(!job_dir(&s, &id).join("started").exists());
+    assert_eq!(j.end.as_deref(), Some("supervisor_lost"));
+    assert_eq!(task(&s, "WEB-1").await["task"]["state"], "ready");
+}
+
+/// Row 19: the dead owner's processes are killed.
+#[tokio::test]
+async fn recovery_kills_the_dead_owners_git_in_flight() {
+    let s = setup().await;
+    let mut b = D::new(quick(&s));
+    b.hooks.exit_after = Some("in_finishing_git".into());
+    b.hooks.sleep_command = Some(vec![
+        "/bin/sh".into(),
+        "-c".into(),
+        format!("exec {}", sleeper_sh()),
+    ]);
+    let d = b.build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await;
+    let id = match job {
+        Ok(j) => j.id,
+        Err(e) => format!("{e:#}")
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .trim_end_matches(':')
+            .to_string(),
+    };
+    let pidf = ctl(&s, &id).join("hook-sleep.pid");
+    wait_file(&pidf, 30).await;
+    let sleep_pid = read_pid(&pidf);
+    // The sleeper sleeps 60 s, so it is gone below only if recovery killed
+    // it. Dispatch's own wait may already have started that recovery.
+    d.job(&id).await.unwrap();
+    wait_done(&d, &id, 60).await;
+    assert!(
+        wait_gone(sleep_pid, 5).await,
+        "the dead owner's sleep survived"
+    );
+}
+
+/// Row 20 and row 49: dying after `released`; recovery completes the
+/// upload and removes the pushed job's worktree.
+#[tokio::test]
+async fn a_supervisor_dead_after_released_is_completed() {
+    let s = setup().await;
+    let mut b = D::new(quick(&s));
+    b.hooks.exit_after = Some("after_released".into());
+    let d = b.build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await;
+    let id = match job {
+        Ok(j) => j.id,
+        Err(e) => format!("{e:#}")
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .trim_end_matches(':')
+            .to_string(),
+    };
+    let handoffs_before = |t: &Value| {
+        t["history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == "handoff_written")
+            .count()
+    };
+    let j = wait_done(&d, &id, 60).await;
+    assert_eq!(j.state, JobState::Succeeded, "{j:?}");
+    assert_eq!(j.end.as_deref(), Some("succeeded"));
+    assert!(
+        j.warnings
+            .iter()
+            .any(|w| w.contains("died after the worker finished")),
+        "{:?}",
+        j.warnings
+    );
+    let a = attempts(&s, "WEB-1").await;
+    assert_eq!(a.len(), 1);
+    assert_eq!(
+        a[0].outcome,
+        autobahn_server::model::AttemptOutcome::Succeeded
+    );
+    assert_eq!(
+        a[0].handoff_id.as_deref(),
+        j.handoff.as_ref().map(|h| h.id.as_str())
+    );
+    let t = task(&s, "WEB-1").await;
+    assert_eq!(t["task"]["state"], "review");
+    assert_eq!(handoffs_before(&t), 1);
+    // Row 49.
+    assert!(!j.worktree.exists());
+    assert!(j.cleaned_up);
+    assert_eq!(git(&s.repo, &["branch", "--list", &j.branch]), "");
+}
+
+/// Row 21: dying after the upload; the server has one attempt.
+#[tokio::test]
+async fn a_supervisor_dead_after_the_upload_does_not_upload_twice() {
+    let s = setup().await;
+    let mut b = D::new(quick(&s));
+    b.hooks.exit_after = Some("after_upload".into());
+    let d = b.build(&s);
+    let id = match d.dispatch("WEB-1", "pi-local", &s.repo).await {
+        Ok(j) => j.id,
+        Err(e) => format!("{e:#}")
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .trim_end_matches(':')
+            .to_string(),
+    };
+    let j = wait_done(&d, &id, 60).await;
+    assert_eq!(j.end.as_deref(), Some("succeeded"), "{j:?}");
+    assert_eq!(attempts(&s, "WEB-1").await.len(), 1);
+}
+
+/// Row 46: dying after the pending file is removed.
+#[tokio::test]
+async fn a_supervisor_dead_after_the_pending_file_is_removed_builds_no_attempt() {
+    let s = setup().await;
+    let mut b = D::new(quick(&s));
+    b.hooks.exit_after = Some("after_pending_removed".into());
+    let d = b.build(&s);
+    let id = match d.dispatch("WEB-1", "pi-local", &s.repo).await {
+        Ok(j) => j.id,
+        Err(e) => format!("{e:#}")
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .trim_end_matches(':')
+            .to_string(),
+    };
+    let j = wait_done(&d, &id, 60).await;
+    assert_eq!(j.end.as_deref(), Some("succeeded"), "{j:?}");
+    assert_eq!(j.attempt, None);
+    assert!(
+        j.warnings
+            .iter()
+            .any(|w| w.contains("no attempt.pending.json was left in uploading")),
+        "{:?}",
+        j.warnings
+    );
+    assert_eq!(attempts(&s, "WEB-1").await.len(), 1);
+}
+
+/// Row 22 and row 23: SIGTERM to a running supervisor.
+#[tokio::test]
+async fn sigterm_stops_the_job_and_pushes_a_side_branch() {
+    let s = setup().await;
+    let d = D::new(gated(&s)).build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    wait_file(&job_dir(&s, &job.id).join("started"), 30).await;
+    let worker_pid = state(&s, &job.id)["worker"]["pid"].as_i64().unwrap() as i32;
+    let child = read_pid(&job_dir(&s, &job.id).join("child.pid"));
+    kill(owner_pid(&s, &job.id), libc::SIGTERM);
+    assert!(wait_gone(worker_pid, 2).await);
+    assert!(wait_gone(child, 2).await);
+    let j = wait_done(&d, &job.id, 60).await;
+    assert_eq!(j.end.as_deref(), Some("terminated"), "{j:?}");
+    assert_eq!(state(&s, &job.id)["stopped_by"], "SIGTERM");
+    let side = format!("task/web-1-{}", job.id);
+    let t = task(&s, "WEB-1").await;
+    assert_eq!(t["task"]["state"], "ready");
+    let body = t["latest_handoff"]["body"].as_str().unwrap();
+    assert!(body.contains(&side), "{body}");
+    let files = git(
+        &s.remote,
+        &["ls-tree", "--name-only", &format!("refs/heads/{side}")],
+    );
+    assert!(files.contains("work.txt"), "{files}");
+    let a = attempts(&s, "WEB-1").await;
+    assert_eq!(a.len(), 1);
+    assert_eq!(
+        a[0].code.as_ref().and_then(|c| c.branch.as_deref()),
+        Some(side.as_str())
+    );
+    // Row 23.
+    assert_eq!(
+        git(&s.repo, &["config", &format!("branch.{}.merge", j.branch)]),
+        "refs/heads/task/web-1"
+    );
+    // Row 53.
+    assert!(
+        body.contains("UNPRINTED-LINE") || !body.contains("UNPRINTED"),
+        "{body}"
+    );
+}
+
+/// Row 26 is a unit test in procs (descriptor passing).
+#[test]
+fn a_lock_passed_at_its_own_number_stays_held_in_the_child() {
+    use autobahn_client::procs::{FdPlacement, try_lock};
+    use std::os::fd::AsRawFd;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("x.lock");
+    let lock = try_lock(&path).unwrap().unwrap();
+    let fd = lock.as_raw_fd();
+    let placement = FdPlacement::new(&[(fd, fd)]).unwrap();
+    let mut cmd = std::process::Command::new("sleep");
+    cmd.arg("2");
+    use std::os::unix::process::CommandExt;
+    // SAFETY: the closure only calls dup2.
+    unsafe {
+        cmd.pre_exec(placement.pre_exec());
+    }
+    let mut child = cmd.spawn().unwrap();
+    drop(placement);
+    drop(lock);
+    assert!(
+        try_lock(&path).unwrap().is_none(),
+        "the child's copy closed at exec"
+    );
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Row 27: one job per task.
+#[tokio::test]
+async fn a_second_dispatch_of_a_task_waits_for_the_task_lock() {
+    let s = setup().await;
+    let p = s.tmp.path().join("pause");
+    let mut b = D::new(gated(&s));
+    b.dhooks.pause_before_claim = Some(p.clone());
+    let d = b.build(&s);
+    let d2 = D::new(gated(&s)).build(&s);
+    let dd = d.clone();
+    let repo = s.repo.clone();
+    let h = tokio::spawn(async move { dd.dispatch("WEB-1", "pi-local", &repo).await });
+    wait_file(&s.tmp.path().join("pause.paused"), 30).await;
+    let err = d2.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("already has a dispatch in progress"),
+        "{err:#}"
+    );
+    let n = |p: &str| {
+        std::fs::read_dir(s.tmp.path().join(p))
+            .map(|d| d.count())
+            .unwrap_or(0)
+    };
+    assert_eq!(n("state/supervisors"), 0);
+    assert_eq!(n("state/jobs"), 0);
+    std::fs::write(&p, "").unwrap();
+    let job = h.await.unwrap().unwrap();
+    std::fs::write(job_dir(&s, &job.id).join("go"), "").unwrap();
+    wait_done(&d, &job.id, 60).await;
+}
+
+/// Row 28: `max_jobs = 1` queues the second job.
+#[tokio::test]
+async fn max_jobs_queues_a_second_job() {
+    let s = setup().await;
+    let mut w = gated(&s);
+    w.max_jobs = Some(1);
+    let d = D::new(w).build(&s);
+    let a = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    wait_file(&job_dir(&s, &a.id).join("started"), 30).await;
+    let b = d.dispatch("WEB-2", "pi-local", &s.repo).await.unwrap();
+    assert_eq!(b.phase.as_deref(), Some("queued"), "{b:?}");
+    assert_eq!(task(&s, "WEB-2").await["task"]["state"], "in_progress");
+    let v = d.job(&b.id).await.unwrap();
+    let q = v.queue.unwrap();
+    assert_eq!(q.position, 1);
+    assert_eq!(q.running, vec![a.id.clone()]);
+    std::fs::write(job_dir(&s, &a.id).join("go"), "").unwrap();
+    wait_file(&job_dir(&s, &b.id).join("started"), 30).await;
+    std::fs::write(job_dir(&s, &b.id).join("go"), "").unwrap();
+    wait_done(&d, &b.id, 60).await;
+    // Cancelling a queued job.
+    let c1 = d.dispatch("WEB-3", "pi-local", &s.repo).await.unwrap();
+    wait_file(&job_dir(&s, &c1.id).join("started"), 30).await;
+    let c2 = d.dispatch("WEB-4", "pi-local", &s.repo).await.unwrap();
+    assert_eq!(c2.phase.as_deref(), Some("queued"));
+    let j = d.cancel(&c2.id).await.unwrap();
+    assert_eq!(j.end.as_deref(), Some("canceled"), "{j:?}");
+    assert_eq!(task(&s, "WEB-4").await["task"]["state"], "ready");
+    assert!(!c2.worktree.exists());
+    std::fs::write(job_dir(&s, &c1.id).join("go"), "").unwrap();
+    wait_done(&d, &c1.id, 60).await;
+}
+
+/// Row 29 and row 30: slots and the queue view are per worker.
+#[tokio::test]
+async fn slots_are_per_worker() {
+    let s = setup().await;
+    let mut wa = gated(&s);
+    wa.max_jobs = Some(1);
+    let wb = wa.clone();
+    let mut b = D::new(wa);
+    b.workers.push(("pi-b".into(), wb));
+    let d = b.build(&s);
+    let a = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    wait_file(&job_dir(&s, &a.id).join("started"), 30).await;
+    let bj = d.dispatch("WEB-2", "pi-b", &s.repo).await.unwrap();
+    wait_file(&job_dir(&s, &bj.id).join("started"), 3).await;
+    // Row 30.
+    let q = d.dispatch("WEB-3", "pi-local", &s.repo).await.unwrap();
+    let v = d.job(&q.id).await.unwrap();
+    assert_eq!(v.queue.unwrap().running, vec![a.id.clone()]);
+    for id in [&a.id, &bj.id] {
+        std::fs::write(job_dir(&s, id).join("go"), "").unwrap();
+    }
+    wait_file(&job_dir(&s, &q.id).join("started"), 30).await;
+    std::fs::write(job_dir(&s, &q.id).join("go"), "").unwrap();
+    wait_done(&d, &q.id, 60).await;
+}
+
+/// Row 31: the queue is first in, first out.
+#[tokio::test]
+async fn the_queue_is_fifo() {
+    let s = setup().await;
+    let mut w = gated(&s);
+    w.max_jobs = Some(1);
+    let first = D::new(w.clone()).build(&s);
+    let a = first.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    wait_file(&job_dir(&s, &a.id).join("started"), 30).await;
+    let mut ids = Vec::new();
+    for (i, t) in ["WEB-2", "WEB-3", "WEB-4", "WEB-5", "WEB-6"]
+        .iter()
+        .enumerate()
+    {
+        let mut b = D::new(w.clone());
+        // Later tickets poll first.
+        b.hooks.queue_poll_offset_ms = Some(500 - 100 * i as u64);
+        let d = b.build(&s);
+        ids.push(d.dispatch(t, "pi-local", &s.repo).await.unwrap().id);
+    }
+    std::fs::write(job_dir(&s, &a.id).join("go"), "").unwrap();
+    let mut order = Vec::new();
+    for _ in 0..ids.len() {
+        let t = std::time::Instant::now();
+        let next = loop {
+            if let Some(id) = ids
+                .iter()
+                .find(|id| !order.contains(*id) && job_dir(&s, id).join("started").exists())
+            {
+                break id.clone();
+            }
+            assert!(t.elapsed() < Duration::from_secs(60));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        order.push(next.clone());
+        std::fs::write(job_dir(&s, &next).join("go"), "").unwrap();
+    }
+    assert_eq!(order, ids);
+    for id in &ids {
+        wait_done(&first, id, 60).await;
+    }
+}
+
+/// Row 33: a worker's own client reads but does not recover or cancel.
+#[tokio::test]
+async fn a_workers_own_client_does_not_recover_or_cancel() {
+    let s = setup().await;
+    let d = D::new(gated(&s)).build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    kill_supervisor(&s, &job.id).await;
+    let cfg = client_toml(&s);
+    let mut w = McpProc::start_env(&s, &cfg, Some("other-job")).await;
+    let st = w.call("job_status", json!({ "job": job.id })).await;
+    assert_eq!(st["items"][0]["phase"], "running", "{st}");
+    // Give a startup recovery task time to run, if one were started.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let free = autobahn_client::procs::try_lock_existing(&ctl(&s, &job.id).join("supervisor.lock"))
+        .unwrap();
+    assert!(free.is_some(), "a finder holds the lock");
+    drop(free);
+    assert_eq!(state(&s, &job.id)["phase"], "running");
+    let r = w.call_raw("cancel_job", json!({ "job": job.id })).await;
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(r.to_string().contains("started by dispatch"), "{r}");
+    assert!(!ctl(&s, &job.id).join("cancel").exists());
+    w.stdin = None;
+    let _ = w.child.wait().await;
+    // Clean up: recover from a normal client.
+    d.job(&job.id).await.unwrap();
+    wait_done(&d, &job.id, 60).await;
+}
+
+/// Row 34: the worker starts with SIGPIPE at its default action.
+#[tokio::test]
+async fn the_worker_starts_with_sigpipe_at_default() {
+    let s = setup().await;
+    let mut w = gated(&s);
+    w.command = vec![
+        "/bin/sh".into(),
+        "-c".into(),
+        "kill -PIPE $$; touch \"$AUTOBAHN_JOB_DIR/survived\"".into(),
+    ];
+    let d = D::new(w).build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    wait_done(&d, &job.id, 60).await;
+    assert!(!job_dir(&s, &job.id).join("survived").exists());
+}
+
+/// Row 36: the worker-group kill rule.
+#[test]
+fn the_worker_group_kill_takes_only_the_jobs_processes() {
+    use autobahn_client::procs::{ProcRead, group_members, kill_worker_group, start_time};
+    use std::os::unix::process::CommandExt;
+    let id = "6b0dd479-1-0-0badcafe";
+    let dir = tempfile::tempdir().unwrap();
+    let pids = dir.path().join("pids");
+    let sl = sleeper_sh();
+    // The leader starts with the variable and execs without it; a second
+    // member has it; a third has neither.
+    let leader = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(format!(
+            "{sl} & echo $! > {p}.with; env -u AUTOBAHN_WORKER {sl} & echo $! > {p}.without; \
+             exec env -u AUTOBAHN_WORKER {sl}",
+            p = pids.display()
+        ))
+        .env("AUTOBAHN_WORKER", id)
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let pgid = leader.id() as i32;
+    let t = std::time::Instant::now();
+    while group_members(pgid).unwrap().len() < 3 || !dir.path().join("pids.without").exists() {
+        assert!(t.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let with = read_pid(&dir.path().join("pids.with"));
+    let without = read_pid(&dir.path().join("pids.without"));
+    let ProcRead::Found(start) = start_time(pgid) else {
+        panic!("no start time")
+    };
+    let r = kill_worker_group(pgid, &start, id, || {});
+    assert!(r.matched);
+    assert!(r.left.is_empty(), "{:?}", r.left);
+    let mut leader = leader;
+    let _ = leader.wait();
+    assert!(gone(with), "the member with the variable survived");
+    assert!(alive(without), "the member without the variable was killed");
+    kill(without, libc::SIGKILL);
+    // A group with no matching member is left alone.
+    let other = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(format!("exec {sl}"))
+        .env_remove("AUTOBAHN_WORKER")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let r = kill_worker_group(other.id() as i32, &start, id, || {});
+    assert!(!r.matched);
+    assert!(alive(other.id() as i32));
+    let mut other = other;
+    let _ = other.kill();
+    let _ = other.wait();
+}
+
+/// Row 39: the owner-group kill takes only marked members of a group that
+/// outlived its leader.
+#[test]
+fn the_owner_group_kill_takes_only_marked_members() {
+    use autobahn_client::procs::{ProcRead, kill_owner_group, start_time};
+    use std::os::unix::process::CommandExt;
+    let id = "6b0dd479-2-0-0badcafe";
+    let dir = tempfile::tempdir().unwrap();
+    let pids = dir.path().join("pids");
+    let sl = sleeper_sh();
+    let mut leader = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(format!(
+            "AUTOBAHN_SUPERVISOR={id} {sl} & echo $! > {p}.a; {sl} & echo $! > {p}.b; sleep 0.5",
+            p = pids.display()
+        ))
+        .env_remove("AUTOBAHN_SUPERVISOR")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let pgid = leader.id() as i32;
+    std::thread::sleep(Duration::from_millis(100));
+    let ProcRead::Found(start) = start_time(pgid) else {
+        panic!("no start time")
+    };
+    let _ = leader.wait();
+    std::thread::sleep(Duration::from_millis(300));
+    let a = read_pid(&dir.path().join("pids.a"));
+    let b = read_pid(&dir.path().join("pids.b"));
+    let r = kill_owner_group(pgid, &start, id);
+    assert!(r.matched);
+    assert!(wait_gone_blocking(a, 2), "the marked child survived");
+    assert!(alive(b), "the unmarked child was killed");
+    kill(b, libc::SIGKILL);
+}
+
+fn wait_gone_blocking(pid: i32, secs: u64) -> bool {
+    let t = std::time::Instant::now();
+    while t.elapsed() < Duration::from_secs(secs) {
+        if gone(pid) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
+}
+
+/// Row 42: a swept lease still gets a handoff.
+#[tokio::test]
+async fn a_swept_lease_still_gets_a_handoff() {
+    let s = setup().await;
+    let d = D::new(gated(&s)).build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    kill_supervisor(&s, &job.id).await;
+    expire_leases(&s).await;
+    s.svc.sweep_expired_leases().await.unwrap();
+    let d2 = D::new(gated(&s)).build(&s);
+    d2.job(&job.id).await.unwrap();
+    let j = wait_done(&d2, &job.id, 60).await;
+    assert_eq!(j.end.as_deref(), Some("supervisor_lost"));
+    let t = task(&s, "WEB-1").await;
+    assert_eq!(t["task"]["state"], "ready");
+    assert!(
+        !after_claim(&t, &job.id)
+            .iter()
+            .any(|e| e["kind"] == "task_released")
+    );
+    let h = &t["latest_handoff"];
+    assert_eq!(h["author"], "alice/pi-local");
+    let body = h["body"].as_str().unwrap();
+    assert!(body.contains(&job.worktree.display().to_string()), "{body}");
+    assert!(body.contains("expired and was cleared"), "{body}");
+}
+
+/// Row 48: the intermediate exits before reading the byte.
+#[tokio::test]
+async fn an_intermediate_that_exits_early_does_not_release_a_live_job() {
+    let s = setup().await;
+    let mut b = D::new(gated(&s));
+    b.hooks.intermediate_exit_early = true;
+    let d = b.build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    assert_eq!(job.phase.as_deref(), Some("running"));
+    std::fs::write(job_dir(&s, &job.id).join("go"), "").unwrap();
+    let j = wait_done(&d, &job.id, 60).await;
+    assert_eq!(j.end.as_deref(), Some("succeeded"), "{j:?}");
+    assert_eq!(task(&s, "WEB-1").await["task"]["state"], "review");
+}
+
+/// Row 51: a live supervisor whose lease was swept records the pushed
+/// commit with write_handoff.
+#[tokio::test]
+async fn a_swept_live_supervisor_records_the_pushed_commit() {
+    let s = setup().await;
+    let d = D::new(gated(&s)).build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    wait_file(&job_dir(&s, &job.id).join("started"), 30).await;
+    expire_leases(&s).await;
+    s.svc.sweep_expired_leases().await.unwrap();
+    std::fs::write(job_dir(&s, &job.id).join("go"), "").unwrap();
+    let j = wait_done(&d, &job.id, 60).await;
+    assert_eq!(j.end.as_deref(), Some("failed"), "{j:?}");
+    let t = task(&s, "WEB-1").await;
+    assert_eq!(t["task"]["state"], "ready");
+    let h = &t["latest_handoff"];
+    assert_eq!(h["author"], "alice/pi-local");
+    assert_eq!(
+        h["code"]["commit"].as_str(),
+        Some(remote_tip(&s, "task/web-1").as_str())
+    );
+    let body = h["body"].as_str().unwrap();
+    assert!(body.contains("was pushed to"), "{body}");
+    assert!(body.contains("UNPRINTED-LINE"), "{body}");
+    assert_eq!(state(&s, &job.id)["handoff_written"], true);
+}
+
+/// Row 52: a lost release response does not overwrite the handoff.
+#[tokio::test]
+async fn a_lost_release_response_does_not_overwrite_the_handoff() {
+    let s = setup().await;
+    let mut b = D::new(quick(&s));
+    b.hooks.release_response_lost = true;
+    let d = b.build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let j = wait_done(&d, &job.id, 60).await;
+    assert_eq!(j.end.as_deref(), Some("failed"), "{j:?}");
+    let t = task(&s, "WEB-1").await;
+    assert_eq!(t["task"]["state"], "review");
+    let n = after_claim(&t, &job.id)
+        .iter()
+        .filter(|e| e["kind"] == "handoff_written")
+        .count();
+    assert_eq!(n, 1);
+    assert_eq!(
+        t["latest_handoff"]["code"]["commit"].as_str(),
+        Some(remote_tip(&s, "task/web-1").as_str())
+    );
+    assert_eq!(state(&s, &job.id)["handoff_written"], false);
+}
+
+/// Row 58: a push error after the remote took the commit.
+#[tokio::test]
+async fn a_push_error_after_the_remote_took_the_commit_records_it() {
+    let s = setup().await;
+    let mut b = D::new(quick(&s));
+    b.hooks.push_error_after_push = true;
+    let d = b.build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let j = wait_done(&d, &job.id, 60).await;
+    assert_eq!(j.end.as_deref(), Some("failed"), "{j:?}");
+    let tip = remote_tip(&s, "task/web-1");
+    let t = task(&s, "WEB-1").await;
+    assert_eq!(t["task"]["state"], "ready");
+    assert_eq!(
+        t["latest_handoff"]["code"]["commit"].as_str(),
+        Some(tip.as_str())
+    );
+    assert!(
+        t["latest_handoff"]["body"]
+            .as_str()
+            .unwrap()
+            .contains("UNPRINTED-LINE")
+    );
+    assert_eq!(
+        j.code.as_ref().map(|c| c.commit.as_str()),
+        Some(tip.as_str())
+    );
+}
+
+/// Row 59: a fallback release with no response is retried.
+#[tokio::test]
+async fn a_fallback_release_with_no_response_is_retried() {
+    let s = setup().await;
+    let mut b = D::new(quick(&s));
+    b.hooks.push_error_after_push = true;
+    b.hooks.fallback_release_no_response = true;
+    let d = b.build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    wait_done(&d, &job.id, 60).await;
+    let t = task(&s, "WEB-1").await;
+    assert_eq!(t["task"]["state"], "ready");
+    assert_eq!(
+        t["latest_handoff"]["code"]["commit"].as_str(),
+        Some(remote_tip(&s, "task/web-1").as_str())
+    );
+    assert_eq!(state(&s, &job.id)["released"], true);
+}
+
+/// Row 61: recovery finds a push the dead supervisor made.
+#[tokio::test]
+async fn recovery_finds_a_push_the_dead_supervisor_made() {
+    let s = setup().await;
+    let mut b = D::new(quick(&s));
+    b.hooks.exit_after = Some("after_push".into());
+    let d = b.build(&s);
+    let id = match d.dispatch("WEB-1", "pi-local", &s.repo).await {
+        Ok(j) => j.id,
+        Err(e) => format!("{e:#}")
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .trim_end_matches(':')
+            .to_string(),
+    };
+    let j = wait_done(&d, &id, 60).await;
+    assert_eq!(j.end.as_deref(), Some("supervisor_lost"), "{j:?}");
+    let t = task(&s, "WEB-1").await;
+    assert_eq!(t["task"]["state"], "ready");
+    assert_eq!(t["latest_handoff"]["author"], "alice/pi-local");
+    assert_eq!(
+        t["latest_handoff"]["code"]["commit"].as_str(),
+        Some(remote_tip(&s, "task/web-1").as_str())
+    );
+}

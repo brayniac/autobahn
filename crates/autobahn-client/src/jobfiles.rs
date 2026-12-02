@@ -272,6 +272,59 @@ pub struct Spec {
 }
 
 impl Spec {
+    /// The spec recovery works from when `dispatch` died in `dispatching`,
+    /// before it wrote `spec.json`: what step 5 put in `state.json`, and the
+    /// finder's server. Recovery from `dispatching` uses only the task, the
+    /// worker's actor, `prior_state`, the server and the job directory.
+    pub fn from_dispatching_state(st: &State, id: &str, server: &str, job_dir: PathBuf) -> Self {
+        let j = &st.job;
+        Spec {
+            spec_version: SPEC_VERSION,
+            id: id.to_string(),
+            task: j.task.clone(),
+            worker: j.worker.clone(),
+            worker_actor: st.worker_actor.clone(),
+            worker_config: WorkerConfig {
+                agent: j.agent.clone(),
+                model: j.model.clone(),
+                billing: j.billing,
+                headless: true,
+                command: Vec::new(),
+                token: None,
+                token_env: None,
+                env: Vec::new(),
+                timeout_minutes: None,
+                max_jobs: None,
+                notes: None,
+                trajectory_format: None,
+                trajectory_stdout: false,
+                attribution: None,
+            },
+            timeout_ms: 0,
+            server: server.to_string(),
+            machine: None,
+            prompt: String::new(),
+            prompt_sources: Vec::new(),
+            prompt_template: String::new(),
+            prompt_template_version: String::new(),
+            program: String::new(),
+            args: Vec::new(),
+            stdin_prompt: false,
+            repo_root: j.repo.clone(),
+            job_dir,
+            worktree: j.worktree.clone(),
+            base_rev: String::new(),
+            base: String::new(),
+            branch: String::new(),
+            remote: String::new(),
+            remote_branch: String::new(),
+            base_code: None,
+            warnings: Vec::new(),
+            prior_state: st.prior_state.clone(),
+            retry_delays_ms: Vec::new(),
+        }
+    }
+
     pub fn retry_delays(&self) -> Vec<Duration> {
         self.retry_delays_ms
             .iter()

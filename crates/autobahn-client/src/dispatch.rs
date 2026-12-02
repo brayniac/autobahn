@@ -686,6 +686,7 @@ impl Dispatcher {
             worker_env,
             supervisor_fd: Some(3),
             task_fd: Some(4),
+            server: None,
             hooks: self.hooks.clone(),
         };
         let status = supervisor::start_detached(
@@ -839,6 +840,7 @@ impl Dispatcher {
             task_lock,
             st,
             token,
+            &self.server,
             &self.hooks,
         )
         .await

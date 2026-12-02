@@ -69,6 +69,12 @@ pub struct Hooks {
     /// The intermediate exits 1 right after `fork`.
     #[serde(default)]
     pub intermediate_exit_early: bool,
+    /// The command `in_finishing_git` starts in place of `sleep 60`. On
+    /// macOS the kernel does not return the environment of an Apple
+    /// platform binary such as /bin/sleep, so a test that needs the child
+    /// matched by its environment passes a program of its own.
+    #[serde(default)]
+    pub sleep_command: Option<Vec<String>>,
 }
 
 /// What `dispatch` or a finder passes on the supervisor's stdin: what must
@@ -80,6 +86,10 @@ pub struct Payload {
     pub worker_env: Vec<(String, String)>,
     pub supervisor_fd: Option<RawFd>,
     pub task_fd: Option<RawFd>,
+    /// The finder's server, for a recovery from `dispatching`, which has no
+    /// `spec.json` to read it from.
+    #[serde(default)]
+    pub server: Option<String>,
     #[serde(default)]
     pub hooks: Hooks,
 }
@@ -348,6 +358,7 @@ pub async fn start_recovery(
     task_lock: Option<File>,
     mut st: State,
     token: Option<String>,
+    server: &str,
     hooks: &Hooks,
 ) -> Result<State> {
     let ctl = layout.ctl(id);
@@ -371,6 +382,7 @@ pub async fn start_recovery(
         worker_env: Vec::new(),
         supervisor_fd: Some(3),
         task_fd: task_lock.as_ref().map(|_| 4),
+        server: Some(server.to_string()),
         hooks: hooks.clone(),
     };
     let r = start_detached(program, layout, id, true, &payload, &fds).await;
@@ -622,7 +634,16 @@ impl Sup {
     }
 
     fn exit_point(&self, name: &str) {
-        if cfg!(debug_assertions) && self.hooks.exit_after.as_deref() == Some(name) {
+        // Fires once per job: a recovery started with the same hooks must
+        // get past the point the supervisor died at.
+        if cfg!(debug_assertions)
+            && self.hooks.exit_after.as_deref() == Some(name)
+            && std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(self.ctl.join(format!("hook-exited-{name}")))
+                .is_ok()
+        {
             tracing::warn!("test hook: exit at {name}");
             // SAFETY: kill has no memory-safety preconditions.
             unsafe {
@@ -783,8 +804,15 @@ fn load(layout: Layout, id: &str, payload: &Payload) -> Result<Sup> {
     let lock = adopt_fd(payload.supervisor_fd);
     let task_lock = adopt_fd(payload.task_fd);
     jobfiles::clean_stale_state_tmp(&ctl);
-    let spec = jobfiles::read_spec(&ctl)?;
     let st = jobfiles::read_state(&ctl)?;
+    let dispatching = st.recovering_from.as_ref().unwrap_or(&st.phase) == &Phase::Dispatching;
+    let spec = match (jobfiles::read_spec(&ctl), &payload.server) {
+        (Ok(s), _) => s,
+        (Err(_), Some(server)) if dispatching && !ctl.join(jobfiles::SPEC_FILE).exists() => {
+            jobfiles::Spec::from_dispatching_state(&st, id, server, layout.job_dir(id))
+        }
+        (Err(e), _) => return Err(e),
+    };
     let tracker = payload
         .token
         .as_deref()
@@ -1205,6 +1233,7 @@ async fn try_slots(sup: &mut Sup, max: u32) -> Result<SlotTry> {
                         None,
                         s,
                         token,
+                        &sup.spec.server,
                         &sup.hooks,
                     )
                     .await;
@@ -1302,6 +1331,7 @@ async fn find_if_dead(sup: &Sup, id: &str, pred: impl Fn(&State) -> bool) {
         None,
         s,
         sup.token.clone(),
+        &sup.spec.server,
         &sup.hooks,
     )
     .await;
@@ -1953,7 +1983,15 @@ async fn after_worker(sup: &mut Sup, sig: &Signals, lr: LoopResult, prep: &Prepa
     if cfg!(debug_assertions) && sup.hooks.exit_after.as_deref() == Some("in_finishing_git") {
         // Stand in for a git command in flight: a child in this process's
         // group that inherits AUTOBAHN_SUPERVISOR.
-        if let Ok(c) = std::process::Command::new("sleep").arg("60").spawn() {
+        let argv = sup
+            .hooks
+            .sleep_command
+            .clone()
+            .unwrap_or_else(|| vec!["sleep".into(), "60".into()]);
+        if let Ok(c) = std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .spawn()
+        {
             let _ = std::fs::write(sup.ctl.join("hook-sleep.pid"), c.id().to_string());
         }
         sup.exit_point("in_finishing_git");
