@@ -108,7 +108,7 @@ Searched for: `static`, `OnceLock`, `LazyLock`, `lazy_static`, `thread_local`,
   200. On a 16-core Mac, `cargo test -p autobahn-server --test sim default_seeds`
   finished in 6.1 s at 50 seeds, 13.2 s at 100 and 15.1 s at 200 (one run each).
   The 110 s on rack-ci at 200 seeds is from the AB-45 task body. Before CI
-  ran, the 25 to 30 s expected at 50 seeds was inferred from these Mac runs.
+  ran, 25 to 30 s at 50 seeds was an estimate (method not recorded).
   Measured on rack-ci at 49445ed (pi target, `SIM_SEEDS=50`), the `sim`
   binary finished in 26.60 s, nearly all of it `default_seeds` (one run, same
   experiment as above).
