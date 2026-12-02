@@ -1685,3 +1685,6 @@ async fn a_former_key_stays_reserved_across_customers_and_case() {
         "WEB-1"
     );
 }
+
+#[path = "../../../test-support/hygiene.rs"]
+mod hygiene;

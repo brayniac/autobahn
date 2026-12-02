@@ -91,3 +91,6 @@ fn one_seed() {
 fn many_seeds() {
     run_seeds(0..5_000);
 }
+
+#[path = "../../../../test-support/hygiene.rs"]
+mod hygiene;

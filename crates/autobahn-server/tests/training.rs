@@ -1418,3 +1418,6 @@ async fn prompt_template_fields_are_validated() {
         assert!(e.to_string().contains(msg), "review {what}: {e}");
     }
 }
+
+#[path = "../../../test-support/hygiene.rs"]
+mod hygiene;

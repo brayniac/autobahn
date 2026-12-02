@@ -420,3 +420,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../../test-support/hygiene.rs"]
+mod hygiene;

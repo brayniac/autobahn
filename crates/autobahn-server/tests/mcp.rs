@@ -381,3 +381,6 @@ async fn former_keys_resolve_over_mcp_and_the_api() {
         assert!(body.contains("SITE"), "{path}: {body}");
     }
 }
+
+#[path = "../../../test-support/hygiene.rs"]
+mod hygiene;

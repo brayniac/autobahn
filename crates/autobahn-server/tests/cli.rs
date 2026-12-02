@@ -122,3 +122,6 @@ async fn project_rename_through_the_binary() {
     assert!(out.contains("former keys, still resolving: AB"), "{out}");
     assert!(out.contains("forced past live leases on: AB-1"), "{out}");
 }
+
+#[path = "../../../test-support/hygiene.rs"]
+mod hygiene;

@@ -100,3 +100,6 @@ fn frontmatter_names_each_skill() {
         assert!(fm.lines().any(|l| l.starts_with("description: ")), "{fm}");
     }
 }
+
+#[path = "../../../test-support/hygiene.rs"]
+mod hygiene;
