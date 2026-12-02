@@ -1,16 +1,16 @@
 #!/bin/bash
 # What a release means for this repository, run by rack-ci in an ephemeral
-# guest when a `v*` tag appears: build autobahn-server's Debian package and
-# leave it in `dist/`. The contract is exactly one .deb in dist/ and exit 0;
-# upload and publish-apt-internal on delta are rack-ci's.
+# guest when a `v<digit>` tag appears: build autobahn-server's Debian package
+# and leave it in `dist/`. The contract is exactly one .deb in dist/ and exit
+# 0; upload and publish-apt-internal on delta are rack-ci's.
 set -uo pipefail
 
 log() { echo "===> $*"; }
 
 # The release tag: v and a digit, as rack-ci's release trigger requires.
 # rack-ci sets RACK_CI_REF (refs/tags/v0.1.6 on a release). Without such a
-# ref, use the first such tag on HEAD; that needs a git checkout, and
-# rack-ci's source tarball has none.
+# ref, use the first such tag on HEAD in refname order; that needs a git
+# checkout, and rack-ci's source tarball has none.
 release_tag() {
     local ref="${RACK_CI_REF:-}"
     case "${ref#refs/tags/}" in
@@ -19,9 +19,10 @@ release_tag() {
     git tag --points-at HEAD --list 'v[0-9]*' | head -1
 }
 
-# Refuse a tag other than v<[workspace.package] version>. cargo-deb versions
-# the package from Cargo.toml, so tag v0.1.7 on a 0.1.6 tree would publish
-# autobahn-server 0.1.6 again.
+# Refuse a tag other than v<[workspace.package] version>. cargo-deb takes the
+# package version from Cargo.toml, so tag v0.1.7 on a 0.1.6 tree would build
+# autobahn-server 0.1.6 under the v0.1.7 release; publish-apt-internal then
+# skips or refuses it if 0.1.6 is already published.
 check_tag_matches_workspace() {
     local tag="$1" version
     version=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version *= *"\([0-9][^"]*\)".*/\1/p' Cargo.toml | head -1)
