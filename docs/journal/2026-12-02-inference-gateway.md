@@ -143,6 +143,16 @@ engines are not revived after the routing cutoff; queued experiments of an
 abandoned lease are cancelled; the prefill figure restated as derived;
 `sse_ping_interval` stripped from request bodies.
 
+A fifth review, of 893dcef, returned "merge" with no blocking findings. Its
+findings were applied in the next commit: the prefill figure now uses the
+context high watermark (50,903 tokens, about 337 s cold) instead of an
+AB-32 per-turn figure that counted cached tokens; the acceptance bounds
+allow 150 s after the idle limit for the host step and teardown; the
+watchdog's idle clock starts at start; the host step runs with `set +e`;
+`shape`; how step 2 finds the slot under `run`; adding an address needs a
+privileged helper; per-engine secrets; the restart cutoff and lost rack
+engines; the pi token cross-check compares uncached tokens.
+
 First-review non-blocking findings also applied: pi's 300 s timeout; dispatch injecting
 the gateway URL and token; peak footprint excludes mmapped weights;
 unmanaged engines from SystemsLab jobs; sccache exclusion; the third route

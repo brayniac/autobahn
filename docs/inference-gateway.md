@@ -123,10 +123,16 @@ Measurements the proxy takes itself:
   sends response headers when a slot starts a request and then a comment
   line whenever the stream has been silent for `--sse-ping-interval` seconds
   (default 30, b10502 `--help`). A long prefill sends no `data:` event for
-  minutes. Derived, not observed: at the :8081 engine's average prefill rate
-  of about 151 tokens/s (643,019 uncached prompt tokens in 4,246.5 s), the
-  AB-32 average of about 34,000 uncached tokens per turn takes about 225 s,
-  and 45,000 uncached tokens would take about 300 s. pi's 300 s idle timeout
+  minutes when the prompt is not in the slot's cache, which happens when
+  callers share a `parallel = 1` engine and evict each other's prefix.
+  Derived, not observed: the :8081 engine's context high watermark is
+  50,903 tokens (`llamacpp:n_tokens_max`, which counts cached and generated
+  tokens, not one prompt), and at its average prefill rate of about 151
+  tokens/s (643,019 uncached prompt tokens in 4,246.5 s) re-prefilling a
+  context that size from scratch takes about 337 s. Most pi turns are
+  served largely from the cache (7.95e6 cached against 643,019 uncached
+  prompt tokens on that engine), so this is the cache-miss case, not a
+  typical turn. pi's 300 s idle timeout
   covers the body too ("header and body idle timeout", pi
   `docs/settings.md`, line 126), so dropping the pings would fail such a
   turn. A request body may set `sse_ping_interval`; the gateway removes that
@@ -303,7 +309,8 @@ same host; a model that needs more concurrency is configured with a larger
 
 ### Gateway and `engined` state across restarts
 
-The gateway keeps leases and rack experiment ids in its SQLite database. It
+The gateway keeps leases, rack experiment ids and each rack engine's last
+heartbeat time in its SQLite database. It
 does not persist in-flight counts, which a restart makes wrong; they start
 at zero. `engined` owns the Mac engines and answers `GET /engines` with each
 engine's key, port, pid and reservation.
@@ -311,9 +318,13 @@ engine's key, port, pid and reservation.
 On gateway start, it reloads leases (each keeps its remaining TTL), lists
 `engined`'s engines and adopts those whose key matches its config, and asks
 `engined` to stop the rest. For each rack engine it has an experiment id
-for, it resumes heartbeats only if a live lease holds that engine and the
-engine still answers with its alias; otherwise it forgets the engine and
-lets the watchdog end it. Requests in flight when the gateway stopped are
+for, it resumes heartbeats only if a live lease holds that engine, the
+engine still answers with its alias, and the routing cutoff (idle limit
+minus 90 s after the stored last heartbeat) has not passed; otherwise it
+forgets the engine and lets the watchdog end it. A live lease whose rack
+engine is gone (forgotten, ended, or unreachable because the Mac left home)
+is marked `engine_lost`, and the gateway submits a new rack engine for it.
+The lease holder sees the state change when it polls the lease. Requests in flight when the gateway stopped are
 lost; their rows are marked `gateway_restart`.
 
 On `engined` start, `engined` kills every engine it had recorded (section 3,
@@ -437,7 +448,7 @@ bytes for 300 s fails. So:
   capped at 240. It covers the whole time before an engine slot takes the
   request: a Mac engine start (9.4 s measured once, above), the Mac budget
   queue and the engine's slot queue.
-- A request never starts or waits for a rack engine. With no ready engine
+- A request never starts a rack engine or waits for one to start. With no ready engine
   that fits, it goes to another backend that can serve it now, or gets 503
   with `Retry-After` and a body saying a lease starts the rack engine. A
   caller that wants the rack engine takes a lease and polls it until the
@@ -474,9 +485,15 @@ references; infra `docs/guides/vm-jobs.md` at ef98c91):
 
 So SystemsLab can run a long-lived engine today. The gaps are reachability
 from wherever the gateway runs, a reliable stop, and contention with
-rack-ci. Reachability means the gateway's host adds an address in each rack
-engine's `auto:` subnet on its data-network interface, and removes it when
-the engine ends; a Mac gateway can serve rack engines only while at home
+rack-ci. If reachability works as the sources describe (not verified), the
+gateway's host adds an address in each rack engine's `auto:` subnet on its
+data-network interface and removes it when the engine ends. That needs root
+(`ifconfig <if> alias` on macOS) or `CAP_NET_ADMIN` on Linux, which the
+gateway, a user LaunchAgent, does not have; a small privileged helper (a
+LaunchDaemon on the Mac) that adds and removes only addresses in
+172.24.0.0/13 is the proposed route. A Mac gateway can serve rack engines
+only while at home. The Mac has two `/8` interfaces (`en0` 10.0.129.125 and
+`en11` 10.1.0.11); task 6 records which is on the rack's broadcast domain
 (open question 1).
 
 The job shape is the one local-lab `vm.md` section 3 gives for a long-lived
@@ -488,12 +505,18 @@ guest whose run must be cancellable:
   hv03, `gpu = true` does not fail and the guest boots without a GPU
   (local-lab `vm.md` section 1), so `rtx4090` must be a job tag.
 - step 1: `anvil-vm`, `mode = "run"`, `background = true`, `gpu = true`,
-  image `debian-13-6.12-gpu-cu13`, `slots = 1`,
+  `shape = "auto.g"`, image `debian-13-6.12-gpu-cu13`, `slots = 1`,
   `packages = ["slipway", "llama-server=10502-1"]`, `data_address = "auto:1"`,
   `payload_timeout` just under the agent's `experiment_timeout`. With
   `slots = 1` the guest's control address is fixed per host by its slot; how
-  a later shell step reads the slot (from `.anvil-vm.json` or the create
-  response) is not checked, and task 6 checks it.
+  a later shell step reads the slot is not checked: `.anvil-vm.json` is
+  documented as written by `mode = "start"`, not `run` (infra `vm-jobs.md`).
+  Task 6 checks it; if a `run` step leaves no record, the job uses `start`,
+  `exec` with `detach = true`, and `stop` instead.
+- Secrets: the llama-server key and the listener secret are generated by the
+  gateway per engine and passed as spec parameters. Anyone who can read the
+  experiment's spec can read them; they guard a single engine for its life,
+  and the engine serves no data beyond what callers send it.
 - The payload pulls the weights with `slipway pull`, starts llama-server
   bound to the `auto:1` address with `--alias <engine id>` and `--api-key`,
   and starts a listener bound to `0.0.0.0` on a second port, also requiring
@@ -503,8 +526,9 @@ guest whose run must be cancellable:
   images carry `python3` (infra `vm-jobs.md`, which lists `python3-venv` and
   `python3-dev` in them), so the listener can be a short Python script. The
   payload records both pids and sets a trap that kills both on exit. It then
-  runs a watchdog in the foreground: when no heartbeat has arrived for the
-  idle limit, or a lifetime limit passes, it kills llama-server and the
+  runs a watchdog in the foreground. Its idle clock starts when the watchdog
+  starts, so an engine that never receives a heartbeat also ends. When no
+  heartbeat has arrived for the idle limit, or a lifetime limit passes, it kills llama-server and the
   listener and exits 0. No process outlives the payload, which local-lab
   `vm.md` section 2 requires: a background process left running holds the
   ssh channel open until `payload_timeout`. The payload's exit ends step 1
@@ -513,11 +537,21 @@ guest whose run must be cancellable:
   for the first answer from `GET /alive` on the guest's control address
   (`192.168.254.(10 + slot)`, infra `vm-jobs.md`, "What the guest looks
   like"), covering boot, package install and the weight pull. Then it polls
-  every 30 s and exits after three consecutive failures. Its polls never
+  every 30 s with a 5 s connect timeout and exits 0 after three consecutive
+  failures. The script runs with `set +e`, because systemslab prepends
+  `set -xe` to bash steps (systemslab `job-environment.md`, "How steps run")
+  and a failed poll during boot would otherwise end the job. If no answer
+  comes within 15 minutes it exits 1, which fails the job and tears the
+  guest down. Its polls never
   touch the heartbeat path, so they do not keep the engine alive. This keeps
   the job alive while the guest serves and leaves the runner free to act on
   a cancel.
 - step 3: `sleep 20`, for teardown room (local-lab `vm.md`, section 3).
+
+From the watchdog firing to the end of the job takes up to about 2 minutes:
+step 2's three failed polls (60-90 s, plus up to 5 s each to time out), then
+step 3's 20 s and the guest teardown. Acceptance criteria below allow the
+idle limit plus 150 s.
 
 The gateway sends a heartbeat every 60 s while the engine's reference count
 (in-flight requests plus leases) is above zero, and one at once whenever the
@@ -996,8 +1030,11 @@ Acceptance criteria:
   recorded by an older client has NULL.
 - The report for task 4's job shows its request count, tokens and time to
   first token next to the attempt's outcome, and the attempt's
-  `input_tokens` and `output_tokens` next to the gateway's sums for the job;
-  a difference over 5% is flagged.
+  `input_tokens` and `output_tokens` next to the gateway's sums for the job.
+  For pi, `input_tokens` excludes cache reads (`cache_read_tokens` is
+  separate; `crates/autobahn-server/src/usage.rs`), so it is compared with
+  the gateway's prompt tokens minus cached prompt tokens. A difference over
+  5% is flagged.
 
 ### 6. Rack engine spike (measurement, go or no-go)
 
@@ -1007,8 +1044,8 @@ A SystemsLab experiment, not gateway code.
   queue wait, guest creation, `slipway pull` time and bytes, load, and time
   until `/health` answers at the `auto:1` address.
 - Check that the address the gateway computes from the experiment id (the
-  `host-setup/data-subnet` rule) matches the guest's, and whether the GPU
-  image has `python3` for the heartbeat listener.
+  `host-setup/data-subnet` rule) matches the guest's, and how step 2 learns
+  the guest's slot under `mode = "run"`.
 - Run the cancel test on the job shape in section 3 (background `anvil-vm`
   plus a blocking host step).
 - From the Mac at home and from a VM on delta, each with an address added in
@@ -1023,9 +1060,10 @@ A SystemsLab experiment, not gateway code.
 - Read `experiment_timeout` from hv01's and hv02's agent.toml.
 - Find the largest context at which the 4-bit 27B fits the 4090 with
   `parallel = 1`.
-- Measure prefill and decode rates for a pi-like request (about 34,000
-  prompt tokens, the AB-32 average: 1.1M input tokens over 32 turns) on the
-  4090 and on the Mac engine, four runs each.
+- Measure prefill and decode rates on the 4090 and on the Mac engine, four
+  runs each, for a cold 34,000-token prompt (the AB-32 average prompt size,
+  1.1M input tokens over 32 turns, cached and uncached together) and for the
+  same prompt with all but the last 2,000 tokens cached.
 
 Acceptance criteria:
 
@@ -1044,19 +1082,19 @@ Only after a go from task 6.
 Acceptance criteria:
 
 - After its starting lease is released and no requests follow, the rack
-  engine's experiment ends within the idle limit plus 90 s, and
+  engine's experiment ends within the idle limit plus 150 s, and
   `systemslab host list` shows the host idle afterwards. Mutation: disable
   the watchdog and the gateway's cancel call; the experiment is still
-  running at the limit plus 90 s.
+  running at the limit plus 150 s.
 - With the gateway's cancel call disabled, SIGKILL the gateway while a lease
   is held and keep it stopped (launchd or systemd restart disabled): the
-  experiment ends within the idle limit plus 90 s.
+  experiment ends within the idle limit plus 150 s.
 - A lease held for 15 minutes with no requests keeps the engine up (the
-  heartbeat), and the engine ends within the idle limit plus 90 s of the
+  heartbeat), and the engine ends within the idle limit plus 150 s of the
   lease's release.
 - With an experiment the gateway did not submit, at priority -100 or above,
   queued 10 minutes for the engine's host, the engine finishes its in-flight
-  request and ends within the idle limit plus 90 s after that, and the queued
+  request and ends within the idle limit plus 150 s after that, and the queued
   experiment starts. A second gateway engine queued for the same host does
   not cause a yield.
 - A request that arrives while the rack engine is starting or yielding goes
