@@ -23,7 +23,7 @@ To save your state, call checkpoint with a handoff body. It commits the working 
 
 The handoff body is markdown with these sections: Goal, Done, Decisions (and why), Ruled out, Left to do, Open questions, How to verify. Write it for a reader with none of your context, who may be a different agent on a different machine. Pass your model and session id on both calls.
 
-To hand a task to a headless worker, call list_workers to see which are configured and allowed to run headless (and what each is good at), then dispatch. It returns a job id at once; the worker runs in its own git worktree on this machine. Use wait_job to wait for it (up to 10 minutes per call) or job_status to check. When the job finishes, the task is in review (or ready, if the worker failed) with the worker's handoff and pushed commit; review the work, record the review with the server's review_attempt (the job's attempt id, the verdict, and each handoff claim checked), then complete the task or send it back.
+To hand a task to a headless worker, call list_workers to see which are configured and allowed to run headless (and what each is good at), then dispatch. It returns a job id once the job is queued, its worker has started, or the start failed; the worker runs in its own git worktree on this machine, in a supervisor process that outlives this client. Use wait_job to wait for it (up to 10 minutes per call) or job_status to check. When the job finishes, the task is in review (or ready, if the worker failed) with the worker's handoff and pushed commit; review the work, record the review with the server's review_attempt (the job's attempt id, the verdict, and each handoff claim checked), then complete the task or send it back.
 
 If you are a headless worker started by dispatch, the dispatching process holds the task's lease and records your handoff. Do not call pickup, checkpoint or dispatch, or the server's claim_task, write_handoff, release_task or complete_task.";
 
@@ -195,7 +195,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Start a headless worker on a task. The worker claims the task under its own identity and runs in a new git worktree; returns a job id immediately. Refused if the worker is interactive-only or would bill per token."
+        description = "Start a headless worker on a task. The worker claims the task under its own identity and runs in a new git worktree, supervised by a process that outlives this client; returns a job id once the job is queued or its worker has started. Refused if the worker is interactive-only or would bill per token."
     )]
     async fn dispatch(
         &self,

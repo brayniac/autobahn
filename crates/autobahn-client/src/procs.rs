@@ -417,8 +417,12 @@ pub fn kill_worker_group(
 /// Kill the members of a dead owner's group whose environment has
 /// `AUTOBAHN_SUPERVISOR=<id>`. Skipped on Linux when `owner_start` was read
 /// in another boot.
-pub fn kill_owner_group(owner_pid: i32, owner_start: &StartTime, job_id: &str) -> KillReport {
-    if let (Some(then), Some(now)) = (owner_start.boot_id(), current_boot_id())
+pub fn kill_owner_group(
+    owner_pid: i32,
+    owner_start: Option<&StartTime>,
+    job_id: &str,
+) -> KillReport {
+    if let (Some(then), Some(now)) = (owner_start.and_then(|s| s.boot_id()), current_boot_id())
         && then != now
     {
         return KillReport::default();

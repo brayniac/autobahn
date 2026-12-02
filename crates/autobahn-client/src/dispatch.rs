@@ -766,10 +766,24 @@ impl Dispatcher {
                         return done_result(&st);
                     }
                     Phase::Dispatching => {
-                        let status = match &status {
+                        let mut status = match &status {
                             Ok(s) => format!("the intermediate exited with {s}"),
                             Err(e) => format!("starting it failed: {e:#}"),
                         };
+                        // A supervisor that refused the job (a newer spec
+                        // version, an unreadable spec) says why in its log.
+                        if let Some(last) =
+                            std::fs::read_to_string(ctl.join(jobfiles::SUPERVISOR_LOG))
+                                .ok()
+                                .and_then(|l| {
+                                    l.lines()
+                                        .rev()
+                                        .find(|l| !l.trim().is_empty())
+                                        .map(str::to_string)
+                                })
+                        {
+                            status = format!("{status}; supervisor.log ends: {last}");
+                        }
                         let state = match prior_state {
                             "backlog" | "ready" | "review" | "blocked" => prior_state,
                             _ => "ready",
@@ -2030,15 +2044,8 @@ async fn default_remote(repo: &Repo) -> Result<String> {
     }
 }
 
-/// Remove a job's worktree and local branch, skipping parts already gone:
-/// `git worktree remove --force` only if the worktree is still registered,
-/// `git branch -D` only if the branch exists.
-pub(crate) async fn remove_worktree_parts(
-    repo: &Repo,
-    worktree: &Path,
-    branch: &str,
-) -> Result<()> {
-    let wt = worktree.to_str().context("worktree path is not UTF-8")?;
+/// Whether `worktree` is registered with `repo` or exists on disk.
+pub(crate) async fn worktree_present(repo: &Repo, worktree: &Path) -> bool {
     let listed = repo
         .git(&["worktree", "list", "--porcelain"])
         .await
@@ -2050,7 +2057,19 @@ pub(crate) async fn remove_worktree_parts(
                     && worktree.exists()
         })
     });
-    if registered || worktree.exists() {
+    registered || worktree.exists()
+}
+
+/// Remove a job's worktree and local branch, skipping parts already gone:
+/// `git worktree remove --force` only if the worktree is still registered,
+/// `git branch -D` only if the branch exists.
+pub(crate) async fn remove_worktree_parts(
+    repo: &Repo,
+    worktree: &Path,
+    branch: &str,
+) -> Result<()> {
+    let wt = worktree.to_str().context("worktree path is not UTF-8")?;
+    if worktree_present(repo, worktree).await {
         repo.git(&["worktree", "remove", "--force", wt]).await?;
     } else {
         let _ = repo.git(&["worktree", "prune"]).await;

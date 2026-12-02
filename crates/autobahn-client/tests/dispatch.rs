@@ -39,7 +39,17 @@ struct Setup {
 }
 
 async fn setup() -> Setup {
-    let svc = Service::open("sqlite::memory:").await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    // A file database: a supervisor process that exits with a request in
+    // flight closes its connection, the server drops the query, and with
+    // `sqlite::memory:` that can close the pool's one connection and the
+    // database with it ("no such table: tasks").
+    let svc = Service::open(&format!(
+        "sqlite://{}",
+        tmp.path().join("db.sqlite").display()
+    ))
+    .await
+    .unwrap();
     let app = api::router(
         svc.clone(),
         api::Config {
@@ -76,7 +86,6 @@ async fn setup() -> Setup {
         .await
         .unwrap();
 
-    let tmp = tempfile::tempdir().unwrap();
     let remote = tmp.path().join("remote.git");
     let repo = tmp.path().join("repo");
     git(
@@ -2476,6 +2485,29 @@ fn fast_dispatcher_with_token(s: &Setup, retries: usize, token: &str) -> Arc<Dis
     )
 }
 
+/// Wait for a job to reach `done` and for its supervisor to exit. `wait`
+/// returns at `done`, which the supervisor writes before it exits, and
+/// `resume_pending_attempts` skips a control directory whose lock is still
+/// held.
+async fn settled(d: &Dispatcher, s: &Setup, id: &str) -> autobahn_client::dispatch::Job {
+    let job = d.wait(id, Duration::from_secs(30)).await.unwrap();
+    let lock = s
+        .tmp
+        .path()
+        .join("state/supervisors")
+        .join(id)
+        .join("supervisor.lock");
+    let t = std::time::Instant::now();
+    while autobahn_client::procs::try_lock_existing(&lock)
+        .unwrap()
+        .is_none()
+    {
+        assert!(t.elapsed() < Duration::from_secs(10), "{id} kept its lock");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    job
+}
+
 fn pending_files(s: &Setup) -> Vec<PathBuf> {
     std::fs::read_dir(s.tmp.path().join("state/supervisors"))
         .unwrap()
@@ -2503,7 +2535,7 @@ async fn a_failed_upload_is_retried_and_stored_once() {
         let front = with_front(&mut s, fault, 2).await;
         let d = fast_dispatcher(&s, 3);
         let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-        let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+        let job = settled(&d, &s, &job.id).await;
         assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
         let attempts = s.svc.list_attempts(&s.admin, "WEB-1").await.unwrap();
         assert_eq!(attempts.len(), 1);
@@ -2520,7 +2552,7 @@ async fn a_pending_attempt_is_uploaded_once_when_the_client_restarts() {
     let front = with_front(&mut s, Fault::DropResponse, usize::MAX).await;
     let d = fast_dispatcher(&s, 1);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = settled(&d, &s, &job.id).await;
     assert_eq!(job.attempt, None);
     assert!(
         job.warnings
@@ -2548,7 +2580,7 @@ async fn a_pending_attempt_the_server_refuses_is_set_aside() {
     let _front = with_front(&mut s, Fault::Refuse, usize::MAX).await;
     let d = fast_dispatcher(&s, 0);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    settled(&d, &s, &job.id).await;
     let file = pending_files(&s).pop().expect("pending file");
     // A payload no retry can fix: a malformed base commit.
     let mut a: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
@@ -2569,7 +2601,7 @@ async fn the_pending_file_exists_before_the_first_upload() {
     let front = with_front(&mut s, Fault::None, 0).await;
     let d = fast_dispatcher(&s, 0);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = settled(&d, &s, &job.id).await;
     assert!(job.attempt.is_some(), "{:?}", job.warnings);
     assert!(
         front
@@ -2585,7 +2617,7 @@ async fn a_pending_attempt_stays_when_the_server_rejects_the_token() {
     let _front = with_front(&mut s, Fault::Refuse, usize::MAX).await;
     let d = fast_dispatcher(&s, 0);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    settled(&d, &s, &job.id).await;
     let file = pending_files(&s).pop().expect("pending file");
     let healthy = with_front(&mut s, Fault::None, 0).await;
     retarget(&file, &s);
@@ -2620,7 +2652,7 @@ async fn a_pre_push_hook_does_not_run_on_the_dispatch_push() {
     let good = script(&s, "good.sh", GOOD);
     let d = dispatcher(&s, vec![("pi-local", worker(&good))]);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = settled(&d, &s, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     assert!(!marker.exists(), "the pre-push hook ran");
     assert_eq!(
@@ -2641,7 +2673,7 @@ async fn a_refused_push_records_the_workers_handoff_with_the_failure() {
     let good = script(&s, "good.sh", GOOD);
     let d = dispatcher(&s, vec![("pi-local", worker(&good))]);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = settled(&d, &s, &job.id).await;
     assert_eq!(job.state, JobState::Failed);
     let t = s.svc.get_task(&s.admin, "WEB-1").await.unwrap();
     assert_eq!(t.task.state, "ready");
@@ -2669,7 +2701,7 @@ async fn a_job_stays_running_while_its_attempt_is_uploading() {
     assert_eq!(mid.state, JobState::Running);
     assert_eq!(mid.attempt, None);
     assert_eq!(pending_files(&s).len(), 1);
-    let done = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let done = settled(&d, &s, &job.id).await;
     assert_eq!(done.state, JobState::Succeeded, "{:?}", done.error);
     assert!(done.attempt.is_some(), "{:?}", done.warnings);
     assert!(pending_files(&s).is_empty());
@@ -2681,7 +2713,7 @@ async fn a_pending_file_for_another_server_is_left_alone() {
     let _front = with_front(&mut s, Fault::Refuse, usize::MAX).await;
     let d = fast_dispatcher(&s, 0);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    settled(&d, &s, &job.id).await;
     let file = pending_files(&s).pop().expect("pending file");
     let mut a: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
     a["server"] = "http://elsewhere.invalid".into();
@@ -2701,7 +2733,7 @@ async fn a_trailing_slash_on_the_server_url_still_matches() {
     let _front = with_front(&mut s, Fault::Refuse, usize::MAX).await;
     let d = fast_dispatcher(&s, 0);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    settled(&d, &s, &job.id).await;
     let file = pending_files(&s).pop().expect("pending file");
     let _healthy = with_front(&mut s, Fault::None, 0).await;
     let mut a: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
@@ -2718,7 +2750,7 @@ async fn a_client_url_with_a_trailing_slash_still_matches() {
     let _front = with_front(&mut s, Fault::Refuse, usize::MAX).await;
     let d = fast_dispatcher(&s, 0);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    settled(&d, &s, &job.id).await;
     let file = pending_files(&s).pop().expect("pending file");
     let _healthy = with_front(&mut s, Fault::None, 0).await;
     retarget(&file, &s);
@@ -2744,7 +2776,7 @@ async fn a_resume_that_gets_403_leaves_the_pending_file() {
     let _front = with_front(&mut s, Fault::Refuse, usize::MAX).await;
     let d = fast_dispatcher(&s, 0);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    settled(&d, &s, &job.id).await;
     let file = pending_files(&s).pop().expect("pending file");
     let forbidding = with_front(&mut s, Fault::Forbid, usize::MAX).await;
     retarget(&file, &s);

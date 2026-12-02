@@ -604,6 +604,36 @@ async fn cancel_from_another_client_stops_the_worker_group() {
     assert!(t["latest_handoff"].is_object());
 }
 
+/// Row 7 across processes (the task's acceptance criteria): `cancel_job`
+/// from a client process other than the one that dispatched stops the
+/// worker and its process group.
+#[tokio::test]
+async fn cancel_from_another_client_process_stops_the_worker_group() {
+    let s = setup().await;
+    let cfg = client_toml(&s);
+    let mut first = McpProc::start(&s, &cfg).await;
+    let job = first
+        .call(
+            "dispatch",
+            json!({ "task": "WEB-1", "worker": "pi-local", "repo_path": s.repo }),
+        )
+        .await;
+    let id = job["id"].as_str().unwrap().to_string();
+    wait_file(&job_dir(&s, &id).join("started"), 30).await;
+    let worker = worker_pid(&s, &id);
+    let child = read_pid(&job_dir(&s, &id).join("child.pid"));
+    let mut second = McpProc::start(&s, &cfg).await;
+    let done = second.call("cancel_job", json!({ "job": id })).await;
+    assert_eq!(done["end"], "canceled", "{done}");
+    assert!(wait_gone(worker, 5).await, "the worker survived");
+    assert!(wait_gone(child, 5).await, "the worker's child survived");
+    assert_eq!(task(&s, "WEB-1").await["task"]["state"], "ready");
+    for mut p in [first, second] {
+        p.stdin = None;
+        let _ = p.child.wait().await;
+    }
+}
+
 /// Row 9: recovery kills a live worker and releases with a handoff.
 #[tokio::test]
 async fn recovery_kills_a_live_worker_and_releases() {
@@ -1416,7 +1446,7 @@ fn the_owner_group_kill_takes_only_marked_members() {
     std::thread::sleep(Duration::from_millis(300));
     let a = read_pid(&dir.path().join("pids.a"));
     let b = read_pid(&dir.path().join("pids.b"));
-    let r = kill_owner_group(pgid, &start, id);
+    let r = kill_owner_group(pgid, Some(&start), id);
     assert!(r.matched);
     assert!(wait_gone_blocking(a, 2), "the marked child survived");
     assert!(alive(b), "the unmarked child was killed");
@@ -1718,6 +1748,10 @@ async fn sigterm_while_queued_releases_into_the_prior_state() {
     assert_eq!(task(&s, "WEB-2").await["task"]["state"], "ready");
     assert!(!b.worktree.exists());
     assert!(state(&s, &b.id)["side_branch"].is_null());
+    // Steps 4 and 5 run only in the worker stage. A queued job has no push
+    // target yet, so a step 4 run here pushes nothing and records no
+    // `side_branch`; a step 5 run uploads an attempt.
+    assert!(attempts(&s, "WEB-2").await.is_empty());
     std::fs::write(job_dir(&s, &a.id).join("go"), "").unwrap();
     wait_done(&d, &a.id, 60).await;
 }
@@ -1874,7 +1908,7 @@ fn the_owner_group_kill_skips_another_boot() {
     std::thread::sleep(Duration::from_millis(300));
     let a = read_pid(&dir.path().join("pids.a"));
     let b = read_pid(&dir.path().join("pids.b"));
-    let r = kill_owner_group(pgid, &start, id);
+    let r = kill_owner_group(pgid, Some(&start), id);
     assert!(!r.matched);
     std::thread::sleep(Duration::from_millis(300));
     assert!(alive(a) && alive(b));
@@ -1951,6 +1985,41 @@ async fn sigterm_after_the_worker_loop_only_records_it() {
         autobahn_server::model::AttemptOutcome::Succeeded
     );
     assert!(!remote_branches(&s).contains(&id));
+}
+
+/// The slot check does not recover a job in a phase this client does not
+/// know (subsection 6): the slot stays taken and the job's state is left
+/// as it was.
+#[tokio::test]
+async fn the_slot_check_does_not_recover_an_unknown_phase() {
+    let s = setup().await;
+    let other = s.tmp.path().join("state/supervisors/6b0a0000-1-0-deadbeef");
+    std::fs::create_dir_all(&other).unwrap();
+    let mut st: Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/state-v1-extra.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    st["slot"] = 0.into();
+    st["job"]["task"] = "WEB-7".into();
+    std::fs::write(other.join("state.json"), st.to_string()).unwrap();
+    std::fs::write(other.join("supervisor.lock"), "").unwrap();
+    let mut w = gated(&s);
+    w.max_jobs = Some(1);
+    let d = D::new(w).build(&s);
+    let j = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    assert_eq!(j.phase.as_deref(), Some("queued"), "{j:?}");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(!job_dir(&s, &j.id).join("started").exists());
+    let now: Value =
+        serde_json::from_slice(&std::fs::read(other.join("state.json")).unwrap()).unwrap();
+    assert_eq!(now["phase"], "hibernating", "{now}");
+    std::fs::remove_dir_all(&other).unwrap();
+    wait_file(&job_dir(&s, &j.id).join("started"), 30).await;
+    std::fs::write(job_dir(&s, &j.id).join("go"), "").unwrap();
+    wait_done(&d, &j.id, 60).await;
 }
 
 /// Row 47: a queued job whose lease expired unswept leaves the queue.

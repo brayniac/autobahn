@@ -587,6 +587,13 @@ async fn failed_start_cleanup(repo_root: &Path, worktree: &Path, branch: &str) -
         return Ok(());
     }
     let repo = Repo::open(repo_root).await?;
+    // `git worktree add -b` makes the branch and the worktree together. With
+    // no worktree, the branch of that name is not the job's: a queued job's
+    // `worktree add` fails when someone created the branch after dispatch
+    // chose the name, and that branch and its config must stay.
+    if !dispatch::worktree_present(&repo, worktree).await {
+        return Ok(());
+    }
     let cleanup = dispatch::remove_worktree_parts(&repo, worktree, branch).await;
     for key in ["remote", "merge"] {
         let _ = repo
@@ -1004,11 +1011,14 @@ impl StatusPipe {
         });
     }
 
-    /// Wait until the read reached end of file.
+    /// Wait until the read reached end of file. The receiver stays in
+    /// `self` until it completes, so a wait dropped by the signal race
+    /// leaves the stop path's wait something to await.
     async fn wait(&mut self) {
         self.start();
-        if let Some(rx) = self.done.take() {
+        if let Some(rx) = self.done.as_mut() {
             let _ = rx.await;
+            self.done = None;
             self.finished = true;
         }
     }
@@ -1172,7 +1182,7 @@ async fn queue_stage(sup: &mut Sup, max: u32) -> Result<Next<()>> {
         // 4. Cancel.
         if sup.cancel_requested() {
             let st = sup.st();
-            let (_, what) = sup
+            let (released, what) = sup
                 .release_checked(
                     release_state(&st.prior_state),
                     Some(format!("job {} canceled while queued", sup.id)),
@@ -1180,7 +1190,12 @@ async fn queue_stage(sup: &mut Sup, max: u32) -> Result<Next<()>> {
                 )
                 .await;
             tracing::info!("job {}: canceled while queued; {what}", sup.id);
-            sup.save(|s| finish_done(s, End::Canceled, Some("canceled".into())))?;
+            let error = if released {
+                "canceled".to_string()
+            } else {
+                format!("canceled; {what}")
+            };
+            sup.save(|s| finish_done(s, End::Canceled, Some(error)))?;
             return Ok(Next::Ended);
         }
         tokio::select! {
@@ -1223,7 +1238,21 @@ async fn try_slots(sup: &mut Sup, max: u32) -> Result<SlotTry> {
             }
             match procs::try_lock_existing(&ctl.join(LOCK_FILE)) {
                 Ok(Some(lock)) => {
+                    // Read the state again under the lock: the copy above
+                    // may predate a recovery that has since written `done`.
+                    let Ok(s) = jobfiles::read_state(&ctl) else {
+                        continue;
+                    };
+                    if s.job.worker != worker || s.slot != Some(n) || s.phase == Phase::Done {
+                        continue;
+                    }
                     drop(slot);
+                    // A job in a phase this client does not know, or written
+                    // by a newer client, keeps its slot and is not recovered
+                    // here (subsection 6).
+                    if matches!(s.phase, Phase::Unknown(_)) || s.schema > jobfiles::SCHEMA {
+                        return Ok(SlotTry::Wait);
+                    }
                     let token = sup.token.clone();
                     let _ = start_recovery(
                         &sup.program,
@@ -1424,7 +1453,7 @@ async fn failed_start(sup: &Sup, end: End, error: String) -> Result<()> {
     }
     let st = sup.st();
     if !st.released {
-        let (_, what) = sup
+        let (released, what) = sup
             .release_checked(
                 release_state(&st.prior_state),
                 Some(format!("dispatch failed: {error}")),
@@ -1432,6 +1461,9 @@ async fn failed_start(sup: &Sup, end: End, error: String) -> Result<()> {
             )
             .await;
         tracing::info!("job {}: {what}", sup.id);
+        if !released {
+            error = format!("{error}; {what}");
+        }
     }
     sup.save(|s| {
         s.worker = None;
@@ -1711,6 +1743,7 @@ async fn stop(
         .as_ref()
         .map(|t| format!("{}-{}", t.remote_branch, sup.id));
     // 3.
+    let mut not_released = None;
     if !st.released {
         if in_worker {
             let target = prep.push_target.clone();
@@ -1739,10 +1772,13 @@ async fn stop(
                 code: sup.spec.base_code.clone(),
                 agent: Some(sup.agent.clone()),
             };
-            let (_, what) = sup.release_checked("ready", None, Some(&h)).await;
+            let (released, what) = sup.release_checked("ready", None, Some(&h)).await;
             tracing::info!("job {}: stop path: {what}", sup.id);
+            if !released {
+                not_released = Some(what);
+            }
         } else {
-            let (_, what) = sup
+            let (released, what) = sup
                 .release_checked(
                     release_state(&st.prior_state),
                     Some(format!(
@@ -1753,6 +1789,9 @@ async fn stop(
                 )
                 .await;
             tracing::info!("job {}: stop path: {what}", sup.id);
+            if !released {
+                not_released = Some(what);
+            }
         }
     }
     let mut code = None;
@@ -1813,13 +1852,11 @@ async fn stop(
         })?;
     }
     // 6.
-    sup.save(|s| {
-        finish_done(
-            s,
-            End::Terminated,
-            Some(format!("stopped by {name} in phase {phase_before}")),
-        )
-    })
+    let mut error = format!("stopped by {name} in phase {phase_before}");
+    if let Some(what) = not_released {
+        error = format!("{error}; {what}");
+    }
+    sup.save(|s| finish_done(s, End::Terminated, Some(error)))
 }
 
 /// Commit what the worker left and push it to the side branch. On failure,
@@ -2266,12 +2303,12 @@ async fn recover_main(layout: Layout, id: String, payload: Payload) -> Result<()
     if let Some(o) = &st.owner
         && (o.kind == "supervisor" || o.kind == "recovery")
         && o.pid != std::process::id() as i32
-        && let Some(start) = o.start.clone()
     {
-        let (pid, jid) = (o.pid, id.clone());
-        let r = tokio::task::spawn_blocking(move || procs::kill_owner_group(pid, &start, &jid))
-            .await
-            .unwrap_or_default();
+        let (pid, jid, start) = (o.pid, id.clone(), o.start.clone());
+        let r =
+            tokio::task::spawn_blocking(move || procs::kill_owner_group(pid, start.as_ref(), &jid))
+                .await
+                .unwrap_or_default();
         if !r.left.is_empty() {
             sup.save(|s| {
                 s.job.warnings.push(format!(
@@ -2602,6 +2639,15 @@ async fn recover_main(layout: Layout, id: String, payload: Payload) -> Result<()
             s.job.attempt = Some(a);
         }
         if outcome_known {
+            // The result keeps the recorded `job.error`, so what recovery
+            // did (ran without the server, killed processes) goes into the
+            // warnings.
+            s.job
+                .warnings
+                .extend(did.iter().map(|d| match d.strip_prefix("recovery ") {
+                    Some(_) => d.clone(),
+                    None => format!("recovery {d}"),
+                }));
             let end = result_end(&s.job.error, &s.finish_input);
             finish_done(s, end, None);
         } else {

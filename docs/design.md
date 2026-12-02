@@ -174,7 +174,7 @@ Policy, checked before anything is claimed:
   `AWS_*`, `AZURE_*` and Google credential variables. The list errs toward
   dropping.
 - The task must have no lease, and no job for it may be running in this
-  client.
+  state directory ("Job supervisors", subsection 5).
 
 The config may also set a top-level `dispatch_policy` string: free text on
 how to choose a worker, for example `dispatch_policy = "small tasks whose
@@ -2771,6 +2771,19 @@ Where the AB-48 code differs from the text above, and why.
   `hook-exited-<point>` in the control directory), because a recovery
   started with the same hooks must get past the point the supervisor died
   at; `sleep_command` replaces `sleep 60` in the `in_finishing_git` hook.
+- The failed-start cleanup removes the job's branch and its config only
+  when the job's worktree is registered or exists. `git worktree add -b`
+  makes both together, so with no worktree the branch of that name is not
+  the job's: a queued job's `worktree add` fails when someone created a
+  branch of the chosen name after `dispatch` chose it, and the text above
+  would delete that branch.
+- Two limits of `Tracker` are unchanged from main. `call_raw` resends a
+  tool call once after a transport error, so a `release_task` that the
+  server applied and whose response was lost is sent again and refused;
+  the supervisor handles that as a refusal, which leaves the task as the
+  lost-response path would but records `released = false`. Tool calls have
+  no timeout, so a server that accepts the connection and never answers
+  holds the supervisor, and its lock, in the phase it is in.
 
 ## Training data
 
