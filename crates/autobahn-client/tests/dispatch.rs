@@ -14,12 +14,7 @@ use autobahn_server::model::{Actor, TaskState};
 use autobahn_server::service::{NewTask, Service};
 
 fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .unwrap();
+    let out = hygiene::git_command(dir, args).output().unwrap();
     assert!(
         out.status.success(),
         "git {args:?}: {}",
@@ -385,6 +380,59 @@ async fn second_dispatch_continues_from_the_handoff_branch() {
     );
 }
 
+/// After the project key changes (WEB to SITE), a dispatch of the task by
+/// either ref continues on the handoff's branch task/web-1 from the handoff
+/// commit, and task/site-1 is never created.
+#[tokio::test]
+async fn dispatch_after_a_project_rename_continues_the_old_branch() {
+    let s = setup().await;
+    let good = script(&s, "good.sh", GOOD);
+    let d = dispatcher(&s, vec![("pi-local", worker(&good))]);
+    let first = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let first = d.wait(&first.id, Duration::from_secs(30)).await.unwrap();
+    let mut prev = first.code.unwrap().commit;
+
+    s.svc.rename_project("WEB", "SITE", false).await.unwrap();
+
+    for (n, reference) in ["SITE-1", "web-1"].into_iter().enumerate() {
+        s.svc
+            .update_task(
+                &s.admin,
+                "SITE-1",
+                autobahn_server::service::TaskPatch {
+                    state: Some(TaskState::Ready),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let more = script(
+            &s,
+            &format!("more{n}.sh"),
+            "echo more >> feature.txt\nprintf 'more' > \"$AUTOBAHN_HANDOFF_PATH\"",
+        );
+        let d2 = dispatcher(&s, vec![("pi-local", worker(&more))]);
+        let job = d2.dispatch(reference, "pi-local", &s.repo).await.unwrap();
+        assert_eq!(job.task, "SITE-1", "{reference}");
+        assert_eq!(job.branch, "task/web-1", "{reference}");
+        assert_eq!(job.base_commit, prev, "{reference}");
+        let job = d2.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+        let code = job.code.unwrap();
+        assert_eq!(code.branch.as_deref(), Some("task/web-1"));
+        git(&s.repo, &["fetch", "--quiet", "origin"]);
+        git(
+            &s.repo,
+            &["merge-base", "--is-ancestor", &prev, &code.commit],
+        );
+        prev = code.commit;
+    }
+    assert_eq!(
+        git(&s.remote, &["branch", "--list", "task/*"]),
+        "task/web-1"
+    );
+}
+
 #[tokio::test]
 async fn billing_keys_are_dropped_even_if_a_config_lists_them() {
     // check() refuses this config; worker_env must still not leak the key
@@ -398,12 +446,18 @@ async fn billing_keys_are_dropped_even_if_a_config_lists_them() {
     assert!(!we.iter().any(|(k, _)| k == "ANTHROPIC_API_KEY"));
 }
 
+/// Whether `pid` is a running process. A zombie counts as gone: on Linux the
+/// test binary is a child subreaper (test-support/hygiene.rs), so a killed
+/// grandchild becomes this process's child and stays unreaped, and `kill -0`
+/// still succeeds on it.
 fn alive(pid: &str) -> bool {
-    Command::new("kill")
-        .args(["-0", pid])
-        .status()
-        .unwrap()
-        .success()
+    let out = Command::new("ps")
+        .args(["-o", "stat=", "-p", pid])
+        .output()
+        .unwrap();
+    let stat = String::from_utf8_lossy(&out.stdout);
+    let stat = stat.trim();
+    !stat.is_empty() && !stat.starts_with('Z')
 }
 
 #[tokio::test]
@@ -429,7 +483,9 @@ async fn cancel_kills_the_workers_children() {
         .to_string();
     assert!(alive(&pid));
     d.cancel(&job.id).await.unwrap();
-    // Reaped by init after SIGKILL; give it a moment.
+    // SIGKILLed; it may take a moment to die. On Linux it may then be an
+    // unreaped zombie of this process (the subreaper), which `alive` counts
+    // as gone.
     for _ in 0..50 {
         if !alive(&pid) {
             break;
@@ -456,7 +512,9 @@ async fn a_normal_exit_kills_the_workers_background_children() {
         .unwrap()
         .trim()
         .to_string();
-    // SIGKILLed and reaped by init; give it a moment.
+    // SIGKILLed; it may take a moment to die. On Linux it may then be an
+    // unreaped zombie of this process (the subreaper), which `alive` counts
+    // as gone.
     for _ in 0..50 {
         if !alive(&pid) {
             break;
@@ -2853,3 +2911,6 @@ async fn a_job_past_its_timeout_is_killed_without_waiting() {
         attempts[0].duration_ms
     );
 }
+
+#[path = "../../../test-support/hygiene.rs"]
+mod hygiene;

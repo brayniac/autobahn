@@ -85,7 +85,10 @@ Newest first. Entries dated 2026-11-30 are retrospective, reconstructed on
 
 | Opened | Effort | Status | Result |
 | --- | --- | --- | --- |
+| 2026-12-02 | [Rename a project's key](2026-12-02-project-rename.md) | shipped | `project-rename OLD NEW [--force]`; former keys kept as aliases and resolved everywhere; handoff branches kept |
 | 2026-12-01 | [Job supervisors: jobs that outlive the MCP process](2026-12-01-job-supervisors.md) | shipped | Stage 1: a detached supervisor per job, state files, cancel from any client, queue, recovery; stage 2 is AB-52 |
+| 2026-12-01 | [Attention and catch-up queries across projects](2026-12-01-attention-and-catch-up.md) | shipped | `attention` and `catch_up` MCP tools and JSON endpoints; `catch_up` replaces `recent_activity` as a tool, paged by event id; timeouts and cancels not distinguishable |
+| 2026-12-01 | [Test hygiene: fail on leftovers, audit globals](2026-12-01-test-hygiene.md) | shipped | Shared `test-support/hygiene.rs` sandbox and exit check; git env cleared; CI runs 50 simulator seeds |
 | 2026-12-01 | [Adopt an engineering journal](2026-12-01-adopt-journal.md) | shipped | Convention, `AGENTS.md` section, three seed entries; worker prompt change left to do |
 | 2026-11-30 | [Per-attempt usage and a public `/metrics`](2026-11-30-usage-and-metrics.md) | shipped | Usage columns filled at ingest; unauthenticated `/metrics` behind a Host check, with a project exclusion list |
 | 2026-11-30 | [Concurrent dispatches stop warning about each other](2026-11-30-concurrent-dispatch-warnings.md) | shipped | Job-branch record files plus in-memory entries; a record never makes a change silent |

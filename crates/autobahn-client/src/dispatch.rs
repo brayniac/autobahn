@@ -466,6 +466,13 @@ impl Dispatcher {
         std::fs::create_dir_all(layout.locks())
             .with_context(|| format!("creating {}", layout.locks().display()))?;
         std::fs::create_dir_all(layout.supervisors())?;
+        // The server's ref for the task. It differs from `task` when `task`
+        // uses a former project key (after `project-rename`) or other case;
+        // the task lock, the job, the prompt and a new branch's name use the
+        // current one, so two spellings of one task take the same lock.
+        let resolved: Value = tracker.call("get_task", json!({ "task": task })).await?;
+        let task = resolved["task"]["ref"].as_str().unwrap_or(task).to_string();
+        let task = task.as_str();
         // 2.
         let Some(task_lock) = procs::try_lock(&layout.task_lock(task))? else {
             match self.unfinished_on_task(task).first() {
@@ -1028,7 +1035,10 @@ impl Dispatcher {
         worktree: &Path,
     ) -> Result<Prepared> {
         // Start from the latest handoff's commit when it is in this
-        // repository, else from HEAD.
+        // repository, else from HEAD. The handoff's branch, when it names
+        // one, is kept even if the task's ref has changed since (a project
+        // rename turns AB-12 into AUTOBAHN-12, and the work stays on
+        // task/ab-12); only a task without one gets task/<current ref>.
         let code = claim.latest_handoff.as_ref().and_then(|h| h.code.clone());
         let mut warnings = Vec::new();
         let mut base = "HEAD".to_string();
@@ -2346,10 +2356,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let git = |args: &[&str]| {
             assert!(
-                std::process::Command::new("git")
-                    .arg("-C")
-                    .arg(t.path())
-                    .args(args)
+                crate::hygiene::git_command(t.path(), args)
                     .status()
                     .unwrap()
                     .success()

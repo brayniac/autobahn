@@ -81,3 +81,47 @@ fn token_list_never_prints_a_token_and_revoke_takes_three_forms() {
             .success()
     );
 }
+
+#[tokio::test]
+async fn project_rename_through_the_binary() {
+    use autobahn_server::service::{NewTask, Service};
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("autobahn.db");
+    {
+        let svc = Service::open(&format!("sqlite://{}", db.display()))
+            .await
+            .unwrap();
+        let admin = svc.create_user("root", "Root", true).await.unwrap();
+        svc.create_customer(None, "acme", "Acme").await.unwrap();
+        svc.create_project(&admin, "acme", "AB", "A", "", None)
+            .await
+            .unwrap();
+        let t = svc
+            .create_task(
+                &admin,
+                NewTask {
+                    project: "AB".into(),
+                    title: "t".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        svc.claim_task(&admin, &t.reference, None, None)
+            .await
+            .unwrap();
+        svc.pool().close().await;
+    }
+    let refused = run(&db, &["project-rename", "AB", "AUTOBAHN"]);
+    assert!(!refused.status.success());
+    let err = String::from_utf8_lossy(&refused.stderr);
+    assert!(err.contains("AB-1") && err.contains("--force"), "{err}");
+
+    let out = stdout(&run(&db, &["project-rename", "ab", "autobahn", "--force"]));
+    assert!(out.contains("renamed project AB to AUTOBAHN"), "{out}");
+    assert!(out.contains("former keys, still resolving: AB"), "{out}");
+    assert!(out.contains("forced past live leases on: AB-1"), "{out}");
+}
+
+#[path = "../../../test-support/hygiene.rs"]
+mod hygiene;

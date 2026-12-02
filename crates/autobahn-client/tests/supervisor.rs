@@ -18,12 +18,7 @@ use autobahn_server::service::{NewTask, Service};
 use serde_json::{Value, json};
 
 fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .unwrap();
+    let out = hygiene::git_command(dir, args).output().unwrap();
     assert!(
         out.status.success(),
         "git {args:?}: {}",
@@ -2281,3 +2276,6 @@ async fn a_supervisor_dead_after_the_fallback_handoff_is_not_handed_off_twice() 
         Some(tip.as_str())
     );
 }
+
+#[path = "../../../test-support/hygiene.rs"]
+mod hygiene;

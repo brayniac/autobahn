@@ -898,12 +898,7 @@ mod tests {
     use super::*;
 
     fn git(dir: &Path, args: &[&str]) {
-        let st = std::process::Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args(args)
-            .status()
-            .unwrap();
+        let st = crate::hygiene::git_command(dir, args).status().unwrap();
         assert!(st.success(), "git {args:?}");
     }
 
@@ -985,10 +980,7 @@ mod tests {
         std::fs::write(g.join("info/exclude"), "x\n").unwrap();
         git(t.path(), &["config", "alias.zz", "status"]);
         let head = {
-            let o = std::process::Command::new("git")
-                .arg("-C")
-                .arg(t.path())
-                .args(["rev-parse", "HEAD"])
+            let o = crate::hygiene::git_command(t.path(), &["rev-parse", "HEAD"])
                 .output()
                 .unwrap();
             String::from_utf8(o.stdout).unwrap().trim().to_string()
@@ -1066,6 +1058,33 @@ mod tests {
                 .changes_since(&before)
                 .is_empty()
         );
+    }
+
+    /// `JOB_BRANCHES` is shared by every test in the binary. Entries are keyed
+    /// by the repository's common git directory, so tests that use the same
+    /// branch name in their own temp repositories do not see each other's
+    /// values or forget each other's entries.
+    #[tokio::test]
+    async fn job_branch_memory_is_per_repository() {
+        let (_t1, r1) = repo().await;
+        let (_t2, r2) = repo().await;
+        register_job_branch(&r1, "task/same", "origin", "refs/heads/one")
+            .await
+            .unwrap();
+        register_job_branch(&r2, "task/same", "origin", "refs/heads/two")
+            .await
+            .unwrap();
+        assert_eq!(
+            job_branch_values(&r1, "task/same").await.unwrap().1,
+            "refs/heads/one"
+        );
+        assert_eq!(
+            job_branch_values(&r2, "task/same").await.unwrap().1,
+            "refs/heads/two"
+        );
+        forget_job_branch(&r1, "task/same").await;
+        assert!(job_branch_values(&r1, "task/same").await.is_none());
+        assert!(job_branch_values(&r2, "task/same").await.is_some());
     }
 
     /// A record (another process's, not this one's memory) does not exempt
