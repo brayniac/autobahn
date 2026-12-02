@@ -1,0 +1,771 @@
+# Inference gateway and on-demand engines
+
+Status: design, for the owner's review (AB-34). Nothing here is
+implemented. The implementation tasks in the last section are proposals and
+are not filed.
+
+## Problem
+
+Agents start inference servers themselves, and nothing tracks or stops them.
+Two were seen on the MacBook on 2026-12-02 (AB-34 task body):
+
+- A Qwen3.8-27B q8_0 llama-server on 127.0.0.1:8081. An interactive Claude
+  session started it with `nohup` on 2026-11-28. `ps` on 2026-12-02 shows its
+  parent is still that session's `bash -c` wrapper (pid 71180, elapsed 3 days
+  23 h). It does not survive a reboot.
+- A Qwen3-0.6B BF16 llama-server on :9931, started by a dispatched worker
+  (job 6b104eb5-35132-0) with `--ctx-size 163840 --parallel 4`. It used about
+  20 GB RSS and had ppid 1 after the worker exited. Someone killed it by hand.
+
+Dispatch already kills the worker's process group when a job ends
+(`crates/autobahn-client/src/dispatch.rs:643` starts the worker with
+`process_group(0)`, and `kill_group` at `dispatch.rs:1722-1731` sends SIGKILL
+to the group). The AB-48 design says a process that leaves the group with
+`setsid` or `setpgid` is not killed (`docs/design.md` on `task/ab-48`, "Each
+worker runs as its own process group"). The 0.6B server outlived its job, so
+it either left the group or was started outside it. Which one is not known.
+
+## Scope
+
+The gateway serves callers that can use an OpenAI-compatible endpoint:
+
+- pi and other local-model workers (`billing = "local"`);
+- API-billed workers;
+- agents and tools that need a model as a tool: benchmarks, evals, and the
+  review panel's matching (AB-59).
+
+Claude Code on a subscription is out of scope. Pointing it at a gateway
+switches it to API billing, and dispatch drops every `*_BASE_URL`,
+`*_API_KEY`, `*_AUTH_TOKEN` and `ANTHROPIC_*` variable from non-API workers
+(`crates/autobahn-client/src/config.rs:56-68`, applied in `worker_env` at
+`dispatch.rs:290-297`).
+
+The gateway does not go inside autobahn-server. The server stores state only,
+holds no vendor credentials and runs on a small VM (`fleet/hosts/autobahn.toml`
+in brayniac/infra).
+
+## Recommendation
+
+1. Write a small Rust service, `autobahn-gateway`, in this repository. One
+   binary has two roles: `gateway` (the OpenAI-compatible proxy, the engine
+   manager and the request log) and `engined` (a per-host agent that starts
+   and stops engine processes on its host). Do not deploy LiteLLM.
+2. Run both roles on the MacBook first, each as a launchd LaunchAgent, with
+   the gateway listening on loopback. Move the `gateway` role to a VM on delta
+   only when callers off the Mac need it (open question 1).
+3. Callers name a logical model in the request. The gateway reuses a running
+   engine that serves that model with enough context, or starts one. Engines
+   are shared, reference-counted by in-flight requests and explicit leases,
+   and stopped after an idle timeout.
+4. On the Mac, admission is by a byte budget. An engine that does not fit
+   evicts idle engines; if it still does not fit, the request waits up to the
+   caller's limit and is then refused with 503 and `Retry-After`.
+5. A rack engine on an RTX 4090 is a SystemsLab experiment running an
+   `anvil-vm` guest. Build it only after a measurement spike (task 6), because
+   the address discovery, the reachability from the Mac and the cost to
+   rack-ci are not verified.
+6. Requests carry `X-Autobahn-Job` and `X-Autobahn-Task` headers. The gateway
+   stores one row per request in SQLite and exports Prometheus counters.
+7. Detect stray engines in two places: the dispatch supervisor sweeps for
+   processes that carry the job's `AUTOBAHN_WORKER` environment entry after
+   the job, and `engined` reports any engine process on the Mac that it did
+   not start. Add a line to the worker prompt as well. None of these prevents
+   a determined process; they make a stray one visible and stop it.
+
+The rest of this document answers the seven questions in order.
+
+## 1. Gateway: LiteLLM or a thin Rust proxy
+
+Recommendation: a thin Rust proxy.
+
+What the gateway has to do, in order of how much code it is:
+
+1. Start, share and stop engines on two kinds of host (the Mac and a
+   SystemsLab job). No off-the-shelf proxy below does this across hosts, so
+   this part is written regardless of the proxy chosen.
+2. Proxy `/v1/chat/completions` and `/v1/completions`, streaming and not,
+   and `/v1/models`.
+3. Record per request: caller, job, task, logical model, backend, engine,
+   time to first token, total time, prompt, cached and completion tokens,
+   HTTP status and error class.
+
+Measurements the proxy takes itself:
+
+- Time to first token: from receiving the request to forwarding the first
+  SSE `data:` event that carries content. This includes queueing in the
+  gateway and engine cold start, which is what a caller waits for. Engine
+  start time is stored separately so the two can be told apart.
+- Token counts: from the response's `usage` object. For streaming requests
+  the gateway sets `stream_options.include_usage = true` on the upstream
+  request if the caller did not, and drops the extra usage-only chunk if the
+  caller did not ask for it. Whether llama-server b10502 honours
+  `include_usage` is not checked; its final streamed chunk carries a
+  `timings` object, which is the fallback.
+- Errors: upstream connect failure, upstream 4xx/5xx, timeout, client
+  disconnect, and gateway refusals (budget, auth), each a separate class.
+
+LiteLLM proxy was considered and is ruled out:
+
+- It does not start or stop engines, so item 1 is still written.
+- Whether its Prometheus metrics need an enterprise licence is not settled.
+  LiteLLM's Prometheus page (docs.litellm.ai/docs/proxy/prometheus) shows no
+  licence note in the excerpt read; a mirrored copy of its `prometheus.py`
+  checks `premium_user` and logs that Prometheus metrics are an enterprise
+  feature. I did not read the current source.
+- Its virtual keys and spend logs need a Postgres database, which is another
+  service to run.
+- Its PyPI package was published with a credential stealer twice in 2026:
+  versions 1.82.7 and 1.82.8 on 2026-03-24 (LiteLLM's own advisory,
+  docs.litellm.ai/blog/security-update-march-2026), and 1.107.0 on
+  2026-10-21 (third-party reports; fewer sources). The gateway would hold the
+  hosted-API key, so a compromised release would expose it.
+- What it would add is translation between provider APIs. The design uses
+  one hosted fallback at most, and OpenAI-compatible hosted endpoints accept
+  the same request, so translation is not needed now.
+
+Reopen condition: the gateway needs more than two hosted providers with
+non-OpenAI request formats.
+
+llama-server's router mode was considered for the Mac and is ruled out as
+the manager, but kept as a possible engine. The installed b10502 has
+`--models-dir`, `--models-preset`, `--models-max N` ("maximum number of
+models to load simultaneously", default 4), `--models-autoload` and
+`--sleep-idle-seconds` (`llama-server --help`). It limits by model count, not
+bytes, serves only its own host, and does not tag requests. What it does when
+`--models-max` forces an unload while another model has a request in flight
+is not checked. Reopen condition: the rack engine is dropped (task 6 no-go)
+and a count limit of 1 is acceptable on the Mac.
+
+llama-swap (a Go proxy that starts llama-server per model) was not checked
+for this design; I know of it but did not read its current documentation. It
+has the same single-host limit.
+
+## 2. Placement, authentication and configuration
+
+### Where it runs
+
+Phase 1: the MacBook. `gateway` and `engined` each run as a LaunchAgent in
+the GUI domain, the same domain as the systemslab agent on this Mac
+(`fleet/hosts/macbook.toml`, `services`). The gateway listens on
+`127.0.0.1:8090`; engines listen on loopback ports it assigns.
+
+Reasons:
+
+- The callers today are on the Mac: dispatch runs workers on the Mac, and
+  interactive agents run there.
+- The only engine today is on the Mac. With the gateway on the Mac, Mac
+  engines never listen on a network interface.
+- The Mac changes networks and address (`fleet/hosts/macbook.toml`, header
+  comment: a DHCP change on 2026-09-16 took both Macs out of SystemsLab's host
+  list). A gateway on delta would lose its Mac engines whenever the laptop
+  leaves the home network.
+
+Later: when a caller off the Mac needs the gateway (a SystemsLab benchmark
+job, macstudio), run the `gateway` role in its own small VM on delta, declared
+in brayniac/infra like the autobahn VM, and keep `engined` on the Mac. It does
+not go on the autobahn VM, because the gateway holds the hosted-API key and
+that VM holds no vendor credentials. delta's free memory for VMs is limited:
+its hugepage pool is 48 GiB, of which the resident VMs hold 24
+(local-lab `vm.md`, section 1). A gateway needs well under 1 GiB.
+
+### Authentication
+
+Bearer tokens from a file the gateway reads at start
+(`~/.config/autobahn/gateway/tokens.toml`): one token per caller class, each
+with a name (`dispatch`, `owner`, `bench`) and an allowed set of placements
+(for example `bench` may use the rack, `dispatch` may not use hosted APIs).
+On loopback this guards against other local users and mistakes, not against
+the owner's own processes. Per-job tokens were considered; see section 4.
+
+The token reaches a pi worker through pi's `models.json`, which interpolates
+`$NAME` or `${NAME}` from the environment in `apiKey` and header values (pi
+1.5.0 `docs/models.md`, line 65). The variable's name must not match
+`is_billing_var` (`config.rs:56-68`), or dispatch drops it for a non-API
+worker. `AUTOBAHN_GATEWAY_TOKEN` passes; `GATEWAY_API_KEY` and
+`GATEWAY_AUTH_TOKEN` do not. The worker's `env` list in client.toml must name
+it (`worker_env`, `dispatch.rs:290-297`).
+
+### How callers find it
+
+- pi workers: a provider in `~/.pi/agent/models.json` with
+  `"baseUrl": "http://127.0.0.1:8090/v1"`, `"apiKey": "${AUTOBAHN_GATEWAY_TOKEN}"`
+  and the tagging headers below. Provider-level `headers` in `models.json`
+  are documented (pi `docs/custom-provider.md`, line 12); I have not tested
+  them with pi 1.5.0.
+- client.toml: the pi-local worker adds `env = ["AUTOBAHN_GATEWAY_TOKEN"]`.
+  The model name stays a pi provider/model id (`local-mac/qwen3.8-27b` today;
+  `gateway/qwen3.8-27b` after the cutover).
+- Ad-hoc agents and tools: `AUTOBAHN_GATEWAY_URL` and `AUTOBAHN_GATEWAY_TOKEN`
+  in the person's shell, and a "Using the gateway" section in `docs/agents.md`.
+  A tool that only reads `OPENAI_BASE_URL` can be given it per command; that
+  is a billing variable for dispatch purposes and stays out of worker
+  environments.
+
+## 3. On-demand engines
+
+### Request flow
+
+1. A request arrives with `model` set to a logical model name, for example
+   `qwen3.8-27b`, and optionally `X-Autobahn-Min-Context: 65536`. Without the
+   header the minimum context is the model's configured default.
+2. The gateway looks for a ready engine serving that logical model with
+   per-slot context at least the minimum. If there is one, the request goes
+   there.
+3. If an engine that fits is starting, the request waits for it.
+4. Otherwise the gateway picks a placement (section 5) and asks that host's
+   engine runner to start one. The request waits.
+5. Explicit leases are for callers that want an engine held across requests
+   (a benchmark, or an agent warming an engine before a run):
+   `POST /gateway/v1/leases {model, min_context, placement?, ttl_s}` returns a
+   lease id and the engine's state; `POST /gateway/v1/leases/{id}/renew` and
+   `DELETE /gateway/v1/leases/{id}`. Inference still goes through the gateway
+   (`/v1/chat/completions`), so every request is recorded. The gateway never
+   hands out an engine's own address.
+
+### Engine identity and sharing
+
+An engine is keyed by (host, engine kind and version, model file,
+`ctx_per_slot`, `parallel`, extra flags). One engine per key per host. Every
+caller whose request fits shares it.
+
+A request fits an engine when the logical model matches and the engine's
+per-slot context is at least the request's minimum. llama-server divides
+`--ctx-size` across `--parallel` slots, so the gateway configures engines by
+per-slot context and computes `--ctx-size = ctx_per_slot * parallel`.
+
+Reference count = in-flight requests + live leases. A lease that is not
+renewed before its TTL ends is dropped. Concurrent requests beyond the
+engine's slots queue in llama-server (its `requests_deferred` gauge counts
+them); the gateway does not start a second engine of the same key on the
+same host.
+
+### Idle timeout
+
+When an engine's reference count reaches zero, an idle timer starts
+(default 15 minutes, per logical model in the config). A new request or lease
+cancels it. At expiry the gateway stops the engine. Rack engines get a
+shorter default (5 minutes), because they hold a whole hypervisor (below).
+
+### Where an engine runs
+
+On the Mac, `engined` starts engines as its own child processes, each in
+its own process group, with stdout and stderr to a per-engine log under
+`~/.local/state/autobahn/engines/<engine-id>/`. `engined` itself is a
+LaunchAgent with `KeepAlive`, so launchd restarts it. It records each
+engine's pid, start time and command line in a state file; on start it kills
+any recorded engine whose pid and start time still match, so a crash of
+`engined` does not leave engines behind. This is the same recovery rule as
+the AB-48 supervisor (match pid and start time before killing).
+
+Per-engine launchd jobs (one plist per engine) were considered. They add
+plist generation and `launchctl bootstrap`/`bootout` calls for no extra
+guarantee over a supervised child, given `engined` is under launchd. Reopen
+condition: `engined` restarts turn out to be frequent enough that restarting
+engines with it costs real cold starts.
+
+Running Mac engines as SystemsLab jobs on `macbook` is ruled out:
+
+- A SystemsLab job makes its host exclusive (local-lab `SKILL.md`, "a job is
+  what makes a host exclusive to it"), so an engine would block every other
+  `macbook` job (slipway bench targets and llama-history select on that tag,
+  `fleet/hosts/macbook.toml`).
+- On the Macs, cancelling a job does not stop the processes it started
+  (local-lab `operations.md`, "Cancelling a job does not stop what it
+  started").
+- A Mac that sleeps is dropped by the server while its job keeps running
+  (same file).
+
+On the rack, an engine is a SystemsLab experiment; see "Rack engines as
+SystemsLab jobs" below.
+
+### Memory budgeting on the Mac
+
+The MacBook has 128 GiB (`sysctl hw.memsize` = 137438953472) and
+`iogpu.wired_limit_mb` is 0, the macOS default (`fleet/hosts/macbook.toml`
+keeps it there because a person works at this Mac).
+
+`engined` has a configured budget for all engines together (proposed 72
+GiB; open question 3). Each engine's reservation is:
+
+- weights: the model file size (Qwen3.8-27B q8_0 is 29,047,084,288 bytes,
+  `ls -l` on 2026-12-02);
+- KV cache: `2 * n_layer * n_head_kv * head_dim * bytes_per_element *
+  ctx_size`, from the GGUF metadata and the cache type;
+- a fixed margin for compute buffers (proposed 10% of the above, to be
+  replaced by measurement).
+
+After the engine is healthy, `engined` reads its physical footprint
+(`proc_pid_rusage`, `ri_phys_footprint`) and keeps the larger of estimate and
+measurement as the reservation. The 0.6B case shows why the KV term matters:
+the weights are under 2 GB at BF16, and the process used about 20 GB at
+`--ctx-size 163840`.
+
+Admission when an engine is needed:
+
+1. If it fits in the budget now, start it.
+2. Otherwise stop idle engines (reference count zero), least recently used
+   first, until it fits. An engine with an in-flight request or a live lease
+   is never stopped for this.
+3. If it still does not fit, the request waits in a FIFO queue for that
+   host, up to the caller's `X-Autobahn-Max-Wait` (default 120 s), then gets
+   503 with `Retry-After` and a JSON body naming the engines holding the
+   budget.
+4. An engine whose reservation alone exceeds the budget is refused at once
+   with 400.
+
+### Cold start and how callers wait
+
+Measured once: the :8081 engine logged `model loaded` 9.4 s after start
+(`~/.local/state/autobahn/llama/llama-server.log`, line 26). Whether the
+file was in the page cache then is not known. A rack engine's cold start is
+not measured; its parts are the SystemsLab queue wait, guest creation (22-31
+s create-to-reachable, local-lab `recipes.md`, "Numbers to budget with"),
+copying the weights into the guest, and the load.
+
+Callers wait on the open request. For a streaming request the gateway sends
+SSE comment lines (`: starting engine`) every 10 s while it waits, which
+OpenAI-compatible clients ignore and which keep idle-connection timeouts from
+firing. For a non-streaming request it sends nothing until the response. A
+caller that cannot wait sets `X-Autobahn-Max-Wait: 0` and gets 503 with
+`Retry-After` while the engine starts; the start continues. Each response
+carries `X-Autobahn-Engine-Start-Ms` when the request waited for a start.
+pi's own HTTP timeout is not known; task 3 measures whether a pi request
+survives a 60 s wait.
+
+### Rack engines as SystemsLab jobs
+
+What SystemsLab provides, checked against the SystemsLab guides
+(`docs/guides/*.md` in the systemslab repository at ce1e87690, 2026-11-25:
+the source of `read_guide`, which returned 403 from both the MCP server and
+`systemslab mcp` in this session) and the rack's own docs:
+
+| Capability the design needs | Status | Source |
+| --- | --- | --- |
+| A job runs on a host with a 4090 | Documented. Tag `rtx4090` (hv01, hv02), in an `anvil-vm` guest with a `-gpu-cu12` or `-gpu-cu13` image | `systemslab host list` (2026-12-02); local-lab `vm.md` table, rows "GPU, CUDA 12/13" |
+| A job keeps running while it serves | Documented. A job ends after its last foreground step and kills its background processes, so the serving step must be in the foreground or followed by a blocking step | systemslab `job-environment.md`, "How steps run"; `coordinating-jobs.md`, "Keeping a server alive" |
+| The job can be stopped and the guest is torn down | Documented for a background `anvil-vm` step: a cancel SIGTERMs it and anvil-vm destroys the guest. SIGKILL follows 10 s later, and a guest still being reclaimed then is an orphan | local-lab `vm.md`, section 3 |
+| Lifetime limit | The agent's `experiment_timeout` caps every job and defaults to 12 h. hv01 and hv02 declare no value in brayniac/infra, so 12 h is assumed and not checked on the hosts. The MacBook sets 48 h | local-lab `operations.md`; `fleet/hosts/macbook.toml`; `fleet/hosts/hv0{1,2}.toml` (no entry) |
+| A caller outside the experiment can find the endpoint | Not provided. `<JOB>_ADDR` and `*.systemslab.internal` exist only for jobs of the same experiment. The guest's data interface takes a DHCP lease on the flat `10.0.0.0/8` that no one outside the guest can predict | systemslab `connecting-jobs.md`; infra `docs/guides/vm-jobs.md`, "What the guest looks like" |
+| The Mac can reach a guest's data address | Not verified | none |
+| Weights reach the guest quickly | Not verified. Guests have a 100 GiB root disk by default; there is no documented model store | local-lab `vm.md`, section 1 (`disk_gib`) |
+| Engine job does not starve CI | Not provided. Priority orders the queue; no preemption is described. A running engine holds its hypervisor until it ends | infra `docs/guides/priorities.md` |
+
+So SystemsLab can run a long-lived engine today, with three gaps:
+
+1. Endpoint discovery. Proposed: the guest payload prints one line,
+   `AUTOBAHN_ENGINE_READY addr=<data address>:<port> model=<id>`, after its
+   health check passes. The gateway reads the experiment's log through the
+   SystemsLab API until the line appears, then health-checks the address
+   itself. This needs nothing new in SystemsLab. A SystemsLab feature that
+   publishes a job's service address would replace it.
+2. Reachability from the Mac. Task 6 measures it. If the Mac cannot reach
+   `10.0.0.0/8` guest addresses, the gateway must run on the rack (the delta
+   VM) before rack engines are usable.
+3. Rack contention. hv01 and hv02 carry `ci-x86`
+   (`systemslab host list`), and gating CI that needs a GPU runs at priority
+   320 (`priorities.md`). An engine holds a whole hypervisor. Proposed: the
+   engine experiment is submitted at `-100` ("above backfill"), so it never
+   jumps ahead of CI or benchmarks; and the gateway polls the queue while a
+   rack engine is up, and when an experiment of priority >= 0 is waiting for
+   that host's tags, it stops sending new requests to the engine, lets
+   in-flight ones finish, and cancels it. Open question 4.
+
+The job shape, following the documented pattern for a long-lived guest
+(local-lab `vm.md`, section 3):
+
+- step 1: `anvil-vm`, `background = true`, `gpu = true`, image
+  `debian-13-6.12-gpu-cu13`, `payload_timeout` just under the agent's
+  `experiment_timeout`. The payload fetches the weights, starts the engine
+  bound to `0.0.0.0`, waits for its health endpoint, prints the ready line,
+  then waits on the engine process.
+- step 2: a foreground `shell` step that keeps the job alive until the
+  guest's engine stops answering on the guest's control address (derived as
+  `192.168.254.(10 + lowest slot)`, infra `vm-jobs.md`), with a cap at the
+  same lifetime.
+- step 3: `sleep 20`, for teardown room (local-lab `vm.md`, section 3).
+
+The gateway stops an idle rack engine by cancelling the experiment. Before
+the 12 h cap it starts a replacement if the engine is still in use and
+drains the old one.
+
+A model that fits a 4090 must be under 24 GB with its KV cache. The current
+27B q8_0 file (29.0 GB) does not; a 4-bit quantization of the same model
+would. Running a different quantization on the rack than on the Mac makes
+them different models for selection purposes (section 5).
+
+## 4. Request tagging
+
+Recommendation: headers.
+
+- `X-Autobahn-Job: <dispatch job id>`
+- `X-Autobahn-Task: <task ref>`, for example `AB-34`
+- `X-Autobahn-Caller: <free text>` for ad-hoc tools
+
+Dispatch already sets `AUTOBAHN_WORKER` to the job id in every worker's
+environment, after the allowlist so it cannot be dropped
+(`dispatch.rs:631-635`). Dispatch would also set `AUTOBAHN_TASK` to the task
+ref. pi's `models.json` interpolates both into header values
+(`"X-Autobahn-Job": "${AUTOBAHN_WORKER}"`; pi `docs/models.md`, line 65).
+Neither name matches `is_billing_var`.
+
+The gateway stores the headers as given. A request without a job header is
+recorded with an empty job.
+
+Joining with attempts: the attempts table has no job id column
+(`crates/autobahn-server/migrations/0003_training.sql`). The client's
+idempotency key starts with the job id (`format!("{id}-{nanos}")`,
+`dispatch.rs:945-951`), so a join on that prefix works today, but depends on
+a format nobody promised. Task 5 adds a `job_id` column to attempts.
+
+Per-job keys were considered: dispatch mints a gateway key per job and
+revokes it at job end. They cannot be spoofed by another caller and would let
+the gateway end a job's leases when the job ends. They need a minting API,
+storage and a revocation path, and every caller on this Mac is the owner's
+own process, so spoofing is not the risk being managed. Reopen condition:
+callers the owner does not run (another person's agents) use the gateway.
+
+## 5. Backend selection and failover
+
+### Configuration
+
+A logical model lists the backends that serve it, in preference order:
+
+```toml
+[models."qwen3.8-27b"]
+default_context = 65536
+idle_timeout_s = 900
+
+[[models."qwen3.8-27b".backends]]
+kind = "mac"          # engined on this Mac
+engine = "llama-server"
+file = "~/models/llm/qwen3.8-27b/q8_0/Qwen3.8-27B-Q8_0.gguf"
+parallel = 1
+args = ["-ngl", "999", "-fa", "on", "--jinja", "--metrics"]
+```
+
+A rack backend (`kind = "systemslab"`, with tags, image and the weights'
+source) or a hosted backend (`kind = "hosted"`, base URL and key) is another
+entry. Every backend listed under one logical model must serve the same
+weights at the same quantization. A 4-bit rack build of the same model is a
+different logical model (`qwen3.8-27b-q4`).
+
+The reason for that rule: the model name on a pi attempt is what training
+export and review read (`attempts.model`, `0003_training.sql`). A gateway
+that silently answered from a different model would make that field wrong.
+Every response carries `X-Autobahn-Backend` and `X-Autobahn-Engine`, and the
+request row records them.
+
+### Selection
+
+For a request for model M with minimum context C:
+
+1. A ready or starting engine that fits, on any backend the caller's token
+   allows, in the model's backend order.
+2. The first backend in order whose admission succeeds now: the Mac if the
+   budget allows (after evicting idle engines); a rack backend if a matching
+   host is idle in `systemslab host list` and the caller may use the rack.
+3. Wait in the queue of the first backend, up to the caller's max wait.
+4. A hosted backend only if the caller's token allows it and the request
+   carries `X-Autobahn-Allow-Hosted: 1`. Hosted calls are billed per token,
+   so they are never the default.
+
+### Failover
+
+A switch to the next backend happens only before the first byte of a
+response has been sent to the caller:
+
+- connection refused or reset by the engine, or its health check failing;
+- the engine exits during start, or does not become healthy within its
+  start timeout (Mac default 300 s; rack default 900 s);
+- admission refused and the caller's max wait exhausted.
+
+After the first byte, an upstream failure is passed to the caller as a
+truncated stream or a 502; the gateway does not replay a request, because a
+retry changes timing and cost in ways the caller did not choose. An engine
+that fails twice in 10 minutes is marked failed and not restarted until the
+owner clears it or 30 minutes pass.
+
+## 6. Metrics
+
+### What is recorded
+
+Per request, one row in the gateway's SQLite database
+(`~/.local/state/autobahn/gateway/requests.db`): time, caller token name,
+job, task, logical model, backend, engine id, streamed or not, queue wait
+ms, engine start ms (if it waited), time to first token ms, total ms, prompt
+tokens, cached prompt tokens, completion tokens, HTTP status, error class.
+
+Per engine, lifecycle events in the same database: requested, starting,
+ready, idle, stopping, stopped, failed; with host, key, reservation,
+measured footprint, the reason for a stop (idle, evicted, yielded to queue,
+lifetime, failed) and for a rack engine the experiment id.
+
+No prompt or completion text is stored. Trajectories already go to
+autobahn-server with the attempt.
+
+### Where it is exported
+
+- `GET /metrics` on the gateway: Prometheus counters and histograms labelled
+  by `model`, `backend` and `status` (not by job, which would make one
+  series per job). Engine gauges: running engines, reserved and measured
+  bytes, queue depth.
+- The gateway also scrapes each llama-server's own `/metrics`
+  (`--metrics` is on for :8081; it exposes `llamacpp:prompt_tokens_total`,
+  `llamacpp:tokens_predicted_seconds_total`, `llamacpp:requests_deferred` and
+  others, checked with `curl` on 2026-12-02) and re-exports them labelled by
+  engine.
+- `autobahn-gateway report --by job|task|model|backend --since <time>` prints
+  tables from the SQLite rows. This is the first way to read the numbers.
+
+### Where it is graphed
+
+Nothing on the rack graphs Prometheus metrics today: brayniac/infra declares
+no Prometheus, Grafana or VictoriaMetrics service (a search of
+`fleet/` and `docs/guides/` on 2026-12-02 found none). Open question 5 asks
+whether to add one. Until then, the `report` command and the per-attempt join
+are the outputs.
+
+Why this matters for pi-local: the :8081 engine's own counters since it
+started show 19,432 s spent generating 213,644 tokens and 4,246 s on prompt
+processing of 643,019 uncached tokens, with 7,950,860 prompt tokens served
+from the cache (`curl 127.0.0.1:8081/metrics`, 2026-12-02). On that one
+engine, decode time is about four and a half times prefill time. Which
+backend would speed pi up depends on that split, so it should be measured per
+backend before choosing one.
+
+## 7. Enforcement
+
+No control here stops a process from running `llama-server`; workers run as
+the owner's user without a sandbox. The design detects stray engines, stops
+them, and reports them where the reviewer of the attempt will see them.
+
+### a. Worker prompt
+
+Add to the worker prompt template: "Do not start an inference server
+(llama-server, vLLM, ollama, mlx_lm.server, ferallm or any other). If the
+task needs a model, use the gateway at `$AUTOBAHN_GATEWAY_URL`." This changes
+the template version recorded on attempts (AB-42). It costs one line and
+stops the cases where an agent did not know.
+
+### b. Supervisor sweep after each job (AB-48)
+
+After the worker's process group is killed, the supervisor lists every
+process of the user whose environment has the entry `AUTOBAHN_WORKER=<job
+id>`, using the enumeration AB-48 already specifies for recovery
+(`KERN_PROCARGS2` on macOS, `/proc/<pid>/environ` on Linux; AB-48 design,
+"Killing the group"). The environment is inherited across `nohup`, `setsid`
+and double forks, so this finds processes that left the group. For each one
+it records pid, command line and listening TCP ports, sends SIGTERM, then
+SIGKILL after 5 s. The job result and the handoff get a "Leftover processes"
+section listing them.
+
+During the job, the supervisor also checks every 30 s for a listening socket
+owned by a marked process whose executable name is a known engine
+(`llama-server`, `vllm`, `ollama`, `mlx_lm.server`, `ferallm`), kills it and
+logs it. Only known engines are killed during the job, because tests
+legitimately start servers: `crates/autobahn-client/tests/dispatch.rs:50`
+binds a TCP listener.
+
+What evades it: a process started with a cleared environment (`env -i`), or
+started by launchd (`launchctl submit`, `open`), which does not inherit the
+worker's environment. Section c catches those on the Mac.
+
+### c. Unmanaged-engine detector in `engined`
+
+Every 60 s, `engined` lists processes on the Mac whose executable is a known
+engine and that it did not start, with their listening ports, RSS and parent.
+It logs each one, exports a gauge `gateway_unmanaged_engines`, and includes
+them in `autobahn-gateway status`. It does not kill them by default, because
+the owner may be running one on purpose; a config flag turns on killing
+after a grace period. This catches the :8081 case, which an interactive
+session started and which no dispatch check would see.
+
+### d. AB-45
+
+AB-45 checks for processes and worktrees left by autobahn's own test suite
+(`test-support/hygiene.rs` on `task/ab-45`). It does not watch dispatched
+workers, so it does not detect a worker's engine. Its `ps` parsing and
+path-matching code may be reusable in section b; nothing else carries over.
+
+### e. Migrating the :8081 server
+
+1. Configure `qwen3.8-27b` in the gateway with the same command line the
+   current server runs (above).
+2. Point the pi provider at the gateway and add the headers (task 4).
+3. Stop the `nohup` server (pid 71185 on 2026-12-02) when no pi-local job is
+   running.
+4. Send one pi request through the gateway; check that `engined` started the
+   engine and the request row has the job and task.
+5. Update the pi-local worker's `notes` in client.toml, which still say
+   "llama-server on this Mac (port 8081)".
+
+## Open questions for the owner
+
+1. Placement: start with the gateway on the MacBook (recommended), or go
+   straight to a VM on delta? The Mac start is smaller and keeps Mac engines
+   on loopback; the delta VM is needed once rack jobs or macstudio call the
+   gateway.
+2. Repository: is a new crate in this repository the right home, or should
+   the gateway be its own repository?
+3. Mac memory budget for engines: 72 GiB of 128 is proposed. What should
+   stay free for the desktop and for builds?
+4. Rack engines: is holding hv01 or hv02 for hours acceptable at all? If so,
+   at which SystemsLab priority, and should an engine yield to queued work as
+   proposed?
+5. Graphs: add a Prometheus and Grafana (or VictoriaMetrics) VM, or rely on
+   the `report` command and the attempt join for now?
+6. Hosted fallback: which provider and key, if any, and which callers may
+   use it?
+7. Engines other than llama-server: should ferallm (whose providers already
+   appear in `~/.pi/agent/models.json` on port 4242) or vLLM on the 4090 be
+   engine kinds from the start, or later?
+8. Should the unmanaged-engine detector kill by default after a grace
+   period, or only report?
+
+## Proposed implementation tasks
+
+In order. None is filed; the owner reviews this document first.
+
+### 1. Detect and stop a worker's leftover processes
+
+Depends on AB-48 being merged.
+
+- After a job, the supervisor finds processes with `AUTOBAHN_WORKER=<id>` in
+  their environment, records them with listening ports, and kills them.
+- During a job, known engine executables with a listening socket and the
+  marker are killed and logged.
+- The worker prompt gets the line in section 7a.
+
+Acceptance criteria:
+
+- A test worker that runs `setsid sleep 1000 &` and `nohup sleep 1000 &`
+  and exits leaves no `sleep` running, and the job's handoff lists both.
+  Mutation: disable the sweep; the test fails.
+- A test worker that starts a fake engine (a script named `llama-server`
+  that listens on a port) has it killed within 60 s while the job runs, and
+  the job log names it.
+- A process started with `env -i` is not found; the test documents it.
+- Gates: `cargo fmt --all -- --check`, `cargo clippy --workspace
+  --all-targets -- -D warnings`, `cargo test --workspace --all-targets`.
+
+### 2. Gateway skeleton on the Mac, static backends
+
+- `crates/autobahn-gateway`: `gateway` role proxying `/v1/chat/completions`,
+  `/v1/completions` and `/v1/models` to statically configured upstreams;
+  streaming and non-streaming.
+- Bearer tokens from `tokens.toml`; the tagging headers; the SQLite request
+  log with the columns in section 6; `/metrics`; `report`.
+- A LaunchAgent plist and install instructions.
+
+Acceptance criteria:
+
+- Against a stub upstream that streams with a known delay, the recorded time
+  to first token is within 50 ms of the delay, and token counts equal the
+  stub's `usage`.
+- A request without a valid token gets 401 and no upstream call.
+- `report --by job` sums match the rows for three jobs.
+- A streaming request whose caller did not ask for usage gets no usage
+  chunk, and the row still has token counts.
+
+### 3. `engined` and on-demand Mac engines
+
+- `engined` role: start, health-check and stop llama-server engines in their
+  own process groups; state file and restart recovery; byte budget,
+  eviction and the wait queue; idle timeout; leases API; SSE keepalive while
+  waiting; the unmanaged-engine detector.
+
+Acceptance criteria:
+
+- With a fake engine binary: two concurrent requests for one model start one
+  engine; the engine stops after the idle timeout with no requests; a lease
+  keeps it up past the timeout.
+- With a budget that fits one of two fake engines: a request for the second
+  evicts the first when it is idle, waits when it is busy, and gets 503 with
+  `Retry-After` after the max wait. Mutation: allow eviction of a busy
+  engine; the test fails.
+- Killing `engined` with SIGKILL and restarting it leaves no engine process
+  from before the kill.
+- A pi request survives a 60 s engine start (measured with a real pi and a
+  fake slow engine); record the result either way.
+- A `llama-server` started by hand appears in `status` and
+  `gateway_unmanaged_engines`.
+
+### 4. Cut pi-local over to the gateway
+
+- Dispatch sets `AUTOBAHN_TASK`. pi provider `gateway` in `models.json` with
+  token and headers. client.toml pi-local `env` and `notes`. Stop the
+  `nohup` :8081 server. Update `docs/agents.md` and the README's worker
+  section.
+
+Acceptance criteria:
+
+- One dispatched pi-local job completes through the gateway, and every
+  request row for it has that job id and task ref.
+- No llama-server is running that `engined` did not start
+  (`autobahn-gateway status` shows zero unmanaged engines).
+
+### 5. Join inference usage with attempts
+
+- Add `job_id` to attempts (migration, client sends it, server stores it).
+- `report --by job` prints the task and attempt outcome next to each job by
+  reading autobahn-server.
+
+Acceptance criteria:
+
+- A recorded attempt has `job_id` equal to the dispatch job id; an attempt
+  recorded by an older client has NULL.
+- The report for task 4's job shows its request count, tokens and time to
+  first token next to the attempt's outcome.
+
+### 6. Rack engine spike (measurement, go or no-go)
+
+A SystemsLab experiment, not gateway code.
+
+- Run the job shape in section 3 on hv01 with a 4-bit 27B build: record
+  queue wait, guest creation, weight copy, load, and time to the ready line.
+- From the Mac, connect to the guest's data address; record whether it
+  works and on which networks.
+- Cancel the experiment and confirm the guest is destroyed (no orphan).
+- Read `experiment_timeout` from hv01's and hv02's agent.toml.
+- Measure prefill and decode rates for a pi-like request (about 34,000
+  prompt tokens, the AB-32 average: 1.1M input tokens over 32 turns) on the
+  4090 and on the Mac engine, four runs each.
+
+Acceptance criteria:
+
+- A journal entry with each number, its command and run count, and a go or
+  no-go for rack engines with the reason. A no-go names its reopen condition.
+
+### 7. Rack backend in the gateway
+
+Only after a go from task 6.
+
+- `kind = "systemslab"`: submit at the agreed priority, read the ready line
+  from the log, health-check, route, cancel on idle, replace before the
+  lifetime cap, yield to queued work.
+
+Acceptance criteria:
+
+- An idle rack engine's experiment is cancelled within the idle timeout plus
+  60 s, and `systemslab host list` shows the host idle afterwards.
+- With a priority-0 experiment queued for the engine's host, the engine
+  finishes its in-flight request and is cancelled; the queued experiment
+  starts.
+- Requests that arrive during the yield go to the next backend or wait, per
+  section 5.
+
+### 8. Hosted fallback
+
+Only if the owner names a provider (open question 6).
+
+Acceptance criteria:
+
+- A request without `X-Autobahn-Allow-Hosted: 1`, or from a token that does
+  not allow hosted, is never sent to the hosted backend, even when every
+  local backend fails. Mutation: drop the check; the test fails.
+- A hosted response row records the backend and its token counts.
+
+### 9. Graphs
+
+Only if the owner chooses a metrics store (open question 5). Acceptance
+criteria to be written with that choice.
