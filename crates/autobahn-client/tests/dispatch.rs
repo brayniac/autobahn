@@ -409,8 +409,9 @@ async fn cancel_kills_the_workers_children() {
         .to_string();
     assert!(alive(&pid));
     d.cancel(&job.id).await.unwrap();
-    // SIGKILLed; it may take a moment to die. On Linux it then stays a
-    // zombie of this process, which `alive` counts as gone.
+    // SIGKILLed; it may take a moment to die. On Linux it may then be an
+    // unreaped zombie of this process (the subreaper), which `alive` counts
+    // as gone.
     for _ in 0..50 {
         if !alive(&pid) {
             break;
@@ -437,8 +438,9 @@ async fn a_normal_exit_kills_the_workers_background_children() {
         .unwrap()
         .trim()
         .to_string();
-    // SIGKILLed; it may take a moment to die. On Linux it then stays a
-    // zombie of this process, which `alive` counts as gone.
+    // SIGKILLed; it may take a moment to die. On Linux it may then be an
+    // unreaped zombie of this process (the subreaper), which `alive` counts
+    // as gone.
     for _ in 0..50 {
         if !alive(&pid) {
             break;
