@@ -36,7 +36,9 @@ same audit record whichever interface it came through.
 - **customer**: the top-level access boundary. A non-admin user sees a customer
   only if they are in `customer_members`.
 - **project**: belongs to one customer. Has a globally unique short `key`
-  (`WEB`, `INFRA`) used in task references. May name a `repo` URL.
+  (`WEB`, `INFRA`) used in task references. May name a `repo` URL. The key
+  can be changed with `project-rename`; its former keys stay usable as
+  aliases. See "Renaming a project" below.
 - **task**: `<KEY>-<n>`, numbered per project. States: `backlog`, `ready`,
   `in_progress`, `review`, `blocked`, `done`, `canceled`.
 - **handoff**: the outgoing worker's markdown summary of a task, with an
@@ -50,6 +52,55 @@ same audit record whichever interface it came through.
 
 All timestamps are stored as integer Unix milliseconds so comparisons in SQL
 are numeric.
+
+## Renaming a project
+
+`autobahn-server project-rename OLD NEW [--force]` changes a project's key, for
+example from `AB` to `AUTOBAHN`. Tasks, events, docs and attempts reference
+the project by id, and a task's ref is computed from the project's key and the
+task's number, so every ref changes with the key (`AB-12` becomes
+`AUTOBAHN-12`) and no task row is rewritten.
+
+- NEW follows the key rules of project creation (2-10 characters, A-Z then A-Z
+  or 0-9, upper-cased). The rename is refused if NEW is another project's key
+  or former key, or if it is already the project's key.
+- OLD may be the current key or any former key.
+- The rename is refused while any task in the project holds a live lease, and
+  the error lists those tasks. `--force` renames anyway. The lease holders keep
+  working: their refs under the old key still resolve.
+- It runs in one transaction and records a `project_renamed` event with
+  `{from, to, forced, leased}`: `forced` is whether `--force` was given and
+  `leased` lists the refs (under the old key) that held a live lease.
+
+The key the project leaves is stored in `project_key_aliases` (migration
+0007). Every tool and endpoint that takes a project key or a task ref resolves
+a former key to the project: `project_brief`, `search_tasks`, `get_task`,
+`claim_task`, `log_progress`, `write_doc`, the JSON API and the rest all go
+through `resolve_project` or `resolve_task`. Responses always use the current
+key, and new tasks get it. A former key cannot be used for a new project.
+Renaming back to a former key removes that alias, so a project never has its
+own key as an alias. The metrics exclusion list also matches former keys, so a
+project excluded as `AB` stays excluded after it becomes `AUTOBAHN`.
+
+The rename is an admin CLI command only. There is no MCP tool or HTTP route
+for it: it is rare, it changes names that people and scripts outside the
+database use, and the other operator commands (`customer-add`, `member-add`,
+`training-opt-in`) are CLI-only for the same reason. Running it needs access
+to the database file.
+
+Not rewritten:
+
+- Text that mentions an old ref: task bodies, handoff bodies, docs, commit
+  messages. Those refs still resolve when looked up.
+- Git branches. A task that has a handoff keeps its branch: pickup checks out
+  the handoff's `code.branch` (`task/ab-12`) and checkpoint pushes to that
+  branch's upstream, and dispatch uses the handoff's `code.branch` as the push
+  target. Only a task with no handoff branch gets a branch named from its
+  current ref (`task/autobahn-12`). Remote branches are not renamed.
+- The client's job records and job-branch registry, which hold the ref the
+  job started under.
+- External configuration and scripts: `--metrics-exclude-project` values
+  (matched through the alias, but not changed), shell scripts, notes.
 
 ## Task leases
 
@@ -758,7 +809,9 @@ An entry that is not a valid project key (2-10 characters, A-Z then A-Z or
 environment variable that is not valid UTF-8. At startup the server logs the
 effective list and a warning for each entry that matches no existing project.
 The list is read once at startup. A project created while the server runs is
-left out only if its key was already in the list.
+left out only if its key was already in the list. An entry also matches a
+project's former key (see "Renaming a project"), so a rename does not expose
+an excluded project.
 
 Every series is labelled `model` (the attempt's model, empty if unknown),
 `agent` and `project` (key); rows are not deleted, so sums only grow and are typed
@@ -969,6 +1022,8 @@ must re-read. Agents are told to always pass it.
 | `list_attempts`, `review_attempt` | A task's worker runs, and a structured review of one. |
 | `search_knowledge`, `list_docs`, `read_doc`, `write_doc` | Knowledge base. |
 | `recent_activity` | Event feed, filtered by customer or project. |
+
+Renaming a project's key is not an MCP tool; see "Renaming a project".
 
 ## Milestones
 

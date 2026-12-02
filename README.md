@@ -140,6 +140,7 @@ When serving on a hostname other than localhost, pass it with
 | `serve` | HTTP server: MCP at `/mcp`, JSON API at `/api`, `/healthz`, unauthenticated `/metrics`. Also runs the lease sweeper. |
 | `user-add`, `token-create`, `token-list`, `token-revoke` | Users and bearer tokens. `token-list` shows each token's id, user, agent, label and times, never the token; `token-revoke` takes the token, `--id` or a unique `--label`. |
 | `customer-add`, `member-add` | Customers and who can see them. Non-admin users see only customers they are members of. |
+| `project-rename OLD NEW [--force]` | Change a project's key, e.g. `AB` to `AUTOBAHN`. Task refs change with it (`AB-12` becomes `AUTOBAHN-12`). The old key stays an alias: `AB` and `AB-12` keep resolving everywhere, and responses use the new key. Refused if NEW is in use as a key or former key, or while a task in the project holds a live lease (the error names them) unless `--force`. Text mentioning old refs, git branches (work continues on the handoff's `task/ab-12`), client job records and external config are not rewritten. See "Renaming a project" in the design doc. |
 | `export DIR [--commit]` | Write every doc's current version to `DIR` as markdown and optionally commit it. |
 | `training-opt-in CUSTOMER [--off]` | Opt a customer in to (or out of) training. Only while on are attempt prompts, trajectories and diffs stored. |
 | `training-export DIR [--exclude-model GLOB]...` | Write reviewed attempts from opted-in customers to `DIR` as JSONL for SFT and DPO. See the design doc. |
