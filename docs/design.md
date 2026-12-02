@@ -1904,8 +1904,9 @@ Then, by `recovering_from`:
   supervisor would have uploaded, so the training data does not depend on
   whether the supervisor survived.
   Recovery first runs the lease check and acts on it as for `running`,
-  except that a release goes to `ready`, as the live supervisor's fallback
-  release does, and with one exception in the swept case. If the history (from `get_task`)
+  except that a release goes to `ready`, as the live supervisor's
+  fallback release does. The swept case has one exception: if the
+  history (from `get_task`)
   has a `handoff_written` event by `worker_actor` after the job's claim,
   the test the sweeper uses for `handoff_since_claim`
   (`tasks.rs:551-554`), the supervisor's own `write_handoff` (step 3)
@@ -2181,8 +2182,8 @@ stages the stop path does the fast parts first:
    `dispatch.rs:560`). In the worker stage, release to `review` or
    `blocked` if the task was dispatched from that state, else to `ready`
    (as recovery does, below), with a handoff whose `code` is `base_code`
-   ("A handoff without the job's commit", subsection 1). It says: the signal, the job id, "the worker's
-   output is being pushed to `<remote>/<remote_branch>-<job id>`; that
+   ("A handoff without the job's commit", subsection 1). It says: the
+   signal, the job id, "the worker's output is being pushed to `<remote>/<remote_branch>-<job id>`; that
    branch has it if the push completed, otherwise worktree `<path>` on
    `<machine>` has it", then the worker's handoff text read in step 2, or
    else the tail of `worker.log`, as `handoff_body` takes them

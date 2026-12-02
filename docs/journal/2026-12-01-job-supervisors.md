@@ -227,8 +227,9 @@ red when it keeps `backlog`) and
 `a_sigterm_releases_into_review_when_dispatched_from_it` (red when the
 stop path releases to `ready`). A job that ran to the end, a canceled one
 included, keeps the rule `finish` had before AB-48: `review` after exit 0,
-else `ready`, and so does recovery after `finish` returned, which
-releases to `ready` as the live fallback release does. `HYGIENE_SKIP`'s scope has a test in `tests/leftovers.rs`
+else `ready`. Recovery after a failed `finish` that did not release the
+task releases to `ready`, as the live fallback release does.
+`HYGIENE_SKIP`'s scope has a test in `tests/leftovers.rs`
 (`hygiene_skip_is_honoured_only_in_a_sandbox_tmp`, red without the sandbox
 check and red without the scrub).
 `dispatch`'s step 3 also resolves the recorded ref of a job on a task
@@ -238,6 +239,12 @@ string-compare scan).
 
 ## Left to do
 
+- A supervisor stopped by a signal while queued or starting writes phase
+  `stopping`. If it dies before its release, recovery treats it like a
+  job whose worker ran (`lost_state` and a recovery handoff naming a
+  worktree that may not exist), not like recovery from `queued`. This
+  predates the AB-50 merge, when the release went to `ready`. Reopen with
+  AB-52, which rewrites recovery.
 - Stage 2 (AB-52).
 - A job started before a project rename is found by `dispatch`'s step 3,
   which resolves its recorded ref with `get_task`

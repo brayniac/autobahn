@@ -177,6 +177,7 @@ fn hygiene_skip_is_honoured_only_in_a_sandbox_tmp() {
         !ok,
         "the leak was not reported in a non-sandbox tmp\n{stderr}"
     );
+    assert!(stderr.contains("temp dir leaked"), "{stderr}");
     let base = tempfile::tempdir().unwrap();
     let other = base.path().join("autobahn-test-1-probe").join("other");
     std::fs::create_dir_all(&other).unwrap();
@@ -185,6 +186,7 @@ fn hygiene_skip_is_honoured_only_in_a_sandbox_tmp() {
         !ok,
         "the leak was not reported in a sandbox's other dir\n{stderr}"
     );
+    assert!(stderr.contains("temp dir leaked"), "{stderr}");
     let sandbox_tmp = base.path().join("autobahn-test-1-probe").join("tmp");
     std::fs::create_dir_all(&sandbox_tmp).unwrap();
     let (ok, stderr) = run("tmpdir", &sandbox_tmp);
