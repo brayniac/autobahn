@@ -216,13 +216,20 @@ The merge is 54decc4; the test fixes are 8cad695 and the commit after it.
 The second merge of main (986ac7b) brought AB-50: a claim moves a task in
 `review` to `in_progress`, and the sweeper returns an expired lease claimed
 from `review` to `review`, leaving `blocked` as it is. Recovery of a job
-whose worker had started released into `ready` whatever the prior state.
-It now releases into `review` or `blocked` when the task was dispatched
-from that state (`lost_state` in `supervisor.rs`), so the task ends where
-the sweeper would have put it. Test
-`recovery_releases_into_review_or_blocked_when_dispatched_from_it`, red
-when `lost_state` always returns `ready`. A job that ran to the end keeps
-the rule `finish` had before AB-48: `review` after exit 0, else `ready`.
+whose worker had started, and the signal stop path, released into `ready`
+whatever the prior state. Both now release into `review` or `blocked` when
+the task was dispatched from that state and into `ready` otherwise
+(`lost_state` in `supervisor.rs`), so the task ends where the sweeper
+would have put it, and a SIGTERM and a crash end in the same state. Tests
+`recovery_releases_into_review_or_blocked_when_dispatched_from_it` (also
+`backlog` to `ready`; red when `lost_state` always returns `ready`, and
+red when it keeps `backlog`) and
+`a_sigterm_releases_into_review_when_dispatched_from_it` (red when the
+stop path releases to `ready`). A job that ran to the end, a canceled one
+included, keeps the rule `finish` had before AB-48: `review` after exit 0,
+else `ready`. `HYGIENE_SKIP`'s scope has a test in `tests/leftovers.rs`
+(`hygiene_skip_is_honoured_only_in_a_sandbox_tmp`, red without the sandbox
+check and red without the scrub).
 `dispatch`'s step 3 also resolves the recorded ref of a job on a task
 number it is dispatching, so a job started before a rename is found
 (test `a_job_under_a_former_key_is_found_by_the_task_scan`, red with the

@@ -15,8 +15,9 @@
 //! the state directory can see, wait on and cancel them, and they survive
 //! the client that dispatched them. A supervisor that dies is found by the
 //! next client that looks; a recovery process kills what is left of the job
-//! and releases the task with a handoff naming the kept worktree (to review
-//! or blocked if it was dispatched from that state, else to ready).
+//! and releases the task: into its prior state if no worker had run;
+//! otherwise with a handoff naming the kept worktree, to review or blocked
+//! if it was dispatched from that state, else to ready.
 
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};

@@ -521,10 +521,11 @@ fn release_state(prior: &str) -> &str {
     }
 }
 
-/// The state recovery releases a lost job's task into, once its worker has
-/// started: `review` or `blocked` if the task was dispatched from that
-/// state, else `ready`. The server's lease sweeper sends an expired lease to
-/// the same state.
+/// The state a job's task is released into when its worker started and the
+/// job did not finish (the signal stop path, and recovery of a lost job):
+/// `review` or `blocked` if the task was dispatched from that state, else
+/// `ready`. The server's lease sweeper sends an expired lease to the same
+/// state.
 fn lost_state(prior: &str) -> &str {
     match prior {
         "review" | "blocked" => prior,
@@ -1783,7 +1784,9 @@ async fn stop(
                 code: sup.spec.base_code.clone(),
                 agent: Some(sup.agent.clone()),
             };
-            let (released, what) = sup.release_checked("ready", None, Some(&h)).await;
+            let (released, what) = sup
+                .release_checked(lost_state(&st.prior_state), None, Some(&h))
+                .await;
             tracing::info!("job {}: stop path: {what}", sup.id);
             if !released {
                 not_released = Some(what);

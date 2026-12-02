@@ -62,14 +62,16 @@ supply.
    the foreground. A job runs in its own supervisor process and keeps
    running when this client exits; after a restart, `job_status` lists it
    and `wait_job` waits on it. If its supervisor died, the first client
-   that looks at the job kills what is left of it and releases the task
-   with a handoff naming the kept worktree: to `review` or `blocked` if it
-   was dispatched from that state, otherwise to `ready`.
+   that looks at the job kills what is left of it and releases the task:
+   into its prior state if no worker had run; otherwise with a handoff
+   naming the kept worktree, to `review` or `blocked` if it was dispatched
+   from that state, else to `ready`.
 5. A job that succeeded leaves the task in `review` with the worker's
    handoff and pushed commit. A job that failed, timed out or was canceled
    leaves it in `ready`, with a handoff that says what happened; if the
    push also failed, there is no commit, and the handoff names the worktree
-   on this machine that holds the work.
+   on this machine that holds the work. A job canceled before its worker
+   started returns the task to the state it was in, with no handoff.
 
 ## 2. Review the result
 

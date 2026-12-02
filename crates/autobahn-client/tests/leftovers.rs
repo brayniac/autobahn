@@ -69,6 +69,12 @@ fn leak_probe() {
                 .status()
                 .unwrap();
         }
+        "skip_scrubbed" => {
+            assert!(
+                std::env::var_os("HYGIENE_SKIP").is_none(),
+                "HYGIENE_SKIP was not scrubbed"
+            );
+        }
         other => panic!("unknown probe {other}"),
     }
 }
@@ -136,6 +142,36 @@ fn each_kind_of_leak_fails_the_run() {
             "{kind}: no {expect:?} in\n{stderr}"
         );
     }
+}
+
+/// `HYGIENE_SKIP` turns hygiene off only when `TMPDIR` is a sandbox's `tmp`
+/// directory; elsewhere it is ignored and scrubbed.
+#[test]
+fn hygiene_skip_is_honoured_only_in_a_sandbox_tmp() {
+    let run = |kind: &str, tmpdir: &std::path::Path| {
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "leak_probe", "--test-threads=1"])
+            .env("HYGIENE_PROBE", kind)
+            .env("HYGIENE_SKIP", "1")
+            .env("TMPDIR", tmpdir)
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let outside = tempfile::tempdir().unwrap();
+    let (ok, stderr) = run("tmpdir", outside.path());
+    assert!(!ok, "the leak was not reported outside a sandbox\n{stderr}");
+    assert!(stderr.contains("temp dir leaked"), "{stderr}");
+    let (ok, stderr) = run("skip_scrubbed", outside.path());
+    assert!(ok, "{stderr}");
+    let base = tempfile::tempdir().unwrap();
+    let sandbox_tmp = base.path().join("autobahn-test-1-probe").join("tmp");
+    std::fs::create_dir_all(&sandbox_tmp).unwrap();
+    let (ok, stderr) = run("tmpdir", &sandbox_tmp);
+    assert!(ok, "the skip was not honoured in a sandbox tmp\n{stderr}");
 }
 
 #[test]

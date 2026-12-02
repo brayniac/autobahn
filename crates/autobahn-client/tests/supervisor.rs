@@ -699,12 +699,14 @@ async fn recovery_kills_a_live_worker_and_releases() {
 }
 
 /// Recovery releases a lost job's task into `review` or `blocked` when it
-/// was dispatched from that state, as the lease sweeper would (AB-50).
+/// was dispatched from that state, and a task dispatched from `backlog` into
+/// `ready`, as the lease sweeper would (AB-50).
 #[tokio::test]
 async fn recovery_releases_into_review_or_blocked_when_dispatched_from_it() {
-    for (prior, ts) in [
-        ("review", TaskState::Review),
-        ("blocked", TaskState::Blocked),
+    for (prior, ts, end) in [
+        ("review", TaskState::Review, "review"),
+        ("blocked", TaskState::Blocked, "blocked"),
+        ("backlog", TaskState::Backlog, "ready"),
     ] {
         let s = setup().await;
         s.svc
@@ -725,10 +727,37 @@ async fn recovery_releases_into_review_or_blocked_when_dispatched_from_it() {
         let j = wait_done(&d2, &job.id, 60).await;
         assert_eq!(j.end.as_deref(), Some("supervisor_lost"), "{j:?}");
         let t = task(&s, "WEB-1").await;
-        assert_eq!(t["task"]["state"], prior);
+        assert_eq!(t["task"]["state"], end, "dispatched from {prior}");
         assert!(t["task"]["lease_holder"].is_null());
         assert_eq!(t["latest_handoff"]["author"], "alice/pi-local");
     }
+}
+
+/// SIGTERM to the supervisor while the worker runs releases a task
+/// dispatched from `review` into `review`, as recovery of a lost job does.
+#[tokio::test]
+async fn a_sigterm_releases_into_review_when_dispatched_from_it() {
+    let s = setup().await;
+    s.svc
+        .update_task(
+            &s.admin,
+            "WEB-1",
+            autobahn_server::service::TaskPatch {
+                state: Some(TaskState::Review),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let d = D::new(gated(&s)).build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    wait_file(&job_dir(&s, &job.id).join("started"), 30).await;
+    kill(owner_pid(&s, &job.id), libc::SIGTERM);
+    let j = wait_done(&d, &job.id, 60).await;
+    assert_eq!(j.end.as_deref(), Some("terminated"), "{j:?}");
+    let t = task(&s, "WEB-1").await;
+    assert_eq!(t["task"]["state"], "review");
+    assert_eq!(t["latest_handoff"]["author"], "alice/pi-local");
 }
 
 /// Row 43: recovery kills a dead worker's leftover group. Row 60: and
