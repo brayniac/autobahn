@@ -63,12 +63,16 @@ in brayniac/infra).
    and stopped after an idle timeout.
 4. On the Mac, admission is by a byte budget. An engine that does not fit
    evicts idle engines; if it still does not fit, the request waits up to the
-   caller's limit and is then refused with 503 and `Retry-After`.
-5. The gateway sends nothing to a waiting caller until an engine is ready,
-   and never makes a caller wait longer than 240 s, which is under pi's 300 s
-   HTTP idle timeout. Requests do not wait for rack engine starts.
+   caller's limit, then goes to the next backend that can serve it now, or
+   is refused with 503 and `Retry-After`.
+5. The gateway sends nothing to a waiting caller until an engine slot is
+   free, and holds a request at most 240 s before an engine slot takes it,
+   which is under pi's 300 s HTTP idle timeout. Requests that exceed an
+   engine's slots wait in the gateway, not in the engine. Only leases start
+   rack engines; requests do not wait for them.
 6. A rack engine on an RTX 4090 is a SystemsLab experiment running one
-   `anvil-vm` guest that serves the model and exits by itself when idle.
+   `anvil-vm` guest that serves the model and exits by itself when the gateway stops sending it
+   heartbeats.
    Build it only after a measurement spike (task 6). Reachability from the
    Mac, whether cancel stops a running experiment, and the cost to rack-ci
    are not verified.
@@ -106,9 +110,11 @@ Measurements the proxy takes itself:
 - Token counts: from the response's `usage` object. For streaming requests
   the gateway sets `stream_options.include_usage = true` on the upstream
   request if the caller did not, and drops the extra usage-only chunk if the
-  caller did not ask for it. Whether llama-server b10502 honours
-  `include_usage` is not checked; its final streamed chunk carries a
-  `timings` object, which is the fallback.
+  caller did not ask for it. llama.cpp's server source handles
+  `stream_options.include_usage` (a reviewer's reading of
+  `tools/server/server-schema.cpp` and `server-task.cpp`); it has not been
+  run against b10502. Its final streamed chunk also carries a `timings`
+  object, which is the fallback.
 - Errors: upstream connect failure, upstream 4xx/5xx, timeout, client
   disconnect, and gateway refusals (budget, auth), each a separate class.
 
@@ -200,17 +206,19 @@ it (`worker_env`, `dispatch.rs:290-297`).
 
 - pi workers: a provider in `~/.pi/agent/models.json` with
   `"baseUrl": "http://127.0.0.1:8090/v1"`, `"apiKey": "${AUTOBAHN_GATEWAY_TOKEN}"`
-  and the tagging headers below. Provider-level `headers` in `models.json`
+  and the tagging headers below, plus `X-Autobahn-Max-Wait: 240` so a pi
+  worker waits the longest the gateway allows. Provider-level `headers` in `models.json`
   are documented (pi `docs/custom-provider.md`, line 12); I have not tested
   them with pi 1.5.0.
 - Dispatched workers: client.toml gets a `[gateway]` table with `url` and
-  `token_env`, and a per-worker `gateway = true`. For such a worker, dispatch
-  sets `AUTOBAHN_GATEWAY_URL` and `AUTOBAHN_GATEWAY_TOKEN` itself, after the
-  allowlist, the way it sets `AUTOBAHN_WORKER` (`dispatch.rs:631-635`). This
-  avoids listing the token in the worker's `env`, which would copy it from
-  the dispatching MCP process's own environment (`worker_env`,
-  `dispatch.rs:290-297`) and so require it in every session that runs
-  autobahn-client. pi-local sets `gateway = true`; a Claude worker that needs
+  `token_file` (a path, read when a job starts), and a per-worker
+  `gateway = true`. For such a worker, dispatch sets `AUTOBAHN_GATEWAY_URL`
+  and `AUTOBAHN_GATEWAY_TOKEN` itself, after the allowlist, the way it sets
+  `AUTOBAHN_WORKER` (`dispatch.rs:631-635`). A file is used because both
+  other routes read the dispatching MCP process's own environment: a name in
+  the worker's `env` (`worker_env`, `dispatch.rs:290-297`) and a
+  `token_env`-style setting (`resolve_token`, `config.rs:284-296`). Either
+  would require the token in every session that runs autobahn-client. pi-local sets `gateway = true`; a Claude worker that needs
   a model as a tool can too. The pi model name stays a pi provider/model id
   (`local-mac/qwen3.8-27b` today; `gateway/qwen3.8-27b` after the cutover).
 - Ad-hoc agents and tools: `AUTOBAHN_GATEWAY_URL` and `AUTOBAHN_GATEWAY_TOKEN`
@@ -233,12 +241,15 @@ it (`worker_env`, `dispatch.rs:290-297`).
    (see "Cold start and how callers wait" for the limits).
 4. Otherwise the gateway picks a placement (section 5) and asks that host's
    engine runner to start one. A request waits only for a Mac start; a rack
-   start is too slow to wait on (below).
+   start is too slow to wait on, so requests never start one; only a lease
+   does (below).
 5. Explicit leases are for callers that want an engine held across requests
    (a benchmark, or an agent warming an engine before a run):
    `POST /gateway/v1/leases {model, min_context, placement?, ttl_s}` returns a
    lease id and the engine's state; `POST /gateway/v1/leases/{id}/renew` and
-   `DELETE /gateway/v1/leases/{id}`. Inference still goes through the gateway
+   `DELETE /gateway/v1/leases/{id}`. A lease on a rack backend is how a rack
+   engine is started; `GET /gateway/v1/leases/{id}` reports when it is ready.
+   Inference still goes through the gateway
    (`/v1/chat/completions`), so every request is recorded. The gateway never
    hands out an engine's own address.
 
@@ -257,10 +268,20 @@ the slot count is auto (`llama-server --help`, `--kv-unified`), slots share
 one buffer and a slot's usable context depends on the others.
 
 Reference count = in-flight requests + live leases. A lease that is not
-renewed before its TTL ends is dropped. Concurrent requests beyond the
-engine's slots queue in llama-server (its `requests_deferred` gauge counts
-them); the gateway does not start a second engine of the same key on the
-same host.
+renewed before its TTL ends is dropped.
+
+The gateway tracks each engine's free slots (`parallel` minus requests it
+has forwarded and not finished) and forwards a request only to a free slot.
+Requests beyond that wait in the gateway's FIFO queue for the engine, under
+the same wait limit as an engine start (next sections). They are not left to
+queue inside llama-server, because llama-server sends response headers only
+when a slot starts the request, and that wait would not count against the
+gateway's limit. With `parallel = 1` and decode at about 11 tokens/s (the
+:8081 average, section 6), a 3,000-token answer holds the slot for about 270
+s, so a second caller queued inside llama-server would hit pi's 300 s
+timeout. The gateway does not start a second engine of the same key on the
+same host; a model that needs more concurrency is configured with a larger
+`parallel`.
 
 ### Idle timeout
 
@@ -320,8 +341,8 @@ GiB; open question 3). Each engine's reservation is:
   plus a margin for compute buffers (proposed 10%). It overestimates models
   where only some layers keep a KV cache (hybrid or sliding-window models).
   The measurement is the process's peak physical footprint
-  (`proc_pid_rusage`, `ri_lifetime_max_phys_footprint`), read periodically
-  while the engine runs, not once at start.
+  (`proc_pid_rusage`, `ri_lifetime_max_phys_footprint`, which only grows),
+  read before each admission decision.
 
 The footprint does not include the mmapped weights. For the :8081 engine on
 2026-12-02, `footprint -p 71185` reported 12 GB with a 17 GB peak while the
@@ -330,9 +351,11 @@ the non-weight term. The 0.6B case shows why the non-weight term matters: the
 weights are under 2 GB at BF16, and the process used about 20 GB at
 `--ctx-size 163840`.
 
-Memory used by others counts against the budget: `engined` subtracts the
-peak footprint of unmanaged engines (section 7c), including a llama-server a
-SystemsLab job on `macbook` started. Whether gateway engines should also stop
+Memory used by others counts against the budget: for each unmanaged engine
+(section 7c), including a llama-server a SystemsLab job on `macbook`
+started, `engined` subtracts its weights (the size of the `-m`/`--model`
+file on its command line, or its RSS when there is none) plus its peak
+footprint. Footprint alone would count a 29 GB q8_0 engine as 12-17 GB. Whether gateway engines should also stop
 while a SystemsLab job runs on `macbook`, so they do not disturb a
 measurement there, is open question 9.
 
@@ -368,13 +391,18 @@ request timeout defaults to it, line 132). A pi request that receives no
 bytes for 300 s fails. So:
 
 - The caller's limit is `X-Autobahn-Max-Wait` in seconds, default 120,
-  capped at 240.
-- A request waits for a Mac engine start (9.4 s measured once, above) or a
-  place in the Mac queue, within that limit.
-- A request never waits for a rack engine start. It goes to another backend
-  that can serve it now, or gets 503 with `Retry-After`. A caller that wants
-  the rack engine takes a lease first and polls the lease until the engine is
-  ready.
+  capped at 240. It covers the whole time before an engine slot takes the
+  request: a Mac engine start (9.4 s measured once, above), the Mac budget
+  queue and the engine's slot queue.
+- A request never starts or waits for a rack engine. With no ready engine
+  that fits, it goes to another backend that can serve it now, or gets 503
+  with `Retry-After` and a body saying a lease starts the rack engine. A
+  caller that wants the rack engine takes a lease and polls it until the
+  engine is ready.
+- The limit applies until response headers. A non-streaming request gets
+  its headers only when generation ends, so a long non-streaming generation
+  can pass a client's idle timeout after the gateway has forwarded it; pi
+  streams, and non-streaming callers set their own timeout.
 - `X-Autobahn-Max-Wait: 0` gets 503 at once if no ready engine fits; the
   start it triggered continues.
 
@@ -392,13 +420,13 @@ references; infra `docs/guides/vm-jobs.md` at ef98c91):
 | Capability the design needs | Status | Source |
 | --- | --- | --- |
 | A job runs on a host with a 4090 | Documented. Tag `rtx4090` (hv01, hv02), in an `anvil-vm` guest with a `-gpu-cu12` or `-gpu-cu13` image | `systemslab host list` (2026-12-02); local-lab `vm.md` table, rows "GPU, CUDA 12/13" |
-| An engine in a guest, with weights fetched in the job | Documented and measured once by infra: `packages = ["slipway", "llama-server=10502-1"]`, `slipway pull` of a GGUF, llama-server with `-ngl 99`; an 800 MB q4 model pulled in about 7 s and was healthy 2 s later | infra `vm-jobs.md`, "A worked example: serving a model", and its fixture `docs/fixtures/2026-09-08-llama-server-in-a-job.txt` |
+| An engine in a guest, with weights fetched in the job | Documented: `packages = ["slipway", "llama-server=10502-1"]`, `slipway pull` of a GGUF, llama-server with `-ngl 99`. Measured once by infra on the older `debian-13-gpu` image: 807,690,368 bytes pulled in 7.5 s (about 860 Mb/s, the 1 GbE bridge nearly saturated), healthy 2 s after start. At that rate a 16-17 GB 4-bit 27B takes about 2.5-3 minutes to pull on every cold start | infra `vm-jobs.md`, "A worked example: serving a model"; fixture `docs/fixtures/2026-09-08-llama-server-in-a-job.txt`, lines 15, 24-25, 41-45 |
 | A job keeps running while it serves | Documented. A job ends after its last foreground step, so the engine runs inside a foreground `anvil-vm` `run` payload, which is the job's last step | systemslab `job-environment.md`, "How steps run"; infra `vm-jobs.md`, "Making a guest outlive its step" (`run` is the guest's whole life in one step) |
 | A caller outside the experiment can compute the endpoint | Documented. `data_address = "auto:N"` gives the guest host N of a /24 in 172.24.0.0/13 chosen by the 32-bit FNV-1a hash of the experiment id, mod 2048 (172.31.0.0/24 replaced by 172.31.1.0/24); `host-setup/data-subnet` in infra computes it. `<JOB>_ADDR` and `*.systemslab.internal` exist only inside the experiment | infra `vm-jobs.md`, `data_address` row and "Two guests that need to talk to each other"; systemslab `connecting-jobs.md` |
 | The Mac (or a delta VM) can reach 172.24.0.0/13 guest addresses | Not verified | none |
 | Stopping a running engine by cancelling the experiment | Sources conflict. local-lab `vm.md` section 7 says cancel "applies to queued experiments, so it no-ops on anything already scheduled", and `systemslab experiment cancel --help` says "Cancel a queued experiment". The same section 7 and section 3 say a cancel ends the run and tears the guest down | local-lab `vm.md`, sections 3 and 7; CLI 169.0.0 help |
 | Lifetime limit | The agent's `experiment_timeout` caps every job and defaults to 12 h. hv01 and hv02 declare no value in brayniac/infra, so 12 h is assumed and not checked on the hosts. The MacBook sets 48 h | local-lab `operations.md`; `fleet/hosts/macbook.toml`; `fleet/hosts/hv0{1,2}.toml` (no entry) |
-| Listing queued experiments and the tags they need | Partly. `systemslab queue` lists waiting experiments by priority and submission time; whether its output includes each job's tags is not checked | `systemslab queue --help` |
+| Listing queued experiments and the tags they need | Partly. `systemslab queue` prints id, name, state, created-at, run, priority and job names, not tags. The tags are in each experiment's spec, which the gateway would fetch per queued experiment (the systemslab MCP has `get_experiment_spec`); not tried | `systemslab queue --help` (CLI 169.0.0) |
 | Engine job does not starve CI | Not provided. Priority orders the queue; no preemption is described. A running engine holds its hypervisor until it ends | infra `docs/guides/priorities.md` |
 
 So SystemsLab can run a long-lived engine today. The gaps are reachability
@@ -411,20 +439,29 @@ The job shape is one job with one foreground step, `anvil-vm` in `mode =
 - `gpu = true`, tags `["rtx4090"]`, image `debian-13-6.12-gpu-cu13`,
   `packages = ["slipway", "llama-server=10502-1"]`, `data_address = "auto:1"`,
   `payload_timeout` just under the agent's `experiment_timeout`.
-- The payload pulls the weights with `slipway pull`, starts llama-server
-  bound to the `auto:1` address, waits for `/health`, then runs an idle
-  watchdog in the foreground: every 30 s it reads llama-server's `/metrics`,
-  and when `llamacpp:requests_processing` has been 0 and
-  `llamacpp:prompt_tokens_total` has not moved for the idle limit, or when a
-  lifetime limit passes, it stops llama-server and exits 0. The payload's
-  exit ends the step and the job, and anvil-vm destroys the guest.
+- The payload pulls the weights with `slipway pull` and starts llama-server
+  bound to the `auto:1` address with `--alias <engine id>`. It also starts a
+  heartbeat listener on a second port that records the time of each request
+  it receives. It then runs a watchdog in the foreground: when no heartbeat
+  has arrived for the idle limit, or a lifetime limit passes, it stops
+  llama-server and exits 0. The payload's exit ends the step and the job,
+  and anvil-vm destroys the guest. What the listener is written in depends
+  on what the GPU image carries; whether it has `python3` is not checked.
 
-The gateway computes the engine's address from the experiment id, polls
-`http://<addr>:8080/health` until it answers, then routes to it. Ending an
-engine does not depend on cancel: the gateway stops routing to it, and the
-watchdog ends the job after the idle limit (proposed 5 minutes). The gateway
-also tries `systemslab experiment cancel`; task 6 records whether that ends a
-running experiment. Before the lifetime limit the gateway starts a
+The gateway sends a heartbeat every 60 s while the engine's reference count
+(in-flight requests plus leases) is above zero. So a lease holds the engine
+with no traffic, and an engine whose gateway has gone away ends after the
+idle limit.
+
+The gateway computes the engine's address from the experiment id and polls
+`/v1/models` there until it answers with the engine id as the model alias,
+then routes to it. Checking the alias guards against the `auto:` subnet of
+another running experiment, which two experiments share with probability
+about 1 in 2,000 (infra `vm-jobs.md`, "Two guests that need to talk to each
+other"). Ending an engine does not depend on cancel: the gateway stops
+heartbeats, and the watchdog ends the job after the idle limit (proposed 5
+minutes). The gateway also tries `systemslab experiment cancel`; task 6
+records whether that ends a running experiment. Before the lifetime limit the gateway starts a
 replacement if the engine is still in use, and stops routing to the old one.
 
 Contention: hv01 and hv02 carry `ci-x86` (`systemslab host list`), and gating
@@ -433,9 +470,12 @@ whole hypervisor. Proposed: submit the engine at `-100` ("above backfill"),
 so it never jumps ahead of CI or benchmarks. While a rack engine is up, the
 gateway reads `systemslab queue` every minute; when any experiment at
 priority -100 or above has waited 10 minutes and could run on that host, the
-gateway stops routing new requests to the engine, and the watchdog ends it
-once in-flight requests finish and the idle limit passes. This depends on
-the queue listing showing the tags (row above). Open question 4.
+gateway stops routing new requests to the engine and, once in-flight
+requests finish, stops heartbeats regardless of leases; the watchdog then
+ends it after the idle limit. Lease holders see the lease end with reason
+`yielded`. This depends on
+fetching the specs of queued experiments to read their tags (row above).
+Open question 4.
 
 Whether a 27B model fits a 4090 depends on the context. The q8_0 file (29.0
 GB) does not fit 24 GB at any context. A 4-bit quantization of the same
@@ -470,8 +510,9 @@ The gateway stores the headers as given. A request without a job header is
 recorded with an empty job.
 
 Joining with attempts: the attempts table has no job id column
-(`crates/autobahn-server/migrations/0003_training.sql`). The client's
-idempotency key starts with the job id (`format!("{id}-{nanos}")`,
+(`crates/autobahn-server/migrations/0003_training.sql`; the
+`idempotency_key` column is added in `0004_attempt_idempotency.sql`). The
+client's idempotency key starts with the job id (`format!("{id}-{nanos}")`,
 `dispatch.rs:945-951`), so a join on that prefix works today, but depends on
 a format nobody promised. Task 5 adds a `job_id` column to attempts.
 
@@ -517,13 +558,15 @@ request row records them.
 
 For a request for model M with minimum context C:
 
-1. A ready or starting engine that fits, on any backend the caller's token
-   allows, in the model's backend order.
-2. The first backend in order whose admission succeeds now: the Mac if the
-   budget allows (after evicting idle engines); a rack backend if a matching
-   host is idle in `systemslab host list` and the caller may use the rack.
-3. Wait in the queue of the first backend, up to the caller's max wait.
-4. A hosted backend only if the caller's token allows it and the request
+1. A ready engine that fits, on any backend the caller's token allows, in
+   the model's backend order, or a Mac engine that fits and is starting.
+2. The Mac backend, if the model lists one and its admission succeeds now
+   (after evicting idle engines).
+3. The Mac backend's queue, up to the caller's wait limit.
+
+A request never starts a rack engine (section 3). A rack backend serves
+requests only through step 1, once a lease has started its engine.
+4. After the wait limit, a hosted backend only if the caller's token allows it and the request
    carries `X-Autobahn-Allow-Hosted: 1`. Hosted calls are billed per token,
    so they are never the default.
 
@@ -619,7 +662,13 @@ the way AB-48 specifies for recovery (`KERN_PROCARGS2` on macOS,
 `/proc/<pid>/environ` on Linux; AB-48 design, "Killing the group"). AB-48's
 own enumeration is limited to the worker's process group, so the user-wide
 listing is new. A process whose environment has the entry
-`AUTOBAHN_WORKER=<job id>` is a leftover. The environment is inherited across
+`AUTOBAHN_WORKER=<job id>` is a leftover. A process whose environment reads
+as empty is treated as not matched. AB-48's recovery rule retries a round
+when a non-zombie member returns an empty environment, which suits a
+single group but not a user-wide listing, where every Apple platform binary
+returns an empty one (below). When the supervisor itself is lost, AB-48's
+recovery process kills only within the worker's group; task 1 has recovery
+run the same user-wide sweep. The environment is inherited across
 `setsid`, `setpgid` and double forks, so this finds processes that left the
 group. For each leftover the supervisor records pid, command line and
 listening TCP ports, sends SIGTERM, then SIGKILL after 5 s. The job result and
@@ -652,6 +701,11 @@ What evades the sweep:
   running is missed.
 
 Section c catches engines among these on the Mac.
+
+`engined` removes `AUTOBAHN_WORKER` from the environment of every engine it
+starts. Otherwise a dispatched job that runs `engined` in its tests (task 3)
+would have its test engines marked as the job's own, killed by the
+supervisor mid-test and reported as origin `worker`.
 
 ### c. Unmanaged-engine detector in `engined`
 
@@ -727,7 +781,9 @@ Depends on AB-48 being merged.
 
 - After a job, the supervisor lists the user's processes, finds those with
   `AUTOBAHN_WORKER=<id>` in their environment, records them with listening
-  ports, and kills them, except allowlisted shared daemons (section 7b).
+  ports, and kills them, except allowlisted shared daemons (section 7b). An
+  empty environment counts as not matched. AB-48's recovery process runs
+  the same sweep when the supervisor was lost.
 - During a job, known engines (by executable name or command line) with a
   listening socket and the marker are killed and logged.
 - The worker prompt gets the line in section 7a.
@@ -746,6 +802,8 @@ Acceptance criteria:
   `llama-server`, listening on a port) has it killed within 60 s while the
   job runs, and the job log names it.
 - A helper started with `env -i` is not found; the test documents it.
+- A recovery after the supervisor is killed with SIGKILL also removes a
+  `setsid()` helper started by the worker.
 - Gates: `cargo fmt --all -- --check`, `cargo clippy --workspace
   --all-targets -- -D warnings`, `cargo test --workspace --all-targets`.
 
@@ -786,10 +844,17 @@ Acceptance criteria:
   engine; the test fails.
 - Killing `engined` with SIGKILL and restarting it leaves no engine process
   from before the kill.
-- A real pi request survives a 200 s engine start (a fake slow engine), and
-  a request with `X-Autobahn-Max-Wait: 5` against the same start gets 503
-  with `Retry-After` and no bytes before it. Mutation: send response headers
+- A real pi request with the provider's `X-Autobahn-Max-Wait: 240` header
+  survives a 200 s engine start (a fake slow engine), and a request with
+  `X-Autobahn-Max-Wait: 5` against the same start gets 503 with
+  `Retry-After` and no bytes before it. Mutation: send response headers
   before the engine is ready; the 503 test fails.
+- With a fake engine of `parallel = 1` holding its slot for 250 s, a second
+  request with `X-Autobahn-Max-Wait: 5` gets 503 after 5 s from the gateway,
+  and the fake engine never receives it. Mutation: forward without checking
+  free slots; the test fails.
+- An engine started by `engined` has no `AUTOBAHN_WORKER` in its
+  environment, even when `engined` itself has one.
 - A `llama-server` started by hand appears in `status` and
   `gateway_unmanaged_engines`.
 
@@ -833,14 +898,16 @@ A SystemsLab experiment, not gateway code.
   queue wait, guest creation, `slipway pull` time and bytes, load, and time
   until `/health` answers at the `auto:1` address.
 - Check that the address the gateway computes from the experiment id (the
-  `host-setup/data-subnet` rule) matches the guest's.
+  `host-setup/data-subnet` rule) matches the guest's, and whether the GPU
+  image has `python3` for the heartbeat listener.
 - From the Mac, and from a VM on delta, connect to that address; record
   whether each works, and on which networks for the Mac.
 - With the engine serving, run `systemslab experiment cancel`; record
   whether the running experiment ends and the guest is destroyed (no
   `reclaiming orphaned guest` line in the next job on that host). Then
   confirm the idle watchdog ends the job on its own.
-- Check whether `systemslab queue` shows the tags each waiting job needs.
+- Fetch the spec of a queued experiment through the API and read its jobs'
+  tags (`systemslab queue` does not print tags).
 - Read `experiment_timeout` from hv01's and hv02's agent.toml.
 - Find the largest context at which the 4-bit 27B fits the 4090 with
   `parallel = 1`.
@@ -866,8 +933,11 @@ Acceptance criteria:
 
 - With no requests, the rack engine's experiment ends within the idle limit
   plus 90 s, and `systemslab host list` shows the host idle afterwards.
-  Mutation: disable the watchdog; the experiment is still running at the
-  limit plus 90 s.
+  Mutation: disable the watchdog and the gateway's cancel call; the
+  experiment is still running at the limit plus 90 s.
+- A lease held for 15 minutes with no requests keeps the engine up (the
+  heartbeat), and the engine ends within the idle limit plus 90 s of the
+  lease's release.
 - With an experiment at priority -100 or above queued 10 minutes for the
   engine's host, the engine finishes its in-flight request, ends, and the
   queued experiment starts.

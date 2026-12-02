@@ -88,7 +88,28 @@ findings, all fixed in the next commit:
   from the experiment id. The log-scraping ready line was dropped.
 - Cancel was marked documented; the sources conflict (above).
 
-Non-blocking findings also applied: pi's 300 s timeout; dispatch injecting
+A second fresh-agent review, of 625c8ee, returned "fix first" with two
+blocking findings, fixed in the following commit:
+
+- Requests beyond an engine's slots were left to queue inside llama-server,
+  which sends headers only when a slot starts the request, so the wait
+  escaped the gateway's 240 s limit and could pass pi's 300 s timeout. The
+  gateway now tracks free slots and queues in itself.
+- The rack engine's watchdog read llama-server's request counters and could
+  not see gateway leases, so a lease with no traffic did not hold the
+  engine. The watchdog now ends the job when gateway heartbeats stop, and
+  the gateway heartbeats while leases or requests exist.
+
+Its other findings, also applied: requests never start rack engines (only
+leases do); unmanaged engines count their weights file; the gateway token
+comes from a file because `resolve_token` reads the MCP process's
+environment; pi sends `X-Autobahn-Max-Wait: 240`; `systemslab queue` prints
+no tags; an empty environment is not a match in the user-wide sweep, and
+recovery runs the sweep too; `engined` strips `AUTOBAHN_WORKER` from
+engines; the slipway pull rate (about 860 Mb/s) and its cost for a 16-17 GB
+model; the engine alias check against `auto:` subnet collisions.
+
+First-review non-blocking findings also applied: pi's 300 s timeout; dispatch injecting
 the gateway URL and token; peak footprint excludes mmapped weights;
 unmanaged engines from SystemsLab jobs; sccache exclusion; the third route
 by which a worker's process outlives a job; the 4090 fit stated by context;
