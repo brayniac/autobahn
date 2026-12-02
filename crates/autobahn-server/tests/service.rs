@@ -1637,3 +1637,51 @@ async fn renaming_back_to_a_former_key_leaves_no_self_alias() {
     }
     assert_eq!(task(&w, "two").await, "WEB-2");
 }
+
+/// Two projects in different customers. Once WEB is renamed to SITE, neither
+/// customer can take WEB, in any case, for a new project or by renaming the
+/// other project; renaming SITE back in lower case works.
+#[tokio::test]
+async fn a_former_key_stays_reserved_across_customers_and_case() {
+    let w = world().await;
+    task(&w, "one").await;
+    w.svc.rename_project("Web", "site", false).await.unwrap();
+    for key in ["WEB", "web", "Web"] {
+        assert!(
+            matches!(
+                w.svc
+                    .create_project(&w.carol, "globex", key, "Mine", "", None)
+                    .await,
+                Err(Error::Conflict(_))
+            ),
+            "{key}"
+        );
+        assert!(
+            matches!(
+                w.svc.rename_project("ops", key, false).await,
+                Err(Error::Conflict(_))
+            ),
+            "{key}"
+        );
+    }
+    // Carol still cannot see the renamed project by either key.
+    for key in ["web", "SITE"] {
+        assert!(matches!(
+            w.svc.project_brief(&w.carol, key).await,
+            Err(Error::NotFound(_))
+        ));
+    }
+    let r = w.svc.rename_project("site", "web", false).await.unwrap();
+    assert_eq!((r.from.as_str(), r.to.as_str()), ("SITE", "WEB"));
+    assert_eq!(r.aliases, ["SITE"]);
+    assert_eq!(w.svc.get_project(&w.carol, "OPS").await.unwrap().key, "OPS");
+    assert_eq!(
+        w.svc
+            .get_task(&w.alice, "site-1")
+            .await
+            .unwrap()
+            .task
+            .reference,
+        "WEB-1"
+    );
+}

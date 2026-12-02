@@ -275,3 +275,109 @@ async fn metrics_is_public() {
     let me = http.get(format!("{base}/api/me")).send().await.unwrap();
     assert_eq!(me.status(), 401);
 }
+
+/// After `project-rename`, every MCP tool and JSON API route that takes a
+/// project key or a task ref accepts the former key, in any case, and answers
+/// with the current one.
+#[tokio::test]
+async fn former_keys_resolve_over_mcp_and_the_api() {
+    let (svc, base) = serve().await;
+    svc.create_user("alice", "Alice", false).await.unwrap();
+    svc.create_customer(None, "acme", "Acme").await.unwrap();
+    svc.add_member("acme", "alice").await.unwrap();
+    let (_, tok) = svc
+        .create_token("alice", Some("claude-code"), "")
+        .await
+        .unwrap();
+    let alice = connect(&base, &tok).await;
+    for (tool, args) in [
+        (
+            "create_project",
+            json!({ "customer": "acme", "key": "WEB", "name": "Web", "summary": "" }),
+        ),
+        (
+            "create_task",
+            json!({ "project": "WEB", "title": "t", "body": "", "acceptance": "", "state": "ready" }),
+        ),
+    ] {
+        let r = call(&alice, tool, args).await;
+        assert_ne!(r.is_error, Some(true), "{tool}: {}", text(&r));
+    }
+    svc.rename_project("WEB", "SITE", false).await.unwrap();
+
+    let scope = json!({ "project": "web" });
+    for (tool, args) in [
+        ("project_brief", json!({ "project": "web" })),
+        (
+            "update_project",
+            json!({ "project": "web", "summary": "renamed" }),
+        ),
+        ("search_tasks", json!({ "project": "web" })),
+        ("get_task", json!({ "task": "web-1" })),
+        ("update_task", json!({ "task": "WEB-1", "priority": 1 })),
+        (
+            "create_task",
+            json!({ "project": "web", "title": "u", "body": "", "acceptance": "" }),
+        ),
+        ("claim_task", json!({ "task": "WEB-1" })),
+        ("log_progress", json!({ "task": "web-1", "note": "n" })),
+        (
+            "write_handoff",
+            json!({ "task": "WEB-1", "body": "## Goal\nx" }),
+        ),
+        (
+            "write_doc",
+            json!({ "project": "web", "path": "notes", "title": "Notes", "body": "notes", "message": "" }),
+        ),
+        ("list_docs", scope.clone()),
+        ("read_doc", json!({ "project": "web", "path": "notes" })),
+        (
+            "search_knowledge",
+            json!({ "query": "notes", "project": "web" }),
+        ),
+        ("recent_activity", json!({ "project": "web" })),
+        (
+            "release_task",
+            json!({ "task": "WEB-1", "handoff": { "body": "## Goal\ny" } }),
+        ),
+        (
+            "complete_task",
+            json!({ "task": "web-2", "summary": "done" }),
+        ),
+    ] {
+        let r = call(&alice, tool, args).await;
+        let t = text(&r);
+        assert_ne!(r.is_error, Some(true), "{tool}: {t}");
+        assert!(t.contains("SITE"), "{tool}: {t}");
+        assert!(!t.contains("WEB-"), "{tool}: {t}");
+    }
+    for (tool, args) in [
+        ("list_handoffs", json!({ "task": "web-1" })),
+        ("list_attempts", json!({ "task": "WEB-1" })),
+    ] {
+        let r = call(&alice, tool, args).await;
+        assert_ne!(r.is_error, Some(true), "{tool}: {}", text(&r));
+    }
+
+    let http = reqwest::Client::new();
+    for path in [
+        "/api/projects/web",
+        "/api/tasks?project=web&all=true",
+        "/api/tasks/web-1",
+        "/api/tasks/WEB-1/handoffs",
+        "/api/docs?project=web",
+        "/api/docs/read?project=web&path=notes",
+        "/api/search?q=notes&project=web",
+        "/api/activity?project=web",
+    ] {
+        let r = http
+            .get(format!("{base}{path}"))
+            .bearer_auth(&tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "{path}");
+        let body = r.text().await.unwrap();
+        assert!(body.contains("SITE"), "{path}: {body}");
+    }
+}
