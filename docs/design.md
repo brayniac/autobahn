@@ -981,7 +981,8 @@ Limits of what the server knows:
   with outcome `failed`; the error text is in `detail`.
 - A claim here is a `task_claimed` event after the failed attempt's
   `attempt_recorded` event. Renewing a live lease records `lease_renewed`,
-  which does not count. A task with a live lease is not listed, since someone holds it.
+  which does not count. A task with a live lease is not listed, since
+  someone holds it.
 - The events do not record which run an attempt belongs to, and the attempt's
   time is when the server received it. The client releases the task before
   it uploads the attempt and retries a failed upload, so an upload can land

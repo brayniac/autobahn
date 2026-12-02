@@ -295,10 +295,10 @@ fn section_in(body: &str, name: &str, bold_labels: bool) -> Option<String> {
     level.map(|_| out.join("\n").trim().to_string())
 }
 
-/// A `#` heading line: one or more '#', then a space or a tab.
+/// A `#` heading line: one or more '#', then a space, a tab or nothing.
 fn is_heading(line: &str) -> bool {
     let rest = line.trim_start_matches('#');
-    rest.len() < line.len() && rest.starts_with([' ', '\t'])
+    rest.len() < line.len() && (rest.is_empty() || rest.starts_with([' ', '\t']))
 }
 
 /// A code fence line: up to three spaces, then three or more '`' or '~'.
@@ -833,5 +833,6 @@ mod tests {
         );
         assert_eq!(handoff_title("## Goal\n"), "Goal");
         assert_eq!(handoff_title("#42 is fixed\nmore"), "#42 is fixed");
+        assert_eq!(handoff_title("# \nGoal text"), "Goal text");
     }
 }
