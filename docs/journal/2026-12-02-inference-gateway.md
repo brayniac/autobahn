@@ -29,12 +29,18 @@ Recommendation, with reasons in `docs/inference-gateway.md`:
   shared; reference count of in-flight requests plus leases; idle timeout.
 - Mac admission by a byte budget (weights + KV estimate, then measured
   footprint), idle-LRU eviction, bounded wait, then 503.
-- Rack engines as SystemsLab `anvil-vm` experiments, gated on a measurement
-  spike (task 6 in the design).
+- No bytes to a waiting caller until an engine is ready, and a wait limit
+  of at most 240 s, under pi's 300 s `httpIdleTimeoutMs`. Requests never
+  wait for a rack start.
+- Rack engines as one `anvil-vm` `run` payload per experiment, addressed by
+  `data_address = "auto:1"` and ended by an in-guest idle watchdog, gated on
+  a measurement spike (task 6 in the design).
 - Header tagging (`X-Autobahn-Job`, `X-Autobahn-Task`), SQLite request rows,
   Prometheus `/metrics`, a `report` command.
-- Detection: post-job sweep for processes carrying `AUTOBAHN_WORKER=<id>`
-  (needs AB-48), an unmanaged-engine detector in `engined`, and a prompt line.
+- Detection: post-job user-wide sweep for processes carrying
+  `AUTOBAHN_WORKER=<id>` (needs AB-48), with a shared-daemon allowlist
+  (sccache); an unmanaged-engine detector in `engined` that labels each
+  engine by origin and never kills a SystemsLab job's; and a prompt line.
 
 Facts measured for the design on 2026-12-02, each a single observation:
 
@@ -55,7 +61,39 @@ SystemsLab's `read_guide` returned 403 from the MCP server and from
 `systemslab mcp`. The guides were read from their source,
 `docs/guides/*.md` in the systemslab repository at ce1e87690. The design's
 table "Rack engines as SystemsLab jobs" lists each capability as documented,
-not provided, or not verified, with its source.
+partly provided, not provided, conflicting or not verified, with its source.
+Whether `systemslab experiment cancel` ends a running experiment is
+conflicting: local-lab `vm.md` section 7 and the CLI help say cancel applies
+to queued experiments, while sections 3 and 7 of the same file say a cancel
+tears the guest down. The design therefore does not depend on cancel to stop
+an engine.
+
+## Review findings
+
+A fresh-agent review of 1cfb196 returned "fix first" with four blocking
+findings, all fixed in the next commit:
+
+- SSE keepalive comments while waiting would commit a 200 and rule out the
+  503 and failover the design promised. Replaced by sending nothing until an
+  engine is ready, with the wait capped below pi's HTTP idle timeout.
+- Task 1's test used `setsid sleep` and `nohup sleep`. `setsid(1)` is not on
+  macOS, a `nohup` child is already killed by the group kill, and macOS
+  returns no environment for platform binaries such as `/bin/sleep` (AB-48
+  design, "Deviations in the implementation"). The test now uses a helper
+  binary that calls `setsid()`; the sweep enumerates all of the user's
+  processes, not AB-48's group-scoped listing.
+- The capability table said there was no model store and no endpoint
+  discovery. infra `docs/guides/vm-jobs.md` documents `slipway pull` in a
+  guest (with a measured fixture) and `data_address = "auto:N"`, computable
+  from the experiment id. The log-scraping ready line was dropped.
+- Cancel was marked documented; the sources conflict (above).
+
+Non-blocking findings also applied: pi's 300 s timeout; dispatch injecting
+the gateway URL and token; peak footprint excludes mmapped weights;
+unmanaged engines from SystemsLab jobs; sccache exclusion; the third route
+by which a worker's process outlives a job; the 4090 fit stated by context;
+unset `${AUTOBAHN_WORKER}` in interactive pi; matching `python -m` engines;
+`--no-kv-unified`; weights counted once per file.
 
 ## Decisions
 
@@ -76,15 +114,22 @@ not provided, or not verified, with its source.
 - llama-server router mode as the manager: count limit, one host, no
   tagging. Reopen if rack engines are a no-go and a one-model limit is
   acceptable on the Mac.
-- Mac engines as SystemsLab jobs: a job makes the host exclusive, a cancel
-  on a Mac does not stop the job's processes, and a sleeping Mac is dropped
-  (local-lab `operations.md`). Reopen if SystemsLab on macOS gains process
+- Mac engines as SystemsLab jobs: a job makes the host exclusive (local-lab
+  `SKILL.md`), a cancel on a Mac does not stop the job's processes, and a
+  sleeping Mac is dropped (local-lab `operations.md`). Reopen if SystemsLab on macOS gains process
   cleanup on cancel and non-exclusive jobs.
 - Per-engine launchd plists: no guarantee beyond a supervised child of a
   launchd-managed `engined`. Reopen if `engined` restarts often.
 - Per-job gateway keys: minting and revocation for no gain while every
   caller is the owner's process. Reopen when other people's agents call the
   gateway.
+- SSE keepalive comments while a caller waits: they commit the response
+  before a 503 or failover is decided. Reopen if a caller needs waits longer
+  than its idle timeout and accepts an SSE error event as the only failure.
+- Reading a ready line from the live experiment log for the rack engine's
+  address: `data_address = "auto:N"` gives a computable address, and a
+  detached unit's output is pulled only at `stop`. Reopen if `auto:` cannot
+  be used (anvil 0.12 or older).
 - AB-45 as a detector of worker engines: it checks autobahn's own test
   suite, not dispatched workers.
 
