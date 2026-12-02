@@ -730,7 +730,7 @@ File and line references are to `crates/autobahn-client/src` at commit
   `crates/autobahn-server/src/service/mod.rs:152-158`). An event's `actor`
   is the same display name, or null for the sweeper
   (`service/mod.rs:36-45`), and `data` is the JSON recorded with it
-  (`model.rs:116-129`).
+  (`model.rs:111-124`).
 - `claim_task` succeeds when the task has no lease, an expired one, or one
   held by the caller, and the task is not `done` or `canceled`; it moves
   `backlog` and `ready` to `in_progress` (`tasks.rs:330-342`). It records
@@ -766,7 +766,7 @@ File and line references are to `crates/autobahn-client/src` at commit
   (`tests/dispatch.rs:455-467`) matches on "running job"; a second
   `Dispatcher` gets the server's "is leased by".
 - The server does not expose the holder's actor id: `lease_actor_id` is
-  `#[serde(skip)]` (`model.rs:101-102`). `release_task` without `force`
+  `#[serde(skip)]` (`model.rs:96-97`). `release_task` without `force`
   refuses anyone but the holder, with "<task> is leased by <holder>, not
   you" or "<task> has no lease to release" (`tasks.rs:438-448`); the holder
   can release an expired lease, since the check compares `lease_actor_id`
@@ -774,7 +774,7 @@ File and line references are to `crates/autobahn-client/src` at commit
 - Recording an attempt requires that the uploading actor once claimed the
   task, and that a `handoff_id`, if given, is that actor's handoff on the
   task. The idempotency key is looked up per actor
-  (`crates/autobahn-server/src/service/training.rs:282-330`).
+  (`crates/autobahn-server/src/service/training.rs:280-328`).
 - Nothing caps the number of jobs, per worker or in total. `dispatch` has no
   semaphore or counter; the only refusal for a running job is the per-task
   check above.
@@ -1851,7 +1851,7 @@ The recovery process inherits the finder's environment, with
    `job.error`. Decided for the missing token. An actor mismatch is
    treated the same, because `release_task` would be refused
    (`tasks.rs:438-448`) and an attempt would be recorded under the wrong
-   actor (`training.rs:282-330`).
+   actor (`training.rs:280-328`).
 
 Then, by `recovering_from`:
 
@@ -1938,7 +1938,7 @@ Then, by `recovering_from`:
   `uploading` (step 7). A later recovery that rebuilds it, because an
   earlier recovery's upload was accepted and the file removed before that
   recovery died, uses the same key, and the server returns the stored
-  attempt (`training.rs:282-299`). If `attempt.rejected.json` exists, the
+  attempt (`training.rs:280-297`). If `attempt.rejected.json` exists, the
   server refused the attempt permanently and recovery uploads nothing.
 - `uploading`: if `attempt.pending.json` exists, resume it: recovery reads
   the attempt from that file and uploads it with `UploadMode::Resume`,
@@ -2717,7 +2717,7 @@ New tests, each with the mutation that must turn it red and why it does:
 | 18 | Dying after the `running` write, before the gate byte: `exit_after = after_running`; wait 1 s before the first `job_status`. `started` never appears; the job ends with `end = supervisor_lost`; the task is `ready`. | `exec-worker` execs the program on end of file as well as on the byte. | The gate execs the worker when the supervisor dies: `started` appears. |
 | 19 | The dead owner's processes: `exit_after = in_finishing_git`. After recovery the process in `hook-sleep.pid` is gone. | Skip killing the dead owner's group. | The `sleep` is in the dead supervisor's group and has `AUTOBAHN_SUPERVISOR=<id>`; the supervisor had no controlling terminal and the `sleep` is not stopped, so its death sends no SIGHUP, and nothing else kills it. |
 | 20 | Dying after `released`: `exit_after = after_released`, with a worker that writes its handoff and exits 0. `wait_job` reports `state = succeeded`, `end = succeeded`, and a warning that the supervisor died after the worker finished and recovery completed the upload. The server has exactly one attempt for the job, with `outcome = succeeded` and the worker's handoff id; the task is in `review`, and its handoff count is unchanged. | Recovery handles `finishing` with `released` true like `finishing` with `finish_returned` false. | That branch runs the lease check, which fails on the job's own `task_released` (condition 3), not a `lease_expired`, so nothing is released and no handoff written. No pending file exists at `after_released`, and that branch builds none, so the server has no attempt, and the branch ends `supervisor_lost`. (Handling it like `finishing` with `finish_returned` true and `released` false would build the attempt and take the result rule's `end`, `succeeded` here; the row goes red only on the warning, which that branch words as a failed `finish`, and row 49 goes red because that branch keeps the worktree.) |
-| 21 | Dying after the upload: `exit_after = after_upload`; the server has exactly one attempt for the job (`list_attempts`), and `wait_job` reports `end = succeeded`. | Build a new attempt instead of resuming the file. | The new attempt's key is `<id>-recovered`, which the per-actor idempotency lookup (`training.rs:282-299`) does not match, so there are two. |
+| 21 | Dying after the upload: `exit_after = after_upload`; the server has exactly one attempt for the job (`list_attempts`), and `wait_job` reports `end = succeeded`. | Build a new attempt instead of resuming the file. | The new attempt's key is `<id>-recovered`, which the per-actor idempotency lookup (`training.rs:280-297`) does not match, so there are two. |
 | 22 | SIGTERM to a running supervisor: SIGTERM the supervisor while the gated worker waits. Within 2 s the worker and `child.pid`'s process are gone; the job ends with `end = terminated` and `stopped_by = SIGTERM`; the task is `ready` with a handoff naming `<remote_branch>-<job id>`; the side branch on the remote has `work.txt`; the server has an attempt whose `code.branch` is the side branch. | The supervisor installs no signal handlers. | SIGTERM's default action ends the supervisor alone; the worker's group is separate and keeps running. |
 | 23 | SIGTERM side branch: as row 22; the local job branch's upstream is still the task branch. | Build the side target with `set_upstream = true`. | `git push --set-upstream` (`git.rs:374-376`) rewrites `branch.<b>.merge` to the side branch. |
 | 24 | SIGTERM while queued: `max_jobs = 1`, a gated job running, a second job queued; SIGTERM the second's supervisor. Its task is back in its prior state, no worktree exists for it, and its `side_branch` is null. | Run steps 4 and 5 of the SIGTERM path in every stage, not only the worker stage. | Step 4 tries the push and records `side_branch`, which is written once a push has been tried, even a failed one. |
@@ -2742,7 +2742,7 @@ New tests, each with the mutation that must turn it red and why it does:
 | 43 | Recovery kills a dead worker's leftover group: as row 9, but `go` is created after the SIGKILL, so the worker writes its handoff and exits while its `sleep 60 &` stays in its group. Once the worker's pid is gone, `job_status` from a second `Dispatcher`. Within 2 s `child.pid`'s process is gone; `state.json` has `kill_reason = supervisor_lost`; the handoff says recovery killed processes of the worker's group; `end = supervisor_lost`. | Enumerate the worker's group only when the worker's pid is live with the recorded start time, as b68b511 did. | The worker has exited, so the mutated step 2 kills nothing and writes no `kill_reason`; the `sleep` carries `AUTOBAHN_WORKER=<id>`, is still in group `worker.pid`, and survives. |
 | 44 | SIGTERM after the `running` write and before the gate byte: `pause` at `before_byte`; read `worker.pid` from `state.json` once `<path>.paused` exists, then SIGTERM the supervisor. The job ends with `end = terminated`; `started` never appears; `state.json` has `worker = null`; that pid is gone; the worktree and job branch are gone; the task is in its prior state; the remote has no `<remote_branch>-<job id>` branch; the server has no attempt. | Choose the stop path by the phase on disk instead of the stage: `running` with `worker` recorded takes the worker-stage path. | The mutated path kills the gate's group, then releases to `ready`, commits and pushes the side branch (step 4), and uploads an attempt (step 5), for a worker program that never ran. The task is `ready`, not its prior state, and the side branch and the attempt exist. |
 | 45 | SIGTERM after the worker's loop and before `finishing`: a worker that writes its handoff and exits 0; `pause` at `after_loop`; SIGTERM the supervisor once `<path>.paused` exists, then create the path. `wait_job` reports `end = succeeded` with a warning naming SIGTERM; `stopped_by = SIGTERM`; the task is in `review` and its newest handoff body has the worker's text; the server has exactly one attempt, with `outcome = succeeded`; the remote has no `<remote_branch>-<job id>` branch. | Choose the stop path by the phase on disk instead of the stage. | The phase on disk is still `running` with `worker` recorded, so the mutated path writes `stopping`, releases the task to `ready` with the stop handoff, pushes the side branch, and ends `terminated`. |
-| 46 | Dying after the pending file is removed: a worker that writes its handoff and exits 0; `exit_after = after_pending_removed`. `wait_job` reports `end = succeeded`, no attempt id, and a warning that no `attempt.pending.json` was left in `uploading`; the server has exactly one attempt for the job. | Recovery from `uploading` builds a new attempt when the file is missing. | The rebuilt attempt's key is `<id>-recovered`, and the dead supervisor's was `<id>-<nanoseconds>`, so the per-actor idempotency lookup (`training.rs:282-299`) does not match and the server has two. |
+| 46 | Dying after the pending file is removed: a worker that writes its handoff and exits 0; `exit_after = after_pending_removed`. `wait_job` reports `end = succeeded`, no attempt id, and a warning that no `attempt.pending.json` was left in `uploading`; the server has exactly one attempt for the job. | Recovery from `uploading` builds a new attempt when the file is missing. | The rebuilt attempt's key is `<id>-recovered`, and the dead supervisor's was `<id>-<nanoseconds>`, so the per-actor idempotency lookup (`training.rs:280-297`) does not match and the server has two. |
 | 47 | Leaving the queue on an expired, unswept lease: `max_jobs = 1`, a gated job A running, a job B on another task queued. Set B's task's `lease_expires_at` in the past through `Service::pool()` (the test server has no sweeper); create A's `go`. B ends with `end = failed` and an error containing "the lease was lost while queued" and "expired"; B's `started` never appears; no worktree exists for B. | Leave the queue on the lease check alone, without the `log_progress` requirement. | The lease check passes: no event follows B's claim and `lease_holder` is still `worker_actor`, because `get_task` shows the holder whatever the expiry (`tasks.rs:11-19`). B starts, and `started` appears. |
 | 48 | The intermediate exits before reading the byte: `intermediate_exit_early`; dispatch the gated worker. `dispatch` returns `Ok` with `running` and `exec_ok`; create `go`; the job ends `succeeded` and the task is in `review`. | Release the task and remove the job directories on any non-zero exit of the intermediate, as b68b511 did. | The intermediate exits 1, so `dispatch` releases the task and returns an error while the supervisor runs. |
 | 49 | Recovery removes a pushed job's worktree: as row 20. The worktree directory and the local job branch are gone and `cleaned_up` is true. | Recovery removes no worktree, as b68b511 did. | The worktree and branch remain. Row 9, where the job ends `supervisor_lost`, still asserts that the worktree exists. |

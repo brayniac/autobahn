@@ -9,8 +9,8 @@ names: `dispatch.rs`, `mcp.rs`, `config.rs` and `main.rs` are in
 `crates/autobahn-server/src`.
 
 Today one reviewer, usually the dispatching interactive session, follows the
-`delegate` skill and records one `review_attempt` (`training.rs:525`), and the
-export labels an attempt by its newest review (`dataset.rs:133`). One review has no
+`delegate` skill and records one `review_attempt` (`training.rs:521`), and the
+export labels an attempt by its newest review (`dataset.rs:132`). One review has no
 error estimate, cannot be compared with another model on the same change, and its
 misses are not measured. The panel produces a verdict, findings confirmed by a second
 reviewer, by exchange evidence or by a tiebreaker ruling, and data on which (model, prompt) pairs review well
@@ -121,7 +121,7 @@ orchestrator; changing dispatch other than the redispatch after a reject.
 A reviewer is a (model, prompt template version, prompt sections) triple plus the
 agent that runs it. The change is the attempt under review. A finding is one
 claimed problem with a file and line range, a scenario and evidence. A claim check
-(`ClaimCheck`, `crates/autobahn-types/src/lib.rs:256`) is a verdict on one handoff
+(`ClaimCheck`, `crates/autobahn-types/src/lib.rs:255`) is a verdict on one handoff
 claim; an unsupported one is also a finding of kind `claim`. A member is one
 (model, prompt) instance in a panel, in slot `a`, `b` or `tiebreak`. A strong model
 is one marked `strong = true` in the client's `[reviewers.*]` config. The light
@@ -159,7 +159,7 @@ result = verdict + union of confirmed findings
 A and B run as separate jobs (see "Reviewer jobs") at `commit_sha` and do not see
 each other's output. They differ in model where two are available, and neither is
 the attempt's model where an alternative exists; the server cannot enforce this
-(its self-review check compares actors only, `training.rs:601`), so it is client
+(its self-review check compares actors only, `training.rs:597`), so it is client
 selection logic.
 
 With one configured reviewer model the panel runs it twice with prompts of
@@ -299,8 +299,8 @@ an `agreed` or `tiebroken` panel is a result, and at most one exists per attempt
 ### Claim handling
 
 Every member review keeps all its claim checks in `reviews.claims`, as today:
-`is_good` needs the handoff's claims checked (`dataset.rs:154-161`) and
-`claims.jsonl` writes one row per check (`dataset.rs:785-801`). An unsupported
+`is_good` needs the handoff's claims checked (`dataset.rs:153-160`) and
+`claims.jsonl` writes one row per check (`dataset.rs:784-800`). An unsupported
 check is also a `claim` finding, so it can be disputed. One raised by a reviewer
 forces the exchange and the other answers with a stance and evidence. The attempt
 stays out of `sft.jsonl` (today's rule: no unsupported claim) unless the other
@@ -383,7 +383,7 @@ the next client start (`resume_pending_attempts` in `dispatch.rs`, called from
 `main.rs`). A job and its attempt id are in
 the job's `state.json`, so after a restart `job_status` still reports the
 attempt; a session that lost the job id finds the attempt with `list_attempts`
-(`training.rs:505`): the newest with no panel and no review. Within one session,
+(`training.rs:501`): the newest with no panel and no review. Within one session,
 `wait_job` reporting an `attempt` id is the trigger; with none, `review_panel`
 refuses and says the upload is pending. A successful job's task is in `review`
 with no lease (`finish` in `dispatch.rs`).
@@ -477,7 +477,7 @@ out of reviewer environments.
 
 - New client, old server: panel calls fail loudly. A field added to
   `review_attempt` would be stored as an ordinary review, since `NewReview` has no
-  `deny_unknown_fields` (`autobahn-types/src/lib.rs:268`); hence the new tools.
+  `deny_unknown_fields` (`autobahn-types/src/lib.rs:267`); hence the new tools.
 - Upgrade clients first: `Config` and `WorkerConfig` are `deny_unknown_fields`
   (`config.rs:75`, `config.rs:101`), so new keys fail on an old client.
 - Rollback of migration 0007 is restoring the pre-migration backup: sqlx refuses a
@@ -577,10 +577,10 @@ the setting is in.
 
 A human review is a `review_attempt` from an actor whose `actors.kind` is `human`
 (`0001_init.sql:14`). Today `review_attempt` requires an agent with a model
-(`training.rs:535`); that is relaxed for human actors.
+(`training.rs:531`); that is relaxed for human actors.
 
 - Label authority: the newest human review, else the panel result, else the newest
-  review without a panel id (replacing `dataset.rs:133`). The panel result is
+  review without a panel id (replacing `dataset.rs:132`). The panel result is
   never rewritten and has no `overridden` status; an override is derived by
   comparing verdicts.
 - Scoring: the human verdict is truth for the panel verdict and outranks the
@@ -603,18 +603,18 @@ first 50 panels set the size threshold that replaces "every change".
 
 ## Training labels
 
-Today the export labels by the newest review (`dataset.rs:133`), writes
-`labeled_by` as its model (`dataset.rs:147`), applies `--exclude-model` to the
-reviewer only for `claims.jsonl` (`dataset.rs:791`) and to the corrector only for
-`dpo_handoff.jsonl` (`dataset.rs:763`), and does not filter `labeled_by`
-(`dataset.rs:27-30`). None of that changes for single reviews.
+Today the export labels by the newest review (`dataset.rs:132`), writes
+`labeled_by` as its model (`dataset.rs:146`), applies `--exclude-model` to the
+reviewer only for `claims.jsonl` (`dataset.rs:790`) and to the corrector only for
+`dpo_handoff.jsonl` (`dataset.rs:762`), and does not filter `labeled_by`
+(`dataset.rs:26-29`). None of that changes for single reviews.
 
 - Label resolution replaces `latest()` with the order in "Human review"; a review
   with a `panel_id` is never a label by itself.
 - A panel label has `labeled_by` null and new fields `label_source` (`human`,
   `panel`, `single`), `agreement` (`independent`, `exchange`, `tiebreak`, `human`)
   and `labeled_by_models`.
-- `is_good` (`dataset.rs:154`) for a panel label: result `accept`, the claims
+- `is_good` (`dataset.rs:153`) for a panel label: result `accept`, the claims
   member's `claims` non-empty when the handoff exists, and no unsupported claim
   finding that is confirmed or not cleared. `claims.jsonl` takes the claims
   member's rows and is dropped by `--exclude-model` for that member's model.
@@ -678,7 +678,7 @@ Migration `0007_review_panel.sql`. Timestamps are Unix milliseconds; ids are tex
 new tables have `created_at`; existing columns are unchanged. Added to `reviews`:
 `panel_id`, `round` (1, 2, 3), `revises`, `prompt_sections` (JSON), `content_notes`
 (JSON array, default `'[]'`). Added to `attempts`: `landed_sha`, `landed_at`.
-Member reviews are `reviews` rows, so `list_attempts` (`training.rs:505`) returns
+Member reviews are `reviews` rows, so `list_attempts` (`training.rs:501`) returns
 them. `reviews.findings` (strings) stays and holds the summaries; `findings` gives
 each finding an identity; `reviews.claims` keeps every check.
 
