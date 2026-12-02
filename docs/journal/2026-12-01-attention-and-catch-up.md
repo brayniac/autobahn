@@ -47,18 +47,17 @@ respecting per-token project visibility.
 - `after_event` (an event id lower bound) continues a truncated call that does
   not move the mark (one with `since` or `projects`). Without it such a call
   could only resume by time, which has the same-millisecond problem.
-- `failed_attempt` counts a claim as a redispatch when it follows the last
-  `task_released` event before the attempt's `attempt_recorded` event. The
-  client releases the task before uploading the attempt and retries uploads,
-  so an attempt can be recorded after the next claim. Counting from the
-  attempt's own event listed that task while it was being worked (found by
-  the pre-PR review). A live-lease condition was tried next and ruled out:
-  the late failure came back once the later lease was released. Counting
-  only from a release hid a run whose own release failed (the run's claim
-  then counted as the redispatch), so such a run is also listed once nothing
-  claimed or released the task after its attempt and no lease is live. Also
-  treating `lease_expired` as the end of a run changed no outcome once that
-  second branch existed (the mutation survived), so it is not in the query.
+- `failed_attempt` is listed when no claim followed the attempt's
+  `attempt_recorded` event and no lease is live. The events do not record
+  which run an attempt belongs to: the client releases the task, then
+  uploads the attempt and retries failed uploads, and its release can fail.
+  Rules that counted a redispatch from the release before the attempt were
+  tried in review and ruled out: each hid a real failure in some sequence (a
+  run whose own release failed, then a force-release; a late upload whose
+  later lease expired or was completed). The chosen rule only errs toward
+  listing: a late upload is listed after the later lease ends, until the
+  next claim. Reopen if the client records the run's claim or release event
+  id on the attempt, which would tie an attempt to its run.
 - An "Open questions" `#` heading takes precedence over a bold label, and a
   label followed by text needs a colon. Accepting any line that starts with
   `**Open questions**` matched sentences such as "**Open questions** from
@@ -100,5 +99,4 @@ from the swept-lease query; letting project-scoped calls move the mark;
 setting a truncated call's mark to the newest id; removing `doc_written` or
 `project_updated` from `CATCH_UP_KINDS`; ignoring `after_event`; dropping
 the open-task or swept `in_progress` conditions from the attention queries;
-counting a redispatch from the attempt's event instead of the release before
-it.
+the live-lease or "claim after the attempt" conditions.

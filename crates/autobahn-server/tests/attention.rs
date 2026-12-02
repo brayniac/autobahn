@@ -181,13 +181,21 @@ async fn failed_attempt_waits_until_redispatched_or_closed() {
     assert_eq!(got[0].since, START + MINUTE);
     assert_eq!(got[0].detail.as_deref(), Some("timed out after 30m"));
 
-    // Claiming again is a redispatch: the failure no longer waits on anyone.
+    // Claiming again is a redispatch: the failure no longer waits on anyone,
+    // during that lease or after it is released.
     w.clock.advance(MINUTE);
     w.svc.claim_task(&w.alice, &r, None, None).await.unwrap();
     assert!(of_kind(&attention(&w, &w.alice).await, "failed_attempt").is_empty());
+    w.svc
+        .release_task(&w.alice, &r, None, None, None, false)
+        .await
+        .unwrap();
+    assert!(of_kind(&attention(&w, &w.alice).await, "failed_attempt").is_empty());
+    w.svc.claim_task(&w.alice, &r, None, None).await.unwrap();
 
     // An attempt upload that lands after the next claim (the client retries
-    // uploads) is not listed, while that lease is held or after it ends.
+    // uploads) is hidden while that lease is live. Once it is released the
+    // failure is listed: the events do not say which run it belongs to.
     w.svc
         .record_attempt(&w.alice, &failed_attempt(&r, AttemptOutcome::Failed, None))
         .await
@@ -197,18 +205,12 @@ async fn failed_attempt_waits_until_redispatched_or_closed() {
         .release_task(&w.alice, &r, None, None, None, false)
         .await
         .unwrap();
-    assert!(of_kind(&attention(&w, &w.alice).await, "failed_attempt").is_empty());
-
-    // A run that fails after that release waits again; closing the task
-    // ends it.
-    w.svc
-        .record_attempt(&w.alice, &failed_attempt(&r, AttemptOutcome::Failed, None))
-        .await
-        .unwrap();
     assert_eq!(
         of_kind(&attention(&w, &w.alice).await, "failed_attempt").len(),
         1
     );
+
+    // Closing the task ends it.
     set_state(&w, &w.alice, &r, TaskState::Canceled).await;
     assert!(of_kind(&attention(&w, &w.alice).await, "failed_attempt").is_empty());
 }
@@ -233,6 +235,15 @@ async fn failed_attempt_whose_release_failed_is_listed_once_the_lease_is_gone() 
         1
     );
     w.svc.sweep_expired_leases().await.unwrap();
+    assert_eq!(
+        of_kind(&attention(&w, &w.alice).await, "failed_attempt").len(),
+        1
+    );
+    // A release by hand after that is not a redispatch.
+    w.svc
+        .release_task(&w.alice, &r, None, None, None, true)
+        .await
+        .unwrap();
     assert_eq!(
         of_kind(&attention(&w, &w.alice).await, "failed_attempt").len(),
         1

@@ -196,8 +196,9 @@ fn clip(s: &str) -> String {
 /// below every `#` level: a line that is only `**Name**` or `**Name:**`, or
 /// that starts with `**Name:**` or `**Name**:` followed by text, which is the
 /// first line of the section. A bold-label section ends at the next heading or
-/// bold label. Lines inside fenced code blocks are not headings. None if there
-/// is no such heading.
+/// bold label. Lines inside fenced code blocks are not headings; a fence closes
+/// only on a line of the same character, at least as long, with nothing after
+/// it. None if there is no such heading.
 pub(crate) fn section(body: &str, name: &str) -> Option<String> {
     section_in(body, name, false).or_else(|| section_in(body, name, true))
 }
@@ -205,18 +206,25 @@ pub(crate) fn section(body: &str, name: &str) -> Option<String> {
 fn section_in(body: &str, name: &str, bold_labels: bool) -> Option<String> {
     let mut level = None;
     let mut out: Vec<&str> = Vec::new();
-    let mut fence = false;
+    // The open fence's character and length.
+    let mut fence: Option<(char, usize)> = None;
     for line in body.lines() {
         let trimmed = line.trim_start();
         // Lines inside a fenced code block are never headings.
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            fence = !fence;
-            if level.is_some() {
-                out.push(line);
+        let marker = fence_marker(line);
+        let in_code = match (fence, marker) {
+            (Some((c, n)), Some((mc, mn, closes))) if mc == c && mn >= n && closes => {
+                fence = None;
+                true
             }
-            continue;
-        }
-        if fence {
+            (Some(_), _) => true,
+            (None, Some((mc, mn, _))) => {
+                fence = Some((mc, mn));
+                true
+            }
+            (None, None) => false,
+        };
+        if in_code {
             if level.is_some() {
                 out.push(line);
             }
@@ -270,6 +278,28 @@ fn section_in(body: &str, name: &str, bold_labels: bool) -> Option<String> {
         }
     }
     level.map(|_| out.join("\n").trim().to_string())
+}
+
+/// A code fence line: up to three spaces, then three or more '`' or '~'.
+/// Returns the character, the run length, and whether nothing follows the run
+/// (only such a line closes a fence). A '`' run followed by text containing
+/// '`' is not a fence.
+fn fence_marker(line: &str) -> Option<(char, usize, bool)> {
+    let indent = line.len() - line.trim_start_matches(' ').len();
+    if indent > 3 {
+        return None;
+    }
+    let s = &line[indent..];
+    let c = s.chars().next().filter(|c| *c == '`' || *c == '~')?;
+    let n = s.chars().take_while(|&x| x == c).count();
+    if n < 3 {
+        return None;
+    }
+    let rest = &s[n..];
+    if c == '`' && rest.contains('`') {
+        return None;
+    }
+    Some((c, n, rest.trim().is_empty()))
 }
 
 /// Whether section text says there is nothing in it: every line is empty or
@@ -357,12 +387,11 @@ impl Service {
     /// [`ATTENTION_KINDS`], then oldest `since` first, then task reference.
     ///
     /// - `review`: tasks in state `review`; since is the task's last update.
-    /// - `failed_attempt`: the task's newest attempt failed, and either no
-    ///   claim followed the last release before its
-    ///   `attempt_recorded` event, or no claim or release followed that
-    ///   event and no lease is live. The server records attempts only as
-    ///   succeeded or failed, so a timed-out or canceled run appears here
-    ///   only if the client recorded it as failed.
+    /// - `failed_attempt`: the task's newest attempt failed, no claim
+    ///   followed its `attempt_recorded` event, and no lease is live. The
+    ///   server records attempts only as succeeded or failed, so a
+    ///   timed-out or canceled run appears here only if the client recorded
+    ///   it as failed.
     /// - `open_questions`: the newest handoff of an open task has a
     ///   non-empty "Open questions" section.
     /// - `lease_expired`: an in_progress task whose lease ran out, either
@@ -397,25 +426,20 @@ impl Service {
             "{TASK_COLS}, a.created_at AS since, COALESCE(a.error, '') AS extra{TASK_FROM} \
              JOIN attempts a ON a.task_id = t.id"
         );
-        // `rec` is the attempt's attempt_recorded event. The client releases
-        // the task before the attempt is recorded, so a claim after that
-        // release is a redispatch even when the upload lands later. If the
-        // release failed, the run's own claim follows the last release; then
-        // the run is listed once nothing followed `rec` and no lease is live.
-        let rec = "COALESCE((SELECT MAX(r.id) FROM events r WHERE r.task_id = t.id \
-                   AND r.kind = 'attempt_recorded' \
-                   AND json_extract(r.data, '$.attempt_id') = a.id), 0)";
+        // The events do not say which run an attempt belongs to, so an
+        // attempt uploaded late (after the next claim) is counted from its
+        // upload. The live-lease condition keeps a task that someone holds
+        // off the list.
         let cond = format!(
             "{open} AND a.outcome = 'failed' \
              AND a.id = (SELECT a2.id FROM attempts a2 WHERE a2.task_id = t.id \
                          ORDER BY a2.created_at DESC, a2.rowid DESC LIMIT 1) \
-             AND (NOT EXISTS (SELECT 1 FROM events c WHERE c.task_id = t.id \
-                     AND c.kind = 'task_claimed' \
-                     AND c.id > COALESCE((SELECT MAX(x.id) FROM events x WHERE x.task_id = t.id \
-                         AND x.kind = 'task_released' AND x.id < {rec}), 0)) \
-                  OR (NOT EXISTS (SELECT 1 FROM events y WHERE y.task_id = t.id \
-                         AND y.kind IN ('task_claimed', 'task_released') AND y.id > {rec}) \
-                      AND NOT (t.lease_actor_id IS NOT NULL AND t.lease_expires_at > {now})))"
+             AND NOT EXISTS (SELECT 1 FROM events c WHERE c.task_id = t.id \
+                 AND c.kind = 'task_claimed' \
+                 AND c.id > COALESCE((SELECT MAX(r.id) FROM events r WHERE r.task_id = t.id \
+                     AND r.kind = 'attempt_recorded' \
+                     AND json_extract(r.data, '$.attempt_id') = a.id), 0)) \
+             AND NOT (t.lease_actor_id IS NOT NULL AND t.lease_expires_at > {now})"
         );
         for r in self.rows(actor, &projects, &sel, &cond).await? {
             let detail = r.extra.as_deref().filter(|e| !e.is_empty()).map(clip);
@@ -729,6 +753,19 @@ mod tests {
             section(b, "Open questions").as_deref(),
             Some("```\n# not a heading\n```")
         );
+        // A `~~~` line does not close a ``` fence; a four-backtick fence
+        // holds a three-backtick one; indented four spaces is not a fence;
+        // inline triple backticks do not open one.
+        let b = "```\n~~~\n## Open questions\nfake\n```\n## Open questions\nreal\n";
+        assert_eq!(section(b, "Open questions").as_deref(), Some("real"));
+        let b = "````\n```\n## Open questions\nfake\n```\n````\n## Open questions\nreal\n";
+        assert_eq!(section(b, "Open questions").as_deref(), Some("real"));
+        let b = "~~~\n## Open questions\nfake\n~~~\n## Open questions\nreal\n";
+        assert_eq!(section(b, "Open questions").as_deref(), Some("real"));
+        let b = "    ```\n## Open questions\nreal\n";
+        assert_eq!(section(b, "Open questions").as_deref(), Some("real"));
+        let b = "```cargo test``` passed.\n## Open questions\nreal\n";
+        assert_eq!(section(b, "Open questions").as_deref(), Some("real"));
         // Without a colon, bold text followed by a sentence is not a label.
         assert_eq!(
             section("**Open questions** were all answered.\n", "Open questions"),

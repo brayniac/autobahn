@@ -968,7 +968,7 @@ kind, so under several kinds at once (for example `review` and
 | Kind | An item exists while | `since` |
 |---|---|---|
 | `review` | the task is in state `review` | the task's last update |
-| `failed_attempt` | the task is open, its newest attempt has outcome `failed`, and either no `task_claimed` event followed the last `task_released` event before the attempt's `attempt_recorded` event, or no `task_claimed` or `task_released` event followed `attempt_recorded` and no lease is live | the attempt's creation time |
+| `failed_attempt` | the task is open, its newest attempt has outcome `failed`, no `task_claimed` event followed the attempt's `attempt_recorded` event, and no lease on the task is live | the attempt's creation time |
 | `open_questions` | the task is open and its newest handoff has a non-empty "Open questions" section | the handoff's creation time |
 | `lease_expired` | the task is `in_progress` with a lease past its expiry (not yet swept), or the newest `lease_expired` event for the task recorded `in_progress`, the task is `ready` and no claim followed | the lease expiry, or the event time |
 | `blocked` | the task is in state `blocked` | the task's last update |
@@ -979,14 +979,15 @@ Limits of what the server knows:
   table: jobs live in autobahn-client. A timed-out or canceled worker run
   appears as `failed_attempt` only if the client recorded an attempt for it
   with outcome `failed`; the error text is in `detail`.
-- "Redispatched" means a `task_claimed` event after the release that ended
-  the failed run. The client releases the task before it
-  uploads the attempt and retries a failed upload, so the attempt can be
-  recorded after the next claim; counting from the release keeps that task
-  off the list during and after the later claim. If the client's release
-  failed, the run has no such boundary; the task is listed once nothing has
-  claimed or released it since the attempt was recorded and no lease is
-  live. Renewing a live lease records `lease_renewed`, which does not count.
+- "Redispatched" means a `task_claimed` event after the attempt was
+  recorded. Renewing a live lease records `lease_renewed`, which does not
+  count. A task with a live lease is not listed, since someone holds it.
+- The events do not record which run an attempt belongs to, and the attempt's
+  time is when the server received it. The client releases the task before
+  it uploads the attempt and retries a failed upload, so an upload can land
+  after the next claim. Such a failure is hidden while the later lease is
+  live and listed after it ends, until the task is claimed again. If it lands
+  after a later run's attempt, it counts as the newest attempt.
 - There is no "blocked on a decision" state or tag. Every `blocked` task is
   listed; the reader decides whether it needs a decision.
 - A section is "Open questions" if a markdown heading of any level has that
@@ -996,14 +997,14 @@ Limits of what the server knows:
   `**Open questions**:` followed by text, which is then the section's first
   line. A bold-label section ends at the next heading or the next line that
   starts with a bold label, so questions written as bold lines under a bold
-  label are cut off. Lines inside fenced code blocks are never headings. The
-  section is
-  empty if every line is empty, is "no", or starts with "none", "nothing",
-  "n/a", "no questions" or "no open questions" followed by the end of the line
-  or a non-alphanumeric character, ignoring list markers (`-`, `*`, `+`, `•`,
-  `1.`, `1)`), `_`, parentheses and a trailing '.'. False negative: "None of
-  the options work; which?" starts with "none" and is treated as empty, so
-  that task is not listed.
+  label are cut off. Lines inside fenced code blocks are never headings; a
+  fence closes only on a line of the same character, at least as long. The
+  section is empty if every line is empty, is "no", or starts with "none",
+  "nothing", "n/a", "no questions" or "no open questions" followed by the end
+  of the line or a non-alphanumeric character, ignoring list markers (`-`,
+  `*`, `+`, `•`, `1.`, `1)`), `_`, parentheses and a trailing '.'. False
+  negative: "None of the options work; which?" starts with "none" and is
+  treated as empty, so that task is not listed.
 
 ### catch_up
 
