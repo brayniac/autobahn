@@ -42,9 +42,11 @@ globals in both crates are listed with whether parallel tests can interfere.
   aarch64-unknown-linux-gnu --crate-type lib --emit=metadata
   test-support/hygiene.rs -D warnings`, exit 0). The first Linux run was
   rack-ci on PR #6 (pi target, aarch64), at 49445ed: `rack-ci/test` passed,
-  including `each_kind_of_leak_fails_the_run` with the `detached` probe and
-  both dispatch kill tests (systemslab experiment
-  01a237ea-6cc6-7165-f0e5-1d58f59f1f11).
+  including `each_kind_of_leak_fails_the_run` with the `detached` probe,
+  `cancel_kills_the_workers_children` and
+  `a_normal_exit_kills_the_workers_background_children` (the `rack-ci/test`
+  commit status on 49445ed; log in the rack's SystemsLab, experiment
+  01a237ea-6cc6-7165-f0e5-1d58f59f1f11, not public).
 - The subreaper keeps a killed grandchild as an unreaped zombie of the test
   process, and `kill -0` succeeds on a zombie. The `alive` helper in
   `crates/autobahn-client/tests/dispatch.rs` therefore reads `ps -o stat=`
@@ -105,10 +107,11 @@ Searched for: `static`, `OnceLock`, `LazyLock`, `lazy_static`, `thread_local`,
 - Simulator seeds: CI sets `SIM_SEEDS=50` (`.rack-ci.toml`); the default stays
   200. On a 16-core Mac, `cargo test -p autobahn-server --test sim default_seeds`
   finished in 6.1 s at 50 seeds, 13.2 s at 100 and 15.1 s at 200 (one run each).
-  The 110 s on rack-ci at 200 seeds is from the AB-45 task body and is the only rack-ci number; I did not run on rack-ci
-  (the systemslab MCP failed to connect), so the expected 25 to 30 s at 50 seeds is
-  inferred, not measured. On rack-ci at 50 seeds the `sim` binary finished
-  in 26.60 s (one run, same experiment as above).
+  The 110 s on rack-ci at 200 seeds is from the AB-45 task body. Before CI
+  ran, the 25 to 30 s expected at 50 seeds was inferred from these Mac runs.
+  Measured on rack-ci at 49445ed (pi target, `SIM_SEEDS=50`), the `sim`
+  binary finished in 26.60 s, nearly all of it `default_seeds` (one run, same
+  experiment as above).
 
 ## Review findings
 
