@@ -949,7 +949,7 @@ is empty for attempts the client records.
 
 ## Attention and catch-up
 
-Two read-only queries for someone returning to the tracker. Both are scoped
+Two queries for someone returning to the tracker. Both are scoped
 per token: they read only customers the calling actor's user is a member of
 (every customer for an admin). Naming a project the caller cannot see fails
 with the same not-found error as a project that does not exist. Results are
@@ -961,12 +961,14 @@ per-actor catch-up mark (below).
 `attention` (MCP tool, `GET /api/attention?project=`) returns one list of
 items, each with `kind`, `project`, `task`, `title`, `why`, `since` and an
 optional `detail`. Order is fixed: kind in the order below, then `since`
-ascending (oldest first), then task reference.
+ascending (oldest first), then task reference. A task can appear once per
+kind, so under several kinds at once (for example `review` and
+`open_questions`).
 
 | Kind | An item exists while | `since` |
 |---|---|---|
 | `review` | the task is in state `review` | the task's last update |
-| `failed_attempt` | the task is open, its newest attempt has outcome `failed`, and no `task_claimed` event followed the attempt | the attempt's creation time |
+| `failed_attempt` | the task is open, its newest attempt has outcome `failed`, no `task_claimed` event followed the attempt's `attempt_recorded` event, and no one holds a live lease on the task | the attempt's creation time |
 | `open_questions` | the task is open and its newest handoff has a non-empty "Open questions" section | the handoff's creation time |
 | `lease_expired` | the task is `in_progress` with a lease past its expiry (not yet swept), or the newest `lease_expired` event for the task recorded `in_progress`, the task is `ready` and no claim followed | the lease expiry, or the event time |
 | `blocked` | the task is in state `blocked` | the task's last update |
@@ -978,21 +980,27 @@ Limits of what the server knows:
   appears as `failed_attempt` only if the client recorded an attempt for it
   with outcome `failed`; the error text is in `detail`.
 - "Redispatched" means a `task_claimed` event after the attempt. Renewing a
-  live lease records `lease_renewed`, which does not count.
+  live lease records `lease_renewed`, which does not count. The client
+  releases the task before it uploads the attempt and retries a failed
+  upload, so an attempt can be recorded after the next claim; the live-lease
+  condition keeps such a task off the list while it is being worked.
 - There is no "blocked on a decision" state or tag. Every `blocked` task is
   listed; the reader decides whether it needs a decision.
 - A section is "Open questions" if a markdown heading of any level has that
-  text (case-insensitive, optional trailing colon). The section is empty if
-  every line is empty or starts with "none", "nothing", "n/a", "no questions"
-  or "no open questions" followed by the end of the line or a non-alphanumeric
-  character, ignoring list markers, `_`, `*`, parentheses and a trailing '.'.
-  A bold label line (`**Open questions:**`) also starts a section. False
-  negative: "None of the options work; which?" starts with "none" and is
-  treated as empty, so that task is not listed.
+  text (case-insensitive, optional trailing colon), or a line starts with that
+  text as a bold label (`**Open questions:**`); text after the label on the
+  same line is the section's first line. A bold-label section ends at the
+  next heading or the next line that starts with a bold label. The section is
+  empty if every line is empty, is "no", or starts with "none", "nothing",
+  "n/a", "no questions" or "no open questions" followed by the end of the line
+  or a non-alphanumeric character, ignoring list markers (`-`, `*`, `+`, `•`,
+  `1.`, `1)`), `_`, parentheses and a trailing '.'. False negative: "None of
+  the options work; which?" starts with "none" and is treated as empty, so
+  that task is not listed.
 
 ### catch_up
 
-`catch_up` (MCP tool, `GET /api/catchup?since=&projects=&limit=`) returns the
+`catch_up` (MCP tool, `GET /api/catchup?since=&after_event=&projects=&limit=`) returns the
 events in a window, oldest first, for the named projects or, with none named,
 every visible project. It returns data only; the calling agent summarises it
 and finds themes. Event kinds included: `task_created`, `task_claimed`,
@@ -1000,9 +1008,10 @@ and finds themes. Event kinds included: `task_created`, `task_claimed`,
 `handoff.title`, the first line that is not a heading, and
 `handoff.left_to_do`), `attempt_recorded` (outcome in `data`),
 `attempt_reviewed` (verdict in `data`), `lease_expired`, `doc_written`,
-`project_created` and `project_updated`. Progress notes and lease renewals are
-left out. `holding` lists tasks with a live
-lease at `until`, with the holder.
+`project_created` and `project_updated`. The other recorded kinds,
+`progress`, `lease_renewed`, `customer_created` and
+`training_opt_in_changed`, are left out. `holding`
+lists tasks with a live lease at `until`, with the holder.
 
 The window depends on `since` and `after_event`:
 
@@ -1012,40 +1021,38 @@ The window depends on `since` and `after_event`:
 - With neither, events with an id above the actor's `catchup_marks.event_id`,
   or, if there is no mark, events from the last 24 hours.
 
-The mark is the id of the last event delivered, not a time. Event ids are
-assigned in commit order because writers are serialised, so paging by id
-repeats nothing and skips nothing, including events that share a millisecond
-or commit while the query runs. The query reads the newest event id in the
-same transaction as the events (`through_event`) and returns nothing above it.
+The mark is an event id. Event ids are assigned in commit order: SQLite
+allows one write transaction at a time, and an id is taken from the
+`AUTOINCREMENT` key inside that transaction. Paging by id therefore repeats nothing and
+skips nothing, including events that share a millisecond or commit while the
+query runs. The query reads the newest event id in the same transaction as
+the events and returns nothing above it. `through_event` is that id, or the
+last returned event's id if `truncated`.
 
 A call with neither `since` nor `after_event` that names no projects moves
-the mark: to the last returned event's id if the result hit `limit` (default
-200, at most 1000; `truncated` is true), otherwise to `through_event`. The
+the mark to `through_event`: the last returned event's id if the result hit
+`limit` (default 200, at most 1000; `truncated` is true), otherwise the newest
+event id read, which can belong to an event the caller cannot see. The
 update keeps the larger of the stored and new id, so two concurrent calls by
 one actor cannot move the mark backwards. A call that names projects leaves
 the mark, so a later all-projects call still returns events the narrower call
 did not cover. The mark is per actor; tokens and sessions of the same actor
-share it.
+share it, so one session's catch-up moves it for the others. Events of a
+customer the actor joins later whose ids are below the mark are not returned
+by a mark call; use `since`.
 
 A truncated call that moves the mark continues by calling again. Any other
 truncated call continues by repeating it with `after_event` set to the id of
 its last event; resuming by time instead would skip or repeat events that
 share a millisecond.
 
-The `since` and default-window paths filter on `events.at`, which has no
-index, so they read every event of the caller's visible customers up to
-`through_event`. An index on `at` alone does not change the plan: with no
-`ANALYZE` statistics SQLite keeps `events_customer` for the `ORDER BY id`. The
-mark and `after_event` paths are id ranges on that index.
+The `since` and default-window paths read every event of the caller's
+visible customers up to the newest id. The mark and `after_event` paths read
+an id range.
 
-Event kinds in `catch_up` include `doc_written`, `project_created` and
-`project_updated`, so it shows everything the old `recent_activity` MCP tool
-did except progress notes and customer creation.
-
-`catch_up` replaces the MCP tool `recent_activity`, which is removed. The
-service method `recent_activity` and `GET /api/activity` stay: `project_brief`
-and the HTTP feed use them, and they filter by customer, which `catch_up`
-does not.
+There is no `recent_activity` MCP tool. The newest events of a customer or
+project, newest first and including progress notes, are in
+`GET /api/activity?customer=&project=&limit=` and in `project_brief`.
 
 There is no CLI subcommand for either query. `autobahn-server`'s CLI
 administers the database and has no caller identity; use the MCP tools or the
@@ -1073,7 +1080,7 @@ must re-read. Agents are told to always pass it.
 | `list_attempts`, `review_attempt` | A task's worker runs, and a structured review of one. |
 | `search_knowledge`, `list_docs`, `read_doc`, `write_doc` | Knowledge base. |
 | `attention` | Everything waiting on a person across visible projects. See "Attention and catch-up". |
-| `catch_up` | Structured events since a time or your last catch-up, plus who holds what. Replaces `recent_activity`. |
+| `catch_up` | Structured events since a time, an event id or your last catch-up, plus who holds what. See "Attention and catch-up". |
 
 ## Milestones
 

@@ -330,9 +330,8 @@ pub struct AttentionArgs {
 #[derive(Deserialize, JsonSchema)]
 pub struct CatchUpArgs {
     /// Start of the window, RFC 3339 (e.g. 2026-12-01T09:00:00Z). Omit both
-    /// this and `after_event` to start after the last event your previous
-    /// all-projects catch-up without them returned; the first such call
-    /// covers the last 24 hours. A call with `since` or `after_event` does
+    /// this and `after_event` to start after your mark, which an all-projects
+    /// catch-up without them moves; with no mark, the last 24 hours. A call with `since` or `after_event` does
     /// not read or move that mark.
     pub since: Option<String>,
     /// Only events with an id above this. To continue a truncated result
@@ -730,7 +729,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Everything waiting on a person, across every project you can see (or one project). Each item has kind, project, task, title, why it is waiting and since when (RFC 3339). Order is fixed: kind in the order review (tasks in review), failed_attempt (the latest attempt failed and the task was not redispatched), open_questions (the latest handoff has a non-empty Open questions section; detail holds it), lease_expired (an in-progress task whose lease ran out), blocked (tasks in state blocked; there is no separate blocked-on-a-decision state); within a kind, oldest first."
+        description = "Everything waiting on a person, across every project you can see (or one project). Each item has kind, project, task, title, why it is waiting and since when (RFC 3339). Order is fixed: kind in the order review (tasks in review), failed_attempt (the latest attempt failed, no claim since, and no live lease), open_questions (the latest handoff has a non-empty Open questions section; detail holds it), lease_expired (an in-progress task whose lease ran out), blocked (tasks in state blocked; there is no separate blocked-on-a-decision state); within a kind, oldest first. A task can appear under several kinds."
     )]
     async fn attention(
         &self,
@@ -742,7 +741,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Structured events in a time window for one project, a list of projects or every project you can see: tasks created, claimed, released, completed or updated, handoffs (title line and Left to do), attempts and review verdicts, expired leases; plus which tasks are held now and by whom. Events are oldest first. This returns data only: summarise it and pick out themes yourself. With no since, the window starts after the last event your previous all-projects catch-up returned (24 hours back the first time). A call with no since and no after_event over all visible projects moves that mark: to the last event returned if the result is truncated (call again for the rest), otherwise to the newest event. A call that names projects, or gives since or after_event, leaves the mark alone; continue a truncated one by repeating it with after_event set to the last event's id. Event kinds also include doc_written, project_created and project_updated."
+        description = "Structured events in a time window for one project, a list of projects or every project you can see: tasks created, claimed, released, completed or updated, handoffs (title line and Left to do), attempts and review verdicts, expired leases; plus which tasks are held now and by whom. Events are oldest first. This returns data only: summarise it and pick out themes yourself. With neither since nor after_event, the window starts after your mark (24 hours back if you have none). A call with no since and no after_event over all visible projects moves that mark: to the last event returned if the result is truncated (call again for the rest), otherwise to the newest event. A call that names projects, or gives since or after_event, leaves the mark alone; continue a truncated one by repeating it with after_event set to the last event's id. The mark is shared by every session of your actor; another session's catch-up moves it. Event kinds also include doc_written, project_created and project_updated."
     )]
     async fn catch_up(
         &self,

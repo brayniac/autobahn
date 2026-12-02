@@ -18,8 +18,9 @@ respecting per-token project visibility.
 
 - `crates/autobahn-server/src/service/attention.rs`: `Service::attention` and
   `Service::catch_up`.
-- Migration `0007_catchup_marks.sql`: one row per actor holding the id of the last
-  event delivered to the actor's last all-projects catch-up with no start.
+- Migration `0007_catchup_marks.sql`: one row per actor holding the event id
+  where its last all-projects catch-up without `since` or `after_event`
+  stopped.
 - MCP tools `attention` and `catch_up` (`src/mcp.rs`); JSON API
   `GET /api/attention` and `GET /api/catchup` (`src/api.rs`).
 - Tests in `crates/autobahn-server/tests/attention.rs`; the behaviour is
@@ -46,6 +47,10 @@ respecting per-token project visibility.
 - `after_event` (an event id lower bound) continues a truncated call that does
   not move the mark (one with `since` or `projects`). Without it such a call
   could only resume by time, which has the same-millisecond problem.
+- `failed_attempt` also requires that no one holds a live lease. The client
+  releases the task before uploading the attempt and retries uploads, so an
+  attempt can be recorded after the redispatch's claim; without the lease
+  condition the running task was listed (found by the pre-PR review).
 - Lease expiry is detected both before the sweep (`lease_expires_at` in the
   past on an `in_progress` task) and after it (newest `lease_expired` event
   recorded `in_progress`, task now `ready`, no claim since). After the sweep
@@ -75,10 +80,12 @@ respecting per-token project visibility.
 
 ## Verification
 
-`cargo test -p autobahn-server --test attention` (19 tests). Mutations seen
+`cargo test -p autobahn-server --test attention` (20 tests). Mutations seen
 failing: removing the visibility filter from `Service::rows`
 (`attention_respects_project_visibility`) or from the holding query
 (`holding_lists_only_visible_leases`); dropping the "no claim since" clause
 from the swept-lease query; letting project-scoped calls move the mark;
 setting a truncated call's mark to the newest id; removing `doc_written` or
-`project_updated` from `CATCH_UP_KINDS`; ignoring `after_event`.
+`project_updated` from `CATCH_UP_KINDS`; ignoring `after_event`; dropping
+the open-task, swept `in_progress` or live-lease conditions from the
+attention queries.

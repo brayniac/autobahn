@@ -24,8 +24,9 @@ pub const DEFAULT_CATCH_UP_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
 
 const MAX_DETAIL_CHARS: usize = 2000;
 
-/// Event kinds `catch_up` reports. Progress notes and customer creation are
-/// left out: progress notes are frequent and say little about what changed.
+/// Event kinds `catch_up` reports. `progress`, `lease_renewed`,
+/// `customer_created` and `training_opt_in_changed` are left out: progress
+/// notes and renewals are frequent and say little about what changed.
 const CATCH_UP_KINDS: [&str; 12] = [
     "project_created",
     "project_updated",
@@ -144,8 +145,9 @@ pub struct CatchUp {
     /// used when the caller has never caught up) or "after_event" (only
     /// `after_event` was given).
     pub since_source: String,
-    /// Id of the last event the window can contain: the newest event when
-    /// the call read it.
+    /// The newest event id read in this call's transaction, or the last
+    /// returned event's id if `truncated`. A call that moves the mark sets
+    /// it to this value.
     pub through_event: i64,
     #[serde(serialize_with = "ts::ser")]
     #[schemars(with = "String")]
@@ -163,8 +165,8 @@ pub struct CatchUp {
 
 #[derive(Debug, Default, Clone)]
 pub struct CatchUpQuery {
-    /// Start of the window. None means since the caller's last catch-up
-    /// that also had no start time.
+    /// Start of the window. None, with `after_event` also None, starts at
+    /// the caller's mark.
     pub since: Option<i64>,
     /// Only events with an id above this, such as the last event of a
     /// truncated result. Neither reads nor moves the mark.
@@ -190,8 +192,9 @@ fn clip(s: &str) -> String {
 
 /// The text under the markdown heading named `name` (case-insensitive,
 /// optional trailing colon), up to the next heading of the same or a higher
-/// level. A bold label line (`**Name:**`) also counts as a heading. None if
-/// there is no such heading.
+/// level. A line that starts with a bold label (`**Name:**`) also counts as a
+/// heading, below every `#` level; text after the label on that line is the
+/// first line of the section. None if there is no such heading.
 pub(crate) fn section(body: &str, name: &str) -> Option<String> {
     let mut level = None;
     let mut out: Vec<&str> = Vec::new();
@@ -204,15 +207,18 @@ pub(crate) fn section(body: &str, name: &str) -> Option<String> {
         } else {
             ""
         };
-        // A line that is only a bold label, `**Open questions:**`, counts as
-        // a heading below every `#` level.
-        let t = trimmed.trim_end().trim_end_matches(':');
-        if !heading && t.starts_with("**") && t.len() > 4 {
-            let inner = t.trim_start_matches('*').trim_end_matches('*');
-            if !inner.contains("**") && t.ends_with("**") {
+        // A bold label, `**Open questions:**`, optionally followed by text.
+        let mut rest = "";
+        if !heading
+            && let Some(after) = trimmed.strip_prefix("**")
+            && let Some(close) = after.find("**")
+        {
+            let inner = after[..close].trim().trim_end_matches(':').trim();
+            if !inner.is_empty() && !inner.starts_with('*') {
                 heading = true;
                 hashes = 7;
-                text = inner.trim_end_matches(':');
+                text = inner;
+                rest = after[close + 2..].trim_start_matches(':').trim();
             }
         }
         if heading {
@@ -223,6 +229,9 @@ pub(crate) fn section(body: &str, name: &str) -> Option<String> {
                     let text = text.trim_end_matches(':').trim();
                     if text.eq_ignore_ascii_case(name) {
                         level = Some(hashes);
+                        if !rest.is_empty() {
+                            out.push(rest);
+                        }
                     }
                     continue;
                 }
@@ -237,9 +246,10 @@ pub(crate) fn section(body: &str, name: &str) -> Option<String> {
 
 /// Whether section text says there is nothing in it: every line is empty or
 /// starts with "none", "nothing", "n/a", "no questions" or "no open
-/// questions" followed by the end of the line or a non-alphanumeric
-/// character. Markers (`-*+•_()`) and a trailing '.' are ignored. A line such
-/// as "None of the options work; which?" counts as blank (false negative).
+/// questions", or is "no", followed by the end of the line or a
+/// non-alphanumeric character. List markers (`-*+•`, `1.`, `1)`), `_`,
+/// parentheses and a trailing '.' are ignored. A line such as "None of the
+/// options work; which?" counts as blank (false negative).
 pub(crate) fn is_blank_answer(text: &str) -> bool {
     const BLANK: [&str; 5] = [
         "none",
@@ -249,8 +259,14 @@ pub(crate) fn is_blank_answer(text: &str) -> bool {
         "no open questions",
     ];
     text.lines().all(|l| {
+        let l = l.trim();
+        // A numbered list marker: digits followed by '.' or ')'.
+        let digits = l.chars().take_while(char::is_ascii_digit).count();
+        let l = match l[digits..].chars().next() {
+            Some('.' | ')') if digits > 0 => &l[digits + 1..],
+            _ => l,
+        };
         let l = l
-            .trim()
             .trim_matches(|c: char| "-*+•_()".contains(c) || c.is_whitespace())
             .trim_end_matches('.')
             .trim()
@@ -357,7 +373,8 @@ impl Service {
                          ORDER BY a2.created_at DESC, a2.rowid DESC LIMIT 1) \
              AND NOT EXISTS (SELECT 1 FROM events c WHERE c.task_id = t.id AND c.kind = 'task_claimed' \
                  AND c.id > COALESCE((SELECT MAX(r.id) FROM events r WHERE r.task_id = t.id \
-                     AND r.kind = 'attempt_recorded' AND json_extract(r.data, '$.attempt_id') = a.id), 0))"
+                     AND r.kind = 'attempt_recorded' AND json_extract(r.data, '$.attempt_id') = a.id), 0)) \
+             AND NOT (t.lease_actor_id IS NOT NULL AND t.lease_expires_at > {now})"
         );
         for r in self.rows(actor, &projects, &sel, &cond).await? {
             let detail = r.extra.as_deref().filter(|e| !e.is_empty()).map(clip);
@@ -627,6 +644,8 @@ mod tests {
             "None at this time.",
             "- N/A",
             "None\n\nNothing",
+            "1. None",
+            "2) n/a",
         ] {
             assert!(is_blank_answer(t), "{t}");
         }
@@ -634,6 +653,8 @@ mod tests {
             "Nonetheless, which?",
             "Notable: should we?",
             "None\nShould we keep X?",
+            "1. Should we keep X?",
+            "2024 plan?",
         ] {
             assert!(!is_blank_answer(t), "{t}");
         }
@@ -647,6 +668,12 @@ mod tests {
         assert_eq!(section(b, "Open questions").as_deref(), Some("- keep X?"));
         let b = "**Open questions**:\nnone\n## Next\n";
         assert_eq!(section(b, "open questions").as_deref(), Some("none"));
+        let b = "**Open questions:** keep the old API?\n- and Y?\n**Next:** x\n";
+        assert_eq!(
+            section(b, "Open questions").as_deref(),
+            Some("keep the old API?\n- and Y?")
+        );
+        assert_eq!(section("***\n**\n", "Open questions"), None);
     }
 
     #[test]

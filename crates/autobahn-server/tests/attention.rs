@@ -161,7 +161,12 @@ async fn failed_attempt_waits_until_redispatched_or_closed() {
         .unwrap();
     assert!(of_kind(&attention(&w, &w.alice).await, "failed_attempt").is_empty());
 
+    // The client releases the task, then records the attempt.
     w.clock.advance(MINUTE);
+    w.svc
+        .release_task(&w.alice, &r, None, None, None, false)
+        .await
+        .unwrap();
     w.svc
         .record_attempt(
             &w.alice,
@@ -176,23 +181,22 @@ async fn failed_attempt_waits_until_redispatched_or_closed() {
     assert_eq!(got[0].since, START + MINUTE);
     assert_eq!(got[0].detail.as_deref(), Some("timed out after 30m"));
 
-    // Releasing and claiming again is a redispatch: the failure no longer
-    // waits on anyone. (Renewing a live lease is not.)
+    // Claiming again is a redispatch: the failure no longer waits on anyone.
     w.clock.advance(MINUTE);
-    w.svc
-        .release_task(&w.alice, &r, None, None, None, false)
-        .await
-        .unwrap();
-    assert_eq!(
-        of_kind(&attention(&w, &w.alice).await, "failed_attempt").len(),
-        1
-    );
     w.svc.claim_task(&w.alice, &r, None, None).await.unwrap();
     assert!(of_kind(&attention(&w, &w.alice).await, "failed_attempt").is_empty());
 
-    // The same holds for a failure on a task that was then closed.
+    // An attempt upload that lands after the redispatch claimed the task
+    // (the client retries uploads) is not listed while that lease is live.
     w.svc
         .record_attempt(&w.alice, &failed_attempt(&r, AttemptOutcome::Failed, None))
+        .await
+        .unwrap();
+    assert!(of_kind(&attention(&w, &w.alice).await, "failed_attempt").is_empty());
+
+    // Released with no claim since, it waits again; closing the task ends it.
+    w.svc
+        .release_task(&w.alice, &r, None, None, None, false)
         .await
         .unwrap();
     assert_eq!(
@@ -251,6 +255,18 @@ async fn open_questions_come_from_the_latest_handoff_only() {
         )
         .await
         .unwrap();
+    assert!(of_kind(&attention(&w, &w.alice).await, "open_questions").is_empty());
+
+    // A closed task's open questions wait on no one.
+    w.svc
+        .write_handoff(&w.alice, &r, &handoff("## Open questions\n- Ship it?"))
+        .await
+        .unwrap();
+    assert_eq!(
+        of_kind(&attention(&w, &w.alice).await, "open_questions").len(),
+        1
+    );
+    set_state(&w, &w.alice, &r, TaskState::Done).await;
     assert!(of_kind(&attention(&w, &w.alice).await, "open_questions").is_empty());
 }
 
@@ -624,7 +640,7 @@ async fn same_millisecond_events_beyond_the_limit_page_through_completely() {
 }
 
 #[tokio::test]
-async fn an_event_committed_after_the_snapshot_is_not_skipped() {
+async fn an_event_in_the_same_millisecond_as_the_previous_call_is_returned() {
     let w = world().await;
     task(&w, "one").await;
     let first = w.svc.catch_up(&w.alice, &all(None)).await.unwrap();
@@ -774,4 +790,20 @@ async fn holding_lists_only_visible_leases() {
     assert!(a.holding.is_empty(), "{:?}", a.holding);
     let c = w.svc.catch_up(&w.carol, &since(0)).await.unwrap();
     assert_eq!(c.holding.len(), 1);
+}
+
+#[tokio::test]
+async fn an_expired_lease_on_a_blocked_task_is_not_an_in_progress_expiry() {
+    let w = world().await;
+    let r = task(&w, "login").await;
+    set_state(&w, &w.alice, &r, TaskState::Blocked).await;
+    w.svc
+        .claim_task(&w.alice, &r, Some(10), None)
+        .await
+        .unwrap();
+    w.clock.advance(11 * MINUTE);
+    w.svc.sweep_expired_leases().await.unwrap();
+    set_state(&w, &w.alice, &r, TaskState::Ready).await;
+    let items = attention(&w, &w.alice).await;
+    assert!(of_kind(&items, "lease_expired").is_empty(), "{items:?}");
 }
