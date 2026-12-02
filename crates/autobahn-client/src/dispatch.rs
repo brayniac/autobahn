@@ -1,38 +1,40 @@
-//! Headless workers. `dispatch` claims a task as the worker's actor, puts a
-//! git worktree for it under the state directory, and starts the worker
-//! there. It returns at once; a background task waits for the worker,
-//! renews the lease while it runs, then commits and pushes what the worker
-//! left and releases the task with the worker's handoff.
+//! Headless workers. `dispatch` claims a task as the worker's actor and
+//! starts a detached supervisor process for the job (`run-job`, see
+//! [`crate::supervisor`]), which puts a git worktree for it under the state
+//! directory, starts the worker there, renews the lease while it runs, then
+//! commits and pushes what the worker left and releases the task with the
+//! worker's handoff. `dispatch` returns once the job is queued, its worker
+//! started, or its start failed.
 //!
 //! Each worker runs in its own process group, and cancel, timeout and exit
 //! all kill the whole group, so a wrapper script's children do not keep
 //! running (and keep using the subscription) after the job ends.
 //!
-//! Jobs live in this process. If the client exits normally, running workers
-//! are killed; if it is killed outright, they are orphaned. Either way the
-//! lease expires and the task returns to ready; the worktree and log stay
-//! on disk.
+//! Jobs live in their supervisor processes, not in this one, and their
+//! state is in `<state_dir>/supervisors/<id>/state.json`, so any client on
+//! the state directory can see, wait on and cancel them, and they survive
+//! the client that dispatched them. A supervisor that dies is found by the
+//! next client that looks; a recovery process kills what is left of the job
+//! and releases the task with a handoff naming the kept worktree.
 
-use std::collections::BTreeMap;
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use autobahn_types::{
-    AgentInfo, Attempt, AttemptOutcome, CodeRef, Handoff, NewAttempt, NewHandoff, TextSource,
-    redact_repo_url,
+    AgentInfo, Attempt, CodeRef, Handoff, NewAttempt, NewHandoff, TextSource, redact_repo_url,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
-use tokio::sync::{Mutex, watch};
 
 use crate::config::{Billing, Config, WorkerConfig};
 use crate::git::{PushTarget, Repo, normalize_url};
-use crate::shared_state::{self, Isolation, Snapshot};
+use crate::jobfiles::{self, CANCEL_FILE, LOCK_FILE, Layout, Owner, Phase, Spec, State};
+use crate::procs;
+use crate::shared_state::{self, Isolation};
+use crate::supervisor::{self, Hooks, Payload};
 use crate::tracker::Tracker;
 
 /// Environment variables every worker gets, if set in the client process.
@@ -68,7 +70,7 @@ const DEFAULT_UPLOAD_RETRY_DELAYS: [Duration; 3] = [
 
 /// Lease taken for a worker; renewed while it runs.
 const LEASE_MINUTES: i64 = 60;
-const RENEW_EVERY: Duration = Duration::from_secs(10 * 60);
+pub(crate) const RENEW_EVERY: Duration = Duration::from_secs(10 * 60);
 /// How much of the worker's log is used as the handoff when it wrote none.
 const LOG_TAIL_BYTES: usize = 8 * 1024;
 /// The server's limit on a handoff body.
@@ -81,7 +83,7 @@ const MAX_BODY: usize = 62 * 1024;
 const STREAM_RESULT_TAIL_BYTES: u64 = 1024 * 1024;
 /// A handoff file up to this size is used and cut to MAX_BODY; a longer one
 /// is not used and the fallback body is written instead.
-const HANDOFF_FILE_BYTES: u64 = 4 * MAX_HANDOFF_BODY as u64;
+pub(crate) const HANDOFF_FILE_BYTES: u64 = 4 * MAX_HANDOFF_BODY as u64;
 /// Largest prompt passed as a command-line argument. Linux limits a single
 /// argument to 128 KiB; a longer prompt needs a stdin-mode command.
 const MAX_ARG_PROMPT: usize = 96 * 1024;
@@ -112,6 +114,10 @@ const MAX_ATTEMPT_DIFF: usize = 2 * 1024 * 1024;
 const MAX_ATTEMPT_TRAJECTORY: usize = 16 * 1024 * 1024;
 /// Largest attempt request body, under the server's 48 MiB limit.
 const MAX_ATTEMPT_BODY: usize = 44 * 1024 * 1024;
+/// How long `dispatch` waits for the supervisor to report the job queued,
+/// its worker started, or its start failed: the 300 s git timeout of `git
+/// worktree add` plus a margin.
+const DISPATCH_WAIT: Duration = Duration::from_secs(360);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -165,6 +171,54 @@ pub struct Job {
     /// 42 s of waits plus four requests of up to 120 s each), so a job that
     /// is no longer running has its attempt id, or a warning saying why not.
     pub attempt: Option<String>,
+    /// Where the job is: `dispatching`, `queued`, `starting`, `running`,
+    /// `finishing`, `stopping`, `uploading`, `recovering` or `done`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    /// Why the job ended, once `done`: `succeeded`, `failed`, `timed_out`,
+    /// `canceled`, `start_failed`, `terminated` or `supervisor_lost`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<String>,
+    /// For a queued job, its place in its worker's queue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue: Option<QueueView>,
+}
+
+/// A queued job's place in its worker's queue.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct QueueView {
+    /// 1 for the next job to start.
+    pub position: u32,
+    /// The queued jobs of the same worker ahead of this one.
+    pub ahead: Vec<String>,
+    /// The worker's `max_jobs`.
+    pub slots: u32,
+    /// The jobs of the same worker holding a slot.
+    pub running: Vec<String>,
+}
+
+/// `Ok(job)` for a job that ended, or its error for a failed start.
+fn done_result(st: &State) -> Result<Job> {
+    if st.end == Some(jobfiles::End::StartFailed) {
+        bail!(
+            "{}",
+            st.job
+                .error
+                .clone()
+                .unwrap_or_else(|| "the job's start failed".into())
+        );
+    }
+    Ok(st.job_view())
+}
+
+/// Create `<path>.paused` and wait until `<path>` exists (a test hook).
+pub(crate) async fn pause_at(path: &Path) {
+    let mut paused = path.as_os_str().to_os_string();
+    paused.push(".paused");
+    let _ = std::fs::write(&paused, b"");
+    while !path.exists() {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 /// What `list_workers` shows: the config entry and whether policy lets it
@@ -181,19 +235,39 @@ pub struct WorkerInfo {
     pub notes: Option<String>,
 }
 
-struct Entry {
-    job: Job,
-    done: watch::Receiver<bool>,
-    cancel: Option<tokio::sync::oneshot::Sender<()>>,
-    /// The prompt as sent, kept here rather than read back from the job
-    /// directory, which the worker can write to.
-    prompt: String,
-    /// Who wrote the text in the prompt.
-    prompt_sources: Vec<TextSource>,
-}
-
 /// Set in a dispatched worker's environment to the job id.
 pub const WORKER_ENV: &str = "AUTOBAHN_WORKER";
+
+/// Test hooks that stay in the `dispatch` process (subsection 8). Honoured
+/// only in debug builds.
+#[derive(Debug, Clone, Default)]
+pub struct DispatchHooks {
+    /// After the lease check and before the control directory is created,
+    /// create `<path>.paused` and wait until `<path>` exists.
+    pub pause_before_claim: Option<PathBuf>,
+    /// Return an error after the control directory is created, without
+    /// releasing or cleaning up.
+    pub stop_before_claim: bool,
+    /// Return an error after the claim, without releasing or cleaning up.
+    pub stop_after_claim: bool,
+    /// The wait's first poll happens only once this path exists.
+    pub dispatch_first_poll_after: Option<PathBuf>,
+    /// Overrides the 360 s wait.
+    pub dispatch_wait_ms: Option<u64>,
+}
+
+/// How a [`Dispatcher`] is built beyond its config.
+#[derive(Debug, Clone, Default)]
+pub struct Options {
+    /// Waits between retries of an attempt upload. Default 2 s, 10 s, 30 s.
+    pub retry_delays: Option<Vec<Duration>>,
+    /// The binary supervisors are started from. Default: this binary.
+    pub supervisor_program: Option<PathBuf>,
+    /// Hooks passed to supervisor and recovery processes.
+    pub hooks: Hooks,
+    /// Hooks for `dispatch` itself.
+    pub dispatch_hooks: DispatchHooks,
+}
 
 pub struct Dispatcher {
     config: Config,
@@ -205,13 +279,31 @@ pub struct Dispatcher {
     machine: Option<String>,
     /// Waits between retries of an attempt upload.
     retry_delays: Vec<Duration>,
-    jobs: Mutex<BTreeMap<String, Entry>>,
+    supervisor_program: PathBuf,
+    hooks: Hooks,
+    dispatch_hooks: DispatchHooks,
 }
 
 #[derive(Deserialize)]
 struct Claim {
     task: Value,
     latest_handoff: Option<Handoff>,
+}
+
+/// What `dispatch` decides before the supervisor runs (its steps 6 and 7).
+struct Prepared {
+    base_rev: String,
+    base_desc: String,
+    branch: String,
+    remote: String,
+    remote_branch: String,
+    warnings: Vec<String>,
+    prompt: String,
+    program: String,
+    args: Vec<String>,
+    stdin_prompt: bool,
+    isolation_env: Vec<(String, String)>,
+    base_code: Option<CodeRef>,
 }
 
 impl Dispatcher {
@@ -222,13 +314,13 @@ impl Dispatcher {
         parent_env: Vec<(String, String)>,
         machine: Option<String>,
     ) -> Arc<Self> {
-        Self::with_retry_delays(
+        Self::with_options(
             config,
             server,
             state_dir,
             parent_env,
             machine,
-            DEFAULT_UPLOAD_RETRY_DELAYS.to_vec(),
+            Options::default(),
         )
     }
 
@@ -241,6 +333,27 @@ impl Dispatcher {
         machine: Option<String>,
         retry_delays: Vec<Duration>,
     ) -> Arc<Self> {
+        Self::with_options(
+            config,
+            server,
+            state_dir,
+            parent_env,
+            machine,
+            Options {
+                retry_delays: Some(retry_delays),
+                ..Options::default()
+            },
+        )
+    }
+
+    pub fn with_options(
+        config: Config,
+        server: String,
+        state_dir: PathBuf,
+        parent_env: Vec<(String, String)>,
+        machine: Option<String>,
+        opts: Options,
+    ) -> Arc<Self> {
         Arc::new(Self {
             config,
             // Compared with the server a pending file names, so one spelling.
@@ -248,9 +361,28 @@ impl Dispatcher {
             state_dir,
             parent_env,
             machine,
-            retry_delays,
-            jobs: Mutex::new(BTreeMap::new()),
+            retry_delays: opts
+                .retry_delays
+                .unwrap_or_else(|| DEFAULT_UPLOAD_RETRY_DELAYS.to_vec()),
+            supervisor_program: opts
+                .supervisor_program
+                .unwrap_or_else(supervisor::own_program),
+            hooks: opts.hooks,
+            dispatch_hooks: opts.dispatch_hooks,
         })
+    }
+
+    fn layout(&self) -> Layout {
+        Layout::new(&self.state_dir)
+    }
+
+    /// Whether this process may act as a finder: never in a dispatched
+    /// worker's own client.
+    fn may_find(&self) -> bool {
+        !self
+            .parent_env
+            .iter()
+            .any(|(k, v)| k == WORKER_ENV && !v.is_empty())
     }
 
     /// The user's free-text guidance on choosing a worker, if configured.
@@ -296,37 +428,75 @@ impl Dispatcher {
             .collect()
     }
 
-    /// Claim `task` as `worker` and start it in a new worktree of the
-    /// repository at `repo_dir`. Returns the job as started.
+    /// Jobs on `task` that are not `done`, as (id, phase).
+    fn unfinished_on_task(&self, task: &str) -> Vec<(String, Phase)> {
+        let layout = self.layout();
+        layout
+            .job_ids()
+            .into_iter()
+            .filter_map(|id| {
+                let s = jobfiles::read_state(&layout.ctl(&id)).ok()?;
+                (s.job.task.eq_ignore_ascii_case(task) && s.phase != Phase::Done)
+                    .then_some((id, s.phase))
+            })
+            .collect()
+    }
+
+    /// Claim `task` as `worker` and start its supervisor, which makes a
+    /// worktree of the repository at `repo_dir` and runs the worker there.
+    /// Returns once the job is queued, its worker started, or its start
+    /// failed.
     pub async fn dispatch(
         self: &Arc<Self>,
         task: &str,
         worker: &str,
         repo_dir: &Path,
     ) -> Result<Job> {
+        // 1.
         let w = self.config.check_dispatch(worker)?.clone();
         let token = w.resolve_token(worker, &self.parent_env)?;
         let tracker = Arc::new(Tracker::new(&self.server, &token));
         let repo = Repo::open(repo_dir).await?;
-        let agent = AgentInfo {
-            agent: w.agent.clone(),
-            model: w.model.clone(),
-            session_id: None,
-            machine: self.machine.clone(),
+        let who: Value = tracker.call("whoami", json!({})).await?;
+        let worker_actor = who["actor"]["display"]
+            .as_str()
+            .context("whoami returned no actor display name")?
+            .to_string();
+        let layout = self.layout();
+        std::fs::create_dir_all(layout.locks())
+            .with_context(|| format!("creating {}", layout.locks().display()))?;
+        std::fs::create_dir_all(layout.supervisors())?;
+        // 2.
+        let Some(task_lock) = procs::try_lock(&layout.task_lock(task))? else {
+            match self.unfinished_on_task(task).first() {
+                Some((id, phase)) => {
+                    bail!("{task} already has a job on this machine (job {id}, phase {phase})")
+                }
+                None => bail!("{task} already has a dispatch in progress on this machine"),
+            }
         };
-
-        // One job per task. The server lets an actor renew its own lease,
-        // so two dispatches of a task to workers sharing an actor would
-        // both "claim" it; refuse here instead.
-        if self
-            .jobs
-            .lock()
-            .await
-            .values()
-            .any(|e| e.job.task.eq_ignore_ascii_case(task) && e.job.state == JobState::Running)
-        {
-            bail!("{task} already has a running job in this session");
+        // 3.
+        for (id, phase) in self.unfinished_on_task(task) {
+            let ctl = layout.ctl(&id);
+            match procs::try_lock_existing(&ctl.join(LOCK_FILE))? {
+                Some(lock) => {
+                    let st = jobfiles::read_state(&ctl)?;
+                    if st.phase == Phase::Done {
+                        continue;
+                    }
+                    if matches!(st.phase, Phase::Unknown(_)) || st.schema > jobfiles::SCHEMA {
+                        bail!("{task} already has a job on this machine (job {id}, phase {phase})");
+                    }
+                    self.find(&id, lock, Some(task_lock.try_clone()?), st)
+                        .await?;
+                    bail!("job {id} on {task} is being recovered; dispatch again when it is done");
+                }
+                None => {
+                    bail!("{task} already has a job on this machine (job {id}, phase {phase})")
+                }
+            }
         }
+        // 4.
         let current: Value = tracker.call("get_task", json!({ "task": task })).await?;
         if let Some(holder) = current["task"]["lease_holder"].as_str() {
             bail!("{task} is leased by {holder}; it can be dispatched once released");
@@ -335,62 +505,17 @@ impl Dispatcher {
             .as_str()
             .unwrap_or("ready")
             .to_string();
-
+        if cfg!(debug_assertions)
+            && let Some(p) = &self.dispatch_hooks.pause_before_claim
+        {
+            pause_at(p).await;
+        }
+        // 5.
         let id = new_job_id();
-        let job_dir = self.state_dir.join("jobs").join(&id);
-        std::fs::create_dir_all(&job_dir)
-            .with_context(|| format!("creating {}", job_dir.display()))?;
-        let claim: Claim = tracker
-            .call(
-                "claim_task",
-                json!({ "task": task, "lease_minutes": LEASE_MINUTES, "agent": agent }),
-            )
-            .await?;
+        let job_dir = layout.job_dir(&id);
         let worktree = job_dir.join("worktree");
         let handoff_path = worktree.join(HANDOFF_FILE);
         let log = job_dir.join("worker.log");
-
-        let started = self
-            .prepare_and_spawn(
-                &repo,
-                &w,
-                worker,
-                task,
-                &claim,
-                &id,
-                &worktree,
-                &handoff_path,
-                &log,
-            )
-            .await;
-        let Spawned {
-            child,
-            branch,
-            base,
-            base_commit,
-            warnings,
-            prompt,
-            shared_before,
-            push_target,
-        } = match started {
-            Ok(x) => x,
-            Err(e) => {
-                // Give the task back, in the state it was in, so it does not
-                // sit leased by a worker that never started.
-                let state = match prior_state.as_str() {
-                    "backlog" | "ready" | "review" | "blocked" => prior_state.as_str(),
-                    _ => "ready",
-                };
-                let _: Result<Value> = tracker
-                    .call(
-                        "release_task",
-                        json!({ "task": task, "state": state, "note": format!("dispatch failed: {e:#}") }),
-                    )
-                    .await;
-                return Err(e);
-            }
-        };
-
         let job = Job {
             id: id.clone(),
             task: task.to_string(),
@@ -399,10 +524,10 @@ impl Dispatcher {
             model: w.model.clone(),
             billing: w.billing,
             state: JobState::Running,
-            branch,
-            base,
-            base_commit,
-            warnings,
+            branch: String::new(),
+            base: String::new(),
+            base_commit: String::new(),
+            warnings: Vec::new(),
             worktree: worktree.clone(),
             cleaned_up: false,
             repo: repo.root.clone(),
@@ -412,8 +537,78 @@ impl Dispatcher {
             code: None,
             handoff: None,
             attempt: None,
+            phase: None,
+            end: None,
+            queue: None,
         };
-        // The prompt carries the task body and the latest handoff.
+        let mut st = State::new(job, prior_state.clone(), worker_actor.clone());
+        let ctl_lock = self.create_ctl(&id, &mut st)?;
+        let ctl = layout.ctl(&id);
+        let abandon = |id: &str| {
+            let _ = std::fs::remove_dir_all(layout.job_dir(id));
+            layout.remove_ctl(id);
+        };
+        if let Err(e) = std::fs::create_dir_all(&job_dir) {
+            abandon(&id);
+            return Err(e).with_context(|| format!("creating {}", job_dir.display()));
+        }
+        if cfg!(debug_assertions) && self.dispatch_hooks.stop_before_claim {
+            bail!("dispatch stopped before its claim (test hook)");
+        }
+        // 6.
+        let agent = AgentInfo {
+            agent: w.agent.clone(),
+            model: w.model.clone(),
+            session_id: Some(id.clone()),
+            machine: self.machine.clone(),
+        };
+        let claim: Claim = match tracker
+            .call(
+                "claim_task",
+                json!({ "task": task, "lease_minutes": LEASE_MINUTES, "agent": agent }),
+            )
+            .await
+        {
+            Ok(c) => c,
+            Err(e) => {
+                abandon(&id);
+                return Err(e);
+            }
+        };
+        if cfg!(debug_assertions) && self.dispatch_hooks.stop_after_claim {
+            bail!("dispatch stopped after its claim (test hook)");
+        }
+        let release_prior = |e: &anyhow::Error| {
+            let state = match prior_state.as_str() {
+                "backlog" | "ready" | "review" | "blocked" => prior_state.clone(),
+                _ => "ready".to_string(),
+            };
+            let note = format!("dispatch failed: {e:#}");
+            let tracker = tracker.clone();
+            let task = task.to_string();
+            async move {
+                // Give the task back, in the state it was in, so it does
+                // not sit leased by a worker that never started.
+                let _: Result<Value> = tracker
+                    .call(
+                        "release_task",
+                        json!({ "task": task, "state": state, "note": note }),
+                    )
+                    .await;
+            }
+        };
+        // 7.
+        let prepared = match self
+            .prepare(&repo, &w, worker, task, &claim, &id, &worktree)
+            .await
+        {
+            Ok(p) => p,
+            Err(e) => {
+                release_prior(&e).await;
+                abandon(&id);
+                return Err(e);
+            }
+        };
         let mut prompt_sources = Vec::new();
         if let Some(author) = claim.task["created_by"].as_str() {
             prompt_sources.push(TextSource {
@@ -427,40 +622,386 @@ impl Dispatcher {
                 model: h.agent.as_ref().and_then(|a| a.model.clone()),
             });
         }
-        let (done_tx, done_rx) = watch::channel(false);
-        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
-        self.jobs.lock().await.insert(
-            id.clone(),
-            Entry {
-                job: job.clone(),
-                done: done_rx,
-                cancel: Some(cancel_tx),
-                prompt,
-                prompt_sources,
-            },
-        );
         let timeout = Duration::from_secs(60 * w.timeout_minutes.unwrap_or(60).clamp(1, 24 * 60));
-        let me = Arc::clone(self);
-        tokio::spawn(async move {
-            me.supervise(
-                id,
-                child,
-                tracker,
-                agent,
-                timeout,
-                cancel_rx,
-                handoff_path,
-                shared_before,
-                push_target,
-            )
-            .await;
-            let _ = done_tx.send(true);
-        });
-        Ok(job)
+        let mut cfg = w.clone();
+        cfg.token = None;
+        let spec = Spec {
+            spec_version: jobfiles::SPEC_VERSION,
+            id: id.clone(),
+            task: task.to_string(),
+            worker: worker.to_string(),
+            worker_actor: worker_actor.clone(),
+            worker_config: cfg,
+            timeout_ms: timeout.as_millis() as u64,
+            server: self.server.clone(),
+            machine: self.machine.clone(),
+            prompt: prepared.prompt.clone(),
+            prompt_sources,
+            prompt_template: PROMPT_TEMPLATE_NAME.to_string(),
+            prompt_template_version: prompt_template_version(),
+            program: prepared.program.clone(),
+            args: prepared.args.clone(),
+            stdin_prompt: prepared.stdin_prompt,
+            repo_root: repo.root.clone(),
+            job_dir: job_dir.clone(),
+            worktree: worktree.clone(),
+            base_rev: prepared.base_rev.clone(),
+            base: prepared.base_desc.clone(),
+            branch: prepared.branch.clone(),
+            remote: prepared.remote.clone(),
+            remote_branch: prepared.remote_branch.clone(),
+            base_code: prepared.base_code.clone(),
+            warnings: prepared.warnings.clone(),
+            prior_state: prior_state.clone(),
+            retry_delays_ms: self
+                .retry_delays
+                .iter()
+                .map(|d| d.as_millis() as u64)
+                .collect(),
+        };
+        st.job.branch = prepared.branch.clone();
+        st.job.base = prepared.base_desc.clone();
+        st.job.warnings = prepared.warnings.clone();
+        let written = jobfiles::write_state(&ctl, &mut st, false)
+            .and_then(|()| jobfiles::write_spec(&ctl, &spec));
+        if let Err(e) = written {
+            release_prior(&e).await;
+            abandon(&id);
+            return Err(e);
+        }
+        // 8.
+        let mut worker_env = self.worker_env(&w);
+        worker_env.extend(prepared.isolation_env.iter().cloned());
+        worker_env.push((
+            "AUTOBAHN_HANDOFF_PATH".into(),
+            handoff_path.display().to_string(),
+        ));
+        worker_env.push(("AUTOBAHN_JOB_DIR".into(), job_dir.display().to_string()));
+        // Set after the allowlist so it cannot be dropped. The client the
+        // worker starts reads it and refuses pickup, checkpoint and
+        // dispatch (see mcp.rs).
+        worker_env.push((WORKER_ENV.into(), id.clone()));
+        let payload = Payload {
+            token: Some(token),
+            worker_env,
+            supervisor_fd: Some(3),
+            task_fd: Some(4),
+            hooks: self.hooks.clone(),
+        };
+        let status = supervisor::start_detached(
+            &self.supervisor_program,
+            &layout,
+            &id,
+            false,
+            &payload,
+            &[(ctl_lock.as_raw_fd(), 3), (task_lock.as_raw_fd(), 4)],
+        )
+        .await;
+        drop(ctl_lock);
+        drop(task_lock);
+        self.wait_dispatch(&id, status, &tracker, task, &prior_state)
+            .await
     }
 
+    /// Create the control directory for `id` under its temporary name, lock
+    /// it, write the first `state.json`, and rename it into place.
+    fn create_ctl(&self, id: &str, st: &mut State) -> Result<std::fs::File> {
+        let layout = self.layout();
+        let tmp = layout.ctl_tmp(id);
+        std::fs::create_dir_all(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
+        let lock = procs::try_lock(&tmp.join(LOCK_FILE))?
+            .context("the new control directory's lock is held")?;
+        let pid = std::process::id() as i32;
+        st.owner = Some(Owner {
+            kind: "dispatch".into(),
+            pid,
+            start: match procs::start_time(pid) {
+                procs::ProcRead::Found(s) => Some(s),
+                _ => None,
+            },
+        });
+        jobfiles::write_state(&tmp, st, false)?;
+        std::fs::rename(&tmp, layout.ctl(id))?;
+        Ok(lock)
+    }
+
+    /// The wait after the supervisor is started (subsection 1, "The wait").
+    async fn wait_dispatch(
+        &self,
+        id: &str,
+        status: Result<std::process::ExitStatus>,
+        tracker: &Tracker,
+        task: &str,
+        prior_state: &str,
+    ) -> Result<Job> {
+        let layout = self.layout();
+        let ctl = layout.ctl(id);
+        if cfg!(debug_assertions)
+            && let Some(p) = &self.dispatch_hooks.dispatch_first_poll_after
+        {
+            while !p.exists() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        let limit = match self.dispatch_hooks.dispatch_wait_ms {
+            Some(ms) if cfg!(debug_assertions) => Duration::from_millis(ms),
+            _ => DISPATCH_WAIT,
+        };
+        let started = tokio::time::Instant::now();
+        let finder_error = |phase: &Phase| {
+            anyhow!(
+                "job {id}: the supervisor exited in phase {phase} before the worker was known to \
+                 have started; recovery has started. Use wait_job or job_status with job id {id} \
+                 for the result."
+            )
+        };
+        loop {
+            let lock = procs::try_lock_existing(&ctl.join(LOCK_FILE))?;
+            let st = jobfiles::read_state(&ctl)?;
+            match lock {
+                Some(lock) => match st.phase {
+                    Phase::Done => {
+                        drop(lock);
+                        return done_result(&st);
+                    }
+                    Phase::Dispatching => {
+                        let status = match &status {
+                            Ok(s) => format!("the intermediate exited with {s}"),
+                            Err(e) => format!("starting it failed: {e:#}"),
+                        };
+                        let state = match prior_state {
+                            "backlog" | "ready" | "review" | "blocked" => prior_state,
+                            _ => "ready",
+                        };
+                        let _: Result<Value> = tracker
+                            .call(
+                                "release_task",
+                                json!({ "task": task, "state": state, "note": format!("dispatch failed: the supervisor did not start ({status})") }),
+                            )
+                            .await;
+                        let _ = std::fs::remove_dir_all(layout.job_dir(id));
+                        layout.remove_ctl(id);
+                        drop(lock);
+                        bail!("the job supervisor did not start ({status})");
+                    }
+                    ref phase => {
+                        let phase = phase.clone();
+                        self.find(id, lock, None, st).await?;
+                        return Err(finder_error(&phase));
+                    }
+                },
+                None => {
+                    let exec_ok = st.worker.as_ref().is_some_and(|w| w.exec_ok);
+                    match &st.phase {
+                        Phase::Done => return done_result(&st),
+                        Phase::Dispatching | Phase::Starting => {}
+                        Phase::Running if !exec_ok => {}
+                        Phase::Stopping if !exec_ok => {}
+                        Phase::Recovering => {
+                            return Err(finder_error(
+                                st.recovering_from.as_ref().unwrap_or(&st.phase),
+                            ));
+                        }
+                        _ => return Ok(self.view(&st)),
+                    }
+                }
+            }
+            if started.elapsed() >= limit {
+                let _ = std::fs::write(ctl.join(CANCEL_FILE), b"");
+                bail!(
+                    "job {id}: the supervisor did not report the worker started within {limit:?}; \
+                     a cancel was requested. See {} and use wait_job with job id {id}.",
+                    ctl.join(jobfiles::SUPERVISOR_LOG).display()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Act as a finder for a job whose owner is dead.
+    async fn find(
+        &self,
+        id: &str,
+        lock: std::fs::File,
+        task_lock: Option<std::fs::File>,
+        st: State,
+    ) -> Result<State> {
+        let token = self
+            .config
+            .workers
+            .get(&st.job.worker)
+            .and_then(|w| w.resolve_token(&st.job.worker, &self.parent_env).ok());
+        supervisor::start_recovery(
+            &self.supervisor_program,
+            &self.layout(),
+            id,
+            lock,
+            task_lock,
+            st,
+            token,
+            &self.hooks,
+        )
+        .await
+    }
+
+    /// Read job `id`'s state, starting its recovery if its owner is dead
+    /// and `find` is set.
+    async fn observe(&self, id: &str, find: bool) -> Result<State> {
+        if id.is_empty() || id.starts_with('.') || id.contains('/') {
+            bail!("no job {id:?} on this machine");
+        }
+        let ctl = self.layout().ctl(id);
+        if !ctl.join(jobfiles::STATE_FILE).exists() {
+            bail!("no job {id:?} on this machine");
+        }
+        match procs::try_lock_existing(&ctl.join(LOCK_FILE))? {
+            Some(lock) => {
+                let st = jobfiles::read_state(&ctl)?;
+                if st.phase == Phase::Done
+                    || !find
+                    || matches!(st.phase, Phase::Unknown(_))
+                    || st.schema > jobfiles::SCHEMA
+                {
+                    return Ok(st);
+                }
+                self.find(id, lock, None, st).await
+            }
+            None => jobfiles::read_state(&ctl),
+        }
+    }
+
+    /// A job as `job_status` shows it, with the queue for a queued job.
+    fn view(&self, st: &State) -> Job {
+        let mut j = st.job_view();
+        if st.phase == Phase::Queued {
+            j.queue = Some(self.queue_view(st));
+        }
+        j
+    }
+
+    fn queue_view(&self, st: &State) -> QueueView {
+        let layout = self.layout();
+        let mut queued: Vec<(u64, String)> = Vec::new();
+        let mut running = Vec::new();
+        for id in layout.job_ids() {
+            let ctl = layout.ctl(&id);
+            let Ok(s) = jobfiles::read_state(&ctl) else {
+                continue;
+            };
+            if s.job.worker != st.job.worker {
+                continue;
+            }
+            if s.phase == Phase::Queued
+                && matches!(procs::try_lock_existing(&ctl.join(LOCK_FILE)), Ok(None))
+            {
+                queued.push((s.queue_ticket.unwrap_or(u64::MAX), id.clone()));
+            }
+            if s.slot.is_some() && s.phase != Phase::Done {
+                running.push(id);
+            }
+        }
+        queued.sort();
+        let pos = queued
+            .iter()
+            .position(|(_, i)| *i == st.job.id)
+            .unwrap_or(queued.len());
+        let slots = jobfiles::read_spec(&layout.ctl(&st.job.id))
+            .ok()
+            .and_then(|s| s.worker_config.max_jobs)
+            .unwrap_or(0);
+        QueueView {
+            position: pos as u32 + 1,
+            ahead: queued[..pos].iter().map(|(_, i)| i.clone()).collect(),
+            slots,
+            running,
+        }
+    }
+
+    pub async fn job(&self, id: &str) -> Result<Job> {
+        self.job_with(id, self.may_find()).await
+    }
+
+    /// `job`, with whether this caller may start a recovery.
+    pub async fn job_with(&self, id: &str, find: bool) -> Result<Job> {
+        let st = self.observe(id, find && self.may_find()).await?;
+        Ok(self.view(&st))
+    }
+
+    pub async fn jobs(&self) -> Vec<Job> {
+        self.jobs_with(self.may_find()).await
+    }
+
+    /// Every job in this state directory that is not `done`, plus jobs that
+    /// reached `done` in the last 24 hours, newest first.
+    pub async fn jobs_with(&self, find: bool) -> Vec<Job> {
+        let now = jobfiles::now_ms();
+        let mut out: Vec<(u64, State)> = Vec::new();
+        for id in self.layout().job_ids() {
+            let Ok(st) = self.observe(&id, find && self.may_find()).await else {
+                continue;
+            };
+            if st.phase == Phase::Done && now.saturating_sub(st.updated_at_ms) > 24 * 3600 * 1000 {
+                continue;
+            }
+            let t = id
+                .split('-')
+                .next()
+                .and_then(|h| u64::from_str_radix(h, 16).ok())
+                .unwrap_or(0);
+            out.push((t, st));
+        }
+        out.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.job.id.cmp(&a.1.job.id)));
+        out.iter().map(|(_, s)| self.view(s)).collect()
+    }
+
+    /// Wait up to `timeout` for a job to finish, then return its state.
+    pub async fn wait(&self, id: &str, timeout: Duration) -> Result<Job> {
+        self.wait_with(id, timeout, self.may_find()).await
+    }
+
+    pub async fn wait_with(&self, id: &str, timeout: Duration, find: bool) -> Result<Job> {
+        let started = tokio::time::Instant::now();
+        loop {
+            let st = self.observe(id, find && self.may_find()).await?;
+            if st.phase == Phase::Done || started.elapsed() >= timeout {
+                return Ok(self.view(&st));
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
+    /// Ask a job to stop, then wait up to 60 s for it to end.
+    pub async fn cancel(&self, id: &str) -> Result<Job> {
+        let st = self.observe(id, false).await?;
+        if st.schema > jobfiles::SCHEMA {
+            bail!(
+                "job {id} was written by a newer client (schema {}); cancel it from that client",
+                st.schema
+            );
+        }
+        let ctl = self.layout().ctl(id);
+        std::fs::write(ctl.join(CANCEL_FILE), b"")
+            .with_context(|| format!("creating {}", ctl.join(CANCEL_FILE).display()))?;
+        self.wait(id, Duration::from_secs(60)).await
+    }
+
+    /// Start recovery for every job in this state directory whose owner is
+    /// dead. Run at client start, next to `resume_pending_attempts`; never
+    /// in a dispatched worker's own client.
+    pub async fn recover_dead_jobs(&self) {
+        if !self.may_find() {
+            return;
+        }
+        for id in self.layout().job_ids() {
+            let _ = self.observe(&id, true).await;
+        }
+    }
+
+    /// The checks and choices `dispatch` makes before the worktree exists:
+    /// the base, the branches, the prompt, the handoff-path check, hook
+    /// isolation, and the command.
     #[allow(clippy::too_many_arguments)]
-    async fn prepare_and_spawn(
+    async fn prepare(
         &self,
         repo: &Repo,
         w: &WorkerConfig,
@@ -469,9 +1010,7 @@ impl Dispatcher {
         claim: &Claim,
         id: &str,
         worktree: &Path,
-        handoff_path: &Path,
-        log: &Path,
-    ) -> Result<Spawned> {
+    ) -> Result<Prepared> {
         // Start from the latest handoff's commit when it is in this
         // repository, else from HEAD.
         let code = claim.latest_handoff.as_ref().and_then(|h| h.code.clone());
@@ -555,8 +1094,8 @@ impl Dispatcher {
             );
         }
         let wt = worktree.to_str().context("worktree path is not UTF-8")?;
+        let _ = wt;
         // The checks that refuse a dispatch run before the worktree exists.
-        // Later failures are cleaned up below.
         let prompt = render_prompt(task, &claim.task, claim.latest_handoff.as_ref());
         let job_dir = worktree.parent().context("worktree has no parent")?;
         let trajectory_dir = job_dir.join(TRAJECTORY_DIR);
@@ -590,424 +1129,21 @@ impl Dispatcher {
                 prompt.len()
             );
         }
-
-        repo.git(&["worktree", "add", "--quiet", "-b", &branch, wt, &base])
-            .await?;
-        let spawned: Result<Spawned> = async {
-            shared_state::register_job_branch(
-                repo,
-                &branch,
-                &remote,
-                &format!("refs/heads/{remote_branch}"),
-            )
-            .await?;
-            repo.git(&["config", &format!("branch.{branch}.remote"), &remote])
-                .await?;
-            repo.git(&[
-                "config",
-                &format!("branch.{branch}.merge"),
-                &format!("refs/heads/{remote_branch}"),
-            ])
-            .await?;
-
-            // Fixed here, with git's normal precedence, before the worker can
-            // change any config: finish pushes to this target.
-            let push_target = repo.push_target(&branch).await?;
-            let base_commit = Repo::open(worktree).await?.head().await?;
-            let shared_before = Snapshot::take(repo).await?;
-            let log_file = std::fs::File::create(log)?;
-            let stdout = if w.trajectory_stdout {
-                std::fs::File::create(trajectory_dir.join(TRAJECTORY_STDOUT_FILE))?
-            } else {
-                log_file.try_clone()?
-            };
-            let mut cmd = Command::new(&program);
-            cmd.args(&args)
-                .current_dir(worktree)
-                .env_clear()
-                .envs(self.worker_env(w))
-                .envs(isolation.env())
-                .env("AUTOBAHN_HANDOFF_PATH", handoff_path)
-                .env("AUTOBAHN_JOB_DIR", job_dir)
-                // Set after the allowlist so it cannot be dropped. The
-                // client the worker starts reads it and refuses pickup,
-                // checkpoint and dispatch (see mcp.rs).
-                .env(WORKER_ENV, id)
-                .stdout(Stdio::from(stdout))
-                .stderr(Stdio::from(log_file))
-                .stdin(if stdin_prompt {
-                    Stdio::piped()
-                } else {
-                    Stdio::null()
-                })
-                .process_group(0)
-                .kill_on_drop(true);
-            let mut child = cmd
-                .spawn()
-                .with_context(|| format!("starting worker {worker} ({program})"))?;
-            // Written in the background: a worker that does not read stdin
-            // would otherwise block dispatch once the pipe buffer fills.
-            if stdin_prompt && let Some(mut si) = child.stdin.take() {
-                let p = prompt.clone();
-                tokio::spawn(async move {
-                    let _ = si.write_all(p.as_bytes()).await;
-                });
-            }
-            Ok(Spawned {
-                child,
-                branch: branch.clone(),
-                base: base_desc,
-                base_commit,
-                warnings,
-                prompt,
-                shared_before,
-                push_target,
-            })
-        }
-        .await;
-        match spawned {
-            Ok(spawned) => Ok(spawned),
-            Err(e) => {
-                // A failure after the worktree exists must not leave the
-                // worktree, its branch or the branch config in the user's
-                // repository.
-                // Deleting the branch removes its config section; the unsets
-                // cover a `remove_worktree` that failed before that.
-                let cleanup = remove_worktree(&repo.root, worktree, &branch).await;
-                for key in ["remote", "merge"] {
-                    let _ = repo
-                        .git(&["config", "--unset", &format!("branch.{branch}.{key}")])
-                        .await;
-                }
-                forget_if_no_entries(repo, &branch).await;
-                match cleanup {
-                    Ok(()) => Err(e),
-                    Err(c) => Err(e.context(format!(
-                        "and removing the job's worktree and branch failed: {c:#}"
-                    ))),
-                }
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn supervise(
-        &self,
-        id: String,
-        mut child: tokio::process::Child,
-        tracker: Arc<Tracker>,
-        agent: AgentInfo,
-        timeout: Duration,
-        mut cancel: tokio::sync::oneshot::Receiver<()>,
-        handoff_path: PathBuf,
-        shared_before: Snapshot,
-        push_target: PushTarget,
-    ) {
-        let (prompt, prompt_sources) = {
-            let jobs = self.jobs.lock().await;
-            (jobs[&id].prompt.clone(), jobs[&id].prompt_sources.clone())
-        };
-        let (task, worktree, log, repo_root, branch, base_commit, worker) = {
-            let jobs = self.jobs.lock().await;
-            let j = &jobs[&id].job;
-            (
-                j.task.clone(),
-                j.worktree.clone(),
-                j.log.clone(),
-                j.repo.clone(),
-                j.branch.clone(),
-                j.base_commit.clone(),
-                j.worker.clone(),
-            )
-        };
-        // tokio's Child::id() is None once the child has been waited on, so
-        // the group id is taken now, while it is still known.
-        let pgid = child.id();
-        let started = tokio::time::Instant::now();
-        let deadline = tokio::time::sleep(timeout);
-        tokio::pin!(deadline);
-        let mut renew = tokio::time::interval(RENEW_EVERY);
-        renew.tick().await;
-        let (exit_code, mut error) = loop {
-            tokio::select! {
-                status = child.wait() => {
-                    // Anything the worker left running in its group goes too,
-                    // before its files are committed.
-                    kill_group(pgid, &mut child).await;
-                    break match status {
-                        Ok(s) if s.success() => (s.code(), None),
-                        Ok(s) => (s.code(), Some(format!("worker exited with {s}"))),
-                        Err(e) => (None, Some(format!("waiting for worker: {e}"))),
-                    };
-                }
-                _ = &mut deadline => {
-                    kill_group(pgid, &mut child).await;
-                    break (None, Some(format!("worker timed out after {timeout:?}")));
-                }
-                _ = &mut cancel => {
-                    kill_group(pgid, &mut child).await;
-                    break (None, Some("canceled".to_string()));
-                }
-                _ = renew.tick() => {
-                    let _: Result<Value> = tracker
-                        .call("log_progress", json!({ "task": task, "note": "worker running" }))
-                        .await;
-                }
-            }
-        };
-
-        let duration = started.elapsed();
-        // Take the handoff out of the worktree before anything is
-        // committed. A directory there is removed with its contents;
-        // remove_dir_all does not follow symlinks, at the top path or
-        // inside the tree. If removal fails, the job fails. `finish` leaves
-        // the path out of the commit either way and does not push a commit
-        // that has it.
-        let (written, written_note) = match read_regular_limited(
-            &handoff_path,
-            HANDOFF_FILE_BYTES + 1,
-        ) {
-            Some(b) if (b.len() as u64) > HANDOFF_FILE_BYTES => (
-                None,
-                Some(format!(
-                    "The worker's handoff file was over {HANDOFF_FILE_BYTES} bytes and was not used."
-                )),
-            ),
-            Some(b) => (String::from_utf8(b).ok(), None),
-            None => (None, None),
-        };
-        match std::fs::symlink_metadata(&handoff_path) {
-            Ok(m) if m.file_type().is_dir() => {
-                if let Err(e) = std::fs::remove_dir_all(&handoff_path) {
-                    error = Some(match error {
-                        Some(prev) => format!(
-                            "{prev}; then removing the handoff directory {}: {e}",
-                            handoff_path.display()
-                        ),
-                        None => format!(
-                            "removing the handoff directory {}: {e}",
-                            handoff_path.display()
-                        ),
-                    });
-                }
-            }
-            _ => {
-                let _ = std::fs::remove_file(&handoff_path);
-            }
-        }
-        // While the worktree still exists: it is removed below on success.
-        let worktree_real = worktree.canonicalize().ok();
-        let job_dir_real = worktree.parent().and_then(|p| p.canonicalize().ok());
-        let job_dir = worktree.parent().map(Path::to_path_buf).unwrap_or_default();
-        // The client's own git in the worktree uses the job's hooks, not
-        // whatever the shared config names.
-        let hooks = job_dir.join(shared_state::HOOKS_DIR);
-        // Whether the recorded handoff is the worker's text alone. If the
-        // worker wrote none, or the job failed, the body is (or starts with)
-        // text this supervisor wrote, which must not be attributed to the
-        // model in the attempt.
-        let handoff_is_workers =
-            error.is_none() && written.as_deref().is_some_and(|s| !s.trim().is_empty());
-        let stdout_file = self
-            .config
-            .workers
-            .get(&worker)
-            .filter(|w| w.trajectory_stdout)
-            .map(|_| job_dir.join(TRAJECTORY_DIR).join(TRAJECTORY_STDOUT_FILE));
-        let body = handoff_body(
-            written.as_deref(),
-            &log,
-            stdout_file.as_deref(),
-            error.as_deref(),
-            written_note.as_deref(),
-        );
-        // After the worker's group is gone. The note goes in the job's
-        // warnings only: the body is recorded as the worker's handoff and
-        // is already within the server's limit.
-        let mut shared_notes = Vec::new();
-        if let Ok(repo) = Repo::open(&repo_root).await
-            && let Ok(after) = Snapshot::take(&repo).await
-        {
-            let changes = after.changes_since(&shared_before);
-            if !changes.is_empty() {
-                shared_notes.push(shared_state::report(&changes));
-            }
-            let recorded = after.record_only_since(&shared_before);
-            if !recorded.is_empty() {
-                shared_notes.push(shared_state::report_recorded(&recorded));
-            }
-            let removed = after.removed_since(&shared_before);
-            if !removed.is_empty() {
-                shared_notes.push(shared_state::report_removed(&removed));
-            }
-        }
-        let attribution = self
-            .config
-            .workers
-            .get(&worker)
-            .and_then(|w| w.attribution_line());
-        let finished = finish(
-            &worktree,
-            &hooks,
-            attribution.as_deref(),
-            &task,
-            &tracker,
-            &agent,
-            body,
-            error.is_none(),
-            push_target,
-        )
-        .await;
-        // Before the worktree is removed. Against the working tree, so work
-        // that could not be committed is included.
-        let diff = worktree_diff(&worktree, &hooks, &base_commit).await;
-        let mut cleaned_up = false;
-        let (code, handoff) = match finished {
-            Ok(x) => {
-                // The work is pushed, so the worktree and the local branch
-                // made for it are no longer needed. Leaving them would stop
-                // anyone checking that branch out in the main repository.
-                if error.is_none() {
-                    cleaned_up = remove_worktree(&repo_root, &worktree, &branch)
-                        .await
-                        .is_ok();
-                    if cleaned_up && let Ok(repo) = Repo::open(&repo_root).await {
-                        shared_state::forget_job_branch(&repo, &branch).await;
-                    }
-                }
-                (Some(x.0), x.1)
-            }
-            Err(e) => {
-                let msg = match error {
-                    Some(prev) => format!("{prev}; then {e:#}"),
-                    None => format!("{e:#}"),
-                };
-                // The work could not be pushed. Still hand the task back,
-                // without a commit, so it does not wait for the lease to
-                // expire, and say where the work is.
-                let fallback = NewHandoff {
-                    body: cap(format!(
-                        "**The worker's output could not be pushed:** {}\n\nIts worktree is {} \
-                         on {}.\n\n{}",
-                        truncated(&msg, 2048),
-                        worktree.display(),
-                        self.machine.as_deref().unwrap_or("this machine"),
-                        handoff_body(
-                            written.as_deref(),
-                            &log,
-                            stdout_file.as_deref(),
-                            None,
-                            written_note.as_deref(),
-                        )
-                    )),
-                    code: None,
-                    agent: Some(agent.clone()),
-                };
-                let _: Result<Value> = tracker
-                    .call(
-                        "release_task",
-                        json!({ "task": task, "state": "ready", "handoff": fallback }),
-                    )
-                    .await;
-                error = Some(msg);
-                (None, None)
-            }
-        };
-
-        let mut attempt = NewAttempt {
-            task: task.clone(),
-            agent: agent.clone(),
-            worker: Some(worker.clone()),
-            outcome: if error.is_none() {
-                AttemptOutcome::Succeeded
-            } else {
-                AttemptOutcome::Failed
-            },
-            error: error.as_deref().map(|e| truncated(e, 4000).to_string()),
-            base_commit,
-            code: code.clone(),
-            handoff_id: handoff
-                .as_ref()
-                .filter(|_| handoff_is_workers)
-                .map(|h| h.id.clone()),
-            duration_ms: Some(duration.as_millis().min(u64::MAX as u128) as u64),
+        let _ = id;
+        Ok(Prepared {
+            base_rev: base,
+            base_desc,
+            branch,
+            remote,
+            remote_branch,
+            warnings,
             prompt,
-            prompt_sources,
-            prompt_template: Some(PROMPT_TEMPLATE_NAME.to_string()),
-            prompt_template_version: Some(prompt_template_version()),
-            trajectory: None,
-            trajectory_format: self
-                .config
-                .workers
-                .get(&worker)
-                .and_then(|w| w.trajectory_format.clone()),
-            diff,
-            idempotency_key: Some(format!(
-                "{id}-{}",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0)
-            )),
-        };
-        let mut notes = Vec::new();
-        match read_trajectory(
-            &job_dir.join(TRAJECTORY_DIR),
-            stdout_file.as_ref().map(|_| TRAJECTORY_STDOUT_FILE),
-            &[
-                (Some(worktree.clone()), WORKDIR_PLACEHOLDER),
-                (worktree_real, WORKDIR_PLACEHOLDER),
-                (Some(job_dir.clone()), JOBDIR_PLACEHOLDER),
-                (job_dir_real, JOBDIR_PLACEHOLDER),
-            ],
-        ) {
-            Ok(t) => attempt.trajectory = t,
-            Err(why) => notes.push(why),
-        }
-        // JSON escaping can grow a trajectory several times over (control
-        // bytes become \u00XX); drop it rather than lose the whole attempt
-        // to the server's body limit.
-        let size = serde_json::to_vec(&attempt).map(|v| v.len()).unwrap_or(0);
-        if size > MAX_ATTEMPT_BODY && attempt.trajectory.is_some() {
-            attempt.trajectory = None;
-            notes.push(format!(
-                "the trajectory was left out of the attempt: the request would be {size} bytes, \
-                 over {MAX_ATTEMPT_BODY}"
-            ));
-        }
-        // The job stays running until the upload succeeds or its tries end,
-        // so "not running" means the attempt id is known.
-        let recorded = upload_attempt(
-            &tracker,
-            &self.server,
-            &attempt,
-            &job_dir,
-            &self.retry_delays,
-            UploadMode::InJob,
-        )
-        .await;
-        let mut jobs = self.jobs.lock().await;
-        if let Some(entry) = jobs.get_mut(&id) {
-            let j = &mut entry.job;
-            j.exit_code = exit_code;
-            j.state = if error.is_none() {
-                JobState::Succeeded
-            } else {
-                JobState::Failed
-            };
-            j.error = error;
-            j.cleaned_up = cleaned_up;
-            j.code = code;
-            j.handoff = handoff;
-            match recorded {
-                Ok(a) => j.attempt = Some(a.id),
-                Err(e) => j
-                    .warnings
-                    .push(format!("the attempt was not recorded on the server: {e:#}")),
-            }
-            j.warnings.extend(notes);
-            j.warnings.extend(shared_notes);
-        }
+            program,
+            args,
+            stdin_prompt,
+            isolation_env: isolation.env().to_vec(),
+            base_code: code,
+        })
     }
 
     /// Upload every pending attempt under the state directory: ones an
@@ -1019,11 +1155,23 @@ impl Dispatcher {
     /// later start; one that does not parse, or that the server refuses for
     /// good, is moved to `attempt.rejected.json`.
     pub async fn resume_pending_attempts(&self) -> Vec<String> {
+        let mut dirs: Vec<PathBuf> = std::fs::read_dir(self.state_dir.join("jobs"))
+            .map(|rd| rd.flatten().map(|e| e.path()).collect())
+            .unwrap_or_default();
+        // Control directories whose job is done and whose lock is free; a
+        // live owner or a recovery uploads its own.
+        let layout = self.layout();
+        for id in layout.job_ids() {
+            let ctl = layout.ctl(&id);
+            let Ok(Some(_lock)) = procs::try_lock_existing(&ctl.join(LOCK_FILE)) else {
+                continue;
+            };
+            if jobfiles::read_state(&ctl).is_ok_and(|s| s.phase == Phase::Done) {
+                dirs.push(ctl);
+            }
+        }
         let mut recorded = Vec::new();
-        let Ok(dirs) = std::fs::read_dir(self.state_dir.join("jobs")) else {
-            return recorded;
-        };
-        for dir in dirs.flatten().map(|e| e.path()) {
+        for dir in dirs {
             clean_stale_tmp(&dir);
             let file = dir.join(PENDING_ATTEMPT_FILE);
             if !file.is_file() {
@@ -1082,56 +1230,12 @@ impl Dispatcher {
         }
         recorded
     }
-
-    pub async fn job(&self, id: &str) -> Result<Job> {
-        let jobs = self.jobs.lock().await;
-        Ok(jobs
-            .get(id)
-            .with_context(|| format!("no job {id:?} in this session"))?
-            .job
-            .clone())
-    }
-
-    pub async fn jobs(&self) -> Vec<Job> {
-        self.jobs
-            .lock()
-            .await
-            .values()
-            .map(|e| e.job.clone())
-            .collect()
-    }
-
-    /// Wait up to `timeout` for a job to finish, then return its state.
-    pub async fn wait(&self, id: &str, timeout: Duration) -> Result<Job> {
-        let mut done = {
-            let jobs = self.jobs.lock().await;
-            jobs.get(id)
-                .with_context(|| format!("no job {id:?} in this session"))?
-                .done
-                .clone()
-        };
-        let _ = tokio::time::timeout(timeout, done.wait_for(|d| *d)).await;
-        self.job(id).await
-    }
-
-    pub async fn cancel(&self, id: &str) -> Result<Job> {
-        {
-            let mut jobs = self.jobs.lock().await;
-            let e = jobs
-                .get_mut(id)
-                .with_context(|| format!("no job {id:?} in this session"))?;
-            if let Some(tx) = e.cancel.take() {
-                let _ = tx.send(());
-            }
-        }
-        self.wait(id, Duration::from_secs(60)).await
-    }
 }
 
 /// Where an upload is made from: the finishing job, or the resume at client
 /// start.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum UploadMode {
+pub(crate) enum UploadMode {
     InJob,
     Resume,
 }
@@ -1144,7 +1248,7 @@ struct PendingFile {
 }
 
 /// Parse a pending file: the server it was written for, and the payload.
-fn parse_pending(bytes: &[u8]) -> Result<(String, NewAttempt)> {
+pub(crate) fn parse_pending(bytes: &[u8]) -> Result<(String, NewAttempt)> {
     let f: PendingFile = serde_json::from_slice(bytes)?;
     Ok((f.server, f.attempt))
 }
@@ -1190,6 +1294,20 @@ async fn upload_attempt(
     delays: &[Duration],
     mode: UploadMode,
 ) -> Result<Attempt> {
+    upload_attempt_with(tracker, server, attempt, job_dir, delays, mode, &|| {}).await
+}
+
+/// `upload_attempt`, calling `on_uploaded` after the server returns the
+/// attempt and before the pending file is removed.
+pub(crate) async fn upload_attempt_with(
+    tracker: &Tracker,
+    server: &str,
+    attempt: &NewAttempt,
+    job_dir: &Path,
+    delays: &[Duration],
+    mode: UploadMode,
+    on_uploaded: &(dyn Fn() + Sync),
+) -> Result<Attempt> {
     let pending = job_dir.join(PENDING_ATTEMPT_FILE);
     let save_error = if pending.exists() {
         None
@@ -1203,6 +1321,7 @@ async fn upload_attempt(
     loop {
         let err = match tracker.post("/api/attempts", attempt).await {
             Ok(a) => {
+                on_uploaded();
                 let _ = std::fs::remove_file(&pending);
                 return Ok(a);
             }
@@ -1247,7 +1366,7 @@ async fn upload_attempt(
 /// Write the payload next to its destination, then rename it into place,
 /// so a crash leaves no half-written file. The temporary name includes the
 /// process id, so two clients on one state directory do not share it.
-fn write_pending(path: &Path, server: &str, attempt: &NewAttempt) -> Result<()> {
+pub(crate) fn write_pending(path: &Path, server: &str, attempt: &NewAttempt) -> Result<()> {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".{}.tmp", std::process::id()));
     let tmp = path.with_file_name(name);
@@ -1261,10 +1380,35 @@ fn write_pending(path: &Path, server: &str, attempt: &NewAttempt) -> Result<()> 
     result
 }
 
+/// Which step of [`finish`] failed, with what it had done by then.
+pub(crate) enum FinishFail {
+    /// The commit, the tip check or the remote URL check: nothing pushed.
+    BeforePush,
+    /// The push itself; `tip` is the commit it tried to push.
+    Push { tip: String },
+    /// The `release_task` after the push; `code` is what was pushed.
+    Release { code: CodeRef },
+}
+
+pub(crate) struct FinishError {
+    pub err: anyhow::Error,
+    pub at: FinishFail,
+}
+
+/// Test hooks inside [`finish`] (subsection 8). Honoured only in debug
+/// builds.
+#[derive(Default)]
+pub(crate) struct FinishHooks<'a> {
+    pub release_response_lost: bool,
+    pub push_error_after_push: bool,
+    /// Called after the push and its check succeed, before the release.
+    pub after_push: Option<&'a (dyn Fn() + Sync)>,
+}
+
 /// Commit what the worker left, push it, and release the task with the
 /// handoff: to `review` if the worker succeeded, else `ready`.
 #[allow(clippy::too_many_arguments)]
-async fn finish(
+pub(crate) async fn finish(
     worktree: &Path,
     hooks: &Path,
     attribution: Option<&str>,
@@ -1274,14 +1418,20 @@ async fn finish(
     body: String,
     succeeded: bool,
     target: PushTarget,
-) -> Result<(CodeRef, Option<Handoff>)> {
+    fhooks: &FinishHooks<'_>,
+) -> std::result::Result<(CodeRef, Option<Handoff>), FinishError> {
+    let before = |err: anyhow::Error| FinishError {
+        err,
+        at: FinishFail::BeforePush,
+    };
     // The worker controls this worktree's hooks, so git runs here without
     // billing variables in its environment.
     let repo = Repo::open(worktree)
-        .await?
+        .await
+        .map_err(before)?
         .without_billing_env()
         .with_hooks_path(hooks.to_path_buf());
-    let branch = repo.branch().await?;
+    let branch = repo.branch().await.map_err(before)?;
     // Whatever is left at the handoff path (a directory the client could
     // not remove, or one a process outside the worker's group recreated)
     // is left out of the commit. A base containing it would make every
@@ -1293,8 +1443,9 @@ async fn finish(
         message.push_str(a);
     }
     repo.commit_all(&branch, &message, true, &[HANDOFF_FILE])
-        .await?;
-    let tip = repo.head().await?;
+        .await
+        .map_err(before)?;
+    let tip = repo.head().await.map_err(before)?;
     if repo
         .git(&[
             "--no-replace-objects",
@@ -1305,7 +1456,9 @@ async fn finish(
         .await
         .is_ok()
     {
-        bail!("commit {tip} has {HANDOFF_FILE} (a hook or another process added it); not pushing");
+        return Err(before(anyhow!(
+            "commit {tip} has {HANDOFF_FILE} (a hook or another process added it); not pushing"
+        )));
     }
     // The commit is WIP on a task branch; review and CI gate the merge. The
     // repository's pre-push gate (a cold build in a fresh worktree can pass
@@ -1318,12 +1471,30 @@ async fn finish(
         .map(|u| redact_repo_url(&u))
         .ok();
     if url_now.as_deref() != Some(target.url.as_str()) {
-        bail!(
+        return Err(before(anyhow!(
             "remote {} is gone or its URL changed during the job; not pushing",
             target.remote
-        );
+        )));
     }
-    repo.push_no_verify(&target, &tip).await?;
+    if let Err(err) = repo.push_no_verify(&target, &tip).await {
+        return Err(FinishError {
+            err,
+            at: FinishFail::Push { tip },
+        });
+    }
+    if cfg!(debug_assertions) && fhooks.push_error_after_push {
+        return Err(FinishError {
+            err: anyhow!(
+                "push to {}/{} failed: timed out (test hook)",
+                target.remote,
+                target.remote_branch
+            ),
+            at: FinishFail::Push { tip },
+        });
+    }
+    if let Some(f) = fhooks.after_push {
+        f();
+    }
     let code = CodeRef {
         repo: target.url.clone(),
         branch: Some(target.remote_branch.clone()),
@@ -1335,12 +1506,24 @@ async fn finish(
         agent: Some(agent.clone()),
     };
     let state = if succeeded { "review" } else { "ready" };
-    let _: Value = tracker
+    let released: Result<Value> = tracker
         .call(
             "release_task",
             json!({ "task": task, "state": state, "handoff": handoff }),
         )
-        .await?;
+        .await;
+    if let Err(err) = released {
+        return Err(FinishError {
+            err,
+            at: FinishFail::Release { code },
+        });
+    }
+    if cfg!(debug_assertions) && fhooks.release_response_lost {
+        return Err(FinishError {
+            err: anyhow!("autobahn release_task call failed: the response was lost (test hook)"),
+            at: FinishFail::Release { code },
+        });
+    }
     // release_task returns the task, not the handoff; take the newest one
     // only if it is the one just written.
     let latest: Vec<Handoff> = tracker
@@ -1356,9 +1539,47 @@ async fn finish(
     Ok((code, mine))
 }
 
+/// Read the trajectory into `attempt`, dropping it if the request would be
+/// over the server's body limit. Returns notes for the job's warnings.
+pub(crate) fn attach_trajectory(
+    attempt: &mut NewAttempt,
+    worktree: &Path,
+    job_dir: &Path,
+    stdout_only: bool,
+) -> Vec<String> {
+    let mut notes = Vec::new();
+    let worktree_real = worktree.canonicalize().ok();
+    let job_dir_real = job_dir.canonicalize().ok();
+    match read_trajectory(
+        &job_dir.join(TRAJECTORY_DIR),
+        stdout_only.then_some(TRAJECTORY_STDOUT_FILE),
+        &[
+            (Some(worktree.to_path_buf()), WORKDIR_PLACEHOLDER),
+            (worktree_real, WORKDIR_PLACEHOLDER),
+            (Some(job_dir.to_path_buf()), JOBDIR_PLACEHOLDER),
+            (job_dir_real, JOBDIR_PLACEHOLDER),
+        ],
+    ) {
+        Ok(t) => attempt.trajectory = t,
+        Err(why) => notes.push(why),
+    }
+    // JSON escaping can grow a trajectory several times over (control
+    // bytes become \u00XX); drop it rather than lose the whole attempt to
+    // the server's body limit.
+    let size = serde_json::to_vec(&attempt).map(|v| v.len()).unwrap_or(0);
+    if size > MAX_ATTEMPT_BODY && attempt.trajectory.is_some() {
+        attempt.trajectory = None;
+        notes.push(format!(
+            "the trajectory was left out of the attempt: the request would be {size} bytes, \
+             over {MAX_ATTEMPT_BODY}"
+        ));
+    }
+    notes
+}
+
 /// `git diff` from `base` to the worktree's files, capped. External diff
 /// drivers and textconv are off: the worker controls the worktree's config.
-async fn worktree_diff(worktree: &Path, hooks: &Path, base: &str) -> Option<String> {
+pub(crate) async fn worktree_diff(worktree: &Path, hooks: &Path, base: &str) -> Option<String> {
     let repo = Repo::open(worktree)
         .await
         .ok()?
@@ -1567,7 +1788,7 @@ fn dash_encoded(s: &str) -> String {
 /// file is opened without following a symlink and without blocking (a FIFO
 /// would otherwise block the open), and its type is checked on the open
 /// handle, so a swap after the check cannot change what is read.
-fn read_regular_limited(p: &Path, limit: u64) -> Option<Vec<u8>> {
+pub(crate) fn read_regular_limited(p: &Path, limit: u64) -> Option<Vec<u8>> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
     let f = std::fs::OpenOptions::new()
@@ -1652,7 +1873,7 @@ fn stream_result(p: &Path) -> Option<String> {
 /// `Claude Code ended with <subtype>` if that line has no `result`, or the
 /// tail of `stdout` if it has no result line or is not a regular file.
 /// Capped at the server's limit.
-fn handoff_body(
+pub(crate) fn handoff_body(
     written: Option<&str>,
     log: &Path,
     stdout: Option<&Path>,
@@ -1699,7 +1920,7 @@ fn handoff_body(
 }
 
 /// `s` cut to at most `max` bytes on a character boundary.
-fn truncated(s: &str, max: usize) -> &str {
+pub(crate) fn truncated(s: &str, max: usize) -> &str {
     if s.len() <= max {
         return s;
     }
@@ -1711,7 +1932,7 @@ fn truncated(s: &str, max: usize) -> &str {
 }
 
 /// A handoff body cut to fit the server's limit.
-fn cap(body: String) -> String {
+pub(crate) fn cap(body: String) -> String {
     if body.len() <= MAX_BODY {
         return body;
     }
@@ -1720,7 +1941,7 @@ fn cap(body: String) -> String {
 
 /// SIGKILL the worker's process group (it was started as its own group
 /// leader), then reap the worker.
-async fn kill_group(pgid: Option<u32>, child: &mut tokio::process::Child) {
+pub(crate) async fn kill_group(pgid: Option<u32>, child: &mut tokio::process::Child) {
     if let Some(pid) = pgid {
         // SAFETY: killpg has no memory-safety preconditions; a stale pid
         // fails with ESRCH, which is ignored.
@@ -1729,19 +1950,6 @@ async fn kill_group(pgid: Option<u32>, child: &mut tokio::process::Child) {
         }
     }
     let _ = child.kill().await;
-}
-
-struct Spawned {
-    child: tokio::process::Child,
-    branch: String,
-    base: String,
-    base_commit: String,
-    warnings: Vec<String>,
-    prompt: String,
-    /// The repository's shared state before the worker started.
-    shared_before: Snapshot,
-    /// Where the job's work is pushed, computed when the job started.
-    push_target: PushTarget,
 }
 
 /// The default branch of `remote` and its commit, after fetching it. Uses
@@ -1820,7 +2028,48 @@ async fn default_remote(repo: &Repo) -> Result<String> {
     }
 }
 
+/// Remove a job's worktree and local branch, skipping parts already gone:
+/// `git worktree remove --force` only if the worktree is still registered,
+/// `git branch -D` only if the branch exists.
+pub(crate) async fn remove_worktree_parts(
+    repo: &Repo,
+    worktree: &Path,
+    branch: &str,
+) -> Result<()> {
+    let wt = worktree.to_str().context("worktree path is not UTF-8")?;
+    let listed = repo
+        .git(&["worktree", "list", "--porcelain"])
+        .await
+        .unwrap_or_default();
+    let registered = listed.lines().any(|l| {
+        l.strip_prefix("worktree ").is_some_and(|p| {
+            Path::new(p) == worktree
+                || std::fs::canonicalize(p).ok() == std::fs::canonicalize(worktree).ok()
+                    && worktree.exists()
+        })
+    });
+    if registered || worktree.exists() {
+        repo.git(&["worktree", "remove", "--force", wt]).await?;
+    } else {
+        let _ = repo.git(&["worktree", "prune"]).await;
+    }
+    if repo
+        .git(&[
+            "show-ref",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{branch}"),
+        ])
+        .await
+        .is_ok()
+    {
+        repo.git(&["branch", "--quiet", "-D", branch]).await?;
+    }
+    Ok(())
+}
+
 /// Remove a job's worktree and the local branch it was created with.
+#[allow(dead_code)]
 async fn remove_worktree(repo_root: &Path, worktree: &Path, branch: &str) -> Result<()> {
     let repo = Repo::open(repo_root).await?;
     let wt = worktree.to_str().context("worktree path is not UTF-8")?;
@@ -2002,7 +2251,7 @@ pub fn render_command(
 /// started while they remain: with it they are on the informational line,
 /// without it they are "config: changed". An unset of an absent key fails, so
 /// this checks the keys, not the unsets.
-async fn forget_if_no_entries(repo: &Repo, branch: &str) {
+pub(crate) async fn forget_if_no_entries(repo: &Repo, branch: &str) {
     let mut left = false;
     for key in ["remote", "merge"] {
         left |= repo
@@ -2023,9 +2272,10 @@ fn new_job_id() -> String {
         .unwrap_or_default()
         .as_secs();
     format!(
-        "{t:x}-{}-{}",
+        "{t:x}-{}-{}-{}",
         std::process::id(),
-        N.fetch_add(1, Ordering::Relaxed)
+        N.fetch_add(1, Ordering::Relaxed),
+        procs::random_hex()
     )
 }
 

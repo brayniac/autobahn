@@ -8,6 +8,7 @@ use autobahn_client::Client;
 use autobahn_client::config::Config;
 use autobahn_client::dispatch::Dispatcher;
 use autobahn_client::mcp::Mcp;
+use autobahn_client::supervisor;
 use autobahn_client::tracker::Tracker;
 
 /// Local MCP server for one agent: couples git checkpoint and pickup with
@@ -43,8 +44,23 @@ struct Cli {
     machine: Option<String>,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    // The supervisor's subcommands run before any runtime or thread starts:
+    // `run-job` forks, and `exec-worker` execs the worker.
+    let args: Vec<String> = std::env::args().collect();
+    match args.get(1).map(String::as_str) {
+        Some("exec-worker") => std::process::exit(supervisor::exec_worker_main(&args[2..])),
+        Some("run-job") => std::process::exit(supervisor::run_job_main(&args[2..])),
+        _ => {}
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("building the runtime")?
+        .block_on(serve())
+}
+
+async fn serve() -> Result<()> {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(
@@ -85,8 +101,18 @@ async fn main() -> Result<()> {
     // uploading now (the idempotency key makes the second send return the
     // stored attempt). Runs in the background so a down server does not delay
     // the MCP handshake.
+    // A dispatched worker's own client does neither: it would recover and
+    // upload other jobs with its client.toml's tokens, from inside another
+    // job's process group.
+    let in_worker =
+        std::env::var(autobahn_client::dispatch::WORKER_ENV).is_ok_and(|v| !v.is_empty());
     let resumed = dispatcher.clone();
     tokio::spawn(async move {
+        if in_worker {
+            return;
+        }
+        // Recover jobs whose supervisor died, then upload what is pending.
+        resumed.recover_dead_jobs().await;
         let ids = resumed.resume_pending_attempts().await;
         if !ids.is_empty() {
             tracing::info!("recorded {} pending attempt(s): {ids:?}", ids.len());

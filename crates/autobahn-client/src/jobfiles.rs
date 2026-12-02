@@ -1,0 +1,471 @@
+//! The files a job supervisor and its clients share (docs/design.md, "Job
+//! supervisors", "Files" and subsection 1): the control directory
+//! `<state_dir>/supervisors/<id>/` with `state.json`, `spec.json`, `cancel`
+//! and the lock, and the per-state-directory locks in `<state_dir>/locks/`.
+
+use std::fs::File;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use autobahn_types::{CodeRef, TextSource};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use crate::config::WorkerConfig;
+use crate::dispatch::Job;
+use crate::git::PushTarget;
+use crate::procs::StartTime;
+
+/// The newest `state.json` schema this client reads and writes.
+pub const SCHEMA: u32 = 1;
+/// The newest `spec.json` version this client reads and writes.
+pub const SPEC_VERSION: u32 = 1;
+
+pub const STATE_FILE: &str = "state.json";
+pub const SPEC_FILE: &str = "spec.json";
+pub const CANCEL_FILE: &str = "cancel";
+pub const LOCK_FILE: &str = "supervisor.lock";
+pub const SUPERVISOR_LOG: &str = "supervisor.log";
+
+macro_rules! string_enum {
+    ($(#[$m:meta])* $name:ident { $($var:ident => $s:literal),* $(,)? }) => {
+        $(#[$m])*
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub enum $name {
+            $($var,)*
+            /// A value written by a newer client.
+            Unknown(String),
+        }
+
+        impl $name {
+            pub fn as_str(&self) -> &str {
+                match self {
+                    $($name::$var => $s,)*
+                    $name::Unknown(s) => s,
+                }
+            }
+        }
+
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+
+        impl Serialize for $name {
+            fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+                s.serialize_str(self.as_str())
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+                let s = String::deserialize(d)?;
+                Ok(match s.as_str() {
+                    $($s => $name::$var,)*
+                    _ => $name::Unknown(s),
+                })
+            }
+        }
+    };
+}
+
+string_enum!(
+    /// Where a job is (subsection 1).
+    Phase {
+        Dispatching => "dispatching",
+        Queued => "queued",
+        Starting => "starting",
+        Running => "running",
+        Finishing => "finishing",
+        Stopping => "stopping",
+        Uploading => "uploading",
+        Recovering => "recovering",
+        Done => "done",
+    }
+);
+
+string_enum!(
+    /// Why a job ended.
+    End {
+        Succeeded => "succeeded",
+        Failed => "failed",
+        TimedOut => "timed_out",
+        Canceled => "canceled",
+        StartFailed => "start_failed",
+        Terminated => "terminated",
+        SupervisorLost => "supervisor_lost",
+    }
+);
+
+/// Who owns a job now.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Owner {
+    /// `dispatch`, `supervisor` or `recovery`.
+    pub kind: String,
+    pub pid: i32,
+    pub start: Option<StartTime>,
+}
+
+/// The process the supervisor spawned (the gate, then the worker).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerProc {
+    pub pid: i32,
+    pub start: StartTime,
+    #[serde(default)]
+    pub exec_ok: bool,
+}
+
+/// What the attempt and `end` need beyond `spec.json` and `job`, recorded
+/// from the `finishing` write on.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FinishInput {
+    /// `succeeded`, `failed`, `timed_out` or `canceled`.
+    pub worker_end: Option<End>,
+    pub exit_code: Option<i32>,
+    pub duration_ms: Option<u64>,
+    pub error: Option<String>,
+    pub body: Option<String>,
+    #[serde(default)]
+    pub handoff_is_workers: bool,
+}
+
+/// The stop path's push of the worker's output.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SideBranch {
+    pub remote_branch: String,
+    pub commit: Option<String>,
+    pub pushed: bool,
+}
+
+/// `state.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct State {
+    pub schema: u32,
+    #[serde(default)]
+    pub client_version: String,
+    pub phase: Phase,
+    #[serde(default)]
+    pub end: Option<End>,
+    #[serde(default)]
+    pub prior_state: String,
+    #[serde(default)]
+    pub worker_actor: String,
+    #[serde(default)]
+    pub queue_ticket: Option<u64>,
+    #[serde(default)]
+    pub slot: Option<u32>,
+    #[serde(default)]
+    pub released: bool,
+    #[serde(default)]
+    pub finish_returned: bool,
+    #[serde(default)]
+    pub push_check: Option<String>,
+    #[serde(default)]
+    pub handoff_written: bool,
+    #[serde(default)]
+    pub recovering_from: Option<Phase>,
+    #[serde(default)]
+    pub stopped_by: Option<String>,
+    #[serde(default)]
+    pub kill_reason: Option<String>,
+    #[serde(default)]
+    pub owner: Option<Owner>,
+    #[serde(default)]
+    pub worker: Option<WorkerProc>,
+    #[serde(default)]
+    pub push_target: Option<PushTarget>,
+    #[serde(default)]
+    pub finish_input: Option<FinishInput>,
+    #[serde(default)]
+    pub side_branch: Option<SideBranch>,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+    /// Whether the supervisor made its third `finishing` write, which adds
+    /// the shared-repository-state notes to `job.warnings`. Recovery says
+    /// that no comparison was made when it is false.
+    #[serde(default)]
+    pub shared_compared: bool,
+    pub job: Job,
+}
+
+impl State {
+    pub fn new(job: Job, prior_state: String, worker_actor: String) -> Self {
+        Self {
+            schema: SCHEMA,
+            client_version: env!("CARGO_PKG_VERSION").to_string(),
+            phase: Phase::Dispatching,
+            end: None,
+            prior_state,
+            worker_actor,
+            queue_ticket: None,
+            slot: None,
+            released: false,
+            finish_returned: false,
+            push_check: None,
+            handoff_written: false,
+            recovering_from: None,
+            stopped_by: None,
+            kill_reason: None,
+            owner: None,
+            worker: None,
+            push_target: None,
+            finish_input: None,
+            side_branch: None,
+            updated_at_ms: 0,
+            shared_compared: false,
+            job,
+        }
+    }
+
+    /// The `Job` as `job_status` returns it, with the top-level fields it
+    /// copies.
+    pub fn job_view(&self) -> Job {
+        let mut j = self.job.clone();
+        j.phase = Some(self.phase.to_string());
+        j.end = self.end.as_ref().map(|e| e.to_string());
+        if self.schema > SCHEMA {
+            j.warnings.push(format!(
+                "state.json has schema {}, newer than this client's {SCHEMA} (written by client \
+                 {}); shown as read, not recovered or canceled by this client",
+                self.schema, self.client_version
+            ));
+        }
+        j
+    }
+}
+
+/// The job spec without secrets (subsection 1, "The spec").
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Spec {
+    pub spec_version: u32,
+    pub id: String,
+    pub task: String,
+    pub worker: String,
+    pub worker_actor: String,
+    pub worker_config: WorkerConfig,
+    pub timeout_ms: u64,
+    pub server: String,
+    pub machine: Option<String>,
+    pub prompt: String,
+    pub prompt_sources: Vec<TextSource>,
+    pub prompt_template: String,
+    pub prompt_template_version: String,
+    pub program: String,
+    pub args: Vec<String>,
+    pub stdin_prompt: bool,
+    pub repo_root: PathBuf,
+    pub job_dir: PathBuf,
+    pub worktree: PathBuf,
+    /// What the worktree is checked out from (a commit, or `HEAD`).
+    pub base_rev: String,
+    /// The description `Job::base` carries.
+    pub base: String,
+    pub branch: String,
+    pub remote: String,
+    pub remote_branch: String,
+    pub base_code: Option<CodeRef>,
+    pub warnings: Vec<String>,
+    pub prior_state: String,
+    pub retry_delays_ms: Vec<u64>,
+}
+
+impl Spec {
+    pub fn retry_delays(&self) -> Vec<Duration> {
+        self.retry_delays_ms
+            .iter()
+            .map(|ms| Duration::from_millis(*ms))
+            .collect()
+    }
+}
+
+/// The paths of one state directory.
+#[derive(Debug, Clone)]
+pub struct Layout {
+    pub state_dir: PathBuf,
+}
+
+impl Layout {
+    pub fn new(state_dir: &Path) -> Self {
+        Self {
+            state_dir: state_dir.to_path_buf(),
+        }
+    }
+
+    pub fn supervisors(&self) -> PathBuf {
+        self.state_dir.join("supervisors")
+    }
+
+    pub fn ctl(&self, id: &str) -> PathBuf {
+        self.supervisors().join(id)
+    }
+
+    pub fn ctl_tmp(&self, id: &str) -> PathBuf {
+        self.supervisors().join(format!(".{id}.tmp"))
+    }
+
+    pub fn ctl_rm(&self, id: &str) -> PathBuf {
+        self.supervisors().join(format!(".{id}.rm"))
+    }
+
+    pub fn job_dir(&self, id: &str) -> PathBuf {
+        self.state_dir.join("jobs").join(id)
+    }
+
+    pub fn locks(&self) -> PathBuf {
+        self.state_dir.join("locks")
+    }
+
+    pub fn task_lock(&self, task: &str) -> PathBuf {
+        self.locks()
+            .join(format!("task-{}.lock", hex(&task.to_ascii_uppercase())))
+    }
+
+    pub fn slot_lock(&self, worker: &str, n: u32) -> PathBuf {
+        self.locks()
+            .join(format!("worker-{}-{n}.lock", hex(worker)))
+    }
+
+    pub fn queue_seq(&self, worker: &str) -> PathBuf {
+        self.locks().join(format!("queue-{}.seq", hex(worker)))
+    }
+
+    /// The ids of every control directory, skipping names that start with a
+    /// dot. Empty when `supervisors/` does not exist.
+    pub fn job_ids(&self) -> Vec<String> {
+        let Ok(rd) = std::fs::read_dir(self.supervisors()) else {
+            return Vec::new();
+        };
+        let mut ids: Vec<String> = rd
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().map(String::from))
+            .filter(|n| !n.starts_with('.'))
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    /// Rename a control directory to its `.rm` name, then remove it.
+    pub fn remove_ctl(&self, id: &str) {
+        let rm = self.ctl_rm(id);
+        if std::fs::rename(self.ctl(id), &rm).is_ok() {
+            let _ = std::fs::remove_dir_all(&rm);
+        }
+    }
+}
+
+/// A name as lowercase hex of its bytes.
+pub fn hex(s: &str) -> String {
+    s.bytes().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Milliseconds since the epoch.
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Write `state` to `state.json` in `ctl`: to a temporary file, `fsync`,
+/// rename over the old one; with `sync_dir`, `fsync` the directory too.
+pub fn write_state(ctl: &Path, state: &mut State, sync_dir: bool) -> Result<()> {
+    state.updated_at_ms = now_ms();
+    let bytes = serde_json::to_vec_pretty(state)?;
+    let tmp = ctl.join(format!("{STATE_FILE}.{}.tmp", std::process::id()));
+    let result = (|| -> Result<()> {
+        let mut f = File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, ctl.join(STATE_FILE))?;
+        if sync_dir {
+            File::open(ctl)?.sync_all()?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Read `state.json` in `ctl`. A file that does not parse is an error
+/// starting "state unreadable".
+pub fn read_state(ctl: &Path) -> Result<State> {
+    let p = ctl.join(STATE_FILE);
+    let b = std::fs::read(&p).with_context(|| format!("reading {}", p.display()))?;
+    serde_json::from_slice(&b)
+        .map_err(|e| anyhow::anyhow!("state unreadable: {}: {e}", p.display()))
+}
+
+pub fn write_spec(ctl: &Path, spec: &Spec) -> Result<()> {
+    let p = ctl.join(SPEC_FILE);
+    let tmp = ctl.join(format!("{SPEC_FILE}.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, serde_json::to_vec_pretty(spec)?)?;
+    std::fs::rename(&tmp, &p)?;
+    Ok(())
+}
+
+pub fn read_spec(ctl: &Path) -> Result<Spec> {
+    let p = ctl.join(SPEC_FILE);
+    let b = std::fs::read(&p).with_context(|| format!("reading {}", p.display()))?;
+    let v: serde_json::Value =
+        serde_json::from_slice(&b).with_context(|| format!("{} does not parse", p.display()))?;
+    let version = v["spec_version"].as_u64().unwrap_or(0) as u32;
+    if version > SPEC_VERSION {
+        anyhow::bail!(
+            "restart the client: its spec version {version} is newer than this binary's \
+             {SPEC_VERSION}"
+        );
+    }
+    serde_json::from_value(v).with_context(|| format!("{} does not parse", p.display()))
+}
+
+/// Remove `state.json.*.tmp` files in `ctl` older than ten minutes.
+pub fn clean_stale_state_tmp(ctl: &Path) {
+    let Ok(entries) = std::fs::read_dir(ctl) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        if !(name.starts_with("state.json.") && name.ends_with(".tmp")) {
+            continue;
+        }
+        let old = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > Duration::from_secs(600));
+        if old {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const V1_EXTRA: &str = include_str!("../tests/fixtures/state-v1-extra.json");
+    const V2: &str = include_str!("../tests/fixtures/state-v2.json");
+
+    /// Row 35: a schema-1 file with an extra field and an unknown phase
+    /// parses; a schema-2 file parses and is shown with a warning.
+    #[test]
+    fn state_files_from_other_versions_parse() {
+        let s: State = serde_json::from_str(V1_EXTRA).unwrap();
+        assert_eq!(s.phase, Phase::Unknown("hibernating".into()));
+        assert_eq!(s.phase.as_str(), "hibernating");
+        let s: State = serde_json::from_str(V2).unwrap();
+        assert_eq!(s.schema, 2);
+        let j = s.job_view();
+        assert!(
+            j.warnings.iter().any(|w| w.contains("schema 2")),
+            "{:?}",
+            j.warnings
+        );
+    }
+}

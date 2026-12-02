@@ -368,7 +368,9 @@ Entries are handled by who created the branch:
 
 A record matches only when the recorded merge is `refs/heads/<branch>` or the
 branch is `<merge branch>-<job id>`, where the job id is dispatch's, in the
-form `<unix seconds in hex>-<pid>-<counter>`. The merge branch is not `main` or
+form `<unix seconds in hex>-<pid>-<counter>-<8 hex digits>`, or
+`<unix seconds in hex>-<pid>-<counter>` as clients before job supervisors
+wrote it. The merge branch is not `main` or
 `master`, and the recorded remote is a configured remote name
 (`remote.<name>.url` is in the same config). Any other entry, other key and
 other value is compared.

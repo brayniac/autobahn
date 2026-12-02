@@ -70,7 +70,8 @@ pub struct JobParams {
 
 #[derive(Deserialize, JsonSchema)]
 pub struct JobStatusParams {
-    /// A job id. Omit to list every job in this session.
+    /// A job id. Omit to list every job on this machine that has not
+    /// finished, plus jobs that finished in the last 24 hours.
     pub job: Option<String>,
 }
 
@@ -208,39 +209,47 @@ impl Mcp {
     }
 
     #[tool(
-        description = "A job's state, or every job in this session if job is omitted. A job stays running after the worker exits while its work is pushed and handed off and its attempt is uploaded; the upload alone can take about nine minutes. The task is already released by then."
+        description = "A job's state, or every job on this machine (unfinished, or finished in the last 24 hours) if job is omitted. Jobs run in their own supervisor processes, so this sees jobs dispatched by any session and after a restart. phase says where the job is (queued, starting, running, finishing, uploading, done, ...) and end why it ended. A job stays running after the worker exits while its work is pushed and handed off and its attempt is uploaded; the upload alone can take about nine minutes. The task is already released by then."
     )]
     async fn job_status(
         &self,
         Parameters(p): Parameters<JobStatusParams>,
     ) -> Result<Json<Items<Job>>, String> {
+        // A dispatched worker's own client reads the state files but starts
+        // no recovery.
+        let find = self.worker_job.is_none();
         let items = match p.job {
             Some(id) => vec![
                 self.dispatcher
-                    .job(&id)
+                    .job_with(&id, find)
                     .await
                     .map_err(|e| format!("{e:#}"))?,
             ],
-            None => self.dispatcher.jobs().await,
+            None => self.dispatcher.jobs_with(find).await,
         };
         Ok(Json(Items { items }))
     }
 
     #[tool(
-        description = "Wait for a job to finish, up to timeout_seconds (max 600), then return its state. A job stays running after the worker exits while its work is pushed and handed off and its attempt is uploaded; the upload alone can take about nine minutes. The task is already released by then."
+        description = "Wait for a job on this machine to finish, up to timeout_seconds (max 600), then return its state. Works for a job dispatched by any session. A job stays running after the worker exits while its work is pushed and handed off and its attempt is uploaded; the upload alone can take about nine minutes. The task is already released by then."
     )]
     async fn wait_job(&self, Parameters(p): Parameters<WaitParams>) -> Result<Json<Job>, String> {
         let secs = p.timeout_seconds.unwrap_or(300).clamp(1, 600);
         out(self
             .dispatcher
-            .wait(&p.job, std::time::Duration::from_secs(secs))
+            .wait_with(
+                &p.job,
+                std::time::Duration::from_secs(secs),
+                self.worker_job.is_none(),
+            )
             .await)
     }
 
     #[tool(
-        description = "Stop a running job. What the worker left is still pushed and handed off. It has no effect once the worker has exited."
+        description = "Stop a job on this machine, whichever session dispatched it. A queued job is removed from its queue and its task released; a running worker and its process group are killed, and what the worker left is still pushed and handed off. It has no effect once the worker has exited. Waits up to 60 s for the job to end."
     )]
     async fn cancel_job(&self, Parameters(p): Parameters<JobParams>) -> Result<Json<Job>, String> {
+        self.refuse_in_worker("cancel_job")?;
         out(self.dispatcher.cancel(&p.job).await)
     }
 
@@ -351,6 +360,7 @@ mod tests {
             token_env: None,
             env: vec!["SECRETENV".into()],
             timeout_minutes: None,
+            max_jobs: None,
             notes: notes.map(String::from),
             trajectory_format: None,
             trajectory_stdout: false,
