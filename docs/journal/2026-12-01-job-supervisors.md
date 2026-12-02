@@ -1,15 +1,17 @@
 ---
-status: open
+status: shipped
 opened: 2026-12-01
-updated: 2026-12-01
+updated: 2026-12-02
 task: AB-48
 branch: task/ab-48
 prs: []
 ---
 # Job supervisors: jobs that outlive the MCP process
 
-Status: open. Outcome open: the stage-1 design is written and under review;
-nothing is implemented.
+Status: shipped. Stage 1 is implemented on `task/ab-48` (`supervisor.rs`,
+`jobfiles.rs`, `procs.rs` in `crates/autobahn-client/src`). The design's
+"Deviations in the implementation" lists where the code differs from the
+text. Stage 2 is AB-52.
 
 ## Goal
 
@@ -125,9 +127,65 @@ Each draft had a design review. The leading findings of each, one line each
   every later job fail; the stop path outside the worker stage replaced
   the latest handoff; recovery's `ls-remote` rule had no test (row 61).
 
+## Implementation and verification
+
+The owner approved the design at c1251e0 on 2026-12-02. A headless worker
+implemented it (b4a83de, 8d14496, 0b39d71, fbd1693, 485ab19, f69f7b7) and
+timed out without a handoff; its attempt was reviewed and rejected. An
+interactive session then:
+
+- read the code against the design subsection by subsection and fixed what
+  differed (ffecc5c): the slot check recovered a job in an unknown phase and
+  recovered from a state copy read before it took the job's lock; recovery
+  skipped the dead owner's group kill when `owner.start` was null; the
+  status pipe's receiver was lost when a signal dropped the worker stage; a
+  release the lease check stopped was not named in `job.error`; the
+  failed-start cleanup could delete a branch the job never created;
+- fixed two test races in `tests/dispatch.rs` that failed 3 of 13 full
+  runs: the in-memory database was lost when a supervisor exited with a
+  request in flight ("no such table: tasks"), and `resume_pending_attempts`
+  ran while the finished supervisor still held its lock. 14 of 14 runs
+  passed after;
+- made rows 10, 19, 24 and part of 36 able to fail (8506547): row 19 and
+  row 36's second group started the sleeper with `exec VAR=value cmd`,
+  which `sh` runs as a program named `VAR=value`, so the process exited at
+  once and row 19 passed with the owner kill removed.
+
+Gates: `cargo fmt --all -- --check`, `cargo clippy --workspace
+--all-targets -- -D warnings`, `cargo test --workspace --all-targets`.
+
+### Per-row mutation results
+
+Each row's mutation from the design's table was applied once to a copy of
+the branch, the row's test run, and the copy restored. Rows 1-61, macOS
+27.2. "Red" means the test failed; the failing assertion is the one the
+design names unless noted.
+
+| Rows | Result |
+|---|---|
+| 1-4, 6, 7, 9, 11-17, 20-22, 25-32, 34-39, 41-43, 45, 48, 49, 50a, 50b, 51-54, 57-61 | red |
+| 5 | red (both `tests/dispatch.rs` failed-spawn tests) |
+| 10 | red after 8506547 (before it, the mutated test waited forever) |
+| 18 | red, on `end` (`canceled`, not `supervisor_lost`) rather than on `started` |
+| 19 | red after 8506547 (before it, green: the sleeper never ran) |
+| 23 | green: the mutation has no effect. The side push names a commit id, and `git push --set-upstream` sets no upstream for a commit id (`git.rs`, `push`). With `HEAD` pushed and `set_upstream = true`, the test goes red on `branch.<b>.merge`. |
+| 24 | red after 8506547, on the attempt check (a queued job has no push target, so the `side_branch` check cannot see the mutation) |
+| 33 | red with both `AUTOBAHN_WORKER` checks removed (`mcp.rs` and `Dispatcher::may_find`); either alone keeps the test green |
+| 40 | not run: Linux only |
+| 8, 44, 46, 47, 50c, 55, 56 | red; an assertion before the one the design names fires first, on the same cause |
+
+Tests added beyond the table: `cancel_job` from a second MCP client process
+(the acceptance criterion names a process; row 7 uses two `Dispatcher`s in
+one process), red with the worker loop's cancel check removed; and
+`the_slot_check_does_not_recover_an_unknown_phase`, red with that check
+removed.
+
 ## Left to do
 
-- Owner review of the design. No question for the owner is open; "Open
-  questions" in the section lists what was not measured.
-- The implementation, its tests (subsection 8, rows 1-61), and the docs
-  listed under "Docs to change with the implementation".
+- Stage 2 (AB-52).
+- Not changed from main and listed in the design's Deviations: `Tracker`
+  resends a tool call once after a transport error, and tool calls have no
+  timeout.
+- Not done: a recovery reports some no-token and task-lock cases with a
+  less specific reason than the design's wording (for example "found no
+  claim by the job" when no claim was looked for).
