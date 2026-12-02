@@ -230,8 +230,11 @@ fn section_in(body: &str, name: &str, bold_labels: bool) -> Option<String> {
             }
             continue;
         }
+        // More than three spaces or a tab of indent is code, not a heading.
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        let indented = indent > 3 || line[indent..].starts_with('\t');
         let mut hashes = trimmed.chars().take_while(|&c| c == '#').count();
-        let mut heading = hashes > 0 && trimmed[hashes..].starts_with(' ');
+        let mut heading = !indented && hashes > 0 && trimmed[hashes..].starts_with(' ');
         let mut text = if heading {
             trimmed[hashes..].trim()
         } else {
@@ -241,6 +244,7 @@ fn section_in(body: &str, name: &str, bold_labels: bool) -> Option<String> {
         // Text after the label counts only when a colon ends the label.
         let mut rest = "";
         if bold_labels
+            && !indented
             && !heading
             && let Some(after) = trimmed.strip_prefix("**")
             && let Some(close) = after.find("**")
@@ -387,11 +391,11 @@ impl Service {
     /// [`ATTENTION_KINDS`], then oldest `since` first, then task reference.
     ///
     /// - `review`: tasks in state `review`; since is the task's last update.
-    /// - `failed_attempt`: the task's newest attempt failed, no claim
-    ///   followed its `attempt_recorded` event, and no lease is live. The
-    ///   server records attempts only as succeeded or failed, so a
-    ///   timed-out or canceled run appears here only if the client recorded
-    ///   it as failed.
+    /// - `failed_attempt`: the task is open, no claim followed the
+    ///   `attempt_recorded` event of its newest failed attempt, and no lease
+    ///   is live. The server records attempts only as succeeded or failed,
+    ///   so a timed-out or canceled run appears here only if the client
+    ///   recorded it as failed.
     /// - `open_questions`: the newest handoff of an open task has a
     ///   non-empty "Open questions" section.
     /// - `lease_expired`: an in_progress task whose lease ran out, either
@@ -433,6 +437,7 @@ impl Service {
         let cond = format!(
             "{open} AND a.outcome = 'failed' \
              AND a.id = (SELECT a2.id FROM attempts a2 WHERE a2.task_id = t.id \
+                         AND a2.outcome = 'failed' \
                          ORDER BY a2.created_at DESC, a2.rowid DESC LIMIT 1) \
              AND NOT EXISTS (SELECT 1 FROM events c WHERE c.task_id = t.id \
                  AND c.kind = 'task_claimed' \
@@ -766,6 +771,20 @@ mod tests {
         assert_eq!(section(b, "Open questions").as_deref(), Some("real"));
         let b = "```cargo test``` passed.\n## Open questions\nreal\n";
         assert_eq!(section(b, "Open questions").as_deref(), Some("real"));
+        // A fence line with text after the run does not close the fence.
+        let b = "```\n``` x\n## Open questions\nfake\n```\n## Open questions\nreal\n";
+        assert_eq!(section(b, "Open questions").as_deref(), Some("real"));
+        // An indented heading-like line is code and does not end the section.
+        let b = "## Open questions\n    # not a heading\n- q?\n";
+        assert_eq!(
+            section(b, "Open questions").as_deref(),
+            Some("# not a heading\n- q?")
+        );
+        let b = "## Open questions\n\t# not a heading\n- q?\n";
+        assert_eq!(
+            section(b, "Open questions").as_deref(),
+            Some("# not a heading\n- q?")
+        );
         // Without a colon, bold text followed by a sentence is not a label.
         assert_eq!(
             section("**Open questions** were all answered.\n", "Open questions"),

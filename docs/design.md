@@ -968,7 +968,7 @@ kind, so under several kinds at once (for example `review` and
 | Kind | An item exists while | `since` |
 |---|---|---|
 | `review` | the task is in state `review` | the task's last update |
-| `failed_attempt` | the task is open, its newest attempt has outcome `failed`, no `task_claimed` event followed the attempt's `attempt_recorded` event, and no lease on the task is live | the attempt's creation time |
+| `failed_attempt` | the task is open, no `task_claimed` event followed the `attempt_recorded` event of its newest attempt with outcome `failed`, and no lease on the task is live | the attempt's creation time |
 | `open_questions` | the task is open and its newest handoff has a non-empty "Open questions" section | the handoff's creation time |
 | `lease_expired` | the task is `in_progress` with a lease past its expiry (not yet swept), or the newest `lease_expired` event for the task recorded `in_progress`, the task is `ready` and no claim followed | the lease expiry, or the event time |
 | `blocked` | the task is in state `blocked` | the task's last update |
@@ -986,8 +986,13 @@ Limits of what the server knows:
   time is when the server received it. The client releases the task before
   it uploads the attempt and retries a failed upload, so an upload can land
   after the next claim. Such a failure is hidden while the later lease is
-  live and listed after it ends, until the task is claimed again. If it lands
-  after a later run's attempt, it counts as the newest attempt.
+  live and listed after it ends, until the task is claimed again. The newest
+  failed attempt is chosen by that time, so a late failure from an earlier
+  run is treated as the newest.
+- A succeeded attempt does not clear a failure. A failure followed by a
+  success with no claim between them (the client's release failed and the
+  same actor dispatched again, which records `lease_renewed`) stays listed
+  until the next claim.
 - There is no "blocked on a decision" state or tag. Every `blocked` task is
   listed; the reader decides whether it needs a decision.
 - A section is "Open questions" if a markdown heading of any level has that
@@ -998,7 +1003,9 @@ Limits of what the server knows:
   line. A bold-label section ends at the next heading or the next line that
   starts with a bold label, so questions written as bold lines under a bold
   label are cut off. Lines inside fenced code blocks are never headings; a
-  fence closes only on a line of the same character, at least as long. The
+  fence closes only on a line of the same character, at least as long, with
+  nothing after it. A line indented more than three spaces or by a tab is
+  never a heading. The
   section is empty if every line is empty, is "no", or starts with "none",
   "nothing", "n/a", "no questions" or "no open questions" followed by the end
   of the line or a non-alphanumeric character, ignoring list markers (`-`,
@@ -1008,9 +1015,10 @@ Limits of what the server knows:
 
 ### catch_up
 
-`catch_up` (MCP tool, `GET /api/catchup?since=&after_event=&projects=&limit=`) returns the
-events in a window, oldest first, for the named projects or, with none named,
-every visible project. It returns data only; the calling agent summarises it
+`catch_up` (MCP tool,
+`GET /api/catchup?since=&after_event=&projects=&limit=`) returns the events
+in a window, oldest first, for the named projects or, with none named, every
+visible project. It returns data only; the calling agent summarises it
 and finds themes. Event kinds included: `task_created`, `task_claimed`,
 `task_released`, `task_completed`, `task_updated`, `handoff_written` (with
 `handoff.title`, the first line that is not a heading, and
@@ -1031,9 +1039,9 @@ The window depends on `since` and `after_event`:
 
 The mark is an event id. Event ids are assigned in commit order: SQLite
 allows one write transaction at a time, and an id is taken from the
-`AUTOINCREMENT` key inside that transaction. Paging by id therefore repeats nothing and
-skips nothing, including events that share a millisecond or commit while the
-query runs. The query reads the newest event id in the same transaction as
+`AUTOINCREMENT` key inside that transaction. Paging by id therefore repeats
+nothing and skips nothing, including events that share a millisecond or
+commit while the query runs. The query reads the newest event id in the same transaction as
 the events and returns nothing above it. `through_event` is that id, or the
 last returned event's id if `truncated`.
 

@@ -47,16 +47,19 @@ respecting per-token project visibility.
 - `after_event` (an event id lower bound) continues a truncated call that does
   not move the mark (one with `since` or `projects`). Without it such a call
   could only resume by time, which has the same-millisecond problem.
-- `failed_attempt` is listed when no claim followed the attempt's
-  `attempt_recorded` event and no lease is live. The events do not record
+- `failed_attempt` is listed when no claim followed the `attempt_recorded`
+  event of the task's newest failed attempt and no lease is live. The events do not record
   which run an attempt belongs to: the client releases the task, then
   uploads the attempt and retries failed uploads, and its release can fail.
   Rules that counted a redispatch from the release before the attempt were
   tried in review and ruled out: each hid a real failure in some sequence (a
   run whose own release failed, then a force-release; a late upload whose
-  later lease expired or was completed). The chosen rule only errs toward
-  listing: a late upload is listed after the later lease ends, until the
-  next claim. Reopen if the client records the run's claim or release event
+  later lease expired or was completed). Taking the newest attempt of any
+  outcome was also ruled out: a success uploaded late (kept by the client
+  until its next start) hid a later failure, and the task was in no kind.
+  The false positives that remain are in design.md: a late failure listed
+  after the later lease ends, and a failure followed by a success with no
+  claim between them, each until the next claim. Reopen if the client records the run's claim or release event
   id on the attempt, which would tie an attempt to its run.
 - An "Open questions" `#` heading takes precedence over a bold label, and a
   label followed by text needs a colon. Accepting any line that starts with
@@ -91,7 +94,7 @@ respecting per-token project visibility.
 
 ## Verification
 
-`cargo test -p autobahn-server --test attention` (21 tests). Mutations seen
+`cargo test -p autobahn-server --test attention` (22 tests). Mutations seen
 failing: removing the visibility filter from `Service::rows`
 (`attention_respects_project_visibility`) or from the holding query
 (`holding_lists_only_visible_leases`); dropping the "no claim since" clause

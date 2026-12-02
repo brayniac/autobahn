@@ -216,6 +216,45 @@ async fn failed_attempt_waits_until_redispatched_or_closed() {
 }
 
 #[tokio::test]
+async fn a_late_success_does_not_hide_a_later_failure() {
+    let w = world().await;
+    let r = task(&w, "login").await;
+    // Run 1 succeeds and releases to review; its upload is delayed.
+    w.svc.claim_task(&w.alice, &r, None, None).await.unwrap();
+    w.svc
+        .release_task(&w.alice, &r, Some(TaskState::Review), None, None, false)
+        .await
+        .unwrap();
+    set_state(&w, &w.alice, &r, TaskState::Ready).await;
+    // Run 2 fails and is recorded.
+    w.clock.advance(MINUTE);
+    w.svc.claim_task(&w.alice, &r, None, None).await.unwrap();
+    w.svc
+        .release_task(&w.alice, &r, None, None, None, false)
+        .await
+        .unwrap();
+    w.svc
+        .record_attempt(&w.alice, &failed_attempt(&r, AttemptOutcome::Failed, None))
+        .await
+        .unwrap();
+    assert_eq!(
+        of_kind(&attention(&w, &w.alice).await, "failed_attempt").len(),
+        1
+    );
+    // Run 1's success arrives afterwards.
+    w.clock.advance(MINUTE);
+    w.svc
+        .record_attempt(
+            &w.alice,
+            &failed_attempt(&r, AttemptOutcome::Succeeded, None),
+        )
+        .await
+        .unwrap();
+    let items = attention(&w, &w.alice).await;
+    assert_eq!(of_kind(&items, "failed_attempt").len(), 1, "{items:?}");
+}
+
+#[tokio::test]
 async fn failed_attempt_whose_release_failed_is_listed_once_the_lease_is_gone() {
     let w = world().await;
     // The run's release never happened: claim, then the failed attempt.
