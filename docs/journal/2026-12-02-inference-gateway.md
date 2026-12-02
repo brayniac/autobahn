@@ -29,12 +29,15 @@ Recommendation, with reasons in `docs/inference-gateway.md`:
   shared; reference count of in-flight requests plus leases; idle timeout.
 - Mac admission by a byte budget (weights + KV estimate, then measured
   footprint), idle-LRU eviction, bounded wait, then 503.
-- No bytes to a waiting caller until an engine is ready, and a wait limit
-  of at most 240 s, under pi's 300 s `httpIdleTimeoutMs`. Requests never
-  wait for a rack start.
-- Rack engines as one `anvil-vm` `run` payload per experiment, addressed by
-  `data_address = "auto:1"` and ended by an in-guest idle watchdog, gated on
-  a measurement spike (task 6 in the design).
+- No bytes to a waiting caller until an engine slot takes the request, a
+  wait limit of at most 240 s (under pi's 300 s `httpIdleTimeoutMs`) that
+  includes slot queueing in the gateway, and llama-server's SSE pings
+  forwarded after headers. Requests never start or wait for a rack engine;
+  leases start them.
+- Rack engines as an experiment with a background `anvil-vm` `run` step and
+  a blocking host step, addressed by `data_address = "auto:1"`, held by
+  gateway heartbeats and ended by an in-guest watchdog when they stop, gated
+  on a measurement spike (task 6 in the design).
 - Header tagging (`X-Autobahn-Job`, `X-Autobahn-Task`), SQLite request rows,
   Prometheus `/metrics`, a `report` command.
 - Detection: post-job user-wide sweep for processes carrying
@@ -64,9 +67,11 @@ table "Rack engines as SystemsLab jobs" lists each capability as documented,
 partly provided, not provided, conflicting or not verified, with its source.
 Whether `systemslab experiment cancel` ends a running experiment is
 conflicting: local-lab `vm.md` section 7 and the CLI help say cancel applies
-to queued experiments, while sections 3 and 7 of the same file say a cancel
-tears the guest down. The design therefore does not depend on cancel to stop
-an engine.
+to queued experiments, while infra `vm-jobs.md` says cancel signals the
+action's process group and the guest is torn down. local-lab `vm.md` section
+3 says a cancel ends a run whose `anvil-vm` step is in the background, and
+that a job whose only step is `anvil-vm` cannot be interrupted. The design
+uses the background shape and does not depend on cancel to stop an engine.
 
 ## Review findings
 
@@ -119,9 +124,24 @@ findings, also applied: the single-step `run` shape cannot be interrupted
 step plus a blocking host step; heartbeat timing against the idle limit;
 gateway engines no longer yield to each other; a gateway-restart rule;
 slot-aware selection and slot release; `auto:` addresses are reached at L2
-on the data network, so rack engines probably need a delta VM gateway;
+on the data network, so the gateway's host must be on that network
+(revised after the fourth review: the Mac at home may be);
 pi's retries on 503; attempt usage columns as a cross-check; the stale
 `env` sentence; Hugging Face model ids in the budget.
+
+A fourth review, of 901c636, returned "fix first" with two blocking
+findings in the rack job shape, fixed in the next commit: the host step's
+liveness polls would have counted as heartbeats and kept the engine alive,
+and the heartbeat listener, left running after the watchdog, would have held
+the payload's ssh channel open until `payload_timeout` (local-lab `vm.md`
+section 2). The listener now has separate heartbeat and liveness paths, and
+the payload kills both processes before exiting. Its other findings, also
+applied: host selection by job tags; a bounded first wait and three
+failures in the host step; the Mac at home may be on the data network; the
+restart criterion moved to task 3; in-flight counts not persisted; rack
+engines are not revived after the routing cutoff; queued experiments of an
+abandoned lease are cancelled; the prefill figure restated as derived;
+`sse_ping_interval` stripped from request bodies.
 
 First-review non-blocking findings also applied: pi's 300 s timeout; dispatch injecting
 the gateway URL and token; peak footprint excludes mmapped weights;
