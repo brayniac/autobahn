@@ -113,7 +113,7 @@ enum Cmd {
         #[arg(value_enum)]
         mode: TrainingMode,
     },
-    /// Write reviewed attempts from opted-in customers as fine-tuning data
+    /// Write reviewed attempts from opted-in projects as fine-tuning data
     /// (JSON Lines) to a directory.
     TrainingExport {
         dir: PathBuf,

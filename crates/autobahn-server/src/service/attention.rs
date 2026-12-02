@@ -25,8 +25,11 @@ pub const DEFAULT_CATCH_UP_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
 const MAX_DETAIL_CHARS: usize = 2000;
 
 /// Event kinds `catch_up` reports. `progress`, `lease_renewed`,
-/// `customer_created`, `training_opt_in_changed` and `training_changed` are left out: progress
-/// notes and renewals are frequent and say little about what changed.
+/// `customer_created`, `training_opt_in_changed` and `training_changed` are
+/// left out. Progress notes and renewals are frequent and say little about
+/// what changed. The other three are made only by the admin CLI and change
+/// no task or doc; a project's effective training setting is reported by
+/// `get_project` instead.
 const CATCH_UP_KINDS: [&str; 13] = [
     "project_created",
     "project_updated",

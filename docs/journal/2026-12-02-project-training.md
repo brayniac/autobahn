@@ -4,7 +4,7 @@ opened: 2026-12-02
 updated: 2026-12-02
 task: AB-49
 branch: task/ab-49
-prs: []
+prs: [15]
 ---
 # Per-project training setting
 
@@ -33,8 +33,15 @@ wanted (AB-49, task 5 of `docs/review-panel.md`).
 - `Project` (from `get_project`, `list_projects`) gains `training` and
   `training_source` (`project` or `customer`).
 - Tests in `crates/autobahn-server/tests/training.rs`: project in under
-  customer out, project out under customer in, inherit, rename survival,
-  event.
+  customer out, project out under customer in, content stored while in is
+  dropped from the export once the project opts out, inherit, rename
+  survival and former-key resolution, event.
+- Mutation-checked in review: reading only the customer's value in
+  `record_attempt`, in `training_attempts` or in `PROJECT_SELECT`, storing 0
+  for `inherit`, dropping the `training_changed` write, and matching only
+  `p.key` in `set_project_training` each turn at least one of these tests
+  red. Before `project_out_excludes_content_stored_while_in` was added, the
+  `training_attempts` mutation was caught only by the project-in test.
 
 ## Decisions
 
@@ -53,4 +60,7 @@ wanted (AB-49, task 5 of `docs/review-panel.md`).
 
 ## Left to do
 
-- Nothing for this effort.
+- The AB-53 experiment's `experiments/review-panel/export.sql` (branch
+  `task/ab-53`, not on main) selects `c.training_opt_in AS training_in` and
+  says it is the effective setting until AB-49. Once this is deployed it
+  should select `COALESCE(p.training, c.training_opt_in)`. Noted on AB-53.

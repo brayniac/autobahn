@@ -1461,6 +1461,22 @@ async fn project_out_overrides_customer_in() {
     assert_eq!(stored_and_exported(&w, &t, "p1").await, (false, 0));
 }
 
+/// Content stored while the project was opted in leaves the export once the
+/// project opts out, though its customer is still in.
+#[tokio::test]
+async fn project_out_excludes_content_stored_while_in() {
+    let w = world().await;
+    let t = task(&w, "One").await;
+    w.svc.set_training_opt_in("acme", true).await.unwrap();
+    assert_eq!(stored_and_exported(&w, &t, "p1").await, (true, 1));
+    w.svc
+        .set_project_training("WEB", Some(false))
+        .await
+        .unwrap();
+    let (_dir, c) = export(&w, &[]).await;
+    assert_eq!(c.attempts, 0);
+}
+
 #[tokio::test]
 async fn project_inherit_follows_the_customer() {
     let w = world().await;
@@ -1491,10 +1507,20 @@ async fn project_setting_is_per_project_and_survives_a_rename() {
         .unwrap();
     w.svc.set_project_training("WEB", Some(true)).await.unwrap();
     w.svc.rename_project("WEB", "SITE", false).await.unwrap();
-    // The former key resolves, and the setting stayed with the project.
-    let p = w.svc.set_project_training("web", Some(true)).await.unwrap();
-    assert_eq!(p.key, "SITE");
+    // The setting stayed with the project.
+    let p = w.svc.get_project(&w.alice, "SITE").await.unwrap();
     assert!(p.training);
+    assert_eq!(p.training_source, "project");
+    // The former key resolves to the same project.
+    let p = w
+        .svc
+        .set_project_training("web", Some(false))
+        .await
+        .unwrap();
+    assert_eq!(p.key, "SITE");
+    assert!(!p.training);
+    let p = w.svc.get_project(&w.alice, "SITE").await.unwrap();
+    assert!(!p.training);
     let api = w.svc.get_project(&w.alice, "API").await.unwrap();
     assert!(!api.training);
     assert_eq!(api.training_source, "customer");

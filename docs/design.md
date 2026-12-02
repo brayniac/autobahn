@@ -695,7 +695,7 @@ The content:
   empty author, say) changes the version only if a sentinel reaches it,
   so whoever adds such a branch must add a sentinel. The version is not
   `prompt_sha256`, which hashes the rendered prompt and differs between
-  tasks. The two fields are kept for every customer, opted in or not,
+  tasks. The two fields are kept for every project, opted in or not,
   and are NULL on attempts recorded before they existed. They are what
   lets workers be compared by (model, prompt template version).
 - The agent's own session record, read from regular files in
@@ -792,19 +792,21 @@ has none, its customer's (`training-opt-in`, the default for the customer's
 projects). Both are CLI only, so no agent can change them. A project's
 setting overrides the customer's in either direction. It is
 `projects.training` (NULL inherits, 1 in, 0 out), keyed by project id, so a
-key rename (including via a former key) does not affect it; each change
-records `training_changed` with `{from, to}`. `get_project` and
-`list_projects` report the effective `training` and its `training_source`
-(`project` or `customer`). For other projects the attempt is stored without it, which still allows comparing
-outcomes across models. Opting out stops new content being stored and
-excludes the customer from exports. Content already stored stays in the
+key rename does not affect it, and PROJECT may be a former key. Each change
+records `training_changed` with `{from, to}` (null for inherit).
+`get_project` and `list_projects` report the effective `training` and its
+`training_source` (`project` or `customer`). For projects that are not
+opted in the attempt is stored without the content, which still allows
+comparing outcomes across models. Opting out, at either level, stops new
+content being stored and excludes the project from exports, including
+content stored while it was opted in. Content already stored stays in the
 database; there is no delete command.
 
 ### Usage and metrics
 
 When an attempt is recorded, the server reads usage from its trajectory
 and stores it in columns of `attempts`. The trajectory is read as sent, so
-usage is kept even when the customer is not opted in and the trajectory
+usage is kept even when the project is not opted in and the trajectory
 itself is dropped. Each column is NULL when the attempt has no trajectory,
 its format is not listed here, or the usage is missing or does not parse;
 none of these fails the ingest. autobahn-client leaves out a trajectory over
@@ -826,7 +828,7 @@ charge. Wall time is the existing `duration_ms`. pi's `reasoning` and
 
 `autobahn-admin training-backfill-usage` fills these columns for attempts
 that have a stored trajectory and no usage yet. It reaches only attempts
-whose trajectory was stored: those recorded while the customer was opted in,
+whose trajectory was stored: those recorded while the project was opted in,
 with content inside the size limits. It is safe to re-run.
 
 `GET /metrics` returns Prometheus text, computed from the database on each
@@ -914,8 +916,8 @@ rules.
 
 ### Exporting
 
-`training-export DIR` writes JSON Lines from opted-in projects (the effective setting above), labelled
-by each attempt's newest review:
+`training-export DIR` writes JSON Lines from opted-in projects (the
+effective setting above), labelled by each attempt's newest review:
 
 | File | Record |
 | --- | --- |
@@ -1126,8 +1128,8 @@ and finds themes. Event kinds included: `task_created`, `task_claimed`,
 `handoff.left_to_do`), `attempt_recorded` (outcome in `data`),
 `attempt_reviewed` (verdict in `data`), `lease_expired`, `doc_written`,
 `project_created`, `project_updated` and `project_renamed`. The other
-recorded kinds, `progress`, `lease_renewed`, `customer_created` and
-`training_opt_in_changed`, are left out. `holding`
+recorded kinds, `progress`, `lease_renewed`, `customer_created`,
+`training_opt_in_changed` and `training_changed`, are left out. `holding`
 lists tasks with a live lease at `until`, with the holder.
 
 The window depends on `since` and `after_event`:
