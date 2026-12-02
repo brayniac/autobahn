@@ -55,7 +55,9 @@ are numeric.
 
 An actor claims a task before working on it. A claim sets
 `lease_actor_id` and `lease_expires_at` (default 30 minutes) and moves a
-`backlog`/`ready` task to `in_progress`. The claim is a single conditional
+`backlog`, `ready` or `review` task to `in_progress`, recording the state it
+came from in `in_progress_from`. A claim on a `blocked` or `in_progress` task
+leaves the state alone. The claim is a single conditional
 `UPDATE`; it succeeds only if there is no lease, the lease has expired, or the
 caller already holds it. `log_progress` by the holder renews a live lease;
 once the lease has expired, the holder must `claim_task` again, whether or
@@ -63,10 +65,33 @@ not the sweeper has run. Before the sweep the call is refused with a
 conflict; after it, the call records the note and leaves the task without a
 lease.
 
-A sweeper runs every 60 seconds. For each `in_progress` task whose lease has
-expired, it clears the lease, sets the state back to `ready` and records a
-`lease_expired` event. A crashed agent therefore leaves its task in the queue
-instead of in progress indefinitely. The event's `handoff_since_claim` says
+A sweeper runs every 60 seconds. For each task whose lease has expired, it
+clears the lease and records a `lease_expired` event. An `in_progress` task
+claimed from `review` goes back to `review` and keeps its assignee; any other
+`in_progress` task goes back to `ready` and is unassigned; a task in another
+state keeps its state and assignee. A crashed agent therefore leaves its
+task in the queue instead of in progress indefinitely, and a reviewer who
+goes quiet leaves the worker's attempt still awaiting review.
+
+Claiming a task in `review` (a reviewer picking it up to check a worker's
+commit) moves it to `in_progress`, so list views show someone working on it
+rather than a task waiting for a reviewer. The reviewer then either calls
+`complete_task` (to `done`, or back to `review`), or releases it with a
+handoff; `release_task` defaults to `ready` and takes any state other than
+`in_progress`, `review` included.
+
+State transitions, by call:
+
+| From | Call | To |
+|------|------|----|
+| `backlog`, `ready`, `review` | `claim_task` | `in_progress` |
+| `blocked`, `in_progress` | `claim_task` | unchanged |
+| any open state | `release_task` | the given state, default `ready`; never `in_progress` |
+| any open state | `complete_task` | `done` (default) or `review` |
+| `in_progress`, claimed from `review` | lease expiry (sweeper) | `review` |
+| `in_progress`, otherwise | lease expiry (sweeper) | `ready` |
+| any other state | lease expiry (sweeper) | unchanged |
+| any | `update_task` with a state | that state; never `in_progress` | The event's `handoff_since_claim` says
 whether the holder wrote a handoff after their most recent claim (claiming
 your own lease again after it expired counts as a new claim); when it is
 false, the next worker starts without one and any unpushed work is only on
