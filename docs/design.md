@@ -57,9 +57,9 @@ are numeric.
 
 `autobahn-server project-rename OLD NEW [--force]` changes a project's key, for
 example from `AB` to `AUTOBAHN`. Tasks, events and docs reference the project
-by id, attempts reference the task, and a task's ref is computed from the project's key and the
-task's number, so every ref changes with the key (`AB-12` becomes
-`AUTOBAHN-12`) and no task row is rewritten.
+by id, attempts reference the task, and a task's ref is computed from the
+project's key and the task's number, so every ref changes with the key
+(`AB-12` becomes `AUTOBAHN-12`) and no task row is rewritten.
 
 - NEW follows the key rules of project creation (2-10 characters, A-Z then A-Z
   or 0-9, upper-cased). The rename is refused if NEW is another project's key
@@ -73,11 +73,13 @@ task's number, so every ref changes with the key (`AB-12` becomes
   `leased` lists the refs (under the old key) that held a live lease.
 
 The key the project leaves is stored in `project_key_aliases` (migration
-0008). Every tool and endpoint that takes a project key or a task ref resolves
-a former key to the project: `project_brief`, `search_tasks`, `get_task`,
-`claim_task`, `log_progress`, `write_doc`, `catch_up` and every other MCP tool
-and JSON API route go through `resolve_project` or `resolve_task`. Responses always use the current
-key, and new tasks get it. A former key cannot be used for a new project.
+0008). Every MCP tool and JSON API route that looks up an existing project by
+key or a task by ref (`project_brief`, `search_tasks`, `get_task`,
+`claim_task`, `log_progress`, `write_doc`, `catch_up` and the rest) goes
+through `resolve_project` or `resolve_task`, which accept a former key.
+`project` and `task` fields in responses use the current key, and new tasks
+get it. An event's `data` keeps the keys and refs it was recorded with.
+`create_project` refuses a former key.
 Renaming back to a former key removes that alias, so a project never has its
 own key as an alias. The metrics exclusion list also matches former keys, so a
 project excluded as `AB` stays excluded after it becomes `AUTOBAHN`.
