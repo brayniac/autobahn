@@ -355,9 +355,10 @@ async fn catch_up_arguments_reach_the_query() {
     assert!(refused, "an unparseable since is refused");
 }
 
-/// After `project-rename`, every MCP tool and JSON API route that takes a
-/// project key or a task ref accepts the former key, in any case, and answers
-/// with the current one.
+/// After `project-rename`, the MCP tools and JSON API GET routes below accept
+/// the former key in either case and answer with the current one.
+/// `review_attempt` and `POST /api/attempts` are not called here; they resolve
+/// the ref through `resolve_task` like the rest.
 #[tokio::test]
 async fn former_keys_resolve_over_mcp_and_the_api() {
     let (svc, base) = serve().await;
@@ -441,6 +442,14 @@ async fn former_keys_resolve_over_mcp_and_the_api() {
         let r = call(&alice, tool, args).await;
         assert_ne!(r.is_error, Some(true), "{tool}: {}", text(&r));
     }
+    // catch_up reports the rename itself.
+    let r = call(
+        &alice,
+        "catch_up",
+        json!({ "since": "1970-01-01T00:00:00Z", "projects": ["site"] }),
+    )
+    .await;
+    assert!(text(&r).contains("project_renamed"), "{}", text(&r));
 
     let http = reqwest::Client::new();
     for path in [

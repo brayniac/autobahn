@@ -41,8 +41,8 @@ records, config).
 ## Decisions
 
 - CLI only, no MCP tool or HTTP route. The rename changes names that people
-  and scripts outside the database use, and is rare; the other operator
-  commands (`customer-add`, `member-add`, `training-opt-in`) are CLI-only.
+  and scripts outside the database use, and is rare; the operator commands
+  `member-add` and `training-opt-in` are CLI-only too.
   Reopen if renames need to happen without shell access to the server host.
 - `forced` in the event records whether `--force` was given, and `leased`
   lists the refs that held a live lease, so a forced rename with no leases is
@@ -64,7 +64,8 @@ records, config).
   refs resolve through the alias, and rewriting history text loses what was
   written. Reopen if a reader needs old refs shown under the new key.
 - Renaming remote branches: excluded by the task, and a handoff's
-  `code.branch` already points at the old name.
+  `code.branch` already points at the old name. Reopen if a tool needs a
+  task's branch name to match its current ref.
 - Exposing rename over MCP restricted to admins: see Decisions.
 
 ## Verification
@@ -72,14 +73,20 @@ records, config).
 `cargo test --workspace --all-targets` (with the `GIT_CONFIG_*` variables
 unset) passes, including the rename tests in
 `crates/autobahn-server/tests/service.rs` (`rename_*`,
-`renaming_back_to_a_former_key_leaves_no_self_alias`), `tests/cli.rs`
+`renaming_back_to_a_former_key_leaves_no_self_alias`,
+`a_former_key_stays_reserved_across_customers_and_case`), `tests/mcp.rs`
+(`former_keys_resolve_over_mcp_and_the_api`), `tests/cli.rs`
 (`project_rename_through_the_binary`) and `tests/training.rs`
 (`metrics_exclude_projects`). Disabling the alias match in `push_key_match`
-fails three of the four service tests; disabling it in `NOT_EXCLUDED` fails
-`metrics_exclude_projects`.
+fails four of the five rename tests in `tests/service.rs`,
+`former_keys_resolve_over_mcp_and_the_api` and
+`dispatch_after_a_project_rename_continues_the_old_branch`; disabling it in
+`NOT_EXCLUDED` fails `metrics_exclude_projects`.
 
 ## Left to do
 
 - Rename the live `AB` project. An operational step after this is deployed;
   out of scope for AB-66.
-- Migration numbers after this one: AB-50 takes 0009 and AB-49 takes 0010.
+- Migration numbers after this one, in the merge order set for these tasks:
+  AB-50 (`0007_in_progress_from.sql` on `task/ab-50`) takes 0009 and AB-49
+  takes 0010.

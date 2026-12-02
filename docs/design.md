@@ -56,8 +56,8 @@ are numeric.
 ## Renaming a project
 
 `autobahn-server project-rename OLD NEW [--force]` changes a project's key, for
-example from `AB` to `AUTOBAHN`. Tasks, events, docs and attempts reference
-the project by id, and a task's ref is computed from the project's key and the
+example from `AB` to `AUTOBAHN`. Tasks, events and docs reference the project
+by id, attempts reference the task, and a task's ref is computed from the project's key and the
 task's number, so every ref changes with the key (`AB-12` becomes
 `AUTOBAHN-12`) and no task row is rewritten.
 
@@ -75,8 +75,8 @@ task's number, so every ref changes with the key (`AB-12` becomes
 The key the project leaves is stored in `project_key_aliases` (migration
 0008). Every tool and endpoint that takes a project key or a task ref resolves
 a former key to the project: `project_brief`, `search_tasks`, `get_task`,
-`claim_task`, `log_progress`, `write_doc`, the JSON API and the rest all go
-through `resolve_project` or `resolve_task`. Responses always use the current
+`claim_task`, `log_progress`, `write_doc`, `catch_up` and every other MCP tool
+and JSON API route go through `resolve_project` or `resolve_task`. Responses always use the current
 key, and new tasks get it. A former key cannot be used for a new project.
 Renaming back to a former key removes that alias, so a project never has its
 own key as an alias. The metrics exclusion list also matches former keys, so a
@@ -84,8 +84,8 @@ project excluded as `AB` stays excluded after it becomes `AUTOBAHN`.
 
 The rename is an admin CLI command only. There is no MCP tool or HTTP route
 for it: it is rare, it changes names that people and scripts outside the
-database use, and the other operator commands (`customer-add`, `member-add`,
-`training-opt-in`) are CLI-only for the same reason. Running it needs access
+database use, and the operator commands `member-add` and `training-opt-in`
+are CLI-only for the same reason. Running it needs access
 to the database file.
 
 Not rewritten:
@@ -95,12 +95,15 @@ Not rewritten:
 - Git branches. A task that has a handoff keeps its branch: pickup checks out
   the handoff's `code.branch` (`task/ab-12`) and checkpoint pushes to that
   branch's upstream, and dispatch uses the handoff's `code.branch` as the push
-  target. Only a task with no handoff branch gets a branch named from its
-  current ref (`task/autobahn-12`). Remote branches are not renamed.
+  target. Dispatch names a branch from the current ref (`task/autobahn-12`)
+  only for a task with no handoff branch. Remote branches are not renamed.
 - The client's job records and job-branch registry, which hold the ref the
   job started under.
 - External configuration and scripts: `--metrics-exclude-project` values
   (matched through the alias, but not changed), shell scripts, notes.
+- `/metrics` series, which are labelled with the current key. Series under the
+  old key stop, and series under the new key start with the project's full
+  totals.
 
 ## Task leases
 
@@ -1083,8 +1086,8 @@ and finds themes. Event kinds included: `task_created`, `task_claimed`,
 `handoff.title`, the first line that is not a heading, and
 `handoff.left_to_do`), `attempt_recorded` (outcome in `data`),
 `attempt_reviewed` (verdict in `data`), `lease_expired`, `doc_written`,
-`project_created` and `project_updated`. The other recorded kinds,
-`progress`, `lease_renewed`, `customer_created` and
+`project_created`, `project_updated` and `project_renamed`. The other
+recorded kinds, `progress`, `lease_renewed`, `customer_created` and
 `training_opt_in_changed`, are left out. `holding`
 lists tasks with a live lease at `until`, with the holder.
 
