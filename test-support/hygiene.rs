@@ -67,10 +67,15 @@
 //! nothing; `scrub_git_env` is the same removal for any `Command`.
 //!
 //! A test that runs its own binary again as a helper process (a sleeper, for
-//! example) sets `HYGIENE_SKIP` in the helper's environment. Then `init`
-//! returns at once: no scrub, no sandbox of its own and no exit check. The
-//! helper inherits the parent's scrubbed environment and sandbox
-//! directories, and the parent's exit check covers it.
+//! example) sets `HYGIENE_SKIP` in the helper's environment. When `TMPDIR`
+//! is the `tmp` directory of a sandbox (its parent is named
+//! `autobahn-test-*`), `init` then returns at once: no scrub, no sandbox of
+//! its own and no exit check. The helper's environment is the one its
+//! launcher gives it. The parent's exit check finds the helper as it finds
+//! any other process (see Limitations). Outside a sandbox `HYGIENE_SKIP` is
+//! ignored and removed with the other scrubbed variables, so a value left in
+//! a shell turns hygiene off neither for the binary nor for the processes
+//! its tests start.
 //!
 //! The scrub, the redirected directories and the checks are for Unix. The
 //! start-up hook is `.init_array` (ELF) or `__mod_init_func` (macOS).
@@ -157,14 +162,25 @@ static SANDBOX: OnceLock<Sandbox> = OnceLock::new();
 #[cfg_attr(not(target_os = "macos"), unsafe(link_section = ".init_array"))]
 static INIT: extern "C" fn() = init;
 
+/// Whether `TMPDIR` is a sandbox's `tmp` directory.
+fn in_sandbox_tmp() -> bool {
+    let tmp = std::env::temp_dir();
+    tmp.file_name().is_some_and(|n| n == "tmp")
+        && tmp
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("autobahn-test-"))
+}
+
 extern "C" fn init() {
-    if std::env::var_os("HYGIENE_SKIP").is_some() {
+    if std::env::var_os("HYGIENE_SKIP").is_some() && in_sandbox_tmp() {
         return;
     }
     let scrub: Vec<OsString> = std::env::vars_os()
         .filter_map(|(k, _)| {
             let s = k.to_str()?;
-            (is_git_var(s) || s.starts_with("AUTOBAHN_")).then_some(k)
+            (is_git_var(s) || s.starts_with("AUTOBAHN_") || s == "HYGIENE_SKIP").then_some(k)
         })
         .collect();
     for k in scrub {

@@ -100,7 +100,10 @@ Not rewritten:
   target. Dispatch names a branch from the current ref (`task/autobahn-12`)
   only for a task with no handoff branch. Remote branches are not renamed.
 - The client's job records and job-branch registry, which hold the ref the
-  job started under.
+  job started under. A job started under the old key holds its task lock
+  and job record under that key, so a dispatch under the new key does not
+  find it in steps 2 and 3 of `dispatch` (Job supervisors); only step 4's
+  lease check refuses it, while the job's lease is held.
 - External configuration and scripts: `--metrics-exclude-project` values
   (matched through the alias, but not changed), shell scripts, notes.
 - `/metrics` series, which are labelled with the current key. Series under the
@@ -1304,7 +1307,10 @@ the old file or the new one. A file that does not parse is reported as
 What `dispatch` does, in order:
 
 1. Policy and token, as now (`dispatch.rs:307-308`). Call `whoami` with the
-   token and keep `actor.display` as `worker_actor`.
+   token and keep `actor.display` as `worker_actor`. Call `get_task` and use
+   the server's `task.ref` from here on, so a former project key and the
+   current one take the same task lock. An unknown task fails here, before
+   anything is created.
 2. Take `task-<hex>.lock` with `LOCK_NB`, or refuse with "<task> already
    has a job on this machine (job <id>, phase <phase>)", naming the job
    from a scan of the control directories (subsection 5), or "<task>
@@ -1317,7 +1323,8 @@ What `dispatch` does, in order:
    process, and refuse with "job <id> on <task> is being recovered;
    dispatch again when it is done". For each whose lock is held, refuse
    naming it.
-4. `get_task`; refuse on a lease holder (`dispatch.rs:330-333`).
+4. `get_task` again, after the lock; refuse on a lease holder
+   (`dispatch.rs:330-333`).
 5. Create `supervisors/.<id>.tmp/`, lock `supervisor.lock`, write
    `state.json` with phase `dispatching`, `owner` (kind `dispatch`), the
    task, worker, `worker_actor`, `prior_state`, repository root and
@@ -2685,7 +2692,7 @@ New tests, each with the mutation that must turn it red and why it does:
 | 38 | The SIGTERM commit leaves out the handoff file: as row 22, with a gated worker that writes `$AUTOBAHN_HANDOFF_PATH` before it waits. The side branch's tip has `work.txt` and no `.autobahn-handoff.md` (`git ls-tree`). | Step 4 commits with no excluded paths and no check of the tip. | `commit_all` adds every file in the worktree, the handoff file included, and nothing stops the push. |
 | 39 | The owner-group kill, as a unit test on Linux and macOS: a leader started with `process_group(0)` starts two children, one with `AUTOBAHN_SUPERVISOR=<id>` and one without, then exits, so the group outlives its leader. The test reaps the leader (waits for its exit status) before the call, so no zombie has the leader's pid. Call the owner-group kill with the leader's pid and start time and, on Linux, the current `boot_id`. The marked child is killed; the unmarked one is alive. | Kill every member of the group when no live process has the leader's pid, as 108bb8f did. | The unmarked child is in the group and is killed. |
 | 40 | The owner-group kill after a reboot, Linux only: as row 39, with the `boot_id` recorded for the leader set to a value different from `/proc/sys/kernel/random/boot_id`. Both children are alive. | Remove the `boot_id` test. | The marked child matches and is killed. |
-| 41 | The supervisor is not a descendant of the dispatching process: dispatch the gated worker; read `owner.pid` from `state.json`; `kill(pid, 0)` succeeds, and `ps -o ppid= -p <pid>` prints a non-empty value that is not the test process's pid. Without the first two assertions the row passes when the supervisor is dead, because `ps` then prints nothing. | `run-job` does not fork, as in row 2's mutation. | The intermediate is the supervisor, and its parent is the test process, which spawned it. |
+| 41 | The supervisor is not a descendant of the dispatching process: dispatch the gated worker; read `owner.pid` from `state.json`; `kill(pid, 0)` succeeds, and `ps -o ppid= -p <pid>` prints a non-empty value that is not the test process's pid. Without the first two assertions the row passes when the supervisor is dead, because `ps` then prints nothing. On Linux the test binary is a child subreaper (`test-support/hygiene.rs`), so the orphaned supervisor's parent is the test process; the `ppid` comparison is made on other systems only, and row 2 catches the same mutation on Linux. | `run-job` does not fork, as in row 2's mutation. | The intermediate is the supervisor, and its parent is the test process, which spawned it. |
 | 42 | A swept lease still gets a handoff: SIGKILL the supervisor while the gated worker waits; set the task's `lease_expires_at` in the past through `Service::pool()` (`service/mod.rs:90`) and call `sweep_expired_leases`; recover. The task is `ready` with no `task_released` after the job's claim; its newest handoff is by the worker's actor, names the worktree path, and says the lease expired and was cleared before recovery ran; `end = supervisor_lost`. | Treat a swept lease like any other failed check: write nothing. | Recovery writes no handoff, so the task's newest handoff is not by the worker's actor and does not name the worktree. Without the mutation the handoff is accepted: the history after the job's claim has only `lease_expired`, with no actor, the holder is null, and `write_handoff` accepts the worker's actor as the most recent claimant with no live lease (`handoffs.rs:213-234`). |
 | 43 | Recovery kills a dead worker's leftover group: as row 9, but `go` is created after the SIGKILL, so the worker writes its handoff and exits while its `sleep 60 &` stays in its group. Once the worker's pid is gone, `job_status` from a second `Dispatcher`. Within 2 s `child.pid`'s process is gone; `state.json` has `kill_reason = supervisor_lost`; the handoff says recovery killed processes of the worker's group; `end = supervisor_lost`. | Enumerate the worker's group only when the worker's pid is live with the recorded start time, as b68b511 did. | The worker has exited, so the mutated step 2 kills nothing and writes no `kill_reason`; the `sleep` carries `AUTOBAHN_WORKER=<id>`, is still in group `worker.pid`, and survives. |
 | 44 | SIGTERM after the `running` write and before the gate byte: `pause` at `before_byte`; read `worker.pid` from `state.json` once `<path>.paused` exists, then SIGTERM the supervisor. The job ends with `end = terminated`; `started` never appears; `state.json` has `worker = null`; that pid is gone; the worktree and job branch are gone; the task is in its prior state; the remote has no `<remote_branch>-<job id>` branch; the server has no attempt. | Choose the stop path by the phase on disk instead of the stage: `running` with `worker` recorded takes the worker-stage path. | The mutated path kills the gate's group, then releases to `ready`, commits and pushes the side branch (step 4), and uploads an attempt (step 5), for a worker program that never ran. The task is `ready`, not its prior state, and the side branch and the attempt exist. |

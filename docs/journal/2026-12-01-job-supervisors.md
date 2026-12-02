@@ -199,17 +199,29 @@ rename) needed three changes:
   failed, and each killed sleeper left its own sandbox in the parent's
   temp dir. The sleeper now sets `HYGIENE_SKIP`, which makes hygiene's
   `init` return before the scrub, the sandbox and the exit check.
-- The test helper `alive` counts a zombie as gone, as `tests/dispatch.rs`
-  does, because under hygiene's Linux subreaper a killed grandchild stays a
-  zombie child of the test process.
+- The test helper `alive` returns false for a zombie, as in
+  `tests/dispatch.rs`. `gone` already did; before, `assert!(alive(pid))`
+  passed on a zombie, which under hygiene's Linux subreaper is what a dead
+  grandchild becomes. Row 41's `ppid` comparison is skipped on Linux,
+  where the subreaper makes the test process the orphaned supervisor's
+  parent; row 2 catches the same mutation there.
 - `dispatch` resolves the typed task ref to the server's current ref before
   taking the task lock, so a former project key and the current one take
-  the same lock. AB-66's in-session running-job check is not kept; the task
-  lock covers it across processes.
+  the same lock (test `two_spellings_of_a_task_take_the_same_task_lock`).
+  AB-66's in-session running-job check is not kept; the task lock covers it
+  across processes.
+
+The merge is 54decc4 and the test fixes are 8cad695 and the commit after
+it.
 
 ## Left to do
 
 - Stage 2 (AB-52).
+- A job started before a project rename holds its task lock and job record
+  under the old key, so a dispatch under the new key does not see it until
+  step 4's lease check (design.md, project rename, "Not rewritten"). A fix
+  needs a rename-stable task id from the server (`Task.id` is not
+  serialised, `model.rs`). Reopen if a rename happens while jobs run.
 - Not changed from main and listed in the design's Deviations: `Tracker`
   resends a tool call once after a transport error, and tool calls have no
   timeout.

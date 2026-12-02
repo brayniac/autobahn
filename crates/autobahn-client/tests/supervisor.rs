@@ -174,6 +174,15 @@ fn sleeper_sh() -> String {
     format!("AUTOBAHN_TEST_SLEEP=1 HYGIENE_SKIP=1 {}", argv.join(" "))
 }
 
+/// [`sleeper_sh`] with `exec`, so the shell becomes the sleeper.
+fn sleeper_exec_sh() -> String {
+    let argv: Vec<String> = sleeper_argv().iter().map(|a| format!("'{a}'")).collect();
+    format!(
+        "AUTOBAHN_TEST_SLEEP=1 HYGIENE_SKIP=1 exec {}",
+        argv.join(" ")
+    )
+}
+
 /// The body of [`sleeper_argv`]'s process.
 #[test]
 #[ignore]
@@ -583,6 +592,10 @@ async fn the_supervisor_is_not_a_child_of_the_dispatcher() {
         .unwrap();
     let ppid = String::from_utf8_lossy(&out.stdout).trim().to_string();
     assert!(!ppid.is_empty());
+    // On Linux the test binary is a child subreaper (test-support/hygiene.rs),
+    // so the orphaned supervisor is re-parented to it; row 2 catches the
+    // mutation there.
+    #[cfg(not(target_os = "linux"))]
     assert_ne!(ppid, std::process::id().to_string());
     std::fs::write(job_dir(&s, &job.id).join("go"), "").unwrap();
     wait_done(&d, &job.id, 60).await;
@@ -1008,7 +1021,7 @@ async fn recovery_kills_the_dead_owners_git_in_flight() {
         "-c".into(),
         // `exec VAR=value cmd` makes sh look for a program named
         // `VAR=value`; the assignment goes before `exec`.
-        sleeper_sh().replacen("HYGIENE_SKIP=1 ", "HYGIENE_SKIP=1 exec ", 1),
+        sleeper_exec_sh(),
     ]);
     let d = b.build(&s);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await;
@@ -1216,6 +1229,34 @@ async fn a_second_dispatch_of_a_task_waits_for_the_task_lock() {
     wait_done(&d, &job.id, 60).await;
 }
 
+/// After a project rename (WEB to SITE), a dispatch by the former key takes
+/// the same task lock as one by the current key, so it is refused while the
+/// first is between its lock and its claim.
+#[tokio::test]
+async fn two_spellings_of_a_task_take_the_same_task_lock() {
+    let s = setup().await;
+    s.svc.rename_project("WEB", "SITE", false).await.unwrap();
+    let p = s.tmp.path().join("pause");
+    let mut b = D::new(gated(&s));
+    b.dhooks.pause_before_claim = Some(p.clone());
+    let d = b.build(&s);
+    let d2 = D::new(gated(&s)).build(&s);
+    let dd = d.clone();
+    let repo = s.repo.clone();
+    let h = tokio::spawn(async move { dd.dispatch("SITE-1", "pi-local", &repo).await });
+    wait_file(&s.tmp.path().join("pause.paused"), 30).await;
+    let err = d2.dispatch("web-1", "pi-local", &s.repo).await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("SITE-1 already has a dispatch in progress"),
+        "{err:#}"
+    );
+    std::fs::write(&p, "").unwrap();
+    let job = h.await.unwrap().unwrap();
+    assert_eq!(job.task, "SITE-1");
+    std::fs::write(job_dir(&s, &job.id).join("go"), "").unwrap();
+    wait_done(&d, &job.id, 60).await;
+}
+
 /// Row 28: `max_jobs = 1` queues the second job.
 #[tokio::test]
 async fn max_jobs_queues_a_second_job() {
@@ -1410,7 +1451,7 @@ fn the_worker_group_kill_takes_only_the_jobs_processes() {
     // A group with no matching member is left alone.
     let other = std::process::Command::new("/bin/sh")
         .arg("-c")
-        .arg(sl.replacen("HYGIENE_SKIP=1 ", "HYGIENE_SKIP=1 exec ", 1))
+        .arg(sleeper_exec_sh())
         .env_remove("AUTOBAHN_WORKER")
         .process_group(0)
         .spawn()
