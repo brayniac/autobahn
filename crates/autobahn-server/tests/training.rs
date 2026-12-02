@@ -1241,6 +1241,19 @@ async fn metrics_exclude_projects() {
             .count(),
         "{m}"
     );
+
+    // After a rename, excluding the former key still hides the project, and
+    // excluding the new key does too.
+    w.svc
+        .rename_project("SECRET", "HIDDEN", false)
+        .await
+        .unwrap();
+    for key in ["SECRET", "HIDDEN"] {
+        let after = autobahn_server::metrics::render(&w.svc, &[key.to_string()])
+            .await
+            .unwrap();
+        assert_eq!(after, m, "excluding {key}");
+    }
 }
 
 const WORKER_V: &str = "1111111111111111111111111111111111111111111111111111111111111111";

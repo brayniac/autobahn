@@ -1397,3 +1397,243 @@ async fn write_handoff_refused_on_a_closed_task() {
             .is_empty()
     );
 }
+
+fn web() -> TaskFilter {
+    TaskFilter {
+        project: Some("web".into()),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn rename_changes_refs_and_old_refs_keep_resolving() {
+    let w = world().await;
+    let r1 = task(&w, "one").await;
+    assert_eq!(r1, "WEB-1");
+    let r = w.svc.rename_project("web", "site", false).await.unwrap();
+    assert_eq!((r.from.as_str(), r.to.as_str()), ("WEB", "SITE"));
+    assert_eq!(r.aliases, ["WEB"]);
+    assert!(!r.forced && r.leased.is_empty());
+
+    // Reads by the new and the old key answer with the new key.
+    for reference in ["SITE-1", "WEB-1", "web-1"] {
+        let t = w.svc.get_task(&w.alice, reference).await.unwrap().task;
+        assert_eq!(t.reference, "SITE-1", "{reference}");
+        assert_eq!(t.project, "SITE");
+    }
+    for key in ["SITE", "WEB"] {
+        let brief = w.svc.project_brief(&w.alice, key).await.unwrap();
+        assert_eq!(brief.project.key, "SITE");
+        assert_eq!(brief.open_tasks[0].reference, "SITE-1");
+        let found = w
+            .svc
+            .search_tasks(
+                &w.alice,
+                &TaskFilter {
+                    project: Some(key.into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].reference, "SITE-1");
+    }
+    assert_eq!(w.svc.search_tasks(&w.alice, &web()).await.unwrap().len(), 1);
+
+    // Writes by the old key.
+    let claimed = w
+        .svc
+        .claim_task(&w.alice_bot, "WEB-1", None, None)
+        .await
+        .unwrap();
+    assert_eq!(claimed.reference, "SITE-1");
+    let t = w
+        .svc
+        .log_progress(&w.alice_bot, "web-1", "working")
+        .await
+        .unwrap();
+    assert_eq!(t.reference, "SITE-1");
+    let doc = w
+        .svc
+        .write_doc(
+            &w.alice,
+            &DocScope {
+                project: Some("WEB".into()),
+                customer: None,
+            },
+            "notes",
+            "Notes",
+            "body",
+            "",
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(doc.project.as_deref(), Some("SITE"));
+
+    // New tasks take the new key, by either key.
+    for key in ["WEB", "SITE"] {
+        let t = w
+            .svc
+            .create_task(
+                &w.alice,
+                NewTask {
+                    project: key.into(),
+                    title: "new".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(t.reference.starts_with("SITE-"), "{}", t.reference);
+    }
+
+    // The rename is recorded.
+    let events = w
+        .svc
+        .recent_activity(&w.admin, None, Some("SITE"), 100)
+        .await
+        .unwrap();
+    let e = events
+        .iter()
+        .find(|e| e.kind == "project_renamed")
+        .expect("project_renamed event");
+    assert_eq!(e.data["from"], "WEB");
+    assert_eq!(e.data["to"], "SITE");
+    assert_eq!(e.data["forced"], false);
+    assert_eq!(e.project.as_deref(), Some("SITE"));
+
+    // An old ref is still invisible to a non-member.
+    assert!(matches!(
+        w.svc.get_task(&w.carol, "WEB-1").await,
+        Err(Error::NotFound(_))
+    ));
+    // A former key cannot be taken by a new project.
+    assert!(matches!(
+        w.svc
+            .create_project(&w.alice, "acme", "WEB", "Again", "", None)
+            .await,
+        Err(Error::Conflict(_))
+    ));
+}
+
+#[tokio::test]
+async fn rename_is_refused_when_the_new_key_is_taken_or_invalid() {
+    let w = world().await;
+    // Another project's key, in another customer.
+    assert!(matches!(
+        w.svc.rename_project("WEB", "OPS", false).await,
+        Err(Error::Conflict(_))
+    ));
+    // Another project's former key.
+    w.svc.rename_project("OPS", "OPS2", false).await.unwrap();
+    assert!(matches!(
+        w.svc.rename_project("WEB", "OPS", false).await,
+        Err(Error::Conflict(_))
+    ));
+    // Creation's key rules.
+    for bad in ["A", "1AB", "WE-B", "TOOLONGKEY12"] {
+        assert!(
+            matches!(
+                w.svc.rename_project("WEB", bad, false).await,
+                Err(Error::Invalid(_))
+            ),
+            "{bad}"
+        );
+    }
+    // The key it already has, and a project that does not exist.
+    assert!(matches!(
+        w.svc.rename_project("WEB", "web", false).await,
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        w.svc.rename_project("NOPE", "NEW", false).await,
+        Err(Error::NotFound(_))
+    ));
+    // Nothing changed.
+    assert_eq!(w.svc.get_project(&w.alice, "WEB").await.unwrap().key, "WEB");
+}
+
+#[tokio::test]
+async fn rename_is_refused_during_a_live_lease_unless_forced() {
+    let w = world().await;
+    let a = task(&w, "a").await;
+    let b = task(&w, "b").await;
+    let c = task(&w, "c").await;
+    w.svc.claim_task(&w.alice, &a, None, None).await.unwrap();
+    w.svc.claim_task(&w.bob, &c, None, None).await.unwrap();
+    w.svc.claim_task(&w.bob, &b, None, None).await.unwrap();
+    // An expired lease does not block.
+    expire_lease_of(&w, &b).await;
+
+    let err = w
+        .svc
+        .rename_project("WEB", "SITE", false)
+        .await
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(matches!(err, Error::Conflict(_)), "{msg}");
+    assert!(msg.contains("WEB-1") && msg.contains("WEB-3"), "{msg}");
+    assert!(!msg.contains("WEB-2"), "{msg}");
+    assert_eq!(w.svc.get_project(&w.alice, "WEB").await.unwrap().key, "WEB");
+
+    let r = w.svc.rename_project("WEB", "SITE", true).await.unwrap();
+    assert!(r.forced);
+    assert_eq!(r.leased, ["WEB-1", "WEB-3"]);
+    let events = w
+        .svc
+        .recent_activity(&w.admin, None, Some("SITE"), 100)
+        .await
+        .unwrap();
+    let e = events.iter().find(|e| e.kind == "project_renamed").unwrap();
+    assert_eq!(e.data["forced"], true);
+    assert_eq!(e.data["leased"], serde_json::json!(["WEB-1", "WEB-3"]));
+    // The lease holder carries on under the old ref.
+    let t = w
+        .svc
+        .log_progress(&w.alice, "WEB-1", "still here")
+        .await
+        .unwrap();
+    assert_eq!(t.reference, "SITE-1");
+}
+
+/// Expire the lease on `reference` only, by task id.
+async fn expire_lease_of(w: &World, reference: &str) {
+    let id = w.svc.get_task(&w.admin, reference).await.unwrap().task.id;
+    sqlx::query("UPDATE tasks SET lease_expires_at = 1 WHERE id = ?")
+        .bind(id)
+        .execute(w.svc.pool())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn renaming_back_to_a_former_key_leaves_no_self_alias() {
+    let w = world().await;
+    task(&w, "one").await;
+    w.svc.rename_project("WEB", "SITE", false).await.unwrap();
+    w.svc.rename_project("SITE", "HOME", false).await.unwrap();
+    // OLD may be any former key.
+    let r = w.svc.rename_project("SITE", "WEB", false).await.unwrap();
+    assert_eq!((r.from.as_str(), r.to.as_str()), ("HOME", "WEB"));
+    assert_eq!(r.aliases, ["HOME", "SITE"]);
+    let aliases: Vec<String> =
+        sqlx::query_scalar("SELECT key FROM project_key_aliases ORDER BY key")
+            .fetch_all(w.svc.pool())
+            .await
+            .unwrap();
+    assert_eq!(aliases, ["HOME", "SITE"]);
+    for reference in ["WEB-1", "SITE-1", "HOME-1"] {
+        assert_eq!(
+            w.svc
+                .get_task(&w.alice, reference)
+                .await
+                .unwrap()
+                .task
+                .reference,
+            "WEB-1"
+        );
+    }
+    assert_eq!(task(&w, "two").await, "WEB-2");
+}

@@ -3,16 +3,28 @@
 use std::collections::BTreeMap;
 
 use serde_json::json;
-use sqlx::{QueryBuilder, Sqlite};
+use sqlx::{QueryBuilder, Sqlite, SqliteConnection};
 
 use super::{EventScope, Service, TaskFilter, new_id, push_visible, unique_to_conflict};
 use crate::error::{Error, Result};
-use crate::model::{Actor, Customer, Project, ProjectBrief, ProjectStatus};
+use crate::model::{Actor, Customer, Project, ProjectBrief, ProjectRename, ProjectStatus};
 
 const PROJECT_SELECT: &str = "SELECT p.id, c.slug AS customer, p.key, p.name, p.summary, p.repo, p.status, \
     (SELECT COUNT(*) FROM tasks t WHERE t.project_id = p.id AND t.state NOT IN ('done', 'canceled')) AS open_tasks, \
     p.created_at, p.updated_at \
     FROM projects p JOIN customers c ON c.id = p.customer_id WHERE 1=1";
+
+/// Push a condition matching the project whose current key, or one of whose
+/// former keys (project_key_aliases), is `key`. `key` must be upper-case.
+/// The rename keeps a key out of both tables at once, so at most one project
+/// matches.
+pub(crate) fn push_key_match(qb: &mut QueryBuilder<Sqlite>, key: &str) {
+    qb.push("(p.key = ")
+        .push_bind(key.to_string())
+        .push(" OR p.id IN (SELECT project_id FROM project_key_aliases WHERE key = ")
+        .push_bind(key.to_string())
+        .push("))");
+}
 
 /// Ids needed to scope a query or an event to a project.
 #[derive(Debug, Clone)]
@@ -59,6 +71,16 @@ pub(crate) fn normalize_repo(repo: Option<&str>) -> Result<Option<String>> {
         ))),
         Some(r) => Ok(Some(r.to_string())),
     }
+}
+
+/// The project id `key` is a former key of, if any.
+async fn alias_owner(conn: &mut SqliteConnection, key: &str) -> Result<Option<String>> {
+    Ok(
+        sqlx::query_scalar("SELECT project_id FROM project_key_aliases WHERE key = ?")
+            .bind(key)
+            .fetch_optional(conn)
+            .await?,
+    )
 }
 
 impl Service {
@@ -123,10 +145,9 @@ impl Service {
 
     pub(crate) async fn resolve_project(&self, actor: &Actor, key: &str) -> Result<ProjectRef> {
         let key = key.to_ascii_uppercase();
-        let mut qb = QueryBuilder::<Sqlite>::new(
-            "SELECT p.id, p.customer_id FROM projects p WHERE p.key = ",
-        );
-        qb.push_bind(key.clone());
+        let mut qb =
+            QueryBuilder::<Sqlite>::new("SELECT p.id, p.customer_id FROM projects p WHERE ");
+        push_key_match(&mut qb, &key);
         push_visible(&mut qb, actor, "p.customer_id");
         let row: Option<(String, String)> = qb.build_query_as().fetch_optional(&self.pool).await?;
         row.map(|(id, customer_id)| ProjectRef { id, customer_id })
@@ -154,6 +175,11 @@ impl Service {
         let repo = normalize_repo(repo)?;
         let c = self.resolve_customer(actor, customer).await?;
         let mut tx = self.write_tx().await?;
+        if alias_owner(&mut tx, &key).await?.is_some() {
+            return Err(Error::Conflict(format!(
+                "project key {key:?} is taken (a renamed project's former key)"
+            )));
+        }
         let id = new_id();
         let now = self.clock.now();
         sqlx::query(
@@ -303,6 +329,112 @@ impl Service {
             open_tasks,
             recent_events,
             docs,
+        })
+    }
+
+    /// Change a project's key from `old` to `new`. Admin CLI only: there is
+    /// no MCP tool or HTTP route for it, so it takes no actor.
+    ///
+    /// `old` may be the current key or a former one. `new` follows the
+    /// creation rules and must not be another project's key or former key.
+    /// The current key becomes a former key, so `OLD` and `OLD-N` keep
+    /// resolving; renaming back to a former key removes that alias. Refused
+    /// while a task in the project holds a live lease unless `force`.
+    /// Records `project_renamed` with `{from, to, forced, leased}`.
+    pub async fn rename_project(&self, old: &str, new: &str, force: bool) -> Result<ProjectRename> {
+        let old = old.to_ascii_uppercase();
+        let new = new.to_ascii_uppercase();
+        validate_key(&new)?;
+        let mut tx = self.write_tx().await?;
+        let mut qb =
+            QueryBuilder::<Sqlite>::new("SELECT p.id, p.customer_id, p.key FROM projects p WHERE ");
+        push_key_match(&mut qb, &old);
+        let (id, customer_id, from): (String, String, String) = qb
+            .build_query_as()
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| Error::NotFound(format!("project {old:?}")))?;
+        if new == from {
+            return Err(Error::Invalid(format!("project key is already {new:?}")));
+        }
+        let key_owner: Option<String> = sqlx::query_scalar("SELECT id FROM projects WHERE key = ?")
+            .bind(&new)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if key_owner.is_some() {
+            return Err(Error::Conflict(format!(
+                "project key {new:?} is taken by another project"
+            )));
+        }
+        if let Some(owner) = alias_owner(&mut tx, &new).await?
+            && owner != id
+        {
+            return Err(Error::Conflict(format!(
+                "project key {new:?} is a former key of another project"
+            )));
+        }
+        let leased: Vec<String> = sqlx::query_scalar(
+            "SELECT ? || '-' || number FROM tasks WHERE project_id = ? \
+             AND lease_actor_id IS NOT NULL AND lease_expires_at > ? ORDER BY number",
+        )
+        .bind(&from)
+        .bind(&id)
+        .bind(self.clock.now())
+        .fetch_all(&mut *tx)
+        .await?;
+        if !leased.is_empty() && !force {
+            return Err(Error::Conflict(format!(
+                "tasks with a live lease: {}; wait for them to be released, or pass --force",
+                leased.join(", ")
+            )));
+        }
+        let now = self.clock.now();
+        // A key the project is returning to stops being an alias; the key it
+        // leaves becomes one.
+        sqlx::query("DELETE FROM project_key_aliases WHERE key = ?")
+            .bind(&new)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE projects SET key = ?, updated_at = ? WHERE id = ?")
+            .bind(&new)
+            .bind(now)
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "INSERT INTO project_key_aliases (key, project_id, created_at) VALUES (?, ?, ?)",
+        )
+        .bind(&from)
+        .bind(&id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        let scope = EventScope {
+            customer_id: &customer_id,
+            project_id: Some(&id),
+            ..Default::default()
+        };
+        self.record(
+            &mut tx,
+            None,
+            scope,
+            "project_renamed",
+            json!({ "from": from, "to": new, "forced": force, "leased": leased }),
+        )
+        .await?;
+        let aliases: Vec<String> = sqlx::query_scalar(
+            "SELECT key FROM project_key_aliases WHERE project_id = ? ORDER BY key",
+        )
+        .bind(&id)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(ProjectRename {
+            from,
+            to: new,
+            aliases,
+            leased,
+            forced: force,
         })
     }
 }

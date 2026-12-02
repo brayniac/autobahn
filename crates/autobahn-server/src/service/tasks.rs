@@ -4,6 +4,7 @@ use serde_json::json;
 use sqlx::{QueryBuilder, Sqlite, SqliteConnection};
 
 use super::handoffs::{agent_json, insert_handoff, validate_agent};
+use super::projects::push_key_match;
 use super::{EventScope, Service, fts_query, new_id, push_visible};
 use crate::error::{Error, Result};
 use crate::model::{Actor, AgentInfo, NewHandoff, Task, TaskDetail, TaskState, ts};
@@ -108,16 +109,17 @@ pub(crate) fn scope(t: &Task) -> EventScope<'_> {
 }
 
 impl Service {
-    /// Look up a task by reference ("WEB-12"), checking visibility.
+    /// Look up a task by reference ("WEB-12"), checking visibility. The key
+    /// may be the project's current key or a former one; the returned task's
+    /// `reference` always uses the current key.
     pub async fn resolve_task(&self, actor: &Actor, reference: &str) -> Result<Task> {
         let not_found = || Error::NotFound(format!("task {reference:?}"));
         let (key, number) = reference.rsplit_once('-').ok_or_else(not_found)?;
         let number: i64 = number.parse().map_err(|_| not_found())?;
         let mut qb = QueryBuilder::<Sqlite>::new(TASK_SELECT);
-        qb.push(" AND p.key = ")
-            .push_bind(key.to_ascii_uppercase())
-            .push(" AND t.number = ")
-            .push_bind(number);
+        qb.push(" AND ");
+        push_key_match(&mut qb, &key.to_ascii_uppercase());
+        qb.push(" AND t.number = ").push_bind(number);
         push_visible(&mut qb, actor, "p.customer_id");
         qb.build_query_as()
             .fetch_optional(&self.pool)
