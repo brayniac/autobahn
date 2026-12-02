@@ -109,6 +109,20 @@ recovery runs the sweep too; `engined` strips `AUTOBAHN_WORKER` from
 engines; the slipway pull rate (about 860 Mb/s) and its cost for a 16-17 GB
 model; the engine alias check against `auto:` subnet collisions.
 
+A third review, of 8acbdd6, returned "fix first" with one blocking finding
+(plausible): nothing said the gateway forwards llama-server's SSE comment
+pings, and without them a long prefill (about 337 s for the :8081 engine's
+largest prompt at its average prefill rate) would pass pi's 300 s body idle
+timeout. The design now forwards every upstream SSE line. Its other
+findings, also applied: the single-step `run` shape cannot be interrupted
+(local-lab `vm.md` section 3), so the rack job is a background `anvil-vm`
+step plus a blocking host step; heartbeat timing against the idle limit;
+gateway engines no longer yield to each other; a gateway-restart rule;
+slot-aware selection and slot release; `auto:` addresses are reached at L2
+on the data network, so rack engines probably need a delta VM gateway;
+pi's retries on 503; attempt usage columns as a cross-check; the stale
+`env` sentence; Hugging Face model ids in the budget.
+
 First-review non-blocking findings also applied: pi's 300 s timeout; dispatch injecting
 the gateway URL and token; peak footprint excludes mmapped weights;
 unmanaged engines from SystemsLab jobs; sccache exclusion; the third route
