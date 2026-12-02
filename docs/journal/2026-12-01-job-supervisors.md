@@ -211,8 +211,18 @@ rename) needed three changes:
   AB-66's in-session running-job check is not kept; the task lock covers it
   across processes.
 
-The merge is 54decc4 and the test fixes are 8cad695 and the commit after
-it.
+The merge is 54decc4; the test fixes are 8cad695 and the commit after it.
+
+The second merge of main (986ac7b) brought AB-50: a claim moves a task in
+`review` to `in_progress`, and the sweeper returns an expired lease claimed
+from `review` to `review`, leaving `blocked` as it is. Recovery of a job
+whose worker had started released into `ready` whatever the prior state.
+It now releases into `review` or `blocked` when the task was dispatched
+from that state (`lost_state` in `supervisor.rs`), so the task ends where
+the sweeper would have put it. Test
+`recovery_releases_into_review_or_blocked_when_dispatched_from_it`, red
+when `lost_state` always returns `ready`. A job that ran to the end keeps
+the rule `finish` had before AB-48: `review` after exit 0, else `ready`.
 
 ## Left to do
 

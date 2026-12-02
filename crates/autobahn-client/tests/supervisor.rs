@@ -322,8 +322,26 @@ async fn wait_gone(pid: i32, secs: u64) -> bool {
     false
 }
 
+/// The pid in `p`, waiting up to 10 s for it. A writer creates the file
+/// before it writes the pid (`std::fs::write`, the shell's `echo $! >`), so a
+/// reader can find it empty.
 fn read_pid(p: &Path) -> i32 {
-    std::fs::read_to_string(p).unwrap().trim().parse().unwrap()
+    let t = std::time::Instant::now();
+    loop {
+        if let Ok(pid) = std::fs::read_to_string(p)
+            .unwrap_or_default()
+            .trim()
+            .parse()
+        {
+            return pid;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(10),
+            "no pid in {}",
+            p.display()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 fn kill(pid: i32, sig: i32) {
@@ -678,6 +696,39 @@ async fn recovery_kills_a_live_worker_and_releases() {
     assert!(job.worktree.exists());
     assert_eq!(git(&s.remote, &["branch", "--list"]), base_tip);
     assert!(attempts(&s, "WEB-1").await.is_empty());
+}
+
+/// Recovery releases a lost job's task into `review` or `blocked` when it
+/// was dispatched from that state, as the lease sweeper would (AB-50).
+#[tokio::test]
+async fn recovery_releases_into_review_or_blocked_when_dispatched_from_it() {
+    for (prior, ts) in [
+        ("review", TaskState::Review),
+        ("blocked", TaskState::Blocked),
+    ] {
+        let s = setup().await;
+        s.svc
+            .update_task(
+                &s.admin,
+                "WEB-1",
+                autobahn_server::service::TaskPatch {
+                    state: Some(ts),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let d = D::new(gated(&s)).build(&s);
+        let d2 = D::new(gated(&s)).build(&s);
+        let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+        kill_supervisor(&s, &job.id).await;
+        let j = wait_done(&d2, &job.id, 60).await;
+        assert_eq!(j.end.as_deref(), Some("supervisor_lost"), "{j:?}");
+        let t = task(&s, "WEB-1").await;
+        assert_eq!(t["task"]["state"], prior);
+        assert!(t["task"]["lease_holder"].is_null());
+        assert_eq!(t["latest_handoff"]["author"], "alice/pi-local");
+    }
 }
 
 /// Row 43: recovery kills a dead worker's leftover group. Row 60: and

@@ -63,7 +63,8 @@ supply.
    running when this client exits; after a restart, `job_status` lists it
    and `wait_job` waits on it. If its supervisor died, the first client
    that looks at the job kills what is left of it and releases the task
-   with a handoff naming the kept worktree.
+   with a handoff naming the kept worktree: to `review` or `blocked` if it
+   was dispatched from that state, otherwise to `ready`.
 5. A job that succeeded leaves the task in `review` with the worker's
    handoff and pushed commit. A job that failed, timed out or was canceled
    leaves it in `ready`, with a handoff that says what happened; if the

@@ -1739,7 +1739,8 @@ Liveness is the `flock` on `supervisor.lock`, not the pid. A reader tries
   finder) keeps the lock and starts recovery.
 
 Decided for stage 1: recovery kills a live worker and releases the task
-with a handoff naming the kept worktree. It pushes nothing and finishes
+with a handoff naming the kept worktree, into `review` or `blocked` if it
+was dispatched from that state and otherwise into `ready`. It pushes nothing and finishes
 nothing. Stage 2 (AB-52) replaces the kill with watching the worker and
 finishing the job.
 
@@ -1867,11 +1868,15 @@ Then, by `recovering_from`:
   have, run the lease check. In these phases the dead supervisor never
   called `write_handoff`: its only call is in step 3 after the first
   write, which sets `finish_returned`.
-  - It passes: release to `ready` with the recovery handoff (below).
+  - It passes: release with the recovery handoff (below), to `review` or
+    `blocked` if the task was dispatched from that state (`prior_state`),
+    else to `ready`. This is the state the lease sweeper would choose
+    (Task leases).
   - It fails only because the lease was swept ("Only the lease expired"
     in "The worker's actor and the lease check"). Decided (2026-12-01,
     owner answer 2): write the recovery handoff with `write_handoff` and
-    release nothing; the sweeper has already moved the task to `ready`.
+    release nothing; the sweeper has already moved the task to `ready`,
+    or to `review` if it was claimed from `review`.
     The server accepts the handoff from the worker's actor as the last
     claimant with no live lease (Current behaviour). If the server refuses
     it, because someone claimed the task or closed it between the check

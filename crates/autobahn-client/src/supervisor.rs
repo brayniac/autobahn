@@ -521,6 +521,17 @@ fn release_state(prior: &str) -> &str {
     }
 }
 
+/// The state recovery releases a lost job's task into, once its worker has
+/// started: `review` or `blocked` if the task was dispatched from that
+/// state, else `ready`. The server's lease sweeper sends an expired lease to
+/// the same state.
+fn lost_state(prior: &str) -> &str {
+    match prior {
+        "review" | "blocked" => prior,
+        _ => "ready",
+    }
+}
+
 /// The result of `git ls-remote` after a push error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PushCheck {
@@ -2478,16 +2489,17 @@ async fn recover_main(layout: Layout, id: String, payload: Payload) -> Result<()
                                 )),
                             }
                         } else {
+                            let to = lost_state(&st.prior_state);
                             match t
                                 .call::<Value>(
                                     "release_task",
-                                    json!({ "task": st.job.task, "state": "ready", "handoff": h }),
+                                    json!({ "task": st.job.task, "state": to, "handoff": h }),
                                 )
                                 .await
                             {
                                 Ok(_) => {
                                     sup.save(|s| s.released = true)?;
-                                    did.push("released the task into ready with a handoff".into());
+                                    did.push(format!("released the task into {to} with a handoff"));
                                 }
                                 Err(e) => did.push(format!("the release failed: {e:#}")),
                             }
