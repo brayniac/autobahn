@@ -13,13 +13,19 @@ nothing is implemented.
 
 ## Goal
 
-Dispatched workers run as children of the `autobahn-client` MCP process, so a
-`/mcp` reconnect, the end of a session or a client upgrade kills every running
-job, and no other session can see, wait on or cancel a job (`docs/design.md`,
-"Job supervisors", "Current behaviour"). The owner chose a detached supervisor
-process per job, in two stages: stage 1 (AB-48) adds the supervisors, the
-state files, cancel, the queue and a recovery that kills and releases; stage 2
-(AB-52) adds recovery that finishes jobs and watches live workers.
+Dispatched workers run as children of the `autobahn-client` MCP process, and
+no other session can see, wait on or cancel a job (`docs/design.md`, "Job
+supervisors", "Current behaviour"). When the client exits normally, only each
+worker's pid is killed and the rest of its process group keeps running; when
+the client is killed with SIGKILL, every worker and its group keep running. In
+neither case does anything finish the job or renew its lease, so the lease
+expires and the task returns to `ready`. A client upgrade has no effect on
+running jobs until the client restarts, which is one of the two exits above.
+
+The owner chose a detached supervisor process per job, in two stages: stage 1
+(AB-48) adds the supervisors, the state files, cancel, the queue and a
+recovery that kills and releases; stage 2 (AB-52) adds recovery that finishes
+jobs and watches live workers.
 
 ## Decisions
 
@@ -40,6 +46,13 @@ The main ones:
 - Recovery uploads the failed attempt after a failed `finish` and fallback
   release, and removes the worktree of a recovered job whose work was pushed
   (second-round owner answers 2 and 3, subsection 2).
+- A recovered job whose `finish` failed keeps the result rule's `end`
+  (`failed`) and `finish`'s error, not `supervisor_lost` (third-round owner
+  answer, subsection 2, "The result").
+- After a refused fallback release, the live supervisor writes a handoff only
+  when the lease check reports that only the lease expired, and the handoff
+  carries the pushed commit when `finish`'s push succeeded ("After the
+  worker", step 3).
 
 ## Ruled out
 
@@ -56,13 +69,33 @@ might retry:
 
 ## Review findings
 
-Design reviews of 108bb8f and b68b511 returned "accept with fixes". The
-fixes to b68b511's findings are in the commit that adds this entry; the
-handoff of that attempt lists each finding and its fix.
+Each draft had a design review. The leading findings of each, one line each
+(the full lists are in the commits that answer them):
+
+- 36c4aaf: recovery could not release a task whose supervisor died before
+  its first `state.json` write; the group kill could hit an unrelated group
+  after pid reuse; `dup2(k, k)` kept `FD_CLOEXEC` and dropped a lock at exec.
+- eb21201: the lease check trusted a recorded `lease_expires_at` that
+  `log_progress` by a non-holder overwrites; a finder with another actor's
+  token would push and upload under that actor.
+- 7a3f25b: the server's lease sweeper made every late recovery lose the
+  lease; the start gate turned an unexecutable program into a successful
+  dispatch.
+- f6de245: an expired but unswept lease still showed the job's holder, so
+  ownership moved to the task history; recovery never advanced its own
+  phase.
+- 108bb8f: the owner-group kill could kill a group that outlived its leader;
+  the SIGTERM path ran in `finishing` and `uploading`.
+- b68b511: a signal between the worker's loop and the `finishing` write took
+  the stop path; recovery killed a worker's group only if the worker's pid
+  was alive.
+- ae44da7: the live supervisor's `write_handoff` after a refused fallback
+  release could record a handoff without the pushed commit, or overwrite the
+  correct one after a lost release response.
 
 ## Left to do
 
-- Owner review of the design and the remaining open question ("Open
-  questions" in the section).
-- The implementation, its tests (subsection 8, rows 1-50), and the docs
+- Owner review of the design. No question for the owner is open; "Open
+  questions" in the section lists what was not measured.
+- The implementation, its tests (subsection 8, rows 1-55), and the docs
   listed under "Docs to change with the implementation".
