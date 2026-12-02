@@ -102,6 +102,40 @@ subscription- and locally-billed workers. That covers the environment
 only: an agent's own config files, such as a repository's
 `.claude/settings.json`, can still select API billing. See the design doc.
 
+Each job runs in its own supervisor process, detached from the client that
+dispatched it, so it keeps running when that client exits or is killed. Its
+state is in `~/.local/state/autobahn/supervisors/<job id>/state.json`, and
+`job_status`, `wait_job` and `cancel_job` from any client on the machine
+that uses the same state directory find it. If a supervisor dies, the next
+client to look at the job kills what is left of its worker and releases the
+task with a handoff that names the job, the kept worktree and the machine.
+On macOS, recovery does not kill members of the worker's process group,
+other than the worker itself, that are Apple platform binaries such as
+`/bin/sh` or `/usr/bin/git`, because macOS does not return their
+environment; their pids are listed in the job's warnings.
+
+A client from before job supervisors does not recognise a newer client's
+four-part job ids. When a newer client's job gets the branch name
+`<remote_branch>-<job id>` because the plain name was taken, an older
+client whose own job is running at the time reports that branch's
+`remote`/`merge` config as an unexpected change to the shared repository
+state, in that job's warnings.
+
+A worker may set `max_jobs = 1` (or more) to run at most that many of its
+jobs at once on the machine; further dispatches are claimed and queued, and
+start in order as slots free up. Clients from before `max_jobs` was added
+refuse a client.toml that has it, so upgrade every client that reads the
+file before adding it.
+
+Stopping a supervisor with SIGTERM, SIGINT or SIGHUP while its worker runs
+stops the worker, commits what the worker left to a side branch named
+`<remote_branch>-<job id>` (for example `task/web-1-<job id>`), pushes it,
+and releases the task with a handoff naming that branch. Nothing deletes side branches: delete one with
+`git push <remote> --delete <branch>` once its work has been taken or
+discarded. On macOS, `pkill autobahn-client` matches supervisors as well as
+MCP servers and so stops every job; on Linux a supervisor is named
+`autobahn-job` and `pkill autobahn-client` leaves it running.
+
 ### The skills
 
 `plugins/autobahn-skills` holds two skills. `autobahn` is the procedure

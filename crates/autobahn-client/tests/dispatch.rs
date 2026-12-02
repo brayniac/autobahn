@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use autobahn_client::config::{Billing, Config, WorkerConfig};
-use autobahn_client::dispatch::{Dispatcher, HANDOFF_FILE, JobState};
+use autobahn_client::dispatch::{Dispatcher, HANDOFF_FILE, JobState, Options};
 use autobahn_server::api;
 use autobahn_server::model::{Actor, TaskState};
 use autobahn_server::service::{NewTask, Service};
@@ -34,7 +34,17 @@ struct Setup {
 }
 
 async fn setup() -> Setup {
-    let svc = Service::open("sqlite::memory:").await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    // A file database: a supervisor process that exits with a request in
+    // flight closes its connection, the server drops the query, and with
+    // `sqlite::memory:` that can close the pool's one connection and the
+    // database with it ("no such table: tasks").
+    let svc = Service::open(&format!(
+        "sqlite://{}",
+        tmp.path().join("db.sqlite").display()
+    ))
+    .await
+    .unwrap();
     let app = api::router(
         svc.clone(),
         api::Config {
@@ -71,7 +81,6 @@ async fn setup() -> Setup {
         .await
         .unwrap();
 
-    let tmp = tempfile::tempdir().unwrap();
     let remote = tmp.path().join("remote.git");
     let repo = tmp.path().join("repo");
     git(
@@ -127,10 +136,21 @@ fn worker(script: &Path) -> WorkerConfig {
         token_env: Some("WORKER_TOKEN".into()),
         env: vec![],
         timeout_minutes: Some(1),
+        max_jobs: None,
         notes: Some("test worker".into()),
         trajectory_format: None,
         trajectory_stdout: false,
         attribution: None,
+    }
+}
+
+/// Options for a test `Dispatcher`: supervisors run from the crate's own
+/// binary, as they do from an installed client.
+fn opts(retry_delays: Option<Vec<Duration>>) -> Options {
+    Options {
+        retry_delays,
+        supervisor_program: Some(PathBuf::from(env!("CARGO_BIN_EXE_autobahn-client"))),
+        ..Options::default()
     }
 }
 
@@ -144,12 +164,13 @@ fn dispatcher(s: &Setup, workers: Vec<(&str, WorkerConfig)>) -> Arc<Dispatcher> 
     // Present in the client's environment; must not reach a non-API worker.
     env.push(("ANTHROPIC_API_KEY".into(), "sk-leak".into()));
     env.push(("UNLISTED_VAR".into(), "x".into()));
-    Dispatcher::new(
+    Dispatcher::with_options(
         cfg,
         s.base.clone(),
         s.tmp.path().join("state"),
         env,
         Some("box".into()),
+        opts(None),
     )
 }
 
@@ -515,12 +536,17 @@ async fn a_leased_or_running_task_is_not_dispatched_twice() {
     let slow = script(&s, "slow.sh", "exec sleep 30");
     let d = dispatcher(&s, vec![("pi-local", worker(&slow))]);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    // Both refusals come from the task lock, since d and d2 share the state
+    // directory.
+    let want = format!(
+        "WEB-1 already has a job on this machine (job {}, phase ",
+        job.id
+    );
     let err = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap_err();
-    assert!(format!("{err:#}").contains("running job"), "{err:#}");
-    // A second client process (no shared job map) is refused by the lease.
+    assert!(format!("{err:#}").contains(&want), "{err:#}");
     let d2 = dispatcher(&s, vec![("pi-local", worker(&slow))]);
     let err = d2.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap_err();
-    assert!(format!("{err:#}").contains("is leased by"), "{err:#}");
+    assert!(format!("{err:#}").contains(&want), "{err:#}");
     d.cancel(&job.id).await.unwrap();
 }
 
@@ -608,40 +634,20 @@ async fn a_changed_remote_url_is_not_pushed_to() {
 /// A branch this process registered is silent whatever its name looks like:
 /// `main-<job id>` (a dispatch whose remote branch was `main`) has a merge the
 /// tie check refuses for a record-only branch, but memory matches first. The
-/// entries appear during one job and disappear during another.
+/// entries appear between two snapshots and disappear between two others.
+/// With one supervisor per job the registering process is the job's
+/// supervisor, so this checks the snapshot comparison in this process
+/// rather than through a job.
 #[tokio::test]
 async fn a_registered_branch_with_a_main_merge_is_silent_during_a_job() {
     use autobahn_client::git::Repo;
-    use autobahn_client::shared_state::{forget_job_branch, register_job_branch};
+    use autobahn_client::shared_state::{Snapshot, forget_job_branch, register_job_branch};
     let s = setup().await;
-    let started = s.tmp.path().join("started");
-    let go = s.tmp.path().join("go");
-    let w = script(
-        &s,
-        "wait.sh",
-        &format!(
-            "touch {started}\n\
-             while [ ! -e {go} ]; do sleep 0.05; done\n\
-             echo x > x.txt\n\
-             printf '## Goal\\nx\\n' > \"$AUTOBAHN_HANDOFF_PATH\"",
-            started = started.display(),
-            go = go.display()
-        ),
-    );
-    let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
     let repo = Repo::open(&s.repo).await.unwrap();
     let branch = "main-6b0dd479-55169-0";
-    let wait_for = |p: PathBuf| async move {
-        let t = std::time::Instant::now();
-        while !p.exists() {
-            assert!(t.elapsed() < Duration::from_secs(30), "worker not started");
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    };
 
-    // Appears during the job.
-    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    wait_for(started.clone()).await;
+    // Appears.
+    let before = Snapshot::take(&repo).await.unwrap();
     register_job_branch(&repo, branch, "origin", "refs/heads/main")
         .await
         .unwrap();
@@ -657,16 +663,13 @@ async fn a_registered_branch_with_a_main_merge_is_silent_during_a_job() {
             "refs/heads/main",
         ],
     );
-    std::fs::write(&go, "").unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
-    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
-    assert_eq!(job.warnings, Vec::<String>::new());
+    let after = Snapshot::take(&repo).await.unwrap();
+    assert_eq!(after.changes_since(&before), Vec::<String>::new());
+    assert_eq!(after.record_only_since(&before), Vec::<String>::new());
+    assert_eq!(after.removed_since(&before), Vec::<String>::new());
 
-    // Disappears during the next one, as this process's cleanup does it.
-    std::fs::remove_file(&started).unwrap();
-    std::fs::remove_file(&go).unwrap();
-    let job = d.dispatch("WEB-2", "pi-local", &s.repo).await.unwrap();
-    wait_for(started.clone()).await;
+    // Disappears, as this process's cleanup does it.
+    let before = Snapshot::take(&repo).await.unwrap();
     git(
         &s.repo,
         &["config", "--unset", &format!("branch.{branch}.remote")],
@@ -676,10 +679,10 @@ async fn a_registered_branch_with_a_main_merge_is_silent_during_a_job() {
         &["config", "--unset", &format!("branch.{branch}.merge")],
     );
     forget_job_branch(&repo, branch).await;
-    std::fs::write(&go, "").unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
-    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
-    assert_eq!(job.warnings, Vec::<String>::new());
+    let after = Snapshot::take(&repo).await.unwrap();
+    assert_eq!(after.changes_since(&before), Vec::<String>::new());
+    assert_eq!(after.record_only_since(&before), Vec::<String>::new());
+    assert_eq!(after.removed_since(&before), Vec::<String>::new());
 }
 
 /// The push goes where git's own precedence sends it:
@@ -992,12 +995,13 @@ async fn a_refused_hook_isolation_leaves_the_repository_alone() {
     cfg.workers.insert("pi-local".into(), worker(&good));
     let mut env: Vec<(String, String)> = std::env::vars().collect();
     env.push(("WORKER_TOKEN".into(), s.token.clone()));
-    let d = Dispatcher::new(
+    let d = Dispatcher::with_options(
         cfg,
         s.base.clone(),
         s.tmp.path().join("state\nnewline"),
         env,
         Some("box".into()),
+        opts(None),
     );
     let before = repo_state(&s);
     let err = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap_err();
@@ -1712,7 +1716,7 @@ async fn a_shared_state_note_is_not_the_workers_handoff() {
 }
 
 /// Two jobs in one repository write and remove `branch.<b>.remote` in the
-/// shared config; neither worker touches config, so neither reports it.
+/// shared config; neither worker touches config, so neither reports a change.
 #[tokio::test]
 async fn overlapping_jobs_do_not_report_each_others_branch_config() {
     let s = setup().await;
@@ -2465,7 +2469,7 @@ async fn with_front(s: &mut Setup, fault: Fault, budget: usize) -> Arc<Front> {
         fault: std::sync::Mutex::new(fault),
         budget: budget.into(),
         posts: 0.into(),
-        jobs_dir: s.tmp.path().join("state/jobs"),
+        jobs_dir: s.tmp.path().join("state/supervisors"),
         pending_at_first_post: false.into(),
     });
     let app = api::router(
@@ -2529,18 +2533,41 @@ fn fast_dispatcher_with_token(s: &Setup, retries: usize, token: &str) -> Arc<Dis
         .insert("pi-local".into(), worker(&script(s, "good.sh", GOOD)));
     let mut env: Vec<(String, String)> = std::env::vars().collect();
     env.push(("WORKER_TOKEN".into(), token.to_string()));
-    Dispatcher::with_retry_delays(
+    Dispatcher::with_options(
         cfg,
         s.base.clone(),
         s.tmp.path().join("state"),
         env,
         Some("box".into()),
-        vec![Duration::from_millis(10); retries],
+        opts(Some(vec![Duration::from_millis(10); retries])),
     )
 }
 
+/// Wait for a job to reach `done` and for its supervisor to exit. `wait`
+/// returns at `done`, which the supervisor writes before it exits, and
+/// `resume_pending_attempts` skips a control directory whose lock is still
+/// held.
+async fn settled(d: &Dispatcher, s: &Setup, id: &str) -> autobahn_client::dispatch::Job {
+    let job = d.wait(id, Duration::from_secs(30)).await.unwrap();
+    let lock = s
+        .tmp
+        .path()
+        .join("state/supervisors")
+        .join(id)
+        .join("supervisor.lock");
+    let t = std::time::Instant::now();
+    while autobahn_client::procs::try_lock_existing(&lock)
+        .unwrap()
+        .is_none()
+    {
+        assert!(t.elapsed() < Duration::from_secs(10), "{id} kept its lock");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    job
+}
+
 fn pending_files(s: &Setup) -> Vec<PathBuf> {
-    std::fs::read_dir(s.tmp.path().join("state/jobs"))
+    std::fs::read_dir(s.tmp.path().join("state/supervisors"))
         .unwrap()
         .flatten()
         .map(|e| {
@@ -2566,7 +2593,7 @@ async fn a_failed_upload_is_retried_and_stored_once() {
         let front = with_front(&mut s, fault, 2).await;
         let d = fast_dispatcher(&s, 3);
         let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-        let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+        let job = settled(&d, &s, &job.id).await;
         assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
         let attempts = s.svc.list_attempts(&s.admin, "WEB-1").await.unwrap();
         assert_eq!(attempts.len(), 1);
@@ -2583,7 +2610,7 @@ async fn a_pending_attempt_is_uploaded_once_when_the_client_restarts() {
     let front = with_front(&mut s, Fault::DropResponse, usize::MAX).await;
     let d = fast_dispatcher(&s, 1);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = settled(&d, &s, &job.id).await;
     assert_eq!(job.attempt, None);
     assert!(
         job.warnings
@@ -2611,7 +2638,7 @@ async fn a_pending_attempt_the_server_refuses_is_set_aside() {
     let _front = with_front(&mut s, Fault::Refuse, usize::MAX).await;
     let d = fast_dispatcher(&s, 0);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    settled(&d, &s, &job.id).await;
     let file = pending_files(&s).pop().expect("pending file");
     // A payload no retry can fix: a malformed base commit.
     let mut a: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
@@ -2632,7 +2659,7 @@ async fn the_pending_file_exists_before_the_first_upload() {
     let front = with_front(&mut s, Fault::None, 0).await;
     let d = fast_dispatcher(&s, 0);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = settled(&d, &s, &job.id).await;
     assert!(job.attempt.is_some(), "{:?}", job.warnings);
     assert!(
         front
@@ -2648,7 +2675,7 @@ async fn a_pending_attempt_stays_when_the_server_rejects_the_token() {
     let _front = with_front(&mut s, Fault::Refuse, usize::MAX).await;
     let d = fast_dispatcher(&s, 0);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    settled(&d, &s, &job.id).await;
     let file = pending_files(&s).pop().expect("pending file");
     let healthy = with_front(&mut s, Fault::None, 0).await;
     retarget(&file, &s);
@@ -2683,7 +2710,7 @@ async fn a_pre_push_hook_does_not_run_on_the_dispatch_push() {
     let good = script(&s, "good.sh", GOOD);
     let d = dispatcher(&s, vec![("pi-local", worker(&good))]);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = settled(&d, &s, &job.id).await;
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     assert!(!marker.exists(), "the pre-push hook ran");
     assert_eq!(
@@ -2704,7 +2731,7 @@ async fn a_refused_push_records_the_workers_handoff_with_the_failure() {
     let good = script(&s, "good.sh", GOOD);
     let d = dispatcher(&s, vec![("pi-local", worker(&good))]);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let job = settled(&d, &s, &job.id).await;
     assert_eq!(job.state, JobState::Failed);
     let t = s.svc.get_task(&s.admin, "WEB-1").await.unwrap();
     assert_eq!(t.task.state, "ready");
@@ -2732,7 +2759,7 @@ async fn a_job_stays_running_while_its_attempt_is_uploading() {
     assert_eq!(mid.state, JobState::Running);
     assert_eq!(mid.attempt, None);
     assert_eq!(pending_files(&s).len(), 1);
-    let done = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    let done = settled(&d, &s, &job.id).await;
     assert_eq!(done.state, JobState::Succeeded, "{:?}", done.error);
     assert!(done.attempt.is_some(), "{:?}", done.warnings);
     assert!(pending_files(&s).is_empty());
@@ -2744,7 +2771,7 @@ async fn a_pending_file_for_another_server_is_left_alone() {
     let _front = with_front(&mut s, Fault::Refuse, usize::MAX).await;
     let d = fast_dispatcher(&s, 0);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    settled(&d, &s, &job.id).await;
     let file = pending_files(&s).pop().expect("pending file");
     let mut a: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
     a["server"] = "http://elsewhere.invalid".into();
@@ -2764,7 +2791,7 @@ async fn a_trailing_slash_on_the_server_url_still_matches() {
     let _front = with_front(&mut s, Fault::Refuse, usize::MAX).await;
     let d = fast_dispatcher(&s, 0);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    settled(&d, &s, &job.id).await;
     let file = pending_files(&s).pop().expect("pending file");
     let _healthy = with_front(&mut s, Fault::None, 0).await;
     let mut a: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
@@ -2781,7 +2808,7 @@ async fn a_client_url_with_a_trailing_slash_still_matches() {
     let _front = with_front(&mut s, Fault::Refuse, usize::MAX).await;
     let d = fast_dispatcher(&s, 0);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    settled(&d, &s, &job.id).await;
     let file = pending_files(&s).pop().expect("pending file");
     let _healthy = with_front(&mut s, Fault::None, 0).await;
     retarget(&file, &s);
@@ -2807,7 +2834,7 @@ async fn a_resume_that_gets_403_leaves_the_pending_file() {
     let _front = with_front(&mut s, Fault::Refuse, usize::MAX).await;
     let d = fast_dispatcher(&s, 0);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    settled(&d, &s, &job.id).await;
     let file = pending_files(&s).pop().expect("pending file");
     let forbidding = with_front(&mut s, Fault::Forbid, usize::MAX).await;
     retarget(&file, &s);
@@ -2850,33 +2877,36 @@ async fn a_stale_temporary_pending_file_is_removed_at_resume() {
 async fn a_job_past_its_timeout_is_killed_without_waiting() {
     let s = setup().await;
     let slow = script(&s, "slow.sh", "echo started\nexec sleep 300");
-    let mut w = worker(&slow);
-    w.timeout_minutes = Some(3);
-    let d = dispatcher(&s, vec![("pi-local", w)]);
+    let mut cfg = Config::default();
+    cfg.workers.insert("pi-local".into(), worker(&slow));
+    let mut env: Vec<(String, String)> = std::env::vars().collect();
+    env.push(("WORKER_TOKEN".into(), s.token.clone()));
+    // tokio::time::pause in this process would not reach the supervisor, so
+    // the supervisor's timeout_ms hook sets the timeout.
+    let mut o = opts(None);
+    o.hooks.timeout_ms = Some(1000);
+    let d = Dispatcher::with_options(
+        cfg,
+        s.base.clone(),
+        s.tmp.path().join("state"),
+        env,
+        Some("box".into()),
+        o,
+    );
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    // Let the worker start, then stop real time and move past the limit.
-    // The advance stays under the in-process server's 300 s session
-    // keep-alive and the 600 s lease renewal, which run on the same clock.
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(181)).await;
-    // Real time again, so the wait below is bounded by 150 real seconds. A
-    // timeout measured in real time would fire only after 180, so the job
-    // would still be running when the wait returns. The bound leaves room
-    // for the job's finish (commit, push, upload) on a slow machine.
-    tokio::time::resume();
     let job = d.wait(&job.id, Duration::from_secs(150)).await.unwrap();
     assert_eq!(job.state, JobState::Failed, "{:?}", job.error);
+    assert_eq!(job.end.as_deref(), Some("timed_out"));
     assert!(
         job.error.as_deref().unwrap_or("").contains("timed out"),
         "{:?}",
         job.error
     );
-    // The reported duration is measured on the same clock.
+    // The reported duration is measured on the supervisor's clock.
     let attempts = s.svc.list_attempts(&s.admin, "WEB-1").await.unwrap();
     assert_eq!(attempts.len(), 1);
     assert!(
-        attempts[0].duration_ms.unwrap_or(0) >= 180_000,
+        attempts[0].duration_ms.unwrap_or(0) >= 1000,
         "{:?}",
         attempts[0].duration_ms
     );

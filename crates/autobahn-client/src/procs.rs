@@ -1,0 +1,625 @@
+//! Process-level pieces of the job supervisors (docs/design.md, "Job
+//! supervisors"): a process's start time, the members of a process group and
+//! their environments, the group kills recovery makes, `flock` locks, and
+//! placing descriptors at fixed numbers in a child.
+//!
+//! Everything here is synchronous and blocking; async callers wrap it in
+//! `spawn_blocking` where the wait matters.
+
+use std::fs::File;
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::path::Path;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+/// When a process started, in the form of the OS that read it. Two values
+/// are equal only if every part is equal; values of different OSes never
+/// are.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartTime {
+    /// `<sec>.<usec>` from `proc_pidinfo(PROC_PIDTBSDINFO)`.
+    Macos(String),
+    /// Field 22 of `/proc/<pid>/stat` and the boot it was read in.
+    Linux { ticks: u64, boot_id: String },
+}
+
+impl StartTime {
+    /// The Linux boot id recorded with the start time, if any.
+    pub fn boot_id(&self) -> Option<&str> {
+        match self {
+            StartTime::Linux { boot_id, .. } => Some(boot_id),
+            StartTime::Macos(_) => None,
+        }
+    }
+}
+
+/// The current boot's id on Linux, `None` elsewhere.
+pub fn current_boot_id() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .ok()
+            .map(|s| s.trim().to_string())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// What reading a process's details found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProcRead<T> {
+    Found(T),
+    /// The process does not exist.
+    Gone,
+    /// The process has exited and not been reaped.
+    Zombie,
+    /// Reading failed for another reason.
+    Failed,
+}
+
+/// A process's start time.
+pub fn start_time(pid: i32) -> ProcRead<StartTime> {
+    match bsd_info(pid) {
+        ProcRead::Found(i) => ProcRead::Found(i.start),
+        ProcRead::Gone => ProcRead::Gone,
+        ProcRead::Zombie => ProcRead::Zombie,
+        ProcRead::Failed => ProcRead::Failed,
+    }
+}
+
+struct Info {
+    start: StartTime,
+}
+
+#[cfg(target_os = "macos")]
+fn bsd_info(pid: i32) -> ProcRead<Info> {
+    // SAFETY: proc_pidinfo writes at most `size` bytes into `info`, a plain
+    // C struct for which all-zero bytes are valid.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let n = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&mut info as *mut libc::proc_bsdinfo).cast(),
+            size,
+        )
+    };
+    if n != size {
+        return match io::Error::last_os_error().raw_os_error() {
+            Some(libc::ESRCH) => ProcRead::Gone,
+            // proc_pidinfo returns 0 without setting errno for a pid that
+            // does not exist on some releases.
+            _ if unsafe { libc::kill(pid, 0) } != 0
+                && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) =>
+            {
+                ProcRead::Gone
+            }
+            _ => ProcRead::Failed,
+        };
+    }
+    if info.pbi_status == libc::SZOMB {
+        return ProcRead::Zombie;
+    }
+    ProcRead::Found(Info {
+        start: StartTime::Macos(format!(
+            "{}.{:06}",
+            info.pbi_start_tvsec, info.pbi_start_tvusec
+        )),
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn stat_fields(pid: i32) -> ProcRead<Vec<String>> {
+    let s = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(s) => s,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return ProcRead::Gone,
+        Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return ProcRead::Gone,
+        Err(_) => return ProcRead::Failed,
+    };
+    // The command name (field 2) is in parentheses and can contain spaces
+    // and parentheses; the fields after the last ')' start at field 3.
+    let Some(close) = s.rfind(')') else {
+        return ProcRead::Failed;
+    };
+    ProcRead::Found(
+        s[close + 1..]
+            .split_whitespace()
+            .map(String::from)
+            .collect(),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn bsd_info(pid: i32) -> ProcRead<Info> {
+    let f = match stat_fields(pid) {
+        ProcRead::Found(f) => f,
+        ProcRead::Gone => return ProcRead::Gone,
+        ProcRead::Zombie => return ProcRead::Zombie,
+        ProcRead::Failed => return ProcRead::Failed,
+    };
+    // Field N is at index N - 3.
+    if f.first().map(String::as_str) == Some("Z") {
+        return ProcRead::Zombie;
+    }
+    let Some(ticks) = f.get(19).and_then(|t| t.parse().ok()) else {
+        return ProcRead::Failed;
+    };
+    let Some(boot_id) = current_boot_id() else {
+        return ProcRead::Failed;
+    };
+    ProcRead::Found(Info {
+        start: StartTime::Linux { ticks, boot_id },
+    })
+}
+
+/// The pids in process group `pgid`.
+pub fn group_members(pgid: i32) -> io::Result<Vec<i32>> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut buf: Vec<libc::pid_t> = vec![0; 4096];
+        // SAFETY: the buffer is `len * size_of::<pid_t>()` bytes long.
+        let n = unsafe {
+            libc::proc_listpgrppids(
+                pgid,
+                buf.as_mut_ptr().cast(),
+                (buf.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int,
+            )
+        };
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // The return value is a count of pids on current releases and a
+        // byte count on some older ones; zero entries are skipped either
+        // way.
+        let count = (n as usize).min(buf.len());
+        buf.truncate(count);
+        Ok(buf.into_iter().filter(|p| *p > 0).collect())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut out = Vec::new();
+        for e in std::fs::read_dir("/proc")?.flatten() {
+            let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<i32>().ok()) else {
+                continue;
+            };
+            if let ProcRead::Found(f) = stat_fields(pid)
+                && f.get(2).and_then(|g| g.parse::<i32>().ok()) == Some(pgid)
+            {
+                out.push(pid);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// The environment a process started with, as whole `NAME=value` entries.
+pub fn environment(pid: i32) -> ProcRead<Vec<Vec<u8>>> {
+    #[cfg(target_os = "macos")]
+    {
+        match bsd_info(pid) {
+            ProcRead::Found(_) => {}
+            ProcRead::Gone => return ProcRead::Gone,
+            ProcRead::Zombie => return ProcRead::Zombie,
+            ProcRead::Failed => return ProcRead::Failed,
+        }
+        let mut mib = [libc::CTL_KERN, libc::KERN_ARGMAX, 0];
+        let mut argmax: libc::c_int = 0;
+        let mut size = std::mem::size_of::<libc::c_int>();
+        // SAFETY: sysctl writes at most `size` bytes to `argmax`.
+        let r = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                2,
+                (&mut argmax as *mut libc::c_int).cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if r != 0 || argmax <= 0 {
+            return ProcRead::Failed;
+        }
+        let mut buf = vec![0u8; argmax as usize];
+        let mut size = buf.len();
+        mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+        // SAFETY: sysctl writes at most `size` bytes to `buf`.
+        let r = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                3,
+                buf.as_mut_ptr().cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if r != 0 {
+            return match io::Error::last_os_error().raw_os_error() {
+                Some(libc::ESRCH) => ProcRead::Gone,
+                _ => match bsd_info(pid) {
+                    ProcRead::Gone => ProcRead::Gone,
+                    ProcRead::Zombie => ProcRead::Zombie,
+                    _ => ProcRead::Failed,
+                },
+            };
+        }
+        buf.truncate(size);
+        ProcRead::Found(parse_procargs2(&buf))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        match bsd_info(pid) {
+            ProcRead::Found(_) => {}
+            ProcRead::Gone => return ProcRead::Gone,
+            ProcRead::Zombie => return ProcRead::Zombie,
+            ProcRead::Failed => return ProcRead::Failed,
+        }
+        match std::fs::read(format!("/proc/{pid}/environ")) {
+            Ok(b) => ProcRead::Found(
+                b.split(|c| *c == 0)
+                    .filter(|e| !e.is_empty())
+                    .map(<[u8]>::to_vec)
+                    .collect(),
+            ),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => ProcRead::Gone,
+            Err(e) if e.raw_os_error() == Some(libc::ESRCH) => ProcRead::Gone,
+            Err(_) => match bsd_info(pid) {
+                ProcRead::Gone => ProcRead::Gone,
+                ProcRead::Zombie => ProcRead::Zombie,
+                _ => ProcRead::Failed,
+            },
+        }
+    }
+}
+
+/// The entries after `argv` in a `KERN_PROCARGS2` buffer: `argc` as a C
+/// int, the executable path, NUL padding, `argc` arguments, then the
+/// environment (and, after it, the strings the kernel passes to `dyld`,
+/// which never look like the entries matched here).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_procargs2(buf: &[u8]) -> Vec<Vec<u8>> {
+    if buf.len() < 4 {
+        return Vec::new();
+    }
+    let argc = i32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]).max(0) as usize;
+    let mut rest = &buf[4..];
+    // The executable path.
+    let end = rest.iter().position(|c| *c == 0).unwrap_or(rest.len());
+    rest = &rest[end..];
+    // Padding.
+    let start = rest.iter().position(|c| *c != 0).unwrap_or(rest.len());
+    rest = &rest[start..];
+    let mut parts = rest.split(|c| *c == 0);
+    for _ in 0..argc {
+        if parts.next().is_none() {
+            return Vec::new();
+        }
+    }
+    parts
+        .filter(|e| !e.is_empty())
+        .map(<[u8]>::to_vec)
+        .collect()
+}
+
+/// Whether `env` has an entry equal to `entry`, compared whole.
+pub fn has_entry(env: &[Vec<u8>], entry: &str) -> bool {
+    env.iter().any(|e| e.as_slice() == entry.as_bytes())
+}
+
+/// What a group kill did.
+#[derive(Debug, Default)]
+pub struct KillReport {
+    /// Whether any member matched.
+    pub matched: bool,
+    /// Pids that could not be read, or still matched, when the rounds ran
+    /// out.
+    pub left: Vec<i32>,
+}
+
+/// The rounds of a group kill, and the wait between them.
+pub const KILL_ROUNDS: usize = 50;
+pub const KILL_ROUND_GAP: Duration = Duration::from_millis(100);
+
+/// Kill the members of group `pgid` for which `matches(pid, start, env)`
+/// is true, with SIGKILL, repeating until a round is complete and finds no
+/// match, at most [`KILL_ROUNDS`] rounds. `start` is the member's start
+/// time if it could be read. `env` is `None` when the environment could not
+/// be read; `matches` decides whether such a member matches anyway (the
+/// worker, by pid and start time), and if it does not the round is
+/// incomplete. `before_first_kill` runs once, before the first kill.
+pub fn kill_group_matching(
+    pgid: i32,
+    mut matches: impl FnMut(i32, Option<&StartTime>, Option<&[Vec<u8>]>) -> bool,
+    mut before_first_kill: impl FnMut(),
+) -> KillReport {
+    let mut report = KillReport::default();
+    let mut warned = false;
+    for round in 0..KILL_ROUNDS {
+        if round > 0 {
+            std::thread::sleep(KILL_ROUND_GAP);
+        }
+        let members = match group_members(pgid) {
+            Ok(m) => m,
+            Err(_) => {
+                report.left = vec![pgid];
+                continue;
+            }
+        };
+        let mut complete = true;
+        let mut found = Vec::new();
+        let mut unreadable = Vec::new();
+        for pid in members {
+            let start = match start_time(pid) {
+                ProcRead::Found(s) => Some(s),
+                ProcRead::Gone | ProcRead::Zombie => continue,
+                ProcRead::Failed => None,
+            };
+            let env = match environment(pid) {
+                ProcRead::Found(e) if !e.is_empty() => Some(e),
+                ProcRead::Gone | ProcRead::Zombie => continue,
+                _ => None,
+            };
+            if matches(pid, start.as_ref(), env.as_deref()) {
+                found.push(pid);
+            } else if env.is_none() {
+                complete = false;
+                unreadable.push(pid);
+            }
+        }
+        if !found.is_empty() {
+            report.matched = true;
+            if !warned {
+                before_first_kill();
+                warned = true;
+            }
+            for pid in &found {
+                // SAFETY: kill has no memory-safety preconditions.
+                unsafe {
+                    libc::kill(*pid, libc::SIGKILL);
+                }
+            }
+        }
+        if complete && found.is_empty() {
+            report.left.clear();
+            return report;
+        }
+        report.left = found.into_iter().chain(unreadable).collect();
+    }
+    report
+}
+
+/// Kill what is left of a worker's group: the worker itself (pid and start
+/// time) and every member whose environment has `AUTOBAHN_WORKER=<id>`.
+pub fn kill_worker_group(
+    worker_pid: i32,
+    worker_start: &StartTime,
+    job_id: &str,
+    before_first_kill: impl FnMut(),
+) -> KillReport {
+    let entry = format!("{}={job_id}", crate::dispatch::WORKER_ENV);
+    kill_group_matching(
+        worker_pid,
+        |pid, start, env| {
+            (pid == worker_pid && start == Some(worker_start))
+                || env.is_some_and(|e| has_entry(e, &entry))
+        },
+        before_first_kill,
+    )
+}
+
+/// Kill the members of a dead owner's group whose environment has
+/// `AUTOBAHN_SUPERVISOR=<id>`. Skipped on Linux when `owner_start` was read
+/// in another boot.
+pub fn kill_owner_group(
+    owner_pid: i32,
+    owner_start: Option<&StartTime>,
+    job_id: &str,
+) -> KillReport {
+    if let (Some(then), Some(now)) = (owner_start.and_then(|s| s.boot_id()), current_boot_id())
+        && then != now
+    {
+        return KillReport::default();
+    }
+    let entry = format!("{SUPERVISOR_ENV}={job_id}");
+    kill_group_matching(
+        owner_pid,
+        |_, _, env| env.is_some_and(|e| has_entry(e, &entry)),
+        || {},
+    )
+}
+
+/// Set in the environment of a job's supervisor and recovery processes to
+/// the job id.
+pub const SUPERVISOR_ENV: &str = "AUTOBAHN_SUPERVISOR";
+
+/// Open (creating it) and try to lock `path` with `flock(LOCK_EX |
+/// LOCK_NB)` through a new open file description. `Ok(None)` when another
+/// open file description holds the lock.
+pub fn try_lock(path: &Path) -> io::Result<Option<File>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(libc::O_CLOEXEC)
+        .open(path)?;
+    // SAFETY: flock has no memory-safety preconditions.
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(Some(f));
+    }
+    let e = io::Error::last_os_error();
+    if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
+        Ok(None)
+    } else {
+        Err(e)
+    }
+}
+
+/// Like [`try_lock`] for an existing file only: `Ok(None)` also when the
+/// file does not exist.
+pub fn try_lock_existing(path: &Path) -> io::Result<Option<File>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let f = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_CLOEXEC)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    // SAFETY: flock has no memory-safety preconditions.
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(Some(f));
+    }
+    let e = io::Error::last_os_error();
+    if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
+        Ok(None)
+    } else {
+        Err(e)
+    }
+}
+
+/// Block until `f` holds an exclusive `flock`.
+pub fn lock_blocking(f: &File) -> io::Result<()> {
+    loop {
+        // SAFETY: flock has no memory-safety preconditions.
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            return Ok(());
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+}
+
+/// Set `FD_CLOEXEC` on `fd`.
+pub fn set_cloexec(fd: RawFd) -> io::Result<()> {
+    // SAFETY: fcntl has no memory-safety preconditions.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// A pipe whose ends are both close-on-exec: (read, write).
+pub fn cloexec_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0; 2];
+    // SAFETY: pipe writes two descriptors into `fds`.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: both descriptors were just created and are owned here.
+    let (r, w) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    set_cloexec(r.as_raw_fd())?;
+    set_cloexec(w.as_raw_fd())?;
+    Ok((r, w))
+}
+
+/// Descriptors moved to 10 or above, ready to be placed at their targets in
+/// a child by [`FdPlacement::pre_exec`]. Dropping it closes the moved
+/// copies, which the parent does once `spawn` has returned.
+pub struct FdPlacement {
+    moved: Vec<(OwnedFd, RawFd)>,
+}
+
+impl FdPlacement {
+    /// Duplicate each source to a descriptor of 10 or above with
+    /// `F_DUPFD_CLOEXEC`. The move guarantees that no source equals its
+    /// target and that placing one target cannot overwrite another source,
+    /// so each `dup2` in the child clears `FD_CLOEXEC` on its target.
+    pub fn new(pairs: &[(RawFd, RawFd)]) -> io::Result<Self> {
+        let mut moved = Vec::new();
+        for (source, target) in pairs {
+            // SAFETY: fcntl has no memory-safety preconditions.
+            let fd = unsafe { libc::fcntl(*source, libc::F_DUPFD_CLOEXEC, 10) };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: `fd` was just created and is owned here.
+            moved.push((unsafe { OwnedFd::from_raw_fd(fd) }, *target));
+        }
+        Ok(Self { moved })
+    }
+
+    /// The closure to run in the child before `exec`: `dup2` each moved
+    /// copy to its target.
+    pub fn pre_exec(&self) -> impl FnMut() -> io::Result<()> + Send + Sync + 'static {
+        let pairs: Vec<(RawFd, RawFd)> = self
+            .moved
+            .iter()
+            .map(|(fd, target)| (fd.as_raw_fd(), *target))
+            .collect();
+        move || {
+            for (fd, target) in &pairs {
+                // SAFETY: dup2 is async-signal-safe and has no memory-safety
+                // preconditions.
+                if unsafe { libc::dup2(*fd, *target) } < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Whether `pid` exists (`kill(pid, 0)` does not fail with `ESRCH`).
+pub fn pid_exists(pid: i32) -> bool {
+    // SAFETY: kill with signal 0 only checks.
+    let r = unsafe { libc::kill(pid, 0) };
+    r == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+/// 4 random bytes as 8 hex digits, from the OS's entropy source.
+pub fn random_hex() -> String {
+    let mut b = [0u8; 4];
+    // SAFETY: getentropy writes `b.len()` bytes into `b`.
+    let ok = unsafe { libc::getentropy(b.as_mut_ptr().cast(), b.len()) } == 0;
+    if !ok {
+        // Never expected; fall back to the clock's nanoseconds.
+        let n = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        b = n.to_ne_bytes();
+    }
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn procargs2_parses_the_environment_after_argv() {
+        let mut b = 2i32.to_ne_bytes().to_vec();
+        b.extend(b"/bin/sh\0\0\0\0sh\0-c\0A=1\0AUTOBAHN_WORKER=x-1\0\0ptr_munge=\0");
+        let env = parse_procargs2(&b);
+        assert!(has_entry(&env, "AUTOBAHN_WORKER=x-1"));
+        assert!(!has_entry(&env, "AUTOBAHN_WORKER=x-10"));
+        assert!(!has_entry(&env, "-c"));
+    }
+
+    #[test]
+    fn own_start_time_is_stable() {
+        let me = std::process::id() as i32;
+        let a = start_time(me);
+        let b = start_time(me);
+        assert!(matches!(a, ProcRead::Found(_)), "{a:?}");
+        assert_eq!(a, b);
+    }
+}

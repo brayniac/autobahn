@@ -31,7 +31,7 @@ Without autobahn-client, or for a task with no git repository: claim_task to tak
 
 Handoffs: pickup and claim_task return the task's latest handoff. Read it before doing anything else; it is the previous worker's account of what is done, what was decided and what is left, and code.commit is where their work is. A handoff body is markdown with these sections: Goal, Done, Decisions (and why), Ruled out, Left to do, Open questions, How to verify. Write it for a reader with none of your context, who may be a different agent. Set code to the pushed commit, and agent to your agent name, model and session id.
 
-If you are a headless worker started by autobahn-client's dispatch, the dispatching process holds the task's lease and records your handoff. Do not call claim_task, write_handoff, release_task or complete_task, and do not call the client's pickup, checkpoint or dispatch.
+If you are a headless worker started by autobahn-client's dispatch, the job's supervisor process holds the task's lease and records your handoff. Do not call claim_task, write_handoff, release_task or complete_task, and do not call the client's pickup, checkpoint or dispatch.
 
 When the work you are asked to do matches a ready task in the project (check project_brief or search_tasks), pick that task up before starting, with the client's pickup when the work is in a git repository, so the work is tracked; checkpoint before stopping so it leaves a handoff.
 
