@@ -87,6 +87,7 @@ Newest first. Entries dated 2026-11-30 are retrospective, reconstructed on
 | --- | --- | --- | --- |
 | 2026-12-02 | [Claiming a task in review moves it to in_progress](2026-12-02-claim-from-review.md) | shipped | Claim moves review to in_progress; lease expiry returns it to review via `tasks.in_progress_from` |
 | 2026-12-02 | [Rename a project's key](2026-12-02-project-rename.md) | shipped | `project-rename OLD NEW [--force]`; former keys kept as aliases and resolved everywhere; handoff branches kept |
+| 2026-12-02 | [Design: inference endpoints, autobahn's client side](2026-12-02-inference-gateway.md) | open | Endpoint contract and client tasks in `docs/inference-gateway.md`, waiting for owner review; the gateway itself is in interchange |
 | 2026-12-01 | [Attention and catch-up queries across projects](2026-12-01-attention-and-catch-up.md) | shipped | `attention` and `catch_up` MCP tools and JSON endpoints; `catch_up` replaces `recent_activity` as a tool, paged by event id; timeouts and cancels not distinguishable |
 | 2026-12-01 | [Test hygiene: fail on leftovers, audit globals](2026-12-01-test-hygiene.md) | shipped | Shared `test-support/hygiene.rs` sandbox and exit check; git env cleared; CI runs 50 simulator seeds |
 | 2026-12-01 | [Adopt an engineering journal](2026-12-01-adopt-journal.md) | shipped | Convention, `AGENTS.md` section, three seed entries; worker prompt change left to do |
