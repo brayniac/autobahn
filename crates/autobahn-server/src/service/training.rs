@@ -6,8 +6,8 @@
 //! project is opted in to training at the time it is recorded: the
 //! project's `projects.training` if set, else its customer's
 //! `training_opt_in`. The rest (agent, model, outcome, commits) is kept for
-//! every project, so outcomes
-//! can be compared across models without holding anyone's code.
+//! every project, so outcomes can be compared across models without holding
+//! anyone's code.
 
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -655,10 +655,11 @@ impl Service {
         Ok(row.into())
     }
 
-    /// Opt a customer in to or out of training. CLI only: it decides whether
-    /// the customer's code is kept and exported, so no agent can change it.
-    /// Opting out stops new content being stored and excludes the customer
-    /// from exports; it does not delete what is already stored.
+    /// Set a customer's training default. CLI only, so no agent can change
+    /// it. It decides whether content is kept and exported for the customer's
+    /// projects that have no setting of their own (`set_project_training`).
+    /// Opting out stops new content being stored for those projects and drops
+    /// them from exports; it does not delete what is already stored.
     pub async fn set_training_opt_in(&self, slug: &str, on: bool) -> Result<Customer> {
         let mut tx = self.write_tx().await?;
         let c: Option<Customer> =

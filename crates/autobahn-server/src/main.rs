@@ -97,9 +97,10 @@ enum Cmd {
     },
     /// Give a user access to a customer.
     MemberAdd { customer: String, handle: String },
-    /// Opt a customer in to training (or out, with --off). While on, worker
-    /// attempts' prompts, trajectories and diffs are stored, and
-    /// training-export includes the customer.
+    /// Opt a customer in to training (or out, with --off). This is the
+    /// default for the customer's projects; a project's own project-training
+    /// setting overrides it. Worker attempts' prompts, trajectories and diffs
+    /// are stored and exported only for projects whose effective setting is in.
     TrainingOptIn {
         customer: String,
         #[arg(long)]

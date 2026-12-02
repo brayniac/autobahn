@@ -1,7 +1,8 @@
 //! `autobahn-server training-export`: write reviewed attempts out as
 //! fine-tuning data.
 //!
-//! Only projects opted in to training are read (see `training_attempts`). Each file is JSON Lines:
+//! Only projects opted in to training are read (see `training_attempts`).
+//! Each file is JSON Lines:
 //!
 //! - `sft.jsonl`: trajectories of accepted attempts whose reviews marked no
 //!   claim unsupported, as chat messages.

@@ -568,8 +568,8 @@ this rule and is stored like any handoff.
 This tightens today's handling: claim `evidence` and `corrected_handoff` are
 stored for every customer now (`review_attempt` in `training.rs`). Existing rows
 keep their text and the export reads opted-in projects only (`training_attempts`
-in `training.rs`). Experiment
-inputs and canaries come only from projects where the setting is in.
+in `training.rs`). Experiment inputs and canaries come only from projects where
+the setting is in.
 
 ## Human review
 
