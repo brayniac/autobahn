@@ -192,10 +192,16 @@ fn clip(s: &str) -> String {
 
 /// The text under the markdown heading named `name` (case-insensitive,
 /// optional trailing colon), up to the next heading of the same or a higher
-/// level. A line that starts with a bold label (`**Name:**`) also counts as a
-/// heading, below every `#` level; text after the label on that line is the
-/// first line of the section. None if there is no such heading.
+/// level. Only if there is no such `#` heading, a bold label counts as one,
+/// below every `#` level: a line that is only `**Name**` or `**Name:**`, or
+/// that starts with `**Name:**` or `**Name**:` followed by text, which is the
+/// first line of the section. A bold-label section ends at the next heading or
+/// bold label. None if there is no such heading.
 pub(crate) fn section(body: &str, name: &str) -> Option<String> {
+    section_in(body, name, false).or_else(|| section_in(body, name, true))
+}
+
+fn section_in(body: &str, name: &str, bold_labels: bool) -> Option<String> {
     let mut level = None;
     let mut out: Vec<&str> = Vec::new();
     for line in body.lines() {
@@ -208,17 +214,23 @@ pub(crate) fn section(body: &str, name: &str) -> Option<String> {
             ""
         };
         // A bold label, `**Open questions:**`, optionally followed by text.
+        // Text after the label counts only when a colon ends the label.
         let mut rest = "";
-        if !heading
+        if bold_labels
+            && !heading
             && let Some(after) = trimmed.strip_prefix("**")
             && let Some(close) = after.find("**")
         {
-            let inner = after[..close].trim().trim_end_matches(':').trim();
-            if !inner.is_empty() && !inner.starts_with('*') {
+            let label = after[..close].trim();
+            let tail = &after[close + 2..];
+            let colon = label.ends_with(':') || tail.starts_with(':');
+            let tail = tail.strip_prefix(':').unwrap_or(tail).trim();
+            let inner = label.trim_end_matches(':').trim();
+            if !inner.is_empty() && !inner.starts_with('*') && (tail.is_empty() || colon) {
                 heading = true;
                 hashes = 7;
                 text = inner;
-                rest = after[close + 2..].trim_start_matches(':').trim();
+                rest = tail;
             }
         }
         if heading {
@@ -330,7 +342,7 @@ impl Service {
     ///
     /// - `review`: tasks in state `review`; since is the task's last update.
     /// - `failed_attempt`: the task's newest attempt failed and no claim
-    ///   followed it. The server records attempts only as succeeded or
+    ///   followed the last release before its `attempt_recorded` event. The server records attempts only as succeeded or
     ///   failed, so a timed-out or canceled run appears here only if the
     ///   client recorded it as failed.
     /// - `open_questions`: the newest handoff of an open task has a
@@ -372,9 +384,10 @@ impl Service {
              AND a.id = (SELECT a2.id FROM attempts a2 WHERE a2.task_id = t.id \
                          ORDER BY a2.created_at DESC, a2.rowid DESC LIMIT 1) \
              AND NOT EXISTS (SELECT 1 FROM events c WHERE c.task_id = t.id AND c.kind = 'task_claimed' \
-                 AND c.id > COALESCE((SELECT MAX(r.id) FROM events r WHERE r.task_id = t.id \
-                     AND r.kind = 'attempt_recorded' AND json_extract(r.data, '$.attempt_id') = a.id), 0)) \
-             AND NOT (t.lease_actor_id IS NOT NULL AND t.lease_expires_at > {now})"
+                 AND c.id > COALESCE((SELECT MAX(x.id) FROM events x WHERE x.task_id = t.id \
+                     AND x.kind = 'task_released' AND x.id < COALESCE((SELECT MAX(r.id) FROM events r \
+                         WHERE r.task_id = t.id AND r.kind = 'attempt_recorded' \
+                         AND json_extract(r.data, '$.attempt_id') = a.id), 0)), 0))"
         );
         for r in self.rows(actor, &projects, &sel, &cond).await? {
             let detail = r.extra.as_deref().filter(|e| !e.is_empty()).map(clip);
@@ -674,6 +687,17 @@ mod tests {
             Some("keep the old API?\n- and Y?")
         );
         assert_eq!(section("***\n**\n", "Open questions"), None);
+        // A `#` heading wins over an earlier bold mention.
+        let b = "## Decisions\n**Open questions** from before were answered.\n\
+                 ## Open questions\nNone\n";
+        assert_eq!(section(b, "Open questions").as_deref(), Some("None"));
+        let b = "## Done\n**Open questions:** resolved.\n## Open questions\n- Ship?\n";
+        assert_eq!(section(b, "Open questions").as_deref(), Some("- Ship?"));
+        // Without a colon, bold text followed by a sentence is not a label.
+        assert_eq!(
+            section("**Open questions** were all answered.\n", "Open questions"),
+            None
+        );
     }
 
     #[test]

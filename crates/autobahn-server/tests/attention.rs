@@ -186,17 +186,23 @@ async fn failed_attempt_waits_until_redispatched_or_closed() {
     w.svc.claim_task(&w.alice, &r, None, None).await.unwrap();
     assert!(of_kind(&attention(&w, &w.alice).await, "failed_attempt").is_empty());
 
-    // An attempt upload that lands after the redispatch claimed the task
-    // (the client retries uploads) is not listed while that lease is live.
+    // An attempt upload that lands after the next claim (the client retries
+    // uploads) is not listed, while that lease is held or after it ends.
     w.svc
         .record_attempt(&w.alice, &failed_attempt(&r, AttemptOutcome::Failed, None))
         .await
         .unwrap();
     assert!(of_kind(&attention(&w, &w.alice).await, "failed_attempt").is_empty());
-
-    // Released with no claim since, it waits again; closing the task ends it.
     w.svc
         .release_task(&w.alice, &r, None, None, None, false)
+        .await
+        .unwrap();
+    assert!(of_kind(&attention(&w, &w.alice).await, "failed_attempt").is_empty());
+
+    // A run that fails after that release waits again; closing the task
+    // ends it.
+    w.svc
+        .record_attempt(&w.alice, &failed_attempt(&r, AttemptOutcome::Failed, None))
         .await
         .unwrap();
     assert_eq!(

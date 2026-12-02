@@ -47,10 +47,17 @@ respecting per-token project visibility.
 - `after_event` (an event id lower bound) continues a truncated call that does
   not move the mark (one with `since` or `projects`). Without it such a call
   could only resume by time, which has the same-millisecond problem.
-- `failed_attempt` also requires that no one holds a live lease. The client
-  releases the task before uploading the attempt and retries uploads, so an
-  attempt can be recorded after the redispatch's claim; without the lease
-  condition the running task was listed (found by the pre-PR review).
+- `failed_attempt` counts a claim as a redispatch when it follows the last
+  `task_released` event before the attempt's `attempt_recorded` event. The
+  client releases the task before uploading the attempt and retries uploads,
+  so an attempt can be recorded after the next claim. Counting from the
+  attempt's own event listed that task while it was being worked (found by
+  the pre-PR review). A live-lease condition was tried next and ruled out:
+  the late failure came back once the later lease was released.
+- An "Open questions" `#` heading takes precedence over a bold label, and a
+  label followed by text needs a colon. Accepting any line that starts with
+  `**Open questions**` matched sentences such as "**Open questions** from
+  before were answered" ahead of the real section.
 - Lease expiry is detected both before the sweep (`lease_expires_at` in the
   past on an `in_progress` task) and after it (newest `lease_expired` event
   recorded `in_progress`, task now `ready`, no claim since). After the sweep
@@ -87,5 +94,6 @@ failing: removing the visibility filter from `Service::rows`
 from the swept-lease query; letting project-scoped calls move the mark;
 setting a truncated call's mark to the newest id; removing `doc_written` or
 `project_updated` from `CATCH_UP_KINDS`; ignoring `after_event`; dropping
-the open-task, swept `in_progress` or live-lease conditions from the
-attention queries.
+the open-task or swept `in_progress` conditions from the attention queries;
+counting a redispatch from the attempt's event instead of the release before
+it.

@@ -329,10 +329,10 @@ pub struct AttentionArgs {
 
 #[derive(Deserialize, JsonSchema)]
 pub struct CatchUpArgs {
-    /// Start of the window, RFC 3339 (e.g. 2026-12-01T09:00:00Z). Omit both
-    /// this and `after_event` to start after your mark, which an all-projects
-    /// catch-up without them moves; with no mark, the last 24 hours. A call with `since` or `after_event` does
-    /// not read or move that mark.
+    /// Start of the window, RFC 3339 (e.g. 2026-12-01T09:00:00Z). With
+    /// neither this nor `after_event`, the window starts after your mark, or
+    /// covers the last 24 hours if you have none. Only an all-projects call
+    /// with neither moves the mark.
     pub since: Option<String>,
     /// Only events with an id above this. To continue a truncated result
     /// from a call with `since` or `projects`, repeat the call with this set
@@ -729,7 +729,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Everything waiting on a person, across every project you can see (or one project). Each item has kind, project, task, title, why it is waiting and since when (RFC 3339). Order is fixed: kind in the order review (tasks in review), failed_attempt (the latest attempt failed, no claim since, and no live lease), open_questions (the latest handoff has a non-empty Open questions section; detail holds it), lease_expired (an in-progress task whose lease ran out), blocked (tasks in state blocked; there is no separate blocked-on-a-decision state); within a kind, oldest first. A task can appear under several kinds."
+        description = "Everything waiting on a person, across every project you can see (or one project). Each item has kind, project, task, title, why it is waiting and since when (RFC 3339). Order is fixed: kind in the order review (tasks in review), failed_attempt (the latest attempt failed and the task was not claimed after the run ended), open_questions (the latest handoff has a non-empty Open questions section; detail holds it), lease_expired (an in-progress task whose lease ran out), blocked (tasks in state blocked; there is no separate blocked-on-a-decision state); within a kind, oldest first. A task can appear under several kinds."
     )]
     async fn attention(
         &self,
