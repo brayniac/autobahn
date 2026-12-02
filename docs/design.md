@@ -100,7 +100,9 @@ Not rewritten:
   target. Dispatch names a branch from the current ref (`task/autobahn-12`)
   only for a task with no handoff branch. Remote branches are not renamed.
 - The client's job records and job-branch registry, which hold the ref the
-  job started under.
+  job started under. A job started under the old key holds its task lock
+  under that key, so step 2 of `dispatch` (Job supervisors) does not see
+  it; step 3 resolves the job's recorded ref with `get_task` and finds it.
 - External configuration and scripts: `--metrics-exclude-project` values
   (matched through the alias, but not changed), shell scripts, notes.
 - `/metrics` series, which are labelled with the current key. Series under the
@@ -258,7 +260,7 @@ Policy, checked before anything is claimed:
   `AWS_*`, `AZURE_*` and Google credential variables. The list errs toward
   dropping.
 - The task must have no lease, and no job for it may be running in this
-  client.
+  state directory ("Job supervisors", subsection 5).
 
 The config may also set a top-level `dispatch_policy` string: free text on
 how to choose a worker, for example `dispatch_policy = "small tasks whose
@@ -452,7 +454,9 @@ Entries are handled by who created the branch:
 
 A record matches only when the recorded merge is `refs/heads/<branch>` or the
 branch is `<merge branch>-<job id>`, where the job id is dispatch's, in the
-form `<unix seconds in hex>-<pid>-<counter>`. The merge branch is not `main` or
+form `<unix seconds in hex>-<pid>-<counter>-<8 hex digits>`, or
+`<unix seconds in hex>-<pid>-<counter>` as clients before job supervisors
+wrote it. The merge branch is not `main` or
 `master`, and the recorded remote is a configured remote name
 (`remote.<name>.url` is in the same config). Any other entry, other key and
 other value is compared.
@@ -559,8 +563,10 @@ worker prompt and the server's lease checks do that. It also depends on
 the variable reaching the client, which happens only if the agent passes
 its environment to stdio MCP servers. Claude Code 2.1.332 (`claude -p` and
 `claude mcp list`) and pi 1.5.0 (`pi mcp list`) pass it. Codex 0.162.1
-(`codex exec`) passes a stdio server only the variables its config lists
-in `env_vars`. A Codex worker needs
+and 0.173.0 (`codex exec`) do not pass `AUTOBAHN_WORKER` to a stdio server
+unless its config lists the variable in `env_vars`; on 0.173.0, `checkpoint`
+ran unguarded without `AUTOBAHN_WORKER` in `env_vars` and was refused with it
+(AB-10). A Codex worker needs
 `-c 'mcp_servers.autobahn-client.env_vars=["AUTOBAHN_WORKER"]'` in its
 `command`, or that key in the server's table in config.toml. Where the
 variable does not arrive, the guard does nothing.
@@ -588,10 +594,12 @@ back to HEAD and says so in the job's warnings. A prompt goes
 to the command line through `{prompt}`, or to stdin when the command has no
 `{prompt}`; a prompt over 96 KiB is refused as an argument.
 
-A background task renews the lease every 10 minutes while the worker
-runs and kills it at its timeout or on `cancel_job`. When the worker exits,
-the client commits what it left, pushes, and releases the task with the
-worker's handoff: to `review` if it exited 0, else `ready`. If the worker
+Each job runs in its own supervisor process, detached from the client
+(Job supervisors), so it survives the client exiting or being killed. The
+supervisor renews the lease every 10 minutes while the worker runs and kills
+it at its timeout or when any client on the machine calls `cancel_job`.
+When the worker exits, the supervisor commits what it left, pushes, and
+releases the task with the worker's handoff: to `review` if it exited 0, else `ready`. If the worker
 wrote no handoff, the client writes one from the tail of its log. The
 client reads `$AUTOBAHN_HANDOFF_PATH` only if it is a regular file, then
 tries to remove whatever is at that path, a directory with its contents; if a
@@ -636,12 +644,2266 @@ and the local branch it created; otherwise that branch could not be checked
 out in the main repository (git refuses a branch checked out in another
 worktree). A failed job keeps its worktree for inspection.
 
-Jobs live in the client process. If the client exits normally its workers
-are killed; if it is killed outright they are orphaned. Either way the
-lease expires and the sweeper returns the task to `review` if it was
-dispatched from `review`, leaves a `blocked` task `blocked`, and otherwise
-returns it to `ready`. Logs, and the worktrees of failed jobs, stay
-on disk.
+### Job supervisors
+
+Status: stage 1 is implemented in AB-48 (`supervisor.rs`, `jobfiles.rs`,
+`procs.rs`); "Deviations in the implementation" at the end of this section
+lists where the code differs from this text. Line references in this
+section, to either crate, are to commit 3920717, as in "Current
+behaviour", not to the code after AB-48 or AB-50. Stage 1 covers
+detached supervisors, the state files, cancel and the queue; its recovery
+kills what is left of a dead job and releases the task. Stage 2 (AB-52)
+adds recovery that finishes jobs and watches live workers; "Not in stage
+1" at the end of this section lists what it covers. Choices the owner has
+made are marked "Decided". What is still undecided is listed under Open
+questions.
+
+Before stage 1, jobs lived in the client process. If the client exited
+normally, each worker's pid was killed and the rest of its process group
+kept running; if the client was killed outright, every worker and its group
+kept running (Current behaviour, which describes the code before AB-48).
+Either way nobody renewed the lease, so it expired and the task returned to
+`ready`.
+
+The numbered subsections cover, in order: the state file, a dead
+supervisor, cancelling and signals, per-worker concurrency, one job per
+task, upgrades, environment and config, and tests. The unnumbered
+subsections cover what they share.
+
+#### Current behaviour
+
+File and line references are to `crates/autobahn-client/src` at commit
+3920717 (main on 2026-12-01) unless another crate is named.
+
+- A job is an `Entry` in `Dispatcher::jobs`, a `Mutex<BTreeMap>` in the MCP
+  process (`dispatch.rs:184-209`). `dispatch` claims the task, spawns the
+  worker, inserts the entry and starts `supervise` with `tokio::spawn` (the
+  claim at `dispatch.rs:343-348`, the rest at `dispatch.rs:430-458`). `job`,
+  `wait` and `cancel` read that map and fail with "no job ... in this
+  session" for any other id; `jobs` returns every entry in the map
+  (`dispatch.rs:1086-1128`). The MCP tools say so too: `job_status` without
+  an id lists "every job in this session" (`mcp.rs:73-74`,
+  `mcp.rs:210-227`).
+- `wait` waits on a `watch` channel set when `supervise` returns
+  (`dispatch.rs:430`, `dispatch.rs:457`, `dispatch.rs:1104-1115`); `cancel`
+  sends on a `oneshot` and waits up to 60 s (`dispatch.rs:1117-1128`).
+- The worker is spawned with `process_group(0)` and `kill_on_drop(true)`
+  (`dispatch.rs:643-644`). When the MCP process exits normally (its stdin
+  closes, `service.waiting()` returns at `main.rs:110` and `main` returns),
+  the runtime drops the `Child`, which kills the worker's pid; the rest of
+  its group is not signalled, because `kill_group`
+  (`dispatch.rs:1723-1731`) runs only from the `supervise` loop. A SIGKILL
+  to the MCP process leaves the whole group running. (Read from the code,
+  not observed.)
+- The worker's stdout and stderr go to `worker.log` in the job directory
+  (`dispatch.rs:618-637`).
+- The worker's environment carries `AUTOBAHN_WORKER=<job id>`, set after the
+  allowlist so the config cannot drop it (`dispatch.rs:196`,
+  `dispatch.rs:632-635`).
+- The worker's timeout is its `timeout_minutes`, default 60, clamped to 1
+  minute to 24 hours (`dispatch.rs:442`), measured from the spawn with
+  `tokio::time::sleep`, and the duration with `tokio::time::Instant`
+  (`dispatch.rs:726-728`). `a_job_past_its_timeout_is_killed_without_waiting`
+  (`tests/dispatch.rs:2788-2825`) pauses and advances tokio's clock in the
+  test process to reach the timeout without waiting for it.
+- The lease is taken for `LEASE_MINUTES = 60` (`dispatch.rs:70`,
+  `dispatch.rs:343-348`) and renewed with `log_progress` every
+  `RENEW_EVERY` = 10 minutes (`dispatch.rs:71`, `dispatch.rs:751-755`); the
+  renewal's response is discarded. The server extends a live lease to at
+  least 30 minutes from now
+  (`crates/autobahn-server/src/service/tasks.rs:392-393`). It refuses
+  `log_progress` from a holder whose lease has expired and not yet been
+  swept, with "your lease on <task> expired; claim_task again", and records
+  nothing (`tasks.rs:383-391`).
+- `lease_holder` is the holder's display name, `handle` for a human and
+  `handle/agent` for an agent (`tasks.rs:11-19`;
+  `crates/autobahn-server/migrations/0001_init.sql:118-122`). Handles are
+  unique and agent names are unique per user (`0001_init.sql:5`,
+  `0001_init.sql:17`), so a display name identifies one actor. `whoami`
+  returns the calling `Actor`, whose `display` is the same string
+  (`crates/autobahn-server/src/mcp.rs:345-356`,
+  `crates/autobahn-server/src/model.rs:27-37`,
+  `crates/autobahn-server/src/service/auth.rs:9-10`). The client does not
+  call `whoami` today.
+- `get_task` returns the task, its latest handoff and its `history`, every
+  event on the task in ascending `id` order (`tasks.rs:128-137`,
+  `crates/autobahn-server/src/service/mod.rs:152-158`). An event's `actor`
+  is the same display name, or null for the sweeper
+  (`service/mod.rs:36-45`), and `data` is the JSON recorded with it
+  (`model.rs:111-124`).
+- `claim_task` succeeds when the task has no lease, an expired one, or one
+  held by the caller, and the task is not `done` or `canceled`; it moves
+  `backlog` and `ready` to `in_progress` (`tasks.rs:330-342`). It records
+  `lease_renewed` if the caller held a live lease and `task_claimed`
+  otherwise, with `data.agent` set to the `agent` argument
+  (`tasks.rs:349-363`, `handoffs.rs:157-162`). `dispatch` passes an `agent`
+  whose `session_id` is null (`dispatch.rs:311-316`). `log_progress`
+  records a `progress` event (`tasks.rs:399-405`), not `lease_renewed`.
+- Every state change clears the lease: `update_task` with a `state`
+  (`tasks.rs:253-262`, event `task_updated` at 274-280), `release_task`
+  (`tasks.rs:453-470`), `complete_task` (`tasks.rs:508-526`) and the
+  sweeper (below).
+- The server runs a lease sweeper every 60 s
+  (`crates/autobahn-server/src/main.rs:144-155`). `sweep_expired_leases`
+  clears every expired lease, moves an `in_progress` task to `ready`, and
+  records `lease_expired` with no actor (`tasks.rs:535-579`). AB-50 changed
+  this after 3920717: see Task leases.
+- `write_handoff` refuses a `done` or `canceled` task
+  (`crates/autobahn-server/src/service/handoffs.rs:248-253`). Otherwise
+  it accepts a handoff from the holder of a live lease, or, when nobody
+  holds a live lease, from the actor of the most recent `task_claimed`
+  event, and refuses anyone else with "you do not hold the lease on <task>
+  and were not its last holder; claim_task first" (`handoffs.rs:213-234`,
+  `handoffs.rs:255-270`).
+- `dispatch` refuses a task whose `get_task` result has any `lease_holder`
+  (`dispatch.rs:330-333`), so an expired lease is refused too. `claim_task`
+  accepts a claim by the actor that already holds the lease (`tasks.rs:334`),
+  so two dispatches of one task to workers that share an actor both succeed
+  only if both run `get_task` before either claims. The in-process check
+  (`dispatch.rs:318-329`) closes that race within one MCP process, with the
+  error "<task> already has a running job in this session" that
+  `a_leased_or_running_task_is_not_dispatched_twice`
+  (`tests/dispatch.rs:455-467`) matches on "running job"; a second
+  `Dispatcher` gets the server's "is leased by".
+- The server does not expose the holder's actor id: `lease_actor_id` is
+  `#[serde(skip)]` (`model.rs:96-97`). `release_task` without `force`
+  refuses anyone but the holder, with "<task> is leased by <holder>, not
+  you" or "<task> has no lease to release" (`tasks.rs:438-448`); the holder
+  can release an expired lease, since the check compares `lease_actor_id`
+  only.
+- Recording an attempt requires that the uploading actor once claimed the
+  task, and that a `handoff_id`, if given, is that actor's handoff on the
+  task. The idempotency key is looked up per actor
+  (`crates/autobahn-server/src/service/training.rs:280-328`).
+- Nothing caps the number of jobs, per worker or in total. `dispatch` has no
+  semaphore or counter; the only refusal for a running job is the per-task
+  check above.
+- The worker's environment is the client's environment captured at startup
+  (`main.rs:76-82`), filtered by `worker_env` (`dispatch.rs:290-297`) and set
+  with `env_clear` (`dispatch.rs:624-635`). The filter keeps `BASE_ENV`
+  (`dispatch.rs:40-55`) plus the names the worker's `env` lists, which for
+  an API-billed worker can include an API key. The worker's token is
+  resolved at dispatch time from the worker's `token` or from `token_env` in
+  the client's environment (`dispatch.rs:308`, `config.rs:285-297`).
+  client.toml is read once, at startup (`main.rs:63-66`).
+- `WorkerConfig` is `#[serde(deny_unknown_fields)]` (`config.rs:101`), as is
+  the top-level config (`config.rs:75`): a client refuses a client.toml with
+  a field it does not know.
+- The state directory is `--state-dir`, else `$AUTOBAHN_STATE_DIR`, else
+  `~/.local/state/autobahn` (`main.rs:32-34`, `main.rs:70-74`). Two clients
+  on one machine can use different ones.
+- The client's own git commands, including the push in `finish`, inherit the
+  client process's full environment (`git.rs:540-565`),
+  minus billing variables where `without_billing_env` is set
+  (`dispatch.rs:1278-1283`, `dispatch.rs:1365`). An ssh push therefore uses
+  the client's `SSH_AUTH_SOCK`, which is not in the worker allowlist. Each
+  git command has a 300 s timeout (`git.rs:18`) and is spawned with
+  `kill_on_drop(true)` (`git.rs:553`). The push is not forced
+  (`git.rs:366-392`), and passes `--set-upstream` when the target's
+  `set_upstream` is true (`git.rs:374-376`), which `push_target` sets when
+  the branch had no upstream (`git.rs:223-235`).
+- After the worker's loop ends, `supervise` reads the handoff file, removes
+  it, and computes the handoff body and `handoff_is_workers`, all in memory
+  (`dispatch.rs:763-822`), before calling `finish` (`dispatch.rs:849-860`).
+- `finish` commits, pushes, releases the task to `review` if the worker
+  succeeded and `ready` otherwise, then takes the newest handoff from
+  `list_handoffs` as its own only if its body and commit match
+  (`dispatch.rs:1267-1357`, the match at `dispatch.rs:1344-1355`).
+- If the push or release in `finish` fails, the task is still released to
+  `ready` with a handoff that starts "The worker's output could not be
+  pushed" and names the kept worktree (`dispatch.rs:879-911`). Its body
+  ends with the worker's handoff text, or else the tail of `worker.log`,
+  through `handoff_body` (`dispatch.rs:895-901`, `dispatch.rs:1655-1683`).
+  It has `code: None` (`dispatch.rs:888-905`), also when the push
+  succeeded and only the release failed.
+- `dispatch` takes the job's starting point only from the task's latest
+  handoff: `code` is `claim.latest_handoff.code` (`dispatch.rs:477`). With
+  a `code`, the base is its commit and the push goes to its branch
+  (`dispatch.rs:482-497`). Without one, the base is the remote's default
+  branch (`dispatch.rs:500-510`) and the push goes to `task/<task>`
+  (`dispatch.rs:480`). The prompt renders the latest handoff only
+  (`dispatch.rs:560`, `dispatch.rs:1955-1975`). So after a handoff without
+  `code`, such as the "could not be pushed" fallback above, the next job
+  starts from the default branch, and if `task/<task>` on the remote has
+  commits that are not in it, its push is rejected as a non-fast-forward
+  (the push is not forced, below). That job's own fallback handoff has no
+  `code` either, so every later dispatch of the task repeats the failure,
+  and none of their prompts has the handoff before the first fallback.
+- `push_with` returns an error when `git push` fails, which includes a
+  timeout after the remote accepted the update, and when the `ls-remote`
+  that follows a successful push fails or shows another commit
+  (`git.rs:366-392`). An error from `push` therefore does not mean the
+  remote lacks the commit.
+- A worker program that cannot be executed makes `dispatch` fail at once:
+  `spawn` returns the error, which gets the context "starting worker
+  <name> (<program>)" (`dispatch.rs:645-647`), and the cleanup at
+  `dispatch.rs:668-690` removes the worktree, branch and branch config
+  before `dispatch` releases the task into its prior state
+  (`dispatch.rs:378-390`). `a_failed_spawn_leaves_the_repository_as_it_was`
+  and `a_failed_spawn_keeps_the_users_branch_of_the_same_name`
+  (`tests/dispatch.rs:880-923`) check this.
+- The prompt is kept in memory, not read back from `prompt.txt`, because the
+  worker can write to the job directory (`dispatch.rs:188-190`). The worker
+  is told the job directory in `AUTOBAHN_JOB_DIR` (`dispatch.rs:631`).
+- Job ids are `<unix seconds hex>-<pid>-<counter>` (`dispatch.rs:2018-2031`).
+  Two processes can produce the same id if a pid is reused within one
+  second, since each process's counter starts at 0.
+- The client a worker starts reads `AUTOBAHN_WORKER` (`main.rs:102-106`).
+  `refuse_in_worker` (`mcp.rs:138-147`) refuses `checkpoint`, `dispatch`
+  and `pickup` in such a process (`mcp.rs:169`, `mcp.rs:203`,
+  `mcp.rs:254`), but not `job_status`, `wait_job` or `cancel_job`
+  (`mcp.rs:210-245`). Every client process, a worker's included, runs
+  `resume_pending_attempts` at startup (`main.rs:83-94`).
+- The attempt's idempotency key is `<id>-<nanoseconds>`, taken when the
+  attempt is built (`dispatch.rs:945-951`). The payload is written to
+  `attempt.pending.json` in the job directory by `upload_attempt` before its
+  first try, and removed once the server has it. If the file already exists
+  it is not rewritten, but the request still sends the `attempt` argument,
+  not the file's contents (`dispatch.rs:1193-1210`). At startup the client
+  uploads every `attempt.pending.json` under `jobs/`, resolving the worker's
+  token from its own config (`main.rs:83-94`, `dispatch.rs:1021-1084`).
+- Branch upstreams that dispatch writes for its job branches are judged
+  against `JOB_BRANCHES`, a process-global map (`shared_state.rs:259-264`).
+  An entry that matches it is silent; an entry that matches only another
+  process's record file is listed in the job's warnings by
+  `record_only_since` (`shared_state.rs:509-517`, `shared_state.rs:665-692`,
+  `shared_state.rs:796`, `dispatch.rs:835-838`).
+
+Behaviour of the platform and of Rust's standard library that the design
+relies on:
+
+- A process that is not the parent cannot read another process's exit
+  status. On macOS, `EVFILT_PROC` with `NOTE_EXIT | NOTE_EXITSTATUS`
+  registered by a non-parent reports the exit with `data = 0` for a process
+  that exited 3 (measured on Darwin 27.2 with Python's `select.kqueue`).
+- `ps -E` (`KERN_PROCARGS2`) shows a same-user process's environment
+  without privilege (same machine). `proc_pidinfo(PROC_PIDTBSDINFO)` called
+  by a non-parent returns a same-user process's start time
+  (`pbi_start_tvsec`, `pbi_start_tvusec`), and the value is the same before
+  and after the process calls `exec` (measured with Python's `ctypes`: a
+  subshell that ran `exec /bin/sleep 3` kept start time
+  `1796159144.634757` while its name changed from `bash` to `sleep`). On
+  Linux, field 22 of `/proc/<pid>/stat` is the start time in clock ticks
+  since boot, set at `fork`, and `/proc/<pid>/environ` is the environment
+  the process started with; this is from the man pages and was not run
+  here.
+- `std::process::Command::spawn` on Unix returns only after the child has
+  called `exec` or failed to: the parent reads a close-on-exec pipe until
+  it closes. If `exec` fails, the child writes `errno` to that pipe before
+  exiting, and `spawn` returns it as the error. A `pre_exec` closure that
+  blocks therefore blocks `spawn`.
+- The Rust runtime sets SIGPIPE to `SIG_IGN` before `main`. A signal
+  disposition of `SIG_IGN` survives `exec`. `Command::spawn` and
+  `std::os::unix::process::CommandExt::exec` reset SIGPIPE to `SIG_DFL`
+  and clear the signal mask in the child before calling `execvp`; a raw
+  `libc::execvp` from a Rust program does neither, so the new program
+  starts with SIGPIPE ignored. `CommandExt::exec` returns only on failure,
+  with the `io::Error`.
+- `std::time::Instant`, which `tokio::time` is built on, reads
+  `CLOCK_UPTIME_RAW` on macOS and `CLOCK_MONOTONIC` on Linux (the
+  `Instant` documentation shipped with Rust 1.100). Neither clock advances
+  while the machine is suspended (the `clock_gettime` man pages; not
+  measured).
+- The `spawn` and SIGPIPE items above are read from the standard library's
+  source, not measured. The first two items were measured as stated.
+- POSIX does not let a process group id be reused while the group has
+  members (the "process group lifetime" definition), so no new process gets
+  that id as its pid meanwhile. I did not check the Linux or XNU source. A
+  process group can outlive its leader: a daemon that double-forks, or a
+  pipeline whose first process has exited.
+- On Linux the boot is identified by `/proc/sys/kernel/random/boot_id`
+  (man page; not measured).
+
+#### Overview
+
+`dispatch` keeps everything from the policy check to the last check that
+can refuse before the worktree exists (`dispatch.rs:307-592`: policy, token,
+lease check, claim, the `git fetch` of the handoff's branch at
+`dispatch.rs:492`, base and branch selection, prompt, handoff-path check,
+hook isolation, command and prompt-size checks), plus a `whoami` call with
+the worker's token. The fetch only updates a remote-tracking ref; nothing
+else in the repository changes before the supervisor runs. `dispatch` then
+starts a supervisor process, `autobahn-client run-job <job-id> --state-dir
+<dir>`, detached by a double fork and `setsid` (below), and waits until the
+supervisor reports the job queued, the worker started, or the start failed
+(subsection 1).
+
+The supervisor runs everything from `dispatch.rs:594` on: waiting for a
+worker slot when the worker has `max_jobs` (subsection 4), `git worktree
+add`, the branch config, the push target, the base commit and the
+shared-state snapshot, the worker spawn, the cleanup on a failed start
+(`dispatch.rs:668-690`), and all of `supervise` (`dispatch.rs:694-1011`).
+
+The split at the worktree is forced in part: only the parent can read the
+worker's exit status (Current behaviour), so the process that spawns the
+worker has to be the supervisor. Keeping the refusals in `dispatch` keeps
+their errors synchronous and keeps the rule that the checks that refuse a
+dispatch run before the worktree exists (`dispatch.rs:557-559`). A
+dispatch that is queued returns at once; a start failure after the queue is
+reported by `wait_job` and `job_status`, not by `dispatch`.
+
+Decided: the supervisor is detached by a double fork. I don't know what
+Claude Code does to a stdio MCP server's descendants on a `/mcp` reconnect
+or at the end of a session. `setsid` alone covers a signal to the MCP
+server's process group and a closed stdin, but not a kill that walks the
+process tree from the MCP server's pid. With a double fork the supervisor
+is never a descendant of the MCP process:
+
+1. `dispatch` spawns `run-job` (the intermediate) with the lock
+   descriptors placed (subsection 5), stdin a pipe, stdout and stderr
+   `supervisor.log`, and `kill_on_drop` off. It writes the stdin payload
+   (subsection 1) and closes the pipe.
+2. The intermediate's `main`, before it starts a tokio runtime or any
+   other thread, reads stdin to end of file, creates a close-on-exec pipe,
+   and calls `fork`. A `fork` with one thread is safe; after a tokio
+   runtime has started it is not.
+3. The child closes the pipe's read end and calls `setsid`, which
+   succeeds because the child is not a process group leader. It then
+   writes one byte to the pipe, ignoring a failed write (the intermediate
+   has already exited), closes the write end, builds the runtime
+   and runs the supervisor with the payload it inherited in memory. It is
+   the leader of a new session and process group, so its pid is its
+   process group id.
+4. The intermediate closes the pipe's write end, so that the read sees end
+   of file if the child dies, and reads the pipe. On the byte it exits 0;
+   on end of file or a failed `fork`, it exits 1. The child is reparented
+   to init or launchd, or to a subreaper on Linux if one is set.
+5. `dispatch` waits up to 10 s for the intermediate's exit, which reaps
+   it, so no zombie is left. If the 10 s pass, it sends the intermediate
+   SIGKILL and reaps it. Then, whatever the exit status, and also after a
+   failed spawn, `dispatch` closes its own lock descriptors and starts the
+   wait (subsection 1). The wait's first poll takes `supervisor.lock`
+   through a new open file description. If the lock is held, a supervisor
+   holds it, and `dispatch` waits as usual. If `dispatch` gets the lock and
+   the phase is still `dispatching`, no supervisor wrote anything:
+   `dispatch` releases the task as now (`dispatch.rs:378-390`), removes
+   both job directories, unlocks, and returns an error that gives the
+   intermediate's exit status. If it gets the lock in any later phase, it
+   acts as a finder, as for any owner found dead. The intermediate's exit
+   status decides only the error text, so an intermediate killed after the
+   child's byte cannot make `dispatch` release the task of a live
+   supervisor.
+
+The supervisor writes its own pid and start time as `owner` in its first
+`state.json` write; nothing else needs its pid from `dispatch`. A signal to
+the MCP server's process group, a terminal hangup, the MCP process exiting
+normally, and a kill of the MCP process's descendants all leave the
+supervisor running. The window between `fork` and `setsid` in step 3, in
+which the child is still in the MCP process's group, lasts two system
+calls and is covered by the intermediate waiting for the byte.
+
+The supervisor's stdin is a pipe that carries the secrets (subsection 1)
+and is then closed. Its stdout and stderr go to `supervisor.log` in its
+control directory; they must not be the MCP process's stdout, which
+carries the MCP protocol.
+
+Decided: the supervisor and recovery processes are started with
+`AUTOBAHN_SUPERVISOR=<job id>` in their environment, set on the
+intermediate's `Command` and replacing any inherited value. Their git
+commands and the test hook's `sleep` inherit it; the worker does not,
+because its environment is built with `env_clear` from the list on stdin
+(subsection 7). A recovery uses it to kill a dead owner's leftover
+processes and nothing else (subsection 2, step 1).
+
+`main.rs` gains two hidden subcommands, `run-job` and `exec-worker`
+(subsection 1, "The start gate"). `main` becomes a plain function that
+handles both before it builds the runtime that `#[tokio::main]` builds
+today (`main.rs:46`) for the MCP server mode. Today `--agent` and
+`--token` are required (`main.rs:20-44`); they become required only for the
+MCP server mode, since a supervisor uses the worker's token.
+
+A supervisor that dies is replaced by a recovery process, `run-job <id>
+--recover`, which kills what is left of the job and releases the task
+(subsection 2).
+
+#### Files
+
+Decided: the files the supervisor or clients trust live outside the job
+directory, in a control directory the worker is never told.
+
+Per job, in `<state_dir>/supervisors/<id>/` (the control directory):
+
+| File | Written by | Purpose |
+|---|---|---|
+| `supervisor.lock` | created by `dispatch` | `flock` held by whoever owns the job: `dispatch`, then the supervisor, or a recovery process |
+| `state.json` | the holder of `supervisor.lock` | the job's phase and result |
+| `spec.json` | `dispatch` | the job spec without secrets (subsection 1) |
+| `cancel` | any client but a worker's | a cancel request |
+| `attempt.pending.json` | the holder of `supervisor.lock` | the attempt until the server has it |
+| `supervisor.log` | the supervisor and recovery processes | their tracing output |
+
+Per job, in `<state_dir>/jobs/<id>/` (the job directory, which the worker is
+told in `AUTOBAHN_JOB_DIR`): `worktree/`, `worker.log`, `prompt.txt`,
+`trajectory/`, `hooks/`, as now. `attempt.pending.json` moves out of it for
+new jobs.
+
+The worker gets the job directory, the worktree and the handoff path, and no
+path under `supervisors/`. Writing where it was told to write cannot change
+a control file. A worker running as the same user can still find the
+control directory from the layout documented here, and read, rewrite or
+delete any file in it, including `state.json` and `spec.json`.
+
+Per state directory, in `<state_dir>/locks/`:
+
+- `task-<hex of the upper-cased task reference>.lock`, held for the life of
+  a job on that task (subsection 5);
+- `worker-<hex of the worker name>-<n>.lock`, `n` in `0..max_jobs`, held
+  by a supervisor from when its job leaves the queue until its worker's
+  group is dead (subsection 4);
+- `queue-<hex of the worker name>.seq`, the next queue ticket for that
+  worker, read and incremented under a `flock` on the file (subsection 4).
+
+Names are hex-encoded as `shared_state` does for branch records, because
+task references and worker names are arbitrary strings. Task references are
+upper-cased because dispatch compares them case-insensitively
+(`dispatch.rs:326`).
+
+Decided: the locks and the queue cover one state directory, not the
+machine, because `AUTOBAHN_STATE_DIR` is configurable (`main.rs:32-34`). A
+client can only recover jobs in its own state directory, and a dead
+supervisor's slot is kept by the `slot` field in its job's `state.json`
+(subsection 4), which only clients of that state directory read. Tests use
+temporary state directories and would otherwise share slots with the
+person's real jobs. With the default state directory the locks are per
+user per machine.
+
+All locks are `flock(2)` locks, not `fcntl`/`lockf` locks. A `flock` lock
+belongs to the open file description: it is shared by a `dup`'d or inherited
+descriptor and released when the last descriptor closes, including when the
+holder is killed with SIGKILL. An `fcntl` lock is released when the process
+closes any descriptor for the file. The state directory is assumed to be on
+a local filesystem.
+
+A control directory is created as `supervisors/.<id>.tmp/`, its lock taken
+and its first `state.json` written, then renamed to `supervisors/<id>/`; a
+removed one is renamed to `supervisors/.<id>.rm/` first. Readers skip names
+that start with a dot, so no reader sees a control directory without a
+`state.json`, or takes its lock before `dispatch` does.
+
+#### The worker's actor and the lease check
+
+`dispatch` calls `whoami` with the worker's token and records the returned
+`actor.display` as `worker_actor` in `spec.json` and `state.json`. It is
+the name that `lease_holder` and an event's `actor` show for the worker's
+actor (Current behaviour).
+
+`dispatch` claims with `agent.session_id` set to the job id, so the job's
+own claim is the `task_claimed` event in `get_task`'s `history` whose
+`actor` is `worker_actor` and whose `data.agent.session_id` is the job id.
+Today that field is null (`dispatch.rs:311-316`). Only the claim's copy of
+the `AgentInfo` changes; the handoff and the attempt keep `session_id`
+null, as now.
+
+The lease check decides whether a release by the job would release the
+job's own lease. It calls `get_task` and passes when all of these hold:
+
+1. the history has the job's claim event (above);
+2. no `task_claimed` or `lease_renewed` event comes after it, by `id`;
+3. no state change comes after it: no `task_updated` whose `data` has a
+   `state`, no `task_released`, no `task_completed`, no `lease_expired`;
+4. `task.lease_holder` is `worker_actor`.
+
+Condition 2 catches another claim, including one by the worker's own actor
+in another session: while the job's lease is live that claim records
+`lease_renewed`, and after it expired it records `task_claimed`
+(`tasks.rs:349-363`). Neither changes `lease_holder` from `worker_actor`,
+so `release_task` would accept the job's release of that session's lease
+(`tasks.rs:438-448`). The job's own renewals are `log_progress` calls,
+which record `progress` (`tasks.rs:399-405`), so they do not trip it. A
+renewal after the job's lease expired is refused and records nothing
+(`tasks.rs:383-391`).
+
+Decided (2026-12-01): condition 3 covers a state change by any actor, the
+worker's own included. A supervisor that died after `release_task`
+returned and before it recorded `released` leaves a `task_released` event
+by `worker_actor` (subsection 2), and recovery must not treat that lease as
+live. Every state change clears the lease (Current behaviour), so
+conditions 3 and 4 overlap: after a state change the holder is null, or
+someone claimed, which condition 2 catches. The server refuses a release by
+a non-holder in the same cases. Condition 3 stays so that the job's result
+can name the event that failed the check.
+
+The reported reason: the check collects every event after the job's claim
+that fails condition 2 or 3 and reports the one with the lowest `id`, by
+its `id`, `kind` and `actor`, with the condition it fails. If there is no
+such event and condition 4 fails, it reports the holder it found. If the
+claim event is missing, it reports condition 1. So when another actor
+releases with `force` and then claims, the error names the `task_released`
+event, not the later `task_claimed`.
+
+Only the lease expired: when the events that fail conditions 2 and 3 are
+all `lease_expired` and the holder is null, the job's lease was swept and
+nobody, the worker's own actor included, has claimed, released or changed
+the task since the job's claim. Recovery treats this case separately
+(subsection 2, owner answer 2). A lease that has expired and not been swept
+leaves no event and keeps `worker_actor` as the holder, so the check
+passes and `release_task` accepts the release (Current behaviour).
+
+Not caught: the worker's own actor claiming the task between the check's
+`get_task` and the `release_task` that follows it. That claim needs the
+job's lease to have expired or the same actor's token, and the window is
+one request.
+
+Decided: every release made by a supervisor or a recovery process outside
+`finish` runs the check. That is a recovery process (subsection 2), the
+SIGTERM path (subsection 3), a cancel or SIGTERM while queued, a job
+leaving the queue (subsection 4), and every failed start in the supervisor:
+a cancel before the spawn, a preparation step that fails, and an `exec`
+error (subsection 1). `dispatch`'s own release, when a check in its steps
+6 or 7 refuses right after its claim, does not run it, as now
+(`dispatch.rs:378-390`). A failed check releases nothing and the job's
+`error` gives the reported reason.
+
+`finish` in a live supervisor renews and releases as today: renewals every
+`RENEW_EVERY` with the response discarded, then `release_task` in `finish`
+(`dispatch.rs:751-755`, `dispatch.rs:1267-1357`). Two exceptions in stage
+1: a job leaving the queue requires a successful `log_progress` that
+reports `worker_actor` as the holder (subsection 4), and a live supervisor
+writes its fallback handoff with `write_handoff` when the fallback release
+is refused or gets no response and the lease check then reports that only
+the lease expired, or passes after a refusal of a release whose push was
+made (subsection 1, "After the worker", step 3). The other lease rules for
+a live supervisor are stage 2 (Not in stage 1).
+
+`released` is recorded in `state.json` by every path that releases the
+task, in the write that follows `release_task` returning. Once it is true,
+no path releases again. Each path makes the release once, and a release
+that gets no response is reported in `job.error` like a refusal, with one
+exception: the live supervisor's fallback release after a failed `finish`
+is retried once when it gets no response and the lease check then passes
+(subsection 1, "After the worker", step 3).
+
+#### 1. The state file
+
+`state.json` is one JSON object:
+
+```json
+{
+  "schema": 1,
+  "client_version": "0.1.7",
+  "phase": "running",
+  "end": null,
+  "prior_state": "ready",
+  "worker_actor": "alice/claude-code",
+  "queue_ticket": null,
+  "slot": 0,
+  "released": false,
+  "finish_returned": false,
+  "push_check": null,
+  "handoff_written": false,
+  "recovering_from": null,
+  "stopped_by": null,
+  "kill_reason": null,
+  "owner": { "kind": "supervisor", "pid": 81234, "start": { "macos": "1764590000.004211" } },
+  "worker": { "pid": 81240, "start": { "macos": "1764590001.123456" }, "exec_ok": true },
+  "push_target": { "remote": "origin", "url": "...", "remote_branch": "task/web-12" },
+  "finish_input": null,
+  "side_branch": null,
+  "updated_at_ms": 1764590001200,
+  "job": { "id": "...", "task": "WEB-12", "state": "running", "...": "the Job fields" }
+}
+```
+
+`job` is the existing `Job` (`dispatch.rs:127-168`), so `wait_job` and
+`job_status` return what they return now: `base`, `base_commit`, `branch`,
+`warnings`, `worktree`, `cleaned_up`, `exit_code`, `error`, `code`,
+`handoff` and `attempt`. `Job` gains three optional fields copied from the
+top level: `phase`, `end` and `queue` (subsection 4).
+
+`phase` is one of:
+
+- `dispatching`: written by `dispatch` before it claims the task.
+- `queued`: the supervisor is waiting for a worker slot (subsection 4).
+- `starting`: the supervisor is making the worktree and spawning the
+  worker. No worker program runs in this phase (see "The start gate").
+- `running`: the worker may be running. Written after the spawn, with the
+  worker's pid and start time and `worker.exec_ok = false`, before the gate
+  is opened. `worker.exec_ok` is set to true by the write that follows a
+  status-pipe read ending with zero bytes, which means the worker program
+  was executed ("The start gate").
+- `finishing`: the worker's group is dead and the worker's loop has
+  returned. The supervisor is taking the handoff file, then committing,
+  pushing and releasing the task (`finish`, `dispatch.rs:1267-1357`), and
+  then building the attempt ("After the worker", below).
+- `stopping`: the supervisor got SIGTERM, SIGINT or SIGHUP in its queue,
+  start or worker stage (subsection 3).
+- `uploading`: `finish` has returned, the job's result (`exit_code`,
+  `error`, `code`, `handoff`) is in `job`, and `attempt.pending.json` is
+  written; the worktree is being removed if the job succeeded, and the
+  attempt uploaded (`dispatch.rs:870-877`, `dispatch.rs:978-988`).
+- `recovering`: a recovery process owns the job (subsection 2);
+  `recovering_from` is the phase the dead owner left.
+- `done`: terminal. `job.state` is `succeeded` or `failed`.
+
+`job.state` is `running` in every phase but `done`, as it is today from
+dispatch until the upload ends.
+
+Decided: `JobState` stays `running`, `succeeded`, `failed`
+(`dispatch.rs:116-125`), and the reason a job ended is in `end`, so callers
+that match on `state` see no change. `end` is null until `done`, then one of
+`succeeded`, `failed` (worker exit status, a finish error, or a lease lost
+while queued), `timed_out`, `canceled` (a `cancel_job` request),
+`start_failed`, `terminated`, or `supervisor_lost` (subsection 2).
+`job.state` is `succeeded` only with `end = succeeded`. `job.error` keeps
+the text it has today, for example "canceled" (`dispatch.rs:747-749`).
+
+Decided (2026-12-01, owner answer 4): a stop by SIGTERM ends with `end =
+terminated`, so it is told apart from `canceled`. Decided (2026-12-01,
+second round, answer 1): SIGINT and SIGHUP take the same path (subsection
+3) and also end `terminated`; `stopped_by` names the signal.
+
+Other fields:
+
+- `prior_state`: the task's state before the claim, for releasing a job that
+  never started a worker (`dispatch.rs:334-337`, `dispatch.rs:378-390`),
+  and for choosing between `review`, `blocked` and `ready` when the signal
+  stop path in the worker stage releases a job, or recovery releases a job
+  in `running`, `stopping`, or `finishing` before `finish` returned
+  (`lost_state` in `supervisor.rs`).
+- `worker_actor`: see "The worker's actor and the lease check".
+- `released`: true once a path has released the task (same subsection).
+  When `finish` succeeded, the write that records `finish`'s result sets
+  it; after a failed `finish`, the write that follows the fallback release
+  does ("After the worker", step 3).
+- `slot`: the index `n` of the `worker-<hex>-<n>.lock` the job holds, from
+  the write that leaves the queue until the write that records the worker's
+  group dead; null otherwise and for workers without `max_jobs`.
+- `worker`: null until the spawn, and set back to null by the SIGTERM path
+  when it reaps a gate that was never sent the byte (subsection 3). A
+  non-null `worker` is how recovery tells that a worker may have run.
+- `worker.start`: the start time of the process the supervisor spawned (the
+  gate, which becomes the worker at `exec`; the start time does not change
+  at `exec`, Current behaviour). Read by the supervisor from its own
+  unreaped child, so the pid cannot have been reused. Decided: the worker
+  is identified by its pid plus this start time, in recovery and in the
+  group kill (subsection 3). One format per OS: on macOS `{"macos":
+  "<sec>.<usec>"}`, wall-clock seconds since the epoch from
+  `proc_pidinfo(PROC_PIDTBSDINFO)` (`pbi_start_tvsec`, `pbi_start_tvusec`,
+  six digits); on Linux `{"linux": {"ticks": N, "boot_id": "..."}}`, field
+  22 of `/proc/<pid>/stat` (clock ticks since boot) and
+  `/proc/sys/kernel/random/boot_id`. A recorded and a read start time are
+  equal only if every part is equal; formats of different OSes are never
+  equal.
+- `owner`: the process that owns the job now, written by each owner when it
+  takes over: `kind` is `dispatch`, `supervisor` or `recovery`, with its
+  pid and start time in the format above. A recovery process reads the dead
+  owner's entry before replacing it (subsection 2). The supervisor and
+  recovery processes are `setsid` leaders, so their pid is also their
+  process group id; `dispatch` runs in the MCP process, whose group is the
+  agent's.
+- `stopped_by`: the signal's name, written when the supervisor gets
+  SIGTERM, SIGINT or SIGHUP: with `phase = stopping` in the queue, start
+  and worker stages, and alone from the end of the worker's loop on
+  (subsection 3).
+- `kill_reason`: null or `supervisor_lost`. Written by a recovery process
+  once it has found a process of the worker's group to kill and before it
+  kills it (subsection 2), so a later recovery can say in its handoff that
+  recovery killed the worker's processes rather than finding none.
+- `finish_input`: null before `finishing`, and kept until `done`. The
+  write that enters `finishing` sets `worker_end` (`succeeded`, `failed`,
+  `timed_out` or `canceled`, from the branch of the `select!` loop that
+  ended the worker, `dispatch.rs:731-757`), `exit_code`, `duration_ms` and
+  `error`. A second write, before the handoff file is removed, adds the
+  handoff body as `supervise` computes it (`dispatch.rs:817-823`) and
+  `handoff_is_workers` (`dispatch.rs:809-810`). A third write, after the
+  removal, updates `error`, and the body and `handoff_is_workers` with it,
+  when a handoff directory could not be removed ("After the worker", steps
+  1 and 2). That is what the attempt and `end` need beyond `spec.json` and
+  `job`.
+- `finish_returned`: false until the write that records `finish`'s result
+  ("After the worker", step 3, the first write), which sets it to true
+  together with `job.code` and the merged `job.error`. That write comes
+  before any fallback release, so a supervisor that dies during the
+  fallback leaves `finish_returned` true.
+- `push_check`: null, or the result of the `ls-remote` that follows a
+  push error in step 3 (`made`, `not_made` or `failed`), recorded by the
+  first step-3 write.
+- `handoff_written`: false until the write that follows the fallback
+  release (step 3, the second write), which sets it to whether the
+  supervisor's `write_handoff` succeeded.
+- `side_branch`: `{ "remote_branch": "...", "commit": "...", "pushed":
+  true }` once the SIGTERM path has tried a push to the side branch
+  (subsection 3).
+
+Writing: the writer serializes the whole object, writes it to
+`state.json.<pid>.tmp` in the control directory, `fsync`s the file, and
+renames it over `state.json`; on the write to `done` it also `fsync`s the
+directory. This is the pattern `write_pending` uses (`dispatch.rs:1250-1263`)
+plus the `fsync`s. Stale `state.json.*.tmp` files are removed by the same
+rule as `clean_stale_tmp` (`dispatch.rs:1152-1176`). The file is rewritten
+on each phase change and when a warning is added. Only the process holding
+`supervisor.lock` writes it.
+
+Reading: read the whole file and parse. A rename is atomic, so a reader sees
+the old file or the new one. A file that does not parse is reported as
+"state unreadable" with the parse error; it is not repaired.
+
+What `dispatch` does, in order:
+
+1. Policy and token, as now (`dispatch.rs:307-308`). Call `whoami` with the
+   token and keep `actor.display` as `worker_actor`. Call `get_task` and use
+   the server's `task.ref` from here on, so a former project key and the
+   current one take the same task lock. An unknown task fails here, before
+   anything is created.
+2. Take `task-<hex>.lock` with `LOCK_NB`, or refuse with "<task> already
+   has a job on this machine (job <id>, phase <phase>)", naming the job
+   from a scan of the control directories (subsection 5), or "<task>
+   already has a dispatch in progress on this machine" when the scan finds
+   none, which is a `dispatch` between this step and step 5. Nothing has
+   been created yet, so a refusal leaves nothing behind.
+3. With the task lock held, scan the control directories for jobs on the
+   same task that are not `done`. A job recorded under a different ref with
+   the same number (a job started before a project rename) is resolved
+   with `get_task` and counts when the server returns the current ref; one
+   that cannot be resolved does not count. For each whose `supervisor.lock` is free,
+   start its recovery (subsection 2), passing the task lock to the recovery
+   process, and refuse with "job <id> on <task> is being recovered;
+   dispatch again when it is done". For each whose lock is held, refuse
+   naming it.
+4. `get_task` again, after the lock; refuse on a lease holder
+   (`dispatch.rs:330-333`).
+5. Create `supervisors/.<id>.tmp/`, lock `supervisor.lock`, write
+   `state.json` with phase `dispatching`, `owner` (kind `dispatch`), the
+   task, worker, `worker_actor`, `prior_state`, repository root and
+   worktree path, and no token or prompt; rename the directory into place.
+   Create `jobs/<id>/`.
+6. Claim the task with `agent.session_id` set to the job id.
+7. The remaining checks and preparation (`dispatch.rs:471-592`); record the
+   branch and base in `state.json`. Write `spec.json`. The push target is
+   recorded by the supervisor, which computes it after it writes the branch
+   config (`dispatch.rs:597-615`).
+8. Start the supervisor by the double fork (Overview; subsection 5 says how
+   the locks pass to it) and wait (below).
+
+If a check in steps 6 or 7 refuses, `dispatch` releases the task into
+`prior_state` if it claimed it, as now (`dispatch.rs:378-390`), removes both
+job directories, then closes its lock descriptors. If `dispatch` dies after
+step 5, the control directory has a `state.json` in phase `dispatching`,
+and the next client to look recovers it (subsection 2).
+
+The wait. Decided: `dispatch` waits up to 360 s, the 300 s git timeout of
+`git worktree add` (`git.rs:18`) plus a margin, measured with `tokio::time`
+from the first poll. Every 100 ms it tries `flock(LOCK_EX | LOCK_NB)` on
+`supervisor.lock` through a new open file description, and then reads
+`state.json`. Taking the lock first means a supervisor that writes `done`
+and exits between the two steps is seen as `done`, not as dead.
+
+In `done`, whoever holds the lock:
+
+- `end = start_failed`: return `job.error` as the error. A worker program
+  that cannot be executed is still a synchronous `dispatch` error with the
+  text "starting worker <name> (<program>): <errno text>", as today
+  (`dispatch.rs:645-647`). So is a preparation step that moved into the
+  supervisor and fails, such as `git worktree add` or `push_target`'s "no
+  remote named <remote>" (`git.rs:210`): the supervisor ends those with
+  `end = start_failed` and today's error text (subsection 1, "The
+  supervisor's order", step 0). The exception is a job `dispatch` saw in
+  phase `queued` and returned for: every job of a worker with `max_jobs`
+  passes through `queued` (subsection 4), so this happens when its slots
+  are taken and can happen when one is free; `wait_job` and `job_status`
+  then report the failure.
+- any other `end`: return the `Job`.
+
+In any other phase, with the lock held by someone else (an owner is
+alive):
+
+- `dispatching`, `starting`, `running` with `worker.exec_ok` false, and
+  `stopping` with `worker` null or `worker.exec_ok` false: keep waiting.
+  The supervisor's first write replaces `dispatching`. A `stopping` job
+  whose worker is not known to have started reaches `done` on its own
+  (subsection 3).
+- `recovering`: another finder got there first; return the finder error
+  (below).
+- `queued`, `running` with `exec_ok`, `stopping` with `exec_ok`,
+  `finishing`, `uploading`: return the `Job` from `state.json`.
+  A worker that exits at once can move the job past `running` within one
+  poll interval, so waiting for `queued` or `running` alone would miss it.
+
+With the lock taken by `dispatch` in `dispatching`, no supervisor ever
+wrote: `dispatch` releases the task and returns an error (Overview, step
+5). In any other phase, with the lock taken by `dispatch`, the owner died.
+`dispatch` keeps the lock, acts as a finder (subsection 2) and returns the
+finder error: "job <id>: the supervisor exited in phase <phase> before the
+worker was known to have started; recovery has started. Use wait_job or
+job_status with job id <id> for the result." In `done`, `dispatch`
+unlocks before it returns.
+
+When the 360 s pass, it creates `cancel` and returns an error naming the
+job id, `supervisor.log`, and `wait_job`. The supervisor handles the cancel
+in whatever phase it is in (subsection 3), and if it is dead the next
+reader recovers the job. `dispatch` does not release the task itself,
+since the supervisor may still own it.
+
+A supervisor that dies after the gate byte (step 4 of the supervisor's
+order, below) and before it records `worker.exec_ok` (step 5) is the case
+the finder error covers: the worker may be running, and recovery kills
+it.
+
+The spec: `spec.json` in the control directory holds `spec_version`, the
+job id, task, worker name, `worker_actor`, the `WorkerConfig` as loaded at
+dispatch with its `token` field cleared, the timeout in milliseconds, server
+URL, machine, the rendered prompt, its sources and the template name and
+version, the rendered command, the repository root, base, branch names,
+`base_code`, the warnings so far, the task's prior state, and the upload
+retry delays (`dispatch.rs:206-207`, which tests set short). `base_code` is
+the `CodeRef` the job started from, `claim.latest_handoff.code`
+(`dispatch.rs:477`), or null when the latest handoff had none or there was
+no handoff ("A handoff without the job's commit", below). The
+supervisor's stdin carries what must not be on disk: the token and the
+worker's environment (already filtered by `worker_env`, with
+`isolation.env()`, `AUTOBAHN_HANDOFF_PATH`, `AUTOBAHN_JOB_DIR` and
+`AUTOBAHN_WORKER` added), since the environment can hold an API key. It
+also carries which lock descriptors are present (subsection 5) and the
+test hooks (subsection 8), which are therefore not in a file a worker
+could rewrite.
+
+The prompt on disk: today the prompt exists only in the MCP process's
+memory (`dispatch.rs:188-190`). In this design it is also in `spec.json`,
+which is weaker: a same-user worker that goes looking can rewrite
+`spec.json`. The supervisor reads `spec.json` once, at startup, before any
+worker exists, and keeps the prompt in memory, so the attempt a live
+supervisor uploads has the prompt as dispatched. Recovery reads `spec.json`
+after a worker has run to build the attempt in `finishing` with
+`finish_returned` (subsection 2), so only that attempt could carry a
+rewritten prompt, and to take `base_code` for the recovery handoff, which a
+rewritten `spec.json` could point at another commit. `prompt.txt` is never
+read back.
+
+Timeouts: the supervisor keeps today's timer for the worker's timeout,
+`tokio::time::sleep` from the spawn (`dispatch.rs:726-728`). Its clock does
+not advance while the machine is suspended (Current behaviour), so time a
+laptop spends asleep does not count toward the timeout, as today. The same
+holds for `RENEW_EVERY`, the 360 s wait in `dispatch`, the 60 s wait in
+`cancel_job`, and `wait_job`'s timeout. No stage-1 timer uses wall-clock
+time.
+
+The start gate: the supervisor does not exec the worker directly. It spawns
+`autobahn-client exec-worker -- <program> <args>` from its own binary, with
+the worker's environment, working directory, stdio, `process_group(0)` and
+`kill_on_drop` exactly as the worker gets them now (`dispatch.rs:618-645`),
+and two pipes:
+
+- the gate pipe: its read end is descriptor 3 in `exec-worker`; its write
+  end stays in the supervisor;
+- the status pipe: its write end is descriptor 4 in `exec-worker`, which
+  sets `FD_CLOEXEC` on it first thing; its read end stays in the
+  supervisor.
+
+The supervisor creates both pipes close-on-exec, places descriptors 3 and
+4 with the move-then-`dup2` rule (subsection 5), and closes its own copies
+of descriptor 3's read end and descriptor 4's write end once `spawn`
+returns. `spawn` returns once `exec-worker` itself is running.
+
+`exec-worker` reads one byte from descriptor 3:
+
+- On end of file it exits with status 125 without running the program.
+  Only the supervisor holds the write end, so this happens when the
+  supervisor dies before writing the byte.
+- On the byte it closes descriptor 3 and calls
+  `std::os::unix::process::CommandExt::exec` on a `Command` for the
+  program and arguments, with nothing else set: the environment, working
+  directory, stdio and process group are already the worker's. On success
+  the process image is the worker's, with the same pid, process group,
+  environment and start time, and descriptor 4 closes at `exec`. If `exec`
+  returns an error, `exec-worker` writes "exec <program>: <errno text>"
+  and a newline to its stderr, which is `worker.log`, then writes the
+  `errno` to descriptor 4 as four bytes in native byte order, and exits
+  with status 127.
+
+`exec-worker` uses `CommandExt::exec` and not `libc::execvp` because the
+Rust runtime leaves SIGPIPE as `SIG_IGN` and a raw `execvp` would pass that
+to the worker; `CommandExt::exec` resets SIGPIPE to `SIG_DFL` and clears
+the signal mask first (Current behaviour), as `spawn` does for today's
+worker. `exec-worker` starts no tokio runtime and no other thread: `main`
+becomes a plain function that handles `exec-worker` before it builds the
+runtime that `#[tokio::main]` builds today (`main.rs:46`) for the other
+modes. It does not initialise tracing or parse the MCP server's options.
+
+The supervisor's order, once the worktree and the rest of the preparation
+exist:
+
+0. Before this, in `starting`, a preparation step that fails (`git
+   worktree add`, the branch config, `push_target`, the base commit, the
+   snapshot, the log files) is a failed start: run the failed-start
+   cleanup (`dispatch.rs:668-690`), release into `prior_state` under the
+   lease check, and write `done` with `end = start_failed` and `error` set
+   to the text `dispatch` returns for that failure today.
+1. Check for `cancel`. If it exists, treat it as a failed start: run the
+   failed-start cleanup (`dispatch.rs:668-690`), release into
+   `prior_state` under the lease check, and write `done` with `end =
+   canceled` and `error = "canceled"`. No worker is spawned and no attempt
+   is uploaded.
+2. Spawn `exec-worker`; read the child's pid and start time.
+3. Write `running` with the pid, start time, `slot`, and `worker.exec_ok =
+   false`.
+4. After that write has been renamed into place, write the byte to the gate
+   pipe and close the write end.
+5. Read the status pipe until end of file, into a buffer. The pipe's read
+   end and the buffer are owned outside the worker stage's future
+   (subsection 3, stop path step 2), and each read writes straight into
+   the buffer. Zero bytes means the worker
+   program is running: write `worker.exec_ok = true`, and continue as
+   `supervise` does. Four bytes are an `exec` error: reap the child, run
+   the failed-start cleanup, release the task into `prior_state` under the
+   lease check (a failed start today releases without one,
+   `dispatch.rs:378-390`), and write `done` with
+   `end = start_failed` and `error = "starting worker <name> (<program>):
+   <errno text>"`. No attempt is uploaded, as for a failed spawn today.
+
+The status pipe cannot be read before `running` is written, because the
+worker program is executed only after the byte, and the byte is written
+only after `running` (step 4). `dispatch` therefore waits for `running`
+with `worker.exec_ok`, not for `running` alone.
+
+So in `starting` no worker program runs, and in `running` the recorded pid
+is the gate or the worker it became. A supervisor that dies after step 3
+and before step 4 leaves a gate that reads end of file and exits 125
+without running the program; recovery finds the pid gone. A supervisor
+that dies after step 4 and before it records `exec_ok` leaves either a
+running worker, which recovery kills, or a gate that has exited 127. The
+gate process carries `AUTOBAHN_WORKER=<id>` in its environment from the
+start. A pre-exec blocking read in the worker's own `pre_exec` was ruled
+out because it would block `spawn` (Current behaviour).
+
+After the worker. Today `supervise` calls `finish`, computes the diff,
+removes the worktree on success, builds the attempt, writes the pending
+file and uploads (`dispatch.rs:849-1011`). The supervisor keeps that work
+and orders its writes so that a recovery can tell what is done:
+
+1. When the worker's loop returns, write `finishing` with `slot = null`
+   and `finish_input` holding `worker_end`, `exit_code`, `duration_ms` and
+   the loop's `error`, and close the slot lock. This is the first thing
+   after the loop, before the handoff file is read.
+2. Read the handoff file (`read_regular_limited` with its cap,
+   `dispatch.rs:766-777`) and compute the handoff body and
+   `handoff_is_workers` (`dispatch.rs:805-823`). Write `finish_input`
+   again, adding the body and `handoff_is_workers`. Only then remove the
+   handoff file or directory (`dispatch.rs:779-796`), so a supervisor that
+   dies at any point in this step leaves the worker's text either in the
+   file or in `finish_input.body`. Then take the shared-state snapshot
+   (`dispatch.rs:827-843`) and make a third write: it adds the snapshot's
+   notes to `job.warnings` and, if a handoff directory could not be
+   removed (`dispatch.rs:780-791`), replaces `finish_input.error` with the
+   error after the removal and replaces the body and `handoff_is_workers`
+   with the values computed from that error, as `supervise` does. Then
+   call `finish`.
+3. `finish` reports which step failed:
+   - a failure before the push (the commit, the tip check or the remote
+     URL check, `dispatch.rs:1295-1325`) returns no commit;
+   - a failure of the push itself (`dispatch.rs:1326`) returns the commit
+     it tried to push, the tip;
+   - a failure of the `release_task` that follows the push
+     (`dispatch.rs:1338-1343`) returns the pushed `CodeRef` with the error.
+
+   Today all three return only the error, and `supervise` records `code =
+   None` (`dispatch.rs:880-913`). A push error does not mean the remote
+   lacks the commit (Current behaviour), so after one the supervisor runs
+   `git ls-remote -- <remote> refs/heads/<remote_branch>` with the push
+   target's remote and branch. A failed `ls-remote` is retried after each
+   of the upload retry delays (the spec, above), and the result is that of
+   the first try that does not fail, or a failure if every try fails:
+   - it shows the tip: the push was made, and the pushed `CodeRef` is the
+     tip on `<remote_branch>` with the push target's URL, as `finish`
+     builds it (`dispatch.rs:1327-1331`);
+   - it shows another commit, or no ref: the push was not made;
+   - it fails: the push is treated as not made, and the fallback handoff
+     says that the push may have reached `<remote>/<remote_branch>` at
+     `<tip>`.
+
+   Then the first write, which records `finish`'s result: merge `finish`'s
+   failure into the error as today (`dispatch.rs:880-884`), and write
+   `job.error` (the merged error), `job.code` (the pushed `CodeRef` if the
+   push was made, else null), `job.exit_code`, `push_check` (`made`,
+   `not_made` or `failed`, the result of the `ls-remote` above; null when
+   `finish` returned no push error) and `finish_returned = true`.
+   If `finish` succeeded, the same write also sets `job.handoff` and
+   `released = true`, and step 3 ends there. The phase stays `finishing`.
+
+   If `finish` failed, make the fallback release (`dispatch.rs:888-912`) to
+   `ready`. Its handoff body ends with the worker's handoff text, or else
+   the tail of `worker.log`, through `handoff_body` as today
+   (`dispatch.rs:895-901`).
+   - Push made: the handoff has `code` set to the pushed `CodeRef`, and
+     says that the worker's output was pushed to
+     `<remote>/<remote_branch>` at `<commit>` and that `finish` did not
+     release the task, with the error.
+   - Push not made: the handoff is today's "could not be pushed" text with
+     `code` set to `base_code` ("A handoff without the job's commit",
+     below).
+
+   If the fallback release is refused, or gets no response (a transport
+   error or a timeout, as opposed to an error returned by the server), run
+   the lease check ("The worker's actor and the lease check"):
+   - It passes after a release that got no response: the release has not
+     taken effect yet, because a release that took effect records
+     `task_released`, which fails condition 3; if it does take effect
+     later, the second release is refused. Retry `release_task` once with
+     the same handoff. Without the retry the task would keep the job's
+     lease, with no handoff for the pushed commit, until the lease expired.
+   - It passes after a refusal: add the server's error to the job's error.
+     If the push was made, call `write_handoff` once with the same
+     handoff, so the pushed commit is in a handoff; the job still holds
+     the lease, so the server accepts it (`handoffs.rs:255-265`). If the
+     push was not made, write nothing. A server-side error on the release
+     comes back as a tool error (`crates/autobahn-server/src/mcp.rs:63-66`)
+     and counts as a refusal here.
+   - It reports that only the lease expired: call `write_handoff` once
+     with the same handoff. When the job's lease was swept while the
+     worker ran, `release_task` refuses because there is no lease
+     (`tasks.rs:438-447`), and `write_handoff` accepts the worker's actor
+     as the last claimant with no live lease (`handoffs.rs:213-234`,
+     `handoffs.rs:255-270`).
+   - Any other result: write nothing, and add the check's reported reason
+     to the job's error. If `get_task` gets no response, nothing is
+     written either.
+
+   The check stops two wrong writes. The first follows a lost response to
+   `finish`'s own `release_task`. The server applied that release, so the
+   task is in `review` with the correct handoff and no lease, and the
+   history has the worker's actor's `task_released` after the claim.
+   Without the check, `write_handoff` would put the fallback handoff on top
+   of the correct one. The second follows a release or claim by another
+   actor.
+
+   Then the second write: `released` (true if the fallback release or its
+   retry returned success), `handoff_written` (true if `write_handoff`
+   returned success), and `job.error` with what the paragraph above added.
+   The phase stays `finishing`. Recording `finish_returned` and `job.code`
+   before the fallback release, and not with `released`, means a supervisor
+   that dies during the fallback leaves `finish_returned` true, so recovery
+   takes the branch that knows a fallback handoff may have been written
+   (subsection 2).
+4. Compute the diff with `worktree_diff` while the worktree exists
+   (`dispatch.rs:861-863`), build the attempt with `outcome` from the
+   merged `job.error`, as `supervise` decides it (`dispatch.rs:921-925`),
+   and write `attempt.pending.json` to the control directory. If that
+   write fails, the supervisor goes on and `upload_attempt` tries the
+   write again, as today (`dispatch.rs:1193-1201`).
+5. Write `uploading`.
+6. If `job.error` is null, remove the worktree and the branch and write
+   `job.cleaned_up` (`dispatch.rs:870-877`).
+7. Upload the attempt, then write `done` with `end` from the result rule
+   below and the attempt id or the upload warning.
+
+The result rule, used by the supervisor and by recovery: `end` is
+`succeeded` if `job.error` is null; otherwise `finish_input.worker_end` if
+that is not `succeeded`; otherwise `failed`, which after a worker that
+succeeded is a failure of `finish` or of removing a handoff directory
+(`dispatch.rs:779-790`). `job.state` is `succeeded` exactly when `end` is.
+`job.error` is null only if `finish` returned success, which means it
+pushed the commit recorded in `job.code` and released the task
+(`dispatch.rs:1267-1357`).
+
+So the worktree exists in every `finishing` state, and an attempt that
+recovery builds from `finishing` has a diff. The pending file is written
+before `uploading`, but a recovery from `uploading` can still find none:
+`upload_attempt` removes it once the server accepts the attempt, renames
+it to `attempt.rejected.json` when the server refuses it permanently, and
+leaves none when its write failed (`dispatch.rs:1185-1248`). Subsection 2
+says what recovery does then.
+
+A handoff without the job's commit. Decided: every handoff the job writes
+without a pushed commit of its own has `code` set to `base_code` (the spec,
+above). Those are the fallback handoff when the push was not made (step 3),
+the stop path's handoff in the worker stage (subsection 3, step 3; outside
+the worker stage the stop path writes no handoff), and the recovery handoff
+unless it carries a pushed commit (subsection 2). Each becomes the task's
+latest handoff, and `dispatch` takes the next job's base and push branch
+from the latest handoff's `code` alone (Current behaviour). With
+`base_code`, the next job starts from the commit the failed job started
+from and pushes to the same branch. Its push is a fast-forward unless that
+branch has moved since the failed job started, for example because the
+failed job's push reached it. If the branch moved, the push is rejected as
+a non-fast-forward, that job's handoff carries the same `base_code`, and
+every later job is rejected the same way. Without `code`, the next job
+would start from the remote's default branch, and its push to `task/<task>`
+would be rejected whenever that branch has commits from earlier jobs. A
+null `base_code` means the failed job also started from the default branch,
+so null is correct then. For a job that started from a handoff with `code`,
+this also fixes today's "could not be pushed" fallback, which has `code:
+None` (`dispatch.rs:888-905`); for a job that started from the default
+branch, `base_code` is null and the fallback is as today.
+
+Two cases stay unfixed. When every `ls-remote` after a push error fails and
+the push did reach the remote, the fallback handoff has `base_code`, and
+the task branch has moved to the job's commit. The next job starts from
+`base_code` and its push is rejected as a non-fast-forward; its own
+fallback handoff carries the same `base_code`, so every later job on the
+task fails the same way until someone records a handoff with the pushed
+commit. The fallback handoff says the push may have reached the branch, so
+a reader can find the commit, and `push_check = failed` in `state.json`
+records the case. And the next job's prompt renders only the latest
+handoff (`dispatch.rs:560`), so it has the failed job's handoff and not
+the one before it, as today.
+
+#### 2. A dead supervisor
+
+Liveness is the `flock` on `supervisor.lock`, not the pid. A reader tries
+`flock(LOCK_EX | LOCK_NB)`:
+
+- it fails with `EWOULDBLOCK`: the job's owner (`dispatch`, the supervisor,
+  or a recovery process) is alive;
+- it succeeds and `phase` is `done`: the job is over; unlock;
+- it succeeds and `phase` is not `done`: the owner died. The reader (the
+  finder) keeps the lock and starts recovery.
+
+Decided for stage 1: recovery kills a live worker, pushes nothing and
+does not run `finish`. The state it releases into, and whether it writes a
+handoff, depend on the phase it recovers from (below). Stage 2 (AB-52)
+replaces the kill with watching the worker and finishing the job.
+
+The finder does no killing and no waiting. It:
+
+1. keeps the dead job's `supervisor.lock`;
+2. takes `task-<hex>.lock` with `LOCK_NB` if it can, unless it holds it
+   already (a `dispatch` at step 3);
+3. writes `state.json` with `phase = recovering` and `recovering_from =
+   <old phase>`, leaving `owner` as the dead owner wrote it. If the old
+   phase is already `recovering` (a recovery process died), it keeps the
+   recorded `recovering_from`;
+4. starts `autobahn-client run-job <id> --recover` the way `dispatch`
+   starts a supervisor: the double fork and `setsid` (Overview), with
+   `AUTOBAHN_SUPERVISOR=<id>`, the locks it holds passed as subsection 5
+   describes, and a token for the worker on stdin. An MCP finder resolves
+   the token from its own config, as `resume_pending_attempts` does
+   (`dispatch.rs:1053-1068`). A queued supervisor passes its own token,
+   which belongs to the same worker name (subsection 4);
+5. closes its descriptors and returns the `recovering` state.
+
+A finder passes no slot lock. Decided: a dead supervisor's slot is kept by
+the `slot` field in its job's `state.json`, which the slot check
+(subsection 4) reads, and recovery clears it once the worker's group is
+gone.
+
+Decided: a client whose own environment has `AUTOBAHN_WORKER` set (a
+worker's client, Current behaviour) is never a finder. Its `job_status`
+and `wait_job` read the state files and report a dead owner as they find
+it, but start no recovery; its `cancel_job` is refused by
+`refuse_in_worker` with the existing message; and it skips the startup
+scan, including `resume_pending_attempts`. Otherwise every worker that
+starts the client would recover and cancel other jobs with the token its
+client.toml gives, from inside another job's process group.
+
+`wait_job` keeps polling. A recovery process that dies is found and
+recovered again in the same way.
+
+The recovery process inherits the finder's environment, with
+`AUTOBAHN_SUPERVISOR` set to the job id (Overview). Its steps:
+
+1. Kill the dead owner's leftover processes. If `owner.kind` is
+   `supervisor` or `recovery`, the dead owner led a process group whose id
+   is `owner.pid`, and that group can still hold its git commands (`git
+   worktree add`, `git push`, `git commit`). A group can outlive its leader
+   (Current behaviour), so once the owner is dead the group `owner.pid` can
+   also be an unrelated one, for example a daemon's after a reboot reused
+   the pid. Decided: recovery kills only the members of group `owner.pid`
+   whose environment has an entry equal to `AUTOBAHN_SUPERVISOR=<id>`,
+   enumerated as in subsection 3, "Killing the group", with its rounds and
+   its cap. Only processes started by this job's supervisor or recovery
+   processes carry that value, and job ids are unique ("Waiting and
+   listing"), so an unrelated group has no such member. Recovery skips the
+   kill when:
+   - on Linux, the `boot_id` recorded in `owner.start` differs from
+     `/proc/sys/kernel/random/boot_id`: the machine has rebooted, and no
+     process of the job survives a reboot. This only saves the
+     enumeration; the environment filter alone gives the same result.
+     macOS has no such test: `kern.boottime` is a wall-clock time and can
+     move with a clock step, and the filter is enough.
+   - `owner.pid` is this process's own pid. The pid was free to be given
+     out only if the dead owner's group had no members left (Current
+     behaviour), and the group of that id is now this process's own.
+
+   If `owner.kind` is `dispatch`, nothing is killed: its group is the
+   agent's. The worker's group is separate (`process_group(0)`), and the
+   worker's environment does not carry `AUTOBAHN_SUPERVISOR`, so this step
+   does not touch the worker. Then write `owner` with `kind = recovery`
+   and this process's pid and start time.
+2. If `worker` is recorded, enumerate the group `worker.pid` by the rules
+   of subsection 3, "Killing the group", whether or not the worker's pid
+   is live: a worker that has exited can leave members of its group
+   running, such as a background child, in the kept worktree. If a member
+   matches, write `kill_reason = supervisor_lost`, then kill the matches
+   and repeat until none is left. If nothing matches, write nothing. On
+   Linux the enumeration is skipped when `worker.start` has a different
+   `boot_id` (the same test as step 1). Then write `slot = null`. Killing
+   needs no token and no task lock, so it comes before the two steps that
+   can wait on the server or on the lock. Then, if `worker` is recorded and
+   `finish_input.body` is not, read `HANDOFF_FILE` from the worktree as
+   stop-path step 2 does (`read_regular_limited` with the cap
+   `HANDOFF_FILE_BYTES + 1`, a file over `HANDOFF_FILE_BYTES` not used,
+   `dispatch.rs:766-777`), after the group kill, so no worker process can
+   still be writing it. The recovery handoff ends with that text (below);
+   otherwise the worker's text would stay only in the kept worktree.
+   Recovery leaves the file where it is.
+3. If no task lock was passed, try `task-<hex>.lock` with `LOCK_NB` every
+   100 ms for up to 60 s. The holder can only be a `dispatch` at step 3,
+   which refuses and closes it. If the lock is still held after 60 s,
+   recovery releases nothing and writes no handoff, since another owner of
+   the task may exist in this state directory, and goes on to write
+   `done`. Decided: the 60 s wait.
+4. Call `whoami` with the token from stdin. Recovery runs in no-token mode
+   if there is no token (the worker is no longer configured, or its
+   `token_env` is unset in the finder), if `whoami` gets no response or an
+   error, or if `actor.display` differs from `worker_actor`. In no-token
+   mode it releases nothing, writes no handoff and uploads nothing, and
+   still writes `done` with the result below and the reason in
+   `job.error`, or in a warning where the result keeps the recorded
+   `job.error`. Decided for the missing token. An actor mismatch is
+   treated the same, because `release_task` would be refused
+   (`tasks.rs:438-448`) and an attempt would be recorded under the wrong
+   actor (`training.rs:280-328`).
+
+Then, by `recovering_from`:
+
+- `dispatching`: if the history (from `get_task`) has no claim event for
+  this job, `dispatch` died before its claim, and recovery does nothing
+  beyond cleanup: it removes `jobs/<id>/`. No worktree or branch exists
+  before the supervisor runs. Otherwise it removes `jobs/<id>/` and
+  releases into `prior_state` under the lease check, as a failed dispatch
+  does today (`dispatch.rs:378-390`).
+- `queued`: no worker ran. Release into `prior_state` under the lease check,
+  with a `note` naming the job and no handoff, as a failed dispatch does
+  today (`dispatch.rs:378-390`).
+- `starting`: no worker program ran (the start gate). Run the failed-start
+  cleanup (`dispatch.rs:668-690`: remove the worktree and branch, unset the
+  branch config, forget the record), which does nothing for parts that do
+  not exist, then release into `prior_state` under the lease check, as
+  today. A gate process that has not yet read end of file exits with
+  status 125 on its own; removing a directory that is a process's working
+  directory does not fail.
+- `running`, `stopping`, and `finishing` with `finish_returned` false:
+  unless `released` is true, which in these phases only `stopping` can
+  have, run the lease check. In these phases the dead supervisor never
+  called `write_handoff`: its only call is in step 3 after the first
+  write, which sets `finish_returned`.
+  - It passes: release with the recovery handoff (below), to `review` or
+    `blocked` if the task was dispatched from that state (`prior_state`),
+    else to `ready`. This is the state the lease sweeper would choose
+    (Task leases).
+  - It fails only because the lease was swept ("Only the lease expired"
+    in "The worker's actor and the lease check"). Decided (2026-12-01,
+    owner answer 2): write the recovery handoff with `write_handoff` and
+    release nothing; the sweeper has already moved the task to `ready`,
+    or to `review` if it was claimed from `review`, or left it `blocked`.
+    The server accepts the handoff from the worker's actor as the last
+    claimant with no live lease (Current behaviour). If the server refuses
+    it, because someone claimed the task or closed it between the check
+    and the write, or the call gets no response, recovery writes nothing
+    more and puts the refusal, the kept worktree and the last commit in
+    `job.error`.
+  - It fails for any other reason: another claim, or a release or state
+    change by any actor, the worker's own included. Release nothing and
+    write nothing.
+
+  Keep the worktree. If `attempt.pending.json` exists (the SIGTERM path
+  writes it), upload it as for `uploading`; otherwise upload nothing.
+- `finishing` with `finish_returned` true and `released` false: `finish`
+  failed, and the dead supervisor died before, during or after its
+  fallback release and `write_handoff`, or that release was refused
+  ("After the worker", step 3, in subsection 1). Decided (2026-12-01,
+  second round, answer 2): recovery uploads the failed attempt the live
+  supervisor would have uploaded, so the training data does not depend on
+  whether the supervisor survived.
+  Recovery first runs the lease check and acts on it as for `running`,
+  except that a release goes to `ready`, as the live supervisor's
+  fallback release does. The swept case has one exception: if the
+  history (from `get_task`) has a `handoff_written` event by
+  `worker_actor` after the job's claim,
+  the test the sweeper uses for `handoff_since_claim`
+  (`tasks.rs:551-554`), the supervisor's own `write_handoff` (step 3)
+  reached the server, and recovery writes no second handoff. The test
+  covers a supervisor that died after that call and before its second
+  step-3 write recorded `handoff_written`. A fallback release that reached
+  the server before the supervisor died left a `task_released` by
+  `worker_actor`, so the lease check fails on condition 3 and recovery
+  writes nothing. Then recovery takes the attempt as
+  for `finishing` with `released` true (next item) and uploads it. The
+  attempt carries the error the dead supervisor recorded, which stays in
+  `job.error` (the result, below). Keep the worktree.
+- `finishing` with `released` true: the dead supervisor recorded
+  `finish`'s result. Recovery releases nothing and writes no handoff. If
+  `attempt.pending.json` exists (the supervisor died after step 4), it
+  resumes that file as for `uploading`. Otherwise it builds the attempt as
+  `supervise` builds it (`dispatch.rs:917-975`): the prompt, sources and
+  template from `spec.json`; `base_commit`, `code` and `handoff` from
+  `job`; `outcome` and `error` from `job.error`, which already includes
+  `finish`'s own failure (`dispatch.rs:880-884`), not from
+  `finish_input.error`; `exit_code`, `handoff_is_workers` and
+  `duration_ms` from `finish_input`; the diff from `worktree_diff`, since
+  the worktree is removed only after `uploading` is written; the
+  trajectory from the job directory; and the idempotency key
+  `<id>-recovered`. It writes that to `attempt.pending.json`, removes the
+  worktree if the job succeeded (below), and uploads. No attempt can be on
+  the server yet from the dead supervisor, which uploads only after
+  `uploading` (step 7). A later recovery that rebuilds it, because an
+  earlier recovery's upload was accepted and the file removed before that
+  recovery died, uses the same key, and the server returns the stored
+  attempt (`training.rs:280-297`). If `attempt.rejected.json` exists, the
+  server refused the attempt permanently and recovery uploads nothing.
+- `uploading`: if `attempt.pending.json` exists, resume it: recovery reads
+  the attempt from that file and uploads it with `UploadMode::Resume`,
+  passing the file's attempt as `upload_attempt`'s argument, since
+  `upload_attempt` sends its argument, not the file
+  (`dispatch.rs:1193-1205`). If it does not exist, recovery uploads
+  nothing and records no attempt id, and a warning names the case: the
+  server accepted the attempt before the supervisor died, refused it
+  permanently (when `attempt.rejected.json` exists, the warning names that
+  file), or the file could not be written (subsection 1, "After the
+  worker"). Recovery never builds an attempt from `uploading`: the dead
+  supervisor's attempt may be on the server under its own key, which
+  `<id>-recovered` would not match. In both cases it removes the worktree
+  if the job succeeded (below).
+
+Decided (2026-12-01, second round, answer 3): recovery removes the worktree
+and the local job branch when the recovered job succeeded and its work is
+pushed, as `supervise` does (`dispatch.rs:870-877`), and keeps them in every
+other case. "Pushed" means the dead supervisor recorded `finish_returned`
+true and `job.error` null: `job.error` is null only if `finish` returned
+success, which pushed the commit in `job.code` (subsection 1, the result
+rule). That holds only in `finishing` with `released` true and in
+`uploading`. Recovery removes them after the attempt is in
+`attempt.pending.json` or found missing, so a built attempt has its diff,
+and before the upload, as the supervisor does (steps 4 to 7). It skips the
+parts already gone, because the dead supervisor may have died during its own
+removal: `git worktree remove --force` only if the worktree is still
+registered, `git branch -D` only if the branch exists, then
+`forget_job_branch`, and it writes `job.cleaned_up`. This needs no server,
+so it also runs in no-token mode.
+
+The recovery handoff's `code` ("A handoff without the job's commit", in
+subsection 1):
+
+- `job.code` recorded (only in `finishing` with `finish_returned` true,
+  when the push was made and the release was not): `job.code`.
+- `job.code` null and `git rev-parse HEAD` in the worktree differs from
+  `base_commit`, in any phase: the dead supervisor may have pushed before
+  it died, or its `ls-remote` after a push error may have failed
+  (`push_check = failed`). Recovery makes the read-only check of step 3:
+  `git ls-remote -- <remote> refs/heads/<remote_branch>` with the
+  `push_target` recorded in `state.json`, retried after each of the upload
+  retry delays while it fails. If it shows `HEAD`, `code` is `HEAD` on
+  `<remote_branch>` with the push target's URL. If it shows another commit
+  or no ref, `code` is `base_code`. If every try fails, `code` is
+  `base_code` and the handoff says the push may have reached
+  `<remote>/<remote_branch>` at `HEAD`. Without a recorded `push_target`
+  (the dead supervisor never computed it) the check is skipped and `code`
+  is `base_code`.
+- otherwise (`HEAD` equals `base_commit`, or there is no worktree):
+  `base_code`.
+
+It says, in this order: the supervisor for job `<id>` died in phase
+`<phase>`; recovery pushed nothing; whether recovery killed processes of
+the worker's group (`kill_reason` set) or found none; the worktree `<path>`
+on `<machine>` is kept; the worker's last commit, if `git rev-parse HEAD`
+in the worktree differs from `base_commit`, with a note that it is not
+pushed unless the handoff's `code` is that commit. When the `ls-remote`
+check above ran, it adds, by the check's result, that the dead supervisor
+had pushed the work at that commit, that it had not, or that the push may
+have reached `<remote>/<remote_branch>`. With
+`finish_returned` true it adds `finish`'s error from `job.error` and, when
+`job.code` is recorded, that the work was pushed at that commit. In
+`stopping`, if `side_branch.pushed` is true, it adds that the worker's
+output was pushed to `<remote>/<side branch>` at `<commit>`. When the
+lease was swept, it adds that the job's lease expired and was cleared by
+the server before recovery ran, so recovery released nothing. It ends with
+`finish_input.body` when the dead supervisor recorded it: the handoff file
+is removed only after the body is written ("After the worker", step 2), so
+the body is then the only copy of the worker's text. Otherwise it ends
+with the worker's handoff text read in step 2, or else the tail of
+`worker.log`, as `handoff_body` takes them (`dispatch.rs:1655-1683`).
+
+The result. Decided (2026-12-01, owner answer 3):
+
+- `finishing` with `released` true, and `uploading`: the worker's outcome
+  is known. `end` and `job.state` come from the result rule (subsection 1,
+  "After the worker") applied to what the dead supervisor recorded, and
+  `job.error`, `job.code` and `job.handoff` stay as it recorded them. A
+  warning says that the supervisor died after the worker finished and
+  recovery completed the upload. The attempt's `outcome` follows the same
+  `job.error`, so a run that succeeded is not recorded as failed. In
+  no-token mode the pending file stays for `resume_pending_attempts`, and
+  a warning says so.
+- `finishing` with `finish_returned` true and `released` false: `finish`
+  failed and the dead supervisor recorded its error, so the outcome is
+  known. Decided (2026-12-01, third round): the job keeps that outcome, on
+  the same principle as the first round's answer 3. `end` and `job.state`
+  come from the result rule: `job.error` is not null, so `end` is
+  `failed` after a worker that succeeded and `finish_input.worker_end`
+  otherwise, and `job.state` is `failed`. `job.error`, `job.code` and
+  `job.handoff` stay as the dead supervisor recorded them. A warning says
+  that the supervisor died after `finish` failed, and what recovery did:
+  the lease check's result, whether it released the task and into which
+  state, whether it wrote a handoff, and whether it uploaded the attempt.
+  The attempt carries the same recorded error. In no-token mode the
+  warning gives the reason, and a pending file, if there is one, stays for
+  `resume_pending_attempts`.
+- every other phase (`dispatching`, `queued`, `starting`, `running`,
+  `stopping`, and `finishing` with `finish_returned` false): recovery
+  writes `end = supervisor_lost` and `job.state = failed`. `job.error` is
+  "supervisor <pid> exited without finishing, in phase <phase>", followed
+  by what recovery did: whether it killed processes of the worker's
+  group, whether it released the task and into which state, or the lease
+  check's reported reason, whether it wrote a handoff, and whether it
+  uploaded an attempt.
+
+No shared-repository-state comparison is made by recovery: the snapshot
+taken before the worker started was in the dead supervisor's memory. When
+the dead supervisor made the third `finishing` write, its notes are
+already in `job.warnings`; otherwise a warning says that no comparison was
+made.
+
+Which attempt a recovered job has:
+
+| `recovering_from` | Attempt |
+|---|---|
+| `dispatching`, `queued`, `starting` | none, as for a failed start today |
+| `running` | none |
+| `stopping` | the one in `attempt.pending.json` if the dead supervisor wrote it, unchanged; otherwise none |
+| `finishing`, `finish_returned` false | none |
+| `finishing`, `finish_returned` true | the one in `attempt.pending.json` if the dead supervisor wrote it; otherwise built with key `<id>-recovered` and `outcome` from `job.error`; none if `attempt.rejected.json` exists |
+| `uploading` | the one in `attempt.pending.json`, unchanged; none if the file is missing |
+
+Who finds dead jobs: `job_status`, `wait_job` and `cancel_job` for the job
+asked about, and `job_status` without an id for every job it lists;
+`dispatch` for every job on the same task (step 3) and for its own job if
+the supervisor dies before `dispatch` stops waiting; a queued supervisor
+for every job of its worker and for every job its slot check finds
+(subsection 4); and the startup scan next to `resume_pending_attempts`
+(`main.rs:83-94`). None of these run in a worker's client (above). The
+lock makes recovery run once. Decided: recovery runs in a detached
+process, and every finder returns as soon as that process is started.
+`resume_pending_attempts` scans `supervisors/*/` as well as `jobs/*/` (for
+files from older clients), and skips a control directory whose lock is
+held or whose `phase` is not `done`.
+
+#### 3. Cancelling and signals
+
+Decided: cancel through a polled `cancel` file, not a signal. `cancel_job`
+creates `cancel` in the control directory, starts recovery if the owner is
+dead (subsection 2), then waits up to 60 s for `phase = done`, as `cancel`
+does now (`dispatch.rs:1117-1128`). The supervisor checks for the file once
+a second in its queue loop and in its `select!` loop
+(`dispatch.rs:731-757`) in place of the `oneshot`, and once in `starting`
+immediately before the spawn:
+
+- `queued`: release the task into `prior_state` under the lease check and
+  write `done` with `end = canceled`. No worktree exists and no attempt is
+  uploaded.
+- `starting`: the check before the spawn (subsection 1, step 1 of the
+  supervisor's order) treats it as a failed start, with `end = canceled`.
+  A `cancel` created after that check is found by the first check in
+  `running`.
+- `running`: kill the group, and continue as today with `error =
+  "canceled"` and `end = canceled`; `finish` releases to `ready`.
+- later phases: no effect, as the tool description says for a worker that
+  has exited (`mcp.rs:239-241`).
+
+A recovery process does not read `cancel`: it kills a live worker anyway.
+A `cancel_job` for a job whose owner is dead therefore ends with `end =
+supervisor_lost`.
+
+No pid is ever signalled by `cancel_job`, so a reused pid cannot receive a
+signal. The cost is up to a second of latency.
+
+Signals to the supervisor: SIGTERM, SIGINT and SIGHUP mean the supervisor is
+being stopped and may soon get SIGKILL. Decided: what it does depends on
+the stage the supervisor is in, and signals act only at named points.
+
+- The supervisor installs its handlers before its first `state.json`
+  write, and that write comes before it starts any child process, git or
+  worker. A signal before the handlers are installed ends the process by
+  its default action, and the job is recovered from `dispatching`.
+- The handler only records the signal. The supervisor's work before
+  `finishing` runs as three stages: the queue stage (`queued`), the start
+  stage (`starting`, through step 4 of the supervisor's order, the gate
+  byte), and the worker stage (from the gate byte until the worker's loop
+  returns). Each stage's future is raced against the recorded signal.
+  When the signal wins, the stage's future is dropped at the await where
+  it is suspended, and the stop path below runs in its place. The stop
+  path never runs beside the stage it replaced.
+- After the worker's loop returns nothing is raced. The first thing after
+  it is the `finishing` write ("After the worker", step 1), and from there
+  until `done` a signal only writes `stopped_by`.
+
+So the path is chosen by the stage, not by the phase on disk. A signal
+after the worker's loop returned and before `finishing` is on disk takes
+the `finishing` path. A signal after the `running` write and before the
+gate byte takes the start-stage path, because no worker program has run.
+A signal after the gate byte and before `worker.exec_ok` is recorded (step
+5 of the supervisor's order) is in the worker stage, but when the status
+pipe then gives an `exec` errno the stop path continues as the start-stage
+path (step 2 below).
+
+In `finishing` and `uploading`, the worker's group is already dead and
+`finish` has started or returned. The supervisor writes `stopped_by` and
+nothing else: `phase` stays, and the current step continues. If the
+process lives to the end, the job ends as it would have, with a warning
+"got <signal> in phase <phase> and finished anyway". If SIGKILL follows,
+a later recovery takes the `finishing` or `uploading` branch of subsection
+2. Starting the stop path here would push from a worktree that `uploading`
+may have removed, build a second attempt with a new key, and overwrite
+`end` on a task already in `review`. Logout makes this case likely,
+because the worker and the supervisor get SIGTERM together.
+
+In `stopping` a further signal is ignored. In the queue, start and worker
+stages the stop path does the fast parts first:
+
+1. Write `phase = stopping` and `stopped_by`.
+2. In the start stage: the step in progress is stopped by dropping its
+   future, which kills a git child (`git.rs:553`). If the gate was
+   spawned, kill it and reap it; it has not been sent the byte, so it has
+   not run the worker program. Write `worker = null` and run the
+   failed-start cleanup (`dispatch.rs:668-690`). In the worker stage, kill
+   the worker's group. Then, if `worker.exec_ok` is not yet recorded, read
+   the status pipe to end of file; the kill closed the child's write end.
+   The status pipe's read end and the buffer step 5 of the supervisor's
+   order reads into are both owned by the supervisor outside the worker
+   stage's future, and each read writes straight into the buffer, so bytes
+   read before the future was dropped are kept and the pipe is still open
+   for this read, which appends to the same buffer. If the buffer then
+   holds the four bytes of an `exec` errno, the worker program never ran:
+   reap the child, write `worker = null`, run the failed-start cleanup,
+   and go on as in the start stage, so steps 3 to 5 do what they do
+   outside the worker stage. Zero bytes mean the worker program was
+   executed; then, in the worker stage, read `HANDOFF_FILE` from the
+   worktree as `supervise` does (`read_regular_limited` with the cap
+   `HANDOFF_FILE_BYTES + 1`, a file over `HANDOFF_FILE_BYTES` not used,
+   `dispatch.rs:766-777`), after the group kill, so no worker process can
+   still be writing it. When `worker.exec_ok` was already recorded, read
+   `HANDOFF_FILE` the same way without reading the pipe.
+3. Unless `released` is set, run the lease check once. If it passes,
+   release the task and record `released`. If `get_task` or the release
+   gets no response, or the check fails, release nothing; this path does
+   not retry, since it may have seconds left. Outside the worker stage,
+   release into `prior_state` with a `note` saying the job was stopped by
+   the signal before its worker started, and no handoff, as recovery from
+   `queued` or `starting` does and as a failed dispatch does today
+   (`dispatch.rs:378-390`), so the task's latest handoff stays as it was
+   and the next job starts from the same place (`dispatch.rs:477`,
+   `dispatch.rs:560`). In the worker stage, release to `review` or
+   `blocked` if the task was dispatched from that state, else to `ready`
+   (as recovery does, below), with a handoff whose `code` is `base_code`
+   ("A handoff without the job's commit", subsection 1). It says: the
+   signal, the job id, "the worker's output is being pushed to
+   `<remote>/<remote_branch>-<job id>`; that branch has it if the push
+   completed, otherwise worktree `<path>` on `<machine>` has it", then the
+   worker's handoff text read in step 2, or
+   else the tail of `worker.log`, as `handoff_body` takes them
+   (`dispatch.rs:1655-1683`).
+4. Only in the worker stage: commit what the worker left and push it to
+   the side branch. The commit leaves out `HANDOFF_FILE` and the pushed
+   commit is checked for it, as `finish` does (`dispatch.rs:1295-1309`).
+   Record `side_branch`.
+5. Only in the worker stage: build the attempt, write
+   `attempt.pending.json` and upload it. The attempt records the pushed
+   commit if step 4 succeeded. This is the job's only attempt: in these
+   phases no attempt has been built, and the path never builds a second.
+6. Write `done` with `end = terminated` and `error = "stopped by <signal>
+   in phase <phase>"`.
+
+In `queued`, step 3 is the only step that does anything. Whatever step the
+process reaches before SIGKILL is what is kept. Recovery from `stopping`
+follows subsection 2: it kills a live worker group member, releases only
+if `released` is false and the lease check passes, pushes nothing, and
+uploads `attempt.pending.json` only if it exists. Stage-1 recovery never
+pushes, so a SIGTERM followed by SIGKILL cannot lead to a push to the task
+branch.
+
+The side branch: decided, the SIGTERM path pushes to `<remote_branch>-<job
+id>` on the push target's remote. The released handoff's `code` is
+`base_code`, so the next job on the task starts from the commit this job
+started from and pushes to the task branch (subsection 1, "A handoff
+without the job's commit"). A push of this work to the task branch would
+make that job's push fail as a non-fast-forward (`git.rs:366-392` does not
+force). The push uses a
+`PushTarget` with `remote_branch` set to the side branch and `set_upstream
+= false`, so the local job branch keeps the task branch as its upstream
+(`git.rs:374-376`). A job's own push target already has `set_upstream =
+false`, because `dispatch` writes `branch.<b>.merge` before `push_target`
+reads it (`dispatch.rs:604-611`, `git.rs:223-224`); the side target sets it
+explicitly rather than copying it. Nothing deletes side branches; the
+README says they are deleted by hand, with `git push <remote> --delete
+<branch>`, once the work in them has been taken or discarded.
+
+Logout and `pkill`: on macOS, logout ends processes by audit session, and
+`setsid` does not leave the audit session, so a supervisor gets SIGTERM and
+then SIGKILL after a grace period. That period was not measured; the
+push alone can take up to 300 s (`git.rs:18`), which is why step 3 releases
+before step 4 pushes. A supervisor started from an ssh session with a
+forwarded agent keeps `SSH_AUTH_SOCK` pointing at a socket that goes away
+when the session ends; its push then fails into the existing "could not be
+pushed" handoff (`dispatch.rs:879-911`), with the worktree kept. `pkill
+autobahn-client` matches supervisors as well as MCP servers, because both
+run the `autobahn-client` binary, so it stops every job (each gets a
+handoff). Decided: on Linux the supervisor sets its name with
+`prctl(PR_SET_NAME, "autobahn-job")` so that `pkill autobahn-client` does
+not match it; on macOS the process name comes from the executable and
+cannot be changed after exec, and the README says that `pkill
+autobahn-client` stops every job.
+
+Killing the group: the supervisor, while it lives, uses the `Child` and
+`killpg`, as now (`dispatch.rs:1723-1731`). A recovery process, which is
+not the parent, kills what is left of the worker's group in its step 2,
+whether or not the worker itself is still alive. Decided, it kills only
+processes in the worker's group (the worker's pid is its group id,
+`process_group(0)`) that are one of:
+
+- the worker: the process with the recorded pid whose start time equals
+  `worker.start`;
+- another member whose environment has an entry equal to
+  `AUTOBAHN_WORKER=<id>` (`dispatch.rs:632-635`). The environment is split
+  into entries at its NUL bytes and each entry is compared whole, so
+  `AUTOBAHN_WORKER=…-1` does not match `AUTOBAHN_WORKER=…-10`. Job ids are
+  unique ("Waiting and listing"), so a group id reused by an unrelated
+  group has no such member.
+
+Enumeration:
+
+- macOS: `proc_listpids(PROC_PGRP_ONLY, pgid, ...)` for the members,
+  `proc_pidinfo(PROC_PIDTBSDINFO)` for the start time, and
+  `sysctl({CTL_KERN, KERN_PROCARGS2, pid})` for each member's environment.
+- Linux: every `/proc/<pid>/stat` whose field 5 (pgrp) is the group id,
+  field 22 of the same file for the start time, and `/proc/<pid>/environ`
+  for its environment.
+
+Reading a member's environment can fail. A member that has exited between
+the listing and the read (`ESRCH`, or a missing `/proc/<pid>`) counts as
+gone. A zombie (`pbi_status` is `SZOMB` on macOS; field 3 of
+`/proc/<pid>/stat` is `Z` on Linux) has already exited and is skipped; its
+environment reads as empty. Any other read error, or an empty environment
+from a process that is not a zombie, makes the round incomplete: that
+member is neither killed nor taken as unmatched, and the round is repeated
+after 100 ms.
+
+Each matching pid gets SIGKILL; enumeration repeats until a round is
+complete and finds no match, since a member can fork in between. Decided:
+at most 50 rounds, 100 ms apart. If the 50th round is still incomplete or
+still finds a match, recovery gives up, adds a warning naming the pids it
+could not read or kill, and goes on, so a process it cannot identify does
+not hold the job's slot forever. Both sources report the environment the
+process was started with, so a process that unsets the variable with
+`unsetenv` is still matched. A member other than the worker that execs
+itself with an environment without the variable is not matched and is
+left running; the worker itself is matched by pid and start time whatever
+its environment. A pid can exit and be reused between the check and the
+`kill`; the window is one system call, and closing it needs a process
+descriptor (Not in stage 1). A dead owner's group is killed with the same
+enumeration and a different match: a member is killed only if its
+environment has an entry equal to `AUTOBAHN_SUPERVISOR=<id>` (subsection 2,
+step 1).
+
+#### 4. Per-worker concurrency and the queue
+
+Decided: an optional `max_jobs` per worker in client.toml, default
+unlimited, and a dispatch at the cap is queued, not refused. `pi-local` with
+one llama-server slot would set `max_jobs = 1`. There is no total cap
+across workers.
+
+Adding `max_jobs` to client.toml makes every older client refuse the whole
+file, because `WorkerConfig` is `deny_unknown_fields` (`config.rs:101`).
+Every client that reads that client.toml must be upgraded first; the README
+says so next to the field.
+
+`dispatch` does not look at slots. It claims the task and starts the
+supervisor as for any job. For a worker with `max_jobs`, the supervisor
+takes a queue ticket (the next number from `queue-<hex>.seq`, read and
+incremented under the file's `flock`), records it as `queue_ticket`, writes
+`phase = queued`, and then once a second:
+
+1. Starts recovery for every dead job of the same worker in this state
+   directory (subsection 2), passing its own token, and does not wait for
+   it.
+2. Lists the jobs of the same worker that are `queued` with a live lock,
+   ordered by `queue_ticket`.
+3. If its own job is first, tries each `worker-<hex>-<n>.lock` with
+   `LOCK_NB`. With slot `n`, it runs the slot check below. If the slot
+   passes, it runs the lease check (subsection "The worker's actor and the
+   lease check"), then calls `log_progress` with the note "leaving the
+   queue for worker <name>". It requires that `log_progress` succeeds and
+   that the task it returns
+   (`crates/autobahn-server/src/mcp.rs:590-596`) has `lease_holder` equal
+   to `worker_actor`. The lease check alone passes a lease that has expired
+   and not been swept (no event, holder unchanged), and the server refuses
+   that holder's `log_progress` with "your lease on <task> expired;
+   claim_task again" (`tasks.rs:383-391`), so the renewals that follow
+   would all fail. If the check fails, or `log_progress` is refused or
+   returns another holder, it closes the slot and writes `done` with `end
+   = failed` and `error = "the lease was lost while queued: <the failed
+   condition, the refusal or the holder>"`, releasing nothing. If
+   `get_task` or `log_progress` gets no response, it closes the slot and
+   waits for the next round. Otherwise it writes `phase = starting` and
+   `slot = n` and continues to `git worktree add`. Without a slot, it
+   waits for the next round.
+4. Checks for `cancel` (subsection 3).
+
+The slot check: after taking slot `n`, the supervisor reads every
+`state.json` in this state directory whose `worker` name is its own and
+that records `slot = n`, other than its own. Slot lock files are per
+worker name, so slot `n` of another worker is a different slot.
+
+- if that job's `supervisor.lock` is held, its owner (a supervisor, a
+  finder, or a recovery process that has not yet killed the worker) still
+  has the slot: close slot `n` and wait for the next round;
+- if the lock is free and the phase is not `done`, the owner is dead and
+  its worker may still run: close slot `n`, start recovery for that job
+  (subsection 2), and wait for the next round;
+- a job in `done` with `slot = n` is ignored.
+
+This closes the case where a supervisor is killed with SIGKILL, its slot
+lock is freed with it, and its worker is still running: the dead job's
+`state.json` still records `slot = n`, and its `supervisor.lock` is held
+by the finder and then by the recovery process, so every slot check on
+`n` yields until recovery writes `slot = null`, which it does once the
+worker's group is dead (subsection 2, step 2). Decided: recovery takes no
+slot lock; the slot check and the `slot` field are the only mechanism.
+
+For a worker without `max_jobs` there is no queue: the supervisor goes
+straight to `starting`.
+
+Decided: ordering is first in, first out, by ticket. `flock` waiters are not
+woken in any defined order, so blocking on the slot locks would not give
+FIFO; the ticket and the "only the first may try" rule do. A queued job
+whose owner dies is skipped in step 2 and recovered in step 1, so it does
+not hold up the queue.
+
+The lease while queued: `dispatch` claimed it, and the supervisor renews it
+every `RENEW_EVERY` with `log_progress`, note "queued for worker <name>
+(position <n>)", discarding the response as `supervise` does. The lease
+check and the `log_progress` in step 3 are what notice a lease lost while
+queued. The worker's
+`timeout` starts when the worker is spawned, not when the job is queued.
+The base commit is the one chosen at dispatch from the claim's handoff;
+the lease keeps anyone else from writing a newer handoff without `force`
+meanwhile.
+
+The slot is held from `starting` until the worker's group is dead; the
+supervisor then writes `finishing` with `slot = null` and closes the slot,
+so the next job can start while this one pushes and uploads.
+
+What `wait_job` and `job_status` show for a queued job: `state = running`,
+`phase = queued`, and `queue = { "position": 2, "ahead": ["<id>", ...],
+"slots": 1, "running": ["<id>"] }`, computed by the reader from the other
+jobs' state files. `ahead` and `running` list only jobs of the same worker
+name; `running` is those with a non-null `slot`. `wait_job` waits until
+`done` as for any job, so time in the queue counts against its timeout.
+`dispatch` returns as soon as the job is queued.
+
+#### 5. One running job per task, per state directory
+
+`dispatch` takes `task-<hex>.lock` with `LOCK_NB` before the server lease
+check and the claim (`dispatch.rs:330-348`), then looks for unfinished jobs
+on the task (subsection 1, steps 2 and 3). Looking after taking the lock
+means a supervisor that dies between the scan and the lock cannot be
+missed: its task lock was free, so the scan that follows sees its job.
+
+Holding the lock from before the claim until the job ends makes the check
+and the claim one step: a second dispatch in the same state directory, from
+this client or another, cannot pass the check between the first one's check
+and its claim. That replaces the in-process check (`dispatch.rs:318-329`)
+and covers workers that share an actor. The scope is one state directory
+(Files); across state directories and machines, the server's check
+(`dispatch.rs:330-333`) still applies, with the race described in Current
+behaviour.
+
+Passing descriptors: `dispatch` holds `supervisor.lock` and
+`task-<hex>.lock`, and the supervisor must hold the same open file
+descriptions; the supervisor passes the gate pipe and the status pipe to
+`exec-worker`. Before the spawn, the parent duplicates each source to a
+descriptor of 10 or above with `fcntl(F_DUPFD_CLOEXEC, 10)`. In
+`pre_exec`, it `dup2`s each moved copy to its target (3 for the supervisor
+lock, 4 for the task lock; 3 for the gate pipe and 4 for the status pipe in
+`exec-worker`). `dup2` with different descriptors clears `FD_CLOEXEC` on
+the target, and the move guarantees that no source equals its target and
+that no `dup2` overwrites another source. Without the move, a source that
+already is its target makes `dup2` return without clearing `FD_CLOEXEC`,
+so the lock closes at exec and a live job looks dead. No separate
+`F_SETFD` call is made. The function that does this takes `(source,
+target)` pairs, so a test can pass a pair whose source equals its target
+(subsection 8).
+
+The spec on stdin says which descriptors are present (`{"supervisor_fd": 3,
+"task_fd": 4}`, with `task_fd` null when a recovery process got no task
+lock). The supervisor marks them `FD_CLOEXEC` at startup so the
+worker does not inherit them. A supervisor takes its slot lock itself when
+it leaves the queue. The intermediate `run-job` process gets the
+descriptors from `dispatch` and the supervisor inherits them through
+`fork`. Once the intermediate has exited, whatever its status, `dispatch`
+closes its own descriptors; if a supervisor exists, the locks stay held by
+its descriptors. `dispatch` then probes `supervisor.lock` to learn whether
+one does (Overview, step 5).
+
+A client from before this change does not take these locks and keeps its
+jobs in memory, so during an upgrade its jobs are not visible to new
+clients. The server's check (`dispatch.rs:330-333`) refuses a task an older
+client's worker holds, whatever the actor, except in the race between
+`get_task` and `claim_task`.
+
+#### 6. Upgrades
+
+A running supervisor keeps the binary it was started from: replacing the
+file (dpkg and `cargo install` write a new file and rename it) does not
+change a running process.
+
+`dispatch` starts the supervisor from the same binary as the MCP process:
+`/proc/self/exe` on Linux, which still works after the file was replaced,
+and `std::env::current_exe()` on macOS. On macOS, after an upgrade, an old
+MCP process starts a new supervisor, so the spec needs compatibility: the
+supervisor accepts any `spec_version` up to its own and refuses a newer one
+with "restart the client: its spec version N is newer than this binary's
+M". The spec only gains optional fields within a version. A recovery
+process is started from the finder's binary and reads a `spec.json` that
+another version may have written, under the same rule. The supervisor
+starts `exec-worker` from its own binary by the same rule, so on macOS an
+upgrade between the two starts runs a newer gate; its interface (one byte
+on descriptor 3, an `errno` on descriptor 4 if `exec` fails, and `exec` of
+the arguments after `--`) does not change within a major version.
+
+The state file:
+
+- `schema` is 1. A reader accepts any schema up to its own.
+- New fields are optional with a default; readers ignore unknown fields (no
+  `deny_unknown_fields`).
+- `phase` and `end` deserialize unknown values into an `unknown` variant,
+  which `job_status` shows with the raw string. A job in an unknown phase is
+  not recovered by that reader; a newer client recovers it.
+- A file with a newer `schema` is shown with its `job` object, if that
+  parses, and a warning naming both versions. That reader does not recover
+  or cancel it.
+- `client_version` records which client wrote the file, for those messages.
+- A job directory under `jobs/` with no control directory predates this
+  change and is not listed. `resume_pending_attempts` still uploads its
+  pending attempt.
+
+Bumping `schema` is for a change an old reader would misread, such as a
+change to the meaning of an existing field. Stage 2 adds fields within
+schema 1 where it can.
+
+client.toml: `max_jobs` breaks older clients (subsection 4).
+
+#### 7. Environment and config
+
+The worker gets what it gets now: the allowlist from `worker_env`
+(`dispatch.rs:290-297`) plus the isolation variables, the handoff path, the
+job directory and `AUTOBAHN_WORKER` (`dispatch.rs:624-635`). `dispatch`
+computes it from the MCP process's environment and passes it on stdin; the
+supervisor spawns the gate with `env_clear` and exactly that list, and the
+gate passes it unchanged to the worker. The supervisor does not re-filter,
+so the filter is in one place.
+
+Decided: the supervisor inherits the MCP process's full environment. Its git
+commands, the push included, read the process environment
+(`git.rs:540-565`), so with only the allowlist an ssh push would lose
+`SSH_AUTH_SOCK` and `GIT_SSH_COMMAND`. Billing variables stay out of the
+worktree's git commands through `without_billing_env`, as now. A recovery
+process inherits its finder's environment (subsection 2).
+
+Decided: client.toml is not reloaded on each dispatch. Config is a snapshot
+taken at dispatch: the `WorkerConfig`, server URL and machine label go in
+`spec.json`, the resolved token goes on stdin, and the supervisor never
+reads client.toml. A config change affects the next dispatch from a client
+that has reloaded it. A `/mcp` reconnect picks up a change without
+stopping running jobs, which run in their own supervisors. The exception
+is recovery, whose token comes from the finder and is checked against
+`worker_actor`.
+
+The token is resolved in `dispatch` as now (`dispatch.rs:308`) and passed on
+stdin, never in argv (visible in `ps`) or on disk.
+
+#### Waiting and listing
+
+`wait_job` polls `state.json` every 250 ms until `phase = done` or the
+timeout passes (still 1-600 s, `mcp.rs:229-238`). If it finds the owner
+dead, it starts recovery (subsection 2), unless it runs in a worker's
+client, and keeps polling. `job_status` with an id reads that job's file
+and checks liveness.
+
+Decided: a job id gains a fourth part, 8 hex digits from 4 random bytes
+(`getrandom`), giving `<unix seconds hex>-<pid>-<counter>-<random>`. The
+existing three parts repeat when a pid is reused within one second
+(Current behaviour). The control directory, the lock files and the
+`AUTOBAHN_WORKER` and `AUTOBAHN_SUPERVISOR` values all use the id, and the
+group kills in subsections 2 and 3 rely on no two jobs sharing it. The
+group kills also compare whole environment entries, so one id being a
+prefix of another, as `…-1` is of `…-10`, cannot match.
+
+Decided: `job_status` without an id lists every job in this state directory
+that is not `done`, plus jobs that reached `done` in the last 24 hours,
+newest first. The tool descriptions in `mcp.rs` change from "in this
+session" to "on this machine".
+
+#### Shared repository state with one supervisor per job
+
+`JOB_BRANCHES` is per process (`shared_state.rs:259-264`). Today two jobs
+dispatched by one MCP process into one repository see each other's branch
+upstreams as memory matches, which are silent (`shared_state.rs:509-517`).
+With one supervisor per job, each supervisor's map holds only its own
+branch, so a sibling job's `branch.<b>.remote` and `branch.<b>.merge`
+entries match only its record file and are listed in the warning line from
+`record_only_since` (`shared_state.rs:796`, `dispatch.rs:835-838`). This is
+what already happens for siblings dispatched by different MCP processes.
+In "Shared repository state" above, "branches this process created" then
+means the job's own branch.
+
+Decided: accept the extra warnings and change nothing in `shared_state`.
+Exempting record entries whose supervisor lock is live was not chosen:
+records live in the repository's common git directory and can come from
+clients with other state directories, whose locks this supervisor cannot
+see; and a worker running as the same user can create a control directory
+and hold a `flock` in it, so a live lock does not show that the record is
+genuine. The warning is informational and never blocks a job.
+
+#### 8. Tests
+
+The existing tests in `crates/autobahn-client/tests/dispatch.rs` run a real
+server on a local port, a bare remote, and shell scripts as workers
+(`tests/dispatch.rs:41-140`). They keep that shape. `Dispatcher` gains a
+`supervisor_program` field, defaulting to the running binary; integration
+tests set it to `env!("CARGO_BIN_EXE_autobahn-client")`, so every existing
+test goes through a real supervisor process and gate.
+
+A gated worker script first writes `$AUTOBAHN_JOB_DIR/started` and
+`work.txt` in the worktree, starts `sleep 60 &`, writes the child's pid to
+`$AUTOBAHN_JOB_DIR/child.pid`, then waits for a file the test creates
+(`while [ ! -f "$AUTOBAHN_JOB_DIR/go" ]; do sleep 0.1; done`), then writes
+its handoff file and exits, so the test decides when the worker finishes
+and can see whether it ever ran.
+
+Test hooks are `Dispatcher` fields, set as `retry_delays` is
+(`dispatch.rs:206-207`), and honoured only in debug builds
+(`cfg(debug_assertions)`), which is how `cargo test` builds the binary.
+`dispatch`, and a finder starting recovery, pass them to the supervisor or
+recovery process on stdin, not in `spec.json`. A supervisor that is a
+finder passes its own hooks on.
+
+- `exit_after`: a named point at which the supervisor or recovery process
+  kills itself with SIGKILL:
+  - `after_spawn`: after the spawn, before the `running` write;
+  - `after_running`: after the `running` write, before the gate byte;
+  - `after_gate`: after the gate byte, before reading the status pipe;
+  - `in_finishing_git`: after the third `finishing` write ("After the
+    worker", step 2), the supervisor starts
+    `sleep 60` as its own child without `process_group` and without
+    `env_clear`, so the `sleep` is in the supervisor's process group and
+    inherits `AUTOBAHN_SUPERVISOR=<id>`, writes its pid to
+    `hook-sleep.pid` in the control directory, then kills itself. The
+    `sleep` stands in for a git command in flight;
+  - `after_handoff_removed`: in the supervisor, right after the handoff
+    file is removed ("After the worker", step 2), before the third
+    `finishing` write;
+  - `after_released`: at the end of "After the worker", step 3: after the
+    first write when `finish` succeeded, and after the second write when
+    it failed, whether `released` is true or false; before the diff and
+    `attempt.pending.json`;
+  - `after_push`: in the supervisor, inside `finish`, after its push and
+    the `ls-remote` that confirms it return success and before its
+    `release_task`, so before the first step-3 write;
+  - `after_fallback_handoff`: in the supervisor, after the `write_handoff`
+    of step 3 returns and before the second step-3 write;
+  - `after_upload`: after the server returns the attempt, before
+    `attempt.pending.json` is removed;
+  - `after_pending_removed`: in the supervisor, after the server returns
+    the attempt and `attempt.pending.json` is removed, before the `done`
+    write;
+  - `after_kill`: in a recovery process, after it kills the worker's group
+    (step 2), before it writes `slot = null`.
+- `pause`: a named point and a path. At the point, the process creates
+  `<path>.paused` and waits until `<path>` exists. Points:
+  - `before_gate`: in the supervisor, after the preparation in `starting`
+    and before step 1 of the supervisor's order (the cancel check);
+  - `before_byte`: in the supervisor, after the `running` write and
+    before the gate byte (steps 3 and 4 of the supervisor's order), inside
+    the start stage;
+  - `after_loop`: in the supervisor, after the worker's loop returns and
+    before the first `finishing` write;
+  - `before_status_read`: in the supervisor, after the gate byte and
+    before reading the status pipe (steps 4 and 5 of the supervisor's
+    order), inside the worker stage;
+  - `in_finishing`: in the supervisor, after the first `finishing` write;
+  - `in_uploading`: in the supervisor, after the `uploading` write and
+    before the worktree removal ("After the worker", steps 5 and 6);
+  - `before_kill`: in a recovery process, before step 2.
+- `timeout_ms`: overrides the worker's timeout in the supervisor. A test
+  cannot reach a supervisor's clock with `tokio::time::pause` and
+  `advance`, which act only on the runtime of the process that calls them.
+- `queue_poll_offset_ms`: a delay before each queue round, so a test can
+  make later tickets poll first.
+- `release_response_lost`: in the supervisor, `finish` returns an error
+  with the pushed `CodeRef` after its `release_task` has returned success,
+  as when the server applied the release and the response was lost.
+- `push_error_after_push`: in the supervisor, `finish`'s push returns an
+  error with the tip after `git push` and its `ls-remote` succeeded, as
+  when the push timed out after the remote accepted the update.
+- `fallback_release_no_response`: in the supervisor, the first fallback
+  release of step 3 is not sent and is treated as a call that got no
+  response; a retry is sent.
+- `intermediate_exit_early`: the intermediate `run-job` exits with status 1
+  right after `fork`, without reading the pipe. The child ignores the
+  failed write of its byte (`EPIPE`; SIGPIPE is ignored in a Rust program)
+  and runs the supervisor.
+
+Hooks that stay in the `dispatch` process:
+
+- `pause_before_claim`, a path: after step 4 and before step 5, `dispatch`
+  creates `<path>.paused` and waits until `<path>` exists.
+- `stop_before_claim` and `stop_after_claim`: after step 5, or after step
+  6, `dispatch` closes its lock descriptors and returns an error without
+  releasing or cleaning up. This leaves the state a `dispatch` killed at
+  that point leaves, without killing the test process.
+- `dispatch_first_poll_after`, a path: the wait's first poll happens only
+  once `<path>` exists.
+- `dispatch_wait_ms`: overrides the 360 s wait, which is counted from the
+  first poll.
+
+Existing tests whose assertions or helpers change (every other test in
+`tests/dispatch.rs`, `tests/handoff.rs`, `tests/worker_guard.rs` and
+`tests/skill.rs` keeps its assertions):
+
+- `a_leased_or_running_task_is_not_dispatched_twice`
+  (`tests/dispatch.rs:455-467`): both refusals become the task-lock text
+  "<task> already has a job on this machine (job <id>, phase <phase>)",
+  because `d` and `d2` share the state directory `state` (`dispatcher`,
+  `tests/dispatch.rs:142-159`). Today they match "running job" and "is
+  leased by".
+- `a_job_past_its_timeout_is_killed_without_waiting`
+  (`tests/dispatch.rs:2788-2825`): `tokio::time::pause` and `advance` in
+  the test process do not reach the supervisor, so the test sets the
+  `timeout_ms` hook to 1000 in place of `timeout_minutes = 3` and the
+  clock calls. It still asserts `state = failed` and "timed out" in
+  `error`, and gains `end = timed_out`; the duration assertion becomes
+  `duration_ms >= 1000` in place of `>= 180_000`.
+- `pending_files` (`tests/dispatch.rs:2484-2494`) and `Front::jobs_dir`
+  (`tests/dispatch.rs:2396`, `2410`, `2427-2434`) read
+  `state/supervisors/*/` in place of `state/jobs/*/`, because
+  `attempt.pending.json` moves to the control directory (Files). The
+  assertions of the tests that use them do not change.
+  `a_stale_temporary_pending_file_is_removed_at_resume`
+  (`tests/dispatch.rs:2767-2785`) keeps `state/jobs/j1`, since
+  `resume_pending_attempts` still scans `jobs/*/` for files from older
+  clients.
+- `overlapping_jobs_do_not_report_each_others_branch_config`
+  (`tests/dispatch.rs:1655-1677`): its assertion, no warning containing
+  "config", is unchanged. Each job may now carry the `record_only_since`
+  warning for its sibling ("Shared repository state with one supervisor
+  per job"), whose text (`shared_state.rs:857-863`) does not contain
+  "config". Its doc comment, "neither reports it", becomes "neither
+  reports a change". I have not run this; it is read from the code.
+
+`a_dispatched_worker_cannot_pickup_checkpoint_or_dispatch`
+(`tests/worker_guard.rs:86-101`) calls `job_status` without an id in a
+state directory with no `supervisors/` and asserts that it is not an
+error, so listing a missing control directory must return no jobs.
+
+New tests, each with the mutation that must turn it red and why it does:
+
+| # | Test | Mutation | Why it goes red |
+|---|---|---|---|
+| 1 | The dispatching client is killed: start `autobahn-client` as an MCP server over stdio in its own process group, driven by an `rmcp` client (the crate already has rmcp's `client` feature). Dispatch the gated worker, SIGKILL that client's process group, create `go`, start a second client; `wait_job` and `job_status` report `state = succeeded` and `end = succeeded` with an attempt id; `git ls-remote` shows the pushed commit; the task is in `review` with the worker's handoff; the server has the attempt. | Drop `setsid`. | The supervisor is in the client's group and dies with it; the second client's `wait_job` recovers the job, which ends with `end = supervisor_lost`. |
+| 2 | The dispatching client exits: as row 1, but the first client is ended by closing its stdin. This row guards against `dispatch` keeping a `kill_on_drop` handle on the supervisor; row 41 is the test of the double fork. | `run-job` does not fork: the intermediate runs the supervisor itself, and `dispatch` keeps its `Child` in a task with `kill_on_drop(true)`, as the worker's is kept. | On stdin end of file `service.waiting()` returns (`main.rs:110`) and `main` returns; the runtime drops the task holding the `Child`, which sends SIGKILL to the supervisor. The second client's `wait_job` recovers the job, which ends with `end = supervisor_lost`. |
+| 3 | A fast worker: `pause` at `in_finishing` with path `<p>`, `dispatch_first_poll_after = <p>.paused`, `dispatch_wait_ms = 2000`, a worker that writes its handoff and exits at once. `dispatch` returns `Ok` with `phase = finishing`. Then create `<p>`; the job ends `succeeded`. | Return only on `queued`, `running` with `exec_ok`, or `done`. | The first poll runs only after the supervisor has written `finishing` and created `<p>.paused`, so it sees `finishing`, with the lock held. The phase does not change while the supervisor is paused, so 2 s after the first poll (the wait is counted from it) `dispatch` creates `cancel` and returns an error. |
+| 4 | The supervisor dies after the gate byte: `exit_after = after_gate`. `dispatch` returns an error naming the job id and `wait_job`; when it returns, the phase is `recovering` or `done`. `wait_job` then reports `end = supervisor_lost`, and if `child.pid` exists its process is gone. | `dispatch` returns the error without acting as a finder. | Nobody else is a finder in the test, so the phase is still `running` and the lock is free. |
+| 5 | A worker program that cannot be executed: the existing `a_failed_spawn_leaves_the_repository_as_it_was` and `a_failed_spawn_keeps_the_users_branch_of_the_same_name` (`tests/dispatch.rs:880-923`), unchanged, now through a real supervisor and gate. | The supervisor does not read the status pipe and writes `worker.exec_ok = true` right after the byte. | `dispatch` sees `running` with `exec_ok` and returns `Ok`, and `unwrap_err` panics. |
+| 6 | The same, and `worker.log` contains "exec /nonexistent/program: ". | `exec-worker` does not write to stderr. | Nothing else writes that line to `worker.log`. |
+| 7 | Cancel from another client: two `Dispatcher` instances on one state directory; the first dispatches the gated worker; the second cancels. `child.pid`'s process is gone (`alive`, `tests/dispatch.rs:380-386`), `end` is `canceled`, the task is released with a handoff. | The supervisor stops polling `cancel`. | `cancel_job` times out after 60 s and the child is alive. |
+| 8 | Cancel before the gate: `pause` at `before_gate`; start `dispatch` in a task; when `<path>.paused` exists, start `cancel_job` from a second `Dispatcher`, wait until `cancel` exists, then create the path. `dispatch` returns the `Job` with `end = canceled`; `state.json` has `worker = null`; `started` does not exist; the worktree is gone; the task is in its prior state. | Remove the cancel check before the spawn. | The supervisor spawns the gate and records `worker`, so `worker` is not null. |
+| 9 | Recovery kills a live worker and releases: SIGKILL the supervisor (pid from `owner`) while the gated worker waits; `job_status` from a second `Dispatcher`. Within 2 s the worker and `child.pid`'s process are gone. `wait_job` reports `failed`, `end = supervisor_lost`; the task is `ready`; its newest handoff is by the worker's actor and names the job id, phase `running`, the worktree path and the machine, says recovery pushed nothing, and contains the last line of `worker.log`; the worktree exists; the remote task branch is unchanged; the server has no attempt. | Recovery kills only the recorded pid, not the group. | `child.pid`'s `sleep 60` is in the worker's group with `AUTOBAHN_WORKER` set and is not killed. |
+| 10 | The finder does not wait: as row 9 with `pause` at `before_kill`. `job_status` returns in under 1 s with `phase = recovering` while the worker is alive; create the pause path after 3 s. | The finder runs recovery itself instead of starting a process. | `job_status` returns only after the pause path exists, after 3 s. |
+| 11 | The kill reason: as row 9, with the finder's `Dispatcher` set to `exit_after = after_kill`; a third `Dispatcher` without hooks recovers again. The handoff says recovery killed the worker. | Write `kill_reason` after the kill, after the `after_kill` point. | The first recovery dies before writing it; the second finds the worker gone and no `kill_reason`, and the handoff says the worker had already exited. |
+| 12 | Same actor renewed the lease: SIGKILL the supervisor; call `claim_task` with the worker's token, as another session would; recover. The task is still `in_progress` held by the worker's actor, the history has no `task_released` after that claim, and `job.error` names `lease_renewed`. | Drop `lease_renewed` from condition 2. | `lease_holder` is still `worker_actor`, so `release_task` by the worker's actor succeeds (`tasks.rs:438`) and the task goes to `ready`. |
+| 13 | Same actor re-claimed after expiry: SIGKILL the supervisor; set the task's `lease_expires_at` in the past through `Service::pool()` (`crates/autobahn-server/src/service/mod.rs:90`; the test server has no sweeper, `tests/dispatch.rs:42-52`); call `claim_task` with the worker's token; recover. Same expectations, with `job.error` naming `task_claimed`. | Drop `task_claimed` from condition 2. | The expired lease makes the claim a `task_claimed` (`tasks.rs:351-361`), and the holder is still `worker_actor`, so the release succeeds. |
+| 14 | Another actor took the task: SIGKILL the supervisor; another actor calls `release_task` with `force = true`, then claims; recover. The other actor still holds the lease, no handoff was added after the other actor's claim, and `job.error` names the other actor's `task_released` event by its id, the first event after the job's claim that fails the check. | (a) Report the first failing condition in condition order. (b) Call `release_task` without the lease check. | (a) Condition 2 is checked first and fails on the later `task_claimed`, so `job.error` names that event. (b) The server refuses the release with "leased by <other>, not you" (`tasks.rs:438-448`), so `job.error` has that text and names no event. Either way nothing is released; the row tests the reported reason. |
+| 15 | `dispatch` stops after its claim: `stop_after_claim`; `job_status` from another `Dispatcher` recovers the job. The task is back in its prior state and `jobs/<id>/` is gone. | No recovery from `dispatching`: write `done` at once. | Nothing releases the claim; the task stays `in_progress`. |
+| 16 | `dispatch` stops before its claim: `stop_before_claim`; call `claim_task` with the worker's token; recover. The task is still `in_progress` held by the worker's actor, `jobs/<id>/` is gone, and the history has no `task_released`. | Recovery from `dispatching` calls `release_task` into `prior_state` without looking for the job's claim event and without the lease check. | With the lease check kept, condition 1 would fail the release anyway, so the mutation drops the check as well. The test's claim makes the worker's actor the holder, so `release_task` by that actor passes the server's `mine` check (`tasks.rs:438`) and the task leaves `in_progress`, with a `task_released` event. |
+| 17 | Dying between spawn and the `running` write: `exit_after = after_spawn`. Recovery cleans up the worktree; `started` never appears; the task is back in its prior state. | Exec the worker directly instead of through `exec-worker`. | The worker runs as soon as `spawn` returns: `started` appears. |
+| 18 | Dying after the `running` write, before the gate byte: `exit_after = after_running`; wait 1 s before the first `job_status`. `started` never appears; the job ends with `end = supervisor_lost`; the task is `ready`. | `exec-worker` execs the program on end of file as well as on the byte. | The gate execs the worker when the supervisor dies: `started` appears. |
+| 19 | The dead owner's processes: `exit_after = in_finishing_git`. After recovery the process in `hook-sleep.pid` is gone. | Skip killing the dead owner's group. | The `sleep` is in the dead supervisor's group and has `AUTOBAHN_SUPERVISOR=<id>`; the supervisor had no controlling terminal and the `sleep` is not stopped, so its death sends no SIGHUP, and nothing else kills it. |
+| 20 | Dying after `released`: `exit_after = after_released`, with a worker that writes its handoff and exits 0. `wait_job` reports `state = succeeded`, `end = succeeded`, and a warning that the supervisor died after the worker finished and recovery completed the upload. The server has exactly one attempt for the job, with `outcome = succeeded` and the worker's handoff id; the task is in `review`, and its handoff count is unchanged. | Recovery handles `finishing` with `released` true like `finishing` with `finish_returned` false. | That branch runs the lease check, which fails on the job's own `task_released` (condition 3), not a `lease_expired`, so nothing is released and no handoff written. No pending file exists at `after_released`, and that branch builds none, so the server has no attempt, and the branch ends `supervisor_lost`. (Handling it like `finishing` with `finish_returned` true and `released` false would build the attempt and take the result rule's `end`, `succeeded` here; the row goes red only on the warning, which that branch words as a failed `finish`, and row 49 goes red because that branch keeps the worktree.) |
+| 21 | Dying after the upload: `exit_after = after_upload`; the server has exactly one attempt for the job (`list_attempts`), and `wait_job` reports `end = succeeded`. | Build a new attempt instead of resuming the file. | The new attempt's key is `<id>-recovered`, which the per-actor idempotency lookup (`training.rs:280-297`) does not match, so there are two. |
+| 22 | SIGTERM to a running supervisor: SIGTERM the supervisor while the gated worker waits. Within 2 s the worker and `child.pid`'s process are gone; the job ends with `end = terminated` and `stopped_by = SIGTERM`; the task is `ready` with a handoff naming `<remote_branch>-<job id>`; the side branch on the remote has `work.txt`; the server has an attempt whose `code.branch` is the side branch. | The supervisor installs no signal handlers. | SIGTERM's default action ends the supervisor alone; the worker's group is separate and keeps running. |
+| 23 | SIGTERM side branch: as row 22; the local job branch's upstream is still the task branch. | Build the side target with `set_upstream = true`. | `git push --set-upstream` (`git.rs:374-376`) rewrites `branch.<b>.merge` to the side branch. |
+| 24 | SIGTERM while queued: `max_jobs = 1`, a gated job running, a second job queued; SIGTERM the second's supervisor. Its task is back in its prior state, no worktree exists for it, and its `side_branch` is null. | Run steps 4 and 5 of the SIGTERM path in every stage, not only the worker stage. | Step 4 tries the push and records `side_branch`, which is written once a push has been tried, even a failed one. |
+| 25 | SIGTERM while starting: `pause` at `before_gate`; SIGTERM the supervisor after `<path>.paused` appears. The worktree and job branch are gone, `worker` is null, and the task is in its prior state. | Skip the failed-start cleanup on SIGTERM. | The worktree made before the pause stays. |
+| 26 | Descriptor passing, as a unit test: pass a lock with `(source, target)` where target equals source to a child `sleep 2`, close the parent's copy, and try the lock from a new open file description with `LOCK_NB`: it fails while the child lives. | Remove the move to 10 or above. | `dup2(k, k)` leaves `FD_CLOEXEC` set, the child's copy closes at exec, and the lock is free. |
+| 27 | One job per task: two `Dispatcher` instances on one state directory, the same task and worker (so the same actor). The first has `pause_before_claim`; start it and wait for `<path>.paused`. The second dispatch is refused with "already has a dispatch in progress"; nothing is created under `supervisors/` or `jobs/` for it. Create `<path>`: the first job runs. | Skip the task lock. | The second's scan finds no control directory and its `get_task` sees no holder, so it claims; the first then claims too, which the server accepts from the same actor (`tasks.rs:334`), and two jobs run. |
+| 28 | `max_jobs = 1`: a second task to the same worker returns `phase = queued` with the task claimed; `job_status` shows `position = 1` and the running job; after the first worker exits, the second starts. Cancelling a queued job releases its task into its prior state and leaves no worktree. | Ignore `max_jobs`. | The second job starts at once. |
+| 29 | Slots are per worker: workers A and B with `max_jobs = 1`; A's gated job runs; a job to B starts (`started` appears) within 3 s. | The slot check reads every job with `slot = n`, whatever its worker. | B's check finds A's job with `slot = 0` and a held lock, and yields every round. |
+| 30 | The queue view is per worker: as row 29 with a second job queued for A; its `queue.running` lists only A's running job. | Compute `running` from every job with a non-null `slot`. | B's job, with `slot = 0`, is listed too. |
+| 31 | FIFO: five jobs queued behind a gated job, with `queue_poll_offset_ms` making later tickets poll first; they start in dispatch order. | Let every queued job try the slots (remove the "first may try" rule). | The newest polls first and takes the slot. |
+| 32 | Slot kept through recovery: `max_jobs = 1`; SIGKILL the first job's supervisor while its gated worker waits; queue a second job whose `Dispatcher` has `pause` at `before_kill`, so the recovery its round starts pauses with the first worker alive. `started` does not appear for the second job for 3 s; create the pause path; the first worker is killed and the second job starts. | Remove the slot check. | Slot 0's lock closed with the dead supervisor, so the second job takes it and starts while the first worker runs. |
+| 33 | A worker's own client: SIGKILL a job's supervisor; an `Mcp` built with `worker_job = Some(<other id>)` on the same state directory calls `job_status` and `cancel_job` for that job. `job_status` returns the dead owner's phase, the job's `supervisor.lock` is free afterwards, and `cancel_job` returns the `refuse_in_worker` error without creating `cancel`. | Remove the `AUTOBAHN_WORKER` check before `job_status` starts recovery. | `job_status` acts as a finder: the phase becomes `recovering` and the lock is held. |
+| 34 | SIGPIPE in the worker: a worker `/bin/sh -c 'kill -PIPE $$; touch "$AUTOBAHN_JOB_DIR/survived"'`. After the job ends, `survived` does not exist. | Replace `CommandExt::exec` in `exec-worker` with `libc::execvp`. | `exec-worker`'s Rust runtime set SIGPIPE to `SIG_IGN`, the shell inherits it, ignores its own SIGPIPE and creates `survived`. (Measured on Darwin 27.2: `/bin/sh` running that command died with SIGPIPE at `SIG_DFL` and created the file with it at `SIG_IGN`.) |
+| 35 | State-file compatibility: a committed `schema: 1` fixture with an extra field and an unknown `phase` parses; a `schema: 2` fixture is shown with a warning and not recovered. | Add `deny_unknown_fields` to the state type. | The first fixture fails to parse. |
+| 36 | The group-kill rule, as a unit test on Linux and macOS: in one process group, the leader is started with `AUTOBAHN_WORKER` and then execs with an environment without it; a second member has the variable; a third has neither. Kill with the leader's pid and start time: the first two are killed and the third is not. A group with no matching member is left alone. | Kill the whole group with `killpg`. | The third process is killed. |
+| 37 | SIGTERM while uploading: a worker that writes its handoff and exits 0; `pause` at `in_uploading`; SIGTERM the supervisor once `<path>.paused` exists, then create the path. `wait_job` reports `end = succeeded` with a warning naming SIGTERM and phase `uploading`; `state.json` has `stopped_by = SIGTERM`; the remote has no `<remote_branch>-<job id>` branch; the server has exactly one attempt, with `outcome = succeeded`; the task is in `review`. | Start the stop path in any phase where `worker` is recorded, as 108bb8f did. | `worker` is recorded, so the mutated path writes `stopping`. The worktree still exists at `in_uploading`, so its step 4 pushes the side branch, and its step 6 writes `end = terminated`. The paused upload never runs. |
+| 38 | The SIGTERM commit leaves out the handoff file: as row 22, with a gated worker that writes `$AUTOBAHN_HANDOFF_PATH` before it waits. The side branch's tip has `work.txt` and no `.autobahn-handoff.md` (`git ls-tree`). | Step 4 commits with no excluded paths and no check of the tip. | `commit_all` adds every file in the worktree, the handoff file included, and nothing stops the push. |
+| 39 | The owner-group kill, as a unit test on Linux and macOS: a leader started with `process_group(0)` starts two children, one with `AUTOBAHN_SUPERVISOR=<id>` and one without, then exits, so the group outlives its leader. The test reaps the leader (waits for its exit status) before the call, so no zombie has the leader's pid. Call the owner-group kill with the leader's pid and start time and, on Linux, the current `boot_id`. The marked child is killed; the unmarked one is alive. | Kill every member of the group when no live process has the leader's pid, as 108bb8f did. | The unmarked child is in the group and is killed. |
+| 40 | The owner-group kill after a reboot, Linux only: as row 39, with the `boot_id` recorded for the leader set to a value different from `/proc/sys/kernel/random/boot_id`. Both children are alive. | Remove the `boot_id` test. | The marked child matches and is killed. |
+| 41 | The supervisor is not a descendant of the dispatching process: dispatch the gated worker; read `owner.pid` from `state.json`; `kill(pid, 0)` succeeds, and `ps -o ppid= -p <pid>` prints a non-empty value that is not the test process's pid. Without the first two assertions the row passes when the supervisor is dead, because `ps` then prints nothing. On Linux the test binary is a child subreaper (`test-support/hygiene.rs`), so the orphaned supervisor's parent is the test process; the `ppid` comparison is made on other systems only, and row 2 catches the same mutation on Linux. | `run-job` does not fork, as in row 2's mutation. | The intermediate is the supervisor, and its parent is the test process, which spawned it. |
+| 42 | A swept lease still gets a handoff: SIGKILL the supervisor while the gated worker waits; set the task's `lease_expires_at` in the past through `Service::pool()` (`service/mod.rs:90`) and call `sweep_expired_leases`; recover. The task is `ready` with no `task_released` after the job's claim; its newest handoff is by the worker's actor, names the worktree path, and says the lease expired and was cleared before recovery ran; `end = supervisor_lost`. | Treat a swept lease like any other failed check: write nothing. | Recovery writes no handoff, so the task's newest handoff is not by the worker's actor and does not name the worktree. Without the mutation the handoff is accepted: the history after the job's claim has only `lease_expired`, with no actor, the holder is null, and `write_handoff` accepts the worker's actor as the most recent claimant with no live lease (`handoffs.rs:213-234`). |
+| 43 | Recovery kills a dead worker's leftover group: as row 9, but `go` is created after the SIGKILL, so the worker writes its handoff and exits while its `sleep 60 &` stays in its group. Once the worker's pid is gone, `job_status` from a second `Dispatcher`. Within 2 s `child.pid`'s process is gone; `state.json` has `kill_reason = supervisor_lost`; the handoff says recovery killed processes of the worker's group; `end = supervisor_lost`. | Enumerate the worker's group only when the worker's pid is live with the recorded start time, as b68b511 did. | The worker has exited, so the mutated step 2 kills nothing and writes no `kill_reason`; the `sleep` carries `AUTOBAHN_WORKER=<id>`, is still in group `worker.pid`, and survives. |
+| 44 | SIGTERM after the `running` write and before the gate byte: `pause` at `before_byte`; read `worker.pid` from `state.json` once `<path>.paused` exists, then SIGTERM the supervisor. The job ends with `end = terminated`; `started` never appears; `state.json` has `worker = null`; that pid is gone; the worktree and job branch are gone; the task is in its prior state; the remote has no `<remote_branch>-<job id>` branch; the server has no attempt. | Choose the stop path by the phase on disk instead of the stage: `running` with `worker` recorded takes the worker-stage path. | The mutated path kills the gate's group, then releases to `ready`, commits and pushes the side branch (step 4), and uploads an attempt (step 5), for a worker program that never ran. The task is `ready`, not its prior state, and the side branch and the attempt exist. |
+| 45 | SIGTERM after the worker's loop and before `finishing`: a worker that writes its handoff and exits 0; `pause` at `after_loop`; SIGTERM the supervisor once `<path>.paused` exists, then create the path. `wait_job` reports `end = succeeded` with a warning naming SIGTERM; `stopped_by = SIGTERM`; the task is in `review` and its newest handoff body has the worker's text; the server has exactly one attempt, with `outcome = succeeded`; the remote has no `<remote_branch>-<job id>` branch. | Choose the stop path by the phase on disk instead of the stage. | The phase on disk is still `running` with `worker` recorded, so the mutated path writes `stopping`, releases the task to `ready` with the stop handoff, pushes the side branch, and ends `terminated`. |
+| 46 | Dying after the pending file is removed: a worker that writes its handoff and exits 0; `exit_after = after_pending_removed`. `wait_job` reports `end = succeeded`, no attempt id, and a warning that no `attempt.pending.json` was left in `uploading`; the server has exactly one attempt for the job. | Recovery from `uploading` builds a new attempt when the file is missing. | The rebuilt attempt's key is `<id>-recovered`, and the dead supervisor's was `<id>-<nanoseconds>`, so the per-actor idempotency lookup (`training.rs:280-297`) does not match and the server has two. |
+| 47 | Leaving the queue on an expired, unswept lease: `max_jobs = 1`, a gated job A running, a job B on another task queued. Set B's task's `lease_expires_at` in the past through `Service::pool()` (the test server has no sweeper); create A's `go`. B ends with `end = failed` and an error containing "the lease was lost while queued" and "expired"; B's `started` never appears; no worktree exists for B. | Leave the queue on the lease check alone, without the `log_progress` requirement. | The lease check passes: no event follows B's claim and `lease_holder` is still `worker_actor`, because `get_task` shows the holder whatever the expiry (`tasks.rs:11-19`). B starts, and `started` appears. |
+| 48 | The intermediate exits before reading the byte: `intermediate_exit_early`; dispatch the gated worker. `dispatch` returns `Ok` with `running` and `exec_ok`; create `go`; the job ends `succeeded` and the task is in `review`. | Release the task and remove the job directories on any non-zero exit of the intermediate, as b68b511 did. | The intermediate exits 1, so `dispatch` releases the task and returns an error while the supervisor runs. |
+| 49 | Recovery removes a pushed job's worktree: as row 20. The worktree directory and the local job branch are gone and `cleaned_up` is true. | Recovery removes no worktree, as b68b511 did. | The worktree and branch remain. Row 9, where the job ends `supervisor_lost`, still asserts that the worktree exists. |
+| 50 | Recovery uploads the failed attempt after a failed `finish` and fallback release: a worker that writes its handoff and exits 0; `pause` at `in_finishing` and `exit_after = after_released`. While paused, another actor calls `release_task` with `force = true` and then `claim_task`; then create the path. `finish` pushes, and its release is refused with "leased by <other>, not you" (`tasks.rs:438-447`), so it returns the error with the pushed `CodeRef`. The fallback release is refused the same way, and the lease check fails on the other actor's `task_released`, so no `write_handoff` is made. Recovery's lease check fails the same way. The other actor still holds the lease and no handoff by the worker's actor follows its claim; the server has exactly one attempt for the job, with `outcome = failed`, an error containing "leased by", and `code.commit` equal to the remote task branch's tip (`git ls-remote`); `wait_job` reports `state = failed`, `end = failed`, `job.code.commit` equal to that tip, and `job.error` containing "leased by"; the worktree exists. | (a) Recovery from `finishing` with `released` false uploads nothing, as b68b511 did. (b) That branch ends `supervisor_lost`, as ae44da7 did. (c) `finish` returns no `CodeRef` when its release fails, as today. | (a) The pending file is written only after `after_released`, so without the rule the server has no attempt. (b) The third-round answer gives the result rule's `end`; the worker succeeded and `job.error` is not null, so `end` is `failed`, and the mutation's `supervisor_lost` fails the assertion. (c) The first step-3 write records `job.code = null`, and the attempt built from `job` has no `code`. |
+| 51 | A live supervisor whose lease was swept records the pushed commit: dispatch the gated worker; while it waits, set the task's `lease_expires_at` in the past through `Service::pool()` and call `sweep_expired_leases`; create `go` (the worker writes its handoff and exits 0). `finish` pushes, and its release is refused with "has no lease to release" (`tasks.rs:438-447`); the fallback release is refused the same way; the lease check finds only `lease_expired` after the claim and a null holder, so the supervisor calls `write_handoff`. The task is `ready`; its newest handoff is by the worker's actor, has `code.commit` equal to the remote task branch's tip, says the output was pushed and `finish` did not release the task, and ends with the worker's handoff text (`handoff_body`, `dispatch.rs:895-901`); `state.json` has `handoff_written = true`; `end = failed`. | (a) The fallback handoff has no `code` when the push was made (`dispatch.rs:903`). (b) No `write_handoff` after a refused fallback release. | (a) The recorded handoff's `code` is null. (b) No handoff by the worker's actor follows the job's claim. Without the mutation the write is accepted: `write_handoff` accepts the worker's actor as the last claimant with no live lease (`handoffs.rs:213-234`). |
+| 52 | A lost release response does not overwrite the handoff: a worker that writes its handoff and exits 0; `release_response_lost`. `finish`'s release moves the task to `review` with the worker's handoff and its `code`; the hook makes `finish` fail; the fallback release is refused with "has no lease to release"; the lease check fails on the worker's actor's `task_released` (condition 3). The task is in `review`; exactly one handoff follows the job's claim, and it is the worker's, with `code.commit` equal to the remote task branch's tip; `state.json` has `handoff_written = false`; `end = failed`. | `write_handoff` after a refused fallback release without the lease check, as ae44da7 did. | Nobody holds a live lease and the last `task_claimed` is the worker's actor, so `write_handoff` accepts the fallback handoff (`handoffs.rs:213-234`), which becomes the newest, and two handoffs follow the claim. |
+| 53 | The stop path keeps the worker's handoff text: as row 38, with the worker's handoff file containing a line the script does not print. After SIGTERM, the task's newest handoff contains that line. | Step 2 of the stop path does not read `HANDOFF_FILE`. | The line is not in `worker.log`, which holds only the script's output, and step 4 leaves the file out of the side branch's commit, so nothing puts the line in the handoff. |
+| 54 | The worker's text survives a death in step 2: a worker that writes its handoff file, with a line it does not print, and exits 0; `exit_after = after_handoff_removed`. Recovery runs from `finishing` with `finish_returned` false. `state.json` has `finish_input.body` containing the line; the task is `ready`; its newest handoff is by the worker's actor and contains the line; `.autobahn-handoff.md` is not in the worktree. | (a) Remove the handoff file before the second `finishing` write, as ae44da7 did. (b) The recovery handoff ends with the tail of `worker.log` whatever `finish_input.body` holds, as ae44da7 did. | (a) The hook fires after the removal and before the body is written, so neither the file nor `finish_input.body` has the line. (b) The line is not in `worker.log`, so the handoff does not have it. |
+| 55 | A signal before `worker.exec_ok` is recorded, with a program that cannot be executed: the worker program is `/nonexistent/program`; `pause` at `before_status_read`; once `<path>.paused` exists, read `worker.pid` and wait until `ps -o stat= -p <pid>` shows `Z` or prints nothing (the gate has written the errno and exited); SIGTERM the supervisor. The job ends with `end = terminated`; `state.json` has `worker = null`; the worktree and job branch are gone; the task is in its prior state; the remote has no `<remote_branch>-<job id>` branch; the server has no attempt. | The stop path takes the worker-stage path after the group kill without reading the status pipe. | The signal wins at the pause, before step 5 reads anything, so `worker.exec_ok` is not recorded and the buffer is empty; the stop path's read gets the four errno bytes the gate wrote before it exited. The mutated path releases the task to `ready`, commits and pushes the side branch (step 4), and uploads an attempt (step 5), for a program that never ran. |
+| 56 | The next job after the stop path starts from the job's base: dispatch a worker that writes `a.txt` and its handoff and exits 0; it ends `succeeded` with handoff `code.commit` = C1 on the task branch. Move the task to `ready` with `update_task`. Dispatch the gated worker as job B and SIGTERM its supervisor while it waits; B ends `terminated` and the task's newest handoff has `code.commit` = C1. Dispatch job C with a worker that writes `c.txt` and its handoff and exits 0. C's `base_commit` is C1; C ends `succeeded`; the remote task branch's tip is C's commit and its parent (`git rev-parse <tip>^`) is C1. | The stop path's handoff has no `code`, as e5e8fc2 did. | C's latest handoff has no `code`, so its base is the remote default branch's tip (`dispatch.rs:500-510`), not C1, and its push goes to `task/<task>` (`dispatch.rs:480`). That branch is at C1, which is not an ancestor of C's commit, and the push is not forced (`git.rs:366-392`), so it is rejected; C ends `failed` with "could not be pushed", and its `base_commit` is not C1. |
+| 57 | Dying after the fallback handoff: as row 51, with `exit_after = after_fallback_handoff`. Recovery runs from `finishing` with `finish_returned` true and `released` false; the lease check finds only `lease_expired` after the claim, and the history has the supervisor's `handoff_written` by the worker's actor after the claim, so recovery writes no handoff. Exactly one handoff follows the job's claim: by the worker's actor, with `code.commit` equal to the remote task branch's tip. The server has exactly one attempt for the job, with `outcome = failed` and `code.commit` equal to that tip; `end = failed`. | (a) `finish_returned` and `job.code` are recorded in the write after the fallback, with `released` and `handoff_written`, as e5e8fc2 did. (b) Recovery drops the history test in the swept case. | (a) The state on disk is `finishing` with `finish_returned` false. That branch's swept case writes the recovery handoff, so two handoffs follow the claim, and it uploads no attempt. (b) The swept case writes the recovery handoff on top of the supervisor's, so two handoffs follow the claim. |
+| 58 | A push error after the remote took the commit: a worker that writes its handoff and exits 0, on a task with no handoff (so `base_code` is null); `push_error_after_push`. The `ls-remote` after the error shows the tip, so the push counts as made, and the fallback release to `ready` succeeds. The task is `ready`; its newest handoff has `code.commit` equal to the remote task branch's tip and ends with the worker's handoff text; `job.code.commit` equals that tip; `end = failed`. | Treat every push error as a push not made. | The fallback handoff's `code` is `base_code`, null here, and `job.code` is null. |
+| 59 | A fallback release with no response is retried: as row 58, with `fallback_release_no_response` as well. No event that fails the check follows the job's claim and the holder is the worker's actor, so the lease check passes and the retry releases. The task is `ready` with the fallback handoff, `code.commit` equal to the remote tip; `state.json` has `released = true`. | No retry: a fallback release with no response is treated like a refusal. | Nothing releases the task: it stays `in_progress`, leased by the worker's actor, and no handoff follows the job's claim. |
+| 60 | Recovery keeps the worker's handoff text: as row 43, with the worker's handoff file containing a line the script does not print. Recovery runs from `running`; the task's newest handoff is by the worker's actor and contains the line. | Recovery does not read `HANDOFF_FILE` in step 2. | `finish_input.body` is not recorded in `running`, so the handoff ends with the tail of `worker.log`, which holds only the script's output and not the line. |
+| 61 | Recovery finds a push the dead supervisor made: a worker that writes `a.txt` and its handoff and exits 0, on a task with no handoff (so `base_code` is null); `exit_after = after_push`. Recovery runs from `finishing` with `finish_returned` false; worktree `HEAD` differs from `base_commit`, so it runs the `ls-remote` check, which shows `HEAD`. The lease check passes and recovery releases to `ready`; the task's newest handoff is by the worker's actor and has `code.commit` equal to the remote task branch's tip (`git ls-remote`); `end = supervisor_lost`. | Recovery uses `base_code` there. | `base_code` is null, so the recovery handoff has no `code`. |
+
+Not tested: the laptop-sleep behaviour of the timers, which needs a
+suspend; a kill of the MCP process's descendants by the agent harness,
+whose behaviour I don't know (row 41 checks the supervisor is not a
+descendant); and a `write_handoff` refused after a swept lease, which
+needs a claim between recovery's check and its write; the `ls-remote`
+after a push error failing; and a fallback release that the server refuses
+while the job still holds the lease, after which the supervisor writes the
+fallback handoff with `write_handoff` (subsection 1, step 3), which needs a
+server that refuses a holder's release. Condition 3 of the
+lease check has no row of its own: every state change clears the lease,
+so condition 4 or the server's own refusal gives the same outcome without
+it (rows 14 and 20 check the reported reason and the branch taken).
+
+#### Not in stage 1 (AB-52)
+
+Stage 2 adds these, and they are not part of this design:
+
+- Recovery that lets a live worker run: watching it with `EVFILT_PROC` on
+  macOS or `pidfd_open` on Linux, the timeout's wall-clock deadline
+  (`spawned_at_ms`), polling `cancel` while watching, and `kill_reason`
+  values `canceled` and `timed_out` with the fallback for a second owner
+  death.
+- Refusing Linux older than 5.3 in `dispatch`. Stage 1 does not use
+  `pidfd_open`, so it runs on older kernels.
+- Recovery that finishes a job: committing and pushing what the worker
+  left, the result from the handoff file, `finish` from `finish_input`,
+  the `list_handoffs` check of whether a dead supervisor's release reached
+  the server, and removing a stale `index.lock`.
+- The lease rules for any owner that pushes: recording
+  `lease_expires_at` only from a response whose holder is `worker_actor`,
+  the 5-minute margin, renewing before each push and release with retries,
+  `lease_lost`, and the side branch with a `write_handoff` naming it when
+  the lease is lost, for a live supervisor as well as recovery.
+- Re-claiming a task in a late recovery, with `start_handoff`.
+- Signal handlers in a recovery process. A stage-1 recovery that is killed
+  is recovered again.
+
+#### Open questions
+
+The owner answered the stage-1 questions on 2026-12-01 in three rounds;
+each answer is recorded where it applies, marked "Decided (2026-12-01)".
+First round:
+
+- condition 3 of the lease check counts state changes by the worker's own
+  actor ("The worker's actor and the lease check");
+- recovery writes a handoff when the lease was only swept (subsection 2);
+- recovery keeps the dead supervisor's result when the worker's outcome is
+  known, and uses `supervisor_lost` otherwise (subsection 2, "The
+  result");
+- SIGTERM ends with `end = terminated` (subsection 1).
+
+Second round:
+
+1. SIGINT and SIGHUP end `terminated`, as SIGTERM does (subsection 1).
+2. Recovery uploads the failed attempt when `finish`'s push or release and
+   its fallback release both failed and the supervisor then died
+   (`finishing` with `finish_returned` true and `released` false;
+   subsection 2).
+3. Recovery removes the worktree and local branch when a recovered job
+   succeeded and its work is pushed (subsection 2).
+
+Third round:
+
+1. `finishing` with `finish_returned` true and `released` false ends with
+   the result rule's `end` (`failed` after a worker that succeeded) and
+   keeps `finish`'s recorded error in `job.error`; it does not end
+   `supervisor_lost`, because the outcome is known (subsection 2, "The
+   result").
+
+Still open:
+
+1. Not measured: the macOS logout grace period; Linux `/proc/<pid>/stat`
+   and `/proc/<pid>/environ` for a non-child (taken from man pages); the
+   suspend behaviour of `CLOCK_UPTIME_RAW` and `CLOCK_MONOTONIC` (taken
+   from the man pages and the `Instant` documentation); `boot_id` (man
+   page); that a process group id is not reused while the group has
+   members (POSIX, not checked in the kernels); tokio killing a
+   `kill_on_drop` child when the runtime is dropped, which row 2's
+   mutation relies on; and what Claude Code does to an MCP server's
+   descendants, which the double fork is meant to make irrelevant.
+
+#### Docs to change with the implementation
+
+The status line at the top of this section, the "background task" paragraph
+in Dispatch, the module comment at `dispatch.rs:11-14`, the `job_status`,
+`wait_job` and `cancel_job` descriptions in `mcp.rs`, and the README's
+"Headless workers" section, which should say: jobs run in a supervisor
+process and survive the client; if a supervisor dies, its worker is killed
+and the task is released with a handoff naming the kept worktree;
+`max_jobs` queues dispatches and must not be added before every client is
+upgraded; `pkill autobahn-client` stops jobs on macOS; and side branches
+named `<remote_branch>-<job id>` are deleted by hand.
+`docs/review-panel.md:382` says "Jobs are in memory (`dispatch.rs:208`)"
+and that a restarted session finds the attempt with `list_attempts`; with
+supervisors the job and its attempt id are in `state.json`, which
+`job_status` reads after a restart.
+
+#### Deviations in the implementation
+
+Where the AB-48 code differs from the text above, and why.
+
+- Environment of platform binaries on macOS. On macOS 27.2,
+  `KERN_PROCARGS2` returns the arguments of an Apple platform binary
+  (`/bin/sleep`, `/bin/sh`, `/usr/bin/git`) but no environment; for a binary
+  built locally it returns the whole environment. A group member that is a
+  platform binary therefore cannot be matched by `AUTOBAHN_WORKER` or
+  `AUTOBAHN_SUPERVISOR`. `kill_group_matching` counts it as unreadable: it
+  is not killed, the rounds run out after 5 s, and its pid is named in a
+  job warning. The worker itself is still matched by pid and start time.
+  The tests use the test binary as the sleeping child for this reason.
+  Linux reads `/proc/<pid>/environ` and is not affected.
+- Recovery from `dispatching` has no `spec.json`, because `dispatch` writes
+  it in step 7. Recovery builds the fields it uses (task, `worker_actor`,
+  `prior_state`, the job directory) from `state.json`
+  (`Spec::from_dispatching_state`), and takes the server from the finder in
+  the recovery payload's `server` field.
+- The random part of the job id comes from `getentropy`, which libc exposes
+  on both macOS and Linux.
+- `state.json` has one field the text does not list, `shared_compared`:
+  whether the supervisor made the shared repository state comparison, so
+  recovery can warn that none was made.
+- `max_jobs = 0` counts as 1.
+- Test hooks: `exit_after` fires once per job (a marker file
+  `hook-exited-<point>` in the control directory), because a recovery
+  started with the same hooks must get past the point the supervisor died
+  at; `sleep_command` replaces `sleep 60` in the `in_finishing_git` hook.
+- The failed-start cleanup removes the job's branch and its config only
+  when the job's worktree is registered or exists. `git worktree add -b`
+  makes both together, so with no worktree the branch of that name is not
+  the job's: a queued job's `worktree add` fails when someone created a
+  branch of the chosen name after `dispatch` chose it, and the text above
+  would delete that branch.
+- Two limits of `Tracker` are unchanged from main. `call_raw` resends a
+  tool call once after a transport error, so a `release_task` that the
+  server applied and whose response was lost is sent again and refused;
+  the supervisor handles that as a refusal, which leaves the task as the
+  lost-response path would but records `released = false`. Tool calls have
+  no timeout, so a server that accepts the connection and never answers
+  holds the supervisor, and its lock, in the phase it is in.
+- Row 29's test waits up to 30 s for B's `started`, not 3 s. A's job
+  holds its slot until the test lets it finish, so under the mutation B
+  never starts.
+- Row 23's mutation has no effect: the side push names a commit id, and
+  `git push --set-upstream` sets no upstream for a commit id. The test goes
+  red when the side push names `HEAD` with `set_upstream`.
 
 ## Training data
 

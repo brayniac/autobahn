@@ -23,9 +23,9 @@ To save your state, call checkpoint with a handoff body. It commits the working 
 
 The handoff body is markdown with these sections: Goal, Done, Decisions (and why), Ruled out, Left to do, Open questions, How to verify. Write it for a reader with none of your context, who may be a different agent on a different machine. Pass your model and session id on both calls.
 
-To hand a task to a headless worker, call list_workers to see which are configured and allowed to run headless (and what each is good at), then dispatch. It returns a job id at once; the worker runs in its own git worktree on this machine. Use wait_job to wait for it (up to 10 minutes per call) or job_status to check. When the job finishes, the task is in review (or ready, if the worker failed) with the worker's handoff and pushed commit; review the work, record the review with the server's review_attempt (the job's attempt id, the verdict, and each handoff claim checked), then complete the task or send it back.
+To hand a task to a headless worker, call list_workers to see which are configured and allowed to run headless (and what each is good at), then dispatch. It returns a job id once the job is queued or its worker has started; a failure to start before then is returned as an error; the worker runs in its own git worktree on this machine, in a supervisor process that outlives this client. Use wait_job to wait for it (up to 10 minutes per call) or job_status to check. When the job finishes, the task is in review (or ready, if the worker failed) with the worker's handoff and pushed commit; review the work, record the review with the server's review_attempt (the job's attempt id, the verdict, and each handoff claim checked), then complete the task or send it back.
 
-If you are a headless worker started by dispatch, the dispatching process holds the task's lease and records your handoff. Do not call pickup, checkpoint or dispatch, or the server's claim_task, write_handoff, release_task or complete_task.";
+If you are a headless worker started by dispatch, the job's supervisor holds the task's lease and records your handoff. Do not call pickup, checkpoint or dispatch, or the server's claim_task, write_handoff, release_task or complete_task.";
 
 /// Appended, with the worker list, for a process that is not a headless
 /// worker and has at least one dispatchable worker.
@@ -70,7 +70,8 @@ pub struct JobParams {
 
 #[derive(Deserialize, JsonSchema)]
 pub struct JobStatusParams {
-    /// A job id. Omit to list every job in this session.
+    /// A job id. Omit to list every job on this machine that has not
+    /// finished, plus jobs that finished in the last 24 hours.
     pub job: Option<String>,
 }
 
@@ -194,7 +195,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Start a headless worker on a task. The worker claims the task under its own identity and runs in a new git worktree; returns a job id immediately. Refused if the worker is interactive-only or would bill per token."
+        description = "Start a headless worker on a task. The worker claims the task under its own identity and runs in a new git worktree, supervised by a process that outlives this client; returns a job id once the job is queued or its worker has started. If dispatch returns while the job is queued (a worker with max_jobs passes through the queue, and dispatch can return there even with a slot free), a later failure to start it is reported by wait_job and job_status; otherwise a failure to start is a dispatch error. Refused if the worker is interactive-only or would bill per token."
     )]
     async fn dispatch(
         &self,
@@ -208,39 +209,47 @@ impl Mcp {
     }
 
     #[tool(
-        description = "A job's state, or every job in this session if job is omitted. A job stays running after the worker exits while its work is pushed and handed off and its attempt is uploaded; the upload alone can take about nine minutes. The task is already released by then."
+        description = "A job's state, or every job on this machine (unfinished, or finished in the last 24 hours) if job is omitted. Jobs run in their own supervisor processes, so this sees jobs dispatched by any session and after a restart. phase says where the job is (queued, starting, running, finishing, uploading, done, ...) and end why it ended. A job stays running after the worker exits while its work is pushed and handed off and its attempt is uploaded; the upload alone can take about nine minutes. The task is already released by then."
     )]
     async fn job_status(
         &self,
         Parameters(p): Parameters<JobStatusParams>,
     ) -> Result<Json<Items<Job>>, String> {
+        // A dispatched worker's own client reads the state files but starts
+        // no recovery.
+        let find = self.worker_job.is_none();
         let items = match p.job {
             Some(id) => vec![
                 self.dispatcher
-                    .job(&id)
+                    .job_with(&id, find)
                     .await
                     .map_err(|e| format!("{e:#}"))?,
             ],
-            None => self.dispatcher.jobs().await,
+            None => self.dispatcher.jobs_with(find).await,
         };
         Ok(Json(Items { items }))
     }
 
     #[tool(
-        description = "Wait for a job to finish, up to timeout_seconds (max 600), then return its state. A job stays running after the worker exits while its work is pushed and handed off and its attempt is uploaded; the upload alone can take about nine minutes. The task is already released by then."
+        description = "Wait for a job on this machine to finish, up to timeout_seconds (max 600), then return its state. Works for a job dispatched by any session. A job stays running after the worker exits while its work is pushed and handed off and its attempt is uploaded; the upload alone can take about nine minutes. The task is already released by then."
     )]
     async fn wait_job(&self, Parameters(p): Parameters<WaitParams>) -> Result<Json<Job>, String> {
         let secs = p.timeout_seconds.unwrap_or(300).clamp(1, 600);
         out(self
             .dispatcher
-            .wait(&p.job, std::time::Duration::from_secs(secs))
+            .wait_with(
+                &p.job,
+                std::time::Duration::from_secs(secs),
+                self.worker_job.is_none(),
+            )
             .await)
     }
 
     #[tool(
-        description = "Stop a running job. What the worker left is still pushed and handed off. It has no effect once the worker has exited."
+        description = "Stop a job on this machine, whichever session dispatched it. A queued job is removed from its queue and its task released; a running worker and its process group are killed, and what the worker left is still pushed and handed off. It has no effect once the worker has exited. Waits up to 60 s for the job to end."
     )]
     async fn cancel_job(&self, Parameters(p): Parameters<JobParams>) -> Result<Json<Job>, String> {
+        self.refuse_in_worker("cancel_job")?;
         out(self.dispatcher.cancel(&p.job).await)
     }
 
@@ -351,6 +360,7 @@ mod tests {
             token_env: None,
             env: vec!["SECRETENV".into()],
             timeout_minutes: None,
+            max_jobs: None,
             notes: notes.map(String::from),
             trajectory_format: None,
             trajectory_stdout: false,

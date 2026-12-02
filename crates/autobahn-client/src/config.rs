@@ -122,6 +122,12 @@ pub struct WorkerConfig {
     pub env: Vec<String>,
     /// Kill the worker after this long, 1-1440. Default 60.
     pub timeout_minutes: Option<u64>,
+    /// At most this many jobs of this worker run at once on this machine
+    /// (per state directory); further dispatches are queued. Unset:
+    /// unlimited. 0 counts as 1. A client.toml with this key is refused by clients from
+    /// before it was added.
+    #[serde(default)]
+    pub max_jobs: Option<u32>,
     /// What this worker is good and bad at, shown to the dispatching session.
     pub notes: Option<String>,
     /// Format of the session record the agent writes to `{trajectory_dir}`,
@@ -312,6 +318,7 @@ mod tests {
             token_env: None,
             env: vec![],
             timeout_minutes: None,
+            max_jobs: None,
             notes: None,
             trajectory_format: None,
             trajectory_stdout: false,

@@ -16,8 +16,11 @@
 pub mod config;
 pub mod dispatch;
 pub mod git;
+pub mod jobfiles;
 pub mod mcp;
+pub mod procs;
 pub mod shared_state;
+pub mod supervisor;
 pub mod tracker;
 
 use std::path::{Path, PathBuf};

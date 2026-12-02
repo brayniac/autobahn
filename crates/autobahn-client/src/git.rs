@@ -41,7 +41,7 @@ pub struct Repo {
 
 /// Where a checkpoint pushes: the remote name, its URL with credentials
 /// removed, and the remote branch.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PushTarget {
     pub remote: String,
     pub url: String,
