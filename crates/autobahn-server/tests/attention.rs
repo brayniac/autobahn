@@ -255,6 +255,55 @@ async fn a_late_success_does_not_hide_a_later_failure() {
 }
 
 #[tokio::test]
+async fn two_failures_with_no_claim_between_are_one_item() {
+    let w = world().await;
+    let r = task(&w, "login").await;
+    w.svc.claim_task(&w.alice, &r, None, None).await.unwrap();
+    w.svc
+        .release_task(&w.alice, &r, None, None, None, false)
+        .await
+        .unwrap();
+    for e in ["first", "second"] {
+        w.svc
+            .record_attempt(
+                &w.alice,
+                &failed_attempt(&r, AttemptOutcome::Failed, Some(e)),
+            )
+            .await
+            .unwrap();
+    }
+    let items = attention(&w, &w.alice).await;
+    let got = of_kind(&items, "failed_attempt");
+    assert_eq!(got.len(), 1, "{items:?}");
+    assert_eq!(got[0].detail.as_deref(), Some("second"));
+
+    // The newest is the one recorded last, even if the clock stepped back.
+    w.clock.advance(10 * MINUTE);
+    for (e, at) in [
+        ("third", START + 10 * MINUTE),
+        ("fourth", START + 5 * MINUTE),
+    ] {
+        w.svc.claim_task(&w.alice, &r, None, None).await.unwrap();
+        w.clock.set(at);
+        w.svc
+            .release_task(&w.alice, &r, None, None, None, false)
+            .await
+            .unwrap();
+        w.svc
+            .record_attempt(
+                &w.alice,
+                &failed_attempt(&r, AttemptOutcome::Failed, Some(e)),
+            )
+            .await
+            .unwrap();
+    }
+    let items = attention(&w, &w.alice).await;
+    let got = of_kind(&items, "failed_attempt");
+    assert_eq!(got.len(), 1, "{items:?}");
+    assert_eq!(got[0].detail.as_deref(), Some("fourth"));
+}
+
+#[tokio::test]
 async fn failed_attempt_whose_release_failed_is_listed_once_the_lease_is_gone() {
     let w = world().await;
     // The run's release never happened: claim, then the failed attempt.

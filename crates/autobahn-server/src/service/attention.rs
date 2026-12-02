@@ -190,9 +190,10 @@ fn clip(s: &str) -> String {
     s.chars().take(MAX_DETAIL_CHARS).collect()
 }
 
-/// The text under the markdown heading named `name` (case-insensitive,
-/// optional trailing colon), up to the next heading of the same or a higher
-/// level. Only if there is no such `#` heading, a bold label counts as one,
+/// The text under the `#` heading named `name` (case-insensitive, optional
+/// trailing colon and closing `#`s), up to the next heading of the same or a
+/// higher level. Setext headings are not recognised, and a line indented more
+/// than three spaces or by a tab is not a heading or label. Only if there is no such `#` heading, a bold label counts as one,
 /// below every `#` level: a line that is only `**Name**` or `**Name:**`, or
 /// that starts with `**Name:**` or `**Name**:` followed by text, which is the
 /// first line of the section. A bold-label section ends at the next heading or
@@ -234,9 +235,16 @@ fn section_in(body: &str, name: &str, bold_labels: bool) -> Option<String> {
         let indent = line.len() - line.trim_start_matches(' ').len();
         let indented = indent > 3 || line[indent..].starts_with('\t');
         let mut hashes = trimmed.chars().take_while(|&c| c == '#').count();
-        let mut heading = !indented && hashes > 0 && trimmed[hashes..].starts_with(' ');
+        let mut heading = !indented
+            && hashes > 0
+            && (trimmed[hashes..].starts_with(' ') || trimmed[hashes..].starts_with('\t'));
         let mut text = if heading {
-            trimmed[hashes..].trim()
+            // An optional closing sequence: a space, then only '#'s.
+            let t = trimmed[hashes..].trim();
+            match t.trim_end_matches('#') {
+                s if s.len() < t.len() && (s.is_empty() || s.ends_with(' ')) => s.trim_end(),
+                _ => t,
+            }
         } else {
             ""
         };
@@ -438,7 +446,7 @@ impl Service {
             "{open} AND a.outcome = 'failed' \
              AND a.id = (SELECT a2.id FROM attempts a2 WHERE a2.task_id = t.id \
                          AND a2.outcome = 'failed' \
-                         ORDER BY a2.created_at DESC, a2.rowid DESC LIMIT 1) \
+                         ORDER BY a2.rowid DESC LIMIT 1) \
              AND NOT EXISTS (SELECT 1 FROM events c WHERE c.task_id = t.id \
                  AND c.kind = 'task_claimed' \
                  AND c.id > COALESCE((SELECT MAX(r.id) FROM events r WHERE r.task_id = t.id \
@@ -451,7 +459,7 @@ impl Service {
             items.push(item(
                 "failed_attempt",
                 r,
-                "The latest attempt failed and the task has not been redispatched".into(),
+                "Its newest failed attempt was not followed by a claim".into(),
                 detail,
             ));
         }
@@ -774,6 +782,18 @@ mod tests {
         // A fence line with text after the run does not close the fence.
         let b = "```\n``` x\n## Open questions\nfake\n```\n## Open questions\nreal\n";
         assert_eq!(section(b, "Open questions").as_deref(), Some("real"));
+        // A closing `#` sequence and a tab after the hashes are allowed.
+        let b = "## Open questions ##\n- q?\n## Next\n";
+        assert_eq!(section(b, "Open questions").as_deref(), Some("- q?"));
+        let b = "##\tOpen questions\n- q?\n";
+        assert_eq!(section(b, "Open questions").as_deref(), Some("- q?"));
+        assert_eq!(section("## C# ##\nx\n", "C#").as_deref(), Some("x"));
+        assert_eq!(section("## C#\nx\n", "C#").as_deref(), Some("x"));
+        // An indented bold label is not a label.
+        assert_eq!(
+            section("    **Open questions:** x\n", "Open questions"),
+            None
+        );
         // An indented heading-like line is code and does not end the section.
         let b = "## Open questions\n    # not a heading\n- q?\n";
         assert_eq!(

@@ -987,16 +987,21 @@ Limits of what the server knows:
   it uploads the attempt and retries a failed upload, so an upload can land
   after the next claim. Such a failure is hidden while the later lease is
   live and listed after it ends, until the task is claimed again. The newest
-  failed attempt is chosen by that time, so a late failure from an earlier
-  run is treated as the newest.
-- A succeeded attempt does not clear a failure. A failure followed by a
-  success with no claim between them (the client's release failed and the
-  same actor dispatched again, which records `lease_renewed`) stays listed
-  until the next claim.
+  failed attempt is the one the server recorded last, so a late failure from
+  an earlier run is treated as the newest.
+- Only a claim clears a failure. A succeeded attempt does not: a failure
+  followed by a success with no claim between them stays listed (for
+  example the run's actor renewed its live lease with `claim_task`, which
+  records `lease_renewed`; autobahn-client's dispatch refuses a leased task
+  and does not produce this). Nor does a state change: a task completed
+  without a claim and later reopened, or moved to `backlog`, is listed
+  again with its old failure.
 - There is no "blocked on a decision" state or tag. Every `blocked` task is
   listed; the reader decides whether it needs a decision.
-- A section is "Open questions" if a markdown heading of any level has that
-  text (case-insensitive, optional trailing colon). If no heading has it, a
+- A section is "Open questions" if a `#` heading (one or more `#`, then a
+  space or tab) has that text (case-insensitive, optional trailing colon and
+  closing `#`s). Setext headings and headings nested in list items are not
+  recognised. If no heading has it, a
   bold label counts: a line that is only `**Open questions**` or
   `**Open questions:**`, or that starts with `**Open questions:**` or
   `**Open questions**:` followed by text, which is then the section's first
@@ -1005,11 +1010,11 @@ Limits of what the server knows:
   label are cut off. Lines inside fenced code blocks are never headings; a
   fence closes only on a line of the same character, at least as long, with
   nothing after it. A line indented more than three spaces or by a tab is
-  never a heading. The
-  section is empty if every line is empty, is "no", or starts with "none",
-  "nothing", "n/a", "no questions" or "no open questions" followed by the end
-  of the line or a non-alphanumeric character, ignoring list markers (`-`,
-  `*`, `+`, `•`, `1.`, `1)`), `_`, parentheses and a trailing '.'. False
+  never a heading. The section is empty if every line is empty, is "no", or
+  starts with "none", "nothing", "n/a", "no questions" or "no open
+  questions" followed by the end of the line or a non-alphanumeric
+  character, ignoring list markers (`-`, `*`, `+`, `•`, `1.`, `1)`), `_`,
+  parentheses and a trailing '.'. False
   negative: "None of the options work; which?" starts with "none" and is
   treated as empty, so that task is not listed.
 
@@ -1041,9 +1046,9 @@ The mark is an event id. Event ids are assigned in commit order: SQLite
 allows one write transaction at a time, and an id is taken from the
 `AUTOINCREMENT` key inside that transaction. Paging by id therefore repeats
 nothing and skips nothing, including events that share a millisecond or
-commit while the query runs. The query reads the newest event id in the same transaction as
-the events and returns nothing above it. `through_event` is that id, or the
-last returned event's id if `truncated`.
+commit while the query runs. The query reads the newest event id in the
+same transaction as the events and returns nothing above it. `through_event`
+is that id, or the last returned event's id if `truncated`.
 
 A call with neither `since` nor `after_event` that names no projects moves
 the mark to `through_event`: the last returned event's id if the result hit
