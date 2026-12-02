@@ -61,10 +61,9 @@ supply.
    `timeout_seconds` under 120 and call `wait_job` again to keep waiting in
    the foreground. A job runs in its own supervisor process and keeps
    running when this client exits; after a restart, `job_status` lists it
-   and `wait_job` waits on it. If its supervisor died, the first client
-   that looks at the job starts a recovery process, which kills what is
-   left of it and, if the job still holds the task's lease, releases the
-   task (`docs/design.md`, "Job supervisors", subsection 2).
+   and `wait_job` waits on it. If its supervisor died, a recovery process
+   kills what is left of it and may release the task (`docs/design.md`,
+   "Job supervisors", subsection 2).
 5. A job that succeeded leaves the task in `review` with the worker's
    handoff and pushed commit. For any other job, read the task's state
    with `get_task` and its handoffs with `list_handoffs` rather than

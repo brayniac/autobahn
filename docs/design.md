@@ -1745,11 +1745,10 @@ Liveness is the `flock` on `supervisor.lock`, not the pid. A reader tries
 - it succeeds and `phase` is not `done`: the owner died. The reader (the
   finder) keeps the lock and starts recovery.
 
-Decided for stage 1: recovery kills a live worker and, when the lease
-check passes, releases the task with a handoff naming the kept worktree,
-into `review` or `blocked` if it was dispatched from that state and
-otherwise into `ready`. It pushes nothing and finishes nothing. Stage 2 (AB-52) replaces the kill with watching the worker and
-finishing the job.
+Decided for stage 1: recovery kills a live worker, pushes nothing and
+finishes nothing. The state it releases into, and whether it writes a
+handoff, depend on the phase it recovers from (below). Stage 2 (AB-52)
+replaces the kill with watching the worker and finishing the job.
 
 The finder does no killing and no waiting. It:
 
@@ -2184,8 +2183,8 @@ stages the stop path does the fast parts first:
    (as recovery does, below), with a handoff whose `code` is `base_code`
    ("A handoff without the job's commit", subsection 1). It says: the
    signal, the job id, "the worker's output is being pushed to
-   `<remote>/<remote_branch>-<job id>`; that branch has it if the push completed, otherwise worktree `<path>` on
-   `<machine>` has it", then the worker's handoff text read in step 2, or
+   `<remote>/<remote_branch>-<job id>`; that branch has it if the push
+   completed, otherwise worktree `<path>` on `<machine>` has it", then the worker's handoff text read in step 2, or
    else the tail of `worker.log`, as `handoff_body` takes them
    (`dispatch.rs:1655-1683`).
 4. Only in the worker stage: commit what the worker left and push it to
