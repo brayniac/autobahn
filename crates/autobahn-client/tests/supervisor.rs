@@ -1261,8 +1261,8 @@ async fn slots_are_per_worker() {
     let a = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
     wait_file(&job_dir(&s, &a.id).join("started"), 30).await;
     let bj = d.dispatch("WEB-2", "pi-b", &s.repo).await.unwrap();
-    // Dispatch returns a queued job as `queued`; this one has its own slot.
-    assert_eq!(bj.phase.as_deref(), Some("running"), "{bj:?}");
+    // A's job holds its slot until `go` is written, so B's job starting at
+    // all shows the slots are per worker; the limit only allows for load.
     wait_file(&job_dir(&s, &bj.id).join("started"), 30).await;
     // Row 30.
     let q = d.dispatch("WEB-3", "pi-local", &s.repo).await.unwrap();

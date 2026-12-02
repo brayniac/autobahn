@@ -155,8 +155,10 @@ Two more test races appeared in repeated runs of `tests/supervisor.rs`
 under load (other builds on the machine): row 18 set a 1 s dispatch wait,
 and when it expired before the supervisor reached `after_running`, the
 cancel request made the job end `canceled`; row 29 allowed 3 s for
-`started`. Row 18 now uses the normal wait; row 29 checks the phase
-`dispatch` returned and waits 30 s. Both still go red under their
+`started`. Row 18 now uses the normal wait; row 29 waits 30 s. (A check
+that `dispatch` returned B's job as `running` was tried and is wrong: every
+job of a worker with `max_jobs` passes through `queued`, so `dispatch` can
+return `queued` with a slot free.) Both still go red under their
 mutations.
 
 Gates: `cargo fmt --all -- --check`, `cargo clippy --workspace

@@ -2784,9 +2784,9 @@ Where the AB-48 code differs from the text above, and why.
   lost-response path would but records `released = false`. Tool calls have
   no timeout, so a server that accepts the connection and never answers
   holds the supervisor, and its lock, in the phase it is in.
-- Row 29's test checks that `dispatch` returned B's job in phase
-  `running` (a job without a slot comes back `queued`) and waits up to
-  30 s for `started`; a 3 s limit on `started` failed on a loaded machine.
+- Row 29's test waits up to 30 s for B's `started`, not 3 s; 3 s failed
+  on a loaded machine. A's job holds its slot until the test lets it
+  finish, so the mutation still keeps B from starting.
 - Row 23's mutation has no effect: the side push names a commit id, and
   `git push --set-upstream` sets no upstream for a commit id. The test goes
   red when the side push names `HEAD` with `set_upstream`.
