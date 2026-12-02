@@ -81,3 +81,6 @@ fn token_list_never_prints_a_token_and_revoke_takes_three_forms() {
             .success()
     );
 }
+
+#[path = "../../../test-support/hygiene.rs"]
+mod hygiene;
