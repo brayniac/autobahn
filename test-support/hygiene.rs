@@ -37,7 +37,8 @@
 //! - a process is still alive that is a descendant of this process, or whose
 //!   command line names the sandbox directory (a path bounded by a non-name
 //!   character, so a sibling sandbox with a longer name does not match), and
-//!   is not a zombie.
+//!   is not a zombie;
+//! - `ps` cannot be run, so the process check could not be made.
 //!
 //! Limitation: a process that detaches from this one (double fork, `nohup`,
 //! `setsid`) and does not name the sandbox in its arguments is found on Linux
@@ -347,23 +348,29 @@ fn real_config_lines(sb: &Sandbox) -> Vec<String> {
 }
 
 /// Processes started by this run that are still alive: `(pid, command)`.
-fn live_children(sb: &Sandbox) -> Vec<(i32, String)> {
+/// An error if `ps` cannot be run, so a machine without it fails the check
+/// instead of passing it with no processes seen.
+fn live_children(sb: &Sandbox) -> Result<Vec<(i32, String)>, String> {
     let me = std::process::id() as i32;
-    let Ok(ps) = Command::new("ps")
+    let ps = Command::new("ps")
         .args(["-A", "-ww", "-o", "pid=,ppid=,stat=,command="])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-    else {
-        return vec![];
-    };
+        .map_err(|e| format!("could not run ps: {e}"))?;
     let ps_pid = ps.id() as i32;
-    let Ok(out) = ps.wait_with_output() else {
-        return vec![];
-    };
+    let out = ps
+        .wait_with_output()
+        .map_err(|e| format!("could not run ps: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "ps -A -ww -o pid=,ppid=,stat=,command= failed: {}",
+            out.status
+        ));
+    }
     let rows = parse_ps(&String::from_utf8_lossy(&out.stdout));
-    leaked(&rows, me, ps_pid, |cmd| names_sandbox(cmd, sb))
+    Ok(leaked(&rows, me, ps_pid, |cmd| names_sandbox(cmd, sb)))
 }
 
 /// Selection logic of the process scan, for the tests of this module: the
@@ -380,10 +387,15 @@ extern "C" fn check() {
     let mut problems = Vec::new();
     // A child can still be shutting down when the last test returns.
     let deadline = Instant::now() + Duration::from_secs(3);
-    let mut children = live_children(sb);
+    let mut children = live_children(sb).unwrap_or_else(|e| {
+        problems.push(e);
+        vec![]
+    });
     while !children.is_empty() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(100));
-        children = live_children(sb);
+        // On a failed `ps`, keep the last list rather than report none.
+        let Ok(c) = live_children(sb) else { break };
+        children = c;
     }
     for (pid, cmd) in &children {
         problems.push(format!("child process {pid} still running: {cmd}"));
