@@ -17,7 +17,8 @@ Dispatched workers run as children of the `autobahn-client` MCP process, and
 no other session can see, wait on or cancel a job (`docs/design.md`, "Job
 supervisors", "Current behaviour"). When the client exits normally, only each
 worker's pid is killed and the rest of its process group keeps running; when
-the client is killed with SIGKILL, every worker and its group keep running. In
+the client is killed with SIGKILL, every worker and its group keep running
+(read from the code, not observed; design.md, "Current behaviour"). In
 neither case does anything finish the job or renew its lease, so the lease
 expires and the task returns to `ready`. A client upgrade has no effect on
 running jobs until the client restarts, which is one of the two exits above.
@@ -47,12 +48,28 @@ The main ones:
   release, and removes the worktree of a recovered job whose work was pushed
   (second-round owner answers 2 and 3, subsection 2).
 - A recovered job whose `finish` failed keeps the result rule's `end`
-  (`failed`) and `finish`'s error, not `supervisor_lost` (third-round owner
-  answer, subsection 2, "The result").
+  (`failed` after a worker that succeeded, otherwise
+  `finish_input.worker_end`) and `finish`'s error, not `supervisor_lost`
+  (third-round owner answer, subsection 2, "The result").
 - After a refused fallback release, the live supervisor writes a handoff only
   when the lease check reports that only the lease expired, and the handoff
   carries the pushed commit when `finish`'s push succeeded ("After the
-  worker", step 3).
+  worker", step 3). A push error is followed by an `ls-remote`, so a push
+  that reached the remote counts as made.
+- Every handoff the job writes without a pushed commit of its own (the
+  stop path, recovery, and the fallback when the push was not made) has
+  `code` set to `base_code`, the `CodeRef` the job started from, recorded
+  in `spec.json`. `dispatch` takes the next job's base and push branch from
+  the latest handoff's `code` alone (`dispatch.rs:477-510`), so without it
+  the next job starts from the default branch and its push to the task
+  branch is rejected. Today's "could not be pushed" fallback has the same
+  problem (`dispatch.rs:888-905`), and this fixes it too (subsection 1, "A
+  handoff without the job's commit").
+- Step 3 records `finish_returned` and `job.code` in a write before the
+  fallback release, and `released` and `handoff_written` in a write after
+  it. A supervisor that dies after its `write_handoff` then leaves
+  `finish_returned` true, and recovery's branch for it skips a second
+  handoff by the history test.
 
 ## Ruled out
 
@@ -92,10 +109,14 @@ Each draft had a design review. The leading findings of each, one line each
 - ae44da7: the live supervisor's `write_handoff` after a refused fallback
   release could record a handoff without the pushed commit, or overwrite the
   correct one after a lost release response.
+- e5e8fc2: a handoff without `code` (stop path, recovery, push not made)
+  sent the next job to the default branch, where its push was rejected;
+  recovery's duplicate-handoff skip was in the `finish_returned` true
+  branch, which a supervisor dying before its step-3 write never reached.
 
 ## Left to do
 
 - Owner review of the design. No question for the owner is open; "Open
   questions" in the section lists what was not measured.
-- The implementation, its tests (subsection 8, rows 1-55), and the docs
+- The implementation, its tests (subsection 8, rows 1-60), and the docs
   listed under "Docs to change with the implementation".
