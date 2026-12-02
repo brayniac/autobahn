@@ -951,6 +951,26 @@ async fn an_expired_review_claim_is_listed_once_and_not_after_moving_to_ready() 
     assert!(of_kind(&items, "lease_expired").is_empty(), "{items:?}");
 }
 
+/// A `lease_expired` event recorded before the sweeper wrote `to` counts as
+/// a sweep to ready.
+#[tokio::test]
+async fn a_swept_lease_event_without_to_is_listed() {
+    let w = world().await;
+    let r = task(&w, "login").await;
+    w.svc
+        .claim_task(&w.alice, &r, Some(10), None)
+        .await
+        .unwrap();
+    w.clock.advance(11 * MINUTE);
+    w.svc.sweep_expired_leases().await.unwrap();
+    sqlx::query("UPDATE events SET data = json_remove(data, '$.to') WHERE kind = 'lease_expired'")
+        .execute(w.svc.pool())
+        .await
+        .unwrap();
+    let items = attention(&w, &w.alice).await;
+    assert_eq!(of_kind(&items, "lease_expired").len(), 1, "{items:?}");
+}
+
 #[tokio::test]
 async fn swept_then_released_to_ready_is_not_an_expired_lease() {
     let w = world().await;
