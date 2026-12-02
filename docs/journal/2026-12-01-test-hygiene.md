@@ -1,7 +1,7 @@
 ---
 status: shipped
 opened: 2026-12-01
-updated: 2026-12-01
+updated: 2026-12-02
 task: AB-45
 branch: task/ab-45
 prs: []
@@ -26,7 +26,8 @@ globals in both crates are listed with whether parallel tests can interfere.
   fails the run (exit 101, with a report) if the sandbox temp, home or XDG
   directories are not empty, the real repository has a worktree registered inside
   the sandbox or a config line naming it, or a non-zombie process is alive that
-  descends from the test process or has the sandbox path in its command line.
+  descends from the test process or has the sandbox path in its command line,
+  or `ps` cannot be run.
   The sandbox name is `autobahn-test-<pid>-<random>` and a path matches only
   when the next character is not part of a file name, so a sibling sandbox
   does not match. It then kills what it found, runs `git worktree remove
@@ -91,6 +92,31 @@ Searched for: `static`, `OnceLock`, `LazyLock`, `lazy_static`, `thread_local`,
   The reported 110 s on rack-ci at 200 seeds is the only rack-ci number; I did not run on rack-ci
   (the systemslab MCP failed to connect), so the expected 25 to 30 s at 50 seeds is
   inferred, not measured.
+
+## Review findings
+
+The first worker attempt was rejected with these defects; the second attempt
+fixed them and the review of that attempt reproduced each fix on macOS.
+
+- The sandbox path was matched as a plain substring, and the sandbox was
+  named only by pid, so a run with pid 91122 matched another run's
+  `autobahn-test-911220` and killed its processes. Fixed by a random suffix
+  and `mentions` in `test-support/hygiene.rs`; reproduced as fixed with a
+  detached process naming `<root>abc/x`, which the check left alone.
+- A detached child that does not name the sandbox was not found. Fixed on
+  Linux by the subreaper; still a limitation on macOS (module doc).
+- An exited, unwaited child (a zombie) failed the run. Zombies are skipped.
+- The worktree probe used the real repository and the check ran `git
+  worktree prune` there, which drops every stale registration of that
+  repository. The probe now uses a scratch repository (`HYGIENE_REPO`) and the
+  check runs `git worktree remove --force` on sandbox paths only; a stale
+  registration outside the sandbox survived the check in a scratch repository.
+- The probe ignored `git worktree add`'s exit status. It now asserts it.
+- Doc errors (`GIT_CONFIG_NOSYSTEM` excludes the system config, not the
+  global one; an unsupported explanation of the simulator timings). Fixed.
+
+The review of the second attempt found that a failed `ps` made the process
+check pass with nothing checked; the check now reports it.
 
 ## Ruled out
 
