@@ -13,9 +13,12 @@ cargo clippy --workspace --all-targets -- -D warnings || bad=1
 exit $bad
 """
 
+# The simulator's default of 200 seeds is slow on the pi target, so CI runs 50.
+# `cargo test -p autobahn-server --test sim -- --ignored` runs 5000. See
+# docs/journal/2026-12-01-test-hygiene.md.
 [checks.test]
 target = "pi"
-run = "cargo test --workspace --all-targets"
+run = "SIM_SEEDS=50 cargo test --workspace --all-targets"
 
 # v* tags only: build autobahn-server's .deb into dist/ for the [release] job
 # to publish to delta's internal apt repo. Only the server is packaged; the

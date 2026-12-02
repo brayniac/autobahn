@@ -20,7 +20,7 @@ checking read as waiting for a reviewer in list views (AB-50).
 
 - `claim_task` moves `backlog`, `ready` and `review` to `in_progress` and
   stores the state it came from in the new column `tasks.in_progress_from`
-  (`crates/autobahn-server/migrations/0007_in_progress_from.sql`,
+  (`crates/autobahn-server/migrations/0009_in_progress_from.sql`,
   `claim_task` in `crates/autobahn-server/src/service/tasks.rs`). A claim on
   `blocked` or `in_progress` leaves state and column alone.
 - `sweep_expired_leases` returns an expired `in_progress` task to `review`,
@@ -32,7 +32,9 @@ checking read as waiting for a reviewer in list views (AB-50).
 - `docs/design.md` "Task leases" gains a transition table. The `claim_task`
   tool description and the server instructions in
   `crates/autobahn-server/src/mcp.rs` say a review claim expires back to
-  review.
+  review. The places that said a lost dispatch job's task returns to
+  `ready` (`docs/design.md`, the delegate skill, the `dispatch.rs` module
+  comment) now say it returns to `review` when dispatched from `review`.
 - The simulator model (`crates/autobahn-server/tests/sim/engine.rs`) tracks
   `in_progress_from` and allows `review -> in_progress` on claim and
   `in_progress -> review` on sweep.
@@ -64,7 +66,9 @@ checking read as waiting for a reviewer in list views (AB-50).
 ## Verification
 
 `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D
-warnings` and `cargo test --workspace` pass on the branch. New tests in
+warnings` and `cargo test --workspace --all-targets` pass on the branch. The
+migration was written as 0007 and renumbered to 0009 when AB-44 (0007) and
+AB-66 (0008) merged first. New tests in
 `crates/autobahn-server/tests/service.rs`:
 `claim_from_review_moves_to_in_progress`,
 `release_after_claim_from_review`, `complete_after_claim_from_review`,

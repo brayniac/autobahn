@@ -3,7 +3,6 @@
 //! hands off; bob's codex agent picks up on the other.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use autobahn_client::tracker::Tracker;
 use autobahn_client::{CheckpointArgs, Client, PickupArgs};
@@ -12,12 +11,7 @@ use autobahn_server::model::TaskState;
 use autobahn_server::service::{NewTask, Service};
 
 fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .unwrap();
+    let out = hygiene::git_command(dir, args).output().unwrap();
     assert!(
         out.status.success(),
         "git {args:?}: {}",
@@ -409,10 +403,7 @@ async fn checkpoint_refuses_a_merge_in_progress() {
     std::fs::write(d.join("README.md"), "login\n").unwrap();
     git(d, &["commit", "--quiet", "-am", "login"]);
     // Conflicting merge leaves MERGE_HEAD and markers in README.md.
-    let status = Command::new("git")
-        .arg("-C")
-        .arg(d)
-        .args(["merge", "--quiet", "other"])
+    let status = hygiene::git_command(d, &["merge", "--quiet", "other"])
         .output()
         .unwrap()
         .status;
@@ -424,14 +415,14 @@ async fn checkpoint_refuses_a_merge_in_progress() {
     );
     // Nothing reached the remote.
     assert!(
-        !Command::new("git")
-            .arg("-C")
-            .arg(&s.remote)
-            .args(["rev-parse", "--verify", "-q", "refs/heads/login"])
-            .output()
-            .unwrap()
-            .status
-            .success()
+        !hygiene::git_command(
+            &s.remote,
+            &["rev-parse", "--verify", "-q", "refs/heads/login"]
+        )
+        .output()
+        .unwrap()
+        .status
+        .success()
     );
 }
 
@@ -539,3 +530,72 @@ async fn pickup_refuses_a_commit_that_is_only_local() {
         .unwrap_err();
     assert!(format!("{err:#}").contains("was it pushed"), "{err:#}");
 }
+
+/// After the project key changes (WEB to SITE), pickup by the new ref checks
+/// out the handoff's branch task/web-1, and the next checkpoint pushes to it;
+/// no task/site-1 appears.
+#[tokio::test]
+async fn pickup_after_a_project_rename_continues_the_old_branch() {
+    let s = setup().await;
+    s.alice
+        .pickup(PickupArgs {
+            task: "WEB-1".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    git(&s.alice_dir, &["switch", "--quiet", "-c", "task/web-1"]);
+    std::fs::write(s.alice_dir.join("README.md"), "web\nlogin\n").unwrap();
+    let cp = s
+        .alice
+        .checkpoint(CheckpointArgs {
+            task: "WEB-1".into(),
+            body: "## Goal\nlogin".into(),
+            release: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let head = cp.code.commit.clone();
+    assert_eq!(cp.code.branch.as_deref(), Some("task/web-1"));
+
+    s.svc.rename_project("WEB", "SITE", false).await.unwrap();
+
+    let p = s
+        .bob
+        .pickup(PickupArgs {
+            task: "SITE-1".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(p.task["ref"], "SITE-1");
+    assert_eq!(p.checkout_skipped, None);
+    assert_eq!(git(&s.bob_dir, &["rev-parse", "HEAD"]), head);
+    assert_eq!(
+        git(&s.bob_dir, &["symbolic-ref", "--short", "HEAD"]),
+        "task/web-1"
+    );
+    std::fs::write(s.bob_dir.join("README.md"), "web\nlogin\nlogout\n").unwrap();
+    let cp = s
+        .bob
+        .checkpoint(CheckpointArgs {
+            task: "SITE-1".into(),
+            body: "## Goal\nlogout".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(cp.code.branch.as_deref(), Some("task/web-1"));
+    assert_eq!(
+        git(&s.remote, &["rev-parse", "refs/heads/task/web-1"]),
+        cp.code.commit
+    );
+    assert_eq!(
+        git(&s.remote, &["branch", "--list", "task/*"]),
+        "task/web-1"
+    );
+}
+
+#[path = "../../../test-support/hygiene.rs"]
+mod hygiene;

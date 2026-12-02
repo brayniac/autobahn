@@ -351,7 +351,7 @@ All run in the client with the panel's actor and token.
   after `dispatch` returns a job id. A runner resuming a panel whose `redispatch` is
   recorded and not `done`, with the task still `ready` and no newer job, follows
   the recorded worker, and escalates if that worker is not in its local config.
-- Escalation goes to the attention list, AB-44 (ready), ordered before or alongside
+- Escalation goes to the attention list, AB-44 (done), ordered before or alongside
   task 4. If it is absent when task 4 ships, the panel releases the task to
   `blocked` with a note naming the panels; no other channel is added.
 - `needs_human`: the task stays in `review` and the lease is released with a note.
