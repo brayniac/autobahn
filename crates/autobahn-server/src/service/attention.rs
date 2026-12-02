@@ -193,13 +193,14 @@ fn clip(s: &str) -> String {
 /// The text under the `#` heading named `name` (case-insensitive, optional
 /// trailing colon and closing `#`s), up to the next heading of the same or a
 /// higher level. Setext headings are not recognised, and a line indented more
-/// than three spaces or by a tab is not a heading or label. Only if there is no such `#` heading, a bold label counts as one,
-/// below every `#` level: a line that is only `**Name**` or `**Name:**`, or
-/// that starts with `**Name:**` or `**Name**:` followed by text, which is the
-/// first line of the section. A bold-label section ends at the next heading or
-/// bold label. Lines inside fenced code blocks are not headings; a fence closes
-/// only on a line of the same character, at least as long, with nothing after
-/// it. None if there is no such heading.
+/// than three spaces or by a tab is not a heading or label. Only if there is
+/// no such `#` heading, a bold label counts as one, below every `#` level: a
+/// line that is only `**Name**` or `**Name:**`, or that starts with
+/// `**Name:**` or `**Name**:` followed by text, which is the first line of the
+/// section. A bold-label section ends at the next heading or bold label.
+/// Lines inside fenced code blocks are not headings; a fence closes only on a
+/// line of the same character, at least as long, with nothing after it. None
+/// if there is no such heading.
 pub(crate) fn section(body: &str, name: &str) -> Option<String> {
     section_in(body, name, false).or_else(|| section_in(body, name, true))
 }
@@ -239,10 +240,12 @@ fn section_in(body: &str, name: &str, bold_labels: bool) -> Option<String> {
             && hashes > 0
             && (trimmed[hashes..].starts_with(' ') || trimmed[hashes..].starts_with('\t'));
         let mut text = if heading {
-            // An optional closing sequence: a space, then only '#'s.
+            // An optional closing sequence: spaces or tabs, then only '#'s.
             let t = trimmed[hashes..].trim();
             match t.trim_end_matches('#') {
-                s if s.len() < t.len() && (s.is_empty() || s.ends_with(' ')) => s.trim_end(),
+                s if s.len() < t.len() && (s.is_empty() || s.ends_with([' ', '\t'])) => {
+                    s.trim_end()
+                }
                 _ => t,
             }
         } else {
@@ -290,6 +293,12 @@ fn section_in(body: &str, name: &str, bold_labels: bool) -> Option<String> {
         }
     }
     level.map(|_| out.join("\n").trim().to_string())
+}
+
+/// A `#` heading line: one or more '#', then a space or a tab.
+fn is_heading(line: &str) -> bool {
+    let rest = line.trim_start_matches('#');
+    rest.len() < line.len() && rest.starts_with([' ', '\t'])
 }
 
 /// A code fence line: up to three spaces, then three or more '`' or '~'.
@@ -353,7 +362,7 @@ pub(crate) fn is_blank_answer(text: &str) -> bool {
 fn handoff_title(body: &str) -> String {
     let mut heading = None;
     for line in body.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        if line.starts_with('#') {
+        if is_heading(line) {
             heading.get_or_insert_with(|| line.trim_start_matches('#').trim().to_string());
         } else {
             return line.to_string();
@@ -709,6 +718,8 @@ mod tests {
     fn blank_answers() {
         assert!(is_blank_answer(""));
         assert!(is_blank_answer("None."));
+        assert!(is_blank_answer("No."));
+        assert!(!is_blank_answer("Not yet: which?"));
         assert!(is_blank_answer("- none"));
         assert!(!is_blank_answer("- should we keep X?"));
         for t in [
@@ -789,6 +800,8 @@ mod tests {
         assert_eq!(section(b, "Open questions").as_deref(), Some("- q?"));
         assert_eq!(section("## C# ##\nx\n", "C#").as_deref(), Some("x"));
         assert_eq!(section("## C#\nx\n", "C#").as_deref(), Some("x"));
+        let b = "## Open questions\t#\n- q?\n";
+        assert_eq!(section(b, "Open questions").as_deref(), Some("- q?"));
         // An indented bold label is not a label.
         assert_eq!(
             section("    **Open questions:** x\n", "Open questions"),
@@ -819,5 +832,6 @@ mod tests {
             "Add the thing"
         );
         assert_eq!(handoff_title("## Goal\n"), "Goal");
+        assert_eq!(handoff_title("#42 is fixed\nmore"), "#42 is fixed");
     }
 }

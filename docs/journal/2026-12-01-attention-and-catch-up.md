@@ -49,8 +49,9 @@ respecting per-token project visibility.
   could only resume by time, which has the same-millisecond problem.
 - `failed_attempt` is listed when no claim followed the `attempt_recorded`
   event of the task's newest failed attempt and no lease is live. The events
-  do not record which run an attempt belongs to: the client releases the task, then
-  uploads the attempt and retries failed uploads, and its release can fail.
+  do not record which run an attempt belongs to: the client releases the
+  task, then uploads the attempt and retries failed uploads, and its release
+  can fail.
   Rules that counted a redispatch from the release before the attempt were
   tried in review and ruled out: each hid a real failure in some sequence (a
   run whose own release failed, then a force-release; a late upload whose
