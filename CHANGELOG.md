@@ -5,6 +5,22 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ## Unreleased
 
+### Added
+
+- `autobahn-client notices` prints the jobs dispatched from this machine that
+  failed, timed out, were canceled, are still running past their deadline,
+  or whose supervisor is gone without a final state. Each one is printed once
+  per `--session`; `--all` prints them all. It needs no token and always
+  exits 0. `--hook claude` reads a Claude Code hook's input and prints the
+  hook's reply. (AB-78)
+- The autobahn-skills plugin (0.4.0) runs `notices` from Claude Code's
+  `SessionStart`, `UserPromptSubmit` and `Stop` hooks. A `Stop` with a new
+  notice is blocked once. The pi package adds an extension that runs it
+  before each run, at the end of each run, and every 60 s while the session
+  is idle. See docs/agents.md, "Notices of failed jobs". (AB-78)
+- A job's `state.json` records `deadline_ms`, when the supervisor will kill
+  the worker for running too long. (AB-78)
+
 ## 0.1.7 - 2026-12-02
 
 ### Upgrading from 0.1.6

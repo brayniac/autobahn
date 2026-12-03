@@ -64,7 +64,16 @@ supply.
    and `wait_job` waits on it. If its supervisor died, a recovery process
    kills what is left of it and may release the task (`docs/design.md`,
    "Job supervisors", subsection 2).
-5. A job that succeeded leaves the task in `review` with the worker's
+5. Keep every dispatched job watched until it ends: a `wait_job` call in
+   the foreground, or a background agent or task that waits on it and
+   reports back. Do not end a turn with a dispatched job that nothing is
+   watching. A job that fails or times out tells nobody by itself.
+   The plugin's hooks back this up (docs/agents.md, "Notices of failed
+   jobs"): `autobahn-client notices` reports a job that failed, timed
+   out, was canceled, is overdue or lost its supervisor, at session start,
+   on each prompt, and at the end of a turn, once per session. When a
+   notice arrives, handle that job as in step 6.
+6. A job that succeeded leaves the task in `review` with the worker's
    handoff and pushed commit. For any other job, read the task's state
    with `get_task` and its handoffs with `list_handoffs` rather than
    assuming them; they depend on where the job stopped, the state it was

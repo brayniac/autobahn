@@ -85,6 +85,7 @@ Newest first. Entries dated 2026-11-30 are retrospective, reconstructed on
 
 | Opened | Effort | Status | Result |
 | --- | --- | --- | --- |
+| 2026-12-02 | [Tell the lead when a dispatched job fails or times out](2026-12-02-failure-notices.md) | shipped | `autobahn-client notices` from job records; Claude Code hooks (prompt, session start, `Stop` blocks once) and a pi extension with a 60 s idle timer; channels deferred; idle Claude Code lead waits for its next prompt |
 | 2026-12-02 | [One task end to end through Codex](2026-12-02-codex-round-trip.md) | shipped | `codex exec` handoff picked up by Claude Code; needed three overrides, six follow-up tasks (AB-69 to AB-74) |
 | 2026-12-02 | [Claiming a task in review moves it to in_progress](2026-12-02-claim-from-review.md) | shipped | Claim moves review to in_progress; lease expiry returns it to review via `tasks.in_progress_from` |
 | 2026-12-02 | [Per-project training setting](2026-12-02-project-training.md) | shipped | `projects.training` overrides the customer's opt-in either way; `project-training PROJECT in\|out\|inherit` |

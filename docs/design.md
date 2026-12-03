@@ -1200,6 +1200,7 @@ is retried once when it gets no response and the lease check then passes
   "finish_input": null,
   "side_branch": null,
   "updated_at_ms": 1764590001200,
+  "deadline_ms": 1764593601100,
   "job": { "id": "...", "task": "WEB-12", "state": "running", "...": "the Job fields" }
 }
 ```
@@ -1542,8 +1543,9 @@ exist:
    end and the buffer are owned outside the worker stage's future
    (subsection 3, stop path step 2), and each read writes straight into
    the buffer. Zero bytes means the worker
-   program is running: write `worker.exec_ok = true`, and continue as
-   `supervise` does. Four bytes are an `exec` error: reap the child, run
+   program is running: write `worker.exec_ok = true` and `deadline_ms`
+   (the worker's spawn time plus its timeout, in ms since the epoch; read
+   by `autobahn-client notices`, AB-78), and continue as `supervise` does. Four bytes are an `exec` error: reap the child, run
    the failed-start cleanup, release the task into `prior_state` under the
    lease check (a failed start today releases without one,
    `dispatch.rs:378-390`), and write `done` with
