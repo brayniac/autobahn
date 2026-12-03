@@ -291,10 +291,10 @@ the headless-worker guard in docs/design.md).
 
 ## Notices of failed jobs
 
-A dispatched job that fails, times out or loses its supervisor tells
-nobody by itself. A lead finds out from `wait_job`, or from
-`autobahn-client notices`, which the Claude Code plugin and the pi package
-run for it.
+Nothing reports a failed or timed-out job, or one whose supervisor died,
+to the lead unless the lead is in `wait_job` or runs
+`autobahn-client notices`. The Claude Code plugin and the pi package run
+`notices` for it.
 
 `autobahn-client notices` reads the job records under
 `~/.local/state/autobahn/supervisors/` (or `--state-dir`,
@@ -322,8 +322,14 @@ current notice and leaves that file alone. The command reports every job
 in the state directory, not only those this session dispatched, because a
 job record does not say which session dispatched it.
 
-`--hook claude` reads a Claude Code hook's JSON from stdin, takes the
-session id from it, and prints the hook's JSON reply.
+`--session` can also be set with `AUTOBAHN_SESSION`. `--hook claude` reads
+a Claude Code hook's JSON from stdin and prints the hook's JSON reply. It
+keys the seen-marker on the hook input's `session_id`, ahead of
+`--session` and `AUTOBAHN_SESSION`.
+
+At most 15 notices are printed per call; the rest are printed by the next
+call. Claude Code replaces hook output over 10,000 characters with a file
+path and a preview.
 
 ### Claude Code
 
@@ -342,13 +348,17 @@ A notice shown at one event is not shown again in that session, so a
 arrives while a stop hook is already active (`stop_hook_active`) is let
 through, and anything new waits for the next prompt.
 
-The hooks need an `autobahn-client` newer than 0.1.7 (one with the
-`notices` subcommand) on `PATH`; without it they
-do nothing. After updating the plugin
+The hooks need an `autobahn-client` released after 0.1.8 (the first with
+the `notices` subcommand) on `PATH`. With an older one, or none, they exit
+0 and print nothing. They read `~/.local/state/autobahn` unless
+`AUTOBAHN_STATE_DIR` is set in the environment Claude Code runs in; a
+state directory set only in the `autobahn-client` MCP registration is not
+seen by the hooks. After updating the plugin
 (`claude plugin update autobahn-skills@autobahn`), start a new session.
 
 An idle Claude Code session, with no prompt and no turn running, gets no
-notice until its next prompt or turn end. A hook cannot start a turn.
+notice until its next prompt or turn end. These hooks do not start a
+turn.
 
 ### pi
 

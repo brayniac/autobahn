@@ -60,7 +60,7 @@ channels.
 ## Verification
 
 Unit tests in `notices.rs` (`cargo test -p autobahn-client --lib notices`, 8
-passed): a failed job, a timed-out job, a canceled job reported while a
+passed in the worker's run, 11 after the review): a failed job, a timed-out job, a canceled job reported while a
 succeeded one is not, a dead supervisor reported while a live one with its
 lock held is not, an overdue job reported while one inside the grace is not,
 nothing new printing nothing, the seen-marker reporting a job once per
@@ -195,17 +195,62 @@ ends.
   needs the lead's token in the hook's environment, and the hook does not
   have it. Not built; see Left to do.
 
+- Not tried: Claude Code's `asyncRewake` command-hook field, which the
+  hooks reference (code.claude.com/docs/en/hooks) describes as running the
+  hook in the background and waking Claude on exit code 2. It may close the
+  idle gap below. Untested here; I do not know whether the wake starts a
+  full model turn. Reopen if the idle gap matters in practice.
+
 ## Known gap: an idle Claude Code lead
 
 A Claude Code session with no prompt and no turn running gets nothing until
-its next prompt or the end of its next turn, because a hook cannot start a
-turn. The worst case is unbounded: it is the time until the next prompt. In
+its next prompt or the end of its next turn, because these hooks do not
+start a turn. The worst case is unbounded: it is the time until the next prompt. In
 the test above, the job ended 8 s before the next prompt, and that prompt
 reported it. If the lead is mid-turn, the delay is at most the rest of the
 turn. In the `Stop` test, the job ended about 44 s before the turn's end
 (state written at 1796259013, transcript written at 1796259057). pi has no
 such gap: an idle pi session hears within about 60 s (47 s and 63 s
 measured).
+
+## Second review, 2026-12-03
+
+A fresh reviewer read 48e1021. Findings and what was done:
+
+- Fixed: `notice_for` read `state.json` before taking the lock, so a job
+  that wrote `done` and exited in between was reported `supervisor_gone`.
+  It now re-reads under the lock, as `try_slots` in `supervisor.rs` does.
+  No test reaches that window.
+- Fixed: following a `supervisor_gone` notice with `job_status` starts the
+  recovery, which ends the job `supervisor_lost`, and that was a second
+  notice for the same failure. A session that saw `supervisor_gone` no
+  longer gets `supervisor_lost` for that job
+  (`a_recovered_supervisor_gone_job_is_not_reported_again_as_supervisor_lost`).
+- Fixed: at most 15 notices per call (`MAX_PER_CALL`); Claude Code replaces
+  hook output over 10,000 characters with a path and a preview
+  (`at_most_max_per_call_notices_are_printed_and_the_rest_wait`).
+- Fixed: `AUTOBAHN_SESSION` took precedence over the hook input's
+  `session_id`, so an exported value merged every Claude session's marker.
+  The hook's id now comes first
+  (`a_hook_keys_the_marker_on_its_own_session_id_over_autobahn_session`).
+- Fixed: the `.seen` file of a session in use is refreshed like its lock
+  file, so the 14-day prune removes neither.
+- Fixed: tests for the `stop_hook_active` guard
+  (`a_stop_already_continued_by_a_stop_hook_ends_and_consumes_nothing`) and
+  for the value of `deadline_ms` (`a_job_past_its_timeout_is_killed_without_waiting`
+  now bounds it). Each fails under its mutation: guard disabled, and
+  `deadline_ms = Some(0)`.
+- Fixed: the pi timer checked `ctx.isIdle()` before `await take()`. A run
+  that started during that call got a follow-up an abort could drop. Text
+  taken after a run started is now held and delivered by the next
+  `before_agent_start` or `agent_before_settle`. Not tested by a run.
+- Fixed in docs: the client version the hooks need (0.1.8 shipped without
+  `notices`), "a hook cannot start a turn" (see `asyncRewake` above),
+  `notices` as a lock reader that does not recover (docs/design.md, "A dead
+  supervisor"), `AUTOBAHN_SESSION` and `AUTOBAHN_STATE_DIR` for the hooks.
+- Deferred to AB-99: a lead that got a failure from `wait_job` is told
+  again by the `Stop` hook, which costs one forced continuation. Nothing
+  records that `wait_job` returned the job.
 
 ## Left to do
 

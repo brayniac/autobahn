@@ -33,6 +33,17 @@ fn timed_out_job(state_dir: &Path, id: &str, task: &str) {
 /// Run `notices` with `args`, `stdin` on its stdin, and `AUTOBAHN_WORKER`
 /// set to `worker` (unset for `None`). Returns the exit code and stdout.
 fn run(state_dir: &Path, args: &[&str], stdin: &str, worker: Option<&str>) -> (i32, String) {
+    run_with(state_dir, args, stdin, worker, None)
+}
+
+/// [`run`], with `AUTOBAHN_SESSION` set to `session` (unset for `None`).
+fn run_with(
+    state_dir: &Path,
+    args: &[&str],
+    stdin: &str,
+    worker: Option<&str>,
+    session: Option<&str>,
+) -> (i32, String) {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_autobahn-client"));
     cmd.arg("notices")
         .args(args)
@@ -45,6 +56,9 @@ fn run(state_dir: &Path, args: &[&str], stdin: &str, worker: Option<&str>) -> (i
         .stderr(Stdio::piped());
     if let Some(w) = worker {
         cmd.env("AUTOBAHN_WORKER", w);
+    }
+    if let Some(v) = session {
+        cmd.env("AUTOBAHN_SESSION", v);
     }
     let mut child = cmd.spawn().unwrap();
     child
@@ -102,6 +116,41 @@ fn a_dispatched_worker_gets_no_notices_and_consumes_none() {
     let (code, out) = run(dir, &["--session", "s2"], "", None);
     assert_eq!(code, 0);
     assert!(out.contains("AB-1 job j1"), "{out}");
+}
+
+#[test]
+fn a_stop_already_continued_by_a_stop_hook_ends_and_consumes_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    timed_out_job(dir, "j1", "AB-2");
+    let active = r#"{"session_id":"s1","hook_event_name":"Stop","stop_hook_active":true}"#;
+    let (code, out) = run(dir, &["--hook", "claude"], active, None);
+    assert_eq!((code, out.as_str()), (0, ""), "blocked a continued stop");
+    // The notice waits for the next event in that session.
+    let prompt = r#"{"session_id":"s1","hook_event_name":"UserPromptSubmit","prompt":"hi"}"#;
+    let (code, out) = run(dir, &["--hook", "claude"], prompt, None);
+    assert_eq!(code, 0);
+    let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    let ctx = v["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(ctx.contains("AB-2 job j1"), "{out}");
+}
+
+#[test]
+fn a_hook_keys_the_marker_on_its_own_session_id_over_autobahn_session() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    timed_out_job(dir, "j1", "AB-3");
+    for sid in ["s1", "s2"] {
+        let input = format!(r#"{{"session_id":"{sid}","hook_event_name":"UserPromptSubmit"}}"#);
+        let (code, out) = run_with(dir, &["--hook", "claude"], &input, None, Some("shared"));
+        assert_eq!(code, 0);
+        assert!(
+            out.contains("AB-3 job j1"),
+            "{sid} missed the notice: {out:?}"
+        );
+    }
 }
 
 #[path = "../../../test-support/hygiene.rs"]

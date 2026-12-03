@@ -22,15 +22,22 @@ export default function (pi: ExtensionAPI) {
   let sessionId = "default";
   let timer: ReturnType<typeof setInterval> | undefined;
   let polling = false;
+  // Notices the timer took (and so marked seen) after a run had started;
+  // the next before_agent_start or agent_before_settle delivers them.
+  let held = "";
 
   async function take(): Promise<string> {
     if (process.env.AUTOBAHN_WORKER) return "";
+    let text = "";
     try {
       const r = await pi.exec(client, ["notices", "--session", sessionId], { timeout: 10_000 });
-      return r.code === 0 ? r.stdout.trim() : "";
+      text = r.code === 0 ? r.stdout.trim() : "";
     } catch {
-      return "";
+      text = "";
     }
+    const out = [held, text].filter((t) => t).join("\n");
+    held = "";
+    return out;
   }
 
   function stop() {
@@ -49,7 +56,11 @@ export default function (pi: ExtensionAPI) {
       polling = true;
       try {
         const text = await take();
-        if (text) {
+        if (text && !ctx.isIdle()) {
+          // A run started while `notices` ran; a follow-up queued now would
+          // be dropped by an abort.
+          held = text;
+        } else if (text) {
           pi.sendMessage(
             { customType: CUSTOM_TYPE, content: text, display: true },
             { deliverAs: "followUp", triggerTurn: true },

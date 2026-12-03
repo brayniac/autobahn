@@ -33,6 +33,11 @@ pub const WINDOW: Duration = Duration::from_secs(24 * 3600);
 pub const OVERDUE_GRACE: Duration = Duration::from_secs(120);
 /// Seen-marker files not written for this long are removed.
 const MARKER_TTL: Duration = Duration::from_secs(14 * 24 * 3600);
+/// At most this many notices are printed per call; the rest stay unseen and
+/// are printed by the next call. Claude Code replaces hook output over
+/// 10,000 characters with a file path and a preview, and a notice line can
+/// be about 450 characters.
+pub const MAX_PER_CALL: usize = 15;
 /// The session id used when the caller passes none.
 pub const DEFAULT_SESSION: &str = "default";
 
@@ -114,6 +119,13 @@ fn notice_for(id: &str, ctl: &Path, st: &State, now_ms: u64) -> Option<Notice> {
     // for as long as it owns the job. A lock anyone can take means the
     // owner is gone. The lock is released when `_free` drops.
     if let Ok(Some(_free)) = procs::try_lock_existing(&ctl.join(LOCK_FILE)) {
+        // Read the state again under the lock: the owner may have written
+        // `done` and exited after the read above.
+        if let Ok(now) = jobfiles::read_state(ctl)
+            && now.phase == Phase::Done
+        {
+            return notice_for(id, ctl, &now, now_ms);
+        }
         return Some(make(
             "supervisor_gone",
             Some(format!(
@@ -284,9 +296,21 @@ pub fn take(layout: &Layout, session: &str, all: bool, now_ms: u64) -> Vec<Notic
     let fresh: Vec<Notice> = current
         .iter()
         .filter(|n| !seen.contains(&n.key))
+        // `job_status` on a `supervisor_gone` job starts its recovery,
+        // which ends it `supervisor_lost`; that is the same failure.
+        .filter(|n| {
+            !(n.state == End::SupervisorLost.as_str()
+                && seen.contains(&format!("{}:supervisor_gone", n.job)))
+        })
+        .take(MAX_PER_CALL)
         .cloned()
         .collect();
-    if !fresh.is_empty() {
+    if fresh.is_empty() {
+        // Keep the marker of a session in use from being pruned.
+        if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&marker.path) {
+            let _ = f.set_modified(std::time::SystemTime::now());
+        }
+    } else {
         // Keep only keys whose job record still exists, so the file stays
         // bounded by the records on disk.
         let live: BTreeSet<String> = layout.job_ids().into_iter().collect();
@@ -368,10 +392,12 @@ pub fn main(args: &[String]) -> i32 {
             if v["stop_hook_active"].as_bool() == Some(true) {
                 return 0;
             }
-            let session = a
-                .session
-                .clone()
-                .or_else(|| v["session_id"].as_str().map(String::from))
+            // The hook's own session id comes first, so an exported
+            // AUTOBAHN_SESSION does not merge every session's marker.
+            let session = v["session_id"]
+                .as_str()
+                .map(String::from)
+                .or_else(|| a.session.clone())
                 .unwrap_or_else(|| DEFAULT_SESSION.to_string());
             if claude_hook_output(event, "x").is_none() {
                 return 0;
@@ -602,6 +628,34 @@ mod tests {
         fx.take("s1");
         let keys = Marker::new(fx.dir.path(), "s1").read();
         assert!(!keys.iter().any(|k| k.starts_with("j1:")), "{keys:?}");
+    }
+
+    #[test]
+    fn a_recovered_supervisor_gone_job_is_not_reported_again_as_supervisor_lost() {
+        let fx = Fixture::new();
+        fx.put("dead", "AB-14", |s| s.phase = Phase::Running);
+        let n = fx.take("s1");
+        assert_eq!(n.len(), 1, "{n:?}");
+        assert_eq!(n[0].state, "supervisor_gone");
+        // A recovery ends the job `supervisor_lost`.
+        fx.put("dead", "AB-14", done(End::SupervisorLost, "recovered", "a"));
+        assert!(fx.take("s1").is_empty(), "same failure reported twice");
+        // A session that never saw `supervisor_gone` gets `supervisor_lost`.
+        let n = fx.take("s2");
+        assert_eq!(n.len(), 1, "{n:?}");
+        assert_eq!(n[0].state, "supervisor_lost");
+    }
+
+    #[test]
+    fn at_most_max_per_call_notices_are_printed_and_the_rest_wait() {
+        let fx = Fixture::new();
+        let total = MAX_PER_CALL + 3;
+        for i in 0..total {
+            fx.put(&format!("j{i:02}"), "AB-15", done(End::Failed, "x", "a"));
+        }
+        assert_eq!(fx.take("s1").len(), MAX_PER_CALL);
+        assert_eq!(fx.take("s1").len(), 3);
+        assert!(fx.take("s1").is_empty());
     }
 
     #[test]

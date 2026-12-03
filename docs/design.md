@@ -1749,6 +1749,14 @@ Liveness is the `flock` on `supervisor.lock`, not the pid. A reader tries
 - it succeeds and `phase` is not `done`: the owner died. The reader (the
   finder) keeps the lock and starts recovery.
 
+`autobahn-client notices` (AB-78) is a reader that never recovers. It takes
+a free lock only to probe it, re-reads `state.json` under it, reports the
+job as `supervisor_gone` if it is still not `done`, and unlocks at once.
+While it holds the lock, another reader gets `EWOULDBLOCK` and treats the
+owner as alive. `observe` and the queue's `find_if_dead` try again on their
+next poll. `dispatch` step 3 refuses with "already has a job" where it
+would have started the recovery and refused with "is being recovered".
+
 Decided for stage 1: recovery kills a live worker, pushes nothing and
 does not run `finish`. The state it releases into, and whether it writes a
 handoff, depend on the phase it recovers from (below). Stage 2 (AB-52)

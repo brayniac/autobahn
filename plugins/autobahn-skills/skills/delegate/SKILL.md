@@ -67,7 +67,8 @@ supply.
 5. Keep every dispatched job watched until it ends: a `wait_job` call in
    the foreground, or a background agent or task that waits on it and
    reports back. Do not end a turn with a dispatched job that nothing is
-   watching. A job that fails or times out tells nobody by itself.
+   watching. Nothing reports a failed or timed-out job to you unless
+   you are in `wait_job` or one of the hooks below runs.
    The plugin's hooks back this up (docs/agents.md, "Notices of failed
    jobs"): `autobahn-client notices` reports a job that failed, timed
    out, was canceled, is overdue or lost its supervisor, at session start,
