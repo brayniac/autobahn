@@ -696,6 +696,8 @@ async fn a_codex_session_id_in_the_request_metadata_is_recorded() {
         (json!({"session_id": "given"}), json!({})),
         // An empty argument counts as none.
         (json!({"session_id": ""}), json!({})),
+        // An empty id in the metadata counts as none.
+        (json!({"session_id": "given"}), codex_meta("")),
         // No metadata and no argument: none.
         (json!({}), json!({})),
     ];
@@ -720,9 +722,10 @@ async fn a_codex_session_id_in_the_request_metadata_is_recorded() {
         json!(thread),
         json!("given"),
         Value::Null,
+        json!("given"),
         Value::Null,
     ];
-    let handoffs: Vec<Value> = [1, 3, 5, 7, 9]
+    let handoffs: Vec<Value> = [1, 3, 5, 7, 9, 11]
         .iter()
         .map(|&i| r[i]["structuredContent"]["handoff"]["agent"]["session_id"].clone())
         .collect();

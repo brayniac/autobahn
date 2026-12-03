@@ -73,13 +73,15 @@ canceled and `task/AB-88` deleted once AB-73's runs are done.
 
 Tests: `a_codex_session_id_in_the_request_metadata_is_recorded` in
 `crates/autobahn-client/tests/handoff.rs` runs the client binary over stdio
-with the captured `_meta` and checks the claim and the handoff for five
+with the captured `_meta` and checks the claim and the handoff for six
 cases: metadata only, metadata and an argument, an argument only, an empty
-argument only, and neither. Mutation checks, each of which failed it:
+argument only, an argument with an empty id in the metadata, and neither. Mutation checks, each of which failed it:
 preferring the argument over the metadata (`[thread, "guessed", "given",
 Null, Null]`), ignoring the argument (`[thread, thread, Null, Null, Null]`),
 keeping an empty argument (`[thread, thread, "given", "", Null]`), and
-ignoring both (all `Null`). The connect-agent change was run twice against a scratch
+ignoring both (all `Null`); with the sixth case added, keeping an empty
+metadata id failed it too. The Codex runs predate the metadata-first order,
+which only the test covers. The connect-agent change was run twice against a scratch
 `CODEX_HOME` with a stub `ssh`; `codex mcp get` showed both keys and the
 file had one copy of each.
 
@@ -115,10 +117,9 @@ file had one copy of each.
   server no `CODEX_*` variable (probe above). Reopen if a Codex version adds
   one.
 - Filling `model` from `x-codex-turn-metadata.model`: the model passed
-  `gpt-6` while the metadata said `gpt-6.1-sol`, but AB-71 asked only for
-  the session id, and replacing a value the caller gave is a separate
-  decision. Reopen as its own task if handoff model names matter for
-  comparisons.
+  `gpt-6` and `gpt-6.2` in different runs while the metadata said
+  `gpt-6.1-sol`, so the argument is unreliable here too, but AB-71 asked
+  only for the session id. Filed as its own task (AB-93).
 
 ## Left to do
 

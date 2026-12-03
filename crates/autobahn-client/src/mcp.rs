@@ -97,7 +97,8 @@ pub struct CheckpointParams {
     pub body: String,
     /// Your model identifier, e.g. "claude-opus-5-5".
     pub model: Option<String>,
-    /// Your session id, so a same-agent pickup can resume it.
+    /// Your session id, so a same-agent pickup can resume it. Ignored when
+    /// the call carries Codex's `x-codex-turn-metadata.session_id`.
     pub session_id: Option<String>,
     /// Commit message for uncommitted changes. Default "wip(TASK): checkpoint".
     pub commit_message: Option<String>,
@@ -121,7 +122,8 @@ pub struct PickupParams {
     pub task: String,
     /// Your model identifier.
     pub model: Option<String>,
-    /// Your session id.
+    /// Your session id. Ignored when the call carries Codex's
+    /// `x-codex-turn-metadata.session_id`.
     pub session_id: Option<String>,
     /// Lease length, 1-480 minutes. Default 30.
     pub lease_minutes: Option<i64>,
