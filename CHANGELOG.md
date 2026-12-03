@@ -23,9 +23,9 @@ and a `v<digit>` tag builds the server's Debian package.
   on it to avoid a second one.
 - A 0.1.10 client refuses a client.toml that uses `model_name`. A `spec.json`
   has no `model_name` key unless the worker sets it.
-- A worker whose `model` is empty or has a leading space, or whose
-  `model_name` or `model` contains a newline, is refused, because the default
-  trailer built from it is not a valid trailer. Before, such a worker
+- A worker is refused when its trailer would be built from an empty value, a
+  value with a leading space, or one containing a newline: `model_name`, else
+  `model`, used by the default trailer or by `{model}`. Before, such a worker
   dispatched. An empty or whitespace-only `model_name` is read as unset.
 
 ### Fixed

@@ -39,6 +39,11 @@ line. The owner decided on 2026-12-03 to make the default trailer
   `attribution = ""` as the fix; no code change.
 - The git hook mechanism in `src/shared_state.rs` is unchanged.
 
+## Ruled out
+
+- Removing the duplicate Claude Code trailer in code. Reopen if a Claude Code
+  worker without `attribution = ""` is configured.
+
 ## Verification
 
 `cargo test -p autobahn-client --lib config`: 16 passed. Removing the blank

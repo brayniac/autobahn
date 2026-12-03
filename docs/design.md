@@ -579,8 +579,9 @@ neither set is refused. In `command`, `{model}` is always `model`.
 `Co-Authored-By: <model_name, else model, else agent> <noreply@localhost>`.
 `attribution = ""` turns it off. A Claude Code worker adds its own
 `Co-Authored-By`; set `attribution = ""` on it to avoid a second one. A value
-that `git interpret-trailers --parse` does not read back as one trailer is rejected when the worker is checked, and
-`list_workers` shows the reason in `refused`.
+that `git interpret-trailers --parse` does not read back as one trailer is
+rejected when the worker is checked, and `list_workers` shows the reason in
+`refused`.
 
 `Isolation::create` writes a `prepare-commit-msg` hook into the job's hooks
 directory that runs

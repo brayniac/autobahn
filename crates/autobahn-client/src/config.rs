@@ -175,9 +175,9 @@ pub struct WorkerConfig {
     /// replaced with `model_name`, else `model`; a worker that uses `{model}`
     /// with neither set is refused. Unset, the line is
     /// `Co-Authored-By: <model_name, else model, else agent> <noreply@localhost>`.
-    /// A Claude Code worker adds its own `Co-Authored-By`; set
-    /// `attribution = ""` on it to avoid a second one.
-    /// `""` turns it off. Added by a git hook to commits
+    /// `""` turns it off. A Claude Code worker adds its own
+    /// `Co-Authored-By`; set `attribution = ""` on it to avoid a second one.
+    /// Added by a git hook to commits
     /// made with `git commit` (including `--no-verify` and `--amend`),
     /// merges, cherry-picks, reverts and `git rebase` (not `--apply`), and
     /// by the client to its own commit.
