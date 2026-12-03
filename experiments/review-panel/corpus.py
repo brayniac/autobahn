@@ -8,8 +8,8 @@
   corpus.py build SPEC.json   build one change (original or planted copy)
 
 An original is an attempt whose newest review is accept, from a customer with
-training_opt_in set (the effective setting until AB-49), whose diff applies at
-its base commit. A change directory holds:
+training_opt_in set, whose diff applies at its base commit. AB-49 added a
+per-project override; export.sql says why it still reads the customer value. A change directory holds:
 
   tree/        single-commit repository of the changed tree, no remote
   change.diff  the base-to-change diff given to the reviewer

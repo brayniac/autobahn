@@ -25,7 +25,13 @@ batch 2.
 From a read-only export of the server database
 (`experiments/review-panel/export.sql`), 2026-12-02. Both customers have
 `training_opt_in` set and there is no per-project setting yet (AB-49), so
-every project's effective setting is in.
+every project's effective setting is in. AB-49 (merged as ee5b0f3) made the
+effective setting `COALESCE(projects.training, customers.training_opt_in)`.
+The export still reads the customer value only, because the deployed server
+(0.1.7) predates AB-49's migration 0010 and has no `projects.training`
+column. No project had an override when the corpus was exported, so the
+corpus is the same under either rule. Switch `export.sql` to the COALESCE
+once the server runs 0.1.8 or later.
 
 - 79 accepted attempts with a review. 66 are eligible originals, one per task:
   the newest accepted attempt whose stored diff applies at its base commit

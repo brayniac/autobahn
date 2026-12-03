@@ -5,8 +5,11 @@
 -- The output holds code and handoffs from private repositories: keep it in
 -- the data directory, never in this repository.
 --
--- Effective training setting: there is no per-project setting yet (AB-49), so
--- it is the customer's training_opt_in, which is selected here.
+-- Training setting: this selects the customer's training_opt_in. AB-49 made
+-- the effective setting COALESCE(projects.training, customers.training_opt_in),
+-- but the server the corpus was exported from (0.1.7) predates its migration
+-- 0010, so projects.training does not exist there. Switch to the COALESCE once
+-- the server runs 0.1.8 or later.
 select p.key || '-' || t.number as ref,
        t.title,
        c.slug as customer,
