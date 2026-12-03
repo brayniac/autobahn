@@ -4,11 +4,11 @@ opened: 2026-12-03
 updated: 2026-12-03
 task: AB-65
 branch: task/ab-65
-prs: []
+prs: [34]
 ---
 # Stop a dispatched worker when it is idle, not at a fixed time
 
-Status: shipped on branch `task/ab-65`; the PR is not open yet.
+Status: shipped in PR #34.
 
 ## Goal
 
