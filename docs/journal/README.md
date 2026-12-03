@@ -85,6 +85,7 @@ Newest first. Entries dated 2026-11-30 are retrospective, reconstructed on
 
 | Opened | Effort | Status | Result |
 | --- | --- | --- | --- |
+| 2026-12-02 | [Codex profiles: approval mode, AUTOBAHN_WORKER, and the session id](2026-12-02-codex-connect-defaults.md) | shipped | connect-agent writes the approval mode and `env_vars`; the client records Codex's session id from tool-call metadata; `network_access` shown to be needed |
 | 2026-12-02 | [One task end to end through Codex](2026-12-02-codex-round-trip.md) | shipped | `codex exec` handoff picked up by Claude Code; needed three overrides, six follow-up tasks (AB-69 to AB-74) |
 | 2026-12-02 | [Claiming a task in review moves it to in_progress](2026-12-02-claim-from-review.md) | shipped | Claim moves review to in_progress; lease expiry returns it to review via `tasks.in_progress_from` |
 | 2026-12-02 | [Per-project training setting](2026-12-02-project-training.md) | shipped | `projects.training` overrides the customer's opt-in either way; `project-training PROJECT in\|out\|inherit` |

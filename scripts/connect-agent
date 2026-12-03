@@ -207,6 +207,24 @@ claude)
     ;;
 codex)
     echo "==> registering MCP servers (CODEX_HOME=$home)"
+    # Insert the lines $2 (awk -v turns \n into a newline) after the
+    # [mcp_servers.$1] header, rewriting config.toml in place so its mode is
+    # kept. Fails if the header is not there.
+    add_keys() {
+        local tmp
+        tmp=$(mktemp "$home/config.toml.XXXXXX")
+        if awk -v h="[mcp_servers.$1]" -v add="$2" '
+                { print } $0 == h && !done { print add; done = 1 }
+                END { exit !done }
+            ' "$home/config.toml" > "$tmp"; then
+            cat "$tmp" > "$home/config.toml"
+            rm -f "$tmp"
+        else
+            rm -f "$tmp"
+            echo "error: no [mcp_servers.$1] table in $home/config.toml after codex mcp add" >&2
+            return 1
+        fi
+    }
     codex mcp remove autobahn >/dev/null 2>&1 || true
     codex mcp remove autobahn-client >/dev/null 2>&1 || true
     # A failed remove (config.toml that does not parse, say) leaves the old
@@ -217,6 +235,14 @@ codex)
     fi
     codex mcp add autobahn --url "$url/mcp" >/dev/null
     codex mcp add autobahn-client -- "$client" --agent "$actor" >/dev/null
+    # Keys codex mcp add has no option for. A key cannot be added to a table
+    # from later in the file, so they go directly under each table's header.
+    # default_tools_approval_mode = "approve": with approval_policy "never"
+    # (codex exec), every MCP call is otherwise refused as needing approval.
+    # env_vars: Codex passes a stdio server only the variables listed there,
+    # and the client's headless-worker guard needs AUTOBAHN_WORKER.
+    add_keys autobahn 'default_tools_approval_mode = "approve"'
+    add_keys autobahn-client 'default_tools_approval_mode = "approve"\nenv_vars = ["AUTOBAHN_WORKER"]'
     # codex mcp add has no option for a static header, and --env would put the
     # token in argv. Both go into config.toml as subtables, which TOML allows
     # after their parent table. printf is a builtin, so no process sees them.
