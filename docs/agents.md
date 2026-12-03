@@ -330,6 +330,14 @@ value as the handoff's and the claim's session id, in place of any
 guessed. The model's shell has the value as `CODEX_THREAD_ID`; on 0.173.0 a
 stdio MCP server's environment has no `CODEX_*` variable.
 
+Codex also sends its model with every MCP tool call, in the same metadata
+(`_meta["x-codex-turn-metadata"].model`; codex-cli 0.173.0 captured
+`gpt-6.1-sol`). Codex models pass model ids they guess — `gpt-6` in AB-10 and
+AB-90 runs, `gpt-6.2` in AB-89's handoff — which disagree with the metadata.
+`autobahn-client` records the metadata's model as the handoff's and the
+claim's model, in place of any `model` argument; the argument is used only
+when the metadata has none (AB-93).
+
 With the script's `env_vars`, a `codex exec` started with `AUTOBAHN_WORKER`
 set gets an `autobahn-client` that refuses `pickup` and `checkpoint` (AB-70;
 see the headless-worker guard in docs/design.md).
