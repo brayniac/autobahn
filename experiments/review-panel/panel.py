@@ -137,10 +137,11 @@ def validate_exchange(x, own_r1, other_r1):
         errs += _finding_errors(f, f"new_findings[{i}]")
         # panel_result keys findings by id within a member, so a new id must
         # not repeat a round 1 id, an other-view id (O1, ...) or another new id.
-        fid = f.get("id")
-        if fid in own_ids or fid in seen_new or str(fid).startswith("O"):
-            errs.append(f"new_findings[{i}]: id {fid!r} repeats an existing id")
-        seen_new.add(fid)
+        fid = f.get("id") if isinstance(f, dict) else None
+        if isinstance(fid, str):
+            if fid in own_ids or fid in seen_new or fid.startswith("O"):
+                errs.append(f"new_findings[{i}]: id {fid!r} repeats an existing id")
+            seen_new.add(fid)
     if not errs:
         b = exchange_blocking(x, other_r1)
         if x["verdict"] == "reject" and not b:

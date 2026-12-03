@@ -21,6 +21,7 @@ Isolation, per docs/review-panel.md "Success criterion" (AB-53):
   AB-53); that directory's settings, MCP servers and memory are not loaded.
 """
 
+import getpass
 import json
 import os
 import shutil
@@ -152,8 +153,8 @@ def run(job, cwd, prompt, model, timeout_s=2400, resume=None, add_dirs=()):
     settings.write_text(json.dumps(sandbox_settings(job), indent=2))
     env = {
         "HOME": str(home),
-        "USER": os.environ["USER"],
-        "LOGNAME": os.environ["USER"],
+        "USER": getpass.getuser(),
+        "LOGNAME": getpass.getuser(),
         "PATH": f"{binp}:/usr/bin:/bin:/usr/sbin:/sbin",
         "LANG": "en_US.UTF-8",
         "TMPDIR": str(job / "tmp"),

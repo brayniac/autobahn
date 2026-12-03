@@ -107,8 +107,9 @@ class PlantedCheck(unittest.TestCase):
         # hunk lines starting "--- "; they are deletions, not file headers.
         change = ("diff --git a/q.sql b/q.sql\n--- a/q.sql\n+++ b/q.sql\n"
                   "@@ -1,3 +1,2 @@\n a\n--- note\n b\n"
-                  "@@ -9,3 +8,2 @@\n c\n----\n d\n")
-        self.assertEqual(corpus.diff_lines(change), {"q.sql": (set(), {2, 9})})
+                  "@@ -9,3 +8,2 @@\n c\n----\n d\n"
+                  "@@ -20,2 +19,3 @@\n e\n+++ counter\n f\n")
+        self.assertEqual(corpus.diff_lines(change), {"q.sql": ({20}, {2, 9, 20})})
 
     def test_a_deletion_in_the_diff_counts(self):
         # The change deletes base line 2 ("b"); the defect is that deletion,

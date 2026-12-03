@@ -280,14 +280,14 @@ verdict, which the pre-registered bars give.
 The panel's rule, as implemented: a change-run is agreed without an exchange
 only if the verdicts match and every blocking finding is in an exact-range
 code match rated blocking by both (`panel.py` `agreed_after_round1`, lines
-232-252). After the exchange (`panel_result`, lines 255-346) a finding is
+240-260). After the exchange (`panel_result`, lines 263-354) a finding is
 confirmed by an exact-range match of kept defect findings or by the other
-member's `agree` stance whose evidence passes the mechanical test (line 329).
-Any one of these disputes the whole change-run: different verdicts (298), a
-split severity (317, 335), a finding kept against a `disagree` stance (331), a
-blocking finding not confirmed (333), or two rejects with no confirmed blocking
-finding (341). A disputed panel catches nothing and counts as a false reject
-on an original (`score.py` lines 87-89). The rule requires both members to
+member's `agree` stance whose evidence passes the mechanical test (line 337).
+Any one of these disputes the whole change-run: different verdicts (306), a
+split severity (325, 343), a finding kept against a `disagree` stance (339), a
+blocking finding not confirmed (341), or two rejects with no confirmed blocking
+finding (349). A disputed panel catches nothing and counts as a false reject
+on an original (`score.py` lines 89-91). The rule requires both members to
 confirm every blocking finding, through the evidence gate; there is no
 majority vote and no judge.
 
