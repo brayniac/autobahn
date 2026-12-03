@@ -36,8 +36,14 @@ and a `v<digit>` tag builds the server's Debian package.
   id and recorded its attempts with it, until its session reconnected. If the
   file does not parse, the last good config stays in use and the call returns a
   warning. When the file differs from what the session's instructions were
-  built from, both calls warn that the worker list in the instructions is
-  stale. The server URL still needs a restart to change.
+  built from, both calls warn that the worker list and the dispatch policy in
+  the instructions may be stale; a failed `dispatch` carries the warnings in its
+  error message, after the cause. Recovery and pending-upload resumption also
+  re-read client.toml and take a worker's token from it, falling back to the
+  one read at start. A `token_env` value is read from the client's environment
+  at start. Removing a worker from client.toml does not stop them using its
+  start-up token; revoke the token on the server.
+  The server URL still needs a restart to change.
 
 ## 0.1.10 - 2026-12-03
 
