@@ -140,10 +140,11 @@ What autobahn assumes of the endpoint a worker is pointed at:
    the session JSONL at `message_end` (`dist/core/agent-session.js`), and
    writes to stdout and stderr only when the run ends
    (`dist/modes/print-mode.js`; the README's pi worker command passes
-   `--no-extensions`). So a model's `long_hold_s` plus its longest response time stays under the
-   `idle_timeout_minutes` of every worker that uses it (A5). pi's timeouts
-   need no change for the hold: with pi 1.5.0's defaults a request held
-   930 s this way completes on its first attempt (A5, "Measured").
+   `--no-extensions`). So a model's `long_hold_s` plus its longest
+   response time stays under the `idle_timeout_minutes` of every worker
+   that uses it (A5). pi's timeouts need no change for the hold: with pi
+   1.5.0's defaults a request held 930 s this way completes on its first
+   attempt (A5, "Measured").
 5. A streaming response that has started sends an SSE comment line at least
    every 30 s while no data is flowing, for example during a long prefill.
 6. A request whose prompt the serving engine cannot hold gets a 400
