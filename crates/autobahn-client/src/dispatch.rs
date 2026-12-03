@@ -169,11 +169,11 @@ pub struct Job {
     /// The commit the worktree started from: diff from here to review.
     pub base_commit: String,
     /// The attempt recorded on the server, for `review_attempt`. The job
-    /// stays running until the upload succeeds or its tries end (at most
+    /// stays running until the upload succeeds or its tries end: at most
     /// 42 s of waits plus four requests of up to 120 s each while the
-    /// server answers, and 15 minutes of retries while it does not), so a
-    /// job that is no longer running has its attempt id, or a warning
-    /// saying why not.
+    /// server answers, and up to 15 minutes of retries for each of the four
+    /// while it does not. So a job that is no longer running has its
+    /// attempt id, or a warning saying why not.
     pub attempt: Option<String>,
     /// Where the job is: `dispatching`, `queued`, `starting`, `running`,
     /// `finishing`, `stopping`, `uploading`, `recovering` or `done`.
@@ -1421,9 +1421,9 @@ fn clean_stale_tmp(dir: &Path) {
 /// client that exits during the upload leaves it for the next start. A
 /// request that gets no response is retried by `tracker` under its policy;
 /// after a refusal a retry may change (401, 408, 429, 500) it is sent again
-/// after each of `delays`. The file is removed once the server has it. Every request carries the attempt's idempotency key,
-/// so a retry after a timeout that did reach the server returns the attempt
-/// already stored. A refusal a retry cannot change moves the file to
+/// after each of `delays`. The file is removed once the server has it.
+/// Every request carries the attempt's idempotency key, so a retry after a
+/// timeout that did reach the server returns the attempt already stored. A refusal a retry cannot change moves the file to
 /// `REJECTED_ATTEMPT_FILE`.
 async fn upload_attempt(
     tracker: &Tracker,

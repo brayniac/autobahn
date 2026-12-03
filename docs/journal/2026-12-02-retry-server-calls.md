@@ -60,7 +60,7 @@ lease renewal was awaited inside the loop that watches the worker
   repeated release is refused once the first was applied, and the
   supervisor's fallback path already handles a release with no answer
   (`FinishFail::Release`, test hook `release_response_lost`). A repeated
-  claim by the same actor records a second `task_claimed`, which fails the
+  claim by the same actor records `lease_renewed`, which fails the
   job's lease check (condition 2 in `lease_check_on`). The old code did
   repeat any call once after a transport error on an open connection.
 - Treat a release that ran out of budget as never applied, so the worker's

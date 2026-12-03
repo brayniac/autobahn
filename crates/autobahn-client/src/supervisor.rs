@@ -77,8 +77,8 @@ pub struct Hooks {
     /// Overrides the first wait of [`RetryPolicy::SUPERVISOR`].
     #[serde(default)]
     pub retry_first_delay_ms: Option<u64>,
-    /// Overrides the budget of [`RetryPolicy::SUPERVISOR`]. Renewal's
-    /// budget is still bounded by the lease.
+    /// Overrides the budget of [`RetryPolicy::SUPERVISOR`]. Renewals do
+    /// not use it: their budget is the lease time left less `LEASE_MARGIN`.
     #[serde(default)]
     pub retry_budget_ms: Option<u64>,
     /// Overrides the 10-minute renew interval.
@@ -464,7 +464,21 @@ pub async fn lease_check(
     job_id: &str,
     worker_actor: &str,
 ) -> LeaseCheck {
-    let v: Value = match tracker.call("get_task", json!({ "task": task })).await {
+    lease_check_within(tracker, task, job_id, worker_actor, tracker.policy().budget).await
+}
+
+/// `lease_check` with a retry budget other than the tracker's.
+async fn lease_check_within(
+    tracker: &Tracker,
+    task: &str,
+    job_id: &str,
+    worker_actor: &str,
+    budget: Duration,
+) -> LeaseCheck {
+    let v: Value = match tracker
+        .call_within("get_task", json!({ "task": task }), budget)
+        .await
+    {
         Ok(v) => v,
         Err(e) if is_refusal(&e) => return LeaseCheck::Fail(format!("{e:#}")),
         Err(e) => return LeaseCheck::NoResponse(format!("{e:#}")),
@@ -782,7 +796,8 @@ struct Sup {
     agent: AgentInfo,
     program: PathBuf,
     /// When the job's lease is thought to expire: `LEASE_MINUTES` after the
-    /// supervisor started (which follows the claim), then the expiry the
+    /// supervisor started, which is later than the real expiry by the time
+    /// between the claim and the supervisor's start, then the expiry the
     /// server returns for each renewal.
     lease_until: Arc<Mutex<tokio::time::Instant>>,
 }
@@ -1055,6 +1070,11 @@ fn load(layout: Layout, id: &str, payload: &Payload) -> Result<Sup> {
 /// retried. It covers a clock difference between this machine and the
 /// server's, and the last try's own duration.
 const LEASE_MARGIN: Duration = Duration::from_secs(2 * 60);
+
+/// Retry budget of the lease check and `log_progress` a queued job makes
+/// when it takes a worker slot. One try may still take 30 s (`try_timeout`
+/// in `tracker.rs`).
+const QUEUE_CALL_BUDGET: Duration = Duration::from_secs(10);
 
 /// Renews the job's lease with `log_progress` in a task of its own, so a
 /// renewal retried while the server is down does not hold up the loop that
@@ -1576,12 +1596,25 @@ async fn try_slots(sup: &mut Sup, max: u32) -> Result<SlotTry> {
             return Ok(SlotTry::Ended);
         };
         let st = sup.st();
-        let lost = match lease_check(&tracker, &st.job.task, &sup.id, &st.worker_actor).await {
+        // Short budgets: the queue loop checks the cancel file only between
+        // these calls. A job that gets no answer stays queued and tries
+        // again on the next poll.
+        let budget = QUEUE_CALL_BUDGET.min(tracker.policy().budget);
+        let lost = match lease_check_within(
+            &tracker,
+            &st.job.task,
+            &sup.id,
+            &st.worker_actor,
+            budget,
+        )
+        .await
+        {
             LeaseCheck::Pass => {
                 match tracker
-                    .call::<Value>(
+                    .call_within::<Value>(
                         "log_progress",
                         json!({ "task": st.job.task, "note": format!("leaving the queue for worker {worker}") }),
+                        budget,
                     )
                     .await
                 {

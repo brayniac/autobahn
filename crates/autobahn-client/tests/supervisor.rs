@@ -2458,6 +2458,26 @@ async fn a_renewal_failing_for_several_intervals_keeps_the_worker_and_the_job_re
     assert_eq!(state(&s, &job.id)["phase"], "running");
     assert!(alive(owner_pid(&s, &job.id)));
     assert!(alive(read_pid(&jd.join("child.pid"))));
+    // Once the server is back, renewals reach it again.
+    let renewals = |t: &Value| {
+        t["history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == "progress" && e["data"]["note"] == "worker running")
+            .count()
+    };
+    let before = renewals(&task(&s, "WEB-1").await);
+    proxy.restart().await;
+    let t0 = std::time::Instant::now();
+    while renewals(&task(&s, "WEB-1").await) <= before {
+        assert!(
+            t0.elapsed() < Duration::from_secs(10),
+            "no renewal reached the server after it came back"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    proxy.stop().await;
     // The worker finishes while the server is still down; the release is
     // retried until it is back.
     // A renewal being retried does not hold up the loop that waits for the
@@ -2483,6 +2503,47 @@ async fn a_renewal_failing_for_several_intervals_keeps_the_worker_and_the_job_re
     assert!(h["body"].as_str().unwrap().contains("## Done\nwork"), "{h}");
     assert_eq!(h["code"]["commit"], remote_tip(&s, "task/web-1"));
     assert_eq!(attempts(&s, "WEB-1").await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_queued_job_sees_a_cancel_while_the_server_is_down() {
+    let mut s = setup().await;
+    let proxy = behind_proxy(&mut s).await;
+    let mut w = gated(&s);
+    w.max_jobs = Some(1);
+    let mut d = D::new(w);
+    d.hooks.retry_first_delay_ms = Some(50);
+    let d = d.build(&s);
+    let a = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    wait_file(&job_dir(&s, &a.id).join("started"), 30).await;
+    let b = d.dispatch("WEB-2", "pi-local", &s.repo).await.unwrap();
+    assert_eq!(b.phase.as_deref(), Some("queued"), "{b:?}");
+    proxy.stop().await;
+    // A frees its slot when it starts finishing; its release then waits
+    // for the server.
+    std::fs::write(job_dir(&s, &a.id).join("go"), "").unwrap();
+    let t0 = std::time::Instant::now();
+    while state(&s, &a.id)["phase"] != "finishing" {
+        assert!(t0.elapsed() < Duration::from_secs(10));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    std::fs::write(ctl(&s, &b.id).join("cancel"), "").unwrap();
+    // B's lease check for the free slot gets no answer within its 10 s, so
+    // B stays queued and sees the cancel before the server is back.
+    tokio::time::sleep(Duration::from_secs(14)).await;
+    proxy.restart().await;
+    let jb = wait_done(&d, &b.id, 60).await;
+    assert_eq!(jb.end.as_deref(), Some("canceled"), "{jb:?}");
+    let t = task(&s, "WEB-2").await;
+    let left_queue = t["history"].as_array().unwrap().iter().any(|e| {
+        e["kind"] == "progress"
+            && e["data"]["note"]
+                .as_str()
+                .is_some_and(|n| n.starts_with("leaving the queue"))
+    });
+    assert!(!left_queue, "B took the slot after the server came back");
+    assert_eq!(t["task"]["state"], "ready");
+    wait_done(&d, &a.id, 60).await;
 }
 
 /// Run a client-start resume until it does something, for up to 10 s. A

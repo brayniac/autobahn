@@ -299,20 +299,29 @@ a `ToolError`, not a 500.
 The wait before each retry doubles from 1 s to a cap of 30 s, and is a random
 point in the upper half of that value. Tries stop when the budget has passed
 since the first one; the last wait is cut short so one try lands at the end
-of the budget. Each try may take the budget left, at least 30 s and at most
-120 s, so a call can end up to 30 s after its budget. Each retry is logged at
+of the budget. A tool call's try connects, if it has no connection, and then
+makes the call; each of those two steps may take the budget left, at least
+30 s and at most 120 s. A POST has a fixed 120 s timeout per try. So a call
+can end up to 120 s after its budget, or 60 s for the 60 s budget. Each
+retry is logged at
 warn with its try number, the time spent, the wait and the error. A call that
 runs out of budget fails with `Unreachable`: "autobahn at <url> unreachable for
 <n> s (<k> tries): <last error>".
 
 Budgets:
 
-- Tool calls from the MCP server (`pickup`, `checkpoint`, `dispatch`'s claim,
-  `job_status`): 60 s, so a session does not hang.
+- Server calls made by the MCP server's tools (`pickup`, `checkpoint`,
+  `dispatch`'s `whoami`, `get_task` and claim): 60 s each, so a session does
+  not hang. A tool that makes several calls, such as `checkpoint`, can take
+  that long for each.
 - A job's supervisor and recovery process, and the pending uploads and
   releases a client completes at start: 15 minutes, enough for a host reboot.
 - Lease renewal in a supervisor: the time left on the lease less 2 minutes
   (below).
+- The lease check and `log_progress` a queued job makes when it takes a
+  worker slot: 10 s, because the queue loop checks the cancel file only
+  between them. A job that gets no answer stays queued and tries again on
+  its next poll.
 
 #### Calls that are not idempotent
 
@@ -326,7 +335,7 @@ again because the server may have applied it.
 | `log_progress` | yes | A repeat records a second progress note, and moves the lease expiry to `MAX(lease_expires_at, now + 30 min)`, which is never earlier than the first call left it. A repeat after the lease expired is refused ("your lease on ... expired"). |
 | `write_handoff` | yes | A repeat stores a second handoff with the same body, code and agent. Readers take the newest handoff, which is the same. |
 | `POST /api/attempts` | yes | The attempt carries an idempotency key, and the server returns the stored attempt for a key it has seen ("Recording an attempt"). |
-| `claim_task` | no | A repeat by the same actor succeeds and records a second `task_claimed` after the first. For a job, a claim after the job's own fails the lease check (condition 2). `dispatch` returns the error; the worker's actor keeps the lease until it expires. `pickup` can be called again. |
+| `claim_task` | no | A repeat by the same actor succeeds and records `lease_renewed` after the first claim. For a job, a `lease_renewed` after the job's claim fails the lease check (condition 2). `dispatch` returns the error; the worker's actor keeps the lease until it expires. `pickup` can be called again. |
 | `release_task` | no | A repeat after a release that was applied is refused, because the caller no longer holds the lease. A supervisor already handles a release with no answer: `finish` reports `FinishFail::Release`, and the supervisor makes the fallback release under the lease check (Job supervisors, subsection 3; test hooks `release_response_lost` and `fallback_release_no_response`). `checkpoint` says the handoff may or may not be recorded. |
 | `create_task`, `complete_task`, `update_task`, `review_attempt` | not called by the client | Agents call these on the server's own MCP endpoint. |
 
@@ -340,8 +349,9 @@ in a task of its own, so a renewal being retried does not hold up the loop
 that waits for the worker, the timeout and the cancel file. A tick that
 comes while the last renewal is still being retried starts no second one.
 A renewal is retried until 2 minutes before the lease is thought to expire:
-60 minutes after the supervisor started (it starts after the claim), then
-the `lease_expires_at` each successful renewal returns (RFC 3339, read by
+60 minutes after the supervisor started, which is later than the real
+expiry by the time between the claim and the supervisor's start, then the
+`lease_expires_at` each successful renewal returns (RFC 3339, read by
 `lease_left` in `supervisor.rs`). The 2 minutes cover a
 clock difference with the server and the last try's own length.
 
@@ -380,12 +390,21 @@ the file's server is the client's:
 - The lease check or the call gets no response: the file stays for the next
   start.
 
+Only a client start sends a kept release. A job that ran longer than 30
+minutes has at most 30 minutes of lease left when its worker exits, because
+each renewal sets the expiry to 30 minutes ahead, and the release used up to
+15 of them before it was kept. If no client starts before the lease expires,
+the next start takes the second branch: the handoff is written, and the task
+stays in `ready` (or `review`, if it was dispatched from there) instead of
+moving to the kept state. AB-99 tracks sending kept releases from a running
+client.
+
 Each completion adds a warning to the job saying what a later client start
 did. A release made by `release_checked` (a job canceled while queued, a
 dispatch that died) carries no handoff and is not kept; the lease expires
 and the sweeper returns the task to the state the release would have. A
 recovery process's release is not kept either: the lease expires, and the
-next client's recovery or AB-52's handles the job.
+next client's recovery handles the job.
 
 ## Dispatch
 
@@ -1306,11 +1325,10 @@ error (subsection 1). `dispatch`'s own release, when a check in its steps
 (`dispatch.rs:378-390`). A failed check releases nothing and the job's
 `error` gives the reported reason.
 
-`finish` in a live supervisor renews and releases as today: renewals every
-`RENEW_EVERY`, each in a task of its own and retried within the lease
-("Retrying server calls", "Lease renewal while the server is down"), then
-`release_task` in `finish`
-(`dispatch.rs:751-755`, `dispatch.rs:1267-1357`). Two exceptions in stage
+A live supervisor renews with `Renewer` every `RENEW_EVERY`, each renewal
+in a task of its own and retried within the lease ("Retrying server calls",
+"Lease renewal while the server is down"), and releases with `release_task`
+in `finish` (`supervisor.rs`). Two exceptions in stage
 1: a job leaving the queue requires a successful `log_progress` that
 reports `worker_actor` as the holder (subsection 4), and a live supervisor
 writes its fallback handoff with `write_handoff` when the fallback release
@@ -3181,8 +3199,10 @@ The job stays running until the upload succeeds or its tries end, and then
 gets its final state and attempt id together, so a job that is no longer
 running has its attempt id or a warning saying why not. While the server
 answers, that wait is at most the three delays (42 seconds) plus four
-requests of up to two minutes each. While it does not answer, the upload is
-retried for 15 minutes and then kept.
+requests of up to two minutes each. While it does not answer, a request is
+retried for 15 minutes; the upload is then kept, unless a try in that time
+got a 401, 408, 429 or 500, in which case the next of the four requests is
+sent and can take another 15 minutes.
 
 When the client starts, it uploads each `attempt.pending.json` under the
 state directory's `jobs/`, in the background, as the worker the attempt

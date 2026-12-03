@@ -199,8 +199,9 @@ enum Repeat {
 }
 
 /// Which tools are safe to send twice (docs/design.md, "Retrying server
-/// calls"). Reads are. `log_progress` adds a second progress note and sets
-/// the lease to the same expiry. `write_handoff` stores a second handoff
+/// calls"). Reads are. `log_progress` adds a second progress note and moves
+/// the expiry to `MAX(lease_expires_at, now + 30 min)`, never earlier than
+/// the first call left it. `write_handoff` stores a second handoff
 /// with the same body and code, so the latest handoff a reader takes is the
 /// same. Everything else, `release_task` and `claim_task` among them, is
 /// repeated only when its request was never sent.
@@ -309,8 +310,9 @@ fn io_failure(e: &std::io::Error) -> Failure {
     }
 }
 
-/// How long one try may take: the budget left, at least 30 s and at most
-/// 120 s. So a call can end up to 30 s after its budget.
+/// How long each step of a tool call's try (connecting, then the call) may
+/// take: the budget left, at least 30 s and at most 120 s. So a tool call can
+/// end up to 120 s after its budget.
 fn try_timeout(left: Duration) -> Duration {
     left.clamp(Duration::from_secs(30), Duration::from_secs(120))
 }
