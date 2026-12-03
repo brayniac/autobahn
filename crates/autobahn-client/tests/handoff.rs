@@ -979,5 +979,64 @@ async fn pickup_without_a_handoff_leaves_a_previous_task_branch() {
     assert_eq!(git(&s.bob_dir, &["rev-parse", "task/web-0"]), zero);
 }
 
+#[tokio::test]
+async fn checkpoint_after_someone_else_claimed_later_is_refused() {
+    let s = setup().await;
+    let head = dirty_task_branch(&s);
+    let admin = s.svc.create_user("admin", "A", true).await.unwrap();
+    let force_release = || async {
+        s.svc
+            .release_task(&admin, "WEB-1", None, None, None, true)
+            .await
+            .unwrap();
+    };
+    // alice claimed first, bob claimed after her; neither holds it now.
+    claimed(&s).await;
+    force_release().await;
+    bob_pickup(&s).await;
+    force_release().await;
+    let err = s.alice.checkpoint(cp("x")).await.unwrap_err();
+    assert_nothing_committed_or_pushed(&s, &head, &err, "were not its last holder");
+}
+
+#[tokio::test]
+async fn pickup_again_on_the_task_branch_keeps_uncommitted_work() {
+    let s = setup().await;
+    let first = bob_pickup(&s).await;
+    assert_eq!(current_branch(&s.bob_dir), "task/web-1");
+    std::fs::write(s.bob_dir.join("README.md"), "work in progress\n").unwrap();
+    let again = bob_pickup(&s).await;
+    assert!(
+        again.checkout_skipped.is_none(),
+        "{:?}",
+        again.checkout_skipped
+    );
+    assert_eq!(again.task_branch.as_deref(), Some("already on task/web-1"));
+    assert_eq!(
+        again.checked_out.unwrap().commit,
+        first.checked_out.unwrap().commit
+    );
+    assert_eq!(current_branch(&s.bob_dir), "task/web-1");
+    assert_eq!(git(&s.bob_dir, &["status", "--porcelain"]), "M README.md");
+}
+
+#[tokio::test]
+async fn pickup_without_a_handoff_refuses_a_branch_differing_only_in_case() {
+    let s = setup().await;
+    git(&s.bob_dir, &["branch", "task/WEB-1"]);
+    git(&s.bob_dir, &["pack-refs", "--all"]);
+    let head = git(&s.bob_dir, &["rev-parse", "HEAD"]);
+    let before = current_branch(&s.bob_dir);
+    let p = bob_pickup(&s).await;
+    assert!(p.checked_out.is_none());
+    let why = p.checkout_skipped.unwrap();
+    assert!(
+        why.contains("task/WEB-1") && why.contains("only in case"),
+        "{why}"
+    );
+    assert_eq!(current_branch(&s.bob_dir), before);
+    assert_eq!(git(&s.bob_dir, &["rev-parse", "HEAD"]), head);
+}
+
 #[path = "../../../test-support/hygiene.rs"]
 mod hygiene;

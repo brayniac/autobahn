@@ -280,8 +280,8 @@ dispatch_policy = "small tasks whose acceptance criteria name a test go to pi-lo
 ### Codex headless
 
 `codex exec` (codex-cli 0.173.0), from the root of a clone and with a profile
-connected by `scripts/connect-agent codex`, can pick up a task, commit on its
-branch and checkpoint with release with this command (AB-10, rechecked in
+connected by `scripts/connect-agent codex`, can pick up a task, change files
+and checkpoint with release with this command (AB-10, rechecked in
 AB-69 and AB-73). The profile needs the approval mode the script writes (see
 "Connecting a profile"); for a profile whose `config.toml` lacks it
 (connected by hand or by an older `scripts/connect-agent`, which also did not

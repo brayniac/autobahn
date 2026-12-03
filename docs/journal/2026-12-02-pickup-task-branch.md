@@ -57,8 +57,8 @@ branch before it was rebased onto PR #16.
 | --- | --- | --- | --- |
 | r6 | 01a23942-a804 | `-s workspace-write`, no `--add-dir`, no network, client from PR #16 | `pickup` checked out AB-88's handoff; `checkpoint` committed a2bf797 and pushed. The client process writes `.git` and reaches the network outside the sandbox. |
 | r7 | 01a2394d-2937 | same, this branch's client, AB-89 | `pickup` created `task/ab-89` at origin/main ee5b0f3; the model stopped on an `rg` error |
-| r8 | 01a2394d-9368 | same | `checkpoint` pushed cbe9000. The model's own `git` calls failed (`index.lock`, no network), and it passed `release_state` canceled. |
-| r9, r10 | 01a2394e-c6b8, 01a23967-8032 | same, AB-90 | `pickup` failed: the server returned 500 to the client's MCP `initialized` notification. The server's log at r10 shows `database is locked` on `UPDATE tokens SET last_used_at`, the AB-74 failure. |
+| r8 | 01a2394d-9368 | same | `checkpoint` pushed cbe9000. The model's own `git` calls failed (`index.lock`, no network), and it passed `release_state` canceled. The handoff recorded the model's guessed `session_id` (a scratch directory name) and model `gpt-6.2`: this client predated PR #16's metadata-first order. |
+| r9, r10 | 01a2394e-c6b8, 01a23967-8032 | same, AB-90 | `pickup` failed to connect to the server. At r10 the server returned 500 to the client's MCP `initialized` notification, and its log shows `database is locked` on `UPDATE tokens SET last_used_at`, the AB-74 failure. I did not check the server's log for r9. |
 | r11 | 01a23968-a403-7382-9b6c-ed749c4030c1 | same, AB-90 | `pickup` created `task/ab-90` at ee5b0f3; the model added a file; `checkpoint` with release pushed ceb4eff; handoff `session_id` is the thread id |
 
 All three test tasks were canceled and their branches deleted afterwards.
@@ -70,16 +70,21 @@ In `crates/autobahn-client/tests/handoff.rs`:
 - AB-72: checkpoint of an unknown task; of a task leased to another actor,
   with and without `release`; without a lease (never claimed is refused;
   after an admin release, `release` is refused and a plain checkpoint
-  succeeds). Each refused case asserts nothing was committed or pushed.
+  succeeds); alice claimed, then bob, then both were released, so alice
+  is refused. Each refused case asserts nothing was committed or pushed.
   Mutations: removing the `check_can_hand_off` call, the last-claimant
-  rule, and the `release` rule; each failed a test.
+  rule, the `release` rule, and taking the first claim in the history
+  instead of the last; each failed a test.
 - AB-73: pickup with no handoff starts `task/web-1` at the remote's main
   when local main is stale, and checkpoint pushes it; switches to an
   existing local task branch; continues the remote's task branch; leaves a
-  dirty tree alone; leaves a previous task's branch. Mutations: creating
+  dirty tree alone; leaves a previous task's branch; a second pickup on the
+  task branch keeps uncommitted work; a local branch differing only in case
+  (`task/WEB-1`) is refused. Mutations: creating
   the branch at local HEAD instead of the remote default tip, skipping the
   dirty check, ignoring the remote's task branch, and resetting an existing
-  local branch to HEAD; each failed a test.
+  local branch to HEAD, dropping the already-on-the-branch case, and
+  dropping the case check; each failed a test.
 
 ## Decisions
 
@@ -93,7 +98,17 @@ In `crates/autobahn-client/tests/handoff.rs`:
 - The branch name is `task/<ref, lowercase>`, the form of the branch names
   in docs/design.md's examples (`task/ab-12`, `task/web-12`).
 - An existing local task branch is used as it is, without fast-forwarding:
-  it may hold the caller's unpushed work.
+  it may hold the caller's unpushed work. A tree already on the task
+  branch stays there even with uncommitted changes, so a second pickup
+  after a lost lease does not report a failure.
+- A local branch whose name differs from the task branch only in case
+  (older handoffs used `task/AB-88`) is refused. On macOS's
+  case-insensitive filesystem, switching to `task/ab-88` while a loose
+  `task/AB-88` ref exists left HEAD naming a ref `git branch` did not list
+  (found in review by a probe).
+- `checkpoint` refuses when `get_task` or `whoami` fails. Before, a
+  checkpoint during a server outage still committed and pushed and then
+  reported the server error.
 
 ## Ruled out
 

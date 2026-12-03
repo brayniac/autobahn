@@ -206,9 +206,12 @@ models.
   caller may write a handoff for the task: the task exists and is not done
   or canceled, and either the caller holds its live lease, or there is no
   live lease and the caller was the last actor to claim it. With `release`
-  it also requires the caller's live lease. These are the server's rules
-  for `write_handoff` and `release_task`; the client checks them first with
-  `get_task` and `whoami`, so a refused checkpoint pushes nothing.
+  it also requires that the caller holds the lease; one that has expired
+  but not yet been swept counts, as on the server. These are the server's
+  rules for `write_handoff` and `release_task`; the client checks them
+  first with `get_task` and `whoami`, so a refused checkpoint pushes
+  nothing. If either call fails (the server is unreachable), checkpoint
+  refuses and nothing is committed or pushed.
 - Refuses before committing if the branch is `main` or `master`, HEAD is
   detached, a merge, cherry-pick, revert or rebase is in progress, or the
   index has unmerged paths.
@@ -245,8 +248,12 @@ models.
   creates it from the remote's branch of that name if the remote has one,
   else creates it at the tip of the remote's default branch after a fetch.
   It sets the branch's upstream to the same name on that remote when none
-  is set, so `checkpoint` pushes there. A tree with uncommitted changes to
-  tracked files is left alone and `checkout_skipped` says why. The client
+  is set, so `checkpoint` pushes there. If the tree is already on the task
+  branch, it stays there with any uncommitted changes. Otherwise a tree
+  with uncommitted changes to tracked files is left alone, as is one where
+  a local branch's name differs from the task branch's only in case, and
+  `checkout_skipped` says why. Run outside a git repository, `pickup`
+  claims the task and `checkout_skipped` gives the git error. The client
   runs these git commands itself, outside any sandbox the agent runs in.
 - Branch names and commit ids from a handoff are validated before any git
   command uses them (the server validates them on write as well), so a

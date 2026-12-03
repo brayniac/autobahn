@@ -220,7 +220,11 @@ impl Client {
                 "{reference} is {state}; a closed task takes no handoff"
             )));
         }
-        let me: Value = self.tracker.call("whoami", json!({})).await?;
+        let me: Value = self
+            .tracker
+            .call("whoami", json!({}))
+            .await
+            .map_err(|e| refused(format!("{e:#}")))?;
         let me = me["actor"]["display"].as_str().unwrap_or_default();
         // The server's rules: release_task needs the caller's lease;
         // write_handoff takes the caller's live lease, or no live lease and

@@ -209,7 +209,9 @@ impl Repo {
             .await
             .with_context(|| format!("no remote named {remote:?}"))?;
         if PROTECTED.contains(&branch) {
-            bail!("refusing to checkpoint on {branch}; create a branch for this task first");
+            bail!(
+                "refusing to checkpoint on {branch}; call pickup, which puts the tree on the task branch task/<ref>"
+            );
         }
         let merge = self
             .config(&format!("branch.{branch}.merge"))
@@ -257,7 +259,9 @@ impl Repo {
         exclude: &[&str],
     ) -> Result<Option<String>> {
         if PROTECTED.contains(&branch) {
-            bail!("refusing to checkpoint on {branch}; create a branch for this task first");
+            bail!(
+                "refusing to checkpoint on {branch}; call pickup, which puts the tree on the task branch task/<ref>"
+            );
         }
         self.ensure_no_operation_in_progress().await?;
         let mut st = self.status().await?;
@@ -556,7 +560,23 @@ impl Repo {
         if !valid_branch_name(branch) || PROTECTED.contains(&branch) {
             bail!("task branch name {branch:?} is not usable");
         }
-        if self.status().await?.tracked_changes {
+        // A branch whose name differs only in case is the same file on a
+        // case-insensitive filesystem; switching to one would leave HEAD
+        // naming a ref git does not list.
+        let heads = self
+            .git(&["for-each-ref", "--format=%(refname:short)", "refs/heads/"])
+            .await?;
+        if let Some(other) = heads
+            .lines()
+            .find(|h| *h != branch && h.eq_ignore_ascii_case(branch))
+        {
+            bail!(
+                "a local branch {other} differs from the task branch {branch} only in case; \
+                 rename or delete it, then pickup again"
+            );
+        }
+        let already = self.branch().await.ok().as_deref() == Some(branch);
+        if !already && self.status().await?.tracked_changes {
             bail!(
                 "the working tree has uncommitted changes, so no task branch was created; \
                  commit or stash them, or create {branch} yourself"
@@ -569,7 +589,9 @@ impl Repo {
             .with_context(|| format!("no remote named {remote:?}"))?;
         let local = format!("refs/heads/{branch}");
         let tracking = format!("refs/remotes/{remote}/{branch}");
-        let how = if self
+        let how = if already {
+            format!("already on {branch}")
+        } else if self
             .git_ok(&["show-ref", "--verify", "--quiet", &local])
             .await
         {

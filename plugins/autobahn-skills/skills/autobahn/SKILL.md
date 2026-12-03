@@ -79,16 +79,16 @@ task's repository is not the one the client started in.
      remote, a diverged local branch, a commit not on the remote, a branch
      held by a failed job's worktree). Fix that before working, or you will
      build on the wrong commit.
-   - `checkout_skipped` unset: this does not happen; `checked_out` is set
-     whenever nothing was skipped.
 
 When the latest handoff has no commit (no handoff yet, or a worker whose
 push failed; its handoff says where its worktree is), `pickup` puts the
 repository on the task branch, `task/<ref in lowercase>`, and
 `task_branch` says how: an existing local branch, the remote's branch of
 that name, or a new branch at the tip of the remote's default branch. Work
-there; `checkpoint` pushes it. If the tree had uncommitted changes,
-`checkout_skipped` says so and the repository was not moved.
+there; `checkpoint` pushes it. If `pickup` could not move the repository
+(uncommitted changes, an untracked file the branch would overwrite, no
+remote), `checkout_skipped` says why. If you were already on the task
+branch, it stays there with your changes.
 
 `checkpoint` refuses, with nothing committed or pushed, when you do not
 hold the task: the task is done, canceled or unknown, someone else holds

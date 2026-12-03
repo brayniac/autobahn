@@ -186,7 +186,7 @@ impl Mcp {
 #[tool_router]
 impl Mcp {
     #[tool(
-        description = "Commit and push the working tree, then record a handoff pointing at the pushed commit. With release=true, also release the task."
+        description = "Commit and push the working tree, then record a handoff pointing at the pushed commit. With release=true, also release the task. Refused, with nothing committed or pushed, if you do not hold the task."
     )]
     async fn checkpoint(
         &self,
@@ -280,7 +280,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Claim a task and check out the commit its latest handoff points at. Returns the handoff; read it first."
+        description = "Claim a task and check out the commit its latest handoff points at; with no handoff commit, put the repository on the task branch task/<ref in lowercase>. Returns the handoff; read it first."
     )]
     async fn pickup(
         &self,
