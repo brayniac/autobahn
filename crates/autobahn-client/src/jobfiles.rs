@@ -27,6 +27,8 @@ pub const SPEC_FILE: &str = "spec.json";
 pub const CANCEL_FILE: &str = "cancel";
 pub const LOCK_FILE: &str = "supervisor.lock";
 pub const SUPERVISOR_LOG: &str = "supervisor.log";
+/// The prefix of an `extend_job` request file in the control directory.
+pub const EXTEND_PREFIX: &str = "extend.";
 
 macro_rules! string_enum {
     ($(#[$m:meta])* $name:ident { $($var:ident => $s:literal),* $(,)? }) => {
@@ -187,12 +189,27 @@ pub struct State {
     /// that no comparison was made when it is false.
     #[serde(default)]
     pub shared_compared: bool,
-    /// When the supervisor kills the worker for running too long, in ms
-    /// since the epoch. Written once the worker has started, and moved
-    /// later by time the machine spends suspended (the timer's clock stops
-    /// then); `notices` reports a job still running well past it.
+    /// When the supervisor stops the worker, in ms since the epoch: the
+    /// last progress plus the idle timeout, or a later `extend_job`
+    /// deadline, but no later than `max_deadline_ms` (docs/design.md,
+    /// "Worker deadlines"). Written once the worker has started, and again
+    /// whenever it moves by more than 5 s: on progress, on `extend_job`,
+    /// and by time the machine spends suspended (the timer's clock stops
+    /// then). `notices` reports a job still running well past it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadline_ms: Option<u64>,
+    /// The hard cap: the worker's start plus `max_minutes`, in ms since
+    /// the epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_deadline_ms: Option<u64>,
+    /// When the supervisor last saw the worker make progress, in ms since
+    /// the epoch, to within its check interval (10 s).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_progress_ms: Option<u64>,
+    /// What that progress was: `started`, `output`, `commit`, `handoff` or
+    /// `tool_call`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_progress: Option<String>,
     pub job: Job,
 }
 
@@ -222,6 +239,9 @@ impl State {
             updated_at_ms: 0,
             shared_compared: false,
             deadline_ms: None,
+            max_deadline_ms: None,
+            last_progress_ms: None,
+            last_progress: None,
             job,
         }
     }
@@ -232,6 +252,12 @@ impl State {
         let mut j = self.job.clone();
         j.phase = Some(self.phase.to_string());
         j.end = self.end.as_ref().map(|e| e.to_string());
+        if self.phase == Phase::Running {
+            j.deadline_ms = self.deadline_ms;
+            j.max_deadline_ms = self.max_deadline_ms;
+        }
+        j.last_progress_ms = self.last_progress_ms;
+        j.last_progress = self.last_progress.clone();
         if self.schema > SCHEMA {
             j.warnings.push(format!(
                 "state.json has schema {}, newer than this client's {SCHEMA} (written by client \
@@ -252,7 +278,13 @@ pub struct Spec {
     pub worker: String,
     pub worker_actor: String,
     pub worker_config: WorkerConfig,
+    /// The hard cap on the worker's run time (`max_minutes`), in ms.
     pub timeout_ms: u64,
+    /// How long the worker may show no progress before it is stopped
+    /// (`idle_timeout_minutes`), in ms. `None` turns the idle stop off; a
+    /// spec written before AB-65 has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_timeout_ms: Option<u64>,
     pub server: String,
     pub machine: Option<String>,
     pub prompt: String,
@@ -300,7 +332,8 @@ impl Spec {
                 token: None,
                 token_env: None,
                 env: Vec::new(),
-                timeout_minutes: None,
+                max_minutes: None,
+                idle_timeout_minutes: None,
                 max_jobs: None,
                 notes: None,
                 trajectory_format: None,
@@ -308,6 +341,7 @@ impl Spec {
                 attribution: None,
             },
             timeout_ms: 0,
+            idle_timeout_ms: None,
             server: server.to_string(),
             machine: None,
             prompt: String::new(),
@@ -480,6 +514,55 @@ pub fn read_spec(ctl: &Path) -> Result<Spec> {
         );
     }
     serde_json::from_value(v).with_context(|| format!("{} does not parse", p.display()))
+}
+
+/// An `extend_job` request: keep the worker running until at least
+/// `until_ms` (ms since the epoch), within its `max_minutes` cap.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct ExtendRequest {
+    pub until_ms: u64,
+}
+
+/// Leave an `extend_job` request in `ctl` for the supervisor, which reads
+/// it within a second, records the new deadline in `state.json`, then
+/// removes it. Each request is a file of its own, so
+/// two requests never overwrite each other. Returns its path.
+pub fn request_extend(ctl: &Path, req: ExtendRequest) -> Result<PathBuf> {
+    let name = format!(
+        "{EXTEND_PREFIX}{}-{}-{}",
+        now_ms(),
+        std::process::id(),
+        crate::procs::random_hex()
+    );
+    let tmp = ctl.join(format!(".{name}.tmp"));
+    let p = ctl.join(name);
+    std::fs::write(&tmp, serde_json::to_vec(&req)?)
+        .with_context(|| format!("creating {}", tmp.display()))?;
+    if let Err(e) = std::fs::rename(&tmp, &p) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("creating {}", p.display()));
+    }
+    Ok(p)
+}
+
+/// Every `extend_job` request file in `ctl` and what it asks for; `None`
+/// for a file that does not parse. The caller removes each file once it
+/// has recorded the result.
+pub fn read_extend_requests(ctl: &Path) -> Vec<(PathBuf, Option<ExtendRequest>)> {
+    let Ok(entries) = std::fs::read_dir(ctl) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(EXTEND_PREFIX))
+        .map(|e| {
+            let p = e.path();
+            let r = std::fs::read(&p)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<ExtendRequest>(&b).ok());
+            (p, r)
+        })
+        .collect()
 }
 
 /// Remove `state.json.*.tmp` files in `ctl` older than ten minutes.

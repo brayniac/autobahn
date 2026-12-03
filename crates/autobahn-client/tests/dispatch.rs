@@ -135,7 +135,8 @@ fn worker(script: &Path) -> WorkerConfig {
         token: None,
         token_env: Some("WORKER_TOKEN".into()),
         env: vec![],
-        timeout_minutes: Some(1),
+        max_minutes: Some(1),
+        idle_timeout_minutes: None,
         max_jobs: None,
         notes: Some("test worker".into()),
         trajectory_format: None,
@@ -253,6 +254,15 @@ async fn worker_runs_and_hands_off_for_review() {
         env.lines()
             .any(|l| l.strip_prefix("AUTOBAHN_WORKER=") == Some(job.id.as_str())),
         "AUTOBAHN_WORKER missing or not the job id: {env}"
+    );
+    // The worker's own client finds its job in the dispatcher's state
+    // directory, which is not the default one here.
+    let state_dir = s.tmp.path().join("state");
+    assert!(
+        env.lines().any(|l| l.strip_prefix("AUTOBAHN_STATE_DIR=")
+            == Some(state_dir.display().to_string().as_str())),
+        "AUTOBAHN_STATE_DIR missing or not {}: {env}",
+        state_dir.display()
     );
     assert!(
         !env.contains("ANTHROPIC_API_KEY"),
@@ -2938,6 +2948,328 @@ async fn a_job_past_its_timeout_is_killed_without_waiting() {
     assert_eq!(n[0].state, "timed_out");
     assert_eq!(n[0].attempt.as_deref(), Some(attempts[0].id.as_str()));
     assert!(autobahn_client::notices::take(&layout, "lead", false, now).is_empty());
+}
+
+/// A dispatcher for the deadline tests (AB-65): `pi-local` runs `script`,
+/// and `hooks` sets the supervisor's cap, idle timeout, progress check
+/// interval and SIGTERM grace in milliseconds.
+fn deadline_dispatcher(
+    s: &Setup,
+    script: &Path,
+    hooks: impl FnOnce(&mut autobahn_client::supervisor::Hooks),
+) -> Arc<Dispatcher> {
+    let mut cfg = Config::default();
+    cfg.workers.insert("pi-local".into(), worker(script));
+    let mut env: Vec<(String, String)> = std::env::vars().collect();
+    env.push(("WORKER_TOKEN".into(), s.token.clone()));
+    let mut o = opts(None);
+    o.hooks.progress_every_ms = Some(200);
+    hooks(&mut o.hooks);
+    Dispatcher::with_options(
+        cfg,
+        s.base.clone(),
+        s.tmp.path().join("state"),
+        env,
+        Some("box".into()),
+        o,
+    )
+}
+
+fn job_state(s: &Setup, id: &str) -> autobahn_client::jobfiles::State {
+    let layout = autobahn_client::jobfiles::Layout::new(&s.tmp.path().join("state"));
+    autobahn_client::jobfiles::read_state(&layout.ctl(id)).unwrap()
+}
+
+/// Poll `state.json` until `pred` holds for a running job, for up to 20 s.
+async fn running_state_where(
+    s: &Setup,
+    id: &str,
+    pred: impl Fn(&autobahn_client::jobfiles::State) -> bool,
+) -> autobahn_client::jobfiles::State {
+    let started = tokio::time::Instant::now();
+    loop {
+        let st = job_state(s, id);
+        assert_eq!(st.phase.as_str(), "running", "the job left running first");
+        if pred(&st) {
+            return st;
+        }
+        assert!(started.elapsed() < Duration::from_secs(20), "{st:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// A worker that prints a line every 300 ms for 4.5 s runs three times as
+/// long as its 1.5 s idle timeout and is not stopped; `job_status` shows
+/// the deadline moving later with each check that sees new output.
+#[tokio::test]
+async fn a_worker_that_keeps_printing_runs_past_its_idle_timeout() {
+    let s = setup().await;
+    let chatty = script(
+        &s,
+        "chatty.sh",
+        "i=0\nwhile [ $i -lt 15 ]; do echo tick $i; i=$((i+1)); sleep 0.3; done",
+    );
+    let d = deadline_dispatcher(&s, &chatty, |h| {
+        h.timeout_ms = Some(60_000);
+        h.idle_timeout_ms = Some(1500);
+    });
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let first = running_state_where(&s, &job.id, |st| st.deadline_ms.is_some()).await;
+    let first_deadline = first.deadline_ms.unwrap();
+    // job_status reports the deadline, the cap and the last progress.
+    let st = running_state_where(&s, &job.id, |st| {
+        st.deadline_ms.unwrap() > first_deadline + 2000
+    })
+    .await;
+    assert_eq!(st.last_progress.as_deref(), Some("output"));
+    let view = d.job(&job.id).await.unwrap();
+    assert!(view.deadline_ms.is_some(), "{view:?}");
+    assert!(view.max_deadline_ms.is_some(), "{view:?}");
+    assert!(view.last_progress_ms.is_some(), "{view:?}");
+    assert_eq!(view.last_progress.as_deref(), Some("output"));
+    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    assert_eq!(job.end.as_deref(), Some("succeeded"));
+    // A finished job has no deadline.
+    assert_eq!(job.deadline_ms, None);
+}
+
+/// A worker that goes quiet is stopped once its idle timeout passes:
+/// SIGTERM first, which this worker answers by writing its handoff, and
+/// what it left uncommitted is committed and pushed. While it runs,
+/// `deadline_ms` is the last progress plus the idle timeout, and
+/// `notices` measures `overdue` from it (AB-78).
+#[tokio::test]
+async fn an_idle_worker_is_stopped_with_sigterm_and_its_work_committed() {
+    let s = setup().await;
+    let quiet = script(
+        &s,
+        "quiet.sh",
+        r###"echo work > work.txt
+trap 'printf "## Goal\nstopped\n## Done\nwrote work.txt\n" > "$AUTOBAHN_HANDOFF_PATH"; exit 0' TERM
+echo started
+sleep 300 &
+wait"###,
+    );
+    let d = deadline_dispatcher(&s, &quiet, |h| {
+        h.timeout_ms = Some(60_000);
+        h.idle_timeout_ms = Some(1500);
+        h.term_grace_ms = Some(10_000);
+    });
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let st = running_state_where(&s, &job.id, |st| st.deadline_ms.is_some()).await;
+    let (deadline, last) = (st.deadline_ms.unwrap(), st.last_progress_ms.unwrap());
+    assert!(
+        (deadline - last).abs_diff(1500) <= 2,
+        "deadline_ms {deadline}, last_progress_ms {last}"
+    );
+    assert!(st.max_deadline_ms.unwrap() > deadline + 50_000, "{st:?}");
+    let layout = autobahn_client::jobfiles::Layout::new(&s.tmp.path().join("state"));
+    let grace = autobahn_client::notices::OVERDUE_GRACE.as_millis() as u64;
+    let overdue = |now: u64| {
+        autobahn_client::notices::take(&layout, "lead", true, now)
+            .iter()
+            .any(|n| n.job == job.id && n.state == "overdue")
+    };
+    assert!(!overdue(deadline + grace - 1000));
+    assert!(overdue(deadline + grace + 1000));
+
+    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    assert_eq!(job.state, JobState::Failed, "{:?}", job.error);
+    assert_eq!(job.end.as_deref(), Some("timed_out"));
+    let error = job.error.clone().unwrap_or_default();
+    assert!(error.contains("no progress"), "{error}");
+    assert!(error.contains("exited after SIGTERM"), "{error}");
+    let h = job.handoff.as_ref().unwrap();
+    assert!(h.body.contains("wrote work.txt"), "{}", h.body);
+    let commit = job.code.as_ref().expect("no pushed commit").commit.clone();
+    assert_eq!(
+        git(&s.remote, &["show", &format!("{commit}:work.txt")]),
+        "work"
+    );
+    let attempts = s.svc.list_attempts(&s.admin, "WEB-1").await.unwrap();
+    let ms = attempts[0].duration_ms.unwrap_or(0);
+    assert!((1500..10_000).contains(&ms), "duration_ms {ms}");
+}
+
+/// A worker that keeps printing is still stopped at its cap, and from the
+/// moment the idle deadline would pass the cap, `deadline_ms` is the cap.
+/// A worker that ignores SIGTERM gets SIGKILL after the grace period.
+#[tokio::test]
+async fn a_busy_worker_is_stopped_at_its_cap() {
+    let s = setup().await;
+    let busy = script(
+        &s,
+        "busy.sh",
+        "trap '' TERM\nwhile :; do echo x; sleep 0.1; done",
+    );
+    let d = deadline_dispatcher(&s, &busy, |h| {
+        h.timeout_ms = Some(3000);
+        h.idle_timeout_ms = Some(1000);
+        h.term_grace_ms = Some(500);
+    });
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let st = running_state_where(&s, &job.id, |st| {
+        st.last_progress_ms.unwrap_or(0) + 1000 > st.max_deadline_ms.unwrap_or(u64::MAX)
+    })
+    .await;
+    assert_eq!(st.deadline_ms, st.max_deadline_ms, "{st:?}");
+    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    assert_eq!(job.end.as_deref(), Some("timed_out"));
+    let error = job.error.unwrap_or_default();
+    assert!(error.contains("cap"), "{error}");
+    assert!(error.contains("SIGKILL"), "{error}");
+}
+
+/// A `cancel_job` during the grace period after SIGTERM ends the job
+/// `canceled` at once instead of after the grace period.
+#[tokio::test]
+async fn cancel_during_the_sigterm_grace_takes_effect_at_once() {
+    let s = setup().await;
+    let deaf = script(&s, "deaf.sh", "trap '' TERM\necho started\nsleep 300");
+    let d = deadline_dispatcher(&s, &deaf, |h| {
+        h.timeout_ms = Some(60_000);
+        h.idle_timeout_ms = Some(1000);
+        h.term_grace_ms = Some(60_000);
+    });
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let st = running_state_where(&s, &job.id, |st| st.deadline_ms.is_some()).await;
+    // Past the deadline, inside the grace period.
+    let past = st.deadline_ms.unwrap() + 1500;
+    let wait = past.saturating_sub(autobahn_client::jobfiles::now_ms());
+    tokio::time::sleep(Duration::from_millis(wait)).await;
+    // A worker being stopped cannot be extended.
+    let e = d.extend(&job.id, 5).await.unwrap_err().to_string();
+    assert!(e.contains("past its deadline"), "{e}");
+    let started = tokio::time::Instant::now();
+    let job = d.cancel(&job.id).await.unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(job.end.as_deref(), Some("canceled"), "{:?}", job.error);
+}
+
+/// When the worker command is a wrapper that dies on SIGTERM, the agent it
+/// started is still in the group and gets the grace period: here it writes
+/// its handoff a second after SIGTERM, and that handoff is recorded.
+#[tokio::test]
+async fn an_agent_under_a_wrapper_that_dies_on_sigterm_gets_the_grace_period() {
+    let s = setup().await;
+    let agent = script(
+        &s,
+        "agent.sh",
+        r###"trap 'sleep 1; printf "## Goal\nstopped\n## Done\nagent under a wrapper\n" > "$AUTOBAHN_HANDOFF_PATH"; exit 0' TERM
+echo started
+while :; do sleep 0.2; done"###,
+    );
+    let wrapper = script(&s, "wrapper.sh", &format!("sh {} &\nwait", agent.display()));
+    let d = deadline_dispatcher(&s, &wrapper, |h| {
+        h.timeout_ms = Some(60_000);
+        h.idle_timeout_ms = Some(1000);
+        h.term_grace_ms = Some(10_000);
+    });
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    assert_eq!(job.end.as_deref(), Some("timed_out"), "{:?}", job.error);
+    let error = job.error.clone().unwrap_or_default();
+    assert!(error.contains("exited after SIGTERM"), "{error}");
+    let h = job.handoff.as_ref().unwrap();
+    assert!(h.body.contains("agent under a wrapper"), "{}", h.body);
+}
+
+/// `extend_job` moves a quiet worker's deadline out, and no further than
+/// its cap.
+#[tokio::test]
+async fn extend_job_moves_the_deadline_up_to_the_cap() {
+    let s = setup().await;
+    let quiet = script(&s, "quiet.sh", "echo started\nexec sleep 300");
+    // A cap well past the extension: the deadline moves to about a minute
+    // from now.
+    let d = deadline_dispatcher(&s, &quiet, |h| {
+        h.timeout_ms = Some(600_000);
+        h.idle_timeout_ms = Some(3000);
+        h.term_grace_ms = Some(1000);
+    });
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let st = running_state_where(&s, &job.id, |st| st.deadline_ms.is_some()).await;
+    assert!(d.extend(&job.id, 0).await.is_err());
+    assert!(d.extend(&job.id, 1441).await.is_err());
+    // Let the worker sit idle for a while, so an extension recorded as
+    // progress would move `last_progress_ms` visibly.
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    let before = autobahn_client::jobfiles::now_ms();
+    let v = d.extend(&job.id, 1).await.unwrap();
+    let after = autobahn_client::jobfiles::now_ms();
+    let dl = v.deadline_ms.unwrap();
+    // An extension is not progress: the last progress is still the start.
+    assert_eq!(v.last_progress.as_deref(), Some("started"), "{v:?}");
+    let (was, now) = (st.last_progress_ms.unwrap(), v.last_progress_ms.unwrap());
+    // Rewritten from the timer at each write, so it can round by a ms.
+    assert!(was.abs_diff(now) <= 50, "last_progress_ms {was} -> {now}");
+    // The supervisor converts between its timer and the wall clock, which
+    // can round by a millisecond.
+    assert!(
+        (before + 59_990..=after + 60_010).contains(&dl),
+        "deadline_ms {dl} not a minute after [{before}, {after}]"
+    );
+    assert!(
+        v.warnings.iter().all(|w| !w.contains("cap")),
+        "{:?}",
+        v.warnings
+    );
+    // Past the idle timeout the worker is still running.
+    tokio::time::sleep(Duration::from_millis(4000)).await;
+    assert_eq!(job_state(&s, &job.id).phase.as_str(), "running");
+    d.cancel(&job.id).await.unwrap();
+    assert!(d.extend(&job.id, 1).await.is_err());
+
+    // A cap closer than the extension: the deadline is the cap, and the
+    // worker is stopped there, not at its idle timeout.
+    let d = deadline_dispatcher(&s, &quiet, |h| {
+        h.timeout_ms = Some(7000);
+        h.idle_timeout_ms = Some(3000);
+        h.term_grace_ms = Some(1000);
+    });
+    let job = d.dispatch("WEB-2", "pi-local", &s.repo).await.unwrap();
+    running_state_where(&s, &job.id, |st| st.deadline_ms.is_some()).await;
+    let v = d.extend(&job.id, 1).await.unwrap();
+    assert_eq!(v.deadline_ms, v.max_deadline_ms, "{v:?}");
+    assert!(
+        v.warnings.iter().any(|w| w.contains("cap")),
+        "{:?}",
+        v.warnings
+    );
+    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    assert_eq!(job.end.as_deref(), Some("timed_out"));
+    assert!(job.error.unwrap_or_default().contains("cap"));
+    let attempts = s.svc.list_attempts(&s.admin, "WEB-2").await.unwrap();
+    let ms = attempts[0].duration_ms.unwrap_or(0);
+    assert!(ms >= 7000, "duration_ms {ms}");
+}
+
+/// A child of the worker in a process group of its own, as Claude Code
+/// runs a Bash tool call, counts as progress: a worker that waits silently
+/// on one for three times its idle timeout is not stopped.
+#[tokio::test]
+async fn a_running_tool_call_keeps_a_quiet_worker_alive() {
+    let s = setup().await;
+    // dash, /bin/sh on Debian, turns `set -m` off without a terminal, so
+    // perl moves the child to a group of its own.
+    let waiting = script(
+        &s,
+        "waiting.sh",
+        "perl -e 'setpgrp(0, 0); exec @ARGV' sleep 3 &\nwait $!",
+    );
+    let d = deadline_dispatcher(&s, &waiting, |h| {
+        h.timeout_ms = Some(60_000);
+        h.idle_timeout_ms = Some(1000);
+        h.term_grace_ms = Some(1000);
+    });
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
 }
 
 #[path = "../../../test-support/hygiene.rs"]

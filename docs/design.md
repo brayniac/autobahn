@@ -285,7 +285,7 @@ Each failed try is classified by its error:
 | --- | --- | --- |
 | Not sent | connection refused, connect timeout (10 s), DNS failure, an unknown MCP session after a restart, a 503 with `Retry-After`, a tool error starting `database busy, not applied, retry:` | yes |
 | May have been applied | a timeout after connecting, a lost connection, a 502, 503 (without `Retry-After`) or 504 | only for a call that is safe to repeat (below) |
-| Refused | a tool error (`ToolError`), a JSON-RPC error, a 4xx (401 included), a 500 | never |
+| Refused | a tool error (`ToolError`) other than the busy one, a JSON-RPC error, a 4xx (401 included), a 500 | never |
 
 A failure while connecting counts as not sent, since the tool call itself
 was not sent, unless the server refused the connection (a 401 for a bad
@@ -316,7 +316,8 @@ A busy answer covers the whole request for these reasons:
   repeat.
 - A COMMIT that fails with BUSY leaves its transaction to be rolled back.
 - A read made after a commit to build the response goes through
-  `error::after_commit`, which turns a BUSY into a 500. These reads are the
+  `error::after_commit`, which turns a BUSY into a 500 over HTTP and a tool
+  error without the marker over MCP. These reads are the
   latest handoff in `claim_task`, the stored review in `review_attempt`,
   the attempt in `record_attempt`, and the project in `create_project` and
   `update_project`.
@@ -329,11 +330,14 @@ because rmcp keeps no other header. A proxy that added `Retry-After` to a 503
 for a request it forwarded would make the client repeat a call that was
 applied.
 
-The client allows each try of a tool call at least 30 s, the same as the
-server's busy timeout. So within the 60 s tool-call budget, a lock held past
-about 30 s leaves time for one more try. That try can time out on the client
-side first, and then a call that is not safe to repeat fails as "may have
-been applied". A call whose every try got a busy answer fails with
+The client allows each try of a tool call at least 30 s. The server answers
+a busy request after its 30 s busy timeout, or after 60 s when `authenticate`
+also records the token's last use (at most once a minute per token), since
+that write and the handler's write each wait the full timeout. So within the
+60 s tool-call budget, a held lock leaves time for one more try at most, and
+none when the token's last use is due. A try can time out on the client side
+before the busy answer arrives, and then a call that is not safe to repeat
+fails as "may have been applied". A call whose every try got a busy answer fails with
 `Unreachable` (below). For a tool call, its last error contains the marker;
 for a POST, it carries the 503 status and the database message. The warning
 logged for each retry says "got no response" for a busy answer too.
@@ -395,7 +399,11 @@ repeated. Any tool not named here is treated as not safe to repeat.
 
 A supervisor renews the job's lease with `log_progress` every 10 minutes,
 in a task of its own, so a renewal being retried does not hold up the loop
-that waits for the worker, the timeout and the cancel file. A tick that
+that waits for the worker, its deadline, the progress checks, the cancel
+file and `extend_job` requests. Renewal does not depend on the worker's
+progress: a worker kept running by progress or `extend_job` past the
+60-minute lease keeps it, and a worker stopped at its deadline stops
+renewing it ("Worker deadlines"). A tick that
 comes while the last renewal is still being retried starts no second one.
 A renewal is retried until 2 minutes before the lease is thought to expire:
 60 minutes after the supervisor started, which is later than the real
@@ -880,7 +888,9 @@ kills what is left of a dead job and releases the task. Stage 2 (AB-52)
 adds recovery that finishes jobs and watches live workers; "Not in stage
 1" at the end of this section lists what it covers. Choices the owner has
 made are marked "Decided". What is still undecided is listed under Open
-questions.
+questions. AB-65 replaced the worker's fixed timeout with an idle deadline
+and a hard cap; "Worker deadlines" describes it, and supersedes what the
+rest of this section says about the timeout.
 
 Before stage 1, jobs lived in the client process. If the client exited
 normally, each worker's pid was killed and the rest of its process group
@@ -1428,7 +1438,10 @@ way: it is kept in `release.pending.json` for the next client start
   "finish_input": null,
   "side_branch": null,
   "updated_at_ms": 1764590001200,
-  "deadline_ms": 1764593601100,
+  "deadline_ms": 1764591201100,
+  "max_deadline_ms": 1764604401100,
+  "last_progress_ms": 1764590001100,
+  "last_progress": "started",
   "job": { "id": "...", "task": "WEB-12", "state": "running", "...": "the Job fields" }
 }
 ```
@@ -1680,8 +1693,8 @@ the `CodeRef` the job started from, `claim.latest_handoff.code`
 no handoff ("A handoff without the job's commit", below). The
 supervisor's stdin carries what must not be on disk: the token and the
 worker's environment (already filtered by `worker_env`, with
-`isolation.env()`, `AUTOBAHN_HANDOFF_PATH`, `AUTOBAHN_JOB_DIR` and
-`AUTOBAHN_WORKER` added), since the environment can hold an API key. It
+`isolation.env()`, `AUTOBAHN_HANDOFF_PATH`, `AUTOBAHN_JOB_DIR`,
+`AUTOBAHN_STATE_DIR` and `AUTOBAHN_WORKER` added), since the environment can hold an API key. It
 also carries which lock descriptors are present (subsection 5) and the
 test hooks (subsection 8), which are therefore not in a file a worker
 could rewrite.
@@ -1699,7 +1712,8 @@ rewritten `spec.json` could point at another commit. `prompt.txt` is never
 read back.
 
 Timeouts: the supervisor keeps today's timer for the worker's timeout,
-`tokio::time::sleep` from the spawn (`dispatch.rs:726-728`). Its clock does
+`tokio::time::sleep` from the spawn (`dispatch.rs:726-728`); the idle
+deadline and the cap of "Worker deadlines" use the same clock. Its clock does
 not advance while the machine is suspended (Current behaviour), so time a
 laptop spends asleep does not count toward the timeout, as today. The same
 holds for `RENEW_EVERY`, the 360 s wait in `dispatch`, the 60 s wait in
@@ -1772,10 +1786,9 @@ exist:
    (subsection 3, stop path step 2), and each read writes straight into
    the buffer. Zero bytes means the worker
    program is running: write `worker.exec_ok = true` and `deadline_ms`
-   (the worker's spawn time plus its timeout, in ms since the epoch; read
-   by `autobahn-client notices`, AB-78; the 1 s poll writes it again when
-   it drifts more than 5 s from the timer, which happens after a suspend or
-   a wall-clock step), and continue as `supervise` does. Four bytes are an `exec` error: reap the child, run
+   (when the supervisor will stop the worker, in ms since the epoch; read
+   by `autobahn-client notices`, AB-78; the effective deadline of
+   "Worker deadlines", written again whenever it moves by more than 5 s), and continue as `supervise` does. Four bytes are an `exec` error: reap the child, run
    the failed-start cleanup, release the task into `prior_state` under the
    lease check (a failed start today releases without one,
    `dispatch.rs:378-390`), and write `done` with
@@ -2793,6 +2806,152 @@ see; and a worker running as the same user can create a control directory
 and hold a `flock` in it, so a live lock does not show that the record is
 genuine. The warning is informational and never blocks a job.
 
+#### Worker deadlines
+
+Added in AB-65 (journal `2026-12-03-worker-deadlines.md`). The supervisor
+stops the worker at the earlier of two deadlines:
+
+- The idle deadline: the last progress plus `idle_timeout_minutes`
+  (default 20, 1-1440; 0 turns it off). An `extend_job` request can move
+  it later.
+- The cap: the spawn plus `max_minutes` (default 240, 1-1440).
+  `timeout_minutes` is accepted as an alias in client.toml, so existing
+  files keep working with the old value as the cap.
+
+Both are measured on tokio's clock, so time the machine spends suspended
+counts toward neither.
+
+Progress. Every 10 s (`PROGRESS_EVERY` in `progress.rs`) the supervisor
+compares the following with its previous check, and any change counts as
+progress:
+
+- `worker.log` (the worker's stdout and stderr, or only stderr with
+  `trajectory_stdout`): its length and modification time.
+- The job's trajectory directory, `{trajectory_dir}`: the total length,
+  the number and the latest modification time of its files, at most four
+  levels down and 10,000 entries. This covers `stdout.jsonl` for a
+  `claude-stream-json` worker and the session file of a
+  `pi-session-jsonl` worker.
+- The worktree's `HEAD` (`git rev-parse --verify HEAD`): a new commit.
+- `.autobahn-handoff.md`: its length and modification time.
+
+It also counts as progress when a member of the worker's process group has a
+live child in another process group. This is the rule for a worker waiting on
+a long tool call, which writes no output. Claude Code runs each Bash tool call
+as a child of the `claude` process in a process group of its own, and keeps
+its MCP servers in its own group. pi 1.5.0 spawns its bash tool with
+`detached` set on every platform but Windows (`dist/core/tools/bash.js`),
+which gives it a group of its own too. Where Codex runs its tool calls is not
+checked; if they stay in the worker's group, only output, commits and the
+handoff count for it.
+
+An MCP tool call runs inside an MCP server, which is in the worker's group,
+so this rule does not see it. For a `claude-stream-json` worker it counts as
+output instead: while a tool call runs, Claude Code writes a
+`tool_progress` line with `"heartbeat": true` to its stream every 30 s
+(seen in the `stdout.jsonl` of dispatched jobs waiting up to 1440 s on a
+SystemsLab MCP wait, 2026-12-02). An agent that writes nothing during an MCP
+call needs `extend_job` before a long one.
+
+Ruled out:
+
+- CPU time of the process group. Claude Code's tool calls are not in the
+  group, so the group's CPU time does not include them. A worker waiting
+  on a remote test run uses little CPU anyway, so a threshold that counts
+  that wait would also count an idle `claude` process.
+- Any live child process. Claude Code's MCP servers are children for the
+  whole session, so this would never be false.
+
+A process that a tool call left running in its own group, as a direct
+child of the worker, keeps counting as progress, and that worker runs to
+its cap. So does a child that one of the worker's MCP servers starts in
+a group of its own, since the MCP servers are members of the worker's
+group. A daemon that forked twice is reparented to init and does not
+count.
+
+`extend_job`. The MCP tool takes a job id and a number of minutes
+(1-1440). It writes `extend.<ms>-<pid>-<random>` in the control directory,
+holding `{"until_ms": now + minutes}`, one file per request so two
+requests never overwrite each other. The supervisor reads these files on
+its 1 s poll, moves the idle deadline to at least `until_ms`, writes
+`state.json`, then removes the files, so the tool reads the new deadline
+once its file is gone. The tool waits up to 5 s for that, and returns the
+job with a warning when the supervisor did not apply it (the worker reached
+its deadline meanwhile, the supervisor is not running, or it was started by
+an older client, which ignores the file) or when the cap cut the extension.
+It refuses a job already past its `deadline_ms`, whose worker is being
+stopped. A dispatched worker's own client may extend only its own job,
+and may omit the id. An extension is not progress: `last_progress_ms`
+does not move.
+
+The stop. At the deadline the supervisor sends SIGTERM to the worker's process
+group and waits up to 60 s (`TERM_GRACE`) for the group to have no live
+member, then sends SIGKILL to the group. The wait goes on after the worker
+process exits while the rest of its group runs, so an agent under a wrapper
+script that dies on SIGTERM keeps its grace period. A worker that writes its
+handoff file on SIGTERM has it recorded. Neither signal reaches a child in another process group, such as a
+running Claude Code tool call, unless the worker ends it on SIGTERM; such a
+process can outlive the stop (AB-104). The job ends `timed_out`, and `error` says which
+deadline passed: "worker timed out: no progress for <n> s, over its idle
+timeout of <n> s (idle_timeout_minutes); the last progress was <kind>; it
+exited after SIGTERM", or "it reached its cap of <n> s (max_minutes)". What
+the worker left is committed and pushed as for any other end. A signal to the
+supervisor kills the group at once. `cancel_job` also kills it at once during
+the grace period: the supervisor checks the cancel file once a second there
+too, and the job ends `canceled`.
+
+`state.json` and `job_status`. The supervisor writes:
+
+- `deadline_ms`: the effective deadline, whichever of the two comes first,
+  in ms since the epoch.
+- `max_deadline_ms`: the cap.
+- `last_progress_ms` and `last_progress`: when the last progress was
+  seen, to within the 10 s check, and what it was (`started`, `output`,
+  `commit`, `handoff` or `tool_call`).
+
+It writes them when any of them moves by more than 5 s, or when the kind
+of progress changes. A worker that keeps making progress therefore has
+them written at every check. `job_status` and `wait_job` return
+`deadline_ms` and `max_deadline_ms` while the worker runs, and the last
+progress always.
+
+`notices` reports a job still running 120 s after `deadline_ms` as
+`overdue` (AB-78). Because `deadline_ms` is the effective deadline, a job
+kept alive by progress is not reported. A stopped worker has up to 60 s
+of grace before SIGKILL, and a progress check can hold the loop for up to
+10 s, so the supervisor leaves `running` within about 75 s of the deadline,
+inside the 120 s.
+
+The lease is separate. The `Renewer` renews it every 10 minutes for as
+long as the worker runs ("Lease renewal while the server is down"), so a
+worker that runs for hours keeps it.
+
+Upgrades. A supervisor started before AB-65 keeps its fixed timeout and
+ignores `extend.*` files. Only the supervisor that started the worker
+enforces a deadline (`worker_stage`); recovery and `notices` read
+`spec.json` but stop no worker for time, so a spec written before AB-65,
+which has no `idle_timeout_ms`, is never run under the idle rule.
+`spec.json` writes the cap under its old name, `timeout_minutes`, and the
+idle timeout only as `idle_timeout_ms` outside `worker_config`, so an older
+client can read a newer spec. An older client refuses a client.toml that
+uses `max_minutes` or `idle_timeout_minutes`, as unknown keys; a client.toml
+shared with one keeps `timeout_minutes`.
+
+Test hooks: `idle_timeout_ms`, `progress_every_ms` and `term_grace_ms`
+override the idle timeout, the 10 s check and the 60 s grace, in debug
+builds only. The tests are in `tests/dispatch.rs`:
+`a_worker_that_keeps_printing_runs_past_its_idle_timeout`,
+`an_idle_worker_is_stopped_with_sigterm_and_its_work_committed`,
+`a_busy_worker_is_stopped_at_its_cap`,
+`extend_job_moves_the_deadline_up_to_the_cap`,
+`a_running_tool_call_keeps_a_quiet_worker_alive`,
+`cancel_during_the_sigterm_grace_takes_effect_at_once` and
+`an_agent_under_a_wrapper_that_dies_on_sigterm_gets_the_grace_period`.
+
+A dispatched worker's environment carries `AUTOBAHN_STATE_DIR`, the
+dispatching client's state directory, so the worker's own client finds
+its job for `extend_job` and `job_status`.
+
 #### 8. Tests
 
 The existing tests in `crates/autobahn-client/tests/dispatch.rs` run a real
@@ -3713,8 +3872,8 @@ for the write lock keeps its pool connection. While 8 are waiting, every
 other request, reads included, waits for a connection, up to the pool's
 acquire timeout (sqlx's default, 30 s). These bounds are per statement,
 and a request runs several statements. autobahn-client's HTTP uploads
-(`Tracker::post`) time out at 120 s; its MCP tool calls set no timeout of
-their own.
+(`Tracker::post`) time out at 120 s; its MCP tool calls allow each step
+at least 30 s and at most 120 s (`try_timeout`).
 
 `authenticate` records a token's `last_used_at`, at most once a minute
 per token (`LAST_USED_INTERVAL_MS`). If that write fails, the server logs

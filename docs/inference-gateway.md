@@ -402,12 +402,14 @@ callers the owner does not run use the endpoint.
 - A job's wall-clock timeout counts time spent waiting for the endpoint.
   AB-32's pi-local attempt timed out at 3600 s with about 2 minutes per
   turn (AB-32 in the autobahn tracker; not in this repository).
-  Workers already have `timeout_minutes`, 1-1440, default 60
-  (`WorkerConfig::timeout_minutes` in `crates/autobahn-client/src/config.rs`;
-  `dispatch` turns it into `Spec::timeout_ms`, and `worker_stage` in
-  `supervisor.rs` arms the deadline from the moment the worker is spawned and
-  calls `kill_group` when it passes, ending the job `End::TimedOut`). Each pi model id is a separate worker, so a
-  long-context worker sets its own value; no new setting is needed.
+  Workers have `max_minutes` (alias `timeout_minutes`), 1-1440, default 240,
+  a hard cap from the spawn, and `idle_timeout_minutes`, default 20, which
+  stops a worker that shows no progress for that long (`WorkerConfig` in
+  `crates/autobahn-client/src/config.rs`; docs/design.md, "Worker
+  deadlines"). Time a worker spends waiting on the endpoint without writing
+  output counts toward the idle timeout as well as the cap. Each pi model id
+  is a separate worker, so a long-context worker sets its own values; no new
+  setting is needed.
 
 ## A6. Agents do not start inference servers
 

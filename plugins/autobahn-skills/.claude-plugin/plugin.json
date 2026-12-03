@@ -1,6 +1,6 @@
 {
   "name": "au",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "How agents work on autobahn tasks: pick up, checkpoint, write handoffs, delegate to headless workers, and review their results.",
   "author": {
     "name": "Brian Martin"
