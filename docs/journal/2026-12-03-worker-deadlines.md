@@ -87,13 +87,38 @@ period ignores the cancel file. The six new deadline tests in
 also pass with `/bin/dash` as `sh` on `PATH`; with the earlier `set -m` script
 the tool-call test failed under dash, which is why it uses perl's `setpgrp`.
 
+## Lead review
+
+The worker's branch (547b2af) was reviewed against its handoff before
+merging. Changes made in review:
+
+- `AUTOBAHN_STATE_DIR` is now set in every dispatched worker's
+  environment to the dispatching client's state directory
+  (`dispatch.rs`, next to `AUTOBAHN_JOB_DIR`), so a worker's `extend_job`
+  and `job_status` find its job when the lead uses a non-default state
+  directory. `dispatch_runs_worker_and_records_handoff` asserts it.
+- The own-job rule for `extend_job` is `mcp::extend_target`, with a unit
+  test. It is a check in the worker's client only; a worker running as
+  the same user can write a request file itself.
+- `extend_job_moves_the_deadline_up_to_the_cap` now also asserts that an
+  extension leaves `last_progress_ms` and `last_progress` alone, and that
+  1441 minutes is refused. Before this, recording an extension as
+  progress (`dl.progress(now)` after `dl.extend`) passed all six deadline
+  tests.
+
+Mutations reproduced in review, each against the six deadline tests:
+tool call not counted (only the tool-call test fails); extensions ignored
+(only the extend test fails); SIGKILL in place of SIGTERM (the idle,
+cap and cancel-during-grace tests fail); the cap dropped from
+`Deadline::at` (the cap and extend tests fail); an extension counted as
+progress (no test failed before the assertion above was added).
+
 ## Left to do
 
-- Not run on Linux; `child_outside_group` reads `/proc/*/stat` there.
-- A dispatched worker's own client looks for its job in the default state
-  directory, because `AUTOBAHN_STATE_DIR` is not in the worker's
-  environment allowlist, so `extend_job` (like `job_status`) from a worker
-  fails when the lead uses another state directory. Not changed here.
-- `kill_group` signals only the worker's group, so a Claude Code tool call
-  in its own group outlives a SIGKILL. SIGTERM first gives `claude` a
-  chance to end its tool calls; I did not check that it does.
+- `kill_group` and `term_then_kill` signal only the worker's group, so a
+  Claude Code tool call in its own group outlives a stop, and a
+  background process a tool call leaves as a direct child of the worker
+  keeps the worker running to its cap. Filed as AB-104, with the open
+  question of whether Claude Code ends its tool calls on SIGTERM.
+- Not run on Linux locally. The PR's rack-ci run on the pi target is the
+  first Linux run; `child_outside_group` reads `/proc/*/stat` there.

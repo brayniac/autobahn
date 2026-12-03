@@ -318,18 +318,7 @@ impl Mcp {
         &self,
         Parameters(p): Parameters<ExtendParams>,
     ) -> Result<Json<Job>, String> {
-        let id = match (&self.worker_job, p.job) {
-            (Some(own), None) => own.clone(),
-            (Some(own), Some(j)) if *own == j => j,
-            (Some(own), Some(j)) => {
-                return Err(format!(
-                    "extend_job is refused: this process was started by dispatch for job {own} \
-                     and may extend only that job, not {j}"
-                ));
-            }
-            (None, Some(j)) => j,
-            (None, None) => return Err("extend_job needs a job id".to_string()),
-        };
+        let id = extend_target(self.worker_job.as_deref(), p.job)?;
         out(self.dispatcher.extend(&id, p.minutes).await)
     }
 
@@ -414,6 +403,24 @@ fn build_instructions(dispatcher: &Dispatcher, is_worker: bool) -> String {
     out
 }
 
+/// The job `extend_job` acts on. A process started by dispatch
+/// (`worker_job` set) may extend only its own job, and may omit the id; any
+/// other caller must name one. A check on this process only, as in
+/// `refuse_in_worker`: a worker running as the same user can still write a
+/// request file into a control directory itself.
+fn extend_target(worker_job: Option<&str>, job: Option<String>) -> Result<String, String> {
+    match (worker_job, job) {
+        (Some(own), None) => Ok(own.to_string()),
+        (Some(own), Some(j)) if own == j => Ok(j),
+        (Some(own), Some(j)) => Err(format!(
+            "extend_job is refused: this process was started by dispatch for job {own} and may \
+             extend only that job, not {j}"
+        )),
+        (None, Some(j)) => Ok(j),
+        (None, None) => Err("extend_job needs a job id".to_string()),
+    }
+}
+
 /// `s` with every run of whitespace, newlines included, replaced by one
 /// space, so a config value cannot add lines to the worker list.
 fn one_line(s: &str) -> String {
@@ -422,7 +429,7 @@ fn one_line(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{INSTRUCTIONS, build_instructions};
+    use super::{INSTRUCTIONS, build_instructions, extend_target};
     use crate::config::{Billing, Config, WorkerConfig};
     use crate::dispatch::Dispatcher;
 
@@ -461,6 +468,16 @@ mod tests {
         refused.headless = false;
         cfg.workers.insert("interactive".into(), refused);
         Dispatcher::new(cfg, "http://x".into(), "/tmp/x".into(), vec![], None)
+    }
+
+    #[test]
+    fn a_worker_may_extend_only_its_own_job() {
+        assert_eq!(extend_target(Some("j1"), None).unwrap(), "j1");
+        assert_eq!(extend_target(Some("j1"), Some("j1".into())).unwrap(), "j1");
+        let e = extend_target(Some("j1"), Some("j2".into())).unwrap_err();
+        assert!(e.contains("only that job"), "{e}");
+        assert_eq!(extend_target(None, Some("j2".into())).unwrap(), "j2");
+        assert!(extend_target(None, None).is_err());
     }
 
     #[test]

@@ -262,6 +262,9 @@ pub struct WorkerInfo {
 
 /// Set in a dispatched worker's environment to the job id.
 pub const WORKER_ENV: &str = "AUTOBAHN_WORKER";
+/// Set in a dispatched worker's environment to the dispatching client's
+/// state directory; `autobahn-client` reads it as `--state-dir`.
+pub const STATE_DIR_ENV: &str = "AUTOBAHN_STATE_DIR";
 
 /// Test hooks that stay in the `dispatch` process (subsection 8). Honoured
 /// only in debug builds.
@@ -756,6 +759,18 @@ impl Dispatcher {
             handoff_path.display().to_string(),
         ));
         worker_env.push(("AUTOBAHN_JOB_DIR".into(), job_dir.display().to_string()));
+        // The worker's own client looks its job up here (`extend_job`,
+        // `job_status`); without it, that client uses the default state
+        // directory, which is the wrong one when this client is not using it.
+        // Absolute, because the worker runs in its worktree.
+        worker_env.retain(|(k, _)| k != STATE_DIR_ENV);
+        worker_env.push((
+            STATE_DIR_ENV.into(),
+            std::path::absolute(&self.state_dir)
+                .unwrap_or_else(|_| self.state_dir.clone())
+                .display()
+                .to_string(),
+        ));
         // Set after the allowlist so it cannot be dropped. The client the
         // worker starts reads it and refuses pickup, checkpoint and
         // dispatch (see mcp.rs).

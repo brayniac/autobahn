@@ -1645,8 +1645,8 @@ the `CodeRef` the job started from, `claim.latest_handoff.code`
 no handoff ("A handoff without the job's commit", below). The
 supervisor's stdin carries what must not be on disk: the token and the
 worker's environment (already filtered by `worker_env`, with
-`isolation.env()`, `AUTOBAHN_HANDOFF_PATH`, `AUTOBAHN_JOB_DIR` and
-`AUTOBAHN_WORKER` added), since the environment can hold an API key. It
+`isolation.env()`, `AUTOBAHN_HANDOFF_PATH`, `AUTOBAHN_JOB_DIR`,
+`AUTOBAHN_STATE_DIR` (since AB-65) and `AUTOBAHN_WORKER` added), since the environment can hold an API key. It
 also carries which lock descriptors are present (subsection 5) and the
 test hooks (subsection 8), which are therefore not in a file a worker
 could rewrite.
@@ -2833,7 +2833,7 @@ group and waits up to 60 s (`TERM_GRACE`) for the worker to exit, then sends
 SIGKILL to the group. A worker that writes its handoff file on SIGTERM has it
 recorded. Neither signal reaches a child in another process group, such as a
 running Claude Code tool call, unless the worker ends it on SIGTERM; such a
-process can outlive the stop. The job ends `timed_out`, and `error` says which
+process can outlive the stop (AB-104). The job ends `timed_out`, and `error` says which
 deadline passed: "worker timed out: no progress for <n> s, over its idle
 timeout of <n> s (idle_timeout_minutes); the last progress was <kind>; it
 exited after SIGTERM", or "it reached its cap of <n> s (max_minutes)". What
@@ -2868,8 +2868,10 @@ long as the worker runs ("Lease renewal while the server is down"), so a
 worker that runs for hours keeps it.
 
 Upgrades. A supervisor started before AB-65 keeps its fixed timeout and
-ignores `extend.*` files. A spec written before AB-65 has no
-`idle_timeout_ms`, so a newer recovery that reads it uses the cap only.
+ignores `extend.*` files. Only the supervisor that started the worker
+enforces a deadline (`worker_stage`); recovery and `notices` read
+`spec.json` but stop no worker for time, so a spec written before AB-65,
+which has no `idle_timeout_ms`, is never run under the idle rule.
 `spec.json` writes the cap under its old name, `timeout_minutes`, so an
 older client can still read a newer spec unless the worker sets
 `idle_timeout_minutes`, which an older client refuses as an unknown key.
@@ -2880,8 +2882,13 @@ builds only. The tests are in `tests/dispatch.rs`:
 `a_worker_that_keeps_printing_runs_past_its_idle_timeout`,
 `an_idle_worker_is_stopped_with_sigterm_and_its_work_committed`,
 `a_busy_worker_is_stopped_at_its_cap`,
-`extend_job_moves_the_deadline_up_to_the_cap` and
-`a_running_tool_call_keeps_a_quiet_worker_alive`.
+`extend_job_moves_the_deadline_up_to_the_cap`,
+`a_running_tool_call_keeps_a_quiet_worker_alive` and
+`cancel_during_the_sigterm_grace_takes_effect_at_once`.
+
+A dispatched worker's environment carries `AUTOBAHN_STATE_DIR`, the
+dispatching client's state directory, so the worker's own client finds
+its job for `extend_job` and `job_status`.
 
 #### 8. Tests
 

@@ -255,6 +255,15 @@ async fn worker_runs_and_hands_off_for_review() {
             .any(|l| l.strip_prefix("AUTOBAHN_WORKER=") == Some(job.id.as_str())),
         "AUTOBAHN_WORKER missing or not the job id: {env}"
     );
+    // The worker's own client finds its job in the dispatcher's state
+    // directory, which is not the default one here.
+    let state_dir = s.tmp.path().join("state");
+    assert!(
+        env.lines().any(|l| l.strip_prefix("AUTOBAHN_STATE_DIR=")
+            == Some(state_dir.display().to_string().as_str())),
+        "AUTOBAHN_STATE_DIR missing or not {}: {env}",
+        state_dir.display()
+    );
     assert!(
         !env.contains("ANTHROPIC_API_KEY"),
         "billing key leaked to worker"
@@ -3153,12 +3162,21 @@ async fn extend_job_moves_the_deadline_up_to_the_cap() {
         h.term_grace_ms = Some(1000);
     });
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    running_state_where(&s, &job.id, |st| st.deadline_ms.is_some()).await;
+    let st = running_state_where(&s, &job.id, |st| st.deadline_ms.is_some()).await;
     assert!(d.extend(&job.id, 0).await.is_err());
+    assert!(d.extend(&job.id, 1441).await.is_err());
+    // Let the worker sit idle for a while, so an extension recorded as
+    // progress would move `last_progress_ms` visibly.
+    tokio::time::sleep(Duration::from_millis(1000)).await;
     let before = autobahn_client::jobfiles::now_ms();
     let v = d.extend(&job.id, 1).await.unwrap();
     let after = autobahn_client::jobfiles::now_ms();
     let dl = v.deadline_ms.unwrap();
+    // An extension is not progress: the last progress is still the start.
+    assert_eq!(v.last_progress.as_deref(), Some("started"), "{v:?}");
+    let (was, now) = (st.last_progress_ms.unwrap(), v.last_progress_ms.unwrap());
+    // Rewritten from the timer at each write, so it can round by a ms.
+    assert!(was.abs_diff(now) <= 50, "last_progress_ms {was} -> {now}");
     // The supervisor converts between its timer and the wall clock, which
     // can round by a millisecond.
     assert!(
