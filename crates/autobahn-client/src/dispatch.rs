@@ -2289,13 +2289,16 @@ const TPL_HEAD: &str = "You are working on task {reference}: {title}\n\n";
 const TPL_BODY: &str = "{body}\n\n";
 const TPL_ACCEPTANCE: &str = "Acceptance criteria:\n{acceptance}\n\n";
 const TPL_HANDOFF: &str = "The previous worker ({author}) left this handoff. Read it before doing anything else.\n\n{handoff}\n\n";
-const TPL_TAIL: &str = "You are in a git worktree on a branch of your own. Commit your work with git as you go; \
-     anything left uncommitted when you exit is committed for you. Do not push and do not \
-     switch branches.\n\n\
+const TPL_TAIL: &str = "You are in a git worktree on a branch of your own. Commit your work with git as you go. \
+     Do not push and do not switch branches: after you exit, the process that started you \
+     commits anything left uncommitted and tries to push your branch, and the handoff it \
+     records says what was pushed.\n\n\
      When you finish or stop, write a handoff to the file {handoff_file} in the root of this \
      worktree, your current directory: markdown with the sections Goal, Done, Decisions (and \
      why), Ruled out, Left to do, Open questions, How to verify. Write it for a reader with \
-     none of your context. Do not commit it; it is read and removed when you exit.\n\n\
+     none of your context. Do not commit it; it is read and removed when you exit. Name \
+     commits in the handoff by sha, and do not say whether they are pushed. Opening the \
+     pull request is the job of the session that dispatched you; do not open one.\n\n\
      The process that started you stops you when you have shown no progress for its idle \
      timeout (no output, no new commit, no change to the handoff file and no running tool \
      call), and in any case at its time cap. It sends your process group SIGTERM, then \
@@ -2504,13 +2507,30 @@ mod tests {
         assert!(p.contains("y {title}"), "{p}");
     }
 
+    /// The rendered prompt tells the worker who commits and pushes after it
+    /// exits, and how the handoff should name commits.
+    #[test]
+    fn prompt_states_who_pushes_after_the_worker_exits() {
+        let p = render_prompt("WEB-1", &serde_json::json!({"title": "t"}), None);
+        assert!(
+            p.contains("the process that started you commits anything left uncommitted and tries to push your branch"),
+            "{p}"
+        );
+        assert!(p.contains("Name commits in the handoff by sha"), "{p}");
+        assert!(p.contains("do not say whether they are pushed"), "{p}");
+        assert!(
+            p.contains("Opening the pull request is the job of the session that dispatched you"),
+            "{p}"
+        );
+    }
+
     /// Pins the version. A change to the template, to `render_prompt` or to
     /// `HANDOFF_FILE` changes the hash; update this value on purpose.
     #[test]
     fn template_version_is_pinned() {
         assert_eq!(
             prompt_template_version(),
-            "99250cfb1e1c932a86b30f7c69b9f0f8216ec597677404e1c6759765a165fbb4"
+            "c2947fe58e16feafe1a6d00f1f0826efc5f6a0cb557973b45feeaf08a23d1463"
         );
     }
 
