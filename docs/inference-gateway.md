@@ -31,14 +31,16 @@ A job's supervisor kills the worker's process group when the job ends. Each
 job has a detached supervisor process (`autobahn-client run-job <id>`, module
 `supervisor.rs`) that is not a descendant of the MCP process, so the kill no
 longer depends on the MCP process staying up. `start_stage` spawns the worker
-with `process_group(0)` and `worker_stage` keeps the group id as `gate.pgid`.
+with `process_group(0)` and records its pid, which is the group id, as
+`gate.pgid`.
 `dispatch::kill_group` sends SIGKILL to that group with `killpg` and then
 reaps the worker. It is called when the worker exits, when the timeout
 passes and when `cancel_requested` is seen (all in `worker_stage`), and for
 SIGTERM, SIGINT and SIGHUP in `stop` (stage `Stage::Worker`).
 
-If the supervisor dies, the next client that looks starts `run-job <id>
---recover` (`recover_main`). Step 2 there calls `procs::kill_worker_group`,
+If the supervisor dies, the next autobahn-client that reads the job's state,
+or that starts up, finds the owner dead and starts `run-job <id> --recover`
+(`recover_main`). Step 2 there calls `procs::kill_worker_group`,
 which kills members of the worker's group (found by group id, via
 `group_members`) that are the worker itself (pid and start time) or whose
 environment has `AUTOBAHN_WORKER=<job id>`, in at most `KILL_ROUNDS` rounds
@@ -241,7 +243,8 @@ job.
 Joining with attempts. The attempts table has no job id column
 (`crates/autobahn-server/migrations/0003_training.sql`). The client's
 idempotency key starts with the job id (`format!("{}-{}", sup.id,
-now_nanos())` in `after_worker` and `finish_attempt` in
+now_nanos())` in `after_worker` and `stop`, and `<id>-recovered` in
+`build_recovered_attempt_sync`, all in
 `crates/autobahn-client/src/supervisor.rs`), so a join on that prefix works today but depends on
 a format nobody promised. Task 3 adds a `job_id` column. Attempts already
 carry token usage read from the trajectory (`input_tokens`,
@@ -309,8 +312,8 @@ callers the owner does not run use the endpoint.
   `done`. A 404 on the lease `DELETE` is ignored.
 - The lease wait is a phase of AB-48's supervisor, `leasing`, after
   `queued` and before `starting` (`docs/design.md`, "Job supervisors", "1.
-  The state file", `phase`; `Phase` in `jobfiles.rs`, which has no `leasing`
-  yet); for a worker without `max_jobs`, which has no queue and no
+  The state file", `phase`; `Phase` in `jobfiles.rs` has no `leasing` on
+  main; task 4, AB-83, adds it); for a worker without `max_jobs`, which has no queue and no
   slot, it follows `dispatching` directly (`supervise_main` in `supervisor.rs`
   goes from the `dispatching` that `dispatch` wrote to `Phase::Starting`
   when `max_jobs` is unset). Waiting for a worker slot first means a local slot sits idle
@@ -322,7 +325,8 @@ callers the owner does not run use the endpoint.
   `state.json` field, `gateway_lease`, as soon as the `POST` returns. The supervisor renews the task
   lease during the wait as it does in `running`. Leaving `leasing` for
   `starting` runs the same check as leaving `queued` (`try_slots` in
-  `supervisor.rs`: `get_task` read through `lease_check_on`, then a
+  `supervisor.rs`: `lease_check`, which reads `get_task` and judges it with
+  `lease_check_on`, then a
   `log_progress` that must return `worker_actor` as holder); on failure it writes `done` with `end =
   failed` and "the lease was lost while leasing" (`try_slots` writes "the
   lease was lost while queued" in the same way); it releases the gateway
@@ -334,9 +338,13 @@ callers the owner does not run use the endpoint.
   job-end call, releases the task into `prior_state` under the lease check
   and writes `end = start_failed`.
 - `dispatch` returns the `Job` for a job in `leasing`, as it does for
-  `queued` (`wait_dispatch` and `DISPATCH_WAIT`, 360 s, in `dispatch.rs`;
-  `leasing` has to be added next to `Phase::Queued` there), otherwise the
-  360 s wait would cancel a long lease wait.
+  `queued`, otherwise its 360 s wait (`DISPATCH_WAIT` in `dispatch.rs`)
+  would cancel a long lease wait. While the supervisor runs,
+  `wait_dispatch` keeps waiting only in `dispatching`, in `starting`, and
+  in `running` or `stopping` before the worker's exec is confirmed; it
+  returns the job in `done` and in every other phase, `queued` among them.
+  A new `leasing` phase therefore returns without a change there, and task
+  4's test pins that.
   `cancel_job`, SIGTERM and AB-48's recovery handle `leasing` the same way:
   first release the task into `prior_state` under the lease check (SIGKILL
   can follow SIGTERM soon), then release the gateway lease named in
@@ -424,7 +432,8 @@ A process whose environment has the entry
 `AUTOBAHN_WORKER=<job id>` is a leftover. A process whose environment reads
 as empty is treated as not matched. `kill_group_matching` marks a round
 incomplete and repeats it when a non-zombie member's environment cannot be
-read or reads as empty, which suits a single group but not a user-wide
+read or reads as empty and the member does not match by other means (the
+worker by pid and start time), which suits a single group but not a user-wide
 listing, where every Apple platform binary returns an empty one (below).
 When the supervisor itself is lost, `recover_main` calls
 `procs::kill_worker_group` and `procs::kill_owner_group`, which kill only
@@ -493,7 +502,8 @@ job's `AUTOBAHN_WORKER` and the sweep does not kill it.
 
 ## Proposed implementation tasks
 
-None is filed; the owner reviews this document first. Each depends only on
+The tasks are filed in the autobahn tracker: task 1 is AB-80, task 2 AB-81,
+task 3 AB-82, task 4 AB-83 and task 5 AB-84. Each depends only on
 the contract in A1 and is tested against a stub endpoint, so none waits for
 interchange. AB-48 is merged (#7), which tasks 1 and 4 depend on (task 4's
 job-end call covers jobs that `recover_main` ends). Tasks 2 to 5 in order.
