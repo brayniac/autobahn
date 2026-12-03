@@ -495,7 +495,9 @@ async fn a_silent_hold_ends_at_the_idle_timeout() {
         (Duration::from_secs(295)..Duration::from_secs(320)).contains(&held),
         "closed after {held:?}"
     );
-    assert_eq!(run.events_of("auto_retry_start").len(), 1);
+    let starts = run.events_of("auto_retry_start");
+    assert_eq!(starts.len(), 1);
+    assert_eq!(starts[0]["errorMessage"], "terminated");
     assert!(reqs.len() == 2 && reqs[1].finished, "{reqs:?}");
 }
 
@@ -616,14 +618,16 @@ fn sse_error(message: &str) -> Script {
 /// message with `stopReason: "error"` and `errorMessage` set to the event's
 /// `message` alone (the `code` and `type` are dropped), does not retry it
 /// because the text matches none of pi's retryable patterns, and exits 1 in
-/// text mode (0 in `--mode json`).
+/// text mode (0 in `--mode json`). The text starts with the
+/// `inference_unavailable: ` prefix A1 item 7 asks of the endpoint, so this
+/// also shows that the prefix alone does not make pi retry.
 #[tokio::test]
 async fn an_sse_error_is_recorded_by_its_message_and_not_retried() {
     let Some(pi) = pi_or_skip() else { return };
     let r = run_both(
         &pi,
-        "SSE error 'request deadline exceeded'",
-        sse_error("request deadline exceeded"),
+        "SSE error, text pi does not retry",
+        sse_error("inference_unavailable: hold limit of 900 s passed"),
     )
     .await;
     assert_eq!((r.json_requests, r.text_requests), (1, 1));
@@ -631,11 +635,17 @@ async fn an_sse_error_is_recorded_by_its_message_and_not_retried() {
     assert!(r.json.events_of("auto_retry_end").is_empty());
     assert_eq!(r.json.status.code(), Some(0));
     assert_eq!(r.text.status.code(), Some(1));
-    assert_eq!(r.text.stderr.trim(), "request deadline exceeded");
+    assert_eq!(
+        r.text.stderr.trim(),
+        "inference_unavailable: hold limit of 900 s passed"
+    );
     let msgs = r.text.assistant_messages();
     assert_eq!(msgs.len(), 1);
     assert_eq!(msgs[0]["stopReason"], "error");
-    assert_eq!(msgs[0]["errorMessage"], "request deadline exceeded");
+    assert_eq!(
+        msgs[0]["errorMessage"],
+        "inference_unavailable: hold limit of 900 s passed"
+    );
     assert_eq!(msgs[0]["content"], json!([]));
 }
 
@@ -647,7 +657,7 @@ async fn an_sse_error_is_recorded_by_its_message_and_not_retried() {
 #[tokio::test]
 async fn an_sse_error_whose_message_pi_counts_as_transient_is_retried() {
     let Some(pi) = pi_or_skip() else { return };
-    let msg = "service unavailable: request deadline exceeded";
+    let msg = "inference_unavailable: service unavailable, hold limit passed";
     let r = run_both(&pi, "SSE error, retryable text", sse_error(msg)).await;
     assert_eq!((r.json_requests, r.text_requests), (4, 4));
     let starts = r.json.events_of("auto_retry_start");
