@@ -4,7 +4,7 @@ opened: 2026-12-03
 updated: 2026-12-03
 task: AB-93
 branch: task/ab-93
-prs: []
+prs: [28]
 ---
 # Codex's model from tool-call metadata
 
