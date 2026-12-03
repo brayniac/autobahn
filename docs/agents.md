@@ -295,7 +295,8 @@ codex exec -s workspace-write -c approval_policy='"never"' '<prompt>'
 
 The workspace-write sandbox keeps `.git` read-only for the agent's shell
 and blocks its network access. `autobahn-client` runs outside the sandbox:
-`pickup` fetches and creates or switches to the task branch, and
+`pickup` creates the task branch (fetching from the remote first) or
+switches to an existing local one, and
 `checkpoint` commits and pushes. With the command above, a run picked up a
 task with no handoff (`pickup` created `task/ab-90` at `origin/main`),
 added a file and checkpointed with release (AB-73, thread

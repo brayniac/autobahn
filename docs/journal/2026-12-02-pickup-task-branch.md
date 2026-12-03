@@ -80,11 +80,14 @@ In `crates/autobahn-client/tests/handoff.rs`:
   existing local task branch; continues the remote's task branch; leaves a
   dirty tree alone; leaves a previous task's branch; a second pickup on the
   task branch keeps uncommitted work; a local branch differing only in case
-  (`task/WEB-1`) is refused. Mutations: creating
+  (`task/WEB-1`) is refused; a project whose repository URL no remote
+  matches leaves the clone alone; with a URL recorded, the matching remote
+  is used even when the current branch tracks another. Mutations: creating
   the branch at local HEAD instead of the remote default tip, skipping the
   dirty check, ignoring the remote's task branch, and resetting an existing
   local branch to HEAD, dropping the already-on-the-branch case, and
-  dropping the case check; each failed a test.
+  dropping the case check, and ignoring the project's repository URL;
+  each failed a test.
 
 ## Decisions
 
@@ -101,6 +104,13 @@ In `crates/autobahn-client/tests/handoff.rs`:
   it may hold the caller's unpushed work. A tree already on the task
   branch stays there even with uncommitted changes, so a second pickup
   after a lost lease does not report a failure.
+- When the task's project records a repository URL, `pickup` moves only a
+  clone with a remote pointing at it, and bases the branch on that remote.
+  Without the check, a session started in one repository that picked up
+  another project's task would switch the wrong clone and a later
+  checkpoint would push the task branch to the wrong remote (found in
+  review). A project with no URL recorded falls back to the current
+  branch's upstream remote, the only remote, or `origin`.
 - A local branch whose name differs from the task branch only in case
   (older handoffs used `task/AB-88`) is refused. On macOS's
   case-insensitive filesystem, switching to `task/ab-88` while a loose

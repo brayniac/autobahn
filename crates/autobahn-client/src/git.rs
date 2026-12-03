@@ -514,6 +514,22 @@ impl Repo {
         Ok((name, sha))
     }
 
+    /// The local remote whose URL is `url`, compared after
+    /// [`normalize_url`].
+    pub async fn remote_for(&self, url: &str) -> Result<String> {
+        let want = normalize_url(url);
+        for r in self.git(&["remote"]).await?.lines() {
+            let u = self.git(&["remote", "get-url", r]).await?;
+            if normalize_url(&u) == want {
+                return Ok(r.to_string());
+            }
+        }
+        bail!(
+            "no remote of {} points at {url}; clone it and run pickup from there",
+            self.root.display()
+        )
+    }
+
     /// The remote a task with no handoff pushes to: the upstream remote of
     /// the repository's current branch, else its only remote, else `origin`.
     pub async fn default_remote(&self) -> Result<String> {
@@ -556,7 +572,11 @@ impl Repo {
     /// A branch with no upstream gets `branch` on the remote as its upstream
     /// (in config; the remote branch need not exist yet), so `checkpoint`
     /// pushes there.
-    pub async fn start_task_branch(&self, branch: &str) -> Result<TaskBranch> {
+    pub async fn start_task_branch(
+        &self,
+        branch: &str,
+        remote: Option<&str>,
+    ) -> Result<TaskBranch> {
         if !valid_branch_name(branch) || PROTECTED.contains(&branch) {
             bail!("task branch name {branch:?} is not usable");
         }
@@ -582,7 +602,10 @@ impl Repo {
                  commit or stash them, or create {branch} yourself"
             );
         }
-        let remote = self.default_remote().await?;
+        let remote = match remote {
+            Some(r) => r.to_string(),
+            None => self.default_remote().await?,
+        };
         let url = self
             .git(&["remote", "get-url", &remote])
             .await

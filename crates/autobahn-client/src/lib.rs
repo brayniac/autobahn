@@ -30,7 +30,7 @@ use autobahn_types::{AgentInfo, CodeRef, Handoff, NewHandoff, TaskState};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::git::{Repo, normalize_url};
+use crate::git::Repo;
 use crate::tracker::Tracker;
 
 /// Everything the client needs to act for one agent actor.
@@ -276,11 +276,16 @@ impl Client {
             // agent may not be able to).
             let reference = result.task["ref"].as_str().unwrap_or(&a.task);
             let branch = format!("task/{}", reference.to_ascii_lowercase());
+            let project = result.task["project"].as_str().unwrap_or_default();
             let started = async {
-                Repo::open(self.dir(&a.repo_path))
-                    .await?
-                    .start_task_branch(&branch)
-                    .await
+                let repo = Repo::open(self.dir(&a.repo_path)).await?;
+                // A project with a repository URL: only a clone of it is
+                // moved, and the branch is based on that remote.
+                let remote = match self.project_repo(project).await? {
+                    Some(url) => Some(repo.remote_for(&url).await?),
+                    None => None,
+                };
+                repo.start_task_branch(&branch, remote.as_deref()).await
             };
             match started.await {
                 Ok(b) => {
@@ -304,26 +309,26 @@ impl Client {
 
     async fn checkout(&self, repo_path: &Option<PathBuf>, code: &CodeRef) -> Result<()> {
         let repo = Repo::open(self.dir(repo_path)).await?;
-        // Find the local remote that points at the handoff's repository.
-        let remotes = repo.git(&["remote"]).await?;
-        let want = normalize_url(&code.repo);
-        let mut found = None;
-        for r in remotes.lines() {
-            let url = repo.git(&["remote", "get-url", r]).await?;
-            if normalize_url(&url) == want {
-                found = Some(r.to_string());
-                break;
-            }
-        }
-        let remote = found.with_context(|| {
-            format!(
-                "no remote of {} points at {}; clone it and run pickup from there",
-                repo.root.display(),
-                code.repo
-            )
-        })?;
+        let remote = repo.remote_for(&code.repo).await?;
         repo.checkout_handoff(&remote, code.branch.as_deref(), &code.commit)
             .await
+    }
+
+    /// The repository URL recorded on project `key`, if it has one.
+    async fn project_repo(&self, key: &str) -> Result<Option<String>> {
+        let list: Value = self
+            .tracker
+            .call("list_projects", json!({ "include_inactive": true }))
+            .await
+            .context("looking up the project's repository")?;
+        Ok(list["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|p| p["key"].as_str() == Some(key))
+            .and_then(|p| p["repo"].as_str())
+            .filter(|r| !r.is_empty())
+            .map(String::from))
     }
 }
 

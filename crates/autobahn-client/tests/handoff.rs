@@ -1038,5 +1038,66 @@ async fn pickup_without_a_handoff_refuses_a_branch_differing_only_in_case() {
     assert_eq!(git(&s.bob_dir, &["rev-parse", "HEAD"]), head);
 }
 
+#[tokio::test]
+async fn pickup_without_a_handoff_leaves_a_clone_of_another_repository_alone() {
+    let s = setup().await;
+    let admin = s.svc.create_user("admin", "A", true).await.unwrap();
+    s.svc
+        .update_project(
+            &admin,
+            "WEB",
+            None,
+            None,
+            None,
+            Some("https://example.invalid/other.git"),
+        )
+        .await
+        .unwrap();
+    let head = git(&s.bob_dir, &["rev-parse", "HEAD"]);
+    let before = current_branch(&s.bob_dir);
+    let p = bob_pickup(&s).await;
+    assert_eq!(p.task["lease_holder"], "bob/codex");
+    assert!(p.checked_out.is_none());
+    let why = p.checkout_skipped.unwrap();
+    assert!(why.contains("example.invalid/other.git"), "{why}");
+    assert_eq!(current_branch(&s.bob_dir), before);
+    assert_eq!(git(&s.bob_dir, &["rev-parse", "HEAD"]), head);
+}
+
+#[tokio::test]
+async fn pickup_without_a_handoff_uses_the_remote_of_the_projects_repository() {
+    let s = setup().await;
+    let admin = s.svc.create_user("admin", "A", true).await.unwrap();
+    // bob's clone has a second remote, made the current branch's upstream;
+    // the project names the first.
+    let other = s.bob_dir.parent().unwrap().join("other.git");
+    git(
+        s.bob_dir.parent().unwrap(),
+        &["init", "--quiet", "--bare", other.to_str().unwrap()],
+    );
+    git(
+        &s.bob_dir,
+        &["remote", "add", "other", other.to_str().unwrap()],
+    );
+    git(&s.bob_dir, &["push", "--quiet", "other", "HEAD:main"]);
+    let b = current_branch(&s.bob_dir);
+    git(
+        &s.bob_dir,
+        &["config", &format!("branch.{b}.remote"), "other"],
+    );
+    let origin = git(&s.bob_dir, &["remote", "get-url", "origin"]);
+    s.svc
+        .update_project(&admin, "WEB", None, None, None, Some(&origin))
+        .await
+        .unwrap();
+    let p = bob_pickup(&s).await;
+    assert!(p.checkout_skipped.is_none(), "{:?}", p.checkout_skipped);
+    assert_eq!(current_branch(&s.bob_dir), "task/web-1");
+    assert_eq!(
+        git(&s.bob_dir, &["config", "branch.task/web-1.remote"]),
+        "origin"
+    );
+}
+
 #[path = "../../../test-support/hygiene.rs"]
 mod hygiene;

@@ -244,7 +244,10 @@ models.
   stands and `checkout_skipped` says why.
 - If the latest handoff has no commit (no handoff yet), it puts the tree on
   the task branch `task/<ref, lowercase>` and reports it in `checked_out`
-  and `task_branch`. It switches to the local branch if one exists, else
+  and `task_branch`. If the task's project has a repository URL, it uses
+  the remote that points at it, and skips (`checkout_skipped`) when no
+  remote does; otherwise it uses the current branch's upstream remote, the
+  only remote, or `origin`. It switches to the local branch if one exists, else
   creates it from the remote's branch of that name if the remote has one,
   else creates it at the tip of the remote's default branch after a fetch.
   It sets the branch's upstream to the same name on that remote when none
