@@ -1,7 +1,7 @@
 //! Writes while another connection holds SQLite's write lock (AB-74). The
 //! server runs a pool of connections over one database file in WAL mode,
-//! so a write that finds the lock taken waits up to the busy timeout and
-//! then fails with SQLITE_BUSY ("database is locked").
+//! so a write that finds the lock taken retries for up to the busy timeout
+//! and then fails with SQLITE_BUSY ("database is locked").
 
 use std::sync::Arc;
 use std::time::Duration;

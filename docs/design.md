@@ -3458,9 +3458,9 @@ mode. Readers do not block the writer, but only one connection writes at
 a time. A statement that finds the write lock held waits for it,
 retrying for up to the busy timeout, 30 s (`BUSY_TIMEOUT` in
 `crates/autobahn-server/src/service/mod.rs`), and then fails with
-SQLITE_BUSY, which the caller sees as "database is locked". The server's
-log has shown statements taking longer than the timeout in total and
-still succeeding (docs/journal/2026-12-02-sqlite-busy.md). Write
+SQLITE_BUSY, which the caller sees as "database is locked". A statement
+can take longer than the timeout in total and still succeed
+(docs/journal/2026-12-02-sqlite-busy.md). Write
 transactions start with `BEGIN IMMEDIATE`, so they wait for the lock at
 the start instead of failing on their first write. A statement waiting
 for the write lock keeps its pool connection. While 8 are waiting, every

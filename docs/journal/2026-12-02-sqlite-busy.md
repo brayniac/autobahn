@@ -16,7 +16,8 @@ once a minute per token.
 AB-74: `create_task` failed with `database is locked` (SQLite code 5)
 while several agents used the server at once. Reproduce it in a test,
 fix it, and mutation-check the test. The task named `create_task`; the
-log showed the failures in `authenticate`, which every request runs.
+log showed the failures in `authenticate`, which every API and MCP
+request runs.
 
 ## Evidence
 
