@@ -168,9 +168,10 @@ pub fn codex_model(meta: &serde_json::Map<String, serde_json::Value>) -> Option<
 }
 
 /// The model Codex sent in the request's metadata, else the caller's
-/// `model`. The metadata comes first because Codex models have passed
-/// model ids they guessed (`gpt-6` and `gpt-6.2` in different runs while
-/// the metadata said `gpt-6.1-sol`); the metadata is set by Codex itself.
+/// `model`. The metadata comes first because it is set by Codex, while
+/// Codex models have passed model ids they guessed (`gpt-6` and `gpt-6.2`
+/// in different runs; AB-71's probe captured `gpt-6.1-sol` in the
+/// metadata).
 fn model(given: Option<String>, ctx: &RequestContext<RoleServer>) -> Option<String> {
     codex_model(&ctx.meta).or_else(|| given.filter(|s| !s.is_empty()))
 }

@@ -18,8 +18,11 @@ AB-71 handled the session id
 
 Codex sends its model with every MCP tool call (codex-cli 0.173.0, captured as
 `gpt-6.1-sol` in AB-71's probe). The `model` argument Codex agents passed was
-`gpt-6` in AB-10 and AB-90 runs and `gpt-6.2` in AB-89's handoff (from the
-AB-93 task body). Record the metadata's model, or record why not.
+`gpt-6` in AB-10 and AB-90 runs and `gpt-6.2` in AB-89's handoff (AB-10:
+handoff 01a23828 in
+[2026-12-02-codex-round-trip.md](2026-12-02-codex-round-trip.md); AB-89:
+handoff 01a2394e; AB-90: handoff 01a23969). Record the metadata's model, or
+record why not.
 
 ## What changed
 
