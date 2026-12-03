@@ -142,6 +142,7 @@ fn worker(script: &Path) -> WorkerConfig {
         trajectory_format: None,
         trajectory_stdout: false,
         attribution: None,
+        model_name: None,
     }
 }
 
@@ -1989,7 +1990,7 @@ async fn worker_and_client_commits_carry_the_trailer_once() {
 }
 
 #[tokio::test]
-async fn default_trailer_names_model_and_agent() {
+async fn default_trailer_is_co_authored_by_model() {
     let s = setup().await;
     let body = format!("echo n > notes.txt\n{HANDOFF}");
     let (d, _) = with_attribution(&s, "a.sh", &body, None);
@@ -1997,7 +1998,7 @@ async fn default_trailer_names_model_and_agent() {
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     let msgs = pushed_messages(&s, "task/web-1");
     assert!(
-        msgs[0].ends_with("\n\nAutobahn-Worker: qwen3-coder (pi)"),
+        msgs[0].ends_with("\n\nCo-Authored-By: qwen3-coder <noreply@localhost>"),
         "{msgs:?}"
     );
 }
@@ -2182,10 +2183,7 @@ async fn attribution_off_leaves_the_repositorys_prepare_commit_msg_alone() {
     let msgs = pushed_messages(&s, "task/web-1");
     assert!(msgs.iter().any(|m| m.contains("Repo: ran")), "{msgs:?}");
     for m in &msgs {
-        assert!(
-            !m.contains("Co-Authored-By") && !m.contains("Autobahn-Worker"),
-            "{m:?}"
-        );
+        assert!(!m.contains("Co-Authored-By"), "{m:?}");
     }
 }
 
