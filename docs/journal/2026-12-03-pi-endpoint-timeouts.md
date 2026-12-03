@@ -41,9 +41,10 @@ design.
 All from local runs on 2026-12-03 with Homebrew `pi-coding-agent` 1.5.0;
 the tables are in `docs/inference-gateway.md`, A5, "Measured".
 
-- Pinged hold with pi defaults: RESULT_PINGED_SHORT
-- Silent hold with pi defaults: pi closed the request 301.6 s after it
-  arrived with `errorMessage: "terminated"` and retried.
+- Pinged hold with pi defaults: a request pinged every 30 s for 930 s completed
+  on its first attempt; pi exited 0 after 930.2 s with no retry.
+- Silent hold with pi defaults: pi closed the request 301.4 s after it
+  arrived (301.6 s in an earlier run) with `errorMessage: "terminated"` and retried.
 - Scaled down (both timeouts 10 s): a 31 s pinged hold completes; a silent
   one is closed at 10.5 s. Mutation (pings removed from the pinged test):
   four requests each closed at 10.5 s, `finalError: "terminated"`, test red.

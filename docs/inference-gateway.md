@@ -449,8 +449,8 @@ arrived and when pi closed it.
 
 | Test | Settings | Stub | Result |
 | --- | --- | --- | --- |
-| `pi_waits_through_a_pinged_hold_longer_than_its_timeouts` (ignored, run by hand) | pi defaults | `: ping` every 30 s for 930 s, then content | RESULT_PINGED |
-| `a_silent_hold_ends_at_the_idle_timeout` (ignored, run by hand) | pi defaults | first request silent for 420 s, later ones answered at once | pi closed the first request 301.6 s after it arrived, emitted `auto_retry_start` with `errorMessage: "terminated"`, and the second request succeeded |
+| `pi_waits_through_a_pinged_hold_longer_than_its_timeouts` (ignored, run by hand) | pi defaults | `: ping` every 30 s for 930 s, then content | one request, no `auto_retry_*` events, the stub's script ran to its end, exit 0 after 930.2 s; the session JSONL holds one assistant message with `stopReason: "stop"` |
+| `a_silent_hold_ends_at_the_idle_timeout` (ignored, run by hand) | pi defaults | first request silent for 420 s, later ones answered at once | pi closed the first request 301.4 s after it arrived (301.6 s in an earlier run), emitted `auto_retry_start` with `errorMessage: "terminated"`, and the second request succeeded |
 | `pi_waits_through_a_pinged_hold_scaled_down` | `httpIdleTimeoutMs` and `retry.provider.timeoutMs` 10,000 | ping every 3 s for 31 s, then content | one request, completed, exit 0 after 31.4 s |
 | `a_silent_hold_ends_at_the_idle_timeout_scaled_down` | as above | first request silent for 31 s | closed 10.5 s after it arrived; `terminated`; retried |
 
