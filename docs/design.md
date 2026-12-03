@@ -361,10 +361,11 @@ clock difference with the server and the last try's own length.
 
 A renewal that still fails is logged and the worker keeps running. If the
 server is back before the lease expires, the next renewal extends it. If the
-lease expires first, the sweeper returns the task to `ready` (or `review`),
-and when the job finishes, the lease check decides what happens, as for any
-other lost lease: `finish`'s release is refused, and the fallback path
-writes a handoff when only `lease_expired` events follow the claim.
+lease expires first, the task returns to `review` or `blocked` if it was
+dispatched from that state, otherwise to `ready`. When the job finishes,
+the lease check decides what happens, as for any other lost lease:
+`finish`'s release is refused, and the fallback path writes a handoff when
+only `lease_expired` events follow the claim.
 
 #### A release that runs out of budget
 
@@ -386,7 +387,7 @@ the file's server is the client's:
   state. The job's `released` becomes true.
 - Only `lease_expired` events follow the claim: `write_handoff` (the server
   accepts it from the last claimant when no one has claimed since). The
-  task stays in the state the sweeper gave it. The job's `handoff_written`
+  task stays in the state the sweeper left it in. The job's `handoff_written`
   becomes true.
 - The lease check fails (someone else has claimed or released the task), or
   the server refuses the call: the file is renamed `release.rejected.json`
