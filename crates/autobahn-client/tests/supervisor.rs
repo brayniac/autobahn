@@ -2429,5 +2429,241 @@ async fn a_supervisor_dead_after_the_fallback_handoff_is_not_handed_off_twice() 
     );
 }
 
+// ---------------------------------------------------------------------------
+// Retrying server calls (docs/design.md, "Retrying server calls"). The
+// server sits behind a proxy the tests stop and start again.
+
+/// Put a stoppable proxy in front of the setup's server, and point the
+/// setup at it.
+async fn behind_proxy(s: &mut Setup) -> proxy::Proxy {
+    let p = proxy::Proxy::start(&s.base).await;
+    s.base = p.url();
+    p
+}
+
+#[tokio::test]
+async fn a_renewal_failing_for_several_intervals_keeps_the_worker_and_the_job_releases_when_back() {
+    let mut s = setup().await;
+    let proxy = behind_proxy(&mut s).await;
+    let mut d = D::new(gated(&s));
+    d.hooks.renew_every_ms = Some(300);
+    d.hooks.retry_first_delay_ms = Some(50);
+    let d = d.build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let jd = job_dir(&s, &job.id);
+    wait_file(&jd.join("started"), 30).await;
+    proxy.stop().await;
+    // Five renew intervals with the server down.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(state(&s, &job.id)["phase"], "running");
+    assert!(alive(owner_pid(&s, &job.id)));
+    assert!(alive(read_pid(&jd.join("child.pid"))));
+    // Once the server is back, renewals reach it again.
+    let renewals = |t: &Value| {
+        t["history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == "progress" && e["data"]["note"] == "worker running")
+            .count()
+    };
+    let before = renewals(&task(&s, "WEB-1").await);
+    proxy.restart().await;
+    let t0 = std::time::Instant::now();
+    while renewals(&task(&s, "WEB-1").await) <= before {
+        assert!(
+            t0.elapsed() < Duration::from_secs(10),
+            "no renewal reached the server after it came back"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    proxy.stop().await;
+    // The worker finishes while the server is still down; the release is
+    // retried until it is back.
+    // A renewal being retried does not hold up the loop that waits for the
+    // worker: its exit is seen while the server is still down.
+    std::fs::write(jd.join("go"), "").unwrap();
+    let t0 = std::time::Instant::now();
+    while state(&s, &job.id)["phase"] != "finishing" {
+        assert!(
+            t0.elapsed() < Duration::from_secs(10),
+            "phase {}",
+            state(&s, &job.id)["phase"]
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(state(&s, &job.id)["phase"], "finishing");
+    proxy.restart().await;
+    let job = wait_done(&d, &job.id, 60).await;
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    let t = task(&s, "WEB-1").await;
+    assert_eq!(t["task"]["state"], "review");
+    let h = t["latest_handoff"].clone();
+    assert!(h["body"].as_str().unwrap().contains("## Done\nwork"), "{h}");
+    assert_eq!(h["code"]["commit"], remote_tip(&s, "task/web-1"));
+    assert_eq!(attempts(&s, "WEB-1").await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_queued_job_sees_a_cancel_while_the_server_is_down() {
+    let mut s = setup().await;
+    let proxy = behind_proxy(&mut s).await;
+    let mut w = gated(&s);
+    w.max_jobs = Some(1);
+    let mut d = D::new(w);
+    d.hooks.retry_first_delay_ms = Some(50);
+    let d = d.build(&s);
+    let a = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    wait_file(&job_dir(&s, &a.id).join("started"), 30).await;
+    let b = d.dispatch("WEB-2", "pi-local", &s.repo).await.unwrap();
+    assert_eq!(b.phase.as_deref(), Some("queued"), "{b:?}");
+    proxy.stop().await;
+    // A frees its slot when it starts finishing; its release then waits
+    // for the server.
+    std::fs::write(job_dir(&s, &a.id).join("go"), "").unwrap();
+    let t0 = std::time::Instant::now();
+    while state(&s, &a.id)["phase"] != "finishing" {
+        assert!(t0.elapsed() < Duration::from_secs(10));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    std::fs::write(ctl(&s, &b.id).join("cancel"), "").unwrap();
+    // B's lease check for the free slot gets no answer within its 10 s, so
+    // B stays queued and sees the cancel before the server is back. The
+    // cancel's release then makes a lease check with the 15-minute budget;
+    // its first retry warning ("of 900 s") shows the cancel was seen. With
+    // a 15-minute budget on the queue's own check, that warning comes at
+    // once, and B takes the slot when the server is back.
+    let log = ctl(&s, &b.id).join("supervisor.log");
+    let t0 = std::time::Instant::now();
+    while !std::fs::read_to_string(&log).is_ok_and(|l| {
+        l.lines()
+            .any(|l| l.contains("autobahn get_task got no response") && l.contains("of 900 s"))
+    }) {
+        assert!(
+            t0.elapsed() < Duration::from_secs(60),
+            "no lease check retry in {log:?} (this test reads the supervisor's warn log: \
+             RUST_LOG must be unset or let autobahn_client warnings through)"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    proxy.restart().await;
+    let jb = wait_done(&d, &b.id, 60).await;
+    assert_eq!(jb.end.as_deref(), Some("canceled"), "{jb:?}");
+    let t = task(&s, "WEB-2").await;
+    let left_queue = t["history"].as_array().unwrap().iter().any(|e| {
+        e["kind"] == "progress"
+            && e["data"]["note"]
+                .as_str()
+                .is_some_and(|n| n.starts_with("leaving the queue"))
+    });
+    assert!(!left_queue, "B took the slot after the server came back");
+    assert_eq!(t["task"]["state"], "ready");
+    wait_done(&d, &a.id, 60).await;
+}
+
+/// Run a client-start resume until it does something, for up to 10 s. A
+/// client start skips a control directory whose lock is held, and a child
+/// forked by another test in this process holds it for a moment, until its
+/// exec closes the descriptor; a later start takes the directory.
+async fn retried<F, Fut>(f: F) -> Vec<String>
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Vec<String>>,
+{
+    let t0 = std::time::Instant::now();
+    loop {
+        let v = f().await;
+        if !v.is_empty() || t0.elapsed() > Duration::from_secs(10) {
+            return v;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Dispatch a gated job, stop the server, let the worker finish, and wait
+/// for the job to end with its release kept. Returns the job id.
+async fn job_with_a_kept_release(s: &Setup, proxy: &proxy::Proxy) -> String {
+    let mut d = D::new(gated(s));
+    d.hooks.retry_first_delay_ms = Some(50);
+    d.hooks.retry_budget_ms = Some(500);
+    let d = d.build(s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let jd = job_dir(s, &job.id);
+    wait_file(&jd.join("started"), 30).await;
+    proxy.stop().await;
+    std::fs::write(jd.join("go"), "").unwrap();
+    let done = wait_done(&d, &job.id, 60).await;
+    let err = done.error.clone().unwrap_or_default();
+    assert!(err.contains("unreachable for"), "{err}");
+    assert!(err.contains("release.pending.json"), "{err}");
+    let ctl = ctl(s, &job.id);
+    // `done` is written before the supervisor exits, and a client start
+    // skips a control directory whose lock is held.
+    let t0 = std::time::Instant::now();
+    while autobahn_client::procs::try_lock_existing(&ctl.join("supervisor.lock"))
+        .unwrap()
+        .is_none()
+    {
+        assert!(
+            t0.elapsed() < Duration::from_secs(10),
+            "the lock stayed held"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(ctl.join("release.pending.json").is_file());
+    assert!(ctl.join("attempt.pending.json").is_file());
+    assert_eq!(state(s, &job.id)["released"], false);
+    job.id
+}
+
+#[tokio::test]
+async fn a_release_that_fails_past_its_budget_is_completed_at_the_next_client_start() {
+    let mut s = setup().await;
+    let proxy = behind_proxy(&mut s).await;
+    let id = job_with_a_kept_release(&s, &proxy).await;
+    // Nothing reached the server.
+    assert_eq!(task(&s, "WEB-1").await["task"]["state"], "in_progress");
+    proxy.restart().await;
+    let d = D::new(gated(&s)).build(&s);
+    let done = retried(|| d.resume_pending_releases()).await;
+    assert_eq!(done.len(), 1, "{done:?}");
+    assert!(d.resume_pending_releases().await.is_empty());
+    let ids = retried(|| d.resume_pending_attempts()).await;
+    assert_eq!(ids.len(), 1);
+    let t = task(&s, "WEB-1").await;
+    assert_eq!(t["task"]["state"], "review");
+    let h = t["latest_handoff"].clone();
+    assert!(h["body"].as_str().unwrap().contains("## Done\nwork"), "{h}");
+    assert_eq!(h["code"]["commit"], remote_tip(&s, "task/web-1"));
+    assert_eq!(attempts(&s, "WEB-1").await.len(), 1);
+    let st = state(&s, &id);
+    assert_eq!(st["released"], true);
+    assert!(!ctl(&s, &id).join("release.pending.json").exists());
+}
+
+#[tokio::test]
+async fn a_kept_release_whose_lease_was_swept_writes_the_handoff() {
+    let mut s = setup().await;
+    let proxy = behind_proxy(&mut s).await;
+    let id = job_with_a_kept_release(&s, &proxy).await;
+    expire_leases(&s).await;
+    s.svc.sweep_expired_leases().await.unwrap();
+    proxy.restart().await;
+    let d = D::new(gated(&s)).build(&s);
+    assert_eq!(retried(|| d.resume_pending_releases()).await.len(), 1);
+    let t = task(&s, "WEB-1").await;
+    // The sweeper put the task back; the job's handoff is on it.
+    assert_eq!(t["task"]["state"], "ready");
+    let h = t["latest_handoff"].clone();
+    assert!(h["body"].as_str().unwrap().contains("## Done\nwork"), "{h}");
+    assert_eq!(h["code"]["commit"], remote_tip(&s, "task/web-1"));
+    assert_eq!(state(&s, &id)["handoff_written"], true);
+    assert!(!ctl(&s, &id).join("release.pending.json").exists());
+}
+
+#[path = "support/proxy.rs"]
+mod proxy;
+
 #[path = "../../../test-support/hygiene.rs"]
 mod hygiene;
