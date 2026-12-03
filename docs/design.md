@@ -397,12 +397,13 @@ the file's server is the client's:
 Only a client start sends a kept release. A job that ran longer than 30
 minutes has at most 30 minutes of lease left when its worker exits, because
 each renewal sets the expiry to 30 minutes ahead, and `release_task` can
-spend up to 17 of them (its 15-minute budget plus a last try of up to 2
-minutes) before the release is kept. If no client starts before the lease
+spend up to 17 of them (its 15-minute budget plus up to 2 minutes for the
+try still running when the budget ends) before the release is kept. If no client starts before the lease
 expires, the next start finds only `lease_expired` after the claim (unless
 someone has claimed the task since): it writes the handoff, and the task
-stays in the state the sweeper returned it to, the one it was dispatched
-from, instead of moving to the kept state. AB-100 tracks sending kept releases from a running
+stays in the state the sweeper returned it to (`review` if it was
+dispatched from `review`, otherwise `ready`) instead of moving to the kept
+state. AB-100 tracks sending kept releases from a running
 client.
 
 Each completion adds a warning to the job saying what a later client start
@@ -3195,8 +3196,9 @@ Before the first request the client writes the payload to
 `attempt.pending.json` in the job directory, so a client that exits during
 the upload leaves the file for its next start. A request that gets no
 response is retried under the supervisor's 15-minute budget ("Retrying
-server calls"). After a 401, 408, 429, or a 5xx other than 502-504, the
-client sends it again after 2, 10 and 30 seconds. On success the file is
+server calls"). After any other failure that is not a 4xx (except 401,
+408 and 429), such as a 5xx other than 502-504, the client sends it again
+after 2, 10 and 30 seconds. On success the file is
 removed. If every try fails, the file stays, the job's warnings say why, and
 the job has no attempt id. If the file cannot be written, the warning says so
 and the attempt is not kept past the client's run.
@@ -3206,10 +3208,10 @@ gets its final state and attempt id together, so a job that is no longer
 running has its attempt id or a warning saying why not. While the server
 answers, that wait is at most the three delays (42 seconds) plus four
 requests of up to two minutes each. While it does not answer, a request is
-retried for 15 minutes and the upload is then kept. A try refused with a
-401, 408, 429, or a 5xx other than 502-504 ends that request at once; after
-the next delay the next of the four requests is sent, with 15 minutes of its
-own.
+retried for 15 minutes and the upload is then kept. Any other failure
+that is not a 4xx (except 401, 408 and 429), such as a 5xx other than
+502-504, ends that request at once; after the next delay the next of the
+four requests is sent, with 15 minutes of its own.
 
 When the client starts, it uploads each `attempt.pending.json` under the
 state directory's `jobs/`, in the background, as the worker the attempt

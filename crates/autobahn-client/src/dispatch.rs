@@ -1420,8 +1420,8 @@ fn clean_stale_tmp(dir: &Path) {
 /// `PENDING_ATTEMPT_FILE` in `job_dir` (unless it is already there), so a
 /// client that exits during the upload leaves it for the next start. A
 /// request that gets no response is retried by `tracker` under its policy;
-/// after a refusal a retry may change (401, 408, 429, or a 5xx other than
-/// 502-504, which count as no response) it is sent again
+/// after any other failure that is not a 4xx (except 401, 408 and 429),
+/// such as a 5xx other than 502-504, it is sent again
 /// after each of `delays`. The file is removed once the server has it.
 /// Every request carries the attempt's idempotency key, so a retry after a
 /// timeout that did reach the server returns the attempt already stored. A refusal a retry cannot change moves the file to
@@ -1486,8 +1486,8 @@ pub(crate) async fn upload_attempt_with(
             )));
         }
         // The tracker has already retried a call that got no response for
-        // its whole budget; `delays` are for refusals a retry may change
-        // (401, 408, 429, or a 5xx other than 502-504).
+        // its whole budget; `delays` are for any other failure that is not
+        // a 4xx (except 401, 408 and 429).
         let delay = if crate::tracker::is_unreachable(&err) {
             None
         } else {

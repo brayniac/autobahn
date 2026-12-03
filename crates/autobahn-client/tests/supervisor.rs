@@ -2542,7 +2542,8 @@ async fn a_queued_job_sees_a_cancel_while_the_server_is_down() {
     }) {
         assert!(
             t0.elapsed() < Duration::from_secs(60),
-            "no lease check retry in {log:?}"
+            "no lease check retry in {log:?} (this test reads the supervisor's warn log: \
+             RUST_LOG must be unset or let autobahn_client warnings through)"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }

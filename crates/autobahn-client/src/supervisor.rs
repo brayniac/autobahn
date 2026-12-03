@@ -1072,8 +1072,9 @@ fn load(layout: Layout, id: &str, payload: &Payload) -> Result<Sup> {
 const LEASE_MARGIN: Duration = Duration::from_secs(2 * 60);
 
 /// Retry budget of the lease check and `log_progress` a queued job makes
-/// when it takes a worker slot. One try may still take up to 60 s: 30 s to
-/// connect and 30 s for the call (`try_timeout` in `tracker.rs`).
+/// when it takes a worker slot. One try may still take up to 60 s once it
+/// holds the connection (30 s to connect and 30 s for the call;
+/// `try_timeout` in `tracker.rs`), after any wait for a renewal's try on it.
 const QUEUE_CALL_BUDGET: Duration = Duration::from_secs(10);
 
 /// Renews the job's lease with `log_progress` in a task of its own, so a
