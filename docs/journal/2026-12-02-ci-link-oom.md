@@ -44,8 +44,12 @@ MiB RSS each (207524, 210527 and 210662 4 KiB pages), three `rustc` at 160 to
 240 MiB, and `cargo` at 200 MiB. PR #20's log has the same message for the
 same output path (`anon-rss:852960kB`).
 
-Of the 14 `rack-ci/test` runs for this repository that completed by then
-(`systemslab experiment list`), 12 passed and these 2 failed.
+Of the `rack-ci/test` runs for this repository that completed between
+2026-12-02 20:51 and 2026-12-03 02:16 UTC (`systemslab experiment list`), 13
+passed and these 2 failed. A third run failed the same way after this
+measurement started: PR #22 at 0cd324e (experiment
+`01a239da-136e-71fe-4d0d-f1908de7befe`, created 03:02), where ld was
+OOM-killed linking `autobahn-client`'s `supervisor` test binary.
 
 The pi target is not the bare Pi the rack-ci onboarding notes describe. The
 experiment spec (artifact `experiment.json`) runs the check in an `anvil-vm`
@@ -130,8 +134,11 @@ sampler can miss a peak shorter than that.
   binaries linking at once, not one outsized binary, and every binary links
   the same dependency set, so splitting adds links.
 
-## Left to do
+## Acceptance
 
-- Three consecutive green `rack-ci/test` runs on the PR head, which needs the
-  branch pushed. Rerunning a rack-ci commit status is the rack owner's step
-  (`rack-ci build` on delta).
+AB-94's acceptance asks for three consecutive green `rack-ci/test` runs of
+the same head. Rerunning a rack-ci commit status is the rack owner's step
+(`rack-ci build` on delta), so the review accepted the three fresh-guest
+SystemsLab runs above in their place: they use rack-ci's guest spec (shape
+`a72.c`, `memory_gib = 4`, `debian-13-6.12`) and the check's command with
+the new variable. The PR's own `rack-ci/test` run is the fourth.
