@@ -271,8 +271,12 @@ A fresh reviewer read 48e1021. Findings and what was done:
   time while the supervisor's timer runs on a clock that stops during a
   suspend, so a job that ran across a laptop sleep was reported `overdue`
   while healthy. The worker stage's 1 s poll now writes it again when it
-  drifts more than 5 s. Not tested by a suspend; `wall_deadline_ms` is
-  the arithmetic.
+  drifts more than 5 s. No test covers the drift update; it needs a
+  suspend or a clock offset hook.
+- Fifth review (3970230), merge with small findings, fixed: the
+  `release_rejected` test compared a kernel ctime with the wall clock,
+  which can lag by a tick on Linux, and now compares two ctimes; a failed
+  drift write is retried on the next tick; wording.
 - Deferred to AB-99: a lead that got a failure from `wait_job` is told
   again by the `Stop` hook, which costs one forced continuation. Nothing
   records that `wait_job` returned the job.

@@ -28,8 +28,8 @@ use crate::procs;
 pub const WINDOW: Duration = Duration::from_secs(24 * 3600);
 /// A running job is overdue this long after its deadline. The supervisor
 /// kills the worker at the deadline and moves to `finishing` within
-/// seconds, and moves `deadline_ms` later by any time the machine spent
-/// suspended within a second of waking, so a job still `running` after
+/// seconds, and within a second of waking moves `deadline_ms` later by the
+/// time the machine spent suspended, so a job still `running` after
 /// this has a supervisor that is not acting on its timeout.
 pub const OVERDUE_GRACE: Duration = Duration::from_secs(120);
 /// Seen-marker files not written for this long are removed.
@@ -129,7 +129,8 @@ fn rejected_release(id: &str, ctl: &Path, st: &State, now_ms: u64) -> Option<Not
         state: "release_rejected".into(),
         error: Some(format!(
             "the release and handoff kept for a later client start were not sent: the server \
-             refused them, the task was claimed since, or the kept file could not be read; \
+             refused them, the task was claimed, released, completed or moved since, or the \
+             kept file could not be read; \
              they are in {}",
             file.display()
         )),
@@ -732,20 +733,17 @@ mod tests {
             .unwrap()
             .set_modified(kept_at)
             .unwrap();
-        // set_modified sets the ctime too; wait so the rename's own ctime
-        // update is what the check below sees.
+        // set_modified sets the ctime too; wait past it so the rename's own
+        // ctime update is what the check below sees. Both ctimes come from
+        // the kernel's clock, so the comparison does not depend on how far
+        // that clock lags the wall clock.
+        use std::os::unix::fs::MetadataExt;
+        let c0 = std::fs::metadata(&pending).unwrap().ctime();
         std::thread::sleep(Duration::from_millis(1100));
-        let before_rename = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
         let rejected = ctl.join(crate::supervisor::REJECTED_RELEASE_FILE);
         std::fs::rename(&pending, &rejected).unwrap();
-        {
-            use std::os::unix::fs::MetadataExt;
-            let ctime = std::fs::metadata(&rejected).unwrap().ctime();
-            assert!(ctime >= before_rename, "rename left ctime at {ctime}");
-        }
+        let c1 = std::fs::metadata(&rejected).unwrap().ctime();
+        assert!(c1 > c0, "rename left ctime at {c1} (was {c0})");
         let n = fx.take("s1");
         assert_eq!(n.len(), 1, "{n:?}");
         assert_eq!(n[0].state, "release_rejected");

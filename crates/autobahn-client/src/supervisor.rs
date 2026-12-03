@@ -1992,9 +1992,11 @@ async fn worker_stage(
                     jobfiles::now_ms(),
                     (started + timeout).saturating_duration_since(tokio::time::Instant::now()),
                 );
-                if now.abs_diff(deadline_ms) > DEADLINE_DRIFT_MS {
+                // A failed write (logged by `save`) is tried again next tick.
+                if now.abs_diff(deadline_ms) > DEADLINE_DRIFT_MS
+                    && sup.save(|s| s.deadline_ms = Some(now)).is_ok()
+                {
                     deadline_ms = now;
-                    let _ = sup.save(|s| s.deadline_ms = Some(now));
                 }
             }
             _ = renew.tick() => renewer.renew("worker running".into()),
