@@ -16,10 +16,10 @@ and a `v<digit>` tag builds the server's Debian package.
 - autobahn-client sends a call again when the server answers 503 with
   `Retry-After`, or with a tool error that starts with that text. This
   includes `claim_task` and `release_task`. The retries share the 60 s or
-  15 minute budget of other retries; each try waits up to 30 s, the server's
-  busy timeout, so a lock held for longer than about 30 s still fails an
-  interactive call. A 503 without `Retry-After` is still treated as "may
-  have been applied".
+  15 minute budget of other retries. The server takes its 30 s busy timeout
+  to answer, and each try of a tool call is allowed at least 30 s, so a lock
+  held for longer than about 30 s can still fail an interactive call. A 503
+  without `Retry-After` is still treated as "may have been applied".
 - A 0.1.9 client talking to the new server reads the not-applied tool error
   as a refusal, as it read the old database error. It reads a 503 as "may
   have been applied". It repeats `POST /api/attempts` and other calls that
