@@ -2287,14 +2287,15 @@ const TPL_BODY: &str = "{body}\n\n";
 const TPL_ACCEPTANCE: &str = "Acceptance criteria:\n{acceptance}\n\n";
 const TPL_HANDOFF: &str = "The previous worker ({author}) left this handoff. Read it before doing anything else.\n\n{handoff}\n\n";
 const TPL_TAIL: &str = "You are in a git worktree on a branch of your own. Commit your work with git as you go. \
-     Do not push and do not switch branches: the client commits anything left uncommitted and \
-     pushes the task branch after the worker exits.\n\n\
+     Do not push and do not switch branches: after you exit, the process that started you \
+     commits anything left uncommitted and tries to push your branch, and the handoff it \
+     records says what was pushed.\n\n\
      When you finish or stop, write a handoff to the file {handoff_file} in the root of this \
      worktree, your current directory: markdown with the sections Goal, Done, Decisions (and \
      why), Ruled out, Left to do, Open questions, How to verify. Write it for a reader with \
      none of your context. Do not commit it; it is read and removed when you exit. Name \
      commits in the handoff by sha, and do not say whether they are pushed. Opening the \
-     pull request is the lead's job; do not open one.\n\n\
+     pull request is the job of the session that dispatched you; do not open one.\n\n\
      The process that started you stops you when you have shown no progress for its idle \
      timeout (no output, no new commit, no change to the handoff file and no running tool \
      call), and in any case at its time cap. It sends your process group SIGTERM, then \
@@ -2506,16 +2507,16 @@ mod tests {
     /// The rendered prompt tells the worker who commits and pushes after it
     /// exits, and how the handoff should name commits.
     #[test]
-    fn prompt_states_the_client_pushes_when_the_worker_exits() {
+    fn prompt_states_who_pushes_after_the_worker_exits() {
         let p = render_prompt("WEB-1", &serde_json::json!({"title": "t"}), None);
         assert!(
-            p.contains("the client commits anything left uncommitted and pushes the task branch after the worker exits"),
+            p.contains("the process that started you commits anything left uncommitted and tries to push your branch"),
             "{p}"
         );
         assert!(p.contains("Name commits in the handoff by sha"), "{p}");
         assert!(p.contains("do not say whether they are pushed"), "{p}");
         assert!(
-            p.contains("Opening the pull request is the lead's job"),
+            p.contains("Opening the pull request is the job of the session that dispatched you"),
             "{p}"
         );
     }
@@ -2526,7 +2527,7 @@ mod tests {
     fn template_version_is_pinned() {
         assert_eq!(
             prompt_template_version(),
-            "0ce6d687f81034ab91dc5eb203cd03cf3e0e8a4a6626d7bd1162bc839dd74ac8"
+            "c2947fe58e16feafe1a6d00f1f0826efc5f6a0cb557973b45feeaf08a23d1463"
         );
     }
 
