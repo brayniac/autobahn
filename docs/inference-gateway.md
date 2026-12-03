@@ -442,7 +442,8 @@ callers the owner does not run use the endpoint.
 Against pi 1.5.0 (Homebrew `pi-coding-agent` 1.5.0, macOS, run on
 2026-12-03), with the stub endpoint and tests in
 `crates/autobahn-client/tests/pi_endpoint.rs`. Each test runs `pi -p` with
-dispatch's flags and its own `PI_CODING_AGENT_DIR`, whose `models.json`
+dispatch's flags plus `--offline` and `--no-tools`, and its own
+`PI_CODING_AGENT_DIR`, whose `models.json`
 points one `openai-completions` model at the stub. The stub sends 200 and
 SSE headers at once, then follows a script, and records when each request
 arrived and when pi closed it.

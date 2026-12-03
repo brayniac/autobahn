@@ -12,7 +12,8 @@
 //! Each test runs the real `pi` from PATH with its own agent directory
 //! (`PI_CODING_AGENT_DIR`) holding a `models.json` that points one model at
 //! the stub, and skips with a printed reason when `pi` is not on PATH. The
-//! long-hold tests run for 15 and 10 minutes, so they are `#[ignore]`d:
+//! full-scale tests run for about 15.5 and 5 minutes, so they are
+//! `#[ignore]`d:
 //!
 //! ```text
 //! cargo test -p autobahn-client --test pi_endpoint -- --ignored --nocapture
@@ -293,8 +294,9 @@ fn jsonl_files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 /// Run `pi -p --mode json` once against `stub` with the dispatch worker's
-/// flags (`config.rs`'s example pi command) and `settings` as the agent
-/// directory's `settings.json`.
+/// flags (`config.rs`'s example pi command) plus `--offline` (no startup
+/// network calls) and `--no-tools`, and `settings` as the agent directory's
+/// `settings.json`.
 async fn run_pi(pi: &Path, stub: &Stub, settings: Value) -> PiRun {
     run_pi_mode(pi, stub, settings, "json").await
 }

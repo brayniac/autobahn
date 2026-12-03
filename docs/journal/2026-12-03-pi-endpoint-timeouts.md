@@ -31,7 +31,10 @@ design.
   `PI_CODING_AGENT_DIR`, and skips with a printed reason without it.
 - Two `#[ignore]`d full-scale tests (930 s pinged hold, 420 s silent hold)
   and six that run with the gates when pi is installed: the same pair
-  scaled to 10 s timeouts, three SSE `error` cases and an HTTP 503.
+  scaled to 10 s timeouts, three SSE `error` cases and an HTTP 503. The
+  rack-ci guest images have no node or pi (brayniac/infra
+  `host-setup/guest-images`), so in CI these six take the skip path; only
+  a local run with pi installed checks pi's behaviour.
 - Results written into `docs/inference-gateway.md`: A5 "Measured", A1
   items 4 and 7, A4's final-error bullet, task 4's first step and test,
   and a result line under task 5.
