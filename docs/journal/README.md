@@ -85,6 +85,7 @@ Newest first. Entries dated 2026-11-30 are retrospective, reconstructed on
 
 | Opened | Effort | Status | Result |
 | --- | --- | --- | --- |
+| 2026-12-02 | [Inkling 2 Mini against Qwen3.8-27B q8_0 for pi-local](2026-12-02-inkling-vs-qwen-pi-local.md) | shipped | Recommends switching pi-local to Inkling UD-Q4_K_XL, pending the owner: about 3x the decode rate, 3 of 5 replays accepted and 2 unsupported claims for each model |
 | 2026-12-02 | [Review-panel experiment: planted defects](2026-12-02-review-panel-experiment.md) | no-go | Panel caught 8.33 of 40 against 25.00 for Opus alone; bars a and c fail. Disputes over unconfirmed findings drop member catches; $206.21 spent |
 | 2026-12-02 | [pickup starts the task branch; checkpoint checks the lease first](2026-12-02-pickup-task-branch.md) | shipped | `pickup` with no handoff commit puts the tree on `task/<ref>`; `checkpoint` refuses before committing without the lease; Codex needs no `--add-dir` or network |
 | 2026-12-02 | [SQLITE_BUSY on the token `last_used_at` update under concurrent requests](2026-12-02-sqlite-busy.md) | shipped | Busy timeout 5 s to 30 s; `last_used_at` written at most once a minute; the long lock holder is not identified |
