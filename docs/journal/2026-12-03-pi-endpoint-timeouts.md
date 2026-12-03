@@ -64,6 +64,19 @@ the tables are in `docs/inference-gateway.md`, A5, "Measured".
   stdout in `--mode json` only. Text mode exits 1 after a final provider
   error; `--mode json` exits 0.
 
+## Verification
+
+- `cargo test -p autobahn-client --test pi_endpoint` with pi 1.5.0 on
+  PATH: 6 passed, 2 ignored, about 32 s. Without pi on PATH the six print
+  a skip reason and pass.
+- `cargo test -p autobahn-client --test pi_endpoint -- --ignored
+  --nocapture`: the two full-scale tests, about 15.5 min, run by the
+  worker; their numbers are in "Results".
+- Mutation: `ping_every` set to `None` in
+  `pi_waits_through_a_pinged_hold_scaled_down` fails the test (four
+  requests, each closed about 10.5 s after arrival); re-run in review of
+  PR #35.
+
 ## Decisions
 
 - The endpoint starts every SSE `error` event's `message` with
@@ -88,9 +101,10 @@ the tables are in `docs/inference-gateway.md`, A5, "Measured".
   and other text (`formatProviderError` in `pi-ai/dist/utils/error-body.js`),
   which task 4's match would miss. Found in review of PR #35.
 - `run_pi` removes `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and their
-  lowercase forms. Reason: pi uses undici's `EnvHttpProxyAgent`, so a proxy
-  in the test's environment sent pi's requests to the proxy instead of the
-  stub. Found in review of PR #35.
+  lowercase forms. Reason: pi's HTTP client reads them (undici's
+  `EnvHttpProxyAgent` the first two, pi-ai's `node-http-proxy.js` also
+  `ALL_PROXY`), so a proxy in the test's environment sent pi's requests to
+  the proxy instead of the stub. Found in review of PR #35.
 
 ## Ruled out
 
@@ -105,6 +119,7 @@ the tables are in `docs/inference-gateway.md`, A5, "Measured".
   recorded in A4.
 - The gateway (interchange) has to adopt the `inference_unavailable: `
   prefix from A1 item 7 and the 503 JSON body from A1 item 4.
-- `Retry-After` was not measured. From the source, pi reads it only for
-  `retry.provider` retries, which default to 0
-  (`pi-ai/dist/utils/provider-retry.js`).
+- For the 503, `an_http_503_is_retried_and_recorded_with_its_status`
+  asserts pi's own delays (100, 200, 400 ms), not `Retry-After`. From the
+  source (not measured), pi reads `Retry-After` only for `retry.provider`
+  retries, which default to 0 (`pi-ai/dist/utils/provider-retry.js`).

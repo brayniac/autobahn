@@ -122,8 +122,9 @@ What autobahn assumes of the endpoint a worker is pointed at:
    pi records `503: ` followed by the `error` object as JSON. With an
    empty body, a plain-text body or `{"error": "<string>"}` it records
    `503 ` followed by other text, which A4's match does not catch
-   (`formatProviderError` in `pi-ai/dist/utils/error-body.js`; checked
-   against pi 1.5.0 by hand in review of PR #35). The
+   (`formatProviderError` in `pi-ai/dist/utils/error-body.js`; checked by
+   hand against pi 1.5.0). pi always retries this 503, because the `503`
+   at the start of the message matches its retry pattern (A1 item 7). The
    endpoint's default wait may be lower; a caller may set
    `X-Autobahn-Max-Wait: <seconds>` up to 240. The one exception: a
    streaming request for a model the endpoint designates long-hold may get
@@ -131,7 +132,9 @@ What autobahn assumes of the endpoint a worker is pointed at:
    it waits, and an SSE `error` event when the endpoint's hold limit
    passes. `GET /gateway/v1/limits` returns `{"long_hold_s": <seconds>,
    "long_hold_models": ["<name>", ...]}`. The worker config must mark each
-   listed model `needs_lease` (A4). pi's timeouts need no change for the
+   listed model `needs_lease` (A4). Time held counts toward the worker's
+   `idle_timeout_minutes` (A5), so a model's `long_hold_s` stays under the
+   idle timeout of every worker that uses it. pi's timeouts need no change for the
    hold: with pi 1.5.0's defaults a request held 930 s this way completes
    on its first attempt (A5, "Measured").
 5. A streaming response that has started sends an SSE comment line at least
@@ -161,7 +164,7 @@ What autobahn assumes of the endpoint a worker is pointed at:
    matches `RETRYABLE_PROVIDER_ERROR_PATTERN` and does not match
    `NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN` (both in
    `pi-ai/dist/utils/retry.js`). The prefix matches neither, so the rest
-   of the text decides. Which errors pi should retry is the endpoint's
+   of the text decides. Which SSE errors pi should retry is the endpoint's
    choice, and the endpoint checks each message it sends against both
    patterns.
 8. Leases: `POST /gateway/v1/leases` with body `{"model": "<name>",
@@ -390,9 +393,11 @@ callers the owner does not run use the endpoint.
 - When a `gateway = true` job ends, dispatch sends the job-end call (A1 item
   10), whatever the outcome.
 - During a job, a turn that fails after pi's own retries ends the worker
-  with an error. pi's automatic retry covers "overloaded, rate limit, 5xx"
-  (pi `docs/rpc-commands.md`, line 423), up to `retry.maxRetries` 3 with a
-  2 s base delay (pi `docs/settings.md`, lines 128-130). Dispatch itself
+  with an error. pi retries a failed turn when its `errorMessage` matches
+  pi's retry patterns (A1 item 7), up to `retry.maxRetries` 3 with a 2 s
+  base delay (pi `docs/settings.md`, lines 128-130). An HTTP 5xx matches
+  through the status at the start of the message; an SSE `error` event's
+  `code` does not reach the check. Dispatch itself
   sees only the worker's exit status or its timeout (the `child.wait()` and
   `deadline` arms of `worker_stage` in `supervisor.rs`).
 - What reaches the trajectory dispatch uploads (A5, "Measured"): the
@@ -429,16 +434,15 @@ callers the owner does not run use the endpoint.
   never leaves a pi request silent that long.
 - pi's `retry.provider.timeoutMs` defaults to `httpIdleTimeoutMs` and is
   described as "Provider request timeout" (pi `docs/settings.md`, line
-  132). Once response headers arrive it no longer bounds the request,
-  measured in task 5 ("Measured" below). Before headers it does bound the
-  wait; the measurement does not cover that half, which rests on the
-  source: pi passes it as the OpenAI SDK's
-  `timeout` (`pi-ai/dist/api/openai-completions.js`, line 195), and the
-  bundled `openai` client's `fetchWithTimeout` clears the timer once
-  `fetch` resolves, which is when headers arrive
-  (`node_modules/openai/client.js`, lines 991-1024). A1 item 4's 240 s cap
-  keeps the wait before headers under the 300 s default, and once headers
-  are sent only the idle timeout applies. pi has no per-model value
+  132). Before headers, two timers bound the wait, both 300 s by default:
+  `retry.provider.timeoutMs`, passed as the OpenAI SDK's `timeout`
+  (`pi-ai/dist/api/openai-completions.js`, line 195), and undici's
+  `headersTimeout`, set to `httpIdleTimeoutMs` (`configureHttpDispatcher`
+  in pi's `dist/core/http-dispatcher.js`). This half is read from the
+  source, not measured. A1 item 4's 240 s cap keeps the wait under both.
+  The SDK clears its timer when `fetch` resolves, at headers
+  (`node_modules/openai/client.js`, lines 991-1024); after that only the
+  idle timeout applies, as measured in task 5 ("Measured" below). pi has no per-model value
   for it (`docs/settings.md` documents it as a global setting); a
   per-worker value would need the worker command wrapped as
   `env PI_CODING_AGENT_DIR=<dir> pi ...` with its own copy of `models.json`
@@ -448,12 +452,14 @@ callers the owner does not run use the endpoint.
 - A job's wall-clock timeout counts time spent waiting for the endpoint.
   AB-32's pi-local attempt timed out at 3600 s with about 2 minutes per
   turn (AB-32 in the autobahn tracker; not in this repository).
-  Workers already have `timeout_minutes`, 1-1440, default 60
-  (`WorkerConfig::timeout_minutes` in `crates/autobahn-client/src/config.rs`;
-  `dispatch` turns it into `Spec::timeout_ms`, and `worker_stage` in
-  `supervisor.rs` arms the deadline from the moment the worker is spawned and
-  calls `kill_group` when it passes, ending the job `End::TimedOut`). Each pi model id is a separate worker, so a
-  long-context worker sets its own value; no new setting is needed.
+  Workers have `max_minutes` (alias `timeout_minutes`), 1-1440, default 240,
+  a hard cap from the spawn, and `idle_timeout_minutes`, default 20, which
+  stops a worker that shows no progress for that long (`WorkerConfig` in
+  `crates/autobahn-client/src/config.rs`; docs/design.md, "Worker
+  deadlines"). Time a worker spends waiting on the endpoint without writing
+  output counts toward the idle timeout as well as the cap. Each pi model id
+  is a separate worker, so a long-context worker sets its own values; no new
+  setting is needed.
 
 ### Measured
 

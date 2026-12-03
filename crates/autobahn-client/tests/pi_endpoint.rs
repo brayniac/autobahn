@@ -289,9 +289,10 @@ fn pi_or_skip() -> Option<PathBuf> {
     Some(pi)
 }
 
-/// Proxy variables pi's HTTP client (undici's `EnvHttpProxyAgent`) reads. A
-/// proxy in the test's environment would send pi's requests to it instead of
-/// the stub, so each pi run removes them.
+/// Proxy variables pi reads: undici's `EnvHttpProxyAgent` reads the HTTP
+/// and HTTPS ones, and pi-ai's `node-http-proxy.js` also reads `ALL_PROXY`.
+/// A proxy in the test's environment would send pi's requests to it instead
+/// of the stub, so each pi run removes them.
 const PROXY_VARS: [&str; 6] = [
     "HTTP_PROXY",
     "HTTPS_PROXY",
@@ -561,8 +562,9 @@ fn ten_second_timeouts() -> Value {
     json!({"httpIdleTimeoutMs": 10_000, "retry": {"provider": {"timeoutMs": 10_000}}})
 }
 
-/// The same reading at about a thirtieth of the scale, so it runs with the
-/// gates: both timeouts 10 s, a ping every 3 s, a 31 s hold. If either
+/// The same reading scaled down so it runs with the gates: the timeouts and
+/// the hold at about a thirtieth (both timeouts 10 s, a 31 s hold), the ping
+/// interval at a tenth (every 3 s). If either
 /// timeout bounded the whole request, pi would close it at 10 s.
 /// Mutation: set `ping_every` to `None`; pi closes each request about 10 s
 /// after its headers with `errorMessage: "terminated"`, retries 3 times and
@@ -772,8 +774,8 @@ async fn an_sse_error_after_content_keeps_the_content() {
 /// answer to a request that waited 240 s for capacity (A1 item 4). Recorded
 /// for task 4's `inference_unavailable` match: `errorMessage` is
 /// `"<status>: <the body's error object as JSON>"`. pi retries it as a 5xx
-/// on its own backoff (`retry.baseDelayMs`); this test does not check
-/// whether it reads `Retry-After`.
+/// on its own backoff (`retry.baseDelayMs` 100 doubling: 100, 200, 400 ms),
+/// not the 1 s in `Retry-After`.
 #[tokio::test]
 async fn an_http_503_is_retried_and_recorded_with_its_status() {
     let Some(pi) = pi_or_skip() else { return };
@@ -792,7 +794,13 @@ async fn an_http_503_is_retried_and_recorded_with_its_status() {
     .await;
     let msg = r#"503: {"code":503,"message":"no capacity","type":"unavailable_error"}"#;
     assert_eq!((r.json_requests, r.text_requests), (4, 4));
-    assert_eq!(r.json.events_of("auto_retry_start").len(), 3);
+    let delays: Vec<_> = r
+        .json
+        .events_of("auto_retry_start")
+        .iter()
+        .map(|e| e["delayMs"].as_u64())
+        .collect();
+    assert_eq!(delays, [Some(100), Some(200), Some(400)]);
     assert_eq!(r.json.events_of("auto_retry_end")[0]["finalError"], msg);
     assert_eq!(r.text.status.code(), Some(1));
     let msgs = r.text.assistant_messages();

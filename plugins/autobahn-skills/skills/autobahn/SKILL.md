@@ -39,6 +39,7 @@ recorded for a commit that was not pushed.
 | `wait_job` | autobahn-client | wait for a dispatched job, up to 10 minutes per call |
 | `job_status` | autobahn-client | a job's state without waiting |
 | `cancel_job` | autobahn-client | stop a job |
+| `extend_job` | autobahn-client | keep a running job's worker from being stopped for some more minutes, up to its cap |
 | `project_brief` | autobahn | orientation: open tasks, recent activity, doc index |
 | `search_tasks` | autobahn | find a task |
 | `get_task` | autobahn | a task, its latest handoff and its history |
@@ -53,7 +54,7 @@ recorded for a commit that was not pushed.
 | `write_doc` | autobahn | record something the next person needs beyond this task |
 
 `list_workers`, `dispatch`, `wait_job`, `job_status`, `cancel_job`,
-`list_attempts` and `review_attempt` are for delegating; see the `delegate`
+`extend_job`, `list_attempts` and `review_attempt` are for delegating; see the `delegate`
 skill.
 
 Do not call `claim_task`, `release_task` or `write_handoff` on the server

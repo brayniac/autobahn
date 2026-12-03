@@ -186,6 +186,27 @@ pub struct Job {
     /// For a queued job, its place in its worker's queue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue: Option<QueueView>,
+    /// While the worker runs: when the supervisor stops it, in ms since the
+    /// epoch. It is the last progress plus the worker's
+    /// `idle_timeout_minutes`, or a later `extend_job` deadline, and never
+    /// later than `max_deadline_ms`; with `idle_timeout_minutes = 0` it is
+    /// `max_deadline_ms`. Progress moves it later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_ms: Option<u64>,
+    /// While the worker runs: the hard cap, its start plus `max_minutes`,
+    /// in ms since the epoch. `extend_job` cannot move the deadline past it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_deadline_ms: Option<u64>,
+    /// When the supervisor last saw the worker make progress, in ms since
+    /// the epoch, checked every 10 s.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_progress_ms: Option<u64>,
+    /// What that progress was: `started`, `output` (the log or the
+    /// trajectory grew), `commit`, `handoff` (the handoff file changed) or
+    /// `tool_call` (a child of the worker in another process group is
+    /// running). `extend_job` moves `deadline_ms` and is not progress.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_progress: Option<String>,
 }
 
 /// A queued job's place in its worker's queue.
@@ -241,6 +262,9 @@ pub struct WorkerInfo {
 
 /// Set in a dispatched worker's environment to the job id.
 pub const WORKER_ENV: &str = "AUTOBAHN_WORKER";
+/// Set in a dispatched worker's environment to the dispatching client's
+/// state directory; `autobahn-client` reads it as `--state-dir`.
+pub const STATE_DIR_ENV: &str = "AUTOBAHN_STATE_DIR";
 
 /// Test hooks that stay in the `dispatch` process (subsection 8). Honoured
 /// only in debug builds.
@@ -593,6 +617,10 @@ impl Dispatcher {
             phase: None,
             end: None,
             queue: None,
+            deadline_ms: None,
+            max_deadline_ms: None,
+            last_progress_ms: None,
+            last_progress: None,
         };
         let mut st = State::new(job, prior_state.clone(), worker_actor.clone());
         let ctl_lock = self.create_ctl(&id, &mut st)?;
@@ -675,7 +703,7 @@ impl Dispatcher {
                 model: h.agent.as_ref().and_then(|a| a.model.clone()),
             });
         }
-        let timeout = Duration::from_secs(60 * w.timeout_minutes.unwrap_or(60).clamp(1, 24 * 60));
+        let timeout = w.max_duration();
         let mut cfg = w.clone();
         cfg.token = None;
         let spec = Spec {
@@ -686,6 +714,7 @@ impl Dispatcher {
             worker_actor: worker_actor.clone(),
             worker_config: cfg,
             timeout_ms: timeout.as_millis() as u64,
+            idle_timeout_ms: w.idle_timeout().map(|d| d.as_millis() as u64),
             server: self.server.clone(),
             machine: self.machine.clone(),
             prompt: prepared.prompt.clone(),
@@ -730,6 +759,18 @@ impl Dispatcher {
             handoff_path.display().to_string(),
         ));
         worker_env.push(("AUTOBAHN_JOB_DIR".into(), job_dir.display().to_string()));
+        // The worker's own client looks its job up here (`extend_job`,
+        // `job_status`); without it, that client uses the default state
+        // directory, which is the wrong one when this client is not using it.
+        // Absolute, because the worker runs in its worktree.
+        worker_env.retain(|(k, _)| k != STATE_DIR_ENV);
+        worker_env.push((
+            STATE_DIR_ENV.into(),
+            std::path::absolute(&self.state_dir)
+                .unwrap_or_else(|_| self.state_dir.clone())
+                .display()
+                .to_string(),
+        ));
         // Set after the allowlist so it cannot be dropped. The client the
         // worker starts reads it and refuses pickup, checkpoint and
         // dispatch (see mcp.rs).
@@ -1052,6 +1093,73 @@ impl Dispatcher {
         std::fs::write(ctl.join(CANCEL_FILE), b"")
             .with_context(|| format!("creating {}", ctl.join(CANCEL_FILE).display()))?;
         self.wait(id, Duration::from_secs(60)).await
+    }
+
+    /// Ask a running job's supervisor to keep the worker running for at
+    /// least `minutes` more (1-1440), within its `max_minutes` cap. The
+    /// request is a file in the job's control directory; this waits up to
+    /// 5 s for the supervisor to apply it and returns the job with its new
+    /// `deadline_ms`.
+    pub async fn extend(&self, id: &str, minutes: u64) -> Result<Job> {
+        if !(1..=24 * 60).contains(&minutes) {
+            bail!("minutes must be 1-1440, not {minutes}");
+        }
+        let st = self.observe(id, false).await?;
+        if st.schema > jobfiles::SCHEMA {
+            bail!(
+                "job {id} was written by a newer client (schema {}); extend it from that client",
+                st.schema
+            );
+        }
+        if st.phase != Phase::Running || st.deadline_ms.is_none() {
+            bail!(
+                "job {id} is {}; only a job whose worker is running has a deadline to extend",
+                st.phase
+            );
+        }
+        // Past its deadline the supervisor is stopping the worker (SIGTERM,
+        // then SIGKILL after the grace period) and reads no requests.
+        if let Some(d) = st.deadline_ms
+            && d <= jobfiles::now_ms()
+        {
+            bail!(
+                "job {id} is past its deadline and its worker is being stopped; it cannot be \
+                 extended"
+            );
+        }
+        let until_ms = jobfiles::now_ms().saturating_add(minutes * 60_000);
+        let ctl = self.layout().ctl(id);
+        let req = jobfiles::request_extend(&ctl, jobfiles::ExtendRequest { until_ms })?;
+        let started = tokio::time::Instant::now();
+        while req.exists() && started.elapsed() < Duration::from_secs(5) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // The supervisor removes the request after writing state.json.
+        let applied = !req.exists();
+        let st = jobfiles::read_state(&ctl)?;
+        let mut j = self.view(&st);
+        if !applied && st.phase != Phase::Running {
+            let _ = std::fs::remove_file(&req);
+            j.warnings
+                .push("the worker stopped before the supervisor applied the extension".into());
+        } else if !applied {
+            let _ = std::fs::remove_file(&req);
+            j.warnings.push(format!(
+                "the supervisor did not apply the extension within 5 s, and the request was \
+                 removed. Either the worker reached its deadline and is being stopped, the \
+                 supervisor is not running, or the supervisor was started by a client from before \
+                 extend_job, which ignores the request (state.json written by client {})",
+                st.client_version
+            ));
+        } else if let Some(m) = st.max_deadline_ms
+            && until_ms > m
+        {
+            j.warnings.push(format!(
+                "the extension was cut to the job's max_minutes cap, {} s from now",
+                m.saturating_sub(jobfiles::now_ms()) / 1000
+            ));
+        }
+        Ok(j)
     }
 
     /// Start recovery for every job in this state directory whose owner is
@@ -2185,6 +2293,13 @@ const TPL_TAIL: &str = "You are in a git worktree on a branch of your own. Commi
      worktree, your current directory: markdown with the sections Goal, Done, Decisions (and \
      why), Ruled out, Left to do, Open questions, How to verify. Write it for a reader with \
      none of your context. Do not commit it; it is read and removed when you exit.\n\n\
+     The process that started you stops you when you have shown no progress for its idle \
+     timeout (no output, no new commit, no change to the handoff file and no running tool \
+     call), and in any case at its time cap. It sends your process group SIGTERM, then \
+     SIGKILL 60 seconds later. So write the handoff file early and keep it current as you \
+     work, rather than only at the end. Before a step that will print nothing for a long \
+     time, such as waiting on a remote test run, call the extend_job tool of the \
+     autobahn-client MCP server, if you have it, with the minutes you need.\n\n\
      You are a headless worker started by autobahn-client's dispatch. The process that \
      started you holds this task's lease and records your handoff when you exit. Do not \
      call claim_task, write_handoff, release_task, complete_task, pickup, checkpoint or \
@@ -2392,7 +2507,7 @@ mod tests {
     fn template_version_is_pinned() {
         assert_eq!(
             prompt_template_version(),
-            "ac84ec060de4626eb88c17a7413946fe083ef4844e703d3d6e49b97b65e36a6d"
+            "99250cfb1e1c932a86b30f7c69b9f0f8216ec597677404e1c6759765a165fbb4"
         );
     }
 
