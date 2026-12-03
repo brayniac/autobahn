@@ -752,6 +752,75 @@ async fn a_codex_session_id_in_the_request_metadata_is_recorded() {
     assert_eq!(claims, want);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_codex_model_in_the_request_metadata_is_recorded() {
+    let s = setup().await;
+    git(&s.bob_dir, &["switch", "--quiet", "-c", "login"]);
+    std::fs::write(s.bob_dir.join("login.rs"), "fn login() {}\n").unwrap();
+    // Each round is a pickup and a checkpoint with release, both given the
+    // same model argument (or none) and the same metadata.
+    let rounds = [
+        // No model argument: the metadata's is used.
+        (json!({}), codex_meta("thread")),
+        // The metadata wins over an explicit model.
+        (json!({"model": "guessed"}), codex_meta("thread")),
+        // Without the metadata, the argument is used.
+        (json!({"model": "given"}), json!({})),
+        // An empty argument counts as none.
+        (json!({"model": ""}), json!({})),
+        // An empty model in the metadata counts as none.
+        (json!({"model": "given"}), codex_meta_model("")),
+        // No metadata and no argument: none.
+        (json!({}), json!({})),
+    ];
+    let mut calls = Vec::new();
+    for (extra, meta) in &rounds {
+        let mut pickup = json!({"task": "WEB-1"});
+        let mut checkpoint = json!({"task": "WEB-1", "body": "## Goal\nlogin",
+            "include_untracked": true, "release": true});
+        for (k, v) in extra.as_object().unwrap() {
+            pickup[k] = v.clone();
+            checkpoint[k] = v.clone();
+        }
+        calls.push(("pickup", pickup, meta.clone()));
+        calls.push(("checkpoint", checkpoint, meta.clone()));
+    }
+    let r = stdio_calls(&s, calls).await;
+    for v in &r {
+        assert_ne!(v["isError"], true, "{v}");
+    }
+    let want = [
+        json!("gpt-6.1-sol"),
+        json!("gpt-6.1-sol"),
+        json!("given"),
+        Value::Null,
+        json!("given"),
+        Value::Null,
+    ];
+    let handoffs: Vec<Value> = [1, 3, 5, 7, 9, 11]
+        .iter()
+        .map(|&i| r[i]["structuredContent"]["handoff"]["agent"]["model"].clone())
+        .collect();
+    assert_eq!(handoffs, want);
+
+    let viewer = s.svc.create_user("viewer", "V", true).await.unwrap();
+    let d = s.svc.get_task(&viewer, "WEB-1").await.unwrap();
+    let claims: Vec<Value> = d
+        .history
+        .iter()
+        .filter(|e| e.kind == "task_claimed")
+        .map(|e| e.data["agent"]["model"].clone())
+        .collect();
+    assert_eq!(claims, want);
+}
+
+/// `codex_meta` with the model replaced, for the empty-model round.
+fn codex_meta_model(model: &str) -> Value {
+    let mut m = codex_meta("thread");
+    m["x-codex-turn-metadata"]["model"] = json!(model);
+    m
+}
+
 /// Make an uncommitted change on a task branch in alice's clone and return
 /// HEAD, for checking that a refused checkpoint commits and pushes nothing.
 fn dirty_task_branch(s: &Setup) -> String {

@@ -170,7 +170,8 @@ questions and How to verify, plus `code` (repo, branch, commit) and `agent`
 (agent, model, session id, machine). When a tool call to autobahn-client's
 `pickup` or `checkpoint` carries `_meta["x-codex-turn-metadata"].session_id`
 (Codex sends it), the client records that as the session id in place of the
-caller's `session_id` argument (AB-71).
+caller's `session_id` argument (AB-71). It does the same for
+`_meta["x-codex-turn-metadata"].model` and the `model` argument (AB-93).
 
 - `release_task` takes an optional handoff and stores it in the same
   transaction as the release. An invalid handoff fails the whole release.
