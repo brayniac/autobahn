@@ -82,16 +82,33 @@ does.
 | 5 s timeout, new `authenticate` | lock test fails: the 4 writers whose authenticate skipped the write fail in `create_task` |
 | 30 s timeout, old `authenticate` | interval test fails |
 | No interval (always write) | interval test fails |
+| A failed `last_used_at` write fails the request | `a_failed_last_used_write_does_not_fail_the_request` fails |
 
-Not covered by a test: the log-and-continue path when the `last_used_at`
-write fails. Reaching it needs the lock held past 30 s.
+That last test makes the write fail with a trigger that raises an error on
+`UPDATE OF last_used_at`.
+
+Verification: `cargo test -p autobahn-server --test concurrency --locked`,
+3 passed.
+
+The failure recurred while this change was in review. A Codex run for
+AB-73 (thread 01a23967-8032) failed at `pickup`: the server returned
+HTTP 500 to autobahn-client's MCP `initialized` notification. The
+server's log from 00:57:20 to 00:57:28 UTC on 2026-12-03 shows six
+`database is locked` failures on the `last_used_at` UPDATE. An earlier
+run (thread 01a2394e-c6b8) failed with the same client error; I did not
+check the server's log for it.
+
+The busy timeout also holds pool connections longer. A review probe held
+the lock for 7 s with 8 writers waiting; a read-only `authenticate` sent
+0.5 s later took 6.51 s, against 4.82 s with the 5 s timeout, because the
+waiting writers kept all 8 connections. docs/design.md states this.
 
 ## Decisions
 
 - A longer timeout over retrying in the handlers: the timeout covers every
-  statement, including the lease sweeper, with one setting. 30 s is under the client's 120 s HTTP timeout. Reopen if a
-  request is seen to wait close to 30 s; then the long writer needs
-  finding.
+  statement, including the lease sweeper, with one setting. 30 s is under
+  the client's 120 s HTTP timeout. Reopen if a request is seen to wait
+  close to 30 s; then the long writer needs finding.
 - Throttle `last_used_at` rather than drop it: `token-list` shows it and
   it is how an owner sees an idle token. A minute of staleness is enough
   for that.
@@ -99,7 +116,8 @@ write fails. Reaching it needs the lock held past 30 s.
 ## Ruled out
 
 - `catch_up` and `create_task` contention on their own: the 8 by 25 test
-  never failed.
+  never failed. Reopen if a failure is seen with no long transaction
+  holding the lock.
 
 ## Left to do
 

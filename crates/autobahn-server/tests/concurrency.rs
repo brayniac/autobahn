@@ -128,5 +128,26 @@ async fn last_used_is_written_at_most_once_per_interval() {
     assert_eq!(last_used().await, Some(1_000_000 + LAST_USED_INTERVAL_MS));
 }
 
+/// A failed `last_used_at` write is logged and the request still succeeds.
+#[tokio::test]
+async fn a_failed_last_used_write_does_not_fail_the_request() {
+    let svc = Service::open("sqlite::memory:").await.unwrap();
+    svc.create_user("alice", "Alice", false).await.unwrap();
+    let (_, token) = svc
+        .create_token("alice", Some("claude-code"), "")
+        .await
+        .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER no_last_used BEFORE UPDATE OF last_used_at ON tokens \
+         BEGIN SELECT RAISE(ABORT, 'refused'); END",
+    )
+    .execute(svc.pool())
+    .await
+    .unwrap();
+    svc.authenticate(&token).await.unwrap();
+    let tokens = svc.list_tokens(Some("alice"), false).await.unwrap();
+    assert_eq!(tokens[0].last_used_at, None);
+}
+
 #[path = "../../../test-support/hygiene.rs"]
 mod hygiene;

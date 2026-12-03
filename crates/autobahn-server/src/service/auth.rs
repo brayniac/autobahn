@@ -3,13 +3,13 @@
 use sha2::{Digest, Sha256};
 
 use super::{Service, new_id, unique_to_conflict};
+use crate::error::{Error, Result};
+use crate::model::{Actor, Customer};
 
 /// How stale a token's `last_used_at` may get before a request updates it.
 /// Without a limit every request writes, and that write is the one that
 /// queues behind any other writer.
 pub const LAST_USED_INTERVAL_MS: i64 = 60_000;
-use crate::error::{Error, Result};
-use crate::model::{Actor, Customer};
 
 const ACTOR_SELECT: &str = "SELECT a.id, u.id AS user_id, u.handle, a.kind, an.display, u.is_admin \
     FROM actors a JOIN users u ON u.id = a.user_id JOIN actor_names an ON an.id = a.id";
