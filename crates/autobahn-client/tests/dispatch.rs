@@ -2910,6 +2910,19 @@ async fn a_job_past_its_timeout_is_killed_without_waiting() {
         "{:?}",
         attempts[0].duration_ms
     );
+    // The supervisor recorded the deadline, and `notices` reports the
+    // timeout from the job record alone, once per session (AB-78).
+    let state_dir = s.tmp.path().join("state");
+    let layout = autobahn_client::jobfiles::Layout::new(&state_dir);
+    let st = autobahn_client::jobfiles::read_state(&layout.ctl(&job.id)).unwrap();
+    assert!(st.deadline_ms.is_some(), "no deadline_ms in state.json");
+    let now = autobahn_client::jobfiles::now_ms();
+    let n = autobahn_client::notices::take(&layout, "lead", false, now);
+    assert_eq!(n.len(), 1, "{n:?}");
+    assert_eq!(n[0].task, "WEB-1");
+    assert_eq!(n[0].state, "timed_out");
+    assert_eq!(n[0].attempt.as_deref(), Some(attempts[0].id.as_str()));
+    assert!(autobahn_client::notices::take(&layout, "lead", false, now).is_empty());
 }
 
 #[path = "../../../test-support/hygiene.rs"]

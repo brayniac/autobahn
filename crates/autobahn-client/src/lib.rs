@@ -18,6 +18,7 @@ pub mod dispatch;
 pub mod git;
 pub mod jobfiles;
 pub mod mcp;
+pub mod notices;
 pub mod procs;
 pub mod shared_state;
 pub mod supervisor;

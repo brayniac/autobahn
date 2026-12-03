@@ -1628,16 +1628,20 @@ async fn worker_stage(
         .await?;
         return Ok(Next::Ended);
     }
-    sup.save(|s| {
-        if let Some(w) = &mut s.worker {
-            w.exec_ok = true;
-        }
-    })?;
     let timeout = match sup.hooks.timeout_ms {
         Some(ms) => Duration::from_millis(ms),
         None => Duration::from_millis(sup.spec.timeout_ms),
     };
     let started = gate.spawned_at.unwrap_or_else(tokio::time::Instant::now);
+    let deadline_ms = jobfiles::now_ms()
+        .saturating_sub(started.elapsed().as_millis() as u64)
+        .saturating_add(timeout.as_millis() as u64);
+    sup.save(|s| {
+        if let Some(w) = &mut s.worker {
+            w.exec_ok = true;
+        }
+        s.deadline_ms = Some(deadline_ms);
+    })?;
     let deadline = tokio::time::sleep_until(started + timeout);
     tokio::pin!(deadline);
     let mut renew = tokio::time::interval(RENEW_EVERY);
