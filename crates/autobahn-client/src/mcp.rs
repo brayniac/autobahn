@@ -18,9 +18,9 @@ use crate::{CheckpointArgs, CheckpointResult, Client, PickupArgs, PickupResult};
 
 const INSTRUCTIONS: &str = "autobahn-client couples git with the autobahn tracker on this machine.
 
-To start or resume a task, call pickup. It claims the task and, if the task has a handoff, checks out the pushed commit the handoff points at. Read latest_handoff before doing anything else. If checkout_skipped is set, the code was not checked out; it says why.
+To start or resume a task, call pickup. It claims the task and, if the task has a handoff, checks out the pushed commit the handoff points at; with no handoff commit, it puts the repository on the task branch task/<ref in lowercase>. Read latest_handoff before doing anything else. If checkout_skipped is set, the code was not checked out; it says why.
 
-To save your state, call checkpoint with a handoff body. It commits the working tree, pushes the branch, and records the handoff against the pushed commit. Set release=true when you are stopping, so someone else can pick the task up. Never commit to main or master; create a branch for the task first.
+To save your state, call checkpoint with a handoff body. It commits the working tree, pushes the branch, and records the handoff against the pushed commit. Set release=true when you are stopping, so someone else can pick the task up. It refuses, with nothing committed or pushed, if you do not hold the task; call pickup first. Never commit to main or master.
 
 The handoff body is markdown with these sections: Goal, Done, Decisions (and why), Ruled out, Left to do, Open questions, How to verify. Write it for a reader with none of your context, who may be a different agent on a different machine. Pass your model and session id on both calls.
 
@@ -186,7 +186,7 @@ impl Mcp {
 #[tool_router]
 impl Mcp {
     #[tool(
-        description = "Commit and push the working tree, then record a handoff pointing at the pushed commit. With release=true, also release the task."
+        description = "Commit and push the working tree, then record a handoff pointing at the pushed commit. With release=true, also release the task. Refused, with nothing committed or pushed, if you do not hold the task."
     )]
     async fn checkpoint(
         &self,
@@ -280,7 +280,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Claim a task and check out the commit its latest handoff points at. Returns the handoff; read it first."
+        description = "Claim a task and check out the commit its latest handoff points at; with no handoff commit, put the repository on the task branch task/<ref in lowercase>. Returns the handoff; read it first."
     )]
     async fn pickup(
         &self,
