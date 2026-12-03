@@ -449,6 +449,7 @@ mod tests {
             env: vec!["SECRETENV".into()],
             max_minutes: None,
             idle_timeout_minutes: None,
+            result_grace_seconds: None,
             max_jobs: None,
             notes: notes.map(String::from),
             trajectory_format: None,

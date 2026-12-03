@@ -285,6 +285,11 @@ pub struct Spec {
     /// spec written before AB-65 has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_timeout_ms: Option<u64>,
+    /// How long a `claude-stream-json` worker may stay alive after its
+    /// final `result` event (`result_grace_seconds`), in ms. `None` turns
+    /// the rule off; a spec written before AB-110 has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_grace_ms: Option<u64>,
     pub server: String,
     pub machine: Option<String>,
     pub prompt: String,
@@ -334,6 +339,7 @@ impl Spec {
                 env: Vec::new(),
                 max_minutes: None,
                 idle_timeout_minutes: None,
+                result_grace_seconds: None,
                 max_jobs: None,
                 notes: None,
                 trajectory_format: None,
@@ -342,6 +348,7 @@ impl Spec {
             },
             timeout_ms: 0,
             idle_timeout_ms: None,
+            result_grace_ms: None,
             server: server.to_string(),
             machine: None,
             prompt: String::new(),

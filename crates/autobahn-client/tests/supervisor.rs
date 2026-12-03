@@ -144,6 +144,7 @@ fn worker(script: &Path) -> WorkerConfig {
         env: vec![],
         max_minutes: Some(5),
         idle_timeout_minutes: None,
+        result_grace_seconds: None,
         max_jobs: None,
         notes: None,
         trajectory_format: None,

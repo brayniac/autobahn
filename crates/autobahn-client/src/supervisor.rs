@@ -39,7 +39,9 @@ use crate::jobfiles::{
     SideBranch, Spec, State, WorkerProc,
 };
 use crate::procs::{self, ProcRead, SUPERVISOR_ENV};
-use crate::progress::{Deadline, Kind, PROGRESS_EVERY, Probe, TERM_GRACE};
+use crate::progress::{
+    CLAUDE_STREAM_JSON, Deadline, Kind, PROGRESS_EVERY, Probe, ResultEvent, ResultWatch, TERM_GRACE,
+};
 use crate::shared_state::{self, Snapshot};
 use crate::tracker::{RetryPolicy, Tracker, is_refusal, is_unreachable};
 
@@ -94,6 +96,9 @@ pub struct Hooks {
     /// Overrides the 60 s between SIGTERM and SIGKILL at the deadline.
     #[serde(default)]
     pub term_grace_ms: Option<u64>,
+    /// Overrides the worker's `result_grace_seconds`.
+    #[serde(default)]
+    pub result_grace_ms: Option<u64>,
 }
 
 impl Hooks {
@@ -116,6 +121,12 @@ impl Hooks {
 
     fn idle_timeout(&self) -> Option<Duration> {
         self.idle_timeout_ms
+            .filter(|_| cfg!(debug_assertions))
+            .map(Duration::from_millis)
+    }
+
+    fn result_grace(&self) -> Option<Duration> {
+        self.result_grace_ms
             .filter(|_| cfg!(debug_assertions))
             .map(Duration::from_millis)
     }
@@ -1991,6 +2002,20 @@ async fn worker_stage(
     );
     // Where things stand at the start; changes from here are progress.
     probe.check().await;
+    // A claude-stream-json worker has finished at its final result event;
+    // past that, `result_grace` is how long its process may stay alive.
+    let result_grace = sup
+        .hooks
+        .result_grace()
+        .or(sup.spec.result_grace_ms.map(Duration::from_millis))
+        .filter(|_| {
+            sup.spec.worker_config.trajectory_format.as_deref() == Some(CLAUDE_STREAM_JSON)
+        });
+    let mut results =
+        result_grace.map(|_| ResultWatch::new(sup.stdout_file().unwrap_or_else(|| sup.log())));
+    let mut result_at: Option<tokio::time::Instant> = None;
+    let result_timer = tokio::time::sleep(Duration::ZERO);
+    tokio::pin!(result_timer);
     let mut last_kind = Kind::Started;
     let mut recorded = Recorded::of(&dl, last_kind);
     sup.save(|s| {
@@ -2030,6 +2055,12 @@ async fn worker_stage(
                     deadline.as_mut().reset(dl.at());
                     continue;
                 }
+                if let Some(seen) = results.as_mut().and_then(|w| w.poll(tokio::time::Instant::now())) {
+                    // Past its result, the worker is not idle or over its
+                    // cap: it has finished.
+                    let seen = seen.clone();
+                    break stop_after_result(sup, pgid, child, grace, seen).await;
+                }
                 let why = timeout_reason(&dl, last_kind);
                 let how = match term_then_kill(pgid, child, grace, || sup.cancel_requested()).await {
                     Grace::Exited => "it exited after SIGTERM".to_string(),
@@ -2040,10 +2071,30 @@ async fn worker_stage(
                 };
                 break (End::TimedOut, None, Some(format!("worker timed out: {why}; {how}")));
             }
+            _ = &mut result_timer, if result_at.is_some() => {
+                let now = tokio::time::Instant::now();
+                match results.as_mut().and_then(|w| w.poll(now)) {
+                    Some(seen) => {
+                        let seen = seen.clone();
+                        break stop_after_result(sup, pgid, child, grace, seen).await;
+                    }
+                    // The stream went on after the result: a new turn.
+                    None => result_at = None,
+                }
+            }
             _ = check.tick() => {
                 if let Some(k) = probe.check().await {
                     dl.progress(tokio::time::Instant::now());
                     last_kind = k;
+                }
+                if let (Some(w), Some(g)) = (results.as_mut(), result_grace) {
+                    let at = w.poll(tokio::time::Instant::now()).map(|(_, seen)| *seen + g);
+                    if at != result_at {
+                        result_at = at;
+                        if let Some(at) = at {
+                            result_timer.as_mut().reset(at);
+                        }
+                    }
                 }
                 deadline.as_mut().reset(dl.at());
                 let now = Recorded::of(&dl, last_kind);
@@ -2092,6 +2143,48 @@ async fn worker_stage(
         error,
         duration: started.elapsed(),
     }))
+}
+
+/// Stop a worker that printed its final result event `seen` (the event and
+/// when the supervisor first read it) and has not exited: SIGTERM to its
+/// group, SIGKILL after `grace`. The end comes from the event, not from the
+/// killed process's exit status, and the job records the stop.
+async fn stop_after_result(
+    sup: &Sup,
+    pgid: Option<u32>,
+    child: &mut tokio::process::Child,
+    grace: Duration,
+    seen: (ResultEvent, tokio::time::Instant),
+) -> (End, Option<i32>, Option<String>) {
+    let (ev, at) = seen;
+    let waited = at.elapsed().as_secs();
+    let how = match term_then_kill(pgid, child, grace, || sup.cancel_requested()).await {
+        Grace::Exited => "it exited after SIGTERM".to_string(),
+        Grace::Killed => format!("it got SIGTERM, then SIGKILL {} s later", grace.as_secs()),
+        Grace::Canceled => return (End::Canceled, None, Some("canceled".to_string())),
+    };
+    let note = format!(
+        "stopped after its result: the worker printed its final result event \
+         ({}, is_error {}) and had not exited {waited} s later (result_grace_seconds); {how}",
+        ev.subtype(),
+        ev.is_error
+    );
+    tracing::info!("job {}: {note}", sup.id);
+    // A failed write is logged by `save`; the end does not depend on it.
+    let _ = sup.save(|s| {
+        s.job.stopped_after_result = true;
+        s.job.warnings.push(note.clone());
+    });
+    if ev.failed() {
+        let error = format!(
+            "the worker's result event reported an error ({}, is_error {})",
+            ev.subtype(),
+            ev.is_error
+        );
+        (End::Failed, None, Some(error))
+    } else {
+        (End::Succeeded, None, None)
+    }
 }
 
 /// Why the worker was stopped at its deadline.

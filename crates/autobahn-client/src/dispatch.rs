@@ -207,6 +207,13 @@ pub struct Job {
     /// running). `extend_job` moves `deadline_ms` and is not progress.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_progress: Option<String>,
+    /// Whether the supervisor stopped the worker after its final `result`
+    /// event because the process had not exited within its
+    /// `result_grace_seconds` (a `claude-stream-json` worker only). The
+    /// job's end then comes from that event, and a warning says how the
+    /// worker was stopped.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopped_after_result: bool,
 }
 
 /// A queued job's place in its worker's queue.
@@ -621,6 +628,7 @@ impl Dispatcher {
             max_deadline_ms: None,
             last_progress_ms: None,
             last_progress: None,
+            stopped_after_result: false,
         };
         let mut st = State::new(job, prior_state.clone(), worker_actor.clone());
         let ctl_lock = self.create_ctl(&id, &mut st)?;
@@ -715,6 +723,7 @@ impl Dispatcher {
             worker_config: cfg,
             timeout_ms: timeout.as_millis() as u64,
             idle_timeout_ms: w.idle_timeout().map(|d| d.as_millis() as u64),
+            result_grace_ms: w.result_grace().map(|d| d.as_millis() as u64),
             server: self.server.clone(),
             machine: self.machine.clone(),
             prompt: prepared.prompt.clone(),
@@ -2305,7 +2314,10 @@ const TPL_TAIL: &str = "You are in a git worktree on a branch of your own. Commi
      SIGKILL 60 seconds later. So write the handoff file early and keep it current as you \
      work, rather than only at the end. Before a step that will print nothing for a long \
      time, such as waiting on a remote test run, call the extend_job tool of the \
-     autobahn-client MCP server, if you have it, with the minutes you need.\n\n\
+     autobahn-client MCP server, if you have it, with the minutes you need. When you end \
+     your turn with no tool call or background task running, you are treated as finished: \
+     a Claude Code worker is stopped shortly after its final result even if it scheduled a \
+     wakeup, so wait for something in a tool call or a background task, not a wakeup.\n\n\
      You are a headless worker started by autobahn-client's dispatch. The process that \
      started you holds this task's lease and records your handoff when you exit. Do not \
      call claim_task, write_handoff, release_task, complete_task, pickup, checkpoint or \
@@ -2518,6 +2530,7 @@ mod tests {
         );
         assert!(p.contains("Name commits in the handoff by sha"), "{p}");
         assert!(p.contains("do not say whether they are pushed"), "{p}");
+        assert!(p.contains("even if it scheduled a wakeup"), "{p}");
         assert!(
             p.contains("Opening the pull request is the job of the session that dispatched you"),
             "{p}"
@@ -2530,7 +2543,7 @@ mod tests {
     fn template_version_is_pinned() {
         assert_eq!(
             prompt_template_version(),
-            "c2947fe58e16feafe1a6d00f1f0826efc5f6a0cb557973b45feeaf08a23d1463"
+            "8bc344ae5f577b9717ff8ee0aace3c00f7d32535812462f9b4854634f367fbfc"
         );
     }
 
