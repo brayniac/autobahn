@@ -186,6 +186,26 @@ pub struct Job {
     /// For a queued job, its place in its worker's queue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue: Option<QueueView>,
+    /// While the worker runs: when the supervisor stops it, in ms since the
+    /// epoch. It is the last progress plus the worker's
+    /// `idle_timeout_minutes`, or a later `extend_job` deadline, and never
+    /// later than `max_deadline_ms`. Progress moves it later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_ms: Option<u64>,
+    /// While the worker runs: the hard cap, its start plus `max_minutes`,
+    /// in ms since the epoch. `extend_job` cannot move the deadline past it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_deadline_ms: Option<u64>,
+    /// When the supervisor last saw the worker make progress, in ms since
+    /// the epoch, checked every 10 s.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_progress_ms: Option<u64>,
+    /// What that progress was: `started`, `output` (the log or the
+    /// trajectory grew), `commit`, `handoff` (the handoff file changed) or
+    /// `tool_call` (a child of the worker in another process group is
+    /// running). `extend_job` moves `deadline_ms` and is not progress.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_progress: Option<String>,
 }
 
 /// A queued job's place in its worker's queue.
@@ -593,6 +613,10 @@ impl Dispatcher {
             phase: None,
             end: None,
             queue: None,
+            deadline_ms: None,
+            max_deadline_ms: None,
+            last_progress_ms: None,
+            last_progress: None,
         };
         let mut st = State::new(job, prior_state.clone(), worker_actor.clone());
         let ctl_lock = self.create_ctl(&id, &mut st)?;
@@ -675,7 +699,7 @@ impl Dispatcher {
                 model: h.agent.as_ref().and_then(|a| a.model.clone()),
             });
         }
-        let timeout = Duration::from_secs(60 * w.timeout_minutes.unwrap_or(60).clamp(1, 24 * 60));
+        let timeout = w.max_duration();
         let mut cfg = w.clone();
         cfg.token = None;
         let spec = Spec {
@@ -686,6 +710,7 @@ impl Dispatcher {
             worker_actor: worker_actor.clone(),
             worker_config: cfg,
             timeout_ms: timeout.as_millis() as u64,
+            idle_timeout_ms: w.idle_timeout().map(|d| d.as_millis() as u64),
             server: self.server.clone(),
             machine: self.machine.clone(),
             prompt: prepared.prompt.clone(),

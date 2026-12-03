@@ -39,6 +39,7 @@ use crate::jobfiles::{
     SideBranch, Spec, State, WorkerProc,
 };
 use crate::procs::{self, ProcRead, SUPERVISOR_ENV};
+use crate::progress::{Deadline, Kind, PROGRESS_EVERY, Probe, TERM_GRACE};
 use crate::shared_state::{self, Snapshot};
 use crate::tracker::{RetryPolicy, Tracker, is_refusal, is_unreachable};
 
@@ -84,6 +85,15 @@ pub struct Hooks {
     /// Overrides the 10-minute renew interval.
     #[serde(default)]
     pub renew_every_ms: Option<u64>,
+    /// Overrides the worker's idle timeout.
+    #[serde(default)]
+    pub idle_timeout_ms: Option<u64>,
+    /// Overrides the 10 s progress check interval.
+    #[serde(default)]
+    pub progress_every_ms: Option<u64>,
+    /// Overrides the 60 s between SIGTERM and SIGKILL at the deadline.
+    #[serde(default)]
+    pub term_grace_ms: Option<u64>,
 }
 
 impl Hooks {
@@ -102,6 +112,26 @@ impl Hooks {
             }
         }
         p
+    }
+
+    fn idle_timeout(&self) -> Option<Duration> {
+        self.idle_timeout_ms
+            .filter(|_| cfg!(debug_assertions))
+            .map(Duration::from_millis)
+    }
+
+    fn progress_every(&self) -> Duration {
+        match self.progress_every_ms {
+            Some(ms) if cfg!(debug_assertions) => Duration::from_millis(ms),
+            _ => PROGRESS_EVERY,
+        }
+    }
+
+    fn term_grace(&self) -> Duration {
+        match self.term_grace_ms {
+            Some(ms) if cfg!(debug_assertions) => Duration::from_millis(ms),
+            _ => TERM_GRACE,
+        }
     }
 
     fn renew_every(&self) -> Duration {
@@ -1941,29 +1971,44 @@ async fn worker_stage(
         .await?;
         return Ok(Next::Ended);
     }
-    let timeout = match sup.hooks.timeout_ms {
+    let cap = match sup.hooks.timeout_ms {
         Some(ms) => Duration::from_millis(ms),
         None => Duration::from_millis(sup.spec.timeout_ms),
     };
+    let idle = sup
+        .hooks
+        .idle_timeout()
+        .or(sup.spec.idle_timeout_ms.map(Duration::from_millis));
     let started = gate.spawned_at.unwrap_or_else(tokio::time::Instant::now);
-    let mut deadline_ms = wall_deadline_ms(
-        jobfiles::now_ms(),
-        (started + timeout).saturating_duration_since(tokio::time::Instant::now()),
+    let mut dl = Deadline::new(started, cap, idle);
+    let pgid = gate.pgid;
+    let mut probe = Probe::new(
+        sup.log(),
+        sup.spec.job_dir.join(TRAJECTORY_DIR),
+        sup.worktree().to_path_buf(),
+        sup.worktree().join(HANDOFF_FILE),
+        pgid.map(|p| p as i32),
     );
+    // Where things stand at the start; changes from here are progress.
+    probe.check().await;
+    let mut last_kind = Kind::Started;
+    let mut recorded = Recorded::of(&dl, last_kind);
     sup.save(|s| {
         if let Some(w) = &mut s.worker {
             w.exec_ok = true;
         }
-        s.deadline_ms = Some(deadline_ms);
+        recorded.write(s);
     })?;
-    let deadline = tokio::time::sleep_until(started + timeout);
+    let deadline = tokio::time::sleep_until(dl.at());
     tokio::pin!(deadline);
     let mut renew = tokio::time::interval(sup.hooks.renew_every());
     renew.tick().await;
     let mut renewer = Renewer::new(sup);
     let mut poll = tokio::time::interval(Duration::from_secs(1));
     poll.tick().await;
-    let pgid = gate.pgid;
+    let mut check = tokio::time::interval(sup.hooks.progress_every());
+    check.tick().await;
+    let grace = sup.hooks.term_grace();
     let child = gate.child.as_mut().context("no worker process")?;
     let (worker_end, exit_code, error) = loop {
         tokio::select! {
@@ -1976,27 +2021,52 @@ async fn worker_stage(
                 };
             }
             _ = &mut deadline => {
-                dispatch::kill_group(pgid, child).await;
-                break (End::TimedOut, None, Some(format!("worker timed out after {timeout:?}")));
+                if tokio::time::Instant::now() < dl.at() {
+                    deadline.as_mut().reset(dl.at());
+                    continue;
+                }
+                let why = timeout_reason(&dl, last_kind);
+                let how = match term_then_kill(pgid, child, grace).await {
+                    true => "it exited after SIGTERM".to_string(),
+                    false => format!("it got SIGTERM, then SIGKILL {} s later", grace.as_secs()),
+                };
+                break (End::TimedOut, None, Some(format!("worker timed out: {why}; {how}")));
+            }
+            _ = check.tick() => {
+                if let Some(k) = probe.check().await {
+                    dl.progress(tokio::time::Instant::now());
+                    last_kind = k;
+                }
+                deadline.as_mut().reset(dl.at());
+                let now = Recorded::of(&dl, last_kind);
+                // A failed write (logged by `save`) is tried again next tick.
+                if recorded.differs(&now) && sup.save(|s| now.write(s)).is_ok() {
+                    recorded = now;
+                }
             }
             _ = poll.tick() => {
                 if sup.cancel_requested() {
                     dispatch::kill_group(pgid, child).await;
                     break (End::Canceled, None, Some("canceled".to_string()));
                 }
+                let extends = jobfiles::take_extend_requests(&sup.ctl);
+                for r in &extends {
+                    let left = Duration::from_millis(r.until_ms.saturating_sub(jobfiles::now_ms()));
+                    dl.extend(tokio::time::Instant::now() + left);
+                }
+                if !extends.is_empty() {
+                    deadline.as_mut().reset(dl.at());
+                    tracing::info!("job {}: extend_job applied", sup.id);
+                }
                 // The timer's clock stops while the machine is suspended and
                 // the wall clock does not, so the deadline in wall time moves
                 // later by the time spent asleep. Keep `deadline_ms` in step
                 // so `notices` does not report a healthy job as overdue.
-                let now = wall_deadline_ms(
-                    jobfiles::now_ms(),
-                    (started + timeout).saturating_duration_since(tokio::time::Instant::now()),
-                );
-                // A failed write (logged by `save`) is tried again next tick.
-                if now.abs_diff(deadline_ms) > DEADLINE_DRIFT_MS
-                    && sup.save(|s| s.deadline_ms = Some(now)).is_ok()
+                let now = Recorded::of(&dl, last_kind);
+                if (!extends.is_empty() || recorded.differs(&now))
+                    && sup.save(|s| now.write(s)).is_ok()
                 {
-                    deadline_ms = now;
+                    recorded = now;
                 }
             }
             _ = renew.tick() => renewer.renew("worker running".into()),
@@ -2010,8 +2080,86 @@ async fn worker_stage(
     }))
 }
 
-/// How far the wall-clock deadline may drift from the recorded
-/// `deadline_ms` before the worker stage records it again.
+/// Why the worker was stopped at its deadline.
+fn timeout_reason(dl: &Deadline, last: Kind) -> String {
+    if dl.is_cap() {
+        return format!(
+            "it reached its cap of {} s (max_minutes)",
+            dl.cap().as_secs()
+        );
+    }
+    let idle = dl.idle().unwrap_or_default().as_secs();
+    let since = dl.last_progress().elapsed().as_secs();
+    format!(
+        "no progress for {since} s, over its idle timeout of {idle} s (idle_timeout_minutes); \
+         the last progress was {}",
+        last.as_str()
+    )
+}
+
+/// Send the worker's group SIGTERM and wait up to `grace` for the worker
+/// to exit, then SIGKILL the group. Whether the worker exited within the
+/// grace period.
+async fn term_then_kill(
+    pgid: Option<u32>,
+    child: &mut tokio::process::Child,
+    grace: Duration,
+) -> bool {
+    if let Some(pid) = pgid {
+        // SAFETY: killpg has no memory-safety preconditions; a stale pid
+        // fails with ESRCH, which is ignored.
+        unsafe {
+            libc::killpg(pid as libc::pid_t, libc::SIGTERM);
+        }
+    }
+    let exited = tokio::time::timeout(grace, child.wait()).await.is_ok();
+    // The rest of the group, and the worker if it ignored SIGTERM.
+    dispatch::kill_group(pgid, child).await;
+    exited
+}
+
+/// The deadline fields of `state.json` as last written.
+#[derive(Clone, Copy)]
+struct Recorded {
+    deadline_ms: u64,
+    max_deadline_ms: u64,
+    last_progress_ms: u64,
+    kind: Kind,
+}
+
+impl Recorded {
+    /// The wall-clock values of `dl` now.
+    fn of(dl: &Deadline, kind: Kind) -> Self {
+        let now = tokio::time::Instant::now();
+        let now_ms = jobfiles::now_ms();
+        Self {
+            deadline_ms: wall_deadline_ms(now_ms, dl.at().saturating_duration_since(now)),
+            max_deadline_ms: wall_deadline_ms(now_ms, dl.cap_at().saturating_duration_since(now)),
+            last_progress_ms: now_ms
+                .saturating_sub(now.saturating_duration_since(dl.last_progress()).as_millis() as u64),
+            kind,
+        }
+    }
+
+    /// Whether `now` is worth a write: a value moved by more than
+    /// [`DEADLINE_DRIFT_MS`], or the kind of progress changed.
+    fn differs(&self, now: &Recorded) -> bool {
+        self.deadline_ms.abs_diff(now.deadline_ms) > DEADLINE_DRIFT_MS
+            || self.max_deadline_ms.abs_diff(now.max_deadline_ms) > DEADLINE_DRIFT_MS
+            || self.last_progress_ms.abs_diff(now.last_progress_ms) > DEADLINE_DRIFT_MS
+            || self.kind != now.kind
+    }
+
+    fn write(&self, s: &mut State) {
+        s.deadline_ms = Some(self.deadline_ms);
+        s.max_deadline_ms = Some(self.max_deadline_ms);
+        s.last_progress_ms = Some(self.last_progress_ms);
+        s.last_progress = Some(self.kind.as_str().to_string());
+    }
+}
+
+/// How far a recorded deadline value may drift from its current value
+/// before the worker stage records it again.
 const DEADLINE_DRIFT_MS: u64 = 5_000;
 
 /// The deadline in ms since the epoch: `now_ms` plus the time left on the

@@ -28,6 +28,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -70,6 +71,11 @@ pub fn is_billing_var(name: &str) -> bool {
 /// Arguments known to force API billing on a subscription-billed CLI.
 /// `claude --bare` skips the OAuth login and requires an API key.
 const API_BILLING_ARGS: &[&str] = &["--bare"];
+
+/// `max_minutes` when unset.
+pub const DEFAULT_MAX_MINUTES: u64 = 240;
+/// `idle_timeout_minutes` when unset.
+pub const DEFAULT_IDLE_MINUTES: u64 = 20;
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -120,8 +126,20 @@ pub struct WorkerConfig {
     /// base allowlist.
     #[serde(default)]
     pub env: Vec<String>,
-    /// Kill the worker after this long, 1-1440. Default 60.
-    pub timeout_minutes: Option<u64>,
+    /// Stop the worker after this long whatever it is doing, 1-1440.
+    /// Default 240. Its earlier name, `timeout_minutes`, is accepted too,
+    /// and is the name written to a job's `spec.json`, so a client from
+    /// before the rename can still read it.
+    #[serde(rename(serialize = "timeout_minutes"), alias = "timeout_minutes")]
+    pub max_minutes: Option<u64>,
+    /// Stop the worker when it has shown no progress for this long, 1-1440;
+    /// 0 turns the idle stop off, leaving only `max_minutes`. Default 20.
+    /// Progress is new output, a new commit, a change to the handoff file,
+    /// or a tool call running; `extend_job` can push the deadline out
+    /// (docs/design.md, "Worker deadlines"). A client.toml with this key
+    /// is refused by clients from before it was added.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_timeout_minutes: Option<u64>,
     /// At most this many jobs of this worker run at once on this machine
     /// (per state directory); further dispatches are queued. Unset:
     /// unlimited. 0 counts as 1. A client.toml with this key is refused by clients from
@@ -233,6 +251,21 @@ fn check_trailer(line: &str) -> Result<()> {
 
 impl WorkerConfig {
     /// The billing and safety policy for running this worker headless.
+    /// The hard cap on a job's run time: `max_minutes`, default 240,
+    /// clamped to 1-1440.
+    pub fn max_duration(&self) -> Duration {
+        Duration::from_secs(60 * self.max_minutes.unwrap_or(DEFAULT_MAX_MINUTES).clamp(1, 24 * 60))
+    }
+
+    /// How long the worker may show no progress: `idle_timeout_minutes`,
+    /// default 20, clamped to 1-1440; `None` for 0, which turns it off.
+    pub fn idle_timeout(&self) -> Option<Duration> {
+        match self.idle_timeout_minutes.unwrap_or(DEFAULT_IDLE_MINUTES) {
+            0 => None,
+            m => Some(Duration::from_secs(60 * m.min(24 * 60))),
+        }
+    }
+
     pub fn check(&self, name: &str, allow_api_billing: bool) -> Result<()> {
         if !self.headless {
             bail!("worker {name} is interactive-only (headless = false)");
@@ -317,13 +350,51 @@ mod tests {
             token: Some("t".into()),
             token_env: None,
             env: vec![],
-            timeout_minutes: None,
+            max_minutes: None,
+            idle_timeout_minutes: None,
             max_jobs: None,
             notes: None,
             trajectory_format: None,
             trajectory_stdout: false,
             attribution: None,
         }
+    }
+
+    fn parse_worker(extra: &str) -> std::result::Result<WorkerConfig, toml::de::Error> {
+        toml::from_str(&format!(
+            "agent = \"pi\"\nbilling = \"local\"\ncommand = [\"pi\"]\n{extra}"
+        ))
+    }
+
+    #[test]
+    fn max_minutes_takes_the_old_name_and_writes_it() {
+        let w = parse_worker("timeout_minutes = 90").unwrap();
+        assert_eq!(w.max_minutes, Some(90));
+        let w = parse_worker("max_minutes = 300").unwrap();
+        assert_eq!(w.max_minutes, Some(300));
+        assert!(parse_worker("max_minutes = 1\ntimeout_minutes = 2").is_err());
+        // spec.json carries the old name, which every client reads.
+        let v = serde_json::to_value(&w).unwrap();
+        assert_eq!(v["timeout_minutes"], 300);
+        assert!(v.get("max_minutes").is_none());
+        assert!(v.get("idle_timeout_minutes").is_none());
+        let back: WorkerConfig = serde_json::from_value(v).unwrap();
+        assert_eq!(back.max_minutes, Some(300));
+    }
+
+    #[test]
+    fn deadline_defaults_and_clamps() {
+        let mut w = worker();
+        assert_eq!(w.max_duration(), Duration::from_secs(240 * 60));
+        assert_eq!(w.idle_timeout(), Some(Duration::from_secs(20 * 60)));
+        w.max_minutes = Some(0);
+        assert_eq!(w.max_duration(), Duration::from_secs(60));
+        w.max_minutes = Some(5000);
+        assert_eq!(w.max_duration(), Duration::from_secs(1440 * 60));
+        w.idle_timeout_minutes = Some(0);
+        assert_eq!(w.idle_timeout(), None);
+        w.idle_timeout_minutes = Some(5000);
+        assert_eq!(w.idle_timeout(), Some(Duration::from_secs(1440 * 60)));
     }
 
     #[test]

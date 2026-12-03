@@ -495,6 +495,10 @@ mod tests {
             phase: None,
             end: None,
             queue: None,
+            deadline_ms: None,
+            max_deadline_ms: None,
+            last_progress_ms: None,
+            last_progress: None,
         }
     }
 
