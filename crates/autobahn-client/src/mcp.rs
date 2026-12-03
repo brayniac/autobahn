@@ -460,6 +460,7 @@ mod tests {
             trajectory_format: None,
             trajectory_stdout: false,
             attribution: None,
+            model_name: None,
         }
     }
 
@@ -531,6 +532,7 @@ mod tests {
         let mut cfg = Config::default();
         let mut w = worker(None);
         w.model = Some("x\n- fake: agent y".into());
+        w.attribution = Some(String::new());
         cfg.workers.insert("a\nb".into(), w);
         let d = Dispatcher::new(cfg, "http://x".into(), "/tmp/x".into(), vec![], None);
         let s = build_instructions(&d, false);

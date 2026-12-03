@@ -163,10 +163,18 @@ pub struct WorkerConfig {
     /// Requires `trajectory_format`.
     #[serde(default)]
     pub trajectory_stdout: bool,
+    /// The name shown in the commit trailer, e.g. `Qwen/Qwen3.8-27B` or
+    /// `Inkling 2 Mini`, for when `model` is a pi provider ID such as
+    /// `local-mac/inkling-2-mini`. Unset: `model`, then `agent`. A
+    /// client.toml with this key is refused by clients from before it was added.
+    #[serde(default)]
+    pub model_name: Option<String>,
     /// The trailer line added to the job's commits, e.g.
-    /// `Co-Authored-By: Qwen3.8-27B (pi, local) <noreply@qwen.ai>`. Unset:
-    /// `Autobahn-Worker: <model> (<agent>)`, or `Autobahn-Worker: <agent>`
-    /// without a model. `""` turns it off. Added by a git hook to commits
+    /// `Co-Authored-By: {model} <noreply@localhost>`. Every `{model}` is
+    /// replaced with the display name: `model_name`, else `model`, else
+    /// `agent`; `{model}` is refused when neither `model_name` nor `model`
+    /// is set. Unset: `Co-Authored-By: <display name> <noreply@localhost>`.
+    /// `""` turns it off. Added by a git hook to commits
     /// made with `git commit` (including `--no-verify` and `--amend`),
     /// merges, cherry-picks, reverts and `git rebase` (not `--apply`), and
     /// by the client to its own commit.
@@ -304,9 +312,16 @@ impl WorkerConfig {
             bail!("worker {name} uses {{model}} but sets no model");
         }
         if let Some(a) = &self.attribution
-            && !a.is_empty()
+            && a.contains("{model}")
+            && self.model_name.is_none()
+            && self.model.is_none()
         {
-            check_trailer(a).with_context(|| format!("worker {name}: attribution"))?;
+            bail!(
+                "worker {name}: attribution uses {{model}} but sets neither model_name nor model"
+            );
+        }
+        if let Some(line) = self.attribution_line() {
+            check_trailer(&line).with_context(|| format!("worker {name}: attribution"))?;
         }
         Ok(())
     }
@@ -314,16 +329,15 @@ impl WorkerConfig {
     /// The trailer line for this worker's commits, or `None` when it is
     /// turned off with `attribution = ""`.
     pub fn attribution_line(&self) -> Option<String> {
+        let who = self
+            .model_name
+            .as_deref()
+            .or(self.model.as_deref())
+            .unwrap_or(&self.agent);
         match &self.attribution {
             Some(a) if a.is_empty() => None,
-            Some(a) => Some(a.clone()),
-            None => {
-                let who = match &self.model {
-                    Some(m) => format!("{m} ({})", self.agent),
-                    None => self.agent.clone(),
-                };
-                Some(format!("Autobahn-Worker: {who}"))
-            }
+            Some(a) => Some(a.replace("{model}", who)),
+            None => Some(format!("Co-Authored-By: {who} <noreply@localhost>")),
         }
     }
 
@@ -364,6 +378,7 @@ mod tests {
             trajectory_format: None,
             trajectory_stdout: false,
             attribution: None,
+            model_name: None,
         }
     }
 
@@ -415,22 +430,77 @@ mod tests {
         let mut w = worker();
         assert_eq!(
             w.attribution_line().unwrap(),
-            "Autobahn-Worker: claude-code"
+            "Co-Authored-By: claude-code <noreply@localhost>"
         );
         w.model = Some("m".into());
         assert_eq!(
             w.attribution_line().unwrap(),
-            "Autobahn-Worker: m (claude-code)"
+            "Co-Authored-By: m <noreply@localhost>"
         );
         w.attribution = Some(String::new());
         assert_eq!(w.attribution_line(), None);
         assert!(w.check("w", false).is_ok());
         w.attribution = Some("Co-Authored-By: A <a@b.c>".into());
+        assert_eq!(w.attribution_line().unwrap(), "Co-Authored-By: A <a@b.c>");
         assert!(w.check("w", false).is_ok());
         for bad in ["no trailer here", "A: b\nC: d", ": x"] {
             w.attribution = Some(bad.into());
             assert!(w.check("w", false).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn model_name_wins_over_model() {
+        let mut w = worker();
+        w.model = Some("local-mac/inkling-2-mini".into());
+        w.model_name = Some("Inkling 2 Mini".into());
+        assert_eq!(
+            w.attribution_line().unwrap(),
+            "Co-Authored-By: Inkling 2 Mini <noreply@localhost>"
+        );
+        assert!(w.check("w", false).is_ok());
+    }
+
+    #[test]
+    fn model_placeholder_expands() {
+        let mut w = worker();
+        w.model = Some("m".into());
+        w.model_name = Some("Qwen/Qwen3.8-27B".into());
+        w.attribution = Some("Co-Authored-By: {model} <noreply@localhost>".into());
+        assert_eq!(
+            w.attribution_line().unwrap(),
+            "Co-Authored-By: Qwen/Qwen3.8-27B <noreply@localhost>"
+        );
+        w.attribution = Some("Co-Authored-By: {model} ({model}) <x@y.z>".into());
+        assert_eq!(
+            w.attribution_line().unwrap(),
+            "Co-Authored-By: Qwen/Qwen3.8-27B (Qwen/Qwen3.8-27B) <x@y.z>"
+        );
+        w.model_name = None;
+        assert_eq!(
+            w.attribution_line().unwrap(),
+            "Co-Authored-By: m (m) <x@y.z>"
+        );
+        assert!(w.check("w", false).is_ok());
+    }
+
+    #[test]
+    fn model_placeholder_without_a_model_is_an_error() {
+        let mut w = worker();
+        w.attribution = Some("Co-Authored-By: {model} <noreply@localhost>".into());
+        let e = w.check("w", false).unwrap_err().to_string();
+        assert!(e.contains("{model}"), "{e}");
+        w.model_name = Some("N".into());
+        assert!(w.check("w", false).is_ok());
+    }
+
+    #[test]
+    fn newline_in_model_name_is_an_error() {
+        let mut w = worker();
+        w.model_name = Some("A\nB: c".into());
+        assert!(w.check("w", false).is_err());
+        w.attribution = Some("Co-Authored-By: {model} <x@y.z>".into());
+        assert!(w.check("w", false).is_err());
     }
 
     #[test]

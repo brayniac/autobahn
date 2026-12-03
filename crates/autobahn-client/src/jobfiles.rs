@@ -339,6 +339,7 @@ impl Spec {
                 trajectory_format: None,
                 trajectory_stdout: false,
                 attribution: None,
+                model_name: None,
             },
             timeout_ms: 0,
             idle_timeout_ms: None,

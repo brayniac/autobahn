@@ -5,6 +5,22 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ## Unreleased
 
+### Added
+
+- `autobahn-client` worker config: `model_name` sets the display name used in
+  the commit trailer (for example `Inkling 2 Mini` when `model` is
+  `local-mac/inkling-2-mini`), and `{model}` in `attribution` is replaced with
+  `model_name`, else `model`, else `agent`. `{model}` is rejected when neither
+  `model_name` nor `model` is set. A client.toml with `model_name` is refused by
+  clients from before it was added.
+
+### Changed
+
+- `autobahn-client`: the default commit trailer for a worker with no
+  `attribution` key is now `Co-Authored-By: <model_name or model> <noreply@localhost>`
+  instead of `Autobahn-Worker: <model> (<agent>)`; `agent` is used when
+  neither is set. `attribution = ""` still turns it off.
+
 ### Fixed
 
 - `autobahn-client` `dispatch` and `list_workers` now use the current

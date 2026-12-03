@@ -568,10 +568,15 @@ write the shared file. Dispatch refuses a repository whose git directory
 path, or a job directory whose path, contains a newline.
 
 Attribution. Each worker has an optional `attribution` key, the full trailer
-line added to the job's commits, for example
-`attribution = "Co-Authored-By: Qwen3.8-27B (pi, local) <noreply@qwen.ai>"`.
-Unset, it defaults to `Autobahn-Worker: <model> (<agent>)`
-(`Autobahn-Worker: <agent>` when `model` is unset). `attribution = ""` turns
+line added to the job's commits. Every `{model}` in it is replaced with the
+display name: the worker's `model_name` if set, else `model`, else `agent`.
+`model_name` is for when `model` is a pi provider ID such as
+`local-mac/inkling-2-mini`. For example, with
+`model_name = "Qwen/Qwen3.8-27B"`,
+`attribution = "Co-Authored-By: {model} <noreply@localhost>"` adds
+`Co-Authored-By: Qwen/Qwen3.8-27B <noreply@localhost>`. `{model}` is rejected
+when neither `model_name` nor `model` is set. Unset, `attribution` defaults to
+`Co-Authored-By: <display name> <noreply@localhost>`. `attribution = ""` turns
 it off. A value that `git interpret-trailers --parse`
 does not read back as one trailer is rejected when the worker is checked, and
 `list_workers` shows the reason in `refused`.

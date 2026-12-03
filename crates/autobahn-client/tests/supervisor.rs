@@ -149,6 +149,7 @@ fn worker(script: &Path) -> WorkerConfig {
         trajectory_format: None,
         trajectory_stdout: false,
         attribution: None,
+        model_name: None,
     }
 }
 
