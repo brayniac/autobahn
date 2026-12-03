@@ -12,10 +12,15 @@ and a `v<digit>` tag builds the server's Debian package.
 - No server migrations. Rolling autobahn-server back to 0.1.9 is a plain
   package downgrade, with no backup or restore:
   `apt install --allow-downgrades autobahn-server=0.1.9-1`.
+- The client changes below take effect only after the client is reinstalled
+  on each machine that dispatches workers: from a v0.1.10 checkout,
+  `cargo install --path crates/autobahn-client --locked`, then reconnect the
+  `autobahn-client` MCP server or start a new session.
 - The autobahn-skills plugin is 0.4.2. Update it in each Claude Code profile
   (`claude plugin update autobahn-skills@autobahn`, with the `autobahn`
   marketplace pointing at a v0.1.10 checkout) and start a new session; Claude
-  Code installs an update only when the plugin version rises.
+  Code installs an update only when the plugin version rises. For pi, bring
+  the checkout the package was installed from to v0.1.10.
 - Existing worker configs change behaviour. A worker is now stopped after 20
   minutes with no progress (`idle_timeout_minutes`), and a worker with no
   `timeout_minutes` runs for up to 240 minutes in place of 60; with
