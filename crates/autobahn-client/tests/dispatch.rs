@@ -1990,7 +1990,7 @@ async fn worker_and_client_commits_carry_the_trailer_once() {
 }
 
 #[tokio::test]
-async fn default_trailer_names_model_and_agent() {
+async fn default_trailer_is_co_authored_by_model() {
     let s = setup().await;
     let body = format!("echo n > notes.txt\n{HANDOFF}");
     let (d, _) = with_attribution(&s, "a.sh", &body, None);

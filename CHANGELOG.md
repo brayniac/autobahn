@@ -9,17 +9,24 @@ and a `v<digit>` tag builds the server's Debian package.
 
 - `autobahn-client` worker config: `model_name` sets the display name used in
   the commit trailer (for example `Inkling 2 Mini` when `model` is
-  `local-mac/inkling-2-mini`), and `{model}` in `attribution` is replaced with
-  `model_name`, else `model`, else `agent`. `{model}` is rejected when neither
-  `model_name` nor `model` is set. A client.toml with `model_name` is refused by
-  clients from before it was added.
+  `local-mac/inkling-2-mini`). Every `{model}` in `attribution` is replaced
+  with `model_name`, else `model`; a worker that uses `{model}` with neither
+  set is refused. An empty or whitespace-only `model_name` counts as unset.
 
-### Changed
+### Upgrading from 0.1.10
 
-- `autobahn-client`: the default commit trailer for a worker with no
-  `attribution` key is now `Co-Authored-By: <model_name or model> <noreply@localhost>`
-  instead of `Autobahn-Worker: <model> (<agent>)`; `agent` is used when
-  neither is set. `attribution = ""` still turns it off.
+- Workers with no `attribution` key now sign commits
+  `Co-Authored-By: <model_name, else model, else agent> <noreply@localhost>`
+  instead of `Autobahn-Worker: <model> (<agent>)`. To keep the old line, set
+  `attribution = "Autobahn-Worker: {model} (<agent>)"`.
+- A Claude Code worker adds its own `Co-Authored-By`; set `attribution = ""`
+  on it to avoid a second one.
+- A 0.1.10 client refuses a client.toml that uses `model_name`. A `spec.json`
+  has no `model_name` key unless the worker sets it.
+- A worker whose `model` is empty or has a leading space, or whose
+  `model_name` or `model` contains a newline, is refused, because the default
+  trailer built from it is not a valid trailer. Before, such a worker
+  dispatched. An empty or whitespace-only `model_name` is read as unset.
 
 ### Fixed
 

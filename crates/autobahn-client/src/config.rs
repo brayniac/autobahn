@@ -165,15 +165,18 @@ pub struct WorkerConfig {
     pub trajectory_stdout: bool,
     /// The name shown in the commit trailer, e.g. `Qwen/Qwen3.8-27B` or
     /// `Inkling 2 Mini`, for when `model` is a pi provider ID such as
-    /// `local-mac/inkling-2-mini`. Unset: `model`, then `agent`. A
-    /// client.toml with this key is refused by clients from before it was added.
-    #[serde(default)]
+    /// `local-mac/inkling-2-mini`. Unset or blank: `model`, then `agent`. A
+    /// 0.1.10 client refuses a client.toml with this key. It is left out of
+    /// `spec.json` when unset, so a 0.1.10 binary can still read the spec.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_name: Option<String>,
     /// The trailer line added to the job's commits, e.g.
     /// `Co-Authored-By: {model} <noreply@localhost>`. Every `{model}` is
-    /// replaced with the display name: `model_name`, else `model`, else
-    /// `agent`; `{model}` is refused when neither `model_name` nor `model`
-    /// is set. Unset: `Co-Authored-By: <display name> <noreply@localhost>`.
+    /// replaced with `model_name`, else `model`; a worker that uses `{model}`
+    /// with neither set is refused. Unset, the line is
+    /// `Co-Authored-By: <model_name, else model, else agent> <noreply@localhost>`.
+    /// A Claude Code worker adds its own `Co-Authored-By`; set
+    /// `attribution = ""` on it to avoid a second one.
     /// `""` turns it off. Added by a git hook to commits
     /// made with `git commit` (including `--no-verify` and `--amend`),
     /// merges, cherry-picks, reverts and `git rebase` (not `--apply`), and
@@ -313,7 +316,7 @@ impl WorkerConfig {
         }
         if let Some(a) = &self.attribution
             && a.contains("{model}")
-            && self.model_name.is_none()
+            && self.model_name().is_none()
             && self.model.is_none()
         {
             bail!(
@@ -321,17 +324,26 @@ impl WorkerConfig {
             );
         }
         if let Some(line) = self.attribution_line() {
-            check_trailer(&line).with_context(|| format!("worker {name}: attribution"))?;
+            let what = if self.attribution.is_some() {
+                format!("worker {name}: attribution")
+            } else {
+                format!("worker {name}: default trailer from model_name/model")
+            };
+            check_trailer(&line).with_context(|| what)?;
         }
         Ok(())
+    }
+
+    /// `model_name`, treated as unset when empty or only whitespace.
+    fn model_name(&self) -> Option<&str> {
+        self.model_name.as_deref().filter(|n| !n.trim().is_empty())
     }
 
     /// The trailer line for this worker's commits, or `None` when it is
     /// turned off with `attribution = ""`.
     pub fn attribution_line(&self) -> Option<String> {
         let who = self
-            .model_name
-            .as_deref()
+            .model_name()
             .or(self.model.as_deref())
             .unwrap_or(&self.agent);
         match &self.attribution {
@@ -492,6 +504,49 @@ mod tests {
         assert!(e.contains("{model}"), "{e}");
         w.model_name = Some("N".into());
         assert!(w.check("w", false).is_ok());
+    }
+
+    #[test]
+    fn blank_model_name_is_unset() {
+        let mut w = worker();
+        w.model = Some("m".into());
+        for blank in ["", "  "] {
+            w.model_name = Some(blank.into());
+            assert_eq!(
+                w.attribution_line().unwrap(),
+                "Co-Authored-By: m <noreply@localhost>"
+            );
+            assert!(w.check("w", false).is_ok());
+        }
+        w.model = None;
+        w.model_name = Some("".into());
+        w.attribution = Some("Co-Authored-By: {model} <x@y.z>".into());
+        assert!(w.check("w", false).is_err());
+    }
+
+    #[test]
+    fn bad_default_trailer_names_model_keys() {
+        let mut w = worker();
+        w.model = Some(" m".into());
+        let e = format!("{:#}", w.check("w", false).unwrap_err());
+        assert!(
+            e.contains("worker w: default trailer from model_name/model"),
+            "{e}"
+        );
+        w.model = Some("m".into());
+        w.attribution = Some("bad".into());
+        let e = format!("{:#}", w.check("w", false).unwrap_err());
+        assert!(e.contains("worker w: attribution"), "{e}");
+    }
+
+    #[test]
+    fn spec_omits_unset_model_name() {
+        let mut w = worker();
+        let v = serde_json::to_value(&w).unwrap();
+        assert!(v.get("model_name").is_none(), "{v}");
+        w.model_name = Some("N".into());
+        let v = serde_json::to_value(&w).unwrap();
+        assert_eq!(v["model_name"], "N");
     }
 
     #[test]
