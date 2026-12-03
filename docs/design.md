@@ -3366,16 +3366,19 @@ Limits of what the server knows:
   again with its old failure.
 - There is no "blocked on a decision" state or tag. Every `blocked` task is
   listed; the reader decides whether it needs a decision.
-- A section is "Open questions" if a `#` heading (one or more `#`, then a
-  space or tab) has that text (case-insensitive, optional trailing colon and
-  closing `#`s). Setext headings and headings nested in list items are not
-  recognised. If no heading has it, a
-  bold label counts: a line that is only `**Open questions**` or
-  `**Open questions:**`, or that starts with `**Open questions:**` or
-  `**Open questions**:` followed by text, which is then the section's first
-  line. A bold-label section ends at the next heading or the next line that
-  starts with a bold label, so questions written as bold lines under a bold
-  label are cut off. Lines inside fenced code blocks are never headings; a
+- A section is "Open questions" if a `#` heading (up to three spaces of
+  indent, one or more `#`, then a space, a tab or the end of the line) has
+  that text (case-insensitive, optional trailing colon and closing `#`s). A
+  line of only `#`s is a heading with no text; like any heading, it ends a
+  section whose heading has as many `#`s or more. Setext headings, and a
+  heading on the same line as a list marker (`- ## x`), are not recognised.
+  If no heading has it, a bold label counts: a line that is only
+  `**Open questions**` or `**Open questions:**`, or that starts with
+  `**Open questions:**` or `**Open questions**:` followed by text, which is
+  then the section's first line. A bold-label section ends at the next
+  heading or the next line that starts with a bold label, so questions
+  written as bold lines under a bold label are cut off. Lines inside fenced
+  code blocks are never headings; a
   fence closes only on a line of the same character, at least as long, with
   nothing after it. A line indented more than three spaces or by a tab is
   never a heading. The section is empty if every line is empty, is "no", or
@@ -3394,7 +3397,9 @@ in a window, oldest first, for the named projects or, with none named, every
 visible project. It returns data only; the calling agent summarises it
 and finds themes. Event kinds included: `task_created`, `task_claimed`,
 `task_released`, `task_completed`, `task_updated`, `handoff_written` (with
-`handoff.title`, the first line that is not a heading, and
+`handoff.title`, the first non-blank line that is not a `#` heading (as
+defined for `attention` above), trimmed; if every non-blank line is a
+heading, the text of the first heading that has text, else empty; and
 `handoff.left_to_do`), `attempt_recorded` (outcome in `data`),
 `attempt_reviewed` (verdict in `data`), `lease_expired`, `doc_written`,
 `project_created`, `project_updated` and `project_renamed`. The other
