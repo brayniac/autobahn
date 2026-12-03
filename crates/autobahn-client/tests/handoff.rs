@@ -690,10 +690,12 @@ async fn a_codex_session_id_in_the_request_metadata_is_recorded() {
     let rounds = [
         // No session_id argument: the metadata's is used.
         (json!({}), codex_meta(thread)),
-        // An explicit session_id wins over the metadata.
-        (json!({"session_id": "given"}), codex_meta(thread)),
+        // The metadata wins over an explicit session_id.
+        (json!({"session_id": "guessed"}), codex_meta(thread)),
+        // Without the metadata, the argument is used.
+        (json!({"session_id": "given"}), json!({})),
         // An empty argument counts as none.
-        (json!({"session_id": ""}), codex_meta(thread)),
+        (json!({"session_id": ""}), json!({})),
         // No metadata and no argument: none.
         (json!({}), json!({})),
     ];
@@ -713,8 +715,14 @@ async fn a_codex_session_id_in_the_request_metadata_is_recorded() {
     for v in &r {
         assert_ne!(v["isError"], true, "{v}");
     }
-    let want = [json!(thread), json!("given"), json!(thread), Value::Null];
-    let handoffs: Vec<Value> = [1, 3, 5, 7]
+    let want = [
+        json!(thread),
+        json!(thread),
+        json!("given"),
+        Value::Null,
+        Value::Null,
+    ];
+    let handoffs: Vec<Value> = [1, 3, 5, 7, 9]
         .iter()
         .map(|&i| r[i]["structuredContent"]["handoff"]["agent"]["session_id"].clone())
         .collect();

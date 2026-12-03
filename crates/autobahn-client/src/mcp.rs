@@ -132,11 +132,9 @@ pub struct PickupParams {
 /// The session id Codex sends with each tool call, in the request's
 /// `_meta["x-codex-turn-metadata"].session_id` (codex-cli 0.173.0). In a
 /// top-level `codex exec` thread it equals the `thread.started` id that
-/// `codex exec resume` takes; sub-agent threads were not checked. The
-/// model's context does not contain it (its shell has it as
-/// `CODEX_THREAD_ID`), and in AB-10 a Codex agent passed no `session_id`.
-/// The key is Codex's own (the `x-codex-` prefix), so it is read whatever
-/// `--agent` says.
+/// `codex exec resume` takes; sub-agent threads were not checked. The key
+/// is Codex's own (the `x-codex-` prefix), so it is read whatever `--agent`
+/// says.
 pub fn codex_session_id(meta: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
     meta.get("x-codex-turn-metadata")?
         .get("session_id")?
@@ -145,11 +143,12 @@ pub fn codex_session_id(meta: &serde_json::Map<String, serde_json::Value>) -> Op
         .map(String::from)
 }
 
-/// The caller's `session_id`, or else the one in the request's metadata.
+/// The session id Codex sent in the request's metadata, else the caller's
+/// `session_id`. The metadata comes first because Codex models have passed
+/// ids they guessed (one from a directory name); the metadata is set by
+/// Codex itself.
 fn session_id(given: Option<String>, ctx: &RequestContext<RoleServer>) -> Option<String> {
-    given
-        .filter(|s| !s.is_empty())
-        .or_else(|| codex_session_id(&ctx.meta))
+    codex_session_id(&ctx.meta).or_else(|| given.filter(|s| !s.is_empty()))
 }
 
 fn out<T>(r: anyhow::Result<T>) -> Result<Json<T>, String> {

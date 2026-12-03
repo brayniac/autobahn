@@ -283,8 +283,9 @@ dispatch_policy = "small tasks whose acceptance criteria name a test go to pi-lo
 connected by `scripts/connect-agent codex`, can pick up a task, commit on its
 branch and checkpoint with release with this command (AB-10, rechecked in
 AB-69). The profile needs the approval mode the script writes (see
-"Connecting a profile"); for a profile connected before the script wrote it,
-re-run the script or add
+"Connecting a profile"); for a profile whose `config.toml` lacks it
+(connected by hand or by an older `scripts/connect-agent`, which also did not
+write `env_vars`), re-run the script or add
 `-c 'mcp_servers.autobahn.default_tools_approval_mode="approve"'` and
 `-c 'mcp_servers.autobahn-client.default_tools_approval_mode="approve"'`.
 
@@ -311,14 +312,15 @@ write to `.git` under the sandbox is untested.
 
 Codex sends its session id with every MCP tool call, in the request's
 `_meta["x-codex-turn-metadata"].session_id` (also `_meta.threadId` and
-`_meta.sessionId`); it is the `thread_id` of `codex exec --json`'s
-`thread.started` event, the id `codex exec resume` takes. They were equal in
-a top-level `codex exec` thread; sub-agent and forked threads were not
-checked, and the metadata also has a separate `thread_id`. The model's context
-does not contain the id. When a `pickup` or `checkpoint` call gives no
-`session_id`, `autobahn-client` records the one in that metadata (AB-71). The
-model's shell has the same value as `CODEX_THREAD_ID`; on 0.173.0 a stdio MCP
-server's environment has no `CODEX_*` variable.
+`_meta.sessionId`). In a top-level `codex exec` thread it equalled the
+`thread_id` of `codex exec --json`'s `thread.started` event, which
+`codex exec resume` takes; sub-agent and forked threads were not checked, and
+the metadata also has a separate `thread_id`. `autobahn-client` records that
+value as the handoff's and the claim's session id, in place of any
+`session_id` argument; the argument is used only when the metadata has none
+(AB-71). In the tested runs the model passed either no `session_id` or one it
+guessed. The model's shell has the value as `CODEX_THREAD_ID`; on 0.173.0 a
+stdio MCP server's environment has no `CODEX_*` variable.
 
 With the script's `env_vars`, a `codex exec` started with `AUTOBAHN_WORKER`
 set gets an `autobahn-client` that refuses `pickup` and `checkpoint` (AB-70;

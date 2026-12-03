@@ -12,7 +12,7 @@ Status: shipped. `scripts/connect-agent codex` writes
 `default_tools_approval_mode = "approve"` for both servers and
 `env_vars = ["AUTOBAHN_WORKER"]` for `autobahn-client` (AB-69, AB-70), and
 `autobahn-client` records the session id Codex sends in each tool call's
-metadata when the caller passes none (AB-71). Follows
+metadata, in place of any `session_id` the model passes (AB-71). Follows
 [the Codex round trip](2026-12-02-codex-round-trip.md).
 
 ## Goal
@@ -31,8 +31,9 @@ whether Codex exposes a session id a handoff can carry.
   first and `codex mcp remove` drops the whole table, inserted keys included.
 - `crates/autobahn-client/src/mcp.rs`: `pickup` and `checkpoint` take the
   request context; `codex_session_id` reads
-  `_meta["x-codex-turn-metadata"].session_id`, used when the `session_id`
-  argument is absent or empty.
+  `_meta["x-codex-turn-metadata"].session_id`; when it is present it is
+  recorded in place of the `session_id` argument, which is used otherwise
+  (an empty argument counts as none).
 - docs/agents.md ("Connecting a profile", "Doing it by hand", "Codex
   headless") and docs/design.md (the headless-worker guard, Handoffs).
 
@@ -72,13 +73,13 @@ canceled and `task/AB-88` deleted once AB-73's runs are done.
 
 Tests: `a_codex_session_id_in_the_request_metadata_is_recorded` in
 `crates/autobahn-client/tests/handoff.rs` runs the client binary over stdio
-with the captured `_meta` and checks the claim and the handoff for four
-cases (metadata only, an explicit argument as well, an empty argument,
-neither). Mutation
-checks: dropping the metadata fallback failed it; preferring the metadata
-over the argument failed it (`[thread, thread, Null]`, before the empty-argument
-case was added); not treating an empty argument as none failed it (`[thread,
-"given", "", Null]`). The connect-agent change was run twice against a scratch
+with the captured `_meta` and checks the claim and the handoff for five
+cases: metadata only, metadata and an argument, an argument only, an empty
+argument only, and neither. Mutation checks, each of which failed it:
+preferring the argument over the metadata (`[thread, "guessed", "given",
+Null, Null]`), ignoring the argument (`[thread, thread, Null, Null, Null]`),
+keeping an empty argument (`[thread, thread, "given", "", Null]`), and
+ignoring both (all `Null`). The connect-agent change was run twice against a scratch
 `CODEX_HOME` with a stub `ssh`; `codex mcp get` showed both keys and the
 file had one copy of each.
 
@@ -96,8 +97,17 @@ file had one copy of each.
   metadata's `thread_id`, because `codex exec resume` takes a session id;
   the two were equal in the top-level thread probed, and a sub-agent or
   forked thread, where they may differ, was not checked. Reopen if a handoff
-  from a sub-agent records an id that does not resume. Not limited to `--agent codex`: the
-  `x-codex-` prefix already restricts it to Codex.
+  from a sub-agent records an id that does not resume. Not limited to
+  `--agent codex`: the `x-codex-` prefix already restricts it to Codex.
+- The metadata's id wins over a `session_id` argument. AB-71 asked to fill
+  the id only when the caller passes none, and the first version of this PR
+  did that. In two later runs testing AB-73 (threads
+  01a2394d-9368-73e3-ab87-9c30395acc3a on throwaway task AB-89 and
+  01a2394e-c6b8-7e02-8caf-0d156cf42121 on AB-90), the model passed as
+  `session_id` the name of a scratch directory in its working path, and
+  AB-89's handoff recorded it in place of the thread id. The metadata is set
+  by Codex, not by the model. Reopen if the metadata's id
+  turns out wrong for some thread kind (sub-agents, above).
 
 ## Ruled out
 

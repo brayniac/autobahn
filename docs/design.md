@@ -167,10 +167,10 @@ A handoff lets a task move between people, agents from different vendors,
 and machines. The outgoing worker pushes their code, then writes a handoff:
 markdown with the sections Goal, Done, Decisions, Ruled out, Left to do, Open
 questions and How to verify, plus `code` (repo, branch, commit) and `agent`
-(agent, model, session id, machine). When an agent calls autobahn-client's
-`pickup` or `checkpoint` without a session id, the client takes the one Codex
-sends in the tool call's `_meta["x-codex-turn-metadata"].session_id` (AB-71);
-when that key is absent too, the session id stays empty.
+(agent, model, session id, machine). When a tool call to autobahn-client's
+`pickup` or `checkpoint` carries `_meta["x-codex-turn-metadata"].session_id`
+(Codex sends it), the client records that as the session id in place of the
+caller's `session_id` argument (AB-71).
 
 - `release_task` takes an optional handoff and stores it in the same
   transaction as the release. An invalid handoff fails the whole release.
@@ -573,7 +573,8 @@ ran unguarded without `AUTOBAHN_WORKER` in `env_vars` and was refused with it
 `env_vars = ["AUTOBAHN_WORKER"]` into the `autobahn-client` table in
 config.toml (AB-70); with it, a `codex exec` (0.173.0) started with
 `AUTOBAHN_WORKER` set was refused `pickup` and `checkpoint`. A Codex profile
-registered without the script needs that key, or
+whose `autobahn-client` table lacks that key (registered by hand or by an
+older script) needs it, or
 `-c 'mcp_servers.autobahn-client.env_vars=["AUTOBAHN_WORKER"]'` in the
 worker's `command`. Where the variable does not arrive, the guard does
 nothing.
