@@ -258,14 +258,21 @@ A fresh reviewer read 48e1021. Findings and what was done:
   extension drops held text when a new session starts; wording of the
   client version and the dedupe's scope.
 - After merging AB-91 (#26): a job whose release got no response keeps it
-  in `release.pending.json` and ends `failed` with an error naming the
-  file, so the `failed` notice covers it. When a later client start cannot
+  in `release.pending.json` and ends other than `succeeded` (`failed`, or
+  the worker's own end) with an error naming the file, so the notice for
+  that end covers it. When a later client start cannot
   send it, the file is renamed `release.rejected.json` and the job record
   does not change, so nothing told the lead the worker's handoff never
   reached the server. `notices` now reports that as `release_rejected`
   (within 24 h of the rename, read from the file's ctime because the
   rename keeps the mtime of the pending file;
   `a_rejected_kept_release_is_reported_after_the_failure`).
+- Fourth review (43030da), fixed: `deadline_ms` was written once in wall
+  time while the supervisor's timer runs on a clock that stops during a
+  suspend, so a job that ran across a laptop sleep was reported `overdue`
+  while healthy. The worker stage's 1 s poll now writes it again when it
+  drifts more than 5 s. Not tested by a suspend; `wall_deadline_ms` is
+  the arithmetic.
 - Deferred to AB-99: a lead that got a failure from `wait_job` is told
   again by the `Stop` hook, which costs one forced continuation. Nothing
   records that `wait_job` returned the job.

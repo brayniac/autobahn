@@ -1946,9 +1946,10 @@ async fn worker_stage(
         None => Duration::from_millis(sup.spec.timeout_ms),
     };
     let started = gate.spawned_at.unwrap_or_else(tokio::time::Instant::now);
-    let deadline_ms = jobfiles::now_ms()
-        .saturating_sub(started.elapsed().as_millis() as u64)
-        .saturating_add(timeout.as_millis() as u64);
+    let mut deadline_ms = wall_deadline_ms(
+        jobfiles::now_ms(),
+        (started + timeout).saturating_duration_since(tokio::time::Instant::now()),
+    );
     sup.save(|s| {
         if let Some(w) = &mut s.worker {
             w.exec_ok = true;
@@ -1983,6 +1984,18 @@ async fn worker_stage(
                     dispatch::kill_group(pgid, child).await;
                     break (End::Canceled, None, Some("canceled".to_string()));
                 }
+                // The timer's clock stops while the machine is suspended and
+                // the wall clock does not, so the deadline in wall time moves
+                // later by the time spent asleep. Keep `deadline_ms` in step
+                // so `notices` does not report a healthy job as overdue.
+                let now = wall_deadline_ms(
+                    jobfiles::now_ms(),
+                    (started + timeout).saturating_duration_since(tokio::time::Instant::now()),
+                );
+                if now.abs_diff(deadline_ms) > DEADLINE_DRIFT_MS {
+                    deadline_ms = now;
+                    let _ = sup.save(|s| s.deadline_ms = Some(now));
+                }
             }
             _ = renew.tick() => renewer.renew("worker running".into()),
         }
@@ -1993,6 +2006,16 @@ async fn worker_stage(
         error,
         duration: started.elapsed(),
     }))
+}
+
+/// How far the wall-clock deadline may drift from the recorded
+/// `deadline_ms` before the worker stage records it again.
+const DEADLINE_DRIFT_MS: u64 = 5_000;
+
+/// The deadline in ms since the epoch: `now_ms` plus the time left on the
+/// worker's timer.
+fn wall_deadline_ms(now_ms: u64, remaining: Duration) -> u64 {
+    now_ms.saturating_add(remaining.as_millis() as u64)
 }
 
 /// Read the worker's handoff file: the text, or the note that it was too

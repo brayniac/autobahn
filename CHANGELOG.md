@@ -20,7 +20,8 @@ and a `v<digit>` tag builds the server's Debian package.
   before each run, at the end of each run, and every 60 s while the session
   is idle. See docs/agents.md, "Notices of failed jobs". (AB-78)
 - A job's `state.json` records `deadline_ms`, when the supervisor will kill
-  the worker for running too long. (AB-78)
+  the worker for running too long. Time the machine spends suspended moves
+  it later, as it does the timeout. (AB-78)
 
 ### Changed
 

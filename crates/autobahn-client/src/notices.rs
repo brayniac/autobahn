@@ -28,8 +28,9 @@ use crate::procs;
 pub const WINDOW: Duration = Duration::from_secs(24 * 3600);
 /// A running job is overdue this long after its deadline. The supervisor
 /// kills the worker at the deadline and moves to `finishing` within
-/// seconds, so a job still `running` after this has a supervisor that is
-/// not acting on its timeout.
+/// seconds, and moves `deadline_ms` later by any time the machine spent
+/// suspended within a second of waking, so a job still `running` after
+/// this has a supervisor that is not acting on its timeout.
 pub const OVERDUE_GRACE: Duration = Duration::from_secs(120);
 /// Seen-marker files not written for this long are removed.
 const MARKER_TTL: Duration = Duration::from_secs(14 * 24 * 3600);
@@ -101,10 +102,11 @@ pub fn collect(layout: &Layout, now_ms: u64) -> Vec<Notice> {
 /// A done job whose kept release a client start could not send.
 ///
 /// A release that got no response is kept in `release.pending.json`, and
-/// the job ends `failed` with an error that names the file, so the `failed`
-/// notice covers it. A later client start sends it, and renames it
-/// `release.rejected.json` when the server refuses it or someone else has
-/// taken the task since. The job's record does not change then, so this is
+/// the job ends other than `succeeded` (`failed`, or the worker's own end
+/// such as `timed_out`) with an error that names the file, so the notice
+/// for that end covers it. A later client start sends it, and renames it
+/// `release.rejected.json` when the server refuses it, someone else has
+/// taken the task since, or the file cannot be read. The job's record does not change then, so this is
 /// a separate notice: the worker's handoff did not reach the server.
 fn rejected_release(id: &str, ctl: &Path, st: &State, now_ms: u64) -> Option<Notice> {
     if st.phase != Phase::Done {
@@ -127,7 +129,8 @@ fn rejected_release(id: &str, ctl: &Path, st: &State, now_ms: u64) -> Option<Not
         state: "release_rejected".into(),
         error: Some(format!(
             "the release and handoff kept for a later client start were not sent: the server \
-             refused them, or the task was claimed since; they are in {}",
+             refused them, the task was claimed since, or the kept file could not be read; \
+             they are in {}",
             file.display()
         )),
         attempt: st.job.attempt.clone(),
@@ -729,7 +732,20 @@ mod tests {
             .unwrap()
             .set_modified(kept_at)
             .unwrap();
-        std::fs::rename(&pending, ctl.join(crate::supervisor::REJECTED_RELEASE_FILE)).unwrap();
+        // set_modified sets the ctime too; wait so the rename's own ctime
+        // update is what the check below sees.
+        std::thread::sleep(Duration::from_millis(1100));
+        let before_rename = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let rejected = ctl.join(crate::supervisor::REJECTED_RELEASE_FILE);
+        std::fs::rename(&pending, &rejected).unwrap();
+        {
+            use std::os::unix::fs::MetadataExt;
+            let ctime = std::fs::metadata(&rejected).unwrap().ctime();
+            assert!(ctime >= before_rename, "rename left ctime at {ctime}");
+        }
         let n = fx.take("s1");
         assert_eq!(n.len(), 1, "{n:?}");
         assert_eq!(n[0].state, "release_rejected");

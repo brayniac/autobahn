@@ -1728,7 +1728,8 @@ exist:
    the buffer. Zero bytes means the worker
    program is running: write `worker.exec_ok = true` and `deadline_ms`
    (the worker's spawn time plus its timeout, in ms since the epoch; read
-   by `autobahn-client notices`, AB-78), and continue as `supervise` does. Four bytes are an `exec` error: reap the child, run
+   by `autobahn-client notices`, AB-78; the 1 s poll writes it again when
+   it drifts more than 5 s from the timer, which happens after a suspend), and continue as `supervise` does. Four bytes are an `exec` error: reap the child, run
    the failed-start cleanup, release the task into `prior_state` under the
    lease check (a failed start today releases without one,
    `dispatch.rs:378-390`), and write `done` with
