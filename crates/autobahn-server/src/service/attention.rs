@@ -67,7 +67,9 @@ pub struct AttentionItem {
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct HandoffSummary {
-    /// First line of the handoff that is not a heading.
+    /// First non-blank line of the handoff that is not a `#` heading, trimmed;
+    /// if every non-blank line is a heading, the text of the first heading that
+    /// has text, else empty.
     pub title: String,
     /// The "Left to do" section, if the handoff has one.
     pub left_to_do: Option<String>,
@@ -197,8 +199,8 @@ fn clip(s: &str) -> String {
 /// The text under the `#` heading named `name` (case-insensitive, optional
 /// trailing colon and closing `#`s), up to the next heading of the same or a
 /// higher level. A line of only `#`s is a heading with no text. Setext
-/// headings are not recognised, and a line indented more
-/// than three spaces or by a tab is not a heading or label. Only if there is
+/// headings are not recognised, and a line indented more than three spaces or
+/// by a tab is not a heading or label. Only if there is
 /// no such `#` heading, a bold label counts as one, below every `#` level: a
 /// line that is only `**Name**` or `**Name:**`, or that starts with
 /// `**Name:**` or `**Name**:` followed by text, which is the first line of the
@@ -860,11 +862,14 @@ mod tests {
     fn title_skips_empty_headings() {
         assert_eq!(handoff_title("# \n## Goal\n"), "Goal");
         assert_eq!(handoff_title("#\n##\n###\n"), "");
+        assert_eq!(handoff_title("# A\n## B\n"), "A");
     }
 
     #[test]
     fn title_strips_closing_hashes() {
         assert_eq!(handoff_title("## Goal ##\n"), "Goal");
+        assert_eq!(handoff_title("## Goal ##  \n"), "Goal");
+        assert_eq!(handoff_title("## ##\n# T\n"), "T");
     }
 
     #[test]

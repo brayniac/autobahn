@@ -3362,14 +3362,15 @@ Limits of what the server knows:
   indent, one or more `#`, then a space, a tab or the end of the line) has
   that text (case-insensitive, optional trailing colon and closing `#`s). A
   line of only `#`s is a heading with no text; like any heading, it ends a
-  section whose heading has as many `#`s or more. Setext headings and
-  headings nested in list items are not recognised. If no heading has it, a
-  bold label counts: a line that is only `**Open questions**` or
-  `**Open questions:**`, or that starts with `**Open questions:**` or
-  `**Open questions**:` followed by text, which is then the section's first
-  line. A bold-label section ends at the next heading or the next line that
-  starts with a bold label, so questions written as bold lines under a bold
-  label are cut off. Lines inside fenced code blocks are never headings; a
+  section whose heading has as many `#`s or more. Setext headings, and a
+  heading on the same line as a list marker (`- ## x`), are not recognised.
+  If no heading has it, a bold label counts: a line that is only
+  `**Open questions**` or `**Open questions:**`, or that starts with
+  `**Open questions:**` or `**Open questions**:` followed by text, which is
+  then the section's first line. A bold-label section ends at the next
+  heading or the next line that starts with a bold label, so questions
+  written as bold lines under a bold label are cut off. Lines inside fenced
+  code blocks are never headings; a
   fence closes only on a line of the same character, at least as long, with
   nothing after it. A line indented more than three spaces or by a tab is
   never a heading. The section is empty if every line is empty, is "no", or
