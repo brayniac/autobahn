@@ -4,7 +4,7 @@ opened: 2026-12-02
 updated: 2026-12-02
 task: AB-74
 branch: task/ab-74
-prs: [18]
+prs: [20]
 ---
 # SQLITE_BUSY on create_task under concurrent requests
 
