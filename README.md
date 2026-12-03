@@ -55,9 +55,9 @@ claude mcp add autobahn-client -e AUTOBAHN_TOKEN=<token> \
 ### Headless workers
 
 The client can start headless workers on a task (`list_workers`, `dispatch`,
-`wait_job`, `job_status`, `cancel_job`, `extend_job`). Workers are configured per person in
-`~/.config/autobahn/client.toml` (or `$AUTOBAHN_CONFIG`), each with its own
-agent actor token:
+`wait_job`, `job_status`, `cancel_job`, `extend_job`). Workers are configured
+per person in `~/.config/autobahn/client.toml` (or `$AUTOBAHN_CONFIG`), each
+with its own agent actor token:
 
 ```toml
 server = "http://127.0.0.1:7400"
@@ -121,21 +121,21 @@ client whose own job is running at the time reports that branch's
 `remote`/`merge` config as an unexpected change to the shared repository
 state, in that job's warnings.
 
-Each worker has two deadlines. `idle_timeout_minutes` (default 20, 1-1440,
-0 for none) stops a worker that has shown no progress for that long, and
-`max_minutes` (default 240, 1-1440) stops it whatever it is doing.
-Progress is new output in the job's log or trajectory, a new commit, a
-change to `.autobahn-handoff.md`, or a running tool call: a child of a
-process in the worker's process group that is in a process group of its
-own, which is how Claude Code and pi run tool calls. The supervisor checks every 10 s. At a deadline it sends the
-worker's process group SIGTERM, then SIGKILL 60 s later, and commits and
-pushes what the worker left; the job ends `timed_out`. `job_status` and
-`wait_job` show `deadline_ms`, `max_deadline_ms`, `last_progress_ms` and
-`last_progress`. `extend_job` (a job id and minutes) keeps a running worker
-for at least that many more minutes, up to its cap; a dispatched worker may
-call it for its own job. `timeout_minutes`, the old name of `max_minutes`,
-is still accepted, and its value becomes the cap. Clients from before
-`idle_timeout_minutes` was added refuse a client.toml that has it.
+Each worker has two deadlines. `idle_timeout_minutes` (default 20, 1-1440, 0
+for none) stops a worker that has shown no progress for that long, and
+`max_minutes` (default 240, 1-1440) stops it whatever it is doing. Progress is
+new output in the job's log or trajectory, a new commit, a change to
+`.autobahn-handoff.md`, or a running tool call: a child of a process in the
+worker's process group that is in a process group of its own, which is how
+Claude Code and pi run tool calls. The supervisor checks every 10 s. At a
+deadline it sends the worker's process group SIGTERM, then SIGKILL 60 s later,
+and commits and pushes what the worker left; the job ends `timed_out`.
+`job_status` and `wait_job` show `deadline_ms`, `max_deadline_ms`,
+`last_progress_ms` and `last_progress`. `extend_job` (a job id and minutes)
+keeps a running worker for at least that many more minutes, up to its cap; a
+dispatched worker may call it for its own job. `timeout_minutes`, the old name
+of `max_minutes`, is still accepted, and its value becomes the cap. Clients
+from before `idle_timeout_minutes` was added refuse a client.toml that has it.
 
 ```toml
 [workers.claude]

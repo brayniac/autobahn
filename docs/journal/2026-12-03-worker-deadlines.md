@@ -47,7 +47,8 @@ keep a long job running while it makes forward progress.
   2026-12-03 with `ps` on a dispatched Claude Code worker: the Bash tool's
   `bash -c` ran as a child of `claude` with its own pgid, and the three MCP
   servers were children in `claude`'s group. pi 1.5.0 spawns its bash tool
-  with `detached: true` (`dist/core/tools/bash.js:65`), so it has its own
+  with `detached` set on every platform but Windows
+  (`dist/core/tools/bash.js:65`), so it has its own
   group too (found by the review). Codex is not checked; reopen if Codex
   workers are stopped while a tool call runs. A child that an MCP server
   starts in its own group also counts, and keeps the worker to its cap.
@@ -80,10 +81,11 @@ warnings` pass on macOS. Five tests in `tests/dispatch.rs`
 `a_running_tool_call_keeps_a_quiet_worker_alive`) were each seen failing
 under a mutation: output not counted, tool call not counted, extensions
 ignored, SIGKILL in place of SIGTERM, and `deadline_ms` written as the cap.
-`cancel_during_the_sigterm_grace_takes_effect_at_once` fails when the
-grace period ignores the cancel file. The seven deadline tests also pass
-with `/bin/dash` as `sh` on `PATH`; with the earlier `set -m` script the
-tool-call test failed under dash, which is why it uses perl's `setpgrp`.
+`cancel_during_the_sigterm_grace_takes_effect_at_once` fails when the grace
+period ignores the cancel file. The six new deadline tests in
+`tests/dispatch.rs`, and `a_job_past_its_timeout_is_killed_without_waiting`,
+also pass with `/bin/dash` as `sh` on `PATH`; with the earlier `set -m` script
+the tool-call test failed under dash, which is why it uses perl's `setpgrp`.
 
 ## Left to do
 

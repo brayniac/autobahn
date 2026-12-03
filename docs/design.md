@@ -2789,13 +2789,13 @@ progress:
 - The worktree's `HEAD` (`git rev-parse --verify HEAD`): a new commit.
 - `.autobahn-handoff.md`: its length and modification time.
 
-It also counts as progress when a member of the worker's process group
-has a live child in another process group. This is the rule for a worker
-waiting on a long tool call, which writes no output. Claude Code runs
-each Bash tool call as a child of the `claude` process in a process group
-of its own, and keeps its MCP servers in its own group. pi 1.5.0 spawns
-its bash tool with `detached: true` (`dist/core/tools/bash.js`), which
-gives it a group of its own too. Where Codex runs its tool calls is not
+It also counts as progress when a member of the worker's process group has a
+live child in another process group. This is the rule for a worker waiting on
+a long tool call, which writes no output. Claude Code runs each Bash tool call
+as a child of the `claude` process in a process group of its own, and keeps
+its MCP servers in its own group. pi 1.5.0 spawns its bash tool with
+`detached` set on every platform but Windows (`dist/core/tools/bash.js`),
+which gives it a group of its own too. Where Codex runs its tool calls is not
 checked; if they stay in the worker's group, only output, commits and the
 handoff count for it.
 
@@ -2828,19 +2828,19 @@ extension. A dispatched worker's own client may extend only its own job,
 and may omit the id. An extension is not progress: `last_progress_ms`
 does not move.
 
-The stop. At the deadline the supervisor sends SIGTERM to the worker's
-process group and waits up to 60 s (`TERM_GRACE`) for the worker to exit,
-then sends SIGKILL to the group. A worker that writes its handoff file on
-SIGTERM has it recorded. Neither signal reaches a child in another
-process group, such as a running Claude Code tool call, unless the worker
-ends it on SIGTERM; such a process can outlive the stop. The job ends `timed_out`, and
-`error` says which deadline passed: "worker timed out: no progress for
-<n> s, over its idle timeout of <n> s (idle_timeout_minutes); the last
-progress was <kind>; it exited after SIGTERM", or "it reached its cap of
-<n> s (max_minutes)". What the worker left is committed and pushed as for
-any other end. A signal to the supervisor kills the group at once.
-`cancel_job` kills it at once too, also during the grace period, which
-it checks once a second; the job then ends `canceled`.
+The stop. At the deadline the supervisor sends SIGTERM to the worker's process
+group and waits up to 60 s (`TERM_GRACE`) for the worker to exit, then sends
+SIGKILL to the group. A worker that writes its handoff file on SIGTERM has it
+recorded. Neither signal reaches a child in another process group, such as a
+running Claude Code tool call, unless the worker ends it on SIGTERM; such a
+process can outlive the stop. The job ends `timed_out`, and `error` says which
+deadline passed: "worker timed out: no progress for <n> s, over its idle
+timeout of <n> s (idle_timeout_minutes); the last progress was <kind>; it
+exited after SIGTERM", or "it reached its cap of <n> s (max_minutes)". What
+the worker left is committed and pushed as for any other end. A signal to the
+supervisor kills the group at once. `cancel_job` also kills it at once during
+the grace period: the supervisor checks the cancel file once a second there
+too, and the job ends `canceled`.
 
 `state.json` and `job_status`. The supervisor writes:
 

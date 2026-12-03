@@ -26,21 +26,20 @@ and a `v<digit>` tag builds the server's Debian package.
   an `extend_job` MCP tool. With an existing config, a worker is now stopped
   after 20 minutes with no progress, and runs for at most its
   `timeout_minutes`, or 240 minutes if that is unset; in 0.1.8 every worker
-  was killed at `timeout_minutes` (default 60) whatever it was doing. A
-  worker with no `timeout_minutes` can therefore run four times as long as
-  before, which for a `billing = "api"` worker raises the most one job can
-  cost; set `max_minutes` to keep the old limit. Progress is new output in
-  the job's log or trajectory, a new commit, a change to
-  `.autobahn-handoff.md`, or a child of a process in the worker's process
-  group running in a process group of its own (how Claude Code and pi run
-  tool calls); it is checked every 10 s. `max_minutes` (1-1440) is the hard cap; its old name
-  `timeout_minutes` is still read, and its value becomes the cap.
-  `idle_timeout_minutes = 0` turns the idle stop off. `extend_job` (a job id
-  and minutes) keeps a running worker for at least that many more minutes,
-  up to the cap; a dispatched worker may call it for its own job. Clients
-  from before this key refuse a client.toml with `idle_timeout_minutes`.
-  The autobahn-skills plugin's `autobahn` and `delegate` skills list
-  `extend_job`. (AB-65)
+  was killed at `timeout_minutes` (default 60) whatever it was doing. A worker
+  with no `timeout_minutes` can therefore run four times as long as before,
+  which for a `billing = "api"` worker raises the most one job can cost; set
+  `max_minutes` to keep the old limit. Progress is new output in the job's log
+  or trajectory, a new commit, a change to `.autobahn-handoff.md`, or a child
+  of a process in the worker's process group running in a process group of its
+  own (how Claude Code and pi run tool calls); it is checked every 10 s.
+  `max_minutes` (1-1440) is the hard cap; its old name `timeout_minutes` is
+  still read, and its value becomes the cap. `idle_timeout_minutes = 0` turns
+  the idle stop off. `extend_job` (a job id and minutes) keeps a running
+  worker for at least that many more minutes, up to the cap; a dispatched
+  worker may call it for its own job. Clients from before this key refuse a
+  client.toml with `idle_timeout_minutes`. The autobahn-skills plugin's
+  `autobahn` and `delegate` skills list `extend_job`. (AB-65)
   - Library callers: `WorkerConfig::timeout_minutes` is renamed
     `max_minutes`, and `WorkerConfig` gains `idle_timeout_minutes`;
     `Job` gains `deadline_ms`, `max_deadline_ms`, `last_progress_ms` and
