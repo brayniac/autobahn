@@ -118,7 +118,8 @@ and a `v<digit>` tag builds the server's Debian package.
   if [ -e /root/autobahn-0.1.7.db ]; then
     echo "/root/autobahn-0.1.7.db exists; not overwritten" >&2
   else
-    sqlite3 /var/lib/autobahn/autobahn.db ".backup /root/autobahn-0.1.7.db"
+    sqlite3 /var/lib/autobahn/autobahn.db ".backup /root/autobahn-0.1.7.db" &&
+      chmod 0600 /root/autobahn-0.1.7.db
   fi
   ```
 
@@ -304,7 +305,8 @@ and a `v<digit>` tag builds the server's Debian package.
   if [ -e /root/autobahn-0.1.6.db ]; then
     echo "/root/autobahn-0.1.6.db exists; not overwritten" >&2
   else
-    sqlite3 /var/lib/autobahn/autobahn.db ".backup /root/autobahn-0.1.6.db"
+    sqlite3 /var/lib/autobahn/autobahn.db ".backup /root/autobahn-0.1.6.db" &&
+      chmod 0600 /root/autobahn-0.1.6.db
   fi
   ```
 
