@@ -517,9 +517,12 @@ pi decides whether to retry from the error text alone
 (`isRetryableAssistantError` in `pi-ai/dist/utils/retry.js`): the SSE
 event's `code` and `type` never reach it, and the HTTP status reaches it
 only as the `503` at the start of the message. For the 503 the retry
-delays were 100, 200 and 400 ms, pi's own backoff, not the 1 s in
-`Retry-After`. From the source (not measured), `Retry-After` and
-`retry-after-ms` are read only for `retry.provider` retries
+delays were 100, 200 and 400 ms with the test's `retry.baseDelayMs` 100
+(doubling from that base), not pi's default: pi 1.5.0's default
+`retry.baseDelayMs` is 2000 (`pi-coding-agent/dist/core/settings-defaults.js`),
+so with no setting the delays would double from 2 s: 2, 4 and 8 s. In
+either case `Retry-After` is not used. From the source (not measured),
+`Retry-After` and `retry-after-ms` are read only for `retry.provider` retries
 (`getRetryDelayMs` in `pi-ai/dist/utils/provider-retry.js`), whose
 `retry.provider.maxRetries` defaults to 0 (`options.maxRetries ?? 0`).
 
