@@ -64,8 +64,10 @@ No Codex run exercised this; only the test covers it.
 ## Ruled out
 
 - Filling the model only when no argument is given: in AB-89 and AB-90 the
-  argument was present and wrong. Reopen if the metadata proves less
-  reliable than the argument.
+  argument was present (`gpt-6.2`, `gpt-6`) and differed from the
+  `gpt-6.1-sol` that AB-71's probe run captured in the metadata; the
+  metadata of the AB-89 and AB-90 runs was not captured. Reopen if the
+  metadata proves less reliable than the argument.
 - Reading the model from the client's environment: on 0.173.0 a stdio MCP
   server gets no `CODEX_*` variable (AB-71's probe, for the session id; not
   re-probed for the model).
