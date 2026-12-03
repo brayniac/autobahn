@@ -242,48 +242,64 @@ fn reqwest_failure(e: &reqwest::Error) -> Failure {
 
 /// Classify a failed try by the first error in its chain that says.
 fn classify(e: &anyhow::Error) -> Failure {
+    e.chain().find_map(classify_one).unwrap_or(Failure::Unknown)
+}
+
+/// What `cause` says about the request, or `None` to look further down the
+/// chain. rmcp keeps some inner errors in fields that `source()` does not
+/// return, so those are followed here.
+fn classify_one(cause: &(dyn std::error::Error + 'static)) -> Option<Failure> {
     type HttpError = StreamableHttpError<reqwest::Error>;
-    for cause in e.chain() {
-        if cause.downcast_ref::<ToolError>().is_some() {
-            return Failure::Refused;
-        }
-        if let Some(r) = cause.downcast_ref::<PostRejected>() {
-            return status_failure(r.status.as_u16());
-        }
-        if let Some(se) = cause.downcast_ref::<ServiceError>() {
-            match se {
-                ServiceError::McpError(_) => return Failure::Refused,
-                ServiceError::TransportSend(_) => continue,
-                _ => return Failure::Unknown,
-            }
-        }
-        if let Some(ie) = cause.downcast_ref::<ClientInitializeError>() {
-            if matches!(ie, ClientInitializeError::JsonRpcError(_)) {
-                return Failure::Refused;
-            }
-            continue;
-        }
-        if let Some(he) = cause.downcast_ref::<HttpError>() {
-            match he {
-                StreamableHttpError::AuthRequired(_)
-                | StreamableHttpError::InsufficientScope(_) => {
-                    return Failure::Refused;
-                }
-                StreamableHttpError::HttpStatus(s) => return status_failure(s.status),
-                StreamableHttpError::SessionExpired => return Failure::NotSent,
-                StreamableHttpError::Client(re) => return reqwest_failure(re),
-                StreamableHttpError::Io(io) => return io_failure(io),
-                _ => continue,
-            }
-        }
-        if let Some(re) = cause.downcast_ref::<reqwest::Error>() {
-            return reqwest_failure(re);
-        }
-        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
-            return io_failure(io);
-        }
+    if cause.downcast_ref::<ToolError>().is_some() {
+        return Some(Failure::Refused);
     }
-    Failure::Unknown
+    if let Some(r) = cause.downcast_ref::<PostRejected>() {
+        return Some(status_failure(r.status.as_u16()));
+    }
+    if let Some(se) = cause.downcast_ref::<ServiceError>() {
+        return match se {
+            ServiceError::McpError(_) => Some(Failure::Refused),
+            ServiceError::TransportSend(_) => None,
+            _ => Some(Failure::Unknown),
+        };
+    }
+    if let Some(ie) = cause.downcast_ref::<ClientInitializeError>() {
+        return match ie {
+            ClientInitializeError::JsonRpcError(_) => Some(Failure::Refused),
+            ClientInitializeError::TransportError { error, .. } => {
+                classify_one(error.error.as_ref())
+            }
+            _ => None,
+        };
+    }
+    if let Some(he) = cause.downcast_ref::<HttpError>() {
+        return match he {
+            StreamableHttpError::AuthRequired(_) | StreamableHttpError::InsufficientScope(_) => {
+                Some(Failure::Refused)
+            }
+            StreamableHttpError::HttpStatus(s) => Some(status_failure(s.status)),
+            // An HTTP error without a challenge, e.g. "HTTP 401 Unauthorized: ...".
+            StreamableHttpError::UnexpectedServerResponse(m) => m
+                .strip_prefix("HTTP ")
+                .and_then(|r| r.get(..3))
+                .and_then(|c| c.parse::<u16>().ok())
+                .map(status_failure),
+            StreamableHttpError::SessionExpired => Some(Failure::NotSent),
+            StreamableHttpError::Client(re) => Some(reqwest_failure(re)),
+            StreamableHttpError::Io(io) => Some(io_failure(io)),
+            _ => None,
+        };
+    }
+    if let Some(de) = cause.downcast_ref::<rmcp::transport::DynamicTransportError>() {
+        return classify_one(de.error.as_ref());
+    }
+    if let Some(re) = cause.downcast_ref::<reqwest::Error>() {
+        return Some(reqwest_failure(re));
+    }
+    if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+        return Some(io_failure(io));
+    }
+    None
 }
 
 fn io_failure(e: &std::io::Error) -> Failure {
