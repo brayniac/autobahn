@@ -283,8 +283,9 @@ The `pi-local` worker runs pi against llama-server on port 8081 of the
 machine running the client. It currently serves Qwen3.8-27B q8_0 on
 llama.cpp b10502, which decodes at about 11 tok/s. A comparison with
 Inkling 2 Mini, and the commands for switching to it, are in
-`docs/journal/2026-12-02-inkling-vs-qwen-pi-local.md`. pi-local's tests have
-passed on unfixed code with both models, so mutation-check them in review.
+`docs/journal/2026-12-02-inkling-vs-qwen-pi-local.md`. pi-local's tests, and
+those of both models in replayed pi-local tasks, have passed on unfixed code,
+so mutation-check them in review.
 
 ### Codex headless
 

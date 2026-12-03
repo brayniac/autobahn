@@ -12,12 +12,12 @@ prs: []
 
 pi-local decodes at about 11 tok/s on the MacBook (Qwen3.8-27B q8_0, a dense
 model, on llama-server b10502), and decode is about 82% of the server's busy
-time (cumulative `/metrics`, quoted in the AB-67 task body). Inkling 2 Mini is a
-mixture-of-experts model with 26.4B parameters, 3.4B active per token (5.4B
+time (cumulative `/metrics`, quoted in the AB-67 task body). Inkling 2 Mini is
+a mixture-of-experts model with 26.4B parameters, 3.4B active per token (5.4B
 effective, because its middle layers run three times; checkpoint `README.md`).
-Decide
-whether pi-local should switch to it, from throughput ratios and replayed
-pi-local tasks, all measured as SystemsLab experiments on `host:macmini`.
+Decide whether pi-local should switch to it, from throughput ratios and
+replayed pi-local tasks, all measured as SystemsLab experiments on
+`host:macmini`.
 
 Outcome: switch, with conditions, pending the owner's agreement
 ("Recommendation"). Inkling decodes about 3x faster on both macmini and the
@@ -114,16 +114,17 @@ but sampled memory wrongly and is left out.
 
 Eight configurations, four rounds, one run of each configuration per round in
 an order rotated by three places each round (`submit-matrix.sh`, a context
-artifact; the experiment names are `ab67-tput-r<round>-<config>`). Every run hashed its
-model file before measuring. Values are the mean of 4 runs, with the spread
-(max - min) / mean in brackets; the A-vs-A floor is above. pp512 and tg128
-are from `llama-bench -p 512 -n 128 -r 3`; "pp 30k" and "tg at 30k" are the
-llama-server timings for a 30,000-token prompt followed by 128 generated
-tokens; "tg at 512" is the same after a 512-token prompt. Server settings:
-`-ngl 999 -c 65536 -np 1 --jinja --metrics`. MTL0 memory is llama.cpp's own
-breakdown as printed at server exit (`common_memory_breakdown_print`, with
-`-lv 4`): model + context (KV) + compute buffers, MiB. RSS is the largest
-per-run peak of the 4 runs, from a 1 s sampler of llama-server's RSS.
+artifact; the experiment names are `ab67-tput-r<round>-<config>`). Every run
+hashed its model file before measuring. Values are the mean of 4 runs, with
+the spread (max - min) / mean in brackets; the A-vs-A floor is above. pp512
+and tg128 are from `llama-bench -p 512 -n 128 -r 3`; "pp 30k" and "tg at 30k"
+are the llama-server timings for a 30,000-token prompt followed by 128
+generated tokens; "tg at 512" is the same after a 512-token prompt. Server
+settings: `-ngl 999 -c 65536 -np 1 --jinja --metrics`. MTL0 memory is
+llama.cpp's own breakdown as printed at server exit
+(`common_memory_breakdown_print`, with `-lv 4`): model + context (KV) +
+compute buffers, MiB. RSS is the largest per-run peak of the 4 runs, from a
+1 s sampler of llama-server's RSS.
 
 | Config | pp512 | tg128 | pp 30k | tg at 30k | tg at 512 | MTL0 MiB (model + ctx + compute) | RSS GiB |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -163,8 +164,10 @@ Results:
 - P2 (prefill) is refuted: pp512 is 1.32x to 1.39x, and prefill of a 30k
   prompt is 0.89x to 1.01x, no faster than Qwen.
 - P3 (flash attention): `-fa on` works and stays on the GPU (2 graph splits,
-  the same as `-fa off`; no warning or error line in `server.log` or
-  `bench.stderr`). Metal reports `FLASH_ATTN_EXT` with an indexed bias as
+  the same as `-fa off`; no flash-attention, fallback or error line in
+  `server.log` or `bench.stderr`; the three warnings in each Inkling
+  `server.log` are about the API key, the tokenizer's EOS id and reasoning
+  preservation). Metal reports `FLASH_ATTN_EXT` with an indexed bias as
   unsupported (`ggml/src/ggml-metal/ggml-metal-device.m:1749`), so
   `src/llama-graph.cpp:3219-3225` drops the indexed bias and passes a dense
   bias mask to ordinary flash attention. Against `-fa off`, `-fa on` is 10.3%
@@ -262,19 +265,21 @@ What failed, per replay:
   that a later attempt kept unchanged. One replay per task does not show
   this run-to-run variance.
 
-Both models wrote a `file_tail` test that passes on the unfixed code in
-AB-24, whose original pi-local attempt was also rejected. Five tasks with one
-replay each cannot separate the two models' quality; the replays show no
-difference in unsupported claims. On the three tasks both models finished (AB-20, AB-24,
+Both models wrote a `file_tail` test that passes on the unfixed code in AB-24,
+whose original pi-local attempt was also rejected. Five tasks with one replay
+each cannot separate the two models' quality; the replays show no difference
+in unsupported claims. On the three tasks both models finished (AB-20, AB-24,
 AB-25), Inkling took 3.1x to 5.2x less wall time.
 
 Tool calls under Inkling's chat template work with `--jinja` on b12774. The
 four Inkling sessions that finished ended with one `stop` turn after their
 tool-use turns, every tool call was parsed into a structured `toolCall` (no
 assistant text contains a tool-call markup or a JSON call), and no server log
-has a parse error. Inkling's two tool errors are `grep` commands that matched
-nothing; Qwen's seven are `edit` calls whose old text did not match and shell
-commands that exited non-zero.
+has a parse error. Every Inkling `server.log` warns that `special_eos_id is
+not in special_eog_ids`; the finished sessions still ended with a `stop` turn,
+so it had no visible effect. Inkling's two tool errors are `grep` commands
+that matched nothing; Qwen's seven are `edit` calls whose old text did not
+match and shell commands that exited non-zero.
 
 ## MacBook confirmation
 
@@ -303,14 +308,14 @@ Qwen pair differs by 7% in tg128 and 9% in pp 30k, the Inkling pair by 3% and
 0.3%. The decode ratio after a 30k prompt (3.07x) is close to macmini's
 (3.17x). At short context it is lower (2.79x against 3.57x): Qwen's tg128 is
 51% higher on the M4 Max (15.5 against 10.2 tok/s) and Inkling's 18% higher
-(43.1 against 36.5). The prefill ratio moves the other way. On the M4 Max
-Qwen prefills at 190 tok/s (512 tokens) and 166 tok/s (30k) against 418 and
-302 on the M5 Pro, while Inkling is within 8% across the two hosts (596
-against 554, 284 against 270). So Inkling prefills 1.7x to 3.1x faster than
-Qwen on the MacBook, against 0.9x to 1.3x on macmini. I did not measure why.
-The MacBook numbers match production: `:8081`'s cumulative decode rate is about 11 tok/s (task body)
-and Qwen's tg at 30k here is 11.2 to 11.5 (production runs b10502, which
-decoded 3% to 5% slower than b12774 on macmini).
+(43.1 against 36.5). The prefill ratio moves the other way. On the M4 Max Qwen
+prefills at 190 tok/s (512 tokens) and 166 tok/s (30k) against 418 and 302 on
+the M5 Pro, while Inkling is within 8% across the two hosts (596 against 554,
+284 against 270). So Inkling prefills 1.7x to 3.1x faster than Qwen on the
+MacBook, against 0.9x to 1.3x on macmini. I did not measure why. The MacBook
+numbers match production: `:8081`'s cumulative decode rate is about 11 tok/s
+(task body) and Qwen's tg at 30k here is 11.2 to 11.5 (production runs b10502,
+which decoded 3% to 5% slower than b12774 on macmini).
 
 ## Recommendation
 
@@ -361,8 +366,7 @@ have not said where this line goes.
   --host 127.0.0.1 --port 8081
 ```
 
-`<b12774 dir>` is the unpacked `llama-b12774-bin-macos-arm64.tar.gz`
-(sha256
+`<b12774 dir>` is the unpacked `llama-b12774-bin-macos-arm64.tar.gz` (sha256
 `70311c4751ed3221e63f47769327dd088d7400f76dcfb81c66ec843db165814d`), in a
 versioned directory next to the current `llama-b10502`.
 
@@ -430,8 +434,8 @@ This was the first time an inference engine ran as a SystemsLab job here.
 What took extra work, in the order it came up:
 
 - The GGUFs are too large to ship as experiment artifacts. Each experiment
-  downloads its artifacts afresh, and the GGUFs are 17 to 52 GB. I staged them out of band
-  with rsync to `macmini:/Volumes/Store/ab-67` (and to
+  downloads its artifacts afresh, and the GGUFs are 17 to 52 GB. I staged
+  them out of band with rsync to `macmini:/Volumes/Store/ab-67` (and to
   `~/systemslab-stage/ab-67` on the MacBook) and made every job
   hash its model before measuring. Hashing took 31 to 61 s per run (17.6 GB
   to 29 GB, `model.txt`), longer than the server's load. An engine host
@@ -447,9 +451,9 @@ What took extra work, in the order it came up:
   (pi) together on localhost. A gateway that hands work to an engine started
   on demand needs that primitive, or has to start engines itself.
 - The job has to check that the GPU is free. The scheduler holds a host for
-  one job, but the MacBook also runs the production engine outside SystemsLab, so
-  the MacBook script has to find it, leave it alone, and refuse to run while
-  a pi-local worker is active. Matching processes with `pgrep -f` was wrong
+  one job, but the MacBook also runs the production engine outside
+  SystemsLab, so the MacBook script has to find it, leave it alone, and
+  refuse to run while a pi-local worker is active. Matching processes with `pgrep -f` was wrong
   the first time: another agent's command line contained "llama-server" in
   its prompt text.
 - Memory evidence needs `-lv 4`. The default server log does not print
