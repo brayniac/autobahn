@@ -146,23 +146,48 @@ def main():
                         misses[k] += 1
                         if r1a or r1b or ha or hb:
                             conf_hit = bool(hits(res["confirmed"], planted))
-                            # Does any dispute reason name a finding that
-                            # overlaps the planted range?
-                            at_planted = False
+                            # Which dispute reasons name a finding that
+                            # overlaps the planted range, and of what kind.
+                            pools = {m_: (r1["findings"] + ((x or {}).get("new_findings", [])))
+                                     for m_, r1, x in (("a", a, xra), ("b", b, xrb))}
+
+                            def find(m_, fid):
+                                return next((x for x in pools[m_] if x["id"] == fid), None)
+
+                            def same(f, c):
+                                return all(f.get(k) == c.get(k)
+                                           for k in ("id", "file", "line_start", "line_end"))
+                            conf_members = {m_ for c in hits(res["confirmed"], planted)
+                                            for m_ in "ab"
+                                            if any(same(f, c) for f in pools[m_])}
+                            at_planted = set()
                             for part in (res.get("reason") or "").split("; "):
-                                tok = part.split(" ")[0]
-                                if ":" in tok:
-                                    m_, fid = tok.split(":", 1)
-                                    pool = (a if m_ == "a" else b)["findings"] + \
-                                        ((xra if m_ == "a" else xrb) or {}).get("new_findings", [])
-                                    f = next((x for x in pool if x["id"] == fid), None)
-                                    at_planted |= bool(f and panel.overlaps(f, planted))
+                                named = []
+                                if part.startswith("split severity on matched pair "):
+                                    fa_, fb_ = part.rsplit(" ", 1)[1].split("/")
+                                    named = [("a", fa_), ("b", fb_)]
+                                    kind = "split severity"
+                                elif ":" in part.split(" ")[0]:
+                                    m_, fid = part.split(" ")[0].split(":", 1)
+                                    named = [(m_, fid)]
+                                    kind = part.split(" ", 1)[1]
+                                for m_, fid in named:
+                                    f = find(m_, fid)
+                                    if not (f and panel.overlaps(f, planted)):
+                                        continue
+                                    if kind == "blocking and not confirmed":
+                                        at_planted.add(
+                                            "a second finding there by a member whose finding was confirmed, not confirmed"
+                                            if m_ in conf_members else
+                                            "the other member's finding there, not confirmed")
+                                    else:
+                                        at_planted.add(kind + " on a finding there")
                             if not agreed and conf_hit and not at_planted:
                                 why = ("disputed; a finding on the planted defect confirmed, "
                                        "disputed only over findings outside the planted range")
                             elif not agreed and conf_hit:
                                 why = ("disputed; a finding on the planted defect confirmed, "
-                                       "also disputed over the other member's finding at the planted range")
+                                       "also disputed at the planted range: " + "; ".join(sorted(at_planted)))
                             elif not agreed:
                                 why = "disputed; planted finding not confirmed"
                             elif ha and hb:

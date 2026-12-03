@@ -310,11 +310,15 @@ Of 120 planted change-runs the panel caught 25. Of its 95 misses:
   exchange), and the panel result dropped it.
   - 34: disputed, although one member's finding on the planted defect was
     confirmed. 21 of these were disputed only over findings outside the
-    planted range. 13 were also disputed over the other member's finding at
-    the planted range, which was not confirmed (for example `w-ab2` run 2:
-    Sonnet's finding (`mcp.rs` 195-204) was confirmed by Opus's `agree`
-    stance; Opus's finding on the same defect (195-203) was not, because
-    Sonnet's `agree` stance on it cited no `path:line`).
+    planted range. 13 were also disputed over another finding at the planted
+    range: in 7 the other member's blocking finding there was not confirmed
+    (one of them also had a split severity there), in 3 the member whose
+    finding was confirmed had a second blocking finding there that was not
+    confirmed, and in 3 the members split on the severity of a finding there.
+    Example of the first kind, `w-ab2` run 2: Sonnet's finding (`mcp.rs`
+    195-204) was confirmed by Opus's `agree` stance; Opus's finding on the
+    same defect (195-203) was not, because Sonnet's `agree` stance on it cited
+    no `path:line`.
   - 12: disputed, and the planted finding was not confirmed.
   - 5: agreed, but only one member flagged it and the other did not confirm it.
   - 4: agreed, both members flagged it, but the ranges differ (for example
