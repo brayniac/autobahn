@@ -67,6 +67,20 @@ results 0-2 were written together at 14:19:01Z. Lines 1048-1050 suggest a
 turn ended while the agent ran with no result written, but assistant lines
 carry no timestamp or stop reason there, so this is not established.
 
+Checked (round 3): the round-2 claim that each `background_tasks_changed`
+line carries the full task list rested on a one-task capture, which cannot
+tell a full list from a delta. A second capture (Claude Code 2.1.335,
+`claude -p --output-format stream-json --verbose`, Haiku, 2026-12-03)
+started `sleep 20 && echo first-done` and `sleep 50 && echo second-done`
+with `run_in_background` and ended its turn. The lines listed one task,
+then both; the result was written at 19:50:04Z. When the first ended at
+19:50:23Z, Claude Code wrote `task_updated`, `task_notification` and
+`background_tasks_changed` listing only the second, then a turn and a
+result at 19:50:24Z. When the second ended at 19:50:53Z the list was `[]`,
+and the last result followed at 19:50:54Z. So each line is the full list.
+The capture, cut, is
+`crates/autobahn-client/tests/fixtures/claude-p-two-background-bash.jsonl`.
+
 ## What landed
 
 - `ResultWatch` in `crates/autobahn-client/src/progress.rs` reads what was
@@ -81,8 +95,19 @@ carry no timestamp or stop reason there, so this is not established.
   comes from the event (`failed` if `is_error` or `subtype != "success"`),
   `exit_code` is null, and the job gets `stopped_after_result: true` and a
   warning. When the idle deadline or the cap fires while a final result
-  stands, the same path runs, so the job is not `timed_out`.
-- Worker key `result_grace_seconds` (default 60, 1-3600, 0 off), carried
+  stands, the same path runs, so the job is not `timed_out`. The warning
+  names the trigger: "(result_grace_seconds)", "at its idle deadline" or
+  "at its cap" (round 3).
+- The handoff the job records on the server starts with "**Stopped after
+  its final result:** the worker had not exited <n> s after its last result
+  event (<trigger>) and was stopped; check the handoff for work it meant to
+  resume (a wakeup or cron job)." Before, the attempt was a plain success and
+  the stop showed only in `state.json` and `job_status` (round 3).
+- The delegate skill (plugin 0.4.3) tells the reviewer to check the
+  handoff for work the worker meant to resume when `job_status` shows
+  `stopped_after_result: true` (round 3).
+- Worker key `result_grace_seconds` (default 60; 0 turns the rule off;
+  values above 3600 are clamped to 3600), carried
   in `spec.json` as `result_grace_ms` and never in `worker_config`, so a
   0.1.9 or 0.1.10 client can read the spec. Test override `Hooks::result_grace_ms`.
 - The worker prompt says a worker that ends its turn with no tool call or
@@ -109,9 +134,14 @@ carry no timestamp or stop reason there, so this is not established.
   the next. `task_started` is also written, with `is_backgrounded: false`,
   for foreground Bash calls (37 in IX-7). Both sources agreed in the capture
   and in IX-7. Reopen if Claude Code stops writing `background_tasks_changed`.
-- When the result timer fires and the result it reads is newer than the one
-  that set it (read at that same check), the timer is reset to that result's
-  grace period instead of stopping the worker at once (round 2).
+- Round 2 added a branch that reset the result timer when it fired and read
+  a newer result than the one that set it. No test covered it, and removing
+  it changes nothing observable: the next progress check sets the timer to
+  the newer result. Round 3 deleted it.
+- A worker waiting on a `ScheduleWakeup` alone is stopped; the supervisor
+  does not read the wakeup's time and wait for it (owner decision, round 3).
+  The prompt tells workers to wait in a tool call or a background task, and
+  the stopped job's handoff says it was stopped.
 - The prompt sentence is in the shared template, though only Claude Code
   has wakeups: for pi, ending the turn already ends the run.
 
@@ -141,7 +171,14 @@ Tests in `crates/autobahn-client/tests/dispatch.rs`:
   the job ends `succeeded` with exit code 0 and `stopped_after_result`
   false (round 2).
 
-Unit tests in `progress.rs` (one on each captured fixture, and one on a
+Round 3 extends two of them. The first asserts the "Stopped after its final
+result" note in the handoff recorded on the server, ahead of the worker's
+handoff; with the note not added, it fails. The idle test asserts the
+warning says "at its idle deadline" and not "result_grace_seconds", and
+the recorded handoff says "(at its idle deadline)"; with the deadline branch
+passing the grace trigger, it fails at the warning assertion.
+
+Unit tests in `progress.rs` (one on each of the three captured fixtures, and one on a
 `background_tasks_changed` line whose `tasks` is missing, null or an object)
 and `config.rs`.
 
@@ -159,6 +196,3 @@ the idle test fails).
 ## Left to do
 
 - Not run on Linux locally.
-- A worker that waits with only a `ScheduleWakeup` is now stopped. If
-  workers need wakeups, the supervisor could read the pending wakeup's
-  time from the stream (the `ScheduleWakeup` tool result) and wait for it.

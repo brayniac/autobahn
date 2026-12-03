@@ -144,7 +144,8 @@ pub struct WorkerConfig {
     pub idle_timeout_minutes: Option<u64>,
     /// For a `claude-stream-json` worker: how long the worker may stay
     /// alive after its final `result` event before it is stopped with
-    /// SIGTERM, then SIGKILL, 1-3600 s; 0 turns the rule off. Default 60.
+    /// SIGTERM, then SIGKILL, in seconds; 0 turns the rule off, and values
+    /// above 3600 are clamped to 3600. Default 60.
     /// The job's outcome then comes from the result event
     /// (docs/design.md, "Worker deadlines"). Ignored for other formats. A
     /// client.toml with this key is refused by clients from before it was
@@ -283,9 +284,9 @@ impl WorkerConfig {
     }
 
     /// How long a `claude-stream-json` worker may stay alive after its
-    /// final `result` event: `result_grace_seconds`, default 60, clamped to
-    /// 1-3600; `None` for 0, which turns the rule off, and for any other
-    /// trajectory format.
+    /// final `result` event: `result_grace_seconds`, default 60, with values
+    /// above 3600 clamped to 3600; `None` for 0 (0 turns the rule off) and
+    /// for any other trajectory format.
     pub fn result_grace(&self) -> Option<Duration> {
         if self.trajectory_format.as_deref() != Some(crate::progress::CLAUDE_STREAM_JSON) {
             return None;

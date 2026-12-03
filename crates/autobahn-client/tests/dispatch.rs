@@ -3382,7 +3382,10 @@ async fn a_claude_worker_alive_after_its_result_is_stopped_and_succeeds() {
         ),
         "{recorded}"
     );
-    assert!(note < recorded.find("wrote work.txt").unwrap(), "{recorded}");
+    assert!(
+        note < recorded.find("wrote work.txt").unwrap(),
+        "{recorded}"
+    );
     let commit = job.code.as_ref().expect("no pushed commit").commit.clone();
     assert_eq!(
         git(&s.remote, &["show", &format!("{commit}:work.txt")]),
@@ -3445,9 +3448,11 @@ async fn a_worker_past_its_result_is_not_idle_stopped() {
     assert!(job.stopped_after_result, "{job:?}");
     // The warning and the handoff name the idle deadline as the trigger.
     assert!(
-        job.warnings.iter().any(|w| w.contains("stopped after its result")
-            && w.contains("s later at its idle deadline;")
-            && !w.contains("result_grace_seconds")),
+        job.warnings
+            .iter()
+            .any(|w| w.contains("stopped after its result")
+                && w.contains("s later at its idle deadline;")
+                && !w.contains("result_grace_seconds")),
         "{:?}",
         job.warnings
     );

@@ -8,8 +8,9 @@ and a `v<digit>` tag builds the server's Debian package.
 ### Upgrading from 0.1.10
 
 - A Claude Code worker (`trajectory_format = "claude-stream-json"`) that
-  prints its final result and does not exit is stopped 60 s later, and its
-  job ends by the result event. A result printed while Claude Code lists a
+  prints its final result and does not exit is stopped about a minute later
+  (`result_grace_seconds`, default 60), and its job ends by the result
+  event. A result printed while Claude Code lists a
   running background task (a background shell command or agent) does not
   count. A worker that ended its turn waiting on a `ScheduleWakeup` or cron
   job, with no background task running, was kept alive until the wakeup
@@ -19,21 +20,27 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ### Added
 
-- autobahn-client: worker key `result_grace_seconds` (default 60, 1-3600, 0
-  for none). A `claude-stream-json` worker whose process is still alive that
-  long after its final `result` event is stopped with SIGTERM, then SIGKILL.
-  0.1.10 and earlier waited for the process to exit, which took 20 minutes
-  when a worker had a `ScheduleWakeup` pending. A result written while the
-  last `background_tasks_changed` line in the stream lists a task is not
-  final. The job ends `failed` if the event has `is_error: true` or a
-  `subtype` other than `success`, else `succeeded`, and is not `timed_out`;
-  `job_status` shows `stopped_after_result` and a warning. (AB-110)
+- autobahn-client: worker key `result_grace_seconds` (default 60; 0 turns
+  the rule off; values above 3600 are clamped to 3600). A
+  `claude-stream-json` worker whose process is still alive that long after
+  its final `result` event is stopped with SIGTERM, then SIGKILL. 0.1.10 and
+  earlier waited for the process to exit, which a pending `ScheduleWakeup`
+  delayed until the wakeup fired. A result written while the last
+  `background_tasks_changed` line in the stream lists a task is not final.
+  The job ends `failed` if the event has `is_error: true` or a `subtype`
+  other than `success`, else `succeeded`, and is not `timed_out`;
+  `job_status` shows `stopped_after_result` and a warning, and the handoff
+  recorded on the server starts with a note that the worker was stopped
+  after its final result. (AB-110)
   - Library callers: `WorkerConfig` gains `result_grace_seconds`, `Spec`
     gains `result_grace_ms`, `Job` gains `stopped_after_result` and
     `supervisor::Hooks` gains `result_grace_ms`.
 
 ### Changed
 
+- autobahn-skills plugin 0.4.3: the delegate skill tells the reviewer to
+  check a worker's handoff for work it meant to resume when `job_status`
+  shows `stopped_after_result: true`. (AB-110)
 - autobahn-client: the worker prompt says that a worker that ends its turn
   with no tool call or background task running is treated as finished, even
   with a wakeup scheduled, and that it should wait for something in a tool

@@ -91,6 +91,9 @@ supply.
    (the server's sweeper moved the task) may have written no release at
    all (`docs/design.md`, "Job supervisors"). A handoff written after a
    failed push names the worktree on this machine that holds the work.
+   If `job_status` shows `stopped_after_result: true`, the worker was
+   stopped after its last result; check its handoff for work it meant to
+   resume before accepting.
 
 ## 2. Review the result
 
