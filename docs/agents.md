@@ -280,9 +280,9 @@ dispatch_policy = "small tasks whose acceptance criteria name a test go to pi-lo
 ### Codex headless
 
 `codex exec` (codex-cli 0.173.0), from the root of a clone and with a profile
-connected by `scripts/connect-agent codex`, can pick up a task, commit on its
-branch and checkpoint with release with this command (AB-10, rechecked in
-AB-69). The profile needs the approval mode the script writes (see
+connected by `scripts/connect-agent codex`, can pick up a task, change files
+and checkpoint with release with this command (AB-10, rechecked in
+AB-69 and AB-73). The profile needs the approval mode the script writes (see
 "Connecting a profile"); for a profile whose `config.toml` lacks it
 (connected by hand or by an older `scripts/connect-agent`, which also did not
 write `env_vars`), re-run the script or add
@@ -290,25 +290,23 @@ write `env_vars`), re-run the script or add
 `-c 'mcp_servers.autobahn-client.default_tools_approval_mode="approve"'`.
 
 ```sh
-codex exec -s workspace-write -c approval_policy='"never"' \
-  -c 'sandbox_workspace_write.network_access=true' \
-  --add-dir "$PWD/.git" \
-  '<prompt>'
+codex exec -s workspace-write -c approval_policy='"never"' '<prompt>'
 ```
 
-In a git worktree `.git` is a file, so `--add-dir "$PWD/.git"` does not cover
-the repository's git directory; `--add-dir "$(git rev-parse --git-common-dir)"`
-may, but has not been tried.
-
-| Override | Without it |
-| --- | --- |
-| `--add-dir "$PWD/.git"` | The sandbox keeps `.git` read-only, and the agent's `git fetch` fails with `cannot open '.git/FETCH_HEAD': Operation not permitted`. Creating the task branch also writes to `.git` (not tested on its own; AB-73) |
-| `network_access=true` | The agent's `git fetch origin main` fails with `Could not resolve host: github.com` (AB-69 test, with `--add-dir` given) |
-
-`autobahn-client` is not under the sandbox's network block: from a
-`-s read-only` session its `checkpoint` ran `git push` and `git ls-remote`
-against the remote. That commit was already pushed, so whether the client can
-write to `.git` under the sandbox is untested.
+The workspace-write sandbox keeps `.git` read-only for the agent's shell
+and blocks its network access. `autobahn-client` runs outside the sandbox:
+`pickup` creates the task branch (fetching from the remote first) or
+switches to an existing local one, and
+`checkpoint` commits and pushes. With the command above, a run picked up a
+task with no handoff (`pickup` created `task/ab-90` at `origin/main`),
+added a file and checkpointed with release (AB-73, thread
+01a23968-a403-7382-9b6c-ed749c4030c1). Git commands the agent runs in its
+own shell that write `.git` (`git commit`, `git switch`) fail with an
+`index.lock` permission error, and `git fetch` fails with
+`Could not resolve host`. A prompt that needs them needs
+`--add-dir "$PWD/.git"` and `-c 'sandbox_workspace_write.network_access=true'`;
+in a git worktree `.git` is a file, and `--add-dir` would have to name
+`git rev-parse --git-common-dir` instead (not tried).
 
 Codex sends its session id with every MCP tool call, in the request's
 `_meta["x-codex-turn-metadata"].session_id` (also `_meta.threadId` and
@@ -342,7 +340,8 @@ sudo autobahn-admin token-revoke <token>
 token (with `--all`, revoked ones too): its id, user, agent (`human` for
 the user's own token), label, and when it was created, last used and
 revoked. `-` stands for no label and for a time that has not happened. It
-never prints a token.
+never prints a token. `last used` is updated at most once a minute, so it
+can be up to a minute behind.
 
 `token-revoke --label` refuses an empty label, and refuses when more than
 one active token has the label, listing their ids. Revoke those by

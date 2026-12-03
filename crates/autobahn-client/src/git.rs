@@ -209,7 +209,9 @@ impl Repo {
             .await
             .with_context(|| format!("no remote named {remote:?}"))?;
         if PROTECTED.contains(&branch) {
-            bail!("refusing to checkpoint on {branch}; create a branch for this task first");
+            bail!(
+                "refusing to checkpoint on {branch}; call pickup, which puts the tree on the task branch task/<ref>"
+            );
         }
         let merge = self
             .config(&format!("branch.{branch}.merge"))
@@ -257,7 +259,9 @@ impl Repo {
         exclude: &[&str],
     ) -> Result<Option<String>> {
         if PROTECTED.contains(&branch) {
-            bail!("refusing to checkpoint on {branch}; create a branch for this task first");
+            bail!(
+                "refusing to checkpoint on {branch}; call pickup, which puts the tree on the task branch task/<ref>"
+            );
         }
         self.ensure_no_operation_in_progress().await?;
         let mut st = self.status().await?;
@@ -466,6 +470,191 @@ impl Repo {
         Ok(())
     }
 
+    /// The default branch of `remote` and its commit, after fetching it. Uses
+    /// `refs/remotes/<remote>/HEAD` when the clone recorded it, else asks the
+    /// remote with `ls-remote --symref`.
+    pub async fn remote_default_branch(&self, remote: &str) -> Result<(String, String)> {
+        let name = match self
+            .git(&[
+                "symbolic-ref",
+                "--short",
+                "-q",
+                &format!("refs/remotes/{remote}/HEAD"),
+            ])
+            .await
+        {
+            Ok(r) if !r.is_empty() => r
+                .strip_prefix(&format!("{remote}/"))
+                .unwrap_or(&r)
+                .to_string(),
+            _ => {
+                let out = self
+                    .git(&["ls-remote", "--symref", "--", remote, "HEAD"])
+                    .await?;
+                out.lines()
+                    .find_map(|l| l.strip_prefix("ref: refs/heads/"))
+                    .and_then(|l| l.split_whitespace().next())
+                    .map(String::from)
+                    .context("the remote reports no default branch")?
+            }
+        };
+        if !valid_branch_name(&name) {
+            bail!("default branch name {name:?} is not usable");
+        }
+        let refspec = format!("+refs/heads/{name}:refs/remotes/{remote}/{name}");
+        self.git(&["fetch", "--quiet", "--", remote, &refspec])
+            .await?;
+        let sha = self
+            .git(&[
+                "rev-parse",
+                "--verify",
+                &format!("refs/remotes/{remote}/{name}"),
+            ])
+            .await?;
+        Ok((name, sha))
+    }
+
+    /// The local remote whose URL is `url`, compared after
+    /// [`normalize_url`].
+    pub async fn remote_for(&self, url: &str) -> Result<String> {
+        let want = normalize_url(url);
+        for r in self.git(&["remote"]).await?.lines() {
+            let u = self.git(&["remote", "get-url", r]).await?;
+            if normalize_url(&u) == want {
+                return Ok(r.to_string());
+            }
+        }
+        bail!(
+            "no remote of {} points at {url}; clone it and run pickup from there",
+            self.root.display()
+        )
+    }
+
+    /// The remote a task with no handoff pushes to: the upstream remote of
+    /// the repository's current branch, else its only remote, else `origin`.
+    pub async fn default_remote(&self) -> Result<String> {
+        if let Ok(b) = self.branch().await
+            && let Ok(r) = self
+                .git(&["config", "--get", &format!("branch.{b}.remote")])
+                .await
+            && !r.is_empty()
+            && r != "."
+        {
+            return Ok(r);
+        }
+        let remotes: Vec<String> = self
+            .git(&["remote"])
+            .await?
+            .lines()
+            .map(String::from)
+            .collect();
+        match remotes.as_slice() {
+            [only] => Ok(only.clone()),
+            _ if remotes.iter().any(|r| r == "origin") => Ok("origin".into()),
+            [] => bail!("{} has no remote to push to", self.root.display()),
+            _ => bail!(
+                "{} has several remotes and none is origin or the current branch's upstream",
+                self.root.display()
+            ),
+        }
+    }
+
+    /// Put the tree on `branch` for a pickup of a task whose latest handoff
+    /// has no commit. Refuses, leaving HEAD where it was, when tracked files
+    /// have uncommitted changes. Otherwise, from whatever branch or detached
+    /// HEAD the tree is on:
+    ///
+    /// - `branch` exists locally: switch to it as it is;
+    /// - else `branch` exists on the remote: create it at the remote's tip;
+    /// - else create it at the tip of the remote's default branch, fetched
+    ///   first.
+    ///
+    /// A branch with no upstream gets `branch` on the remote as its upstream
+    /// (in config; the remote branch need not exist yet), so `checkpoint`
+    /// pushes there.
+    pub async fn start_task_branch(
+        &self,
+        branch: &str,
+        remote: Option<&str>,
+    ) -> Result<TaskBranch> {
+        if !valid_branch_name(branch) || PROTECTED.contains(&branch) {
+            bail!("task branch name {branch:?} is not usable");
+        }
+        // A branch whose name differs only in case is the same file on a
+        // case-insensitive filesystem; switching to one would leave HEAD
+        // naming a ref git does not list.
+        let heads = self
+            .git(&["for-each-ref", "--format=%(refname:short)", "refs/heads/"])
+            .await?;
+        if let Some(other) = heads
+            .lines()
+            .find(|h| *h != branch && h.eq_ignore_ascii_case(branch))
+        {
+            bail!(
+                "a local branch {other} differs from the task branch {branch} only in case; \
+                 rename or delete it, then pickup again"
+            );
+        }
+        let already = self.branch().await.ok().as_deref() == Some(branch);
+        if !already && self.status().await?.tracked_changes {
+            bail!(
+                "the working tree has uncommitted changes, so no task branch was created; \
+                 commit or stash them, or create {branch} yourself"
+            );
+        }
+        let remote = match remote {
+            Some(r) => r.to_string(),
+            None => self.default_remote().await?,
+        };
+        let url = self
+            .git(&["remote", "get-url", &remote])
+            .await
+            .with_context(|| format!("no remote named {remote:?}"))?;
+        let local = format!("refs/heads/{branch}");
+        let tracking = format!("refs/remotes/{remote}/{branch}");
+        let how = if already {
+            format!("already on {branch}")
+        } else if self
+            .git_ok(&["show-ref", "--verify", "--quiet", &local])
+            .await
+        {
+            self.git(&["switch", "--quiet", branch]).await?;
+            format!("switched to the existing local branch {branch}")
+        } else if !self
+            .git(&["ls-remote", "--heads", "--", &remote, &local])
+            .await?
+            .is_empty()
+        {
+            let refspec = format!("+{local}:{tracking}");
+            self.git(&["fetch", "--quiet", "--", &remote, &refspec])
+                .await?;
+            self.git(&["switch", "--quiet", "--no-track", "-c", branch, &tracking])
+                .await?;
+            format!("created {branch} at {remote}/{branch}")
+        } else {
+            let (default, sha) = self.remote_default_branch(&remote).await?;
+            self.git(&["switch", "--quiet", "--no-track", "-c", branch, &sha])
+                .await?;
+            format!("created {branch} at {remote}/{default} ({sha})")
+        };
+        if self
+            .config(&format!("branch.{branch}.remote"))
+            .await
+            .is_none()
+        {
+            self.git(&["config", &format!("branch.{branch}.remote"), &remote])
+                .await?;
+            self.git(&["config", &format!("branch.{branch}.merge"), &local])
+                .await?;
+        }
+        Ok(TaskBranch {
+            url: redact_repo_url(&url),
+            branch: branch.to_string(),
+            commit: self.head().await?,
+            how,
+        })
+    }
+
     async fn is_ancestor(&self, a: &str, d: &str) -> bool {
         self.git_ok(&["merge-base", "--is-ancestor", a, d]).await
     }
@@ -511,6 +700,17 @@ impl Repo {
         .await
         .is_ok_and(|out| !out.is_empty())
     }
+}
+
+/// Where [`Repo::start_task_branch`] left the tree.
+#[derive(Debug, Clone)]
+pub struct TaskBranch {
+    /// The remote's URL, credentials removed.
+    pub url: String,
+    pub branch: String,
+    pub commit: String,
+    /// What was done, e.g. "created task/ab-1 at origin/main (<sha>)".
+    pub how: String,
 }
 
 #[derive(Debug, Default)]

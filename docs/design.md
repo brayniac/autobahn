@@ -202,6 +202,16 @@ models.
 
 `checkpoint`:
 
+- Refuses before committing, with nothing committed or pushed, unless the
+  caller may write a handoff for the task: the task exists and is not done
+  or canceled, and either the caller holds its live lease, or there is no
+  live lease and the caller was the last actor to claim it. With `release`
+  it also requires that the caller holds the lease; one that has expired
+  but not yet been swept counts, as on the server. These are the server's
+  rules for `write_handoff` and `release_task`; the client checks them
+  first with `get_task` and `whoami`, so a refused checkpoint pushes
+  nothing. If either call fails (the server is unreachable), checkpoint
+  refuses and nothing is committed or pushed.
 - Refuses before committing if the branch is `main` or `master`, HEAD is
   detached, a merge, cherry-pick, revert or rebase is in progress, or the
   index has unmerged paths.
@@ -232,6 +242,24 @@ models.
 - A dirty tree, no matching remote, a diverged local branch, or a commit not
   on the remote skips the checkout and leaves HEAD where it was; the claim
   stands and `checkout_skipped` says why.
+- If the latest handoff has no commit (no handoff yet), it puts the tree on
+  the task branch `task/<ref, lowercase>` and reports it in `checked_out`
+  and `task_branch`. If the task's project has a repository URL, it uses
+  the remote that points at it, and skips (`checkout_skipped`) when no
+  remote does; otherwise it uses the current branch's upstream remote, the
+  only remote, or `origin`. An existing local task branch keeps its
+  upstream and push remote, and `checkpoint` pushes there; `checked_out`
+  reports the remote `pickup` used. It switches to the local branch if one exists, else
+  creates it from the remote's branch of that name if the remote has one,
+  else creates it at the tip of the remote's default branch after a fetch.
+  It sets the branch's upstream to the same name on that remote when none
+  is set, so `checkpoint` pushes there. If the tree is already on the task
+  branch, it stays there with any uncommitted changes. Otherwise a tree
+  with uncommitted changes to tracked files is left alone, as is one where
+  a local branch's name differs from the task branch's only in case, and
+  `checkout_skipped` says why. Run outside a git repository, `pickup`
+  claims the task and `checkout_skipped` gives the git error. The client
+  runs these git commands itself, outside any sandbox the agent runs in.
 - Branch names and commit ids from a handoff are validated before any git
   command uses them (the server validates them on write as well), so a
   handoff cannot inject git options.
@@ -3457,6 +3485,28 @@ JSON API with a token.
 `write_doc` takes an optional `base_version`. If it is given and does not
 match the current version, the write fails with a conflict and the caller
 must re-read. Agents are told to always pass it.
+
+The server opens a pool of connections (8) over one SQLite file in WAL
+mode. Readers do not block the writer, but only one connection writes at
+a time. A statement that finds the write lock held waits for it,
+retrying for up to the busy timeout, 30 s (`BUSY_TIMEOUT` in
+`crates/autobahn-server/src/service/mod.rs`), and then fails with
+SQLITE_BUSY, which the caller sees as "database is locked". A statement
+can take longer than the timeout in total and still succeed
+(docs/journal/2026-12-02-sqlite-busy.md). Write
+transactions start with `BEGIN IMMEDIATE`, so they wait for the lock at
+the start instead of failing on their first write. A statement waiting
+for the write lock keeps its pool connection. While 8 are waiting, every
+other request, reads included, waits for a connection, up to the pool's
+acquire timeout (sqlx's default, 30 s). These bounds are per statement,
+and a request runs several statements. autobahn-client's HTTP uploads
+(`Tracker::post`) time out at 120 s; its MCP tool calls set no timeout of
+their own.
+
+`authenticate` records a token's `last_used_at`, at most once a minute
+per token (`LAST_USED_INTERVAL_MS`). If that write fails, the server logs
+a warning and serves the request. `token-list` shows the value, so it can
+be up to a minute behind.
 
 ## MCP tools
 
