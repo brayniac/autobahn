@@ -114,8 +114,9 @@ three runs, means: caught single Opus 25.00, single Sonnet 20.33, control
 cost $41.06, $9.45, $50.50 and $62.88. Noise: caught 4, false rejects 2, cost
 1.92. Bars a and c fail, b and d pass. Of 55 copy-runs a member caught and the
 panel did not, 46 were disputed change-runs, 34 of them disputed over a
-finding other than the planted one; every unconfirmed blocking finding had an
-`agree` stance whose evidence failed the mechanical test. No aggregation of
+finding other than the planted one. In those 46, each of the 40 unconfirmed
+blocking findings had an `agree` stance whose evidence failed the mechanical
+test. No aggregation of
 these two reviewers reaches bar a: their round 1 union catches 26.67 against
 the 30.00 bar a needs. Measures, mechanism, counterfactuals and spend
 ($206.21 against a $300 ceiling) are in

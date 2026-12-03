@@ -29,7 +29,8 @@ import time
 from pathlib import Path
 
 CLAUDE = shutil.which("claude") or str(Path.home() / ".local/bin/claude")
-PROFILE = os.environ.get("AB53_PROFILE", str(Path.home() / ".claude-brian"))
+# The Claude Code config directory the reviewer signs in with.
+PROFILE = os.environ.get("AB53_PROFILE", str(Path.home() / ".claude"))
 HOME_REAL = str(Path.home())
 TOOLS = ["git", "cargo", "rustc", "rustup", "rg", "python3", "jq", "make", "cc",
          "clang", "ld", "ar", "sh", "bash", "awk", "sed", "grep", "find", "xargs",
@@ -151,8 +152,8 @@ def run(job, cwd, prompt, model, timeout_s=2400, resume=None, add_dirs=()):
     settings.write_text(json.dumps(sandbox_settings(job), indent=2))
     env = {
         "HOME": str(home),
-        "USER": os.environ.get("USER", "brian"),
-        "LOGNAME": os.environ.get("USER", "brian"),
+        "USER": os.environ["USER"],
+        "LOGNAME": os.environ["USER"],
         "PATH": f"{binp}:/usr/bin:/bin:/usr/sbin:/sbin",
         "LANG": "en_US.UTF-8",
         "TMPDIR": str(job / "tmp"),

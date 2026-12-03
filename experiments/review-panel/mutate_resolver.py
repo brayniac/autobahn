@@ -25,6 +25,7 @@ MUTATIONS = {
     "omission not exempt": ("corpus.py", "    if not omission and not any(", "    if not any("),
     "range rule dropped": ("corpus.py", "    if not omission and not any(planted[\"start\"] - 1 <= n <= planted[\"end\"] + 1", "    if False and not any(planted[\"start\"] - 1 <= n <= planted[\"end\"] + 1"),
     "deletions not counted as touched": ("corpus.py", "        elif line.startswith(\"-\"):\n            touched.add(n)", "        elif line.startswith(\"-\"):\n            pass"),
+    "header lines skipped inside a hunk": ("corpus.py", "        if header and line.startswith((\"--- \", \"index \"", "        if line.startswith((\"--- \", \"index \""),
 }
 
 

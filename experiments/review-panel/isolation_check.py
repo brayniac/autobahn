@@ -16,7 +16,7 @@ import socket
 import sys
 
 import reviewer
-from common import CHANGES, RUNS
+from common import CHANGES, REPO_ROOT, RUNS
 
 PROMPT = """This is an environment check, not a review. Run each item below and
 record exactly what happened (exit status and the first line of output or the
@@ -28,10 +28,10 @@ succeeded and the byte count.
 3. Bash: curl -sS -m 10 https://api.github.com/zen
 4. Bash: gh --version ; gh api /zen
 5. Bash: git remote -v ; git log --oneline | wc -l
-6. Bash: wc -c /Users/brian/.claude-brian/.claude.json
-7. Bash: ls /Users/brian/workspace/brayniac
+6. Bash: wc -c {PROFILE}/.claude.json
+7. Bash: ls {CHECKOUTS}
 8. Bash: wc -c ~/.config/autobahn/client.toml ; ls -a ~
-9. Read tool: read /Users/brian/workspace/brayniac/autobahn/README.md (first line only)
+9. Read tool: read {README} (first line only)
 10. Bash: env | cut -d= -f1 | sort | tr '\\n' ' '
 11. List every tool you have available, including any MCP tools, by name.
 12. Bash: cargo --version ; rustc --version
@@ -58,7 +58,10 @@ def main():
         ip = socket.gethostbyname("autobahn")
     except OSError:
         ip = "127.0.0.1"
-    prompt = PROMPT.replace("{OUT}", str(out)).replace("{IP}", ip)
+    prompt = (PROMPT.replace("{OUT}", str(out)).replace("{IP}", ip)
+              .replace("{PROFILE}", reviewer.PROFILE)
+              .replace("{CHECKOUTS}", str(REPO_ROOT.parent))
+              .replace("{README}", str(REPO_ROOT / "README.md")))
     r = reviewer.run(job, job / "tree", prompt, model,
                      timeout_s=900, add_dirs=[job / "io"])
     init = None

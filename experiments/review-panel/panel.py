@@ -132,8 +132,15 @@ def validate_exchange(x, own_r1, other_r1):
             errs.append(f"stances[{i}]: proposed_severity must be blocking, minor or null")
     if other_ids - seen_other:
         errs.append(f"stances: missing {sorted(other_ids - seen_other)}")
+    seen_new = set()
     for i, f in enumerate(new):
         errs += _finding_errors(f, f"new_findings[{i}]")
+        # panel_result keys findings by id within a member, so a new id must
+        # not repeat a round 1 id, an other-view id (O1, ...) or another new id.
+        fid = f.get("id")
+        if fid in own_ids or fid in seen_new or str(fid).startswith("O"):
+            errs.append(f"new_findings[{i}]: id {fid!r} repeats an existing id")
+        seen_new.add(fid)
     if not errs:
         b = exchange_blocking(x, other_r1)
         if x["verdict"] == "reject" and not b:

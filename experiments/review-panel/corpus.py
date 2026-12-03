@@ -197,16 +197,21 @@ def diff_lines(diff):
     """{file: (added, touched)}: the new-side line numbers a unified diff
     adds, and those plus, for each deleted line, the new-side line where the
     deletion sits."""
-    out, cur, n = {}, None, 0
+    out, cur, n, header = {}, None, 0, True
     for line in diff.splitlines():
-        if line.startswith("+++ "):
+        if header and line.startswith("+++ "):
             cur = line[6:] if line.startswith("+++ b/") else None
             continue
-        if line.startswith(("--- ", "diff ", "index ")):
+        if line.startswith("diff "):
+            cur, header = None, True
+            continue
+        if header and line.startswith(("--- ", "index ", "new file", "deleted file",
+                                       "old mode", "new mode", "similarity", "rename")):
             continue
         m = re.match(r"@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@", line)
         if m:
             n = int(m.group(1))
+            header = False
             continue
         if cur is None or line.startswith("\\"):
             continue

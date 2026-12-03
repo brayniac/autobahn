@@ -71,8 +71,10 @@ def score_unit(batch, change, run, meta, rule="suffix"):
         needed = not panel.agreed_after_round1(ra["review"], rb["review"])
         xra = xa["review"] if xa and xa.get("valid") else None
         xrb = xb["review"] if xb and xb.get("valid") else None
-        if needed and (xa is None or xb is None) and not (xa or xb):
-            # Exchange needed but not run (stopped): leave the unit out.
+        if needed and (xa is None or xb is None):
+            # Exchange needed but a result file is missing (stopped, or the
+            # job raised before writing one): leave the unit out. An invalid
+            # exchange review has a file and scores as failed.
             res = {"status": "not run"}
         else:
             tree = CHANGES / change / "tree"

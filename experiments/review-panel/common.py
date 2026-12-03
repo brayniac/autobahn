@@ -27,10 +27,10 @@ def repo_slug(url):
     return f"{m.group(1)}/{m.group(2)}" if m else None
 
 
-# Extra remotes fetched into a mirror: brayniac/autobahn's history was
-# rewritten on 2026-11-30 and attempts before that name commits that exist only
-# in brayniac/autobahn-private.
-EXTRA_REMOTES = {"brayniac/autobahn": ["brayniac/autobahn-private"]}
+# Extra remotes fetched into a mirror, for attempts whose commits exist only
+# in another copy of the repository (for example one made before a history
+# rewrite). AB53_EXTRA_REMOTES is JSON: {"owner/repo": ["owner/other", ...]}.
+EXTRA_REMOTES = json.loads(os.environ.get("AB53_EXTRA_REMOTES", "{}"))
 
 
 def load_attempts():

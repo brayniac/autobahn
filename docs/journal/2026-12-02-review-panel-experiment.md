@@ -17,8 +17,7 @@ without an exchange) and the panel (round 1 plus one exchange, no tiebreaker),
 three runs each, on about 30 originals and at least 40 planted-defect copies.
 GO needs all of bars a-d.
 
-Outcome open: batch 1 of 7 has run; the owner sets the cost ceiling before
-batch 2.
+Outcome: NO-GO after seven batches; see "Result: NO-GO".
 
 ## Inventory
 
@@ -57,6 +56,9 @@ once the server runs 0.1.8 or later.
   handoff with task and branch references replaced (`[ref]`, `[branch]`) and
   per-copy edits applied. `plant.py` turns an edited copy into a patch and
   prints its new-side line numbers.
+  `corpus.py mirror` also fetches the remotes listed in `AB53_EXTRA_REMOTES`
+  (JSON) for attempts whose commits exist only in another copy of a
+  repository.
 - `reviewer.py`: one isolated `claude -p` run. Empty `HOME` (only
   `Library/Keychains` linked, so the subscription sign-in is found), a
   per-job `PATH` without `gh`, `--safe-mode --restricted --strict-mcp-config`
@@ -76,10 +78,16 @@ once the server runs 0.1.8 or later.
 Isolation check (`isolation_check.py`, one Sonnet run in a change's tree,
 2026-12-02): curl to the tracker by name and by IP, to api.github.com and
 `git ls-remote` to GitHub all failed (proxy 403 or connection refused); `gh`
-was not found; reads of `~/.claude-brian/.claude.json` and
-`/Users/brian/workspace` were refused; the Read tool refused a path outside the
+was not found; reads of the Claude Code profile's `.claude.json` and of the
+directory holding the user's checkouts were refused; the Read tool refused a path outside the
 working directories; the tool list had no MCP tools; `git remote -v` was empty
 and the log had one commit; `cargo` and `rustc` ran.
+
+Known limitation: `run_batch.py` reuses any `result.json` it finds, without
+checking the `change.diff`, prompt or round 1 results it was produced from.
+This run kept them consistent by moving superseded results out whole, and
+every job's `change.diff` matched its change's (774 checked); a new run should
+record those hashes in each result and treat a mismatch as not done.
 
 ## Decisions
 
@@ -111,7 +119,7 @@ and the log had one commit; `cargo` and `rustc` ran.
   changed. Their batch-1 reviews (72 reviews, $17.56) were set aside in
   `$AB53_DATA/runs/batch1-superseded/` and the seven were reviewed again;
   the other three changes' reviews ($7.10) were kept. The $17.56 counts
-  against the ceiling. The batch-1 figures below under "Batch 1" are from the
+  against the ceiling. The figures under "Batch 1 as first run" are from the
   old diffs and are kept for reference; the scored batch 1 is the re-run.
   Reopen if the fix-up delta, not the whole change, is what a reviewer should
   judge.
@@ -124,7 +132,12 @@ and the log had one commit; `cargo` and `rustc` ran.
   the defect is a line the change needed and left out (a guard added to two
   of three tools, a check the rejected attempt lacked), so the planted line
   is one the diff does not touch. Three copies are omissions; their specs
-  carry `"omission": true`. On the batch-1 copy whose defect was in the base,
+  carry `"omission": true`; their patches were read by hand to confirm the
+  diff shows the change around the missing line. Because `change.diff` is
+  computed from the built tree, a line the defect adds that the diff does not
+  add is base text, so the first rule only catches a stale `change.diff`; the
+  range rule is the check that rejected the misplaced copies, and the three
+  omission copies are exempt from it. On the batch-1 copy whose defect was in the base,
   rebuilt with the old diff (635 lines from the attempt's base), the check
   reports "planted range touches no line of the diff"; on the current diff
   (992 lines from the task's base) it passes.
@@ -245,7 +258,7 @@ Per run (caught, false rejects): Opus (26, 13), (23, 12), (26, 13); Sonnet
 | a | P >= 1.2 S caught and P - S > 4 | 8.33 against 30.00 | fail |
 | b | FR(P) <= FR(S) + 2 | 12.00 <= 14.67 | pass |
 | c | FR(K) - FR(P) > 2 and P >= K - 4 caught | 1.33; 8.33 against 22.67 | fail |
-| d | cost(P) <= 3 cost(S) + 1.92 | 62.88 <= 125.10 | pass |
+| d | cost(P) <= 3 cost(S) + 1.92 | 62.88 <= 125.09 | pass |
 
 Bars a and c fail, so the result is NO-GO. Under the root-path-only evidence
 rule batch 1 first ran with, panel caught is 7.67 and the bars are the same.
@@ -274,15 +287,15 @@ Any one of these disputes the whole change-run: different verdicts (298), a
 split severity (317, 335), a finding kept against a `disagree` stance (331), a
 blocking finding not confirmed (333), or two rejects with no confirmed blocking
 finding (341). A disputed panel catches nothing and counts as a false reject
-on an original (`score.py` lines 87-89). It is unanimity on every blocking
-finding with a mechanical evidence gate, not a majority or a judge.
+on an original (`score.py` lines 87-89). The rule requires both members to
+confirm every blocking finding, through the evidence gate; there is no
+majority vote and no judge.
 
 Of 120 planted change-runs the panel caught 25. Of its 95 misses:
 
 - 40: no member's round 1 or final findings overlapped the planted range.
 - 55: a member's round 1 review caught it (54 still held it after the
-  exchange). The panel's aggregation removed these catches; the reviewers had
-  found them.
+  exchange), and the panel result dropped it.
   - 34: disputed, although the planted finding itself was confirmed. The
     dispute came from other findings in the same review.
   - 12: disputed, and the planted finding was not confirmed.
@@ -309,7 +322,7 @@ findings and verdicts after the exchange):
 | panel, as pre-registered | 8.33 | 12.00 |
 | panel's confirmed findings, ignoring the agreed gate | 19.67 | 12.00 |
 | any member (union; reject if either rejects) | 26.33 | 11.00 |
-| both members (reject only if both reject; caught if both flag it or one flags it and the other agrees) | 25.00 | 9.00 |
+| both members (reject only if both reject; caught if both flag it or one flags it and the other agrees, with no evidence test) | 25.00 | 9.00 |
 | single Opus, round 1 | 25.00 | 12.67 |
 | control (round 1 union) | 26.67 | 13.33 |
 
@@ -342,7 +355,9 @@ whose round 1 catches what Opus misses (the union of these two is 26.67, short
 of 30), together with an aggregation that does not dispute a whole change-run
 over one unconfirmed finding. The `both members` aggregation above (false
 rejects 9.00 against the control's 13.33, caught 25.00) is the lead to test
-first, as a pre-registered arm in a new run.
+first, as a pre-registered arm in a new run. It differs from the panel in two
+ways at once (no unanimity on every blocking finding, and no evidence test on
+`agree`), so the new run should pre-register which of the two it keeps.
 
 ## Left to do
 

@@ -39,15 +39,20 @@ def finish(copy):
     # New-side ranges of added lines, and deletion points, per file.
     cur = None
     new_line = 0
+    header = True
     for line in patch.splitlines():
-        if line.startswith("+++ "):
+        if line.startswith("diff "):
+            cur, header = None, True
+            continue
+        if header and line.startswith("+++ "):
             cur = line[6:] if line.startswith("+++ b/") else None
             continue
         m = re.match(r"@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@", line)
         if m:
             new_line = int(m.group(1))
+            header = False
             continue
-        if cur is None or line.startswith("---"):
+        if cur is None or header or line.startswith("\\"):
             continue
         if line.startswith("+"):
             print(f"  {cur}: added line {new_line}")
