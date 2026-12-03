@@ -170,8 +170,10 @@ pub struct Job {
     pub base_commit: String,
     /// The attempt recorded on the server, for `review_attempt`. The job
     /// stays running until the upload succeeds or its tries end (at most
-    /// 42 s of waits plus four requests of up to 120 s each), so a job that
-    /// is no longer running has its attempt id, or a warning saying why not.
+    /// 42 s of waits plus four requests of up to 120 s each while the
+    /// server answers, and 15 minutes of retries while it does not), so a
+    /// job that is no longer running has its attempt id, or a warning
+    /// saying why not.
     pub attempt: Option<String>,
     /// Where the job is: `dispatching`, `queued`, `starting`, `running`,
     /// `finishing`, `stopping`, `uploading`, `recovering` or `done`.
