@@ -125,7 +125,9 @@ file had one copy of each.
 - Filling `model` from `x-codex-turn-metadata.model`: the model passed
   `gpt-6` and `gpt-6.2` in different runs while the metadata said
   `gpt-6.1-sol`, so the argument is unreliable here too, but AB-71 asked
-  only for the session id. Filed as its own task (AB-93).
+  only for the session id. Filed as its own task (AB-93). Later: AB-93
+  made the metadata's model win over the `model` argument (see
+  [2026-12-03-codex-model-metadata.md](2026-12-03-codex-model-metadata.md)).
 
 ## Left to do
 
