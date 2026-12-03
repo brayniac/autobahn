@@ -235,8 +235,8 @@ fn repeat_for_path(path: &str) -> Repeat {
 }
 
 /// Classify an HTTP error status. A 503 with `Retry-After` is the server's
-/// answer to SQLITE_BUSY, which did not write (`autobahn_types::BUSY_NOT_APPLIED`),
-/// so it counts as not sent. Any other 502, 503 or 504 may come from an
+/// answer to SQLITE_BUSY, which did not write
+/// (`autobahn_types::BUSY_RETRY_AFTER_SECS`), so it counts as not sent. Any other 502, 503 or 504 may come from an
 /// intermediary after the server applied the request.
 fn status_failure(status: u16, retry_after: bool) -> Failure {
     match status {

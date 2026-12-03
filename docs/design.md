@@ -277,7 +277,8 @@ Every server call the client makes goes through `Tracker`
 (`crates/autobahn-client/src/tracker.rs`). A call that gets no response, or
 that the server answers as not applied because its database was busy, is
 retried, so a server restart or a reboot of its host does not fail a tool
-call or a job. Any other answer from the server is never retried.
+call or a job. Other failures are retried as the table below says; a
+refusal is never retried.
 
 Each failed try is classified by its error:
 
@@ -317,9 +318,9 @@ A busy answer covers the whole request for these reasons:
 - A COMMIT that fails with BUSY leaves its transaction to be rolled back.
 - A read made after a commit to build the response goes through
   `error::after_commit`, which turns a BUSY into a 500 over HTTP and a tool
-  error without the marker over MCP. These reads are the
-  latest handoff in `claim_task`, the stored review in `review_attempt`,
-  the attempt in `record_attempt`, and the project in `create_project` and
+  error without the marker over MCP. These reads are the latest handoff in
+  `claim_task`, the stored review in `review_attempt`, the attempt in
+  `record_attempt`, and the project in `create_project` and
   `update_project`.
 - The one write in a request handler that follows a commit is `catch_up`'s
   read mark. It follows a read-only transaction, so a BUSY there applied
@@ -332,18 +333,19 @@ applied.
 
 The client allows each try of a tool call at least 30 s. The server answers
 a busy request after at least its 30 s busy timeout. When `authenticate`'s
-`last_used_at` update is due (the stored value is at least a minute old),
-that update waits the full timeout too, so the answer takes at least 60 s.
-A failed update leaves the value due, so while the lock is held every
-request from that token waits both times. Waiting for one of the pool's 8
-connections adds more ("Docs and concurrency"). So within the 60 s
-tool-call budget, a held lock leaves time for one more try at most, and
-often none. A try can time out on the client side before the busy answer
-arrives, and then a call that is not safe to repeat fails as "may have been
-applied". A call whose every try got a busy answer fails with `Unreachable`
-(below). For a tool call, its last error contains the marker;
-for a POST, it carries the 503 status and the database message. The warning
-logged for each retry says "got no response" for a busy answer too.
+`last_used_at` update is due (it was never recorded, or the stored value is
+at least a minute old), that update waits the full timeout too, so the
+answer takes at least 60 s. A failed update leaves the value due, so while
+the lock is held every request from that token waits both times. Waiting
+for one of the pool's 8 connections adds more ("Docs and concurrency"). So
+within the 60 s tool-call budget, a held lock leaves time for one more try
+at most, and often none. A try can time out on the client side before the
+busy answer arrives, and then a call that is not safe to repeat fails as
+"may have been applied". A call whose every try got a busy answer fails
+with `Unreachable` (below). For a tool call, its last error contains the
+marker; for a POST, it carries the 503 status and the database message.
+The warning logged for each retry says "got no response" for a busy answer
+too.
 
 Tool errors, including a database error inside a tool, come back as a
 `ToolError`, not a 500.

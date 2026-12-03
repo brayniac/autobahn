@@ -47,7 +47,9 @@ impl Error {
     /// `authenticate`'s `last_used_at` update, which runs before the handler
     /// and is safe to repeat. So the answer holds for the whole request as
     /// long as nothing that runs after the commit can return it: pass the
-    /// result of a read made after a commit through [`after_commit`].
+    /// result of a read made after a commit through [`after_commit`]. The one
+    /// write after a commit, `catch_up`'s read mark, follows a read-only
+    /// transaction, so a BUSY there applied nothing and keeps the marker.
     pub fn is_busy(&self) -> bool {
         let Error::Db(sqlx::Error::Database(e)) = self else {
             return false;
@@ -69,8 +71,9 @@ impl Error {
 /// For a statement that runs after the request's transaction committed,
 /// such as the read that builds the response. A BUSY there would tell the
 /// client that a committed request was not applied, and the client would
-/// send it again, so it becomes a 500 (`Error::Other`), which the client
-/// does not repeat. Other errors pass through unchanged.
+/// send it again, so it becomes `Error::Other`: a 500 over HTTP and a tool
+/// error without the marker over MCP. The client repeats neither. Other
+/// errors pass through unchanged.
 pub(crate) fn after_commit<T>(r: Result<T>) -> Result<T> {
     r.map_err(|e| {
         if e.is_busy() {
