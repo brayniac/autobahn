@@ -36,7 +36,7 @@ check_tag_matches_workspace() {
 
 tag=$(release_tag) || tag=""
 [ -n "$tag" ] || {
-    log "no v<digit> tag names this commit (RACK_CI_REF=${RACK_CI_REF:-unset}); refusing to release"
+    log "no v<digit> tag names this commit (RACK_CI_REF=${RACK_CI_REF-unset}); refusing to release"
     exit 1
 }
 check_tag_matches_workspace "$tag"
@@ -72,7 +72,8 @@ cargo build --release --locked -p autobahn-server || { log "build FAILED"; exit 
 # package's depends, since Depends would then be wrong.
 floor=$(sed -n 's/^depends = "libc6 (>= \([0-9.]*\)).*/\1/p' crates/autobahn-server/Cargo.toml)
 [ -n "$floor" ] || { log "no libc6 floor in crates/autobahn-server/Cargo.toml depends"; exit 1; }
-need=$(objdump -T target/release/autobahn-server | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -1)
+bin="${CARGO_TARGET_DIR:-target}/release/autobahn-server"
+need=$(objdump -T "$bin" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -1)
 [ -n "$need" ] || { log "could not read glibc symbol versions (objdump missing?)"; exit 1; }
 log "highest glibc symbol version: $need"
 if [ "$(printf '%s\n%s\n' "$floor" "$need" | sort -V | tail -1)" != "$floor" ]; then
