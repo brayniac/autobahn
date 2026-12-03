@@ -1113,13 +1113,9 @@ impl Renewer {
                 .await;
             match r {
                 Ok(t) => {
-                    if let Some(left) = t["lease_expires_at"]
-                        .as_i64()
-                        .and_then(|e| u64::try_from(e).ok())
-                        .and_then(|e| e.checked_sub(jobfiles::now_ms()))
-                    {
+                    if let Some(left) = lease_left(&t, jobfiles::now_ms()) {
                         *lease_until.lock().unwrap_or_else(|e| e.into_inner()) =
-                            tokio::time::Instant::now() + Duration::from_millis(left);
+                            tokio::time::Instant::now() + left;
                     }
                 }
                 Err(e) => tracing::warn!(
@@ -1129,6 +1125,16 @@ impl Renewer {
             }
         }));
     }
+}
+
+/// How long the lease in task `t` (a `log_progress` result) has left at
+/// `now_ms`, from its `lease_expires_at`, which the server writes as RFC 3339
+/// (`2026-12-03T15:19:00Z`). Zero if it has passed; `None` if the field is
+/// missing or does not parse.
+fn lease_left(t: &Value, now_ms: u64) -> Option<Duration> {
+    let expires = chrono::DateTime::parse_from_rfc3339(t["lease_expires_at"].as_str()?).ok()?;
+    let expires = u64::try_from(expires.timestamp_millis()).ok()?;
+    Some(Duration::from_millis(expires.saturating_sub(now_ms)))
 }
 
 impl Drop for Renewer {
@@ -3164,6 +3170,17 @@ async fn recovery_handoff(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lease_left_reads_the_servers_rfc3339_expiry() {
+        // 2026-12-03T15:19:00Z is 1_796_311_140_000 ms.
+        let t = json!({ "lease_expires_at": "2026-12-03T15:19:00Z" });
+        let now = 1_796_311_140_000 - 25 * 60 * 1000;
+        assert_eq!(lease_left(&t, now), Some(Duration::from_secs(25 * 60)));
+        assert_eq!(lease_left(&t, now + 60 * 60 * 1000), Some(Duration::ZERO));
+        assert_eq!(lease_left(&json!({ "lease_expires_at": null }), now), None);
+        assert_eq!(lease_left(&json!({ "lease_expires_at": 1 }), now), None);
+    }
 
     fn ev(id: i64, kind: &str, actor: Option<&str>, data: Value) -> Value {
         json!({ "id": id, "kind": kind, "actor": actor, "data": data })

@@ -289,6 +289,13 @@ A failure while connecting counts as not sent, since the tool call itself
 was not sent, unless the server refused the connection (a 401 for a bad
 token).
 
+A 500 is not retried because the client cannot tell whether the handler
+committed before it failed. The `database is locked` 500 from
+`authenticate` (journal `2026-12-02-sqlite-busy.md`) comes before any
+handler runs, so that request was not applied, but the response does not
+say so. Tool errors, including a database error inside a tool, come back as
+a `ToolError`, not a 500.
+
 The wait before each retry doubles from 1 s to a cap of 30 s, and is a random
 point in the upper half of that value. Tries stop when the budget has passed
 since the first one; the last wait is cut short so one try lands at the end
@@ -316,7 +323,7 @@ again because the server may have applied it.
 
 | Call | Repeated after a lost response | Why |
 | --- | --- | --- |
-| `log_progress` | yes | A repeat records a second progress note, and sets the lease to the same expiry (`MAX(lease_expires_at, now + 30 min)`). |
+| `log_progress` | yes | A repeat records a second progress note, and moves the lease expiry to `MAX(lease_expires_at, now + 30 min)`, which is never earlier than the first call left it. A repeat after the lease expired is refused ("your lease on ... expired"). |
 | `write_handoff` | yes | A repeat stores a second handoff with the same body, code and agent. Readers take the newest handoff, which is the same. |
 | `POST /api/attempts` | yes | The attempt carries an idempotency key, and the server returns the stored attempt for a key it has seen ("Recording an attempt"). |
 | `claim_task` | no | A repeat by the same actor succeeds and records a second `task_claimed` after the first. For a job, a claim after the job's own fails the lease check (condition 2). `dispatch` returns the error; the worker's actor keeps the lease until it expires. `pickup` can be called again. |
@@ -334,7 +341,8 @@ that waits for the worker, the timeout and the cancel file. A tick that
 comes while the last renewal is still being retried starts no second one.
 A renewal is retried until 2 minutes before the lease is thought to expire:
 60 minutes after the supervisor started (it starts after the claim), then
-the `lease_expires_at` each successful renewal returns. The 2 minutes cover a
+the `lease_expires_at` each successful renewal returns (RFC 3339, read by
+`lease_left` in `supervisor.rs`). The 2 minutes cover a
 clock difference with the server and the last try's own length.
 
 A renewal that still fails is logged and the worker keeps running. If the
