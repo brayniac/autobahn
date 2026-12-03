@@ -113,6 +113,16 @@ and added two:
 - Read `lease_expires_at` with `as_i64()` again:
   `lease_left_reads_the_servers_rfc3339_expiry` fails.
 
+The review of PR #26 found more:
+- A queued job's lease check and `log_progress` for a free slot used the
+  15-minute budget inside the queue loop, so a cancel was not seen during
+  an outage. They now use 10 s (`QUEUE_CALL_BUDGET`).
+  `a_queued_job_sees_a_cancel_while_the_server_is_down` fails with the
+  15-minute budget restored.
+- The renewal test passed with a `Renewer` that did nothing. It now waits
+  for a renewal to reach the server after the restart, and fails under
+  that mutation.
+
 The `retried()` helper in `tests/supervisor.rs` hides a narrow race in the
 client, not only in the tests. With it disabled, the kept-release test
 failed 1 of 10 runs of the supervisor test binary. At the skip the job was
@@ -136,6 +146,9 @@ The workspace gates (fmt, clippy, test) are in the handoff for this task.
   with no `handoff_id`.
 - AB-98: the server answers SQLITE_BUSY with a 500, which the client does
   not retry, although the request was not applied.
+- AB-100: only a client start sends a kept release, so one kept near the
+  end of a long job usually misses the lease. Also: no test runs a restart
+  that loses the MCP session.
 
 - A `claim_task` whose response is lost leaves the task leased by the
   worker's actor until the lease expires (60 minutes), and `dispatch`

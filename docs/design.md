@@ -396,7 +396,7 @@ each renewal sets the expiry to 30 minutes ahead, and the release used up to
 15 of them before it was kept. If no client starts before the lease expires,
 the next start takes the second branch: the handoff is written, and the task
 stays in `ready` (or `review`, if it was dispatched from there) instead of
-moving to the kept state. AB-99 tracks sending kept releases from a running
+moving to the kept state. AB-100 tracks sending kept releases from a running
 client.
 
 Each completion adds a warning to the job saying what a later client start
