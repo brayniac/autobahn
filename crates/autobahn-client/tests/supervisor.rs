@@ -249,6 +249,7 @@ impl D {
                 supervisor_program: Some(PathBuf::from(env!("CARGO_BIN_EXE_autobahn-client"))),
                 hooks: self.hooks,
                 dispatch_hooks: self.dhooks,
+                config_path: None,
             },
         )
     }
