@@ -30,6 +30,12 @@ struct Counts {
     /// without reaching the handler, as the `database is locked` 500 from
     /// `authenticate` was.
     fail_500: AtomicUsize,
+    /// How many of the next tool calls are answered 503 with `Retry-After`
+    /// without reaching the handler, as a busy database answers.
+    busy_503: AtomicUsize,
+    /// How many of the next tool calls are answered 503 without
+    /// `Retry-After`, without reaching the handler.
+    plain_503: AtomicUsize,
 }
 
 struct Stub {
@@ -37,14 +43,18 @@ struct Stub {
     proxy: proxy::Proxy,
     counts: Arc<Counts>,
     token: String,
+    db: std::path::PathBuf,
 }
 
 async fn stub() -> Stub {
     let tmp = tempfile::tempdir().unwrap();
-    let svc = Service::open(&format!(
-        "sqlite://{}",
-        tmp.path().join("db.sqlite").display()
-    ))
+    let db = tmp.path().join("db.sqlite");
+    // A short busy timeout (long enough that ordinary contention in a loaded test run does not reach it), so a held lock makes a write fail with BUSY.
+    let svc = Service::open_with(
+        &format!("sqlite://{}", db.display()),
+        autobahn_server::clock::Clock::System,
+        Duration::from_secs(1),
+    )
     .await
     .unwrap();
     let admin = svc.create_user("root", "Root", true).await.unwrap();
@@ -108,6 +118,20 @@ async fn stub() -> Stub {
                 if fail_500(&c) {
                     return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
                 }
+                let take = |n: &AtomicUsize| {
+                    n.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                        .is_ok()
+                };
+                if take(&c.busy_503) {
+                    return (
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                        [(axum::http::header::RETRY_AFTER, "1")],
+                    )
+                        .into_response();
+                }
+                if take(&c.plain_503) {
+                    return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
                 let lose = c
                     .lose_responses
                     .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
@@ -128,6 +152,7 @@ async fn stub() -> Stub {
         proxy: proxy::Proxy::start(&upstream).await,
         counts,
         token,
+        db,
     }
 }
 
@@ -298,6 +323,80 @@ async fn after_a_lost_response_only_a_call_safe_to_repeat_is_sent_again() {
         .await
         .unwrap();
     assert_eq!(v["task"]["state"], "in_progress");
+}
+
+const NEW_TASK: &str = r#"{"project":"WEB","title":"Retried","state":"ready"}"#;
+
+async fn create_task(t: &Tracker) -> anyhow::Result<Value> {
+    t.call(
+        "create_task",
+        serde_json::from_str::<Value>(NEW_TASK).unwrap(),
+    )
+    .await
+}
+
+async fn task_count(t: &Tracker) -> usize {
+    let v: Value = t
+        .call("search_tasks", json!({ "project": "WEB" }))
+        .await
+        .unwrap();
+    v["items"].as_array().unwrap().len()
+}
+
+/// AB-98: the server holds the write lock past its busy timeout, answers a
+/// write tool with the not-applied text, and the client sends the call
+/// again until the lock is free. The task is created once.
+#[tokio::test]
+async fn a_write_refused_for_a_busy_database_is_retried_until_the_lock_is_free() {
+    use sqlx::ConnectOptions;
+    let s = stub().await;
+    let t = Tracker::with_policy(&s.proxy.url(), &s.token, fast(Duration::from_secs(30)));
+    let _: Value = t.call("whoami", json!({})).await.unwrap();
+    let before = task_count(&t).await;
+    let mut holder = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(&s.db)
+        .connect()
+        .await
+        .unwrap();
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut holder)
+        .await
+        .unwrap();
+    s.counts.tool_calls.store(0, Ordering::SeqCst);
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        sqlx::query("COMMIT").execute(&mut holder).await.unwrap();
+    });
+    let v = create_task(&t).await.unwrap_or_else(|e| panic!("{e:#}"));
+    release.await.unwrap();
+    assert_eq!(v["title"], "Retried");
+    // The first tries failed with BUSY (each waits 1 s) and were sent again.
+    assert!(s.counts.tool_calls.load(Ordering::SeqCst) >= 2);
+    assert!(t.retries() >= 1);
+    assert_eq!(task_count(&t).await, before + 1);
+}
+
+/// A 503 with `Retry-After` was not applied, so a call that is not safe to
+/// repeat is sent again. A 503 without it may have come from an
+/// intermediary after the server applied the call, so it is not.
+#[tokio::test]
+async fn a_503_counts_as_not_applied_only_with_retry_after() {
+    let s = stub().await;
+    let t = Tracker::with_policy(&s.proxy.url(), &s.token, fast(Duration::from_secs(20)));
+    let _: Value = t.call("whoami", json!({})).await.unwrap();
+    let before = task_count(&t).await;
+    s.counts.tool_calls.store(0, Ordering::SeqCst);
+    s.counts.busy_503.store(2, Ordering::SeqCst);
+    create_task(&t).await.unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(s.counts.tool_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(t.retries(), 2);
+    assert_eq!(task_count(&t).await, before + 1);
+
+    s.counts.tool_calls.store(0, Ordering::SeqCst);
+    s.counts.plain_503.store(1, Ordering::SeqCst);
+    let e = create_task(&t).await.unwrap_err();
+    assert!(format!("{e:#}").contains("not sent again"), "{e:#}");
+    assert_eq!(s.counts.tool_calls.load(Ordering::SeqCst), 1);
 }
 
 #[path = "support/proxy.rs"]

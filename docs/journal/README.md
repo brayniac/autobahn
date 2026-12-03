@@ -86,6 +86,7 @@ Newest first. Entries dated 2026-11-30 are retrospective, reconstructed on
 | Opened | Effort | Status | Result |
 | --- | --- | --- | --- |
 | 2026-12-03 | [Codex's model from tool-call metadata](2026-12-03-codex-model-metadata.md) | shipped | `pickup` and `checkpoint` record `x-codex-turn-metadata.model` in place of the `model` argument; test mutation-checked, no Codex run |
+| 2026-12-03 | [SQLITE_BUSY answered with a 503 the client retries](2026-12-03-busy-503.md) | shipped | BUSY/LOCKED becomes 503 + `Retry-After` or a not-applied tool error; the client repeats it; tests mutation-checked |
 | 2026-12-02 | [Tell the lead when a dispatched job fails or times out](2026-12-02-failure-notices.md) | shipped | `autobahn-client notices` from job records; Claude Code hooks (prompt, session start, `Stop` blocks once) and a pi extension with a 60 s idle timer; channels deferred; idle Claude Code lead waits for its next prompt |
 | 2026-12-02 | [autobahn-client retries server calls across a server restart](2026-12-02-retry-server-calls.md) | shipped | Backoff retries for calls with no response; 60 s for tool calls, 15 min for supervisors; renewal off the worker loop; `release.pending.json` |
 | 2026-12-02 | [rack-ci test check: ld OOM-killed linking autobahn-client test binaries](2026-12-02-ci-link-oom.md) | shipped | Test check builds with line-tables-only debug info; pi guest peak 3741 to at most 3104 of 3918 MiB, warm wall time ~870 s to ~580 s |

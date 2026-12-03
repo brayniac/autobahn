@@ -29,7 +29,30 @@ impl Error {
             Error::Conflict(_) => StatusCode::CONFLICT,
             Error::Invalid(_) => StatusCode::BAD_REQUEST,
             Error::Unauthorized => StatusCode::UNAUTHORIZED,
+            Error::Db(_) if self.is_busy() => StatusCode::SERVICE_UNAVAILABLE,
             Error::Db(_) | Error::Other(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+
+    /// Whether this is a statement that failed with SQLITE_BUSY (5) or
+    /// SQLITE_LOCKED (6). Such a statement did not write and its transaction
+    /// is rolled back, so the request was not applied. Every handler's writes
+    /// are one `write_tx` transaction or one statement, so this holds for a
+    /// whole request, not only for the failing statement.
+    pub fn is_busy(&self) -> bool {
+        let Error::Db(sqlx::Error::Database(e)) = self else {
+            return false;
+        };
+        matches!(e.code().as_deref(), Some("5" | "6"))
+    }
+
+    /// The text a tool returns for this error. A busy database gets the
+    /// prefix the client recognises as "not applied".
+    pub fn tool_text(&self) -> String {
+        if self.is_busy() {
+            format!("{} {self}", autobahn_types::BUSY_NOT_APPLIED)
+        } else {
+            self.to_string()
         }
     }
 }
@@ -41,6 +64,13 @@ impl IntoResponse for Error {
             tracing::error!(error = %self, "request failed");
         }
         let body = serde_json::json!({ "error": self.to_string() });
-        (status, axum::Json(body)).into_response()
+        let mut resp = (status, axum::Json(body)).into_response();
+        if self.is_busy() {
+            resp.headers_mut().insert(
+                axum::http::header::RETRY_AFTER,
+                autobahn_types::BUSY_RETRY_AFTER_SECS.into(),
+            );
+        }
+        resp
     }
 }

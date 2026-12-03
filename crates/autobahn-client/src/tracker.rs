@@ -35,6 +35,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Debug)]
 pub struct PostRejected {
     pub status: reqwest::StatusCode,
+    /// The response had a `Retry-After` header.
+    pub retry_after: bool,
     message: String,
 }
 
@@ -224,8 +226,13 @@ fn repeat_for_path(path: &str) -> Repeat {
     }
 }
 
-fn status_failure(status: u16) -> Failure {
+/// Classify an HTTP error status. A 503 with `Retry-After` is the server's
+/// answer to SQLITE_BUSY, which did not write (`autobahn_types::BUSY_NOT_APPLIED`),
+/// so it counts as not sent. Any other 502, 503 or 504 may come from an
+/// intermediary after the server applied the request.
+fn status_failure(status: u16, retry_after: bool) -> Failure {
     match status {
+        503 if retry_after => Failure::NotSent,
         502..=504 => Failure::Unknown,
         _ => Failure::Refused,
     }
@@ -235,7 +242,7 @@ fn reqwest_failure(e: &reqwest::Error) -> Failure {
     if e.is_connect() {
         Failure::NotSent
     } else if let Some(s) = e.status() {
-        status_failure(s.as_u16())
+        status_failure(s.as_u16(), false)
     } else {
         Failure::Unknown
     }
@@ -251,11 +258,15 @@ fn classify(e: &anyhow::Error) -> Failure {
 /// return, so those are followed here.
 fn classify_one(cause: &(dyn std::error::Error + 'static)) -> Option<Failure> {
     type HttpError = StreamableHttpError<reqwest::Error>;
-    if cause.downcast_ref::<ToolError>().is_some() {
+    if let Some(t) = cause.downcast_ref::<ToolError>() {
+        // The server says a busy database stopped the call before it wrote.
+        if t.0.contains(autobahn_types::BUSY_NOT_APPLIED) {
+            return Some(Failure::NotSent);
+        }
         return Some(Failure::Refused);
     }
     if let Some(r) = cause.downcast_ref::<PostRejected>() {
-        return Some(status_failure(r.status.as_u16()));
+        return Some(status_failure(r.status.as_u16(), r.retry_after));
     }
     if let Some(se) = cause.downcast_ref::<ServiceError>() {
         return match se {
@@ -278,13 +289,15 @@ fn classify_one(cause: &(dyn std::error::Error + 'static)) -> Option<Failure> {
             StreamableHttpError::AuthRequired(_) | StreamableHttpError::InsufficientScope(_) => {
                 Some(Failure::Refused)
             }
-            StreamableHttpError::HttpStatus(s) => Some(status_failure(s.status)),
+            StreamableHttpError::HttpStatus(s) => {
+                Some(status_failure(s.status, s.retry_after.is_some()))
+            }
             // An HTTP error without a challenge, e.g. "HTTP 401 Unauthorized: ...".
             StreamableHttpError::UnexpectedServerResponse(m) => m
                 .strip_prefix("HTTP ")
                 .and_then(|r| r.get(..3))
                 .and_then(|c| c.parse::<u16>().ok())
-                .map(status_failure),
+                .map(|c| status_failure(c, false)),
             StreamableHttpError::SessionExpired => Some(Failure::NotSent),
             StreamableHttpError::Client(re) => Some(reqwest_failure(re)),
             StreamableHttpError::Io(io) => Some(io_failure(io)),
@@ -530,6 +543,7 @@ impl Tracker {
                         .with_context(|| format!("POST {url}"))
                         .map_err(fail)?;
                     let status = resp.status();
+                    let retry_after = resp.headers().contains_key(reqwest::header::RETRY_AFTER);
                     let text = resp
                         .text()
                         .await
@@ -543,6 +557,7 @@ impl Tracker {
                         return Err(fail(
                             PostRejected {
                                 status,
+                                retry_after,
                                 message: format!("POST {path}: {status}: {msg}"),
                             }
                             .into(),

@@ -282,8 +282,8 @@ Each failed try is classified by its error:
 
 | Failure | Examples | Retried |
 | --- | --- | --- |
-| Not sent | connection refused, connect timeout (10 s), DNS failure, an unknown MCP session after a restart | yes |
-| May have been applied | a timeout after connecting, a lost connection, a 502, 503 or 504 | only for a call that is safe to repeat (below) |
+| Not sent | connection refused, connect timeout (10 s), DNS failure, an unknown MCP session after a restart, a 503 with `Retry-After`, a tool error starting `database busy, not applied, retry:` | yes |
+| May have been applied | a timeout after connecting, a lost connection, a 502, 503 (without `Retry-After`) or 504 | only for a call that is safe to repeat (below) |
 | Refused | a tool error (`ToolError`), a JSON-RPC error, a 4xx (401 included), a 500 | never |
 
 A failure while connecting counts as not sent, since the tool call itself
@@ -291,11 +291,22 @@ was not sent, unless the server refused the connection (a 401 for a bad
 token).
 
 A 500 is not retried because the client cannot tell whether the handler
-committed before it failed. The `database is locked` 500 from
-`authenticate` (journal `2026-12-02-sqlite-busy.md`) comes before any
-handler runs, so that request was not applied, but the response does not
-say so. Tool errors, including a database error inside a tool, come back as
-a `ToolError`, not a 500.
+committed before it failed. A statement that fails with SQLITE_BUSY (code
+5) or SQLITE_LOCKED (6) did not write and its transaction is rolled back,
+so the server answers it differently: an HTTP request gets 503 with
+`Retry-After: 1`, and an MCP tool returns a tool error whose text starts
+`database busy, not applied, retry:` (`BUSY_NOT_APPLIED` in
+`crates/autobahn-types`). The client counts both as not sent. This holds
+for a whole request because each handler's writes are one `write_tx`
+(`BEGIN IMMEDIATE`) transaction or a single statement; with the write lock
+taken at the start, the COMMIT does not fail with BUSY after earlier
+writes. The one write that follows a commit is `catch_up`'s read mark,
+and the read it follows changes nothing. The client reads only the status
+and `Retry-After` of a 503 from an MCP call (rmcp keeps no other header),
+so a proxy that adds `Retry-After` to a 503 for a request it forwarded
+would make the client repeat a call that was applied. Tool errors,
+including a database error inside a tool, come back as a `ToolError`, not
+a 500.
 
 The wait before each retry doubles from 1 s to a cap of 30 s, and is a random
 point in the upper half of that value. Tries stop when the budget has passed
