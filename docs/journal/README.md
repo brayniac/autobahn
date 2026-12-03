@@ -85,6 +85,7 @@ Newest first. Entries dated 2026-11-30 are retrospective, reconstructed on
 
 | Opened | Effort | Status | Result |
 | --- | --- | --- | --- |
+| 2026-12-02 | [rack-ci test check: ld OOM-killed linking the dispatch test](2026-12-02-ci-link-oom.md) | shipped | Test check builds with line-tables-only debug info; pi guest peak 3741 to at most 3104 of 3918 MiB, warm wall time ~870 s to ~585 s |
 | 2026-12-02 | [SQLITE_BUSY on the token `last_used_at` update under concurrent requests](2026-12-02-sqlite-busy.md) | shipped | Busy timeout 5 s to 30 s; `last_used_at` written at most once a minute; the long lock holder is not identified |
 | 2026-12-02 | [Codex profiles: approval mode, AUTOBAHN_WORKER, and the session id](2026-12-02-codex-connect-defaults.md) | shipped | connect-agent writes the approval mode and `env_vars`; the client records Codex's session id from tool-call metadata; `network_access` shown to be needed |
 | 2026-12-02 | [One task end to end through Codex](2026-12-02-codex-round-trip.md) | shipped | `codex exec` handoff picked up by Claude Code; needed three overrides, six follow-up tasks (AB-69 to AB-74) |

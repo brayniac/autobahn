@@ -16,9 +16,16 @@ exit $bad
 # The simulator's default of 200 seeds is slow on the pi target, so CI runs 50.
 # `cargo test -p autobahn-server --test sim -- --ignored` runs 5000. See
 # docs/journal/2026-12-01-test-hygiene.md.
+#
+# The pi target is a 4 GiB guest (3918 MiB, no swap, 3 CPUs). With full debug
+# info, three test binaries linking at once peaked at 3741 MiB and GNU ld was
+# OOM-killed linking autobahn-client's dispatch test (AB-94). Line tables only
+# cut the peak to 3104 MiB and the warm wall time from ~870 s to ~580 s, and
+# keep file:line in backtraces. Local builds keep full debug info. See
+# docs/journal/2026-12-02-ci-link-oom.md.
 [checks.test]
 target = "pi"
-run = "SIM_SEEDS=50 cargo test --locked --workspace --all-targets"
+run = "CARGO_PROFILE_DEV_DEBUG=line-tables-only SIM_SEEDS=50 cargo test --locked --workspace --all-targets"
 
 # v* tags only: build autobahn-server's .deb into dist/ for the [release] job
 # to publish to delta's internal apt repo. Only the server is packaged; the
