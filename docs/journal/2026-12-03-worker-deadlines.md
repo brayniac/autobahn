@@ -48,7 +48,9 @@ keep a long job running while it makes forward progress.
   `bash -c` ran as a child of `claude` with its own pgid, and the three MCP
   servers were children in `claude`'s group. pi 1.5.0 spawns its bash tool
   with `detached` set on every platform but Windows
-  (`dist/core/tools/bash.js:65`), so it has its own
+  (`dist/core/tools/bash.js:65`; in the `@earendil-works/pi-coding-agent`
+  0.79.10 package installed on this machine it is line 41, checked in the
+  lead review), so it has its own
   group too (found by the review). Codex is not checked; reopen if Codex
   workers are stopped while a tool call runs. A child that an MCP server
   starts in its own group also counts, and keeps the worker to its cap.
