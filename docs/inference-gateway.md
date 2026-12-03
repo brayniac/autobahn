@@ -124,24 +124,27 @@ What autobahn assumes of the endpoint a worker is pointed at:
    `503 ` followed by other text, which A4's match does not catch
    (`formatProviderError` in `pi-ai/dist/utils/error-body.js`; checked by
    hand against pi 1.5.0). pi retries this 503, because the `503` at the
-   start of the message matches its retry pattern, unless the body's text
-   matches `NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN` (A1 item 7). The
-   endpoint's default wait may be lower; a caller may set
-   `X-Autobahn-Max-Wait: <seconds>` up to 240. The one exception: a
-   streaming request for a model the endpoint designates long-hold may get
-   response headers early, followed by an SSE comment line at least every 30 s while
-   it waits, and an SSE `error` event when the endpoint's hold limit
+   start of the message matches its retry pattern. It does not retry it
+   when the message matches `NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN`
+   or counts as a context overflow (A1 item 7). The endpoint's
+   default wait may be lower; a caller may set `X-Autobahn-Max-Wait:
+   <seconds>` up to 240. The one exception: a streaming request for a
+   model the endpoint designates long-hold may get response headers
+   early, followed by an SSE comment line at least every 30 s while it
+   waits, and an SSE `error` event when the endpoint's hold limit
    passes. `GET /gateway/v1/limits` returns `{"long_hold_s": <seconds>,
    "long_hold_models": ["<name>", ...]}`. The worker config must mark each
-   listed model `needs_lease` (A4). Nothing reaches `worker.log` or the
-   session JSONL from when pi sends a request until the response ends: pi
-   writes the assistant message at `message_end`
-   (`dist/core/agent-session.js`), and text mode prints the reply after
-   the turn. So a model's `long_hold_s` plus its longest response time
-   stays under the `idle_timeout_minutes` of every worker that uses it
-   (A5). pi's timeouts need no change for the
-   hold: with pi 1.5.0's defaults a request held 930 s this way completes
-   on its first attempt (A5, "Measured").
+   listed model `needs_lease` (A4). In the text mode dispatch uses (A4),
+   nothing reaches `worker.log` or the session JSONL from when pi sends a
+   request until the response ends: pi appends the assistant message to
+   the session JSONL at `message_end` (`dist/core/agent-session.js`), and
+   writes to stdout and stderr only when the run ends
+   (`dist/modes/print-mode.js`; the README's pi worker command passes
+   `--no-extensions`). So a model's `long_hold_s` plus its longest
+   response time stays under the `idle_timeout_minutes` of every worker
+   that uses it (A5). pi's timeouts need no change for the hold: with pi
+   1.5.0's defaults a request held 930 s this way completes on its first
+   attempt (A5, "Measured").
 5. A streaming response that has started sends an SSE comment line at least
    every 30 s while no data is flowing, for example during a long prefill.
 6. A request whose prompt the serving engine cannot hold gets a 400
@@ -168,10 +171,16 @@ What autobahn assumes of the endpoint a worker is pointed at:
    pi retries the request, up to `retry.maxRetries` times, when the text
    matches `RETRYABLE_PROVIDER_ERROR_PATTERN` and does not match
    `NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN` (both in
-   `pi-ai/dist/utils/retry.js`). The prefix matches neither, so the rest
-   of the text decides. Which SSE errors pi should retry is the endpoint's
-   choice, and the endpoint checks each message it sends against both
-   patterns.
+   `pi-ai/dist/utils/retry.js`). Before either, `_isRetryableError`
+   (`dist/core/agent-session.js`) checks `isContextOverflow`
+   (`pi-ai/dist/utils/overflow.js`), and pi does not retry a message that
+   matches one of its `OVERFLOW_PATTERNS`, such as "too many tokens",
+   "token limit exceeded" or "exceeds the available context size", and
+   none of its `NON_OVERFLOW_PATTERNS`, such as "rate limit"; it leaves
+   that error to compaction. The prefix matches none of these patterns,
+   so the rest of the text decides. Which SSE errors pi should retry is
+   the endpoint's choice, and the endpoint checks each message it sends
+   against these patterns.
 8. Leases: `POST /gateway/v1/leases` with body `{"model": "<name>",
    "ttl_s": <seconds>}` and the job's `X-Autobahn-Job` header asks the
    endpoint to have capacity for that job and returns `{"id": "<lease id>",
@@ -447,9 +456,9 @@ callers the owner does not run use the endpoint.
   source, not measured. A1 item 4's 240 s cap keeps the wait under both.
   The SDK clears its timer when `fetch` resolves, at headers
   (`node_modules/openai/client.js`, lines 991-1024); after that only the
-  idle timeout applies, as measured in task 5 ("Measured" below). pi has no per-model value
-  for it (`docs/settings.md` documents it as a global setting); a
-  per-worker value would need the worker command wrapped as
+  idle timeout applies, as measured in task 5 ("Measured" below). pi has
+  no per-model value for it (`docs/settings.md` documents it as a global
+  setting); a per-worker value would need the worker command wrapped as
   `env PI_CODING_AGENT_DIR=<dir> pi ...` with its own copy of `models.json`
   and settings (pi `docs/environment-variables.md`, line 81), because
   `worker_env` copies only names from the MCP process's own environment
@@ -474,8 +483,9 @@ Against pi 1.5.0 (Homebrew `pi-coding-agent` 1.5.0, macOS, run on
 dispatch's flags plus `--offline` and `--no-tools`, and its own
 `PI_CODING_AGENT_DIR`, whose `models.json`
 points one `openai-completions` model at the stub. The stub sends 200 and
-SSE headers at once, then follows a script, and records when each request
-arrived and when pi closed it.
+SSE headers at once, then follows a script, except for the HTTP 503 test,
+where it sends the status with a JSON body and no stream. It records when
+each request arrived and when pi closed it.
 
 | Test | Settings | Stub | Result |
 | --- | --- | --- | --- |
