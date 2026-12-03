@@ -108,22 +108,23 @@ and a `v<digit>` tag builds the server's Debian package.
   before the upgrade.
 - To back up, install the `sqlite3` package (autobahn-server does not depend
   on it) and run the following as root before installing 0.1.8. It works with
-  the service running or stopped. If a backup already exists, it prints
-  a message and leaves the file alone; move an old backup aside first. The
-  backup is created with mode 0600 via `umask 077`. The snippet refuses to
-  back up when the database is missing, removes the destination if sqlite3
-  fails, and refuses and removes the destination if the backup does not
-  pass verification (an integrity check and a non-empty `tasks` table);
-  only then does it print that the backup is verified. Do not
-  copy `autobahn.db` alone: the server does not checkpoint on stop, so recent
-  writes stay in `autobahn.db-wal`, and a copy of `autobahn.db` without it can
-  be missing them all.
+  the service running or stopped. If a backup already exists, it prints a
+  message and leaves the file alone; move an old backup aside first. The
+  backup file has mode 0600. The snippet prints `backup verified` only if the
+  copy passes `PRAGMA integrity_check` and has a `tasks` table; otherwise, or
+  if the database is missing or sqlite3 fails, it prints an error and leaves
+  no backup file. Every refusal or failure gives a non-zero exit status. Do
+  not copy `autobahn.db` alone: the server does not checkpoint on stop, so
+  recent writes stay in `autobahn.db-wal`, and a copy of `autobahn.db`
+  without it can be missing them all.
 
   ```sh
   if [ -e /root/autobahn-0.1.7.db ]; then
     echo "/root/autobahn-0.1.7.db exists; not overwritten" >&2
+    false
   elif [ ! -f /var/lib/autobahn/autobahn.db ]; then
     echo "no database at /var/lib/autobahn/autobahn.db" >&2
+    false
   else
     if (umask 077; sqlite3 /var/lib/autobahn/autobahn.db \
         ".backup /root/autobahn-0.1.7.db"); then
@@ -131,35 +132,43 @@ and a `v<digit>` tag builds the server's Debian package.
           "PRAGMA integrity_check" 2>/dev/null)" = ok ] &&
          tasks="$(sqlite3 /root/autobahn-0.1.7.db \
              "SELECT count(*) FROM tasks" 2>/dev/null)" &&
-         [ -n "$tasks" ] && [ "$tasks" -gt 0 ]; then
+         [ -n "$tasks" ]; then
         echo "backup verified at /root/autobahn-0.1.7.db ($tasks tasks)"
       else
         rm -f /root/autobahn-0.1.7.db
         echo "/root/autobahn-0.1.7.db failed verification; removed" >&2
+        false
       fi
     else
       rm -f /root/autobahn-0.1.7.db
       echo "backup failed; removed /root/autobahn-0.1.7.db" >&2
+      false
     fi
   fi
   ```
 
-- To roll back, run the following as root. Without a backup it does nothing, and
-  a backup that fails verification (an integrity check and a non-empty
-  `tasks` table) is not restored. Otherwise it stops the service, deletes
-  `autobahn.db-wal` and `autobahn.db-shm`, restores the backup, installs
-  0.1.7 and starts the service. Writes made after the backup are lost.
+- To roll back, run the following as root. It needs the `sqlite3` package.
+  Without sqlite3, without a backup, or with a backup that fails the same
+  checks, it prints an error, changes nothing and gives a non-zero exit
+  status. Otherwise it stops the service, deletes `autobahn.db-wal` and
+  `autobahn.db-shm`, restores the backup, installs 0.1.7 and starts the
+  service. Writes made after the backup are lost.
 
   ```sh
-  if [ ! -e /root/autobahn-0.1.7.db ]; then
+  if ! command -v sqlite3 >/dev/null; then
+    echo "install the sqlite3 package first" >&2
+    false
+  elif [ ! -e /root/autobahn-0.1.7.db ]; then
     echo "no backup at /root/autobahn-0.1.7.db" >&2
+    false
   elif [ "$(sqlite3 /root/autobahn-0.1.7.db \
       "PRAGMA integrity_check" 2>/dev/null)" != ok ]; then
     echo "backup at /root/autobahn-0.1.7.db fails the integrity check;" \
       "not restored" >&2
+    false
   elif tasks="$(sqlite3 /root/autobahn-0.1.7.db \
       "SELECT count(*) FROM tasks" 2>/dev/null)" &&
-      [ -n "$tasks" ] && [ "$tasks" -gt 0 ]; then
+      [ -n "$tasks" ]; then
     systemctl stop autobahn-server &&
       rm -f /var/lib/autobahn/autobahn.db-wal /var/lib/autobahn/autobahn.db-shm &&
       install -o autobahn -g autobahn -m 0640 /root/autobahn-0.1.7.db \
@@ -167,8 +176,9 @@ and a `v<digit>` tag builds the server's Debian package.
       apt install --allow-downgrades autobahn-server=0.1.7-1 &&
       systemctl start autobahn-server
   else
-    echo "backup at /root/autobahn-0.1.7.db fails verification;" \
+    echo "backup at /root/autobahn-0.1.7.db has no tasks table;" \
       "not restored" >&2
+    false
   fi
   ```
 
@@ -326,14 +336,13 @@ and a `v<digit>` tag builds the server's Debian package.
   missing in the resolved migrations`. Rolling back needs a backup taken
   before the upgrade.
 - To back up, install the `sqlite3` package (autobahn-server does not depend
-  on it) and run the following as root before installing 0.1.7. It works
-  with the service running or stopped. If a backup already exists, it prints
-  a message and leaves the file alone; move an old backup aside first. The
-  backup is created with mode 0600 via `umask 077`. The snippet refuses to
-  back up when the database is missing, removes the destination if sqlite3
-  fails, and refuses and removes the destination if the backup does not
-  pass verification (an integrity check and a non-empty `tasks` table);
-  only then does it print that the backup is verified. Do
+  on it) and run the following as root before installing 0.1.7. It works with
+  the service running or stopped. If a backup already exists, it prints a
+  message and leaves the file alone; move an old backup aside first. The
+  backup file has mode 0600. The snippet prints `backup verified` only if the
+  copy passes `PRAGMA integrity_check` and has a `tasks` table; otherwise, or
+  if the database is missing or sqlite3 fails, it prints an error and leaves
+  no backup file. Every refusal or failure gives a non-zero exit status. Do
   not copy `autobahn.db` alone: the server does not checkpoint on stop, so
   recent writes stay in `autobahn.db-wal`, and a copy of `autobahn.db`
   without it can be missing them all.
@@ -341,8 +350,10 @@ and a `v<digit>` tag builds the server's Debian package.
   ```sh
   if [ -e /root/autobahn-0.1.6.db ]; then
     echo "/root/autobahn-0.1.6.db exists; not overwritten" >&2
+    false
   elif [ ! -f /var/lib/autobahn/autobahn.db ]; then
     echo "no database at /var/lib/autobahn/autobahn.db" >&2
+    false
   else
     if (umask 077; sqlite3 /var/lib/autobahn/autobahn.db \
         ".backup /root/autobahn-0.1.6.db"); then
@@ -350,35 +361,43 @@ and a `v<digit>` tag builds the server's Debian package.
           "PRAGMA integrity_check" 2>/dev/null)" = ok ] &&
          tasks="$(sqlite3 /root/autobahn-0.1.6.db \
              "SELECT count(*) FROM tasks" 2>/dev/null)" &&
-         [ -n "$tasks" ] && [ "$tasks" -gt 0 ]; then
+         [ -n "$tasks" ]; then
         echo "backup verified at /root/autobahn-0.1.6.db ($tasks tasks)"
       else
         rm -f /root/autobahn-0.1.6.db
         echo "/root/autobahn-0.1.6.db failed verification; removed" >&2
+        false
       fi
     else
       rm -f /root/autobahn-0.1.6.db
       echo "backup failed; removed /root/autobahn-0.1.6.db" >&2
+      false
     fi
   fi
   ```
 
-- To roll back, run the following as root. Without a backup it does
-  nothing, and a backup that fails verification (an integrity check and a
-  non-empty `tasks` table) is not restored. Otherwise it stops the service,
-  deletes `autobahn.db-wal` and `autobahn.db-shm`, restores the backup,
-  installs 0.1.6 and starts the service. Writes made after the backup are lost.
+- To roll back, run the following as root. It needs the `sqlite3` package.
+  Without sqlite3, without a backup, or with a backup that fails the same
+  checks, it prints an error, changes nothing and gives a non-zero exit
+  status. Otherwise it stops the service, deletes `autobahn.db-wal` and
+  `autobahn.db-shm`, restores the backup, installs 0.1.6 and starts the
+  service. Writes made after the backup are lost.
 
   ```sh
-  if [ ! -e /root/autobahn-0.1.6.db ]; then
+  if ! command -v sqlite3 >/dev/null; then
+    echo "install the sqlite3 package first" >&2
+    false
+  elif [ ! -e /root/autobahn-0.1.6.db ]; then
     echo "no backup at /root/autobahn-0.1.6.db" >&2
+    false
   elif [ "$(sqlite3 /root/autobahn-0.1.6.db \
       "PRAGMA integrity_check" 2>/dev/null)" != ok ]; then
     echo "backup at /root/autobahn-0.1.6.db fails the integrity check;" \
       "not restored" >&2
+    false
   elif tasks="$(sqlite3 /root/autobahn-0.1.6.db \
       "SELECT count(*) FROM tasks" 2>/dev/null)" &&
-      [ -n "$tasks" ] && [ "$tasks" -gt 0 ]; then
+      [ -n "$tasks" ]; then
     systemctl stop autobahn-server &&
       rm -f /var/lib/autobahn/autobahn.db-wal /var/lib/autobahn/autobahn.db-shm &&
       install -o autobahn -g autobahn -m 0640 /root/autobahn-0.1.6.db \
@@ -386,8 +405,9 @@ and a `v<digit>` tag builds the server's Debian package.
       apt install --allow-downgrades autobahn-server=0.1.6-1 &&
       systemctl start autobahn-server
   else
-    echo "backup at /root/autobahn-0.1.6.db fails verification;" \
+    echo "backup at /root/autobahn-0.1.6.db has no tasks table;" \
       "not restored" >&2
+    false
   fi
   ```
 
