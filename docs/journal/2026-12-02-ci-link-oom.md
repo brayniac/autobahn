@@ -6,7 +6,7 @@ task: AB-94
 branch: task/ab-94
 prs: [25]
 ---
-# rack-ci test check: ld OOM-killed linking the dispatch test
+# rack-ci test check: ld OOM-killed linking autobahn-client test binaries
 
 Status: shipped. The `rack-ci/test` check builds with
 `CARGO_PROFILE_DEV_DEBUG=line-tables-only`. On the pi target that cut peak
@@ -16,13 +16,13 @@ warm wall time from 815-910 s to 573-584 s.
 ## Goal
 
 AB-94: `rack-ci/test` (`.rack-ci.toml` `[checks.test]`, `target = "pi"`)
-failed twice because the linker was killed for running out of memory. Each
-failure cost a rerun before a merge. Confirm the cause from the logs, make the
+failed three times (PR #20, #21, #22) because the linker was killed for
+running out of memory. Each failure cost a rerun before a merge. Confirm the cause from the logs, make the
 check reliable without slowing it much, and keep every test running.
 
 ## Evidence
 
-Two failed runs, both on host pi19, both linking the same binary:
+Two failed runs on host pi19, both linking `dispatch`:
 
 - PR #20 at a217282, SystemsLab experiment
   `01a2398b-65a7-716f-7c19-356d83330ed5`;
@@ -44,14 +44,15 @@ MiB RSS each (207524, 210527 and 210662 4 KiB pages), three `rustc` at 160 to
 240 MiB, and `cargo` at 200 MiB. PR #20's log has the same message for the
 same output path (`anon-rss:852960kB`).
 
-Of the `rack-ci/test` runs for this repository that completed between
-2026-12-02 20:51 and 2026-12-03 02:16 UTC (`systemslab experiment list`), 13
-passed and these 2 failed. A third run failed the same way after this
-measurement started: PR #22 at 0cd324e (experiment
+Of the `rack-ci/test` runs for this repository created at or after
+2026-12-02 20:51 UTC and completed by 2026-12-03 02:16 UTC (`systemslab
+experiment list -f created-at -f completed-at`), 13 passed and these 2
+failed. Cancelled runs are excluded. A third run failed the same way after
+this measurement started: PR #22 at 0cd324e on pi11 (experiment
 `01a239da-136e-71fe-4d0d-f1908de7befe`, created 03:02), where ld was
 OOM-killed linking `autobahn-client`'s `supervisor` test binary.
 
-The pi target is not the bare Pi the rack-ci onboarding notes describe. The
+The pi target runs the check in a guest, not on the Pi host. The
 experiment spec (artifact `experiment.json`) runs the check in an `anvil-vm`
 guest: shape `a72.c`, image `debian-13-6.12`, `memory_gib = 4`. A probe in
 the same guest (experiment `01a239b1-1de8-71b9-4a55-33d7c8ddc846`) showed
@@ -68,7 +69,9 @@ guest with `rm -rf target` between iterations. A sampler read
 `MemTotal - MemAvailable` and the summed RSS of `ld*` processes every 0.25 s.
 Iteration 1 of a changed-flags arm starts with sccache cold for those flags;
 the baseline's flags were already cached by earlier rack-ci runs. The spec
-generator was a scratch script and is not in the tree.
+generator was a scratch script and is not in the tree. Every arm measured
+40a366e, before PR #21's autobahn-client additions; the PR head's own
+rack-ci run is the first on the current tree.
 
 | arm | env | iter | wall s | peak used MiB | peak ld RSS sum MiB | max concurrent ld |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -90,7 +93,7 @@ Experiments: baseline `01a239b2-800a-71a3-f963-62c02fdb3b2e`, line tables
 `01a239b2-80ec-7169-fd32-143ccf02edf9`, no debug
 `01a239c2-4b36-71d4-194a-263073a694a8`.
 
-Every iteration of every arm ran 20 test binaries with 382 passed, 0 failed
+Every iteration of every arm ran 20 test targets with 382 passed, 0 failed
 and 2 ignored. The 2 ignored tests are the two marked `#[ignore]` in the
 tree (`crates/autobahn-server/tests/sim/main.rs:90`,
 `crates/autobahn-client/tests/supervisor.rs:188`), ignored in every arm.
@@ -105,7 +108,7 @@ all three passed with no OOM.
 | `01a239db-867a-713c-cd0c-a475520990a6` | pi13 | 591 | 2620 | 1256 |
 
 The baseline did not OOM in these three iterations. Its peak left 177 MiB
-free, and the two failures show that a slightly worse overlap of three links
+free, and the failures show that a slightly worse overlap of three links
 crosses the limit. These numbers rest on one guest per arm; the 0.25 s
 sampler can miss a peak shorter than that.
 
@@ -123,22 +126,30 @@ sampler can miss a peak shorter than that.
   warm runs took 772-813 s, about 190 s slower than line tables, because it
   also limits rustc. Reopen if line tables stops being enough; the two can
   be combined.
-- `debug = false`: about 300 MiB lower than line tables and 40 s faster,
+- `debug = false`: about 240 MiB lower than line tables (161-361 MiB per
+  iteration) and about 50 s faster warm,
   but panics in CI lose line numbers in backtraces. Reopen if the line-tables
   peak grows past about 3500 MiB.
 - A lighter linker (lld, mold): neither is installed in the guest image.
   Reopen if host-setup's `guest-images/rust.sh` adds one.
 - Moving the check to `x86`: not tried. It would also change the
-  architecture CI tests on; the smaller change was enough.
+  architecture CI tests on; the smaller change was enough. Reopen if the pi
+  guest cannot fit the check with both line tables and `CARGO_BUILD_JOBS=2`.
 - Splitting `autobahn-client`'s test binaries: the OOM is three large
   binaries linking at once, not one outsized binary, and every binary links
-  the same dependency set, so splitting adds links.
+  the same dependency set, so splitting adds links. Merging the client's
+  integration tests into fewer binaries would cut the number of links but is
+  a test-layout change; not tried. Reopen if line tables stops being enough.
 
 ## Acceptance
 
 AB-94's acceptance asks for three consecutive green `rack-ci/test` runs of
 the same head. Rerunning a rack-ci commit status is the rack owner's step
-(`rack-ci build` on delta), so the review accepted the three fresh-guest
+(`rack-ci build` on delta), so the AB-94 attempt review in autobahn accepted the three fresh-guest
 SystemsLab runs above in their place: they use rack-ci's guest spec (shape
 `a72.c`, `memory_gib = 4`, `debian-13-6.12`) and the check's command with
 the new variable. The PR's own `rack-ci/test` run is the fourth.
+
+## Left to do
+
+- None.

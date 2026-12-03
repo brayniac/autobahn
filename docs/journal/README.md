@@ -85,7 +85,7 @@ Newest first. Entries dated 2026-11-30 are retrospective, reconstructed on
 
 | Opened | Effort | Status | Result |
 | --- | --- | --- | --- |
-| 2026-12-02 | [rack-ci test check: ld OOM-killed linking the dispatch test](2026-12-02-ci-link-oom.md) | shipped | Test check builds with line-tables-only debug info; pi guest peak 3741 to at most 3104 of 3918 MiB, warm wall time ~870 s to ~585 s |
+| 2026-12-02 | [rack-ci test check: ld OOM-killed linking autobahn-client test binaries](2026-12-02-ci-link-oom.md) | shipped | Test check builds with line-tables-only debug info; pi guest peak 3741 to at most 3104 of 3918 MiB, warm wall time ~870 s to ~580 s |
 | 2026-12-02 | [Inkling 2 Mini against Qwen3.8-27B q8_0 for pi-local](2026-12-02-inkling-vs-qwen-pi-local.md) | shipped | Recommends switching pi-local to Inkling UD-Q4_K_XL, pending the owner: about 3x the decode rate, 3 of 5 replays accepted and 2 unsupported claims for each model |
 | 2026-12-02 | [Review-panel experiment: planted defects](2026-12-02-review-panel-experiment.md) | no-go | Panel caught 8.33 of 40 against 25.00 for Opus alone; bars a and c fail. Disputes over unconfirmed findings drop member catches; $206.21 spent |
 | 2026-12-02 | [pickup starts the task branch; checkpoint checks the lease first](2026-12-02-pickup-task-branch.md) | shipped | `pickup` with no handoff commit puts the tree on `task/<ref>`; `checkpoint` refuses before committing without the lease; Codex needs no `--add-dir` or network |
