@@ -123,8 +123,9 @@ file had one copy of each.
   server no `CODEX_*` variable (probe above). Reopen if a Codex version adds
   one.
 - Filling `model` from `x-codex-turn-metadata.model`: the model passed
-  `gpt-6` and `gpt-6.2` in different runs, while AB-71's probe run
-  captured `gpt-6.1-sol` in the metadata (the metadata of those runs was
+  `gpt-6` and `gpt-6.2` in different runs, while the metadata AB-71
+  captured has `gpt-6.1-sol` (the `codex_meta` fixture in
+  `crates/autobahn-client/tests/handoff.rs`; the metadata of those runs was
   not captured), so the argument is unreliable here too, but AB-71 asked
   only for the session id. Filed as its own task (AB-93). Later: AB-93
   made the metadata's model win over the `model` argument (see

@@ -331,8 +331,9 @@ guessed. The model's shell has the value as `CODEX_THREAD_ID`; on 0.173.0 a
 stdio MCP server's environment has no `CODEX_*` variable.
 
 Codex also sends its model with every MCP tool call, in the same metadata
-(`_meta["x-codex-turn-metadata"].model`; AB-71's probe captured
-`gpt-6.1-sol` from codex-cli 0.173.0). In the tested runs the model passed
+(`_meta["x-codex-turn-metadata"].model`; codex-cli 0.173.0 sent
+`gpt-6.1-sol` in the capture kept as the `codex_meta` fixture in
+crates/autobahn-client/tests/handoff.rs). In the tested runs the model passed
 an id it guessed (`gpt-6`, `gpt-6.2`).
 `autobahn-client` records the metadata's model as the handoff's and the
 claim's model, in place of any `model` argument; the argument is used only
