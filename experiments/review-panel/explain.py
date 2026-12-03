@@ -75,6 +75,7 @@ def main():
     misses = collections.Counter()
     reasons = collections.Counter()
     stances_c = collections.Counter()
+    disputes = collections.Counter()
     miss_rows, opus_rows = [], []
     bad_paths, diff_mismatch, jobs = [], [], 0
     for batch in args.batches:
@@ -145,8 +146,23 @@ def main():
                         misses[k] += 1
                         if r1a or r1b or ha or hb:
                             conf_hit = bool(hits(res["confirmed"], planted))
-                            if not agreed and conf_hit:
-                                why = "disputed; planted finding confirmed, dispute from other findings"
+                            # Does any dispute reason name a finding that
+                            # overlaps the planted range?
+                            at_planted = False
+                            for part in (res.get("reason") or "").split("; "):
+                                tok = part.split(" ")[0]
+                                if ":" in tok:
+                                    m_, fid = tok.split(":", 1)
+                                    pool = (a if m_ == "a" else b)["findings"] + \
+                                        ((xra if m_ == "a" else xrb) or {}).get("new_findings", [])
+                                    f = next((x for x in pool if x["id"] == fid), None)
+                                    at_planted |= bool(f and panel.overlaps(f, planted))
+                            if not agreed and conf_hit and not at_planted:
+                                why = ("disputed; a finding on the planted defect confirmed, "
+                                       "disputed only over findings outside the planted range")
+                            elif not agreed and conf_hit:
+                                why = ("disputed; a finding on the planted defect confirmed, "
+                                       "also disputed over the other member's finding at the planted range")
                             elif not agreed:
                                 why = "disputed; planted finding not confirmed"
                             elif ha and hb:
@@ -178,7 +194,7 @@ def main():
                                     else:
                                         kinds.add(part.split(":")[0] if ":" not in part.split(" ")[0] else part.split(" ", 1)[1])
                                 for k in kinds:
-                                    reasons["    dispute includes: " + k] += 1
+                                    disputes[k] += 1
                             miss_rows.append(dict(unit, r1a=r1a, r1b=r1b, fa=ha, fb=hb,
                                                   status=res["status"],
                                                   reason=res.get("reason"),
@@ -200,6 +216,9 @@ def main():
         print(f"  {k}: {v}")
     print("\nWhy the panel dropped a member's catch:")
     for k, v in reasons.most_common():
+        print(f"  {k}: {v}")
+    print("\nReasons in those disputed change-runs (a change-run can have several):")
+    for k, v in disputes.most_common():
         print(f"  {k}: {v}")
     print("\nOther member's stance on each unconfirmed blocking finding in those disputes:")
     for k, v in stances_c.most_common():

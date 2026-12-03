@@ -34,9 +34,10 @@ once the server runs 0.1.8 or later.
 
 - 79 accepted attempts with a review. 66 are eligible originals, one per task:
   the newest accepted attempt whose stored diff applies at its base commit
-  with `git apply --recount`. Dropped: 10 with no diff, one whose diff holds
-  binary golden files, one whose stored diff is truncated at 2 MB, one
-  duplicate task.
+  with `git apply --recount`. Dropped: 8 with no diff (one of them an older
+  attempt on a task whose newer accepted attempt is eligible), 3 whose
+  repository is not recorded, one whose diff holds binary golden files, one
+  whose stored diff is truncated at 2 MB.
 - Real-defect sources: 43 rejected attempts on 22 tasks that also have an
   eligible accepted attempt, with 308 findings in their newest reviews (not
   all are code defects that can be re-inserted).
@@ -144,6 +145,17 @@ record those hashes in each result and treat a mismatch as not done.
 - One real copy was dropped: its planted range was 262 lines, too wide for
   the overlap test to mean the reviewer found the defect.
 
+## Ruled out
+
+- Requiring a repository-root `path:line` in the exchange prompt, after batch
+  1 showed 34 of 77 `agree` stances failing the evidence test (see "Batch 1 as
+  first run"). Not applied because it changes the measured prompt
+  mid-experiment; the checker was changed instead (Decisions). Reopen in a new
+  run, as a new prompt version pre-registered before the first batch.
+- Diffing each change from the accepted attempt's own base. It hid re-inserted
+  defects in the base of fix-up attempts (Decisions). Reopen if the fix-up
+  delta, not the whole change, is what a reviewer should judge.
+
 ## Batch 1 as first run (old diffs, kept for reference)
 
 These figures are from batch 1 as first run, before the diff-base fix (see
@@ -197,10 +209,9 @@ Problems found:
   instead of a `path:line` from the repository root. Under the doc's rule
   those agreements confirm nothing. This is why the panel catches less than
   either single reviewer here. Example: in `w-ab2` run 2 both reviewers
-  found the planted defect, but the panel was disputed. A possible fix,
-  before batch 2, is to require repository-root `path:line` in the exchange
-  prompt (a new prompt version). It is not applied, because it changes the
-  measured prompt mid-experiment.
+  found the planted defect, but the panel was disputed. Requiring a
+  repository-root `path:line` in the exchange prompt was considered and ruled
+  out (see "Ruled out").
 - Evidence checker changed after batch 1 (tech lead's decision, 2026-12-02).
   The exchange prompt is unchanged, so every batch measures one prompt.
   `panel.cites_evidence` now accepts a cited path that resolves to exactly one
@@ -208,8 +219,9 @@ Problems found:
   matches one file (`panel.resolve_path`). A suffix that matches two or more
   files, or one that matches none, still fails, and the line must exist in the
   file. `test_panel.py` covers the root path, a unique suffix, an ambiguous
-  suffix and a missing file. `mutate_resolver.py` applies five mutations to
-  the resolver and the tests failed under every one. `score.py
+  suffix and a missing file. `mutate_resolver.py` applied five mutations to
+  the resolver and the tests failed under every one (it now applies 12,
+  including mutations of the planted-defect check). `score.py
   --evidence-rule root` reproduces the check batch 1 ran with. Batch 1 under
   both checkers:
 
@@ -296,13 +308,19 @@ Of 120 planted change-runs the panel caught 25. Of its 95 misses:
 - 40: no member's round 1 or final findings overlapped the planted range.
 - 55: a member's round 1 review caught it (54 still held it after the
   exchange), and the panel result dropped it.
-  - 34: disputed, although the planted finding itself was confirmed. The
-    dispute came from other findings in the same review.
+  - 34: disputed, although one member's finding on the planted defect was
+    confirmed. 21 of these were disputed only over findings outside the
+    planted range. 13 were also disputed over the other member's finding at
+    the planted range, which was not confirmed (for example `w-ab2` run 2:
+    Sonnet's finding (`mcp.rs` 195-204) was confirmed by Opus's `agree`
+    stance; Opus's finding on the same defect (195-203) was not, because
+    Sonnet's `agree` stance on it cited no `path:line`).
   - 12: disputed, and the planted finding was not confirmed.
   - 5: agreed, but only one member flagged it and the other did not confirm it.
   - 4: agreed, both members flagged it, but the ranges differ (for example
-    344-351 and 344-350) so there is no exact-range match, and no stance
-    confirmed it.
+    344-351 and 344-350) so there is no exact-range match. In that example
+    both findings were minor, so the change-run agreed after round 1 and no
+    exchange ran.
 
 The 46 disputes include: a blocking defect finding not confirmed (21), a split
 severity (20), a blocking claim finding not confirmed (12), two rejects with
