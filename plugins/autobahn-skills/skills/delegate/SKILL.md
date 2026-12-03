@@ -85,8 +85,8 @@ supply.
    or lost its supervisor leaves the task in the state it was dispatched
    from if that was `review` or `blocked`, otherwise in `ready`, with a
    handoff that says what happened. A job that never started its worker
-   (a failed start, or a cancel or signal while queued) also gives back
-   `backlog`. Read the task's state with `get_task` and its handoffs with
+   (a failed start, or a cancel or signal while queued) returns the task to
+   the state it was dispatched from, `backlog` included. Read the task's state with `get_task` and its handoffs with
    `list_handoffs` rather than assuming them: a job that lost its lease
    (the server's sweeper moved the task) may have written no release at
    all (`docs/design.md`, "Job supervisors"). A handoff written after a

@@ -2663,6 +2663,7 @@ async fn after_worker(sup: &mut Sup, sig: &Signals, lr: LoopResult, prep: &Prepa
                 s.job.exit_code = lr.exit_code;
                 s.push_check = check.as_ref().map(|(c, _)| c.as_str().to_string());
             })?;
+            sup.exit_point("after_finish_error");
             // A release that got no response for its whole budget was never
             // applied (a release is sent again only when its request did not
             // leave this machine), so the worker's handoff is kept for the
@@ -3122,18 +3123,19 @@ async fn recover_main(layout: Layout, id: String, payload: Payload) -> Result<()
                 match check {
                     LeaseCheck::Pass => {
                         let h = recovery_handoff(&sup, &from, &written, false).await;
+                        let to = lost_state(&st.prior_state);
                         match t
                             .call::<Value>(
                                 "release_task",
-                                json!({ "task": st.job.task, "state": lost_state(&st.prior_state), "handoff": h }),
+                                json!({ "task": st.job.task, "state": to, "handoff": h }),
                             )
                             .await
                         {
                             Ok(_) => {
                                 sup.save(|s| s.released = true)?;
-                                what.push(
-                                    "recovery released the task into ready with a handoff".into(),
-                                );
+                                what.push(format!(
+                                    "recovery released the task into {to} with a handoff"
+                                ));
                             }
                             Err(e) => what.push(format!("recovery's release failed: {e:#}")),
                         }

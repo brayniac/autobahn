@@ -1817,8 +1817,9 @@ and orders its writes so that a recovery can tell what is done:
    `released = true`, and step 3 ends there. The phase stays `finishing`.
 
    If `finish` failed, make the fallback release (`dispatch.rs:888-912`)
-   into the state the job was dispatched from (the rule above). Its handoff body ends with the worker's handoff text, or else
-   the tail of `worker.log`, through `handoff_body` as today
+   into the state the job was dispatched from (the release rule, subsection
+   2). Its handoff body ends with the worker's handoff text, or else the
+   tail of `worker.log`, through `handoff_body` as today
    (`dispatch.rs:895-901`).
    - Push made: the handoff has `code` set to the pushed `CodeRef`, and
      says that the worker's output was pushed to
@@ -1941,9 +1942,13 @@ to `review`, `blocked` to `blocked`, anything else to `ready`. This covers a
 failed, timed-out or canceled worker, `finish`'s release and the fallback
 release after a push or release error, the signal stop path, recovery, and
 the server's lease sweeper. `supervisor.rs` computes it in `lost_state`.
-A job that succeeded releases to `review`. A job whose worker never
-started (a failed dispatch or start, a cancel or signal while queued or
-starting) releases into `prior_state` as it was, `backlog` included. The
+A job whose `finish` succeeded releases to `review`. The fallback after a
+refused release or a push error uses `lost_state` even for a worker that
+succeeded. A job whose worker never started (a failed dispatch or start, a
+cancel or signal while queued or starting) releases through `release_state`,
+which returns the task to `prior_state`, `backlog` included, and maps any
+state other than backlog, ready, review or blocked (for example
+`in_progress`) to `ready`. The
 handoff or `note` of each release records what happened.
 
 Liveness is the `flock` on `supervisor.lock`, not the pid. A reader tries

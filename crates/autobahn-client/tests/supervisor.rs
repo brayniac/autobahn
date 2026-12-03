@@ -1810,6 +1810,105 @@ async fn a_fallback_release_with_no_response_is_retried() {
     assert_eq!(state(&s, &job.id)["released"], true);
 }
 
+/// Move WEB-1 to `state` before a job is dispatched from it.
+async fn put_task_in(s: &Setup, state: TaskState) {
+    s.svc
+        .update_task(
+            &s.admin,
+            "WEB-1",
+            autobahn_server::service::TaskPatch {
+                state: Some(state),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+}
+
+/// A gated worker that writes its handoff and then exits 3.
+fn failing_gated(s: &Setup) -> WorkerConfig {
+    worker(&script(
+        s,
+        "gated-fail.sh",
+        &format!("{}\nexit 3", gated_script()),
+    ))
+}
+
+/// AB-85: the fallback release after a push error releases a failed job
+/// into the state it was dispatched from.
+#[tokio::test]
+async fn the_fallback_release_after_a_push_error_uses_the_dispatched_from_state() {
+    let s = setup().await;
+    put_task_in(&s, TaskState::Review).await;
+    let w = worker(&script(&s, "bad.sh", "echo boom\nexit 3"));
+    let mut b = D::new(w);
+    b.hooks.push_error_after_push = true;
+    let d = b.build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    wait_done(&d, &job.id, 60).await;
+    let t = task(&s, "WEB-1").await;
+    assert_eq!(t["task"]["state"], "review");
+    assert_eq!(state(&s, &job.id)["released"], true);
+}
+
+/// AB-85: the kept fallback release (no response) keeps the same state.
+#[tokio::test]
+async fn the_retried_fallback_release_uses_the_dispatched_from_state() {
+    let s = setup().await;
+    put_task_in(&s, TaskState::Review).await;
+    let w = worker(&script(&s, "bad.sh", "echo boom\nexit 3"));
+    let mut b = D::new(w);
+    b.hooks.push_error_after_push = true;
+    b.hooks.fallback_release_no_response = true;
+    let d = b.build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    wait_done(&d, &job.id, 60).await;
+    assert_eq!(task(&s, "WEB-1").await["task"]["state"], "review");
+    assert_eq!(state(&s, &job.id)["released"], true);
+}
+
+/// AB-85: a failed job whose release is kept for an unreachable server
+/// records the state it was dispatched from.
+#[tokio::test]
+async fn a_kept_release_of_a_failed_job_records_the_dispatched_from_state() {
+    let mut s = setup().await;
+    let proxy = behind_proxy(&mut s).await;
+    put_task_in(&s, TaskState::Review).await;
+    let id = job_with_a_kept_release_by(&s, &proxy, failing_gated(&s)).await;
+    let pending: Value =
+        serde_json::from_slice(&std::fs::read(ctl(&s, &id).join("release.pending.json")).unwrap())
+            .unwrap();
+    assert_eq!(pending["state"], "review", "{pending}");
+}
+
+/// AB-85: the `Finishing` recovery release of a failed job goes into the
+/// state it was dispatched from.
+#[tokio::test]
+async fn recovery_after_a_finish_error_releases_a_failed_job_into_the_dispatched_from_state() {
+    let s = setup().await;
+    put_task_in(&s, TaskState::Review).await;
+    let w = worker(&script(&s, "bad.sh", "echo boom\nexit 3"));
+    let mut b = D::new(w);
+    b.hooks.push_error_after_push = true;
+    b.hooks.exit_after = Some("after_finish_error".into());
+    let d = b.build(&s);
+    let id = match d.dispatch("WEB-1", "pi-local", &s.repo).await {
+        Ok(j) => j.id,
+        Err(_) => only_job(&s),
+    };
+    let j = wait_done(&d, &id, 60).await;
+    assert_eq!(j.end.as_deref(), Some("failed"), "{j:?}");
+    assert!(
+        j.warnings
+            .iter()
+            .any(|w| w.contains("recovery released the task into review")),
+        "{:?}",
+        j.warnings
+    );
+    assert!(ctl(&s, &id).join("hook-exited-after_finish_error").exists());
+    assert_eq!(task(&s, "WEB-1").await["task"]["state"], "review");
+}
+
 /// Row 61: recovery finds a push the dead supervisor made.
 #[tokio::test]
 async fn recovery_finds_a_push_the_dead_supervisor_made() {
@@ -2633,7 +2732,11 @@ where
 /// Dispatch a gated job, stop the server, let the worker finish, and wait
 /// for the job to end with its release kept. Returns the job id.
 async fn job_with_a_kept_release(s: &Setup, proxy: &proxy::Proxy) -> String {
-    let mut d = D::new(gated(s));
+    job_with_a_kept_release_by(s, proxy, gated(s)).await
+}
+
+async fn job_with_a_kept_release_by(s: &Setup, proxy: &proxy::Proxy, w: WorkerConfig) -> String {
+    let mut d = D::new(w);
     d.hooks.retry_first_delay_ms = Some(50);
     d.hooks.retry_budget_ms = Some(500);
     let d = d.build(s);
