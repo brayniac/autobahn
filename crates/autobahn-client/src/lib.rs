@@ -20,6 +20,7 @@ pub mod jobfiles;
 pub mod mcp;
 pub mod notices;
 pub mod procs;
+pub mod progress;
 pub mod shared_state;
 pub mod supervisor;
 pub mod tracker;

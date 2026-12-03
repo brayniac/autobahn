@@ -23,6 +23,7 @@ follow the instructions in your prompt.
 | `wait_job` | autobahn-client | wait for a dispatched job, up to 10 minutes per call |
 | `job_status` | autobahn-client | a job's state without waiting |
 | `cancel_job` | autobahn-client | stop a job |
+| `extend_job` | autobahn-client | keep a running job's worker from being stopped for some more minutes, up to its cap |
 | `pickup` | autobahn-client | claim a task and check out its latest handoff's commit |
 | `checkpoint` | autobahn-client | commit, push and record a handoff; with `release`, stop working on the task |
 | `update_task` | autobahn | edit a task's body or acceptance criteria |
@@ -63,7 +64,12 @@ supply.
    running when this client exits; after a restart, `job_status` lists it
    and `wait_job` waits on it. If its supervisor died, a recovery process
    kills what is left of it and may release the task (`docs/design.md`,
-   "Job supervisors", subsection 2).
+   "Job supervisors", subsection 2). The supervisor stops a worker that
+   shows no progress (output, a commit, a handoff change or a running tool
+   call) for the worker's `idle_timeout_minutes`, and any worker at its
+   `max_minutes`. `job_status` shows `deadline_ms` and
+   `last_progress_ms`; if a worker is waiting on something that prints
+   nothing, `extend_job` moves its deadline out, up to the cap.
 5. Keep every dispatched job watched until it ends: a `wait_job` call in
    the foreground, or a background agent or task that waits on it and
    reports back. Do not end a turn with a dispatched job that nothing is

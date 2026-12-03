@@ -77,6 +77,16 @@ pub struct JobStatusParams {
 }
 
 #[derive(Deserialize, JsonSchema)]
+pub struct ExtendParams {
+    /// A job id. A dispatched worker may omit it, or pass its own job's id;
+    /// it may not extend another job.
+    pub job: Option<String>,
+    /// Keep the worker running for at least this many more minutes, 1-1440.
+    /// The job's max_minutes cap still applies.
+    pub minutes: u64,
+}
+
+#[derive(Deserialize, JsonSchema)]
 pub struct WaitParams {
     pub job: String,
     /// Seconds to wait, 1-600. Default 300.
@@ -302,6 +312,17 @@ impl Mcp {
     }
 
     #[tool(
+        description = "Keep a running job's worker from being stopped for at least `minutes` more (1-1440), within its max_minutes cap. The supervisor stops a worker that shows no progress (output, a commit, a change to its handoff file, or a running tool call) for its idle_timeout_minutes, and any worker at its max_minutes. Use it before a step that will print nothing for longer than the idle timeout, such as waiting on a long remote test run. A dispatched worker may call it for its own job and omit job. Returns the job with its new deadline_ms; a warning says when the cap cut the extension or the supervisor did not apply it."
+    )]
+    async fn extend_job(
+        &self,
+        Parameters(p): Parameters<ExtendParams>,
+    ) -> Result<Json<Job>, String> {
+        let id = extend_target(self.worker_job.as_deref(), p.job)?;
+        out(self.dispatcher.extend(&id, p.minutes).await)
+    }
+
+    #[tool(
         description = "Claim a task and check out the commit its latest handoff points at; with no handoff commit, put the repository on the task branch task/<ref in lowercase>. Returns the handoff; read it first."
     )]
     async fn pickup(
@@ -382,6 +403,24 @@ fn build_instructions(dispatcher: &Dispatcher, is_worker: bool) -> String {
     out
 }
 
+/// The job `extend_job` acts on. A process started by dispatch
+/// (`worker_job` set) may extend only its own job, and may omit the id; any
+/// other caller must name one. A check on this process only, as in
+/// `refuse_in_worker`: a worker running as the same user can still write a
+/// request file into a control directory itself.
+fn extend_target(worker_job: Option<&str>, job: Option<String>) -> Result<String, String> {
+    match (worker_job, job) {
+        (Some(own), None) => Ok(own.to_string()),
+        (Some(own), Some(j)) if own == j => Ok(j),
+        (Some(own), Some(j)) => Err(format!(
+            "extend_job is refused: this process was started by dispatch for job {own} and may \
+             extend only that job, not {j}"
+        )),
+        (None, Some(j)) => Ok(j),
+        (None, None) => Err("extend_job needs a job id".to_string()),
+    }
+}
+
 /// `s` with every run of whitespace, newlines included, replaced by one
 /// space, so a config value cannot add lines to the worker list.
 fn one_line(s: &str) -> String {
@@ -390,7 +429,7 @@ fn one_line(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{INSTRUCTIONS, build_instructions};
+    use super::{INSTRUCTIONS, build_instructions, extend_target};
     use crate::config::{Billing, Config, WorkerConfig};
     use crate::dispatch::Dispatcher;
 
@@ -408,7 +447,8 @@ mod tests {
             token: Some("SECRETTOKEN".into()),
             token_env: None,
             env: vec!["SECRETENV".into()],
-            timeout_minutes: None,
+            max_minutes: None,
+            idle_timeout_minutes: None,
             max_jobs: None,
             notes: notes.map(String::from),
             trajectory_format: None,
@@ -428,6 +468,16 @@ mod tests {
         refused.headless = false;
         cfg.workers.insert("interactive".into(), refused);
         Dispatcher::new(cfg, "http://x".into(), "/tmp/x".into(), vec![], None)
+    }
+
+    #[test]
+    fn a_worker_may_extend_only_its_own_job() {
+        assert_eq!(extend_target(Some("j1"), None).unwrap(), "j1");
+        assert_eq!(extend_target(Some("j1"), Some("j1".into())).unwrap(), "j1");
+        let e = extend_target(Some("j1"), Some("j2".into())).unwrap_err();
+        assert!(e.contains("only that job"), "{e}");
+        assert_eq!(extend_target(None, Some("j2".into())).unwrap(), "j2");
+        assert!(extend_target(None, None).is_err());
     }
 
     #[test]

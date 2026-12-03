@@ -199,6 +199,95 @@ pub fn group_members(pgid: i32) -> io::Result<Vec<i32>> {
     }
 }
 
+/// Every process this user can read, as (pid, parent pid, process group).
+fn all_processes() -> io::Result<Vec<(i32, i32, i32)>> {
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: a null buffer asks for the number of pids.
+        let n = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // Room for processes started between the two calls.
+        let mut buf: Vec<libc::pid_t> = vec![0; n as usize + 256];
+        // SAFETY: the buffer is `len * size_of::<pid_t>()` bytes long.
+        let n = unsafe {
+            libc::proc_listallpids(
+                buf.as_mut_ptr().cast(),
+                (buf.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int,
+            )
+        };
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        buf.truncate((n as usize).min(buf.len()));
+        let mut out = Vec::with_capacity(buf.len());
+        for pid in buf.into_iter().filter(|p| *p > 0) {
+            // SAFETY: as in `bsd_info`.
+            let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+            let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+            let got = unsafe {
+                libc::proc_pidinfo(
+                    pid,
+                    libc::PROC_PIDTBSDINFO,
+                    0,
+                    (&mut info as *mut libc::proc_bsdinfo).cast(),
+                    size,
+                )
+            };
+            if got == size && info.pbi_status != libc::SZOMB {
+                out.push((pid, info.pbi_ppid as i32, info.pbi_pgid as i32));
+            }
+        }
+        Ok(out)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut out = Vec::new();
+        for e in std::fs::read_dir("/proc")?.flatten() {
+            let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<i32>().ok()) else {
+                continue;
+            };
+            // Field N is at index N - 3: state 3, ppid 4, pgrp 5.
+            if let ProcRead::Found(f) = stat_fields(pid)
+                && f.first().map(String::as_str) != Some("Z")
+                && let (Some(ppid), Some(pgrp)) = (
+                    f.get(1).and_then(|v| v.parse::<i32>().ok()),
+                    f.get(2).and_then(|v| v.parse::<i32>().ok()),
+                )
+            {
+                out.push((pid, ppid, pgrp));
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Whether process group `pgid` has a member that is not a zombie. An
+/// exited member its parent has not reaped is not counted: on Linux the
+/// test binary is a child subreaper that leaves them unreaped.
+pub fn group_has_live_member(pgid: i32) -> io::Result<bool> {
+    Ok(all_processes()?.iter().any(|(_, _, g)| *g == pgid))
+}
+
+/// Whether a member of process group `pgid` has a live child in another
+/// process group. Claude Code runs each Bash tool call in a process group
+/// of its own, while its MCP servers stay in its group, so for a Claude
+/// Code worker this is "a tool call is running" (docs/design.md, "Worker
+/// deadlines"). A process that left the group and was reparented to init
+/// (a daemon that forked twice) does not count.
+pub fn child_outside_group(pgid: i32) -> io::Result<bool> {
+    let all = all_processes()?;
+    let members: std::collections::HashSet<i32> = all
+        .iter()
+        .filter(|(_, _, g)| *g == pgid)
+        .map(|(p, _, _)| *p)
+        .collect();
+    Ok(all
+        .iter()
+        .any(|(_, ppid, g)| *g != pgid && members.contains(ppid)))
+}
+
 /// The environment a process started with, as whole `NAME=value` entries.
 pub fn environment(pid: i32) -> ProcRead<Vec<Vec<u8>>> {
     #[cfg(target_os = "macos")]
