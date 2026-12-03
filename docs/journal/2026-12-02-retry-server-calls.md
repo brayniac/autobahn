@@ -4,7 +4,7 @@ opened: 2026-12-02
 updated: 2026-12-03
 task: AB-91
 branch: task/ab-91
-prs: []
+prs: [26]
 ---
 # autobahn-client retries server calls across a server restart
 
