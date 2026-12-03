@@ -242,11 +242,17 @@ impl ResultEvent {
 }
 
 /// Watches a Claude Code stream-json file for the worker's final `result`
-/// event (docs/design.md, "Worker deadlines"). A result is final while
+/// event (docs/design.md, "The final result"). A result is final while
 /// nothing but more results and `command_lifecycle` lines that are not
 /// `started` follow it: a `claude -p` that fires a scheduled wakeup or a
 /// task notification after its result writes a `command_lifecycle` line
 /// with `"state": "started"`, then a new turn.
+///
+/// A result written while a background task runs is never final. Claude
+/// Code writes a `system` line with `"subtype": "background_tasks_changed"`
+/// and the full list of running background tasks (`tasks`) each time the
+/// list changes, and it writes the result at the end of a turn even while
+/// that list is non-empty (tests/fixtures/claude-p-background-bash.jsonl).
 pub struct ResultWatch {
     path: PathBuf,
     offset: u64,
@@ -254,6 +260,8 @@ pub struct ResultWatch {
     /// Set while the rest of an overlong line is being skipped.
     skipping: bool,
     seen: Option<(ResultEvent, Instant)>,
+    /// Whether the last `background_tasks_changed` line listed a task.
+    background: bool,
 }
 
 /// The fields of a stream-json line the watch reads.
@@ -264,6 +272,7 @@ struct StreamLine {
     subtype: Option<String>,
     is_error: Option<bool>,
     state: Option<String>,
+    tasks: Option<serde_json::Value>,
 }
 
 impl ResultWatch {
@@ -274,6 +283,7 @@ impl ResultWatch {
             partial: Vec::new(),
             skipping: false,
             seen: None,
+            background: false,
         }
     }
 
@@ -317,6 +327,7 @@ impl ResultWatch {
             return;
         };
         match l.kind.as_deref() {
+            Some("result") if self.background => self.seen = None,
             Some("result") => {
                 let ev = ResultEvent {
                     subtype: l.subtype,
@@ -326,6 +337,16 @@ impl ResultWatch {
                 self.seen = Some((ev, at));
             }
             Some("command_lifecycle") if l.state.as_deref() != Some("started") => {}
+            Some("system") if l.subtype.as_deref() == Some("background_tasks_changed") => {
+                // Anything but an empty array counts as a running task, so
+                // a format change cannot make the rule fire.
+                self.background = !l
+                    .tasks
+                    .as_ref()
+                    .and_then(|t| t.as_array())
+                    .is_some_and(|t| t.is_empty());
+                self.seen = None;
+            }
             _ => self.seen = None,
         }
     }
@@ -343,6 +364,7 @@ impl ResultWatch {
             self.partial.clear();
             self.skipping = false;
             self.seen = None;
+            self.background = false;
         }
         if f.seek(SeekFrom::Start(self.offset)).is_err() {
             return Vec::new();
@@ -515,6 +537,64 @@ mod tests {
         }
         let (ev, _) = w.poll(t0).unwrap();
         assert!(!ev.failed());
+    }
+
+    /// A `claude -p` run (Claude Code 2.1.335) captured on 2026-12-03,
+    /// fields cut: the worker started `sleep 75 && echo done` with
+    /// `run_in_background` and ended its turn. The result came 1 s later,
+    /// with the task still listed in `background_tasks_changed`; 74 s on,
+    /// the task finished, a new turn ran and a second result followed.
+    #[test]
+    fn result_watch_on_a_captured_background_bash_task() {
+        let fixture = include_str!("../tests/fixtures/claude-p-background-bash.jsonl");
+        let lines: Vec<&str> = fixture.lines().collect();
+        assert!(lines[5].contains("background_tasks_changed") && lines[5].contains("b3qi5iirj"));
+        assert!(lines[9].contains("\"type\":\"result\""));
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("stdout.jsonl");
+        let mut w = ResultWatch::new(p.clone());
+        let t0 = Instant::now();
+        for l in &lines[..10] {
+            append(&p, &format!("{l}\n"));
+        }
+        assert!(
+            w.poll(t0).is_none(),
+            "a result while a background task runs is not final"
+        );
+        assert!(
+            w.poll(t0 + 2 * MIN).is_none(),
+            "nor later, with no new lines"
+        );
+        for l in &lines[10..] {
+            append(&p, &format!("{l}\n"));
+        }
+        let (ev, at) = w.poll(t0 + 3 * MIN).unwrap().clone();
+        assert!(!ev.failed());
+        assert_eq!(at, t0 + 3 * MIN);
+    }
+
+    #[test]
+    fn a_background_tasks_line_that_is_not_an_empty_list_holds_the_result() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("stdout.jsonl");
+        let mut w = ResultWatch::new(p.clone());
+        let t0 = Instant::now();
+        for tasks in ["", ",\"tasks\":null", ",\"tasks\":{}"] {
+            append(
+                &p,
+                &format!(
+                    "{{\"type\":\"system\",\"subtype\":\"background_tasks_changed\"{tasks}}}\n\
+                     {{\"type\":\"result\",\"subtype\":\"success\"}}\n"
+                ),
+            );
+            assert!(w.poll(t0).is_none(), "tasks {tasks:?}");
+        }
+        append(
+            &p,
+            "{\"type\":\"system\",\"subtype\":\"background_tasks_changed\",\"tasks\":[]}\n\
+             {\"type\":\"result\",\"subtype\":\"success\"}\n",
+        );
+        assert!(w.poll(t0).is_some());
     }
 
     #[test]

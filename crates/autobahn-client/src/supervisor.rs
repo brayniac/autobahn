@@ -2073,10 +2073,18 @@ async fn worker_stage(
             }
             _ = &mut result_timer, if result_at.is_some() => {
                 let now = tokio::time::Instant::now();
+                let g = result_grace.unwrap_or_default();
                 match results.as_mut().and_then(|w| w.poll(now)) {
-                    Some(seen) => {
+                    Some(seen) if seen.1 + g <= now => {
                         let seen = seen.clone();
                         break stop_after_result(sup, pgid, child, grace, seen).await;
+                    }
+                    // A newer result, read just now: it gets its own grace
+                    // period.
+                    Some((_, at)) => {
+                        let at = *at + g;
+                        result_at = Some(at);
+                        result_timer.as_mut().reset(at);
                     }
                     // The stream went on after the result: a new turn.
                     None => result_at = None,

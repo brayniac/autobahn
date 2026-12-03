@@ -2936,7 +2936,8 @@ stream (`stdout.jsonl` with `trajectory_stdout`, else `worker.log`) with
 follows it but more `result` lines, `command_lifecycle` lines whose `state`
 is not `started`, and lines that are not JSON. Any other line clears it: a
 fired wakeup writes `command_lifecycle` with `"state": "started"` and
-`"wakeup_source": "loop_wakeup"`, then a new turn. When a final result has
+`"wakeup_source": "loop_wakeup"`, then a new turn. A `result` line read
+while a background task runs is never final (below). When a final result has
 stood for `result_grace_seconds` (default 60, 1-3600, 0 turns the rule
 off), counted from the check that read it, the supervisor stops the worker
 as at a deadline: SIGTERM to the group, SIGKILL after up to 60 s
@@ -2957,14 +2958,29 @@ deadline or the cap comes first, the supervisor stops it after its result
 instead, and the job is not `timed_out`. A worker that exits on its own
 within the grace period ends by its exit status, as before.
 
-Claude Code holds back its result events while a background task (a
-background agent, a background Bash) is running: in the 06:19 trajectory
-the first turn ended while a background review agent ran, and its result
-was printed only when the session went idle, with two later ones
-(`result_index` 0-2, all at 06:19:01). A pending `ScheduleWakeup` or cron
-job does not hold them back. So a worker that waits for something with a
-wakeup alone is stopped; the worker prompt says to wait in a tool call or a
-background task. This rests on one trajectory and one reproduction.
+Background tasks. Claude Code writes a result at the end of a turn even
+while a background task runs. A capture of `claude -p` (Claude Code
+2.1.335, 2026-12-03, `crates/autobahn-client/tests/fixtures/claude-p-background-bash.jsonl`)
+started `sleep 75 && echo done` with `run_in_background` and ended its
+turn. It wrote, in order: a `system` line with `"subtype":
+"background_tasks_changed"` listing the task in `tasks`; `task_started`
+with `"is_backgrounded": true`; the result, 1 s later; nothing for 74 s;
+then `task_updated` (`"status": "completed"`), `task_notification`,
+`background_tasks_changed` with `"tasks": []`, a new turn, a second result,
+and exit. `ResultWatch` keeps the `tasks` list of the last
+`background_tasks_changed` line and treats a `result` as not final while
+that list is non-empty, or is anything but an array. Claude Code writes the
+full list each time it changes, so one line gives the current state. The
+`task_*` lines carry a single task each, and `task_started` with
+`"is_backgrounded": false` is also written for foreground Bash calls
+(37 in the 06:19 trajectory), so the watch does not count tasks
+from them. The 06:19 trajectory lists its background review agents the same
+way (`"task_type": "local_agent"`), and its list was empty from 06:15:38.
+Its three results (`result_index` 0-2) were all written at 06:19:01; it
+does not show whether Claude Code holds back a result while a background
+agent runs. A pending `ScheduleWakeup` or cron job is not a background
+task. So a worker that waits for something with a wakeup alone is stopped;
+the worker prompt says to wait in a tool call or a background task.
 
 Other formats have no such rule. pi (`pi-session-jsonl`) has no run-level
 end event; the last assistant message of a finished session has
@@ -3012,16 +3028,23 @@ shared with one keeps `timeout_minutes`. The same holds for
 outside `worker_config`; a spec without it, and a supervisor started before
 AB-110, apply no rule after the result.
 
-Test hooks: `idle_timeout_ms`, `progress_every_ms` and `term_grace_ms`
-override the idle timeout, the 10 s check and the 60 s grace, in debug
-builds only. The tests are in `tests/dispatch.rs`:
+Test hooks: `idle_timeout_ms`, `progress_every_ms`, `term_grace_ms` and
+`result_grace_ms` override the idle timeout, the 10 s check, the 60 s
+grace and `result_grace_seconds`, in debug builds only. The tests are in
+`tests/dispatch.rs`:
 `a_worker_that_keeps_printing_runs_past_its_idle_timeout`,
 `an_idle_worker_is_stopped_with_sigterm_and_its_work_committed`,
 `a_busy_worker_is_stopped_at_its_cap`,
 `extend_job_moves_the_deadline_up_to_the_cap`,
 `a_running_tool_call_keeps_a_quiet_worker_alive`,
-`cancel_during_the_sigterm_grace_takes_effect_at_once` and
-`an_agent_under_a_wrapper_that_dies_on_sigterm_gets_the_grace_period`.
+`cancel_during_the_sigterm_grace_takes_effect_at_once`,
+`an_agent_under_a_wrapper_that_dies_on_sigterm_gets_the_grace_period`,
+`a_claude_worker_alive_after_its_result_is_stopped_and_succeeds`,
+`a_result_event_with_is_error_ends_the_job_failed`,
+`a_worker_past_its_result_is_not_idle_stopped`,
+`a_new_turn_after_a_result_keeps_the_worker_running` and
+`a_worker_with_a_running_background_task_is_not_stopped_at_its_result`.
+The `ResultWatch` unit tests in `progress.rs` read the two captures.
 
 A dispatched worker's environment carries `AUTOBAHN_STATE_DIR`, the
 dispatching client's state directory, so the worker's own client finds

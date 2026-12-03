@@ -3463,3 +3463,41 @@ printf '{"type":"result","subtype":"success","is_error":false}\n'"###,
         "work"
     );
 }
+
+/// A result written while a background task runs is not final, as in a
+/// captured `claude -p` run that started a background Bash command and
+/// ended its turn (tests/fixtures/claude-p-background-bash.jsonl): the
+/// worker is left alone past the grace period, and the task's end starts
+/// a new turn that does the work and exits.
+#[tokio::test]
+async fn a_worker_with_a_running_background_task_is_not_stopped_at_its_result() {
+    let s = setup().await;
+    let w = script(
+        &s,
+        "background.sh",
+        r###"printf '{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b1","task_type":"local_bash"}]}\n'
+printf '{"type":"system","subtype":"task_started","task_id":"b1","task_type":"local_bash","is_backgrounded":true}\n'
+printf '{"type":"result","subtype":"success","is_error":false}\n'
+sleep 4
+printf '{"type":"system","subtype":"task_notification","task_id":"b1","status":"completed"}\n'
+printf '{"type":"system","subtype":"background_tasks_changed","tasks":[]}\n'
+echo work > work.txt
+printf '## Done\nwrote work.txt\n' > "$AUTOBAHN_HANDOFF_PATH"
+printf '{"type":"result","subtype":"success","is_error":false}\n'"###,
+    );
+    let d = stream_dispatcher(&s, &w, |h| {
+        h.timeout_ms = Some(30_000);
+        h.result_grace_ms = Some(1000);
+        h.term_grace_ms = Some(10_000);
+    });
+    let job = d.dispatch("WEB-1", "claude", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    assert_eq!(job.end.as_deref(), Some("succeeded"), "{:?}", job.error);
+    assert!(!job.stopped_after_result, "{:?}", job.warnings);
+    assert_eq!(job.exit_code, Some(0));
+    let commit = job.code.as_ref().expect("no pushed commit").commit.clone();
+    assert_eq!(
+        git(&s.remote, &["show", &format!("{commit}:work.txt")]),
+        "work"
+    );
+}

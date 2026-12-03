@@ -2316,8 +2316,9 @@ const TPL_TAIL: &str = "You are in a git worktree on a branch of your own. Commi
      time, such as waiting on a remote test run, call the extend_job tool of the \
      autobahn-client MCP server, if you have it, with the minutes you need. When you end \
      your turn with no tool call or background task running, you are treated as finished: \
-     a Claude Code worker is stopped shortly after its final result even if it scheduled a \
-     wakeup, so wait for something in a tool call or a background task, not a wakeup.\n\n\
+     a Claude Code worker is stopped shortly after a result written while no background \
+     task (a background shell command or agent) runs, even if it scheduled a wakeup. To \
+     wait for something, run it in a tool call or as a background task, not a wakeup.\n\n\
      You are a headless worker started by autobahn-client's dispatch. The process that \
      started you holds this task's lease and records your handoff when you exit. Do not \
      call claim_task, write_handoff, release_task, complete_task, pickup, checkpoint or \
@@ -2543,7 +2544,7 @@ mod tests {
     fn template_version_is_pinned() {
         assert_eq!(
             prompt_template_version(),
-            "8bc344ae5f577b9717ff8ee0aace3c00f7d32535812462f9b4854634f367fbfc"
+            "34afd343983a098016d77c6e7ecc41075fa0818c42dbb88a10161d426a172ab6"
         );
     }
 

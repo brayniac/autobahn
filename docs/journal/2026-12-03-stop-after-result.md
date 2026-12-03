@@ -49,17 +49,32 @@ reproduction `claude` had not closed its MCP servers while it waited, and it
 exited within 1 s of its last result once the wakeup had run. Reopen if a
 worker with no wakeup or cron job pending outlives its last result.
 
-Inferred from the IX-7 trajectory alone: Claude Code holds back result
-events while a background task runs. The first turn ended (line 1047)
-while the background review agent was running, and its result was written
-only at 14:19:01 with the others. A pending wakeup does not hold them back.
+Corrected (round 2): round 1 inferred from the IX-7 trajectory alone that
+Claude Code holds back result events while a background task runs. A
+capture refutes this for background Bash. Claude Code 2.1.335 under
+`claude -p --output-format stream-json`, 2026-12-03, started `sleep 75 &&
+echo done` with `run_in_background` and ended its turn. It wrote
+`system/background_tasks_changed` with the task in `tasks`, `task_started`
+(`is_backgrounded: true`), and its `result` 1 s later, while the task ran.
+Nothing followed for 74 s, then `task_updated` (`status: completed`),
+`task_notification`, `background_tasks_changed` with `tasks: []`, a new turn,
+a second result, and exit. With a 60 s grace period the round-1 rule would
+have sent SIGTERM while the task ran. The capture, cut, is
+`crates/autobahn-client/tests/fixtures/claude-p-background-bash.jsonl`.
+IX-7 does not settle the case of a background agent: its
+`background_tasks_changed` list was empty from 14:15:38Z (line 1134), and
+results 0-2 were written together at 14:19:01Z. Lines 1048-1050 suggest a
+turn ended while the agent ran with no result written, but assistant lines
+carry no timestamp or stop reason there, so this is not established.
 
 ## What landed
 
 - `ResultWatch` in `crates/autobahn-client/src/progress.rs` reads what was
   appended to the stream at each progress check. A `result` line is final
   until a line other than `result`, a non-`started` `command_lifecycle`, or
-  non-JSON follows it.
+  non-JSON follows it. It keeps the `tasks` list of the last
+  `background_tasks_changed` line, and a `result` read while that list is
+  non-empty (or not an array) is not final (round 2).
 - `worker_stage` in `supervisor.rs`: for a `claude-stream-json` worker, once
   a final result has stood for `result_grace_seconds`, `stop_after_result`
   runs `term_then_kill` (AB-65's SIGTERM, then SIGKILL after 60 s). The end
@@ -69,7 +84,7 @@ only at 14:19:01 with the others. A pending wakeup does not hold them back.
   stands, the same path runs, so the job is not `timed_out`.
 - Worker key `result_grace_seconds` (default 60, 1-3600, 0 off), carried
   in `spec.json` as `result_grace_ms` and never in `worker_config`, so a
-  0.1.9 client can read the spec. Test override `Hooks::result_grace_ms`.
+  0.1.9 or 0.1.10 client can read the spec. Test override `Hooks::result_grace_ms`.
 - The worker prompt says a worker that ends its turn with no tool call or
   background task running is treated as finished, even with a wakeup
   scheduled (`prompt_template_version` re-pinned).
@@ -88,6 +103,15 @@ only at 14:19:01 with the others. A pending wakeup does not hold them back.
   read late do not shorten it.
 - A worker that exits on its own during the grace period ends by its exit
   status, as before. Only the killed process's status is replaced.
+- Background tasks are read from `background_tasks_changed`, not counted
+  from `task_started` and `task_notification`. Each `background_tasks_changed`
+  line carries the full list, so one missed or unparsed line is corrected by
+  the next. `task_started` is also written, with `is_backgrounded: false`,
+  for foreground Bash calls (37 in IX-7). Both sources agreed in the capture
+  and in IX-7. Reopen if Claude Code stops writing `background_tasks_changed`.
+- When the result timer fires and the result it reads is newer than the one
+  that set it (read at that same check), the timer is reset to that result's
+  grace period instead of stopping the worker at once (round 2).
 - The prompt sentence is in the shared template, though only Claude Code
   has wakeups: for pi, ending the turn already ends the run.
 
@@ -111,11 +135,17 @@ Tests in `crates/autobahn-client/tests/dispatch.rs`:
 - `a_worker_past_its_result_is_not_idle_stopped`: idle timeout 1 s, grace
   20 s; the job ends `succeeded`, not `timed_out`.
 - `a_new_turn_after_a_result_keeps_the_worker_running`.
+- `a_worker_with_a_running_background_task_is_not_stopped_at_its_result`:
+  the worker prints a non-empty `background_tasks_changed`, a result, then
+  sleeps 4 s (grace 1 s) before the task's end, the work and a second result;
+  the job ends `succeeded` with exit code 0 and `stopped_after_result`
+  false (round 2).
 
-Unit tests in `progress.rs` (including one on the captured fixture) and
-`config.rs`.
+Unit tests in `progress.rs` (one on each captured fixture, and one on a
+`background_tasks_changed` line whose `tasks` is missing, null or an object)
+and `config.rs`.
 
-Mutations, each run against the five result tests in `tests/dispatch.rs`:
+Round-1 mutations, each run against the four result tests in `tests/dispatch.rs`:
 the rule turned off (the first three fail; the first runs to its 30 s cap
 and ends `timed_out`); a `started` lifecycle line not clearing the result
 (only the new-turn test fails); the outcome ignoring `failed()` (only the

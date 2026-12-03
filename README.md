@@ -154,7 +154,8 @@ it prints its final `result` event. If the process has not exited
 supervisor sends its process group SIGTERM, then SIGKILL, and the job ends
 by the event: `failed` if `is_error` is true or `subtype` is not `success`,
 else `succeeded`; `stopped_after_result` is true and a warning says so.
-`claude -p` stays alive after its result while a `ScheduleWakeup` is
+A result printed while Claude Code lists a running background task (a
+background shell command or agent) does not count. `claude -p` stays alive after its result while a `ScheduleWakeup` is
 pending, so a worker that relies on a wakeup to continue is stopped. Clients
 from before this key refuse a client.toml that has it.
 
