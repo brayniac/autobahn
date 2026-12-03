@@ -29,8 +29,9 @@ not in this repository):
 A job's supervisor kills the worker's process group when the job ends. Each
 job has a detached supervisor process (`autobahn-client run-job <id>`, module
 `supervisor.rs`) that is not a descendant of the MCP process, so the kill no
-longer depends on the MCP process staying up. `start_stage` spawns the worker
-with `process_group(0)` and records its pid, which is the group id, as
+longer depends on the MCP process staying up. `start_stage` spawns a start gate
+(`autobahn-client exec-worker -- <program>`) with `process_group(0)`, which
+execs the worker, and records its pid, the worker's pid and group id, as
 `gate.pgid`.
 `dispatch::kill_group` sends SIGKILL to that group with `killpg` and then
 reaps the worker. It is called when the worker exits, when the timeout
@@ -347,9 +348,10 @@ callers the owner does not run use the endpoint.
   `recovering` and a `done` with `end = start_failed`, which it returns as
   errors. A new `leasing` phase therefore returns without a change there,
   and task 4's test pins that. If the supervisor is dead in any phase but
-  `done`, `wait_dispatch` returns an error, and starts recovery first unless
-  the phase is `dispatching`; a `leasing` job whose supervisor dies
-  therefore fails `dispatch`.
+  `done` while `wait_dispatch` is still polling, it returns an error, and
+  starts recovery first unless the phase is `dispatching`. A `leasing` job
+  normally returns on the first poll that sees it, so `dispatch` fails only
+  if the supervisor dies in `leasing` before a poll has seen it there.
   `cancel_job`, SIGTERM and AB-48's recovery handle `leasing` the same way:
   first release the task into `prior_state` under the lease check (SIGKILL
   can follow SIGTERM soon), then release the gateway lease named in
