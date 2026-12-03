@@ -202,6 +202,16 @@ models.
 
 `checkpoint`:
 
+- Refuses before committing, with nothing committed or pushed, unless the
+  caller may write a handoff for the task: the task exists and is not done
+  or canceled, and either the caller holds its live lease, or there is no
+  live lease and the caller was the last actor to claim it. With `release`
+  it also requires that the caller holds the lease; one that has expired
+  but not yet been swept counts, as on the server. These are the server's
+  rules for `write_handoff` and `release_task`; the client checks them
+  first with `get_task` and `whoami`, so a refused checkpoint pushes
+  nothing. If either call fails (the server is unreachable), checkpoint
+  refuses and nothing is committed or pushed.
 - Refuses before committing if the branch is `main` or `master`, HEAD is
   detached, a merge, cherry-pick, revert or rebase is in progress, or the
   index has unmerged paths.
@@ -232,6 +242,24 @@ models.
 - A dirty tree, no matching remote, a diverged local branch, or a commit not
   on the remote skips the checkout and leaves HEAD where it was; the claim
   stands and `checkout_skipped` says why.
+- If the latest handoff has no commit (no handoff yet), it puts the tree on
+  the task branch `task/<ref, lowercase>` and reports it in `checked_out`
+  and `task_branch`. If the task's project has a repository URL, it uses
+  the remote that points at it, and skips (`checkout_skipped`) when no
+  remote does; otherwise it uses the current branch's upstream remote, the
+  only remote, or `origin`. An existing local task branch keeps its
+  upstream and push remote, and `checkpoint` pushes there; `checked_out`
+  reports the remote `pickup` used. It switches to the local branch if one exists, else
+  creates it from the remote's branch of that name if the remote has one,
+  else creates it at the tip of the remote's default branch after a fetch.
+  It sets the branch's upstream to the same name on that remote when none
+  is set, so `checkpoint` pushes there. If the tree is already on the task
+  branch, it stays there with any uncommitted changes. Otherwise a tree
+  with uncommitted changes to tracked files is left alone, as is one where
+  a local branch's name differs from the task branch's only in case, and
+  `checkout_skipped` says why. Run outside a git repository, `pickup`
+  claims the task and `checkout_skipped` gives the git error. The client
+  runs these git commands itself, outside any sandbox the agent runs in.
 - Branch names and commit ids from a handoff are validated before any git
   command uses them (the server validates them on write as well), so a
   handoff cannot inject git options.
