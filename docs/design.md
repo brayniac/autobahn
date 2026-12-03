@@ -3455,16 +3455,20 @@ must re-read. Agents are told to always pass it.
 
 The server opens a pool of connections (8) over one SQLite file in WAL
 mode. Readers do not block the writer, but only one connection writes at
-a time. A statement that finds the write lock held waits for it up to the
-busy timeout, 30 s (`BUSY_TIMEOUT` in
-`crates/autobahn-server/src/service/mod.rs`), and then fails
-with SQLITE_BUSY, which the caller sees as "database is locked". Write
+a time. A statement that finds the write lock held waits for it,
+retrying for up to the busy timeout, 30 s (`BUSY_TIMEOUT` in
+`crates/autobahn-server/src/service/mod.rs`), and then fails with
+SQLITE_BUSY, which the caller sees as "database is locked". The server's
+log has shown statements taking longer than the timeout in total and
+still succeeding (docs/journal/2026-12-02-sqlite-busy.md). Write
 transactions start with `BEGIN IMMEDIATE`, so they wait for the lock at
 the start instead of failing on their first write. A statement waiting
 for the write lock keeps its pool connection. While 8 are waiting, every
 other request, reads included, waits for a connection, up to the pool's
-acquire timeout (sqlx's default, 30 s). autobahn-client's HTTP timeout,
-120 s, is longer than either.
+acquire timeout (sqlx's default, 30 s). These bounds are per statement,
+and a request runs several statements. autobahn-client's HTTP uploads
+(`Tracker::post`) time out at 120 s; its MCP tool calls set no timeout of
+their own.
 
 `authenticate` records a token's `last_used_at`, at most once a minute
 per token (`LAST_USED_INTERVAL_MS`). If that write fails, the server logs

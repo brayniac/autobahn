@@ -6,7 +6,7 @@ task: AB-74
 branch: task/ab-74
 prs: [20]
 ---
-# SQLITE_BUSY on create_task under concurrent requests
+# SQLITE_BUSY on the token `last_used_at` update under concurrent requests
 
 Status: shipped. A 30 s busy timeout, and `last_used_at` written at most
 once a minute per token.
@@ -15,12 +15,13 @@ once a minute per token.
 
 AB-74: `create_task` failed with `database is locked` (SQLite code 5)
 while several agents used the server at once. Reproduce it in a test,
-fix it, and mutation-check the test.
+fix it, and mutation-check the test. The task named `create_task`; the
+log showed the failures in `authenticate`, which every request runs.
 
 ## Evidence
 
 The production server's journal (`journalctl -u autobahn-server`) on
-2026-12-02:
+2026-12-02, times in UTC:
 
 - Request failures with `(code: 5) database is locked` at 19:11:04 (three
   within 0.4 s), 22:34:40 to 22:34:45 (four) and 22:42:03.
@@ -98,17 +99,20 @@ server's log from 00:57:20 to 00:57:28 UTC on 2026-12-03 shows six
 run (thread 01a2394e-c6b8) failed with the same client error; I did not
 check the server's log for it.
 
-The busy timeout also holds pool connections longer. A review probe held
-the lock for 7 s with 8 writers waiting; a read-only `authenticate` sent
-0.5 s later took 6.51 s, against 4.82 s with the 5 s timeout, because the
-waiting writers kept all 8 connections. docs/design.md states this.
+The busy timeout also holds pool connections longer. In one run by the
+round-1 review of PR #20, with the lock held for 7 s and 8 writers
+waiting, a read-only `authenticate` sent 0.5 s later took 6.51 s, against
+4.82 s with the 5 s timeout, because the waiting writers kept all 8
+connections. docs/design.md states this.
 
 ## Decisions
 
 - A longer timeout over retrying in the handlers: the timeout covers every
-  statement, including the lease sweeper, with one setting. 30 s is under
-  the client's 120 s HTTP timeout. Reopen if a request is seen to wait
-  close to 30 s; then the long writer needs finding.
+  statement, including the lease sweeper, with one setting. The bound is
+  per statement; autobahn-client's MCP tool calls set no timeout, and its
+  HTTP uploads time out at 120 s. I don't know the MCP tool timeout of
+  Codex or Claude Code. Reopen if a request is seen to wait close to 30 s;
+  then the long writer needs finding.
 - Throttle `last_used_at` rather than drop it: `token-list` shows it and
   it is how an owner sees an idle token. A minute of staleness is enough
   for that.
