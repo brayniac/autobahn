@@ -196,7 +196,8 @@ fn clip(s: &str) -> String {
 
 /// The text under the `#` heading named `name` (case-insensitive, optional
 /// trailing colon and closing `#`s), up to the next heading of the same or a
-/// higher level. Setext headings are not recognised, and a line indented more
+/// higher level. A line of only `#`s is a heading with no text. Setext
+/// headings are not recognised, and a line indented more
 /// than three spaces or by a tab is not a heading or label. Only if there is
 /// no such `#` heading, a bold label counts as one, below every `#` level: a
 /// line that is only `**Name**` or `**Name:**`, or that starts with
@@ -236,7 +237,8 @@ fn section_in(body: &str, name: &str, bold_labels: bool) -> Option<String> {
             }
             continue;
         }
-        // More than three spaces or a tab of indent is code, not a heading.
+        // More than three spaces or a tab of indent is code, not a bold label
+        // (atx_heading applies the same rule to `#` headings).
         let indent = line.len() - line.trim_start_matches(' ').len();
         let indented = indent > 3 || line[indent..].starts_with('\t');
         let atx = atx_heading(line);
@@ -368,8 +370,8 @@ pub(crate) fn is_blank_answer(text: &str) -> bool {
     })
 }
 
-/// The first non-blank line that is not a heading, trimmed. If every line is a
-/// heading, the text of the first heading that has text; else empty.
+/// The first non-blank line that is not a heading, trimmed. If every non-blank
+/// line is a heading, the text of the first heading that has text; else empty.
 fn handoff_title(body: &str) -> String {
     let mut heading = None;
     for line in body.lines().filter(|l| !l.trim().is_empty()) {
@@ -866,8 +868,10 @@ mod tests {
     }
 
     #[test]
-    fn title_treats_deep_indent_as_text() {
+    fn up_to_three_spaces_of_indent_is_a_heading() {
         assert_eq!(handoff_title("    # indented\nx"), "# indented");
+        assert_eq!(handoff_title("   # Goal\nx"), "x");
+        assert_eq!(section("   ## A\none\n## B\n", "A").as_deref(), Some("one"));
     }
 
     #[test]
