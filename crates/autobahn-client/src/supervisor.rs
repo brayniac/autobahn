@@ -2031,9 +2031,12 @@ async fn worker_stage(
                     continue;
                 }
                 let why = timeout_reason(&dl, last_kind);
-                let how = match term_then_kill(pgid, child, grace).await {
-                    true => "it exited after SIGTERM".to_string(),
-                    false => format!("it got SIGTERM, then SIGKILL {} s later", grace.as_secs()),
+                let how = match term_then_kill(pgid, child, grace, || sup.cancel_requested()).await {
+                    Grace::Exited => "it exited after SIGTERM".to_string(),
+                    Grace::Killed => {
+                        format!("it got SIGTERM, then SIGKILL {} s later", grace.as_secs())
+                    }
+                    Grace::Canceled => break (End::Canceled, None, Some("canceled".to_string())),
                 };
                 break (End::TimedOut, None, Some(format!("worker timed out: {why}; {how}")));
             }
@@ -2108,14 +2111,25 @@ fn timeout_reason(dl: &Deadline, last: Kind) -> String {
     )
 }
 
+/// How the grace period after SIGTERM ended.
+enum Grace {
+    /// The worker exited.
+    Exited,
+    /// The grace period passed.
+    Killed,
+    /// `cancel_job` was requested.
+    Canceled,
+}
+
 /// Send the worker's group SIGTERM and wait up to `grace` for the worker
-/// to exit, then SIGKILL the group. Whether the worker exited within the
-/// grace period.
+/// to exit, checking the cancel file once a second, then SIGKILL the
+/// group.
 async fn term_then_kill(
     pgid: Option<u32>,
     child: &mut tokio::process::Child,
     grace: Duration,
-) -> bool {
+    cancel_requested: impl Fn() -> bool,
+) -> Grace {
     if let Some(pid) = pgid {
         // SAFETY: killpg has no memory-safety preconditions; a stale pid
         // fails with ESRCH, which is ignored.
@@ -2123,10 +2137,24 @@ async fn term_then_kill(
             libc::killpg(pid as libc::pid_t, libc::SIGTERM);
         }
     }
-    let exited = tokio::time::timeout(grace, child.wait()).await.is_ok();
+    let end = tokio::time::sleep(grace);
+    tokio::pin!(end);
+    let mut poll = tokio::time::interval(Duration::from_secs(1));
+    poll.tick().await;
+    let how = loop {
+        tokio::select! {
+            _ = child.wait() => break Grace::Exited,
+            _ = &mut end => break Grace::Killed,
+            _ = poll.tick() => {
+                if cancel_requested() {
+                    break Grace::Canceled;
+                }
+            }
+        }
+    };
     // The rest of the group, and the worker if it ignored SIGTERM.
     dispatch::kill_group(pgid, child).await;
-    exited
+    how
 }
 
 /// The deadline fields of `state.json` as last written.

@@ -3112,6 +3112,33 @@ async fn a_busy_worker_is_stopped_at_its_cap() {
     assert!(error.contains("SIGKILL"), "{error}");
 }
 
+/// A `cancel_job` during the grace period after SIGTERM ends the job
+/// `canceled` at once instead of after the grace period.
+#[tokio::test]
+async fn cancel_during_the_sigterm_grace_takes_effect_at_once() {
+    let s = setup().await;
+    let deaf = script(&s, "deaf.sh", "trap '' TERM\necho started\nsleep 300");
+    let d = deadline_dispatcher(&s, &deaf, |h| {
+        h.timeout_ms = Some(60_000);
+        h.idle_timeout_ms = Some(1000);
+        h.term_grace_ms = Some(60_000);
+    });
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let st = running_state_where(&s, &job.id, |st| st.deadline_ms.is_some()).await;
+    // Past the deadline, inside the grace period.
+    let past = st.deadline_ms.unwrap() + 1500;
+    let wait = past.saturating_sub(autobahn_client::jobfiles::now_ms());
+    tokio::time::sleep(Duration::from_millis(wait)).await;
+    let started = tokio::time::Instant::now();
+    let job = d.cancel(&job.id).await.unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(job.end.as_deref(), Some("canceled"), "{:?}", job.error);
+}
+
 /// `extend_job` moves a quiet worker's deadline out, and no further than
 /// its cap.
 #[tokio::test]
@@ -3122,7 +3149,7 @@ async fn extend_job_moves_the_deadline_up_to_the_cap() {
     // from now.
     let d = deadline_dispatcher(&s, &quiet, |h| {
         h.timeout_ms = Some(600_000);
-        h.idle_timeout_ms = Some(1500);
+        h.idle_timeout_ms = Some(3000);
         h.term_grace_ms = Some(1000);
     });
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
@@ -3144,7 +3171,7 @@ async fn extend_job_moves_the_deadline_up_to_the_cap() {
         v.warnings
     );
     // Past the idle timeout the worker is still running.
-    tokio::time::sleep(Duration::from_millis(2500)).await;
+    tokio::time::sleep(Duration::from_millis(4000)).await;
     assert_eq!(job_state(&s, &job.id).phase.as_str(), "running");
     d.cancel(&job.id).await.unwrap();
     assert!(d.extend(&job.id, 1).await.is_err());
@@ -3152,8 +3179,8 @@ async fn extend_job_moves_the_deadline_up_to_the_cap() {
     // A cap closer than the extension: the deadline is the cap, and the
     // worker is stopped there, not at its idle timeout.
     let d = deadline_dispatcher(&s, &quiet, |h| {
-        h.timeout_ms = Some(5000);
-        h.idle_timeout_ms = Some(1500);
+        h.timeout_ms = Some(7000);
+        h.idle_timeout_ms = Some(3000);
         h.term_grace_ms = Some(1000);
     });
     let job = d.dispatch("WEB-2", "pi-local", &s.repo).await.unwrap();
@@ -3170,7 +3197,7 @@ async fn extend_job_moves_the_deadline_up_to_the_cap() {
     assert!(job.error.unwrap_or_default().contains("cap"));
     let attempts = s.svc.list_attempts(&s.admin, "WEB-2").await.unwrap();
     let ms = attempts[0].duration_ms.unwrap_or(0);
-    assert!(ms >= 5000, "duration_ms {ms}");
+    assert!(ms >= 7000, "duration_ms {ms}");
 }
 
 /// A child of the worker in a process group of its own, as Claude Code
@@ -3179,7 +3206,13 @@ async fn extend_job_moves_the_deadline_up_to_the_cap() {
 #[tokio::test]
 async fn a_running_tool_call_keeps_a_quiet_worker_alive() {
     let s = setup().await;
-    let waiting = script(&s, "waiting.sh", "set -m\nsleep 3 &\nwait $!");
+    // dash, /bin/sh on Debian, turns `set -m` off without a terminal, so
+    // perl moves the child to a group of its own.
+    let waiting = script(
+        &s,
+        "waiting.sh",
+        "perl -e 'setpgrp(0, 0); exec @ARGV' sleep 3 &\nwait $!",
+    );
     let d = deadline_dispatcher(&s, &waiting, |h| {
         h.timeout_ms = Some(60_000);
         h.idle_timeout_ms = Some(1000);
