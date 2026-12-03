@@ -3453,6 +3453,20 @@ JSON API with a token.
 match the current version, the write fails with a conflict and the caller
 must re-read. Agents are told to always pass it.
 
+The server opens a pool of connections (8) over one SQLite file in WAL
+mode. Readers do not block the writer, but only one connection writes at
+a time. A statement that finds the write lock held waits for it up to the
+busy timeout, 30 s (`BUSY_TIMEOUT` in `service/mod.rs`), and then fails
+with SQLITE_BUSY, which the caller sees as "database is locked". Write
+transactions start with `BEGIN IMMEDIATE`, so they wait for the lock at
+the start instead of failing on their first write. The client's HTTP
+timeout, 120 s, is longer than the busy timeout.
+
+`authenticate` records a token's `last_used_at`, at most once a minute
+per token (`LAST_USED_INTERVAL_MS`). If that write fails, the server logs
+a warning and serves the request. `token-list` shows the value, so it can
+be up to a minute behind.
+
 ## MCP tools
 
 | Tool | Purpose |
