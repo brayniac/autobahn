@@ -254,7 +254,12 @@ impl WorkerConfig {
     /// The hard cap on a job's run time: `max_minutes`, default 240,
     /// clamped to 1-1440.
     pub fn max_duration(&self) -> Duration {
-        Duration::from_secs(60 * self.max_minutes.unwrap_or(DEFAULT_MAX_MINUTES).clamp(1, 24 * 60))
+        Duration::from_secs(
+            60 * self
+                .max_minutes
+                .unwrap_or(DEFAULT_MAX_MINUTES)
+                .clamp(1, 24 * 60),
+        )
     }
 
     /// How long the worker may show no progress: `idle_timeout_minutes`,

@@ -2146,8 +2146,10 @@ impl Recorded {
         Self {
             deadline_ms: wall_deadline_ms(now_ms, dl.at().saturating_duration_since(now)),
             max_deadline_ms: wall_deadline_ms(now_ms, dl.cap_at().saturating_duration_since(now)),
-            last_progress_ms: now_ms
-                .saturating_sub(now.saturating_duration_since(dl.last_progress()).as_millis() as u64),
+            last_progress_ms: now_ms.saturating_sub(
+                now.saturating_duration_since(dl.last_progress())
+                    .as_millis() as u64,
+            ),
             kind,
         }
     }

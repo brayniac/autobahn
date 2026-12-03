@@ -3138,7 +3138,11 @@ async fn extend_job_moves_the_deadline_up_to_the_cap() {
         (before + 59_990..=after + 60_010).contains(&dl),
         "deadline_ms {dl} not a minute after [{before}, {after}]"
     );
-    assert!(v.warnings.iter().all(|w| !w.contains("cap")), "{:?}", v.warnings);
+    assert!(
+        v.warnings.iter().all(|w| !w.contains("cap")),
+        "{:?}",
+        v.warnings
+    );
     // Past the idle timeout the worker is still running.
     tokio::time::sleep(Duration::from_millis(2500)).await;
     assert_eq!(job_state(&s, &job.id).phase.as_str(), "running");
@@ -3156,7 +3160,11 @@ async fn extend_job_moves_the_deadline_up_to_the_cap() {
     running_state_where(&s, &job.id, |st| st.deadline_ms.is_some()).await;
     let v = d.extend(&job.id, 1).await.unwrap();
     assert_eq!(v.deadline_ms, v.max_deadline_ms, "{v:?}");
-    assert!(v.warnings.iter().any(|w| w.contains("cap")), "{:?}", v.warnings);
+    assert!(
+        v.warnings.iter().any(|w| w.contains("cap")),
+        "{:?}",
+        v.warnings
+    );
     let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
     assert_eq!(job.end.as_deref(), Some("timed_out"));
     assert!(job.error.unwrap_or_default().contains("cap"));
