@@ -75,13 +75,16 @@ Tests: `a_codex_session_id_in_the_request_metadata_is_recorded` in
 `crates/autobahn-client/tests/handoff.rs` runs the client binary over stdio
 with the captured `_meta` and checks the claim and the handoff for six
 cases: metadata only, metadata and an argument, an argument only, an empty
-argument only, an argument with an empty id in the metadata, and neither. Mutation checks, each of which failed it:
-preferring the argument over the metadata (`[thread, "guessed", "given",
-Null, Null]`), ignoring the argument (`[thread, thread, Null, Null, Null]`),
-keeping an empty argument (`[thread, thread, "given", "", Null]`), and
-ignoring both (all `Null`); with the sixth case added, keeping an empty
-metadata id failed it too. The Codex runs predate the metadata-first order,
-which only the test covers. The connect-agent change was run twice against a scratch
+argument only, an argument with an empty id in the metadata, and neither.
+Mutation checks, each of which failed it (vectors are the recorded claim
+session ids, in case order): preferring the argument over the metadata
+(`[thread, "guessed", "given", Null, "given", Null]`), keeping an empty
+metadata id (`[thread, thread, "given", Null, "", Null]`), ignoring the
+argument, keeping an empty argument, and ignoring both. Both vectors were
+observed on the six-case test; the other three mutations were run on the
+five-case version, before the empty-metadata case was added.
+The Codex runs predate the metadata-first order, which only the test
+covers. The connect-agent change was run twice against a scratch
 `CODEX_HOME` with a stub `ssh`; `codex mcp get` showed both keys and the
 file had one copy of each.
 
