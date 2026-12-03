@@ -2,13 +2,16 @@
 //! standing in for two machines. alice's claude-code agent works on one and
 //! hands off; bob's codex agent picks up on the other.
 
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use autobahn_client::tracker::Tracker;
 use autobahn_client::{CheckpointArgs, Client, PickupArgs};
 use autobahn_server::api;
 use autobahn_server::model::TaskState;
 use autobahn_server::service::{NewTask, Service};
+use serde_json::{Value, json};
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = hygiene::git_command(dir, args).output().unwrap();
@@ -28,6 +31,8 @@ struct Setup {
     bob_dir: PathBuf,
     alice: Client,
     bob: Client,
+    base: String,
+    bob_tok: String,
 }
 
 async fn setup() -> Setup {
@@ -147,6 +152,8 @@ async fn setup() -> Setup {
         bob_dir,
         alice,
         bob,
+        base,
+        bob_tok,
     }
 }
 
@@ -154,7 +161,9 @@ async fn setup() -> Setup {
 async fn handoff_across_users_agents_and_clones() {
     let s = setup().await;
 
-    // alice picks up a fresh task: claimed, nothing to check out.
+    // alice picks up a fresh task: claimed, and put on its own branch at
+    // the remote's main.
+    let main = git(&s.remote, &["rev-parse", "main"]);
     let p = s
         .alice
         .pickup(PickupArgs {
@@ -166,9 +175,16 @@ async fn handoff_across_users_agents_and_clones() {
         .unwrap();
     assert_eq!(p.task["lease_holder"], "alice/claude-code");
     assert!(p.latest_handoff.is_none());
-    assert!(p.checked_out.is_none());
+    let c = p.checked_out.unwrap();
+    assert_eq!(c.branch.as_deref(), Some("task/web-1"));
+    assert_eq!(c.commit, main);
+    assert_eq!(
+        git(&s.alice_dir, &["symbolic-ref", "--short", "HEAD"]),
+        "task/web-1"
+    );
 
     // Checkpoints refuse main.
+    git(&s.alice_dir, &["switch", "--quiet", "main"]);
     let err = s
         .alice
         .checkpoint(CheckpointArgs {
@@ -385,6 +401,7 @@ fn cp(body: &str) -> CheckpointArgs {
 async fn checkpoint_on_main_makes_no_commit() {
     let s = setup().await;
     claimed(&s).await;
+    git(&s.alice_dir, &["switch", "--quiet", "main"]);
     let before = git(&s.alice_dir, &["rev-parse", "HEAD"]);
     std::fs::write(s.alice_dir.join("README.md"), "edited\n").unwrap();
     assert!(s.alice.checkpoint(cp("x")).await.is_err());
@@ -529,6 +546,557 @@ async fn pickup_refuses_a_commit_that_is_only_local() {
         .await
         .unwrap_err();
     assert!(format!("{err:#}").contains("was it pushed"), "{err:#}");
+}
+
+/// After the project key changes (WEB to SITE), pickup by the new ref checks
+/// out the handoff's branch task/web-1, and the next checkpoint pushes to it;
+/// no task/site-1 appears.
+#[tokio::test]
+async fn pickup_after_a_project_rename_continues_the_old_branch() {
+    let s = setup().await;
+    s.alice
+        .pickup(PickupArgs {
+            task: "WEB-1".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    // pickup put alice on the task branch.
+    std::fs::write(s.alice_dir.join("README.md"), "web\nlogin\n").unwrap();
+    let cp = s
+        .alice
+        .checkpoint(CheckpointArgs {
+            task: "WEB-1".into(),
+            body: "## Goal\nlogin".into(),
+            release: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let head = cp.code.commit.clone();
+    assert_eq!(cp.code.branch.as_deref(), Some("task/web-1"));
+
+    s.svc.rename_project("WEB", "SITE", false).await.unwrap();
+
+    let p = s
+        .bob
+        .pickup(PickupArgs {
+            task: "SITE-1".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(p.task["ref"], "SITE-1");
+    assert_eq!(p.checkout_skipped, None);
+    assert_eq!(git(&s.bob_dir, &["rev-parse", "HEAD"]), head);
+    assert_eq!(
+        git(&s.bob_dir, &["symbolic-ref", "--short", "HEAD"]),
+        "task/web-1"
+    );
+    std::fs::write(s.bob_dir.join("README.md"), "web\nlogin\nlogout\n").unwrap();
+    let cp = s
+        .bob
+        .checkpoint(CheckpointArgs {
+            task: "SITE-1".into(),
+            body: "## Goal\nlogout".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(cp.code.branch.as_deref(), Some("task/web-1"));
+    assert_eq!(
+        git(&s.remote, &["rev-parse", "refs/heads/task/web-1"]),
+        cp.code.commit
+    );
+    assert_eq!(
+        git(&s.remote, &["branch", "--list", "task/*"]),
+        "task/web-1"
+    );
+}
+
+/// Run the client binary as bob's codex agent over stdio, send each
+/// `(tool, arguments, _meta)` call, and return each response's `result`.
+async fn stdio_calls(s: &Setup, calls: Vec<(&'static str, Value, Value)>) -> Vec<Value> {
+    let (base, tok, dir) = (s.base.clone(), s.bob_tok.clone(), s.bob_dir.clone());
+    tokio::task::spawn_blocking(move || {
+        let state = tempfile::tempdir().unwrap();
+        let config = state.path().join("client.toml");
+        std::fs::write(&config, "").unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_autobahn-client"))
+            .args(["--agent", "codex", "--machine", "desktop", "--token", &tok])
+            .args(["--server", &base])
+            .arg("--config")
+            .arg(&config)
+            .arg("--state-dir")
+            .arg(state.path().join("state"))
+            .arg("--repo")
+            .arg(&dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut send = |v: Value| writeln!(stdin, "{v}").unwrap();
+        let mut recv = |id: u64| loop {
+            let mut line = String::new();
+            assert!(stdout.read_line(&mut line).unwrap() > 0, "client exited");
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if v["id"] == id {
+                return v["result"].clone();
+            }
+        };
+        send(
+            json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{
+            "protocolVersion":"2025-06-18","capabilities":{},
+            "clientInfo":{"name":"codex-mcp-client","version":"0.173.0"}}}),
+        );
+        recv(0);
+        send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+        let mut out = Vec::new();
+        for (i, (tool, args, meta)) in calls.into_iter().enumerate() {
+            let id = i as u64 + 1;
+            send(json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+                "params":{"_meta":meta,"name":tool,"arguments":args}}));
+            out.push(recv(id));
+        }
+        drop(stdin);
+        let _ = child.kill();
+        let _ = child.wait();
+        out
+    })
+    .await
+    .unwrap()
+}
+
+/// The `_meta` codex-cli 0.173.0 sent with a tools/call (captured with a
+/// probe MCP server), trimmed to the keys that identify the session.
+fn codex_meta(id: &str) -> Value {
+    json!({
+        "callId": "exec-b05a06b0-7cfe-4f6e-828e-086aff90566c",
+        "x-codex-turn-metadata": {
+            "session_id": id,
+            "thread_id": id,
+            "turn_id": "01a23933-bb94-7ec3-a477-2d1629bc865a",
+            "model": "gpt-6.1-sol",
+            "codex_version": "0.173.0"
+        },
+        "threadId": id,
+        "sessionId": id,
+        "progressToken": 1
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_codex_session_id_in_the_request_metadata_is_recorded() {
+    let s = setup().await;
+    let thread = "01a23933-b856-7a70-ae1f-8359c9b23d29";
+    git(&s.bob_dir, &["switch", "--quiet", "-c", "login"]);
+    std::fs::write(s.bob_dir.join("login.rs"), "fn login() {}\n").unwrap();
+    // Each round is a pickup and a checkpoint with release, both given the
+    // same session_id argument (or none) and the same metadata, so each
+    // round records one claim and one handoff.
+    let rounds = [
+        // No session_id argument: the metadata's is used.
+        (json!({}), codex_meta(thread)),
+        // The metadata wins over an explicit session_id.
+        (json!({"session_id": "guessed"}), codex_meta(thread)),
+        // Without the metadata, the argument is used.
+        (json!({"session_id": "given"}), json!({})),
+        // An empty argument counts as none.
+        (json!({"session_id": ""}), json!({})),
+        // An empty id in the metadata counts as none.
+        (json!({"session_id": "given"}), codex_meta("")),
+        // No metadata and no argument: none.
+        (json!({}), json!({})),
+    ];
+    let mut calls = Vec::new();
+    for (extra, meta) in &rounds {
+        let mut pickup = json!({"task": "WEB-1"});
+        let mut checkpoint = json!({"task": "WEB-1", "body": "## Goal\nlogin",
+            "include_untracked": true, "release": true});
+        for (k, v) in extra.as_object().unwrap() {
+            pickup[k] = v.clone();
+            checkpoint[k] = v.clone();
+        }
+        calls.push(("pickup", pickup, meta.clone()));
+        calls.push(("checkpoint", checkpoint, meta.clone()));
+    }
+    let r = stdio_calls(&s, calls).await;
+    for v in &r {
+        assert_ne!(v["isError"], true, "{v}");
+    }
+    let want = [
+        json!(thread),
+        json!(thread),
+        json!("given"),
+        Value::Null,
+        json!("given"),
+        Value::Null,
+    ];
+    let handoffs: Vec<Value> = [1, 3, 5, 7, 9, 11]
+        .iter()
+        .map(|&i| r[i]["structuredContent"]["handoff"]["agent"]["session_id"].clone())
+        .collect();
+    assert_eq!(handoffs, want);
+
+    let viewer = s.svc.create_user("viewer", "V", true).await.unwrap();
+    let d = s.svc.get_task(&viewer, "WEB-1").await.unwrap();
+    let claims: Vec<Value> = d
+        .history
+        .iter()
+        .filter(|e| e.kind == "task_claimed")
+        .map(|e| e.data["agent"]["session_id"].clone())
+        .collect();
+    assert_eq!(claims, want);
+}
+
+/// Make an uncommitted change on a task branch in alice's clone and return
+/// HEAD, for checking that a refused checkpoint commits and pushes nothing.
+fn dirty_task_branch(s: &Setup) -> String {
+    git(&s.alice_dir, &["switch", "--quiet", "-c", "login"]);
+    std::fs::write(s.alice_dir.join("README.md"), "web\nlogin\n").unwrap();
+    git(&s.alice_dir, &["rev-parse", "HEAD"])
+}
+
+/// Assert that a refused checkpoint left alice's clone and the remote alone:
+/// HEAD unchanged, the change still uncommitted, no remote branch.
+fn assert_nothing_committed_or_pushed(s: &Setup, head: &str, err: &anyhow::Error, want: &str) {
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("nothing committed") && msg.contains(want),
+        "{msg}"
+    );
+    assert_eq!(git(&s.alice_dir, &["rev-parse", "HEAD"]), head);
+    assert_eq!(git(&s.alice_dir, &["status", "--porcelain"]), "M README.md");
+    assert_eq!(git(&s.remote, &["branch", "--list", "login"]), "");
+}
+
+#[tokio::test]
+async fn checkpoint_of_an_unknown_task_commits_and_pushes_nothing() {
+    let s = setup().await;
+    claimed(&s).await;
+    let head = dirty_task_branch(&s);
+    let err = s
+        .alice
+        .checkpoint(CheckpointArgs {
+            task: "WEB-999".into(),
+            ..cp("x")
+        })
+        .await
+        .unwrap_err();
+    assert_nothing_committed_or_pushed(&s, &head, &err, "not found");
+}
+
+#[tokio::test]
+async fn checkpoint_of_a_task_leased_to_another_actor_commits_and_pushes_nothing() {
+    let s = setup().await;
+    s.bob
+        .pickup(PickupArgs {
+            task: "WEB-1".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let head = dirty_task_branch(&s);
+    for release in [false, true] {
+        let err = s
+            .alice
+            .checkpoint(CheckpointArgs { release, ..cp("x") })
+            .await
+            .unwrap_err();
+        assert_nothing_committed_or_pushed(&s, &head, &err, "leased by bob/codex");
+    }
+}
+
+#[tokio::test]
+async fn checkpoint_without_a_lease_follows_the_servers_rules() {
+    let s = setup().await;
+    let head = dirty_task_branch(&s);
+    // Never claimed: the server would refuse the handoff.
+    let err = s.alice.checkpoint(cp("x")).await.unwrap_err();
+    assert_nothing_committed_or_pushed(&s, &head, &err, "were not its last holder");
+
+    // Claimed and released: alice is the last claimant, so a handoff
+    // without release is accepted, and a release is refused.
+    claimed(&s).await;
+    s.svc
+        .release_task(
+            &s.svc.create_user("admin", "A", true).await.unwrap(),
+            "WEB-1",
+            None,
+            None,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+    let err = s
+        .alice
+        .checkpoint(CheckpointArgs {
+            release: true,
+            ..cp("x")
+        })
+        .await
+        .unwrap_err();
+    assert_nothing_committed_or_pushed(&s, &head, &err, "no lease to release");
+    let done = s.alice.checkpoint(cp("x")).await.unwrap();
+    assert!(done.committed.is_some());
+    assert_eq!(
+        git(&s.remote, &["rev-parse", "refs/heads/login"]),
+        done.code.commit
+    );
+}
+
+/// Commit a change to `file` in `dir` and push it to the remote's `to`.
+fn commit_and_push(dir: &Path, file: &str, to: &str) -> String {
+    std::fs::write(dir.join(file), format!("{file}\n")).unwrap();
+    git(dir, &["add", file]);
+    git(dir, &["commit", "--quiet", "-m", file]);
+    git(dir, &["push", "--quiet", "origin", &format!("HEAD:{to}")]);
+    git(dir, &["rev-parse", "HEAD"])
+}
+
+async fn bob_pickup(s: &Setup) -> autobahn_client::PickupResult {
+    s.bob
+        .pickup(PickupArgs {
+            task: "WEB-1".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+}
+
+fn current_branch(dir: &Path) -> String {
+    git(dir, &["symbolic-ref", "--short", "HEAD"])
+}
+
+#[tokio::test]
+async fn pickup_without_a_handoff_starts_the_task_branch_at_the_remotes_main() {
+    let s = setup().await;
+    // main moves on after bob cloned, so his local main is stale.
+    let tip = commit_and_push(&s.alice_dir, "other.txt", "main");
+    let p = bob_pickup(&s).await;
+    assert_eq!(p.checkout_skipped, None);
+    let c = p.checked_out.unwrap();
+    assert_eq!(c.branch.as_deref(), Some("task/web-1"));
+    assert_eq!(c.commit, tip);
+    assert_eq!(current_branch(&s.bob_dir), "task/web-1");
+    assert_eq!(git(&s.bob_dir, &["rev-parse", "HEAD"]), tip);
+    let how = p.task_branch.unwrap();
+    assert!(how.contains("created task/web-1 at origin/main"), "{how}");
+
+    // checkpoint pushes the new branch under its own name.
+    std::fs::write(s.bob_dir.join("README.md"), "web\nbob\n").unwrap();
+    let cp = s.bob.checkpoint(cp("x")).await.unwrap();
+    assert_eq!(cp.code.branch.as_deref(), Some("task/web-1"));
+    assert_eq!(
+        git(&s.remote, &["rev-parse", "refs/heads/task/web-1"]),
+        cp.code.commit
+    );
+}
+
+#[tokio::test]
+async fn pickup_without_a_handoff_switches_to_an_existing_local_task_branch() {
+    let s = setup().await;
+    git(&s.bob_dir, &["switch", "--quiet", "-c", "task/web-1"]);
+    std::fs::write(s.bob_dir.join("local.txt"), "local\n").unwrap();
+    git(&s.bob_dir, &["add", "local.txt"]);
+    git(&s.bob_dir, &["commit", "--quiet", "-m", "local"]);
+    let local = git(&s.bob_dir, &["rev-parse", "HEAD"]);
+    git(&s.bob_dir, &["switch", "--quiet", "main"]);
+    // The remote's main moves on; the local branch is not moved.
+    commit_and_push(&s.alice_dir, "other.txt", "main");
+    let p = bob_pickup(&s).await;
+    assert_eq!(p.checkout_skipped, None);
+    assert_eq!(p.checked_out.unwrap().commit, local);
+    assert_eq!(current_branch(&s.bob_dir), "task/web-1");
+    assert_eq!(git(&s.bob_dir, &["rev-parse", "HEAD"]), local);
+    assert!(p.task_branch.unwrap().contains("existing local branch"));
+}
+
+#[tokio::test]
+async fn pickup_without_a_handoff_continues_a_task_branch_on_the_remote() {
+    let s = setup().await;
+    // Someone pushed task/web-1 without recording a handoff.
+    git(&s.alice_dir, &["switch", "--quiet", "-c", "pushed"]);
+    let pushed = commit_and_push(&s.alice_dir, "pushed.txt", "task/web-1");
+    let p = bob_pickup(&s).await;
+    assert_eq!(p.checkout_skipped, None);
+    assert_eq!(p.checked_out.unwrap().commit, pushed);
+    assert_eq!(current_branch(&s.bob_dir), "task/web-1");
+    assert!(
+        p.task_branch
+            .unwrap()
+            .contains("created task/web-1 at origin/task/web-1")
+    );
+    assert_eq!(
+        git(&s.bob_dir, &["config", "branch.task/web-1.merge"]),
+        "refs/heads/task/web-1"
+    );
+}
+
+#[tokio::test]
+async fn pickup_without_a_handoff_leaves_a_dirty_tree_alone() {
+    let s = setup().await;
+    git(&s.bob_dir, &["switch", "--quiet", "-c", "previous"]);
+    std::fs::write(s.bob_dir.join("README.md"), "uncommitted\n").unwrap();
+    let head = git(&s.bob_dir, &["rev-parse", "HEAD"]);
+    let p = bob_pickup(&s).await;
+    // The claim stands; the tree is not moved.
+    assert_eq!(p.task["lease_holder"], "bob/codex");
+    assert!(p.checked_out.is_none());
+    assert!(p.task_branch.is_none());
+    let why = p.checkout_skipped.unwrap();
+    assert!(why.contains("uncommitted changes"), "{why}");
+    assert_eq!(current_branch(&s.bob_dir), "previous");
+    assert_eq!(git(&s.bob_dir, &["rev-parse", "HEAD"]), head);
+    assert_eq!(git(&s.bob_dir, &["status", "--porcelain"]), "M README.md");
+    assert!(
+        hygiene::git_command(&s.bob_dir, &["rev-parse", "--verify", "-q", "task/web-1"])
+            .output()
+            .unwrap()
+            .stdout
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn pickup_without_a_handoff_leaves_a_previous_task_branch() {
+    let s = setup().await;
+    // bob is on another task's branch with a commit main does not have.
+    git(&s.bob_dir, &["switch", "--quiet", "-c", "task/web-0"]);
+    std::fs::write(s.bob_dir.join("zero.txt"), "zero\n").unwrap();
+    git(&s.bob_dir, &["add", "zero.txt"]);
+    git(&s.bob_dir, &["commit", "--quiet", "-m", "zero"]);
+    let zero = git(&s.bob_dir, &["rev-parse", "HEAD"]);
+    let main = git(&s.remote, &["rev-parse", "main"]);
+    let p = bob_pickup(&s).await;
+    assert_eq!(p.checked_out.unwrap().commit, main);
+    assert_eq!(current_branch(&s.bob_dir), "task/web-1");
+    assert!(!s.bob_dir.join("zero.txt").exists());
+    assert_eq!(git(&s.bob_dir, &["rev-parse", "task/web-0"]), zero);
+}
+
+#[tokio::test]
+async fn checkpoint_after_someone_else_claimed_later_is_refused() {
+    let s = setup().await;
+    let head = dirty_task_branch(&s);
+    let admin = s.svc.create_user("admin", "A", true).await.unwrap();
+    let force_release = || async {
+        s.svc
+            .release_task(&admin, "WEB-1", None, None, None, true)
+            .await
+            .unwrap();
+    };
+    // alice claimed first, bob claimed after her; neither holds it now.
+    claimed(&s).await;
+    force_release().await;
+    bob_pickup(&s).await;
+    force_release().await;
+    let err = s.alice.checkpoint(cp("x")).await.unwrap_err();
+    assert_nothing_committed_or_pushed(&s, &head, &err, "were not its last holder");
+}
+
+#[tokio::test]
+async fn pickup_again_on_the_task_branch_keeps_uncommitted_work() {
+    let s = setup().await;
+    let first = bob_pickup(&s).await;
+    assert_eq!(current_branch(&s.bob_dir), "task/web-1");
+    std::fs::write(s.bob_dir.join("README.md"), "work in progress\n").unwrap();
+    let again = bob_pickup(&s).await;
+    assert!(
+        again.checkout_skipped.is_none(),
+        "{:?}",
+        again.checkout_skipped
+    );
+    assert_eq!(again.task_branch.as_deref(), Some("already on task/web-1"));
+    assert_eq!(
+        again.checked_out.unwrap().commit,
+        first.checked_out.unwrap().commit
+    );
+    assert_eq!(current_branch(&s.bob_dir), "task/web-1");
+    assert_eq!(git(&s.bob_dir, &["status", "--porcelain"]), "M README.md");
+}
+
+#[tokio::test]
+async fn pickup_without_a_handoff_refuses_a_branch_differing_only_in_case() {
+    let s = setup().await;
+    git(&s.bob_dir, &["branch", "task/WEB-1"]);
+    git(&s.bob_dir, &["pack-refs", "--all"]);
+    let head = git(&s.bob_dir, &["rev-parse", "HEAD"]);
+    let before = current_branch(&s.bob_dir);
+    let p = bob_pickup(&s).await;
+    assert!(p.checked_out.is_none());
+    let why = p.checkout_skipped.unwrap();
+    assert!(
+        why.contains("task/WEB-1") && why.contains("only in case"),
+        "{why}"
+    );
+    assert_eq!(current_branch(&s.bob_dir), before);
+    assert_eq!(git(&s.bob_dir, &["rev-parse", "HEAD"]), head);
+}
+
+#[tokio::test]
+async fn pickup_without_a_handoff_leaves_a_clone_of_another_repository_alone() {
+    let s = setup().await;
+    let admin = s.svc.create_user("admin", "A", true).await.unwrap();
+    s.svc
+        .update_project(
+            &admin,
+            "WEB",
+            None,
+            None,
+            None,
+            Some("https://example.invalid/other.git"),
+        )
+        .await
+        .unwrap();
+    let head = git(&s.bob_dir, &["rev-parse", "HEAD"]);
+    let before = current_branch(&s.bob_dir);
+    let p = bob_pickup(&s).await;
+    assert_eq!(p.task["lease_holder"], "bob/codex");
+    assert!(p.checked_out.is_none());
+    let why = p.checkout_skipped.unwrap();
+    assert!(why.contains("example.invalid/other.git"), "{why}");
+    assert_eq!(current_branch(&s.bob_dir), before);
+    assert_eq!(git(&s.bob_dir, &["rev-parse", "HEAD"]), head);
+}
+
+#[tokio::test]
+async fn pickup_without_a_handoff_uses_the_remote_of_the_projects_repository() {
+    let s = setup().await;
+    let admin = s.svc.create_user("admin", "A", true).await.unwrap();
+    // bob's clone has a second remote, made the current branch's upstream;
+    // the project names the first.
+    let other = s.bob_dir.parent().unwrap().join("other.git");
+    git(
+        s.bob_dir.parent().unwrap(),
+        &["init", "--quiet", "--bare", other.to_str().unwrap()],
+    );
+    git(
+        &s.bob_dir,
+        &["remote", "add", "other", other.to_str().unwrap()],
+    );
+    git(&s.bob_dir, &["push", "--quiet", "other", "HEAD:main"]);
+    let b = current_branch(&s.bob_dir);
+    git(
+        &s.bob_dir,
+        &["config", &format!("branch.{b}.remote"), "other"],
+    );
+    let origin = git(&s.bob_dir, &["remote", "get-url", "origin"]);
+    s.svc
+        .update_project(&admin, "WEB", None, None, None, Some(&origin))
+        .await
+        .unwrap();
+    let p = bob_pickup(&s).await;
+    assert!(p.checkout_skipped.is_none(), "{:?}", p.checkout_skipped);
+    assert_eq!(current_branch(&s.bob_dir), "task/web-1");
+    assert_eq!(
+        git(&s.bob_dir, &["config", "branch.task/web-1.remote"]),
+        "origin"
+    );
 }
 
 #[path = "../../../test-support/hygiene.rs"]

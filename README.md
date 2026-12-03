@@ -102,6 +102,40 @@ subscription- and locally-billed workers. That covers the environment
 only: an agent's own config files, such as a repository's
 `.claude/settings.json`, can still select API billing. See the design doc.
 
+Each job runs in its own supervisor process, detached from the client that
+dispatched it, so it keeps running when that client exits or is killed. Its
+state is in `~/.local/state/autobahn/supervisors/<job id>/state.json`, and
+`job_status`, `wait_job` and `cancel_job` from any client on the machine
+that uses the same state directory find it. If a supervisor dies, the next
+client to look at the job kills what is left of its worker and releases the
+task with a handoff that names the job, the kept worktree and the machine.
+On macOS, recovery does not kill members of the worker's process group,
+other than the worker itself, that are Apple platform binaries such as
+`/bin/sh` or `/usr/bin/git`, because macOS does not return their
+environment; their pids are listed in the job's warnings.
+
+A client from before job supervisors does not recognise a newer client's
+four-part job ids. When a newer client's job gets the branch name
+`<remote_branch>-<job id>` because the plain name was taken, an older
+client whose own job is running at the time reports that branch's
+`remote`/`merge` config as an unexpected change to the shared repository
+state, in that job's warnings.
+
+A worker may set `max_jobs = 1` (or more) to run at most that many of its
+jobs at once on the machine; further dispatches are claimed and queued, and
+start in order as slots free up. Clients from before `max_jobs` was added
+refuse a client.toml that has it, so upgrade every client that reads the
+file before adding it.
+
+Stopping a supervisor with SIGTERM, SIGINT or SIGHUP while its worker runs
+stops the worker, commits what the worker left to a side branch named
+`<remote_branch>-<job id>` (for example `task/web-1-<job id>`), pushes it,
+and releases the task with a handoff naming that branch. Nothing deletes side branches: delete one with
+`git push <remote> --delete <branch>` once its work has been taken or
+discarded. On macOS, `pkill autobahn-client` matches supervisors as well as
+MCP servers and so stops every job; on Linux a supervisor is named
+`autobahn-job` and `pkill autobahn-client` leaves it running.
+
 ### The skills
 
 `plugins/autobahn-skills` holds two skills. `autobahn` is the procedure
@@ -140,9 +174,11 @@ When serving on a hostname other than localhost, pass it with
 | `serve` | HTTP server: MCP at `/mcp`, JSON API at `/api`, `/healthz`, unauthenticated `/metrics`. Also runs the lease sweeper. |
 | `user-add`, `token-create`, `token-list`, `token-revoke` | Users and bearer tokens. `token-list` shows each token's id, user, agent, label and times, never the token; `token-revoke` takes the token, `--id` or a unique `--label`. |
 | `customer-add`, `member-add` | Customers and who can see them. Non-admin users see only customers they are members of. |
+| `project-rename OLD NEW [--force]` | Change a project's key, e.g. `AB` to `AUTOBAHN`. Task refs change with it (`AB-12` becomes `AUTOBAHN-12`). The old key stays an alias: `AB` and `AB-12` keep resolving everywhere, and responses use the new key. Refused if NEW is in use as a key or former key, or while a task in the project holds a live lease (the error names them) unless `--force`. Text mentioning old refs, git branches (work continues on the handoff's `task/ab-12`), client job records and external config are not rewritten. See "Renaming a project" in the design doc. |
 | `export DIR [--commit]` | Write every doc's current version to `DIR` as markdown and optionally commit it. |
-| `training-opt-in CUSTOMER [--off]` | Opt a customer in to (or out of) training. Only while on are attempt prompts, trajectories and diffs stored. |
-| `training-export DIR [--exclude-model GLOB]...` | Write reviewed attempts from opted-in customers to `DIR` as JSONL for SFT and DPO. See the design doc. |
+| `training-opt-in CUSTOMER [--off]` | Opt a customer in to (or out of) training, the default for its projects. Attempt prompts, trajectories and diffs are stored only for projects whose effective setting is in (see `project-training`). |
+| `project-training PROJECT in\|out\|inherit` | Set a project's training setting, overriding its customer's in either direction; `inherit` follows the customer. PROJECT may be a former key. Prints the effective value and where it comes from. `get_project` and `list_projects` show the same as `training` and `training_source`. |
+| `training-export DIR [--exclude-model GLOB]...` | Write reviewed attempts from opted-in projects to `DIR` as JSONL for SFT and DPO. See the design doc. |
 | `training-backfill-usage` | Fill token, turn and timing columns of attempts that have a stored trajectory and no usage yet. `GET /metrics` (no token; see the design doc) serves them as Prometheus text. |
 
 ## JSON API
@@ -161,6 +197,8 @@ All routes need `Authorization: Bearer <token>`.
 | `GET /api/docs/read?project=&customer=&path=&version=` | One doc |
 | `GET /api/search?q=&customer=&project=` | Doc search hits |
 | `GET /api/activity?customer=&project=&limit=` | Events, newest first |
+| `GET /api/attention?project=` | What is waiting on a person, across visible projects |
+| `GET /api/catchup?since=&after_event=&projects=&limit=` | Events in a window (RFC 3339 `since`, an event id `after_event`, comma-separated project keys), oldest first, and current lease holders |
 | `POST /api/attempts` | Record a worker run (autobahn-client calls this; body up to 48 MiB) |
 
 ## Debian package

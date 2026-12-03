@@ -1,6 +1,7 @@
 //! The service layer. The MCP server and the HTTP API both call these methods;
 //! every access check and every event write happens here.
 
+mod attention;
 mod auth;
 mod docs;
 mod handoffs;
@@ -8,7 +9,10 @@ mod projects;
 mod tasks;
 mod training;
 
-pub use auth::TokenInfo;
+pub use attention::{
+    ATTENTION_KINDS, AttentionItem, CatchUp, CatchUpEvent, CatchUpQuery, HandoffSummary, Holding,
+};
+pub use auth::{LAST_USED_INTERVAL_MS, TokenInfo};
 pub use docs::DocScope;
 pub use projects::validate_key as validate_project_key;
 pub use tasks::{NewTask, TaskFilter, TaskPatch};
@@ -53,6 +57,10 @@ pub(crate) struct EventScope<'a> {
     pub doc_id: Option<&'a str>,
 }
 
+/// How long a statement waits for another connection's write lock before
+/// it fails with SQLITE_BUSY ("database is locked").
+const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
+
 impl Service {
     /// Open (creating if needed) the database at `url` and run migrations.
     /// `url` is a sqlx SQLite URL such as `sqlite://autobahn.db` or `sqlite::memory:`.
@@ -66,7 +74,7 @@ impl Service {
         let mut opts = SqliteConnectOptions::from_str(url)?
             .create_if_missing(true)
             .foreign_keys(true)
-            .busy_timeout(Duration::from_secs(5));
+            .busy_timeout(BUSY_TIMEOUT);
         if !in_memory {
             opts = opts.journal_mode(SqliteJournalMode::Wal);
         }

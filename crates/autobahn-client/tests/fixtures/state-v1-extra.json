@@ -1,0 +1,32 @@
+{
+  "schema": 1,
+  "client_version": "0.9.0",
+  "phase": "hibernating",
+  "added_by_a_newer_client": {
+    "x": 1
+  },
+  "prior_state": "ready",
+  "worker_actor": "alice/pi-local",
+  "job": {
+    "id": "6b0a0000-1-0-deadbeef",
+    "task": "WEB-1",
+    "worker": "pi-local",
+    "agent": "pi",
+    "model": null,
+    "billing": "local",
+    "state": "running",
+    "branch": "task/web-1",
+    "base": "x",
+    "warnings": [],
+    "worktree": "/tmp/w",
+    "cleaned_up": false,
+    "repo": "/tmp/r",
+    "log": "/tmp/l",
+    "exit_code": null,
+    "error": null,
+    "code": null,
+    "handoff": null,
+    "base_commit": "",
+    "attempt": null
+  }
+}

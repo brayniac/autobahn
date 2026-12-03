@@ -49,6 +49,25 @@ impl PostRejected {
     }
 }
 
+/// A tool call the server answered with an error: a refusal, as opposed to
+/// a call that got no response.
+#[derive(Debug)]
+pub struct ToolError(pub String);
+
+impl std::fmt::Display for ToolError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ToolError {}
+
+/// Whether `e` is a server's answer (a [`ToolError`]) rather than a call
+/// that got no response.
+pub fn is_refusal(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<ToolError>().is_some()
+}
+
 pub struct Tracker {
     base: String,
     uri: String,
@@ -147,7 +166,7 @@ impl Tracker {
                 .iter()
                 .filter_map(|c| c.as_text().map(|t| t.text.clone()))
                 .collect();
-            return Err(anyhow!("autobahn {tool}: {}", msg.join(" ")));
+            return Err(ToolError(format!("autobahn {tool}: {}", msg.join(" "))).into());
         }
         let v = r
             .structured_content

@@ -70,6 +70,11 @@ pub struct Project {
     #[serde(serialize_with = "ts::ser")]
     #[schemars(with = "String")]
     pub updated_at: i64,
+    /// Whether worker attempt content is stored and exported for this
+    /// project: the project's own setting if it has one, else its customer's.
+    pub training: bool,
+    /// Where `training` comes from: `project` or `customer`.
+    pub training_source: String,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema, sqlx::FromRow)]
@@ -153,6 +158,19 @@ pub struct DocHit {
     pub title: String,
     /// Matching excerpt with hits wrapped in [ ].
     pub snippet: String,
+}
+
+/// The result of `Service::rename_project`.
+#[derive(Debug, Clone, Serialize)]
+pub struct ProjectRename {
+    pub from: String,
+    pub to: String,
+    /// Every former key of the project after the rename, sorted.
+    pub aliases: Vec<String>,
+    /// Refs (under the old key) of tasks that held a live lease.
+    pub leased: Vec<String>,
+    /// Whether `--force` was given.
+    pub forced: bool,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]

@@ -76,6 +76,23 @@ put it there while the command runs: the `pi mcp add` commands, which cannot
 read it from stdin, and `claude mcp add-json` when the script runs inside a
 Claude Code session, which refuses stdin.
 
+For Codex the script also writes two keys that `codex mcp add` has no option
+for, directly under each server's table header in `config.toml`:
+
+- `default_tools_approval_mode = "approve"` for both servers. Without it,
+  `codex exec -c approval_policy='"never"'` refuses every MCP call with
+  `MCP tool call requires approval, but approval policy is never` (AB-69). The
+  key is per server and applies to interactive sessions too, so a Codex
+  session started with this profile calls every tool on both servers without
+  a prompt: `checkpoint` (which pushes), `dispatch` (which starts a configured
+  headless worker), and the server's task, project and doc writes. To be
+  asked again, set the line to `"prompt"` or delete it; a re-run of the
+  script writes it back.
+- `env_vars = ["AUTOBAHN_WORKER"]` for `autobahn-client`. Codex passes a stdio
+  server only the variables listed there, and the client's headless-worker
+  guard needs that one (AB-70; see the guard in docs/design.md). When the
+  variable is unset or empty the client applies no guard.
+
 ### Several Claude Code profiles
 
 Claude Code keeps MCP servers in `.claude.json` inside `CLAUDE_CONFIG_DIR`,
@@ -101,7 +118,10 @@ warns when one does in the directory it runs from.
 Codex keeps its configuration in `CODEX_HOME` (default `~/.codex`). Run the
 script once per `CODEX_HOME`. A `codex -p <name>` profile layers
 `$CODEX_HOME/<name>.config.toml` over that directory's `config.toml`, so it
-gets the MCP servers registered there unless its own file changes them.
+gets the MCP servers registered there unless its own file changes them. To
+check a profile, run `codex mcp list` with `CODEX_HOME` set or unset as that
+profile starts; it lists the servers in that directory's `config.toml`, and
+does not show changes made by a `-p` profile's own file.
 
 ### pi
 
@@ -132,14 +152,24 @@ claude plugin marketplace add /path/to/autobahn
 claude plugin install autobahn-skills@autobahn
 ```
 
-Codex. `codex mcp add` has no option for a static header, so the header and
-the client's environment go into `config.toml` directly:
+Codex. `codex mcp add` has no option for a static header, the approval mode
+or `env_vars`, so those and the client's environment go into `config.toml`
+directly. A key cannot be added to a table from later in the file, so the
+`sed` lines put the two keys directly under each table's header (BSD `sed`
+syntax, as on macOS; GNU `sed` takes `-i` with no argument):
 
 ```sh
 C=${CODEX_HOME:-$HOME/.codex}
 mkdir -p "$C"    # codex refuses to run with a CODEX_HOME that does not exist
 codex mcp add autobahn --url http://autobahn:7400/mcp
 codex mcp add autobahn-client -- "$(command -v autobahn-client)" --agent codex
+sed -i '' '/^\[mcp_servers\.autobahn\]$/a\
+default_tools_approval_mode = "approve"
+' "$C/config.toml"
+sed -i '' '/^\[mcp_servers\.autobahn-client\]$/a\
+default_tools_approval_mode = "approve"\
+env_vars = ["AUTOBAHN_WORKER"]
+' "$C/config.toml"
 printf '\n[mcp_servers.autobahn.http_headers]\nAuthorization = "Bearer %s"\n' "$T" >> "$C/config.toml"
 printf '\n[mcp_servers.autobahn-client.env]\nAUTOBAHN_TOKEN = "%s"\nAUTOBAHN_URL = "http://autobahn:7400"\n' "$T" >> "$C/config.toml"
 mkdir -p "$C/skills"
@@ -148,8 +178,8 @@ ln -sfn /path/to/autobahn/plugins/autobahn-skills/skills/delegate "$C/skills/del
 ```
 
 A later `codex mcp add autobahn ...` or `codex mcp add autobahn-client ...`
-replaces the entry and drops the table appended to it (`http_headers` or
-`env`); append it again afterwards.
+replaces the entry and drops the keys and the table added to it (the two
+keys, and `http_headers` or `env`); add them again afterwards.
 
 pi:
 
@@ -210,11 +240,12 @@ a dispatched job finishing, or reviewing a worker's attempt. In Claude Code
 you can also run them directly with `/au:autobahn` and `/au:delegate`.
 
 A headless worker started by `dispatch` follows its prompt, not either
-skill: the dispatching process holds the task's lease and records the
+skill: the job's supervisor holds the task's lease and records the
 worker's handoff.
 
 Requests and the tools they lead to. These have been used from Claude Code
-and pi; no Codex session has been tried yet.
+and pi. From Codex, pick up, checkpoint with release and `get_task` have been
+used in `codex exec`; see "Codex headless" below.
 
 | Request | What the agent does |
 |---|---|
@@ -262,6 +293,53 @@ been made. Neither model's tests can be trusted unreviewed: both wrote tests
 that pass on unfixed code, so keep mutation-checking pi-local's tests in
 review.
 
+### Codex headless
+
+`codex exec` (codex-cli 0.173.0), from the root of a clone and with a profile
+connected by `scripts/connect-agent codex`, can pick up a task, change files
+and checkpoint with release with this command (AB-10, rechecked in
+AB-69 and AB-73). The profile needs the approval mode the script writes (see
+"Connecting a profile"); for a profile whose `config.toml` lacks it
+(connected by hand or by an older `scripts/connect-agent`, which also did not
+write `env_vars`), re-run the script or add
+`-c 'mcp_servers.autobahn.default_tools_approval_mode="approve"'` and
+`-c 'mcp_servers.autobahn-client.default_tools_approval_mode="approve"'`.
+
+```sh
+codex exec -s workspace-write -c approval_policy='"never"' '<prompt>'
+```
+
+The workspace-write sandbox keeps `.git` read-only for the agent's shell
+and blocks its network access. `autobahn-client` runs outside the sandbox:
+`pickup` creates the task branch (fetching from the remote first) or
+switches to an existing local one, and
+`checkpoint` commits and pushes. With the command above, a run picked up a
+task with no handoff (`pickup` created `task/ab-90` at `origin/main`),
+added a file and checkpointed with release (AB-73, thread
+01a23968-a403-7382-9b6c-ed749c4030c1). Git commands the agent runs in its
+own shell that write `.git` (`git commit`, `git switch`) fail with an
+`index.lock` permission error, and `git fetch` fails with
+`Could not resolve host`. A prompt that needs them needs
+`--add-dir "$PWD/.git"` and `-c 'sandbox_workspace_write.network_access=true'`;
+in a git worktree `.git` is a file, and `--add-dir` would have to name
+`git rev-parse --git-common-dir` instead (not tried).
+
+Codex sends its session id with every MCP tool call, in the request's
+`_meta["x-codex-turn-metadata"].session_id` (also `_meta.threadId` and
+`_meta.sessionId`). In a top-level `codex exec` thread it equalled the
+`thread_id` of `codex exec --json`'s `thread.started` event, which
+`codex exec resume` takes; sub-agent and forked threads were not checked, and
+the metadata also has a separate `thread_id`. `autobahn-client` records that
+value as the handoff's and the claim's session id, in place of any
+`session_id` argument; the argument is used only when the metadata has none
+(AB-71). In the tested runs the model passed either no `session_id` or one it
+guessed. The model's shell has the value as `CODEX_THREAD_ID`; on 0.173.0 a
+stdio MCP server's environment has no `CODEX_*` variable.
+
+With the script's `env_vars`, a `codex exec` started with `AUTOBAHN_WORKER`
+set gets an `autobahn-client` that refuses `pickup` and `checkpoint` (AB-70;
+see the headless-worker guard in docs/design.md).
+
 ## Tokens
 
 On the server host:
@@ -278,7 +356,8 @@ sudo autobahn-admin token-revoke <token>
 token (with `--all`, revoked ones too): its id, user, agent (`human` for
 the user's own token), label, and when it was created, last used and
 revoked. `-` stands for no label and for a time that has not happened. It
-never prints a token.
+never prints a token. `last used` is updated at most once a minute, so it
+can be up to a minute behind.
 
 `token-revoke --label` refuses an empty label, and refuses when more than
 one active token has the label, listing their ids. Revoke those by
