@@ -83,9 +83,11 @@ for, directly under each server's table header in `config.toml`:
   `codex exec -c approval_policy='"never"'` refuses every MCP call with
   `MCP tool call requires approval, but approval policy is never` (AB-69). The
   key is per server and applies to interactive sessions too, so a Codex
-  session started with this profile can push, claim, release and complete
-  tasks through these tools without a prompt. Delete the line from a server's
-  table to be asked again.
+  session started with this profile calls every tool on both servers without
+  a prompt: `checkpoint` (which pushes), `dispatch` (which starts a configured
+  headless worker), and the server's task, project and doc writes. To be
+  asked again, set the line to `"prompt"` or delete it; a re-run of the
+  script writes it back.
 - `env_vars = ["AUTOBAHN_WORKER"]` for `autobahn-client`. Codex passes a stdio
   server only the variables listed there, and the client's headless-worker
   guard needs that one (AB-70; see the guard in docs/design.md). When the
@@ -280,7 +282,11 @@ dispatch_policy = "small tasks whose acceptance criteria name a test go to pi-lo
 `codex exec` (codex-cli 0.173.0), from the root of a clone and with a profile
 connected by `scripts/connect-agent codex`, can pick up a task, commit on its
 branch and checkpoint with release with this command (AB-10, rechecked in
-AB-69):
+AB-69). The profile needs the approval mode the script writes (see
+"Connecting a profile"); for a profile connected before the script wrote it,
+re-run the script or add
+`-c 'mcp_servers.autobahn.default_tools_approval_mode="approve"'` and
+`-c 'mcp_servers.autobahn-client.default_tools_approval_mode="approve"'`.
 
 ```sh
 codex exec -s workspace-write -c approval_policy='"never"' \
@@ -298,9 +304,7 @@ may, but has not been tried.
 | `--add-dir "$PWD/.git"` | The sandbox keeps `.git` read-only, and the agent's `git fetch` fails with `cannot open '.git/FETCH_HEAD': Operation not permitted`. Creating the task branch also writes to `.git` (not tested on its own; AB-73) |
 | `network_access=true` | The agent's `git fetch origin main` fails with `Could not resolve host: github.com` (AB-69 test, with `--add-dir` given) |
 
-The approval-mode overrides AB-10 needed are no longer passed: the script
-writes `default_tools_approval_mode = "approve"` (see "Connecting a profile"
-above). `autobahn-client` is not under the sandbox's network block: from a
+`autobahn-client` is not under the sandbox's network block: from a
 `-s read-only` session its `checkpoint` ran `git push` and `git ls-remote`
 against the remote. That commit was already pushed, so whether the client can
 write to `.git` under the sandbox is untested.
@@ -308,13 +312,13 @@ write to `.git` under the sandbox is untested.
 Codex sends its session id with every MCP tool call, in the request's
 `_meta["x-codex-turn-metadata"].session_id` (also `_meta.threadId` and
 `_meta.sessionId`); it is the `thread_id` of `codex exec --json`'s
-`thread.started` event, the id `codex exec resume` takes. The model's
-context does not contain it, and the model passed no `session_id` in AB-10.
-When a `pickup` or `checkpoint` call gives no `session_id`, `autobahn-client`
-records the one in that metadata (AB-71). The model's shell has the same value
-as `CODEX_THREAD_ID`; a stdio MCP server's environment has no `CODEX_*`
-variable. This was found by registering a probe MCP server that logged its
-environment and every request.
+`thread.started` event, the id `codex exec resume` takes. They were equal in
+a top-level `codex exec` thread; sub-agent and forked threads were not
+checked, and the metadata also has a separate `thread_id`. The model's context
+does not contain the id. When a `pickup` or `checkpoint` call gives no
+`session_id`, `autobahn-client` records the one in that metadata (AB-71). The
+model's shell has the same value as `CODEX_THREAD_ID`; on 0.173.0 a stdio MCP
+server's environment has no `CODEX_*` variable.
 
 With the script's `env_vars`, a `codex exec` started with `AUTOBAHN_WORKER`
 set gets an `autobahn-client` that refuses `pickup` and `checkpoint` (AB-70;

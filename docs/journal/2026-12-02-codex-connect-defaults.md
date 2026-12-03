@@ -72,11 +72,13 @@ canceled and `task/AB-88` deleted once AB-73's runs are done.
 
 Tests: `a_codex_session_id_in_the_request_metadata_is_recorded` in
 `crates/autobahn-client/tests/handoff.rs` runs the client binary over stdio
-with the captured `_meta` and checks the claim and the handoff for three
-cases (metadata only, an explicit argument as well, neither). Mutation
-checks: dropping the metadata fallback failed it (`[Null, "given", Null]`);
-preferring the metadata over the argument failed it (`[thread, thread,
-Null]`). The connect-agent change was run twice against a scratch
+with the captured `_meta` and checks the claim and the handoff for four
+cases (metadata only, an explicit argument as well, an empty argument,
+neither). Mutation
+checks: dropping the metadata fallback failed it; preferring the metadata
+over the argument failed it (`[thread, thread, Null]`, before the empty-argument
+case was added); not treating an empty argument as none failed it (`[thread,
+"given", "", Null]`). The connect-agent change was run twice against a scratch
 `CODEX_HOME` with a stub `ssh`; `codex mcp get` showed both keys and the
 file had one copy of each.
 
@@ -84,12 +86,17 @@ file had one copy of each.
 
 - `network_access=true` stays in the documented command: r4 showed the
   agent's own `git fetch` needs it. AB-10 had added it untested.
-- Approval mode `approve` applies to interactive sessions as well; the key is
-  per server and the script has no way to scope it to `codex exec`.
-  docs/agents.md states the trade-off and how to undo it.
+- Approval mode `approve` applies to interactive sessions as well, and to
+  every tool on both servers (`dispatch` and the server's writes included);
+  the key is per server and the script has no way to scope it to
+  `codex exec`. docs/agents.md states this and how to undo it.
 - The session id comes from the namespaced `x-codex-turn-metadata` key, not
   the bare `threadId`/`sessionId`, so a key another client sends with a
-  different meaning is not picked up. Not limited to `--agent codex`: the
+  different meaning is not picked up. `session_id` rather than the
+  metadata's `thread_id`, because `codex exec resume` takes a session id;
+  the two were equal in the top-level thread probed, and a sub-agent or
+  forked thread, where they may differ, was not checked. Reopen if a handoff
+  from a sub-agent records an id that does not resume. Not limited to `--agent codex`: the
   `x-codex-` prefix already restricts it to Codex.
 
 ## Ruled out

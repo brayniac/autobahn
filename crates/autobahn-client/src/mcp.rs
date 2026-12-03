@@ -130,8 +130,9 @@ pub struct PickupParams {
 }
 
 /// The session id Codex sends with each tool call, in the request's
-/// `_meta["x-codex-turn-metadata"].session_id` (codex-cli 0.173.0; the same
-/// value as the `thread.started` id that `codex exec resume` takes). The
+/// `_meta["x-codex-turn-metadata"].session_id` (codex-cli 0.173.0). In a
+/// top-level `codex exec` thread it equals the `thread.started` id that
+/// `codex exec resume` takes; sub-agent threads were not checked. The
 /// model's context does not contain it (its shell has it as
 /// `CODEX_THREAD_ID`), and in AB-10 a Codex agent passed no `session_id`.
 /// The key is Codex's own (the `x-codex-` prefix), so it is read whatever
