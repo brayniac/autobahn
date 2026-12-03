@@ -2049,8 +2049,8 @@ async fn worker_stage(
                     dispatch::kill_group(pgid, child).await;
                     break (End::Canceled, None, Some("canceled".to_string()));
                 }
-                let extends = jobfiles::take_extend_requests(&sup.ctl);
-                for r in &extends {
+                let extends = jobfiles::read_extend_requests(&sup.ctl);
+                for r in extends.iter().filter_map(|(_, r)| r.as_ref()) {
                     let left = Duration::from_millis(r.until_ms.saturating_sub(jobfiles::now_ms()));
                     dl.extend(tokio::time::Instant::now() + left);
                 }
@@ -2067,6 +2067,12 @@ async fn worker_stage(
                     && sup.save(|s| now.write(s)).is_ok()
                 {
                     recorded = now;
+                    // Removed after the write, so `extend_job` reads the
+                    // new deadline once its request is gone. A failed write
+                    // leaves them to be applied again next tick.
+                    for (p, _) in &extends {
+                        let _ = std::fs::remove_file(p);
+                    }
                 }
             }
             _ = renew.tick() => renewer.renew("worker running".into()),

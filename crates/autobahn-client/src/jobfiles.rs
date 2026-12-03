@@ -524,7 +524,8 @@ pub struct ExtendRequest {
 }
 
 /// Leave an `extend_job` request in `ctl` for the supervisor, which reads
-/// and removes it within a second. Each request is a file of its own, so
+/// it within a second, records the new deadline in `state.json`, then
+/// removes it. Each request is a file of its own, so
 /// two requests never overwrite each other. Returns its path.
 pub fn request_extend(ctl: &Path, req: ExtendRequest) -> Result<PathBuf> {
     let name = format!(
@@ -544,26 +545,24 @@ pub fn request_extend(ctl: &Path, req: ExtendRequest) -> Result<PathBuf> {
     Ok(p)
 }
 
-/// Read and remove every `extend_job` request in `ctl`. A file that does
-/// not parse is removed and skipped.
-pub fn take_extend_requests(ctl: &Path) -> Vec<ExtendRequest> {
+/// Every `extend_job` request file in `ctl` and what it asks for; `None`
+/// for a file that does not parse. The caller removes each file once it
+/// has recorded the result.
+pub fn read_extend_requests(ctl: &Path) -> Vec<(PathBuf, Option<ExtendRequest>)> {
     let Ok(entries) = std::fs::read_dir(ctl) else {
         return Vec::new();
     };
-    let mut out = Vec::new();
-    for e in entries.flatten() {
-        if !e.file_name().to_string_lossy().starts_with(EXTEND_PREFIX) {
-            continue;
-        }
-        let p = e.path();
-        if let Ok(b) = std::fs::read(&p)
-            && let Ok(r) = serde_json::from_slice::<ExtendRequest>(&b)
-        {
-            out.push(r);
-        }
-        let _ = std::fs::remove_file(&p);
-    }
-    out
+    entries
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(EXTEND_PREFIX))
+        .map(|e| {
+            let p = e.path();
+            let r = std::fs::read(&p)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<ExtendRequest>(&b).ok());
+            (p, r)
+        })
+        .collect()
 }
 
 /// Remove `state.json.*.tmp` files in `ctl` older than ten minutes.

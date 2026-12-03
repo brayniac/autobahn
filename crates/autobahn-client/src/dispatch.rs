@@ -1079,6 +1079,61 @@ impl Dispatcher {
         self.wait(id, Duration::from_secs(60)).await
     }
 
+    /// Ask a running job's supervisor to keep the worker running for at
+    /// least `minutes` more (1-1440), within its `max_minutes` cap. The
+    /// request is a file in the job's control directory; this waits up to
+    /// 5 s for the supervisor to apply it and returns the job with its new
+    /// `deadline_ms`.
+    pub async fn extend(&self, id: &str, minutes: u64) -> Result<Job> {
+        if !(1..=24 * 60).contains(&minutes) {
+            bail!("minutes must be 1-1440, not {minutes}");
+        }
+        let st = self.observe(id, false).await?;
+        if st.schema > jobfiles::SCHEMA {
+            bail!(
+                "job {id} was written by a newer client (schema {}); extend it from that client",
+                st.schema
+            );
+        }
+        if st.phase != Phase::Running || st.deadline_ms.is_none() {
+            bail!(
+                "job {id} is {}; only a job whose worker is running has a deadline to extend",
+                st.phase
+            );
+        }
+        let until_ms = jobfiles::now_ms().saturating_add(minutes * 60_000);
+        let ctl = self.layout().ctl(id);
+        let req = jobfiles::request_extend(&ctl, jobfiles::ExtendRequest { until_ms })?;
+        let started = tokio::time::Instant::now();
+        while req.exists() && started.elapsed() < Duration::from_secs(5) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // The supervisor removes the request after writing state.json.
+        let applied = !req.exists();
+        let st = jobfiles::read_state(&ctl)?;
+        let mut j = self.view(&st);
+        if !applied && st.phase != Phase::Running {
+            let _ = std::fs::remove_file(&req);
+            j.warnings
+                .push("the worker stopped before the supervisor applied the extension".into());
+        } else if !applied {
+            let _ = std::fs::remove_file(&req);
+            j.warnings.push(format!(
+                "the supervisor did not apply the extension within 5 s; a supervisor started by \
+                 a client from before extend_job (written by client {}) ignores it",
+                st.client_version
+            ));
+        } else if let Some(m) = st.max_deadline_ms
+            && until_ms > m
+        {
+            j.warnings.push(format!(
+                "the extension was cut to the job's max_minutes cap, {} s from now",
+                m.saturating_sub(jobfiles::now_ms()) / 1000
+            ));
+        }
+        Ok(j)
+    }
+
     /// Start recovery for every job in this state directory whose owner is
     /// dead. Run at client start, next to `resume_pending_attempts`; never
     /// in a dispatched worker's own client.

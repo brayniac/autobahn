@@ -77,6 +77,16 @@ pub struct JobStatusParams {
 }
 
 #[derive(Deserialize, JsonSchema)]
+pub struct ExtendParams {
+    /// A job id. A dispatched worker may omit it, or pass its own job's id;
+    /// it may not extend another job.
+    pub job: Option<String>,
+    /// Keep the worker running for at least this many more minutes, 1-1440.
+    /// The job's max_minutes cap still applies.
+    pub minutes: u64,
+}
+
+#[derive(Deserialize, JsonSchema)]
 pub struct WaitParams {
     pub job: String,
     /// Seconds to wait, 1-600. Default 300.
@@ -300,6 +310,28 @@ impl Mcp {
     async fn cancel_job(&self, Parameters(p): Parameters<JobParams>) -> Result<Json<Job>, String> {
         self.refuse_in_worker("cancel_job")?;
         out(self.dispatcher.cancel(&p.job).await)
+    }
+
+    #[tool(
+        description = "Keep a running job's worker from being stopped for at least `minutes` more (1-1440), within its max_minutes cap. The supervisor stops a worker that shows no progress (output, a commit, a change to its handoff file, or a running tool call) for its idle_timeout_minutes, and any worker at its max_minutes. Use it before a step that will print nothing for longer than the idle timeout, such as waiting on a long remote test run. A dispatched worker may call it for its own job and omit job. Returns the job with its new deadline_ms; a warning says when the cap cut the extension or the supervisor did not apply it."
+    )]
+    async fn extend_job(
+        &self,
+        Parameters(p): Parameters<ExtendParams>,
+    ) -> Result<Json<Job>, String> {
+        let id = match (&self.worker_job, p.job) {
+            (Some(own), None) => own.clone(),
+            (Some(own), Some(j)) if *own == j => j,
+            (Some(own), Some(j)) => {
+                return Err(format!(
+                    "extend_job is refused: this process was started by dispatch for job {own} \
+                     and may extend only that job, not {j}"
+                ));
+            }
+            (None, Some(j)) => j,
+            (None, None) => return Err("extend_job needs a job id".to_string()),
+        };
+        out(self.dispatcher.extend(&id, p.minutes).await)
     }
 
     #[tool(
