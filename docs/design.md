@@ -1028,8 +1028,9 @@ File and line references are to `crates/autobahn-client/src` at commit
   the client's environment (`dispatch.rs:308`, `config.rs:285-297`).
   client.toml is read at startup for the server URL and the MCP
   instructions, and again on each `dispatch` and `list_workers` call for the
-  workers; recovery and pending-upload resumption take a worker's token from
-  the current file, else the start-up one (see "Config reload").
+  workers; recovery and pending-upload resumption look a worker up in the
+  current file, else the start-up one (see "Config reload"). A `token_env`
+  value is read from the client's environment at start.
 - `WorkerConfig` is `#[serde(deny_unknown_fields)]` (`config.rs:101`), as is
   the top-level config (`config.rs:75`): a client refuses a client.toml with
   a field it does not know.
@@ -2799,14 +2800,19 @@ against `worker_actor`.
   fixed when the session connects. When the file's text differs from what
   the client read at start, both calls warn: "client.toml changed since this
   session connected; the worker list and the dispatch policy in your
-  instructions are stale; reconnect autobahn-client".
+  instructions may be stale; reconnect autobahn-client". A comment-only edit
+  also triggers it.
 - Not reloaded: the server URL (`server` in client.toml or `--server`). A
-  server URL change still needs a restart of the client. Recovery and
-  pending-upload resumption look a worker up in the current config first and
-  fall back to the start-up config, so a worker added since start is found
-  and a rotated token is used.
-- When `dispatch` fails, the warnings are in the error message after
-  `warnings:`, since there is no job to carry them. `dispatch_policy` in the instructions changes only on reconnect.
+  server URL change still needs a restart of the client.
+- Recovery (`find`, reached through `job_status`, `wait_job` and
+  `recover_dead_jobs`) and pending-upload resumption re-read the file, then
+  look a worker up in the current config first and fall back to the start-up
+  config. A worker added since start is found and a rotated token is used.
+  A `token_env` value is read from the client's environment at start.
+  Removing a worker from client.toml does not stop recovery or resumption
+  using its start-up token; revoke the token on the server.
+- When `dispatch` fails, its error message carries the warnings after
+  `warnings:`.
 - The start-up text is read by the Dispatcher when it is built, apart from
   the parse in `main`; a write between the two is reported as a change on the
   first call.

@@ -194,8 +194,14 @@ impl Config {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
+        Self::parse(path, &text)
+    }
+
+    /// Parse `text`, the contents of the file at `path`, and check the
+    /// file's mode if it holds tokens.
+    pub fn parse(path: &Path, text: &str) -> Result<Self> {
         let cfg: Config =
-            toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+            toml::from_str(text).with_context(|| format!("parsing {}", path.display()))?;
         #[cfg(unix)]
         if cfg.workers.values().any(|w| w.token.is_some()) {
             use std::os::unix::fs::PermissionsExt;

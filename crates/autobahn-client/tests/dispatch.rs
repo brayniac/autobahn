@@ -3305,7 +3305,7 @@ fn dispatcher_on_file(s: &Setup, path: &Path) -> Arc<Dispatcher> {
     )
 }
 
-const STALE: &str = "the worker list and the dispatch policy in your instructions are stale";
+const STALE: &str = "the worker list and the dispatch policy in your instructions may be stale";
 
 /// `dispatch` and `list_workers` use the client.toml as it is now, and say
 /// that the instructions built at start are stale.
@@ -3388,6 +3388,32 @@ async fn a_failed_dispatch_carries_the_refresh_warnings() {
     let msg = format!("{err:#}");
     assert!(msg.contains("pi-local"), "{msg}");
     assert!(msg.contains(STALE), "{msg}");
+    // The cause comes first, then the warnings.
+    assert!(
+        msg.find("pi-local").unwrap() < msg.find("warnings:").unwrap(),
+        "{msg}"
+    );
+}
+
+/// A client.toml emptied after a non-empty start is a failure, not an empty
+/// config: the last good config stays in use.
+#[tokio::test]
+async fn an_emptied_client_toml_keeps_the_last_good_config() {
+    let s = setup().await;
+    let good = script(&s, "good.sh", GOOD);
+    let path = s.tmp.path().join("client.toml");
+    std::fs::write(&path, config_file(&good, "model-a")).unwrap();
+    let d = dispatcher_on_file(&s, &path);
+
+    for empty in ["", "  \n\n"] {
+        std::fs::write(&path, empty).unwrap();
+        let (info, warnings) = d.current_workers();
+        assert_eq!(info.len(), 1, "{info:?}");
+        assert!(
+            warnings.iter().any(|w| w.contains("is empty")),
+            "{warnings:?}"
+        );
+    }
 }
 
 /// A deleted client.toml keeps the last good config and warns.
@@ -3431,7 +3457,6 @@ async fn resumption_uses_a_worker_added_after_start() {
     let restarted = dispatcher_on_file(&s, &path);
     let good = script(&s, "good.sh", GOOD);
     std::fs::write(&path, config_file(&good, "model-a")).unwrap();
-    restarted.current_workers();
 
     assert_eq!(restarted.resume_pending_attempts().await.len(), 1);
     assert!(pending_files(&s).is_empty());

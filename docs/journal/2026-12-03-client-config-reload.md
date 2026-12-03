@@ -36,8 +36,11 @@ id, so nothing failed.
 - This reverses the decision in `docs/design.md` (subsection 7, as of 0.1.10)
   that client.toml is not reloaded. The reason is above.
 - Not reloaded: the server URL and the MCP instructions. Recovery and
-  pending-upload resumption take a worker from the current config and fall
-  back to the start-up one (AB-116), so token rotation reaches them.
+  pending-upload resumption re-read client.toml and take a worker from it,
+  falling back to the start-up config (AB-116), so token rotation reaches
+  them. A `token_env` value is read from the environment at start. Removing a
+  worker from the file does not stop its start-up token being used; revoke
+  it on the server.
 - Staleness is detected by comparing file text, so a comment-only edit also
   warns.
 

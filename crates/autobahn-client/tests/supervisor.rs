@@ -668,6 +668,61 @@ async fn cancel_from_another_client_process_stops_the_worker_group() {
     }
 }
 
+/// A dispatcher whose start-up config holds a token the server rejects and
+/// whose client.toml, rewritten after the dispatcher was built, names the
+/// valid one. Nothing refreshes it between the rewrite and the caller's
+/// first call, as at client start and in `job_status`.
+fn rotated_after_start(s: &Setup) -> Arc<Dispatcher> {
+    let mut stale = gated(s);
+    stale.token = Some("not-a-token".into());
+    stale.token_env = None;
+    let mut cfg = Config::default();
+    cfg.workers.insert("pi-local".into(), stale);
+    let path = s.tmp.path().join("client.toml");
+    std::fs::write(&path, toml::to_string(&Config::default()).unwrap()).unwrap();
+    let mut env: Vec<(String, String)> = std::env::vars()
+        .filter(|(k, _)| k != "AUTOBAHN_WORKER")
+        .collect();
+    env.push(("WORKER_TOKEN".into(), s.token.clone()));
+    let d = Dispatcher::with_options(
+        cfg,
+        s.base.clone(),
+        s.tmp.path().join("state"),
+        env,
+        Some("box".into()),
+        Options {
+            retry_delays: Some(vec![Duration::from_millis(10); 2]),
+            supervisor_program: Some(PathBuf::from(env!("CARGO_BIN_EXE_autobahn-client"))),
+            hooks: Hooks::default(),
+            dispatch_hooks: DispatchHooks::default(),
+            config_path: Some(path.clone()),
+        },
+    );
+    let mut rotated = Config::default();
+    rotated.workers.insert("pi-local".into(), gated(s));
+    std::fs::write(&path, toml::to_string(&rotated).unwrap()).unwrap();
+    d
+}
+
+/// Recovery (reached through `job_status`/`wait_job`'s `find`) takes the
+/// worker's token from client.toml as it is now. The start-up config holds a
+/// token the server rejects; the file has been rewritten to use the valid
+/// one. With the start-up token, the release would fail and the task would
+/// stay `in_progress`.
+#[tokio::test]
+async fn recovery_uses_a_token_rotated_after_start() {
+    let s = setup().await;
+    let d = D::new(gated(&s)).build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    kill_supervisor(&s, &job.id).await;
+
+    let d2 = rotated_after_start(&s);
+
+    d2.job(&job.id).await.unwrap();
+    wait_done(&d2, &job.id, 60).await;
+    assert_eq!(task(&s, "WEB-1").await["task"]["state"], "ready");
+}
+
 /// Row 9: recovery kills a live worker and releases with a handoff.
 #[tokio::test]
 async fn recovery_kills_a_live_worker_and_releases() {
@@ -2793,6 +2848,21 @@ async fn a_release_that_fails_past_its_budget_is_completed_at_the_next_client_st
     let st = state(&s, &id);
     assert_eq!(st["released"], true);
     assert!(!ctl(&s, &id).join("release.pending.json").exists());
+}
+
+/// `resume_pending_releases` takes the token from client.toml as it is now.
+/// With the start-up token the release is rejected and the task stays
+/// `in_progress`.
+#[tokio::test]
+async fn release_resumption_uses_a_token_rotated_after_start() {
+    let mut s = setup().await;
+    let proxy = behind_proxy(&mut s).await;
+    job_with_a_kept_release(&s, &proxy).await;
+    proxy.restart().await;
+    let d = rotated_after_start(&s);
+    let done = retried(|| d.resume_pending_releases()).await;
+    assert_eq!(done.len(), 1, "{done:?}");
+    assert_eq!(task(&s, "WEB-1").await["task"]["state"], "review");
 }
 
 #[tokio::test]

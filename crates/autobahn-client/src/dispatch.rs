@@ -311,7 +311,7 @@ pub struct Options {
 /// Returned by `refresh` when client.toml differs from what the MCP
 /// instructions were built from.
 const STALE_INSTRUCTIONS: &str = "client.toml changed since this session connected; the worker \
-     list and the dispatch policy in your instructions are stale; reconnect autobahn-client";
+     list and the dispatch policy in your instructions may be stale; reconnect autobahn-client";
 
 pub struct Dispatcher {
     /// The config the process started with. The MCP instructions and the
@@ -465,12 +465,19 @@ impl Dispatcher {
         if text != src.text {
             warnings.push(STALE_INSTRUCTIONS.to_string());
         }
-        // A file that existed at start and is gone now is a failure, not an
-        // empty config: `Config::load` reads a missing file as empty.
-        let loaded = if text.is_none() && src.text.is_some() {
-            Err(anyhow::anyhow!("{} cannot be read", src.path.display()))
-        } else {
-            Config::load(&src.path)
+        // A file that held config at start and is now missing or empty is a
+        // failure, not an empty config. The text from this one read is what
+        // gets parsed.
+        let started_non_empty = src.text.as_deref().is_some_and(|t| !t.trim().is_empty());
+        let loaded = match &text {
+            None if src.text.is_some() => {
+                Err(anyhow::anyhow!("{} cannot be read", src.path.display()))
+            }
+            None => Ok(Config::default()),
+            Some(t) if started_non_empty && t.trim().is_empty() => {
+                Err(anyhow::anyhow!("{} is empty", src.path.display()))
+            }
+            Some(t) => Config::parse(&src.path, t),
         };
         match loaded {
             Ok(cfg) => *live = Arc::new(cfg),
@@ -485,9 +492,14 @@ impl Dispatcher {
         self.live.lock().unwrap().clone()
     }
 
-    /// A worker's entry: the current config's, else the start-up one's, so
-    /// a worker added after start and a rotated token are both found.
+    /// A worker's entry: the current client.toml's, else the start-up one's,
+    /// so a worker added after start and a rotated token are both found.
+    /// Re-reads the file first; recovery and resumption run without a
+    /// preceding `dispatch`.
     fn worker_config(&self, name: &str) -> Option<WorkerConfig> {
+        for w in self.refresh() {
+            tracing::warn!("{w}");
+        }
         self.current()
             .workers
             .get(name)
@@ -614,7 +626,7 @@ impl Dispatcher {
     ///
     /// Uses the current client.toml (see `refresh`); the job's warnings
     /// include any `refresh` returned. On failure they are in the error's
-    /// message, after `warnings:`.
+    /// message, after the cause and `warnings:`.
     pub async fn dispatch(
         self: &Arc<Self>,
         task: &str,
@@ -628,10 +640,9 @@ impl Dispatcher {
                 job.warnings.extend(warnings);
                 Ok(job)
             }
-            // A failed dispatch has no job to carry them; a refused worker
-            // name is where the stale-instructions warning matters most.
+            // A failed dispatch has no job, so the warnings go in the error.
             Err(e) if !warnings.is_empty() => {
-                Err(e.context(format!("warnings: {}", warnings.join("; "))))
+                Err(anyhow::anyhow!("{e:#} (warnings: {})", warnings.join("; ")))
             }
             Err(e) => Err(e),
         }
