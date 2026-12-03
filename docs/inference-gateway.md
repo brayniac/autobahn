@@ -89,9 +89,9 @@ machine, and attempts need a label that says which model produced them.
 4. Have dispatch check the endpoint before starting a worker, take a lease
    for models that need one, and record inference failures as their own
    failure reason (A4).
-5. Keep pi's timeouts at their defaults: its request timeout bounds only
-   the wait for response headers, measured against pi 1.5.0 in task 5
-   (A5).
+5. Keep pi's timeouts at their defaults: once response headers arrive,
+   its request timeout no longer applies, measured against pi 1.5.0 in
+   task 5 (A5).
 6. Sweep for a worker's leftover processes after each job, and tell workers
    not to start inference servers (A6).
 
@@ -117,7 +117,14 @@ What autobahn assumes of the endpoint a worker is pointed at:
    `X-Autobahn-Task` and `X-Autobahn-Caller` (A3).
 4. Waiting. It sends nothing for at most 240 s while a request waits for
    capacity, then either starts the response or answers 503 with
-   `Retry-After`. The endpoint's default may be lower; a caller may set
+   `Retry-After` and the JSON body `{"error": {"code": 503, "message":
+   "inference_unavailable: <reason>", "type": "<text>"}}`. With that body
+   pi records `503: ` followed by the `error` object as JSON. With an
+   empty body, a plain-text body or `{"error": "<string>"}` it records
+   `503 ` followed by other text, which A4's match does not catch
+   (`formatProviderError` in `pi-ai/dist/utils/error-body.js`; checked
+   against pi 1.5.0 by hand in review of PR #35). The
+   endpoint's default wait may be lower; a caller may set
    `X-Autobahn-Max-Wait: <seconds>` up to 240. The one exception: a
    streaming request for a model the endpoint designates long-hold may get
    response headers early, followed by an SSE comment line at least every 30 s while
@@ -139,20 +146,24 @@ What autobahn assumes of the endpoint a worker is pointed at:
    llama-server's own form for an OpenAI-compatible stream, a `data:` line
    whose JSON is `{"error": {"code": <int>, "message": "<text>", "type":
    "<text>"}}` (`format_error` and `format_oai_sse` in llama.cpp
-   `tools/server`). The caller treats it as a failed request. pi 1.5.0
-   keeps only the `message` text: it becomes the assistant message's
-   `errorMessage`, and `code` and `type` are dropped. pi retries the
-   request only when that text matches one of its retryable patterns
-   (A5, "Measured"). So the endpoint starts the `message` of every `error`
-   event it sends, its own or one forwarded from an engine, with
-   `inference_unavailable: `. Dispatch matches on that prefix (A4). The
-   prefix matches none of pi's retryable patterns, so the rest of the text
-   decides whether pi retries, up to `retry.maxRetries` times. Which errors
-   pi should retry is the endpoint's choice; a message meant not to be
-   retried must avoid the words those patterns match
-   (`timeout`, `timed out`, `unavailable` after `service`, `overloaded`,
-   `503` and the other listed status codes, among others;
-   `pi-ai/dist/utils/retry.js`, `RETRYABLE_PROVIDER_ERROR_PATTERN`).
+   `tools/server`). The caller treats it as a failed request.
+
+   pi 1.5.0 keeps only the `message` text. It becomes the assistant
+   message's `errorMessage`, and `code` and `type` are dropped (A5,
+   "Measured").
+
+   The endpoint starts the `message` of every `error` event it sends, its
+   own or one forwarded from an engine, with `inference_unavailable: `.
+   Dispatch matches on that prefix (A4). A forwarded engine error is
+   therefore recorded as `inference_unavailable`.
+
+   pi retries the request, up to `retry.maxRetries` times, when the text
+   matches `RETRYABLE_PROVIDER_ERROR_PATTERN` and does not match
+   `NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN` (both in
+   `pi-ai/dist/utils/retry.js`). The prefix matches neither, so the rest
+   of the text decides. Which errors pi should retry is the endpoint's
+   choice, and the endpoint checks each message it sends against both
+   patterns.
 8. Leases: `POST /gateway/v1/leases` with body `{"model": "<name>",
    "ttl_s": <seconds>}` and the job's `X-Autobahn-Job` header asks the
    endpoint to have capacity for that job and returns `{"id": "<lease id>",
@@ -383,29 +394,34 @@ callers the owner does not run use the endpoint.
   (pi `docs/rpc-commands.md`, line 423), up to `retry.maxRetries` 3 with a
   2 s base delay (pi `docs/settings.md`, lines 128-130). Dispatch itself
   sees only the worker's exit status or its timeout (the `child.wait()` and
-  `deadline` arms of `worker_stage` in `supervisor.rs`). Task 5 measured what reaches the
-  trajectory dispatch uploads (A5, "Measured"). The trajectory is pi's
-  session JSONL from `--session-dir`. It holds one assistant message (a line
-  with `"type": "message"` and `message.role` `"assistant"`) per failed
-  attempt, each with `stopReason: "error"` and an `errorMessage` string, so
-  a request pi retried three times leaves four. pi's `auto_retry_start` and
-  `auto_retry_end` events (pi `docs/json.md`, lines 161-170) go only to
-  stdout in `--mode json` and never reach the session JSONL. In the text
-  mode dispatch uses, pi exits 1 after a final provider error and prints
-  the `errorMessage` to stderr, which goes to the job's log; in
-  `--mode json` it exits 0. The final error is therefore the `errorMessage`
-  of the last assistant message, when its `stopReason` is `"error"`. For an
-  HTTP 503 it is `503: ` followed by the response body's `error` object as
+  `deadline` arms of `worker_stage` in `supervisor.rs`).
+- What reaches the trajectory dispatch uploads (A5, "Measured"): the
+  trajectory is pi's session JSONL from `--session-dir`. It holds one
+  assistant message (a line with `"type": "message"` and `message.role`
+  `"assistant"`) per failed attempt, each with `stopReason: "error"` and an
+  `errorMessage` string, so a request pi retried three times leaves four.
+  pi's `auto_retry_start` and `auto_retry_end` events (pi `docs/json.md`,
+  lines 161-170) go only to stdout in `--mode json` and never reach the
+  session JSONL.
+- In the text mode dispatch uses, pi exits 1 after a final provider error
+  and prints the `errorMessage` to stderr, which goes to the job's log; in
+  `--mode json` it exits 0.
+- The final error is the `errorMessage` of the last assistant message,
+  when its `stopReason` is `"error"`. For an HTTP 503 with the JSON body A1
+  item 4 requires, it is `503: ` followed by the body's `error` object as
   JSON (`503: {"code":503,"message":"no capacity","type":"unavailable_error"}`
-  for the stub's body); for an SSE `error` event it is the event's
-  `message` alone. When that final error starts with `503: ` or with
+  for the stub's body). For an SSE `error` event it is the event's
+  `message` alone.
+- When that final error starts with `503: ` or with
   `inference_unavailable: ` (A1 item 7), dispatch records the attempt's
   failure reason as `inference_unavailable`, so these runs can be told
   apart from task failures in review and training export. pi records its
-  own idle timeout as `terminated`; task 4 does not match it, because an
-  endpoint that meets A1 items 4 and 5 never lets that timeout pass. Attempts
-  have no failure-reason column today (`0003_training.sql` has `outcome`
-  and free-text `error`); task 4 adds one.
+  idle timeout as `terminated`; whether a connection the endpoint closes
+  mid-stream gives the same text was not checked. Task 4 does not match
+  `terminated`, because an endpoint that meets A1 items 4 and 5 never lets
+  the idle timeout pass. Attempts have no failure-reason column today
+  (`0003_training.sql` has `outcome` and free-text `error`); task 4 adds
+  one.
 
 ## A5. Worker timeouts while requests wait
 
@@ -413,8 +429,10 @@ callers the owner does not run use the endpoint.
   never leaves a pi request silent that long.
 - pi's `retry.provider.timeoutMs` defaults to `httpIdleTimeoutMs` and is
   described as "Provider request timeout" (pi `docs/settings.md`, line
-  132). It bounds the time to response headers only, measured in task 5
-  ("Measured" below). The source agrees: pi passes it as the OpenAI SDK's
+  132). Once response headers arrive it no longer bounds the request,
+  measured in task 5 ("Measured" below). Before headers it does bound the
+  wait; the measurement does not cover that half, which rests on the
+  source: pi passes it as the OpenAI SDK's
   `timeout` (`pi-ai/dist/api/openai-completions.js`, line 195), and the
   bundled `openai` client's `fetchWithTimeout` clears the timer once
   `fetch` resolves, which is when headers arrive
@@ -475,13 +493,14 @@ retry decision are pi's defaults):
 | HTTP 503, `Retry-After: 1`, body `{"error": {"code": 503, "message": "no capacity", "type": "unavailable_error"}}` | yes, three times; four requests | four assistant messages with `errorMessage` `503: {"code":503,"message":"no capacity","type":"unavailable_error"}` | 1 |
 
 pi decides whether to retry from the error text alone
-(`isRetryableAssistantError`, `RETRYABLE_PROVIDER_ERROR_PATTERN` in
-`pi-ai/dist/utils/retry.js`): the SSE event's `code` and `type` never reach
-it, and the HTTP status reaches it only as the `503: ` prefix of the
-message. For the 503 the retry delays were 100, 200 and 400 ms, pi's own
-backoff, not the 1 s in `Retry-After`; whether pi reads `Retry-After` at
-all, for example as a lower bound or through `retry.provider`, was not
-checked.
+(`isRetryableAssistantError` in `pi-ai/dist/utils/retry.js`): the SSE
+event's `code` and `type` never reach it, and the HTTP status reaches it
+only as the `503` at the start of the message. For the 503 the retry
+delays were 100, 200 and 400 ms, pi's own backoff, not the 1 s in
+`Retry-After`. From the source (not measured), `Retry-After` and
+`retry-after-ms` are read only for `retry.provider` retries
+(`getRetryDelayMs` in `pi-ai/dist/utils/provider-retry.js`), whose
+`retry.provider.maxRetries` defaults to 0 (`options.maxRetries ?? 0`).
 
 ## A6. Agents do not start inference servers
 
@@ -728,8 +747,9 @@ Acceptance criteria:
   `stopReason: "error"` and an `errorMessage` starting `503: `, A4) is
   recorded with `inference_unavailable`, and so is one for an SSE `error`
   event (`errorMessage` starting `inference_unavailable: `), so the test
-  needs no pi CLI. Control: a fake worker that fails a test command is recorded without
-  it. Mutation: skip the error match; the first test
+  needs no pi CLI. Controls: a fake worker that fails a test command, and
+  one whose trajectory ends in `errorMessage: "terminated"`, are recorded
+  without it. Mutation: skip the error match; the first test
   fails.
 - Gates as in task 1.
 

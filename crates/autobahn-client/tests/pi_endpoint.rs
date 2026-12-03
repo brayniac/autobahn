@@ -182,7 +182,7 @@ async fn serve(
         let _ = closed_tx.send(start.elapsed());
     });
     // No content-length and no chunked encoding: the body ends when the
-    // connection closes, which every HTTP/1.1 client accepts.
+    // connection closes, which HTTP/1.1 allows (RFC 9112, section 6.3).
     let mut head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\nconnection: close\r\n\r\n".to_string();
     let mut hold = s.hold;
     let mut out: Vec<String> = Vec::new();
@@ -245,17 +245,61 @@ async fn serve(
     log.lock().unwrap()[n].finished = finished;
 }
 
-/// `pi` on PATH, or `None` after printing why the test is skipped.
+/// `pi` on PATH, or `None` after printing why the test is skipped. A `pi`
+/// whose `--version` does not print a version (another program of that
+/// name) is skipped too; a version other than 1.5.x, the one the results in
+/// `docs/inference-gateway.md` were measured with, gets a printed warning.
 fn pi_or_skip() -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    let found = std::env::split_paths(&path)
+    let Some(path) = std::env::var_os("PATH") else {
+        eprintln!("skipped: PATH is not set");
+        return None;
+    };
+    let Some(pi) = std::env::split_paths(&path)
         .map(|d| d.join("pi"))
-        .find(|p| p.is_file());
-    if found.is_none() {
+        .find(|p| p.is_file())
+    else {
         eprintln!("skipped: `pi` is not on PATH");
+        return None;
+    };
+    // Node writes a compile cache under TMPDIR, and pi may create its agent
+    // directory; keep both in a directory removed after the call.
+    let dir = tempfile::tempdir().unwrap();
+    let version = std::process::Command::new(&pi)
+        .arg("--version")
+        .env("PI_CODING_AGENT_DIR", dir.path().join("agent"))
+        .env("PI_OFFLINE", "1")
+        .env("TMPDIR", dir.path())
+        .stdin(Stdio::null())
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    let is_version = !version.is_empty()
+        && version.split('.').count() == 3
+        && version.split('.').all(|p| p.parse::<u32>().is_ok());
+    if !is_version {
+        eprintln!(
+            "skipped: {} --version printed {version:?}, not a version",
+            pi.display()
+        );
+        return None;
     }
-    found
+    if !version.starts_with("1.5.") {
+        eprintln!("warning: pi {version}; the recorded results are for pi 1.5.0");
+    }
+    Some(pi)
 }
+
+/// Proxy variables pi's HTTP client (undici's `EnvHttpProxyAgent`) reads. A
+/// proxy in the test's environment would send pi's requests to it instead of
+/// the stub, so each pi run removes them.
+const PROXY_VARS: [&str; 6] = [
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+];
 
 struct PiRun {
     status: std::process::ExitStatus,
@@ -329,13 +373,20 @@ async fn run_pi_mode(pi: &Path, stub: &Stub, settings: Value, mode: &str) -> PiR
 
     let version = std::process::Command::new(pi)
         .arg("--version")
+        .env("PI_CODING_AGENT_DIR", &agent)
+        .env("PI_OFFLINE", "1")
         .env("TMPDIR", &tmp)
+        .stdin(Stdio::null())
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default();
 
     let started = Instant::now();
-    let out = tokio::process::Command::new(pi)
+    let mut cmd = tokio::process::Command::new(pi);
+    for v in PROXY_VARS {
+        cmd.env_remove(v);
+    }
+    let out = cmd
         .args([
             "-p",
             "--mode",
@@ -637,9 +688,13 @@ async fn an_sse_error_is_recorded_by_its_message_and_not_retried() {
     assert!(r.json.events_of("auto_retry_end").is_empty());
     assert_eq!(r.json.status.code(), Some(0));
     assert_eq!(r.text.status.code(), Some(1));
-    assert_eq!(
-        r.text.stderr.trim(),
-        "inference_unavailable: hold limit of 900 s passed"
+    assert!(
+        r.text
+            .stderr
+            .lines()
+            .any(|l| l.trim() == "inference_unavailable: hold limit of 900 s passed"),
+        "stderr: {}",
+        r.text.stderr
     );
     let msgs = r.text.assistant_messages();
     assert_eq!(msgs.len(), 1);

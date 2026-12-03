@@ -75,13 +75,22 @@ the tables are in `docs/inference-gateway.md`, A5, "Measured".
   prefix alone does not make pi retry. Reopen if pi starts recording the
   error's `code` or `type`.
 - Which endpoint errors pi should retry is left to the endpoint; A1 item 7
-  names the words in pi's pattern that cause a retry. Reason: it depends
+  names the two patterns in pi that decide it. Reason: it depends
   on the gateway's hold and retry policy in interchange, not on autobahn.
 - A raw TCP stub instead of axum: the test needs exact control of when
   each byte is sent and to see the client close, and it adds no dependency.
 - The scaled-down tests set `retry.provider.timeoutMs` explicitly, so they
   do not depend on it defaulting to `httpIdleTimeoutMs`; the full-scale
   tests use pi's defaults, which is what workers run with.
+- The endpoint's 503 carries the JSON body `{"error": {...}}` (A1 item 4).
+  Reason: pi records a 503 as `503: ` plus the body's `error` object only
+  when that object is present; an empty or plain-text body gives `503 `
+  and other text (`formatProviderError` in `pi-ai/dist/utils/error-body.js`),
+  which task 4's match would miss. Found in review of PR #35.
+- `run_pi` removes `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and their
+  lowercase forms. Reason: pi uses undici's `EnvHttpProxyAgent`, so a proxy
+  in the test's environment sent pi's requests to the proxy instead of the
+  stub. Found in review of PR #35.
 
 ## Ruled out
 
@@ -95,5 +104,7 @@ the tables are in `docs/inference-gateway.md`, A5, "Measured".
 - Task 4 (AB-83) implements the `inference_unavailable` match on the form
   recorded in A4.
 - The gateway (interchange) has to adopt the `inference_unavailable: `
-  prefix from A1 item 7.
-- Whether pi reads `Retry-After` was not checked.
+  prefix from A1 item 7 and the 503 JSON body from A1 item 4.
+- `Retry-After` was not measured. From the source, pi reads it only for
+  `retry.provider` retries, which default to 0
+  (`pi-ai/dist/utils/provider-retry.js`).
