@@ -6,7 +6,7 @@ use serde_json::json;
 use sqlx::{QueryBuilder, Sqlite, SqliteConnection};
 
 use super::{EventScope, Service, TaskFilter, new_id, push_visible, unique_to_conflict};
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, after_commit};
 use crate::model::{Actor, Customer, Project, ProjectBrief, ProjectRename, ProjectStatus};
 
 pub(super) const PROJECT_SELECT: &str = "SELECT p.id, c.slug AS customer, p.key, p.name, p.summary, p.repo, p.status, \
@@ -212,7 +212,7 @@ impl Service {
         )
         .await?;
         tx.commit().await?;
-        self.get_project(actor, &key).await
+        after_commit(self.get_project(actor, &key).await)
     }
 
     pub async fn update_project(
@@ -272,7 +272,7 @@ impl Service {
         )
         .await?;
         tx.commit().await?;
-        self.get_project(actor, key).await
+        after_commit(self.get_project(actor, key).await)
     }
 
     pub async fn list_projects(

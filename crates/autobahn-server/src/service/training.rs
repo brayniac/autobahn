@@ -16,7 +16,7 @@ use sqlx::{QueryBuilder, Sqlite};
 use super::handoffs::{MAX_HANDOFF_BYTES, check_len, validate_agent, validate_code};
 use super::tasks::scope;
 use super::{Service, new_id};
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, after_commit};
 use crate::model::{
     Actor, AgentInfo, Attempt, AttemptOutcome, ClaimCheck, CodeRef, Customer, NewAttempt,
     NewReview, Project, Review, TextSource, Verdict, ts,
@@ -425,7 +425,7 @@ impl Service {
         )
         .await?;
         tx.commit().await?;
-        self.fetch_attempt(&id).await
+        after_commit(self.fetch_attempt(&id).await)
     }
 
     /// Fill the usage columns of attempts that have a stored trajectory and
@@ -651,7 +651,12 @@ impl Service {
         tx.commit().await?;
         let mut qb = QueryBuilder::<Sqlite>::new(REVIEW_SELECT);
         qb.push(" AND r.id = ").push_bind(id);
-        let row: ReviewRow = qb.build_query_as().fetch_one(&self.pool).await?;
+        let row: ReviewRow = after_commit(
+            qb.build_query_as()
+                .fetch_one(&self.pool)
+                .await
+                .map_err(Error::from),
+        )?;
         Ok(row.into())
     }
 

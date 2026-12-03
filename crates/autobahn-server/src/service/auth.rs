@@ -3,7 +3,7 @@
 use sha2::{Digest, Sha256};
 
 use super::{Service, new_id, unique_to_conflict};
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, after_commit};
 use crate::model::{Actor, Customer};
 
 /// How stale a token's `last_used_at` may get before a request updates it.
@@ -117,7 +117,7 @@ impl Service {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        self.actor_by_id(&actor_id).await
+        after_commit(self.actor_by_id(&actor_id).await)
     }
 
     pub async fn actor_by_id(&self, id: &str) -> Result<Actor> {
@@ -204,7 +204,7 @@ impl Service {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
-        Ok((self.actor_by_id(&actor_id).await?, token))
+        Ok((after_commit(self.actor_by_id(&actor_id).await)?, token))
     }
 
     /// Resolve a bearer token to its actor.

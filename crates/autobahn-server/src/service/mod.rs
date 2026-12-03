@@ -59,7 +59,7 @@ pub(crate) struct EventScope<'a> {
 
 /// How long a statement waits for another connection's write lock before
 /// it fails with SQLITE_BUSY ("database is locked").
-const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
+pub const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl Service {
     /// Open (creating if needed) the database at `url` and run migrations.

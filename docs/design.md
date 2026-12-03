@@ -296,12 +296,19 @@ committed before it failed. A statement that fails with SQLITE_BUSY (code
 so the server answers it differently: an HTTP request gets 503 with
 `Retry-After: 1`, and an MCP tool returns a tool error whose text starts
 `database busy, not applied, retry:` (`BUSY_NOT_APPLIED` in
-`crates/autobahn-types`). The client counts both as not sent. This holds
-for a whole request because each handler's writes are one `write_tx`
-(`BEGIN IMMEDIATE`) transaction or a single statement; with the write lock
-taken at the start, the COMMIT does not fail with BUSY after earlier
-writes. The one write that follows a commit is `catch_up`'s read mark,
-and the read it follows changes nothing. The client reads only the status
+`crates/autobahn-types`). The client counts both as not sent; for a tool
+error, only when the first text of the result starts with the marker, so
+an error that quotes it (a task reference echoed in "not found") is still
+a refusal. This holds for a whole request because each handler's writes
+are one `write_tx` (`BEGIN IMMEDIATE`) transaction or a single statement,
+and a COMMIT that fails with BUSY leaves its transaction to be rolled
+back. A read made after a commit to build the response (the latest
+handoff in `claim_task`, the stored review in `review_attempt`, the
+attempt in `record_attempt`, the project in `create_project` and
+`update_project`) goes through `error::after_commit`, which turns a BUSY
+into a 500. The one write that follows a commit is `catch_up`'s read mark,
+after a read-only transaction, so a BUSY there did not apply anything
+either. The client reads only the status
 and `Retry-After` of a 503 from an MCP call (rmcp keeps no other header),
 so a proxy that adds `Retry-After` to a 503 for a request it forwarded
 would make the client repeat a call that was applied. Tool errors,

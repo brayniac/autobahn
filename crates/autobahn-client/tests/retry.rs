@@ -47,13 +47,17 @@ struct Stub {
 }
 
 async fn stub() -> Stub {
+    stub_with_busy_timeout(autobahn_server::service::BUSY_TIMEOUT).await
+}
+
+/// A stub whose server gives up on a held lock after `busy_timeout`.
+async fn stub_with_busy_timeout(busy_timeout: Duration) -> Stub {
     let tmp = tempfile::tempdir().unwrap();
     let db = tmp.path().join("db.sqlite");
-    // A short busy timeout (long enough that ordinary contention in a loaded test run does not reach it), so a held lock makes a write fail with BUSY.
     let svc = Service::open_with(
         &format!("sqlite://{}", db.display()),
         autobahn_server::clock::Clock::System,
-        Duration::from_secs(1),
+        busy_timeout,
     )
     .await
     .unwrap();
@@ -349,7 +353,8 @@ async fn task_count(t: &Tracker) -> usize {
 #[tokio::test]
 async fn a_write_refused_for_a_busy_database_is_retried_until_the_lock_is_free() {
     use sqlx::ConnectOptions;
-    let s = stub().await;
+    // A short busy timeout, so a write fails with BUSY while the lock is held.
+    let s = stub_with_busy_timeout(Duration::from_millis(500)).await;
     let t = Tracker::with_policy(&s.proxy.url(), &s.token, fast(Duration::from_secs(30)));
     let _: Value = t.call("whoami", json!({})).await.unwrap();
     let before = task_count(&t).await;
@@ -363,14 +368,19 @@ async fn a_write_refused_for_a_busy_database_is_retried_until_the_lock_is_free()
         .await
         .unwrap();
     s.counts.tool_calls.store(0, Ordering::SeqCst);
+    // Hold the lock until the client has sent the call a second time, so at
+    // least one try fails with BUSY however slow the run is.
+    let counts = s.counts.clone();
     let release = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(2500)).await;
+        while counts.tool_calls.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         sqlx::query("COMMIT").execute(&mut holder).await.unwrap();
     });
     let v = create_task(&t).await.unwrap_or_else(|e| panic!("{e:#}"));
     release.await.unwrap();
     assert_eq!(v["title"], "Retried");
-    // The first tries failed with BUSY (each waits 1 s) and were sent again.
+    // The first try failed with BUSY and was sent again.
     assert!(s.counts.tool_calls.load(Ordering::SeqCst) >= 2);
     assert!(t.retries() >= 1);
     assert_eq!(task_count(&t).await, before + 1);
@@ -397,6 +407,32 @@ async fn a_503_counts_as_not_applied_only_with_retry_after() {
     let e = create_task(&t).await.unwrap_err();
     assert!(format!("{e:#}").contains("not sent again"), "{e:#}");
     assert_eq!(s.counts.tool_calls.load(Ordering::SeqCst), 1);
+}
+
+/// A tool error that only quotes the not-applied marker, here in a task
+/// reference the server echoes back, is a refusal and is not sent again.
+#[tokio::test]
+async fn a_tool_error_quoting_the_busy_marker_is_not_retried() {
+    let s = stub().await;
+    let t = Tracker::with_policy(&s.proxy.url(), &s.token, fast(Duration::from_secs(20)));
+    let _: Value = t.call("whoami", json!({})).await.unwrap();
+    s.counts.tool_calls.store(0, Ordering::SeqCst);
+    let started = Instant::now();
+    let e = t
+        .call::<Value>(
+            "claim_task",
+            json!({ "task": format!("{} WEB-1", autobahn_types::BUSY_NOT_APPLIED) }),
+        )
+        .await
+        .unwrap_err();
+    assert!(is_refusal(&e), "{e:#}");
+    assert!(
+        format!("{e:#}").contains(autobahn_types::BUSY_NOT_APPLIED),
+        "{e:#}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(5), "{e:#}");
+    assert_eq!(s.counts.tool_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(t.retries(), 0);
 }
 
 #[path = "support/proxy.rs"]

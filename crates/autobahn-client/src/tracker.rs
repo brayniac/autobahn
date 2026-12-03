@@ -258,11 +258,7 @@ fn classify(e: &anyhow::Error) -> Failure {
 /// return, so those are followed here.
 fn classify_one(cause: &(dyn std::error::Error + 'static)) -> Option<Failure> {
     type HttpError = StreamableHttpError<reqwest::Error>;
-    if let Some(t) = cause.downcast_ref::<ToolError>() {
-        // The server says a busy database stopped the call before it wrote.
-        if t.0.contains(autobahn_types::BUSY_NOT_APPLIED) {
-            return Some(Failure::NotSent);
-        }
+    if cause.downcast_ref::<ToolError>().is_some() {
         return Some(Failure::Refused);
     }
     if let Some(r) = cause.downcast_ref::<PostRejected>() {
@@ -426,9 +422,15 @@ impl Tracker {
                     .iter()
                     .filter_map(|c| c.as_text().map(|t| t.text.clone()))
                     .collect();
+                // The server says a busy database stopped the call before it
+                // wrote. Only the start of the first text counts, so a message
+                // that quotes the marker (a task reference, say) is a refusal.
+                let busy = msg
+                    .first()
+                    .is_some_and(|t| t.starts_with(autobahn_types::BUSY_NOT_APPLIED));
                 let e = ToolError(format!("autobahn {}: {}", params.name, msg.join(" ")));
                 let e = anyhow::Error::from(e);
-                let f = classify(&e);
+                let f = if busy { Failure::NotSent } else { classify(&e) };
                 Err((e, f))
             }
             Ok(r) => Ok(r),

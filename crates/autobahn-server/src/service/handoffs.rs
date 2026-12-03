@@ -6,7 +6,7 @@ use sqlx::{QueryBuilder, Sqlite, SqliteConnection};
 
 use super::tasks::{fetch_task, scope};
 use super::{Service, new_id};
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, after_commit};
 use crate::model::{Actor, AgentInfo, CodeRef, Handoff, NewHandoff, Task, ts};
 use crate::service::projects::normalize_repo;
 use crate::service::tasks::{DEFAULT_LEASE_MINUTES, MINUTE_MS};
@@ -284,7 +284,8 @@ impl Service {
         let task = self
             .claim_task(actor, reference, lease_minutes, agent)
             .await?;
-        let handoff = self.latest_handoff(&task.id).await?;
+        // The claim has committed: a BUSY here must not read as "not applied".
+        let handoff = after_commit(self.latest_handoff(&task.id).await)?;
         Ok((task, handoff))
     }
 
