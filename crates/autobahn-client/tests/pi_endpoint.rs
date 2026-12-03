@@ -780,8 +780,8 @@ async fn an_sse_error_after_content_keeps_the_content() {
 /// for task 4's `inference_unavailable` match: `errorMessage` is
 /// `"<status>: <the body's error object as JSON>"`. pi retries it as a 5xx
 /// after 100, 200 and 400 ms, doubling from the `retry.baseDelayMs` 100
-/// that `fast_retry` sets (pi's default of 2000 gives 2, 4 and 8 s), not
-/// after the 1 s in `Retry-After`.
+/// that `fast_retry` sets (per pi's source, its default of 2000 gives 2, 4
+/// and 8 s), not after the 1 s in `Retry-After`.
 #[tokio::test]
 async fn an_http_503_is_retried_and_recorded_with_its_status() {
     let Some(pi) = pi_or_skip() else { return };
