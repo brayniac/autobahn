@@ -175,7 +175,8 @@ fn seconds(d: Duration) -> String {
     }
 }
 
-/// Whether `e` is a call that got no response within its retry budget.
+/// Whether `e` is a call that ran out of retry budget without an answer, or
+/// with only not-applied answers ([`Unreachable`]).
 pub fn is_unreachable(e: &anyhow::Error) -> bool {
     e.downcast_ref::<Unreachable>().is_some()
 }

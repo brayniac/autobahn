@@ -274,9 +274,10 @@ a try that gets no response. The client never handles vendor credentials.
 ### Retrying server calls
 
 Every server call the client makes goes through `Tracker`
-(`crates/autobahn-client/src/tracker.rs`). A call that gets no response is
+(`crates/autobahn-client/src/tracker.rs`). A call that gets no response, or
+that the server answers as not applied because its database was busy, is
 retried, so a server restart or a reboot of its host does not fail a tool
-call or a job. A call the server answers is never retried.
+call or a job. Any other answer from the server is never retried.
 
 Each failed try is classified by its error:
 
@@ -299,7 +300,8 @@ request differently: an HTTP request gets 503 with `Retry-After: 1`, and an
 MCP tool returns a tool error whose text starts `database busy, not
 applied, retry:` (`BUSY_NOT_APPLIED` in `crates/autobahn-types`). Only those
 primary result codes match. sqlx reports the extended code, so an extended
-code such as SQLITE_BUSY_SNAPSHOT (517) is still a 500.
+code such as SQLITE_BUSY_SNAPSHOT (517) is answered as any other database
+error (a 500, or a tool error without the marker).
 
 The client counts both answers as not sent. For a tool error, it does so
 only when the first text of the result starts with the marker. An error
@@ -332,8 +334,9 @@ server's busy timeout. So within the 60 s tool-call budget, a lock held past
 about 30 s leaves time for one more try. That try can time out on the client
 side first, and then a call that is not safe to repeat fails as "may have
 been applied". A call whose every try got a busy answer fails with
-`Unreachable` (below), and its last error starts with the marker. The
-warning logged for each retry says "got no response" for a busy answer too.
+`Unreachable` (below). For a tool call, its last error contains the marker;
+for a POST, it carries the 503 status and the database message. The warning
+logged for each retry says "got no response" for a busy answer too.
 
 Tool errors, including a database error inside a tool, come back as a
 `ToolError`, not a 500.

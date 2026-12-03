@@ -39,7 +39,7 @@ impl Error {
     /// `Retry-After`, or a tool error starting
     /// [`autobahn_types::BUSY_NOT_APPLIED`]). sqlx reports the extended result
     /// code, so only these primary codes match; an extended code such as
-    /// SQLITE_BUSY_SNAPSHOT (517) stays a 500.
+    /// SQLITE_BUSY_SNAPSHOT (517) is answered as any other database error.
     ///
     /// Such a statement did not write, and a COMMIT that fails with it leaves
     /// the transaction to be rolled back. In a request handler the writes are

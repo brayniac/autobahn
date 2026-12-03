@@ -5,6 +5,16 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ## Unreleased
 
+### Upgrading from 0.1.9
+
+- A 0.1.9 client talking to the new server reads the not-applied tool error
+  as a refusal, as it read the old database error. It reads a 503 as "may
+  have been applied". It repeats `POST /api/attempts` and other calls that
+  are safe to repeat, and fails other calls with `not sent again`. The new
+  client talking to a 0.1.9 server behaves as 0.1.9. A proxy in front of the
+  server that adds `Retry-After` to a 503 for a request it forwarded would
+  make the new client repeat a call that was applied.
+
 ### Changed
 
 - autobahn-server answers 503 with `Retry-After: 1` when a request's
@@ -20,13 +30,6 @@ and a `v<digit>` tag builds the server's Debian package.
   to answer, and each try of a tool call is allowed at least 30 s, so a lock
   held for longer than about 30 s can still fail an interactive call. A 503
   without `Retry-After` is still treated as "may have been applied".
-- A 0.1.9 client talking to the new server reads the not-applied tool error
-  as a refusal, as it read the old database error. It reads a 503 as "may
-  have been applied". It repeats `POST /api/attempts` and other calls that
-  are safe to repeat, and fails other calls with `not sent again`. The new
-  client talking to a 0.1.9 server behaves as 0.1.9. A proxy in front of the
-  server that adds `Retry-After` to a 503 for a request it forwarded would
-  make the new client repeat a call that was applied.
 
 ## 0.1.9 - 2026-12-03
 

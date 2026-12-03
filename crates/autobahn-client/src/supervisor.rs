@@ -2452,8 +2452,9 @@ async fn after_worker(sup: &mut Sup, sig: &Signals, lr: LoopResult, prep: &Prepa
             })?;
             // A release that got no response for its whole budget was never
             // applied (a release is sent again only when its request did not
-            // leave this machine), so the worker's handoff is kept for the
-            // next client start.
+            // leave this machine or the server answered that it was not
+            // applied), so the worker's handoff is kept for the next client
+            // start.
             let kept = match &fe.at {
                 FinishFail::Release { code } if is_unreachable(&fe.err) => {
                     let h = NewHandoff {
