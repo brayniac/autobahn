@@ -324,8 +324,7 @@ All run in the client with the panel's actor and token.
   reference dispatch starts from the default branch (`dispatch.rs:497-511`) and
   the push to `task/<id>` is refused. The handoff goes to every project, like any handoff
   today; the training opt-in rule governs only the panel's own stored evidence and
-  exports. Release the lease to state `ready` (`claim_task` moves only `backlog`
-  and `ready` tasks to `in_progress`, `tasks.rs:332`), then redispatch; the
+  exports. Release the lease to state `ready`, then redispatch; the
   dispatch prompt includes the latest handoff (`dispatch.rs:560`). The redispatch
   releases the lease first and `dispatch` proceeds as today: it builds its tracker
   from the worker's token and claims as the worker (`dispatch.rs:308-309`,
@@ -335,7 +334,7 @@ All run in the client with the panel's actor and token.
   panel keeps its status; its `redispatch` record has `next_panel` null, and its
   runner keeps the heartbeat, until a panel exists on the redispatched attempt, so
   resume finds an open chain like a `running` panel.
-  A resumed runner without the job in memory finds the attempt with
+  A runner that does not have the job id finds the attempt with
   `list_attempts`; if the job failed (task back in `ready`, `dispatch.rs:1337`)
   or no attempt appears within the worker's timeout, it escalates with the job's
   error.
@@ -351,10 +350,11 @@ All run in the client with the panel's actor and token.
   after `dispatch` returns a job id. A runner resuming a panel whose `redispatch` is
   recorded and not `done`, with the task still `ready` and no newer job, follows
   the recorded worker, and escalates if that worker is not in its local config.
-- Escalation goes to the attention list, AB-44 (ready), ordered before or alongside
+- Escalation goes to the attention list, AB-44 (done), ordered before or alongside
   task 4. If it is absent when task 4 ships, the panel releases the task to
   `blocked` with a note naming the panels; no other channel is added.
-- `needs_human`: the task stays in `review` and the lease is released with a note.
+- `needs_human`: the lease is released with `state=review` and a note, so the
+  task is back in `review`.
 - A human closes the task mid-panel: the runner checks the task state at each
   heartbeat and round boundary, stops its jobs and sets the panel to `superseded`,
   with no action. Its reviews stay and are scored against the human decision.
@@ -370,21 +370,23 @@ scripted reviewers. The long-running runner (AB-51) calls the same code: all pan
 state is on the server.
 
 `review_panel` takes the attempt id of a dispatched job (attempts come only from
-dispatch, `dispatch.rs:1204`). It refuses a failed attempt, a task not in
+dispatch, `upload_attempt_with` in `dispatch.rs`). It refuses a failed attempt, a task not in
 `review`, and an attempt with a panel `running`, `agreed` or `tiebroken`. A re-run
 after `failed`, `needs_human` or `superseded` is a new row.
 
 ### Trigger and pending uploads
 
 The attempt id exists only after the upload succeeds. A job stays `running` until
-the upload succeeds or its tries end (`dispatch.rs:978`); a failed upload leaves
-`attempt.pending.json` (`dispatch.rs:58`), retried at the next client start
-(`dispatch.rs:1021`, `main.rs:88-94`). Jobs are in memory (`dispatch.rs:208`), so
-after a restart the session finds the attempt with `list_attempts`
+the upload succeeds or its tries end (`after_worker` in `supervisor.rs`); a failed
+upload leaves `attempt.pending.json` in the job's control directory, retried at
+the next client start (`resume_pending_attempts` in `dispatch.rs`, called from
+`main.rs`). A job and its attempt id are in
+the job's `state.json`, so after a restart `job_status` still reports the
+attempt; a session that lost the job id finds the attempt with `list_attempts`
 (`training.rs:501`): the newest with no panel and no review. Within one session,
 `wait_job` reporting an `attempt` id is the trigger; with none, `review_panel`
 refuses and says the upload is pending. A successful job's task is in `review`
-with no lease (`dispatch.rs:1337`).
+with no lease (`finish` in `dispatch.rs`).
 
 ### One runner and resume
 
@@ -402,7 +404,8 @@ again.
 
 ### Task ownership and lease
 
-`claim_task` works on a task in `review` and leaves the state (`tasks.rs:332`). The
+`claim_task` moves a task in `review` to `in_progress`, and lease expiry returns
+it to `review` (AB-50). The
 panel claims the lease as a dedicated panel actor (token in the client's `[panel]`
 config) for 60 minutes and renews it on a 10-minute timer for the whole panel, as
 dispatch does (`dispatch.rs:70-71`, `751-753`), since a round with the tiebreaker
@@ -410,7 +413,7 @@ can outlast a lease. While it is held, `complete_task` from another actor is
 refused (`tasks.rs:500`), and so is `release_task` without `force=true`
 (`tasks.rs:439`). `dispatch` refuses a leased task (`dispatch.rs:331-333`), so the
 panel releases before redispatching. If the client stops, the lease expires, the
-task stays in `review` and the next runner resumes the panel.
+sweeper returns the task to `review` and the next runner resumes the panel.
 
 ### Reviewer jobs
 
@@ -548,9 +551,9 @@ sample count before data decides) is task 13; its reward is not designed here.
 
 ## Privacy
 
-The project's effective training setting decides what is stored; until the
-per-project setting exists (AB-49) it is the customer's (`training_opt_in`,
-`training.rs:360`).
+The project's effective training setting decides what is stored: its own
+`projects.training` when set, else the customer's `training_opt_in` (AB-49;
+`record_attempt` in `training.rs`).
 
 Stored for every customer, none carrying code: finding `summary`, claim text,
 `supported`, severity, class, file and line range, stance and proposed severity,
@@ -565,9 +568,10 @@ field names. Code in free text is not detected. The redispatch handoff is outsid
 this rule and is stored like any handoff.
 
 This tightens today's handling: claim `evidence` and `corrected_handoff` are
-stored for every customer now (`training.rs:622-623`). Existing rows keep their
-text and the export reads opted-in customers only (`training.rs:713`). Experiment
-inputs and canaries come only from projects where the setting is in.
+stored for every customer now (`review_attempt` in `training.rs`). Existing rows
+keep their text and the export reads opted-in projects only (`training_attempts`
+in `training.rs`). Experiment inputs and canaries come only from projects where
+the setting is in.
 
 ## Human review
 
@@ -655,7 +659,7 @@ All depend on AB-42 (merged).
    `landed_sha` recording, the third-method tiebreak prompt, repository identity
    on panels, the redispatch chain, `delegate` skill change. Depends on: 2, 3; AB-44 before
    or alongside.
-5. **Per-project training setting** (AB-49, filed). Depends on: none.
+5. **Per-project training setting** (AB-49, done). Depends on: none.
 6. **Canaries** in fresh single-commit repositories, opted-in projects only.
    Depends on: 4, 5.
 7. **Miss detectors**, maturity window and calibration. Depends on: 4.

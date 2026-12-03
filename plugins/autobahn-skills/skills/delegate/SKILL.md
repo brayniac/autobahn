@@ -59,14 +59,18 @@ supply.
    is no longer running. Claude Code moves a tool call that runs longer
    than 120 seconds to the background and reports its result later; pass a
    `timeout_seconds` under 120 and call `wait_job` again to keep waiting in
-   the foreground. Jobs exist only inside this client process: if the
-   client restarts, the job is gone, its worker is killed, and the task
-   returns to `ready` when the lease expires.
+   the foreground. A job runs in its own supervisor process and keeps
+   running when this client exits; after a restart, `job_status` lists it
+   and `wait_job` waits on it. If its supervisor died, a recovery process
+   kills what is left of it and may release the task (`docs/design.md`,
+   "Job supervisors", subsection 2).
 5. A job that succeeded leaves the task in `review` with the worker's
-   handoff and pushed commit. A job that failed, timed out or was canceled
-   leaves it in `ready`, with a handoff that says what happened; if the
-   push also failed, there is no commit, and the handoff names the worktree
-   on this machine that holds the work.
+   handoff and pushed commit. For any other job, read the task's state
+   with `get_task` and its handoffs with `list_handoffs` rather than
+   assuming them; they depend on where the job stopped, the state it was
+   dispatched from, and whether the job still held the lease
+   (`docs/design.md`, "Job supervisors"). A handoff written after a failed
+   push names the worktree on this machine that holds the work.
 
 ## 2. Review the result
 

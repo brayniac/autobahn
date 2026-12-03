@@ -276,5 +276,212 @@ async fn metrics_is_public() {
     assert_eq!(me.status(), 401);
 }
 
+fn event_ids(v: &Value) -> Vec<(i64, String)> {
+    v["events"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no events: {v}"))
+        .iter()
+        .map(|e| {
+            (
+                e["id"].as_i64().unwrap(),
+                e["project"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+/// The catch_up entry points parse their arguments: RFC 3339 `since`, a
+/// comma-separated project list over HTTP, and `after_event`.
+#[tokio::test]
+async fn catch_up_arguments_reach_the_query() {
+    let (svc, base) = serve().await;
+    let alice = svc.create_user("alice", "Alice", false).await.unwrap();
+    svc.create_customer(None, "acme", "Acme").await.unwrap();
+    svc.add_member("acme", "alice").await.unwrap();
+    for key in ["web", "api", "ops"] {
+        svc.create_project(&alice, "acme", key, key, "", None)
+            .await
+            .unwrap();
+    }
+    let (_, tok) = svc
+        .create_token("alice", Some("claude-code"), "")
+        .await
+        .unwrap();
+
+    let http = reqwest::Client::new();
+    let get = |q: &str| {
+        http.get(format!("{base}/api/catchup?{q}"))
+            .bearer_auth(&tok)
+            .send()
+    };
+    let json = |r: reqwest::Response| async move { r.json::<Value>().await.unwrap() };
+
+    let v = json(get("since=1970-01-01T00:00:00Z").await.unwrap()).await;
+    assert_eq!(v["since_source"], "explicit");
+    let all = event_ids(&v);
+    assert_eq!(all.len(), 3, "{all:?}");
+    let v = json(
+        get("since=1970-01-01T00:00:00Z&projects=WEB,%20ops")
+            .await
+            .unwrap(),
+    )
+    .await;
+    let projects: Vec<_> = event_ids(&v).into_iter().map(|(_, p)| p).collect();
+    assert_eq!(projects, ["WEB", "OPS"]);
+    let v = json(get("after_event=0&limit=1").await.unwrap()).await;
+    assert_eq!(v["since_source"], "after_event");
+    assert_eq!(v["truncated"], true);
+    assert_eq!(event_ids(&v), all[..1]);
+
+    let c = connect(&base, &tok).await;
+    let r = call(
+        &c,
+        "catch_up",
+        json!({ "since": "1970-01-01T00:00:00Z", "after_event": all[0].0 }),
+    )
+    .await;
+    let v = r.structured_content.clone().expect("structured content");
+    assert_eq!(event_ids(&v), all[1..], "{}", text(&r));
+    let bad = c
+        .call_tool(
+            CallToolRequestParams::new("catch_up")
+                .with_arguments(json!({ "since": "yesterday" }).as_object().unwrap().clone()),
+        )
+        .await;
+    let refused = match bad {
+        Err(_) => true,
+        Ok(r) => r.is_error == Some(true),
+    };
+    assert!(refused, "an unparseable since is refused");
+}
+
+/// After `project-rename`, the MCP tools and JSON API GET routes below accept
+/// the former key in either case and answer with the current one.
+/// `review_attempt` and `POST /api/attempts` are not called here; they resolve
+/// the ref through `resolve_task` like the rest.
+#[tokio::test]
+async fn former_keys_resolve_over_mcp_and_the_api() {
+    let (svc, base) = serve().await;
+    svc.create_user("alice", "Alice", false).await.unwrap();
+    svc.create_customer(None, "acme", "Acme").await.unwrap();
+    svc.add_member("acme", "alice").await.unwrap();
+    let (_, tok) = svc
+        .create_token("alice", Some("claude-code"), "")
+        .await
+        .unwrap();
+    let alice = connect(&base, &tok).await;
+    for (tool, args) in [
+        (
+            "create_project",
+            json!({ "customer": "acme", "key": "WEB", "name": "Web", "summary": "" }),
+        ),
+        (
+            "create_task",
+            json!({ "project": "WEB", "title": "t", "body": "", "acceptance": "", "state": "ready" }),
+        ),
+    ] {
+        let r = call(&alice, tool, args).await;
+        assert_ne!(r.is_error, Some(true), "{tool}: {}", text(&r));
+    }
+    svc.rename_project("WEB", "SITE", false).await.unwrap();
+
+    let scope = json!({ "project": "web" });
+    for (tool, args) in [
+        ("project_brief", json!({ "project": "web" })),
+        (
+            "update_project",
+            json!({ "project": "web", "summary": "renamed" }),
+        ),
+        ("search_tasks", json!({ "project": "web" })),
+        ("get_task", json!({ "task": "web-1" })),
+        ("update_task", json!({ "task": "WEB-1", "priority": 1 })),
+        (
+            "create_task",
+            json!({ "project": "web", "title": "u", "body": "", "acceptance": "" }),
+        ),
+        ("claim_task", json!({ "task": "WEB-1" })),
+        ("log_progress", json!({ "task": "web-1", "note": "n" })),
+        (
+            "write_handoff",
+            json!({ "task": "WEB-1", "body": "## Goal\nx" }),
+        ),
+        (
+            "write_doc",
+            json!({ "project": "web", "path": "notes", "title": "Notes", "body": "notes", "message": "" }),
+        ),
+        ("list_docs", scope.clone()),
+        ("read_doc", json!({ "project": "web", "path": "notes" })),
+        (
+            "search_knowledge",
+            json!({ "query": "notes", "project": "web" }),
+        ),
+        (
+            "catch_up",
+            json!({ "since": "1970-01-01T00:00:00Z", "projects": ["web"] }),
+        ),
+        (
+            "release_task",
+            json!({ "task": "WEB-1", "handoff": { "body": "## Goal\ny" } }),
+        ),
+        (
+            "complete_task",
+            json!({ "task": "web-2", "summary": "done" }),
+        ),
+    ] {
+        let r = call(&alice, tool, args).await;
+        let t = text(&r);
+        assert_ne!(r.is_error, Some(true), "{tool}: {t}");
+        assert!(t.contains("SITE"), "{tool}: {t}");
+        assert!(!t.contains("WEB-"), "{tool}: {t}");
+    }
+    for (tool, args) in [
+        ("list_handoffs", json!({ "task": "web-1" })),
+        ("list_attempts", json!({ "task": "WEB-1" })),
+        ("attention", json!({ "project": "web" })),
+    ] {
+        let r = call(&alice, tool, args).await;
+        assert_ne!(r.is_error, Some(true), "{tool}: {}", text(&r));
+    }
+    // catch_up reports the rename itself.
+    let r = call(
+        &alice,
+        "catch_up",
+        json!({ "since": "1970-01-01T00:00:00Z", "projects": ["site"] }),
+    )
+    .await;
+    assert!(text(&r).contains("project_renamed"), "{}", text(&r));
+
+    let http = reqwest::Client::new();
+    for path in [
+        "/api/projects/web",
+        "/api/tasks?project=web&all=true",
+        "/api/tasks/web-1",
+        "/api/tasks/WEB-1/handoffs",
+        "/api/docs?project=web",
+        "/api/docs/read?project=web&path=notes",
+        "/api/search?q=notes&project=web",
+        "/api/activity?project=web",
+        "/api/catchup?since=1970-01-01T00:00:00Z&projects=web",
+    ] {
+        let r = http
+            .get(format!("{base}{path}"))
+            .bearer_auth(&tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "{path}");
+        let body = r.text().await.unwrap();
+        assert!(body.contains("SITE"), "{path}: {body}");
+    }
+    // The attention list can be empty, so only check the former key resolves.
+    let r = http
+        .get(format!("{base}/api/attention?project=web"))
+        .bearer_auth(&tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+}
+
 #[path = "../../../test-support/hygiene.rs"]
 mod hygiene;

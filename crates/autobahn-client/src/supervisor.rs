@@ -1,0 +1,2909 @@
+//! The detached process that owns one dispatched job (docs/design.md, "Job
+//! supervisors"). `dispatch` starts it as `autobahn-client run-job <id>`;
+//! it forks once more and calls `setsid`, so it is never a descendant of the
+//! MCP process, then spawns the worker through the start gate
+//! (`exec-worker`), waits for it, commits, pushes, releases the task and
+//! uploads the attempt. Its progress is in `state.json` in the job's control
+//! directory, which every client reads.
+//!
+//! A supervisor that dies is found by the next client that looks (the
+//! `flock` on `supervisor.lock` is free and the phase is not `done`), which
+//! starts `run-job <id> --recover`: recovery kills what is left of the job,
+//! and may release the task and upload the attempt.
+
+use std::fs::File;
+use std::future::Future;
+use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail};
+use autobahn_types::{AgentInfo, AttemptOutcome, CodeRef, Handoff, NewAttempt, NewHandoff};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::io::AsyncWriteExt;
+use tokio::sync::watch;
+
+use crate::dispatch::{
+    self, FinishFail, FinishHooks, HANDOFF_FILE, HANDOFF_FILE_BYTES, Job, JobState,
+    PENDING_ATTEMPT_FILE, PROMPT_TEMPLATE_NAME, REJECTED_ATTEMPT_FILE, RENEW_EVERY, TRAJECTORY_DIR,
+    TRAJECTORY_STDOUT_FILE, UploadMode, cap, handoff_body, read_regular_limited, truncated,
+};
+use crate::git::{PushTarget, Repo};
+use crate::jobfiles::{
+    self, CANCEL_FILE, End, FinishInput, LOCK_FILE, Layout, Owner, Phase, SUPERVISOR_LOG,
+    SideBranch, Spec, State, WorkerProc,
+};
+use crate::procs::{self, ProcRead, SUPERVISOR_ENV};
+use crate::shared_state::{self, Snapshot};
+use crate::tracker::{Tracker, is_refusal};
+
+/// Test hooks the supervisor and recovery processes honour in debug builds
+/// (subsection 8). They travel on stdin, never in a file a worker could
+/// rewrite.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Hooks {
+    /// A named point at which the process kills itself with SIGKILL.
+    pub exit_after: Option<String>,
+    /// A named point and a path: at the point, create `<path>.paused` and
+    /// wait until `<path>` exists.
+    pub pause: Option<(String, PathBuf)>,
+    /// Overrides the worker's timeout.
+    pub timeout_ms: Option<u64>,
+    /// A delay before each queue round.
+    pub queue_poll_offset_ms: Option<u64>,
+    /// `finish` fails after its `release_task` succeeded.
+    #[serde(default)]
+    pub release_response_lost: bool,
+    /// `finish`'s push fails after `git push` and its check succeeded.
+    #[serde(default)]
+    pub push_error_after_push: bool,
+    /// The first fallback release is not sent and counts as no response.
+    #[serde(default)]
+    pub fallback_release_no_response: bool,
+    /// The intermediate exits 1 right after `fork`.
+    #[serde(default)]
+    pub intermediate_exit_early: bool,
+    /// The command `in_finishing_git` starts in place of `sleep 60`. On
+    /// macOS the kernel does not return the environment of an Apple
+    /// platform binary such as /bin/sleep, so a test that needs the child
+    /// matched by its environment passes a program of its own.
+    #[serde(default)]
+    pub sleep_command: Option<Vec<String>>,
+}
+
+/// What `dispatch` or a finder passes on the supervisor's stdin: what must
+/// not be on disk.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Payload {
+    pub token: Option<String>,
+    #[serde(default)]
+    pub worker_env: Vec<(String, String)>,
+    pub supervisor_fd: Option<RawFd>,
+    pub task_fd: Option<RawFd>,
+    /// The finder's server, for a recovery from `dispatching`, which has no
+    /// `spec.json` to read it from.
+    #[serde(default)]
+    pub server: Option<String>,
+    #[serde(default)]
+    pub hooks: Hooks,
+}
+
+/// The program supervisors and gates are started from: this binary.
+pub fn own_program() -> PathBuf {
+    #[cfg(target_os = "linux")]
+    {
+        PathBuf::from("/proc/self/exe")
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        std::env::current_exe().unwrap_or_else(|_| PathBuf::from("autobahn-client"))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// exec-worker: the start gate.
+
+/// `autobahn-client exec-worker -- <program> <args>`: wait for one byte on
+/// descriptor 3, then exec the program. End of file exits 125 without
+/// running it; an exec error is written to stderr and as an errno to
+/// descriptor 4, and exits 127. Runs before any runtime or thread starts.
+pub fn exec_worker_main(args: &[String]) -> i32 {
+    // The status pipe's write end closes at exec.
+    let _ = procs::set_cloexec(4);
+    let rest = match args.iter().position(|a| a == "--") {
+        Some(i) => &args[i + 1..],
+        None => args,
+    };
+    let Some(program) = rest.first() else {
+        let _ = writeln!(std::io::stderr(), "exec-worker: no program");
+        return 127;
+    };
+    // SAFETY: descriptor 3 is the gate pipe's read end, owned by this
+    // process from here on.
+    let mut gate = unsafe { File::from_raw_fd(3) };
+    let mut b = [0u8; 1];
+    let got = loop {
+        match gate.read(&mut b) {
+            Ok(n) => break n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break 0,
+        }
+    };
+    drop(gate);
+    if got == 0 {
+        return 125;
+    }
+    use std::os::unix::process::CommandExt;
+    let e = std::process::Command::new(program).args(&rest[1..]).exec();
+    let _ = writeln!(std::io::stderr(), "exec {program}: {e}");
+    let errno = e.raw_os_error().unwrap_or(libc::ENOEXEC);
+    // SAFETY: descriptor 4 is the status pipe's write end.
+    let mut status = unsafe { File::from_raw_fd(4) };
+    let _ = status.write_all(&errno.to_ne_bytes());
+    127
+}
+
+// ---------------------------------------------------------------------------
+// run-job: the intermediate, the fork, and the supervisor's entry.
+
+/// `autobahn-client run-job <id> --state-dir <dir> [--recover]`. Reads the
+/// payload from stdin, forks, and the child (after `setsid`) runs the
+/// supervisor or recovery; the intermediate exits once the child has
+/// written its byte. Runs before any runtime or thread starts.
+pub fn run_job_main(args: &[String]) -> i32 {
+    let mut id = None;
+    let mut state_dir = None;
+    let mut recover = false;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--state-dir" => state_dir = it.next().map(PathBuf::from),
+            "--recover" => recover = true,
+            s if id.is_none() => id = Some(s.to_string()),
+            s => {
+                eprintln!("run-job: unexpected argument {s:?}");
+                return 2;
+            }
+        }
+    }
+    let (Some(id), Some(state_dir)) = (id, state_dir) else {
+        eprintln!("run-job: usage: run-job <id> --state-dir <dir> [--recover]");
+        return 2;
+    };
+    let mut input = Vec::new();
+    if let Err(e) = std::io::stdin().read_to_end(&mut input) {
+        eprintln!("run-job: reading stdin: {e}");
+        return 1;
+    }
+    let payload: Payload = match serde_json::from_slice(&input) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("run-job: stdin does not parse: {e}");
+            return 1;
+        }
+    };
+    let (r, w) = match procs::cloexec_pipe() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("run-job: pipe: {e}");
+            return 1;
+        }
+    };
+    // SAFETY: this process has one thread (no runtime has started), so the
+    // child may run any code after fork.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        eprintln!("run-job: fork: {}", std::io::Error::last_os_error());
+        return 1;
+    }
+    if pid > 0 {
+        drop(w);
+        if cfg!(debug_assertions) && payload.hooks.intermediate_exit_early {
+            return 1;
+        }
+        let mut f = File::from(r);
+        let mut b = [0u8; 1];
+        return match f.read(&mut b) {
+            Ok(1) => 0,
+            _ => 1,
+        };
+    }
+    drop(r);
+    // SAFETY: setsid has no memory-safety preconditions; the child is not a
+    // group leader, so it succeeds.
+    unsafe {
+        libc::setsid();
+    }
+    {
+        let mut f = File::from(w);
+        // The intermediate may already have exited (EPIPE; SIGPIPE is
+        // ignored in a Rust program).
+        let _ = f.write_all(&[1]);
+    }
+    set_process_name();
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .init();
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("run-job: runtime: {e}");
+            return 1;
+        }
+    };
+    let layout = Layout::new(&state_dir);
+    rt.block_on(async move {
+        let r = if recover {
+            recover_main(layout, id.clone(), payload).await
+        } else {
+            supervise_main(layout, id.clone(), payload).await
+        };
+        if let Err(e) = r {
+            tracing::error!("job {id}: {e:#}");
+            return 1;
+        }
+        0
+    })
+}
+
+/// On Linux, name the process `autobahn-job` so `pkill autobahn-client`
+/// does not match it. macOS takes the name from the executable.
+fn set_process_name() {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: PR_SET_NAME reads a NUL-terminated string of at most 16
+        // bytes.
+        unsafe {
+            libc::prctl(
+                libc::PR_SET_NAME,
+                c"autobahn-job".as_ptr() as libc::c_ulong,
+                0,
+                0,
+                0,
+            );
+        }
+    }
+}
+
+/// Take a lock descriptor passed at `fd`: mark it close-on-exec so the
+/// worker does not inherit it.
+fn adopt_fd(fd: Option<RawFd>) -> Option<File> {
+    let fd = fd?;
+    procs::set_cloexec(fd).ok()?;
+    // SAFETY: the descriptor was placed at `fd` by the parent for this
+    // process, which owns it from here on.
+    Some(unsafe { File::from_raw_fd(fd) })
+}
+
+/// Start `run-job <id>` (with `--recover` for a recovery) by the double
+/// fork: spawn the intermediate with the lock descriptors placed at 3 and 4,
+/// write `payload` to its stdin, and wait up to 10 s for it to exit. The
+/// caller closes its own lock descriptors afterwards.
+pub async fn start_detached(
+    program: &Path,
+    layout: &Layout,
+    id: &str,
+    recover: bool,
+    payload: &Payload,
+    fds: &[(RawFd, RawFd)],
+) -> Result<std::process::ExitStatus> {
+    let ctl = layout.ctl(id);
+    let ctl = if ctl.exists() {
+        ctl
+    } else {
+        layout.ctl_tmp(id)
+    };
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(ctl.join(SUPERVISOR_LOG))
+        .with_context(|| format!("opening {}", ctl.join(SUPERVISOR_LOG).display()))?;
+    let placement = procs::FdPlacement::new(fds)?;
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.arg("run-job")
+        .arg(id)
+        .arg("--state-dir")
+        .arg(&layout.state_dir);
+    if recover {
+        cmd.arg("--recover");
+    }
+    cmd.env(SUPERVISOR_ENV, id)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::from(log.try_clone()?))
+        .stderr(Stdio::from(log))
+        .kill_on_drop(false);
+    // SAFETY: the closure only calls dup2, which is async-signal-safe.
+    unsafe {
+        cmd.pre_exec(placement.pre_exec());
+    }
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("starting {} run-job", program.display()))?;
+    drop(placement);
+    if let Some(mut si) = child.stdin.take() {
+        let bytes = serde_json::to_vec(payload)?;
+        let _ = si.write_all(&bytes).await;
+        drop(si);
+    }
+    match tokio::time::timeout(Duration::from_secs(10), child.wait()).await {
+        Ok(s) => Ok(s?),
+        Err(_) => {
+            let _ = child.start_kill();
+            Ok(child.wait().await?)
+        }
+    }
+}
+
+/// Act as a finder for job `id`, whose `supervisor.lock` the caller holds
+/// (`lock`) and whose owner is dead: take the task lock if free, write
+/// `recovering`, start the recovery process, and return the state written.
+#[allow(clippy::too_many_arguments)]
+pub async fn start_recovery(
+    program: &Path,
+    layout: &Layout,
+    id: &str,
+    lock: File,
+    task_lock: Option<File>,
+    mut st: State,
+    token: Option<String>,
+    server: &str,
+    hooks: &Hooks,
+) -> Result<State> {
+    let ctl = layout.ctl(id);
+    let task_lock = match task_lock {
+        Some(l) => Some(l),
+        None => procs::try_lock(&layout.task_lock(&st.job.task))
+            .ok()
+            .flatten(),
+    };
+    if st.phase != Phase::Recovering {
+        st.recovering_from = Some(st.phase.clone());
+    }
+    st.phase = Phase::Recovering;
+    jobfiles::write_state(&ctl, &mut st, false)?;
+    let mut fds = vec![(lock.as_raw_fd(), 3)];
+    if let Some(t) = &task_lock {
+        fds.push((t.as_raw_fd(), 4));
+    }
+    let payload = Payload {
+        token,
+        worker_env: Vec::new(),
+        supervisor_fd: Some(3),
+        task_fd: task_lock.as_ref().map(|_| 4),
+        server: Some(server.to_string()),
+        hooks: hooks.clone(),
+    };
+    let r = start_detached(program, layout, id, true, &payload, &fds).await;
+    drop(lock);
+    drop(task_lock);
+    if let Err(e) = r {
+        tracing::warn!("job {id}: starting recovery failed: {e:#}");
+    }
+    Ok(st)
+}
+
+// ---------------------------------------------------------------------------
+// Shared pieces.
+
+/// The lease check's result (design: "The worker's actor and the lease
+/// check").
+#[derive(Debug, Clone)]
+pub enum LeaseCheck {
+    Pass,
+    /// Only `lease_expired` events follow the claim and nobody holds the
+    /// lease.
+    OnlyExpired,
+    Fail(String),
+    NoResponse(String),
+}
+
+impl LeaseCheck {
+    fn describe(&self) -> String {
+        match self {
+            LeaseCheck::Pass => "the lease check passed".into(),
+            LeaseCheck::OnlyExpired => {
+                "the job's lease expired and was cleared by the server".into()
+            }
+            LeaseCheck::Fail(r) => format!("the lease check failed: {r}"),
+            LeaseCheck::NoResponse(e) => format!("the lease check got no response: {e}"),
+        }
+    }
+}
+
+/// Whether a release by job `job_id` would release the job's own lease.
+pub async fn lease_check(
+    tracker: &Tracker,
+    task: &str,
+    job_id: &str,
+    worker_actor: &str,
+) -> LeaseCheck {
+    let v: Value = match tracker.call("get_task", json!({ "task": task })).await {
+        Ok(v) => v,
+        Err(e) if is_refusal(&e) => return LeaseCheck::Fail(format!("{e:#}")),
+        Err(e) => return LeaseCheck::NoResponse(format!("{e:#}")),
+    };
+    lease_check_on(&v, job_id, worker_actor)
+}
+
+fn claim_event_id(v: &Value, job_id: &str, worker_actor: &str) -> Option<i64> {
+    v["history"].as_array()?.iter().find_map(|e| {
+        (e["kind"] == "task_claimed"
+            && e["actor"].as_str() == Some(worker_actor)
+            && e["data"]["agent"]["session_id"].as_str() == Some(job_id))
+        .then(|| e["id"].as_i64())
+        .flatten()
+    })
+}
+
+fn lease_check_on(v: &Value, job_id: &str, worker_actor: &str) -> LeaseCheck {
+    let Some(claim) = claim_event_id(v, job_id, worker_actor) else {
+        return LeaseCheck::Fail(format!(
+            "condition 1: the history has no claim by {worker_actor} for job {job_id}"
+        ));
+    };
+    let mut failing: Vec<(i64, String, String, u8)> = v["history"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| {
+            let id = e["id"].as_i64()?;
+            if id <= claim {
+                return None;
+            }
+            let kind = e["kind"].as_str()?.to_string();
+            let cond = match kind.as_str() {
+                "task_claimed" | "lease_renewed" => 2,
+                "task_released" | "task_completed" | "lease_expired" => 3,
+                "task_updated" if !e["data"]["state"].is_null() => 3,
+                _ => return None,
+            };
+            let actor = e["actor"].as_str().unwrap_or("the server").to_string();
+            Some((id, kind, actor, cond))
+        })
+        .collect();
+    failing.sort_by_key(|f| f.0);
+    let holder = v["task"]["lease_holder"].as_str();
+    if !failing.is_empty() {
+        if holder.is_none() && failing.iter().all(|f| f.1 == "lease_expired") {
+            return LeaseCheck::OnlyExpired;
+        }
+        let (id, kind, actor, cond) = &failing[0];
+        return LeaseCheck::Fail(format!(
+            "condition {cond}: event {id} ({kind} by {actor}) follows the job's claim"
+        ));
+    }
+    if holder != Some(worker_actor) {
+        return LeaseCheck::Fail(format!(
+            "condition 4: the lease holder is {}, not {worker_actor}",
+            holder.unwrap_or("nobody")
+        ));
+    }
+    LeaseCheck::Pass
+}
+
+/// Whether the history has a `handoff_written` by `worker_actor` after the
+/// job's claim.
+async fn handoff_since_claim(
+    tracker: &Tracker,
+    task: &str,
+    job_id: &str,
+    worker_actor: &str,
+) -> Option<bool> {
+    let v: Value = tracker
+        .call("get_task", json!({ "task": task }))
+        .await
+        .ok()?;
+    let claim = claim_event_id(&v, job_id, worker_actor)?;
+    Some(v["history"].as_array()?.iter().any(|e| {
+        e["id"].as_i64().is_some_and(|i| i > claim)
+            && e["kind"] == "handoff_written"
+            && e["actor"].as_str() == Some(worker_actor)
+    }))
+}
+
+/// A task state to release into from a recorded prior state.
+fn release_state(prior: &str) -> &str {
+    match prior {
+        "backlog" | "ready" | "review" | "blocked" => prior,
+        _ => "ready",
+    }
+}
+
+/// The state a job's task is released into when its worker started and the
+/// job did not finish (the signal stop path, and recovery of a lost job):
+/// `review` or `blocked` if the task was dispatched from that state, else
+/// `ready`. The server's lease sweeper sends an expired lease to the same
+/// state.
+fn lost_state(prior: &str) -> &str {
+    match prior {
+        "review" | "blocked" => prior,
+        _ => "ready",
+    }
+}
+
+/// The result of `git ls-remote` after a push error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PushCheck {
+    Made,
+    NotMade,
+    Failed,
+}
+
+impl PushCheck {
+    fn as_str(self) -> &'static str {
+        match self {
+            PushCheck::Made => "made",
+            PushCheck::NotMade => "not_made",
+            PushCheck::Failed => "failed",
+        }
+    }
+}
+
+/// Whether `<remote>/<remote_branch>` is at `commit`, retried after each of
+/// `delays` while `ls-remote` fails.
+async fn check_pushed(
+    worktree: &Path,
+    hooks: &Path,
+    target: &PushTarget,
+    commit: &str,
+    delays: &[Duration],
+) -> PushCheck {
+    let repo = match Repo::open(worktree).await {
+        Ok(r) => r.without_billing_env().with_hooks_path(hooks.to_path_buf()),
+        Err(_) => return PushCheck::Failed,
+    };
+    let refname = format!("refs/heads/{}", target.remote_branch);
+    let mut tries = 0;
+    loop {
+        match repo
+            .git(&["ls-remote", "--", &target.remote, &refname])
+            .await
+        {
+            Ok(out) => {
+                let at = out.split_whitespace().next().unwrap_or("");
+                return if at == commit {
+                    PushCheck::Made
+                } else {
+                    PushCheck::NotMade
+                };
+            }
+            Err(e) => {
+                let Some(d) = delays.get(tries) else {
+                    tracing::warn!("ls-remote failed: {e:#}");
+                    return PushCheck::Failed;
+                };
+                tokio::time::sleep(*d).await;
+                tries += 1;
+            }
+        }
+    }
+}
+
+/// Remove a job's worktree, its branch, its branch config and its record,
+/// skipping parts that do not exist (`dispatch.rs`'s failed-start
+/// cleanup).
+async fn failed_start_cleanup(repo_root: &Path, worktree: &Path, branch: &str) -> Result<()> {
+    if branch.is_empty() {
+        return Ok(());
+    }
+    let repo = Repo::open(repo_root).await?;
+    // `git worktree add -b` makes the branch and the worktree together. With
+    // no worktree, the branch of that name is not the job's: a queued job's
+    // `worktree add` fails when someone created the branch after dispatch
+    // chose the name, and that branch and its config must stay.
+    if !dispatch::worktree_present(&repo, worktree).await {
+        return Ok(());
+    }
+    let cleanup = dispatch::remove_worktree_parts(&repo, worktree, branch).await;
+    for key in ["remote", "merge"] {
+        let _ = repo
+            .git(&["config", "--unset", &format!("branch.{branch}.{key}")])
+            .await;
+    }
+    dispatch::forget_if_no_entries(&repo, branch).await;
+    cleanup
+}
+
+/// What a supervisor or recovery process shares across its steps.
+struct Sup {
+    id: String,
+    layout: Layout,
+    ctl: PathBuf,
+    spec: Spec,
+    token: Option<String>,
+    tracker: Option<Arc<Tracker>>,
+    hooks: Hooks,
+    state: Arc<Mutex<State>>,
+    _lock: Option<File>,
+    task_lock: Option<File>,
+    slot_lock: Option<File>,
+    agent: AgentInfo,
+    program: PathBuf,
+}
+
+impl Sup {
+    fn st(&self) -> State {
+        self.state
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_else(|e| e.into_inner().clone())
+    }
+
+    fn save(&self, f: impl FnOnce(&mut State)) -> Result<()> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut st);
+        let done = st.phase == Phase::Done;
+        let r = jobfiles::write_state(&self.ctl, &mut st, done);
+        if let Err(e) = &r {
+            tracing::error!("job {}: writing state.json: {e:#}", self.id);
+        }
+        r
+    }
+
+    fn exit_point(&self, name: &str) {
+        // Fires once per job: a recovery started with the same hooks must
+        // get past the point the supervisor died at.
+        if cfg!(debug_assertions)
+            && self.hooks.exit_after.as_deref() == Some(name)
+            && std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(self.ctl.join(format!("hook-exited-{name}")))
+                .is_ok()
+        {
+            tracing::warn!("test hook: exit at {name}");
+            // SAFETY: kill has no memory-safety preconditions.
+            unsafe {
+                libc::kill(libc::getpid(), libc::SIGKILL);
+            }
+        }
+    }
+
+    async fn pause_point(&self, name: &str) {
+        if !cfg!(debug_assertions) {
+            return;
+        }
+        if let Some((point, path)) = &self.hooks.pause
+            && point == name
+        {
+            pause_at(path).await;
+        }
+    }
+
+    fn worktree(&self) -> &Path {
+        &self.spec.worktree
+    }
+
+    fn hooks_dir(&self) -> PathBuf {
+        self.spec.job_dir.join(shared_state::HOOKS_DIR)
+    }
+
+    fn log(&self) -> PathBuf {
+        self.spec.job_dir.join("worker.log")
+    }
+
+    fn stdout_file(&self) -> Option<PathBuf> {
+        self.spec.worker_config.trajectory_stdout.then(|| {
+            self.spec
+                .job_dir
+                .join(TRAJECTORY_DIR)
+                .join(TRAJECTORY_STDOUT_FILE)
+        })
+    }
+
+    fn machine(&self) -> &str {
+        self.spec.machine.as_deref().unwrap_or("this machine")
+    }
+
+    fn cancel_requested(&self) -> bool {
+        self.ctl.join(CANCEL_FILE).exists()
+    }
+
+    /// Release the task under the lease check. Returns what happened, for
+    /// the job's error or warnings.
+    async fn release_checked(
+        &self,
+        state: &str,
+        note: Option<String>,
+        handoff: Option<&NewHandoff>,
+    ) -> (bool, String) {
+        let Some(tracker) = &self.tracker else {
+            return (false, "no token, so nothing was released".into());
+        };
+        let st = self.st();
+        match lease_check(tracker, &st.job.task, &self.id, &st.worker_actor).await {
+            LeaseCheck::Pass => {
+                let mut args = json!({ "task": st.job.task, "state": state });
+                if let Some(n) = note {
+                    args["note"] = json!(n);
+                }
+                if let Some(h) = handoff {
+                    args["handoff"] = json!(h);
+                }
+                match tracker.call::<Value>("release_task", args).await {
+                    Ok(_) => {
+                        let _ = self.save(|s| s.released = true);
+                        (true, format!("released the task into {state}"))
+                    }
+                    Err(e) => (false, format!("the release failed: {e:#}")),
+                }
+            }
+            other => (false, format!("released nothing: {}", other.describe())),
+        }
+    }
+
+    fn new_attempt(
+        &self,
+        job: &Job,
+        fi: &FinishInput,
+        code: Option<CodeRef>,
+        handoff: Option<&Handoff>,
+        diff: Option<String>,
+        key: String,
+    ) -> (NewAttempt, Vec<String>) {
+        let worktree = self.worktree().to_path_buf();
+        let job_dir = self.spec.job_dir.clone();
+        let mut attempt = NewAttempt {
+            task: self.spec.task.clone(),
+            agent: self.agent.clone(),
+            worker: Some(self.spec.worker.clone()),
+            outcome: if job.error.is_none() {
+                AttemptOutcome::Succeeded
+            } else {
+                AttemptOutcome::Failed
+            },
+            error: job.error.as_deref().map(|e| truncated(e, 4000).to_string()),
+            base_commit: job.base_commit.clone(),
+            code,
+            handoff_id: handoff
+                .filter(|_| fi.handoff_is_workers)
+                .map(|h| h.id.clone()),
+            duration_ms: fi.duration_ms,
+            prompt: self.spec.prompt.clone(),
+            prompt_sources: self.spec.prompt_sources.clone(),
+            prompt_template: Some(PROMPT_TEMPLATE_NAME.to_string()),
+            prompt_template_version: Some(self.spec.prompt_template_version.clone()),
+            trajectory: None,
+            trajectory_format: self.spec.worker_config.trajectory_format.clone(),
+            diff,
+            idempotency_key: Some(key),
+        };
+        let notes = dispatch::attach_trajectory(
+            &mut attempt,
+            &worktree,
+            &job_dir,
+            self.stdout_file().is_some(),
+        );
+        (attempt, notes)
+    }
+
+    async fn upload(&self, attempt: &NewAttempt, mode: UploadMode) -> Result<String> {
+        let Some(tracker) = &self.tracker else {
+            bail!("no token for the worker");
+        };
+        let on_uploaded = || self.exit_point("after_upload");
+        let a = dispatch::upload_attempt_with(
+            tracker,
+            &self.spec.server,
+            attempt,
+            &self.ctl,
+            &self.spec.retry_delays(),
+            mode,
+            &on_uploaded,
+        )
+        .await?;
+        Ok(a.id)
+    }
+}
+
+async fn pause_at(path: &Path) {
+    let mut paused = path.as_os_str().to_os_string();
+    paused.push(".paused");
+    let _ = std::fs::write(&paused, b"");
+    while !path.exists() {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Load the spec and state, take the passed locks, and build the context.
+fn load(layout: Layout, id: &str, payload: &Payload) -> Result<Sup> {
+    let ctl = layout.ctl(id);
+    let lock = adopt_fd(payload.supervisor_fd);
+    let task_lock = adopt_fd(payload.task_fd);
+    jobfiles::clean_stale_state_tmp(&ctl);
+    let st = jobfiles::read_state(&ctl)?;
+    let dispatching = st.recovering_from.as_ref().unwrap_or(&st.phase) == &Phase::Dispatching;
+    let spec = match (jobfiles::read_spec(&ctl), &payload.server) {
+        (Ok(s), _) => s,
+        (Err(_), Some(server)) if dispatching && !ctl.join(jobfiles::SPEC_FILE).exists() => {
+            jobfiles::Spec::from_dispatching_state(&st, id, server, layout.job_dir(id))
+        }
+        (Err(e), _) => return Err(e),
+    };
+    let tracker = payload
+        .token
+        .as_deref()
+        .map(|t| Arc::new(Tracker::new(&spec.server, t)));
+    let agent = AgentInfo {
+        agent: spec.worker_config.agent.clone(),
+        model: spec.worker_config.model.clone(),
+        session_id: None,
+        machine: spec.machine.clone(),
+    };
+    Ok(Sup {
+        id: id.to_string(),
+        layout,
+        ctl,
+        spec,
+        token: payload.token.clone(),
+        tracker,
+        hooks: if cfg!(debug_assertions) {
+            payload.hooks.clone()
+        } else {
+            Hooks::default()
+        },
+        state: Arc::new(Mutex::new(st)),
+        _lock: lock,
+        task_lock,
+        slot_lock: None,
+        agent,
+        program: own_program(),
+    })
+}
+
+fn me(kind: &str) -> Owner {
+    let pid = std::process::id() as i32;
+    Owner {
+        kind: kind.to_string(),
+        pid,
+        start: match procs::start_time(pid) {
+            ProcRead::Found(s) => Some(s),
+            _ => None,
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Signals.
+
+const MODE_RACE: u8 = 0;
+const MODE_RECORD: u8 = 1;
+const MODE_IGNORE: u8 = 2;
+
+struct Signals {
+    rx: watch::Receiver<Option<&'static str>>,
+    mode: Arc<AtomicU8>,
+    /// The phase a signal arrived in while only recording.
+    seen_in: Arc<Mutex<Option<String>>>,
+}
+
+impl Signals {
+    /// Install the handlers. In race mode a signal only wakes the stage
+    /// race; in record mode it writes `stopped_by`; in ignore mode nothing.
+    fn install(state: Arc<Mutex<State>>, ctl: PathBuf) -> Result<Self> {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate())?;
+        let mut int = signal(SignalKind::interrupt())?;
+        let mut hup = signal(SignalKind::hangup())?;
+        let (tx, rx) = watch::channel(None);
+        let mode = Arc::new(AtomicU8::new(MODE_RACE));
+        let seen_in = Arc::new(Mutex::new(None));
+        let (m, seen) = (mode.clone(), seen_in.clone());
+        tokio::spawn(async move {
+            loop {
+                let name = tokio::select! {
+                    _ = term.recv() => "SIGTERM",
+                    _ = int.recv() => "SIGINT",
+                    _ = hup.recv() => "SIGHUP",
+                };
+                if tx.borrow().is_none() {
+                    tx.send_replace(Some(name));
+                }
+                if m.load(Ordering::SeqCst) == MODE_RECORD {
+                    record_signal(&state, &ctl, &seen, name);
+                }
+            }
+        });
+        Ok(Self { rx, mode, seen_in })
+    }
+
+    /// Switch to record mode; a signal that already arrived is recorded.
+    fn record_only(&self, state: &Arc<Mutex<State>>, ctl: &Path) {
+        self.mode.store(MODE_RECORD, Ordering::SeqCst);
+        if let Some(name) = *self.rx.borrow() {
+            record_signal(state, ctl, &self.seen_in, name);
+        }
+    }
+
+    fn ignore(&self) {
+        self.mode.store(MODE_IGNORE, Ordering::SeqCst);
+    }
+
+    /// Run `f`, unless a signal arrives first.
+    async fn race<T>(
+        &mut self,
+        f: impl Future<Output = T>,
+    ) -> std::result::Result<T, &'static str> {
+        let rx = &mut self.rx;
+        let wait = async {
+            loop {
+                if let Some(s) = *rx.borrow_and_update() {
+                    return s;
+                }
+                if rx.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            v = f => Ok(v),
+            s = wait => Err(s),
+        }
+    }
+}
+
+fn record_signal(
+    state: &Arc<Mutex<State>>,
+    ctl: &Path,
+    seen: &Arc<Mutex<Option<String>>>,
+    name: &str,
+) {
+    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+    if st.stopped_by.is_some() {
+        return;
+    }
+    st.stopped_by = Some(name.to_string());
+    if let Ok(mut s) = seen.lock() {
+        *s = Some(st.phase.to_string());
+    }
+    let _ = jobfiles::write_state(ctl, &mut st, false);
+}
+
+// ---------------------------------------------------------------------------
+// The supervisor.
+
+/// The gate process and its pipes, owned outside the stage futures so the
+/// stop path can use them after a stage was dropped.
+#[derive(Default)]
+struct Gate {
+    child: Option<tokio::process::Child>,
+    pgid: Option<u32>,
+    gate_w: Option<OwnedFd>,
+    status: StatusPipe,
+    spawned_at: Option<tokio::time::Instant>,
+}
+
+/// The status pipe's read end and the buffer every read writes into.
+#[derive(Default)]
+struct StatusPipe {
+    read_end: Option<OwnedFd>,
+    buf: Arc<Mutex<Vec<u8>>>,
+    done: Option<tokio::sync::oneshot::Receiver<()>>,
+    finished: bool,
+}
+
+impl StatusPipe {
+    /// Start reading to end of file, on a thread that writes each read
+    /// straight into the buffer.
+    fn start(&mut self) {
+        let Some(fd) = self.read_end.take() else {
+            return;
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.done = Some(rx);
+        let buf = self.buf.clone();
+        std::thread::spawn(move || {
+            let mut f = File::from(fd);
+            let mut b = [0u8; 64];
+            loop {
+                match f.read(&mut b) {
+                    Ok(0) => break,
+                    Ok(n) => buf
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .extend_from_slice(&b[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            let _ = tx.send(());
+        });
+    }
+
+    /// Wait until the read reached end of file. The receiver stays in
+    /// `self` until it completes, so a wait dropped by the signal race
+    /// leaves the stop path's wait something to await.
+    async fn wait(&mut self) {
+        self.start();
+        if let Some(rx) = self.done.as_mut() {
+            let _ = rx.await;
+            self.done = None;
+            self.finished = true;
+        }
+    }
+
+    fn errno(&self) -> Option<i32> {
+        let b = self.buf.lock().unwrap_or_else(|e| e.into_inner());
+        if b.is_empty() {
+            return None;
+        }
+        if b.len() >= 4 {
+            Some(i32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
+        } else {
+            Some(libc::EIO)
+        }
+    }
+}
+
+/// How the worker's loop ended.
+struct LoopResult {
+    worker_end: End,
+    exit_code: Option<i32>,
+    error: Option<String>,
+    duration: Duration,
+}
+
+enum Stage {
+    Queue,
+    Start,
+    Worker,
+}
+
+/// What a stage returns when no signal won.
+enum Next<T> {
+    Go(T),
+    /// The job ended inside the stage (`done` is written).
+    Ended,
+}
+
+/// What the start stage prepared, kept for the later steps.
+#[derive(Default)]
+struct Prepared {
+    push_target: Option<PushTarget>,
+    base_commit: Option<String>,
+    shared_before: Option<Snapshot>,
+}
+
+async fn supervise_main(layout: Layout, id: String, payload: Payload) -> Result<()> {
+    let mut sup = load(layout, &id, &payload)?;
+    let mut sig = Signals::install(sup.state.clone(), sup.ctl.clone())?;
+    let max_jobs = sup.spec.worker_config.max_jobs;
+    let mut prep = Prepared::default();
+    let mut gate = Gate::default();
+
+    if let Some(max) = max_jobs {
+        let ticket = take_ticket(&sup.layout, &sup.spec.worker)?;
+        sup.save(|s| {
+            s.owner = Some(me("supervisor"));
+            s.queue_ticket = Some(ticket);
+            s.phase = Phase::Queued;
+            s.job.phase = Some("queued".into());
+        })?;
+        match sig.race(queue_stage(&mut sup, max.max(1))).await {
+            Err(name) => return stop(&mut sup, &sig, Stage::Queue, name, &mut gate, &prep).await,
+            Ok(Err(e)) => return Err(e),
+            Ok(Ok(Next::Ended)) => return Ok(()),
+            Ok(Ok(Next::Go(()))) => {}
+        }
+    } else {
+        sup.save(|s| {
+            s.owner = Some(me("supervisor"));
+            s.phase = Phase::Starting;
+        })?;
+    }
+
+    match sig
+        .race(start_stage(
+            &mut sup,
+            &payload.worker_env,
+            &mut prep,
+            &mut gate,
+        ))
+        .await
+    {
+        Err(name) => return stop(&mut sup, &sig, Stage::Start, name, &mut gate, &prep).await,
+        Ok(Err(e)) => return Err(e),
+        Ok(Ok(Next::Ended)) => return Ok(()),
+        Ok(Ok(Next::Go(()))) => {}
+    }
+    let lr = match sig.race(worker_stage(&mut sup, &mut gate, &prep)).await {
+        Err(name) => return stop(&mut sup, &sig, Stage::Worker, name, &mut gate, &prep).await,
+        Ok(Err(e)) => return Err(e),
+        Ok(Ok(Next::Ended)) => return Ok(()),
+        Ok(Ok(Next::Go(lr))) => lr,
+    };
+    sig.record_only(&sup.state, &sup.ctl);
+    after_worker(&mut sup, &sig, lr, &prep).await
+}
+
+/// The next queue ticket for `worker`, read and incremented under the
+/// file's `flock`.
+fn take_ticket(layout: &Layout, worker: &str) -> Result<u64> {
+    let p = layout.queue_seq(worker);
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&p)?;
+    procs::lock_blocking(&f)?;
+    let mut s = String::new();
+    f.read_to_string(&mut s)?;
+    let n: u64 = s.trim().parse().unwrap_or(0);
+    use std::io::Seek;
+    f.set_len(0)?;
+    f.seek(std::io::SeekFrom::Start(0))?;
+    write!(f, "{}", n + 1)?;
+    f.sync_all()?;
+    Ok(n)
+}
+
+/// The queue stage (subsection 4).
+async fn queue_stage(sup: &mut Sup, max: u32) -> Result<Next<()>> {
+    let worker = sup.spec.worker.clone();
+    let mut renew = tokio::time::interval(RENEW_EVERY);
+    renew.tick().await;
+    loop {
+        if let Some(ms) = sup.hooks.queue_poll_offset_ms {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+        }
+        // 1. Recover dead jobs of the same worker.
+        for id in sup.layout.job_ids() {
+            if id == sup.id {
+                continue;
+            }
+            find_if_dead(sup, &id, |s| s.job.worker == worker).await;
+        }
+        // 2. The queued jobs of this worker with a live owner, by ticket.
+        let mut queued: Vec<(u64, String)> = Vec::new();
+        for id in sup.layout.job_ids() {
+            let ctl = sup.layout.ctl(&id);
+            let Ok(s) = jobfiles::read_state(&ctl) else {
+                continue;
+            };
+            if s.job.worker != worker || s.phase != Phase::Queued {
+                continue;
+            }
+            if matches!(procs::try_lock_existing(&ctl.join(LOCK_FILE)), Ok(None)) {
+                queued.push((s.queue_ticket.unwrap_or(u64::MAX), id));
+            }
+        }
+        queued.sort();
+        let position = queued.iter().position(|(_, i)| *i == sup.id).unwrap_or(0);
+        // 3. The first may try the slots.
+        if position == 0 {
+            match try_slots(sup, max).await? {
+                SlotTry::Took => return Ok(Next::Go(())),
+                SlotTry::Ended => return Ok(Next::Ended),
+                SlotTry::Wait => {}
+            }
+        }
+        // 4. Cancel.
+        if sup.cancel_requested() {
+            let st = sup.st();
+            let (released, what) = sup
+                .release_checked(
+                    release_state(&st.prior_state),
+                    Some(format!("job {} canceled while queued", sup.id)),
+                    None,
+                )
+                .await;
+            tracing::info!("job {}: canceled while queued; {what}", sup.id);
+            let error = if released {
+                "canceled".to_string()
+            } else {
+                format!("canceled; {what}")
+            };
+            sup.save(|s| finish_done(s, End::Canceled, Some(error)))?;
+            return Ok(Next::Ended);
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            _ = renew.tick() => {
+                if let Some(t) = &sup.tracker {
+                    let _: Result<Value> = t.call("log_progress", json!({
+                        "task": sup.spec.task,
+                        "note": format!("queued for worker {worker} (position {})", position + 1),
+                    })).await;
+                }
+            }
+        }
+    }
+}
+
+enum SlotTry {
+    Took,
+    Wait,
+    Ended,
+}
+
+async fn try_slots(sup: &mut Sup, max: u32) -> Result<SlotTry> {
+    let worker = sup.spec.worker.clone();
+    for n in 0..max {
+        let Some(slot) = procs::try_lock(&sup.layout.slot_lock(&worker, n))? else {
+            continue;
+        };
+        // The slot check.
+        for id in sup.layout.job_ids() {
+            if id == sup.id {
+                continue;
+            }
+            let ctl = sup.layout.ctl(&id);
+            let Ok(s) = jobfiles::read_state(&ctl) else {
+                continue;
+            };
+            if s.job.worker != worker || s.slot != Some(n) || s.phase == Phase::Done {
+                continue;
+            }
+            match procs::try_lock_existing(&ctl.join(LOCK_FILE)) {
+                Ok(Some(lock)) => {
+                    // Read the state again under the lock: the copy above
+                    // may predate a recovery that has since written `done`.
+                    let Ok(s) = jobfiles::read_state(&ctl) else {
+                        continue;
+                    };
+                    if s.job.worker != worker || s.slot != Some(n) || s.phase == Phase::Done {
+                        continue;
+                    }
+                    drop(slot);
+                    // A job in a phase this client does not know, or written
+                    // by a newer client, keeps its slot and is not recovered
+                    // here (subsection 6).
+                    if matches!(s.phase, Phase::Unknown(_)) || s.schema > jobfiles::SCHEMA {
+                        return Ok(SlotTry::Wait);
+                    }
+                    let token = sup.token.clone();
+                    let _ = start_recovery(
+                        &sup.program,
+                        &sup.layout,
+                        &id,
+                        lock,
+                        None,
+                        s,
+                        token,
+                        &sup.spec.server,
+                        &sup.hooks,
+                    )
+                    .await;
+                    return Ok(SlotTry::Wait);
+                }
+                _ => {
+                    drop(slot);
+                    return Ok(SlotTry::Wait);
+                }
+            }
+        }
+        let Some(tracker) = sup.tracker.clone() else {
+            drop(slot);
+            sup.save(|s| {
+                finish_done(
+                    s,
+                    End::Failed,
+                    Some("the lease was lost while queued: no token for the worker".into()),
+                )
+            })?;
+            return Ok(SlotTry::Ended);
+        };
+        let st = sup.st();
+        let lost = match lease_check(&tracker, &st.job.task, &sup.id, &st.worker_actor).await {
+            LeaseCheck::Pass => {
+                match tracker
+                    .call::<Value>(
+                        "log_progress",
+                        json!({ "task": st.job.task, "note": format!("leaving the queue for worker {worker}") }),
+                    )
+                    .await
+                {
+                    Ok(t) if t["lease_holder"].as_str() == Some(st.worker_actor.as_str()) => None,
+                    Ok(t) => Some(format!(
+                        "the lease holder is {}",
+                        t["lease_holder"].as_str().unwrap_or("nobody")
+                    )),
+                    Err(e) if is_refusal(&e) => Some(format!("{e:#}")),
+                    Err(_) => {
+                        drop(slot);
+                        return Ok(SlotTry::Wait);
+                    }
+                }
+            }
+            LeaseCheck::NoResponse(_) => {
+                drop(slot);
+                return Ok(SlotTry::Wait);
+            }
+            LeaseCheck::OnlyExpired => Some("the job's lease expired and was cleared".into()),
+            LeaseCheck::Fail(r) => Some(r),
+        };
+        if let Some(why) = lost {
+            drop(slot);
+            sup.save(|s| {
+                finish_done(
+                    s,
+                    End::Failed,
+                    Some(format!("the lease was lost while queued: {why}")),
+                )
+            })?;
+            return Ok(SlotTry::Ended);
+        }
+        sup.slot_lock = Some(slot);
+        sup.save(|s| {
+            s.phase = Phase::Starting;
+            s.slot = Some(n);
+        })?;
+        return Ok(SlotTry::Took);
+    }
+    Ok(SlotTry::Wait)
+}
+
+/// If job `id`'s owner is dead and `pred` holds for its state, start its
+/// recovery with this supervisor's token.
+async fn find_if_dead(sup: &Sup, id: &str, pred: impl Fn(&State) -> bool) {
+    let ctl = sup.layout.ctl(id);
+    let Ok(Some(lock)) = procs::try_lock_existing(&ctl.join(LOCK_FILE)) else {
+        return;
+    };
+    let Ok(s) = jobfiles::read_state(&ctl) else {
+        return;
+    };
+    if s.phase == Phase::Done
+        || matches!(s.phase, Phase::Unknown(_))
+        || s.schema > jobfiles::SCHEMA
+        || !pred(&s)
+    {
+        return;
+    }
+    let _ = start_recovery(
+        &sup.program,
+        &sup.layout,
+        id,
+        lock,
+        None,
+        s,
+        sup.token.clone(),
+        &sup.spec.server,
+        &sup.hooks,
+    )
+    .await;
+}
+
+/// Mark the state `done` with `end` and `error`.
+fn finish_done(s: &mut State, end: End, error: Option<String>) {
+    s.phase = Phase::Done;
+    s.job.state = if end == End::Succeeded {
+        JobState::Succeeded
+    } else {
+        JobState::Failed
+    };
+    if error.is_some() {
+        s.job.error = error;
+    }
+    s.end = Some(end);
+    s.slot = None;
+}
+
+/// The preparation the supervisor makes in `starting`: the worktree, the
+/// branch config, the push target, the base commit, the snapshot and the
+/// log files.
+async fn prepare(sup: &Sup, prep: &mut Prepared) -> Result<(File, File)> {
+    let spec = &sup.spec;
+    let repo = Repo::open(&spec.repo_root).await?;
+    let wt = spec
+        .worktree
+        .to_str()
+        .context("worktree path is not UTF-8")?;
+    repo.git(&[
+        "worktree",
+        "add",
+        "--quiet",
+        "-b",
+        &spec.branch,
+        wt,
+        &spec.base_rev,
+    ])
+    .await?;
+    shared_state::register_job_branch(
+        &repo,
+        &spec.branch,
+        &spec.remote,
+        &format!("refs/heads/{}", spec.remote_branch),
+    )
+    .await?;
+    repo.git(&[
+        "config",
+        &format!("branch.{}.remote", spec.branch),
+        &spec.remote,
+    ])
+    .await?;
+    repo.git(&[
+        "config",
+        &format!("branch.{}.merge", spec.branch),
+        &format!("refs/heads/{}", spec.remote_branch),
+    ])
+    .await?;
+    let push_target = repo.push_target(&spec.branch).await?;
+    let base_commit = Repo::open(&spec.worktree).await?.head().await?;
+    let shared_before = Snapshot::take(&repo).await?;
+    let log_file = File::create(sup.log())?;
+    let stdout = if spec.worker_config.trajectory_stdout {
+        File::create(
+            spec.job_dir
+                .join(TRAJECTORY_DIR)
+                .join(TRAJECTORY_STDOUT_FILE),
+        )?
+    } else {
+        log_file.try_clone()?
+    };
+    prep.push_target = Some(push_target.clone());
+    prep.base_commit = Some(base_commit.clone());
+    prep.shared_before = Some(shared_before);
+    sup.save(|s| {
+        s.push_target = Some(push_target);
+        s.job.base_commit = base_commit;
+    })?;
+    Ok((stdout, log_file))
+}
+
+/// A start that failed before a worker program ran: clean up, release into
+/// the prior state under the lease check, and write `done`.
+async fn failed_start(sup: &Sup, end: End, error: String) -> Result<()> {
+    let spec = &sup.spec;
+    let mut error = error;
+    if let Err(c) = failed_start_cleanup(&spec.repo_root, &spec.worktree, &spec.branch).await {
+        error = format!("{error}; and removing the job's worktree and branch failed: {c:#}");
+    }
+    let st = sup.st();
+    if !st.released {
+        let (released, what) = sup
+            .release_checked(
+                release_state(&st.prior_state),
+                Some(format!("dispatch failed: {error}")),
+                None,
+            )
+            .await;
+        tracing::info!("job {}: {what}", sup.id);
+        if !released {
+            error = format!("{error}; {what}");
+        }
+    }
+    sup.save(|s| {
+        s.worker = None;
+        finish_done(s, end, Some(error));
+    })
+}
+
+/// The start stage: preparation, the cancel check, the gate's spawn, the
+/// `running` write and the gate byte.
+async fn start_stage(
+    sup: &mut Sup,
+    worker_env: &[(String, String)],
+    prep: &mut Prepared,
+    gate: &mut Gate,
+) -> Result<Next<()>> {
+    let (stdout, log_file) = match prepare(sup, prep).await {
+        Ok(x) => x,
+        Err(e) => {
+            failed_start(sup, End::StartFailed, format!("{e:#}")).await?;
+            return Ok(Next::Ended);
+        }
+    };
+    sup.pause_point("before_gate").await;
+    if sup.cancel_requested() {
+        failed_start(sup, End::Canceled, "canceled".into()).await?;
+        return Ok(Next::Ended);
+    }
+    let spec = sup.spec.clone();
+    let spawned = (|| -> Result<(tokio::process::Child, OwnedFd)> {
+        let (gate_r, gate_w) = procs::cloexec_pipe()?;
+        let (status_r, status_w) = procs::cloexec_pipe()?;
+        let placement =
+            procs::FdPlacement::new(&[(gate_r.as_raw_fd(), 3), (status_w.as_raw_fd(), 4)])?;
+        let mut cmd = tokio::process::Command::new(&sup.program);
+        cmd.arg("exec-worker")
+            .arg("--")
+            .arg(&spec.program)
+            .args(&spec.args)
+            .current_dir(&spec.worktree)
+            .env_clear()
+            .envs(worker_env.iter().map(|(k, v)| (k, v)))
+            .stdout(Stdio::from(stdout))
+            .stderr(Stdio::from(log_file))
+            .stdin(if spec.stdin_prompt {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .process_group(0)
+            .kill_on_drop(true);
+        // SAFETY: the closure only calls dup2, which is async-signal-safe.
+        unsafe {
+            cmd.pre_exec(placement.pre_exec());
+        }
+        let child = cmd
+            .spawn()
+            .with_context(|| format!("starting worker {} ({})", spec.worker, spec.program))?;
+        drop(placement);
+        drop(gate_r);
+        drop(status_w);
+        gate.status.read_end = Some(status_r);
+        Ok((child, gate_w))
+    })();
+    let (mut child, gate_w) = match spawned {
+        Ok(x) => x,
+        Err(e) => {
+            failed_start(sup, End::StartFailed, format!("{e:#}")).await?;
+            return Ok(Next::Ended);
+        }
+    };
+    gate.spawned_at = Some(tokio::time::Instant::now());
+    let pid = child.id().map(|p| p as i32);
+    gate.pgid = child.id();
+    if spec.stdin_prompt
+        && let Some(mut si) = child.stdin.take()
+    {
+        let p = spec.prompt.clone();
+        tokio::spawn(async move {
+            let _ = si.write_all(p.as_bytes()).await;
+        });
+    }
+    gate.child = Some(child);
+    gate.gate_w = Some(gate_w);
+    sup.exit_point("after_spawn");
+    let start = pid.map(procs::start_time);
+    let (Some(pid), Some(ProcRead::Found(start))) = (pid, start) else {
+        kill_gate(gate).await;
+        failed_start(
+            sup,
+            End::StartFailed,
+            format!(
+                "starting worker {} ({}): could not read the gate's start time",
+                spec.worker, spec.program
+            ),
+        )
+        .await?;
+        return Ok(Next::Ended);
+    };
+    if let Err(e) = sup.save(|s| {
+        s.phase = Phase::Running;
+        s.worker = Some(WorkerProc {
+            pid,
+            start,
+            exec_ok: false,
+        });
+    }) {
+        kill_gate(gate).await;
+        failed_start(sup, End::StartFailed, format!("writing state.json: {e:#}")).await?;
+        return Ok(Next::Ended);
+    }
+    sup.exit_point("after_running");
+    sup.pause_point("before_byte").await;
+    if let Some(w) = gate.gate_w.take() {
+        let mut f = File::from(w);
+        let _ = f.write_all(&[1]);
+    }
+    Ok(Next::Go(()))
+}
+
+/// Kill and reap a gate that was never sent the byte.
+async fn kill_gate(gate: &mut Gate) {
+    gate.gate_w = None;
+    if let Some(mut c) = gate.child.take() {
+        let _ = c.start_kill();
+        let _ = c.wait().await;
+    }
+}
+
+/// The worker stage: the status read, then the worker's loop.
+async fn worker_stage(
+    sup: &mut Sup,
+    gate: &mut Gate,
+    _prep: &Prepared,
+) -> Result<Next<LoopResult>> {
+    sup.exit_point("after_gate");
+    sup.pause_point("before_status_read").await;
+    gate.status.wait().await;
+    if let Some(errno) = gate.status.errno() {
+        if let Some(mut c) = gate.child.take() {
+            let _ = c.wait().await;
+        }
+        let e = std::io::Error::from_raw_os_error(errno);
+        failed_start(
+            sup,
+            End::StartFailed,
+            format!(
+                "starting worker {} ({}): {e}",
+                sup.spec.worker, sup.spec.program
+            ),
+        )
+        .await?;
+        return Ok(Next::Ended);
+    }
+    sup.save(|s| {
+        if let Some(w) = &mut s.worker {
+            w.exec_ok = true;
+        }
+    })?;
+    let timeout = match sup.hooks.timeout_ms {
+        Some(ms) => Duration::from_millis(ms),
+        None => Duration::from_millis(sup.spec.timeout_ms),
+    };
+    let started = gate.spawned_at.unwrap_or_else(tokio::time::Instant::now);
+    let deadline = tokio::time::sleep_until(started + timeout);
+    tokio::pin!(deadline);
+    let mut renew = tokio::time::interval(RENEW_EVERY);
+    renew.tick().await;
+    let mut poll = tokio::time::interval(Duration::from_secs(1));
+    poll.tick().await;
+    let pgid = gate.pgid;
+    let child = gate.child.as_mut().context("no worker process")?;
+    let (worker_end, exit_code, error) = loop {
+        tokio::select! {
+            status = child.wait() => {
+                dispatch::kill_group(pgid, child).await;
+                break match status {
+                    Ok(s) if s.success() => (End::Succeeded, s.code(), None),
+                    Ok(s) => (End::Failed, s.code(), Some(format!("worker exited with {s}"))),
+                    Err(e) => (End::Failed, None, Some(format!("waiting for worker: {e}"))),
+                };
+            }
+            _ = &mut deadline => {
+                dispatch::kill_group(pgid, child).await;
+                break (End::TimedOut, None, Some(format!("worker timed out after {timeout:?}")));
+            }
+            _ = poll.tick() => {
+                if sup.cancel_requested() {
+                    dispatch::kill_group(pgid, child).await;
+                    break (End::Canceled, None, Some("canceled".to_string()));
+                }
+            }
+            _ = renew.tick() => {
+                if let Some(t) = &sup.tracker {
+                    let _: Result<Value> = t
+                        .call("log_progress", json!({ "task": sup.spec.task, "note": "worker running" }))
+                        .await;
+                }
+            }
+        }
+    };
+    Ok(Next::Go(LoopResult {
+        worker_end,
+        exit_code,
+        error,
+        duration: started.elapsed(),
+    }))
+}
+
+/// Read the worker's handoff file: the text, or the note that it was too
+/// long.
+fn read_handoff_file(path: &Path) -> (Option<String>, Option<String>) {
+    match read_regular_limited(path, HANDOFF_FILE_BYTES + 1) {
+        Some(b) if (b.len() as u64) > HANDOFF_FILE_BYTES => (
+            None,
+            Some(format!(
+                "The worker's handoff file was over {HANDOFF_FILE_BYTES} bytes and was not used."
+            )),
+        ),
+        Some(b) => (String::from_utf8(b).ok(), None),
+        None => (None, None),
+    }
+}
+
+/// The stop path (subsection 3).
+async fn stop(
+    sup: &mut Sup,
+    sig: &Signals,
+    stage: Stage,
+    name: &'static str,
+    gate: &mut Gate,
+    prep: &Prepared,
+) -> Result<()> {
+    sig.ignore();
+    let phase_before = sup.st().phase.to_string();
+    // 1.
+    sup.save(|s| {
+        s.phase = Phase::Stopping;
+        s.stopped_by = Some(name.to_string());
+    })?;
+    // 2.
+    let mut in_worker = matches!(stage, Stage::Worker);
+    let mut written = (None, None);
+    match stage {
+        Stage::Queue => {}
+        Stage::Start => {
+            kill_gate(gate).await;
+            sup.save(|s| s.worker = None)?;
+            let spec = &sup.spec;
+            let _ = failed_start_cleanup(&spec.repo_root, &spec.worktree, &spec.branch).await;
+        }
+        Stage::Worker => {
+            if let Some(c) = gate.child.as_mut() {
+                dispatch::kill_group(gate.pgid, c).await;
+            }
+            let exec_ok = sup.st().worker.as_ref().is_some_and(|w| w.exec_ok);
+            if !exec_ok {
+                gate.status.wait().await;
+                if gate.status.errno().is_some() {
+                    if let Some(mut c) = gate.child.take() {
+                        let _ = c.wait().await;
+                    }
+                    sup.save(|s| s.worker = None)?;
+                    let spec = &sup.spec;
+                    let _ =
+                        failed_start_cleanup(&spec.repo_root, &spec.worktree, &spec.branch).await;
+                    in_worker = false;
+                }
+            }
+            if in_worker {
+                written = read_handoff_file(&sup.worktree().join(HANDOFF_FILE));
+            }
+        }
+    }
+    let st = sup.st();
+    let side = prep
+        .push_target
+        .as_ref()
+        .map(|t| format!("{}-{}", t.remote_branch, sup.id));
+    // 3.
+    let mut not_released = None;
+    if !st.released {
+        if in_worker {
+            let target = prep.push_target.clone();
+            let body = cap(format!(
+                "**The job was stopped by {name}** (job {}). The worker's output is being pushed \
+                 to `{}/{}`; that branch has it if the push completed, otherwise worktree {} on {} \
+                 has it.\n\n{}",
+                sup.id,
+                target
+                    .as_ref()
+                    .map(|t| t.remote.as_str())
+                    .unwrap_or("origin"),
+                side.as_deref().unwrap_or(""),
+                sup.worktree().display(),
+                sup.machine(),
+                handoff_body(
+                    written.0.as_deref(),
+                    &sup.log(),
+                    sup.stdout_file().as_deref(),
+                    None,
+                    written.1.as_deref(),
+                )
+            ));
+            let h = NewHandoff {
+                body,
+                code: sup.spec.base_code.clone(),
+                agent: Some(sup.agent.clone()),
+            };
+            let (released, what) = sup
+                .release_checked(lost_state(&st.prior_state), None, Some(&h))
+                .await;
+            tracing::info!("job {}: stop path: {what}", sup.id);
+            if !released {
+                not_released = Some(what);
+            }
+        } else {
+            let (released, what) = sup
+                .release_checked(
+                    release_state(&st.prior_state),
+                    Some(format!(
+                        "job {} was stopped by {name} before its worker started",
+                        sup.id
+                    )),
+                    None,
+                )
+                .await;
+            tracing::info!("job {}: stop path: {what}", sup.id);
+            if !released {
+                not_released = Some(what);
+            }
+        }
+    }
+    let mut code = None;
+    if in_worker {
+        // 4.
+        if let (Some(target), Some(side)) = (prep.push_target.clone(), side.clone()) {
+            let pushed = push_side_branch(sup, &target, &side).await;
+            let (commit, ok) = match &pushed {
+                Ok(c) => (Some(c.clone()), true),
+                Err((c, e)) => {
+                    tracing::warn!("job {}: side branch push failed: {e:#}", sup.id);
+                    (c.clone(), false)
+                }
+            };
+            if ok {
+                code = commit.as_ref().map(|c| CodeRef {
+                    repo: target.url.clone(),
+                    branch: Some(side.clone()),
+                    commit: c.clone(),
+                });
+            }
+            sup.save(|s| {
+                s.side_branch = Some(SideBranch {
+                    remote_branch: side.clone(),
+                    commit,
+                    pushed: ok,
+                })
+            })?;
+        }
+        // 5.
+        let error = format!("stopped by {name} in phase {phase_before}");
+        let mut job = sup.st().job;
+        job.error = Some(error.clone());
+        let fi = FinishInput {
+            worker_end: None,
+            exit_code: None,
+            duration_ms: gate
+                .spawned_at
+                .map(|t| t.elapsed().as_millis().min(u64::MAX as u128) as u64),
+            error: Some(error),
+            body: None,
+            handoff_is_workers: false,
+        };
+        let diff =
+            dispatch::worktree_diff(sup.worktree(), &sup.hooks_dir(), &job.base_commit).await;
+        let key = format!("{}-{}", sup.id, now_nanos());
+        let (attempt, notes) = sup.new_attempt(&job, &fi, code, None, diff, key);
+        let r = sup.upload(&attempt, UploadMode::InJob).await;
+        sup.save(|s| {
+            s.job.warnings.extend(notes);
+            match r {
+                Ok(a) => s.job.attempt = Some(a),
+                Err(e) => s
+                    .job
+                    .warnings
+                    .push(format!("the attempt was not recorded on the server: {e:#}")),
+            }
+        })?;
+    }
+    // 6.
+    let mut error = format!("stopped by {name} in phase {phase_before}");
+    if let Some(what) = not_released {
+        error = format!("{error}; {what}");
+    }
+    sup.save(|s| finish_done(s, End::Terminated, Some(error)))
+}
+
+/// Commit what the worker left and push it to the side branch. On failure,
+/// the commit made (if any) and the error.
+async fn push_side_branch(
+    sup: &Sup,
+    target: &PushTarget,
+    side: &str,
+) -> std::result::Result<String, (Option<String>, anyhow::Error)> {
+    let r: Result<Repo> = async {
+        Ok(Repo::open(sup.worktree())
+            .await?
+            .without_billing_env()
+            .with_hooks_path(sup.hooks_dir()))
+    }
+    .await;
+    let repo = r.map_err(|e| (None, e))?;
+    let branch = repo.branch().await.map_err(|e| (None, e))?;
+    let mut message = format!("wip({}): worker output", sup.spec.task);
+    if let Some(a) = sup.spec.worker_config.attribution_line() {
+        message.push_str("\n\n");
+        message.push_str(&a);
+    }
+    repo.commit_all(&branch, &message, true, &[HANDOFF_FILE])
+        .await
+        .map_err(|e| (None, e))?;
+    let tip = repo.head().await.map_err(|e| (None, e))?;
+    if repo
+        .git(&[
+            "--no-replace-objects",
+            "cat-file",
+            "-e",
+            &format!("{tip}:{HANDOFF_FILE}"),
+        ])
+        .await
+        .is_ok()
+    {
+        return Err((
+            Some(tip.clone()),
+            anyhow!("commit {tip} has {HANDOFF_FILE}; not pushing"),
+        ));
+    }
+    let side_target = PushTarget {
+        remote: target.remote.clone(),
+        url: target.url.clone(),
+        remote_branch: side.to_string(),
+        set_upstream: false,
+    };
+    repo.push_no_verify(&side_target, &tip)
+        .await
+        .map_err(|e| (Some(tip.clone()), e))?;
+    Ok(tip)
+}
+
+fn now_nanos() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}
+
+/// "After the worker" (subsection 1): the `finishing` writes, `finish`,
+/// the fallback, the attempt, `uploading`, the cleanup and the upload.
+async fn after_worker(sup: &mut Sup, sig: &Signals, lr: LoopResult, prep: &Prepared) -> Result<()> {
+    sup.pause_point("after_loop").await;
+    // 1.
+    let duration_ms = lr.duration.as_millis().min(u64::MAX as u128) as u64;
+    sup.save(|s| {
+        s.phase = Phase::Finishing;
+        s.slot = None;
+        s.finish_input = Some(FinishInput {
+            worker_end: Some(lr.worker_end.clone()),
+            exit_code: lr.exit_code,
+            duration_ms: Some(duration_ms),
+            error: lr.error.clone(),
+            body: None,
+            handoff_is_workers: false,
+        });
+    })?;
+    sup.slot_lock = None;
+    sup.pause_point("in_finishing").await;
+    // 2.
+    let handoff_path = sup.worktree().join(HANDOFF_FILE);
+    let (written, written_note) = read_handoff_file(&handoff_path);
+    let stdout_file = sup.stdout_file();
+    let compute = |error: Option<&str>| {
+        let is_workers =
+            error.is_none() && written.as_deref().is_some_and(|s| !s.trim().is_empty());
+        let body = handoff_body(
+            written.as_deref(),
+            &sup.log(),
+            stdout_file.as_deref(),
+            error,
+            written_note.as_deref(),
+        );
+        (body, is_workers)
+    };
+    let mut error = lr.error.clone();
+    let (body, is_workers) = compute(error.as_deref());
+    sup.save(|s| {
+        if let Some(fi) = &mut s.finish_input {
+            fi.body = Some(body.clone());
+            fi.handoff_is_workers = is_workers;
+        }
+    })?;
+    let mut removal_failed = false;
+    match std::fs::symlink_metadata(&handoff_path) {
+        Ok(m) if m.file_type().is_dir() => {
+            if let Err(e) = std::fs::remove_dir_all(&handoff_path) {
+                removal_failed = true;
+                error = Some(match error {
+                    Some(prev) => format!(
+                        "{prev}; then removing the handoff directory {}: {e}",
+                        handoff_path.display()
+                    ),
+                    None => format!(
+                        "removing the handoff directory {}: {e}",
+                        handoff_path.display()
+                    ),
+                });
+            }
+        }
+        _ => {
+            let _ = std::fs::remove_file(&handoff_path);
+        }
+    }
+    sup.exit_point("after_handoff_removed");
+    let mut shared_notes = Vec::new();
+    if let (Ok(repo), Some(before)) = (
+        Repo::open(&sup.spec.repo_root).await,
+        prep.shared_before.as_ref(),
+    ) && let Ok(after) = Snapshot::take(&repo).await
+    {
+        let changes = after.changes_since(before);
+        if !changes.is_empty() {
+            shared_notes.push(shared_state::report(&changes));
+        }
+        let recorded = after.record_only_since(before);
+        if !recorded.is_empty() {
+            shared_notes.push(shared_state::report_recorded(&recorded));
+        }
+        let removed = after.removed_since(before);
+        if !removed.is_empty() {
+            shared_notes.push(shared_state::report_removed(&removed));
+        }
+    }
+    let (body, is_workers) = if removal_failed {
+        compute(error.as_deref())
+    } else {
+        (body, is_workers)
+    };
+    sup.save(|s| {
+        s.job.warnings.extend(shared_notes);
+        s.shared_compared = true;
+        if let Some(fi) = &mut s.finish_input {
+            fi.error = error.clone();
+            fi.body = Some(body.clone());
+            fi.handoff_is_workers = is_workers;
+        }
+    })?;
+    if cfg!(debug_assertions) && sup.hooks.exit_after.as_deref() == Some("in_finishing_git") {
+        // Stand in for a git command in flight: a child in this process's
+        // group that inherits AUTOBAHN_SUPERVISOR.
+        let argv = sup
+            .hooks
+            .sleep_command
+            .clone()
+            .unwrap_or_else(|| vec!["sleep".into(), "60".into()]);
+        if let Ok(c) = std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .spawn()
+        {
+            let _ = std::fs::write(sup.ctl.join("hook-sleep.pid"), c.id().to_string());
+        }
+        sup.exit_point("in_finishing_git");
+    }
+    let target = prep.push_target.clone().context("no push target")?;
+    let fhooks = FinishHooks {
+        release_response_lost: sup.hooks.release_response_lost,
+        push_error_after_push: sup.hooks.push_error_after_push,
+        after_push: Some(&|| sup.exit_point("after_push")),
+    };
+    let finished = dispatch::finish(
+        sup.worktree(),
+        &sup.hooks_dir(),
+        sup.spec.worker_config.attribution_line().as_deref(),
+        &sup.spec.task,
+        sup.tracker.as_deref().context("no token")?,
+        &sup.agent,
+        body.clone(),
+        error.is_none(),
+        target.clone(),
+        &fhooks,
+    )
+    .await;
+    // 3.
+    match finished {
+        Ok((code, handoff)) => {
+            sup.save(|s| {
+                s.finish_returned = true;
+                s.job.code = Some(code);
+                s.job.handoff = handoff;
+                s.job.error = error.clone();
+                s.job.exit_code = lr.exit_code;
+                s.released = true;
+            })?;
+        }
+        Err(fe) => {
+            let mut pushed: Option<CodeRef> = None;
+            let mut check = None;
+            match &fe.at {
+                FinishFail::Release { code } => pushed = Some(code.clone()),
+                FinishFail::Push { tip } => {
+                    let c = check_pushed(
+                        sup.worktree(),
+                        &sup.hooks_dir(),
+                        &target,
+                        tip,
+                        &sup.spec.retry_delays(),
+                    )
+                    .await;
+                    if c == PushCheck::Made {
+                        pushed = Some(CodeRef {
+                            repo: target.url.clone(),
+                            branch: Some(target.remote_branch.clone()),
+                            commit: tip.clone(),
+                        });
+                    }
+                    check = Some((c, tip.clone()));
+                }
+                FinishFail::BeforePush => {}
+            }
+            let msg = match &error {
+                Some(prev) => format!("{prev}; then {:#}", fe.err),
+                None => format!("{:#}", fe.err),
+            };
+            sup.save(|s| {
+                s.finish_returned = true;
+                s.job.code = pushed.clone();
+                s.job.error = Some(msg.clone());
+                s.job.exit_code = lr.exit_code;
+                s.push_check = check.as_ref().map(|(c, _)| c.as_str().to_string());
+            })?;
+            let tail = handoff_body(
+                written.as_deref(),
+                &sup.log(),
+                stdout_file.as_deref(),
+                None,
+                written_note.as_deref(),
+            );
+            let fallback = match &pushed {
+                Some(c) => NewHandoff {
+                    body: cap(format!(
+                        "**The worker's output was pushed to `{}/{}` at {}, but the task was not \
+                         released by the job:** {}\n\nIts worktree is {} on {}.\n\n{tail}",
+                        target.remote,
+                        target.remote_branch,
+                        c.commit,
+                        truncated(&msg, 2048),
+                        sup.worktree().display(),
+                        sup.machine(),
+                    )),
+                    code: Some(c.clone()),
+                    agent: Some(sup.agent.clone()),
+                },
+                None => {
+                    let maybe = match &check {
+                        Some((PushCheck::Failed, tip)) => format!(
+                            "The push may have reached `{}/{}` at {tip}; checking it failed.\n\n",
+                            target.remote, target.remote_branch
+                        ),
+                        _ => String::new(),
+                    };
+                    NewHandoff {
+                        body: cap(format!(
+                            "**The worker's output could not be pushed:** {}\n\n{maybe}Its \
+                             worktree is {} on {}.\n\n{tail}",
+                            truncated(&msg, 2048),
+                            sup.worktree().display(),
+                            sup.machine(),
+                        )),
+                        code: sup.spec.base_code.clone(),
+                        agent: Some(sup.agent.clone()),
+                    }
+                }
+            };
+            let tracker = sup.tracker.clone().context("no token")?;
+            let task = sup.spec.task.clone();
+            let release = |h: NewHandoff| {
+                let t = tracker.clone();
+                let task = task.clone();
+                async move {
+                    t.call::<Value>(
+                        "release_task",
+                        json!({ "task": task, "state": "ready", "handoff": h }),
+                    )
+                    .await
+                }
+            };
+            let first = if sup.hooks.fallback_release_no_response {
+                Err(anyhow!("fallback release not sent (test hook)"))
+            } else {
+                release(fallback.clone()).await
+            };
+            let mut released = false;
+            let mut handoff_written = false;
+            let mut extra: Vec<String> = Vec::new();
+            match first {
+                Ok(_) => released = true,
+                Err(e) => {
+                    let no_response = sup.hooks.fallback_release_no_response || !is_refusal(&e);
+                    let st = sup.st();
+                    let check = lease_check(&tracker, &task, &sup.id, &st.worker_actor).await;
+                    let write_handoff = || async {
+                        let mut args = serde_json::to_value(&fallback).unwrap_or_default();
+                        args["task"] = json!(task);
+                        let ok = tracker.call::<Value>("write_handoff", args).await.is_ok();
+                        sup.exit_point("after_fallback_handoff");
+                        ok
+                    };
+                    match check {
+                        LeaseCheck::Pass if no_response => match release(fallback.clone()).await {
+                            Ok(_) => released = true,
+                            Err(e2) => extra.push(format!("the fallback release failed: {e2:#}")),
+                        },
+                        LeaseCheck::Pass => {
+                            extra.push(format!("the fallback release was refused: {e:#}"));
+                            if pushed.is_some() {
+                                handoff_written = write_handoff().await;
+                            }
+                        }
+                        LeaseCheck::OnlyExpired => {
+                            handoff_written = write_handoff().await;
+                        }
+                        LeaseCheck::Fail(r) => {
+                            extra.push(format!("the fallback release was not made: {r}"))
+                        }
+                        LeaseCheck::NoResponse(r) => {
+                            extra.push(format!("the lease check got no response: {r}"))
+                        }
+                    }
+                }
+            }
+            sup.save(|s| {
+                s.released = released;
+                s.handoff_written = handoff_written;
+                if !extra.is_empty() {
+                    let prev = s.job.error.take().unwrap_or_default();
+                    s.job.error = Some(format!("{prev}; {}", extra.join("; ")));
+                }
+            })?;
+        }
+    }
+    sup.exit_point("after_released");
+    // 4.
+    let st = sup.st();
+    let fi = st.finish_input.clone().unwrap_or_default();
+    let diff = dispatch::worktree_diff(sup.worktree(), &sup.hooks_dir(), &st.job.base_commit).await;
+    let key = format!("{}-{}", sup.id, now_nanos());
+    let (attempt, notes) = sup.new_attempt(
+        &st.job,
+        &fi,
+        st.job.code.clone(),
+        st.job.handoff.as_ref(),
+        diff,
+        key,
+    );
+    let pending = sup.ctl.join(PENDING_ATTEMPT_FILE);
+    if let Err(e) = dispatch::write_pending(&pending, &sup.spec.server, &attempt) {
+        tracing::warn!("could not save {}: {e:#}", pending.display());
+    }
+    // 5.
+    sup.save(|s| {
+        s.phase = Phase::Uploading;
+        s.job.warnings.extend(notes);
+    })?;
+    sup.pause_point("in_uploading").await;
+    // 6.
+    if st.job.error.is_none() {
+        let cleaned = remove_job_worktree(&sup.spec).await;
+        sup.save(|s| s.job.cleaned_up = cleaned)?;
+    }
+    // 7.
+    let r = sup.upload(&attempt, UploadMode::InJob).await;
+    sup.exit_point("after_pending_removed");
+    let seen = sig.seen_in.lock().ok().and_then(|s| s.clone());
+    sup.save(|s| {
+        match r {
+            Ok(a) => s.job.attempt = Some(a),
+            Err(e) => s
+                .job
+                .warnings
+                .push(format!("the attempt was not recorded on the server: {e:#}")),
+        }
+        if let (Some(name), Some(phase)) = (s.stopped_by.clone(), seen) {
+            s.job
+                .warnings
+                .push(format!("got {name} in phase {phase} and finished anyway"));
+        }
+        let end = result_end(&s.job.error, &s.finish_input);
+        finish_done(s, end, None);
+    })
+}
+
+/// The result rule: `succeeded` if `error` is null; otherwise the worker's
+/// end if it is not `succeeded`; otherwise `failed`.
+fn result_end(error: &Option<String>, fi: &Option<FinishInput>) -> End {
+    if error.is_none() {
+        return End::Succeeded;
+    }
+    match fi.as_ref().and_then(|f| f.worker_end.clone()) {
+        Some(e) if e != End::Succeeded => e,
+        _ => End::Failed,
+    }
+}
+
+/// Remove a pushed job's worktree and local branch, skipping parts already
+/// gone. Returns whether both are gone.
+async fn remove_job_worktree(spec: &Spec) -> bool {
+    let Ok(repo) = Repo::open(&spec.repo_root).await else {
+        return false;
+    };
+    let ok = dispatch::remove_worktree_parts(&repo, &spec.worktree, &spec.branch)
+        .await
+        .is_ok();
+    if ok {
+        shared_state::forget_job_branch(&repo, &spec.branch).await;
+    }
+    ok
+}
+
+// ---------------------------------------------------------------------------
+// Recovery (subsection 2).
+
+async fn recover_main(layout: Layout, id: String, payload: Payload) -> Result<()> {
+    let mut sup = load(layout, &id, &payload)?;
+    let st = sup.st();
+    let from = st
+        .recovering_from
+        .clone()
+        .unwrap_or_else(|| st.phase.clone());
+    let dead_pid = st.owner.as_ref().map(|o| o.pid).unwrap_or(0);
+    // 1. The dead owner's leftover processes.
+    if let Some(o) = &st.owner
+        && (o.kind == "supervisor" || o.kind == "recovery")
+        && o.pid != std::process::id() as i32
+    {
+        let (pid, jid, start) = (o.pid, id.clone(), o.start.clone());
+        let r =
+            tokio::task::spawn_blocking(move || procs::kill_owner_group(pid, start.as_ref(), &jid))
+                .await
+                .unwrap_or_default();
+        if !r.left.is_empty() {
+            sup.save(|s| {
+                s.job.warnings.push(format!(
+                    "recovery could not read or kill processes {:?} of the dead owner's group",
+                    r.left
+                ))
+            })?;
+        }
+    }
+    sup.save(|s| s.owner = Some(me("recovery")))?;
+    sup.pause_point("before_kill").await;
+    // 2. The worker's group.
+    let mut written = (None, None);
+    if let Some(w) = st.worker.clone() {
+        let skip = matches!(
+            (w.start.boot_id(), procs::current_boot_id()),
+            (Some(a), Some(b)) if a != b
+        );
+        if !skip {
+            let state = sup.state.clone();
+            let ctl = sup.ctl.clone();
+            let jid = id.clone();
+            let r = tokio::task::spawn_blocking(move || {
+                procs::kill_worker_group(w.pid, &w.start, &jid, || {
+                    let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+                    s.kill_reason = Some("supervisor_lost".into());
+                    let _ = jobfiles::write_state(&ctl, &mut s, false);
+                })
+            })
+            .await
+            .unwrap_or_default();
+            if !r.left.is_empty() {
+                sup.save(|s| {
+                    s.job.warnings.push(format!(
+                        "recovery could not read or kill processes {:?} of the worker's group",
+                        r.left
+                    ))
+                })?;
+            }
+        }
+        sup.exit_point("after_kill");
+        if st
+            .finish_input
+            .as_ref()
+            .and_then(|f| f.body.as_ref())
+            .is_none()
+        {
+            written = read_handoff_file(&sup.worktree().join(HANDOFF_FILE));
+        }
+    }
+    sup.save(|s| s.slot = None)?;
+    // 3. The task lock.
+    let mut task_locked = sup.task_lock.is_some();
+    if !task_locked {
+        let path = sup.layout.task_lock(&sup.spec.task);
+        for _ in 0..600 {
+            if let Ok(Some(l)) = procs::try_lock(&path) {
+                sup.task_lock = Some(l);
+                task_locked = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    // 4. The token.
+    let mut no_token = None;
+    if !task_locked {
+        no_token = Some("the task lock is held by another process in this state directory".into());
+    } else if let Some(t) = &sup.tracker {
+        match t.call::<Value>("whoami", json!({})).await {
+            Ok(v) if v["actor"]["display"].as_str() == Some(st.worker_actor.as_str()) => {}
+            Ok(v) => {
+                no_token = Some(format!(
+                    "the token's actor is {}, not {}",
+                    v["actor"]["display"].as_str().unwrap_or("unknown"),
+                    st.worker_actor
+                ))
+            }
+            Err(e) => no_token = Some(format!("whoami failed: {e:#}")),
+        }
+    } else {
+        no_token = Some("no token for the worker".into());
+    }
+    if no_token.is_some() {
+        sup.tracker = None;
+    }
+    let st = sup.st();
+    let fr = st.finish_returned;
+    let mut did: Vec<String> = Vec::new();
+    if let Some(r) = &no_token {
+        did.push(format!("recovery ran without the server ({r})"));
+    }
+    if st.kill_reason.is_some() {
+        did.push("killed processes of the worker's group".into());
+    }
+    let mut attempt_id: Option<String> = None;
+    let mut warnings: Vec<String> = Vec::new();
+    let outcome_known;
+    match &from {
+        Phase::Dispatching => {
+            outcome_known = false;
+            let claimed = match &sup.tracker {
+                Some(t) => match t
+                    .call::<Value>("get_task", json!({ "task": sup.spec.task }))
+                    .await
+                {
+                    Ok(v) => claim_event_id(&v, &id, &st.worker_actor).is_some(),
+                    Err(_) => true,
+                },
+                None => false,
+            };
+            let _ = std::fs::remove_dir_all(sup.layout.job_dir(&id));
+            if claimed {
+                let (_, what) = sup
+                    .release_checked(
+                        release_state(&st.prior_state),
+                        Some(format!(
+                            "job {id}: dispatch died before the supervisor started"
+                        )),
+                        None,
+                    )
+                    .await;
+                did.push(what);
+            } else {
+                did.push("found no claim by the job, so released nothing".into());
+            }
+        }
+        Phase::Queued | Phase::Starting => {
+            outcome_known = false;
+            if from == Phase::Starting {
+                let spec = &sup.spec;
+                let _ = failed_start_cleanup(&spec.repo_root, &spec.worktree, &spec.branch).await;
+            }
+            let (_, what) = sup
+                .release_checked(
+                    release_state(&st.prior_state),
+                    Some(format!("job {id}: the supervisor died in phase {from}")),
+                    None,
+                )
+                .await;
+            did.push(what);
+        }
+        Phase::Running | Phase::Stopping | Phase::Finishing
+            if !(from == Phase::Finishing && fr) =>
+        {
+            outcome_known = false;
+            if !st.released
+                && let Some(t) = sup.tracker.clone()
+            {
+                let check = lease_check(&t, &st.job.task, &id, &st.worker_actor).await;
+                let swept = matches!(check, LeaseCheck::OnlyExpired);
+                match check {
+                    LeaseCheck::Pass | LeaseCheck::OnlyExpired => {
+                        let h = recovery_handoff(&sup, &from, &written, swept).await;
+                        if swept {
+                            let mut args = serde_json::to_value(&h).unwrap_or_default();
+                            args["task"] = json!(st.job.task);
+                            match t.call::<Value>("write_handoff", args).await {
+                                Ok(_) => {
+                                    did.push("wrote a handoff (the lease had been swept)".into())
+                                }
+                                Err(e) => did.push(format!(
+                                    "its handoff was refused ({e:#}); the worktree {} is kept, \
+                                     last commit {}",
+                                    sup.worktree().display(),
+                                    worktree_head(sup.worktree()).await.unwrap_or_default()
+                                )),
+                            }
+                        } else {
+                            let to = lost_state(&st.prior_state);
+                            match t
+                                .call::<Value>(
+                                    "release_task",
+                                    json!({ "task": st.job.task, "state": to, "handoff": h }),
+                                )
+                                .await
+                            {
+                                Ok(_) => {
+                                    sup.save(|s| s.released = true)?;
+                                    did.push(format!("released the task into {to} with a handoff"));
+                                }
+                                Err(e) => did.push(format!("the release failed: {e:#}")),
+                            }
+                        }
+                    }
+                    other => did.push(format!("released nothing: {}", other.describe())),
+                }
+            }
+            let pending = sup.ctl.join(PENDING_ATTEMPT_FILE);
+            if pending.is_file() && sup.tracker.is_some() {
+                match resume_pending(&sup).await {
+                    Ok(Some(a)) => {
+                        attempt_id = Some(a);
+                        did.push("uploaded the attempt".into());
+                    }
+                    Ok(None) => {}
+                    Err(e) => did.push(format!("the attempt upload failed: {e:#}")),
+                }
+            } else {
+                did.push("uploaded no attempt".into());
+            }
+        }
+        Phase::Finishing if !st.released => {
+            // finish_returned true, released false.
+            outcome_known = true;
+            let mut what: Vec<String> = Vec::new();
+            if let Some(t) = sup.tracker.clone() {
+                let check = lease_check(&t, &st.job.task, &id, &st.worker_actor).await;
+                what.push(check.describe());
+                match check {
+                    LeaseCheck::Pass => {
+                        let h = recovery_handoff(&sup, &from, &written, false).await;
+                        match t
+                            .call::<Value>(
+                                "release_task",
+                                json!({ "task": st.job.task, "state": "ready", "handoff": h }),
+                            )
+                            .await
+                        {
+                            Ok(_) => {
+                                sup.save(|s| s.released = true)?;
+                                what.push(
+                                    "recovery released the task into ready with a handoff".into(),
+                                );
+                            }
+                            Err(e) => what.push(format!("recovery's release failed: {e:#}")),
+                        }
+                    }
+                    LeaseCheck::OnlyExpired => {
+                        let already = handoff_since_claim(&t, &st.job.task, &id, &st.worker_actor)
+                            .await
+                            .unwrap_or(false);
+                        if already {
+                            what.push("the supervisor's own handoff reached the server, so recovery wrote none".into());
+                        } else {
+                            let h = recovery_handoff(&sup, &from, &written, true).await;
+                            let mut args = serde_json::to_value(&h).unwrap_or_default();
+                            args["task"] = json!(st.job.task);
+                            match t.call::<Value>("write_handoff", args).await {
+                                Ok(_) => what.push("recovery wrote a handoff".into()),
+                                Err(e) => {
+                                    what.push(format!("recovery's handoff was refused: {e:#}"))
+                                }
+                            }
+                        }
+                    }
+                    _ => what.push("recovery released nothing and wrote no handoff".into()),
+                }
+                match finish_attempt(&mut sup, &id).await {
+                    Ok(Some(a)) => {
+                        attempt_id = Some(a);
+                        what.push("uploaded the attempt".into());
+                    }
+                    Ok(None) => what.push("uploaded no attempt".into()),
+                    Err(e) => what.push(format!("the attempt upload failed: {e:#}")),
+                }
+            } else {
+                what.push(format!(
+                    "{}; a pending attempt, if any, stays for the next client start",
+                    no_token.clone().unwrap_or_default()
+                ));
+            }
+            warnings.push(format!(
+                "the supervisor died after finish failed; {}",
+                what.join("; ")
+            ));
+        }
+        Phase::Finishing | Phase::Uploading => {
+            // Finishing with released true, or uploading.
+            outcome_known = true;
+            let pending = sup.ctl.join(PENDING_ATTEMPT_FILE);
+            if from == Phase::Uploading {
+                if !pending.is_file() {
+                    let rejected = sup.ctl.join(REJECTED_ATTEMPT_FILE);
+                    warnings.push(if rejected.is_file() {
+                        format!(
+                            "no {PENDING_ATTEMPT_FILE} was left in uploading; the server refused \
+                             the attempt permanently ({})",
+                            rejected.display()
+                        )
+                    } else {
+                        format!(
+                            "no {PENDING_ATTEMPT_FILE} was left in uploading: the server accepted \
+                             the attempt before the supervisor died, or the file could not be \
+                             written"
+                        )
+                    });
+                }
+            } else if !pending.is_file() && !sup.ctl.join(REJECTED_ATTEMPT_FILE).is_file() {
+                build_recovered_attempt(&mut sup, &id)?;
+            }
+            if st.job.error.is_none() && st.finish_returned {
+                let cleaned = remove_job_worktree(&sup.spec).await;
+                sup.save(|s| s.job.cleaned_up = cleaned)?;
+            }
+            if sup.ctl.join(PENDING_ATTEMPT_FILE).is_file() {
+                if sup.tracker.is_some() {
+                    match resume_pending(&sup).await {
+                        Ok(a) => attempt_id = a,
+                        Err(e) => warnings
+                            .push(format!("the attempt was not recorded on the server: {e:#}")),
+                    }
+                } else {
+                    warnings.push(format!(
+                        "{}; the pending attempt stays for the next client start",
+                        no_token.clone().unwrap_or_default()
+                    ));
+                }
+            }
+            warnings.push(
+                "the supervisor died after the worker finished and recovery completed the upload"
+                    .into(),
+            );
+        }
+        other => {
+            outcome_known = false;
+            did.push(format!("phase {other} is not recovered by this client"));
+        }
+    }
+    if !sup.st().shared_compared {
+        warnings.push(
+            "no shared repository state comparison was made: the supervisor died before it".into(),
+        );
+    }
+    let st = sup.st();
+    sup.save(|s| {
+        s.job.warnings.extend(warnings);
+        if let Some(a) = attempt_id {
+            s.job.attempt = Some(a);
+        }
+        if outcome_known {
+            // The result keeps the recorded `job.error`, so what recovery
+            // did (ran without the server, killed processes) goes into the
+            // warnings.
+            s.job
+                .warnings
+                .extend(did.iter().map(|d| match d.strip_prefix("recovery ") {
+                    Some(_) => d.clone(),
+                    None => format!("recovery {d}"),
+                }));
+            let end = result_end(&s.job.error, &s.finish_input);
+            finish_done(s, end, None);
+        } else {
+            let mut e = format!("supervisor {dead_pid} exited without finishing, in phase {from}");
+            if !did.is_empty() {
+                e.push_str("; ");
+                e.push_str(&did.join("; "));
+            }
+            let _ = &st;
+            finish_done(s, End::SupervisorLost, Some(e));
+        }
+    })
+}
+
+async fn worktree_head(worktree: &Path) -> Option<String> {
+    Repo::open(worktree).await.ok()?.head().await.ok()
+}
+
+/// Resume the pending attempt in the control directory.
+async fn resume_pending(sup: &Sup) -> Result<Option<String>> {
+    let pending = sup.ctl.join(PENDING_ATTEMPT_FILE);
+    let Some(b) = std::fs::read(&pending).ok() else {
+        return Ok(None);
+    };
+    let (_, attempt) = dispatch::parse_pending(&b)?;
+    sup.upload(&attempt, UploadMode::Resume).await.map(Some)
+}
+
+/// Build the attempt a recovery uploads from `finishing` with
+/// `finish_returned`, under the key `<id>-recovered`, and write it to the
+/// pending file.
+fn build_recovered_attempt_sync(sup: &Sup, id: &str, diff: Option<String>) -> Result<()> {
+    let st = sup.st();
+    let fi = st.finish_input.clone().unwrap_or_default();
+    let (attempt, notes) = sup.new_attempt(
+        &st.job,
+        &fi,
+        st.job.code.clone(),
+        st.job.handoff.as_ref(),
+        diff,
+        format!("{id}-recovered"),
+    );
+    dispatch::write_pending(
+        &sup.ctl.join(PENDING_ATTEMPT_FILE),
+        &sup.spec.server,
+        &attempt,
+    )?;
+    sup.save(|s| s.job.warnings.extend(notes))?;
+    Ok(())
+}
+
+fn build_recovered_attempt(sup: &mut Sup, id: &str) -> Result<()> {
+    let st = sup.st();
+    let diff = tokio::task::block_in_place(|| {
+        tokio::runtime::Handle::current().block_on(dispatch::worktree_diff(
+            sup.worktree(),
+            &sup.hooks_dir(),
+            &st.job.base_commit,
+        ))
+    });
+    build_recovered_attempt_sync(sup, id, diff)
+}
+
+/// The attempt for `finishing` with `finish_returned` and `released`
+/// false: the pending file if the dead supervisor wrote it, else a built
+/// one, unless the server refused it permanently.
+async fn finish_attempt(sup: &mut Sup, id: &str) -> Result<Option<String>> {
+    if sup.ctl.join(REJECTED_ATTEMPT_FILE).is_file() {
+        return Ok(None);
+    }
+    if !sup.ctl.join(PENDING_ATTEMPT_FILE).is_file() {
+        let st = sup.st();
+        let diff =
+            dispatch::worktree_diff(sup.worktree(), &sup.hooks_dir(), &st.job.base_commit).await;
+        build_recovered_attempt_sync(sup, id, diff)?;
+    }
+    resume_pending(sup).await
+}
+
+/// The recovery handoff (subsection 2).
+async fn recovery_handoff(
+    sup: &Sup,
+    from: &Phase,
+    written: &(Option<String>, Option<String>),
+    swept: bool,
+) -> NewHandoff {
+    let st = sup.st();
+    let head = worktree_head(sup.worktree()).await;
+    let moved = head
+        .as_deref()
+        .is_some_and(|h| !st.job.base_commit.is_empty() && h != st.job.base_commit);
+    let mut code = sup.spec.base_code.clone();
+    let mut check_note = None;
+    if let Some(c) = &st.job.code {
+        code = Some(c.clone());
+    } else if moved && let (Some(h), Some(t)) = (head.as_deref(), st.push_target.as_ref()) {
+        match check_pushed(
+            sup.worktree(),
+            &sup.hooks_dir(),
+            t,
+            h,
+            &sup.spec.retry_delays(),
+        )
+        .await
+        {
+            PushCheck::Made => {
+                code = Some(CodeRef {
+                    repo: t.url.clone(),
+                    branch: Some(t.remote_branch.clone()),
+                    commit: h.to_string(),
+                });
+                check_note = Some(format!(
+                    "The dead supervisor had pushed the work to `{}/{}` at {h}.",
+                    t.remote, t.remote_branch
+                ));
+            }
+            PushCheck::NotMade => {
+                check_note = Some(format!(
+                    "The dead supervisor had not pushed the work to `{}/{}`.",
+                    t.remote, t.remote_branch
+                ))
+            }
+            PushCheck::Failed => {
+                check_note = Some(format!(
+                    "The push may have reached `{}/{}` at {h}; checking it failed.",
+                    t.remote, t.remote_branch
+                ))
+            }
+        }
+    }
+    let mut parts = vec![format!(
+        "**The supervisor for job {} died in phase {from}.** Recovery pushed nothing.",
+        sup.id
+    )];
+    parts.push(if st.kill_reason.is_some() {
+        "Recovery killed processes of the worker's group.".into()
+    } else {
+        "Recovery found no process of the worker's group running; the worker had already exited."
+            .into()
+    });
+    parts.push(format!(
+        "The worktree {} on {} is kept.",
+        sup.worktree().display(),
+        sup.machine()
+    ));
+    if moved && let Some(h) = &head {
+        parts.push(format!(
+            "The worker's last commit is {h}; it is not pushed unless this handoff's code is that \
+             commit."
+        ));
+    }
+    if let Some(n) = check_note {
+        parts.push(n);
+    }
+    if st.finish_returned {
+        if let Some(e) = &st.job.error {
+            parts.push(format!("finish failed: {}", truncated(e, 2048)));
+        }
+        if let Some(c) = &st.job.code {
+            parts.push(format!("The work was pushed at {}.", c.commit));
+        }
+    }
+    if *from == Phase::Stopping
+        && let Some(sb) = &st.side_branch
+        && sb.pushed
+    {
+        parts.push(format!(
+            "The worker's output was pushed to `{}/{}` at {}.",
+            st.push_target
+                .as_ref()
+                .map(|t| t.remote.as_str())
+                .unwrap_or("origin"),
+            sb.remote_branch,
+            sb.commit.as_deref().unwrap_or("?")
+        ));
+    }
+    if swept {
+        parts.push(
+            "The job's lease expired and was cleared by the server before recovery ran, so \
+             recovery released nothing."
+                .into(),
+        );
+    }
+    let tail = match st.finish_input.as_ref().and_then(|f| f.body.clone()) {
+        Some(b) => b,
+        None => handoff_body(
+            written.0.as_deref(),
+            &sup.log(),
+            sup.stdout_file().as_deref(),
+            None,
+            written.1.as_deref(),
+        ),
+    };
+    NewHandoff {
+        body: cap(format!("{}\n\n{tail}", parts.join(" "))),
+        code,
+        agent: Some(sup.agent.clone()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ev(id: i64, kind: &str, actor: Option<&str>, data: Value) -> Value {
+        json!({ "id": id, "kind": kind, "actor": actor, "data": data })
+    }
+
+    fn claim(id: i64, job: &str) -> Value {
+        ev(
+            id,
+            "task_claimed",
+            Some("a/w"),
+            json!({ "agent": { "session_id": job } }),
+        )
+    }
+
+    #[test]
+    fn lease_check_reports_the_first_failing_event_by_id() {
+        let v = json!({
+            "task": { "lease_holder": "b/x" },
+            "history": [claim(1, "j"), ev(2, "task_released", Some("b/x"), json!({})), ev(3, "task_claimed", Some("b/x"), json!({}))],
+        });
+        match lease_check_on(&v, "j", "a/w") {
+            LeaseCheck::Fail(r) => assert!(r.contains("event 2"), "{r}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn lease_check_passes_and_sees_a_sweep() {
+        let v = json!({ "task": { "lease_holder": "a/w" }, "history": [claim(1, "j"), ev(2, "progress", Some("a/w"), json!({}))] });
+        assert!(matches!(lease_check_on(&v, "j", "a/w"), LeaseCheck::Pass));
+        let v = json!({ "task": { "lease_holder": null }, "history": [claim(1, "j"), ev(2, "lease_expired", None, json!({}))] });
+        assert!(matches!(
+            lease_check_on(&v, "j", "a/w"),
+            LeaseCheck::OnlyExpired
+        ));
+        let v = json!({ "task": { "lease_holder": "a/w" }, "history": [claim(1, "k")] });
+        assert!(matches!(
+            lease_check_on(&v, "j", "a/w"),
+            LeaseCheck::Fail(_)
+        ));
+    }
+}

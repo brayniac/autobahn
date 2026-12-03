@@ -426,19 +426,27 @@ fn unhex(s: &str) -> Option<String> {
 }
 
 /// Whether `id` has the form of `new_job_id` in dispatch.rs:
-/// `{unix seconds in hex}-{pid}-{counter}`.
+/// `{unix seconds in hex}-{pid}-{counter}-{8 hex digits}`, or the
+/// three-part form without the random part that clients before job
+/// supervisors wrote.
 pub(crate) fn is_job_id(id: &str) -> bool {
     let mut parts = id.split('-');
-    let (Some(t), Some(pid), Some(n), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
+    let (Some(t), Some(pid), Some(n), rnd, None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
         return false;
     };
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let hex = |s: &str| s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
     !t.is_empty()
-        && t.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && hex(t)
         && digits(pid)
         && digits(n)
+        && rnd.is_none_or(|r| r.len() == 8 && hex(r))
 }
 
 /// Whether `branch` can be a job branch for a record whose merge is `merge`:

@@ -227,6 +227,9 @@ struct MTask {
     state: TaskState,
     lease: Option<(usize, i64)>,
     assignee: Option<usize>,
+    /// The state the task was claimed from when it last moved to
+    /// in_progress; read only while it is in_progress.
+    in_progress_from: Option<TaskState>,
     /// Actors with at least one `task_claimed` event.
     claimers: BTreeSet<usize>,
     last_claimant: Option<usize>,
@@ -378,6 +381,7 @@ impl Sim {
             state,
             lease: None,
             assignee: None,
+            in_progress_from: None,
             claimers: BTreeSet::new(),
             last_claimant: None,
             handoffs: Vec::new(),
@@ -438,7 +442,11 @@ impl Sim {
                     let renewed = t.live_lease(now).is_some_and(|(h, _)| h == a);
                     t.lease = Some((a, now + minutes as i64 * MINUTE));
                     t.assignee = Some(a);
-                    if matches!(t.state, TaskState::Backlog | TaskState::Ready) {
+                    if matches!(
+                        t.state,
+                        TaskState::Backlog | TaskState::Ready | TaskState::Review
+                    ) {
+                        t.in_progress_from = Some(t.state);
                         t.state = TaskState::InProgress;
                     }
                     t.claimers.insert(a);
@@ -628,8 +636,12 @@ impl Sim {
                     if t.lease.is_some_and(|(_, exp)| exp <= now) {
                         t.lease = None;
                         if t.state == TaskState::InProgress {
-                            t.state = TaskState::Ready;
-                            t.assignee = None;
+                            if t.in_progress_from == Some(TaskState::Review) {
+                                t.state = TaskState::Review;
+                            } else {
+                                t.state = TaskState::Ready;
+                                t.assignee = None;
+                            }
                         }
                     }
                 }
@@ -852,9 +864,13 @@ impl Sim {
                 let (from, to) = (b.state.as_str(), row.state.as_str());
                 let ok = match kind {
                     "claim" => {
-                        to == from || (matches!(from, "backlog" | "ready") && to == "in_progress")
+                        to == from
+                            || (matches!(from, "backlog" | "ready" | "review")
+                                && to == "in_progress")
                     }
-                    "sweep" => to == from || (from == "in_progress" && to == "ready"),
+                    "sweep" => {
+                        to == from || (from == "in_progress" && matches!(to, "ready" | "review"))
+                    }
                     "release" => {
                         to == from || (!matches!(from, "done" | "canceled") && to != "in_progress")
                     }

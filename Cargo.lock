@@ -110,7 +110,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "autobahn-client"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "autobahn-server",
@@ -124,6 +124,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "sqlx",
  "tempfile",
  "tokio",
  "toml",
@@ -133,7 +134,7 @@ dependencies = [
 
 [[package]]
 name = "autobahn-server"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "autobahn-types",
@@ -159,7 +160,7 @@ dependencies = [
 
 [[package]]
 name = "autobahn-types"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "schemars",
  "serde",

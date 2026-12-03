@@ -12,16 +12,18 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
-    Actor, AgentInfo, Attempt, Customer, Doc, DocHit, DocSummary, Event, Handoff, NewHandoff,
-    NewReview, Project, ProjectBrief, ProjectStatus, Review, Task, TaskDetail, TaskState,
+    Actor, AgentInfo, Attempt, Customer, Doc, DocHit, DocSummary, Handoff, NewHandoff, NewReview,
+    Project, ProjectBrief, ProjectStatus, Review, Task, TaskDetail, TaskState,
 };
-use crate::service::{DocScope, NewTask, Service, TaskFilter, TaskPatch};
+use crate::service::{
+    AttentionItem, CatchUp, CatchUpQuery, DocScope, NewTask, Service, TaskFilter, TaskPatch,
+};
 
 const INSTRUCTIONS: &str = "autobahn tracks tasks and project knowledge for a team of people and agents.
 
 Orient first: call project_brief for the project you are working on. It returns the summary, open tasks, recent activity and the doc index.
 
-For a task you pick up or claim: call log_progress as you go (each call extends your lease; a lease expires after 30 minutes without progress and the task returns to ready), and call complete_task with a summary of what you did when the task is done.
+For a task you pick up or claim: call log_progress as you go (each call extends your lease; a lease expires after 30 minutes without progress and a task in progress returns to ready, or to review if it was claimed from review), and call complete_task with a summary of what you did when the task is done.
 
 For a task whose work is in a git repository, use the autobahn-client MCP server when it is connected. Its pickup claims the task and checks out the latest handoff's commit. Its checkpoint commits, pushes and records the handoff against the pushed commit; with release, it also gives the task up. Do not call claim_task, write_handoff or release_task yourself for such a task: write_handoff does not check that the commit was pushed.
 
@@ -29,7 +31,7 @@ Without autobahn-client, or for a task with no git repository: claim_task to tak
 
 Handoffs: pickup and claim_task return the task's latest handoff. Read it before doing anything else; it is the previous worker's account of what is done, what was decided and what is left, and code.commit is where their work is. A handoff body is markdown with these sections: Goal, Done, Decisions (and why), Ruled out, Left to do, Open questions, How to verify. Write it for a reader with none of your context, who may be a different agent. Set code to the pushed commit, and agent to your agent name, model and session id.
 
-If you are a headless worker started by autobahn-client's dispatch, the dispatching process holds the task's lease and records your handoff. Do not call claim_task, write_handoff, release_task or complete_task, and do not call the client's pickup, checkpoint or dispatch.
+If you are a headless worker started by autobahn-client's dispatch, the job's supervisor process holds the task's lease and records your handoff. Do not call claim_task, write_handoff, release_task or complete_task, and do not call the client's pickup, checkpoint or dispatch.
 
 When the work you are asked to do matches a ready task in the project (check project_brief or search_tasks), pick that task up before starting, with the client's pickup when the work is in a git repository, so the work is tracked; checkpoint before stopping so it leaves a handoff.
 
@@ -320,11 +322,34 @@ pub struct WriteDocArgs {
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub struct ActivityArgs {
+pub struct AttentionArgs {
+    /// Project key. Omit for every project you can see.
     pub project: Option<String>,
-    pub customer: Option<String>,
-    /// Default 50.
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct CatchUpArgs {
+    /// Start of the window, RFC 3339 (e.g. 2026-12-01T09:00:00Z). With
+    /// neither this nor `after_event`, the window starts after your mark, or
+    /// covers the last 24 hours if you have none. Only an all-projects call
+    /// with neither moves the mark.
+    pub since: Option<String>,
+    /// Only events with an id above this. To continue a truncated result
+    /// from a call with `since` or `projects`, repeat the call with this set
+    /// to the id of its last event.
+    pub after_event: Option<i64>,
+    /// Project keys. Omit or leave empty for every project you can see.
+    #[serde(default)]
+    pub projects: Vec<String>,
+    /// Most events to return, oldest first. Default 200, at most 1000.
     pub limit: Option<i64>,
+}
+
+/// Parse an RFC 3339 timestamp into Unix milliseconds.
+pub fn parse_since(s: &str) -> Result<i64, String> {
+    chrono::DateTime::parse_from_rfc3339(s)
+        .map(|t| t.timestamp_millis())
+        .map_err(|e| format!("since must be RFC 3339, e.g. 2026-12-01T09:00:00Z: {e}"))
 }
 
 impl Mcp {
@@ -513,7 +538,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Take the lease on a task before working on it. Moves backlog/ready to in_progress and assigns it to you. Fails if someone else holds a live lease. Calling it again on your own lease renews it. Returns the task's latest handoff; read it first. For a task whose work is in a git repository, use autobahn-client's pickup instead when it is connected."
+        description = "Take the lease on a task before working on it. Moves backlog, ready or review to in_progress and assigns it to you; if the lease then expires, a task claimed from review returns to review, one claimed from backlog or ready goes to ready, and a blocked task stays blocked. Fails if someone else holds a live lease. Calling it again on your own lease renews it. Returns the task's latest handoff; read it first. For a task whose work is in a git repository, use autobahn-client's pickup instead when it is connected."
     )]
     async fn claim_task(
         &self,
@@ -703,23 +728,40 @@ impl Mcp {
             .await)
     }
 
-    #[tool(description = "Recent events, newest first, optionally for one project or customer.")]
-    async fn recent_activity(
+    #[tool(
+        description = "Everything waiting on a person, across every project you can see (or one project). Each item has kind, project, task, title, why it is waiting and since when (RFC 3339). Order is fixed: kind in the order review (tasks in review), failed_attempt (the task is open, was not claimed after its latest failed attempt was recorded, and no one holds it), open_questions (the latest handoff has a non-empty Open questions section; detail holds it), lease_expired (an in-progress task whose lease ran out), blocked (tasks in state blocked; there is no separate blocked-on-a-decision state); within a kind, oldest first. A task can appear under several kinds."
+    )]
+    async fn attention(
         &self,
         Extension(parts): Extension<Parts>,
-        Parameters(p): Parameters<ActivityArgs>,
-    ) -> Out<List<Event>> {
+        Parameters(p): Parameters<AttentionArgs>,
+    ) -> Out<List<AttentionItem>> {
         let a = actor(&parts)?;
-        list(
-            self.svc
-                .recent_activity(
-                    &a,
-                    p.customer.as_deref(),
-                    p.project.as_deref(),
-                    p.limit.unwrap_or(50),
-                )
-                .await,
-        )
+        list(self.svc.attention(&a, p.project.as_deref()).await)
+    }
+
+    #[tool(
+        description = "Structured events in a time window for one project, a list of projects or every project you can see: tasks created, claimed, released, completed or updated, handoffs (title line and Left to do), attempts and review verdicts, expired leases; plus which tasks are held now and by whom. Events are oldest first. This returns data only: summarise it and pick out themes yourself. With neither since nor after_event, the window starts after your mark (24 hours back if you have none). A call with no since and no after_event over all visible projects moves that mark: to the last event returned if the result is truncated (call again for the rest), otherwise to the newest event. A call that names projects, or gives since or after_event, leaves the mark alone; continue a truncated one by repeating it with after_event set to the last event's id. The mark is shared by every session of your actor; another session's catch-up moves it. Event kinds also include doc_written, project_created, project_updated and project_renamed."
+    )]
+    async fn catch_up(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<CatchUpArgs>,
+    ) -> Out<CatchUp> {
+        let a = actor(&parts)?;
+        let since = p.since.as_deref().map(parse_since).transpose()?;
+        out(self
+            .svc
+            .catch_up(
+                &a,
+                &CatchUpQuery {
+                    since,
+                    after_event: p.after_event,
+                    projects: p.projects,
+                    limit: p.limit,
+                },
+            )
+            .await)
     }
 }
 

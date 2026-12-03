@@ -1,6 +1,7 @@
 //! The service layer. The MCP server and the HTTP API both call these methods;
 //! every access check and every event write happens here.
 
+mod attention;
 mod auth;
 mod docs;
 mod handoffs;
@@ -8,6 +9,9 @@ mod projects;
 mod tasks;
 mod training;
 
+pub use attention::{
+    ATTENTION_KINDS, AttentionItem, CatchUp, CatchUpEvent, CatchUpQuery, HandoffSummary, Holding,
+};
 pub use auth::TokenInfo;
 pub use docs::DocScope;
 pub use projects::validate_key as validate_project_key;

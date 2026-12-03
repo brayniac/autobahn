@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 
 use autobahn_server::api;
 use autobahn_server::service::Service;
@@ -22,6 +22,13 @@ struct Cli {
     db: PathBuf,
     #[command(subcommand)]
     cmd: Cmd,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum TrainingMode {
+    In,
+    Out,
+    Inherit,
 }
 
 #[derive(Subcommand)]
@@ -90,15 +97,24 @@ enum Cmd {
     },
     /// Give a user access to a customer.
     MemberAdd { customer: String, handle: String },
-    /// Opt a customer in to training (or out, with --off). While on, worker
-    /// attempts' prompts, trajectories and diffs are stored, and
-    /// training-export includes the customer.
+    /// Opt a customer in to training (or out, with --off). This is the
+    /// default for the customer's projects; a project's own project-training
+    /// setting overrides it. Worker attempts' prompts, trajectories and diffs
+    /// are stored and exported only for projects whose effective setting is in.
     TrainingOptIn {
         customer: String,
         #[arg(long)]
         off: bool,
     },
-    /// Write reviewed attempts from opted-in customers as fine-tuning data
+    /// Set a project's training setting: in, out, or inherit (follow its
+    /// customer). A project's own setting overrides the customer's in either
+    /// direction. PROJECT may be a former key. Prints the effective value.
+    ProjectTraining {
+        project: String,
+        #[arg(value_enum)]
+        mode: TrainingMode,
+    },
+    /// Write reviewed attempts from opted-in projects as fine-tuning data
     /// (JSON Lines) to a directory.
     TrainingExport {
         dir: PathBuf,
@@ -115,6 +131,19 @@ enum Cmd {
     /// Fill token, turn and timing columns for attempts that have a stored
     /// trajectory and no usage recorded yet.
     TrainingBackfillUsage,
+    /// Change a project's key, e.g. AB to AUTOBAHN. Every task ref changes
+    /// with it (AB-12 becomes AUTOBAHN-12). The old key stays an alias: OLD
+    /// and OLD-N keep resolving in every tool and endpoint, and responses
+    /// use NEW. Text that mentions OLD-N, git branches and external config
+    /// are not rewritten. Refused while a task in the project holds a live
+    /// lease, unless --force.
+    ProjectRename {
+        old: String,
+        new: String,
+        /// Rename even though tasks in the project hold live leases.
+        #[arg(long)]
+        force: bool,
+    },
     /// Write all docs to a directory as markdown.
     Export {
         dir: PathBuf,
@@ -218,6 +247,16 @@ async fn main() -> anyhow::Result<()> {
             let state = if off { "opted out of" } else { "opted in to" };
             println!("{customer} is {state} training");
         }
+        Cmd::ProjectTraining { project, mode } => {
+            let setting = match mode {
+                TrainingMode::In => Some(true),
+                TrainingMode::Out => Some(false),
+                TrainingMode::Inherit => None,
+            };
+            let p = svc.set_project_training(&project, setting).await?;
+            let state = if p.training { "in" } else { "out" };
+            println!("{} training: {state} (from {})", p.key, p.training_source);
+        }
         Cmd::TrainingExport {
             dir,
             exclude_models,
@@ -244,6 +283,14 @@ async fn main() -> anyhow::Result<()> {
         Cmd::TrainingBackfillUsage => {
             let (seen, filled) = svc.backfill_usage().await?;
             println!("{filled} of {seen} attempts without usage filled");
+        }
+        Cmd::ProjectRename { old, new, force } => {
+            let r = svc.rename_project(&old, &new, force).await?;
+            println!("renamed project {} to {}", r.from, r.to);
+            println!("former keys, still resolving: {}", r.aliases.join(", "));
+            if !r.leased.is_empty() {
+                println!("forced past live leases on: {}", r.leased.join(", "));
+            }
         }
         Cmd::Export { dir, commit } => {
             let n = autobahn_server::export::export(&svc, &dir, commit).await?;
@@ -286,9 +333,10 @@ fn env_exclude(var: Result<String, std::env::VarError>) -> anyhow::Result<Option
 }
 
 async fn sqlx_keys(svc: &Service) -> anyhow::Result<Vec<String>> {
-    let rows: Vec<(String,)> = sqlx::query_as("SELECT key FROM projects")
-        .fetch_all(svc.pool())
-        .await?;
+    let rows: Vec<(String,)> =
+        sqlx::query_as("SELECT key FROM projects UNION SELECT key FROM project_key_aliases")
+            .fetch_all(svc.pool())
+            .await?;
     Ok(rows.into_iter().map(|r| r.0).collect())
 }
 

@@ -9,7 +9,7 @@ target = "pi"
 run = """
 bad=0
 cargo fmt --all -- --check || bad=1
-cargo clippy --workspace --all-targets -- -D warnings || bad=1
+cargo clippy --locked --workspace --all-targets -- -D warnings || bad=1
 exit $bad
 """
 
@@ -18,7 +18,7 @@ exit $bad
 # docs/journal/2026-12-01-test-hygiene.md.
 [checks.test]
 target = "pi"
-run = "SIM_SEEDS=50 cargo test --workspace --all-targets"
+run = "SIM_SEEDS=50 cargo test --locked --workspace --all-targets"
 
 # v* tags only: build autobahn-server's .deb into dist/ for the [release] job
 # to publish to delta's internal apt repo. Only the server is packaged; the
