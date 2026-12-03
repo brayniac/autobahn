@@ -4,7 +4,7 @@ opened: 2026-12-02
 updated: 2026-12-02
 task: AB-94
 branch: task/ab-94
-prs: []
+prs: [25]
 ---
 # rack-ci test check: ld OOM-killed linking the dispatch test
 
