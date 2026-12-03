@@ -3457,7 +3457,9 @@ async fn an_unreadable_client_toml_keeps_the_last_good_config() {
     assert_eq!(info.len(), 1, "{info:?}");
     assert_eq!(info[0].model.as_deref(), Some("model-a"));
     assert!(
-        warnings.iter().any(|w| w.contains("reading") && w.contains("client.toml")),
+        warnings
+            .iter()
+            .any(|w| w.contains("reading") && w.contains("client.toml")),
         "{warnings:?}"
     );
     // The file is left behind for the temp dir; make it removable.
