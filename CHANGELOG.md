@@ -7,6 +7,14 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ### Changed
 
+- autobahn-client: `pickup` and `checkpoint` record the model that Codex sends
+  in a tool call's `_meta["x-codex-turn-metadata"].model`, and it takes
+  precedence over a `model` argument. An empty `model` argument is recorded as
+  no model. 0.1.8 recorded the argument as given. Checked by a stdio test with
+  metadata captured from codex-cli 0.173.0, not by a Codex run. An
+  `--exclude-model` glob that matches only the id a Codex model passed as
+  `model` (such as `gpt-6`) does not match the id in the metadata
+  (`gpt-6.1-sol` in the captured run); use a glob such as `gpt-*`. (#28)
 - autobahn-client: a server call that gets no response (connection refused,
   connect timeout, DNS failure, 502, 503, 504, a lost connection) is retried
   with exponential backoff instead of failing after one reconnect. MCP tool
