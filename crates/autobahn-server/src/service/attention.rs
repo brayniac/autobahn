@@ -368,6 +368,8 @@ pub(crate) fn is_blank_answer(text: &str) -> bool {
     })
 }
 
+/// The first non-blank line that is not a heading, trimmed. If every line is a
+/// heading, the text of the first heading that has text; else empty.
 fn handoff_title(body: &str) -> String {
     let mut heading = None;
     for line in body.lines().filter(|l| !l.trim().is_empty()) {

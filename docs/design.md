@@ -3358,10 +3358,12 @@ Limits of what the server knows:
   again with its old failure.
 - There is no "blocked on a decision" state or tag. Every `blocked` task is
   listed; the reader decides whether it needs a decision.
-- A section is "Open questions" if a `#` heading (one or more `#`, then a
-  space or tab) has that text (case-insensitive, optional trailing colon and
-  closing `#`s). Setext headings and headings nested in list items are not
-  recognised. If no heading has it, a
+- A section is "Open questions" if a `#` heading (up to three spaces of
+  indent, one or more `#`, then a space, a tab or the end of the line) has
+  that text (case-insensitive, optional trailing colon and closing `#`s). A
+  line of only `#`s is a heading with no text, and ends a section as any
+  heading of its level does. Setext headings and headings nested in list
+  items are not recognised. If no heading has it, a
   bold label counts: a line that is only `**Open questions**` or
   `**Open questions:**`, or that starts with `**Open questions:**` or
   `**Open questions**:` followed by text, which is then the section's first
@@ -3386,7 +3388,8 @@ in a window, oldest first, for the named projects or, with none named, every
 visible project. It returns data only; the calling agent summarises it
 and finds themes. Event kinds included: `task_created`, `task_claimed`,
 `task_released`, `task_completed`, `task_updated`, `handoff_written` (with
-`handoff.title`, the first line that is not a heading, and
+`handoff.title`, the first non-blank line that is not a heading, trimmed, or
+the first heading with text if every line is a heading, and
 `handoff.left_to_do`), `attempt_recorded` (outcome in `data`),
 `attempt_reviewed` (verdict in `data`), `lease_expired`, `doc_written`,
 `project_created`, `project_updated` and `project_renamed`. The other
