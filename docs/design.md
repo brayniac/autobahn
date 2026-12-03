@@ -568,13 +568,20 @@ write the shared file. Dispatch refuses a repository whose git directory
 path, or a job directory whose path, contains a newline.
 
 Attribution. Each worker has an optional `attribution` key, the full trailer
-line added to the job's commits, for example
-`attribution = "Co-Authored-By: Qwen3.8-27B (pi, local) <noreply@qwen.ai>"`.
-Unset, it defaults to `Autobahn-Worker: <model> (<agent>)`
-(`Autobahn-Worker: <agent>` when `model` is unset). `attribution = ""` turns
-it off. A value that `git interpret-trailers --parse`
-does not read back as one trailer is rejected when the worker is checked, and
-`list_workers` shows the reason in `refused`.
+line added to the job's commits. Every `{model}` in it is replaced with the
+worker's `model_name`, else `model`; a worker that uses `{model}` with
+neither set is refused. In `command`, `{model}` is always `model`.
+`model_name` is for when `model` is a pi provider ID such as
+`local-mac/inkling-2-mini`. For example, with
+`model_name = "Qwen/Qwen3.8-27B"`,
+`attribution = "Co-Authored-By: {model} <noreply@localhost>"` adds
+`Co-Authored-By: Qwen/Qwen3.8-27B <noreply@localhost>`. Unset, the line is
+`Co-Authored-By: <model_name, else model, else agent> <noreply@localhost>`.
+`attribution = ""` turns it off. A Claude Code worker adds its own
+`Co-Authored-By`; set `attribution = ""` on it to avoid a second one. A value
+that `git interpret-trailers --parse` does not read back as one trailer is
+rejected when the worker is checked, and `list_workers` shows the reason in
+`refused`.
 
 `Isolation::create` writes a `prepare-commit-msg` hook into the job's hooks
 directory that runs
@@ -1028,7 +1035,9 @@ File and line references are to `crates/autobahn-client/src` at commit
   the client's environment (`dispatch.rs:308`, `config.rs:285-297`).
   client.toml is read at startup for the server URL and the MCP
   instructions, and again on each `dispatch` and `list_workers` call for the
-  workers (see "Config reload").
+  workers; recovery and pending-upload resumption look a worker up in the
+  current file, else the start-up one (see "Config reload"). A `token_env`
+  value is read from the client's environment at start.
 - `WorkerConfig` is `#[serde(deny_unknown_fields)]` (`config.rs:101`), as is
   the top-level config (`config.rs:75`): a client refuses a client.toml with
   a field it does not know.
@@ -2797,12 +2806,20 @@ against `worker_actor`.
 - The MCP instructions, which list the workers and `dispatch_policy`, are
   fixed when the session connects. When the file's text differs from what
   the client read at start, both calls warn: "client.toml changed since this
-  session connected; worker list in your instructions is stale; reconnect
-  autobahn-client".
-- Not reloaded: the server URL (`server` in client.toml or `--server`), and
-  the worker tokens used by recovery and pending-upload resumption, which use
-  the start-up config. A server URL change still needs a restart of the
-  client. `dispatch_policy` in the instructions changes only on reconnect.
+  session connected; the worker list and the dispatch policy in your
+  instructions may be stale; reconnect autobahn-client". A comment-only edit
+  also triggers it.
+- Not reloaded: the server URL (`server` in client.toml or `--server`). A
+  server URL change still needs a restart of the client.
+- Recovery (`find`, reached through `job_status`, `wait_job` and
+  `recover_dead_jobs`) and pending-upload resumption re-read the file, then
+  look a worker up in the current config first and fall back to the start-up
+  config. A worker added since start is found and a rotated token is used.
+  A `token_env` value is read from the client's environment at start.
+  Removing a worker from client.toml does not stop recovery or resumption
+  using its start-up token; revoke the token on the server.
+- When `dispatch` fails, its error message carries the warnings after
+  `warnings:`.
 - The start-up text is read by the Dispatcher when it is built, apart from
   the parse in `main`; a write between the two is reported as a change on the
   first call.

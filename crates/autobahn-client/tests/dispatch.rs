@@ -143,6 +143,7 @@ fn worker(script: &Path) -> WorkerConfig {
         trajectory_format: None,
         trajectory_stdout: false,
         attribution: None,
+        model_name: None,
     }
 }
 
@@ -1990,7 +1991,7 @@ async fn worker_and_client_commits_carry_the_trailer_once() {
 }
 
 #[tokio::test]
-async fn default_trailer_names_model_and_agent() {
+async fn default_trailer_is_co_authored_by_model() {
     let s = setup().await;
     let body = format!("echo n > notes.txt\n{HANDOFF}");
     let (d, _) = with_attribution(&s, "a.sh", &body, None);
@@ -1998,7 +1999,7 @@ async fn default_trailer_names_model_and_agent() {
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     let msgs = pushed_messages(&s, "task/web-1");
     assert!(
-        msgs[0].ends_with("\n\nAutobahn-Worker: qwen3-coder (pi)"),
+        msgs[0].ends_with("\n\nCo-Authored-By: qwen3-coder <noreply@localhost>"),
         "{msgs:?}"
     );
 }
@@ -2183,10 +2184,7 @@ async fn attribution_off_leaves_the_repositorys_prepare_commit_msg_alone() {
     let msgs = pushed_messages(&s, "task/web-1");
     assert!(msgs.iter().any(|m| m.contains("Repo: ran")), "{msgs:?}");
     for m in &msgs {
-        assert!(
-            !m.contains("Co-Authored-By") && !m.contains("Autobahn-Worker"),
-            "{m:?}"
-        );
+        assert!(!m.contains("Co-Authored-By"), "{m:?}");
     }
 }
 
@@ -3560,7 +3558,7 @@ fn dispatcher_on_file(s: &Setup, path: &Path) -> Arc<Dispatcher> {
     )
 }
 
-const STALE: &str = "worker list in your instructions is stale";
+const STALE: &str = "the worker list and the dispatch policy in your instructions may be stale";
 
 /// `dispatch` and `list_workers` use the client.toml as it is now, and say
 /// that the instructions built at start are stale.
@@ -3626,4 +3624,94 @@ async fn unparsable_client_toml_keeps_the_last_good_config() {
     // A later good rewrite is picked up again.
     std::fs::write(&path, config_file(&good, "model-c")).unwrap();
     assert_eq!(d.current_workers().0[0].model.as_deref(), Some("model-c"));
+}
+
+/// A failed `dispatch` still reports that the instructions are stale.
+#[tokio::test]
+async fn a_failed_dispatch_carries_the_refresh_warnings() {
+    let s = setup().await;
+    let good = script(&s, "good.sh", GOOD);
+    let path = s.tmp.path().join("client.toml");
+    std::fs::write(&path, config_file(&good, "model-a")).unwrap();
+    let d = dispatcher_on_file(&s, &path);
+
+    // The rewritten file no longer has the worker the instructions name.
+    std::fs::write(&path, toml::to_string(&Config::default()).unwrap()).unwrap();
+    let err = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(msg.contains("pi-local"), "{msg}");
+    assert!(msg.contains(STALE), "{msg}");
+    // The cause comes first, then the warnings.
+    assert!(
+        msg.find("pi-local").unwrap() < msg.find("warnings:").unwrap(),
+        "{msg}"
+    );
+}
+
+/// A client.toml emptied after a non-empty start is a failure, not an empty
+/// config: the last good config stays in use.
+#[tokio::test]
+async fn an_emptied_client_toml_keeps_the_last_good_config() {
+    let s = setup().await;
+    let good = script(&s, "good.sh", GOOD);
+    let path = s.tmp.path().join("client.toml");
+    std::fs::write(&path, config_file(&good, "model-a")).unwrap();
+    let d = dispatcher_on_file(&s, &path);
+
+    for empty in ["", "  \n\n"] {
+        std::fs::write(&path, empty).unwrap();
+        let (info, warnings) = d.current_workers();
+        assert_eq!(info.len(), 1, "{info:?}");
+        assert!(
+            warnings.iter().any(|w| w.contains("is empty")),
+            "{warnings:?}"
+        );
+    }
+}
+
+/// A deleted client.toml keeps the last good config and warns.
+#[tokio::test]
+async fn a_deleted_client_toml_keeps_the_last_good_config() {
+    let s = setup().await;
+    let good = script(&s, "good.sh", GOOD);
+    let path = s.tmp.path().join("client.toml");
+    std::fs::write(&path, config_file(&good, "model-a")).unwrap();
+    let d = dispatcher_on_file(&s, &path);
+
+    std::fs::remove_file(&path).unwrap();
+    let (info, warnings) = d.current_workers();
+    assert_eq!(info.len(), 1, "{info:?}");
+    assert_eq!(info[0].model.as_deref(), Some("model-a"));
+    assert!(
+        warnings.iter().any(|w| w.contains("could not be loaded")),
+        "{warnings:?}"
+    );
+}
+
+/// Pending-upload resumption finds a worker added to client.toml after the
+/// client started, and so its token.
+#[tokio::test]
+async fn resumption_uses_a_worker_added_after_start() {
+    let mut s = setup().await;
+    let _front = with_front(&mut s, Fault::Refuse, usize::MAX).await;
+    let d = fast_dispatcher(&s, 0);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    settled(&d, &s, &job.id).await;
+    assert_eq!(pending_files(&s).len(), 1);
+    let file = pending_files(&s).pop().unwrap();
+    let healthy = with_front(&mut s, Fault::None, 0).await;
+    let mut a: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    a["server"] = s.base.clone().into();
+    std::fs::write(&file, serde_json::to_vec(&a).unwrap()).unwrap();
+
+    // The restarted client began with no workers.
+    let path = s.tmp.path().join("client.toml");
+    std::fs::write(&path, toml::to_string(&Config::default()).unwrap()).unwrap();
+    let restarted = dispatcher_on_file(&s, &path);
+    let good = script(&s, "good.sh", GOOD);
+    std::fs::write(&path, config_file(&good, "model-a")).unwrap();
+
+    assert_eq!(restarted.resume_pending_attempts().await.len(), 1);
+    assert!(pending_files(&s).is_empty());
+    assert!(healthy.posts.load(std::sync::atomic::Ordering::SeqCst) > 0);
 }

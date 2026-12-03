@@ -7,6 +7,18 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ### Upgrading from 0.1.10
 
+- Workers with no `attribution` key now sign commits
+  `Co-Authored-By: <model_name, else model, else agent> <noreply@localhost>`
+  instead of `Autobahn-Worker: <model> (<agent>)`. To keep the old line, set
+  `attribution = "Autobahn-Worker: {model} (<agent>)"`.
+- A Claude Code worker adds its own `Co-Authored-By`; set `attribution = ""`
+  on it to avoid a second one.
+- A 0.1.10 client refuses a client.toml that uses `model_name`. A `spec.json`
+  has no `model_name` key unless the worker sets it.
+- A worker is refused when its trailer would be built from an empty value, a
+  value with a leading space, or one containing a newline: `model_name`, else
+  `model`, used by the default trailer or by `{model}`. Before, such a worker
+  dispatched. An empty or whitespace-only `model_name` is read as unset.
 - A Claude Code worker (`trajectory_format = "claude-stream-json"`) that
   prints its final result and does not exit is stopped about a minute later
   (`result_grace_seconds`, default 60), and its job ends by the result
@@ -20,6 +32,11 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ### Added
 
+- `autobahn-client` worker config: `model_name` sets the display name used in
+  the commit trailer (for example `Inkling 2 Mini` when `model` is
+  `local-mac/inkling-2-mini`). Every `{model}` in `attribution` is replaced
+  with `model_name`, else `model`; a worker that uses `{model}` with neither
+  set is refused. An empty or whitespace-only `model_name` counts as unset.
 - autobahn-client: worker key `result_grace_seconds` (default 60; 0 turns
   the rule off; values above 3600 are clamped to 3600). A
   `claude-stream-json` worker whose process is still alive that long after
@@ -54,8 +71,14 @@ and a `v<digit>` tag builds the server's Debian package.
   id and recorded its attempts with it, until its session reconnected. If the
   file does not parse, the last good config stays in use and the call returns a
   warning. When the file differs from what the session's instructions were
-  built from, both calls warn that the worker list in the instructions is
-  stale. The server URL still needs a restart to change.
+  built from, both calls warn that the worker list and the dispatch policy in
+  the instructions may be stale; a failed `dispatch` carries the warnings in its
+  error message, after the cause. Recovery and pending-upload resumption also
+  re-read client.toml and take a worker's token from it, falling back to the
+  one read at start. A `token_env` value is read from the client's environment
+  at start. Removing a worker from client.toml does not stop them using its
+  start-up token; revoke the token on the server.
+  The server URL still needs a restart to change.
 
 ## 0.1.10 - 2026-12-03
 
