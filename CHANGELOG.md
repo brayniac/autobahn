@@ -22,12 +22,11 @@ and a `v<digit>` tag builds the server's Debian package.
 - A Claude Code worker (`trajectory_format = "claude-stream-json"`) that
   prints its final result and does not exit is stopped about a minute later
   (`result_grace_seconds`, default 60), and its job ends by the result
-  event. A result printed while Claude Code lists a
-  running background task (a background shell command or agent) does not
-  count. A worker that ended its turn waiting on a `ScheduleWakeup` or cron
-  job, with no background task running, was kept alive until the wakeup
-  fired and is now stopped; set `result_grace_seconds = 0` to keep the old
-  behaviour. A 0.1.10 client refuses a client.toml with
+  event. A result printed while Claude Code lists a running background
+  task (a background shell command or agent) does not count. A worker that
+  ended its turn while a `ScheduleWakeup` was pending, with no background
+  task running, was kept alive until the wakeup fired and is now stopped;
+  set `result_grace_seconds = 0` to keep the old behaviour. A 0.1.10 client refuses a client.toml with
   `result_grace_seconds`. (AB-110)
 
 ### Added

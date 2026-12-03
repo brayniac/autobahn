@@ -3462,6 +3462,75 @@ async fn a_worker_past_its_result_is_not_idle_stopped() {
     );
 }
 
+/// A worker past its result whose cap comes first is stopped after its
+/// result, and the warning and the handoff name the cap as the trigger.
+#[tokio::test]
+async fn a_worker_past_its_result_at_its_cap_names_the_cap() {
+    let s = setup().await;
+    let w = finished_but_alive(
+        &s,
+        r#"{"type":"result","subtype":"success","is_error":false}"#,
+    );
+    let d = stream_dispatcher(&s, &w, |h| {
+        h.timeout_ms = Some(1500);
+        h.result_grace_ms = Some(20_000);
+        h.term_grace_ms = Some(10_000);
+    });
+    let job = d.dispatch("WEB-1", "claude", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    assert_eq!(job.end.as_deref(), Some("succeeded"), "{:?}", job.error);
+    assert!(job.stopped_after_result, "{job:?}");
+    assert!(
+        job.warnings
+            .iter()
+            .any(|w| w.contains("stopped after its result")
+                && w.contains("s later at its cap;")
+                && !w.contains("result_grace_seconds")),
+        "{:?}",
+        job.warnings
+    );
+    let hs = s.svc.list_handoffs(&s.admin, "WEB-1", 1).await.unwrap();
+    let recorded = format!("{hs:?}");
+    assert!(
+        recorded.contains("s after its last result event (at its cap) and was stopped"),
+        "{recorded}"
+    );
+}
+
+/// When the push of a worker stopped after its result is refused, the
+/// fallback handoff still starts its worker part with the stop note.
+#[tokio::test]
+async fn a_refused_push_keeps_the_stop_note_in_the_handoff() {
+    let s = setup().await;
+    let hook = s.remote.join("hooks/pre-receive");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\necho refused-by-remote >&2\nexit 1\n").unwrap();
+    std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let w = finished_but_alive(
+        &s,
+        r#"{"type":"result","subtype":"success","is_error":false}"#,
+    );
+    let d = stream_dispatcher(&s, &w, |h| {
+        h.timeout_ms = Some(30_000);
+        h.result_grace_ms = Some(1000);
+        h.term_grace_ms = Some(10_000);
+    });
+    let job = d.dispatch("WEB-1", "claude", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    assert_eq!(job.state, JobState::Failed, "{:?}", job.error);
+    assert!(job.stopped_after_result, "{job:?}");
+    let hs = s.svc.list_handoffs(&s.admin, "WEB-1", 1).await.unwrap();
+    let recorded = format!("{hs:?}");
+    assert!(recorded.contains("could not be pushed"), "{recorded}");
+    let note = recorded
+        .find("**Stopped after its final result:** the worker had not exited ")
+        .expect(&recorded);
+    assert!(
+        note < recorded.find("wrote work.txt").unwrap(),
+        "{recorded}"
+    );
+}
+
 /// A result followed by a new turn (a scheduled wakeup firing, which
 /// writes a `command_lifecycle` line with `"state": "started"`) is not
 /// final: the worker is left to run and exit on its own.

@@ -2892,3 +2892,51 @@ mod proxy;
 
 #[path = "../../../test-support/hygiene.rs"]
 mod hygiene;
+
+/// A supervisor that dies after stopping a claude-stream-json worker past
+/// its final result, before the handoff body is saved, has recovery say in
+/// the handoff that the worker was stopped after its result (AB-110).
+#[tokio::test]
+async fn recovery_after_a_stop_after_result_says_so_in_the_handoff() {
+    let s = setup().await;
+    let mut w = worker(&script(
+        &s,
+        "alive.sh",
+        r###"printf '## Goal\nfinish\n## Done\nwrote nothing\n' > "$AUTOBAHN_HANDOFF_PATH"
+printf '{"type":"result","subtype":"success","is_error":false}\n'
+sleep 300"###,
+    ));
+    w.agent = "claude-code".into();
+    w.trajectory_format = Some("claude-stream-json".into());
+    w.trajectory_stdout = true;
+    let p = s.tmp.path().join("pause");
+    let mut b = D::new(w);
+    b.hooks.pause = Some(("in_finishing".into(), p.clone()));
+    b.hooks.progress_every_ms = Some(200);
+    b.hooks.result_grace_ms = Some(500);
+    b.hooks.term_grace_ms = Some(10_000);
+    let d = b.build(&s);
+    let d2 = D::new(quick(&s)).build(&s);
+    let dd = d.clone();
+    let repo = s.repo.clone();
+    let h = tokio::spawn(async move { dd.dispatch("WEB-1", "pi-local", &repo).await });
+    wait_file(&s.tmp.path().join("pause.paused"), 30).await;
+    let id = only_job(&s);
+    let st = state(&s, &id);
+    assert_eq!(st["job"]["stopped_after_result"], true, "{st}");
+    assert!(st["finish_input"]["body"].is_null(), "{st}");
+    let pid = owner_pid(&s, &id);
+    kill(pid, libc::SIGKILL);
+    assert!(wait_gone(pid, 5).await, "supervisor {pid} survived SIGKILL");
+    let _ = h.await;
+    d2.job(&id).await.unwrap();
+    let j = wait_done(&d2, &id, 60).await;
+    assert_eq!(j.end.as_deref(), Some("supervisor_lost"), "{j:?}");
+    let t = task(&s, "WEB-1").await;
+    let body = t["latest_handoff"]["body"].as_str().unwrap();
+    assert!(
+        body.contains("The worker was stopped after its final result event"),
+        "{body}"
+    );
+    assert!(body.contains("wrote nothing"), "{body}");
+}

@@ -2967,8 +2967,8 @@ too, and the job ends `canceled`.
 The final result (AB-110, journal `2026-12-03-stop-after-result.md`). A
 worker with `trajectory_format = "claude-stream-json"` has finished at its
 final `result` event, whether or not its process has exited. `claude -p`
-stays alive after its result while a `ScheduleWakeup` or cron job is
-pending (capture: `tests/fixtures/claude-p-scheduled-wakeup.jsonl`).
+stays alive after its result while a `ScheduleWakeup` is pending
+(capture: `tests/fixtures/claude-p-scheduled-wakeup.jsonl`).
 
 On each progress check the supervisor reads what was appended to the
 stream (`stdout.jsonl` with `trajectory_stdout`, else `worker.log`) with
@@ -2977,11 +2977,11 @@ follows it but more `result` lines, `command_lifecycle` lines whose `state`
 is not `started`, and lines that are not JSON. Any other line clears it: a
 fired wakeup writes `command_lifecycle` with `"state": "started"` and
 `"wakeup_source": "loop_wakeup"`, then a new turn. A `result` line read
-while a background task runs is never final (below). When a final result has
-stood for `result_grace_seconds` (default 60; 0 turns the rule off;
-values above 3600 are clamped to 3600), counted from the check that read it, the supervisor stops the worker
-as at a deadline: SIGTERM to the group, SIGKILL after up to 60 s
-(`term_then_kill`).
+while a background task runs is never final (below). When a final result
+has stood for `result_grace_seconds` (default 60; 0 turns the rule off;
+values above 3600 are clamped to 3600), counted from the check that read
+it, the supervisor stops the worker as at a deadline: SIGTERM to the
+group, SIGKILL after up to 60 s (`term_then_kill`).
 
 The job's end comes from the event, not from the killed process's exit
 status: `failed` when `is_error` is true or `subtype` is not `success`,
@@ -2995,8 +2995,13 @@ SIGKILL). When the idle deadline or the cap triggered the stop (below),
 handoff the job records starts with "**Stopped after its final result:**
 the worker had not exited <n> s after its last result event (<trigger>)
 and was stopped; check the handoff for work it meant to resume (a wakeup
-or cron job)." What the worker left is committed and pushed as for any
-other end. `cancel_job` during the SIGTERM grace still ends the job `canceled`.
+or cron job)." The fallback handoff written when the push or the release
+fails carries the same note. A supervisor that dies before it saves the
+handoff body leaves `stopped_after_result` in `state.json`, and recovery
+adds "The worker was stopped after its final result event" to the
+handoff it records. What the worker left is committed and pushed as for
+any other end. `cancel_job` during the SIGTERM grace still ends the job
+`canceled`.
 
 A worker past a final result is not idle-stopped or capped: when the idle
 deadline or the cap comes first, the supervisor stops it after its result
@@ -3023,10 +3028,11 @@ that followed was written while it ran. The `task_*` lines carry a single
 task each, and `task_started` with `"is_backgrounded": false` is also
 written for foreground Bash calls, so the watch does not count tasks from
 them. Background agents appear in the list with `"task_type":
-"local_agent"`. Whether Claude Code holds back a result while a background
-agent runs is not established (journal). A pending `ScheduleWakeup` or cron job is not a background
-task. So a worker that waits for something with a wakeup alone is stopped;
-the worker prompt says to wait in a tool call or a background task.
+"local_agent"` (journal, IX-7). Whether Claude Code holds back a result
+while a background agent runs is not established (journal). A pending
+`ScheduleWakeup` is not a background task. So a worker that waits for
+something with a wakeup alone is stopped; the worker prompt says to wait
+in a tool call or a background task.
 
 Other formats have no such rule. pi (`pi-session-jsonl`) has no run-level
 end event; the last assistant message of a finished session has

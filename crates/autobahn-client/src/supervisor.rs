@@ -2858,6 +2858,10 @@ async fn after_worker(sup: &mut Sup, sig: &Signals, lr: LoopResult, prep: &Prepa
                     None,
                     written_note.as_deref(),
                 );
+                let tail = match &lr.stop_note {
+                    Some(n) => format!("{n}\n\n{tail}"),
+                    None => tail,
+                };
                 let fallback = match &pushed {
                     Some(c) => NewHandoff {
                         body: cap(format!(
@@ -3595,7 +3599,16 @@ async fn recovery_handoff(
                 .into(),
         );
     }
-    let tail = match st.finish_input.as_ref().and_then(|f| f.body.clone()) {
+    // A body saved before the crash already starts with the stop note.
+    let saved = st.finish_input.as_ref().and_then(|f| f.body.clone());
+    if saved.is_none() && st.job.stopped_after_result {
+        parts.push(
+            "The worker was stopped after its final result event (`stopped_after_result`); \
+             check the handoff for work it meant to resume."
+                .into(),
+        );
+    }
+    let tail = match saved {
         Some(b) => b,
         None => handoff_body(
             written.0.as_deref(),

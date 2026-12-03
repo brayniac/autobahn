@@ -61,7 +61,9 @@ Nothing followed for 74 s, then `task_updated` (`status: completed`),
 a second result, and exit. With a 60 s grace period the round-1 rule would
 have sent SIGTERM while the task ran. The capture, cut, is
 `crates/autobahn-client/tests/fixtures/claude-p-background-bash.jsonl`.
-IX-7 does not settle the case of a background agent: its
+IX-7's `background_tasks_changed` lines listed its background review
+agents with `"task_type": "local_agent"` until 14:15:38Z (lines 646, 655,
+665 and 1025). IX-7 does not settle the case of a background agent: its
 `background_tasks_changed` list was empty from 14:15:38Z (line 1134), and
 results 0-2 were written together at 14:19:01Z. Lines 1048-1050 suggest a
 turn ended while the agent ran with no result written, but assistant lines
@@ -102,7 +104,13 @@ The capture, cut, is
   its final result:** the worker had not exited <n> s after its last result
   event (<trigger>) and was stopped; check the handoff for work it meant to
   resume (a wakeup or cron job)." Before, the attempt was a plain success and
-  the stop showed only in `state.json` and `job_status` (round 3).
+  the stop showed only in `state.json` and `job_status` (round 3). When the
+  push or the release fails and the supervisor records its fallback
+  handoff, the note heads the worker's part of it (round 4). A supervisor
+  that dies after the stop and before it saves the handoff body has
+  recovery add "The worker was stopped after its final result event" to
+  the recovered handoff, from `stopped_after_result` in `state.json`
+  (round 4).
 - The delegate skill (plugin 0.4.3) tells the reviewer to check the
   handoff for work the worker meant to resume when `job_status` shows
   `stopped_after_result: true` (round 3).
@@ -177,6 +185,25 @@ handoff; with the note not added, it fails. The idle test asserts the
 warning says "at its idle deadline" and not "result_grace_seconds", and
 the recorded handoff says "(at its idle deadline)"; with the deadline branch
 passing the grace trigger, it fails at the warning assertion.
+
+Round 4 adds three tests, each seen failing with its fix reverted:
+
+- `a_worker_past_its_result_at_its_cap_names_the_cap` (dispatch.rs): cap
+  1.5 s, no idle timeout, grace 20 s; asserts the warning says "s later at
+  its cap;" and the recorded handoff says "(at its cap)". With the deadline
+  branch reporting `StopBy::Idle` for the cap, it fails at the warning
+  assertion.
+- `a_refused_push_keeps_the_stop_note_in_the_handoff` (dispatch.rs): the
+  remote's `pre-receive` hook refuses the push; asserts the recorded
+  handoff says "could not be pushed" and carries the stop note ahead of
+  the worker's handoff. With the `!kept` fallback leaving the note out, it
+  fails.
+- `recovery_after_a_stop_after_result_says_so_in_the_handoff`
+  (tests/supervisor.rs): pauses the supervisor at `in_finishing` after the
+  stop, checks `stopped_after_result` is set and `finish_input.body` is
+  null, SIGKILLs the supervisor and lets another client recover the job;
+  asserts the recovered handoff has the line. With the line not added, it
+  fails.
 
 Unit tests in `progress.rs` (one on each of the three captured fixtures, and one on a
 `background_tasks_changed` line whose `tasks` is missing, null or an object)
