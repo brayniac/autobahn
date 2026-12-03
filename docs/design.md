@@ -202,6 +202,13 @@ models.
 
 `checkpoint`:
 
+- Refuses before committing, with nothing committed or pushed, unless the
+  caller may write a handoff for the task: the task exists and is not done
+  or canceled, and either the caller holds its live lease, or there is no
+  live lease and the caller was the last actor to claim it. With `release`
+  it also requires the caller's live lease. These are the server's rules
+  for `write_handoff` and `release_task`; the client checks them first with
+  `get_task` and `whoami`, so a refused checkpoint pushes nothing.
 - Refuses before committing if the branch is `main` or `master`, HEAD is
   detached, a merge, cherry-pick, revert or rebase is in progress, or the
   index has unmerged paths.
@@ -232,6 +239,15 @@ models.
 - A dirty tree, no matching remote, a diverged local branch, or a commit not
   on the remote skips the checkout and leaves HEAD where it was; the claim
   stands and `checkout_skipped` says why.
+- If the latest handoff has no commit (no handoff yet), it puts the tree on
+  the task branch `task/<ref, lowercase>` and reports it in `checked_out`
+  and `task_branch`. It switches to the local branch if one exists, else
+  creates it from the remote's branch of that name if the remote has one,
+  else creates it at the tip of the remote's default branch after a fetch.
+  It sets the branch's upstream to the same name on that remote when none
+  is set, so `checkpoint` pushes there. A tree with uncommitted changes to
+  tracked files is left alone and `checkout_skipped` says why. The client
+  runs these git commands itself, outside any sandbox the agent runs in.
 - Branch names and commit ids from a handoff are validated before any git
   command uses them (the server validates them on write as well), so a
   handoff cannot inject git options.

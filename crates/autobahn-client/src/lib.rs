@@ -83,11 +83,15 @@ pub struct PickupArgs {
 pub struct PickupResult {
     pub task: Value,
     pub latest_handoff: Option<Handoff>,
-    /// What was checked out locally, if anything.
+    /// What was checked out locally, if anything: the handoff's commit, or,
+    /// for a task whose latest handoff has no commit, the task branch.
     pub checked_out: Option<CodeRef>,
-    /// Why nothing was checked out, when the handoff has code but it was
-    /// not checked out (different repository, dirty tree, diverged branch).
+    /// Why nothing was checked out (different repository, dirty tree,
+    /// diverged branch, no remote).
     pub checkout_skipped: Option<String>,
+    /// For a task whose latest handoff has no commit, what pickup did to put
+    /// the tree on the task branch `task/<ref, lowercase>`.
+    pub task_branch: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -114,6 +118,7 @@ impl Client {
     /// pushed commit. If the push succeeds and the server call fails, the
     /// error says so; calling again is safe (a clean tree makes no commit).
     pub async fn checkpoint(&self, a: CheckpointArgs) -> Result<CheckpointResult> {
+        self.check_can_hand_off(&a.task, a.release).await?;
         let repo = Repo::open(self.dir(&a.repo_path)).await?;
         let branch = repo.branch().await?;
         let target = repo.push_target(&branch).await?;
@@ -195,6 +200,51 @@ impl Client {
         }
     }
 
+    /// Refuse a checkpoint the server would refuse, before anything is
+    /// committed or pushed: a task that does not exist or is closed, one
+    /// leased to another actor, one with no lease that the caller was not
+    /// the last to claim, and, with `release`, one with no lease.
+    /// The server checks again when the handoff is recorded; this only
+    /// keeps a mistyped reference or a lost lease from producing a push.
+    async fn check_can_hand_off(&self, task: &str, release: bool) -> Result<()> {
+        let refused = |msg: String| anyhow::anyhow!("checkpoint refused, nothing committed: {msg}");
+        let detail: Value = self
+            .tracker
+            .call("get_task", json!({ "task": task }))
+            .await
+            .map_err(|e| refused(format!("{e:#}")))?;
+        let t = &detail["task"];
+        let reference = t["ref"].as_str().unwrap_or(task);
+        if let Some(state @ ("done" | "canceled")) = t["state"].as_str() {
+            return Err(refused(format!(
+                "{reference} is {state}; a closed task takes no handoff"
+            )));
+        }
+        let me: Value = self.tracker.call("whoami", json!({})).await?;
+        let me = me["actor"]["display"].as_str().unwrap_or_default();
+        // The server's rules: release_task needs the caller's lease;
+        // write_handoff takes the caller's live lease, or no live lease and
+        // the caller as the task's last claimant.
+        let last_claimant = detail["history"]
+            .as_array()
+            .and_then(|h| h.iter().rev().find(|e| e["kind"] == "task_claimed"))
+            .and_then(|e| e["actor"].as_str());
+        match t["lease_holder"].as_str() {
+            Some(h) if h == me => Ok(()),
+            Some(h) => Err(refused(format!(
+                "{reference} is leased by {h}, not you ({me}); pickup first"
+            ))),
+            None if release => Err(refused(format!(
+                "{reference} has no lease to release; pickup first"
+            ))),
+            None if last_claimant == Some(me) => Ok(()),
+            None => Err(refused(format!(
+                "you do not hold the lease on {reference} and were not its last holder; \
+                 pickup first"
+            ))),
+        }
+    }
+
     /// Claim a task and check out the commit its latest handoff points at.
     /// The claim stands even if the checkout is skipped; the result says why.
     pub async fn pickup(&self, a: PickupArgs) -> Result<PickupResult> {
@@ -214,8 +264,31 @@ impl Client {
             latest_handoff: claim.latest_handoff,
             checked_out: None,
             checkout_skipped: None,
+            task_branch: None,
         };
         let Some(code) = result.latest_handoff.as_ref().and_then(|h| h.code.clone()) else {
+            // No commit to continue from: start the task's own branch, so
+            // the agent never has to write to .git itself (a sandboxed
+            // agent may not be able to).
+            let reference = result.task["ref"].as_str().unwrap_or(&a.task);
+            let branch = format!("task/{}", reference.to_ascii_lowercase());
+            let started = async {
+                Repo::open(self.dir(&a.repo_path))
+                    .await?
+                    .start_task_branch(&branch)
+                    .await
+            };
+            match started.await {
+                Ok(b) => {
+                    result.checked_out = Some(CodeRef {
+                        repo: b.url,
+                        branch: Some(b.branch),
+                        commit: b.commit,
+                    });
+                    result.task_branch = Some(b.how);
+                }
+                Err(e) => result.checkout_skipped = Some(format!("{e:#}")),
+            }
             return Ok(result);
         };
         match self.checkout(&a.repo_path, &code).await {

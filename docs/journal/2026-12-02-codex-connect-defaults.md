@@ -91,7 +91,10 @@ file had one copy of each.
 ## Decisions
 
 - `network_access=true` stays in the documented command: r4 showed the
-  agent's own `git fetch` needs it. AB-10 had added it untested.
+  agent's own `git fetch` needs it. AB-10 had added it untested. Later:
+  AB-73 removed it and `--add-dir` from the command, because `pickup` now
+  does the fetch and branch (see
+  [2026-12-02-pickup-task-branch.md](2026-12-02-pickup-task-branch.md)).
 - Approval mode `approve` applies to interactive sessions as well, and to
   every tool on both servers (`dispatch` and the server's writes included);
   the key is per server and the script has no way to scope it to
@@ -127,4 +130,4 @@ file had one copy of each.
 ## Left to do
 
 - `--add-dir .git` is still needed until AB-73 has `pickup` create the task
-  branch.
+  branch. Done in AB-73.
