@@ -1104,7 +1104,7 @@ impl Dispatcher {
                 remote_branch = b.clone();
             }
         } else {
-            remote = default_remote(repo).await?;
+            remote = repo.default_remote().await?;
         }
         let base_desc = match &code {
             Some(c) => format!("handoff commit {}", c.commit),
@@ -1113,7 +1113,7 @@ impl Dispatcher {
                 // from whatever the repository has checked out: a pickup
                 // leaves it on the previous task's branch, and starting
                 // there would stack unrelated work on it.
-                match remote_default_branch(repo, &remote).await {
+                match repo.remote_default_branch(&remote).await {
                     Ok((name, sha)) => {
                         base = sha.clone();
                         format!("{remote}/{name} ({sha})")
@@ -2020,82 +2020,6 @@ pub(crate) async fn kill_group(pgid: Option<u32>, child: &mut tokio::process::Ch
         }
     }
     let _ = child.kill().await;
-}
-
-/// The default branch of `remote` and its commit, after fetching it. Uses
-/// `refs/remotes/<remote>/HEAD` when the clone recorded it, else asks the
-/// remote with `ls-remote --symref`.
-async fn remote_default_branch(repo: &Repo, remote: &str) -> Result<(String, String)> {
-    let name = match repo
-        .git(&[
-            "symbolic-ref",
-            "--short",
-            "-q",
-            &format!("refs/remotes/{remote}/HEAD"),
-        ])
-        .await
-    {
-        Ok(r) if !r.is_empty() => r
-            .strip_prefix(&format!("{remote}/"))
-            .unwrap_or(&r)
-            .to_string(),
-        _ => {
-            let out = repo
-                .git(&["ls-remote", "--symref", "--", remote, "HEAD"])
-                .await?;
-            out.lines()
-                .find_map(|l| l.strip_prefix("ref: refs/heads/"))
-                .and_then(|l| l.split_whitespace().next())
-                .map(String::from)
-                .context("the remote reports no default branch")?
-        }
-    };
-    if !autobahn_types::valid_branch_name(&name) {
-        bail!("default branch name {name:?} is not usable");
-    }
-    let refspec = format!("+refs/heads/{name}:refs/remotes/{remote}/{name}");
-    repo.git(&["fetch", "--quiet", "--", remote, &refspec])
-        .await?;
-    let sha = repo
-        .git(&[
-            "rev-parse",
-            "--verify",
-            &format!("refs/remotes/{remote}/{name}"),
-        ])
-        .await?;
-    Ok((name, sha))
-}
-
-/// The remote a worker with no handoff pushes to: the upstream remote of
-/// the repository's current branch, else its only remote, else `origin`.
-async fn default_remote(repo: &Repo) -> Result<String> {
-    if let Ok(b) = repo.branch().await
-        && let Ok(r) = repo
-            .git(&["config", "--get", &format!("branch.{b}.remote")])
-            .await
-        && !r.is_empty()
-        && r != "."
-    {
-        return Ok(r);
-    }
-    let remotes: Vec<String> = repo
-        .git(&["remote"])
-        .await?
-        .lines()
-        .map(String::from)
-        .collect();
-    match remotes.as_slice() {
-        [only] => Ok(only.clone()),
-        _ if remotes.iter().any(|r| r == "origin") => Ok("origin".into()),
-        [] => bail!(
-            "{} has no remote to push worker output to",
-            repo.root.display()
-        ),
-        _ => bail!(
-            "{} has several remotes and none is origin or the current branch's upstream",
-            repo.root.display()
-        ),
-    }
 }
 
 /// Whether `worktree` is registered with `repo` or exists on disk.

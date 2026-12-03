@@ -4,7 +4,7 @@ opened: 2026-12-02
 updated: 2026-12-03
 task: AB-78
 branch: task/ab-78
-prs: []
+prs: [27]
 ---
 # Tell the lead when a dispatched job fails or times out
 
