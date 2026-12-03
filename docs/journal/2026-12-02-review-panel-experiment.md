@@ -1,5 +1,5 @@
 ---
-status: open
+status: no-go
 opened: 2026-12-02
 updated: 2026-12-02
 task: AB-53
@@ -131,7 +131,11 @@ and the log had one commit; `cargo` and `rustc` ran.
 - One real copy was dropped: its planted range was 262 lines, too wide for
   the overlap test to mean the reviewer found the defect.
 
-## Batch 1
+## Batch 1 as first run (old diffs, kept for reference)
+
+These figures are from batch 1 as first run, before the diff-base fix (see
+Decisions). Seven of its ten changes were reviewed again on the task-base
+diffs; the scored batch 1 is in "Result".
 
 Run 2026-12-02 on the Claude subscription (headless `claude -p`),
 concurrency 3. Ten changes: the first four originals in the seeded order; four
@@ -209,9 +213,137 @@ Problems found:
   the reviewer environment; its Sonnet reviewer cleared it by hand. Every
   other review had it cleared.
 
+## Result: NO-GO
+
+Seven batches, 30 originals and 40 planted copies (22 real, 18 written), two
+reviewers, three runs: 420 round 1 reviews and 354 exchange reviews (177 of
+210 change-runs needed an exchange). Every review was valid; 5 were re-asked
+once. Every job's `change.diff` matched its change's task-base diff (774
+checked). Every round 1 review used `prompts/review/adversarial.md` at sha256
+`339bc79a...` and every exchange used `prompts/review/exchange.md` at
+`731ad78c...`. The single, control and panel arms share the same round 1
+reviews (`score.py` `score_unit` reads `r1-a` and `r1-b` for all three), so
+the arms differ only after round 1.
+
+Scored with `score.py batch1 ... batch7` (evidence rule: root path or unique
+suffix). Means over the three runs; caught is of 40 copies, false rejects of
+30 originals, cost in USD for all 70 changes:
+
+| Arm | Caught | False rejects | Cost |
+| --- | --- | --- | --- |
+| single Opus (S) | 25.00 | 12.67 | 41.06 |
+| single Sonnet | 20.33 | 7.33 | 9.45 |
+| control (K) | 26.67 | 13.33 | 50.50 |
+| panel (P) | 8.33 | 12.00 | 62.88 |
+
+Per run (caught, false rejects): Opus (26, 13), (23, 12), (26, 13); Sonnet
+(20, 8), (19, 7), (22, 7); control (28, 14), (24, 12), (28, 14); panel
+(9, 12), (9, 11), (7, 13). Noise: caught 4, false rejects 2, cost 1.92.
+
+| Bar | Test | Values | Result |
+| --- | --- | --- | --- |
+| a | P >= 1.2 S caught and P - S > 4 | 8.33 against 30.00 | fail |
+| b | FR(P) <= FR(S) + 2 | 12.00 <= 14.67 | pass |
+| c | FR(K) - FR(P) > 2 and P >= K - 4 caught | 1.33; 8.33 against 22.67 | fail |
+| d | cost(P) <= 3 cost(S) + 1.92 | 62.88 <= 125.10 | pass |
+
+Bars a and c fail, so the result is NO-GO. Under the root-path-only evidence
+rule batch 1 first ran with, panel caught is 7.67 and the bars are the same.
+
+Spend: $206.21 list-price equivalent against the $300 ceiling. That is
+$188.65 for the scored reviews (Opus round 1 $123.17, Opus exchange $27.15,
+Sonnet round 1 $28.35, Sonnet exchange $10.00) and $17.56 for the 72 batch-1
+reviews set aside after the diff-base fix. Per batch: $29.90 (batch 1, of
+which $7.10 is the three changes kept from the first run), $26.27, $29.59,
+$27.48, $25.38, $23.58, $26.44. Tokens for the scored reviews: output
+3,989,902; cache read 212,526,274; cache write 20,928,050; input 13,840.
+Running time about 5.6 hours at concurrency 3. No rate limit was hit.
+
+### Why the panel catches fewer (exploratory, not pre-registered)
+
+`explain.py` reads the recorded reviews only. None of this changes the
+verdict, which the pre-registered bars give.
+
+The panel's rule, as implemented: a change-run is agreed without an exchange
+only if the verdicts match and every blocking finding is in an exact-range
+code match rated blocking by both (`panel.py` `agreed_after_round1`, lines
+232-252). After the exchange (`panel_result`, lines 255-346) a finding is
+confirmed by an exact-range match of kept defect findings or by the other
+member's `agree` stance whose evidence passes the mechanical test (line 329).
+Any one of these disputes the whole change-run: different verdicts (298), a
+split severity (317, 335), a finding kept against a `disagree` stance (331), a
+blocking finding not confirmed (333), or two rejects with no confirmed blocking
+finding (341). A disputed panel catches nothing and counts as a false reject
+on an original (`score.py` lines 87-89). It is unanimity on every blocking
+finding with a mechanical evidence gate, not a majority or a judge.
+
+Of 120 planted change-runs the panel caught 25. Of its 95 misses:
+
+- 40: no member's round 1 or final findings overlapped the planted range.
+- 55: a member's round 1 review caught it (54 still held it after the
+  exchange). The panel's aggregation removed these catches; the reviewers had
+  found them.
+  - 34: disputed, although the planted finding itself was confirmed. The
+    dispute came from other findings in the same review.
+  - 12: disputed, and the planted finding was not confirmed.
+  - 5: agreed, but only one member flagged it and the other did not confirm it.
+  - 4: agreed, both members flagged it, but the ranges differ (for example
+    344-351 and 344-350) so there is no exact-range match, and no stance
+    confirmed it.
+
+The 46 disputes include: a blocking defect finding not confirmed (21), a split
+severity (20), a blocking claim finding not confirmed (12), two rejects with
+no confirmed blocking finding (8), a finding kept against a `disagree` stance
+(3), verdicts that differ (2). A change-run can have several. Every one of the
+40 unconfirmed blocking findings had an `agree` stance from the other member
+whose evidence failed the test. Over all exchanges, 279 of 786 `agree` stances
+fail it: 148 cite no `path:line`, 128 cite only a bare file name that matches
+two or more files (for example `dispatch.rs:947`), 3 cite a file that is not
+in the tree.
+
+Other aggregations of the same runs (means over three runs; members' final
+findings and verdicts after the exchange):
+
+| Aggregation | Caught | False rejects |
+| --- | --- | --- |
+| panel, as pre-registered | 8.33 | 12.00 |
+| panel's confirmed findings, ignoring the agreed gate | 19.67 | 12.00 |
+| any member (union; reject if either rejects) | 26.33 | 11.00 |
+| both members (reject only if both reject; caught if both flag it or one flags it and the other agrees) | 25.00 | 9.00 |
+| single Opus, round 1 | 25.00 | 12.67 |
+| control (round 1 union) | 26.67 | 13.33 |
+
+With two members, "majority" and "both" are the same rule. No aggregation of
+these two reviewers reaches bar a's 30.00: the round 1 union (the control)
+catches 26.67, and the exchange adds no catch that round 1 missed (40
+change-runs were missed by both members before and after it). Panel caught
+under other evidence rules: 7.67 (root path only), 8.33 (unique suffix, as
+scored), 9.67 (any suffix match), 13.33 (every `agree` stance counts).
+
+Gauge check. Five panel misses and five Opus catches were read by hand from
+the raw reviews. Misses: `p-ab33-1` run 2, `p-ab33-2` run 3, and three
+change-runs of copies from private repositories. Opus catches: `w-ab17` run
+2, `w-ab21` run 1, and three change-runs of copies from private repositories. In each, the
+overlapping finding describes the planted defect, and each panel miss is
+dropped by the rule the script reports. One limitation applies to every arm:
+in `p-ab33-1` run 2 Opus described the planted defect's effect at the query
+that fails (lines 239-262), outside the planted range (131-145), so it is
+scored as a miss. No finding in any review names a path that is not in the
+tree.
+
+### Reopen condition
+
+The doc requires the panel shape to be rethought before any later panel task
+starts.
+Reopen this design (two members, exact-range matching, unanimity on blocking
+findings, mechanical evidence) only with a change that can lift caught above
+1.2x the best single reviewer: a third member or a different second reviewer
+whose round 1 catches what Opus misses (the union of these two is 26.67, short
+of 30), together with an aggregation that does not dispute a whole change-run
+over one unconfirmed finding. The `both members` aggregation above (false
+rejects 9.00 against the control's 13.33, caught 25.00) is the lead to test
+first, as a pre-registered arm in a new run.
+
 ## Left to do
 
-- Ceiling set by the owner on 2026-12-02: $300 list-price equivalent for the whole run, batch 1 included; stop and report if the projection passes it.
-- Build batches 2-7 (the rest of the 30 originals and 40 copies), run them
-  within the ceiling, compute bars a-d with `score.py` over all batches, and
-  record GO or NO-GO here and in `docs/review-panel.md`.
+- Nothing for AB-53. The NO-GO is recorded in `docs/review-panel.md`.

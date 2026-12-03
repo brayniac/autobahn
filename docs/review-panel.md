@@ -108,6 +108,20 @@ Means are over the 3 runs. The best single reviewer S has the higher mean caught
 Any bar missed is NO-GO: the panel shape is rethought before any later task
 starts, and the null result is written to the project docs.
 
+Result (AB-53, 2026-12-02): NO-GO. Over 30 originals and 40 planted copies,
+three runs, means: caught single Opus 25.00, single Sonnet 20.33, control
+26.67, panel 8.33 (of 40); false rejects 12.67, 7.33, 13.33 and 12.00 (of 30);
+cost $41.06, $9.45, $50.50 and $62.88. Noise: caught 4, false rejects 2, cost
+1.92. Bars a and c fail, b and d pass. Of 55 copy-runs a member caught and the
+panel did not, 46 were disputed change-runs, 34 of them disputed over a
+finding other than the planted one; every unconfirmed blocking finding had an
+`agree` stance whose evidence failed the mechanical test. No aggregation of
+these two reviewers reaches bar a: their round 1 union catches 26.67 against
+the 30.00 bar a needs. Measures, mechanism, counterfactuals and spend
+($206.21 against a $300 ceiling) are in
+`docs/journal/2026-12-02-review-panel-experiment.md`. Follow-up task 2 and
+the tasks that depend on it wait until the panel shape is rethought.
+
 Budget: the experiment runs in batches of 10 changes and reports token usage and
 USD after each. After the first the owner sets a ceiling; it stops and asks when
 the projected total (mean batch cost x batches) exceeds it.
@@ -649,7 +663,7 @@ All depend on AB-42 (merged).
 2. **Schema, types, export.** Migration 0007 (detail below), types, `record_panel`,
    `record_panel_review`, `list_panels`, guard rules, human-actor relaxation, label
    resolution, `--min-agreement`, metrics, summary and privacy rules; old reviews
-   and exports unchanged. Depends on: 1 (GO).
+   and exports unchanged. Depends on: 1 (GO; AB-53 returned NO-GO).
 3. **`autobahn-panel` crate.** Matching, agreement, severity, result, flips;
    property tests with scripted reviewers (AB-41 simulator when it exists).
    Depends on: 2.
