@@ -1,7 +1,7 @@
 ---
 status: shipped
 opened: 2026-12-02
-updated: 2026-12-02
+updated: 2026-12-03
 task: AB-78
 branch: task/ab-78
 prs: []
@@ -32,10 +32,12 @@ channels.
     supervisor, dispatch or recovery process owns them (`supervisor_gone`);
   - jobs still `running` more than 120 s past `deadline_ms` (`overdue`).
   Each notice has the key `<job id>:<kind>`. The keys shown to a session are
-  kept in `<state_dir>/notices/<hex session>.seen`, written by temp file and
-  rename under a per-session `flock`. Keys whose record is gone are dropped
-  on the next write. Marker files untouched for 14 days are removed. The
-  command always exits 0. It prints nothing when `AUTOBAHN_WORKER` is set.
+  kept in `<state_dir>/notices/<sha256 of the session id>.seen`, written by temp file and
+  rename under a per-session `flock`. The name is a sha256 so a session id
+  of any length gives a valid file name. Keys whose record is gone are
+  dropped on the next write. Marker and lock files untouched for 14 days are
+  removed; each call refreshes its session's lock file. The command always
+  exits 0. It prints nothing when `AUTOBAHN_WORKER` is set.
 - `state.json` gains `deadline_ms`, written with `worker.exec_ok = true` in
   `worker_stage` (`crates/autobahn-client/src/supervisor.rs`). A record from
   before that falls back to `updated_at_ms + spec.timeout_ms`.
@@ -75,6 +77,31 @@ Mutation checks, run on 2026-12-02 and reverted:
   instead does not compile, because the match is exhaustive.
 - Lock check disabled (`if false && ...`): 1 test failed
   (`a_job_whose_supervisor_died_without_a_final_state_is_reported`).
+
+Review, 2026-12-03 (each mutation reverted after the run):
+- The two mutations above reproduced with the same failing tests.
+- The `supervisor_gone` branch deleted from `notice_for`: 1 test failed
+  (`a_job_whose_supervisor_died_without_a_final_state_is_reported`).
+- The lock check replaced by `if true` (every unfinished job reported as
+  gone): 2 tests failed (that one and
+  `a_job_running_past_its_deadline_is_reported_as_overdue`).
+- `crates/autobahn-client/tests/notices.rs` runs the binary with
+  `AUTOBAHN_WORKER` set: the plain command and `--hook claude` for `Stop`
+  and `UserPromptSubmit` print nothing and write no seen-marker, and the same
+  calls from a lead then print the notice. With the worker check disabled it
+  fails.
+- The seen-marker name was the hex of the session id, so a session id over
+  about 120 bytes made a name longer than 255 bytes, every marker write
+  failed, and each call repeated every notice. It is now a sha256;
+  `a_long_session_id_gets_a_working_seen_marker` fails with the hex name.
+- The installed client 0.1.7 rejects `notices` (clap: unexpected argument)
+  with exit 2 and a message on stderr; the hook command's `|| true` makes it
+  exit 0 with empty stdout. Claude Code never shows a hook's stderr to the
+  model when it exits 0 (code.claude.com/docs/en/hooks, "Exit code 0").
+- `pi install <repo>` into a scratch `PI_CODING_AGENT_DIR` loaded the
+  extension from the root `package.json`; a `pi -p` run on
+  local-mac/inkling-2-mini quoted the notice from a scratch job record, and
+  the same run with `AUTOBAHN_WORKER=1` replied that it saw none.
 
 End to end, 2026-12-02, against a scratch autobahn-server on
 127.0.0.1:7499 with a temporary database, a scratch repository, and a
@@ -133,8 +160,16 @@ ends.
   environment has no token anyway.
 - Report every job in the state directory, not only this session's. A job
   record does not say which session dispatched it. Two leads on one machine
-  each see the other's failures once. Reopen if that noise matters: record
-  the dispatching session in `Spec` and filter on it.
+  each see the other's failures once. The tech lead accepted this for now
+  (2026-12-03) and filed AB-95: record the dispatching session in `Spec` and
+  filter on it.
+- A lead may act on a notice. A turn started by a notice handles the failure
+  as `au:delegate` describes; the notice text says so and lists the steps
+  (check the job with `job_status`, review its attempt, then re-dispatch,
+  take the task over, or release it). The tech lead decided this
+  (2026-12-03) after the pi test model acted on a notice without being told
+  to. Workers never see notices: the command prints nothing when
+  `AUTOBAHN_WORKER` is set, and `tests/notices.rs` checks it.
 - Report every non-success end, not only failed, timed-out and canceled.
   `start_failed`, `terminated` and `supervisor_lost` also leave work for the
   lead. An unknown end from a newer client is reported rather than dropped.

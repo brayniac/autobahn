@@ -308,13 +308,16 @@ job that:
 | `supervisor_gone` | the record is not `done` and no process holds its `supervisor.lock` |
 
 Each line gives the task, the job id, the worker, the state, the error and
-the attempt id. Nothing is printed when there is nothing new. The command
+the attempt id. The last line tells the lead to handle each job as
+`au:delegate` describes: check it with `job_status`, review its attempt,
+then re-dispatch the task, take it over, or release it. Nothing is printed
+when there is nothing new. The command
 always exits 0, and prints nothing when `AUTOBAHN_WORKER` is set, so a
 dispatched worker is not told about other jobs.
 
 Each notice is printed once per `--session <id>` (default `default`). The
 notices already printed for a session are listed in
-`<state_dir>/notices/<hex of the session id>.seen`. `--all` prints every
+`<state_dir>/notices/<sha256 of the session id>.seen`. `--all` prints every
 current notice and leaves that file alone. The command reports every job
 in the state directory, not only those this session dispatched, because a
 job record does not say which session dispatched it.

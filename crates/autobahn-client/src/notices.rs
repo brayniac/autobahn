@@ -9,8 +9,8 @@
 //!
 //! Each notice has a key (`<job id>:<kind>`). A caller passes a session id;
 //! the keys reported to that session are kept in
-//! `<state_dir>/notices/<hex session id>.seen`, so each notice reaches a
-//! session once. `--all` ignores and does not update that file.
+//! `<state_dir>/notices/<sha256 of the session id>.seen`, so each notice
+//! reaches a session once. `--all` ignores and does not update that file.
 
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
@@ -192,8 +192,9 @@ pub fn render(notices: &[Notice]) -> String {
         s.push('\n');
     }
     s.push_str(
-        "Check each with job_status, review its attempt with review_attempt, then re-dispatch, \
-         take the task over, or release it.\n",
+        "Handle each as the au:delegate skill describes: check the job with job_status, review \
+         its attempt with review_attempt, then re-dispatch the task, take it over, or release \
+         it.\n",
     );
     s
 }
@@ -215,11 +216,17 @@ pub struct Marker {
 }
 
 impl Marker {
+    /// The file name is a sha256 of the session id, so any id gives a
+    /// name of fixed length; a hex encoding of a long id would pass the
+    /// file system's 255-byte name limit and fail every write.
     pub fn new(state_dir: &Path, session: &str) -> Self {
+        use sha2::{Digest, Sha256};
+        let digest: String = Sha256::digest(session.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
         Self {
-            path: state_dir
-                .join("notices")
-                .join(format!("{}.seen", jobfiles::hex(session))),
+            path: state_dir.join("notices").join(format!("{digest}.seen")),
         }
     }
 
@@ -269,6 +276,9 @@ pub fn take(layout: &Layout, session: &str, all: bool, now_ms: u64) -> Vec<Notic
         .ok();
     if let Some(f) = &lock {
         let _ = procs::lock_blocking(f);
+        // Opening does not change the lock file's mtime; refresh it so
+        // `prune_markers` does not remove the lock of a session in use.
+        let _ = f.set_modified(std::time::SystemTime::now());
     }
     let seen = marker.read();
     let fresh: Vec<Notice> = current
@@ -592,6 +602,15 @@ mod tests {
         fx.take("s1");
         let keys = Marker::new(fx.dir.path(), "s1").read();
         assert!(!keys.iter().any(|k| k.starts_with("j1:")), "{keys:?}");
+    }
+
+    #[test]
+    fn a_long_session_id_gets_a_working_seen_marker() {
+        let fx = Fixture::new();
+        fx.put("j1", "AB-13", done(End::Failed, "boom", "a1"));
+        let long = "s".repeat(300);
+        assert_eq!(fx.take(&long).len(), 1);
+        assert_eq!(fx.take(&long).len(), 0, "a 300-byte session id repeats");
     }
 
     #[test]
