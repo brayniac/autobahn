@@ -167,7 +167,10 @@ A handoff lets a task move between people, agents from different vendors,
 and machines. The outgoing worker pushes their code, then writes a handoff:
 markdown with the sections Goal, Done, Decisions, Ruled out, Left to do, Open
 questions and How to verify, plus `code` (repo, branch, commit) and `agent`
-(agent, model, session id, machine).
+(agent, model, session id, machine). When an agent calls autobahn-client's
+`pickup` or `checkpoint` without a session id, the client takes the one Codex
+sends in the tool call's `_meta["x-codex-turn-metadata"].session_id` (AB-71);
+when that key is absent too, the session id stays empty.
 
 - `release_task` takes an optional handoff and stores it in the same
   transaction as the release. An invalid handoff fails the whole release.
@@ -566,10 +569,14 @@ its environment to stdio MCP servers. Claude Code 2.1.332 (`claude -p` and
 and 0.173.0 (`codex exec`) do not pass `AUTOBAHN_WORKER` to a stdio server
 unless its config lists the variable in `env_vars`; on 0.173.0, `checkpoint`
 ran unguarded without `AUTOBAHN_WORKER` in `env_vars` and was refused with it
-(AB-10). A Codex worker needs
-`-c 'mcp_servers.autobahn-client.env_vars=["AUTOBAHN_WORKER"]'` in its
-`command`, or that key in the server's table in config.toml. Where the
-variable does not arrive, the guard does nothing.
+(AB-10). `scripts/connect-agent codex` writes
+`env_vars = ["AUTOBAHN_WORKER"]` into the `autobahn-client` table in
+config.toml (AB-70); with it, a `codex exec` (0.173.0) started with
+`AUTOBAHN_WORKER` set was refused `pickup` and `checkpoint`. A Codex profile
+registered without the script needs that key, or
+`-c 'mcp_servers.autobahn-client.env_vars=["AUTOBAHN_WORKER"]'` in the
+worker's `command`. Where the variable does not arrive, the guard does
+nothing.
 
 Each worker runs as its own process group. Exit, timeout and cancel kill
 the whole group, so children of a wrapper script do not outlive the job.

@@ -2,13 +2,16 @@
 //! standing in for two machines. alice's claude-code agent works on one and
 //! hands off; bob's codex agent picks up on the other.
 
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use autobahn_client::tracker::Tracker;
 use autobahn_client::{CheckpointArgs, Client, PickupArgs};
 use autobahn_server::api;
 use autobahn_server::model::TaskState;
 use autobahn_server::service::{NewTask, Service};
+use serde_json::{Value, json};
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = hygiene::git_command(dir, args).output().unwrap();
@@ -28,6 +31,8 @@ struct Setup {
     bob_dir: PathBuf,
     alice: Client,
     bob: Client,
+    base: String,
+    bob_tok: String,
 }
 
 async fn setup() -> Setup {
@@ -147,6 +152,8 @@ async fn setup() -> Setup {
         bob_dir,
         alice,
         bob,
+        base,
+        bob_tok,
     }
 }
 
@@ -595,6 +602,131 @@ async fn pickup_after_a_project_rename_continues_the_old_branch() {
         git(&s.remote, &["branch", "--list", "task/*"]),
         "task/web-1"
     );
+}
+
+/// Run the client binary as bob's codex agent over stdio, send each
+/// `(tool, arguments, _meta)` call, and return each response's `result`.
+async fn stdio_calls(s: &Setup, calls: Vec<(&'static str, Value, Value)>) -> Vec<Value> {
+    let (base, tok, dir) = (s.base.clone(), s.bob_tok.clone(), s.bob_dir.clone());
+    tokio::task::spawn_blocking(move || {
+        let state = tempfile::tempdir().unwrap();
+        let config = state.path().join("client.toml");
+        std::fs::write(&config, "").unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_autobahn-client"))
+            .args(["--agent", "codex", "--machine", "desktop", "--token", &tok])
+            .args(["--server", &base])
+            .arg("--config")
+            .arg(&config)
+            .arg("--state-dir")
+            .arg(state.path().join("state"))
+            .arg("--repo")
+            .arg(&dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut send = |v: Value| writeln!(stdin, "{v}").unwrap();
+        let mut recv = |id: u64| loop {
+            let mut line = String::new();
+            assert!(stdout.read_line(&mut line).unwrap() > 0, "client exited");
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if v["id"] == id {
+                return v["result"].clone();
+            }
+        };
+        send(
+            json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{
+            "protocolVersion":"2025-06-18","capabilities":{},
+            "clientInfo":{"name":"codex-mcp-client","version":"0.173.0"}}}),
+        );
+        recv(0);
+        send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+        let mut out = Vec::new();
+        for (i, (tool, args, meta)) in calls.into_iter().enumerate() {
+            let id = i as u64 + 1;
+            send(json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+                "params":{"_meta":meta,"name":tool,"arguments":args}}));
+            out.push(recv(id));
+        }
+        drop(stdin);
+        let _ = child.kill();
+        let _ = child.wait();
+        out
+    })
+    .await
+    .unwrap()
+}
+
+/// The `_meta` codex-cli 0.173.0 sent with a tools/call (captured with a
+/// probe MCP server), trimmed to the keys that identify the session.
+fn codex_meta(id: &str) -> Value {
+    json!({
+        "callId": "exec-b05a06b0-7cfe-4f6e-828e-086aff90566c",
+        "x-codex-turn-metadata": {
+            "session_id": id,
+            "thread_id": id,
+            "turn_id": "01a23933-bb94-7ec3-a477-2d1629bc865a",
+            "model": "gpt-6.1-sol",
+            "codex_version": "0.173.0"
+        },
+        "threadId": id,
+        "sessionId": id,
+        "progressToken": 1
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_codex_session_id_in_the_request_metadata_is_recorded() {
+    let s = setup().await;
+    let thread = "01a23933-b856-7a70-ae1f-8359c9b23d29";
+    git(&s.bob_dir, &["switch", "--quiet", "-c", "login"]);
+    std::fs::write(s.bob_dir.join("login.rs"), "fn login() {}\n").unwrap();
+    // Each round is a pickup and a checkpoint with release, both given the
+    // same session_id argument (or none) and the same metadata, so each
+    // round records one claim and one handoff.
+    let rounds = [
+        // No session_id argument: the metadata's is used.
+        (json!({}), codex_meta(thread)),
+        // An explicit session_id wins over the metadata.
+        (json!({"session_id": "given"}), codex_meta(thread)),
+        // No metadata and no argument: none.
+        (json!({}), json!({})),
+    ];
+    let mut calls = Vec::new();
+    for (extra, meta) in &rounds {
+        let mut pickup = json!({"task": "WEB-1"});
+        let mut checkpoint = json!({"task": "WEB-1", "body": "## Goal\nlogin",
+            "include_untracked": true, "release": true});
+        for (k, v) in extra.as_object().unwrap() {
+            pickup[k] = v.clone();
+            checkpoint[k] = v.clone();
+        }
+        calls.push(("pickup", pickup, meta.clone()));
+        calls.push(("checkpoint", checkpoint, meta.clone()));
+    }
+    let r = stdio_calls(&s, calls).await;
+    for v in &r {
+        assert_ne!(v["isError"], true, "{v}");
+    }
+    let want = [json!(thread), json!("given"), Value::Null];
+    let handoffs: Vec<Value> = [1, 3, 5]
+        .iter()
+        .map(|&i| r[i]["structuredContent"]["handoff"]["agent"]["session_id"].clone())
+        .collect();
+    assert_eq!(handoffs, want);
+
+    let viewer = s.svc.create_user("viewer", "V", true).await.unwrap();
+    let d = s.svc.get_task(&viewer, "WEB-1").await.unwrap();
+    let claims: Vec<Value> = d
+        .history
+        .iter()
+        .filter(|e| e.kind == "task_claimed")
+        .map(|e| e.data["agent"]["session_id"].clone())
+        .collect();
+    assert_eq!(claims, want);
 }
 
 #[path = "../../../test-support/hygiene.rs"]

@@ -76,6 +76,21 @@ put it there while the command runs: the `pi mcp add` commands, which cannot
 read it from stdin, and `claude mcp add-json` when the script runs inside a
 Claude Code session, which refuses stdin.
 
+For Codex the script also writes two keys that `codex mcp add` has no option
+for, directly under each server's table header in `config.toml`:
+
+- `default_tools_approval_mode = "approve"` for both servers. Without it,
+  `codex exec -c approval_policy='"never"'` refuses every MCP call with
+  `MCP tool call requires approval, but approval policy is never` (AB-69). The
+  key is per server and applies to interactive sessions too, so a Codex
+  session started with this profile can push, claim, release and complete
+  tasks through these tools without a prompt. Delete the line from a server's
+  table to be asked again.
+- `env_vars = ["AUTOBAHN_WORKER"]` for `autobahn-client`. Codex passes a stdio
+  server only the variables listed there, and the client's headless-worker
+  guard needs that one (AB-70; see the guard in docs/design.md). When the
+  variable is unset or empty the client applies no guard.
+
 ### Several Claude Code profiles
 
 Claude Code keeps MCP servers in `.claude.json` inside `CLAUDE_CONFIG_DIR`,
@@ -135,14 +150,24 @@ claude plugin marketplace add /path/to/autobahn
 claude plugin install autobahn-skills@autobahn
 ```
 
-Codex. `codex mcp add` has no option for a static header, so the header and
-the client's environment go into `config.toml` directly:
+Codex. `codex mcp add` has no option for a static header, the approval mode
+or `env_vars`, so those and the client's environment go into `config.toml`
+directly. A key cannot be added to a table from later in the file, so the
+`sed` lines put the two keys directly under each table's header (BSD `sed`
+syntax, as on macOS; GNU `sed` takes `-i` with no argument):
 
 ```sh
 C=${CODEX_HOME:-$HOME/.codex}
 mkdir -p "$C"    # codex refuses to run with a CODEX_HOME that does not exist
 codex mcp add autobahn --url http://autobahn:7400/mcp
 codex mcp add autobahn-client -- "$(command -v autobahn-client)" --agent codex
+sed -i '' '/^\[mcp_servers\.autobahn\]$/a\
+default_tools_approval_mode = "approve"
+' "$C/config.toml"
+sed -i '' '/^\[mcp_servers\.autobahn-client\]$/a\
+default_tools_approval_mode = "approve"\
+env_vars = ["AUTOBAHN_WORKER"]
+' "$C/config.toml"
 printf '\n[mcp_servers.autobahn.http_headers]\nAuthorization = "Bearer %s"\n' "$T" >> "$C/config.toml"
 printf '\n[mcp_servers.autobahn-client.env]\nAUTOBAHN_TOKEN = "%s"\nAUTOBAHN_URL = "http://autobahn:7400"\n' "$T" >> "$C/config.toml"
 mkdir -p "$C/skills"
@@ -151,8 +176,8 @@ ln -sfn /path/to/autobahn/plugins/autobahn-skills/skills/delegate "$C/skills/del
 ```
 
 A later `codex mcp add autobahn ...` or `codex mcp add autobahn-client ...`
-replaces the entry and drops the table appended to it (`http_headers` or
-`env`); append it again afterwards.
+replaces the entry and drops the keys and the table added to it (the two
+keys, and `http_headers` or `env`); add them again afterwards.
 
 pi:
 
@@ -254,12 +279,11 @@ dispatch_policy = "small tasks whose acceptance criteria name a test go to pi-lo
 
 `codex exec` (codex-cli 0.173.0), from the root of a clone and with a profile
 connected by `scripts/connect-agent codex`, can pick up a task, commit on its
-branch and checkpoint with release when given these overrides:
+branch and checkpoint with release with this command (AB-10, rechecked in
+AB-69):
 
 ```sh
 codex exec -s workspace-write -c approval_policy='"never"' \
-  -c 'mcp_servers.autobahn.default_tools_approval_mode="approve"' \
-  -c 'mcp_servers.autobahn-client.default_tools_approval_mode="approve"' \
   -c 'sandbox_workspace_write.network_access=true' \
   --add-dir "$PWD/.git" \
   '<prompt>'
@@ -270,24 +294,31 @@ the repository's git directory; `--add-dir "$(git rev-parse --git-common-dir)"`
 may, but has not been tried.
 
 | Override | Without it |
-|---|---|
-| `default_tools_approval_mode="approve"` | Every MCP tool call fails with `MCP tool call requires approval, but approval policy is never` (tracked as AB-69) |
+| --- | --- |
 | `--add-dir "$PWD/.git"` | The sandbox keeps `.git` read-only, and the agent's `git fetch` fails with `cannot open '.git/FETCH_HEAD': Operation not permitted`. Creating the task branch also writes to `.git` (not tested on its own; AB-73) |
-| `network_access=true` | Not tested on its own; added so the agent's `git fetch` can reach the remote |
+| `network_access=true` | The agent's `git fetch origin main` fails with `Could not resolve host: github.com` (AB-69 test, with `--add-dir` given) |
 
-`autobahn-client` is not under the sandbox's network block: from a
+The approval-mode overrides AB-10 needed are no longer passed: the script
+writes `default_tools_approval_mode = "approve"` (see "Connecting a profile"
+above). `autobahn-client` is not under the sandbox's network block: from a
 `-s read-only` session its `checkpoint` ran `git push` and `git ls-remote`
 against the remote. That commit was already pushed, so whether the client can
 write to `.git` under the sandbox is untested.
 
-In the tested run the model passed no session id to `pickup` or
-`checkpoint`; it did not know its thread id, so the handoff has none. Whether
-Codex exposes the id is open (AB-71).
+Codex sends its session id with every MCP tool call, in the request's
+`_meta["x-codex-turn-metadata"].session_id` (also `_meta.threadId` and
+`_meta.sessionId`); it is the `thread_id` of `codex exec --json`'s
+`thread.started` event, the id `codex exec resume` takes. The model's
+context does not contain it, and the model passed no `session_id` in AB-10.
+When a `pickup` or `checkpoint` call gives no `session_id`, `autobahn-client`
+records the one in that metadata (AB-71). The model's shell has the same value
+as `CODEX_THREAD_ID`; a stdio MCP server's environment has no `CODEX_*`
+variable. This was found by registering a probe MCP server that logged its
+environment and every request.
 
-Codex does not pass `AUTOBAHN_WORKER` to a stdio MCP server unless the
-server's `env_vars` lists it, for example
-`-c 'mcp_servers.autobahn-client.env_vars=["AUTOBAHN_WORKER"]'` (AB-70; see
-the headless-worker guard in docs/design.md).
+With the script's `env_vars`, a `codex exec` started with `AUTOBAHN_WORKER`
+set gets an `autobahn-client` that refuses `pickup` and `checkpoint` (AB-70;
+see the headless-worker guard in docs/design.md).
 
 ## Tokens
 

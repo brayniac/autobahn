@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::{Json, Parameters};
-use rmcp::{ServerHandler, tool, tool_handler, tool_router};
+use rmcp::service::RequestContext;
+use rmcp::{RoleServer, ServerHandler, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
@@ -128,6 +129,28 @@ pub struct PickupParams {
     pub repo_path: Option<PathBuf>,
 }
 
+/// The session id Codex sends with each tool call, in the request's
+/// `_meta["x-codex-turn-metadata"].session_id` (codex-cli 0.173.0; the same
+/// value as the `thread.started` id that `codex exec resume` takes). The
+/// model's context does not contain it (its shell has it as
+/// `CODEX_THREAD_ID`), and in AB-10 a Codex agent passed no `session_id`.
+/// The key is Codex's own (the `x-codex-` prefix), so it is read whatever
+/// `--agent` says.
+pub fn codex_session_id(meta: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+    meta.get("x-codex-turn-metadata")?
+        .get("session_id")?
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+/// The caller's `session_id`, or else the one in the request's metadata.
+fn session_id(given: Option<String>, ctx: &RequestContext<RoleServer>) -> Option<String> {
+    given
+        .filter(|s| !s.is_empty())
+        .or_else(|| codex_session_id(&ctx.meta))
+}
+
 fn out<T>(r: anyhow::Result<T>) -> Result<Json<T>, String> {
     r.map(Json).map_err(|e| format!("{e:#}"))
 }
@@ -165,6 +188,7 @@ impl Mcp {
     )]
     async fn checkpoint(
         &self,
+        ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<CheckpointParams>,
     ) -> Result<Json<CheckpointResult>, String> {
         self.refuse_in_worker("checkpoint")?;
@@ -174,7 +198,7 @@ impl Mcp {
                 task: p.task,
                 body: p.body,
                 model: p.model,
-                session_id: p.session_id,
+                session_id: session_id(p.session_id, &ctx),
                 commit_message: p.commit_message,
                 include_untracked: p.include_untracked,
                 release: p.release,
@@ -258,6 +282,7 @@ impl Mcp {
     )]
     async fn pickup(
         &self,
+        ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<PickupParams>,
     ) -> Result<Json<PickupResult>, String> {
         self.refuse_in_worker("pickup")?;
@@ -266,7 +291,7 @@ impl Mcp {
             .pickup(PickupArgs {
                 task: p.task,
                 model: p.model,
-                session_id: p.session_id,
+                session_id: session_id(p.session_id, &ctx),
                 lease_minutes: p.lease_minutes,
                 repo_path: p.repo_path,
             })
