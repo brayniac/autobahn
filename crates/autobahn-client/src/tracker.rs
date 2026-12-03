@@ -1,6 +1,7 @@
 //! Connection to autobahn-server's MCP endpoint and HTTP API, authenticated
 //! as one actor. The connection is made on first use and remade after a try
-//! that gets no response. A call that gets no response is retried with
+//! that gets no response. A call that gets no response, or that the server
+//! answers as not applied because its database was busy, is retried with
 //! exponential backoff until its budget runs out (docs/design.md, "Retrying
 //! server calls"), so a server restart or a reboot of its host does not fail
 //! the call; a refusal is never retried.
@@ -132,9 +133,12 @@ fn jitter(d: Duration) -> Duration {
     half + Duration::from_nanos(if nanos == 0 { 0 } else { r % (nanos + 1) })
 }
 
-/// A call that got no response for its whole retry budget. Each try failed
-/// without an answer from the server: connection refused, a connect
-/// timeout, a DNS failure, a 502, 503 or 504, or a transport error.
+/// A call that was not answered with a result for its whole retry budget.
+/// Each try failed without an answer from the server (connection refused, a
+/// connect timeout, a DNS failure, a 502, 503 or 504, or a transport error)
+/// or with the server's not-applied answer for a busy database (a 503 with
+/// `Retry-After`, or a tool error starting
+/// [`autobahn_types::BUSY_NOT_APPLIED`]).
 #[derive(Debug)]
 pub struct Unreachable {
     pub url: String,
@@ -179,14 +183,17 @@ pub fn is_unreachable(e: &anyhow::Error) -> bool {
 /// What a failed try says about the request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Failure {
-    /// The request did not leave this machine: the connection was refused
-    /// or timed out, or the name did not resolve. Always safe to repeat.
+    /// The request was not applied: it did not leave this machine (the
+    /// connection was refused or timed out, or the name did not resolve), or
+    /// the server answered 503 with `Retry-After` or a tool error starting
+    /// [`autobahn_types::BUSY_NOT_APPLIED`]. Always safe to repeat.
     NotSent,
     /// The request may have reached the server and been applied: a
-    /// timeout after connecting, a lost connection, a 502, 503 or 504.
+    /// timeout after connecting, a lost connection, a 502, a 503 without
+    /// `Retry-After`, or a 504.
     Unknown,
-    /// The server answered: a [`ToolError`], a 4xx, a 500 or a JSON-RPC
-    /// error. Never retried.
+    /// The server answered: a [`ToolError`] other than a busy one, a 4xx, a
+    /// 500 or a JSON-RPC error. Never retried.
     Refused,
 }
 

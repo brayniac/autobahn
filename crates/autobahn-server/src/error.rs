@@ -37,12 +37,17 @@ impl Error {
     /// Whether this is a statement that failed with SQLITE_BUSY (5) or
     /// SQLITE_LOCKED (6), which the server answers as "not applied" (503 with
     /// `Retry-After`, or a tool error starting
-    /// [`autobahn_types::BUSY_NOT_APPLIED`]). Such a statement did not write,
-    /// and a COMMIT that fails with it leaves the transaction to be rolled
-    /// back. Every handler's writes are one `write_tx` transaction or one
-    /// statement, so this holds for the whole request as long as nothing
-    /// that runs after the commit can return it: pass the result of a read
-    /// made after a commit through [`after_commit`].
+    /// [`autobahn_types::BUSY_NOT_APPLIED`]). sqlx reports the extended result
+    /// code, so only these primary codes match; an extended code such as
+    /// SQLITE_BUSY_SNAPSHOT (517) stays a 500.
+    ///
+    /// Such a statement did not write, and a COMMIT that fails with it leaves
+    /// the transaction to be rolled back. In a request handler the writes are
+    /// one `write_tx` transaction or one statement. The exception is
+    /// `authenticate`'s `last_used_at` update, which runs before the handler
+    /// and is safe to repeat. So the answer holds for the whole request as
+    /// long as nothing that runs after the commit can return it: pass the
+    /// result of a read made after a commit through [`after_commit`].
     pub fn is_busy(&self) -> bool {
         let Error::Db(sqlx::Error::Database(e)) = self else {
             return false;

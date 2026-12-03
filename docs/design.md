@@ -291,29 +291,52 @@ was not sent, unless the server refused the connection (a 401 for a bad
 token).
 
 A 500 is not retried because the client cannot tell whether the handler
-committed before it failed. A statement that fails with SQLITE_BUSY (code
-5) or SQLITE_LOCKED (6) did not write and its transaction is rolled back,
-so the server answers it differently: an HTTP request gets 503 with
-`Retry-After: 1`, and an MCP tool returns a tool error whose text starts
-`database busy, not applied, retry:` (`BUSY_NOT_APPLIED` in
-`crates/autobahn-types`). The client counts both as not sent; for a tool
-error, only when the first text of the result starts with the marker, so
-an error that quotes it (a task reference echoed in "not found") is still
-a refusal. This holds for a whole request because each handler's writes
-are one `write_tx` (`BEGIN IMMEDIATE`) transaction or a single statement,
-and a COMMIT that fails with BUSY leaves its transaction to be rolled
-back. A read made after a commit to build the response (the latest
-handoff in `claim_task`, the stored review in `review_attempt`, the
-attempt in `record_attempt`, the project in `create_project` and
-`update_project`) goes through `error::after_commit`, which turns a BUSY
-into a 500. The one write that follows a commit is `catch_up`'s read mark,
-after a read-only transaction, so a BUSY there did not apply anything
-either. The client reads only the status
-and `Retry-After` of a 503 from an MCP call (rmcp keeps no other header),
-so a proxy that adds `Retry-After` to a 503 for a request it forwarded
-would make the client repeat a call that was applied. Tool errors,
-including a database error inside a tool, come back as a `ToolError`, not
-a 500.
+committed before it failed.
+
+A statement that fails with SQLITE_BUSY (code 5) or SQLITE_LOCKED (6) did
+not write, and its transaction is rolled back. The server answers such a
+request differently: an HTTP request gets 503 with `Retry-After: 1`, and an
+MCP tool returns a tool error whose text starts `database busy, not
+applied, retry:` (`BUSY_NOT_APPLIED` in `crates/autobahn-types`). Only those
+primary result codes match. sqlx reports the extended code, so an extended
+code such as SQLITE_BUSY_SNAPSHOT (517) is still a 500.
+
+The client counts both answers as not sent. For a tool error, it does so
+only when the first text of the result starts with the marker. An error
+that quotes the marker, such as a task reference echoed in "not found", is
+still a refusal.
+
+A busy answer covers the whole request for these reasons:
+
+- In a request handler, the writes are one `write_tx` (`BEGIN IMMEDIATE`)
+  transaction or one statement. The exception is `authenticate`'s
+  `last_used_at` update, which runs before the handler and is safe to
+  repeat.
+- A COMMIT that fails with BUSY leaves its transaction to be rolled back.
+- A read made after a commit to build the response goes through
+  `error::after_commit`, which turns a BUSY into a 500. These reads are the
+  latest handoff in `claim_task`, the stored review in `review_attempt`,
+  the attempt in `record_attempt`, and the project in `create_project` and
+  `update_project`.
+- The one write in a request handler that follows a commit is `catch_up`'s
+  read mark. It follows a read-only transaction, so a BUSY there applied
+  nothing.
+
+The client reads only the status and `Retry-After` of a 503 from an MCP call,
+because rmcp keeps no other header. A proxy that added `Retry-After` to a 503
+for a request it forwarded would make the client repeat a call that was
+applied.
+
+The client allows each try of a tool call at least 30 s, the same as the
+server's busy timeout. So within the 60 s tool-call budget, a lock held past
+about 30 s leaves time for one more try. That try can time out on the client
+side first, and then a call that is not safe to repeat fails as "may have
+been applied". A call whose every try got a busy answer fails with
+`Unreachable` (below), and its last error starts with the marker. The
+warning logged for each retry says "got no response" for a busy answer too.
+
+Tool errors, including a database error inside a tool, come back as a
+`ToolError`, not a 500.
 
 The wait before each retry doubles from 1 s to a cap of 30 s, and is a random
 point in the upper half of that value. Tries stop when the budget has passed

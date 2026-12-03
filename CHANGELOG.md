@@ -7,25 +7,26 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ### Changed
 
-- autobahn-server answers a request whose database statement failed with
-  SQLITE_BUSY or SQLITE_LOCKED (`database is locked`, after the 30 s busy
-  timeout) with 503 and `Retry-After: 1`, and an MCP tool call with a tool
-  error starting `database busy, not applied, retry:`. 0.1.9 answered 500,
-  or a tool error with the database message. Such a request was not
-  applied. A BUSY on a read made after the request committed is still a
-  500.
-- autobahn-client sends a call again, `claim_task` and `release_task`
-  included, when the server answers 503 with `Retry-After` or a tool error
-  that starts with that text, within the same 60 s or 15 minute budget as
-  other retries. A 503 without `Retry-After` is still treated as "may have
-  been applied".
-- A 0.1.9 client talking to the new server reads the 503 as "may have been
-  applied": it repeats only calls that are safe to repeat, and other calls
-  fail with `not sent again`, where 0.1.9 against a 0.1.9 server failed
-  with a 500. The new client talking to a 0.1.9 server behaves as 0.1.9.
-  A proxy in front of the server that adds `Retry-After` to a 503 for a
-  request it forwarded would make the new client repeat a call that was
-  applied.
+- autobahn-server answers 503 with `Retry-After: 1` when a request's
+  database statement fails with SQLITE_BUSY (`database is locked`, after the
+  30 s busy timeout) or SQLITE_LOCKED. An MCP tool call gets a tool error
+  starting `database busy, not applied, retry:`. 0.1.9 answered 500, or a
+  tool error carrying the database message. Such a request was not applied.
+  A BUSY on a read made after the request committed is still a 500.
+- autobahn-client sends a call again when the server answers 503 with
+  `Retry-After`, or with a tool error that starts with that text. This
+  includes `claim_task` and `release_task`. The retries share the 60 s or
+  15 minute budget of other retries; each try waits up to 30 s, the server's
+  busy timeout, so a lock held for longer than about 30 s still fails an
+  interactive call. A 503 without `Retry-After` is still treated as "may
+  have been applied".
+- A 0.1.9 client talking to the new server reads the not-applied tool error
+  as a refusal, as it read the old database error. It reads a 503 as "may
+  have been applied". It repeats `POST /api/attempts` and other calls that
+  are safe to repeat, and fails other calls with `not sent again`. The new
+  client talking to a 0.1.9 server behaves as 0.1.9. A proxy in front of the
+  server that adds `Retry-After` to a 503 for a request it forwarded would
+  make the new client repeat a call that was applied.
 
 ## 0.1.9 - 2026-12-03
 
