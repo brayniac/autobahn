@@ -58,6 +58,11 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ### Changed
 
+- autobahn-client: the worker prompt says that after the worker exits, the
+  process that started it commits anything left and tries to push its branch,
+  and that the recorded handoff says what was pushed. It asks the worker to
+  name commits by sha without saying whether they are pushed, and not to open
+  a pull request. `prompt_template_version` changes. (AB-105)
 - autobahn-client: at a deadline the supervisor sends the worker's process
   group SIGTERM, then SIGKILL up to 60 s later if the group still has a live
   member; 0.1.9 sent SIGKILL at once. A worker that writes its handoff file on
