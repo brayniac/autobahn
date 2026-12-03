@@ -32,7 +32,7 @@ and a `v<digit>` tag builds the server's Debian package.
   are safe to repeat, and fails other calls with `not sent again`. The new
   client talking to a 0.1.9 server behaves as 0.1.9. A proxy in front of the
   server that adds `Retry-After` to a 503 for a request it forwarded would
-  make the new client repeat a call that was applied.
+  make the new client repeat a call that was applied. (AB-98)
 
 ### Added
 
@@ -77,15 +77,17 @@ and a `v<digit>` tag builds the server's Debian package.
   starting `database busy, not applied, retry:`. 0.1.9 answered 500, or a
   tool error carrying the database message. Such a request was not applied.
   A BUSY on a read made after the request committed is answered as before:
-  a 500, or a tool error without the marker.
+  a 500, or a tool error without the marker. (AB-98)
 - autobahn-client sends a call again when the server answers 503 with
   `Retry-After`, or with a tool error that starts with that text. This
   includes `claim_task` and `release_task`. The retries share the 60 s or
-  15 minute budget of other retries. The server answers after its 30 s busy
-  timeout, or after 60 s when it also records the token's last use (at most
-  once a minute per token), and each try of a tool call is allowed at least
-  30 s, so a held lock can still fail an interactive call. A 503 without
-  `Retry-After` is still treated as "may have been applied".
+  15 minute budget of other retries. The server answers after at least its
+  30 s busy timeout, and after at least 60 s when the token's last use is
+  due to be recorded (its stored value is at least a minute old, which stays
+  true for every request while the lock is held). Each try of a tool call is
+  allowed at least 30 s, so a held lock can still fail an interactive call.
+  A 503 without `Retry-After` is still treated as "may have been applied".
+  (AB-98)
 
 ## 0.1.9 - 2026-12-03
 

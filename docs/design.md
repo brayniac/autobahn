@@ -331,14 +331,17 @@ for a request it forwarded would make the client repeat a call that was
 applied.
 
 The client allows each try of a tool call at least 30 s. The server answers
-a busy request after its 30 s busy timeout, or after 60 s when `authenticate`
-also records the token's last use (at most once a minute per token), since
-that write and the handler's write each wait the full timeout. So within the
-60 s tool-call budget, a held lock leaves time for one more try at most, and
-none when the token's last use is due. A try can time out on the client side
-before the busy answer arrives, and then a call that is not safe to repeat
-fails as "may have been applied". A call whose every try got a busy answer fails with
-`Unreachable` (below). For a tool call, its last error contains the marker;
+a busy request after at least its 30 s busy timeout. When `authenticate`'s
+`last_used_at` update is due (the stored value is at least a minute old),
+that update waits the full timeout too, so the answer takes at least 60 s.
+A failed update leaves the value due, so while the lock is held every
+request from that token waits both times. Waiting for one of the pool's 8
+connections adds more ("Docs and concurrency"). So within the 60 s
+tool-call budget, a held lock leaves time for one more try at most, and
+often none. A try can time out on the client side before the busy answer
+arrives, and then a call that is not safe to repeat fails as "may have been
+applied". A call whose every try got a busy answer fails with `Unreachable`
+(below). For a tool call, its last error contains the marker;
 for a POST, it carries the 503 status and the database message. The warning
 logged for each retry says "got no response" for a busy answer too.
 

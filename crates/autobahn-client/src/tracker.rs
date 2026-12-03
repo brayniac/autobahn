@@ -144,9 +144,9 @@ pub struct Unreachable {
     pub url: String,
     pub elapsed: Duration,
     pub tries: u32,
-    /// Whether any try may have reached the server (anything other than a
-    /// failure to connect). Only a call that is safe to repeat is retried
-    /// after such a try, so for any other call this is false.
+    /// Whether any try may have been applied (a try that got neither a
+    /// connect failure nor a busy answer). Only a call that is safe to repeat
+    /// is retried after such a try, so for any other call this is false.
     pub may_have_applied: bool,
     last: String,
 }
