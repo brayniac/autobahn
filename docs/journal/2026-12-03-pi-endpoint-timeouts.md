@@ -4,7 +4,7 @@ opened: 2026-12-03
 updated: 2026-12-03
 task: AB-84
 branch: task/ab-84
-prs: []
+prs: [35]
 ---
 # pi's request timeout and SSE error handling against a stub endpoint
 
