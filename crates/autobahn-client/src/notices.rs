@@ -91,8 +91,47 @@ pub fn collect(layout: &Layout, now_ms: u64) -> Vec<Notice> {
         if let Some(n) = notice_for(&id, &ctl, &st, now_ms) {
             out.push(n);
         }
+        if let Some(n) = rejected_release(&id, &ctl, &st, now_ms) {
+            out.push(n);
+        }
     }
     out
+}
+
+/// A done job whose kept release a client start could not send.
+///
+/// A release that got no response is kept in `release.pending.json`, and
+/// the job ends `failed` with an error that names the file, so the `failed`
+/// notice covers it. A later client start sends it, and renames it
+/// `release.rejected.json` when the server refuses it or someone else has
+/// taken the task since. The job's record does not change then, so this is
+/// a separate notice: the worker's handoff did not reach the server.
+fn rejected_release(id: &str, ctl: &Path, st: &State, now_ms: u64) -> Option<Notice> {
+    if st.phase != Phase::Done {
+        return None;
+    }
+    use std::os::unix::fs::MetadataExt;
+    let file = ctl.join(crate::supervisor::REJECTED_RELEASE_FILE);
+    let meta = std::fs::metadata(&file).ok()?;
+    // The rename keeps the mtime of the pending file, written when the
+    // release was kept; the rename itself updates the inode's ctime.
+    let at_ms = (meta.ctime().max(0) as u64).saturating_mul(1000);
+    if now_ms.saturating_sub(at_ms) > WINDOW.as_millis() as u64 {
+        return None;
+    }
+    Some(Notice {
+        key: format!("{id}:release_rejected"),
+        job: id.to_string(),
+        task: st.job.task.clone(),
+        worker: st.job.worker.clone(),
+        state: "release_rejected".into(),
+        error: Some(format!(
+            "the release and handoff kept for a later client start were not sent: the server \
+             refused them, or the task was claimed since; they are in {}",
+            file.display()
+        )),
+        attempt: st.job.attempt.clone(),
+    })
 }
 
 fn notice_for(id: &str, ctl: &Path, st: &State, now_ms: u64) -> Option<Notice> {
@@ -660,6 +699,53 @@ mod tests {
         }
         assert_eq!(fx.take("s1").len(), MAX_PER_CALL);
         assert_eq!(fx.take("s1").len(), 3);
+        assert!(fx.take("s1").is_empty());
+    }
+
+    #[test]
+    fn a_rejected_kept_release_is_reported_after_the_failure() {
+        let fx = Fixture::new();
+        fx.put(
+            "j1",
+            "AB-16",
+            done(
+                End::Failed,
+                "the release is kept in release.pending.json",
+                "a1",
+            ),
+        );
+        let n = fx.take("s1");
+        assert_eq!(n.len(), 1, "{n:?}");
+        assert_eq!(n[0].state, "failed");
+        // A later client start, two days after the release was kept, could
+        // not send it and renamed the file.
+        let ctl = fx.layout.ctl("j1");
+        let pending = ctl.join(crate::supervisor::PENDING_RELEASE_FILE);
+        std::fs::write(&pending, b"{}").unwrap();
+        let kept_at = std::time::SystemTime::now() - Duration::from_secs(2 * 24 * 3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&pending)
+            .unwrap()
+            .set_modified(kept_at)
+            .unwrap();
+        std::fs::rename(&pending, ctl.join(crate::supervisor::REJECTED_RELEASE_FILE)).unwrap();
+        let n = fx.take("s1");
+        assert_eq!(n.len(), 1, "{n:?}");
+        assert_eq!(n[0].state, "release_rejected");
+        assert!(
+            n[0].error
+                .as_deref()
+                .unwrap()
+                .contains("release.rejected.json"),
+            "{n:?}"
+        );
+        assert!(fx.take("s1").is_empty());
+        // Not for a job that is not done.
+        fx.put("j2", "AB-17", |s| s.phase = Phase::Running);
+        let _held = fx.hold("j2");
+        let ctl = fx.layout.ctl("j2");
+        std::fs::write(ctl.join(crate::supervisor::REJECTED_RELEASE_FILE), b"{}").unwrap();
         assert!(fx.take("s1").is_empty());
     }
 

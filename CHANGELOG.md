@@ -9,7 +9,8 @@ and a `v<digit>` tag builds the server's Debian package.
 
 - `autobahn-client notices` prints the jobs dispatched from this machine that
   failed, timed out, were canceled, are still running past their deadline,
-  or whose supervisor is gone without a final state. Each one is printed once
+  or whose supervisor is gone without a final state, and jobs whose kept
+  release a client start could not send. Each one is printed once
   per `--session`; `--all` prints them all. It needs no token and always
   exits 0. `--hook claude` reads a Claude Code hook's input and prints the
   hook's reply. (AB-78)

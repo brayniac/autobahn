@@ -257,6 +257,15 @@ A fresh reviewer read 48e1021. Findings and what was done:
   the lock is skipped instead of reported `supervisor_gone`; the pi
   extension drops held text when a new session starts; wording of the
   client version and the dedupe's scope.
+- After merging AB-91 (#26): a job whose release got no response keeps it
+  in `release.pending.json` and ends `failed` with an error naming the
+  file, so the `failed` notice covers it. When a later client start cannot
+  send it, the file is renamed `release.rejected.json` and the job record
+  does not change, so nothing told the lead the worker's handoff never
+  reached the server. `notices` now reports that as `release_rejected`
+  (within 24 h of the rename, read from the file's ctime because the
+  rename keeps the mtime of the pending file;
+  `a_rejected_kept_release_is_reported_after_the_failure`).
 - Deferred to AB-99: a lead that got a failure from `wait_job` is told
   again by the `Stop` hook, which costs one forced continuation. Nothing
   records that `wait_job` returned the job.
