@@ -1816,9 +1816,10 @@ and orders its writes so that a recovery can tell what is done:
    If `finish` succeeded, the same write also sets `job.handoff` and
    `released = true`, and step 3 ends there. The phase stays `finishing`.
 
-   If `finish` failed, make the fallback release (`dispatch.rs:888-912`) to
-   `ready`. Its handoff body ends with the worker's handoff text, or else
-   the tail of `worker.log`, through `handoff_body` as today
+   If `finish` failed, make the fallback release (`dispatch.rs:888-912`)
+   into the state the job was dispatched from (the release rule, subsection
+   2). Its handoff body ends with the worker's handoff text, or else the
+   tail of `worker.log`, through `handoff_body` as today
    (`dispatch.rs:895-901`).
    - Push made: the handoff has `code` set to the pushed `CodeRef`, and
      says that the worker's output was pushed to
@@ -1934,6 +1935,21 @@ handoff (`dispatch.rs:560`), so it has the failed job's handoff and not
 the one before it, as today.
 
 #### 2. A dead supervisor
+
+Release rule (AB-85). Every release of a job's task whose worker started and
+did not succeed uses one rule on the task's `prior_state`: `review` goes
+to `review`, `blocked` to `blocked`, anything else to `ready`. This covers a
+failed, timed-out or canceled worker, `finish`'s release and the fallback
+release after a push or release error, the signal stop path, recovery, and
+the server's lease sweeper. `supervisor.rs` computes it in `lost_state`.
+A job whose `finish` succeeded releases to `review`. The fallback after a
+refused release or a push error uses `lost_state` even for a worker that
+succeeded. A job whose worker never started (a failed dispatch or start, a
+cancel or signal while queued or starting) releases through `release_state`,
+which returns the task to `prior_state`, `backlog` included, and maps any
+state other than backlog, ready, review or blocked (for example
+`in_progress`) to `ready`. The
+handoff or `note` of each release records what happened.
 
 Liveness is the `flock` on `supervisor.lock`, not the pid. A reader tries
 `flock(LOCK_EX | LOCK_NB)`:
@@ -2111,8 +2127,8 @@ Then, by `recovering_from`:
   supervisor would have uploaded, so the training data does not depend on
   whether the supervisor survived.
   Recovery first runs the lease check and acts on it as for `running`,
-  except that a release goes to `ready`, as the live supervisor's
-  fallback release does. The swept case has one exception: if the
+  except that a release goes where the live supervisor's fallback release
+  goes (the release rule above). The swept case has one exception: if the
   history (from `get_task`) has a `handoff_written` event by
   `worker_actor` after the job's claim,
   the test the sweeper uses for `handoff_since_claim`
@@ -2300,7 +2316,7 @@ immediately before the spawn:
   A `cancel` created after that check is found by the first check in
   `running`.
 - `running`: kill the group, and continue as today with `error =
-  "canceled"` and `end = canceled`; `finish` releases to `ready`.
+  "canceled"` and `end = canceled`; `finish` releases by the release rule (subsection 2).
 - later phases: no effect, as the tool description says for a worker that
   has exited (`mcp.rs:239-241`).
 

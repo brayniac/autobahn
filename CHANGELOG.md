@@ -51,6 +51,12 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ### Changed
 
+- autobahn-client: a dispatched job whose worker failed, timed out or was
+  canceled releases its task into the state it was dispatched from: `review`
+  or `blocked` if it was dispatched from that state, else `ready`. 0.1.9
+  released it to `ready`, so a fix-up job dispatched from `review` took the
+  task out of the review queue when it failed. A job whose worker never
+  started still restores the task's prior state, `backlog` included. (AB-85)
 - autobahn-client: the worker prompt says that after the worker exits, the
   process that started it commits anything left and tries to push its branch,
   and that the recorded handoff says what was pushed. It asks the worker to
