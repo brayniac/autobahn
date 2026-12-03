@@ -19,7 +19,7 @@ AB-71 handled the session id
 Codex sends its model with every MCP tool call (codex-cli 0.173.0, captured as
 `gpt-6.1-sol` in AB-71's probe). The `model` argument Codex agents passed was
 `gpt-6` in AB-10 and AB-90 runs and `gpt-6.2` in AB-89's handoff (AB-10:
-handoff 01a23828 in
+handoff 01a23828 on AB-68, in
 [2026-12-02-codex-round-trip.md](2026-12-02-codex-round-trip.md); AB-89:
 handoff 01a2394e; AB-90: handoff 01a23969). Record the metadata's model, or
 record why not.
@@ -60,9 +60,10 @@ No Codex run exercised this; only the test covers it.
 - The metadata wins over the argument, as for the session id: the argument
   is what the model guessed, and the metadata is set by Codex. Reopen if the
   metadata's model turns out wrong for some thread kind.
-- Not limited to `--agent codex`: the `x-codex-` prefix restricts the key to
-  Codex. The key's shape comes from AB-71's capture; I found no OpenAI
-  documentation of it, so a Codex release could change it without notice.
+- Not limited to `--agent codex`: the `x-codex-` prefix marks the key as
+  Codex's, and no other client is known to send it. The key's shape comes
+  from AB-71's capture; no OpenAI documentation of it was found (searched
+  2026-12-03), so a Codex release could change it without notice.
 
 ## Ruled out
 

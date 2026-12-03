@@ -22,7 +22,7 @@ To start or resume a task, call pickup. It claims the task and, if the task has 
 
 To save your state, call checkpoint with a handoff body. It commits the working tree, pushes the branch, and records the handoff against the pushed commit. Set release=true when you are stopping, so someone else can pick the task up. It refuses, with nothing committed or pushed, if you do not hold the task; call pickup first. Never commit to main or master.
 
-The handoff body is markdown with these sections: Goal, Done, Decisions (and why), Ruled out, Left to do, Open questions, How to verify. Write it for a reader with none of your context, who may be a different agent on a different machine. Pass your model and session id on both calls; with Codex, both come from the request metadata, which wins over the arguments.
+The handoff body is markdown with these sections: Goal, Done, Decisions (and why), Ruled out, Left to do, Open questions, How to verify. Write it for a reader with none of your context, who may be a different agent on a different machine. Pass your model and session id on both calls; with Codex, the request metadata's values take precedence over the arguments.
 
 To hand a task to a headless worker, call list_workers to see which are configured and allowed to run headless (and what each is good at), then dispatch. It returns a job id once the job is queued or its worker has started; a failure to start before then is returned as an error; the worker runs in its own git worktree on this machine, in a supervisor process that outlives this client. Use wait_job to wait for it (up to 10 minutes per call) or job_status to check. When the job finishes, the task is in review (or ready, if the worker failed) with the worker's handoff and pushed commit; review the work, record the review with the server's review_attempt (the job's attempt id, the verdict, and each handoff claim checked), then complete the task or send it back.
 
@@ -157,8 +157,8 @@ fn session_id(given: Option<String>, ctx: &RequestContext<RoleServer>) -> Option
 
 /// The model Codex sends with each tool call, in the request's
 /// `_meta["x-codex-turn-metadata"].model` (codex-cli 0.173.0; captured as
-/// `gpt-6.1-sol`). Read whatever `--agent` says, for the same reason as
-/// [`codex_session_id`].
+/// `gpt-6.1-sol`). It is read whatever `--agent` says, for the same reason
+/// as [`codex_session_id`].
 pub fn codex_model(meta: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
     meta.get("x-codex-turn-metadata")?
         .get("model")?
@@ -168,10 +168,9 @@ pub fn codex_model(meta: &serde_json::Map<String, serde_json::Value>) -> Option<
 }
 
 /// The model Codex sent in the request's metadata, else the caller's
-/// `model`. The metadata comes first because it is set by Codex, while
-/// Codex models have passed model ids they guessed (`gpt-6` and `gpt-6.2`
-/// in different runs; AB-71's probe captured `gpt-6.1-sol` in the
-/// metadata).
+/// `model`. The metadata comes first because Codex sets it, and Codex
+/// models have passed model ids that differ from it (`gpt-6`, `gpt-6.2`;
+/// see docs/agents.md "Codex headless").
 fn model(given: Option<String>, ctx: &RequestContext<RoleServer>) -> Option<String> {
     codex_model(&ctx.meta).or_else(|| given.filter(|s| !s.is_empty()))
 }
