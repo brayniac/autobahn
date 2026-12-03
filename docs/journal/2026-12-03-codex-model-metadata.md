@@ -57,7 +57,7 @@ No Codex run exercised this; only the test covers it.
 
 ## Decisions
 
-- The metadata wins over the argument, as for the session id: the argument
+- The metadata takes precedence over the argument, as for the session id: the argument
   is what the model guessed, and the metadata is set by Codex. Reopen if the
   metadata's model turns out wrong for some thread kind.
 - Not limited to `--agent codex`: the `x-codex-` prefix marks the key as

@@ -332,8 +332,8 @@ stdio MCP server's environment has no `CODEX_*` variable.
 
 Codex also sends its model with every MCP tool call, in the same metadata
 (`_meta["x-codex-turn-metadata"].model`; AB-71's probe captured
-`gpt-6.1-sol` from codex-cli 0.173.0). Codex models have passed `gpt-6`
-(handoffs on AB-68 and AB-90) and `gpt-6.2` (handoff on AB-89) as `model`.
+`gpt-6.1-sol` from codex-cli 0.173.0). In the tested runs the model passed
+an id it guessed (`gpt-6`, `gpt-6.2`).
 `autobahn-client` records the metadata's model as the handoff's and the
 claim's model, in place of any `model` argument; the argument is used only
 when the metadata has none. An empty `model`, in the metadata or the

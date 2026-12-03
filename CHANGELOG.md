@@ -11,10 +11,21 @@ and a `v<digit>` tag builds the server's Debian package.
   in a tool call's `_meta["x-codex-turn-metadata"].model`, and it takes
   precedence over a `model` argument. An empty `model` argument is recorded as
   no model. 0.1.8 recorded the argument as given. Checked by a stdio test with
-  metadata captured from codex-cli 0.173.0, not by a Codex run. A
-  `training-export --exclude-model` glob written for a model id Codex models
-  passed as the argument (such as `gpt-6`) may not match the metadata's
-  value; use a glob such as `gpt-*`. (#28)
+  metadata captured from codex-cli 0.173.0, not by a Codex run. An
+  `--exclude-model` glob that matches only the id a Codex model passed as
+  `model` (such as `gpt-6`) does not match the id in the metadata
+  (`gpt-6.1-sol` in the captured run); use a glob such as `gpt-*`. (#28)
+- autobahn-client: a server call that gets no response (connection refused,
+  connect timeout, DNS failure, 502, 503, 504, a lost connection) is retried
+  with exponential backoff instead of failing after one reconnect. MCP tool
+  calls such as `pickup`, `checkpoint` and `dispatch` retry for 60 s and then
+  fail with "autobahn at <url> unreachable for 60 s". A dispatched job's
+  supervisor retries for 15 minutes, and keeps its worker running while lease
+  renewals fail. A refusal (a tool error, a 4xx or a 500) is not retried, and
+  `claim_task` and `release_task` are not sent again after a lost response.
+  A job whose release still gets no answer keeps it in `release.pending.json`,
+  and the next client start completes it. In 0.1.8 a refused connection failed
+  the call at once.
 
 ## 0.1.8 - 2026-12-02
 

@@ -111,14 +111,27 @@ async fn serve() -> Result<()> {
         if in_worker {
             return;
         }
-        // Recover jobs whose supervisor died, then upload what is pending.
+        // Recover jobs whose supervisor died, then complete the releases and
+        // upload the attempts that are pending.
         resumed.recover_dead_jobs().await;
+        for what in resumed.resume_pending_releases().await {
+            tracing::info!("completed a pending release: {what}");
+        }
         let ids = resumed.resume_pending_attempts().await;
         if !ids.is_empty() {
             tracing::info!("recorded {} pending attempt(s): {ids:?}", ids.len());
         }
     });
-    let tracker = Tracker::new(&server, &cli.token);
+    let mut policy = autobahn_client::tracker::RetryPolicy::INTERACTIVE;
+    // A test may shorten the 60 s a tool call is retried for.
+    if cfg!(debug_assertions)
+        && let Some(ms) = std::env::var("AUTOBAHN_TEST_RETRY_BUDGET_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+    {
+        policy = policy.with_budget(std::time::Duration::from_millis(ms));
+    }
+    let tracker = Tracker::with_policy(&server, &cli.token, policy);
     let client = Client {
         tracker,
         agent: cli.agent,
