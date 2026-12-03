@@ -17,8 +17,9 @@ warm wall time from 815-910 s to 573-584 s.
 
 AB-94: `rack-ci/test` (`.rack-ci.toml` `[checks.test]`, `target = "pi"`)
 failed three times (PR #20, #21, #22) because the linker was killed for
-running out of memory. Each failure cost a rerun before a merge. Confirm the cause from the logs, make the
-check reliable without slowing it much, and keep every test running.
+running out of memory. Each failure cost a rerun before a merge. Confirm the
+cause from the logs, make the check reliable without slowing it much, and
+keep every test running.
 
 ## Evidence
 
@@ -69,9 +70,10 @@ guest with `rm -rf target` between iterations. A sampler read
 `MemTotal - MemAvailable` and the summed RSS of `ld*` processes every 0.25 s.
 Iteration 1 of a changed-flags arm starts with sccache cold for those flags;
 the baseline's flags were already cached by earlier rack-ci runs. The spec
-generator was a scratch script and is not in the tree. Every arm measured
-40a366e, before PR #21's autobahn-client additions; the PR head's own
-rack-ci run is the first on the current tree.
+generator was a scratch script and is not in the tree. 40a366e is before
+PR #21's autobahn-client additions; the PR head's own `rack-ci/test` run is
+the first line-tables run on the current tree, which has 13 more tests than
+40a366e.
 
 | arm | env | iter | wall s | peak used MiB | peak ld RSS sum MiB | max concurrent ld |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -145,10 +147,11 @@ sampler can miss a peak shorter than that.
 
 AB-94's acceptance asks for three consecutive green `rack-ci/test` runs of
 the same head. Rerunning a rack-ci commit status is the rack owner's step
-(`rack-ci build` on delta), so the AB-94 attempt review in autobahn accepted the three fresh-guest
-SystemsLab runs above in their place: they use rack-ci's guest spec (shape
-`a72.c`, `memory_gib = 4`, `debian-13-6.12`) and the check's command with
-the new variable. The PR's own `rack-ci/test` run is the fourth.
+(`rack-ci build` on delta), so the AB-94 attempt review in autobahn
+accepted the three fresh-guest SystemsLab runs above in their place: they
+use rack-ci's guest spec (shape `a72.c`, `memory_gib = 4`,
+`debian-13-6.12`) and the check's command with the new variable. The PR's
+own `rack-ci/test` run is the fourth.
 
 ## Left to do
 
