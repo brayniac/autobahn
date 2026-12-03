@@ -23,6 +23,8 @@ fn run_with(worker: Option<&str>, config: &str, calls: &[(&str, Value)]) -> (Str
         // Nothing listens here, so a call that gets past the guard fails
         // with a connection error rather than the guard's.
         .args(["--server", "http://127.0.0.1:9"])
+        // ...after 100 ms of retries, not the 60 s a session gets.
+        .env("AUTOBAHN_TEST_RETRY_BUDGET_MS", "100")
         .arg("--config")
         .arg(&config_path)
         .arg("--state-dir")

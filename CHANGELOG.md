@@ -5,6 +5,20 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ## Unreleased
 
+### Changed
+
+- autobahn-client: a server call that gets no response (connection refused,
+  connect timeout, DNS failure, 502, 503, 504, a lost connection) is retried
+  with exponential backoff instead of failing after one reconnect. MCP tool
+  calls such as `pickup`, `checkpoint` and `dispatch` retry for 60 s and then
+  fail with "autobahn at <url> unreachable for 60 s". A dispatched job's
+  supervisor retries for 15 minutes, and keeps its worker running while lease
+  renewals fail. A refusal (a tool error, a 4xx or a 500) is not retried, and
+  `claim_task` and `release_task` are not sent again after a lost response.
+  A job whose release still gets no answer keeps it in `release.pending.json`,
+  and the next client start completes it. In 0.1.8 a refused connection failed
+  the call at once.
+
 ## 0.1.8 - 2026-12-02
 
 ### Upgrading from 0.1.7
