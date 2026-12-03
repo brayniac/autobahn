@@ -64,7 +64,9 @@ passed in the worker's run, 11 after the review): a failed job, a timed-out job,
 succeeded one is not, a dead supervisor reported while a live one with its
 lock held is not, an overdue job reported while one inside the grace is not,
 nothing new printing nothing, the seen-marker reporting a job once per
-session id, and the hook output shapes.
+session id, and the hook output shapes; the review added a long session
+id, the `supervisor_gone` to `supervisor_lost` dedupe, and the per-call
+cap.
 `a_job_past_its_timeout_is_killed_without_waiting` in
 `crates/autobahn-client/tests/dispatch.rs` checks the same path through a
 real supervisor: `deadline_ms` is written, `notices` reports the timeout
@@ -222,9 +224,12 @@ A fresh reviewer read 48e1021. Findings and what was done:
   It now re-reads under the lock, as `try_slots` in `supervisor.rs` does.
   No test reaches that window.
 - Fixed: following a `supervisor_gone` notice with `job_status` starts the
-  recovery, which ends the job `supervisor_lost`, and that was a second
-  notice for the same failure. A session that saw `supervisor_gone` no
-  longer gets `supervisor_lost` for that job
+  recovery. When the phase gives no outcome it ends the job
+  `supervisor_lost`, and that was a second notice for the same failure. A
+  session that saw `supervisor_gone` no longer gets `supervisor_lost` for
+  that job. When the outcome is known (after `finish` returned, or while
+  uploading), the recovery ends the job with the worker's result, which is
+  still reported because it carries the attempt id
   (`a_recovered_supervisor_gone_job_is_not_reported_again_as_supervisor_lost`).
 - Fixed: at most 15 notices per call (`MAX_PER_CALL`); Claude Code replaces
   hook output over 10,000 characters with a path and a preview
@@ -248,6 +253,10 @@ A fresh reviewer read 48e1021. Findings and what was done:
   `notices`), "a hook cannot start a turn" (see `asyncRewake` above),
   `notices` as a lock reader that does not recover (docs/design.md, "A dead
   supervisor"), `AUTOBAHN_SESSION` and `AUTOBAHN_STATE_DIR` for the hooks.
+- Third review (38b1510), fixed: an unreadable record on the re-read under
+  the lock is skipped instead of reported `supervisor_gone`; the pi
+  extension drops held text when a new session starts; wording of the
+  client version and the dedupe's scope.
 - Deferred to AB-99: a lead that got a failure from `wait_job` is told
   again by the `Stop` hook, which costs one forced continuation. Nothing
   records that `wait_job` returned the job.

@@ -121,10 +121,11 @@ fn notice_for(id: &str, ctl: &Path, st: &State, now_ms: u64) -> Option<Notice> {
     if let Ok(Some(_free)) = procs::try_lock_existing(&ctl.join(LOCK_FILE)) {
         // Read the state again under the lock: the owner may have written
         // `done` and exited after the read above.
-        if let Ok(now) = jobfiles::read_state(ctl)
-            && now.phase == Phase::Done
-        {
-            return notice_for(id, ctl, &now, now_ms);
+        match jobfiles::read_state(ctl) {
+            Ok(now) if now.phase == Phase::Done => return notice_for(id, ctl, &now, now_ms),
+            Ok(_) => {}
+            // Gone or unreadable now: skip it, as `collect` does.
+            Err(_) => return None,
         }
         return Some(make(
             "supervisor_gone",
@@ -296,8 +297,12 @@ pub fn take(layout: &Layout, session: &str, all: bool, now_ms: u64) -> Vec<Notic
     let fresh: Vec<Notice> = current
         .iter()
         .filter(|n| !seen.contains(&n.key))
-        // `job_status` on a `supervisor_gone` job starts its recovery,
-        // which ends it `supervisor_lost`; that is the same failure.
+        // `job_status` on a `supervisor_gone` job starts its recovery. When
+        // the phase it stopped in gives no outcome, the recovery ends it
+        // `supervisor_lost`, which is the same failure. When the outcome is
+        // known (after `finish` returned, or while uploading), the recovery
+        // ends it with the worker's result, which is reported: it carries
+        // the attempt id.
         .filter(|n| {
             !(n.state == End::SupervisorLost.as_str()
                 && seen.contains(&format!("{}:supervisor_gone", n.job)))

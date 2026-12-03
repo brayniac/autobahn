@@ -352,8 +352,9 @@ job that:
 | `overdue` | the job is still `running` more than 2 minutes after its deadline |
 | `supervisor_gone` | the record is not `done` and no process holds its `supervisor.lock` |
 
-Each line gives the task, the job id, the worker, the state, the error and
-the attempt id. The last line tells the lead to handle each job as
+A session that was told a job is `supervisor_gone` is not told again when
+its recovery ends it `supervisor_lost`. Each line gives the task, the job
+id, the worker, the state, the error and the attempt id. The last line tells the lead to handle each job as
 `au:delegate` describes: check it with `job_status`, review its attempt,
 then re-dispatch the task, take it over, or release it. Nothing is printed
 when there is nothing new. The command
@@ -393,8 +394,8 @@ A notice shown at one event is not shown again in that session, so a
 arrives while a stop hook is already active (`stop_hook_active`) is let
 through, and anything new waits for the next prompt.
 
-The hooks need an `autobahn-client` released after 0.1.8 (the first with
-the `notices` subcommand) on `PATH`. With an older one, or none, they exit
+The hooks need an `autobahn-client` released after 0.1.8 on `PATH`; 0.1.8
+and earlier have no `notices` subcommand. With an older one, or none, they exit
 0 and print nothing. They read `~/.local/state/autobahn` unless
 `AUTOBAHN_STATE_DIR` is set in the environment Claude Code runs in; a
 state directory set only in the `autobahn-client` MCP registration is not

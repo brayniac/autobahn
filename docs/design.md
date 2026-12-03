@@ -1789,8 +1789,9 @@ Liveness is the `flock` on `supervisor.lock`, not the pid. A reader tries
 a free lock only to probe it, re-reads `state.json` under it, reports the
 job as `supervisor_gone` if it is still not `done`, and unlocks at once.
 While it holds the lock, another reader gets `EWOULDBLOCK` and treats the
-owner as alive. `observe` and the queue's `find_if_dead` try again on their
-next poll. `dispatch` step 3 refuses with "already has a job" where it
+owner as alive. `wait_job` and the queue's `find_if_dead` and `try_slots`
+try again on their next poll; a single `job_status` call returns the
+state without starting recovery. `dispatch` step 3 refuses with "already has a job" where it
 would have started the recovery and refused with "is being recovered".
 
 Decided for stage 1: recovery kills a live worker, pushes nothing and

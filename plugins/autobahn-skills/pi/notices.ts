@@ -47,6 +47,8 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("session_start", async (_event, ctx) => {
     sessionId = ctx.sessionManager.getSessionId() || "default";
+    // Held text belongs to the previous session's marker; it is dropped.
+    held = "";
     stop();
     timer = setInterval(async () => {
       // Poll only when idle. While a run is going, agent_before_settle
