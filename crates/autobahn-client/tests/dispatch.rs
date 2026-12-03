@@ -248,6 +248,12 @@ async fn worker_runs_and_hands_off_for_review() {
             && prompt.contains("your handoff goes only in the file above"),
         "{prompt}"
     );
+    assert!(
+        prompt.contains("the process that started you commits anything left uncommitted and tries to push your branch")
+            && prompt.contains("Name commits in the handoff by sha")
+            && prompt.contains("Opening the pull request is the job of the session that dispatched you"),
+        "{prompt}"
+    );
     let env = std::fs::read_to_string(job_dir.join("env.txt")).unwrap();
     assert!(env.contains("PATH="));
     assert!(
