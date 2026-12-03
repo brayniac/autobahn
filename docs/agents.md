@@ -358,7 +358,7 @@ each of these:
 | Reported as | When |
 |---|---|
 | `failed`, `timed_out`, `canceled`, `start_failed`, `terminated`, `supervisor_lost` | the job ended that way in the last 24 hours |
-| `overdue` | the job is still `running` more than 2 minutes after its deadline (`deadline_ms`: the worker's spawn plus its timeout, moved later by time the machine was suspended; a run in the first second after a wake can still see the old value) |
+| `overdue` | the job is still `running` more than 2 minutes after its deadline (`deadline_ms`: when the supervisor will stop the worker, the earlier of its last progress plus `idle_timeout_minutes` (or a later `extend_job` deadline) and its spawn plus `max_minutes`; moved later by progress and by time the machine was suspended; a run in the first second after a wake can still see the old value) |
 | `supervisor_gone` | the record is not `done` and no process holds its `supervisor.lock` |
 | `release_rejected` | the job is `done`, and a client start renamed its kept `release.pending.json` to `release.rejected.json` in the last 24 hours (by the file's ctime, which the rename sets): the server refused the release, the task was claimed, released, completed or moved since, or the kept file could not be read, so the worker's handoff did not reach the server |
 

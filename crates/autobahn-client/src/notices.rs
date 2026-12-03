@@ -26,11 +26,12 @@ use crate::procs;
 
 /// A job that ended is reported for this long after it ended.
 pub const WINDOW: Duration = Duration::from_secs(24 * 3600);
-/// A running job is overdue this long after its deadline. The supervisor
-/// kills the worker at the deadline and moves to `finishing` within
-/// seconds, and within a second of waking moves `deadline_ms` later by the
-/// time the machine spent suspended, so a job still `running` after
-/// this has a supervisor that is not acting on its timeout.
+/// A running job is overdue this long after its deadline. At the deadline
+/// the supervisor sends the worker's group SIGTERM, then SIGKILL after up
+/// to 60 s, and moves to `finishing`; it records each move of the deadline
+/// (progress, `extend_job`, time the machine spent suspended) within 10 s.
+/// So a job still `running` after this has a supervisor that is not acting
+/// on its deadline.
 pub const OVERDUE_GRACE: Duration = Duration::from_secs(120);
 /// Seen-marker files not written for this long are removed.
 const MARKER_TTL: Duration = Duration::from_secs(14 * 24 * 3600);

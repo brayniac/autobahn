@@ -19,12 +19,40 @@ and a `v<digit>` tag builds the server's Debian package.
   notice is blocked once. The pi package adds an extension that runs it
   before each run, at the end of each run, and every 60 s while the session
   is idle. See docs/agents.md, "Notices of failed jobs". (AB-78)
-- A job's `state.json` records `deadline_ms`, when the supervisor will kill
-  the worker for running too long. Time the machine spends suspended moves
-  it later, as it does the timeout. (AB-78)
+- A job's `state.json` records `deadline_ms`, when the supervisor will stop
+  the worker. Time the machine spends suspended moves it later, as it does
+  the deadline. (AB-78)
+- autobahn-client: worker keys `idle_timeout_minutes` and `max_minutes`, and
+  an `extend_job` MCP tool. With an existing config, a worker is now stopped
+  after 20 minutes with no progress, and runs for at most its
+  `timeout_minutes`, or 240 minutes if that is unset; in 0.1.8 every worker
+  was killed at `timeout_minutes` (default 60) whatever it was doing.
+  Progress is new output in the job's log or trajectory, a new commit, a
+  change to `.autobahn-handoff.md`, or a child of the worker running in a
+  process group of its own (how Claude Code runs a Bash tool call); it is
+  checked every 10 s. `max_minutes` (1-1440) is the hard cap; its old name
+  `timeout_minutes` is still read, and its value becomes the cap.
+  `idle_timeout_minutes = 0` turns the idle stop off. `extend_job` (a job id
+  and minutes) keeps a running worker for at least that many more minutes,
+  up to the cap; a dispatched worker may call it for its own job. Clients
+  from before this key refuse a client.toml with `idle_timeout_minutes`.
+  (AB-65)
+  - Library callers: `WorkerConfig::timeout_minutes` is renamed
+    `max_minutes`, and `WorkerConfig` gains `idle_timeout_minutes`;
+    `Job` gains `deadline_ms`, `max_deadline_ms`, `last_progress_ms` and
+    `last_progress`; `Spec` gains `idle_timeout_ms`. Struct literals of
+    these types stop compiling.
 
 ### Changed
 
+- autobahn-client: at a deadline the supervisor sends the worker's process
+  group SIGTERM, then SIGKILL 60 s later if the worker has not exited; in
+  0.1.8 it sent SIGKILL at once. A worker that writes its handoff file on
+  SIGTERM has it recorded. The job's `error` says which deadline passed. The
+  worker prompt asks workers to keep the handoff file current and to call
+  `extend_job` before a long silent step. `job_status` and `wait_job` return
+  `deadline_ms`, `max_deadline_ms`, `last_progress_ms` and `last_progress`.
+  Supervisors started by an older client keep their fixed timeout. (AB-65)
 - autobahn-client: `pickup` and `checkpoint` record the model that Codex sends
   in a tool call's `_meta["x-codex-turn-metadata"].model`, and it takes
   precedence over a `model` argument. An empty `model` argument is recorded as
