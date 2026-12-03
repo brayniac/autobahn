@@ -96,7 +96,8 @@ pub struct CheckpointParams {
     /// questions, How to verify.
     pub body: String,
     /// Your model identifier, e.g. "claude-opus-5-5". Ignored when the
-    /// call carries Codex's `x-codex-turn-metadata.model`.
+    /// call carries a non-empty `x-codex-turn-metadata.model` (Codex sends
+    /// it).
     pub model: Option<String>,
     /// Your session id, so a same-agent pickup can resume it. Ignored when
     /// the call carries Codex's `x-codex-turn-metadata.session_id`.
@@ -121,8 +122,8 @@ pub struct CheckpointParams {
 pub struct PickupParams {
     /// Task reference, e.g. "WEB-12".
     pub task: String,
-    /// Your model identifier. Ignored when the call carries Codex's
-    /// `x-codex-turn-metadata.model`.
+    /// Your model identifier. Ignored when the call carries a non-empty
+    /// `x-codex-turn-metadata.model` (Codex sends it).
     pub model: Option<String>,
     /// Your session id. Ignored when the call carries Codex's
     /// `x-codex-turn-metadata.session_id`.
@@ -168,9 +169,10 @@ pub fn codex_model(meta: &serde_json::Map<String, serde_json::Value>) -> Option<
 }
 
 /// The model Codex sent in the request's metadata, else the caller's
-/// `model`. The metadata comes first because Codex sets it, and Codex
-/// models have passed model ids that differ from it (`gpt-6`, `gpt-6.2`;
-/// see docs/agents.md "Codex headless").
+/// `model`. The metadata comes first because Codex sets it, while the
+/// `model` argument Codex models passed was a guess (`gpt-6`, `gpt-6.2`;
+/// AB-71's probe captured `gpt-6.1-sol` in the metadata; see docs/agents.md
+/// "Codex headless").
 fn model(given: Option<String>, ctx: &RequestContext<RoleServer>) -> Option<String> {
     codex_model(&ctx.meta).or_else(|| given.filter(|s| !s.is_empty()))
 }

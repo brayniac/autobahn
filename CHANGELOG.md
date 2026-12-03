@@ -11,7 +11,10 @@ and a `v<digit>` tag builds the server's Debian package.
   in a tool call's `_meta["x-codex-turn-metadata"].model`, and it takes
   precedence over a `model` argument. An empty `model` argument is recorded as
   no model. 0.1.8 recorded the argument as given. Checked by a stdio test with
-  metadata captured from codex-cli 0.173.0, not by a Codex run. (#28)
+  metadata captured from codex-cli 0.173.0, not by a Codex run. A
+  `training-export --exclude-model` glob written for a model id Codex models
+  passed as the argument (such as `gpt-6`) may not match the metadata's
+  value; use a glob such as `gpt-*`. (#28)
 
 ## 0.1.8 - 2026-12-02
 

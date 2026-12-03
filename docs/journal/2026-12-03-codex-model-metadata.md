@@ -29,7 +29,7 @@ record why not.
 - `crates/autobahn-client/src/mcp.rs`: `codex_model` reads the key; `model`
   returns it, else the non-empty `model` argument. `pickup` and `checkpoint`
   pass `model(p.model, &ctx)`. The parameter doc comments and the server
-  instructions say the metadata wins.
+  instructions say the metadata takes precedence.
 - `crates/autobahn-client/tests/handoff.rs`:
   `a_codex_model_in_the_request_metadata_is_recorded` runs the client over
   stdio for six rounds (metadata only, metadata and an argument, argument
