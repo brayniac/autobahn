@@ -81,12 +81,16 @@ supply.
    on each prompt, and at the end of a turn, once per session. When a
    notice arrives, handle that job as in step 6.
 6. A job that succeeded leaves the task in `review` with the worker's
-   handoff and pushed commit. For any other job, read the task's state
-   with `get_task` and its handoffs with `list_handoffs` rather than
-   assuming them; they depend on where the job stopped, the state it was
-   dispatched from, and whether the job still held the lease
-   (`docs/design.md`, "Job supervisors"). A handoff written after a failed
-   push names the worktree on this machine that holds the work.
+   handoff and pushed commit. A job that failed, timed out, was canceled
+   or lost its supervisor leaves the task in the state it was dispatched
+   from if that was `review` or `blocked`, otherwise in `ready`, with a
+   handoff that says what happened. A job that never started its worker
+   (a failed start, or a cancel or signal while queued) returns the task to
+   the state it was dispatched from, `backlog` included. Read the task's state with `get_task` and its handoffs with
+   `list_handoffs` rather than assuming them: a job that lost its lease
+   (the server's sweeper moved the task) may have written no release at
+   all (`docs/design.md`, "Job supervisors"). A handoff written after a
+   failed push names the worktree on this machine that holds the work.
 
 ## 2. Review the result
 
