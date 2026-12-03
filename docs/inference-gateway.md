@@ -10,8 +10,10 @@ gateway that serves the endpoint, its routing and its engines are designed
 in a separate repository, interchange. Nothing here depends on how
 interchange works inside; it depends only on the endpoint contract in A1.
 
-Line numbers in autobahn files refer to main at e2588b0. pi citations are
-to pi 1.5.0.
+Citations of autobahn code name the function, type or constant, and are
+to main at ee5b0f3, which includes AB-48's job supervisors (#7, f0bd421). The
+first version of this document cited line numbers from before AB-48. pi
+citations are to pi 1.5.0.
 
 ## Problem
 
@@ -25,17 +27,36 @@ not in this repository):
   6b104eb5-35132-0). It was still running after the worker exited, with
   ppid 1, and someone killed it by hand.
 
-Dispatch already kills the worker's process group when a job ends
-(`crates/autobahn-client/src/dispatch.rs:649` starts the worker with
-`process_group(0)`, and `kill_group` at `dispatch.rs:1729-1738` sends SIGKILL
-to the group). The AB-48 design says a process that leaves the group with
-`setsid` or `setpgid` is not killed (`docs/design.md` on `task/ab-48` at
-9c17925, "Each worker runs as its own process group"). The AB-48 design
-also records that on main `kill_group` runs only from the job's `supervise` task, so if the MCP
-process that owns the job exits, the worker's group is not killed ("Current
-behaviour"). The small-model server outlived its job by one of three routes:
-it left the group, it was started outside it, or the owning MCP process
-exited before the job ended. Which one is not known.
+A job's supervisor kills the worker's process group when the job ends. Each
+job has a detached supervisor process (`autobahn-client run-job <id>`, module
+`supervisor.rs`) that is not a descendant of the MCP process, so the kill no
+longer depends on the MCP process staying up. `start_stage` spawns the worker
+with `process_group(0)` and `worker_stage` keeps the group id as `gate.pgid`.
+`dispatch::kill_group` sends SIGKILL to that group with `killpg` and then
+reaps the worker. It is called when the worker exits, when the timeout
+passes and when `cancel_requested` is seen (all in `worker_stage`), and for
+SIGTERM, SIGINT and SIGHUP in `stop` (stage `Stage::Worker`).
+
+If the supervisor dies, the next client that looks starts `run-job <id>
+--recover` (`recover_main`). Step 2 there calls `procs::kill_worker_group`,
+which kills members of the worker's group (found by group id, via
+`group_members`) that are the worker itself (pid and start time) or whose
+environment has `AUTOBAHN_WORKER=<job id>`, in at most `KILL_ROUNDS` rounds
+(`kill_group_matching`). Before that, `kill_owner_group` kills members of the
+dead supervisor's own group whose environment has
+`AUTOBAHN_SUPERVISOR=<job id>`. Both enumerate one process group, not the
+user's processes.
+
+A process that leaves the group with `setsid` or `setpgid` is therefore not
+killed by `kill_group`, and not by recovery either (`docs/design.md`,
+"Dispatch", "Each worker runs as its own process group", and "Job
+supervisors", "Killing the group"). Before AB-48 the kill ran only in the
+MCP process's `supervise` task, so an exit of that process left the group
+alive (`docs/design.md`, "Job supervisors", "Current behaviour"); that
+route is closed on main. The small-model server was seen before AB-48 and
+outlived its job by one of three routes: it left the group, it was started
+outside it, or the owning MCP process exited before the job ended. The
+first two still apply. Which one it was is not known.
 
 Workers also need a model endpoint that is not a single process on one
 machine, and attempts need a label that says which model produced them.
@@ -48,8 +69,8 @@ machine, and attempts need a label that says which model produced them.
 - Claude Code on a subscription is out of scope. Pointing it at a gateway
   switches it to API billing, and dispatch drops every `*_BASE_URL`,
   `*_API_KEY`, `*_AUTH_TOKEN` and `ANTHROPIC_*` variable from non-API
-  workers (`crates/autobahn-client/src/config.rs:56-68`, applied in
-  `worker_env` at `dispatch.rs:290-297`).
+  workers (`is_billing_var` in `crates/autobahn-client/src/config.rs`,
+  applied in `Dispatcher::worker_env` in `dispatch.rs`).
 - The endpoint does not go inside autobahn-server, which stores state only
   and holds no vendor credentials.
 
@@ -148,25 +169,26 @@ more than 30 s of silence, so forwarding them alone misses "at least every
   the extra known-engine names (A6) go in a `[sweep]` table. The training
   label mapping (task 3) is server configuration, because training export
   runs on the server. `Config` and `WorkerConfig` reject unknown fields
-  (`config.rs:74`, `:100`), so an older autobahn-client refuses a
+  (`#[serde(deny_unknown_fields)]` on both in `config.rs`), so an older autobahn-client refuses a
   client.toml that has any of these; every running client must be upgraded
   before they are added, and the README says so, as AB-48 does for
   `max_jobs`. For such a
   worker, dispatch sets `AUTOBAHN_GATEWAY_URL` and `AUTOBAHN_GATEWAY_TOKEN`
   in the worker's environment after the allowlist, the way it sets
-  `AUTOBAHN_WORKER` (`crates/autobahn-client/src/dispatch.rs:641`).
+  `AUTOBAHN_WORKER` (`dispatch` in `crates/autobahn-client/src/dispatch.rs`
+  pushes `WORKER_ENV` onto the worker environment after `worker_env`).
 - A file is used because both other routes read the dispatching MCP
   process's own environment: a name in the worker's `env` (`worker_env`,
-  `dispatch.rs:290-297`) and a `token_env`-style setting (`resolve_token`,
-  `config.rs:285-296`). Either would require the token in every session that
+  `Dispatcher::worker_env`) and a `token_env`-style setting
+  (`WorkerConfig::resolve_token` in `config.rs`). Either would require the token in every session that
   runs autobahn-client.
 - Variables set with `.env()` after the allowlist are not filtered by
-  `is_billing_var` (`crates/autobahn-client/src/config.rs:56-68`), which
+  `is_billing_var` (`crates/autobahn-client/src/config.rs`), which
   applies only to variables copied from the client's own environment in
-  `worker_env` (`dispatch.rs:294`). The names still avoid billing patterns,
+  `Dispatcher::worker_env`. The names still avoid billing patterns,
   because ad-hoc tools read the same names from the person's shell and a
-  non-API worker's `env` list refuses a billing variable (`config.rs:242`
-  and `:250`).
+  non-API worker's `env` list refuses a billing variable
+  (`WorkerConfig::check` in `config.rs`, which also refuses `--bare`).
 - Dispatch also sets `AUTOBAHN_TASK` to the task ref, for the tagging
   headers (A3).
 - pi reads the endpoint through a provider in `~/.pi/agent/models.json` with
@@ -201,7 +223,7 @@ Requests carry headers:
 
 Dispatch already sets `AUTOBAHN_WORKER` to the job id in every worker's
 environment, after the allowlist so it cannot be dropped
-(`dispatch.rs:641`), and would set `AUTOBAHN_TASK` (A2). pi's `models.json`
+(`dispatch` pushes `WORKER_ENV` after `worker_env`), and would set `AUTOBAHN_TASK` (A2). pi's `models.json`
 interpolates both into header values. `~/.pi/agent/models.json` is shared
 with interactive pi sessions, where `AUTOBAHN_WORKER` is unset. pi 1.5.0
 resolves an unset or empty variable to `undefined`
@@ -218,8 +240,9 @@ job.
 
 Joining with attempts. The attempts table has no job id column
 (`crates/autobahn-server/migrations/0003_training.sql`). The client's
-idempotency key starts with the job id (`format!("{id}-{nanos}")`,
-`dispatch.rs:951-957`), so a join on that prefix works today but depends on
+idempotency key starts with the job id (`format!("{}-{}", sup.id,
+now_nanos())` in `after_worker` and `finish_attempt` in
+`crates/autobahn-client/src/supervisor.rs`), so a join on that prefix works today but depends on
 a format nobody promised. Task 3 adds a `job_id` column. Attempts already
 carry token usage read from the trajectory (`input_tokens`,
 `output_tokens`, `cache_read_tokens`, `turns`; `0005_attempt_usage.sql`).
@@ -275,17 +298,22 @@ callers the owner does not run use the endpoint.
   does not within `lease_wait_s` (default 1800), or it reports
   `unsatisfiable`, dispatch releases the lease and releases the task into
   its prior state with the reason, as a failed start does today
-  (`dispatch.rs:378-392`). Dispatch asks for `ttl_s` = `lease_ttl_s` (default 120)
+  (`failed_start` in `supervisor.rs`, which calls `release_checked` with
+  `release_state(prior_state)`). Dispatch asks for `ttl_s` = `lease_ttl_s` (default 120)
   and renews every `ttl_s / 3` from when it takes the lease, including while
   it waits. It takes a new lease when a `GET` or renew answers 404. It
-  releases the lease when the worker's process group is dead (where AB-48
-  writes `finishing` with `slot = null`), so the endpoint does not hold
+  releases the lease when the worker's process group is dead (where
+  `after_worker` in `supervisor.rs` writes `Phase::Finishing` with `slot =
+  None`), so the endpoint does not hold
   capacity through the push and upload, and sends the job-end call at
   `done`. A 404 on the lease `DELETE` is ignored.
 - The lease wait is a phase of AB-48's supervisor, `leasing`, after
-  `queued` and before `starting` (AB-48 `docs/design.md` at 9c17925,
-  "phase"); for a worker without `max_jobs`, which has no queue and no
-  slot, it follows `dispatching` directly. Waiting for a worker slot first means a local slot sits idle
+  `queued` and before `starting` (`docs/design.md`, "Job supervisors", "1.
+  The state file", `phase`; `Phase` in `jobfiles.rs`, which has no `leasing`
+  yet); for a worker without `max_jobs`, which has no queue and no
+  slot, it follows `dispatching` directly (`supervise_main` in `supervisor.rs`
+  goes from the `dispatching` that `dispatch` wrote to `Phase::Starting`
+  when `max_jobs` is unset). Waiting for a worker slot first means a local slot sits idle
   during a lease wait, never endpoint capacity during a slot wait. As in
   AB-48's other phases, `job.state` stays `running`, so callers that match
   on `state` see no change, and AB-48's task lock keeps a second dispatch
@@ -293,10 +321,11 @@ callers the owner does not run use the endpoint.
   `state.json` records `slot` in `leasing`. The lease id goes into a new
   `state.json` field, `gateway_lease`, as soon as the `POST` returns. The supervisor renews the task
   lease during the wait as it does in `running`. Leaving `leasing` for
-  `starting` runs the same check as leaving `queued` (AB-48, the queue
-  steps: the lease check, then a `log_progress` that must return
-  `worker_actor` as holder); on failure it writes `done` with `end =
-  failed` and "the lease was lost while leasing"; it releases the gateway
+  `starting` runs the same check as leaving `queued` (`try_slots` in
+  `supervisor.rs`: `get_task` read through `lease_check_on`, then a
+  `log_progress` that must return `worker_actor` as holder); on failure it writes `done` with `end =
+  failed` and "the lease was lost while leasing" (`try_slots` writes "the
+  lease was lost while queued" in the same way); it releases the gateway
   lease, sends the job-end call and closes the slot, but does not release
   the task, whose lease is no longer its own. If `get_task` or
   `log_progress` gets no response, it waits for the next round, as AB-48
@@ -304,8 +333,10 @@ callers the owner does not run use the endpoint.
   lease timeout or `unsatisfiable` releases the gateway lease, sends the
   job-end call, releases the task into `prior_state` under the lease check
   and writes `end = start_failed`.
-- AB-48's `dispatch` returns the `Job` for a job in `leasing`, as for
-  `queued`; otherwise its 360 s wait would cancel a long lease wait.
+- `dispatch` returns the `Job` for a job in `leasing`, as it does for
+  `queued` (`wait_dispatch` and `DISPATCH_WAIT`, 360 s, in `dispatch.rs`;
+  `leasing` has to be added next to `Phase::Queued` there), otherwise the
+  360 s wait would cancel a long lease wait.
   `cancel_job`, SIGTERM and AB-48's recovery handle `leasing` the same way:
   first release the task into `prior_state` under the lease check (SIGKILL
   can follow SIGTERM soon), then release the gateway lease named in
@@ -321,8 +352,8 @@ callers the owner does not run use the endpoint.
   with an error. pi's automatic retry covers "overloaded, rate limit, 5xx"
   (pi `docs/rpc-commands.md`, line 423), up to `retry.maxRetries` 3 with a
   2 s base delay (pi `docs/settings.md`, lines 128-130). Dispatch itself
-  sees only the worker's exit status or its timeout (`dispatch.rs:745`,
-  `:751`). pi reports a final provider failure in its JSON event stream as
+  sees only the worker's exit status or its timeout (the `child.wait()` and
+  `deadline` arms of `worker_stage` in `supervisor.rs`). pi reports a final provider failure in its JSON event stream as
   `auto_retry_end` with `success: false` and a `finalError` string (pi
   `docs/json.md`, lines 161-170); its assistant messages carry a
   `stopReason` (line 40). Which of these reaches the trajectory dispatch
@@ -352,13 +383,15 @@ callers the owner does not run use the endpoint.
   `env PI_CODING_AGENT_DIR=<dir> pi ...` with its own copy of `models.json`
   and settings (pi `docs/environment-variables.md`, line 81), because
   `worker_env` copies only names from the MCP process's own environment
-  (`dispatch.rs:290-297`).
+  (`Dispatcher::worker_env`).
 - A job's wall-clock timeout counts time spent waiting for the endpoint.
   AB-32's pi-local attempt timed out at 3600 s with about 2 minutes per
   turn (AB-32 in the autobahn tracker; not in this repository).
   Workers already have `timeout_minutes`, 1-1440, default 60
-  (`crates/autobahn-client/src/config.rs:123-124`, applied at
-  `dispatch.rs:445`). Each pi model id is a separate worker, so a
+  (`WorkerConfig::timeout_minutes` in `crates/autobahn-client/src/config.rs`;
+  `dispatch` turns it into `Spec::timeout_ms`, and `worker_stage` in
+  `supervisor.rs` arms the deadline from the moment the worker is spawned and
+  calls `kill_group` when it passes, ending the job `End::TimedOut`). Each pi model id is a separate worker, so a
   long-context worker sets its own value; no new setting is needed.
 
 ## A6. Agents do not start inference servers
@@ -378,20 +411,25 @@ the template version recorded on attempts (AB-42).
 
 ### Supervisor sweep after each job (AB-48)
 
-After the worker's process group is killed, the supervisor lists every
-process of the user (`proc_listpids(PROC_UID_ONLY, uid)` on macOS, every
-`/proc/<pid>` owned by the user on Linux) and reads each one's environment
-the way AB-48 specifies for recovery (`KERN_PROCARGS2` on macOS,
-`/proc/<pid>/environ` on Linux; AB-48 design, "Killing the group"). AB-48's
-own enumeration is limited to the worker's process group, so the user-wide
-listing is new. A process whose environment has the entry
+After the worker's process group is killed (the `dispatch::kill_group` call in
+`worker_stage`, before `after_worker` writes `finishing`), the supervisor
+lists every process of the user (`proc_listpids(PROC_UID_ONLY, uid)` on
+macOS, every `/proc/<pid>` owned by the user on Linux) and reads each one's
+environment with `procs::environment`, which AB-48's recovery already uses
+(`KERN_PROCARGS2` on macOS, `/proc/<pid>/environ` on Linux). AB-48's own
+enumeration, `procs::group_members` as used by `kill_group_matching`, is
+limited to one process group, so the user-wide listing is new and nothing
+in `supervisor.rs` or `procs.rs` sweeps by environment across groups on main.
+A process whose environment has the entry
 `AUTOBAHN_WORKER=<job id>` is a leftover. A process whose environment reads
-as empty is treated as not matched. AB-48's recovery rule retries a round
-when a non-zombie member returns an empty environment, which suits a
-single group but not a user-wide listing, where every Apple platform binary
-returns an empty one (below). When the supervisor itself is lost, AB-48's
-recovery process kills only within the worker's group; task 1 has recovery
-run the same user-wide sweep. The environment is inherited across
+as empty is treated as not matched. `kill_group_matching` marks a round
+incomplete and repeats it when a non-zombie member's environment cannot be
+read or reads as empty, which suits a single group but not a user-wide
+listing, where every Apple platform binary returns an empty one (below).
+When the supervisor itself is lost, `recover_main` calls
+`procs::kill_worker_group` and `procs::kill_owner_group`, which kill only
+within the worker's group and the dead supervisor's group; task 1 has
+recovery run the same user-wide sweep after them. The environment is inherited across
 `setsid`, `setpgid` and double forks, so this finds processes that left the
 group. For each leftover the supervisor records pid, command line and
 listening TCP ports, sends SIGTERM, then SIGKILL after 5 s. The job result and
@@ -412,7 +450,9 @@ known engine is matched on the executable name (`llama-server`, `ollama`,
 and others listed in client.toml's `[sweep]` table) or on the command line (`vllm`, `mlx_lm.server`,
 `sglang.launch_server`, which run as `python -m ...`). Only known engines are
 killed during the job, because tests legitimately start servers:
-`crates/autobahn-client/tests/dispatch.rs:45` binds a TCP listener.
+the `setup` function in `crates/autobahn-client/tests/supervisor.rs` binds a
+TCP listener for its stub server (`tests/dispatch.rs` has the same in its own
+`setup`).
 
 What evades the sweep:
 
@@ -421,7 +461,8 @@ What evades the sweep:
   inherit the worker's environment;
 - on macOS, an Apple platform binary (`/bin/sleep`, `/bin/sh`,
   `/usr/bin/git`): `KERN_PROCARGS2` returns its arguments but no environment
-  on macOS 27.2 (AB-48 design, "Deviations in the implementation"). An
+  on macOS 27.2 (`docs/design.md`, "Job supervisors", "Deviations in the
+  implementation"). An
   inference engine is not a platform binary, but a `/bin/sh` wrapper left
   running is missed.
 
@@ -454,15 +495,15 @@ job's `AUTOBAHN_WORKER` and the sweep does not kill it.
 
 None is filed; the owner reviews this document first. Each depends only on
 the contract in A1 and is tested against a stub endpoint, so none waits for
-interchange. Tasks 1 and 4 depend on AB-48 being merged (task 4's job-end
-call covers jobs AB-48's recovery ends). Tasks 2 to 5 in order.
+interchange. AB-48 is merged (#7), which tasks 1 and 4 depend on (task 4's
+job-end call covers jobs that `recover_main` ends). Tasks 2 to 5 in order.
 
 ### 1. Detect and stop a worker's leftover processes
 
 - After a job, the supervisor lists the user's processes, finds those with
   `AUTOBAHN_WORKER=<id>` in their environment, records them with listening
   ports, and kills them, except allowlisted shared daemons (A6). An empty
-  environment counts as not matched. AB-48's recovery process runs the same
+  environment counts as not matched. Recovery (`recover_main`) runs the same
   sweep when the supervisor was lost.
 - During a job, known engines (by executable name or command line) with a
   listening socket and the marker are killed and logged.
@@ -568,13 +609,14 @@ Acceptance criteria:
 - With a lease that stays `pending` longer than `dispatch`'s own wait (made
   configurable for the test), `dispatch` returns `Ok` with the job in
   `leasing`. Mutation: treat `leasing` as keep-waiting; the test fails.
-- A task lease that expires during `leasing` (modelled on AB-48's test for
-  a lease lost while queued) ends the job with `end = failed` and the
+- A task lease that expires during `leasing` (modelled on
+  `a_queued_job_with_an_expired_lease_leaves_the_queue` in
+  `crates/autobahn-client/tests/supervisor.rs`) ends the job with `end = failed` and the
   worker never starts. Mutation: skip the check on leaving `leasing`; the
   worker starts and the test fails.
 - `cancel_job` on a job in `leasing` releases the lease, sends the job-end
   call and releases the task into its prior state. Killing the supervisor
-  in `leasing` and running AB-48's recovery does the same.
+  in `leasing` and running recovery does the same.
 - A pi worker whose `models.json` `baseUrl` differs from `[gateway].url` +
   `/v1` is not started, both when the provider's `baseUrl` differs and when
   the model entry overrides it, and with the agent directory given by a
