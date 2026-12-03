@@ -2529,8 +2529,23 @@ async fn a_queued_job_sees_a_cancel_while_the_server_is_down() {
     }
     std::fs::write(ctl(&s, &b.id).join("cancel"), "").unwrap();
     // B's lease check for the free slot gets no answer within its 10 s, so
-    // B stays queued and sees the cancel before the server is back.
-    tokio::time::sleep(Duration::from_secs(14)).await;
+    // B stays queued and sees the cancel before the server is back. The
+    // cancel's release then makes a lease check with the 15-minute budget;
+    // its first retry warning ("of 900 s") shows the cancel was seen. With
+    // a 15-minute budget on the queue's own check, that warning comes at
+    // once, and B takes the slot when the server is back.
+    let log = ctl(&s, &b.id).join("supervisor.log");
+    let t0 = std::time::Instant::now();
+    while !std::fs::read_to_string(&log).is_ok_and(|l| {
+        l.lines()
+            .any(|l| l.contains("autobahn get_task got no response") && l.contains("of 900 s"))
+    }) {
+        assert!(
+            t0.elapsed() < Duration::from_secs(60),
+            "no lease check retry in {log:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     proxy.restart().await;
     let jb = wait_done(&d, &b.id, 60).await;
     assert_eq!(jb.end.as_deref(), Some("canceled"), "{jb:?}");

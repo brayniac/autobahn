@@ -312,7 +312,8 @@ fn io_failure(e: &std::io::Error) -> Failure {
 
 /// How long each step of a tool call's try (connecting, then the call) may
 /// take: the budget left, at least 30 s and at most 120 s. So a tool call can
-/// end up to 120 s after its budget.
+/// end up to 120 s after its budget, plus any wait for another try on the
+/// same connection, which holds `peer` for its whole length.
 fn try_timeout(left: Duration) -> Duration {
     left.clamp(Duration::from_secs(30), Duration::from_secs(120))
 }

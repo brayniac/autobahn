@@ -302,8 +302,10 @@ since the first one; the last wait is cut short so one try lands at the end
 of the budget. A tool call's try connects, if it has no connection, and then
 makes the call; each of those two steps may take the budget left, at least
 30 s and at most 120 s. A POST has a fixed 120 s timeout per try. So a call
-can end up to 120 s after its budget, or 60 s for the 60 s budget. Each
-retry is logged at
+can end up to 120 s after its budget, or 60 s for the 60 s budget. A tool
+call's try first waits for any other try on the same connection to finish
+(`Tracker` holds one connection, and a try holds it for its whole length);
+that wait is not bounded by the budget. Each retry is logged at
 warn with its try number, the time spent, the wait and the error. A call that
 runs out of budget fails with `Unreachable`: "autobahn at <url> unreachable for
 <n> s (<k> tries): <last error>".
@@ -321,7 +323,9 @@ Budgets:
 - The lease check and `log_progress` a queued job makes when it takes a
   worker slot: 10 s, because the queue loop checks the cancel file only
   between them. A job that gets no answer stays queued and tries again on
-  its next poll.
+  its next poll. Each step of a try still has 30 s, so a server that takes
+  longer than 30 s to answer keeps a queued job in the queue until it is
+  faster.
 
 #### Calls that are not idempotent
 
@@ -392,11 +396,13 @@ the file's server is the client's:
 
 Only a client start sends a kept release. A job that ran longer than 30
 minutes has at most 30 minutes of lease left when its worker exits, because
-each renewal sets the expiry to 30 minutes ahead, and the release used up to
-15 of them before it was kept. If no client starts before the lease expires,
-the next start takes the second branch: the handoff is written, and the task
-stays in `ready` (or `review`, if it was dispatched from there) instead of
-moving to the kept state. AB-100 tracks sending kept releases from a running
+each renewal sets the expiry to 30 minutes ahead, and `release_task` can
+spend up to 17 of them (its 15-minute budget plus a last try of up to 2
+minutes) before the release is kept. If no client starts before the lease
+expires, the next start finds only `lease_expired` after the claim (unless
+someone has claimed the task since): it writes the handoff, and the task
+stays in the state the sweeper returned it to, the one it was dispatched
+from, instead of moving to the kept state. AB-100 tracks sending kept releases from a running
 client.
 
 Each completion adds a warning to the job saying what a later client start
@@ -1328,7 +1334,7 @@ error (subsection 1). `dispatch`'s own release, when a check in its steps
 A live supervisor renews with `Renewer` every `RENEW_EVERY`, each renewal
 in a task of its own and retried within the lease ("Retrying server calls",
 "Lease renewal while the server is down"), and releases with `release_task`
-in `finish` (`supervisor.rs`). Two exceptions in stage
+in `dispatch::finish` (`dispatch.rs`). Two exceptions in stage
 1: a job leaving the queue requires a successful `log_progress` that
 reports `worker_actor` as the holder (subsection 4), and a live supervisor
 writes its fallback handoff with `write_handoff` when the fallback release
@@ -3189,8 +3195,8 @@ Before the first request the client writes the payload to
 `attempt.pending.json` in the job directory, so a client that exits during
 the upload leaves the file for its next start. A request that gets no
 response is retried under the supervisor's 15-minute budget ("Retrying
-server calls"). After a 401, 408, 429 or 500, the client sends it again
-after 2, 10 and 30 seconds. On success the file is
+server calls"). After a 401, 408, 429, or a 5xx other than 502-504, the
+client sends it again after 2, 10 and 30 seconds. On success the file is
 removed. If every try fails, the file stays, the job's warnings say why, and
 the job has no attempt id. If the file cannot be written, the warning says so
 and the attempt is not kept past the client's run.
@@ -3200,9 +3206,10 @@ gets its final state and attempt id together, so a job that is no longer
 running has its attempt id or a warning saying why not. While the server
 answers, that wait is at most the three delays (42 seconds) plus four
 requests of up to two minutes each. While it does not answer, a request is
-retried for 15 minutes; the upload is then kept, unless a try in that time
-got a 401, 408, 429 or 500, in which case the next of the four requests is
-sent and can take another 15 minutes.
+retried for 15 minutes and the upload is then kept. A try refused with a
+401, 408, 429, or a 5xx other than 502-504 ends that request at once; after
+the next delay the next of the four requests is sent, with 15 minutes of its
+own.
 
 When the client starts, it uploads each `attempt.pending.json` under the
 state directory's `jobs/`, in the background, as the worker the attempt

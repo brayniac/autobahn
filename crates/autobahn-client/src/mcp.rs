@@ -235,7 +235,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "A job's state, or every job on this machine (unfinished, or finished in the last 24 hours) if job is omitted. Jobs run in their own supervisor processes, so this sees jobs dispatched by any session and after a restart. phase says where the job is (queued, starting, running, finishing, uploading, done, ...) and end why it ended. A job stays running after the worker exits while its work is pushed and handed off and its attempt is uploaded. The upload alone can take about nine minutes, and while the server does not answer, each server call in them is retried for up to 15 minutes, and the release and the upload can each make several such calls. The task is released by then, unless the release ran out of retries, in which case the job's error says so and the next client start completes it."
+        description = "A job's state, or every job on this machine (unfinished, or finished in the last 24 hours) if job is omitted. Jobs run in their own supervisor processes, so this sees jobs dispatched by any session and after a restart. phase says where the job is (queued, starting, running, finishing, uploading, done, ...) and end why it ended. A job stays running after the worker exits while its work is pushed and handed off and its attempt is uploaded. The upload alone can take about nine minutes, and while the server does not answer, each server call during that time is retried for up to 15 minutes, and the release and the upload can each make several such calls. The task is released by then, unless the release ran out of retries, in which case the job's error says so and the next client start completes it."
     )]
     async fn job_status(
         &self,
@@ -257,7 +257,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Wait for a job on this machine to finish, up to timeout_seconds (max 600), then return its state. Works for a job dispatched by any session. A job stays running after the worker exits while its work is pushed and handed off and its attempt is uploaded. The upload alone can take about nine minutes, and while the server does not answer, each server call in them is retried for up to 15 minutes, and the release and the upload can each make several such calls. The task is released by then, unless the release ran out of retries, in which case the job's error says so and the next client start completes it."
+        description = "Wait for a job on this machine to finish, up to timeout_seconds (max 600), then return its state. Works for a job dispatched by any session. A job stays running after the worker exits while its work is pushed and handed off and its attempt is uploaded. The upload alone can take about nine minutes, and while the server does not answer, each server call during that time is retried for up to 15 minutes, and the release and the upload can each make several such calls. The task is released by then, unless the release ran out of retries, in which case the job's error says so and the next client start completes it."
     )]
     async fn wait_job(&self, Parameters(p): Parameters<WaitParams>) -> Result<Json<Job>, String> {
         let secs = p.timeout_seconds.unwrap_or(300).clamp(1, 600);
