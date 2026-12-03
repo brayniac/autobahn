@@ -59,7 +59,7 @@ pub(crate) struct EventScope<'a> {
 
 /// How long a statement waits for another connection's write lock before
 /// it fails with SQLITE_BUSY ("database is locked").
-const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
+pub const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl Service {
     /// Open (creating if needed) the database at `url` and run migrations.
@@ -70,11 +70,17 @@ impl Service {
 
     /// Like [`Service::open`], with `clock` supplying every time decision.
     pub async fn open_with_clock(url: &str, clock: Clock) -> Result<Self> {
+        Self::open_with(url, clock, BUSY_TIMEOUT).await
+    }
+
+    /// Like [`Service::open_with_clock`], with a busy timeout other than
+    /// [`BUSY_TIMEOUT`]. Tests use a short one to reach SQLITE_BUSY.
+    pub async fn open_with(url: &str, clock: Clock, busy_timeout: Duration) -> Result<Self> {
         let in_memory = url.contains(":memory:");
         let mut opts = SqliteConnectOptions::from_str(url)?
             .create_if_missing(true)
             .foreign_keys(true)
-            .busy_timeout(BUSY_TIMEOUT);
+            .busy_timeout(busy_timeout);
         if !in_memory {
             opts = opts.journal_mode(SqliteJournalMode::Wal);
         }

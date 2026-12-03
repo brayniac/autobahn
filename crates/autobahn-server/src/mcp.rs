@@ -65,7 +65,7 @@ fn actor(parts: &Parts) -> Result<Actor, String> {
 type Out<T> = Result<Json<T>, String>;
 
 fn out<T>(r: crate::error::Result<T>) -> Out<T> {
-    r.map(Json).map_err(|e| e.to_string())
+    r.map(Json).map_err(|e| e.tool_text())
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -373,7 +373,7 @@ impl Mcp {
             .svc
             .list_customers(&a)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.tool_text())?;
         Ok(Json(WhoAmI {
             actor: a,
             customers,

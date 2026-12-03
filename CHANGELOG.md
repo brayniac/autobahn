@@ -26,6 +26,13 @@ and a `v<digit>` tag builds the server's Debian package.
   `--output-format stream-json` writes a heartbeat line every 30 s while a
   tool call runs; this was seen for shell and MCP tool calls. Another agent
   can call `extend_job` before a long silent step. (AB-65)
+- A 0.1.9 client talking to the new server reads the not-applied tool error
+  as a refusal, as it read the old database error. It reads a 503 as "may
+  have been applied". It repeats `POST /api/attempts` and other calls that
+  are safe to repeat, and fails other calls with `not sent again`. The new
+  client talking to a 0.1.9 server behaves as 0.1.9. A proxy in front of the
+  server that adds `Retry-After` to a 503 for a request it forwarded would
+  make the new client repeat a call that was applied. (AB-98)
 
 ### Added
 
@@ -75,6 +82,25 @@ and a `v<digit>` tag builds the server's Debian package.
   `AUTOBAHN_STATE_DIR`, set to the dispatching client's state directory, so
   the worker's own `autobahn-client` finds its job for `extend_job` and
   `job_status` when the lead does not use the default directory. (AB-65)
+- autobahn-server answers 503 with `Retry-After: 1` when a request's
+  database statement fails with SQLITE_BUSY (`database is locked`, after the
+  30 s busy timeout) or SQLITE_LOCKED. An MCP tool call gets a tool error
+  starting `database busy, not applied, retry:`. 0.1.9 answered 500, or a
+  tool error carrying the database message. Such a request was not applied.
+  A BUSY on a read made after the request committed is answered as before:
+  a 500, or a tool error without the marker. (AB-98)
+- autobahn-client sends a call again when the server answers 503 with
+  `Retry-After`, or with a tool error that starts `database busy, not
+  applied, retry:`. This includes `claim_task` and `release_task`. The
+  retries count against the same budget as the call's other retries. The
+  server answers after at least its 30 s busy timeout. It takes at least
+  60 s when the token's last use is due to be recorded (never recorded, or
+  at least a minute old). A failed record leaves it due, so under a held
+  lock this applies to every request from the token. Each try of a tool
+  call is allowed at least 30 s, so a held lock can still fail an
+  interactive call.
+  A 503 without `Retry-After` is still treated as "may have been applied".
+  (AB-98)
 
 ## 0.1.9 - 2026-12-03
 

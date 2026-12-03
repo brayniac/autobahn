@@ -6,9 +6,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use autobahn_server::api;
 use autobahn_server::clock::Clock;
 use autobahn_server::model::TaskState;
-use autobahn_server::service::{LAST_USED_INTERVAL_MS, NewTask, Service};
+use autobahn_server::service::{LAST_USED_INTERVAL_MS, NewTask, Service, TaskFilter};
 use sqlx::ConnectOptions;
 use sqlx::sqlite::SqliteConnectOptions;
 
@@ -100,6 +101,92 @@ async fn requests_wait_out_a_long_write_lock() {
         errors.len(),
         errors.join("\n")
     );
+}
+
+/// AB-98: a request whose write finds the lock held past the busy timeout
+/// gets a 503 with `Retry-After`, not a 500, and an MCP tool gets an error
+/// text that starts with the not-applied prefix. Once the lock is free the
+/// same requests succeed, and the failed `create_task` left no task behind.
+#[tokio::test]
+async fn busy_database_answers_503_with_retry_after() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("autobahn.db");
+    let svc = Service::open_with(
+        &format!("sqlite://{}", path.display()),
+        Clock::System,
+        Duration::from_millis(200),
+    )
+    .await
+    .unwrap();
+    let alice = svc.create_user("alice", "Alice", false).await.unwrap();
+    svc.create_customer(None, "acme", "Acme").await.unwrap();
+    svc.add_member("acme", "alice").await.unwrap();
+    svc.create_project(&alice, "acme", "WEB", "Website", "", None)
+        .await
+        .unwrap();
+    let (_, token) = svc
+        .create_token("alice", Some("claude-code"), "")
+        .await
+        .unwrap();
+    let app = api::router(
+        svc.clone(),
+        api::Config {
+            allowed_hosts: vec![],
+            metrics_exclude_projects: vec![],
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let http = reqwest::Client::new();
+
+    let mut holder = SqliteConnectOptions::new()
+        .filename(&path)
+        .connect()
+        .await
+        .unwrap();
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut holder)
+        .await
+        .unwrap();
+
+    // HTTP API: catch_up records its mark with one write.
+    let get = || http.get(format!("{base}/api/catchup")).bearer_auth(&token);
+    let r = get().send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 503, "{}", r.text().await.unwrap());
+    assert_eq!(r.headers()["retry-after"], "1");
+
+    // The service error and the tool text.
+    let e = svc
+        .create_task(
+            &alice,
+            NewTask {
+                project: "WEB".into(),
+                title: "blocked".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(e.is_busy(), "{e}");
+    assert!(
+        e.tool_text().starts_with(autobahn_types::BUSY_NOT_APPLIED),
+        "{}",
+        e.tool_text()
+    );
+    // A database error that is not BUSY keeps its 500.
+    let other = autobahn_server::error::Error::Db(sqlx::Error::RowNotFound);
+    assert!(!other.is_busy());
+    assert_eq!(other.status().as_u16(), 500);
+
+    sqlx::query("COMMIT").execute(&mut holder).await.unwrap();
+    let r = get().send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let tasks = svc
+        .search_tasks(&alice, &TaskFilter::default())
+        .await
+        .unwrap();
+    assert!(tasks.is_empty(), "{} tasks", tasks.len());
 }
 
 /// A request updates its token's `last_used_at` only when the stored value

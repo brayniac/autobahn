@@ -5,6 +5,17 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+/// Starts the text of a tool error the server returns when a statement
+/// failed with SQLITE_BUSY or SQLITE_LOCKED. The statement did not write and
+/// its transaction was rolled back, so the call was not applied and may be
+/// sent again. The client matches on this prefix (docs/design.md, "Retrying
+/// server calls").
+pub const BUSY_NOT_APPLIED: &str = "database busy, not applied, retry:";
+
+/// Value of the `Retry-After` header on the 503 the server returns for the
+/// same condition. A 503 that carries `Retry-After` was not applied.
+pub const BUSY_RETRY_AFTER_SECS: u64 = 1;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskState {

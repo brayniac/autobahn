@@ -274,28 +274,81 @@ a try that gets no response. The client never handles vendor credentials.
 ### Retrying server calls
 
 Every server call the client makes goes through `Tracker`
-(`crates/autobahn-client/src/tracker.rs`). A call that gets no response is
+(`crates/autobahn-client/src/tracker.rs`). A call that gets no response, or
+that the server answers as not applied because its database was busy, is
 retried, so a server restart or a reboot of its host does not fail a tool
-call or a job. A call the server answers is never retried.
+call or a job. Other failures are retried as the table below says; a
+refusal is never retried.
 
 Each failed try is classified by its error:
 
 | Failure | Examples | Retried |
 | --- | --- | --- |
-| Not sent | connection refused, connect timeout (10 s), DNS failure, an unknown MCP session after a restart | yes |
-| May have been applied | a timeout after connecting, a lost connection, a 502, 503 or 504 | only for a call that is safe to repeat (below) |
-| Refused | a tool error (`ToolError`), a JSON-RPC error, a 4xx (401 included), a 500 | never |
+| Not sent | connection refused, connect timeout (10 s), DNS failure, an unknown MCP session after a restart, a 503 with `Retry-After`, a tool error starting `database busy, not applied, retry:` | yes |
+| May have been applied | a timeout after connecting, a lost connection, a 502, 503 (without `Retry-After`) or 504 | only for a call that is safe to repeat (below) |
+| Refused | a tool error (`ToolError`) other than the busy one, a JSON-RPC error, a 4xx (401 included), a 500 | never |
 
 A failure while connecting counts as not sent, since the tool call itself
 was not sent, unless the server refused the connection (a 401 for a bad
 token).
 
 A 500 is not retried because the client cannot tell whether the handler
-committed before it failed. The `database is locked` 500 from
-`authenticate` (journal `2026-12-02-sqlite-busy.md`) comes before any
-handler runs, so that request was not applied, but the response does not
-say so. Tool errors, including a database error inside a tool, come back as
-a `ToolError`, not a 500.
+committed before it failed.
+
+A statement that fails with SQLITE_BUSY (code 5) or SQLITE_LOCKED (6) did
+not write, and its transaction is rolled back. The server answers such a
+request differently: an HTTP request gets 503 with `Retry-After: 1`, and an
+MCP tool returns a tool error whose text starts `database busy, not
+applied, retry:` (`BUSY_NOT_APPLIED` in `crates/autobahn-types`). Only those
+primary result codes match. sqlx reports the extended code, so an extended
+code such as SQLITE_BUSY_SNAPSHOT (517) is answered as any other database
+error (a 500, or a tool error without the marker).
+
+The client counts both answers as not sent. For a tool error, it does so
+only when the first text of the result starts with the marker. An error
+that quotes the marker, such as a task reference echoed in "not found", is
+still a refusal.
+
+A busy answer covers the whole request for these reasons:
+
+- In a request handler, the writes are one `write_tx` (`BEGIN IMMEDIATE`)
+  transaction or one statement. The exception is `authenticate`'s
+  `last_used_at` update, which runs before the handler and is safe to
+  repeat.
+- A COMMIT that fails with BUSY leaves its transaction to be rolled back.
+- A read made after a commit to build the response goes through
+  `error::after_commit`, which turns a BUSY into a 500 over HTTP and a tool
+  error without the marker over MCP. These reads are the latest handoff in
+  `claim_task`, the stored review in `review_attempt`, the attempt in
+  `record_attempt`, and the project in `create_project` and
+  `update_project`.
+- The one write in a request handler that follows a commit is `catch_up`'s
+  read mark. It follows a read-only transaction, so a BUSY there applied
+  nothing.
+
+The client reads only the status and `Retry-After` of a 503 from an MCP call,
+because rmcp keeps no other header. A proxy that added `Retry-After` to a 503
+for a request it forwarded would make the client repeat a call that was
+applied.
+
+The client allows each try of a tool call at least 30 s. The server answers
+a busy request after at least its 30 s busy timeout. When `authenticate`'s
+`last_used_at` update is due (it was never recorded, or the stored value is
+at least a minute old), that update waits the full timeout too, so the
+answer takes at least 60 s. A failed update leaves the value due, so while
+the lock is held every request from that token waits both times. Waiting
+for one of the pool's 8 connections adds more ("Docs and concurrency"). So
+within the 60 s tool-call budget, a held lock leaves time for one more try
+at most, and often none. A try can time out on the client side before the
+busy answer arrives, and then a call that is not safe to repeat fails as
+"may have been applied". A call whose every try got a busy answer fails
+with `Unreachable` (below). For a tool call, its last error contains the
+marker; for a POST, it carries the 503 status and the database message.
+The warning logged for each retry says "got no response" for a busy answer
+too.
+
+Tool errors, including a database error inside a tool, come back as a
+`ToolError`, not a 500.
 
 The wait before each retry doubles from 1 s to a cap of 30 s, and is a random
 point in the upper half of that value. Tries stop when the budget has passed
@@ -3840,13 +3893,14 @@ for the write lock keeps its pool connection. While 8 are waiting, every
 other request, reads included, waits for a connection, up to the pool's
 acquire timeout (sqlx's default, 30 s). These bounds are per statement,
 and a request runs several statements. autobahn-client's HTTP uploads
-(`Tracker::post`) time out at 120 s; its MCP tool calls set no timeout of
-their own.
+(`Tracker::post`) time out at 120 s; its MCP tool calls allow each step
+at least 30 s and at most 120 s (`try_timeout`).
 
-`authenticate` records a token's `last_used_at`, at most once a minute
-per token (`LAST_USED_INTERVAL_MS`). If that write fails, the server logs
-a warning and serves the request. `token-list` shows the value, so it can
-be up to a minute behind.
+`authenticate` records a token's `last_used_at` when the stored value is
+missing or at least a minute old (`LAST_USED_INTERVAL_MS`). If that write
+fails, the server logs a warning, serves the request, and the next request
+tries again. `token-list` shows the value: up to a minute behind, and more
+while writes fail.
 
 ## MCP tools
 
