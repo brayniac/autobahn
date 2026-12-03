@@ -189,7 +189,8 @@ pub struct Job {
     /// While the worker runs: when the supervisor stops it, in ms since the
     /// epoch. It is the last progress plus the worker's
     /// `idle_timeout_minutes`, or a later `extend_job` deadline, and never
-    /// later than `max_deadline_ms`. Progress moves it later.
+    /// later than `max_deadline_ms`; with `idle_timeout_minutes = 0` it is
+    /// `max_deadline_ms`. Progress moves it later.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadline_ms: Option<u64>,
     /// While the worker runs: the hard cap, its start plus `max_minutes`,

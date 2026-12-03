@@ -125,9 +125,9 @@ Each worker has two deadlines. `idle_timeout_minutes` (default 20, 1-1440,
 0 for none) stops a worker that has shown no progress for that long, and
 `max_minutes` (default 240, 1-1440) stops it whatever it is doing.
 Progress is new output in the job's log or trajectory, a new commit, a
-change to `.autobahn-handoff.md`, or a running tool call: a child of the
-worker in a process group of its own, which is how Claude Code runs Bash
-tool calls. The supervisor checks every 10 s. At a deadline it sends the
+change to `.autobahn-handoff.md`, or a running tool call: a child of a
+process in the worker's process group that is in a process group of its
+own, which is how Claude Code and pi run tool calls. The supervisor checks every 10 s. At a deadline it sends the
 worker's process group SIGTERM, then SIGKILL 60 s later, and commits and
 pushes what the worker left; the job ends `timed_out`. `job_status` and
 `wait_job` show `deadline_ms`, `max_deadline_ms`, `last_progress_ms` and

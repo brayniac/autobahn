@@ -2762,12 +2762,8 @@ genuine. The warning is informational and never blocks a job.
 
 #### Worker deadlines
 
-Added in AB-65. Before it, the supervisor killed the worker at a fixed
-time after its spawn, `timeout_minutes` (default 60). A worker waiting on
-a long test run was killed at 60 minutes while it was making progress,
-before it wrote its handoff.
-
-The supervisor now stops the worker at the earlier of two deadlines:
+Added in AB-65 (journal `2026-12-03-worker-deadlines.md`). The supervisor
+stops the worker at the earlier of two deadlines:
 
 - The idle deadline: the last progress plus `idle_timeout_minutes`
   (default 20, 1-1440; 0 turns it off). An `extend_job` request can move
@@ -2776,8 +2772,8 @@ The supervisor now stops the worker at the earlier of two deadlines:
   `timeout_minutes` is accepted as an alias in client.toml, so existing
   files keep working with the old value as the cap.
 
-Both are measured on tokio's clock from the spawn, so time the machine
-spends suspended counts toward neither, as before.
+Both are measured on tokio's clock, so time the machine spends suspended
+counts toward neither.
 
 Progress. Every 10 s (`PROGRESS_EVERY` in `progress.rs`) the supervisor
 compares the following with its previous check, and any change counts as
@@ -2795,15 +2791,13 @@ progress:
 
 It also counts as progress when a member of the worker's process group
 has a live child in another process group. This is the rule for a worker
-waiting on a long tool call, which writes no output. Observed on macOS on
-2026-12-03 with a dispatched Claude Code worker (`claude -p
---output-format stream-json`): each Bash tool call ran as a direct child
-of the `claude` process in a process group of its own, and the MCP
-servers (`systemslab mcp`, `rezolus mcp`, `autobahn-client`) were
-children in the worker's group. So for Claude Code the rule reads "a tool
-call is running". For pi and Codex I did not check where tool calls run;
-if they stay in the worker's group, the rule never fires for them and
-only output, commits and the handoff count.
+waiting on a long tool call, which writes no output. Claude Code runs
+each Bash tool call as a child of the `claude` process in a process group
+of its own, and keeps its MCP servers in its own group. pi 1.5.0 spawns
+its bash tool with `detached: true` (`dist/core/tools/bash.js`), which
+gives it a group of its own too. Where Codex runs its tool calls is not
+checked; if they stay in the worker's group, only output, commits and the
+handoff count for it.
 
 Ruled out:
 
@@ -2816,7 +2810,9 @@ Ruled out:
 
 A process that a tool call left running in its own group, as a direct
 child of the worker, keeps counting as progress, and that worker runs to
-its cap. A daemon that forked twice is reparented to init and does not
+its cap. So does a child that one of the worker's MCP servers starts in
+a group of its own, since the MCP servers are members of the worker's
+group. A daemon that forked twice is reparented to init and does not
 count.
 
 `extend_job`. The MCP tool takes a job id and a number of minutes
@@ -2834,14 +2830,17 @@ does not move.
 
 The stop. At the deadline the supervisor sends SIGTERM to the worker's
 process group and waits up to 60 s (`TERM_GRACE`) for the worker to exit,
-then sends SIGKILL to the group, as before. A worker that writes its
-handoff file on SIGTERM has it recorded. The job ends `timed_out`, and
+then sends SIGKILL to the group. A worker that writes its handoff file on
+SIGTERM has it recorded. Neither signal reaches a child in another
+process group, such as a running Claude Code tool call, unless the worker
+ends it on SIGTERM; such a process can outlive the stop. The job ends `timed_out`, and
 `error` says which deadline passed: "worker timed out: no progress for
 <n> s, over its idle timeout of <n> s (idle_timeout_minutes); the last
 progress was <kind>; it exited after SIGTERM", or "it reached its cap of
 <n> s (max_minutes)". What the worker left is committed and pushed as for
-any other end. `cancel_job` and a signal to the supervisor still kill the
-group at once.
+any other end. A signal to the supervisor kills the group at once.
+`cancel_job` kills it at once too, also during the grace period, which
+it checks once a second; the job then ends `canceled`.
 
 `state.json` and `job_status`. The supervisor writes:
 

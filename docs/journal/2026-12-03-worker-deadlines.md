@@ -46,12 +46,17 @@ keep a long job running while it makes forward progress.
   child in another group counts as progress. Observed on this machine on
   2026-12-03 with `ps` on a dispatched Claude Code worker: the Bash tool's
   `bash -c` ran as a child of `claude` with its own pgid, and the three MCP
-  servers were children in `claude`'s group. Reopen if pi or Codex workers
-  are stopped while a tool call runs: they may keep tool calls in their own
-  group, which I did not check.
+  servers were children in `claude`'s group. pi 1.5.0 spawns its bash tool
+  with `detached: true` (`dist/core/tools/bash.js:65`), so it has its own
+  group too (found by the review). Codex is not checked; reopen if Codex
+  workers are stopped while a tool call runs. A child that an MCP server
+  starts in its own group also counts, and keeps the worker to its cap.
 - An `extend_job` is not progress, so `last_progress_ms` shows the worker's
   real last activity.
 - A worker's own client may extend only its own job.
+- `cancel_job` during the SIGTERM grace period ends the job `canceled` at
+  once; `term_then_kill` checks the cancel file every second (review
+  finding).
 - The write threshold for the deadline fields is 5 s, or half the check
   interval when shorter, so tests running at 200 ms checks see each move.
 
@@ -75,11 +80,18 @@ warnings` pass on macOS. Five tests in `tests/dispatch.rs`
 `a_running_tool_call_keeps_a_quiet_worker_alive`) were each seen failing
 under a mutation: output not counted, tool call not counted, extensions
 ignored, SIGKILL in place of SIGTERM, and `deadline_ms` written as the cap.
+`cancel_during_the_sigterm_grace_takes_effect_at_once` fails when the
+grace period ignores the cancel file. The seven deadline tests also pass
+with `/bin/dash` as `sh` on `PATH`; with the earlier `set -m` script the
+tool-call test failed under dash, which is why it uses perl's `setpgrp`.
 
 ## Left to do
 
-- Not run on Linux; `child_outside_group` reads `/proc/*/stat` there and
-  the tool-call test relies on `set -m` in `/bin/sh` (dash on Debian).
+- Not run on Linux; `child_outside_group` reads `/proc/*/stat` there.
+- A dispatched worker's own client looks for its job in the default state
+  directory, because `AUTOBAHN_STATE_DIR` is not in the worker's
+  environment allowlist, so `extend_job` (like `job_status`) from a worker
+  fails when the lead uses another state directory. Not changed here.
 - `kill_group` signals only the worker's group, so a Claude Code tool call
   in its own group outlives a SIGKILL. SIGTERM first gives `claude` a
   chance to end its tool calls; I did not check that it does.
