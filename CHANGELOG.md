@@ -7,25 +7,10 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ### Added
 
-- `autobahn-client notices` prints the jobs dispatched from this machine that
-  failed, timed out, were canceled, are still running past their deadline,
-  or whose supervisor is gone without a final state, and jobs whose kept
-  release a client start could not send. Each one is printed once
-  per `--session`; `--all` prints them all. It needs no token and always
-  exits 0. `--hook claude` reads a Claude Code hook's input and prints the
-  hook's reply. (AB-78)
-- The autobahn-skills plugin (0.4.1) runs `notices` from Claude Code's
-  `SessionStart`, `UserPromptSubmit` and `Stop` hooks. A `Stop` with a new
-  notice is blocked once. The pi package adds an extension that runs it
-  before each run, at the end of each run, and every 60 s while the session
-  is idle. See docs/agents.md, "Notices of failed jobs". (AB-78)
-- A job's `state.json` records `deadline_ms`, when the supervisor will stop
-  the worker. Time the machine spends suspended moves it later, as it moves
-  the supervisor's timer. (AB-78)
 - autobahn-client: worker keys `idle_timeout_minutes` and `max_minutes`, and
   an `extend_job` MCP tool. With an existing config, a worker is now stopped
   after 20 minutes with no progress, and runs for at most its
-  `timeout_minutes`, or 240 minutes if that is unset; in 0.1.8 every worker
+  `timeout_minutes`, or 240 minutes if that is unset; in 0.1.9 every worker
   was killed at `timeout_minutes` (default 60) whatever it was doing. A worker
   with no `timeout_minutes` can therefore run four times as long as before,
   which for a `billing = "api"` worker raises the most one job can cost; set
@@ -38,8 +23,8 @@ and a `v<digit>` tag builds the server's Debian package.
   the idle stop off. `extend_job` (a job id and minutes) keeps a running
   worker for at least that many more minutes, up to the cap; a dispatched
   worker may call it for its own job. Clients from before this key refuse a
-  client.toml with `idle_timeout_minutes`. The autobahn-skills plugin's
-  `autobahn` and `delegate` skills list `extend_job`. (AB-65)
+  client.toml with `idle_timeout_minutes`. The autobahn-skills plugin (0.4.1)
+  lists `extend_job` in its `autobahn` and `delegate` skills. (AB-65)
   - Library callers: `WorkerConfig::timeout_minutes` is renamed
     `max_minutes`, and `WorkerConfig` gains `idle_timeout_minutes`;
     `Job` gains `deadline_ms`, `max_deadline_ms`, `last_progress_ms` and
@@ -50,31 +35,106 @@ and a `v<digit>` tag builds the server's Debian package.
 
 - autobahn-client: at a deadline the supervisor sends the worker's process
   group SIGTERM, then SIGKILL 60 s later if the worker has not exited; in
-  0.1.8 it sent SIGKILL at once. A worker that writes its handoff file on
+  0.1.9 it sent SIGKILL at once. A worker that writes its handoff file on
   SIGTERM has it recorded. The job's `error` says which deadline passed. The
   worker prompt asks workers to keep the handoff file current and to call
   `extend_job` before a long silent step. `job_status` and `wait_job` return
   `deadline_ms`, `max_deadline_ms`, `last_progress_ms` and `last_progress`.
-  Supervisors started by an older client keep their fixed timeout. (AB-65)
+  `deadline_ms` in `state.json`, which `notices` reads for `overdue`, is the
+  effective deadline and moves with progress and `extend_job`. Supervisors
+  started by an older client keep their fixed timeout. (AB-65)
+- autobahn-client: a dispatched worker's environment includes
+  `AUTOBAHN_STATE_DIR`, set to the dispatching client's state directory, so
+  the worker's own `autobahn-client` finds its job for `extend_job` and
+  `job_status` when the lead does not use the default directory. (AB-65)
+
+## 0.1.9 - 2026-12-03
+
+### Upgrading from 0.1.8
+
+- No server migrations. autobahn-server and autobahn-types have no changes
+  since 0.1.8 other than the version, so the package upgrade only restarts
+  the service. Rolling back to 0.1.8 is a plain package downgrade, with no
+  backup or restore: `apt install --allow-downgrades autobahn-server=0.1.8-1`.
+- The notices hooks do nothing until the `autobahn-client` they run is 0.1.9.
+  0.1.8 has no `notices` subcommand: it exits 2 with `error: unexpected
+  argument 'notices' found`, and the Claude Code hooks (autobahn-skills
+  0.4.0) ignore that exit and exit 0 with nothing on stdout. The pi
+  extension treats the nonzero exit as no notices. To get notices, on every
+  machine that runs a lead: install the client from a v0.1.9 checkout
+  (`cargo install --path crates/autobahn-client --locked`); update the
+  Claude Code plugin to 0.4.0 with the `autobahn` marketplace pointing at a
+  v0.1.9 checkout (`claude plugin update autobahn-skills@autobahn`, in each
+  profile), or for pi bring the checkout the package was installed from to
+  v0.1.9 (`pi install /path/to/autobahn` if pi does not have the package
+  yet); then start a new session. The Claude Code hooks run
+  `autobahn-client` from `PATH`; the pi extension runs `$AUTOBAHN_CLIENT` if
+  set, else `autobahn-client` from `PATH`. Both read
+  `~/.local/state/autobahn` unless `AUTOBAHN_STATE_DIR` is set where Claude
+  Code or pi runs; a state directory set only in the `autobahn-client` MCP
+  registration is not seen by the hooks. (#27)
+- client.toml has no new keys, and a 0.1.8 client.toml means the same in
+  0.1.9.
+- A 0.1.9 client keeps a release that could not reach the server in a job's
+  `release.pending.json` (see Changed). A 0.1.8 client does not read that
+  file, so before downgrading a client, start the 0.1.9 client once to send
+  any kept release.
+
+### Changed
+
+- autobahn-client: a server call that gets no response is retried with
+  exponential backoff. 0.1.8 reconnected once and sent any tool call,
+  `claim_task` included, a second time after a lost connection, and failed
+  an MCP tool call at once when the connection was refused. A try that never
+  left the machine (connection refused, connect timeout, DNS failure) is
+  always retried. A try that may have reached the server (a lost
+  connection, a timeout after connecting, a 502, 503 or 504) is retried only
+  for reads, `log_progress`, `write_handoff` and attempt uploads; any other
+  call, `claim_task` and `release_task` among them, fails with `got no
+  response and is not sent again, because the server may have applied it`.
+  A refusal (a tool error, a 4xx or a 500) is not retried, except that an
+  attempt upload is sent up to three more times after a 401, 408, 429 or a
+  5xx other than 502-504, as in 0.1.8. MCP tool calls such as `pickup`,
+  `checkpoint` and `dispatch` retry for 60 s (a try still in progress at 60
+  s can run up to 60 s longer, after any wait for another call's try on the
+  same connection) and then fail with `autobahn at <url> unreachable for <n>
+  s`. A dispatched job's supervisor retries its calls for 15 minutes, and
+  retries a failed lease renewal until 2 minutes before the lease expires,
+  keeping the worker running if it still fails. A job whose release could
+  not reach the server for the whole 15 minutes keeps it in
+  `release.pending.json`, and the next client start completes it. (#26)
 - autobahn-client: `pickup` and `checkpoint` record the model that Codex sends
   in a tool call's `_meta["x-codex-turn-metadata"].model`, and it takes
   precedence over a `model` argument. An empty `model` argument is recorded as
   no model. 0.1.8 recorded the argument as given. Checked by a stdio test with
   metadata captured from codex-cli 0.173.0, not by a Codex run. An
-  `--exclude-model` glob that matches only the id a Codex model passed as
-  `model` (such as `gpt-6`) does not match the id in the metadata
-  (`gpt-6.1-sol` in the captured run); use a glob such as `gpt-*`. (#28)
-- autobahn-client: a server call that gets no response (connection refused,
-  connect timeout, DNS failure, 502, 503, 504, a lost connection) is retried
-  with exponential backoff instead of failing after one reconnect. MCP tool
-  calls such as `pickup`, `checkpoint` and `dispatch` retry for 60 s and then
-  fail with "autobahn at <url> unreachable for 60 s". A dispatched job's
-  supervisor retries for 15 minutes, and keeps its worker running while lease
-  renewals fail. A refusal (a tool error, a 4xx or a 500) is not retried, and
-  `claim_task` and `release_task` are not sent again after a lost response.
-  A job whose release still gets no answer keeps it in `release.pending.json`,
-  and the next client start completes it. In 0.1.8 a refused connection failed
-  the call at once.
+  `autobahn-server training-export --exclude-model` glob that matches only
+  the id a Codex model passed as `model` (such as `gpt-6`) does not match the
+  id in the metadata (`gpt-6.1-sol` in the captured run); use a glob such as
+  `gpt-*`. (#28)
+
+### Added
+
+- `autobahn-client notices` prints the jobs dispatched from this machine
+  that ended other than succeeded in the last 24 hours (failed, timed out,
+  canceled, failed to start, terminated, or supervisor lost), jobs still
+  running two minutes past their deadline, jobs whose supervisor is gone
+  without a final state, and jobs whose kept release a later client start
+  could not send (the server refused it, the task was claimed, released,
+  completed or moved since, or the file was unreadable). Each one is printed
+  once per session (the hook's session id, else `--session` or
+  `AUTOBAHN_SESSION`); `--all` prints them all. It needs no token or server,
+  reads `~/.local/state/autobahn` unless `--state-dir` or
+  `AUTOBAHN_STATE_DIR` is set, and always exits 0. `--hook claude` reads a
+  Claude Code hook's input and prints the hook's reply. (#27)
+- The autobahn-skills plugin (0.4.0) runs `notices` from Claude Code's
+  `SessionStart`, `UserPromptSubmit` and `Stop` hooks. A `Stop` with a new
+  notice is blocked once. The pi package adds an extension that runs it
+  before each run, at the end of each run, and every 60 s while the session
+  is idle. See docs/agents.md, "Notices of failed jobs". (#27)
+- A job's `state.json` records `deadline_ms`, when the supervisor will kill
+  the worker for running too long. Time the machine spends suspended moves
+  it later, as it does the timeout. (#27)
 
 ## 0.1.8 - 2026-12-02
 

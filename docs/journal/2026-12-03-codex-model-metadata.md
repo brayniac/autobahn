@@ -16,10 +16,11 @@ AB-71 handled the session id
 
 ## Goal
 
-Codex sends its model with every MCP tool call (codex-cli 0.173.0, captured as
-`gpt-6.1-sol` in AB-71's probe). The `model` argument Codex agents passed was
-`gpt-6` in AB-10 and AB-90 runs and `gpt-6.2` in AB-89's handoff (AB-10:
-handoff 01a23828 on AB-68, in
+Codex sends its model with every MCP tool call (codex-cli 0.173.0; the
+metadata AB-71 captured has `gpt-6.1-sol`, in the `codex_meta` fixture in
+`crates/autobahn-client/tests/handoff.rs`, added in a44f3fa, #16). The
+`model` argument Codex agents passed was `gpt-6` in AB-10 and AB-90 runs
+and `gpt-6.2` in AB-89's handoff (AB-10: handoff 01a23828 on AB-68, in
 [2026-12-02-codex-round-trip.md](2026-12-02-codex-round-trip.md); AB-89:
 handoff 01a2394e; AB-90: handoff 01a23969). Record the metadata's model, or
 record why not.
@@ -69,8 +70,9 @@ No Codex run exercised this; only the test covers it.
 
 - Filling the model only when no argument is given: in AB-89 and AB-90 the
   argument was present (`gpt-6.2`, `gpt-6`) and differed from the
-  `gpt-6.1-sol` that AB-71's probe run captured in the metadata; the
-  metadata of the AB-89 and AB-90 runs was not captured. Reopen if the
+  `gpt-6.1-sol` in the metadata AB-71 captured (the `codex_meta` test
+  fixture, a44f3fa); the metadata of the AB-89 and AB-90 runs was not
+  captured. Reopen if the
   metadata proves less reliable than the argument.
 - Reading the model from the client's environment: on 0.173.0 a stdio MCP
   server gets no `CODEX_*` variable (AB-71's probe, for the session id; not

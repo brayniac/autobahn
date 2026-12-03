@@ -179,9 +179,8 @@ pub fn codex_model(meta: &serde_json::Map<String, serde_json::Value>) -> Option<
 }
 
 /// The model Codex sent in the request's metadata, else the caller's
-/// `model`. The metadata comes first because Codex fills it from its own
-/// configuration, while the `model` argument is whatever the model writes
-/// (see docs/agents.md "Codex headless").
+/// `model`. The metadata comes first because Codex sets it; the `model`
+/// argument is whatever the model writes.
 fn model(given: Option<String>, ctx: &RequestContext<RoleServer>) -> Option<String> {
     codex_model(&ctx.meta).or_else(|| given.filter(|s| !s.is_empty()))
 }
