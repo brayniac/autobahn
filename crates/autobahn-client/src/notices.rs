@@ -1,0 +1,785 @@
+//! `autobahn-client notices`: the dispatched jobs on this machine a lead has
+//! not been told about. A job is reported when it ended other than
+//! `succeeded`, when it is still running two minutes past its deadline, or
+//! when its supervisor is gone without having written a final state.
+//!
+//! The command reads the job records in `<state_dir>/supervisors/` and
+//! needs no server or token, so a Claude Code hook or a pi extension can
+//! run it. It always exits 0.
+//!
+//! Each notice has a key (`<job id>:<kind>`). A caller passes a session id;
+//! the keys reported to that session are kept in
+//! `<state_dir>/notices/<sha256 of the session id>.seen`, so each notice
+//! reaches a session once. `--all` ignores and does not update that file.
+
+use std::collections::BTreeSet;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use clap::Parser;
+use serde_json::{Value, json};
+
+use crate::dispatch::WORKER_ENV;
+use crate::jobfiles::{self, End, LOCK_FILE, Layout, Phase, State};
+use crate::procs;
+
+/// A job that ended is reported for this long after it ended.
+pub const WINDOW: Duration = Duration::from_secs(24 * 3600);
+/// A running job is overdue this long after its deadline. The supervisor
+/// kills the worker at the deadline and moves to `finishing` within
+/// seconds, and within a second of waking moves `deadline_ms` later by the
+/// time the machine spent suspended, so a job still `running` after
+/// this has a supervisor that is not acting on its timeout.
+pub const OVERDUE_GRACE: Duration = Duration::from_secs(120);
+/// Seen-marker files not written for this long are removed.
+const MARKER_TTL: Duration = Duration::from_secs(14 * 24 * 3600);
+/// At most this many notices are printed per call; the rest stay unseen and
+/// are printed by the next call. Claude Code replaces hook output over
+/// 10,000 characters with a file path and a preview, and a notice line can
+/// be about 450 characters.
+pub const MAX_PER_CALL: usize = 15;
+/// The session id used when the caller passes none.
+pub const DEFAULT_SESSION: &str = "default";
+
+/// Print the dispatched jobs on this machine that failed, timed out, were
+/// canceled, are overdue, or lost their supervisor, and that this session
+/// has not been told about. Prints nothing when there is nothing new.
+/// Always exits 0.
+#[derive(Parser, Debug)]
+#[command(name = "autobahn-client notices")]
+pub struct Args {
+    /// The caller's session id. Each notice is printed once per session id.
+    #[arg(long, env = "AUTOBAHN_SESSION")]
+    pub session: Option<String>,
+    /// Print every current notice, ignoring and not updating the session's
+    /// seen-marker.
+    #[arg(long)]
+    pub all: bool,
+    /// Read a Claude Code hook's JSON input on stdin (session id, event)
+    /// and print the hook's JSON output: added context for `SessionStart`
+    /// and `UserPromptSubmit`, a block decision for `Stop`.
+    #[arg(long, value_parser = ["claude"])]
+    pub hook: Option<String>,
+    /// Where job records live. Default: ~/.local/state/autobahn.
+    #[arg(long, env = "AUTOBAHN_STATE_DIR")]
+    pub state_dir: Option<PathBuf>,
+}
+
+/// One thing a lead should hear about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    /// `<job id>:<kind>`; the seen-marker holds these.
+    pub key: String,
+    pub job: String,
+    pub task: String,
+    pub worker: String,
+    /// The job's `end` (`failed`, `timed_out`, ...), or `overdue`, or
+    /// `supervisor_gone`.
+    pub state: String,
+    pub error: Option<String>,
+    pub attempt: Option<String>,
+}
+
+/// Every current notice in `layout`, by job id.
+pub fn collect(layout: &Layout, now_ms: u64) -> Vec<Notice> {
+    let mut out = Vec::new();
+    for id in layout.job_ids() {
+        let ctl = layout.ctl(&id);
+        let Ok(st) = jobfiles::read_state(&ctl) else {
+            continue;
+        };
+        if let Some(n) = notice_for(&id, &ctl, &st, now_ms) {
+            out.push(n);
+        }
+        if let Some(n) = rejected_release(&id, &ctl, &st, now_ms) {
+            out.push(n);
+        }
+    }
+    out
+}
+
+/// A done job whose kept release a client start could not send.
+///
+/// A release that got no response is kept in `release.pending.json`, and
+/// the job ends other than `succeeded` (`failed`, or the worker's own end
+/// such as `timed_out`) with an error that names the file, so the notice
+/// for that end covers it. A later client start sends it, and renames it
+/// `release.rejected.json` when the server refuses it, someone else has
+/// taken the task since, or the file cannot be read. The job's record does not change then, so this is
+/// a separate notice: the worker's handoff did not reach the server.
+fn rejected_release(id: &str, ctl: &Path, st: &State, now_ms: u64) -> Option<Notice> {
+    if st.phase != Phase::Done {
+        return None;
+    }
+    use std::os::unix::fs::MetadataExt;
+    let file = ctl.join(crate::supervisor::REJECTED_RELEASE_FILE);
+    let meta = std::fs::metadata(&file).ok()?;
+    // The rename keeps the mtime of the pending file, written when the
+    // release was kept; the rename itself updates the inode's ctime.
+    let at_ms = (meta.ctime().max(0) as u64).saturating_mul(1000);
+    if now_ms.saturating_sub(at_ms) > WINDOW.as_millis() as u64 {
+        return None;
+    }
+    Some(Notice {
+        key: format!("{id}:release_rejected"),
+        job: id.to_string(),
+        task: st.job.task.clone(),
+        worker: st.job.worker.clone(),
+        state: "release_rejected".into(),
+        error: Some(format!(
+            "the release and handoff kept for a later client start were not sent: the server \
+             refused them, the task was claimed, released, completed or moved since, or the \
+             kept file could not be read; \
+             they are in {}",
+            file.display()
+        )),
+        attempt: st.job.attempt.clone(),
+    })
+}
+
+fn notice_for(id: &str, ctl: &Path, st: &State, now_ms: u64) -> Option<Notice> {
+    let make = |state: &str, error: Option<String>| Notice {
+        key: format!("{id}:{state}"),
+        job: id.to_string(),
+        task: st.job.task.clone(),
+        worker: st.job.worker.clone(),
+        state: state.to_string(),
+        error,
+        attempt: st.job.attempt.clone(),
+    };
+    if st.phase == Phase::Done {
+        let end = st.end.as_ref()?;
+        if !reported(end) {
+            return None;
+        }
+        if now_ms.saturating_sub(st.updated_at_ms) > WINDOW.as_millis() as u64 {
+            return None;
+        }
+        return Some(make(end.as_str(), st.job.error.clone()));
+    }
+    // Not done: the supervisor (or dispatch, or a recovery) holds the lock
+    // for as long as it owns the job. A lock anyone can take means the
+    // owner is gone. The lock is released when `_free` drops.
+    if let Ok(Some(_free)) = procs::try_lock_existing(&ctl.join(LOCK_FILE)) {
+        // Read the state again under the lock: the owner may have written
+        // `done` and exited after the read above.
+        match jobfiles::read_state(ctl) {
+            Ok(now) if now.phase == Phase::Done => return notice_for(id, ctl, &now, now_ms),
+            Ok(_) => {}
+            // Gone or unreadable now: skip it, as `collect` does.
+            Err(_) => return None,
+        }
+        return Some(make(
+            "supervisor_gone",
+            Some(format!(
+                "no process owns this job; its record stopped in phase {}{}",
+                st.phase,
+                st.job
+                    .error
+                    .as_ref()
+                    .map(|e| format!(" ({e})"))
+                    .unwrap_or_default()
+            )),
+        ));
+    }
+    if st.phase == Phase::Running
+        && let Some(deadline) = deadline_ms(ctl, st)
+        && now_ms > deadline.saturating_add(OVERDUE_GRACE.as_millis() as u64)
+    {
+        return Some(make(
+            "overdue",
+            Some(format!(
+                "still running {} s past its deadline",
+                (now_ms - deadline) / 1000
+            )),
+        ));
+    }
+    None
+}
+
+/// Whether a job that ended this way is reported. An end written by a
+/// newer client is reported, so it is seen rather than dropped.
+fn reported(end: &End) -> bool {
+    match end {
+        End::Failed
+        | End::TimedOut
+        | End::Canceled
+        | End::StartFailed
+        | End::Terminated
+        | End::SupervisorLost
+        | End::Unknown(_) => true,
+        End::Succeeded => false,
+    }
+}
+
+/// The job's deadline: `deadline_ms`, or for a record written before that
+/// field existed, the last state write (the worker's start) plus the spec's
+/// timeout.
+fn deadline_ms(ctl: &Path, st: &State) -> Option<u64> {
+    if let Some(d) = st.deadline_ms {
+        return Some(d);
+    }
+    let spec = jobfiles::read_spec(ctl).ok()?;
+    (spec.timeout_ms > 0).then(|| st.updated_at_ms.saturating_add(spec.timeout_ms))
+}
+
+/// The notices as text for a lead, or an empty string when there are none.
+pub fn render(notices: &[Notice]) -> String {
+    if notices.is_empty() {
+        return String::new();
+    }
+    let mut s = format!(
+        "autobahn: {} dispatched job(s) on this machine need attention:\n",
+        notices.len()
+    );
+    for n in notices {
+        s.push_str(&format!(
+            "- {} job {}: worker {} {}",
+            n.task, n.job, n.worker, n.state
+        ));
+        if let Some(e) = &n.error {
+            s.push_str(&format!(": {}", one_line(e)));
+        }
+        match &n.attempt {
+            Some(a) => s.push_str(&format!(" (attempt {a})")),
+            None => s.push_str(" (no attempt recorded)"),
+        }
+        s.push('\n');
+    }
+    s.push_str(
+        "Handle each as the au:delegate skill describes: check the job with job_status, review \
+         its attempt with review_attempt, then re-dispatch the task, take it over, or release \
+         it.\n",
+    );
+    s
+}
+
+fn one_line(s: &str) -> String {
+    let flat: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() > 300 {
+        let mut t: String = flat.chars().take(300).collect();
+        t.push('…');
+        t
+    } else {
+        flat
+    }
+}
+
+/// The seen-marker for one session.
+pub struct Marker {
+    path: PathBuf,
+}
+
+impl Marker {
+    /// The file name is a sha256 of the session id, so any id gives a
+    /// name of fixed length; a hex encoding of a long id would pass the
+    /// file system's 255-byte name limit and fail every write.
+    pub fn new(state_dir: &Path, session: &str) -> Self {
+        use sha2::{Digest, Sha256};
+        let digest: String = Sha256::digest(session.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        Self {
+            path: state_dir.join("notices").join(format!("{digest}.seen")),
+        }
+    }
+
+    /// The keys this session has been shown.
+    pub fn read(&self) -> BTreeSet<String> {
+        std::fs::read_to_string(&self.path)
+            .map(|s| s.lines().map(String::from).collect())
+            .unwrap_or_default()
+    }
+
+    /// Replace the keys, through a temporary file and a rename.
+    pub fn write(&self, keys: &BTreeSet<String>) -> std::io::Result<()> {
+        let dir = self.path.parent().expect("marker has a parent");
+        std::fs::create_dir_all(dir)?;
+        let tmp = self
+            .path
+            .with_extension(format!("seen.{}.tmp", std::process::id()));
+        let mut body = String::new();
+        for k in keys {
+            body.push_str(k);
+            body.push('\n');
+        }
+        std::fs::write(&tmp, body)?;
+        std::fs::rename(&tmp, &self.path)
+    }
+
+    fn lock_path(&self) -> PathBuf {
+        self.path.with_extension("lock")
+    }
+}
+
+/// The new notices for `session`, recording them as seen; every current
+/// notice, unrecorded, with `all`.
+pub fn take(layout: &Layout, session: &str, all: bool, now_ms: u64) -> Vec<Notice> {
+    let current = collect(layout, now_ms);
+    if all {
+        return current;
+    }
+    let marker = Marker::new(&layout.state_dir, session);
+    let _ = std::fs::create_dir_all(layout.state_dir.join("notices"));
+    // Serialise callers of one session; continue unlocked if locking fails.
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(marker.lock_path())
+        .ok();
+    if let Some(f) = &lock {
+        let _ = procs::lock_blocking(f);
+        // Opening does not change the lock file's mtime; refresh it so
+        // `prune_markers` does not remove the lock of a session in use.
+        let _ = f.set_modified(std::time::SystemTime::now());
+    }
+    let seen = marker.read();
+    let fresh: Vec<Notice> = current
+        .iter()
+        .filter(|n| !seen.contains(&n.key))
+        // `job_status` on a `supervisor_gone` job starts its recovery. When
+        // the phase it stopped in gives no outcome, the recovery ends it
+        // `supervisor_lost`, which is the same failure. When the outcome is
+        // known (after `finish` returned, or while uploading), the recovery
+        // ends it with the worker's result, which is reported: it carries
+        // the attempt id.
+        .filter(|n| {
+            !(n.state == End::SupervisorLost.as_str()
+                && seen.contains(&format!("{}:supervisor_gone", n.job)))
+        })
+        .take(MAX_PER_CALL)
+        .cloned()
+        .collect();
+    if fresh.is_empty() {
+        // Keep the marker of a session in use from being pruned.
+        if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&marker.path) {
+            let _ = f.set_modified(std::time::SystemTime::now());
+        }
+    } else {
+        // Keep only keys whose job record still exists, so the file stays
+        // bounded by the records on disk.
+        let live: BTreeSet<String> = layout.job_ids().into_iter().collect();
+        let mut keys: BTreeSet<String> = seen
+            .into_iter()
+            .filter(|k| k.split(':').next().is_some_and(|id| live.contains(id)))
+            .collect();
+        keys.extend(fresh.iter().map(|n| n.key.clone()));
+        if let Err(e) = marker.write(&keys) {
+            eprintln!("autobahn-client notices: writing the seen-marker: {e}");
+        }
+    }
+    prune_markers(&layout.state_dir.join("notices"));
+    fresh
+}
+
+/// Remove seen-marker and lock files not modified in [`MARKER_TTL`].
+fn prune_markers(dir: &Path) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let old = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > MARKER_TTL);
+        if old {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+/// What a Claude Code hook prints for `text` on `event`, or `None` to print
+/// nothing.
+pub fn claude_hook_output(event: &str, text: &str) -> Option<Value> {
+    if text.is_empty() {
+        return None;
+    }
+    match event {
+        "Stop" | "SubagentStop" => Some(json!({ "decision": "block", "reason": text })),
+        "SessionStart" | "UserPromptSubmit" | "PostToolUse" => Some(json!({
+            "hookSpecificOutput": { "hookEventName": event, "additionalContext": text }
+        })),
+        _ => None,
+    }
+}
+
+/// The `notices` subcommand. Always returns 0.
+pub fn main(args: &[String]) -> i32 {
+    let argv = std::iter::once("notices".to_string()).chain(args.iter().cloned());
+    let a = match Args::try_parse_from(argv) {
+        Ok(a) => a,
+        Err(e) => {
+            let _ = e.print();
+            return 0;
+        }
+    };
+    // A dispatched worker is not a lead; its jobs are not its to handle.
+    if std::env::var(WORKER_ENV).is_ok_and(|v| !v.is_empty()) {
+        return 0;
+    }
+    let Some(state_dir) = a.state_dir.clone().or_else(|| {
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state/autobahn"))
+    }) else {
+        return 0;
+    };
+    let layout = Layout::new(&state_dir);
+    let now = jobfiles::now_ms();
+    match a.hook.as_deref() {
+        Some(_) => {
+            let mut input = String::new();
+            let _ = std::io::stdin().read_to_string(&mut input);
+            let v: Value = serde_json::from_str(&input).unwrap_or(Value::Null);
+            let event = v["hook_event_name"].as_str().unwrap_or("");
+            // A stop that a stop hook already blocked: let it end, and
+            // leave anything new for the next prompt.
+            if v["stop_hook_active"].as_bool() == Some(true) {
+                return 0;
+            }
+            // The hook's own session id comes first, so an exported
+            // AUTOBAHN_SESSION does not merge every session's marker.
+            let session = v["session_id"]
+                .as_str()
+                .map(String::from)
+                .or_else(|| a.session.clone())
+                .unwrap_or_else(|| DEFAULT_SESSION.to_string());
+            if claude_hook_output(event, "x").is_none() {
+                return 0;
+            }
+            let text = render(&take(&layout, &session, a.all, now));
+            if let Some(out) = claude_hook_output(event, &text) {
+                let _ = writeln!(std::io::stdout(), "{out}");
+            }
+        }
+        None => {
+            let session = a.session.as_deref().unwrap_or(DEFAULT_SESSION);
+            let text = render(&take(&layout, session, a.all, now));
+            let _ = write!(std::io::stdout(), "{text}");
+        }
+    }
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Billing;
+    use crate::dispatch::{Job, JobState};
+
+    fn job(id: &str, task: &str) -> Job {
+        Job {
+            id: id.into(),
+            task: task.into(),
+            worker: "claude-opus".into(),
+            agent: "claude-code".into(),
+            model: None,
+            billing: Billing::Subscription,
+            state: JobState::Running,
+            branch: "b".into(),
+            base: "HEAD".into(),
+            warnings: vec![],
+            worktree: "/w".into(),
+            cleaned_up: false,
+            repo: "/r".into(),
+            log: "/l".into(),
+            exit_code: None,
+            error: None,
+            code: None,
+            handoff: None,
+            base_commit: "abc".into(),
+            attempt: None,
+            phase: None,
+            end: None,
+            queue: None,
+        }
+    }
+
+    struct Fixture {
+        dir: tempfile::TempDir,
+        layout: Layout,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let layout = Layout::new(dir.path());
+            Self { dir, layout }
+        }
+
+        /// Write a job record; `f` adjusts it. Creates the lock file
+        /// unlocked.
+        fn put(&self, id: &str, task: &str, f: impl FnOnce(&mut State)) {
+            let ctl = self.layout.ctl(id);
+            std::fs::create_dir_all(&ctl).unwrap();
+            std::fs::write(ctl.join(LOCK_FILE), b"").unwrap();
+            let mut st = State::new(job(id, task), "ready".into(), "w".into());
+            f(&mut st);
+            let keep = st.updated_at_ms;
+            jobfiles::write_state(&ctl, &mut st, false).unwrap();
+            if keep != 0 {
+                // write_state stamps now; restore a chosen time.
+                st.updated_at_ms = keep;
+                let b = serde_json::to_vec(&st).unwrap();
+                std::fs::write(ctl.join(jobfiles::STATE_FILE), b).unwrap();
+            }
+        }
+
+        /// Hold job `id`'s lock, as its supervisor would.
+        fn hold(&self, id: &str) -> std::fs::File {
+            procs::try_lock(&self.layout.ctl(id).join(LOCK_FILE))
+                .unwrap()
+                .expect("lock free")
+        }
+
+        fn take(&self, session: &str) -> Vec<Notice> {
+            take(&self.layout, session, false, jobfiles::now_ms())
+        }
+    }
+
+    fn done(end: End, error: &str, attempt: &str) -> impl FnOnce(&mut State) {
+        let error = error.to_string();
+        let attempt = attempt.to_string();
+        move |s| {
+            s.phase = Phase::Done;
+            s.end = Some(end);
+            s.job.state = JobState::Failed;
+            s.job.error = Some(error);
+            s.job.attempt = Some(attempt);
+        }
+    }
+
+    #[test]
+    fn a_failed_job_is_reported_with_task_worker_state_error_and_attempt() {
+        let fx = Fixture::new();
+        fx.put(
+            "j1",
+            "AB-1",
+            done(End::Failed, "worker exited with exit status: 1", "att-1"),
+        );
+        let n = fx.take("s1");
+        assert_eq!(n.len(), 1, "{n:?}");
+        let text = render(&n);
+        for want in [
+            "AB-1",
+            "j1",
+            "claude-opus",
+            "failed",
+            "worker exited with exit status: 1",
+            "attempt att-1",
+        ] {
+            assert!(text.contains(want), "{want:?} missing from {text}");
+        }
+    }
+
+    #[test]
+    fn a_timed_out_job_is_reported() {
+        let fx = Fixture::new();
+        fx.put(
+            "j1",
+            "AB-2",
+            done(End::TimedOut, "worker timed out after 60s", "att-2"),
+        );
+        let n = fx.take("s1");
+        assert_eq!(n.len(), 1, "{n:?}");
+        assert_eq!(n[0].state, "timed_out");
+        assert_eq!(n[0].key, "j1:timed_out");
+    }
+
+    #[test]
+    fn a_canceled_job_is_reported_and_a_succeeded_one_is_not() {
+        let fx = Fixture::new();
+        fx.put("j1", "AB-3", done(End::Canceled, "canceled", "att-3"));
+        fx.put("j2", "AB-4", |s| {
+            s.phase = Phase::Done;
+            s.end = Some(End::Succeeded);
+        });
+        let n = fx.take("s1");
+        assert_eq!(n.iter().map(|n| n.job.as_str()).collect::<Vec<_>>(), ["j1"]);
+    }
+
+    #[test]
+    fn a_job_whose_supervisor_died_without_a_final_state_is_reported() {
+        let fx = Fixture::new();
+        // Running, lock free: the supervisor is gone.
+        fx.put("dead", "AB-5", |s| s.phase = Phase::Running);
+        // Running, lock held, deadline ahead: a live job, not reported.
+        fx.put("live", "AB-6", |s| {
+            s.phase = Phase::Running;
+            s.deadline_ms = Some(jobfiles::now_ms() + 3_600_000);
+        });
+        let _held = fx.hold("live");
+        let n = fx.take("s1");
+        assert_eq!(n.len(), 1, "{n:?}");
+        assert_eq!(n[0].job, "dead");
+        assert_eq!(n[0].state, "supervisor_gone");
+        assert!(
+            n[0].error.as_deref().unwrap().contains("phase running"),
+            "{n:?}"
+        );
+    }
+
+    #[test]
+    fn a_job_running_past_its_deadline_is_reported_as_overdue() {
+        let fx = Fixture::new();
+        let now = jobfiles::now_ms();
+        fx.put("late", "AB-7", |s| {
+            s.phase = Phase::Running;
+            s.deadline_ms = Some(now - OVERDUE_GRACE.as_millis() as u64 - 1000);
+        });
+        // Past the deadline but inside the grace: the supervisor is killing it.
+        fx.put("killing", "AB-8", |s| {
+            s.phase = Phase::Running;
+            s.deadline_ms = Some(now - 1000);
+        });
+        let _a = fx.hold("late");
+        let _b = fx.hold("killing");
+        let n = fx.take("s1");
+        assert_eq!(n.len(), 1, "{n:?}");
+        assert_eq!(n[0].job, "late");
+        assert_eq!(n[0].state, "overdue");
+    }
+
+    #[test]
+    fn nothing_new_prints_nothing() {
+        let fx = Fixture::new();
+        assert_eq!(render(&fx.take("s1")), "");
+        // An old failure, outside the window, is not new either.
+        fx.put("old", "AB-9", |s| {
+            done(End::Failed, "x", "a")(s);
+            s.updated_at_ms = jobfiles::now_ms() - WINDOW.as_millis() as u64 - 1000;
+        });
+        assert_eq!(render(&fx.take("s1")), "");
+        assert_eq!(claude_hook_output("Stop", ""), None);
+    }
+
+    #[test]
+    fn the_seen_marker_reports_a_job_once_per_session_id() {
+        let fx = Fixture::new();
+        fx.put("j1", "AB-10", done(End::TimedOut, "timed out", "a1"));
+        assert_eq!(fx.take("s1").len(), 1);
+        assert_eq!(fx.take("s1").len(), 0, "second call in s1 repeats");
+        assert_eq!(fx.take("s2").len(), 1, "s2 never saw it");
+        assert_eq!(fx.take("s2").len(), 0);
+        // --all ignores the marker and does not consume.
+        assert_eq!(take(&fx.layout, "s1", true, jobfiles::now_ms()).len(), 1);
+        // A new failure still reaches s1.
+        fx.put("j2", "AB-11", done(End::Failed, "boom", "a2"));
+        let n = fx.take("s1");
+        assert_eq!(n.iter().map(|n| n.job.as_str()).collect::<Vec<_>>(), ["j2"]);
+        // The marker drops keys whose record is gone.
+        fx.layout.remove_ctl("j1");
+        fx.put("j3", "AB-12", done(End::Failed, "boom", "a3"));
+        fx.take("s1");
+        let keys = Marker::new(fx.dir.path(), "s1").read();
+        assert!(!keys.iter().any(|k| k.starts_with("j1:")), "{keys:?}");
+    }
+
+    #[test]
+    fn a_recovered_supervisor_gone_job_is_not_reported_again_as_supervisor_lost() {
+        let fx = Fixture::new();
+        fx.put("dead", "AB-14", |s| s.phase = Phase::Running);
+        let n = fx.take("s1");
+        assert_eq!(n.len(), 1, "{n:?}");
+        assert_eq!(n[0].state, "supervisor_gone");
+        // A recovery ends the job `supervisor_lost`.
+        fx.put("dead", "AB-14", done(End::SupervisorLost, "recovered", "a"));
+        assert!(fx.take("s1").is_empty(), "same failure reported twice");
+        // A session that never saw `supervisor_gone` gets `supervisor_lost`.
+        let n = fx.take("s2");
+        assert_eq!(n.len(), 1, "{n:?}");
+        assert_eq!(n[0].state, "supervisor_lost");
+    }
+
+    #[test]
+    fn at_most_max_per_call_notices_are_printed_and_the_rest_wait() {
+        let fx = Fixture::new();
+        let total = MAX_PER_CALL + 3;
+        for i in 0..total {
+            fx.put(&format!("j{i:02}"), "AB-15", done(End::Failed, "x", "a"));
+        }
+        assert_eq!(fx.take("s1").len(), MAX_PER_CALL);
+        assert_eq!(fx.take("s1").len(), 3);
+        assert!(fx.take("s1").is_empty());
+    }
+
+    #[test]
+    fn a_rejected_kept_release_is_reported_after_the_failure() {
+        let fx = Fixture::new();
+        fx.put(
+            "j1",
+            "AB-16",
+            done(
+                End::Failed,
+                "the release is kept in release.pending.json",
+                "a1",
+            ),
+        );
+        let n = fx.take("s1");
+        assert_eq!(n.len(), 1, "{n:?}");
+        assert_eq!(n[0].state, "failed");
+        // A later client start, two days after the release was kept, could
+        // not send it and renamed the file.
+        let ctl = fx.layout.ctl("j1");
+        let pending = ctl.join(crate::supervisor::PENDING_RELEASE_FILE);
+        std::fs::write(&pending, b"{}").unwrap();
+        let kept_at = std::time::SystemTime::now() - Duration::from_secs(2 * 24 * 3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&pending)
+            .unwrap()
+            .set_modified(kept_at)
+            .unwrap();
+        // set_modified sets the ctime too; wait past it so the rename's own
+        // ctime update is what the check below sees. Both ctimes come from
+        // the kernel's clock, so the comparison does not depend on how far
+        // that clock lags the wall clock.
+        use std::os::unix::fs::MetadataExt;
+        let c0 = std::fs::metadata(&pending).unwrap().ctime();
+        std::thread::sleep(Duration::from_millis(1100));
+        let rejected = ctl.join(crate::supervisor::REJECTED_RELEASE_FILE);
+        std::fs::rename(&pending, &rejected).unwrap();
+        let c1 = std::fs::metadata(&rejected).unwrap().ctime();
+        assert!(c1 > c0, "rename left ctime at {c1} (was {c0})");
+        let n = fx.take("s1");
+        assert_eq!(n.len(), 1, "{n:?}");
+        assert_eq!(n[0].state, "release_rejected");
+        assert!(
+            n[0].error
+                .as_deref()
+                .unwrap()
+                .contains("release.rejected.json"),
+            "{n:?}"
+        );
+        assert!(fx.take("s1").is_empty());
+        // Not for a job that is not done.
+        fx.put("j2", "AB-17", |s| s.phase = Phase::Running);
+        let _held = fx.hold("j2");
+        let ctl = fx.layout.ctl("j2");
+        std::fs::write(ctl.join(crate::supervisor::REJECTED_RELEASE_FILE), b"{}").unwrap();
+        assert!(fx.take("s1").is_empty());
+    }
+
+    #[test]
+    fn a_long_session_id_gets_a_working_seen_marker() {
+        let fx = Fixture::new();
+        fx.put("j1", "AB-13", done(End::Failed, "boom", "a1"));
+        let long = "s".repeat(300);
+        assert_eq!(fx.take(&long).len(), 1);
+        assert_eq!(fx.take(&long).len(), 0, "a 300-byte session id repeats");
+    }
+
+    #[test]
+    fn claude_hook_output_blocks_stop_and_adds_context_on_prompt() {
+        let stop = claude_hook_output("Stop", "msg").unwrap();
+        assert_eq!(stop["decision"], "block");
+        assert_eq!(stop["reason"], "msg");
+        let p = claude_hook_output("UserPromptSubmit", "msg").unwrap();
+        assert_eq!(p["hookSpecificOutput"]["additionalContext"], "msg");
+        assert_eq!(p["hookSpecificOutput"]["hookEventName"], "UserPromptSubmit");
+        assert_eq!(claude_hook_output("Notification", "msg"), None);
+    }
+}

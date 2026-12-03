@@ -1384,6 +1384,7 @@ way: it is kept in `release.pending.json` for the next client start
   "finish_input": null,
   "side_branch": null,
   "updated_at_ms": 1764590001200,
+  "deadline_ms": 1764593601100,
   "job": { "id": "...", "task": "WEB-12", "state": "running", "...": "the Job fields" }
 }
 ```
@@ -1726,8 +1727,11 @@ exist:
    end and the buffer are owned outside the worker stage's future
    (subsection 3, stop path step 2), and each read writes straight into
    the buffer. Zero bytes means the worker
-   program is running: write `worker.exec_ok = true`, and continue as
-   `supervise` does. Four bytes are an `exec` error: reap the child, run
+   program is running: write `worker.exec_ok = true` and `deadline_ms`
+   (the worker's spawn time plus its timeout, in ms since the epoch; read
+   by `autobahn-client notices`, AB-78; the 1 s poll writes it again when
+   it drifts more than 5 s from the timer, which happens after a suspend or
+   a wall-clock step), and continue as `supervise` does. Four bytes are an `exec` error: reap the child, run
    the failed-start cleanup, release the task into `prior_state` under the
    lease check (a failed start today releases without one,
    `dispatch.rs:378-390`), and write `done` with
@@ -1930,6 +1934,15 @@ Liveness is the `flock` on `supervisor.lock`, not the pid. A reader tries
 - it succeeds and `phase` is `done`: the job is over; unlock;
 - it succeeds and `phase` is not `done`: the owner died. The reader (the
   finder) keeps the lock and starts recovery.
+
+`autobahn-client notices` (AB-78) is a reader that never recovers. It takes
+a free lock only to probe it, re-reads `state.json` under it, reports the
+job as `supervisor_gone` if it is still not `done`, and unlocks at once.
+While it holds the lock, another reader gets `EWOULDBLOCK` and treats the
+owner as alive. `wait_job` and the queue's `find_if_dead` and `try_slots`
+try again on their next poll; a single `job_status` call returns the
+state without starting recovery. `dispatch` step 3 refuses with "already has a job" where it
+would have started the recovery and refused with "is being recovered".
 
 Decided for stage 1: recovery kills a live worker, pushes nothing and
 does not run `finish`. The state it releases into, and whether it writes a

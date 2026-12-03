@@ -1,0 +1,38 @@
+{
+  "description": "Tell a lead when a job it dispatched failed, timed out, or lost its supervisor (autobahn-client notices).",
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v autobahn-client >/dev/null 2>&1 && autobahn-client notices --hook claude || true",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v autobahn-client >/dev/null 2>&1 && autobahn-client notices --hook claude || true",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v autobahn-client >/dev/null 2>&1 && autobahn-client notices --hook claude || true",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

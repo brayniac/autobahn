@@ -16,6 +16,9 @@ use autobahn_client::tracker::Tracker;
 ///
 /// Register it once per agent, with that agent's token, e.g.
 /// `claude mcp add autobahn-client -e AUTOBAHN_TOKEN=... -- autobahn-client --agent claude-code`
+///
+/// `autobahn-client notices` prints the jobs dispatched from this machine
+/// that failed, timed out or lost their supervisor; see `notices --help`.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
@@ -51,6 +54,8 @@ fn main() -> Result<()> {
     match args.get(1).map(String::as_str) {
         Some("exec-worker") => std::process::exit(supervisor::exec_worker_main(&args[2..])),
         Some("run-job") => std::process::exit(supervisor::run_job_main(&args[2..])),
+        // Needs no token or server: a hook runs it (docs/agents.md).
+        Some("notices") => std::process::exit(autobahn_client::notices::main(&args[2..])),
         _ => {}
     }
     tokio::runtime::Builder::new_multi_thread()

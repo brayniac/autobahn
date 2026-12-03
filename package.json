@@ -1,9 +1,16 @@
 {
   "name": "autobahn-skills",
   "private": true,
-  "description": "The autobahn-skills plugin as a pi package",
-  "keywords": ["pi-package"],
+  "description": "The autobahn-skills plugin as a pi package: skills and the notices extension",
+  "keywords": [
+    "pi-package"
+  ],
   "pi": {
-    "skills": ["./plugins/autobahn-skills/skills"]
+    "skills": [
+      "./plugins/autobahn-skills/skills"
+    ],
+    "extensions": [
+      "./plugins/autobahn-skills/pi/notices.ts"
+    ]
   }
 }

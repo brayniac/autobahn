@@ -210,7 +210,7 @@ A 401 from `autobahn` means the token is wrong or revoked.
 | Claude Code plugin | installed as `autobahn-skills@autobahn`; its skills use the prefix `au` |
 | Skills | `autobahn` and `delegate`; in Claude Code, `au:autobahn` and `au:delegate` |
 | Skill source | `plugins/autobahn-skills/skills/<name>/SKILL.md` |
-| pi package | this repository; the root `package.json` points pi at the skills directory |
+| pi package | this repository; the root `package.json` points pi at the skills directory and the notices extension |
 | MCP servers | `autobahn` (shared server) and `autobahn-client` (local) |
 | Tools in Claude Code | `mcp__autobahn__<tool>` and `mcp__autobahn-client__<tool>` |
 
@@ -342,6 +342,100 @@ argument, counts as none (AB-93).
 With the script's `env_vars`, a `codex exec` started with `AUTOBAHN_WORKER`
 set gets an `autobahn-client` that refuses `pickup` and `checkpoint` (AB-70;
 see the headless-worker guard in docs/design.md).
+
+## Notices of failed jobs
+
+Nothing reports a failed or timed-out job, or one whose supervisor died,
+to the lead unless the lead is in `wait_job` or runs
+`autobahn-client notices`. The Claude Code plugin and the pi package run
+`notices` for it.
+
+`autobahn-client notices` reads the job records under
+`~/.local/state/autobahn/supervisors/` (or `--state-dir`,
+`AUTOBAHN_STATE_DIR`). It needs no token or server. It prints one line for
+each of these:
+
+| Reported as | When |
+|---|---|
+| `failed`, `timed_out`, `canceled`, `start_failed`, `terminated`, `supervisor_lost` | the job ended that way in the last 24 hours |
+| `overdue` | the job is still `running` more than 2 minutes after its deadline (`deadline_ms`: the worker's spawn plus its timeout, moved later by time the machine was suspended; a run in the first second after a wake can still see the old value) |
+| `supervisor_gone` | the record is not `done` and no process holds its `supervisor.lock` |
+| `release_rejected` | the job is `done`, and a client start renamed its kept `release.pending.json` to `release.rejected.json` in the last 24 hours (by the file's ctime, which the rename sets): the server refused the release, the task was claimed, released, completed or moved since, or the kept file could not be read, so the worker's handoff did not reach the server |
+
+A job whose release got no response ends other than `succeeded`
+(`failed`, or the worker's own end such as `timed_out`) with an error
+naming `release.pending.json`, and is reported under that end; the next
+client start sends the kept release.
+
+A session that was told a job is `supervisor_gone` is not told again when
+its recovery ends it `supervisor_lost`. Each line gives the task, the job
+id, the worker, the state, the error and the attempt id. The last line tells the lead to handle each job as
+`au:delegate` describes: check it with `job_status`, review its attempt,
+then re-dispatch the task, take it over, or release it. Nothing is printed
+when there is nothing new. The command
+always exits 0, and prints nothing when `AUTOBAHN_WORKER` is set, so a
+dispatched worker is not told about other jobs.
+
+Each notice is printed once per `--session <id>` (default `default`). The
+notices already printed for a session are listed in
+`<state_dir>/notices/<sha256 of the session id>.seen`. `--all` prints every
+current notice and leaves that file alone. The command reports every job
+in the state directory, not only those this session dispatched, because a
+job record does not say which session dispatched it.
+
+`--session` can also be set with `AUTOBAHN_SESSION`. `--hook claude` reads
+a Claude Code hook's JSON from stdin and prints the hook's JSON reply. It
+keys the seen-marker on the hook input's `session_id`, ahead of
+`--session` and `AUTOBAHN_SESSION`.
+
+At most 15 notices are printed per call; the rest are printed by the next
+call. Claude Code replaces hook output over 10,000 characters with a file
+path and a preview.
+
+### Claude Code
+
+The plugin (`plugins/autobahn-skills/hooks/hooks.json`, plugin version
+0.4.0 and later) runs `autobahn-client notices --hook claude` on three
+events:
+
+| Event | What the lead gets |
+|---|---|
+| `SessionStart` (including `--resume`) | the notices, added to the context |
+| `UserPromptSubmit` | the notices, added to the context |
+| `Stop` | the stop is blocked once with the notices as the reason, so the lead handles them before going idle |
+
+A notice shown at one event is not shown again in that session, so a
+`Stop` block happens once per notice and cannot loop. A `Stop` that
+arrives while a stop hook is already active (`stop_hook_active`) is let
+through, and anything new waits for the next prompt.
+
+The hooks need an `autobahn-client` released after 0.1.8 on `PATH`; 0.1.8
+and earlier have no `notices` subcommand. With an older one, or none, they exit
+0 and print nothing. They read `~/.local/state/autobahn` unless
+`AUTOBAHN_STATE_DIR` is set in the environment Claude Code runs in; a
+state directory set only in the `autobahn-client` MCP registration is not
+seen by the hooks. After updating the plugin
+(`claude plugin update autobahn-skills@autobahn`), start a new session.
+
+An idle Claude Code session, with no prompt and no turn running, gets no
+notice until its next prompt or turn end. These hooks do not start a
+turn.
+
+### pi
+
+`pi install /path/to/autobahn` installs the extension
+`plugins/autobahn-skills/pi/notices.ts` with the skills. It runs
+`autobahn-client notices --session <pi session id>`:
+
+| When | What the lead gets |
+|---|---|
+| `before_agent_start` | the notices, as a message in the run |
+| `agent_before_settle` | the notices, appended; the run continues once |
+| every 60 s while the session is idle | the notices, sent with `deliverAs: "followUp"` and `triggerTurn: true`, which starts a turn |
+
+Set `AUTOBAHN_CLIENT` to the binary's path if `autobahn-client` is not on
+pi's `PATH`. Under `pi -p` the first two work. The timer does not help
+there, because pi exits when the run ends.
 
 ## Tokens
 

@@ -187,6 +187,12 @@ pub struct State {
     /// that no comparison was made when it is false.
     #[serde(default)]
     pub shared_compared: bool,
+    /// When the supervisor kills the worker for running too long, in ms
+    /// since the epoch. Written once the worker has started, and moved
+    /// later by time the machine spends suspended (the timer's clock stops
+    /// then); `notices` reports a job still running well past it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_ms: Option<u64>,
     pub job: Job,
 }
 
@@ -215,6 +221,7 @@ impl State {
             side_branch: None,
             updated_at_ms: 0,
             shared_compared: false,
+            deadline_ms: None,
             job,
         }
     }
