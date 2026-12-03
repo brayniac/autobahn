@@ -4,7 +4,7 @@ opened: 2026-12-02
 updated: 2026-12-02
 task: AB-72, AB-73
 branch: task/ab-72
-prs: [PRNUM]
+prs: [21]
 ---
 # pickup starts the task branch; checkpoint checks the lease first
 
