@@ -71,7 +71,7 @@ const DEFAULT_UPLOAD_RETRY_DELAYS: [Duration; 3] = [
 ];
 
 /// Lease taken for a worker; renewed while it runs.
-const LEASE_MINUTES: i64 = 60;
+pub(crate) const LEASE_MINUTES: i64 = 60;
 pub(crate) const RENEW_EVERY: Duration = Duration::from_secs(10 * 60);
 /// How much of the worker's log is used as the handoff when it wrote none.
 const LOG_TAIL_BYTES: usize = 8 * 1024;
@@ -1216,6 +1216,70 @@ impl Dispatcher {
         })
     }
 
+    /// Complete the releases that finished jobs kept because the server did
+    /// not answer them within their budget ([`supervisor::PENDING_RELEASE_FILE`]).
+    /// Run at client start, before `resume_pending_attempts`. A job whose
+    /// supervisor lock is held is skipped; its owner or recovery handles it.
+    /// Returns what was done, per job.
+    pub async fn resume_pending_releases(&self) -> Vec<String> {
+        let layout = self.layout();
+        let mut done = Vec::new();
+        for id in layout.job_ids() {
+            let ctl = layout.ctl(&id);
+            let file = ctl.join(supervisor::PENDING_RELEASE_FILE);
+            if !file.is_file() {
+                continue;
+            }
+            let Ok(Some(_lock)) = procs::try_lock_existing(&ctl.join(LOCK_FILE)) else {
+                continue;
+            };
+            if !jobfiles::read_state(&ctl).is_ok_and(|s| s.phase == Phase::Done) {
+                continue;
+            }
+            let p: supervisor::PendingRelease = match std::fs::read(&file)
+                .map_err(anyhow::Error::from)
+                .and_then(|b| serde_json::from_slice(&b).map_err(Into::into))
+            {
+                Ok(p) => p,
+                Err(e) => {
+                    tracing::warn!("{}: unreadable pending release: {e:#}", file.display());
+                    let _ = std::fs::rename(&file, ctl.join(supervisor::REJECTED_RELEASE_FILE));
+                    continue;
+                }
+            };
+            if p.server.trim_end_matches('/') != self.server {
+                tracing::warn!(
+                    "{}: written for {}, this client uses {}; left",
+                    file.display(),
+                    p.server,
+                    self.server
+                );
+                continue;
+            }
+            let tracker = match self.config.workers.get(&p.worker) {
+                Some(cfg) => match cfg.resolve_token(&p.worker, &self.parent_env) {
+                    Ok(t) => Tracker::with_policy(&self.server, &t, self.hooks.supervisor_policy()),
+                    Err(e) => {
+                        tracing::warn!("{}: no token for the worker: {e:#}", file.display());
+                        continue;
+                    }
+                },
+                None => {
+                    tracing::warn!("{}: its worker is not in the config", file.display());
+                    continue;
+                }
+            };
+            match supervisor::complete_pending_release(&tracker, &ctl, &p).await {
+                Ok(what) => {
+                    tracing::info!("job {id}: {what}");
+                    done.push(format!("job {id}: {what}"));
+                }
+                Err(e) => tracing::warn!("job {id}: pending release not completed: {e:#}"),
+            }
+        }
+        done
+    }
+
     /// Upload every pending attempt under the state directory: ones an
     /// earlier run could not upload, and ones another client on this
     /// directory is uploading now (the idempotency key makes the second send
@@ -1274,7 +1338,9 @@ impl Dispatcher {
                 .and_then(|w| self.config.workers.get(w).map(|cfg| (w, cfg)))
                 .map(|(w, cfg)| cfg.resolve_token(w, &self.parent_env));
             let tracker = match token {
-                Some(Ok(t)) => Tracker::new(&self.server, &t),
+                Some(Ok(t)) => {
+                    Tracker::with_policy(&self.server, &t, self.hooks.supervisor_policy())
+                }
                 Some(Err(e)) => {
                     tracing::warn!("{}: no token for the worker: {e:#}", file.display());
                     continue;
@@ -1350,9 +1416,10 @@ fn clean_stale_tmp(dir: &Path) {
 
 /// Send `attempt` to the server. The payload is first written to
 /// `PENDING_ATTEMPT_FILE` in `job_dir` (unless it is already there), so a
-/// client that exits during the upload leaves it for the next start. After a
-/// failure it is sent again after each of `delays`; the file is removed once
-/// the server has it. Every request carries the attempt's idempotency key,
+/// client that exits during the upload leaves it for the next start. A
+/// request that gets no response is retried by `tracker` under its policy;
+/// after a refusal a retry may change (401, 408, 429, 500) it is sent again
+/// after each of `delays`. The file is removed once the server has it. Every request carries the attempt's idempotency key,
 /// so a retry after a timeout that did reach the server returns the attempt
 /// already stored. A refusal a retry cannot change moves the file to
 /// `REJECTED_ATTEMPT_FILE`.
@@ -1415,7 +1482,15 @@ pub(crate) async fn upload_attempt_with(
                 job_dir.join(REJECTED_ATTEMPT_FILE).display()
             )));
         }
-        let Some(delay) = delays.get(tries) else {
+        // The tracker has already retried a call that got no response for
+        // its whole budget; `delays` are for refusals a retry may change
+        // (401, 408, 429, 500).
+        let delay = if crate::tracker::is_unreachable(&err) {
+            None
+        } else {
+            delays.get(tries)
+        };
+        let Some(delay) = delay else {
             return Err(match &save_error {
                 None => err.context(format!(
                     "kept in {}, and sent again when the client next starts",

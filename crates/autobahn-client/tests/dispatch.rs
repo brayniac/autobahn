@@ -145,11 +145,17 @@ fn worker(script: &Path) -> WorkerConfig {
 }
 
 /// Options for a test `Dispatcher`: supervisors run from the crate's own
-/// binary, as they do from an installed client.
+/// binary, as they do from an installed client, and a call that gets no
+/// response is retried for 200 ms instead of 15 minutes.
 fn opts(retry_delays: Option<Vec<Duration>>) -> Options {
     Options {
         retry_delays,
         supervisor_program: Some(PathBuf::from(env!("CARGO_BIN_EXE_autobahn-client"))),
+        hooks: autobahn_client::supervisor::Hooks {
+            retry_first_delay_ms: Some(10),
+            retry_budget_ms: Some(200),
+            ..Default::default()
+        },
         ..Options::default()
     }
 }

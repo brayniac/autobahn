@@ -1,24 +1,33 @@
-//! Connection to autobahn-server's MCP endpoint, authenticated as one actor.
-//! The connection is made on first use and remade once if a call fails at
-//! the transport level, so a server restart does not leave the client
-//! unusable for the rest of the agent's session.
+//! Connection to autobahn-server's MCP endpoint and HTTP API, authenticated
+//! as one actor. The connection is made on first use and remade after a try
+//! that gets no response. A call that gets no response is retried with
+//! exponential backoff until its budget runs out (docs/design.md, "Retrying
+//! server calls"), so a server restart or a reboot of its host does not fail
+//! the call; a refusal is never retried.
 
 use anyhow::{Context, Result, anyhow};
 use rmcp::ServiceExt;
 use rmcp::model::{CallToolRequestParams, CallToolResult, ClientConfig};
-use rmcp::service::RunningService;
+use rmcp::service::{ClientInitializeError, RunningService, ServiceError};
 use rmcp::transport::StreamableHttpClientTransport;
-use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use rmcp::transport::streamable_http_client::{
+    StreamableHttpClientTransportConfig, StreamableHttpError,
+};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 use tokio::sync::Mutex;
+use tokio::time::Instant;
 
 type Peer = RunningService<rmcp::RoleClient, ClientConfig>;
 
 /// Total time allowed for one HTTP API request, upload included. A job stays
 /// running through each try of its attempt upload, so this bounds each try.
-const POST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+const POST_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long a connection attempt may take before it counts as not sent.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A POST the server answered with a non-success status. Kept as a typed
 /// error so a caller can tell a refusal that a retry will not change (a
@@ -68,106 +77,491 @@ pub fn is_refusal(e: &anyhow::Error) -> bool {
     e.downcast_ref::<ToolError>().is_some()
 }
 
+/// How long a call that gets no response is retried, and how far apart.
+/// The wait before try `n + 1` is `first_delay * 2^(n-1)`, capped at
+/// `max_delay`, with jitter: a random point in its upper half. Tries stop
+/// once `budget` has passed since the first one; the last wait is cut short
+/// so that one try lands at the end of the budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetryPolicy {
+    pub first_delay: Duration,
+    pub max_delay: Duration,
+    pub budget: Duration,
+}
+
+impl RetryPolicy {
+    /// For calls a session is waiting on: MCP tool calls such as pickup,
+    /// checkpoint and dispatch.
+    pub const INTERACTIVE: Self = Self {
+        first_delay: Duration::from_secs(1),
+        max_delay: Duration::from_secs(30),
+        budget: Duration::from_secs(60),
+    };
+    /// For a job's supervisor and background uploads: long enough for a
+    /// host reboot.
+    pub const SUPERVISOR: Self = Self {
+        first_delay: Duration::from_secs(1),
+        max_delay: Duration::from_secs(30),
+        budget: Duration::from_secs(15 * 60),
+    };
+
+    pub fn with_budget(self, budget: Duration) -> Self {
+        Self { budget, ..self }
+    }
+
+    /// The wait before the try after `tries` failed ones, before jitter
+    /// and before it is cut to the budget left.
+    fn backoff(&self, tries: u32) -> Duration {
+        let factor = 1u32
+            .checked_shl(tries.saturating_sub(1).min(20))
+            .unwrap_or(u32::MAX);
+        self.first_delay.saturating_mul(factor).min(self.max_delay)
+    }
+}
+
+/// A random point in the upper half of `d`.
+fn jitter(d: Duration) -> Duration {
+    use std::hash::{BuildHasher, Hasher};
+    let r = std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish();
+    let half = d / 2;
+    let nanos = half.as_nanos() as u64;
+    half + Duration::from_nanos(if nanos == 0 { 0 } else { r % (nanos + 1) })
+}
+
+/// A call that got no response for its whole retry budget. Each try failed
+/// without an answer from the server: connection refused, a connect
+/// timeout, a DNS failure, a 502, 503 or 504, or a transport error.
+#[derive(Debug)]
+pub struct Unreachable {
+    pub url: String,
+    pub elapsed: Duration,
+    pub tries: u32,
+    /// Whether any try may have reached the server (anything other than a
+    /// failure to connect). Only a call that is safe to repeat is retried
+    /// after such a try, so for any other call this is false.
+    pub may_have_applied: bool,
+    last: String,
+}
+
+impl std::fmt::Display for Unreachable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "autobahn at {} unreachable for {} ({} tries): {}",
+            self.url,
+            seconds(self.elapsed),
+            self.tries,
+            self.last
+        )
+    }
+}
+
+impl std::error::Error for Unreachable {}
+
+/// `60 s`, or `1.5 s` under ten seconds.
+fn seconds(d: Duration) -> String {
+    if d >= Duration::from_secs(10) {
+        format!("{} s", d.as_secs())
+    } else {
+        format!("{:.1} s", d.as_secs_f64())
+    }
+}
+
+/// Whether `e` is a call that got no response within its retry budget.
+pub fn is_unreachable(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<Unreachable>().is_some()
+}
+
+/// What a failed try says about the request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Failure {
+    /// The request did not leave this machine: the connection was refused
+    /// or timed out, or the name did not resolve. Always safe to repeat.
+    NotSent,
+    /// The request may have reached the server and been applied: a
+    /// timeout after connecting, a lost connection, a 502, 503 or 504.
+    Unknown,
+    /// The server answered: a [`ToolError`], a 4xx, a 500 or a JSON-RPC
+    /// error. Never retried.
+    Refused,
+}
+
+/// Whether a call may be sent again after a try whose request may have
+/// been applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Repeat {
+    /// A repeat changes nothing a reader relies on.
+    Safe,
+    /// Only a try that was never sent is repeated.
+    UnsentOnly,
+}
+
+/// Which tools are safe to send twice (docs/design.md, "Retrying server
+/// calls"). Reads are. `log_progress` adds a second progress note and sets
+/// the lease to the same expiry. `write_handoff` stores a second handoff
+/// with the same body and code, so the latest handoff a reader takes is the
+/// same. Everything else, `release_task` and `claim_task` among them, is
+/// repeated only when its request was never sent.
+fn repeat_for_tool(tool: &str) -> Repeat {
+    match tool {
+        "whoami" | "get_task" | "list_handoffs" | "list_attempts" | "search_tasks"
+        | "project_brief" | "list_projects" | "list_docs" | "read_doc" | "search_knowledge"
+        | "attention" | "catch_up" | "log_progress" | "write_handoff" => Repeat::Safe,
+        _ => Repeat::UnsentOnly,
+    }
+}
+
+/// Which HTTP API paths are safe to send twice. An attempt carries an
+/// idempotency key, and the server returns the stored attempt for a key it
+/// has seen.
+fn repeat_for_path(path: &str) -> Repeat {
+    match path {
+        "/api/attempts" => Repeat::Safe,
+        _ => Repeat::UnsentOnly,
+    }
+}
+
+fn status_failure(status: u16) -> Failure {
+    match status {
+        502..=504 => Failure::Unknown,
+        _ => Failure::Refused,
+    }
+}
+
+fn reqwest_failure(e: &reqwest::Error) -> Failure {
+    if e.is_connect() {
+        Failure::NotSent
+    } else if let Some(s) = e.status() {
+        status_failure(s.as_u16())
+    } else {
+        Failure::Unknown
+    }
+}
+
+/// Classify a failed try by the first error in its chain that says.
+fn classify(e: &anyhow::Error) -> Failure {
+    type HttpError = StreamableHttpError<reqwest::Error>;
+    for cause in e.chain() {
+        if cause.downcast_ref::<ToolError>().is_some() {
+            return Failure::Refused;
+        }
+        if let Some(r) = cause.downcast_ref::<PostRejected>() {
+            return status_failure(r.status.as_u16());
+        }
+        if let Some(se) = cause.downcast_ref::<ServiceError>() {
+            match se {
+                ServiceError::McpError(_) => return Failure::Refused,
+                ServiceError::TransportSend(_) => continue,
+                _ => return Failure::Unknown,
+            }
+        }
+        if let Some(ie) = cause.downcast_ref::<ClientInitializeError>() {
+            if matches!(ie, ClientInitializeError::JsonRpcError(_)) {
+                return Failure::Refused;
+            }
+            continue;
+        }
+        if let Some(he) = cause.downcast_ref::<HttpError>() {
+            match he {
+                StreamableHttpError::AuthRequired(_)
+                | StreamableHttpError::InsufficientScope(_) => {
+                    return Failure::Refused;
+                }
+                StreamableHttpError::HttpStatus(s) => return status_failure(s.status),
+                StreamableHttpError::SessionExpired => return Failure::NotSent,
+                StreamableHttpError::Client(re) => return reqwest_failure(re),
+                StreamableHttpError::Io(io) => return io_failure(io),
+                _ => continue,
+            }
+        }
+        if let Some(re) = cause.downcast_ref::<reqwest::Error>() {
+            return reqwest_failure(re);
+        }
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            return io_failure(io);
+        }
+    }
+    Failure::Unknown
+}
+
+fn io_failure(e: &std::io::Error) -> Failure {
+    match e.kind() {
+        std::io::ErrorKind::ConnectionRefused => Failure::NotSent,
+        _ => Failure::Unknown,
+    }
+}
+
+/// How long one try may take: the budget left, at least 30 s and at most
+/// 120 s. So a call can end up to 30 s after its budget.
+fn try_timeout(left: Duration) -> Duration {
+    left.clamp(Duration::from_secs(30), Duration::from_secs(120))
+}
+
 pub struct Tracker {
     base: String,
     uri: String,
     token: String,
+    policy: RetryPolicy,
     peer: Mutex<Option<Peer>>,
+    retries: AtomicU64,
 }
 
 impl Tracker {
     /// A tracker for `base` (e.g. `http://127.0.0.1:7400`) with a bearer
-    /// token. Nothing is sent until the first call.
+    /// token, retrying under [`RetryPolicy::INTERACTIVE`]. Nothing is sent
+    /// until the first call.
     pub fn new(base: &str, token: &str) -> Self {
+        Self::with_policy(base, token, RetryPolicy::INTERACTIVE)
+    }
+
+    /// Like `new`, with the retry policy given.
+    pub fn with_policy(base: &str, token: &str, policy: RetryPolicy) -> Self {
         let base = base.trim_end_matches('/').to_string();
         Self {
             uri: format!("{base}/mcp"),
             base,
             token: token.to_string(),
+            policy,
             peer: Mutex::new(None),
+            retries: AtomicU64::new(0),
         }
     }
 
+    pub fn policy(&self) -> RetryPolicy {
+        self.policy
+    }
+
+    /// How many tries this tracker has made after a failed one, over its
+    /// life.
+    pub fn retries(&self) -> u64 {
+        self.retries.load(Ordering::Relaxed)
+    }
+
     async fn connect(&self) -> Result<Peer> {
+        let client = reqwest::Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .build()
+            .context("building the HTTP client")?;
         let cfg = StreamableHttpClientTransportConfig::with_uri(self.uri.clone())
             .auth_header(self.token.clone());
         ClientConfig::default()
-            .serve(StreamableHttpClientTransport::from_config(cfg))
+            .serve(StreamableHttpClientTransport::with_client(client, cfg))
             .await
             .with_context(|| format!("could not connect to autobahn at {}", self.uri))
     }
 
-    async fn call_raw(&self, params: CallToolRequestParams) -> Result<CallToolResult> {
+    /// One try of a tool call. A tool error comes back as a [`ToolError`].
+    async fn try_call(
+        &self,
+        params: &CallToolRequestParams,
+        timeout: Duration,
+    ) -> std::result::Result<CallToolResult, (anyhow::Error, Failure)> {
         let mut guard = self.peer.lock().await;
-        for attempt in 0..2 {
-            if guard.is_none() {
-                *guard = Some(self.connect().await?);
-            }
-            let peer = guard.as_ref().expect("connected above");
-            match peer.call_tool(params.clone()).await {
-                Ok(r) => return Ok(r),
-                Err(e) if attempt == 0 => {
-                    tracing::warn!("autobahn call failed, reconnecting: {e}");
-                    *guard = None;
+        if guard.as_ref().is_none_or(|p| p.is_closed()) {
+            *guard = None;
+            let connected = tokio::time::timeout(timeout, self.connect())
+                .await
+                .unwrap_or_else(|_| {
+                    Err(anyhow!(
+                        "connecting to autobahn at {} timed out after {}",
+                        self.uri,
+                        seconds(timeout)
+                    ))
+                });
+            match connected {
+                Ok(p) => *guard = Some(p),
+                Err(e) => {
+                    // The tool call itself was not sent.
+                    let f = match classify(&e) {
+                        Failure::Refused => Failure::Refused,
+                        _ => Failure::NotSent,
+                    };
+                    return Err((e, f));
                 }
-                Err(e) => return Err(e.into()),
             }
         }
-        unreachable!("the loop returns on its second attempt")
+        let peer = guard.as_ref().expect("connected above");
+        let result = match tokio::time::timeout(timeout, peer.call_tool(params.clone())).await {
+            Ok(r) => r.map_err(anyhow::Error::from),
+            Err(_) => Err(anyhow!("no response after {}", seconds(timeout))),
+        };
+        match result {
+            Ok(r) if r.is_error == Some(true) => {
+                let msg: Vec<String> = r
+                    .content
+                    .iter()
+                    .filter_map(|c| c.as_text().map(|t| t.text.clone()))
+                    .collect();
+                let e = ToolError(format!("autobahn {}: {}", params.name, msg.join(" ")));
+                let e = anyhow::Error::from(e);
+                let f = classify(&e);
+                Err((e, f))
+            }
+            Ok(r) => Ok(r),
+            Err(e) => {
+                let f = classify(&e);
+                if f != Failure::Refused {
+                    // Reconnect on the next try.
+                    *guard = None;
+                }
+                Err((e, f))
+            }
+        }
+    }
+
+    /// Run `try_once` under the retry policy with `budget`. `what` names
+    /// the call in logs and errors.
+    async fn retrying<T, F, Fut>(
+        &self,
+        what: &str,
+        repeat: Repeat,
+        budget: Duration,
+        mut try_once: F,
+    ) -> Result<T>
+    where
+        F: FnMut(Duration) -> Fut,
+        Fut: std::future::Future<Output = std::result::Result<T, (anyhow::Error, Failure)>>,
+    {
+        let start = Instant::now();
+        let mut tries = 0u32;
+        let mut may_have_applied = false;
+        loop {
+            let left = budget.saturating_sub(start.elapsed());
+            tries += 1;
+            let (err, failure) = match try_once(try_timeout(left)).await {
+                Ok(v) => return Ok(v),
+                Err(e) => e,
+            };
+            match (failure, repeat) {
+                (Failure::Refused, _) => return Err(err),
+                (Failure::Unknown, Repeat::UnsentOnly) => {
+                    return Err(err.context(format!(
+                        "{what} got no response and is not sent again, because the server may \
+                         have applied it"
+                    )));
+                }
+                (Failure::Unknown, Repeat::Safe) => may_have_applied = true,
+                (Failure::NotSent, _) => {}
+            }
+            let left = budget.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                return Err(Unreachable {
+                    url: self.base.clone(),
+                    elapsed: start.elapsed(),
+                    tries,
+                    may_have_applied,
+                    last: format!("{err:#}"),
+                }
+                .into());
+            }
+            let delay = jitter(self.policy.backoff(tries)).min(left);
+            tracing::warn!(
+                "{what} got no response from autobahn at {} (try {tries}, {} spent of {}); \
+                 retrying in {delay:?}: {err:#}",
+                self.base,
+                seconds(start.elapsed()),
+                seconds(budget),
+            );
+            self.retries.fetch_add(1, Ordering::Relaxed);
+            tokio::time::sleep(delay).await;
+        }
+    }
+
+    async fn call_raw(
+        &self,
+        params: CallToolRequestParams,
+        budget: Duration,
+    ) -> Result<CallToolResult> {
+        let what = format!("autobahn {}", params.name);
+        let repeat = repeat_for_tool(&params.name);
+        self.retrying(&what, repeat, budget, |timeout| {
+            let params = &params;
+            async move { self.try_call(params, timeout).await }
+        })
+        .await
     }
 
     /// POST a JSON body to the server's HTTP API (`path` like
-    /// `/api/attempts`), for payloads too large for an MCP call.
+    /// `/api/attempts`), for payloads too large for an MCP call. Retried
+    /// under the tracker's policy.
     pub async fn post<T: DeserializeOwned>(&self, path: &str, body: &impl Serialize) -> Result<T> {
         let url = format!("{}{path}", self.base);
         let client = reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(10))
+            .connect_timeout(CONNECT_TIMEOUT)
             .timeout(POST_TIMEOUT)
             .build()
             .context("building the HTTP client")?;
-        let resp = client
-            .post(&url)
-            .bearer_auth(&self.token)
-            .json(body)
-            .send()
-            .await
-            .with_context(|| format!("POST {url}"))?;
-        let status = resp.status();
-        let text = resp.text().await.with_context(|| format!("POST {url}"))?;
-        if !status.is_success() {
-            let msg = serde_json::from_str::<Value>(&text)
-                .ok()
-                .and_then(|v| v["error"].as_str().map(String::from))
-                .unwrap_or(text);
-            return Err(PostRejected {
-                status,
-                message: format!("POST {path}: {status}: {msg}"),
-            }
-            .into());
-        }
+        let what = format!("POST {path}");
+        let text = self
+            .retrying(&what, repeat_for_path(path), self.policy.budget, |_| {
+                let (client, url) = (&client, &url);
+                async move {
+                    let fail = |e: anyhow::Error| {
+                        let f = classify(&e);
+                        (e, f)
+                    };
+                    let resp = client
+                        .post(url)
+                        .bearer_auth(&self.token)
+                        .json(body)
+                        .send()
+                        .await
+                        .with_context(|| format!("POST {url}"))
+                        .map_err(fail)?;
+                    let status = resp.status();
+                    let text = resp
+                        .text()
+                        .await
+                        .with_context(|| format!("POST {url}"))
+                        .map_err(fail)?;
+                    if !status.is_success() {
+                        let msg = serde_json::from_str::<Value>(&text)
+                            .ok()
+                            .and_then(|v| v["error"].as_str().map(String::from))
+                            .unwrap_or(text);
+                        return Err(fail(
+                            PostRejected {
+                                status,
+                                message: format!("POST {path}: {status}: {msg}"),
+                            }
+                            .into(),
+                        ));
+                    }
+                    Ok(text)
+                }
+            })
+            .await?;
         serde_json::from_str(&text).with_context(|| format!("unexpected POST {path} result shape"))
     }
 
-    /// Call a server tool and deserialize its structured result. A tool
-    /// error comes back as `Err` carrying the server's message.
+    /// Call a server tool and deserialize its structured result, retrying
+    /// under the tracker's policy. A tool error comes back as `Err` carrying
+    /// the server's message (a [`ToolError`]).
     pub async fn call<T: DeserializeOwned>(&self, tool: &str, args: Value) -> Result<T> {
+        self.call_within(tool, args, self.policy.budget).await
+    }
+
+    /// `call` with a retry budget other than the policy's.
+    pub async fn call_within<T: DeserializeOwned>(
+        &self,
+        tool: &str,
+        args: Value,
+        budget: Duration,
+    ) -> Result<T> {
         let Value::Object(args) = args else {
             return Err(anyhow!("tool arguments must be a JSON object"));
         };
         let args: Map<String, Value> = args;
         let params = CallToolRequestParams::new(tool.to_string()).with_arguments(args);
-        let r = self
-            .call_raw(params)
-            .await
-            .with_context(|| format!("autobahn {tool} call failed"))?;
-        if r.is_error == Some(true) {
-            let msg: Vec<String> = r
-                .content
-                .iter()
-                .filter_map(|c| c.as_text().map(|t| t.text.clone()))
-                .collect();
-            return Err(ToolError(format!("autobahn {tool}: {}", msg.join(" "))).into());
-        }
+        let r = self.call_raw(params, budget).await.map_err(|e| {
+            if is_refusal(&e) {
+                e
+            } else {
+                e.context(format!("autobahn {tool} call failed"))
+            }
+        })?;
         let v = r
             .structured_content
             .ok_or_else(|| anyhow!("autobahn {tool} returned no structured content"))?;

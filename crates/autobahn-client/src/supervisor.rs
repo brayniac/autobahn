@@ -40,7 +40,7 @@ use crate::jobfiles::{
 };
 use crate::procs::{self, ProcRead, SUPERVISOR_ENV};
 use crate::shared_state::{self, Snapshot};
-use crate::tracker::{Tracker, is_refusal};
+use crate::tracker::{RetryPolicy, Tracker, is_refusal, is_unreachable};
 
 /// Test hooks the supervisor and recovery processes honour in debug builds
 /// (subsection 8). They travel on stdin, never in a file a worker could
@@ -74,6 +74,42 @@ pub struct Hooks {
     /// matched by its environment passes a program of its own.
     #[serde(default)]
     pub sleep_command: Option<Vec<String>>,
+    /// Overrides the first wait of [`RetryPolicy::SUPERVISOR`].
+    #[serde(default)]
+    pub retry_first_delay_ms: Option<u64>,
+    /// Overrides the budget of [`RetryPolicy::SUPERVISOR`]. Renewal's
+    /// budget is still bounded by the lease.
+    #[serde(default)]
+    pub retry_budget_ms: Option<u64>,
+    /// Overrides the 10-minute renew interval.
+    #[serde(default)]
+    pub renew_every_ms: Option<u64>,
+}
+
+impl Hooks {
+    /// The retry policy of a supervisor's calls, and of the uploads a client
+    /// resumes at start: [`RetryPolicy::SUPERVISOR`], with the test overrides
+    /// in a debug build.
+    pub fn supervisor_policy(&self) -> RetryPolicy {
+        let mut p = RetryPolicy::SUPERVISOR;
+        if cfg!(debug_assertions) {
+            if let Some(ms) = self.retry_first_delay_ms {
+                p.first_delay = Duration::from_millis(ms);
+                p.max_delay = p.max_delay.max(p.first_delay);
+            }
+            if let Some(ms) = self.retry_budget_ms {
+                p.budget = Duration::from_millis(ms);
+            }
+        }
+        p
+    }
+
+    fn renew_every(&self) -> Duration {
+        match self.renew_every_ms {
+            Some(ms) if cfg!(debug_assertions) => Duration::from_millis(ms),
+            _ => RENEW_EVERY,
+        }
+    }
 }
 
 /// What `dispatch` or a finder passes on the supervisor's stdin: what must
@@ -492,6 +528,121 @@ fn lease_check_on(v: &Value, job_id: &str, worker_actor: &str) -> LeaseCheck {
     LeaseCheck::Pass
 }
 
+/// Where a finishing job keeps a release that got no response within its
+/// budget, in its control directory. The next client start completes it
+/// ([`complete_pending_release`]).
+pub const PENDING_RELEASE_FILE: &str = "release.pending.json";
+/// Where a pending release goes when the server refused it, or the task has
+/// been taken by someone else since, so it is not sent again.
+pub const REJECTED_RELEASE_FILE: &str = "release.rejected.json";
+
+/// A release and handoff kept for a later client start.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingRelease {
+    /// The server it is for.
+    pub server: String,
+    /// The worker config, for its token.
+    pub worker: String,
+    pub task: String,
+    /// The job id, for the lease check.
+    pub job: String,
+    pub worker_actor: String,
+    /// The state to release into.
+    pub state: String,
+    pub handoff: NewHandoff,
+}
+
+/// Write `v` as JSON next to `path`, then rename it into place.
+fn write_json_atomic(path: &Path, v: &impl Serialize) -> Result<()> {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{}.tmp", std::process::id()));
+    let tmp = path.with_file_name(name);
+    let r = serde_json::to_vec(v)
+        .map_err(anyhow::Error::from)
+        .and_then(|b| std::fs::write(&tmp, b).map_err(Into::into))
+        .and_then(|()| std::fs::rename(&tmp, path).map_err(Into::into));
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    r
+}
+
+/// Complete the release kept in `ctl`'s [`PENDING_RELEASE_FILE`], under the
+/// same lease check a supervisor uses: release with the handoff if the job
+/// still holds the lease, write the handoff alone if the lease expired and
+/// nobody has claimed the task since, and give up if someone has. A call
+/// that gets no response leaves the file for a later start. The caller
+/// holds the job's supervisor lock. Returns what was done.
+pub async fn complete_pending_release(
+    tracker: &Tracker,
+    ctl: &Path,
+    p: &PendingRelease,
+) -> Result<String> {
+    let file = ctl.join(PENDING_RELEASE_FILE);
+    let set_aside = |why: String| -> anyhow::Error {
+        let _ = std::fs::rename(&file, ctl.join(REJECTED_RELEASE_FILE));
+        anyhow!("{why}; moved to {REJECTED_RELEASE_FILE}")
+    };
+    let check = lease_check(tracker, &p.task, &p.job, &p.worker_actor).await;
+    let (done, released) = match check {
+        LeaseCheck::Pass => {
+            let r = tracker
+                .call::<Value>(
+                    "release_task",
+                    json!({ "task": p.task, "state": p.state, "handoff": p.handoff }),
+                )
+                .await;
+            match r {
+                Ok(_) => (
+                    format!(
+                        "released {} into {} with the job's handoff",
+                        p.task, p.state
+                    ),
+                    true,
+                ),
+                Err(e) if is_refusal(&e) => {
+                    return Err(set_aside(format!("the release was refused: {e:#}")));
+                }
+                Err(e) => return Err(e.context("the release got no response; kept")),
+            }
+        }
+        LeaseCheck::OnlyExpired => {
+            let mut args = serde_json::to_value(&p.handoff)?;
+            args["task"] = json!(p.task);
+            match tracker.call::<Value>("write_handoff", args).await {
+                Ok(_) => (
+                    format!(
+                        "wrote the job's handoff on {} (its lease had expired)",
+                        p.task
+                    ),
+                    false,
+                ),
+                Err(e) if is_refusal(&e) => {
+                    return Err(set_aside(format!("the handoff was refused: {e:#}")));
+                }
+                Err(e) => return Err(e.context("the handoff got no response; kept")),
+            }
+        }
+        LeaseCheck::Fail(r) => {
+            return Err(set_aside(format!(
+                "released nothing: the lease check failed: {r}"
+            )));
+        }
+        LeaseCheck::NoResponse(e) => bail!("the lease check got no response; kept: {e}"),
+    };
+    let _ = std::fs::remove_file(&file);
+    if let Ok(mut st) = jobfiles::read_state(ctl) {
+        if released {
+            st.released = true;
+        } else {
+            st.handoff_written = true;
+        }
+        st.job.warnings.push(format!("a later client start {done}"));
+        let _ = jobfiles::write_state(ctl, &mut st, true);
+    }
+    Ok(done)
+}
+
 /// Whether the history has a `handoff_written` by `worker_actor` after the
 /// job's claim.
 async fn handoff_since_claim(
@@ -630,6 +781,10 @@ struct Sup {
     slot_lock: Option<File>,
     agent: AgentInfo,
     program: PathBuf,
+    /// When the job's lease is thought to expire: `LEASE_MINUTES` after the
+    /// supervisor started (which follows the claim), then the expiry the
+    /// server returns for each renewal.
+    lease_until: Arc<Mutex<tokio::time::Instant>>,
 }
 
 impl Sup {
@@ -708,6 +863,34 @@ impl Sup {
 
     fn cancel_requested(&self) -> bool {
         self.ctl.join(CANCEL_FILE).exists()
+    }
+
+    /// Keep a release that got no response within its budget in
+    /// [`PENDING_RELEASE_FILE`], for the next client start to complete.
+    /// Returns a note for the job's error.
+    fn keep_release(&self, state: &str, handoff: &NewHandoff) -> String {
+        let st = self.st();
+        let p = PendingRelease {
+            server: self.spec.server.clone(),
+            worker: self.spec.worker.clone(),
+            task: self.spec.task.clone(),
+            job: self.id.clone(),
+            worker_actor: st.worker_actor.clone(),
+            state: state.to_string(),
+            handoff: handoff.clone(),
+        };
+        let path = self.ctl.join(PENDING_RELEASE_FILE);
+        match write_json_atomic(&path, &p) {
+            Ok(()) => format!(
+                "the release into {state} and its handoff are kept in {}, and sent when the \
+                 client next starts",
+                path.display()
+            ),
+            Err(e) => format!(
+                "the release into {state} could not be saved to {} ({e:#}), so it is not kept",
+                path.display()
+            ),
+        }
     }
 
     /// Release the task under the lease check. Returns what happened, for
@@ -831,10 +1014,13 @@ fn load(layout: Layout, id: &str, payload: &Payload) -> Result<Sup> {
         }
         (Err(e), _) => return Err(e),
     };
-    let tracker = payload
-        .token
-        .as_deref()
-        .map(|t| Arc::new(Tracker::new(&spec.server, t)));
+    let tracker = payload.token.as_deref().map(|t| {
+        Arc::new(Tracker::with_policy(
+            &spec.server,
+            t,
+            payload.hooks.supervisor_policy(),
+        ))
+    });
     let agent = AgentInfo {
         agent: spec.worker_config.agent.clone(),
         model: spec.worker_config.model.clone(),
@@ -859,7 +1045,98 @@ fn load(layout: Layout, id: &str, payload: &Payload) -> Result<Sup> {
         slot_lock: None,
         agent,
         program: own_program(),
+        lease_until: Arc::new(Mutex::new(
+            tokio::time::Instant::now() + Duration::from_secs(60 * dispatch::LEASE_MINUTES as u64),
+        )),
     })
+}
+
+/// How long before the lease is thought to expire a renewal stops being
+/// retried. It covers a clock difference between this machine and the
+/// server's, and the last try's own duration.
+const LEASE_MARGIN: Duration = Duration::from_secs(2 * 60);
+
+/// Renews the job's lease with `log_progress` in a task of its own, so a
+/// renewal retried while the server is down does not hold up the loop that
+/// watches the worker and the cancel file. A renewal is retried until
+/// `LEASE_MARGIN` before the lease is thought to expire; one that still
+/// fails is logged and the worker keeps running. If the lease expires
+/// before the server is back, the lease check when the job finishes
+/// decides what is released (docs/design.md, "Retrying server calls").
+struct Renewer {
+    tracker: Option<Arc<Tracker>>,
+    task: String,
+    job: String,
+    lease_until: Arc<Mutex<tokio::time::Instant>>,
+    inflight: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Renewer {
+    fn new(sup: &Sup) -> Self {
+        Self {
+            tracker: sup.tracker.clone(),
+            task: sup.spec.task.clone(),
+            job: sup.id.clone(),
+            lease_until: sup.lease_until.clone(),
+            inflight: None,
+        }
+    }
+
+    /// Start a renewal with `note`, unless the last one is still retrying.
+    fn renew(&mut self, note: String) {
+        let Some(tracker) = self.tracker.clone() else {
+            return;
+        };
+        if self.inflight.as_ref().is_some_and(|h| !h.is_finished()) {
+            tracing::warn!(
+                "job {}: the last lease renewal is still being retried; not starting another",
+                self.job
+            );
+            return;
+        }
+        let (task, job, lease_until) = (
+            self.task.clone(),
+            self.job.clone(),
+            self.lease_until.clone(),
+        );
+        self.inflight = Some(tokio::spawn(async move {
+            let until = *lease_until.lock().unwrap_or_else(|e| e.into_inner());
+            let budget = until
+                .saturating_duration_since(tokio::time::Instant::now())
+                .saturating_sub(LEASE_MARGIN);
+            let r: anyhow::Result<Value> = tracker
+                .call_within(
+                    "log_progress",
+                    json!({ "task": task, "note": note }),
+                    budget,
+                )
+                .await;
+            match r {
+                Ok(t) => {
+                    if let Some(left) = t["lease_expires_at"]
+                        .as_i64()
+                        .and_then(|e| u64::try_from(e).ok())
+                        .and_then(|e| e.checked_sub(jobfiles::now_ms()))
+                    {
+                        *lease_until.lock().unwrap_or_else(|e| e.into_inner()) =
+                            tokio::time::Instant::now() + Duration::from_millis(left);
+                    }
+                }
+                Err(e) => tracing::warn!(
+                    "job {job}: lease renewal failed; the worker keeps running, and the lease \
+                     check when the job finishes decides what is released: {e:#}"
+                ),
+            }
+        }));
+    }
+}
+
+impl Drop for Renewer {
+    fn drop(&mut self) {
+        if let Some(h) = self.inflight.take() {
+            h.abort();
+        }
+    }
 }
 
 fn me(kind: &str) -> Owner {
@@ -1153,8 +1430,9 @@ fn take_ticket(layout: &Layout, worker: &str) -> Result<u64> {
 /// The queue stage (subsection 4).
 async fn queue_stage(sup: &mut Sup, max: u32) -> Result<Next<()>> {
     let worker = sup.spec.worker.clone();
-    let mut renew = tokio::time::interval(RENEW_EVERY);
+    let mut renew = tokio::time::interval(sup.hooks.renew_every());
     renew.tick().await;
+    let mut renewer = Renewer::new(sup);
     loop {
         if let Some(ms) = sup.hooks.queue_poll_offset_ms {
             tokio::time::sleep(Duration::from_millis(ms)).await;
@@ -1211,14 +1489,9 @@ async fn queue_stage(sup: &mut Sup, max: u32) -> Result<Next<()>> {
         }
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(1)) => {}
-            _ = renew.tick() => {
-                if let Some(t) = &sup.tracker {
-                    let _: Result<Value> = t.call("log_progress", json!({
-                        "task": sup.spec.task,
-                        "note": format!("queued for worker {worker} (position {})", position + 1),
-                    })).await;
-                }
-            }
+            _ = renew.tick() => renewer.renew(
+                format!("queued for worker {worker} (position {})", position + 1),
+            ),
         }
     }
 }
@@ -1640,8 +1913,9 @@ async fn worker_stage(
     let started = gate.spawned_at.unwrap_or_else(tokio::time::Instant::now);
     let deadline = tokio::time::sleep_until(started + timeout);
     tokio::pin!(deadline);
-    let mut renew = tokio::time::interval(RENEW_EVERY);
+    let mut renew = tokio::time::interval(sup.hooks.renew_every());
     renew.tick().await;
+    let mut renewer = Renewer::new(sup);
     let mut poll = tokio::time::interval(Duration::from_secs(1));
     poll.tick().await;
     let pgid = gate.pgid;
@@ -1666,13 +1940,7 @@ async fn worker_stage(
                     break (End::Canceled, None, Some("canceled".to_string()));
                 }
             }
-            _ = renew.tick() => {
-                if let Some(t) = &sup.tracker {
-                    let _: Result<Value> = t
-                        .call("log_progress", json!({ "task": sup.spec.task, "note": "worker running" }))
-                        .await;
-                }
-            }
+            _ = renew.tick() => renewer.renew("worker running".into()),
         }
     };
     Ok(Next::Go(LoopResult {
@@ -2113,114 +2381,145 @@ async fn after_worker(sup: &mut Sup, sig: &Signals, lr: LoopResult, prep: &Prepa
                 s.job.exit_code = lr.exit_code;
                 s.push_check = check.as_ref().map(|(c, _)| c.as_str().to_string());
             })?;
-            let tail = handoff_body(
-                written.as_deref(),
-                &sup.log(),
-                stdout_file.as_deref(),
-                None,
-                written_note.as_deref(),
-            );
-            let fallback = match &pushed {
-                Some(c) => NewHandoff {
-                    body: cap(format!(
-                        "**The worker's output was pushed to `{}/{}` at {}, but the task was not \
-                         released by the job:** {}\n\nIts worktree is {} on {}.\n\n{tail}",
-                        target.remote,
-                        target.remote_branch,
-                        c.commit,
-                        truncated(&msg, 2048),
-                        sup.worktree().display(),
-                        sup.machine(),
-                    )),
-                    code: Some(c.clone()),
-                    agent: Some(sup.agent.clone()),
-                },
-                None => {
-                    let maybe = match &check {
-                        Some((PushCheck::Failed, tip)) => format!(
-                            "The push may have reached `{}/{}` at {tip}; checking it failed.\n\n",
-                            target.remote, target.remote_branch
-                        ),
-                        _ => String::new(),
+            // A release that got no response for its whole budget was never
+            // applied (a release is sent again only when its request did not
+            // leave this machine), so the worker's handoff is kept for the
+            // next client start.
+            let kept = match &fe.at {
+                FinishFail::Release { code } if is_unreachable(&fe.err) => {
+                    let h = NewHandoff {
+                        body: body.clone(),
+                        code: Some(code.clone()),
+                        agent: Some(sup.agent.clone()),
                     };
-                    NewHandoff {
+                    let state = if error.is_none() { "review" } else { "ready" };
+                    let note = sup.keep_release(state, &h);
+                    sup.save(|s| {
+                        let prev = s.job.error.take().unwrap_or_default();
+                        s.job.error = Some(format!("{prev}; {note}"));
+                    })?;
+                    true
+                }
+                _ => false,
+            };
+            if !kept {
+                let tail = handoff_body(
+                    written.as_deref(),
+                    &sup.log(),
+                    stdout_file.as_deref(),
+                    None,
+                    written_note.as_deref(),
+                );
+                let fallback = match &pushed {
+                    Some(c) => NewHandoff {
                         body: cap(format!(
-                            "**The worker's output could not be pushed:** {}\n\n{maybe}Its \
-                             worktree is {} on {}.\n\n{tail}",
+                            "**The worker's output was pushed to `{}/{}` at {}, but the task was not \
+                             released by the job:** {}\n\nIts worktree is {} on {}.\n\n{tail}",
+                            target.remote,
+                            target.remote_branch,
+                            c.commit,
                             truncated(&msg, 2048),
                             sup.worktree().display(),
                             sup.machine(),
                         )),
-                        code: sup.spec.base_code.clone(),
+                        code: Some(c.clone()),
                         agent: Some(sup.agent.clone()),
+                    },
+                    None => {
+                        let maybe = match &check {
+                            Some((PushCheck::Failed, tip)) => format!(
+                                "The push may have reached `{}/{}` at {tip}; checking it failed.\n\n",
+                                target.remote, target.remote_branch
+                            ),
+                            _ => String::new(),
+                        };
+                        NewHandoff {
+                            body: cap(format!(
+                                "**The worker's output could not be pushed:** {}\n\n{maybe}Its \
+                                 worktree is {} on {}.\n\n{tail}",
+                                truncated(&msg, 2048),
+                                sup.worktree().display(),
+                                sup.machine(),
+                            )),
+                            code: sup.spec.base_code.clone(),
+                            agent: Some(sup.agent.clone()),
+                        }
                     }
-                }
-            };
-            let tracker = sup.tracker.clone().context("no token")?;
-            let task = sup.spec.task.clone();
-            let release = |h: NewHandoff| {
-                let t = tracker.clone();
-                let task = task.clone();
-                async move {
-                    t.call::<Value>(
-                        "release_task",
-                        json!({ "task": task, "state": "ready", "handoff": h }),
-                    )
-                    .await
-                }
-            };
-            let first = if sup.hooks.fallback_release_no_response {
-                Err(anyhow!("fallback release not sent (test hook)"))
-            } else {
-                release(fallback.clone()).await
-            };
-            let mut released = false;
-            let mut handoff_written = false;
-            let mut extra: Vec<String> = Vec::new();
-            match first {
-                Ok(_) => released = true,
-                Err(e) => {
-                    let no_response = sup.hooks.fallback_release_no_response || !is_refusal(&e);
-                    let st = sup.st();
-                    let check = lease_check(&tracker, &task, &sup.id, &st.worker_actor).await;
-                    let write_handoff = || async {
-                        let mut args = serde_json::to_value(&fallback).unwrap_or_default();
-                        args["task"] = json!(task);
-                        let ok = tracker.call::<Value>("write_handoff", args).await.is_ok();
-                        sup.exit_point("after_fallback_handoff");
-                        ok
-                    };
-                    match check {
-                        LeaseCheck::Pass if no_response => match release(fallback.clone()).await {
-                            Ok(_) => released = true,
-                            Err(e2) => extra.push(format!("the fallback release failed: {e2:#}")),
-                        },
-                        LeaseCheck::Pass => {
-                            extra.push(format!("the fallback release was refused: {e:#}"));
-                            if pushed.is_some() {
+                };
+                let tracker = sup.tracker.clone().context("no token")?;
+                let task = sup.spec.task.clone();
+                let release = |h: NewHandoff| {
+                    let t = tracker.clone();
+                    let task = task.clone();
+                    async move {
+                        t.call::<Value>(
+                            "release_task",
+                            json!({ "task": task, "state": "ready", "handoff": h }),
+                        )
+                        .await
+                    }
+                };
+                let first = if sup.hooks.fallback_release_no_response {
+                    Err(anyhow!("fallback release not sent (test hook)"))
+                } else {
+                    release(fallback.clone()).await
+                };
+                let mut released = false;
+                let mut handoff_written = false;
+                let mut extra: Vec<String> = Vec::new();
+                match first {
+                    Ok(_) => released = true,
+                    Err(e) if is_unreachable(&e) => {
+                        extra.push(format!("the fallback release failed: {e:#}"));
+                        extra.push(sup.keep_release("ready", &fallback));
+                    }
+                    Err(e) => {
+                        let no_response = sup.hooks.fallback_release_no_response || !is_refusal(&e);
+                        let st = sup.st();
+                        let check = lease_check(&tracker, &task, &sup.id, &st.worker_actor).await;
+                        let write_handoff = || async {
+                            let mut args = serde_json::to_value(&fallback).unwrap_or_default();
+                            args["task"] = json!(task);
+                            let ok = tracker.call::<Value>("write_handoff", args).await.is_ok();
+                            sup.exit_point("after_fallback_handoff");
+                            ok
+                        };
+                        match check {
+                            LeaseCheck::Pass if no_response => {
+                                match release(fallback.clone()).await {
+                                    Ok(_) => released = true,
+                                    Err(e2) => {
+                                        extra.push(format!("the fallback release failed: {e2:#}"))
+                                    }
+                                }
+                            }
+                            LeaseCheck::Pass => {
+                                extra.push(format!("the fallback release was refused: {e:#}"));
+                                if pushed.is_some() {
+                                    handoff_written = write_handoff().await;
+                                }
+                            }
+                            LeaseCheck::OnlyExpired => {
                                 handoff_written = write_handoff().await;
                             }
-                        }
-                        LeaseCheck::OnlyExpired => {
-                            handoff_written = write_handoff().await;
-                        }
-                        LeaseCheck::Fail(r) => {
-                            extra.push(format!("the fallback release was not made: {r}"))
-                        }
-                        LeaseCheck::NoResponse(r) => {
-                            extra.push(format!("the lease check got no response: {r}"))
+                            LeaseCheck::Fail(r) => {
+                                extra.push(format!("the fallback release was not made: {r}"))
+                            }
+                            LeaseCheck::NoResponse(r) => {
+                                extra.push(format!("the lease check got no response: {r}"))
+                            }
                         }
                     }
                 }
+                sup.save(|s| {
+                    s.released = released;
+                    s.handoff_written = handoff_written;
+                    if !extra.is_empty() {
+                        let prev = s.job.error.take().unwrap_or_default();
+                        s.job.error = Some(format!("{prev}; {}", extra.join("; ")));
+                    }
+                })?;
             }
-            sup.save(|s| {
-                s.released = released;
-                s.handoff_written = handoff_written;
-                if !extra.is_empty() {
-                    let prev = s.job.error.take().unwrap_or_default();
-                    s.job.error = Some(format!("{prev}; {}", extra.join("; ")));
-                }
-            })?;
         }
     }
     sup.exit_point("after_released");
