@@ -4,7 +4,7 @@ opened: 2026-12-02
 updated: 2026-12-02
 task: AB-53
 branch: task/ab-53
-prs: []
+prs: [22]
 ---
 # Review-panel experiment: planted defects, single reviewers, control and panel
 
