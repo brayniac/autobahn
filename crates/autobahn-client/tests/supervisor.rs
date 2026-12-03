@@ -2485,6 +2485,25 @@ async fn a_renewal_failing_for_several_intervals_keeps_the_worker_and_the_job_re
     assert_eq!(attempts(&s, "WEB-1").await.len(), 1);
 }
 
+/// Run a client-start resume until it does something, for up to 10 s. A
+/// client start skips a control directory whose lock is held, and a child
+/// forked by another test in this process holds it for a moment, until its
+/// exec closes the descriptor; a later start takes the directory.
+async fn retried<F, Fut>(f: F) -> Vec<String>
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Vec<String>>,
+{
+    let t0 = std::time::Instant::now();
+    loop {
+        let v = f().await;
+        if !v.is_empty() || t0.elapsed() > Duration::from_secs(10) {
+            return v;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 /// Dispatch a gated job, stop the server, let the worker finish, and wait
 /// for the job to end with its release kept. Returns the job id.
 async fn job_with_a_kept_release(s: &Setup, proxy: &proxy::Proxy) -> String {
@@ -2502,6 +2521,19 @@ async fn job_with_a_kept_release(s: &Setup, proxy: &proxy::Proxy) -> String {
     assert!(err.contains("unreachable for"), "{err}");
     assert!(err.contains("release.pending.json"), "{err}");
     let ctl = ctl(s, &job.id);
+    // `done` is written before the supervisor exits, and a client start
+    // skips a control directory whose lock is held.
+    let t0 = std::time::Instant::now();
+    while autobahn_client::procs::try_lock_existing(&ctl.join("supervisor.lock"))
+        .unwrap()
+        .is_none()
+    {
+        assert!(
+            t0.elapsed() < Duration::from_secs(10),
+            "the lock stayed held"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert!(ctl.join("release.pending.json").is_file());
     assert!(ctl.join("attempt.pending.json").is_file());
     assert_eq!(state(s, &job.id)["released"], false);
@@ -2517,10 +2549,11 @@ async fn a_release_that_fails_past_its_budget_is_completed_at_the_next_client_st
     assert_eq!(task(&s, "WEB-1").await["task"]["state"], "in_progress");
     proxy.restart().await;
     let d = D::new(gated(&s)).build(&s);
-    let done = d.resume_pending_releases().await;
+    let done = retried(|| d.resume_pending_releases()).await;
     assert_eq!(done.len(), 1, "{done:?}");
     assert!(d.resume_pending_releases().await.is_empty());
-    assert_eq!(d.resume_pending_attempts().await.len(), 1);
+    let ids = retried(|| d.resume_pending_attempts()).await;
+    assert_eq!(ids.len(), 1);
     let t = task(&s, "WEB-1").await;
     assert_eq!(t["task"]["state"], "review");
     let h = t["latest_handoff"].clone();
@@ -2541,7 +2574,7 @@ async fn a_kept_release_whose_lease_was_swept_writes_the_handoff() {
     s.svc.sweep_expired_leases().await.unwrap();
     proxy.restart().await;
     let d = D::new(gated(&s)).build(&s);
-    assert_eq!(d.resume_pending_releases().await.len(), 1);
+    assert_eq!(retried(|| d.resume_pending_releases()).await.len(), 1);
     let t = task(&s, "WEB-1").await;
     // The sweeper put the task back; the job's handoff is on it.
     assert_eq!(t["task"]["state"], "ready");
