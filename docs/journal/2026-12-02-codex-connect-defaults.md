@@ -4,7 +4,7 @@ opened: 2026-12-02
 updated: 2026-12-02
 task: AB-69
 branch: task/ab-69
-prs: []
+prs: [16]
 ---
 # Codex profiles: approval mode, AUTOBAHN_WORKER, and the session id
 
