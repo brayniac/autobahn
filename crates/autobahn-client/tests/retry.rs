@@ -26,6 +26,10 @@ struct Counts {
     /// How many of the next tool calls are applied and then answered 503,
     /// as a response lost after the server applied the request.
     lose_responses: AtomicUsize,
+    /// How many of the next tool calls and attempt POSTs are answered 500
+    /// without reaching the handler, as the `database is locked` 500 from
+    /// `authenticate` was.
+    fail_500: AtomicUsize,
 }
 
 struct Stub {
@@ -78,8 +82,16 @@ async fn stub() -> Stub {
             async move {
                 let path = req.uri().path().to_string();
                 let post = req.method() == axum::http::Method::POST;
+                let fail_500 = |c: &Counts| {
+                    c.fail_500
+                        .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                        .is_ok()
+                };
                 if post && path == "/api/attempts" {
                     c.attempt_posts.fetch_add(1, Ordering::SeqCst);
+                    if fail_500(&c) {
+                        return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                    }
                 }
                 if !(post && path == "/mcp") {
                     return next.run(req).await;
@@ -93,6 +105,9 @@ async fn stub() -> Stub {
                     return next.run(req).await;
                 }
                 c.tool_calls.fetch_add(1, Ordering::SeqCst);
+                if fail_500(&c) {
+                    return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
                 let lose = c
                     .lose_responses
                     .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
@@ -225,6 +240,34 @@ async fn a_4xx_is_not_retried() {
     assert!(started.elapsed() < Duration::from_secs(5));
     assert_eq!(s.counts.mcp_posts.load(Ordering::SeqCst) - before, 1);
     assert_eq!(t.retries() + bad.retries(), 0);
+}
+
+#[tokio::test]
+async fn a_500_is_not_retried() {
+    let s = stub().await;
+    let t = Tracker::with_policy(&s.proxy.url(), &s.token, fast(Duration::from_secs(20)));
+    let _: Value = t.call("whoami", json!({})).await.unwrap();
+    s.counts.tool_calls.store(0, Ordering::SeqCst);
+    s.counts.fail_500.store(1, Ordering::SeqCst);
+    let started = Instant::now();
+    let e = t
+        .call::<Value>("get_task", json!({ "task": "WEB-1" }))
+        .await
+        .unwrap_err();
+    assert!(!is_unreachable(&e), "{e:#}");
+    assert!(started.elapsed() < Duration::from_secs(5), "{e:#}");
+    assert_eq!(s.counts.tool_calls.load(Ordering::SeqCst), 1, "{e:#}");
+    s.counts.fail_500.store(1, Ordering::SeqCst);
+    let e = t
+        .post::<Value>("/api/attempts", &json!({ "not": "an attempt" }))
+        .await
+        .unwrap_err();
+    let r = e
+        .downcast_ref::<autobahn_client::tracker::PostRejected>()
+        .unwrap_or_else(|| panic!("{e:#}"));
+    assert_eq!(r.status.as_u16(), 500);
+    assert_eq!(s.counts.attempt_posts.load(Ordering::SeqCst), 1);
+    assert_eq!(t.retries(), 0);
 }
 
 #[tokio::test]
