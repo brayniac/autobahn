@@ -2265,6 +2265,13 @@ const TPL_TAIL: &str = "You are in a git worktree on a branch of your own. Commi
      worktree, your current directory: markdown with the sections Goal, Done, Decisions (and \
      why), Ruled out, Left to do, Open questions, How to verify. Write it for a reader with \
      none of your context. Do not commit it; it is read and removed when you exit.\n\n\
+     The process that started you stops you when you have shown no progress for its idle \
+     timeout (no output, no new commit, no change to the handoff file and no running tool \
+     call), and in any case at its time cap. It sends your process group SIGTERM, then \
+     SIGKILL 60 seconds later. So write the handoff file early and keep it current as you \
+     work, rather than only at the end. Before a step that will print nothing for a long \
+     time, such as waiting on a remote test run, call the extend_job tool of the \
+     autobahn-client MCP server, if you have it, with the minutes you need.\n\n\
      You are a headless worker started by autobahn-client's dispatch. The process that \
      started you holds this task's lease and records your handoff when you exit. Do not \
      call claim_task, write_handoff, release_task, complete_task, pickup, checkpoint or \
@@ -2472,7 +2479,7 @@ mod tests {
     fn template_version_is_pinned() {
         assert_eq!(
             prompt_template_version(),
-            "ac84ec060de4626eb88c17a7413946fe083ef4844e703d3d6e49b97b65e36a6d"
+            "99250cfb1e1c932a86b30f7c69b9f0f8216ec597677404e1c6759765a165fbb4"
         );
     }
 
