@@ -167,7 +167,10 @@ A handoff lets a task move between people, agents from different vendors,
 and machines. The outgoing worker pushes their code, then writes a handoff:
 markdown with the sections Goal, Done, Decisions, Ruled out, Left to do, Open
 questions and How to verify, plus `code` (repo, branch, commit) and `agent`
-(agent, model, session id, machine).
+(agent, model, session id, machine). When a tool call to autobahn-client's
+`pickup` or `checkpoint` carries `_meta["x-codex-turn-metadata"].session_id`
+(Codex sends it), the client records that as the session id in place of the
+caller's `session_id` argument (AB-71).
 
 - `release_task` takes an optional handoff and stores it in the same
   transaction as the release. An invalid handoff fails the whole release.
@@ -199,6 +202,16 @@ models.
 
 `checkpoint`:
 
+- Refuses before committing, with nothing committed or pushed, unless the
+  caller may write a handoff for the task: the task exists and is not done
+  or canceled, and either the caller holds its live lease, or there is no
+  live lease and the caller was the last actor to claim it. With `release`
+  it also requires that the caller holds the lease; one that has expired
+  but not yet been swept counts, as on the server. These are the server's
+  rules for `write_handoff` and `release_task`; the client checks them
+  first with `get_task` and `whoami`, so a refused checkpoint pushes
+  nothing. If either call fails (the server is unreachable), checkpoint
+  refuses and nothing is committed or pushed.
 - Refuses before committing if the branch is `main` or `master`, HEAD is
   detached, a merge, cherry-pick, revert or rebase is in progress, or the
   index has unmerged paths.
@@ -229,6 +242,24 @@ models.
 - A dirty tree, no matching remote, a diverged local branch, or a commit not
   on the remote skips the checkout and leaves HEAD where it was; the claim
   stands and `checkout_skipped` says why.
+- If the latest handoff has no commit (no handoff yet), it puts the tree on
+  the task branch `task/<ref, lowercase>` and reports it in `checked_out`
+  and `task_branch`. If the task's project has a repository URL, it uses
+  the remote that points at it, and skips (`checkout_skipped`) when no
+  remote does; otherwise it uses the current branch's upstream remote, the
+  only remote, or `origin`. An existing local task branch keeps its
+  upstream and push remote, and `checkpoint` pushes there; `checked_out`
+  reports the remote `pickup` used. It switches to the local branch if one exists, else
+  creates it from the remote's branch of that name if the remote has one,
+  else creates it at the tip of the remote's default branch after a fetch.
+  It sets the branch's upstream to the same name on that remote when none
+  is set, so `checkpoint` pushes there. If the tree is already on the task
+  branch, it stays there with any uncommitted changes. Otherwise a tree
+  with uncommitted changes to tracked files is left alone, as is one where
+  a local branch's name differs from the task branch's only in case, and
+  `checkout_skipped` says why. Run outside a git repository, `pickup`
+  claims the task and `checkout_skipped` gives the git error. The client
+  runs these git commands itself, outside any sandbox the agent runs in.
 - Branch names and commit ids from a handoff are validated before any git
   command uses them (the server validates them on write as well), so a
   handoff cannot inject git options.
@@ -674,10 +705,15 @@ its environment to stdio MCP servers. Claude Code 2.1.332 (`claude -p` and
 and 0.173.0 (`codex exec`) do not pass `AUTOBAHN_WORKER` to a stdio server
 unless its config lists the variable in `env_vars`; on 0.173.0, `checkpoint`
 ran unguarded without `AUTOBAHN_WORKER` in `env_vars` and was refused with it
-(AB-10). A Codex worker needs
-`-c 'mcp_servers.autobahn-client.env_vars=["AUTOBAHN_WORKER"]'` in its
-`command`, or that key in the server's table in config.toml. Where the
-variable does not arrive, the guard does nothing.
+(AB-10). `scripts/connect-agent codex` writes
+`env_vars = ["AUTOBAHN_WORKER"]` into the `autobahn-client` table in
+config.toml (AB-70); with it, a `codex exec` (0.173.0) started with
+`AUTOBAHN_WORKER` set was refused `pickup` and `checkpoint`. A Codex profile
+whose `autobahn-client` table lacks that key (registered by hand or by an
+older script) needs it, or
+`-c 'mcp_servers.autobahn-client.env_vars=["AUTOBAHN_WORKER"]'` in the
+worker's `command`. Where the variable does not arrive, the guard does
+nothing.
 
 Each worker runs as its own process group. Exit, timeout and cancel kill
 the whole group, so children of a wrapper script do not outlive the job.
@@ -3475,16 +3511,19 @@ Limits of what the server knows:
   again with its old failure.
 - There is no "blocked on a decision" state or tag. Every `blocked` task is
   listed; the reader decides whether it needs a decision.
-- A section is "Open questions" if a `#` heading (one or more `#`, then a
-  space or tab) has that text (case-insensitive, optional trailing colon and
-  closing `#`s). Setext headings and headings nested in list items are not
-  recognised. If no heading has it, a
-  bold label counts: a line that is only `**Open questions**` or
-  `**Open questions:**`, or that starts with `**Open questions:**` or
-  `**Open questions**:` followed by text, which is then the section's first
-  line. A bold-label section ends at the next heading or the next line that
-  starts with a bold label, so questions written as bold lines under a bold
-  label are cut off. Lines inside fenced code blocks are never headings; a
+- A section is "Open questions" if a `#` heading (up to three spaces of
+  indent, one or more `#`, then a space, a tab or the end of the line) has
+  that text (case-insensitive, optional trailing colon and closing `#`s). A
+  line of only `#`s is a heading with no text; like any heading, it ends a
+  section whose heading has as many `#`s or more. Setext headings, and a
+  heading on the same line as a list marker (`- ## x`), are not recognised.
+  If no heading has it, a bold label counts: a line that is only
+  `**Open questions**` or `**Open questions:**`, or that starts with
+  `**Open questions:**` or `**Open questions**:` followed by text, which is
+  then the section's first line. A bold-label section ends at the next
+  heading or the next line that starts with a bold label, so questions
+  written as bold lines under a bold label are cut off. Lines inside fenced
+  code blocks are never headings; a
   fence closes only on a line of the same character, at least as long, with
   nothing after it. A line indented more than three spaces or by a tab is
   never a heading. The section is empty if every line is empty, is "no", or
@@ -3503,7 +3542,9 @@ in a window, oldest first, for the named projects or, with none named, every
 visible project. It returns data only; the calling agent summarises it
 and finds themes. Event kinds included: `task_created`, `task_claimed`,
 `task_released`, `task_completed`, `task_updated`, `handoff_written` (with
-`handoff.title`, the first line that is not a heading, and
+`handoff.title`, the first non-blank line that is not a `#` heading (as
+defined for `attention` above), trimmed; if every non-blank line is a
+heading, the text of the first heading that has text, else empty; and
 `handoff.left_to_do`), `attempt_recorded` (outcome in `data`),
 `attempt_reviewed` (verdict in `data`), `lease_expired`, `doc_written`,
 `project_created`, `project_updated` and `project_renamed`. The other
@@ -3561,6 +3602,28 @@ JSON API with a token.
 `write_doc` takes an optional `base_version`. If it is given and does not
 match the current version, the write fails with a conflict and the caller
 must re-read. Agents are told to always pass it.
+
+The server opens a pool of connections (8) over one SQLite file in WAL
+mode. Readers do not block the writer, but only one connection writes at
+a time. A statement that finds the write lock held waits for it,
+retrying for up to the busy timeout, 30 s (`BUSY_TIMEOUT` in
+`crates/autobahn-server/src/service/mod.rs`), and then fails with
+SQLITE_BUSY, which the caller sees as "database is locked". A statement
+can take longer than the timeout in total and still succeed
+(docs/journal/2026-12-02-sqlite-busy.md). Write
+transactions start with `BEGIN IMMEDIATE`, so they wait for the lock at
+the start instead of failing on their first write. A statement waiting
+for the write lock keeps its pool connection. While 8 are waiting, every
+other request, reads included, waits for a connection, up to the pool's
+acquire timeout (sqlx's default, 30 s). These bounds are per statement,
+and a request runs several statements. autobahn-client's HTTP uploads
+(`Tracker::post`) time out at 120 s; its MCP tool calls set no timeout of
+their own.
+
+`authenticate` records a token's `last_used_at`, at most once a minute
+per token (`LAST_USED_INTERVAL_MS`). If that write fails, the server logs
+a warning and serves the request. `token-list` shows the value, so it can
+be up to a minute behind.
 
 ## MCP tools
 

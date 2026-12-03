@@ -6,6 +6,11 @@ use super::{Service, new_id, unique_to_conflict};
 use crate::error::{Error, Result};
 use crate::model::{Actor, Customer};
 
+/// How stale a token's `last_used_at` may get before a request updates it.
+/// Without a limit every request writes, and that write is the one that
+/// queues behind any other writer.
+pub const LAST_USED_INTERVAL_MS: i64 = 60_000;
+
 const ACTOR_SELECT: &str = "SELECT a.id, u.id AS user_id, u.handle, a.kind, an.display, u.is_admin \
     FROM actors a JOIN users u ON u.id = a.user_id JOIN actor_names an ON an.id = a.id";
 
@@ -203,6 +208,11 @@ impl Service {
     }
 
     /// Resolve a bearer token to its actor.
+    ///
+    /// Also records when the token was last used, at most once per
+    /// [`LAST_USED_INTERVAL_MS`]. That write is bookkeeping: if it fails (the
+    /// database stays locked past the busy timeout), the failure is logged
+    /// and the request goes ahead.
     pub async fn authenticate(&self, token: &str) -> Result<Actor> {
         let hash = hash_token(token);
         let row: Option<ActorRow> = sqlx::QueryBuilder::new(ACTOR_SELECT)
@@ -212,11 +222,25 @@ impl Service {
             .fetch_optional(&self.pool)
             .await?;
         let actor = row.map(actor_from_row).ok_or(Error::Unauthorized)?;
-        sqlx::query("UPDATE tokens SET last_used_at = ? WHERE token_hash = ?")
-            .bind(self.clock.now())
-            .bind(&hash)
-            .execute(&self.pool)
-            .await?;
+        let now = self.clock.now();
+        // Read first: an UPDATE takes the write lock even when it changes
+        // no row.
+        let last: Option<i64> =
+            sqlx::query_scalar("SELECT last_used_at FROM tokens WHERE token_hash = ?")
+                .bind(&hash)
+                .fetch_optional(&self.pool)
+                .await?
+                .flatten();
+        if last.is_none_or(|t| now - t >= LAST_USED_INTERVAL_MS) {
+            let r = sqlx::query("UPDATE tokens SET last_used_at = ? WHERE token_hash = ?")
+                .bind(now)
+                .bind(&hash)
+                .execute(&self.pool)
+                .await;
+            if let Err(e) = r {
+                tracing::warn!("could not record a token's last use: {e}");
+            }
+        }
         Ok(actor)
     }
 

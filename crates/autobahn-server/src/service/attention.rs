@@ -67,7 +67,9 @@ pub struct AttentionItem {
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct HandoffSummary {
-    /// First line of the handoff that is not a heading.
+    /// First non-blank line of the handoff that is not a `#` heading, trimmed;
+    /// if every non-blank line is a heading, the text of the first heading that
+    /// has text, else empty.
     pub title: String,
     /// The "Left to do" section, if the handoff has one.
     pub left_to_do: Option<String>,
@@ -196,8 +198,9 @@ fn clip(s: &str) -> String {
 
 /// The text under the `#` heading named `name` (case-insensitive, optional
 /// trailing colon and closing `#`s), up to the next heading of the same or a
-/// higher level. Setext headings are not recognised, and a line indented more
-/// than three spaces or by a tab is not a heading or label. Only if there is
+/// higher level. A line of only `#`s is a heading with no text. Setext
+/// headings are not recognised, and a line indented more than three spaces or
+/// by a tab is not a heading or label. Only if there is
 /// no such `#` heading, a bold label counts as one, below every `#` level: a
 /// line that is only `**Name**` or `**Name:**`, or that starts with
 /// `**Name:**` or `**Name**:` followed by text, which is the first line of the
@@ -236,25 +239,14 @@ fn section_in(body: &str, name: &str, bold_labels: bool) -> Option<String> {
             }
             continue;
         }
-        // More than three spaces or a tab of indent is code, not a heading.
+        // More than three spaces or a tab of indent is code, not a bold label
+        // (atx_heading applies the same rule to `#` headings).
         let indent = line.len() - line.trim_start_matches(' ').len();
         let indented = indent > 3 || line[indent..].starts_with('\t');
-        let mut hashes = trimmed.chars().take_while(|&c| c == '#').count();
-        let mut heading = !indented
-            && hashes > 0
-            && (trimmed[hashes..].starts_with(' ') || trimmed[hashes..].starts_with('\t'));
-        let mut text = if heading {
-            // An optional closing sequence: spaces or tabs, then only '#'s.
-            let t = trimmed[hashes..].trim();
-            match t.trim_end_matches('#') {
-                s if s.len() < t.len() && (s.is_empty() || s.ends_with([' ', '\t'])) => {
-                    s.trim_end()
-                }
-                _ => t,
-            }
-        } else {
-            ""
-        };
+        let atx = atx_heading(line);
+        let mut heading = atx.is_some();
+        let mut hashes = atx.map_or(0, |(h, _)| h);
+        let mut text = atx.map_or("", |(_, t)| t);
         // A bold label, `**Open questions:**`, optionally followed by text.
         // Text after the label counts only when a colon ends the label.
         let mut rest = "";
@@ -299,10 +291,27 @@ fn section_in(body: &str, name: &str, bold_labels: bool) -> Option<String> {
     level.map(|_| out.join("\n").trim().to_string())
 }
 
-/// A `#` heading line: one or more '#', then a space, a tab or nothing.
-fn is_heading(line: &str) -> bool {
-    let rest = line.trim_start_matches('#');
-    rest.len() < line.len() && (rest.is_empty() || rest.starts_with([' ', '\t']))
+/// An ATX heading line: up to three spaces of indent, one or more '#', then a
+/// space, a tab or the end of the line. Returns the level and the text, without
+/// surrounding whitespace or an optional closing '#' sequence (spaces or tabs,
+/// then only '#'s). A bare `##` is a heading with empty text.
+fn atx_heading(line: &str) -> Option<(usize, &str)> {
+    let indent = line.len() - line.trim_start_matches(' ').len();
+    if indent > 3 {
+        return None;
+    }
+    let rest = &line[indent..];
+    let hashes = rest.chars().take_while(|&c| c == '#').count();
+    let after = &rest[hashes..];
+    if hashes == 0 || !(after.is_empty() || after.starts_with([' ', '\t'])) {
+        return None;
+    }
+    let t = after.trim();
+    let text = match t.trim_end_matches('#') {
+        s if s.len() < t.len() && (s.is_empty() || s.ends_with([' ', '\t'])) => s.trim_end(),
+        _ => t,
+    };
+    Some((hashes, text))
 }
 
 /// A code fence line: up to three spaces, then three or more '`' or '~'.
@@ -363,13 +372,18 @@ pub(crate) fn is_blank_answer(text: &str) -> bool {
     })
 }
 
+/// The first non-blank line that is not a heading, trimmed. If every non-blank
+/// line is a heading, the text of the first heading that has text; else empty.
 fn handoff_title(body: &str) -> String {
     let mut heading = None;
-    for line in body.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        if is_heading(line) {
-            heading.get_or_insert_with(|| line.trim_start_matches('#').trim().to_string());
-        } else {
-            return line.to_string();
+    for line in body.lines().filter(|l| !l.trim().is_empty()) {
+        match atx_heading(line) {
+            Some((_, text)) => {
+                if heading.is_none() && !text.is_empty() {
+                    heading = Some(text.to_string());
+                }
+            }
+            None => return line.trim().to_string(),
         }
     }
     heading.unwrap_or_default()
@@ -842,5 +856,34 @@ mod tests {
         assert_eq!(handoff_title("## Goal\n"), "Goal");
         assert_eq!(handoff_title("#42 is fixed\nmore"), "#42 is fixed");
         assert_eq!(handoff_title("# \nGoal text"), "Goal text");
+    }
+
+    #[test]
+    fn title_skips_empty_headings() {
+        assert_eq!(handoff_title("# \n## Goal\n"), "Goal");
+        assert_eq!(handoff_title("#\n##\n###\n"), "");
+        assert_eq!(handoff_title("# A\n## B\n"), "A");
+    }
+
+    #[test]
+    fn title_strips_closing_hashes() {
+        assert_eq!(handoff_title("## Goal ##\n"), "Goal");
+        assert_eq!(handoff_title("## Goal ##  \n"), "Goal");
+        assert_eq!(handoff_title("## ##\n# T\n"), "T");
+    }
+
+    #[test]
+    fn up_to_three_spaces_of_indent_is_a_heading() {
+        assert_eq!(handoff_title("    # indented\nx"), "# indented");
+        assert_eq!(handoff_title("   # Goal\nx"), "x");
+        assert_eq!(section("   ## A\none\n## B\n", "A").as_deref(), Some("one"));
+    }
+
+    #[test]
+    fn bare_hashes_line_ends_a_section() {
+        assert_eq!(
+            section("## A\none\n##\ntwo\n## B\n", "A").as_deref(),
+            Some("one")
+        );
     }
 }

@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::{Json, Parameters};
-use rmcp::{ServerHandler, tool, tool_handler, tool_router};
+use rmcp::service::RequestContext;
+use rmcp::{RoleServer, ServerHandler, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
@@ -17,9 +18,9 @@ use crate::{CheckpointArgs, CheckpointResult, Client, PickupArgs, PickupResult};
 
 const INSTRUCTIONS: &str = "autobahn-client couples git with the autobahn tracker on this machine.
 
-To start or resume a task, call pickup. It claims the task and, if the task has a handoff, checks out the pushed commit the handoff points at. Read latest_handoff before doing anything else. If checkout_skipped is set, the code was not checked out; it says why.
+To start or resume a task, call pickup. It claims the task and, if the task has a handoff, checks out the pushed commit the handoff points at; with no handoff commit, it puts the repository on the task branch task/<ref in lowercase>. Read latest_handoff before doing anything else. If checkout_skipped is set, the code was not checked out; it says why.
 
-To save your state, call checkpoint with a handoff body. It commits the working tree, pushes the branch, and records the handoff against the pushed commit. Set release=true when you are stopping, so someone else can pick the task up. Never commit to main or master; create a branch for the task first.
+To save your state, call checkpoint with a handoff body. It commits the working tree, pushes the branch, and records the handoff against the pushed commit. Set release=true when you are stopping, so someone else can pick the task up. It refuses, with nothing committed or pushed, if you do not hold the task; call pickup first. Never commit to main or master.
 
 The handoff body is markdown with these sections: Goal, Done, Decisions (and why), Ruled out, Left to do, Open questions, How to verify. Write it for a reader with none of your context, who may be a different agent on a different machine. Pass your model and session id on both calls.
 
@@ -96,7 +97,8 @@ pub struct CheckpointParams {
     pub body: String,
     /// Your model identifier, e.g. "claude-opus-5-5".
     pub model: Option<String>,
-    /// Your session id, so a same-agent pickup can resume it.
+    /// Your session id, so a same-agent pickup can resume it. Ignored when
+    /// the call carries Codex's `x-codex-turn-metadata.session_id`.
     pub session_id: Option<String>,
     /// Commit message for uncommitted changes. Default "wip(TASK): checkpoint".
     pub commit_message: Option<String>,
@@ -120,12 +122,35 @@ pub struct PickupParams {
     pub task: String,
     /// Your model identifier.
     pub model: Option<String>,
-    /// Your session id.
+    /// Your session id. Ignored when the call carries Codex's
+    /// `x-codex-turn-metadata.session_id`.
     pub session_id: Option<String>,
     /// Lease length, 1-480 minutes. Default 30.
     pub lease_minutes: Option<i64>,
     /// Repository directory. Default: the directory the server started in.
     pub repo_path: Option<PathBuf>,
+}
+
+/// The session id Codex sends with each tool call, in the request's
+/// `_meta["x-codex-turn-metadata"].session_id` (codex-cli 0.173.0). In a
+/// top-level `codex exec` thread it equals the `thread.started` id that
+/// `codex exec resume` takes; sub-agent threads were not checked. The key
+/// is Codex's own (the `x-codex-` prefix), so it is read whatever `--agent`
+/// says.
+pub fn codex_session_id(meta: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+    meta.get("x-codex-turn-metadata")?
+        .get("session_id")?
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+/// The session id Codex sent in the request's metadata, else the caller's
+/// `session_id`. The metadata comes first because Codex models have passed
+/// ids they guessed (one from a directory name); the metadata is set by
+/// Codex itself.
+fn session_id(given: Option<String>, ctx: &RequestContext<RoleServer>) -> Option<String> {
+    codex_session_id(&ctx.meta).or_else(|| given.filter(|s| !s.is_empty()))
 }
 
 fn out<T>(r: anyhow::Result<T>) -> Result<Json<T>, String> {
@@ -161,10 +186,11 @@ impl Mcp {
 #[tool_router]
 impl Mcp {
     #[tool(
-        description = "Commit and push the working tree, then record a handoff pointing at the pushed commit. With release=true, also release the task."
+        description = "Commit and push the working tree, then record a handoff pointing at the pushed commit. With release=true, also release the task. Refused, with nothing committed or pushed, if you do not hold the task."
     )]
     async fn checkpoint(
         &self,
+        ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<CheckpointParams>,
     ) -> Result<Json<CheckpointResult>, String> {
         self.refuse_in_worker("checkpoint")?;
@@ -174,7 +200,7 @@ impl Mcp {
                 task: p.task,
                 body: p.body,
                 model: p.model,
-                session_id: p.session_id,
+                session_id: session_id(p.session_id, &ctx),
                 commit_message: p.commit_message,
                 include_untracked: p.include_untracked,
                 release: p.release,
@@ -254,10 +280,11 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Claim a task and check out the commit its latest handoff points at. Returns the handoff; read it first."
+        description = "Claim a task and check out the commit its latest handoff points at; with no handoff commit, put the repository on the task branch task/<ref in lowercase>. Returns the handoff; read it first."
     )]
     async fn pickup(
         &self,
+        ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<PickupParams>,
     ) -> Result<Json<PickupResult>, String> {
         self.refuse_in_worker("pickup")?;
@@ -266,7 +293,7 @@ impl Mcp {
             .pickup(PickupArgs {
                 task: p.task,
                 model: p.model,
-                session_id: p.session_id,
+                session_id: session_id(p.session_id, &ctx),
                 lease_minutes: p.lease_minutes,
                 repo_path: p.repo_path,
             })
