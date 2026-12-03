@@ -87,7 +87,8 @@ repository on the task branch, `task/<ref in lowercase>`, and
 that name, or a new branch at the tip of the remote's default branch. Work
 there; `checkpoint` pushes it. If `pickup` could not move the repository
 (uncommitted changes, an untracked file the branch would overwrite, no
-remote pointing at the project's repository), `checkout_skipped` says why.
+remote pointing at the project's repository, or, with no URL recorded, no
+remote to use), `checkout_skipped` says why.
 A project with no repository URL recorded is not checked: pass
 `repo_path` for the right clone. If you were already on the task
 branch, it stays there with your changes.

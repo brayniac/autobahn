@@ -247,7 +247,9 @@ models.
   and `task_branch`. If the task's project has a repository URL, it uses
   the remote that points at it, and skips (`checkout_skipped`) when no
   remote does; otherwise it uses the current branch's upstream remote, the
-  only remote, or `origin`. It switches to the local branch if one exists, else
+  only remote, or `origin`. An existing local task branch keeps its
+  upstream and push remote, and `checkpoint` pushes there; `checked_out`
+  reports the remote `pickup` used. It switches to the local branch if one exists, else
   creates it from the remote's branch of that name if the remote has one,
   else creates it at the tip of the remote's default branch after a fetch.
   It sets the branch's upstream to the same name on that remote when none
