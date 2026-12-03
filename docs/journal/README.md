@@ -85,7 +85,7 @@ Newest first. Entries dated 2026-11-30 are retrospective, reconstructed on
 
 | Opened | Effort | Status | Result |
 | --- | --- | --- | --- |
-| 2026-12-02 | [Inkling 2 Mini against Qwen3.8-27B q8_0 for pi-local](2026-12-02-inkling-vs-qwen-pi-local.md) | open | Inkling decodes 3.2-3.6x faster than Qwen on macmini, prefill no faster; replays running |
+| 2026-12-02 | [Inkling 2 Mini against Qwen3.8-27B q8_0 for pi-local](2026-12-02-inkling-vs-qwen-pi-local.md) | shipped | Recommends switching pi-local to Inkling UD-Q4_K_XL, pending the owner: about 3x the decode rate, 3 of 5 replays accepted and 2 unsupported claims for each model |
 | 2026-12-01 | [Test hygiene: fail on leftovers, audit globals](2026-12-01-test-hygiene.md) | shipped | Shared `test-support/hygiene.rs` sandbox and exit check; git env cleared; CI runs 50 simulator seeds |
 | 2026-12-01 | [Adopt an engineering journal](2026-12-01-adopt-journal.md) | shipped | Convention, `AGENTS.md` section, three seed entries; worker prompt change left to do |
 | 2026-11-30 | [Per-attempt usage and a public `/metrics`](2026-11-30-usage-and-metrics.md) | shipped | Usage columns filled at ingest; unauthenticated `/metrics` behind a Host check, with a project exclusion list |
