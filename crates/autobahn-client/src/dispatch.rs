@@ -1663,7 +1663,9 @@ pub(crate) struct FinishHooks<'a> {
 }
 
 /// Commit what the worker left, push it, and release the task with the
-/// handoff: to `review` if the worker succeeded, else `ready`.
+/// handoff: to `review` if the worker succeeded, else `failed_state` (the
+/// state the job's task was dispatched from, by the supervisor's
+/// `lost_state`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn finish(
     worktree: &Path,
@@ -1674,6 +1676,7 @@ pub(crate) async fn finish(
     agent: &AgentInfo,
     body: String,
     succeeded: bool,
+    failed_state: &str,
     target: PushTarget,
     fhooks: &FinishHooks<'_>,
 ) -> std::result::Result<(CodeRef, Option<Handoff>), FinishError> {
@@ -1762,7 +1765,7 @@ pub(crate) async fn finish(
         code: Some(code.clone()),
         agent: Some(agent.clone()),
     };
-    let state = if succeeded { "review" } else { "ready" };
+    let state = if succeeded { "review" } else { failed_state };
     let released: Result<Value> = tracker
         .call(
             "release_task",

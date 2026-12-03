@@ -85,6 +85,7 @@ Newest first. Entries dated 2026-11-30 are retrospective, reconstructed on
 
 | Opened | Effort | Status | Result |
 | --- | --- | --- | --- |
+| 2026-12-03 | [Release a failed, timed-out or canceled job into the state it was dispatched from](2026-12-03-release-dispatched-from-state.md) | shipped | One rule for every release of a job with a worker: `review` and `blocked` kept, else `ready`; never-started jobs still restore `backlog` |
 | 2026-12-03 | [Stop a dispatched worker when it is idle, not at a fixed time](2026-12-03-worker-deadlines.md) | shipped | `idle_timeout_minutes` and `max_minutes`; progress from output, commits, the handoff and tool calls in their own process group; `extend_job`; SIGTERM then SIGKILL |
 | 2026-12-03 | [Codex's model from tool-call metadata](2026-12-03-codex-model-metadata.md) | shipped | `pickup` and `checkpoint` record `x-codex-turn-metadata.model` in place of the `model` argument; test mutation-checked, no Codex run |
 | 2026-12-02 | [Tell the lead when a dispatched job fails or times out](2026-12-02-failure-notices.md) | shipped | `autobahn-client notices` from job records; Claude Code hooks (prompt, session start, `Stop` blocks once) and a pi extension with a 60 s idle timer; channels deferred; idle Claude Code lead waits for its next prompt |

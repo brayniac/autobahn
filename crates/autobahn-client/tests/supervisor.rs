@@ -734,6 +734,54 @@ async fn recovery_releases_into_review_or_blocked_when_dispatched_from_it() {
     }
 }
 
+/// A job that fails, times out or is canceled releases its task into the
+/// state it was dispatched from, by the rule recovery uses: `review` into
+/// `review`, `blocked` into `blocked`, anything else into `ready` (AB-85).
+#[tokio::test]
+async fn a_failed_timed_out_or_canceled_job_releases_into_the_dispatched_from_state() {
+    for (prior, ts, end) in [
+        ("review", TaskState::Review, "review"),
+        ("blocked", TaskState::Blocked, "blocked"),
+        ("ready", TaskState::Ready, "ready"),
+    ] {
+        for how in ["failed", "timed_out", "canceled"] {
+            let s = setup().await;
+            s.svc
+                .update_task(
+                    &s.admin,
+                    "WEB-1",
+                    autobahn_server::service::TaskPatch {
+                        state: Some(ts),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let w = match how {
+                "failed" => worker(&script(&s, "bad.sh", "echo boom\nexit 3")),
+                _ => gated(&s),
+            };
+            let mut b = D::new(w);
+            if how == "timed_out" {
+                b.hooks.timeout_ms = Some(1000);
+            }
+            let d = b.build(&s);
+            let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+            if how == "canceled" {
+                wait_file(&job_dir(&s, &job.id).join("started"), 30).await;
+                d.cancel(&job.id).await.unwrap();
+            }
+            let j = wait_done(&d, &job.id, 60).await;
+            let want = if how == "failed" { "failed" } else { how };
+            assert_eq!(j.end.as_deref().unwrap_or("failed"), want, "{how}: {j:?}");
+            let t = task(&s, "WEB-1").await;
+            assert_eq!(t["task"]["state"], end, "{how}, dispatched from {prior}");
+            assert!(t["task"]["lease_holder"].is_null());
+            assert!(t["latest_handoff"].is_object(), "{how}");
+        }
+    }
+}
+
 /// SIGTERM to the supervisor while the worker runs releases a task
 /// dispatched from `review` into `review`, as recovery of a lost job does.
 #[tokio::test]
