@@ -2009,6 +2009,11 @@ async fn worker_stage(
     let mut check = tokio::time::interval(sup.hooks.progress_every());
     check.tick().await;
     let grace = sup.hooks.term_grace();
+    // Write the deadline fields again when one moves by more than this:
+    // 5 s, or half the check interval when that is shorter (in tests).
+    let drift = DEADLINE_DRIFT
+        .min(sup.hooks.progress_every() / 2)
+        .as_millis() as u64;
     let child = gate.child.as_mut().context("no worker process")?;
     let (worker_end, exit_code, error) = loop {
         tokio::select! {
@@ -2040,7 +2045,7 @@ async fn worker_stage(
                 deadline.as_mut().reset(dl.at());
                 let now = Recorded::of(&dl, last_kind);
                 // A failed write (logged by `save`) is tried again next tick.
-                if recorded.differs(&now) && sup.save(|s| now.write(s)).is_ok() {
+                if recorded.differs(&now, drift) && sup.save(|s| now.write(s)).is_ok() {
                     recorded = now;
                 }
             }
@@ -2063,7 +2068,7 @@ async fn worker_stage(
                 // later by the time spent asleep. Keep `deadline_ms` in step
                 // so `notices` does not report a healthy job as overdue.
                 let now = Recorded::of(&dl, last_kind);
-                if (!extends.is_empty() || recorded.differs(&now))
+                if (!extends.is_empty() || recorded.differs(&now, drift))
                     && sup.save(|s| now.write(s)).is_ok()
                 {
                     recorded = now;
@@ -2148,11 +2153,11 @@ impl Recorded {
     }
 
     /// Whether `now` is worth a write: a value moved by more than
-    /// [`DEADLINE_DRIFT_MS`], or the kind of progress changed.
-    fn differs(&self, now: &Recorded) -> bool {
-        self.deadline_ms.abs_diff(now.deadline_ms) > DEADLINE_DRIFT_MS
-            || self.max_deadline_ms.abs_diff(now.max_deadline_ms) > DEADLINE_DRIFT_MS
-            || self.last_progress_ms.abs_diff(now.last_progress_ms) > DEADLINE_DRIFT_MS
+    /// `drift_ms`, or the kind of progress changed.
+    fn differs(&self, now: &Recorded, drift_ms: u64) -> bool {
+        self.deadline_ms.abs_diff(now.deadline_ms) > drift_ms
+            || self.max_deadline_ms.abs_diff(now.max_deadline_ms) > drift_ms
+            || self.last_progress_ms.abs_diff(now.last_progress_ms) > drift_ms
             || self.kind != now.kind
     }
 
@@ -2165,8 +2170,10 @@ impl Recorded {
 }
 
 /// How far a recorded deadline value may drift from its current value
-/// before the worker stage records it again.
-const DEADLINE_DRIFT_MS: u64 = 5_000;
+/// before the worker stage records it again. Progress seen at each 10 s
+/// check moves the deadline by about 10 s, so a worker making progress
+/// has its deadline written at every check.
+const DEADLINE_DRIFT: Duration = Duration::from_secs(5);
 
 /// The deadline in ms since the epoch: `now_ms` plus the time left on the
 /// worker's timer.
