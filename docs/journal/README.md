@@ -87,6 +87,7 @@ Newest first. Entries dated 2026-11-30 are retrospective, reconstructed on
 | --- | --- | --- | --- |
 | 2026-12-02 | [One task end to end through Codex](2026-12-02-codex-round-trip.md) | shipped | `codex exec` handoff picked up by Claude Code; needed three overrides, six follow-up tasks (AB-69 to AB-74) |
 | 2026-12-02 | [Claiming a task in review moves it to in_progress](2026-12-02-claim-from-review.md) | shipped | Claim moves review to in_progress; lease expiry returns it to review via `tasks.in_progress_from` |
+| 2026-12-02 | [Per-project training setting](2026-12-02-project-training.md) | shipped | `projects.training` overrides the customer's opt-in either way; `project-training PROJECT in\|out\|inherit` |
 | 2026-12-02 | [Rename a project's key](2026-12-02-project-rename.md) | shipped | `project-rename OLD NEW [--force]`; former keys kept as aliases and resolved everywhere; handoff branches kept |
 | 2026-12-02 | [Design: inference endpoints, autobahn's client side](2026-12-02-inference-gateway.md) | open | Endpoint contract and client tasks in `docs/inference-gateway.md`, waiting for owner review; the gateway itself is in interchange |
 | 2026-12-01 | [Job supervisors: jobs that outlive the MCP process](2026-12-01-job-supervisors.md) | shipped | Stage 1: a detached supervisor per job, state files, cancel from any client, queue, recovery; stage 2 is AB-52 |

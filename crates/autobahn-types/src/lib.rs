@@ -129,7 +129,8 @@ impl AttemptOutcome {
 
 /// One headless worker run on a task, as autobahn-client records it when
 /// the job ends. `prompt`, `trajectory` and `diff` are kept only for
-/// customers opted in to training; for others the server drops them.
+/// projects whose effective training setting is in (the project's own, else
+/// its customer's); for others the server drops them.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct NewAttempt {
     /// Task reference, e.g. "WEB-12".
@@ -220,7 +221,7 @@ pub struct Attempt {
     pub prompt_template: Option<String>,
     pub prompt_template_version: Option<String>,
     /// Whether any of the prompt, trajectory and diff was kept. False when
-    /// the customer was not opted in to training, or when the prompt was
+    /// the project was not opted in to training, or when the prompt was
     /// dropped for size, which drops the other two; `content_notes` says
     /// what was dropped.
     pub content_stored: bool,
