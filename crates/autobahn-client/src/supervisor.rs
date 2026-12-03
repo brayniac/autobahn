@@ -2662,7 +2662,7 @@ async fn after_worker(sup: &mut Sup, sig: &Signals, lr: LoopResult, prep: &Prepa
                 s.job.exit_code = lr.exit_code;
                 s.push_check = check.as_ref().map(|(c, _)| c.as_str().to_string());
             })?;
-            // A release that got no response for its whole budget was never
+            // A release that ran out of budget (`Unreachable`) was never
             // applied (a release is sent again only when its request did not
             // leave this machine or the server answered that it was not
             // applied), so the worker's handoff is kept for the next client

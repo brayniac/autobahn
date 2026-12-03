@@ -86,12 +86,13 @@ and a `v<digit>` tag builds the server's Debian package.
 - autobahn-client sends a call again when the server answers 503 with
   `Retry-After`, or with a tool error that starts `database busy, not
   applied, retry:`. This includes `claim_task` and `release_task`. The
-  retries share the 60 s or 15 minute budget of other retries. The server
-  answers after at least its 30 s busy timeout. It takes at least 60 s when
-  the token's last use is due to be recorded (never recorded, or at least a
-  minute old). A failed record leaves it due, so under a held lock this
-  applies to every request from the token. Each try of a tool call is
-  allowed at least 30 s, so a held lock can still fail an interactive call.
+  retries count against the same budget as the call's other retries. The
+  server answers after at least its 30 s busy timeout. It takes at least
+  60 s when the token's last use is due to be recorded (never recorded, or
+  at least a minute old). A failed record leaves it due, so under a held
+  lock this applies to every request from the token. Each try of a tool
+  call is allowed at least 30 s, so a held lock can still fail an
+  interactive call.
   A 503 without `Retry-After` is still treated as "may have been applied".
   (AB-98)
 

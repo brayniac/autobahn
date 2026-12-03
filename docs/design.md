@@ -3880,10 +3880,11 @@ and a request runs several statements. autobahn-client's HTTP uploads
 (`Tracker::post`) time out at 120 s; its MCP tool calls allow each step
 at least 30 s and at most 120 s (`try_timeout`).
 
-`authenticate` records a token's `last_used_at`, at most once a minute
-per token (`LAST_USED_INTERVAL_MS`). If that write fails, the server logs
-a warning and serves the request. `token-list` shows the value, so it can
-be up to a minute behind.
+`authenticate` records a token's `last_used_at` when the stored value is
+missing or at least a minute old (`LAST_USED_INTERVAL_MS`). If that write
+fails, the server logs a warning, serves the request, and the next request
+tries again. `token-list` shows the value: up to a minute behind, and more
+while writes fail.
 
 ## MCP tools
 

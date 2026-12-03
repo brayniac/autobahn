@@ -1593,8 +1593,8 @@ pub(crate) async fn upload_attempt_with(
                 job_dir.join(REJECTED_ATTEMPT_FILE).display()
             )));
         }
-        // The tracker has already retried a call that got no response, or
-        // only busy answers, for its whole budget; `delays` are for a 401,
+        // The tracker has already retried, for its whole budget, a call whose
+        // every try got no response or a busy answer; `delays` are for a 401,
         // 408 or 429, a 5xx other than 502-504, or any other failure that is
         // neither a 4xx nor a lack of response.
         let delay = if crate::tracker::is_unreachable(&err) {
