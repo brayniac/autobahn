@@ -279,19 +279,12 @@ dispatch_policy = "small tasks whose acceptance criteria name a test go to pi-lo
 
 ### pi-local's model
 
-The `pi-local` worker runs pi against llama-server on the MacBook's port
-8081. It currently runs Qwen3.8-27B q8_0 on build b10502, which decodes at
-about 11 tok/s. AB-67 compared that with Inkling 2 Mini, a mixture-of-experts
-model (UD-Q4_K_XL GGUF, llama.cpp b12774). See
-`docs/journal/2026-12-02-inkling-vs-qwen-pi-local.md`. Inkling decoded about
-3x faster on both macmini and the MacBook. Over five replayed pi-local tasks
-it met the acceptance criteria as often as Qwen (3 of 5) and made as many
-unsupported handoff claims (2). The entry recommends switching, with
-conditions, and gives the server command and the `client.toml` and pi
-`models.json` changes. The switch needs the owner's agreement and has not
-been made. Neither model's tests can be trusted unreviewed: both wrote tests
-that pass on unfixed code, so keep mutation-checking pi-local's tests in
-review.
+The `pi-local` worker runs pi against llama-server on port 8081 of the
+machine running the client. It currently serves Qwen3.8-27B q8_0 on
+llama.cpp b10502, which decodes at about 11 tok/s. A comparison with
+Inkling 2 Mini, and the commands for switching to it, are in
+`docs/journal/2026-12-02-inkling-vs-qwen-pi-local.md`. pi-local's tests have
+passed on unfixed code with both models, so mutation-check them in review.
 
 ### Codex headless
 

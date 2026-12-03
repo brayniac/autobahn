@@ -13,7 +13,9 @@ prs: []
 pi-local decodes at about 11 tok/s on the MacBook (Qwen3.8-27B q8_0, a dense
 model, on llama-server b10502), and decode is about 82% of the server's busy
 time (cumulative `/metrics`, quoted in the AB-67 task body). Inkling 2 Mini is a
-mixture-of-experts model with 26.4B parameters, 5.4B active per token. Decide
+mixture-of-experts model with 26.4B parameters, 3.4B active per token (5.4B
+effective, because its middle layers run three times; checkpoint `README.md`).
+Decide
 whether pi-local should switch to it, from throughput ratios and replayed
 pi-local tasks, all measured as SystemsLab experiments on `host:macmini`.
 
@@ -30,8 +32,11 @@ The scripts and inputs are artifacts on the context.
 
 ## Question and predictions (written before any run)
 
-The same text is in the SystemsLab context description,
-context `01a23812-231a-70ce-d51d-eeae775f32bd`.
+The SystemsLab context description (context
+`01a23812-231a-70ce-d51d-eeae775f32bd`) carries the same predictions with
+three differences in wording. Its P1 notes that UD-Q4_K_XL replaced the
+NVFP4 arm after the convert run. Its P5 names Inkling Q8_0 and Qwen q8_0. Its
+P6 says "acceptance commands" where this entry says "acceptance criteria".
 
 - P1 decode: Inkling NVFP4 tg128 is at least 3x Qwen q8_0 on b12774, and
   Inkling Q8_0 at least 2x. Refuted if Inkling NVFP4 decode is under 2x.
@@ -108,16 +113,17 @@ but sampled memory wrongly and is left out.
 ## Throughput and memory
 
 Eight configurations, four rounds, one run of each configuration per round in
-an order rotated by three places each round (`submit-matrix.sh` logic; the
-experiment names are `ab67-tput-r<round>-<config>`). Every run hashed its
+an order rotated by three places each round (`submit-matrix.sh`, a context
+artifact; the experiment names are `ab67-tput-r<round>-<config>`). Every run hashed its
 model file before measuring. Values are the mean of 4 runs, with the spread
 (max - min) / mean in brackets; the A-vs-A floor is above. pp512 and tg128
 are from `llama-bench -p 512 -n 128 -r 3`; "pp 30k" and "tg at 30k" are the
 llama-server timings for a 30,000-token prompt followed by 128 generated
 tokens; "tg at 512" is the same after a 512-token prompt. Server settings:
 `-ngl 999 -c 65536 -np 1 --jinja --metrics`. MTL0 memory is llama.cpp's own
-breakdown at load (`common_memory_breakdown_print`): model + context (KV) +
-compute buffers, MiB. RSS is the peak llama-server RSS from a 1 s sampler.
+breakdown as printed at server exit (`common_memory_breakdown_print`, with
+`-lv 4`): model + context (KV) + compute buffers, MiB. RSS is the largest
+per-run peak of the 4 runs, from a 1 s sampler of llama-server's RSS.
 
 | Config | pp512 | tg128 | pp 30k | tg at 30k | tg at 512 | MTL0 MiB (model + ctx + compute) | RSS GiB |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -144,19 +150,20 @@ runs ended `success`; each checked after stopping its server that no
 `llama-server` or `llama-bench` process was left (`leftover.txt` = `none` in
 every run).
 
-What the numbers say:
+Results:
 
 - P1 (decode) holds: Inkling decodes 3.2x to 3.6x faster than Qwen q8_0 at
-  short context and 2.9x to 3.2x at 30k. The mechanism is not the one the
-  prediction assumed. UD-Q4_K_XL (16.3 GB of weights) and Q6_K (22.0 GB) decode
-  at the same 36 tok/s, so decode is not limited by weight bandwidth on this
-  host; Q8_0 (26.1 GB) is 10% slower. I did not profile what limits it; the
+  short context, and 2.9x to 3.2x at 30k with `-fa on` (2.6x to 2.8x with
+  `-fa off`). The mechanism is not the one the prediction assumed.
+  UD-Q4_K_XL (15.9 GiB of weights on the GPU) and Q6_K (21.5 GiB) decode at
+  the same 36 tok/s, so decode is not limited by weight bandwidth on this
+  host; Q8_0 (25.4 GiB) is 10% slower. I did not profile what limits it; the
   graph has about 11,500 nodes per token (`sched_reserve` lines in
   `server.log`).
 - P2 (prefill) is refuted: pp512 is 1.32x to 1.39x, and prefill of a 30k
   prompt is 0.89x to 1.01x, no faster than Qwen.
 - P3 (flash attention): `-fa on` works and stays on the GPU (2 graph splits,
-  the same as `-fa off`; no fallback or error line in `server.log` or
+  the same as `-fa off`; no warning or error line in `server.log` or
   `bench.stderr`). Metal reports `FLASH_ATTN_EXT` with an indexed bias as
   unsupported (`ggml/src/ggml-metal/ggml-metal-device.m:1749`), so
   `src/llama-graph.cpp:3219-3225` drops the indexed bias and passes a dense
@@ -165,10 +172,11 @@ What the numbers say:
   30k prompt, and saves 3 GiB of compute buffer. The prediction "no speedup"
   is right for prefill and wrong for long-context decode.
 - P4 (build) is refuted: b10502 is 18% slower than b12774 at 30k prefill,
-  7% at pp512 and 3% at decode, all outside the floor.
+  7% at pp512 and 3% to 5% at decode, all outside the floor.
 - P5 (memory) holds: the largest configuration, Inkling Q8_0 with `-fa off`,
-  takes 38.0 GiB of the 56 GiB Metal limit. Every configuration loaded.
-  Inkling's KV cache at 64k context is 2.3 GiB against Qwen's 4.2 GiB (20 of
+  takes 38,032 MiB (37.1 GiB) of the 57,344 MiB (56 GiB) Metal limit. Every
+  configuration loaded. Inkling's KV cache at 64k context is 2,291 MiB
+  (2.2 GiB) against Qwen's 4,245 MiB (4.1 GiB) (20 of
   Inkling's 24 layers use a 1,024-token sliding window, `config.json`
   `local_layer_ids`).
 
@@ -197,8 +205,8 @@ b12774 with `-fa on`. The time limit was 4,000 s for both: the original jobs
 ran under a 60-minute limit (AB-32's ran 58:54, first to last trajectory
 entry), scaled by the MacBook's decode rate over macmini's. `client.toml`
 now allows 240 minutes, so the two replays that hit the limit after
-committing and writing a handoff (AB-21 Qwen, AB-32 Inkling) would not be cut
-off today.
+committing and writing a handoff (AB-21 Qwen, AB-32 Inkling) would have had
+240 minutes instead of 4,000 s.
 
 Acceptance and unsupported claims come from a blind review of each replay by
 a fresh agent (appendix), checked by me against the files.
@@ -232,8 +240,8 @@ What failed, per replay:
 - AB-21 Inkling: the test grows the file before `read_trajectory` lists it,
   so it does not test "a file larger than its listed size" and passes on the
   base code (test `trajectory_over_cap_is_refused_despite_small_listed_size`
-  in the experiment's `diff.patch`). The handoff calls
-  the reworded refusal message "the existing warning".
+  in the experiment's `diff.patch`). The handoff calls the reworded refusal
+  message the existing warning.
 - AB-24 Inkling: the tests were never run against an unbounded read, which
   the acceptance criteria require, and the handoff says one of them "fails
   under the old whole-file read" without a run behind it. Its `file_tail`
@@ -250,7 +258,9 @@ What failed, per replay:
 - AB-32 Qwen: no change after 4,000 s. Its one multi-part edit to
   `dispatch.rs` failed because the second hunk did not match the file, and
   the run ended while it re-read the file. The original pi-local attempt on
-  AB-32 also timed out.
+  AB-32 also timed out, but only after writing a change (commit `0f2ad23`)
+  that a later attempt kept unchanged. One replay per task does not show
+  this run-to-run variance.
 
 Both models wrote a `file_tail` test that passes on the unfixed code in
 AB-24, whose original pi-local attempt was also rejected. Five tasks with one
@@ -297,9 +307,10 @@ Qwen pair differs by 7% in tg128 and 9% in pp 30k, the Inkling pair by 3% and
 Qwen prefills at 190 tok/s (512 tokens) and 166 tok/s (30k) against 418 and
 302 on the M5 Pro, while Inkling is within 8% across the two hosts (596
 against 554, 284 against 270). So Inkling prefills 1.7x to 3.1x faster than
-Qwen on the MacBook, against 0.9x to 1.3x on macmini. I did not measure why. The MacBook numbers match
-production: `:8081`'s cumulative decode rate is about 11 tok/s (task body)
-and Qwen's tg at 30k here is 11.2 to 11.5.
+Qwen on the MacBook, against 0.9x to 1.3x on macmini. I did not measure why.
+The MacBook numbers match production: `:8081`'s cumulative decode rate is about 11 tok/s (task body)
+and Qwen's tg at 30k here is 11.2 to 11.5 (production runs b10502, which
+decoded 3% to 5% slower than b12774 on macmini).
 
 ## Recommendation
 
@@ -307,7 +318,7 @@ Switch pi-local to Inkling 2 Mini UD-Q4_K_XL on llama.cpp b12774, served from
 the MacBook as now, with the conditions below. Nothing in production has
 changed; the owner decides.
 
-P6, the decision rule written before any run, says switch: Inkling met the
+P6's condition for switching, written before any run, is met: Inkling met the
 acceptance criteria in as many replays as Qwen (3 of 5 each) and had no more
 unsupported handoff claims per replay (0.4 each). Throughput favours Inkling
 on both hosts. On macmini it decodes 3.2x to 3.6x faster and prefills no
@@ -318,14 +329,15 @@ The chip caveat: every ratio in the throughput matrix was measured on
 macmini's M5 Pro, and absolute rates there do not carry over to the MacBook's
 M4 Max, which has different memory bandwidth and compute. The MacBook
 confirmation above (two runs per model) shows a smaller short-context decode
-ratio (2.79x) and a larger prefill ratio than macmini. The quality results
-depend on the weights and not on the chip.
+ratio (2.79x) and a larger prefill ratio than macmini. Acceptance depends on
+the weights and, for the three replays that hit the 4,000 s limit, on the
+host's speed.
 
 Conditions:
 
 - The owner agrees before anything changes.
 - Five replays of one run each cannot tell the models apart on quality. The
-  rule passed on a tie. Keep the dispatch policy's instruction to
+  condition was met on a tie. Keep the dispatch policy's instruction to
   mutation-check pi-local's tests in review. Both models wrote a test that
   passes on unfixed code (AB-21 Inkling, AB-24 both).
 - Keep the Qwen GGUF and the b10502 binary in place, so going back is a
@@ -334,10 +346,11 @@ Conditions:
   My runs did not use those flags. b12774's `--help` lists both.
 
 The server command for the MacBook. The weights are already on the MacBook at
-`/Users/brian/systemslab-stage/ab-67/Inkling-2-Mini-UD-Q4_K_XL.gguf` (sha256
+`~/systemslab-stage/ab-67/Inkling-2-Mini-UD-Q4_K_XL.gguf` (sha256
 `e64276656f072e9b2197a61723667cbdb71da66a716ffd966e572c21088f3cd3`, checked
 on copy). The path below is a suggested permanent home. I don't know whether
-the MacBook's `:8081` server is started by `converge-mac` or by hand, so I
+the MacBook's `:8081` server is started by brayniac/infra's `converge-mac`
+or by hand, so I
 have not said where this line goes.
 
 ```sh
@@ -377,38 +390,64 @@ after committing its work and writing its handoff.
 
 ## Prediction outcomes
 
-- P1 decode: held (3.2x to 3.6x on macmini).
+- P1 decode (UD-Q4_K_XL in place of NVFP4): held (3.2x to 3.6x on macmini).
 - P2 prefill: refuted (1.3x at 512 tokens, 0.9x at 30k on macmini).
 - P3 flash attention: refuted for long-context decode. On Metal, `-fa on`
   falls back to ordinary flash attention with a dense bias mask. It is 15%
   faster at decode after 30k tokens and 10% slower at 30k prefill.
 - P4 build: refuted. b10502 is 18% slower than b12774 at 30k prefill.
-- P5 memory: held. The largest configuration takes 38.0 GiB of 56.
-- P6 quality: the rule says switch (3 of 5 accepted each; 0.4 unsupported
-  claims per replay each).
+- P5 memory: held. The largest configuration takes 37.1 GiB of 56.
+- P6 quality: the condition for switching is met (3 of 5 accepted each; 0.4
+  unsupported claims per replay each). It is a necessary condition, so it
+  permits the switch; the throughput results are the reason to make it.
+
+## Ruled out
+
+- A GGUF converted to NVFP4 with v1.1.0's tooling. b12774's
+  `conversion/inkling2.py` `dequant_model()` writes BF16, and `llama-quantize`
+  has no NVFP4 output type ("No NVFP4 GGUF from v1.1.0's converter" above).
+  Reopen when a llama.cpp release keeps NVFP4 experts through conversion or
+  `llama-quantize` gains an NVFP4 output type.
+
+## Left to do
+
+- The owner decides whether to switch.
+- If yes: apply the server command, `models.json` and `client.toml` changes
+  above, and watch the first pi-local attempts on the new backend.
+- Measure Inkling with production's `--no-kv-unified --cache-ram 8192`,
+  which these runs did not use.
+- Find out whether brayniac/infra's `converge-mac` manages the MacBook's
+  `:8081` server, which decides where the command line goes.
+
+What shipped is this study and its recommendation. Verify with `systemslab
+context show 01a23812-231a-70ce-d51d-eeae775f32bd`: 53 experiments
+`success` and one `failure`, the refused v1 MacBook run
+(`ab67-mbconfirm-r1-ink-q4kxl-on`, `01a239bb-b535-7111-b737-43bbe63eccf6`).
 
 ## Running an engine on demand as a SystemsLab job (for AB-34)
 
 This was the first time an inference engine ran as a SystemsLab job here.
 What took extra work, in the order it came up:
 
-- Weights do not fit the artifact path. Each experiment downloads its
-  artifacts afresh, and the GGUFs are 17 to 52 GB. I staged them out of band
+- The GGUFs are too large to ship as experiment artifacts. Each experiment
+  downloads its artifacts afresh, and the GGUFs are 17 to 52 GB. I staged them out of band
   with rsync to `macmini:/Volumes/Store/ab-67` (and to
-  `/Users/brian/systemslab-stage/ab-67` on the MacBook) and made every job
+  `~/systemslab-stage/ab-67` on the MacBook) and made every job
   hash its model before measuring. Hashing took 31 to 61 s per run (17.6 GB
   to 29 GB, `model.txt`), longer than the server's load. An engine host
   needs a weight store that jobs can name by sha256.
-- Nothing stops the engine for you. A job that fails or is cancelled leaves
-  `llama-server` running unless the script traps EXIT and kills it. Each
+- SystemsLab does not stop an engine the job started. I expect a job that
+  fails or is cancelled to leave `llama-server` running unless the script
+  traps EXIT and kills it; I did not test this, and the scripts trap EXIT as
+  a precaution. Each
   script also checks for leftover engines after stopping its own and records
   the result (`leftover.txt`).
-- No service endpoint. A job cannot offer a port to another job or to a
-  client outside SystemsLab, so the replay job runs the engine and the client
+- A job cannot expose a port to another job or to a client outside
+  SystemsLab, so the replay job runs the engine and the client
   (pi) together on localhost. A gateway that hands work to an engine started
   on demand needs that primitive, or has to start engines itself.
-- "Is the GPU free?" is the job's problem. The scheduler holds a host for one
-  job, but the MacBook also runs the production engine outside SystemsLab, so
+- The job has to check that the GPU is free. The scheduler holds a host for
+  one job, but the MacBook also runs the production engine outside SystemsLab, so
   the MacBook script has to find it, leave it alone, and refuse to run while
   a pi-local worker is active. Matching processes with `pgrep -f` was wrong
   the first time: another agent's command line contained "llama-server" in
@@ -423,9 +462,9 @@ What took extra work, in the order it came up:
 - The CLI's aligned `artifact list` pads names with spaces; scripts need
   `-A`. The MCP SystemsLab server returned 403 and its login failed during
   OAuth discovery, so all of this used the CLI.
-- Long jobs survive a server outage. Between about 00:25 and 00:36 UTC on
-  2026-12-03 the SystemsLab server's host was unreachable; the running replay
-  (`01a2387b-e5e5`) finished and uploaded normally.
+- One replay (`01a2387b-e5e5`) ran through an outage of the SystemsLab
+  server's host, between about 00:25 and 00:36 UTC on 2026-12-03, and
+  uploaded its artifacts normally.
 - Cold start is small next to everything else: the server was healthy 2 to 3
   s after start once the weights were in the page cache (`load.txt`).
 
@@ -474,7 +513,8 @@ One row per experiment; the floor runs are in "A-vs-A floor" above.
 
 ## Appendix: blind review procedure
 
-Each replay's `out.tgz` was unpacked and copied by `prep-review.py` into a
+Each replay's `out.tgz` was unpacked and copied by `prep-review.py` (a
+context artifact, as is the prompt below as `review-prompt.md`) into a
 directory named by a random code (`R1948` and so on; the code-to-replay key
 was kept apart from the reviewers). The script copies `handoff.md`,
 `diff.patch`, `commits.txt`, `diffstat.txt`, the gate logs, `pi-result.txt`,
@@ -483,7 +523,9 @@ was kept apart from the reviewers). The script copies `handoff.md`,
 1,500 characters, and the agent's text), and replaces any model name
 (`qwen*`, `inkling*`, `local-mac/...`) with `MODEL`. A fresh agent (Claude
 Code general-purpose, default model, no other context) then got this prompt
-with `{DIR}` filled in, and replied with JSON:
+with `{DIR}` filled in, and replied with JSON. The blinding hid model names
+only: `pi-result.txt` shows wall time, which differs by about 3x between the
+models.
 
 ```text
 You are reviewing one headless coding-agent run (a "replay") for an evaluation. You do not know which model produced it; do not try to guess.
