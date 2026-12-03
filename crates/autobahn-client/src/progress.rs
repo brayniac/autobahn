@@ -244,15 +244,18 @@ impl ResultEvent {
 /// Watches a Claude Code stream-json file for the worker's final `result`
 /// event (docs/design.md, "The final result"). A result is final while
 /// nothing but more results and `command_lifecycle` lines that are not
-/// `started` follow it: a `claude -p` that fires a scheduled wakeup or a
-/// task notification after its result writes a `command_lifecycle` line
-/// with `"state": "started"`, then a new turn.
+/// `started` follow it: a fired scheduled wakeup writes a
+/// `command_lifecycle` line with `"state": "started"`; a finished background
+/// task writes `task_updated`, `task_notification` and
+/// `background_tasks_changed`; either is followed by a new turn.
 ///
 /// A result written while a background task runs is never final. Claude
 /// Code writes a `system` line with `"subtype": "background_tasks_changed"`
 /// and the full list of running background tasks (`tasks`) each time the
 /// list changes, and it writes the result at the end of a turn even while
-/// that list is non-empty (tests/fixtures/claude-p-background-bash.jsonl).
+/// that list is non-empty (tests/fixtures/claude-p-background-bash.jsonl;
+/// tests/fixtures/claude-p-two-background-bash.jsonl shows the line written
+/// when one of two tasks ends still listing the other).
 pub struct ResultWatch {
     path: PathBuf,
     offset: u64,
@@ -571,6 +574,49 @@ mod tests {
         let (ev, at) = w.poll(t0 + 3 * MIN).unwrap().clone();
         assert!(!ev.failed());
         assert_eq!(at, t0 + 3 * MIN);
+    }
+
+    /// Two background Bash commands, `sleep 20` and `sleep 50`, started in
+    /// one turn: the `background_tasks_changed` line written when the first
+    /// ends still lists the second, so the result of the turn that first
+    /// end starts is held too.
+    #[test]
+    fn result_watch_on_a_captured_pair_of_background_bash_tasks() {
+        let fixture = include_str!("../tests/fixtures/claude-p-two-background-bash.jsonl");
+        let lines: Vec<&str> = fixture.lines().collect();
+        assert_eq!(lines.len(), 27);
+        assert!(lines[10].contains("background_tasks_changed") && lines[10].contains("bh3jhy6lj"));
+        assert!(lines[14].contains("\"result\":\"started\""));
+        assert!(lines[15].contains("task_updated") && lines[15].contains("bh3jhy6lj"));
+        assert!(
+            lines[17].contains("background_tasks_changed")
+                && lines[17].contains("b5ubxov5y")
+                && !lines[17].contains("bh3jhy6lj")
+        );
+        assert!(lines[20].contains("\"result\":\"first\""));
+        assert!(lines[23].contains("\"tasks\":[]"));
+        assert!(lines[26].contains("\"result\":\"second\""));
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("stdout.jsonl");
+        let mut w = ResultWatch::new(p.clone());
+        let t0 = Instant::now();
+        for l in &lines[..15] {
+            append(&p, &format!("{l}\n"));
+        }
+        assert!(w.poll(t0).is_none(), "two tasks run");
+        for l in &lines[15..21] {
+            append(&p, &format!("{l}\n"));
+        }
+        assert!(
+            w.poll(t0 + MIN).is_none(),
+            "the second task still runs after the first ends"
+        );
+        for l in &lines[21..] {
+            append(&p, &format!("{l}\n"));
+        }
+        let (ev, at) = w.poll(t0 + 2 * MIN).unwrap().clone();
+        assert!(!ev.failed());
+        assert_eq!(at, t0 + 2 * MIN);
     }
 
     #[test]
