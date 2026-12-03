@@ -148,6 +148,16 @@ idle_timeout_minutes = 30
 max_minutes = 480
 ```
 
+A worker with `trajectory_format = "claude-stream-json"` has finished when
+it prints its final `result` event. If the process has not exited
+`result_grace_seconds` later (default 60, 1-3600, 0 for never), the
+supervisor sends its process group SIGTERM, then SIGKILL, and the job ends
+by the event: `failed` if `is_error` is true or `subtype` is not `success`,
+else `succeeded`; `stopped_after_result` is true and a warning says so.
+`claude -p` stays alive after its result while a `ScheduleWakeup` is
+pending, so a worker that relies on a wakeup to continue is stopped. Clients
+from before this key refuse a client.toml that has it.
+
 A worker may set `max_jobs = 1` (or more) to run at most that many of its
 jobs at once on the machine; further dispatches are claimed and queued, and
 start in order as slots free up. Clients from before `max_jobs` was added

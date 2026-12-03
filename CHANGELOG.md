@@ -26,6 +26,13 @@ and a `v<digit>` tag builds the server's Debian package.
   `--output-format stream-json` writes a heartbeat line every 30 s while a
   tool call runs; this was seen for shell and MCP tool calls. Another agent
   can call `extend_job` before a long silent step. (AB-65)
+- A Claude Code worker (`trajectory_format = "claude-stream-json"`) that
+  prints its final result and does not exit is stopped 60 s later, and its
+  job ends by the result event. A worker that ended its turn waiting on a
+  `ScheduleWakeup` or cron job, with no background task running, was kept
+  alive until the wakeup fired and is now stopped; set
+  `result_grace_seconds = 0` to keep the old behaviour. A 0.1.9 client
+  refuses a client.toml with `result_grace_seconds`. (AB-110)
 - A 0.1.9 client talking to the new server reads the not-applied tool error
   as a refusal, as it read the old database error. It reads a 503 as "may
   have been applied". It repeats `POST /api/attempts` and other calls that
@@ -56,6 +63,18 @@ and a `v<digit>` tag builds the server's Debian package.
     gains `idle_timeout_ms`, `progress_every_ms` and `term_grace_ms`. Struct
     literals of these types stop compiling.
 
+- autobahn-client: worker key `result_grace_seconds` (default 60, 1-3600, 0
+  for none). A `claude-stream-json` worker whose process is still alive that
+  long after its final `result` event is stopped with SIGTERM, then SIGKILL.
+  0.1.9 waited for the process to exit, which took 20 minutes when a
+  worker had a `ScheduleWakeup` pending. The job ends `failed` if the event
+  has `is_error: true` or a `subtype` other than `success`, else
+  `succeeded`, and is not `timed_out`; `job_status` shows
+  `stopped_after_result` and a warning. (AB-110)
+  - Library callers: `WorkerConfig` gains `result_grace_seconds`, `Spec`
+    gains `result_grace_ms`, `Job` gains `stopped_after_result` and
+    `supervisor::Hooks` gains `result_grace_ms`.
+
 ### Changed
 
 - autobahn-client: a dispatched job whose worker failed, timed out or was
@@ -69,6 +88,9 @@ and a `v<digit>` tag builds the server's Debian package.
   and that the recorded handoff says what was pushed. It asks the worker to
   name commits by sha without saying whether they are pushed, and not to open
   a pull request. `prompt_template_version` changes. (AB-105)
+- autobahn-client: the worker prompt says that a worker that ends its turn
+  with no tool call or background task running is treated as finished, even
+  with a wakeup scheduled. `prompt_template_version` changes. (AB-110)
 - autobahn-client: at a deadline the supervisor sends the worker's process
   group SIGTERM, then SIGKILL up to 60 s later if the group still has a live
   member; 0.1.9 sent SIGKILL at once. A worker that writes its handoff file on

@@ -2921,6 +2921,57 @@ supervisor kills the group at once. `cancel_job` also kills it at once during
 the grace period: the supervisor checks the cancel file once a second there
 too, and the job ends `canceled`.
 
+The final result (AB-110, journal `2026-12-03-stop-after-result.md`). A
+worker with `trajectory_format = "claude-stream-json"` has finished at its
+final `result` event, whether or not its process has exited. `claude -p`
+can print its result and stay alive: on 2026-12-03 a worker that had called
+`ScheduleWakeup` (1800 s) as a fallback printed its result at 06:19:01, and
+the process sat idle until the wakeup fired at 06:39:00, ran one more turn
+and exited. A run of `claude -p` with a 90 s wakeup reproduced it; the
+capture is `crates/autobahn-client/tests/fixtures/claude-p-scheduled-wakeup.jsonl`.
+
+On each progress check the supervisor reads what was appended to the
+stream (`stdout.jsonl` with `trajectory_stdout`, else `worker.log`) with
+`ResultWatch` in `progress.rs`. A `result` line is final while nothing
+follows it but more `result` lines, `command_lifecycle` lines whose `state`
+is not `started`, and lines that are not JSON. Any other line clears it: a
+fired wakeup writes `command_lifecycle` with `"state": "started"` and
+`"wakeup_source": "loop_wakeup"`, then a new turn. When a final result has
+stood for `result_grace_seconds` (default 60, 1-3600, 0 turns the rule
+off), counted from the check that read it, the supervisor stops the worker
+as at a deadline: SIGTERM to the group, SIGKILL after up to 60 s
+(`term_then_kill`).
+
+The job's end comes from the event, not from the killed process's exit
+status: `failed` when `is_error` is true or `subtype` is not `success`,
+with `error` "the worker's result event reported an error (<subtype>,
+is_error <bool>)", otherwise `succeeded`. `exit_code` is null. The job's
+`stopped_after_result` is true and a warning says "stopped after its
+result: the worker printed its final result event (...) and had not exited
+<n> s later (result_grace_seconds); it exited after SIGTERM" (or got
+SIGKILL). What the worker left is committed and pushed as for any other
+end. `cancel_job` during the SIGTERM grace still ends the job `canceled`.
+
+A worker past a final result is not idle-stopped or capped: when the idle
+deadline or the cap comes first, the supervisor stops it after its result
+instead, and the job is not `timed_out`. A worker that exits on its own
+within the grace period ends by its exit status, as before.
+
+Claude Code holds back its result events while a background task (a
+background agent, a background Bash) is running: in the 06:19 trajectory
+the first turn ended while a background review agent ran, and its result
+was printed only when the session went idle, with two later ones
+(`result_index` 0-2, all at 06:19:01). A pending `ScheduleWakeup` or cron
+job does not hold them back. So a worker that waits for something with a
+wakeup alone is stopped; the worker prompt says to wait in a tool call or a
+background task. This rests on one trajectory and one reproduction.
+
+Other formats have no such rule. pi (`pi-session-jsonl`) has no run-level
+end event; the last assistant message of a finished session has
+`"stopReason": "stop"` (seen in three finished jobs on 2026-12-03), and
+`pi -p` exits after it. Codex `exec --json` prints JSONL events
+(`codex exec --help`, 0.173.0); which one ends a run is not checked here.
+
 `state.json` and `job_status`. The supervisor writes:
 
 - `deadline_ms`: the effective deadline, whichever of the two comes first,
@@ -2956,7 +3007,10 @@ which has no `idle_timeout_ms`, is never run under the idle rule.
 idle timeout only as `idle_timeout_ms` outside `worker_config`, so an older
 client can read a newer spec. An older client refuses a client.toml that
 uses `max_minutes` or `idle_timeout_minutes`, as unknown keys; a client.toml
-shared with one keeps `timeout_minutes`.
+shared with one keeps `timeout_minutes`. The same holds for
+`result_grace_seconds`, which `spec.json` carries only as `result_grace_ms`
+outside `worker_config`; a spec without it, and a supervisor started before
+AB-110, apply no rule after the result.
 
 Test hooks: `idle_timeout_ms`, `progress_every_ms` and `term_grace_ms`
 override the idle timeout, the 10 s check and the 60 s grace, in debug
