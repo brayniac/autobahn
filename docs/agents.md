@@ -340,7 +340,8 @@ sudo autobahn-admin token-revoke <token>
 token (with `--all`, revoked ones too): its id, user, agent (`human` for
 the user's own token), label, and when it was created, last used and
 revoked. `-` stands for no label and for a time that has not happened. It
-never prints a token.
+never prints a token. `last used` is updated at most once a minute, so it
+can be up to a minute behind.
 
 `token-revoke --label` refuses an empty label, and refuses when more than
 one active token has the label, listing their ids. Revoke those by
