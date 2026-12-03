@@ -3306,7 +3306,7 @@ fn dispatcher_on_file(s: &Setup, path: &Path) -> Arc<Dispatcher> {
 const STALE: &str = "the worker list and the dispatch policy in your instructions may be stale";
 
 /// `dispatch` and `list_workers` use the client.toml as it is now, and say
-/// that the instructions built at start are stale.
+/// that the instructions built at start may be stale.
 #[tokio::test]
 async fn dispatch_uses_the_current_client_toml() {
     let s = setup().await;
@@ -3371,7 +3371,7 @@ async fn unparsable_client_toml_keeps_the_last_good_config() {
     assert_eq!(d.current_workers().0[0].model.as_deref(), Some("model-c"));
 }
 
-/// A failed `dispatch` still reports that the instructions are stale.
+/// A failed `dispatch` still reports that the instructions may be stale.
 #[tokio::test]
 async fn a_failed_dispatch_carries_the_refresh_warnings() {
     let s = setup().await;
@@ -3431,6 +3431,37 @@ async fn a_deleted_client_toml_keeps_the_last_good_config() {
         warnings.iter().any(|w| w.contains("could not be loaded")),
         "{warnings:?}"
     );
+}
+
+/// A file that becomes unreadable after a start without it warns and keeps
+/// the last good config.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unreadable_client_toml_keeps_the_last_good_config() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = setup().await;
+    let good = script(&s, "good.sh", GOOD);
+    let path = s.tmp.path().join("client.toml");
+    // The client started before the file existed: no workers, and an empty
+    // config.
+    let d = dispatcher_on_file(&s, &path);
+
+    // A readable file is picked up.
+    std::fs::write(&path, config_file(&good, "model-a")).unwrap();
+    assert_eq!(d.current_workers().0[0].model.as_deref(), Some("model-a"));
+
+    // Then it becomes unreadable: the warning names the error and the last
+    // good config stays in use.
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let (info, warnings) = d.current_workers();
+    assert_eq!(info.len(), 1, "{info:?}");
+    assert_eq!(info[0].model.as_deref(), Some("model-a"));
+    assert!(
+        warnings.iter().any(|w| w.contains("reading") && w.contains("client.toml")),
+        "{warnings:?}"
+    );
+    // The file is left behind for the temp dir; make it removable.
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
 }
 
 /// Pending-upload resumption finds a worker added to client.toml after the

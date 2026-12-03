@@ -461,7 +461,8 @@ impl Dispatcher {
         };
         let mut warnings = Vec::new();
         let mut live = self.live.lock().unwrap();
-        let text = std::fs::read_to_string(&src.path).ok();
+        let read = std::fs::read_to_string(&src.path);
+        let text = read.as_ref().ok().cloned();
         if text != src.text {
             warnings.push(STALE_INSTRUCTIONS.to_string());
         }
@@ -469,15 +470,15 @@ impl Dispatcher {
         // failure, not an empty config. The text from this one read is what
         // gets parsed.
         let started_non_empty = src.text.as_deref().is_some_and(|t| !t.trim().is_empty());
-        let loaded = match &text {
-            None if src.text.is_some() => {
-                Err(anyhow::anyhow!("{} cannot be read", src.path.display()))
-            }
-            None => Ok(Config::default()),
-            Some(t) if started_non_empty && t.trim().is_empty() => {
+        let loaded = match &read {
+            Ok(t) if started_non_empty && t.trim().is_empty() => {
                 Err(anyhow::anyhow!("{} is empty", src.path.display()))
             }
-            Some(t) => Config::parse(&src.path, t),
+            Ok(t) => Config::parse(&src.path, t),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && src.text.is_none() => {
+                Ok(Config::default())
+            }
+            Err(e) => Err(anyhow::anyhow!("reading {}: {e}", src.path.display())),
         };
         match loaded {
             Ok(cfg) => *live = Arc::new(cfg),
@@ -497,7 +498,11 @@ impl Dispatcher {
     /// Re-reads the file first; recovery and resumption run without a
     /// preceding `dispatch`.
     fn worker_config(&self, name: &str) -> Option<WorkerConfig> {
-        for w in self.refresh() {
+        for w in self
+            .refresh()
+            .into_iter()
+            .filter(|w| w != STALE_INSTRUCTIONS)
+        {
             tracing::warn!("{w}");
         }
         self.current()

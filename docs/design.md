@@ -2798,11 +2798,11 @@ against `worker_actor`.
 ##### Config reload
 
 - Each call re-reads the file. If it parses, its `[workers.*]` and
-  `allow_api_billing` are used from then on. If it does not parse (or has
-  become unreadable, or holds tokens and is group- or world-readable), the
-  last good config stays in use and the call returns a warning naming the
-  error: in `warnings` on `list_workers`, in the job's `warnings` on
-  `dispatch`.
+  `allow_api_billing` are used from then on. If it does not parse, has been
+  deleted or emptied, has become unreadable, or holds tokens and is
+  group- or world-readable, the last good config stays in use and the call
+  returns a warning naming the error: in `warnings` on `list_workers`, in
+  the job's `warnings` on `dispatch`.
 - The MCP instructions, which list the workers and `dispatch_policy`, are
   fixed when the session connects. When the file's text differs from what
   the client read at start, both calls warn: "client.toml changed since this
