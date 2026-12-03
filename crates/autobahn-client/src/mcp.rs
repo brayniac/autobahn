@@ -96,6 +96,10 @@ pub struct WaitParams {
 #[derive(serde::Serialize, JsonSchema)]
 pub struct Items<T> {
     pub items: Vec<T>,
+    /// Present when client.toml changed or failed to parse since this
+    /// session connected.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -247,9 +251,8 @@ impl Mcp {
         description = "Headless workers configured on this machine: agent, model, billing, whether policy allows dispatching them, and notes on what each is good at."
     )]
     async fn list_workers(&self) -> Result<Json<Items<WorkerInfo>>, String> {
-        Ok(Json(Items {
-            items: self.dispatcher.workers(),
-        }))
+        let (items, warnings) = self.dispatcher.current_workers();
+        Ok(Json(Items { items, warnings }))
     }
 
     #[tool(
@@ -285,7 +288,10 @@ impl Mcp {
             ],
             None => self.dispatcher.jobs_with(find).await,
         };
-        Ok(Json(Items { items }))
+        Ok(Json(Items {
+            items,
+            warnings: Vec::new(),
+        }))
     }
 
     #[tool(
