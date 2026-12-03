@@ -142,6 +142,17 @@ pub struct WorkerConfig {
     /// client from before this key can still read the spec.
     #[serde(default, skip_serializing)]
     pub idle_timeout_minutes: Option<u64>,
+    /// For a `claude-stream-json` worker: how long the worker may stay
+    /// alive after its final `result` event before it is stopped with
+    /// SIGTERM, then SIGKILL, in seconds; 0 turns the rule off, and values
+    /// above 3600 are clamped to 3600. Default 60.
+    /// The job's outcome then comes from the result event
+    /// (docs/design.md, "Worker deadlines"). Ignored for other formats. A
+    /// client.toml with this key is refused by clients from before it was
+    /// added. Never written to a job's `spec.json`, which carries the value
+    /// as `result_grace_ms`.
+    #[serde(default, skip_serializing)]
+    pub result_grace_seconds: Option<u64>,
     /// At most this many jobs of this worker run at once on this machine
     /// (per state directory); further dispatches are queued. Unset:
     /// unlimited. 0 counts as 1. A client.toml with this key is refused by clients from
@@ -289,6 +300,23 @@ impl WorkerConfig {
         }
     }
 
+    /// How long a `claude-stream-json` worker may stay alive after its
+    /// final `result` event: `result_grace_seconds`, default 60, with values
+    /// above 3600 clamped to 3600; `None` for 0 (0 turns the rule off) and
+    /// for any other trajectory format.
+    pub fn result_grace(&self) -> Option<Duration> {
+        if self.trajectory_format.as_deref() != Some(crate::progress::CLAUDE_STREAM_JSON) {
+            return None;
+        }
+        match self
+            .result_grace_seconds
+            .unwrap_or(crate::progress::RESULT_GRACE.as_secs())
+        {
+            0 => None,
+            s => Some(Duration::from_secs(s.min(3600))),
+        }
+    }
+
     /// The billing and safety policy for running this worker headless.
     pub fn check(&self, name: &str, allow_api_billing: bool) -> Result<()> {
         if !self.headless {
@@ -391,6 +419,7 @@ mod tests {
             env: vec![],
             max_minutes: None,
             idle_timeout_minutes: None,
+            result_grace_seconds: None,
             max_jobs: None,
             notes: None,
             trajectory_format: None,
@@ -441,6 +470,28 @@ mod tests {
         assert_eq!(w.idle_timeout(), None);
         w.idle_timeout_minutes = Some(5000);
         assert_eq!(w.idle_timeout(), Some(Duration::from_secs(1440 * 60)));
+    }
+
+    #[test]
+    fn result_grace_defaults_clamps_and_applies_to_claude_stream_json_only() {
+        let mut w = worker();
+        assert_eq!(w.result_grace(), None, "no trajectory format");
+        w.trajectory_format = Some("pi-session-jsonl".into());
+        w.result_grace_seconds = Some(30);
+        assert_eq!(w.result_grace(), None);
+        w.trajectory_format = Some("claude-stream-json".into());
+        assert_eq!(w.result_grace(), Some(Duration::from_secs(30)));
+        w.result_grace_seconds = None;
+        assert_eq!(w.result_grace(), Some(Duration::from_secs(60)));
+        w.result_grace_seconds = Some(0);
+        assert_eq!(w.result_grace(), None);
+        w.result_grace_seconds = Some(99_999);
+        assert_eq!(w.result_grace(), Some(Duration::from_secs(3600)));
+        // Not written to spec.json, which carries it as `result_grace_ms`.
+        let w = parse_worker("result_grace_seconds = 90").unwrap();
+        assert_eq!(w.result_grace_seconds, Some(90));
+        let v = serde_json::to_value(&w).unwrap();
+        assert!(v.get("result_grace_seconds").is_none(), "{v}");
     }
 
     #[test]

@@ -137,6 +137,7 @@ fn worker(script: &Path) -> WorkerConfig {
         env: vec![],
         max_minutes: Some(1),
         idle_timeout_minutes: None,
+        result_grace_seconds: None,
         max_jobs: None,
         notes: Some("test worker".into()),
         trajectory_format: None,
@@ -3278,6 +3279,329 @@ async fn a_running_tool_call_keeps_a_quiet_worker_alive() {
 
 #[path = "../../../test-support/hygiene.rs"]
 mod hygiene;
+
+/// A dispatcher whose worker "claude" runs `script` as a
+/// `claude-stream-json` worker with `trajectory_stdout`, checked every
+/// 200 ms.
+fn stream_dispatcher(
+    s: &Setup,
+    script: &Path,
+    hooks: impl FnOnce(&mut autobahn_client::supervisor::Hooks),
+) -> Arc<Dispatcher> {
+    let mut w = worker(script);
+    w.agent = "claude-code".into();
+    w.trajectory_format = Some("claude-stream-json".into());
+    w.trajectory_stdout = true;
+    let mut cfg = Config::default();
+    cfg.workers.insert("claude".into(), w);
+    let mut env: Vec<(String, String)> = std::env::vars().collect();
+    env.push(("WORKER_TOKEN".into(), s.token.clone()));
+    let mut o = opts(None);
+    o.hooks.progress_every_ms = Some(200);
+    hooks(&mut o.hooks);
+    Dispatcher::with_options(
+        cfg,
+        s.base.clone(),
+        s.tmp.path().join("state"),
+        env,
+        Some("box".into()),
+        o,
+    )
+}
+
+/// A worker that writes its work and handoff, prints a Claude Code result
+/// event `result`, then stays alive, as `claude -p` does with a scheduled
+/// wakeup pending (AB-110).
+fn finished_but_alive(s: &Setup, result: &str) -> PathBuf {
+    script(
+        s,
+        "alive.sh",
+        &format!(
+            r###"echo work > work.txt
+printf '## Goal\nfinish\n## Done\nwrote work.txt\n' > "$AUTOBAHN_HANDOFF_PATH"
+printf '{{"type":"assistant"}}\n'
+printf '%s\n' '{result}'
+sleep 300"###
+        ),
+    )
+}
+
+/// A claude-stream-json worker that prints its final result and does not
+/// exit is stopped after `result_grace_seconds`, and the job succeeds on
+/// the result event with its commit pushed, instead of running to its cap.
+#[tokio::test]
+async fn a_claude_worker_alive_after_its_result_is_stopped_and_succeeds() {
+    let s = setup().await;
+    let w = finished_but_alive(
+        &s,
+        r#"{"type":"result","subtype":"success","is_error":false,"result":"done"}"#,
+    );
+    let d = stream_dispatcher(&s, &w, |h| {
+        h.timeout_ms = Some(30_000);
+        h.result_grace_ms = Some(1000);
+        h.term_grace_ms = Some(10_000);
+    });
+    let job = d.dispatch("WEB-1", "claude", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    assert_eq!(
+        job.state,
+        JobState::Succeeded,
+        "{:?} {:?}",
+        job.end,
+        job.error
+    );
+    assert_eq!(job.end.as_deref(), Some("succeeded"));
+    assert!(job.stopped_after_result, "{job:?}");
+    assert!(
+        job.warnings
+            .iter()
+            .any(|w| w.contains("stopped after its result") && w.contains("exited after SIGTERM")),
+        "{:?}",
+        job.warnings
+    );
+    assert!(
+        job.handoff
+            .as_ref()
+            .unwrap()
+            .body
+            .contains("wrote work.txt")
+    );
+    // The handoff recorded on the server says the worker was stopped, ahead
+    // of the worker's own handoff.
+    let hs = s.svc.list_handoffs(&s.admin, "WEB-1", 1).await.unwrap();
+    let recorded = format!("{hs:?}");
+    let note = recorded
+        .find("**Stopped after its final result:** the worker had not exited ")
+        .expect(&recorded);
+    assert!(
+        recorded[note..].contains(
+            "s after its last result event (result_grace_seconds) and was stopped; check the \
+             handoff for work it meant to resume (a wakeup or cron job)."
+        ),
+        "{recorded}"
+    );
+    assert!(
+        note < recorded.find("wrote work.txt").unwrap(),
+        "{recorded}"
+    );
+    let commit = job.code.as_ref().expect("no pushed commit").commit.clone();
+    assert_eq!(
+        git(&s.remote, &["show", &format!("{commit}:work.txt")]),
+        "work"
+    );
+    // The grace period of 1 s, plus a check interval and the time to start.
+    let attempts = s.svc.list_attempts(&s.admin, "WEB-1").await.unwrap();
+    let ms = attempts[0].duration_ms.unwrap_or(0);
+    assert!((1000..5000).contains(&ms), "duration_ms {ms}");
+}
+
+/// A result event with `is_error: true` ends the job `failed` with the
+/// event's subtype in the error, though the stopped process's exit status
+/// says nothing about it.
+#[tokio::test]
+async fn a_result_event_with_is_error_ends_the_job_failed() {
+    let s = setup().await;
+    let w = finished_but_alive(
+        &s,
+        r#"{"type":"result","subtype":"error_during_execution","is_error":true}"#,
+    );
+    let d = stream_dispatcher(&s, &w, |h| {
+        h.timeout_ms = Some(30_000);
+        h.result_grace_ms = Some(500);
+        h.term_grace_ms = Some(10_000);
+    });
+    let job = d.dispatch("WEB-1", "claude", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    assert_eq!(job.state, JobState::Failed);
+    assert_eq!(job.end.as_deref(), Some("failed"), "{:?}", job.error);
+    let error = job.error.clone().unwrap_or_default();
+    assert!(
+        error.contains("result event reported an error (error_during_execution"),
+        "{error}"
+    );
+    assert!(job.stopped_after_result);
+    // What it left is still pushed.
+    assert!(job.code.is_some(), "{job:?}");
+}
+
+/// A worker past its result whose idle deadline comes first is stopped
+/// after its result, not idle-stopped: the job succeeds and is not
+/// `timed_out`.
+#[tokio::test]
+async fn a_worker_past_its_result_is_not_idle_stopped() {
+    let s = setup().await;
+    let w = finished_but_alive(
+        &s,
+        r#"{"type":"result","subtype":"success","is_error":false}"#,
+    );
+    let d = stream_dispatcher(&s, &w, |h| {
+        h.timeout_ms = Some(30_000);
+        h.idle_timeout_ms = Some(1000);
+        h.result_grace_ms = Some(20_000);
+        h.term_grace_ms = Some(10_000);
+    });
+    let job = d.dispatch("WEB-1", "claude", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    assert_eq!(job.end.as_deref(), Some("succeeded"), "{:?}", job.error);
+    assert!(job.stopped_after_result, "{job:?}");
+    // The warning and the handoff name the idle deadline as the trigger.
+    assert!(
+        job.warnings
+            .iter()
+            .any(|w| w.contains("stopped after its result")
+                && w.contains("s later at its idle deadline;")
+                && !w.contains("result_grace_seconds")),
+        "{:?}",
+        job.warnings
+    );
+    let hs = s.svc.list_handoffs(&s.admin, "WEB-1", 1).await.unwrap();
+    let recorded = format!("{hs:?}");
+    assert!(
+        recorded.contains("s after its last result event (at its idle deadline) and was stopped"),
+        "{recorded}"
+    );
+}
+
+/// A worker past its result whose cap comes first is stopped after its
+/// result, and the warning and the handoff name the cap as the trigger.
+#[tokio::test]
+async fn a_worker_past_its_result_at_its_cap_names_the_cap() {
+    let s = setup().await;
+    let w = finished_but_alive(
+        &s,
+        r#"{"type":"result","subtype":"success","is_error":false}"#,
+    );
+    let d = stream_dispatcher(&s, &w, |h| {
+        h.timeout_ms = Some(1500);
+        h.result_grace_ms = Some(20_000);
+        h.term_grace_ms = Some(10_000);
+    });
+    let job = d.dispatch("WEB-1", "claude", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    assert_eq!(job.end.as_deref(), Some("succeeded"), "{:?}", job.error);
+    assert!(job.stopped_after_result, "{job:?}");
+    assert!(
+        job.warnings
+            .iter()
+            .any(|w| w.contains("stopped after its result")
+                && w.contains("s later at its cap;")
+                && !w.contains("result_grace_seconds")),
+        "{:?}",
+        job.warnings
+    );
+    let hs = s.svc.list_handoffs(&s.admin, "WEB-1", 1).await.unwrap();
+    let recorded = format!("{hs:?}");
+    assert!(
+        recorded.contains("s after its last result event (at its cap) and was stopped"),
+        "{recorded}"
+    );
+}
+
+/// When the push of a worker stopped after its result is refused, the
+/// fallback handoff still starts its worker part with the stop note.
+#[tokio::test]
+async fn a_refused_push_keeps_the_stop_note_in_the_handoff() {
+    let s = setup().await;
+    let hook = s.remote.join("hooks/pre-receive");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\necho refused-by-remote >&2\nexit 1\n").unwrap();
+    std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let w = finished_but_alive(
+        &s,
+        r#"{"type":"result","subtype":"success","is_error":false}"#,
+    );
+    let d = stream_dispatcher(&s, &w, |h| {
+        h.timeout_ms = Some(30_000);
+        h.result_grace_ms = Some(1000);
+        h.term_grace_ms = Some(10_000);
+    });
+    let job = d.dispatch("WEB-1", "claude", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    assert_eq!(job.state, JobState::Failed, "{:?}", job.error);
+    assert!(job.stopped_after_result, "{job:?}");
+    let hs = s.svc.list_handoffs(&s.admin, "WEB-1", 1).await.unwrap();
+    let recorded = format!("{hs:?}");
+    assert!(recorded.contains("could not be pushed"), "{recorded}");
+    let note = recorded
+        .find("**Stopped after its final result:** the worker had not exited ")
+        .expect(&recorded);
+    assert!(
+        note < recorded.find("wrote work.txt").unwrap(),
+        "{recorded}"
+    );
+}
+
+/// A result followed by a new turn (a scheduled wakeup firing, which
+/// writes a `command_lifecycle` line with `"state": "started"`) is not
+/// final: the worker is left to run and exit on its own.
+#[tokio::test]
+async fn a_new_turn_after_a_result_keeps_the_worker_running() {
+    let s = setup().await;
+    let w = script(
+        &s,
+        "turns.sh",
+        r###"printf '{"type":"result","subtype":"success","is_error":false}\n'
+sleep 0.5
+printf '{"type":"command_lifecycle","state":"started","wakeup_source":"loop_wakeup"}\n'
+sleep 2.5
+echo work > work.txt
+printf '## Done\nwrote work.txt\n' > "$AUTOBAHN_HANDOFF_PATH"
+printf '{"type":"result","subtype":"success","is_error":false}\n'"###,
+    );
+    let d = stream_dispatcher(&s, &w, |h| {
+        h.timeout_ms = Some(30_000);
+        h.result_grace_ms = Some(1500);
+        h.term_grace_ms = Some(10_000);
+    });
+    let job = d.dispatch("WEB-1", "claude", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    assert_eq!(job.end.as_deref(), Some("succeeded"), "{:?}", job.error);
+    assert!(!job.stopped_after_result, "{:?}", job.warnings);
+    assert_eq!(job.exit_code, Some(0));
+    let commit = job.code.as_ref().expect("no pushed commit").commit.clone();
+    assert_eq!(
+        git(&s.remote, &["show", &format!("{commit}:work.txt")]),
+        "work"
+    );
+}
+
+/// A result written while a background task runs is not final, as in a
+/// captured `claude -p` run that started a background Bash command and
+/// ended its turn (tests/fixtures/claude-p-background-bash.jsonl): the
+/// worker is left alone past the grace period, and the task's end starts
+/// a new turn that does the work and exits.
+#[tokio::test]
+async fn a_worker_with_a_running_background_task_is_not_stopped_at_its_result() {
+    let s = setup().await;
+    let w = script(
+        &s,
+        "background.sh",
+        r###"printf '{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b1","task_type":"local_bash"}]}\n'
+printf '{"type":"system","subtype":"task_started","task_id":"b1","task_type":"local_bash","is_backgrounded":true}\n'
+printf '{"type":"result","subtype":"success","is_error":false}\n'
+sleep 4
+printf '{"type":"system","subtype":"task_notification","task_id":"b1","status":"completed"}\n'
+printf '{"type":"system","subtype":"background_tasks_changed","tasks":[]}\n'
+echo work > work.txt
+printf '## Done\nwrote work.txt\n' > "$AUTOBAHN_HANDOFF_PATH"
+printf '{"type":"result","subtype":"success","is_error":false}\n'"###,
+    );
+    let d = stream_dispatcher(&s, &w, |h| {
+        h.timeout_ms = Some(30_000);
+        h.result_grace_ms = Some(1000);
+        h.term_grace_ms = Some(10_000);
+    });
+    let job = d.dispatch("WEB-1", "claude", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    assert_eq!(job.end.as_deref(), Some("succeeded"), "{:?}", job.error);
+    assert!(!job.stopped_after_result, "{:?}", job.warnings);
+    assert_eq!(job.exit_code, Some(0));
+    let commit = job.code.as_ref().expect("no pushed commit").commit.clone();
+    assert_eq!(
+        git(&s.remote, &["show", &format!("{commit}:work.txt")]),
+        "work"
+    );
+}
 
 /// A client.toml with one worker, `pi-local`, on `model`.
 fn config_file(script: &Path, model: &str) -> String {

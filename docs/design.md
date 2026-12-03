@@ -2964,6 +2964,82 @@ supervisor kills the group at once. `cancel_job` also kills it at once during
 the grace period: the supervisor checks the cancel file once a second there
 too, and the job ends `canceled`.
 
+The final result (AB-110, journal `2026-12-03-stop-after-result.md`). A
+worker with `trajectory_format = "claude-stream-json"` has finished at its
+final `result` event, whether or not its process has exited. `claude -p`
+stays alive after its result while a `ScheduleWakeup` is pending
+(capture: `tests/fixtures/claude-p-scheduled-wakeup.jsonl`).
+
+On each progress check the supervisor reads what was appended to the
+stream (`stdout.jsonl` with `trajectory_stdout`, else `worker.log`) with
+`ResultWatch` in `progress.rs`. A `result` line is final while nothing
+follows it but more `result` lines, `command_lifecycle` lines whose `state`
+is not `started`, and lines that are not JSON. Any other line clears it: a
+fired wakeup writes `command_lifecycle` with `"state": "started"` and
+`"wakeup_source": "loop_wakeup"`, then a new turn. A `result` line read
+while a background task runs is never final (below). When a final result
+has stood for `result_grace_seconds` (default 60; 0 turns the rule off;
+values above 3600 are clamped to 3600), counted from the check that read
+it, the supervisor stops the worker as at a deadline: SIGTERM to the
+group, SIGKILL after up to 60 s (`term_then_kill`).
+
+The job's end comes from the event, not from the killed process's exit
+status: `failed` when `is_error` is true or `subtype` is not `success`,
+with `error` "the worker's result event reported an error (<subtype>,
+is_error <bool>)", otherwise `succeeded`. `exit_code` is null. The job's
+`stopped_after_result` is true and a warning says "stopped after its
+result: the worker printed its final result event (...) and had not exited
+<n> s later (result_grace_seconds); it exited after SIGTERM" (or got
+SIGKILL). When the idle deadline or the cap triggered the stop (below),
+"(result_grace_seconds)" reads "at its idle deadline" or "at its cap". The
+handoff the job records starts with "**Stopped after its final result:**
+the worker had not exited <n> s after its last result event (<trigger>)
+and was stopped; check the handoff for work it meant to resume (a wakeup
+or cron job)." The fallback handoff written when the push or the release
+fails carries the same note. A supervisor that dies before it saves the
+handoff body leaves `stopped_after_result` in `state.json`, and recovery
+adds "The worker was stopped after its final result event" to the
+handoff it records. What the worker left is committed and pushed as for
+any other end. `cancel_job` during the SIGTERM grace still ends the job
+`canceled`.
+
+A worker past a final result is not idle-stopped or capped: when the idle
+deadline or the cap comes first, the supervisor stops it after its result
+instead, and the job is not `timed_out`. A worker that exits on its own
+within the grace period ends by its exit status.
+
+Background tasks. Claude Code writes a result at the end of a turn even
+while a background task runs. A capture of `claude -p` (Claude Code
+2.1.335, `tests/fixtures/claude-p-background-bash.jsonl`)
+started `sleep 75 && echo done` with `run_in_background` and ended its
+turn. It wrote, in order: a `system` line with `"subtype":
+"background_tasks_changed"` listing the task in `tasks`; `task_started`
+with `"is_backgrounded": true`; the result, 1 s later; nothing for 74 s;
+then `task_updated` (`"status": "completed"`), `task_notification`,
+`background_tasks_changed` with `"tasks": []`, a new turn, a second result,
+and exit. `ResultWatch` keeps the `tasks` list of the last
+`background_tasks_changed` line and treats a `result` as not final while
+that list is non-empty, or is anything but an array. Claude Code writes the
+full list each time it changes, so one line gives the current state: in a
+capture with two background commands
+(`tests/fixtures/claude-p-two-background-bash.jsonl`), the line written
+when the first ended still listed the second, and the result of the turn
+that followed was written while it ran. The `task_*` lines carry a single
+task each, and `task_started` with `"is_backgrounded": false` is also
+written for foreground Bash calls, so the watch does not count tasks from
+them. Background agents appear in the list with `"task_type":
+"local_agent"` (journal, IX-7). Whether Claude Code holds back a result
+while a background agent runs is not established (journal). A pending
+`ScheduleWakeup` is not a background task. So a worker that waits for
+something with a wakeup alone is stopped; the worker prompt says to wait
+in a tool call or a background task.
+
+Other formats have no such rule. pi (`pi-session-jsonl`) has no run-level
+end event; the last assistant message of a finished session has
+`"stopReason": "stop"`, and
+`pi -p` exits after it. Codex `exec --json` prints JSONL events
+(`codex exec --help`, 0.173.0); which one ends a run is not checked here.
+
 `state.json` and `job_status`. The supervisor writes:
 
 - `deadline_ms`: the effective deadline, whichever of the two comes first,
@@ -2999,18 +3075,28 @@ which has no `idle_timeout_ms`, is never run under the idle rule.
 idle timeout only as `idle_timeout_ms` outside `worker_config`, so an older
 client can read a newer spec. An older client refuses a client.toml that
 uses `max_minutes` or `idle_timeout_minutes`, as unknown keys; a client.toml
-shared with one keeps `timeout_minutes`.
+shared with one keeps `timeout_minutes`. The same holds for
+`result_grace_seconds`, which `spec.json` carries only as `result_grace_ms`
+outside `worker_config`; a spec without it, and a supervisor started before
+AB-110, apply no rule after the result.
 
-Test hooks: `idle_timeout_ms`, `progress_every_ms` and `term_grace_ms`
-override the idle timeout, the 10 s check and the 60 s grace, in debug
-builds only. The tests are in `tests/dispatch.rs`:
+Test hooks: `idle_timeout_ms`, `progress_every_ms`, `term_grace_ms` and
+`result_grace_ms` override the idle timeout, the 10 s check, the 60 s
+grace and `result_grace_seconds`, in debug builds only. The tests are in
+`tests/dispatch.rs`:
 `a_worker_that_keeps_printing_runs_past_its_idle_timeout`,
 `an_idle_worker_is_stopped_with_sigterm_and_its_work_committed`,
 `a_busy_worker_is_stopped_at_its_cap`,
 `extend_job_moves_the_deadline_up_to_the_cap`,
 `a_running_tool_call_keeps_a_quiet_worker_alive`,
-`cancel_during_the_sigterm_grace_takes_effect_at_once` and
-`an_agent_under_a_wrapper_that_dies_on_sigterm_gets_the_grace_period`.
+`cancel_during_the_sigterm_grace_takes_effect_at_once`,
+`an_agent_under_a_wrapper_that_dies_on_sigterm_gets_the_grace_period`,
+`a_claude_worker_alive_after_its_result_is_stopped_and_succeeds`,
+`a_result_event_with_is_error_ends_the_job_failed`,
+`a_worker_past_its_result_is_not_idle_stopped`,
+`a_new_turn_after_a_result_keeps_the_worker_running` and
+`a_worker_with_a_running_background_task_is_not_stopped_at_its_result`.
+The `ResultWatch` unit tests in `progress.rs` read the three captures.
 
 A dispatched worker's environment carries `AUTOBAHN_STATE_DIR`, the
 dispatching client's state directory, so the worker's own client finds

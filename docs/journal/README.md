@@ -85,6 +85,7 @@ Newest first. Entries dated 2026-11-30 are retrospective, reconstructed on
 
 | Opened | Effort | Status | Result |
 | --- | --- | --- | --- |
+| 2026-12-03 | [Stop a Claude Code worker at its final result when the process does not exit](2026-12-03-stop-after-result.md) | shipped | Cause: a pending `ScheduleWakeup` keeps `claude -p` alive after its result (reproduced); `result_grace_seconds` (60 s) then SIGTERM/SIGKILL, end from the result event; a result while `background_tasks_changed` lists a task is not final (captured); the stopped job's handoff says it was stopped |
 | 2026-12-03 | [Default commit trailer `Co-Authored-By`, `{model}` and `model_name`](2026-12-03-default-trailer-model-name.md) | shipped | Default is `Co-Authored-By: <model_name, else model, else agent> <noreply@localhost>`; `{model}` in `attribution`; `model_name` left out of spec.json when unset |
 | 2026-12-03 | [Release a failed, timed-out or canceled job into the state it was dispatched from](2026-12-03-release-dispatched-from-state.md) | shipped | One rule for every release of a job with a worker: `review` and `blocked` kept, else `ready`; never-started jobs still restore `backlog` |
 | 2026-12-03 | [pi's request timeout and SSE errors against a stub endpoint](2026-12-03-pi-endpoint-timeouts.md) | shipped | pi 1.5.0: `retry.provider.timeoutMs` does not bound a request after headers arrive, a pinged 930 s hold completes; an SSE `error` keeps only its `message`, retried only if pi's pattern matches; endpoint errors get an `inference_unavailable: ` prefix |

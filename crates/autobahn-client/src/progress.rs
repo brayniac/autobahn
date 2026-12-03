@@ -209,6 +209,177 @@ impl Probe {
     }
 }
 
+/// The `trajectory_format` of a Claude Code worker run with
+/// `--output-format stream-json`.
+pub const CLAUDE_STREAM_JSON: &str = "claude-stream-json";
+/// How long a `claude-stream-json` worker may stay alive after its final
+/// `result` event before it is stopped, when its config does not say.
+pub const RESULT_GRACE: Duration = Duration::from_secs(60);
+/// The most of the stream one [`ResultWatch::poll`] reads.
+const RESULT_READ_BYTES: u64 = 4 * 1024 * 1024;
+/// A line longer than this is skipped. It counts as activity after a
+/// result, never as a result.
+const RESULT_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+/// What a Claude Code stream-json `result` event says about the run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResultEvent {
+    pub subtype: Option<String>,
+    pub is_error: bool,
+}
+
+impl ResultEvent {
+    /// Whether the run failed: `is_error` is true, or the subtype is not
+    /// `success` (Claude Code's error subtypes start with `error_`).
+    pub fn failed(&self) -> bool {
+        self.is_error || self.subtype.as_deref().is_some_and(|s| s != "success")
+    }
+
+    /// The subtype, for messages.
+    pub fn subtype(&self) -> &str {
+        self.subtype.as_deref().unwrap_or("no subtype")
+    }
+}
+
+/// Watches a Claude Code stream-json file for the worker's final `result`
+/// event (docs/design.md, "The final result"). A result is final while
+/// nothing but more results and `command_lifecycle` lines that are not
+/// `started` follow it: a fired scheduled wakeup writes a
+/// `command_lifecycle` line with `"state": "started"`; a finished background
+/// task writes `task_updated`, `task_notification` and
+/// `background_tasks_changed`; either is followed by a new turn.
+///
+/// A result written while a background task runs is never final. Claude
+/// Code writes a `system` line with `"subtype": "background_tasks_changed"`
+/// and the full list of running background tasks (`tasks`) each time the
+/// list changes, and it writes the result at the end of a turn even while
+/// that list is non-empty (tests/fixtures/claude-p-background-bash.jsonl;
+/// tests/fixtures/claude-p-two-background-bash.jsonl shows the line written
+/// when one of two tasks ends still listing the other).
+pub struct ResultWatch {
+    path: PathBuf,
+    offset: u64,
+    partial: Vec<u8>,
+    /// Set while the rest of an overlong line is being skipped.
+    skipping: bool,
+    seen: Option<(ResultEvent, Instant)>,
+    /// Whether the last `background_tasks_changed` line listed a task.
+    background: bool,
+}
+
+/// The fields of a stream-json line the watch reads.
+#[derive(serde::Deserialize)]
+struct StreamLine {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    subtype: Option<String>,
+    is_error: Option<bool>,
+    state: Option<String>,
+    tasks: Option<serde_json::Value>,
+}
+
+impl ResultWatch {
+    pub fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            offset: 0,
+            partial: Vec::new(),
+            skipping: false,
+            seen: None,
+            background: false,
+        }
+    }
+
+    /// Read what was appended since the last call. Returns the final result
+    /// event and when it was first seen (`now` at the call that read it),
+    /// or `None` when the stream has no result or went on after it.
+    pub fn poll(&mut self, now: Instant) -> Option<&(ResultEvent, Instant)> {
+        let chunk = self.read();
+        let mut rest = &chunk[..];
+        while let Some(i) = rest.iter().position(|&b| b == b'\n') {
+            let (head, tail) = rest.split_at(i);
+            rest = &tail[1..];
+            if self.skipping {
+                self.skipping = false;
+                self.partial.clear();
+                self.seen = None;
+                continue;
+            }
+            self.partial.extend_from_slice(head);
+            let line = std::mem::take(&mut self.partial);
+            self.line(&line, now);
+        }
+        if !self.skipping {
+            self.partial.extend_from_slice(rest);
+            if self.partial.len() > RESULT_LINE_BYTES {
+                self.partial.clear();
+                self.skipping = true;
+                self.seen = None;
+            }
+        }
+        self.seen.as_ref()
+    }
+
+    fn line(&mut self, line: &[u8], now: Instant) {
+        if line.iter().all(|b| b.is_ascii_whitespace()) {
+            return;
+        }
+        let Ok(l) = serde_json::from_slice::<StreamLine>(line) else {
+            // Not stream-json (stderr in the log, say): no evidence either
+            // way.
+            return;
+        };
+        match l.kind.as_deref() {
+            Some("result") if self.background => self.seen = None,
+            Some("result") => {
+                let ev = ResultEvent {
+                    subtype: l.subtype,
+                    is_error: l.is_error.unwrap_or(false),
+                };
+                let at = self.seen.as_ref().map_or(now, |(_, t)| *t);
+                self.seen = Some((ev, at));
+            }
+            Some("command_lifecycle") if l.state.as_deref() != Some("started") => {}
+            Some("system") if l.subtype.as_deref() == Some("background_tasks_changed") => {
+                // Anything but an empty array counts as a running task, so
+                // a format change cannot make the rule fire.
+                self.background = !l
+                    .tasks
+                    .as_ref()
+                    .and_then(|t| t.as_array())
+                    .is_some_and(|t| t.is_empty());
+                self.seen = None;
+            }
+            _ => self.seen = None,
+        }
+    }
+
+    /// Up to [`RESULT_READ_BYTES`] from the offset; empty when the file
+    /// cannot be read. Starts again from 0 when the file shrank.
+    fn read(&mut self) -> Vec<u8> {
+        use std::io::{Read, Seek, SeekFrom};
+        let Ok(mut f) = std::fs::File::open(&self.path) else {
+            return Vec::new();
+        };
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        if len < self.offset {
+            self.offset = 0;
+            self.partial.clear();
+            self.skipping = false;
+            self.seen = None;
+            self.background = false;
+        }
+        if f.seek(SeekFrom::Start(self.offset)).is_err() {
+            return Vec::new();
+        }
+        let mut buf = Vec::new();
+        // On an error, what was read before it is kept and used.
+        let _ = f.take(RESULT_READ_BYTES).read_to_end(&mut buf);
+        self.offset += buf.len() as u64;
+        buf
+    }
+}
+
 /// A regular file's length and modification time; `None` when it is
 /// missing or not a regular file.
 fn file_mark(p: &Path) -> Option<(u64, Option<SystemTime>)> {
@@ -294,6 +465,194 @@ mod tests {
         d.progress(t0 + 59 * MIN);
         d.extend(t0 + 59 * MIN);
         assert_eq!(d.at(), t0 + 60 * MIN);
+    }
+
+    fn append(p: &Path, s: &str) {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(p)
+            .unwrap();
+        f.write_all(s.as_bytes()).unwrap();
+    }
+
+    #[test]
+    fn result_watch_finds_the_final_result_and_drops_it_when_the_stream_goes_on() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("stdout.jsonl");
+        let mut w = ResultWatch::new(p.clone());
+        let t0 = Instant::now();
+        assert!(w.poll(t0).is_none());
+        append(
+            &p,
+            "{\"type\":\"assistant\"}\n{\"type\":\"result\",\"subtype\":\"succ",
+        );
+        assert!(w.poll(t0).is_none(), "a partial line is not read");
+        append(&p, "ess\",\"is_error\":false}\n");
+        let (ev, at) = w.poll(t0 + MIN).unwrap().clone();
+        assert!(!ev.failed());
+        assert_eq!(at, t0 + MIN);
+        // Another result and a completed lifecycle line keep it, and the
+        // time it was first seen.
+        append(
+            &p,
+            "{\"type\":\"result\",\"subtype\":\"success\"}\n\
+             {\"type\":\"command_lifecycle\",\"state\":\"completed\"}\nnot json\n",
+        );
+        assert_eq!(w.poll(t0 + 2 * MIN).unwrap().1, t0 + MIN);
+        // A wakeup firing starts a new turn.
+        append(
+            &p,
+            "{\"type\":\"command_lifecycle\",\"state\":\"started\"}\n",
+        );
+        assert!(w.poll(t0 + 3 * MIN).is_none());
+        append(
+            &p,
+            "{\"type\":\"result\",\"subtype\":\"error_max_turns\",\"is_error\":true}\n",
+        );
+        let (ev, at) = w.poll(t0 + 4 * MIN).unwrap().clone();
+        assert!(ev.failed());
+        assert_eq!(ev.subtype(), "error_max_turns");
+        assert_eq!(at, t0 + 4 * MIN);
+    }
+
+    /// A `claude -p` run captured on 2026-12-03 (fields cut to the ones the
+    /// watch reads): the worker scheduled a 90 s wakeup and ended its turn,
+    /// printed a result, stayed alive, then fired the wakeup and ran a
+    /// second turn.
+    #[test]
+    fn result_watch_on_a_captured_scheduled_wakeup() {
+        let fixture = include_str!("../tests/fixtures/claude-p-scheduled-wakeup.jsonl");
+        let lines: Vec<&str> = fixture.lines().collect();
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("stdout.jsonl");
+        let mut w = ResultWatch::new(p.clone());
+        let t0 = Instant::now();
+        for l in &lines[..8] {
+            append(&p, &format!("{l}\n"));
+        }
+        assert!(w.poll(t0).is_some(), "the first result");
+        append(&p, &format!("{}\n", lines[8]));
+        assert!(w.poll(t0).is_none(), "the wakeup started a turn");
+        for l in &lines[9..] {
+            append(&p, &format!("{l}\n"));
+        }
+        let (ev, _) = w.poll(t0).unwrap();
+        assert!(!ev.failed());
+    }
+
+    /// A `claude -p` run (Claude Code 2.1.335) captured on 2026-12-03,
+    /// fields cut: the worker started `sleep 75 && echo done` with
+    /// `run_in_background` and ended its turn. The result came 1 s later,
+    /// with the task still listed in `background_tasks_changed`; 74 s on,
+    /// the task finished, a new turn ran and a second result followed.
+    #[test]
+    fn result_watch_on_a_captured_background_bash_task() {
+        let fixture = include_str!("../tests/fixtures/claude-p-background-bash.jsonl");
+        let lines: Vec<&str> = fixture.lines().collect();
+        assert!(lines[5].contains("background_tasks_changed") && lines[5].contains("b3qi5iirj"));
+        assert!(lines[9].contains("\"type\":\"result\""));
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("stdout.jsonl");
+        let mut w = ResultWatch::new(p.clone());
+        let t0 = Instant::now();
+        for l in &lines[..10] {
+            append(&p, &format!("{l}\n"));
+        }
+        assert!(
+            w.poll(t0).is_none(),
+            "a result while a background task runs is not final"
+        );
+        assert!(
+            w.poll(t0 + 2 * MIN).is_none(),
+            "nor later, with no new lines"
+        );
+        for l in &lines[10..] {
+            append(&p, &format!("{l}\n"));
+        }
+        let (ev, at) = w.poll(t0 + 3 * MIN).unwrap().clone();
+        assert!(!ev.failed());
+        assert_eq!(at, t0 + 3 * MIN);
+    }
+
+    /// Two background Bash commands, `sleep 20` and `sleep 50`, started in
+    /// one turn: the `background_tasks_changed` line written when the first
+    /// ends still lists the second, so the result of the turn that first
+    /// end starts is held too.
+    #[test]
+    fn result_watch_on_a_captured_pair_of_background_bash_tasks() {
+        let fixture = include_str!("../tests/fixtures/claude-p-two-background-bash.jsonl");
+        let lines: Vec<&str> = fixture.lines().collect();
+        assert_eq!(lines.len(), 27);
+        assert!(lines[10].contains("background_tasks_changed") && lines[10].contains("bh3jhy6lj"));
+        assert!(lines[14].contains("\"result\":\"started\""));
+        assert!(lines[15].contains("task_updated") && lines[15].contains("bh3jhy6lj"));
+        assert!(
+            lines[17].contains("background_tasks_changed")
+                && lines[17].contains("b5ubxov5y")
+                && !lines[17].contains("bh3jhy6lj")
+        );
+        assert!(lines[20].contains("\"result\":\"first\""));
+        assert!(lines[23].contains("\"tasks\":[]"));
+        assert!(lines[26].contains("\"result\":\"second\""));
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("stdout.jsonl");
+        let mut w = ResultWatch::new(p.clone());
+        let t0 = Instant::now();
+        for l in &lines[..15] {
+            append(&p, &format!("{l}\n"));
+        }
+        assert!(w.poll(t0).is_none(), "two tasks run");
+        for l in &lines[15..21] {
+            append(&p, &format!("{l}\n"));
+        }
+        assert!(
+            w.poll(t0 + MIN).is_none(),
+            "the second task still runs after the first ends"
+        );
+        for l in &lines[21..] {
+            append(&p, &format!("{l}\n"));
+        }
+        let (ev, at) = w.poll(t0 + 2 * MIN).unwrap().clone();
+        assert!(!ev.failed());
+        assert_eq!(at, t0 + 2 * MIN);
+    }
+
+    #[test]
+    fn a_background_tasks_line_that_is_not_an_empty_list_holds_the_result() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("stdout.jsonl");
+        let mut w = ResultWatch::new(p.clone());
+        let t0 = Instant::now();
+        for tasks in ["", ",\"tasks\":null", ",\"tasks\":{}"] {
+            append(
+                &p,
+                &format!(
+                    "{{\"type\":\"system\",\"subtype\":\"background_tasks_changed\"{tasks}}}\n\
+                     {{\"type\":\"result\",\"subtype\":\"success\"}}\n"
+                ),
+            );
+            assert!(w.poll(t0).is_none(), "tasks {tasks:?}");
+        }
+        append(
+            &p,
+            "{\"type\":\"system\",\"subtype\":\"background_tasks_changed\",\"tasks\":[]}\n\
+             {\"type\":\"result\",\"subtype\":\"success\"}\n",
+        );
+        assert!(w.poll(t0).is_some());
+    }
+
+    #[test]
+    fn a_result_subtype_other_than_success_is_a_failure() {
+        let ev = |subtype: Option<&str>, is_error| ResultEvent {
+            subtype: subtype.map(str::to_string),
+            is_error,
+        };
+        assert!(!ev(Some("success"), false).failed());
+        assert!(ev(Some("success"), true).failed());
+        assert!(ev(Some("error_during_execution"), false).failed());
+        assert!(!ev(None, false).failed());
     }
 
     #[test]

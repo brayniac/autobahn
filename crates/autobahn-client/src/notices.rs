@@ -501,6 +501,7 @@ mod tests {
             max_deadline_ms: None,
             last_progress_ms: None,
             last_progress: None,
+            stopped_after_result: false,
         }
     }
 

@@ -1,0 +1,14 @@
+{"type":"system","subtype":"hook_started","written_at":"2026-12-03T14:50:27.798Z"}
+{"type":"system","subtype":"hook_response","written_at":"2026-12-03T14:50:27.842Z"}
+{"type":"system","subtype":"init","written_at":"2026-12-03T14:50:28.462Z"}
+{"type":"assistant"}
+{"type":"user"}
+{"type":"rate_limit_event","written_at":"2026-12-03T14:50:31.461Z"}
+{"type":"assistant"}
+{"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn","terminal_reason":"completed","result":"scheduled","written_at":"2026-12-03T14:50:32.358Z","result_index":0}
+{"type":"command_lifecycle","state":"started","written_at":"2026-12-03T14:53:00.694Z","wakeup_source":"loop_wakeup"}
+{"type":"system","subtype":"init","written_at":"2026-12-03T14:53:00.750Z"}
+{"type":"assistant"}
+{"type":"rate_limit_event","written_at":"2026-12-03T14:53:01.899Z"}
+{"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn","terminal_reason":"completed","result":"done","written_at":"2026-12-03T14:53:01.927Z","result_index":1}
+{"type":"command_lifecycle","state":"completed","written_at":"2026-12-03T14:53:01.929Z"}

@@ -5,14 +5,6 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ## Unreleased
 
-### Added
-
-- `autobahn-client` worker config: `model_name` sets the display name used in
-  the commit trailer (for example `Inkling 2 Mini` when `model` is
-  `local-mac/inkling-2-mini`). Every `{model}` in `attribution` is replaced
-  with `model_name`, else `model`; a worker that uses `{model}` with neither
-  set is refused. An empty or whitespace-only `model_name` counts as unset.
-
 ### Upgrading from 0.1.10
 
 - Workers with no `attribution` key now sign commits
@@ -27,6 +19,48 @@ and a `v<digit>` tag builds the server's Debian package.
   value with a leading space, or one containing a newline: `model_name`, else
   `model`, used by the default trailer or by `{model}`. Before, such a worker
   dispatched. An empty or whitespace-only `model_name` is read as unset.
+- A Claude Code worker (`trajectory_format = "claude-stream-json"`) that
+  prints its final result and does not exit is stopped about a minute later
+  (`result_grace_seconds`, default 60), and its job ends by the result
+  event. A result printed while Claude Code lists a running background
+  task (a background shell command or agent) does not count. A worker that
+  ended its turn while a `ScheduleWakeup` was pending, with no background
+  task running, was kept alive until the wakeup fired and is now stopped;
+  set `result_grace_seconds = 0` to keep the old behaviour. A 0.1.10 client refuses a client.toml with
+  `result_grace_seconds`. (AB-110)
+
+### Added
+
+- `autobahn-client` worker config: `model_name` sets the display name used in
+  the commit trailer (for example `Inkling 2 Mini` when `model` is
+  `local-mac/inkling-2-mini`). Every `{model}` in `attribution` is replaced
+  with `model_name`, else `model`; a worker that uses `{model}` with neither
+  set is refused. An empty or whitespace-only `model_name` counts as unset.
+- autobahn-client: worker key `result_grace_seconds` (default 60; 0 turns
+  the rule off; values above 3600 are clamped to 3600). A
+  `claude-stream-json` worker whose process is still alive that long after
+  its final `result` event is stopped with SIGTERM, then SIGKILL. 0.1.10 and
+  earlier waited for the process to exit, which a pending `ScheduleWakeup`
+  delayed until the wakeup fired. A result written while the last
+  `background_tasks_changed` line in the stream lists a task is not final.
+  The job ends `failed` if the event has `is_error: true` or a `subtype`
+  other than `success`, else `succeeded`, and is not `timed_out`;
+  `job_status` shows `stopped_after_result` and a warning, and the handoff
+  recorded on the server starts with a note that the worker was stopped
+  after its final result. (AB-110)
+  - Library callers: `WorkerConfig` gains `result_grace_seconds`, `Spec`
+    gains `result_grace_ms`, `Job` gains `stopped_after_result` and
+    `supervisor::Hooks` gains `result_grace_ms`.
+
+### Changed
+
+- autobahn-skills plugin 0.4.3: the delegate skill tells the reviewer to
+  check a worker's handoff for work it meant to resume when `job_status`
+  shows `stopped_after_result: true`. (AB-110)
+- autobahn-client: the worker prompt says that a worker that ends its turn
+  with no tool call or background task running is treated as finished, even
+  with a wakeup scheduled, and that it should wait for something in a tool
+  call or a background task. `prompt_template_version` changes. (AB-110)
 
 ### Fixed
 
