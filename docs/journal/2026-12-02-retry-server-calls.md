@@ -149,6 +149,10 @@ The workspace gates (fmt, clippy, test) are in the handoff for this task.
 - AB-100: only a client start sends a kept release, so one kept near the
   end of a long job usually misses the lease. Also: no test runs a restart
   that loses the MCP session.
+- No test covers the 10 s budget on the queue's `log_progress`. The queue
+  test keeps the server down from before the lease check, so it covers
+  only the lease check. Covering `log_progress` needs a proxy that answers
+  `get_task` and drops the next request.
 
 - A `claim_task` whose response is lost leaves the task leased by the
   worker's actor until the lease expires (60 minutes), and `dispatch`
