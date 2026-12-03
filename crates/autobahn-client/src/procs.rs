@@ -263,6 +263,13 @@ fn all_processes() -> io::Result<Vec<(i32, i32, i32)>> {
     }
 }
 
+/// Whether process group `pgid` has a member that is not a zombie. An
+/// exited member its parent has not reaped is not counted: on Linux the
+/// test binary is a child subreaper that leaves them unreaped.
+pub fn group_has_live_member(pgid: i32) -> io::Result<bool> {
+    Ok(all_processes()?.iter().any(|(_, _, g)| *g == pgid))
+}
+
 /// Whether a member of process group `pgid` has a live child in another
 /// process group. Claude Code runs each Bash tool call in a process group
 /// of its own, while its MCP servers stay in its group, so for a Claude

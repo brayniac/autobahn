@@ -125,17 +125,21 @@ Each worker has two deadlines. `idle_timeout_minutes` (default 20, 1-1440, 0
 for none) stops a worker that has shown no progress for that long, and
 `max_minutes` (default 240, 1-1440) stops it whatever it is doing. Progress is
 new output in the job's log or trajectory, a new commit, a change to
-`.autobahn-handoff.md`, or a running tool call: a child of a process in the
-worker's process group that is in a process group of its own, which is how
-Claude Code and pi run tool calls. The supervisor checks every 10 s. At a
-deadline it sends the worker's process group SIGTERM, then SIGKILL 60 s later,
-and commits and pushes what the worker left; the job ends `timed_out`.
-`job_status` and `wait_job` show `deadline_ms`, `max_deadline_ms`,
-`last_progress_ms` and `last_progress`. `extend_job` (a job id and minutes)
-keeps a running worker for at least that many more minutes, up to its cap; a
-dispatched worker may call it for its own job. `timeout_minutes`, the old name
-of `max_minutes`, is still accepted, and its value becomes the cap. Clients
-from before `idle_timeout_minutes` was added refuse a client.toml that has it.
+`.autobahn-handoff.md`, or a running shell tool call: a child of a process in
+the worker's process group that is in a process group of its own, which is how
+Claude Code and pi run shell commands. An MCP tool call is not seen that way;
+Claude Code's stream-json output gets a heartbeat line every 30 s while one
+runs, which counts as output. The supervisor checks every 10 s. At a deadline
+it sends the worker's process group SIGTERM, then SIGKILL up to 60 s later if
+the group has not exited, and commits and pushes what the worker left; the job
+ends `timed_out`. `job_status` and `wait_job` show `deadline_ms`,
+`max_deadline_ms`, `last_progress_ms` and `last_progress`. `extend_job` (a job
+id and minutes) keeps a running worker for at least that many more minutes, up
+to its cap; a dispatched worker may call it for its own job. `timeout_minutes`,
+the old name of `max_minutes`, is still accepted, and its value becomes the
+cap. Clients from before these keys refuse a client.toml with `max_minutes` or
+`idle_timeout_minutes`; where an older client shares the file, keep
+`timeout_minutes`.
 
 ```toml
 [workers.claude]

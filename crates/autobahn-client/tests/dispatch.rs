@@ -3138,6 +3138,9 @@ async fn cancel_during_the_sigterm_grace_takes_effect_at_once() {
     let past = st.deadline_ms.unwrap() + 1500;
     let wait = past.saturating_sub(autobahn_client::jobfiles::now_ms());
     tokio::time::sleep(Duration::from_millis(wait)).await;
+    // A worker being stopped cannot be extended.
+    let e = d.extend(&job.id, 5).await.unwrap_err().to_string();
+    assert!(e.contains("past its deadline"), "{e}");
     let started = tokio::time::Instant::now();
     let job = d.cancel(&job.id).await.unwrap();
     assert!(
@@ -3146,6 +3149,34 @@ async fn cancel_during_the_sigterm_grace_takes_effect_at_once() {
         started.elapsed()
     );
     assert_eq!(job.end.as_deref(), Some("canceled"), "{:?}", job.error);
+}
+
+/// When the worker command is a wrapper that dies on SIGTERM, the agent it
+/// started is still in the group and gets the grace period: here it writes
+/// its handoff a second after SIGTERM, and that handoff is recorded.
+#[tokio::test]
+async fn an_agent_under_a_wrapper_that_dies_on_sigterm_gets_the_grace_period() {
+    let s = setup().await;
+    let agent = script(
+        &s,
+        "agent.sh",
+        r###"trap 'sleep 1; printf "## Goal\nstopped\n## Done\nagent under a wrapper\n" > "$AUTOBAHN_HANDOFF_PATH"; exit 0' TERM
+echo started
+while :; do sleep 0.2; done"###,
+    );
+    let wrapper = script(&s, "wrapper.sh", &format!("sh {} &\nwait", agent.display()));
+    let d = deadline_dispatcher(&s, &wrapper, |h| {
+        h.timeout_ms = Some(60_000);
+        h.idle_timeout_ms = Some(1000);
+        h.term_grace_ms = Some(10_000);
+    });
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    assert_eq!(job.end.as_deref(), Some("timed_out"), "{:?}", job.error);
+    let error = job.error.clone().unwrap_or_default();
+    assert!(error.contains("exited after SIGTERM"), "{error}");
+    let h = job.handoff.as_ref().unwrap();
+    assert!(h.body.contains("agent under a wrapper"), "{}", h.body);
 }
 
 /// `extend_job` moves a quiet worker's deadline out, and no further than

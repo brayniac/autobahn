@@ -137,8 +137,10 @@ pub struct WorkerConfig {
     /// Progress is new output, a new commit, a change to the handoff file,
     /// or a tool call running; `extend_job` can push the deadline out
     /// (docs/design.md, "Worker deadlines"). A client.toml with this key
-    /// is refused by clients from before it was added.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// is refused by clients from before it was added. Never written to a
+    /// job's `spec.json`, which carries the value as `idle_timeout_ms`, so a
+    /// client from before this key can still read the spec.
+    #[serde(default, skip_serializing)]
     pub idle_timeout_minutes: Option<u64>,
     /// At most this many jobs of this worker run at once on this machine
     /// (per state directory); further dispatches are queued. Unset:
@@ -250,7 +252,6 @@ fn check_trailer(line: &str) -> Result<()> {
 }
 
 impl WorkerConfig {
-    /// The billing and safety policy for running this worker headless.
     /// The hard cap on a job's run time: `max_minutes`, default 240,
     /// clamped to 1-1440.
     pub fn max_duration(&self) -> Duration {
@@ -271,6 +272,7 @@ impl WorkerConfig {
         }
     }
 
+    /// The billing and safety policy for running this worker headless.
     pub fn check(&self, name: &str, allow_api_billing: bool) -> Result<()> {
         if !self.headless {
             bail!("worker {name} is interactive-only (headless = false)");
@@ -385,6 +387,12 @@ mod tests {
         assert!(v.get("idle_timeout_minutes").is_none());
         let back: WorkerConfig = serde_json::from_value(v).unwrap();
         assert_eq!(back.max_minutes, Some(300));
+        // A set idle timeout is not written either: spec.json carries it as
+        // `idle_timeout_ms`, and a client from before the key refuses it.
+        let w = parse_worker("idle_timeout_minutes = 30").unwrap();
+        assert_eq!(w.idle_timeout_minutes, Some(30));
+        let v = serde_json::to_value(&w).unwrap();
+        assert!(v.get("idle_timeout_minutes").is_none(), "{v}");
     }
 
     #[test]

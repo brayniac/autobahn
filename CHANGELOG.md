@@ -5,44 +5,61 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ## Unreleased
 
+### Upgrading from 0.1.9
+
+- Existing worker configs change behaviour. A worker is now stopped after 20
+  minutes with no progress (`idle_timeout_minutes`), and a worker with no
+  `timeout_minutes` runs for up to 240 minutes in place of 60; with
+  `timeout_minutes` set, that value is still the most it runs. For a
+  `billing = "api"` worker the longer default raises the most one job can
+  cost; set `timeout_minutes = 60` to keep the old limit. Set
+  `idle_timeout_minutes = 0` to turn the idle stop off.
+- A 0.1.9 client refuses a client.toml that uses `max_minutes` or
+  `idle_timeout_minutes`, as unknown keys. While any 0.1.9 client reads the
+  same file, keep `timeout_minutes` and leave `idle_timeout_minutes` unset.
+- Jobs whose supervisor a 0.1.9 client started keep the fixed timeout and
+  ignore `extend_job`, which returns a warning after 5 s for them. A 0.1.9
+  client can read the `spec.json` of a job this version starts.
+- A worker waiting on a long tool call without writing output is stopped at
+  the idle timeout unless the tool call is a shell command in its own process
+  group or the agent writes output while it waits. Claude Code run with
+  `--output-format stream-json` writes a heartbeat line every 30 s while a
+  tool call runs; this was seen for shell and MCP tool calls. Another agent
+  can call `extend_job` before a long silent step. (AB-65)
+
 ### Added
 
-- autobahn-client: worker keys `idle_timeout_minutes` and `max_minutes`, and
-  an `extend_job` MCP tool. With an existing config, a worker is now stopped
-  after 20 minutes with no progress, and runs for at most its
-  `timeout_minutes`, or 240 minutes if that is unset; in 0.1.9 every worker
-  was killed at `timeout_minutes` (default 60) whatever it was doing. A worker
-  with no `timeout_minutes` can therefore run four times as long as before,
-  which for a `billing = "api"` worker raises the most one job can cost; set
-  `max_minutes` to keep the old limit. Progress is new output in the job's log
-  or trajectory, a new commit, a change to `.autobahn-handoff.md`, or a child
-  of a process in the worker's process group running in a process group of its
-  own (how Claude Code and pi run tool calls); it is checked every 10 s.
-  `max_minutes` (1-1440) is the hard cap; its old name `timeout_minutes` is
-  still read, and its value becomes the cap. `idle_timeout_minutes = 0` turns
-  the idle stop off. `extend_job` (a job id and minutes) keeps a running
-  worker for at least that many more minutes, up to the cap; a dispatched
-  worker may call it for its own job. Clients from before this key refuse a
-  client.toml with `idle_timeout_minutes`. The autobahn-skills plugin (0.4.1)
-  lists `extend_job` in its `autobahn` and `delegate` skills. (AB-65)
+- autobahn-client: worker keys `idle_timeout_minutes` (default 20, 1-1440, 0
+  for none) and `max_minutes` (default 240, 1-1440), and an `extend_job` MCP
+  tool. `max_minutes` is the hard cap; its old name `timeout_minutes` is still
+  read. A worker is stopped when it shows no progress for
+  `idle_timeout_minutes`: progress is new output in the job's log or
+  trajectory, a new commit, a change to `.autobahn-handoff.md`, or a child of
+  a process in the worker's process group running in a process group of its
+  own (how Claude Code and pi run shell commands), checked every 10 s.
+  `extend_job` (a job id and minutes) keeps a running worker for at least that
+  many more minutes, up to the cap; a dispatched worker may call it for its
+  own job. The autobahn-skills plugin (0.4.1) lists `extend_job` in its
+  `autobahn` and `delegate` skills. (AB-65)
   - Library callers: `WorkerConfig::timeout_minutes` is renamed
-    `max_minutes`, and `WorkerConfig` gains `idle_timeout_minutes`;
-    `Job` gains `deadline_ms`, `max_deadline_ms`, `last_progress_ms` and
-    `last_progress`; `Spec` gains `idle_timeout_ms`. Struct literals of
-    these types stop compiling.
+    `max_minutes`, and `WorkerConfig` gains `idle_timeout_minutes`; `Job`
+    gains `deadline_ms`, `max_deadline_ms`, `last_progress_ms` and
+    `last_progress`; `State` gains `max_deadline_ms`, `last_progress_ms` and
+    `last_progress`; `Spec` gains `idle_timeout_ms`; `supervisor::Hooks`
+    gains `idle_timeout_ms`, `progress_every_ms` and `term_grace_ms`. Struct
+    literals of these types stop compiling.
 
 ### Changed
 
 - autobahn-client: at a deadline the supervisor sends the worker's process
-  group SIGTERM, then SIGKILL 60 s later if the worker has not exited; in
-  0.1.9 it sent SIGKILL at once. A worker that writes its handoff file on
+  group SIGTERM, then SIGKILL up to 60 s later if the group still has a live
+  member; 0.1.9 sent SIGKILL at once. A worker that writes its handoff file on
   SIGTERM has it recorded. The job's `error` says which deadline passed. The
   worker prompt asks workers to keep the handoff file current and to call
   `extend_job` before a long silent step. `job_status` and `wait_job` return
   `deadline_ms`, `max_deadline_ms`, `last_progress_ms` and `last_progress`.
   `deadline_ms` in `state.json`, which `notices` reads for `overdue`, is the
-  effective deadline and moves with progress and `extend_job`. Supervisors
-  started by an older client keep their fixed timeout. (AB-65)
+  effective deadline and moves with progress and `extend_job`. (AB-65)
 - autobahn-client: a dispatched worker's environment includes
   `AUTOBAHN_STATE_DIR`, set to the dispatching client's state directory, so
   the worker's own `autobahn-client` finds its job for `extend_job` and

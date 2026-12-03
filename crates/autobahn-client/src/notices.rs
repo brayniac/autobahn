@@ -28,8 +28,9 @@ use crate::procs;
 pub const WINDOW: Duration = Duration::from_secs(24 * 3600);
 /// A running job is overdue this long after its deadline. At the deadline
 /// the supervisor sends the worker's group SIGTERM, then SIGKILL after up
-/// to 60 s, and moves to `finishing`; it records each move of the deadline
-/// (progress, `extend_job`, time the machine spent suspended) within 10 s.
+/// to 60 s, and moves to `finishing`. It records a move of the deadline of
+/// more than 5 s (progress, time the machine spent suspended) within 10 s,
+/// and an `extend_job` within about 1 s.
 /// So a job still `running` after this has a supervisor that is not acting
 /// on its deadline.
 pub const OVERDUE_GRACE: Duration = Duration::from_secs(120);

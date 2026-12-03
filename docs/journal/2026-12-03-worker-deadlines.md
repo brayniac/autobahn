@@ -23,7 +23,9 @@ keep a long job running while it makes forward progress.
 - `idle_timeout_minutes` (default 20, 0 for none) and `max_minutes`
   (default 240, alias `timeout_minutes`) in `WorkerConfig`
   (`crates/autobahn-client/src/config.rs`). `spec.json` writes the cap as
-  `timeout_minutes`, so older clients still parse it.
+  `timeout_minutes` and never writes `idle_timeout_minutes` (the supervisor
+  reads `Spec::idle_timeout_ms`), so a 0.1.9 client still parses it. A 0.1.9
+  client refuses a client.toml with either new key.
 - `progress.rs`: `Deadline` (the earlier of last progress plus idle, or an
   extension, and the cap) and `Probe`, which every 10 s compares
   `worker.log`, the trajectory directory, `HEAD` and the handoff file, and
@@ -98,7 +100,7 @@ merging. Changes made in review:
   environment to the dispatching client's state directory
   (`dispatch.rs`, next to `AUTOBAHN_JOB_DIR`), so a worker's `extend_job`
   and `job_status` find its job when the lead uses a non-default state
-  directory. `dispatch_runs_worker_and_records_handoff` asserts it.
+  directory. `worker_runs_and_hands_off_for_review` asserts it.
 - The own-job rule for `extend_job` is `mcp::extend_target`, with a unit
   test. It is a check in the worker's client only; a worker running as
   the same user can write a request file itself.
@@ -114,6 +116,40 @@ tool call not counted (only the tool-call test fails); extensions ignored
 cap and cancel-during-grace tests fail); the cap dropped from
 `Deadline::at` (the cap and extend tests fail); an extension counted as
 progress (no test failed before the assertion above was added).
+
+### Second round (fresh /cs:review of b36cc8f, verdict fix first)
+
+- MCP tool calls: the reviewer reported that a Claude Code worker inside a
+  long MCP call is silent and would be stopped at 20 minutes, citing
+  1447-1800 s silences in past trajectories. Disputed with the same files:
+  job 6b104e46's `stdout.jsonl` has a `tool_progress` line with
+  `"heartbeat": true` every 30 s throughout a
+  `mcp__systemslab__wait_for_experiment` call, `elapsed_time_seconds` 30 to
+  1440, so the log grows and the probe sees output. The docs now say how
+  MCP calls count (design.md "Worker deadlines", README, CHANGELOG
+  "Upgrading from 0.1.9"); the worker prompt is unchanged.
+- `worker_config.idle_timeout_minutes` is no longer serialized, so a 0.1.9
+  binary can read the `spec.json` of a job whose worker sets it
+  (`config.rs`, test `max_minutes_takes_the_old_name_and_writes_it`).
+- The CHANGELOG and README now say a 0.1.9 client refuses `max_minutes` as
+  well as `idle_timeout_minutes`, and advise `timeout_minutes` for a shared
+  file.
+- `extend_job` refuses a job past its `deadline_ms` (its worker is being
+  stopped; asserted in `cancel_during_the_sigterm_grace_takes_effect_at_once`),
+  and the not-applied warning names the possible causes.
+- `term_then_kill` waits for the whole group, not only the worker process,
+  so an agent under a wrapper that dies on SIGTERM gets the grace period.
+  `procs::group_has_live_member` skips zombies, because the test binary is a
+  child subreaper on Linux and leaves them unreaped. Test
+  `an_agent_under_a_wrapper_that_dies_on_sigterm_gets_the_grace_period`
+  fails when the wait ends at the worker's exit.
+- Stale docs: docs/inference-gateway.md still described the 60-minute
+  timeout; history phrasing in design.md; a misplaced doc comment in
+  `config.rs`; the `OVERDUE_GRACE` comment in `notices.rs`.
+- Not changed: design.md "Current behaviour" keeps describing stage 1 with
+  its line citations, with the note that "Worker deadlines" supersedes what
+  it says about the timeout; that subsection is a record of the code AB-48
+  started from.
 
 ## Left to do
 

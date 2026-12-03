@@ -1646,7 +1646,7 @@ no handoff ("A handoff without the job's commit", below). The
 supervisor's stdin carries what must not be on disk: the token and the
 worker's environment (already filtered by `worker_env`, with
 `isolation.env()`, `AUTOBAHN_HANDOFF_PATH`, `AUTOBAHN_JOB_DIR`,
-`AUTOBAHN_STATE_DIR` (since AB-65) and `AUTOBAHN_WORKER` added), since the environment can hold an API key. It
+`AUTOBAHN_STATE_DIR` and `AUTOBAHN_WORKER` added), since the environment can hold an API key. It
 also carries which lock descriptors are present (subsection 5) and the
 test hooks (subsection 8), which are therefore not in a file a worker
 could rewrite.
@@ -1664,9 +1664,8 @@ rewritten `spec.json` could point at another commit. `prompt.txt` is never
 read back.
 
 Timeouts: the supervisor keeps today's timer for the worker's timeout,
-`tokio::time::sleep` from the spawn (`dispatch.rs:726-728`). (AB-65 made
-the timeout an idle deadline plus a cap, both on the same clock; see
-"Worker deadlines".) Its clock does
+`tokio::time::sleep` from the spawn (`dispatch.rs:726-728`); the idle
+deadline and the cap of "Worker deadlines" use the same clock. Its clock does
 not advance while the machine is suspended (Current behaviour), so time a
 laptop spends asleep does not count toward the timeout, as today. The same
 holds for `RENEW_EVERY`, the 360 s wait in `dispatch`, the 60 s wait in
@@ -1740,9 +1739,8 @@ exist:
    the buffer. Zero bytes means the worker
    program is running: write `worker.exec_ok = true` and `deadline_ms`
    (when the supervisor will stop the worker, in ms since the epoch; read
-   by `autobahn-client notices`, AB-78; since AB-65 it is the effective
-   deadline of "Worker deadlines", written again whenever it moves by more
-   than 5 s), and continue as `supervise` does. Four bytes are an `exec` error: reap the child, run
+   by `autobahn-client notices`, AB-78; the effective deadline of
+   "Worker deadlines", written again whenever it moves by more than 5 s), and continue as `supervise` does. Four bytes are an `exec` error: reap the child, run
    the failed-start cleanup, release the task into `prior_state` under the
    lease check (a failed start today releases without one,
    `dispatch.rs:378-390`), and write `done` with
@@ -2799,6 +2797,14 @@ which gives it a group of its own too. Where Codex runs its tool calls is not
 checked; if they stay in the worker's group, only output, commits and the
 handoff count for it.
 
+An MCP tool call runs inside an MCP server, which is in the worker's group,
+so this rule does not see it. For a `claude-stream-json` worker it counts as
+output instead: while a tool call runs, Claude Code writes a
+`tool_progress` line with `"heartbeat": true` to its stream every 30 s
+(seen in the `stdout.jsonl` of dispatched jobs waiting up to 1440 s on a
+SystemsLab MCP wait, 2026-12-02). An agent that writes nothing during an MCP
+call needs `extend_job` before a long one.
+
 Ruled out:
 
 - CPU time of the process group. Claude Code's tool calls are not in the
@@ -2822,16 +2828,20 @@ requests never overwrite each other. The supervisor reads these files on
 its 1 s poll, moves the idle deadline to at least `until_ms`, writes
 `state.json`, then removes the files, so the tool reads the new deadline
 once its file is gone. The tool waits up to 5 s for that, and returns the
-job with a warning when the supervisor did not apply it (a supervisor
-started by an older client ignores the file) or when the cap cut the
-extension. A dispatched worker's own client may extend only its own job,
+job with a warning when the supervisor did not apply it (the worker reached
+its deadline meanwhile, the supervisor is not running, or it was started by
+an older client, which ignores the file) or when the cap cut the extension.
+It refuses a job already past its `deadline_ms`, whose worker is being
+stopped. A dispatched worker's own client may extend only its own job,
 and may omit the id. An extension is not progress: `last_progress_ms`
 does not move.
 
 The stop. At the deadline the supervisor sends SIGTERM to the worker's process
-group and waits up to 60 s (`TERM_GRACE`) for the worker to exit, then sends
-SIGKILL to the group. A worker that writes its handoff file on SIGTERM has it
-recorded. Neither signal reaches a child in another process group, such as a
+group and waits up to 60 s (`TERM_GRACE`) for the group to have no live
+member, then sends SIGKILL to the group. The wait goes on after the worker
+process exits while the rest of its group runs, so an agent under a wrapper
+script that dies on SIGTERM keeps its grace period. A worker that writes its
+handoff file on SIGTERM has it recorded. Neither signal reaches a child in another process group, such as a
 running Claude Code tool call, unless the worker ends it on SIGTERM; such a
 process can outlive the stop (AB-104). The job ends `timed_out`, and `error` says which
 deadline passed: "worker timed out: no progress for <n> s, over its idle
@@ -2860,8 +2870,9 @@ progress always.
 `notices` reports a job still running 120 s after `deadline_ms` as
 `overdue` (AB-78). Because `deadline_ms` is the effective deadline, a job
 kept alive by progress is not reported. A stopped worker has up to 60 s
-of grace before SIGKILL, so the supervisor leaves `running` within about
-70 s of the deadline, inside the 120 s.
+of grace before SIGKILL, and a progress check can hold the loop for up to
+10 s, so the supervisor leaves `running` within about 75 s of the deadline,
+inside the 120 s.
 
 The lease is separate. The `Renewer` renews it every 10 minutes for as
 long as the worker runs ("Lease renewal while the server is down"), so a
@@ -2872,9 +2883,11 @@ ignores `extend.*` files. Only the supervisor that started the worker
 enforces a deadline (`worker_stage`); recovery and `notices` read
 `spec.json` but stop no worker for time, so a spec written before AB-65,
 which has no `idle_timeout_ms`, is never run under the idle rule.
-`spec.json` writes the cap under its old name, `timeout_minutes`, so an
-older client can still read a newer spec unless the worker sets
-`idle_timeout_minutes`, which an older client refuses as an unknown key.
+`spec.json` writes the cap under its old name, `timeout_minutes`, and the
+idle timeout only as `idle_timeout_ms` outside `worker_config`, so an older
+client can read a newer spec. An older client refuses a client.toml that
+uses `max_minutes` or `idle_timeout_minutes`, as unknown keys; a client.toml
+shared with one keeps `timeout_minutes`.
 
 Test hooks: `idle_timeout_ms`, `progress_every_ms` and `term_grace_ms`
 override the idle timeout, the 10 s check and the 60 s grace, in debug
@@ -2883,8 +2896,9 @@ builds only. The tests are in `tests/dispatch.rs`:
 `an_idle_worker_is_stopped_with_sigterm_and_its_work_committed`,
 `a_busy_worker_is_stopped_at_its_cap`,
 `extend_job_moves_the_deadline_up_to_the_cap`,
-`a_running_tool_call_keeps_a_quiet_worker_alive` and
-`cancel_during_the_sigterm_grace_takes_effect_at_once`.
+`a_running_tool_call_keeps_a_quiet_worker_alive`,
+`cancel_during_the_sigterm_grace_takes_effect_at_once` and
+`an_agent_under_a_wrapper_that_dies_on_sigterm_gets_the_grace_period`.
 
 A dispatched worker's environment carries `AUTOBAHN_STATE_DIR`, the
 dispatching client's state directory, so the worker's own client finds

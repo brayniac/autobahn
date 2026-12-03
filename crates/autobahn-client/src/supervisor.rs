@@ -2121,9 +2121,11 @@ enum Grace {
     Canceled,
 }
 
-/// Send the worker's group SIGTERM and wait up to `grace` for the worker
-/// to exit, checking the cancel file once a second, then SIGKILL the
-/// group.
+/// Send the worker's group SIGTERM and wait up to `grace` for the group to
+/// empty, checking the cancel file once a second, then SIGKILL the group.
+/// The wait goes on after the worker process exits while other members of
+/// its group are still running, so an agent started by a wrapper that dies
+/// on SIGTERM still gets the grace period to write its handoff.
 async fn term_then_kill(
     pgid: Option<u32>,
     child: &mut tokio::process::Child,
@@ -2141,9 +2143,21 @@ async fn term_then_kill(
     tokio::pin!(end);
     let mut poll = tokio::time::interval(Duration::from_secs(1));
     poll.tick().await;
+    let mut exited = false;
+    let mut group_poll = tokio::time::interval(Duration::from_millis(500));
     let how = loop {
         tokio::select! {
-            _ = child.wait() => break Grace::Exited,
+            _ = child.wait(), if !exited => {
+                exited = true;
+                if !group_alive(pgid) {
+                    break Grace::Exited;
+                }
+            }
+            _ = group_poll.tick(), if exited => {
+                if !group_alive(pgid) {
+                    break Grace::Exited;
+                }
+            }
             _ = &mut end => break Grace::Killed,
             _ = poll.tick() => {
                 if cancel_requested() {
@@ -2155,6 +2169,13 @@ async fn term_then_kill(
     // The rest of the group, and the worker if it ignored SIGTERM.
     dispatch::kill_group(pgid, child).await;
     how
+}
+
+/// Whether a live (not zombie) process is left in group `pgid`; false
+/// without a group or when the process table cannot be read, which ends the
+/// grace period early.
+fn group_alive(pgid: Option<u32>) -> bool {
+    pgid.is_some_and(|g| procs::group_has_live_member(g as i32).unwrap_or(false))
 }
 
 /// The deadline fields of `state.json` as last written.

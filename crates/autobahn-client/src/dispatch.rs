@@ -1117,6 +1117,16 @@ impl Dispatcher {
                 st.phase
             );
         }
+        // Past its deadline the supervisor is stopping the worker (SIGTERM,
+        // then SIGKILL after the grace period) and reads no requests.
+        if let Some(d) = st.deadline_ms
+            && d <= jobfiles::now_ms()
+        {
+            bail!(
+                "job {id} is past its deadline and its worker is being stopped; it cannot be \
+                 extended"
+            );
+        }
         let until_ms = jobfiles::now_ms().saturating_add(minutes * 60_000);
         let ctl = self.layout().ctl(id);
         let req = jobfiles::request_extend(&ctl, jobfiles::ExtendRequest { until_ms })?;
@@ -1135,8 +1145,10 @@ impl Dispatcher {
         } else if !applied {
             let _ = std::fs::remove_file(&req);
             j.warnings.push(format!(
-                "the supervisor did not apply the extension within 5 s; a supervisor started by \
-                 a client from before extend_job (written by client {}) ignores it",
+                "the supervisor did not apply the extension within 5 s, and the request was \
+                 removed. Either the worker reached its deadline and is being stopped, the \
+                 supervisor is not running, or the supervisor was started by a client from before \
+                 extend_job, which ignores the request (state.json written by client {})",
                 st.client_version
             ));
         } else if let Some(m) = st.max_deadline_ms
