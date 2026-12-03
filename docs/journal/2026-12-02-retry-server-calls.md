@@ -1,14 +1,14 @@
 ---
 status: shipped
 opened: 2026-12-02
-updated: 2026-12-02
+updated: 2026-12-03
 task: AB-91
 branch: task/ab-91
 prs: []
 ---
 # autobahn-client retries server calls across a server restart
 
-Status: shipped on the branch; the PR is not open yet.
+Status: shipped.
 
 ## Goal
 
@@ -38,7 +38,11 @@ lease renewal was awaited inside the loop that watches the worker
   again after a lost response; `claim_task`, `release_task` and any tool not
   listed are sent again only when the request was never sent.
 - Renewal runs in its own task (`Renewer` in `supervisor.rs`), with a budget
-  of the lease time left less 2 minutes.
+  of the lease time left less 2 minutes. The estimate is updated from each
+  renewal's `lease_expires_at`, which the server sends as RFC 3339
+  (`lease_left`). The first version read it with `as_i64()`, so the estimate
+  never moved and renewals after the 58-minute mark got no retries; found
+  and fixed in review (da54007).
 - A release in `finish` that runs out of budget is written to
   `release.pending.json`; `Dispatcher::resume_pending_releases` completes it
   at client start under the existing lease check
@@ -87,7 +91,7 @@ lease renewal was awaited inside the loop that watches the worker
 
 ## Verification
 
-`cargo test -p autobahn-client --test retry` (5 tests) and the three
+`cargo test -p autobahn-client --test retry` (6 tests) and the three
 `supervisor.rs` tests under "Retrying server calls" run against a proxy
 (`tests/support/proxy.rs`) that is stopped and restarted mid-test. Mutation
 checks run on this branch:
@@ -101,9 +105,37 @@ checks run on this branch:
   `a_renewal_failing_for_several_intervals_...` fails with phase "running".
 - Skip `keep_release`: both kept-release tests fail.
 
+Review (attempt 01a23988-e6a8-7789-8cbe-f8919ebdab31) reproduced those four,
+and added two:
+
+- Classify a 500 as "may have been applied": nothing failed, so
+  `a_500_is_not_retried` was added; it fails under that mutation.
+- Read `lease_expires_at` with `as_i64()` again:
+  `lease_left_reads_the_servers_rfc3339_expiry` fails.
+
+The `retried()` helper in `tests/supervisor.rs` hides a narrow race in the
+client, not only in the tests. With it disabled, the kept-release test
+failed 1 of 10 runs of the supervisor test binary. At the skip the job was
+`Done`, and the lock was busy on an immediate retry but free 200 ms later,
+with no holder in `lsof`. That fits a child forked (fork plus exec, for a
+`pre_exec` spawn) while this process held the lock. Which process held it was
+not identified. Filed as AB-96.
+
+`overlapping_jobs_do_not_report_each_others_branch_config` did not fail in
+12 runs of the dispatch test binary on main or in 12 on this branch. It
+failed once in the worker's 6 full-suite runs. This change does not touch
+the shared-config comparison; AB-92 covers the related warning.
+
 The workspace gates (fmt, clippy, test) are in the handoff for this task.
 
 ## Left to do
+
+- AB-96: client-start resumes skip a job whose lock a just-forked child
+  holds for a moment.
+- AB-97: the attempt of a job whose release was kept is uploaded as failed
+  with no `handoff_id`.
+- AB-98: the server answers SQLITE_BUSY with a 500, which the client does
+  not retry, although the request was not applied.
 
 - A `claim_task` whose response is lost leaves the task leased by the
   worker's actor until the lease expires (60 minutes), and `dispatch`
