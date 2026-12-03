@@ -1398,6 +1398,9 @@ struct LoopResult {
     exit_code: Option<i32>,
     error: Option<String>,
     duration: Duration,
+    /// Set when the worker was stopped after its final result: the note
+    /// put at the top of the handoff the job records.
+    stop_note: Option<String>,
 }
 
 enum Stage {
@@ -2040,14 +2043,14 @@ async fn worker_stage(
         .min(sup.hooks.progress_every() / 2)
         .as_millis() as u64;
     let child = gate.child.as_mut().context("no worker process")?;
-    let (worker_end, exit_code, error) = loop {
+    let (worker_end, exit_code, error, stop_note) = loop {
         tokio::select! {
             status = child.wait() => {
                 dispatch::kill_group(pgid, child).await;
                 break match status {
-                    Ok(s) if s.success() => (End::Succeeded, s.code(), None),
-                    Ok(s) => (End::Failed, s.code(), Some(format!("worker exited with {s}"))),
-                    Err(e) => (End::Failed, None, Some(format!("waiting for worker: {e}"))),
+                    Ok(s) if s.success() => (End::Succeeded, s.code(), None, None),
+                    Ok(s) => (End::Failed, s.code(), Some(format!("worker exited with {s}")), None),
+                    Err(e) => (End::Failed, None, Some(format!("waiting for worker: {e}")), None),
                 };
             }
             _ = &mut deadline => {
@@ -2059,7 +2062,8 @@ async fn worker_stage(
                     // Past its result, the worker is not idle or over its
                     // cap: it has finished.
                     let seen = seen.clone();
-                    break stop_after_result(sup, pgid, child, grace, seen).await;
+                    let by = if dl.is_cap() { StopBy::Cap } else { StopBy::Idle };
+                    break stop_after_result(sup, pgid, child, grace, seen, by).await;
                 }
                 let why = timeout_reason(&dl, last_kind);
                 let how = match term_then_kill(pgid, child, grace, || sup.cancel_requested()).await {
@@ -2067,9 +2071,16 @@ async fn worker_stage(
                     Grace::Killed => {
                         format!("it got SIGTERM, then SIGKILL {} s later", grace.as_secs())
                     }
-                    Grace::Canceled => break (End::Canceled, None, Some("canceled".to_string())),
+                    Grace::Canceled => {
+                        break (End::Canceled, None, Some("canceled".to_string()), None)
+                    }
                 };
-                break (End::TimedOut, None, Some(format!("worker timed out: {why}; {how}")));
+                break (
+                    End::TimedOut,
+                    None,
+                    Some(format!("worker timed out: {why}; {how}")),
+                    None,
+                );
             }
             _ = &mut result_timer, if result_at.is_some() => {
                 let now = tokio::time::Instant::now();
@@ -2077,15 +2088,11 @@ async fn worker_stage(
                 match results.as_mut().and_then(|w| w.poll(now)) {
                     Some(seen) if seen.1 + g <= now => {
                         let seen = seen.clone();
-                        break stop_after_result(sup, pgid, child, grace, seen).await;
+                        break stop_after_result(sup, pgid, child, grace, seen, StopBy::Grace)
+                            .await;
                     }
-                    // A newer result, read just now: it gets its own grace
-                    // period.
-                    Some((_, at)) => {
-                        let at = *at + g;
-                        result_at = Some(at);
-                        result_timer.as_mut().reset(at);
-                    }
+                    // A newer result: the next check sets the timer to it.
+                    Some(_) => {}
                     // The stream went on after the result: a new turn.
                     None => result_at = None,
                 }
@@ -2114,7 +2121,7 @@ async fn worker_stage(
             _ = poll.tick() => {
                 if sup.cancel_requested() {
                     dispatch::kill_group(pgid, child).await;
-                    break (End::Canceled, None, Some("canceled".to_string()));
+                    break (End::Canceled, None, Some("canceled".to_string()), None);
                 }
                 let extends = jobfiles::read_extend_requests(&sup.ctl);
                 for r in extends.iter().filter_map(|(_, r)| r.as_ref()) {
@@ -2150,33 +2157,80 @@ async fn worker_stage(
         exit_code,
         error,
         duration: started.elapsed(),
+        stop_note,
     }))
+}
+
+/// What stopped a worker after its final result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopBy {
+    /// `result_grace_seconds` passed after the result.
+    Grace,
+    /// The idle deadline fired with the result already read.
+    Idle,
+    /// The cap fired with the result already read.
+    Cap,
+}
+
+impl StopBy {
+    /// The trigger, for messages.
+    fn describe(self) -> &'static str {
+        match self {
+            StopBy::Grace => "(result_grace_seconds)",
+            StopBy::Idle => "at its idle deadline",
+            StopBy::Cap => "at its cap",
+        }
+    }
+
+    /// The trigger, for the handoff note's parentheses.
+    fn label(self) -> &'static str {
+        match self {
+            StopBy::Grace => "result_grace_seconds",
+            StopBy::Idle => "at its idle deadline",
+            StopBy::Cap => "at its cap",
+        }
+    }
+}
+
+/// The note put at the top of the handoff of a job whose worker was
+/// stopped `waited` seconds after its final result.
+fn stopped_after_result_note(waited: u64, by: StopBy) -> String {
+    format!(
+        "**Stopped after its final result:** the worker had not exited {waited} s after its \
+         last result event ({}) and was stopped; check the handoff for work it meant to resume \
+         (a wakeup or cron job).",
+        by.label()
+    )
 }
 
 /// Stop a worker that printed its final result event `seen` (the event and
 /// when the supervisor first read it) and has not exited: SIGTERM to its
-/// group, SIGKILL after `grace`. The end comes from the event, not from the
-/// killed process's exit status, and the job records the stop.
+/// group, SIGKILL after `grace`. `by` is what triggered the stop. The end
+/// comes from the event, not from the killed process's exit status, and the
+/// job records the stop.
 async fn stop_after_result(
     sup: &Sup,
     pgid: Option<u32>,
     child: &mut tokio::process::Child,
     grace: Duration,
     seen: (ResultEvent, tokio::time::Instant),
-) -> (End, Option<i32>, Option<String>) {
+    by: StopBy,
+) -> (End, Option<i32>, Option<String>, Option<String>) {
     let (ev, at) = seen;
     let waited = at.elapsed().as_secs();
     let how = match term_then_kill(pgid, child, grace, || sup.cancel_requested()).await {
         Grace::Exited => "it exited after SIGTERM".to_string(),
         Grace::Killed => format!("it got SIGTERM, then SIGKILL {} s later", grace.as_secs()),
-        Grace::Canceled => return (End::Canceled, None, Some("canceled".to_string())),
+        Grace::Canceled => return (End::Canceled, None, Some("canceled".to_string()), None),
     };
     let note = format!(
         "stopped after its result: the worker printed its final result event \
-         ({}, is_error {}) and had not exited {waited} s later (result_grace_seconds); {how}",
+         ({}, is_error {}) and had not exited {waited} s later {}; {how}",
         ev.subtype(),
-        ev.is_error
+        ev.is_error,
+        by.describe()
     );
+    let handoff_note = Some(stopped_after_result_note(waited, by));
     tracing::info!("job {}: {note}", sup.id);
     // A failed write is logged by `save`; the end does not depend on it.
     let _ = sup.save(|s| {
@@ -2189,9 +2243,9 @@ async fn stop_after_result(
             ev.subtype(),
             ev.is_error
         );
-        (End::Failed, None, Some(error))
+        (End::Failed, None, Some(error), handoff_note)
     } else {
-        (End::Succeeded, None, None)
+        (End::Succeeded, None, None, handoff_note)
     }
 }
 
@@ -2615,6 +2669,10 @@ async fn after_worker(sup: &mut Sup, sig: &Signals, lr: LoopResult, prep: &Prepa
             error,
             written_note.as_deref(),
         );
+        let body = match &lr.stop_note {
+            Some(n) => cap(format!("{n}\n\n{body}")),
+            None => body,
+        };
         (body, is_workers)
     };
     let mut error = lr.error.clone();

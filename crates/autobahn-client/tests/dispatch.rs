@@ -3368,6 +3368,21 @@ async fn a_claude_worker_alive_after_its_result_is_stopped_and_succeeds() {
             .body
             .contains("wrote work.txt")
     );
+    // The handoff recorded on the server says the worker was stopped, ahead
+    // of the worker's own handoff.
+    let hs = s.svc.list_handoffs(&s.admin, "WEB-1", 1).await.unwrap();
+    let recorded = format!("{hs:?}");
+    let note = recorded
+        .find("**Stopped after its final result:** the worker had not exited ")
+        .expect(&recorded);
+    assert!(
+        recorded[note..].contains(
+            "s after its last result event (result_grace_seconds) and was stopped; check the \
+             handoff for work it meant to resume (a wakeup or cron job)."
+        ),
+        "{recorded}"
+    );
+    assert!(note < recorded.find("wrote work.txt").unwrap(), "{recorded}");
     let commit = job.code.as_ref().expect("no pushed commit").commit.clone();
     assert_eq!(
         git(&s.remote, &["show", &format!("{commit}:work.txt")]),
@@ -3428,6 +3443,20 @@ async fn a_worker_past_its_result_is_not_idle_stopped() {
     let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
     assert_eq!(job.end.as_deref(), Some("succeeded"), "{:?}", job.error);
     assert!(job.stopped_after_result, "{job:?}");
+    // The warning and the handoff name the idle deadline as the trigger.
+    assert!(
+        job.warnings.iter().any(|w| w.contains("stopped after its result")
+            && w.contains("s later at its idle deadline;")
+            && !w.contains("result_grace_seconds")),
+        "{:?}",
+        job.warnings
+    );
+    let hs = s.svc.list_handoffs(&s.admin, "WEB-1", 1).await.unwrap();
+    let recorded = format!("{hs:?}");
+    assert!(
+        recorded.contains("s after its last result event (at its idle deadline) and was stopped"),
+        "{recorded}"
+    );
 }
 
 /// A result followed by a new turn (a scheduled wakeup firing, which
