@@ -5,6 +5,17 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ## Unreleased
 
+### Fixed
+
+- `autobahn-client` `dispatch` and `list_workers` now use the current
+  client.toml, not the one read when the client started. Before, a client
+  started before a worker's `model` changed kept dispatching with the old model
+  id and recorded its attempts with it, until its session reconnected. If the
+  file does not parse, the last good config stays in use and the call returns a
+  warning. When the file differs from what the session's instructions were
+  built from, both calls warn that the worker list in the instructions is
+  stale. The server URL still needs a restart to change.
+
 ## 0.1.10 - 2026-12-03
 
 ### Upgrading from 0.1.9

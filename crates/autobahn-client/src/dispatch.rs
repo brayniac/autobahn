@@ -284,6 +284,13 @@ pub struct DispatchHooks {
     pub dispatch_wait_ms: Option<u64>,
 }
 
+/// The client.toml a [`Dispatcher`] was built from.
+struct ConfigSource {
+    path: PathBuf,
+    /// The file's text when the process started; `None` if it did not exist.
+    text: Option<String>,
+}
+
 /// How a [`Dispatcher`] is built beyond its config.
 #[derive(Debug, Clone, Default)]
 pub struct Options {
@@ -295,10 +302,21 @@ pub struct Options {
     pub hooks: Hooks,
     /// Hooks for `dispatch` itself.
     pub dispatch_hooks: DispatchHooks,
+    /// The client.toml the config was read from. `dispatch` and
+    /// `list_workers` re-read it on each call (see `Dispatcher::refresh`).
+    /// Unset: the config never changes.
+    pub config_path: Option<PathBuf>,
 }
 
 pub struct Dispatcher {
+    /// The config the process started with. The MCP instructions and the
+    /// server URL come from it and do not change.
     config: Config,
+    /// Where `config` came from, and the file's text when it was read.
+    config_source: Option<ConfigSource>,
+    /// The last config that parsed. `dispatch` and `list_workers` use it
+    /// after `refresh`.
+    live: std::sync::Mutex<Arc<Config>>,
     server: String,
     state_dir: PathBuf,
     /// The client process's environment, captured once. Workers get a
@@ -382,8 +400,16 @@ impl Dispatcher {
         machine: Option<String>,
         opts: Options,
     ) -> Arc<Self> {
+        let config_source = opts.config_path.map(|path| ConfigSource {
+            // Read here, apart from the caller's parse; a write in between
+            // is reported as a change on the first call.
+            text: std::fs::read_to_string(&path).ok(),
+            path,
+        });
         Arc::new(Self {
+            live: std::sync::Mutex::new(Arc::new(config.clone())),
             config,
+            config_source,
             // Compared with the server a pending file names, so one spelling.
             server: server.trim_end_matches('/').to_string(),
             state_dir,
@@ -413,7 +439,46 @@ impl Dispatcher {
             .any(|(k, v)| k == WORKER_ENV && !v.is_empty())
     }
 
-    /// The user's free-text guidance on choosing a worker, if configured.
+    /// Re-read client.toml and make it the config `dispatch` and
+    /// `list_workers` use. Returns warnings: the file no longer parses (the
+    /// last good config stays in use), or its text differs from what the
+    /// MCP instructions were built from. The server URL and the tokens of
+    /// recovery and upload work stay as at start.
+    pub fn refresh(&self) -> Vec<String> {
+        let Some(src) = &self.config_source else {
+            return Vec::new();
+        };
+        let mut warnings = Vec::new();
+        let text = std::fs::read_to_string(&src.path).ok();
+        if text != src.text {
+            warnings.push(
+                "client.toml changed since this session connected; worker list in your \
+                 instructions is stale; reconnect autobahn-client"
+                    .to_string(),
+            );
+        }
+        // A file that existed at start and is gone now is a failure, not an
+        // empty config: `Config::load` reads a missing file as empty.
+        let loaded = if text.is_none() && src.text.is_some() {
+            Err(anyhow::anyhow!("{} cannot be read", src.path.display()))
+        } else {
+            Config::load(&src.path)
+        };
+        match loaded {
+            Ok(cfg) => *self.live.lock().unwrap() = Arc::new(cfg),
+            Err(e) => warnings.push(format!(
+                "client.toml could not be loaded, so the last good config is in use: {e:#}"
+            )),
+        }
+        warnings
+    }
+
+    fn current(&self) -> Arc<Config> {
+        self.live.lock().unwrap().clone()
+    }
+
+    /// The user's free-text guidance on choosing a worker, if configured,
+    /// as of process start.
     pub fn dispatch_policy(&self) -> Option<&str> {
         self.config
             .dispatch_policy
@@ -422,13 +487,25 @@ impl Dispatcher {
             .filter(|p| !p.is_empty())
     }
 
+    /// The workers in the config as of process start: what the MCP
+    /// instructions list.
     pub fn workers(&self) -> Vec<WorkerInfo> {
-        self.config
+        Self::worker_infos(&self.config)
+    }
+
+    /// The workers in the current client.toml, and warnings from `refresh`.
+    pub fn current_workers(&self) -> (Vec<WorkerInfo>, Vec<String>) {
+        let warnings = self.refresh();
+        (Self::worker_infos(&self.current()), warnings)
+    }
+
+    fn worker_infos(config: &Config) -> Vec<WorkerInfo> {
+        config
             .workers
             .iter()
             .map(|(name, w)| {
                 let refused = w
-                    .check(name, self.config.allow_api_billing)
+                    .check(name, config.allow_api_billing)
                     .err()
                     .map(|e| format!("{e:#}"));
                 WorkerInfo {
@@ -516,14 +593,31 @@ impl Dispatcher {
     /// worktree of the repository at `repo_dir` and runs the worker there.
     /// Returns once the job is queued, its worker started, or its start
     /// failed.
+    ///
+    /// Uses the current client.toml (see `refresh`); the job's warnings
+    /// include any `refresh` returned.
     pub async fn dispatch(
         self: &Arc<Self>,
         task: &str,
         worker: &str,
         repo_dir: &Path,
     ) -> Result<Job> {
+        let warnings = self.refresh();
+        let cfg = self.current();
+        let mut job = self.dispatch_with(&cfg, task, worker, repo_dir).await?;
+        job.warnings.extend(warnings);
+        Ok(job)
+    }
+
+    async fn dispatch_with(
+        self: &Arc<Self>,
+        cfg: &Config,
+        task: &str,
+        worker: &str,
+        repo_dir: &Path,
+    ) -> Result<Job> {
         // 1.
-        let w = self.config.check_dispatch(worker)?.clone();
+        let w = cfg.check_dispatch(worker)?.clone();
         let token = w.resolve_token(worker, &self.parent_env)?;
         let tracker = Arc::new(Tracker::new(&self.server, &token));
         let repo = Repo::open(repo_dir).await?;

@@ -3280,3 +3280,95 @@ async fn a_running_tool_call_keeps_a_quiet_worker_alive() {
 
 #[path = "../../../test-support/hygiene.rs"]
 mod hygiene;
+
+/// A client.toml with one worker, `pi-local`, on `model`.
+fn config_file(script: &Path, model: &str) -> String {
+    let mut w = worker(script);
+    w.model = Some(model.into());
+    let mut cfg = Config::default();
+    cfg.workers.insert("pi-local".into(), w);
+    toml::to_string(&cfg).unwrap()
+}
+
+fn dispatcher_on_file(s: &Setup, path: &Path) -> Arc<Dispatcher> {
+    let mut env: Vec<(String, String)> = std::env::vars().collect();
+    env.push(("WORKER_TOKEN".into(), s.token.clone()));
+    let mut o = opts(None);
+    o.config_path = Some(path.to_path_buf());
+    Dispatcher::with_options(
+        Config::load(path).unwrap(),
+        s.base.clone(),
+        s.tmp.path().join("state"),
+        env,
+        Some("box".into()),
+        o,
+    )
+}
+
+const STALE: &str = "worker list in your instructions is stale";
+
+/// `dispatch` and `list_workers` use the client.toml as it is now, and say
+/// that the instructions built at start are stale.
+#[tokio::test]
+async fn dispatch_uses_the_current_client_toml() {
+    let s = setup().await;
+    let good = script(&s, "good.sh", GOOD);
+    let path = s.tmp.path().join("client.toml");
+    std::fs::write(&path, config_file(&good, "model-a")).unwrap();
+    let d = dispatcher_on_file(&s, &path);
+
+    // Unchanged file: no warning.
+    let (info, warnings) = d.current_workers();
+    assert_eq!(info[0].model.as_deref(), Some("model-a"));
+    assert!(warnings.is_empty(), "{warnings:?}");
+
+    std::fs::write(&path, config_file(&good, "model-b")).unwrap();
+    let (info, warnings) = d.current_workers();
+    assert_eq!(info[0].model.as_deref(), Some("model-b"));
+    assert!(warnings.iter().any(|w| w.contains(STALE)), "{warnings:?}");
+    // The instructions' own list is still the start-up one.
+    assert_eq!(d.workers()[0].model.as_deref(), Some("model-a"));
+
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    assert_eq!(job.model.as_deref(), Some("model-b"));
+    assert!(
+        job.warnings.iter().any(|w| w.contains(STALE)),
+        "{:?}",
+        job.warnings
+    );
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    let t = s.svc.get_task(&s.admin, "WEB-1").await.unwrap();
+    let claim = t.history.iter().find(|e| e.kind == "task_claimed").unwrap();
+    assert_eq!(claim.data["agent"]["model"], "model-b");
+}
+
+/// A rewrite that does not parse keeps the last good config and warns.
+#[tokio::test]
+async fn unparsable_client_toml_keeps_the_last_good_config() {
+    let s = setup().await;
+    let good = script(&s, "good.sh", GOOD);
+    let path = s.tmp.path().join("client.toml");
+    std::fs::write(&path, config_file(&good, "model-a")).unwrap();
+    let d = dispatcher_on_file(&s, &path);
+
+    std::fs::write(&path, "[workers.pi-local\nmodel = ").unwrap();
+    let (info, warnings) = d.current_workers();
+    assert_eq!(info[0].model.as_deref(), Some("model-a"));
+    assert!(
+        warnings.iter().any(|w| w.contains("last good config")),
+        "{warnings:?}"
+    );
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    assert_eq!(job.model.as_deref(), Some("model-a"));
+    assert!(
+        job.warnings.iter().any(|w| w.contains("last good config")),
+        "{:?}",
+        job.warnings
+    );
+    d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+
+    // A later good rewrite is picked up again.
+    std::fs::write(&path, config_file(&good, "model-c")).unwrap();
+    assert_eq!(d.current_workers().0[0].model.as_deref(), Some("model-c"));
+}

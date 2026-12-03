@@ -81,8 +81,9 @@ async fn serve() -> Result<()> {
         Some(m) => Some(m),
         None => hostname().await,
     };
-    let config = match cli.config.or_else(Config::default_path) {
-        Some(p) => Config::load(&p)?,
+    let config_path = cli.config.or_else(Config::default_path);
+    let config = match &config_path {
+        Some(p) => Config::load(p)?,
         None => Config::default(),
     };
     let server = cli
@@ -94,12 +95,16 @@ async fn serve() -> Result<()> {
         None => PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?)
             .join(".local/state/autobahn"),
     };
-    let dispatcher = Dispatcher::new(
+    let dispatcher = Dispatcher::with_options(
         config,
         server.clone(),
         state_dir,
         std::env::vars().collect(),
         machine.clone(),
+        autobahn_client::dispatch::Options {
+            config_path,
+            ..Default::default()
+        },
     );
     // Upload every pending attempt under the state directory: ones an earlier
     // run could not upload, and ones another client on this directory is

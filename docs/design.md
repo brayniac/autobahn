@@ -497,9 +497,11 @@ Policy, checked before anything is claimed:
 The config may also set a top-level `dispatch_policy` string: free text on
 how to choose a worker, for example `dispatch_policy = "small tasks whose
 acceptance criteria name a test go to pi-local; after one rejection,
-dispatch to claude"`. The client reads client.toml once at startup, so a
-change to `dispatch_policy` or the workers takes effect when the client
-restarts. Each MCP initialize returns the static instructions. A process
+dispatch to claude"`. `dispatch` and `list_workers` re-read client.toml on
+each call and use its current `[workers.*]` and `allow_api_billing` (AB-113).
+The MCP instructions are built at initialize from the file as it was at
+start, so the instructions can go stale; see "Config reload" below. Each MCP
+initialize returns the static instructions. A process
 started without `AUTOBAHN_WORKER` set (or with it empty) that has at least
 one dispatchable worker also gets guidance on when to dispatch, the
 entries `list_workers` returns with `dispatchable` true (a refused worker is
@@ -1024,7 +1026,9 @@ File and line references are to `crates/autobahn-client/src` at commit
   an API-billed worker can include an API key. The worker's token is
   resolved at dispatch time from the worker's `token` or from `token_env` in
   the client's environment (`dispatch.rs:308`, `config.rs:285-297`).
-  client.toml is read once, at startup (`main.rs:63-66`).
+  client.toml is read at startup for the server URL and the MCP
+  instructions, and again on each `dispatch` and `list_workers` call for the
+  workers (see "Config reload").
 - `WorkerConfig` is `#[serde(deny_unknown_fields)]` (`config.rs:101`), as is
   the top-level config (`config.rs:75`): a client refuses a client.toml with
   a field it does not know.
@@ -2772,14 +2776,36 @@ commands, the push included, read the process environment
 worktree's git commands through `without_billing_env`, as now. A recovery
 process inherits its finder's environment (subsection 2).
 
-Decided: client.toml is not reloaded on each dispatch. Config is a snapshot
-taken at dispatch: the `WorkerConfig`, server URL and machine label go in
-`spec.json`, the resolved token goes on stdin, and the supervisor never
-reads client.toml. A config change affects the next dispatch from a client
-that has reloaded it. A `/mcp` reconnect picks up a change without
-stopping running jobs, which run in their own supervisors. The exception
-is recovery, whose token comes from the finder and is checked against
-`worker_actor`.
+Decided (AB-113, replacing the earlier decision not to reload): `dispatch`
+and `list_workers` re-read client.toml on each call, because a long-lived
+client otherwise keeps dispatching with a worker's old model id after the
+file changes, and the attempt is recorded with that model. Config is a
+snapshot taken at dispatch: the `WorkerConfig`, server URL and machine label
+go in `spec.json`, the resolved token goes on stdin, and the supervisor never
+reads client.toml. A running job keeps the spec it started with. The
+exception is recovery, whose token comes from the finder and is checked
+against `worker_actor`.
+
+##### Config reload
+
+- Each call re-reads the file. If it parses, its `[workers.*]` and
+  `allow_api_billing` are used from then on. If it does not parse (or has
+  become unreadable, or holds tokens and is group- or world-readable), the
+  last good config stays in use and the call returns a warning naming the
+  error: in `warnings` on `list_workers`, in the job's `warnings` on
+  `dispatch`.
+- The MCP instructions, which list the workers and `dispatch_policy`, are
+  fixed when the session connects. When the file's text differs from what
+  the client read at start, both calls warn: "client.toml changed since this
+  session connected; worker list in your instructions is stale; reconnect
+  autobahn-client".
+- Not reloaded: the server URL (`server` in client.toml or `--server`), and
+  the worker tokens used by recovery and pending-upload resumption, which use
+  the start-up config. A server URL change still needs a restart of the
+  client. `dispatch_policy` in the instructions changes only on reconnect.
+- The start-up text is read by the Dispatcher when it is built, apart from
+  the parse in `main`; a write between the two is reported as a change on the
+  first call.
 
 The token is resolved in `dispatch` as now (`dispatch.rs:308`) and passed on
 stdin, never in argv (visible in `ps`) or on disk.
