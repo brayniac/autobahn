@@ -123,8 +123,9 @@ What autobahn assumes of the endpoint a worker is pointed at:
    empty body, a plain-text body or `{"error": "<string>"}` it records
    `503 ` followed by other text, which A4's match does not catch
    (`formatProviderError` in `pi-ai/dist/utils/error-body.js`; checked by
-   hand against pi 1.5.0). pi always retries this 503, because the `503`
-   at the start of the message matches its retry pattern (A1 item 7). The
+   hand against pi 1.5.0). pi retries this 503, because the `503` at the
+   start of the message matches its retry pattern, unless the body's text
+   matches `NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN` (A1 item 7). The
    endpoint's default wait may be lower; a caller may set
    `X-Autobahn-Max-Wait: <seconds>` up to 240. The one exception: a
    streaming request for a model the endpoint designates long-hold may get
@@ -132,9 +133,13 @@ What autobahn assumes of the endpoint a worker is pointed at:
    it waits, and an SSE `error` event when the endpoint's hold limit
    passes. `GET /gateway/v1/limits` returns `{"long_hold_s": <seconds>,
    "long_hold_models": ["<name>", ...]}`. The worker config must mark each
-   listed model `needs_lease` (A4). Time held counts toward the worker's
-   `idle_timeout_minutes` (A5), so a model's `long_hold_s` stays under the
-   idle timeout of every worker that uses it. pi's timeouts need no change for the
+   listed model `needs_lease` (A4). Nothing reaches `worker.log` or the
+   session JSONL from when pi sends a request until the response ends: pi
+   writes the assistant message at `message_end`
+   (`dist/core/agent-session.js`), and text mode prints the reply after
+   the turn. So a model's `long_hold_s` plus its longest response time
+   stays under the `idle_timeout_minutes` of every worker that uses it
+   (A5). pi's timeouts need no change for the
    hold: with pi 1.5.0's defaults a request held 930 s this way completes
    on its first attempt (A5, "Measured").
 5. A streaming response that has started sends an SSE comment line at least
@@ -781,7 +786,7 @@ Acceptance criteria:
   `inference_unavailable` match uses what reaches the trajectory.
 - Gates as in task 1.
 
-Result (AB-84): A5's reading holds; see A5, "Measured". A1 item 7 now asks
-the endpoint to start every `error` event's `message` with
-`inference_unavailable: `, because pi keeps only that text, and A4 states
+Result (AB-84): A5's reading holds; see A5, "Measured". A1 item 7
+requires the `inference_unavailable: ` prefix on every `error` event's
+`message`, because pi keeps only that text, and A4 states
 what reaches the trajectory for task 4's match.

@@ -638,6 +638,8 @@ fn fast_retry() -> Value {
 struct BothRuns {
     json: PiRun,
     json_requests: usize,
+    /// When each request of the `--mode json` run arrived at the stub.
+    json_arrivals: Vec<Duration>,
     text: PiRun,
     text_requests: usize,
 }
@@ -647,7 +649,8 @@ async fn run_both(pi: &Path, name: &str, script: Script) -> BothRuns {
     let stub = Stub::start(move |_| s.clone()).await;
     let json = run_pi(pi, &stub, fast_retry()).await;
     report(&format!("{name}, --mode json"), &stub, &json);
-    let json_requests = stub.requests().len();
+    let json_arrivals: Vec<Duration> = stub.requests().iter().map(|r| r.arrived).collect();
+    let json_requests = json_arrivals.len();
     let stub = Stub::start(move |_| script.clone()).await;
     let text = run_pi_mode(pi, &stub, fast_retry(), "text").await;
     report(&format!("{name}, text mode"), &stub, &text);
@@ -655,6 +658,7 @@ async fn run_both(pi: &Path, name: &str, script: Script) -> BothRuns {
     BothRuns {
         json,
         json_requests,
+        json_arrivals,
         text,
         text_requests,
     }
@@ -801,6 +805,15 @@ async fn an_http_503_is_retried_and_recorded_with_its_status() {
         .map(|e| e["delayMs"].as_u64())
         .collect();
     assert_eq!(delays, [Some(100), Some(200), Some(400)]);
+    // The announced delays are what pi waited: each retry arrived less than
+    // the 1 s `Retry-After` after the previous request.
+    for w in r.json_arrivals.windows(2) {
+        assert!(
+            w[1] - w[0] < Duration::from_secs(1),
+            "{:?}",
+            r.json_arrivals
+        );
+    }
     assert_eq!(r.json.events_of("auto_retry_end")[0]["finalError"], msg);
     assert_eq!(r.text.status.code(), Some(1));
     let msgs = r.text.assistant_messages();
