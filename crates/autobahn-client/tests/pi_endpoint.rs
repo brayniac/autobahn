@@ -3,11 +3,12 @@
 //! items 4 and 7, A5, and task 5, AB-84).
 //!
 //! The stub is a raw HTTP/1.1 server so the test controls every byte and
-//! every pause: it answers `POST /v1/chat/completions` with 200 and SSE
-//! headers at once, then follows a script per request (comment pings while
-//! it holds, then content or an `error` event). It records when each request
-//! arrived and whether the client closed the connection before the script
-//! finished.
+//! every pause. For most scripts it answers `POST /v1/chat/completions` with
+//! 200 and SSE headers at once, then follows the script (comment pings while
+//! it holds, then content or an `error` event). `Ending::Status` instead
+//! sends that status with a JSON body and no stream. The stub records when
+//! each request arrived and whether the client closed the connection before
+//! the script finished.
 //!
 //! Each test runs the real `pi` from PATH with its own agent directory
 //! (`PI_CODING_AGENT_DIR`) holding a `models.json` that points one model at
@@ -805,12 +806,16 @@ async fn an_http_503_is_retried_and_recorded_with_its_status() {
         .map(|e| e["delayMs"].as_u64())
         .collect();
     assert_eq!(delays, [Some(100), Some(200), Some(400)]);
-    // The announced delays are what pi waited: each retry arrived less than
-    // the 1 s `Retry-After` after the previous request.
-    for w in r.json_arrivals.windows(2) {
+    // The announced delays are what pi waited: each retry arrived at least
+    // its announced delay, and less than the 1 s `Retry-After`, after the
+    // previous request.
+    assert_eq!(r.json_arrivals.len(), delays.len() + 1);
+    for (w, d) in r.json_arrivals.windows(2).zip(&delays) {
+        let gap = w[1] - w[0];
+        let announced = Duration::from_millis(d.unwrap());
         assert!(
-            w[1] - w[0] < Duration::from_secs(1),
-            "{:?}",
+            gap >= announced && gap < Duration::from_secs(1),
+            "gap {gap:?}, announced {announced:?}: {:?}",
             r.json_arrivals
         );
     }

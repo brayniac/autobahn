@@ -334,7 +334,7 @@ async fn export_builds_pairs_and_honours_exclusions() {
     });
     r.corrected_handoff = Some("## Done\n- f".into());
     r.corrected_by = Some(AgentInfo {
-        agent: "ferallm".into(),
+        agent: "pi".into(),
         model: Some("Qwen3.5-122B".into()),
         ..Default::default()
     });
