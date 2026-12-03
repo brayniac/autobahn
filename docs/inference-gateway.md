@@ -1,8 +1,7 @@
 # Inference endpoints: autobahn's client side
 
-Status: design, for the owner's review (AB-34). Nothing here is
-implemented. The tasks in the last section are proposals and are not
-filed.
+Status: design (AB-34). Nothing here is implemented. The tasks in the
+last section are filed as AB-80 to AB-84.
 
 This document covers what autobahn-client and autobahn-server need from an
 OpenAI-compatible inference endpoint, and the client work that follows. The
@@ -51,8 +50,9 @@ user's processes.
 
 A process that leaves the group with `setsid` or `setpgid` is therefore not
 killed by `kill_group`, and not by recovery either (`docs/design.md`,
-"Dispatch", "Each worker runs as its own process group", and "Job
-supervisors", "Killing the group"). Before AB-48 the kill ran only in the
+"Dispatch", "Shared repository state", "Each worker runs as its own
+process group", and "Job supervisors", "3. Cancelling and signals",
+"Killing the group"). Before AB-48 the kill ran only in the
 MCP process's `supervise` task, so an exit of that process left the group
 alive (`docs/design.md`, "Job supervisors", "Current behaviour"); that
 route is closed on main. The small-model server was seen before AB-48 and
@@ -180,11 +180,12 @@ more than 30 s of silence, so forwarding them alone misses "at least every
   `AUTOBAHN_WORKER` (`dispatch` in `crates/autobahn-client/src/dispatch.rs`
   pushes `WORKER_ENV` onto the worker environment after `worker_env`).
 - A file is used because both other routes read the dispatching MCP
-  process's own environment: a name in the worker's `env` (`worker_env`,
-  `Dispatcher::worker_env`) and a `token_env`-style setting
+  process's own environment: a name in the worker's `env`
+  (`Dispatcher::worker_env`) and a `token_env`-style setting
   (`WorkerConfig::resolve_token` in `config.rs`). Either would require the token in every session that
   runs autobahn-client.
-- Variables set with `.env()` after the allowlist are not filtered by
+- Variables that `dispatch` appends to the worker environment after
+  `Dispatcher::worker_env` are not filtered by
   `is_billing_var` (`crates/autobahn-client/src/config.rs`), which
   applies only to variables copied from the client's own environment in
   `Dispatcher::worker_env`. The names still avoid billing patterns,
@@ -342,9 +343,13 @@ callers the owner does not run use the endpoint.
   would cancel a long lease wait. While the supervisor runs,
   `wait_dispatch` keeps waiting only in `dispatching`, in `starting`, and
   in `running` or `stopping` before the worker's exec is confirmed; it
-  returns the job in `done` and in every other phase, `queued` among them.
-  A new `leasing` phase therefore returns without a change there, and task
-  4's test pins that.
+  returns the job in every other phase, `queued` among them, except
+  `recovering` and a `done` with `end = start_failed`, which it returns as
+  errors. A new `leasing` phase therefore returns without a change there,
+  and task 4's test pins that. If the supervisor is dead in any phase but
+  `done`, `wait_dispatch` returns an error, and starts recovery first unless
+  the phase is `dispatching`; a `leasing` job whose supervisor dies
+  therefore fails `dispatch`.
   `cancel_job`, SIGTERM and AB-48's recovery handle `leasing` the same way:
   first release the task into `prior_state` under the lease check (SIGKILL
   can follow SIGTERM soon), then release the gateway lease named in
@@ -417,7 +422,7 @@ task needs a model, use the gateway at `$AUTOBAHN_GATEWAY_URL` when it is
 set." This changes
 the template version recorded on attempts (AB-42).
 
-### Supervisor sweep after each job (AB-48)
+### Supervisor sweep after each job (task 1, AB-80)
 
 After the worker's process group is killed (the `dispatch::kill_group` call in
 `worker_stage`, before `after_worker` writes `finishing`), the supervisor
@@ -486,7 +491,7 @@ workers, so it does not detect a worker's engine. Its `ps` parsing and
 path-matching code may be reusable in the sweep; nothing else carries over.
 It also removes every `AUTOBAHN_*` variable from a test binary's
 environment before the tests run (`test-support/hygiene.rs`, module comment
-and line 158), so a process a test starts does not carry the dispatched
+and `init`), so a process a test starts does not carry the dispatched
 job's `AUTOBAHN_WORKER` and the sweep does not kill it.
 
 ## Open questions for the owner
@@ -554,7 +559,7 @@ Acceptance criteria:
 
 - A dispatched test worker with `gateway = true` sees both variables and
   `AUTOBAHN_TASK`; a worker without it sees neither gateway variable.
-  Mutation: remove the `.env("AUTOBAHN_GATEWAY_TOKEN", ...)` call; the test
+  Mutation: do not set `AUTOBAHN_GATEWAY_TOKEN`; the test
   fails.
 - A missing or unreadable token file fails the dispatch with a message
   naming the path, before the claim; the task is unchanged.
