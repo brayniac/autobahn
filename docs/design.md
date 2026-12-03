@@ -1028,7 +1028,8 @@ File and line references are to `crates/autobahn-client/src` at commit
   the client's environment (`dispatch.rs:308`, `config.rs:285-297`).
   client.toml is read at startup for the server URL and the MCP
   instructions, and again on each `dispatch` and `list_workers` call for the
-  workers (see "Config reload").
+  workers; recovery and pending-upload resumption take a worker's token from
+  the current file, else the start-up one (see "Config reload").
 - `WorkerConfig` is `#[serde(deny_unknown_fields)]` (`config.rs:101`), as is
   the top-level config (`config.rs:75`): a client refuses a client.toml with
   a field it does not know.
@@ -2797,12 +2798,15 @@ against `worker_actor`.
 - The MCP instructions, which list the workers and `dispatch_policy`, are
   fixed when the session connects. When the file's text differs from what
   the client read at start, both calls warn: "client.toml changed since this
-  session connected; worker list in your instructions is stale; reconnect
-  autobahn-client".
-- Not reloaded: the server URL (`server` in client.toml or `--server`), and
-  the worker tokens used by recovery and pending-upload resumption, which use
-  the start-up config. A server URL change still needs a restart of the
-  client. `dispatch_policy` in the instructions changes only on reconnect.
+  session connected; the worker list and the dispatch policy in your
+  instructions are stale; reconnect autobahn-client".
+- Not reloaded: the server URL (`server` in client.toml or `--server`). A
+  server URL change still needs a restart of the client. Recovery and
+  pending-upload resumption look a worker up in the current config first and
+  fall back to the start-up config, so a worker added since start is found
+  and a rotated token is used.
+- When `dispatch` fails, the warnings are in the error message after
+  `warnings:`, since there is no job to carry them. `dispatch_policy` in the instructions changes only on reconnect.
 - The start-up text is read by the Dispatcher when it is built, apart from
   the parse in `main`; a write between the two is reported as a change on the
   first call.

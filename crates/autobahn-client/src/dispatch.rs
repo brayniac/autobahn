@@ -308,6 +308,11 @@ pub struct Options {
     pub config_path: Option<PathBuf>,
 }
 
+/// Returned by `refresh` when client.toml differs from what the MCP
+/// instructions were built from.
+const STALE_INSTRUCTIONS: &str = "client.toml changed since this session connected; the worker \
+     list and the dispatch policy in your instructions are stale; reconnect autobahn-client";
+
 pub struct Dispatcher {
     /// The config the process started with. The MCP instructions and the
     /// server URL come from it and do not change.
@@ -442,20 +447,23 @@ impl Dispatcher {
     /// Re-read client.toml and make it the config `dispatch` and
     /// `list_workers` use. Returns warnings: the file no longer parses (the
     /// last good config stays in use), or its text differs from what the
-    /// MCP instructions were built from. The server URL and the tokens of
-    /// recovery and upload work stay as at start.
+    /// MCP instructions were built from. The server URL stays as at start.
+    /// Recovery and pending-upload resumption take a worker's token from
+    /// the current config and fall back to the start-up one
+    /// (`worker_config`).
+    ///
+    /// The lock on `live` is held from the read to the store, so two
+    /// concurrent calls cannot store an older parse over a newer one. It is
+    /// never held across an await: this function is synchronous.
     pub fn refresh(&self) -> Vec<String> {
         let Some(src) = &self.config_source else {
             return Vec::new();
         };
         let mut warnings = Vec::new();
+        let mut live = self.live.lock().unwrap();
         let text = std::fs::read_to_string(&src.path).ok();
         if text != src.text {
-            warnings.push(
-                "client.toml changed since this session connected; worker list in your \
-                 instructions is stale; reconnect autobahn-client"
-                    .to_string(),
-            );
+            warnings.push(STALE_INSTRUCTIONS.to_string());
         }
         // A file that existed at start and is gone now is a failure, not an
         // empty config: `Config::load` reads a missing file as empty.
@@ -465,7 +473,7 @@ impl Dispatcher {
             Config::load(&src.path)
         };
         match loaded {
-            Ok(cfg) => *self.live.lock().unwrap() = Arc::new(cfg),
+            Ok(cfg) => *live = Arc::new(cfg),
             Err(e) => warnings.push(format!(
                 "client.toml could not be loaded, so the last good config is in use: {e:#}"
             )),
@@ -475,6 +483,16 @@ impl Dispatcher {
 
     fn current(&self) -> Arc<Config> {
         self.live.lock().unwrap().clone()
+    }
+
+    /// A worker's entry: the current config's, else the start-up one's, so
+    /// a worker added after start and a rotated token are both found.
+    fn worker_config(&self, name: &str) -> Option<WorkerConfig> {
+        self.current()
+            .workers
+            .get(name)
+            .or_else(|| self.config.workers.get(name))
+            .cloned()
     }
 
     /// The user's free-text guidance on choosing a worker, if configured,
@@ -595,7 +613,8 @@ impl Dispatcher {
     /// failed.
     ///
     /// Uses the current client.toml (see `refresh`); the job's warnings
-    /// include any `refresh` returned.
+    /// include any `refresh` returned. On failure they are in the error's
+    /// message, after `warnings:`.
     pub async fn dispatch(
         self: &Arc<Self>,
         task: &str,
@@ -604,9 +623,18 @@ impl Dispatcher {
     ) -> Result<Job> {
         let warnings = self.refresh();
         let cfg = self.current();
-        let mut job = self.dispatch_with(&cfg, task, worker, repo_dir).await?;
-        job.warnings.extend(warnings);
-        Ok(job)
+        match self.dispatch_with(&cfg, task, worker, repo_dir).await {
+            Ok(mut job) => {
+                job.warnings.extend(warnings);
+                Ok(job)
+            }
+            // A failed dispatch has no job to carry them; a refused worker
+            // name is where the stale-instructions warning matters most.
+            Err(e) if !warnings.is_empty() => {
+                Err(e.context(format!("warnings: {}", warnings.join("; "))))
+            }
+            Err(e) => Err(e),
+        }
     }
 
     async fn dispatch_with(
@@ -1030,9 +1058,8 @@ impl Dispatcher {
         st: State,
     ) -> Result<State> {
         let token = self
-            .config
-            .workers
-            .get(&st.job.worker)
+            .worker_config(&st.job.worker)
+            .as_ref()
             .and_then(|w| w.resolve_token(&st.job.worker, &self.parent_env).ok());
         supervisor::start_recovery(
             &self.supervisor_program,
@@ -1460,7 +1487,7 @@ impl Dispatcher {
                 );
                 continue;
             }
-            let tracker = match self.config.workers.get(&p.worker) {
+            let tracker = match self.worker_config(&p.worker) {
                 Some(cfg) => match cfg.resolve_token(&p.worker, &self.parent_env) {
                     Ok(t) => Tracker::with_policy(&self.server, &t, self.hooks.supervisor_policy()),
                     Err(e) => {
@@ -1539,7 +1566,7 @@ impl Dispatcher {
             let token = attempt
                 .worker
                 .as_deref()
-                .and_then(|w| self.config.workers.get(w).map(|cfg| (w, cfg)))
+                .and_then(|w| self.worker_config(w).map(|cfg| (w, cfg)))
                 .map(|(w, cfg)| cfg.resolve_token(w, &self.parent_env));
             let tracker = match token {
                 Some(Ok(t)) => {

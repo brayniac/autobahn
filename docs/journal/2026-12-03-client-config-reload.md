@@ -33,11 +33,11 @@ id, so nothing failed.
 
 ## Decisions
 
-- This reverses the decision in `docs/design.md` (subsection 8, as of 0.1.10)
+- This reverses the decision in `docs/design.md` (subsection 7, as of 0.1.10)
   that client.toml is not reloaded. The reason is above.
-- Not reloaded: the server URL, the MCP instructions, and the tokens used by
-  recovery and pending-upload resumption (start-up config). Reopen if a token
-  rotation needs to reach a long-lived client.
+- Not reloaded: the server URL and the MCP instructions. Recovery and
+  pending-upload resumption take a worker from the current config and fall
+  back to the start-up one (AB-116), so token rotation reaches them.
 - Staleness is detected by comparing file text, so a comment-only edit also
   warns.
 
