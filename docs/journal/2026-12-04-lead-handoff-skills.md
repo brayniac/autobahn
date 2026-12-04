@@ -51,7 +51,7 @@ Make both procedures skills in `plugins/autobahn-skills`.
   (`Dispatcher::jobs_with` in `crates/autobahn-client/src/dispatch.rs`),
   reviewed or not, and the server accepts several reviews per attempt.
   lead-resume therefore skips a job only when its task is done or
-  canceled, a later attempt exists, or someone else holds the lease. A
+  canceled, a later job or attempt exists, or someone else holds the lease. A
   recorded verdict that was not acted on (for example an accept followed
   by a suspend before the merge) is carried out without a second review.
   A first draft skipped every task that had left `review`, which dropped
@@ -60,7 +60,9 @@ Make both procedures skills in `plugins/autobahn-skills`.
 - lead-suspend finds the tasks the session holds from its own pickups,
   checked against `whoami`, not `search_tasks` with `mine: true`: that
   filter matches every actor of the user (server `service/tasks.rs`), so it
-  includes dispatched workers' leases. It allows one `checkpoint` with
+  includes dispatched workers' leases, and another session under the same
+  token is the same actor, so only the session's own pickups separate its
+  leases. It allows one `checkpoint` with
   `release` for a held task with uncommitted work.
 - Session renaming: a skill is instructions to the model, and Claude Code's
   `/rename` is a built-in command the model cannot run. `lead-resume` ends

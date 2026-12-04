@@ -70,8 +70,10 @@ From the moment the person asks to suspend:
    Confirm each with `get_task`: keep it if `lease_holder` is your own
    actor (`whoami`) and no job from item 1 is running on it. Do not use
    `search_tasks` with `mine: true` for this; it also returns tasks held
-   by dispatched workers and by your user's other sessions, because they
-   run as other actors of the same user. For each, record why it is held (a review in
+   by dispatched workers, which run as other actors of the same user.
+   Another session under your token is the same actor as you, so
+   `lease_holder` alone does not separate its leases from yours; start
+   from your own pickups. For each, record why it is held (a review in
    progress, work in a checkout) and the checkout's path. If the checkout
    has uncommitted work, `checkpoint` with `release` for that task, with a
    handoff that says what the work is; that is the one `checkpoint` this

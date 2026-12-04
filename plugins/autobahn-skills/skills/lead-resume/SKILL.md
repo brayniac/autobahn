@@ -85,10 +85,11 @@ review:
   accept, merge per "How the lead works here" and `complete_task`; for
   reject, `pickup` and `checkpoint` with `release` and a handoff listing
   the review's findings.
-- **Finished, failed, timed out or canceled, attempt not yet reviewed.** Handle it as the `delegate`
-  skill, section 1, step 6 says. If the attempt has work, review it per
-  section 2 before recording a verdict. Re-dispatch per the dispatch
-  policy, or leave it with a note if the failure needs the person.
+- **Finished, failed, timed out or canceled.** Handle it as the
+  `delegate` skill, section 1, step 6 says. If the attempt is not yet
+  reviewed and has work, review it per section 2 before recording a
+  verdict. Then re-dispatch per the dispatch policy, or leave it with a
+  note if the failure needs the person.
 - **Review in progress.** Check the PR head is still the one the doc says
   was reviewed. If it moved, run the review again on the new head.
   Otherwise carry on from the findings listed.
