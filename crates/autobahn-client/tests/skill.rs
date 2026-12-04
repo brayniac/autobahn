@@ -5,9 +5,19 @@ use std::collections::BTreeSet;
 
 const SKILL: &str = include_str!("../../../plugins/autobahn-skills/skills/autobahn/SKILL.md");
 const DELEGATE: &str = include_str!("../../../plugins/autobahn-skills/skills/delegate/SKILL.md");
+const LEAD_SUSPEND: &str =
+    include_str!("../../../plugins/autobahn-skills/skills/lead-suspend/SKILL.md");
+const LEAD_RESUME: &str =
+    include_str!("../../../plugins/autobahn-skills/skills/lead-resume/SKILL.md");
 
-/// Each skill's directory name and its SKILL.md.
-const SKILLS: [(&str, &str); 2] = [("autobahn", SKILL), ("delegate", DELEGATE)];
+/// Each skill's directory name, its SKILL.md, and the fewest rows its tool
+/// table may have (a table shorter than that was probably not parsed).
+const SKILLS: [(&str, &str, usize); 4] = [
+    ("autobahn", SKILL, 10),
+    ("delegate", DELEGATE, 10),
+    ("lead-suspend", LEAD_SUSPEND, 8),
+    ("lead-resume", LEAD_RESUME, 10),
+];
 
 /// Rows of the form "| `tool` | server | ..." from a skill's tool tables:
 /// every row whose first cell is a backticked name, in a table headed
@@ -47,10 +57,10 @@ fn every_tool_in_the_skills_exists() {
     let client: BTreeSet<String> = autobahn_client::mcp::Mcp::tool_names()
         .into_iter()
         .collect();
-    for (name, skill) in SKILLS {
+    for (name, skill, min_rows) in SKILLS {
         let rows = table_rows(skill);
         assert!(
-            rows.len() >= 10,
+            rows.len() >= min_rows,
             "{name}: tool table not found or too short: {rows:?}"
         );
         let missing: Vec<String> = rows
@@ -90,7 +100,7 @@ fn every_client_tool_is_in_the_skill() {
 
 #[test]
 fn frontmatter_names_each_skill() {
-    for (name, skill) in SKILLS {
+    for (name, skill, _) in SKILLS {
         let fm = skill
             .strip_prefix("---\n")
             .and_then(|s| s.split_once("\n---\n"))

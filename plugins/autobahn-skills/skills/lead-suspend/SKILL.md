@@ -1,0 +1,133 @@
+---
+name: lead-suspend
+description: Stop a lead session on an autobahn project so the next lead session can carry on — start no new dispatch, pickup or checkpoint, do not wait on jobs, and write the project doc "Lead handoff <date>" listing every job still running or finished but unreviewed (job id, task, worker, attempt, base commit, what to check), reviews in progress with their findings so far, decisions not yet filed as tasks, the next dispatches in order, and how the lead works on this project. Use when the person running a lead session (the agent that triages, dispatches, reviews and merges a project's tasks) says they are closing, suspending or ending it, asks for a lead handoff, or the session is about to run out of context while jobs are in flight. For handing off one task's work, use the autobahn skill; to start the next lead session, use lead-resume.
+---
+
+# lead-suspend
+
+A lead session dispatches tasks to headless workers, reviews what they
+return and merges it. Its state is spread over the tracker, the job
+supervisors on this machine and the session's own memory of what it was
+doing. The jobs keep running after the session ends (each has its own
+supervisor process), but the session's memory does not. This skill writes
+that memory into one project doc, which the `lead-resume` skill reads in
+the next session.
+
+Handing off a single task is the `autobahn` skill's checkpoint. This skill
+is for the lead's view across tasks.
+
+## Tools
+
+| Tool | Server | Use |
+| --- | --- | --- |
+| `job_status` | autobahn-client | every job on this machine, unfinished or finished in the last 24 hours |
+| `list_attempts` | autobahn | a task's worker runs, their attempt ids and base commits, and their reviews |
+| `project_brief` | autobahn | open tasks by state, recent activity and the doc index |
+| `search_tasks` | autobahn | tasks in `review` or `in_progress` |
+| `get_task` | autobahn | a task's state, latest handoff and history |
+| `list_docs` | autobahn | find an earlier lead handoff |
+| `read_doc` | autobahn | read it, and its version |
+| `write_doc` | autobahn | write the lead handoff |
+
+## 1. Stop starting things
+
+From the moment the person asks to suspend:
+
+- Do not call `dispatch`, `pickup` or `checkpoint`, and do not merge,
+  tag or release.
+- Do not wait on jobs (`wait_job`). A running job keeps running and the
+  next lead reviews it.
+- Finish only the step in hand if stopping halfway would leave a mess, such
+  as a half-recorded review. Say in the doc which steps you finished.
+- If a background agent or task is watching jobs for you, it ends with the
+  session; the doc replaces it.
+
+## 2. Collect the state
+
+1. `job_status` with no job id. It lists every job on this machine,
+   including other projects' and other sessions' jobs. Keep the jobs whose
+   task key starts with this project's key. Note the others in one line
+   each so the next lead leaves them alone.
+2. For each of this project's jobs, record: job id, task, worker, model,
+   phase, the attempt id (empty while the job runs; the next lead reads it
+   from `job_status` or `list_attempts` once the job uploads it), and
+   `base_commit`.
+3. `search_tasks` with `states: ["review", "in_progress"]` for the
+   project. A task in `review` with no job above was dispatched from
+   another machine or finished more than 24 hours ago; get its attempt and
+   base commit from `list_attempts`.
+4. For each job or task, write what to check in review: the claims in the
+   worker's handoff you doubt, the acceptance criteria that are hard to
+   verify, a file another job also touches.
+5. Reviews in progress: the PR, the head commit the review ran on, each
+   finding and whether it is answered, and whether `review_attempt` has
+   been recorded.
+6. Decisions made in the session and not yet filed as tasks or written
+   anywhere else. File nothing new now; list them.
+7. The next dispatches, in order, each with the worker the dispatch policy
+   gives it and the reason for the order (a task it waits on, files it
+   shares with a running job).
+8. Questions that are the person's to decide and are still open.
+
+## 3. Write the doc
+
+Path `handoffs/lead-<YYYY-MM-DD>` and title `Lead handoff <YYYY-MM-DD>`, in
+the project, dated today in UTC.
+
+- `list_docs` for the project first. If today's doc exists (an earlier
+  suspend today), `read_doc` it and pass its version as `base_version`;
+  the earlier version stays in the doc's history. Otherwise pass
+  `base_version: 0`.
+- If an earlier lead handoff exists, read the newest one. Carry forward
+  everything in it that is still true and not done: its "How the lead
+  works here" section, its open questions, dispatches not yet made. The new
+  doc replaces it for the next reader, so nothing may live only in the old
+  one.
+
+Write it for a lead with none of your context. Use these sections, and
+write "None." under any that is empty rather than dropping it:
+
+```markdown
+# Lead handoff <YYYY-MM-DD>
+
+From <agent, model> to the next lead session. As of <YYYY-MM-DD HH:MM>Z.
+
+## Jobs running
+| Job | Task | Worker | Attempt | Base | Check in review |
+
+## Finished, not reviewed
+| Job | Task | Worker | Attempt | Base | End | Check in review |
+
+## Reviews in progress
+For each: task, PR, reviewed head, findings so far and which are answered,
+whether review_attempt is recorded.
+
+## Other projects' jobs on this machine
+Job, task, worker. Leave them alone.
+
+## Done this session
+Merged PRs with their merge commits, releases and tags, tasks filed,
+reviews recorded.
+
+## Decided, not filed
+
+## Next dispatches, in order
+1. TASK to worker: why it is next; what it waits on.
+
+## How the lead works here
+Project practice: how reviews are run and recorded, merge rules, release
+steps, what must not appear in the repository, inference servers. Carried
+from the previous handoff and corrected.
+
+## Questions for the person
+Each stated in full, with the options.
+```
+
+Cite a job id, attempt id, commit or PR for each claim. Do not put secrets,
+tokens or anything the project's rules keep out of the tracker in the doc.
+
+## 4. Tell the person
+
+Give the doc's title and path, the number of jobs still running, and the
+first item in Next dispatches. Name `lead-resume` as the skill for the next
+session.

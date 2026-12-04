@@ -175,6 +175,8 @@ printf '\n[mcp_servers.autobahn-client.env]\nAUTOBAHN_TOKEN = "%s"\nAUTOBAHN_URL
 mkdir -p "$C/skills"
 ln -sfn /path/to/autobahn/plugins/autobahn-skills/skills/autobahn "$C/skills/autobahn"
 ln -sfn /path/to/autobahn/plugins/autobahn-skills/skills/delegate "$C/skills/delegate"
+ln -sfn /path/to/autobahn/plugins/autobahn-skills/skills/lead-suspend "$C/skills/lead-suspend"
+ln -sfn /path/to/autobahn/plugins/autobahn-skills/skills/lead-resume "$C/skills/lead-resume"
 ```
 
 A later `codex mcp add autobahn ...` or `codex mcp add autobahn-client ...`
@@ -208,7 +210,7 @@ A 401 from `autobahn` means the token is wrong or revoked.
 |---|---|
 | Claude Code marketplace | `autobahn` (this repository's `.claude-plugin/marketplace.json`) |
 | Claude Code plugin | installed as `autobahn-skills@autobahn`; its skills use the prefix `au` |
-| Skills | `autobahn` and `delegate`; in Claude Code, `au:autobahn` and `au:delegate` |
+| Skills | `autobahn`, `delegate`, `lead-suspend` and `lead-resume`; in Claude Code, `au:autobahn`, `au:delegate`, `au:lead-suspend` and `au:lead-resume` |
 | Skill source | `plugins/autobahn-skills/skills/<name>/SKILL.md` |
 | pi package | this repository; the root `package.json` points pi at the skills directory and the notices extension |
 | MCP servers | `autobahn` (shared server) and `autobahn-client` (local) |
