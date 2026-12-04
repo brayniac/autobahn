@@ -1,15 +1,15 @@
 ---
 name: lead-resume
-description: Start a lead session on an autobahn project from the last lead's handoff — find and read the newest project doc "Lead handoff <date>", check job_status for every job and task it names and every task in review, review each finished job per the delegate skill (pickup, diff from the job's base, acceptance commands, review_attempt with its attempt id), merge it or send it back, keep running jobs watched, then make the dispatches the doc lists in order. Use when the person asks to resume, continue or take over as lead on a project, points at a lead handoff doc, or starts a session with "read the lead handoff". For resuming one task's work, use the autobahn skill; to end a lead session, use lead-suspend.
+description: Start a lead session on an autobahn project from the last lead's handoff — find and read the newest project doc "Lead handoff <date>", check job_status for every job and task it names and every task in review, review each finished job not yet reviewed per the delegate skill (pickup, diff from the job's base, acceptance commands, review_attempt with its attempt id), merge it or send it back, keep running jobs watched, then make the dispatches the doc lists in order. Use when the person asks to resume, continue or take over as lead on a project, points at a lead handoff doc, or starts a session with "read the lead handoff". For resuming one task's work, use the autobahn skill; to end a lead session, use lead-suspend.
 ---
 
 # lead-resume
 
 The previous lead session wrote its state into a project doc with the
-`lead-suspend` skill: jobs in flight, reviews in progress, decisions not
-yet filed, the next dispatches and how the lead works on this project.
-This skill reads that doc, checks it against the tracker and the job
-supervisors, and carries on.
+`lead-suspend` skill: jobs in flight, tasks it held, reviews in progress,
+decisions not yet filed, the next dispatches and how the lead works on
+this project. This skill reads that doc, checks it against the tracker and
+the job supervisors, and carries on.
 
 The doc was true when it was written. Jobs have finished since, and
 someone may have merged, dispatched or edited tasks. Check each item
@@ -21,12 +21,12 @@ before acting on it.
 | --- | --- | --- |
 | `list_docs` | autobahn | find the newest lead handoff |
 | `read_doc` | autobahn | read it |
-| `project_brief` | autobahn | open tasks by state, recent activity |
+| `project_brief` | autobahn | open tasks, recent activity |
 | `search_tasks` | autobahn | tasks in `review` or `in_progress` |
 | `get_task` | autobahn | a task's state, latest handoff and history |
-| `job_status` | autobahn-client | a job's state, or every job on this machine |
-| `wait_job` | autobahn-client | wait for a job, up to 10 minutes per call |
-| `list_attempts` | autobahn | attempt ids and base commits for a task's worker runs |
+| `job_status` | autobahn-client | a job's state, or every job in this client's state directory |
+| `wait_job` | autobahn-client | wait for a job; keep each call under 120 s in Claude Code |
+| `list_attempts` | autobahn | attempt ids, base commits and existing reviews for a task's worker runs |
 | `pickup` | autobahn-client | check out a worker's commit to review it |
 | `review_attempt` | autobahn | record the verdict on a worker's run |
 | `complete_task` | autobahn | finish a task after review and merge |
@@ -37,7 +37,11 @@ before acting on it.
 
 If the person named a doc, read that one. Otherwise `list_docs` for the
 project and take the doc under `handoffs/lead-` with the latest date in
-its path; if two share a date, the later `updated_at`. `read_doc` it.
+its path. `read_doc` it.
+
+A doc written by hand or before this skill may use other section names
+(for example "Running jobs" or "Owner decisions still open"); map them to
+the sections below by content.
 
 If there is none, say so and orient from `project_brief` alone.
 
@@ -46,39 +50,49 @@ If there is none, say so and orient from `project_brief` alone.
 Collect, without duplicates:
 
 - every job and task in the doc's "Jobs running", "Finished, not
-  reviewed" and "Reviews in progress";
+  reviewed", "Tasks this session holds" and "Reviews in progress";
 - every task in `review` or `in_progress` (`search_tasks` with those
   states; `project_brief` can be too large to read whole);
-- every job of this project in `job_status` with no job id (unfinished, or
-  finished in the last 24 hours). Its task key starts with the project's
-  key. Leave other projects' jobs alone, as the doc's list of them says.
+- every job of this project in `job_status` with no job id: jobs in this
+  client's state directory that are unfinished or finished in the last 24
+  hours, reviewed or not. Its task ref is `<KEY>-<number>` for this
+  project's key (`AB-12` for `AB`, not `ABC-12`). Leave the jobs in the
+  doc's "Other projects' jobs on this machine" alone.
 
 ## 3. Handle each item
 
-For each, `job_status` (or `get_task` when no job on this machine ran it):
+First, for each finished job and each task in `review`: `get_task` and
+`list_attempts`. If the task is no longer in `review`, or the job's attempt
+already has a review, it was handled; skip it unless the doc lists it under
+"Reviews in progress". Then:
 
-- **Running.** Keep it watched until it ends: a `wait_job` call in the
-  foreground, or a background agent or task that waits on it and reports
-  back. Do not end a turn with a job nothing watches.
-- **Finished, succeeded.** The task is in `review`. Review it per the
-  `delegate` skill, section 2: `pickup`, read the diff from the job's
-  `base_commit`, check every claim in the worker's handoff, run the
-  acceptance commands, run the project's review procedure, and record
-  `review_attempt` with the job's attempt id. Use the doc's "Check in
-  review" notes. Then merge per "How the lead works here" and
-  `complete_task`, or `checkpoint` with `release` and a handoff whose Left
-  to do lists each finding.
-- **Finished, failed, timed out or canceled.** Read the task's latest
-  handoff (`get_task`). Record `review_attempt` with `reject` if the
-  attempt exists. Re-dispatch per the dispatch policy, or leave it with a
-  note if the failure needs the person.
+- **Running.** Keep it watched until it ends: `wait_job` in the foreground
+  with `timeout_seconds` under 120, repeated (the `delegate` skill,
+  section 1, step 4), or a background agent or task that waits on it and
+  reports back. Do not end a turn with a job nothing watches.
+- **Finished, succeeded, task in `review`, attempt not yet reviewed.**
+  Review it per the `delegate` skill, section 2: `pickup`, read the diff
+  from the job's `base_commit`, check every claim in the worker's handoff,
+  run the acceptance commands, run the review procedure in the doc's "How
+  the lead works here", and record `review_attempt` with the job's attempt
+  id. Use the doc's "Check in review" notes. Then merge per "How the lead
+  works here" and `complete_task`, or `checkpoint` with `release` and a
+  handoff whose Left to do lists each finding.
+- **Finished, failed, timed out or canceled.** Handle it as the `delegate`
+  skill, section 1, step 6 says. If the attempt has work, review it per
+  section 2 before recording a verdict. Re-dispatch per the dispatch
+  policy, or leave it with a note if the failure needs the person.
 - **Review in progress.** Check the PR head is still the one the doc says
-  was reviewed. If it moved, the review must be run again on the new head.
+  was reviewed. If it moved, run the review again on the new head.
   Otherwise carry on from the findings listed.
 - **In `review` with no job.** The attempt id and base commit are in
   `list_attempts`. Review it as above.
-- **In `in_progress` with a lease nobody in the doc holds.** Someone else
-  is working on it. Leave it.
+- **Listed under "Tasks this session holds".** The previous lead's lease
+  expires 30 minutes after its last progress. Once the task has left
+  `in_progress`, handle it by its state; if it was released with a
+  checkpoint, read that handoff.
+- **In `in_progress` and not listed under "Tasks this session holds".**
+  Someone else holds it. Leave it.
 
 ## 4. Continue the dispatches
 

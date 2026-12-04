@@ -238,11 +238,15 @@ The agent loads a skill when a request matches its description. It loads
 `autobahn` for picking up, resuming or starting a task (references like
 `WEB-12`), checkpointing, handing off, or ending a session with work in
 progress. It loads `delegate` for dispatching a task to a headless worker,
-a dispatched job finishing, or reviewing a worker's attempt. In Claude Code
-you can also run them directly with `/au:autobahn` and `/au:delegate`.
+a dispatched job finishing, or reviewing a worker's attempt. It loads
+`lead-suspend` when the person ends a lead session (the session that
+dispatches, reviews and merges a project's tasks) or asks for a lead
+handoff, and `lead-resume` when they start a lead session from a lead
+handoff doc. In Claude Code you can also run them directly with
+`/au:autobahn`, `/au:delegate`, `/au:lead-suspend` and `/au:lead-resume`.
 
-A headless worker started by `dispatch` follows its prompt, not either
-skill: the job's supervisor holds the task's lease and records the
+A headless worker started by `dispatch` follows its prompt, not these
+skills: the job's supervisor holds the task's lease and records the
 worker's handoff.
 
 Requests and the tools they lead to. These have been used from Claude Code
@@ -259,6 +263,8 @@ used in `codex exec`; see "Codex headless" below.
 | "Hand off WEB-12" / "I'm stopping for today" | `checkpoint` with `release`: the handoff, then the task goes back to ready |
 | "Dispatch WEB-14 to a local worker" | `list_workers`, `dispatch`, then `wait_job` and a review of the result |
 | "WEB-12 is done" | `complete_task` |
+| "I'm closing this lead session" | `lead-suspend`: writes the project doc `handoffs/lead-<date>` |
+| "Read the lead handoff and carry on" | `lead-resume`: reviews finished jobs, then makes the listed dispatches |
 
 A task belongs to a project, and a project to a customer. Create customers
 with `sudo autobahn-admin customer-add <slug> --name <name>` and give users

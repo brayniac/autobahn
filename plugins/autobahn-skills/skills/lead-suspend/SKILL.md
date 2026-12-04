@@ -1,17 +1,17 @@
 ---
 name: lead-suspend
-description: Stop a lead session on an autobahn project so the next lead session can carry on — start no new dispatch, pickup or checkpoint, do not wait on jobs, and write the project doc "Lead handoff <date>" listing every job still running or finished but unreviewed (job id, task, worker, attempt, base commit, what to check), reviews in progress with their findings so far, decisions not yet filed as tasks, the next dispatches in order, and how the lead works on this project. Use when the person running a lead session (the agent that triages, dispatches, reviews and merges a project's tasks) says they are closing, suspending or ending it, asks for a lead handoff, or the session is about to run out of context while jobs are in flight. For handing off one task's work, use the autobahn skill; to start the next lead session, use lead-resume.
+description: Stop a lead session on an autobahn project so the next lead session can carry on — start no new dispatch, pickup or merge, do not wait on jobs, and write the project doc "Lead handoff <date>" listing every job still running or finished but unreviewed (job id, task, worker, attempt, base commit, what to check), tasks the session holds, reviews in progress with their findings so far, decisions not yet filed as tasks, the next dispatches in order, and how the lead works on this project. Use when the person running a lead session (the agent that triages, dispatches, reviews and merges a project's tasks) says they are closing, suspending or ending it, asks for a lead handoff, or the session is about to run out of context while jobs are in flight. For handing off one task's work, use the autobahn skill; to start the next lead session, use lead-resume.
 ---
 
 # lead-suspend
 
 A lead session dispatches tasks to headless workers, reviews what they
 return and merges it. Its state is spread over the tracker, the job
-supervisors on this machine and the session's own memory of what it was
-doing. The jobs keep running after the session ends (each has its own
-supervisor process), but the session's memory does not. This skill writes
-that memory into one project doc, which the `lead-resume` skill reads in
-the next session.
+supervisors on this machine, and what the session has decided and not
+recorded. The jobs keep running after the session ends (each has its own
+supervisor process); the unrecorded decisions do not. This skill writes
+them into one project doc, which the `lead-resume` skill reads in the next
+session.
 
 Handing off a single task is the `autobahn` skill's checkpoint. This skill
 is for the lead's view across tasks.
@@ -20,11 +20,12 @@ is for the lead's view across tasks.
 
 | Tool | Server | Use |
 | --- | --- | --- |
-| `job_status` | autobahn-client | every job on this machine, unfinished or finished in the last 24 hours |
+| `job_status` | autobahn-client | every job in this client's state directory, unfinished or finished in the last 24 hours |
 | `list_attempts` | autobahn | a task's worker runs, their attempt ids and base commits, and their reviews |
 | `project_brief` | autobahn | open tasks by state, recent activity and the doc index |
-| `search_tasks` | autobahn | tasks in `review` or `in_progress` |
+| `search_tasks` | autobahn | tasks in `review` or `in_progress`, and tasks this session holds |
 | `get_task` | autobahn | a task's state, latest handoff and history |
+| `checkpoint` | autobahn-client | only to release a task this session holds with uncommitted work |
 | `list_docs` | autobahn | find an earlier lead handoff |
 | `read_doc` | autobahn | read it, and its version |
 | `write_doc` | autobahn | write the lead handoff |
@@ -33,41 +34,55 @@ is for the lead's view across tasks.
 
 From the moment the person asks to suspend:
 
-- Do not call `dispatch`, `pickup` or `checkpoint`, and do not merge,
-  tag or release.
+- Do not call `dispatch` or `pickup`, and do not merge, tag or release.
+  Call `checkpoint` only as step 2 item 4 allows.
 - Do not wait on jobs (`wait_job`). A running job keeps running and the
   next lead reviews it.
 - Finish only the step in hand if stopping halfway would leave a mess, such
   as a half-recorded review. Say in the doc which steps you finished.
-- If a background agent or task is watching jobs for you, it ends with the
-  session; the doc replaces it.
+- A background agent or task watching jobs for you ends with the session.
+  List the jobs it watched under "Jobs running" so the next lead watches
+  them.
 
 ## 2. Collect the state
 
-1. `job_status` with no job id. It lists every job on this machine,
-   including other projects' and other sessions' jobs. Keep the jobs whose
-   task key starts with this project's key. Note the others in one line
+1. `job_status` with no job id. It lists the jobs in this client's state
+   directory, including other projects' and other sessions' jobs. A client
+   started with a different `AUTOBAHN_STATE_DIR` has its own list; say in
+   the doc which state directory you read if more than one is in use.
+   Keep the jobs whose task ref is `<KEY>-<number>` for this project's key
+   (`AB-12` for project `AB`, not `ABC-12`). Note the others in one line
    each so the next lead leaves them alone.
 2. For each of this project's jobs, record: job id, task, worker, model,
    phase, the attempt id (empty while the job runs; the next lead reads it
    from `job_status` or `list_attempts` once the job uploads it), and
-   `base_commit`.
+   `base_commit`. A finished job whose attempt already has a review from
+   this session, or whose task is no longer in `review`, goes under "Done
+   this session", not "Finished, not reviewed".
 3. `search_tasks` with `states: ["review", "in_progress"]` for the
    project. A task in `review` with no job above was dispatched from
-   another machine or finished more than 24 hours ago; get its attempt and
-   base commit from `list_attempts`.
-4. For each job or task, write what to check in review: the claims in the
+   another machine or state directory, or finished more than 24 hours ago;
+   get its attempt and base commit from `list_attempts`.
+4. Tasks this session holds: `search_tasks` with `mine: true` and
+   `states: ["in_progress"]`. For each, record why it is held (a review in
+   progress, work in a checkout) and the checkout's path. If the checkout
+   has uncommitted work, `checkpoint` with `release` for that task, with a
+   handoff that says what the work is; that is the one `checkpoint` this
+   skill allows. Otherwise leave the lease; it expires 30 minutes after
+   the last progress and the task returns to the state it was claimed
+   from.
+5. For each job or task, write what to check in review: the claims in the
    worker's handoff you doubt, the acceptance criteria that are hard to
    verify, a file another job also touches.
-5. Reviews in progress: the PR, the head commit the review ran on, each
+6. Reviews in progress: the PR, the head commit the review ran on, each
    finding and whether it is answered, and whether `review_attempt` has
    been recorded.
-6. Decisions made in the session and not yet filed as tasks or written
+7. Decisions made in the session and not yet filed as tasks or written
    anywhere else. File nothing new now; list them.
-7. The next dispatches, in order, each with the worker the dispatch policy
+8. The next dispatches, in order, each with the worker the dispatch policy
    gives it and the reason for the order (a task it waits on, files it
    shares with a running job).
-8. Questions that are the person's to decide and are still open.
+9. Questions that are the person's to decide and are still open.
 
 ## 3. Write the doc
 
@@ -80,9 +95,8 @@ the project, dated today in UTC.
   `base_version: 0`.
 - If an earlier lead handoff exists, read the newest one. Carry forward
   everything in it that is still true and not done: its "How the lead
-  works here" section, its open questions, dispatches not yet made. The new
-  doc replaces it for the next reader, so nothing may live only in the old
-  one.
+  works here" section, its open questions, dispatches not yet made. The
+  next lead reads only the new doc.
 
 Write it for a lead with none of your context. Use these sections, and
 write "None." under any that is empty rather than dropping it:
@@ -98,6 +112,10 @@ From <agent, model> to the next lead session. As of <YYYY-MM-DD HH:MM>Z.
 ## Finished, not reviewed
 | Job | Task | Worker | Attempt | Base | End | Check in review |
 
+## Tasks this session holds
+Task, why it is held, checkout path, whether it was released with a
+checkpoint.
+
 ## Reviews in progress
 For each: task, PR, reviewed head, findings so far and which are answered,
 whether review_attempt is recorded.
@@ -107,7 +125,7 @@ Job, task, worker. Leave them alone.
 
 ## Done this session
 Merged PRs with their merge commits, releases and tags, tasks filed,
-reviews recorded.
+reviews recorded (task and attempt id).
 
 ## Decided, not filed
 

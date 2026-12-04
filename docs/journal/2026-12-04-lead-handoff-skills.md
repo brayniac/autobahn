@@ -47,6 +47,16 @@ Make both procedures skills in `plugins/autobahn-skills`.
   usable by other owners.
 - Separate skills rather than one with two modes, so each one's
   description matches its own trigger phrases.
+- lead-resume skips a finished job whose task has left `review` or whose
+  attempt already has a review. `job_status` lists every job finished in
+  the last 24 hours (`Dispatcher::jobs_with` in
+  `crates/autobahn-client/src/dispatch.rs`), reviewed or not, and the
+  server accepts several reviews per attempt, so without the check a
+  resume repeats the previous lead's reviews.
+- lead-suspend records tasks the session holds and allows one
+  `checkpoint` with `release` for a held task with uncommitted work;
+  otherwise the lease expires and lead-resume handles the task by its
+  state.
 - Session renaming: a skill is instructions to the model, and Claude Code's
   `/rename` is a built-in command the model cannot run. `lead-resume` ends
   by giving the person the `/rename <KEY>` line. Reopen if Claude Code

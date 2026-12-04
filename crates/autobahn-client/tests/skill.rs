@@ -15,7 +15,7 @@ const LEAD_RESUME: &str =
 const SKILLS: [(&str, &str, usize); 4] = [
     ("autobahn", SKILL, 10),
     ("delegate", DELEGATE, 10),
-    ("lead-suspend", LEAD_SUSPEND, 8),
+    ("lead-suspend", LEAD_SUSPEND, 9),
     ("lead-resume", LEAD_RESUME, 10),
 ];
 

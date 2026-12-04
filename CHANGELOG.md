@@ -14,7 +14,8 @@ and a `v<digit>` tag builds the server's Debian package.
   running or unreviewed, reviews in progress, decisions not yet filed and
   the next dispatches. `lead-resume` reads the newest such doc, reviews the
   finished jobs per the `delegate` skill, and continues the dispatches. In
-  Claude Code they are `au:lead-suspend` and `au:lead-resume`. For Codex,
+  Claude Code they are `au:lead-suspend` and `au:lead-resume`, and appear
+  after the plugin update in the release that carries them. For Codex,
   link the two new skill directories (docs/agents.md). (AB-127)
 
 ## 0.1.11 - 2026-12-03
