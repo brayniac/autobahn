@@ -54,6 +54,20 @@ pub struct Client {
     pub state_dir: Option<PathBuf>,
 }
 
+impl Client {
+    /// This client for another server: the same agent, token and
+    /// directories, a new connection.
+    pub fn for_server(&self, server: &str) -> Client {
+        Client {
+            tracker: self.tracker.for_server(server),
+            agent: self.agent.clone(),
+            default_dir: self.default_dir.clone(),
+            machine: self.machine.clone(),
+            state_dir: self.state_dir.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct CheckpointArgs {
     pub task: String,
