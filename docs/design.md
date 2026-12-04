@@ -920,7 +920,17 @@ and is not killed when the call's future is dropped, so a client exit or a
 signal to the client's group does not stop it part-way. A git command
 killed part-way can leave a lock file (`index.lock` while `git commit`
 runs its hooks) that refuses every later command until someone removes it.
-The 300 s timeout still kills the command's group. A supervisor does not
+While the call is alive, the 300 s timeout kills the command's group. Once
+the client has exited, nothing bounds the command: a hook or a push that
+never returns keeps running, and keeps any lock it holds, until someone
+kills it. No watchdog is added for this. The git commands a call runs are
+the person's own (`git commit` with their hooks, `git push` with batch-mode
+ssh unless they configured their own ssh command), so the same hang would
+stop their own git too. Its effect is bounded: the next `git commit` fails
+with git's error naming the lock file, the retried call that runs it is
+bounded by the timeout, and completing a checkpoint record uses
+`ls-remote` and `fetch`, which do not take the index lock. A
+supervisor does not
 set this: its git commands stay in its process group, where recovery kills
 them. A kill that walks the process tree from the client's pid would still
 reach git; I don't know whether Claude Code does that on a reconnect
@@ -933,7 +943,7 @@ lock it holds; calling again after it ends succeeds.
 | `dispatch` | the claim and the supervisor's start | The job's `state.json` is written in phase `dispatching` before the claim, and the MCP process makes no worktree, branch or branch config (the supervisor's `prepare` does). The next client start, or any `job_status`, `wait_job` or `dispatch` on this state directory, recovers the job: recovery from `dispatching` removes the job directory and, if the server shows the job's claim, releases it into the state it was dispatched from. A retried `dispatch` of the same task first waits up to 30 s for that recovery (starting it if nobody has), then makes one new job. |
 | `dispatch` | the supervisor's start and the return | The supervisor runs; `job_status` and `wait_job` report it. A retried `dispatch` refuses because the task has a job. |
 | `pickup` | the claim and the checkout | The claim stands, as when the checkout is skipped. A retried `pickup` claims again (a claim by the lease holder renews the lease and records `lease_renewed`) and checks out. Nothing completes it without a retry; the lease expires as any lease does. |
-| `checkpoint` | the push and the server call | The record (below) names the pushed commit and the handoff. The next client start records the handoff, or the release, if the caller may still hand off. A retried `checkpoint` with the same body records nothing more when the server already has the handoff, and is not refused for want of a lease after a release it made. |
+| `checkpoint` | the push and the server call | The record (below) names the pushed commit and the handoff. The next client start records the handoff, or the release, if the caller may still hand off. If the lease expired and was swept first, and nobody has claimed the task since, the handoff is recorded without the release (the task is already in ready or review). A retried `checkpoint` with the same body does the same, records nothing more when the server already has the handoff, and is not refused for want of a lease after a release it made. |
 | `checkpoint` | the commit and the push | The commit is local; nothing is published. A retry pushes it. The next client start removes the record, since the commit is not on the remote. |
 | `cancel_job` | the cancel request and the wait | The supervisor acts on the cancel file in the control directory. A retried `cancel_job` writes it again and returns the job. |
 | `extend_job` | the request and the wait | The supervisor applies the request file. A retry writes a new request. |
@@ -943,36 +953,59 @@ Checkpoint records. `checkpoint` writes
 `<state_dir>/checkpoints/<task ref in lowercase, hex>.json` after its commit
 and before its push: the server, the caller's actor, the task, `release`
 and its state and note, the handoff with its code, the repository, the
-remote, and the id of the task's last `task_claimed` event. A lock file next to it is held for the whole call. When the server
-call succeeds the record becomes `recorded`; a `recorded` record is kept 24
+remote, and the id of the task's last `task_claimed` event (the claim). A
+lock file next to it is held for the whole call. When the server call
+succeeds the record becomes `recorded`; a `recorded` record is kept 24
 hours, so a retry after a completed call whose answer was lost finds it,
 and the next client start removes it after that. At start, before
 recovering jobs, the client goes through the `pushing` records whose lock
 is free and that were written for its server and its actor:
 
 - the commit is not on the remote branch (`ls-remote`, or not an ancestor
-  of its tip): the record is removed;
+  of its tip; a tip the repository does not have is fetched first): the
+  record is removed;
 - the server's newest handoff has the record's body and commit and the
   caller as author: the record becomes `recorded`;
+- the task's last claim is not the record's (anyone, the caller included,
+  claimed it since): the record is renamed `<name>.rejected.json`, so an
+  older handoff is not put on top of what the new claim recorded;
 - the server would take the handoff (the rules `checkpoint` checks before
   committing): `write_handoff`, or `release_task` with the record's state
-  and note;
+  and note. A release whose lease expired and was swept is sent as
+  `write_handoff`, since nobody holds the lease and the caller made the
+  last claim; the record's state and note are not applied;
 - the server would refuse it or refuses the call, or the repository is
   gone: the record is renamed `<name>.rejected.json` and not sent again;
-- no answer: the record stays for the next start.
+- no answer, or git fails (including the fetch): the record stays for the
+  next start.
 
 A retried `checkpoint` uses the record when it was written for the same
-server, actor and body, and the task's last `task_claimed` event is the one
-that was last when the record was written (a `pickup` since starts a new
-round). If the commit it would push is the record's, it
-reads the newest handoff before recording and returns that handoff if it is
-the record's. If the check before committing refuses it, and the tree is
-clean at the record's commit, the commit is on the remote and the newest
-handoff is the record's, it returns that handoff (with release, the task)
-instead of the refusal. So a deliberate repeat of a checkpoint with the same
-body at the same commit, with no claim in between, within 24 hours writes
-nothing, and does not extend the lease as `write_handoff` does. A dispatched worker's own client keeps no
-records.
+server, actor and body, and the task's last claim is the record's. A
+`pickup` while the caller's lease is live renews it (`lease_renewed`) and
+keeps the claim; a `pickup` after the lease expired or was released makes a
+new claim and starts a new round, whose checkpoint writes. If the commit it
+would push is the record's, it reads the newest handoff before recording
+and returns that handoff if it is the record's. With release, a lease that
+expired and was swept since the record was written makes the retry record
+the handoff with `write_handoff`, as the start does; a first `checkpoint`
+with release and no lease is refused before anything is pushed. If the
+check before committing refuses it, and the tree is clean at the record's
+commit, the commit is on the remote and the newest handoff is the
+record's, it returns that handoff (with release, the task) instead of the
+refusal. So a deliberate repeat of a checkpoint with the same body at the
+same commit, with no claim in between, within 24 hours writes nothing, and
+does not extend the lease as `write_handoff` does. A dispatched worker's
+own client keeps no records.
+
+What `<state_dir>/checkpoints/` holds is bounded by the number of tasks
+checkpointed from the state directory: the file name is the task alone, so
+a later checkpoint of a task replaces its record, whoever wrote it. A
+`.rejected.json` record is removed at client start 30 days after it was
+last written. A `pushing` record written for another server or actor stays
+until a client started for that server and actor completes it, or a later
+checkpoint of the task replaces it. The `.lock` files (empty, one per task)
+are never removed: removing a lock file another process may have open
+would let two processes hold it.
 
 Not covered: a `checkpoint` made with no state directory (`Client` with
 `state_dir: None`, as library callers construct it) keeps no record, so only

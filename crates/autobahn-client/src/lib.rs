@@ -243,7 +243,9 @@ impl Client {
                 committed,
                 code,
                 handoff: Some(h),
-                task: None,
+                // With release, the task as get_task showed it: released
+                // by the earlier call, or free after its lease expired.
+                task: a.release.then(|| detail["task"].clone()),
             });
         }
         let sent = checkpoints::send(&self.tracker, &record, release)

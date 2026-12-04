@@ -22,7 +22,7 @@ To start or resume a task, call pickup. It claims the task and, if the task has 
 
 To save your state, call checkpoint with a handoff body. It commits the working tree, pushes the branch, and records the handoff against the pushed commit. Set release=true when you are stopping, so someone else can pick the task up. It refuses, with nothing committed or pushed, if you do not hold the task; call pickup first. Never commit to main or master.
 
-Every tool is safe to interrupt: if this client is reconnected or stopped during a call, call it again with the same arguments. A repeated pickup or checkpoint finishes what the first one started and does not record a second handoff; a dispatch interrupted before its worker started is released, and a repeated dispatch makes one job.
+Every tool is safe to interrupt: if this client is reconnected or stopped during a call, call it again with the same arguments. A repeated pickup or checkpoint finishes what the first one started and does not record a second handoff; a dispatch interrupted before its worker started is released, and a repeated dispatch makes one job. A repeated dispatch refused with \"already has a job\" means the first one made its job; the refusal names it, so check it with job_status.
 
 The handoff body is markdown with these sections: Goal, Done, Decisions (and why), Ruled out, Left to do, Open questions, How to verify. Write it for a reader with none of your context, who may be a different agent on a different machine. Pass your model and session id on both calls; with Codex, the request metadata's values take precedence over the arguments.
 

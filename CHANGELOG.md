@@ -19,14 +19,18 @@ and a `v<digit>` tag builds the server's Debian package.
   version is raised. For Codex, link the two new skill directories
   (docs/agents.md). (AB-127)
 
-### Changed
+### Fixed
 
-- autobahn-client: every MCP tool call can be interrupted (a `/mcp
-  reconnect`, or the client killed or exiting mid-call) and called again
+- autobahn-client: an MCP tool call interrupted by a `/mcp reconnect`, or by
+  the client being killed or exiting mid-call, could leave work that needed
+  a manual fix; every call can now be interrupted and called again
   (docs/design.md, "Interrupted tool calls"). A `checkpoint` stopped
-  between its push and the server call is recorded by the next client
-  start, from `<state_dir>/checkpoints/`; a retried `checkpoint` with the
-  same body no longer records a second handoff, and a retried
+  between its push and the server call left the pushed commit with no
+  handoff and the lease held; the next client start now records the
+  handoff (or the release) from `<state_dir>/checkpoints/`. If the lease
+  expired before then, the handoff is still recorded, without the release,
+  since the task is already free. A retried `checkpoint` with the same body
+  no longer records a second handoff, and a retried
   `checkpoint(release=true)` whose release went through returns it instead
   of refusing with "has no lease to release". A retried `dispatch` after
   one interrupted before its worker started waits for that one's recovery

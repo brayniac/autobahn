@@ -626,6 +626,7 @@ async fn retried_checkpoint_records_one_handoff(release: bool, how: Stop) {
     );
     let t = task(&s, "WEB-3").await;
     assert_eq!(t["task"]["lease_holder"].is_null(), release, "{t}");
+    assert_eq!(r["task"]["state"].is_string(), release, "{r}");
     second.close().await;
 }
 
