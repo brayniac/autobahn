@@ -3804,17 +3804,18 @@ async fn an_unreadable_client_toml_keeps_the_last_good_config() {
     // Then it becomes unreadable: the warning names the error and the last
     // good config stays in use.
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&path).is_ok() {
+        eprintln!("skipped: mode 0o000 does not stop this user reading the file");
+        return;
+    }
     let (info, warnings) = d.current_workers();
     assert_eq!(info.len(), 1, "{info:?}");
     assert_eq!(info[0].model.as_deref(), Some("model-a"));
+    let reading = format!("reading {}", path.display());
     assert!(
-        warnings
-            .iter()
-            .any(|w| w.contains("reading") && w.contains("client.toml")),
+        warnings.iter().any(|w| w.contains(&reading)),
         "{warnings:?}"
     );
-    // The file is left behind for the temp dir; make it removable.
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
 }
 
 /// Pending-upload resumption finds a worker added to client.toml after the
