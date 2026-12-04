@@ -369,6 +369,11 @@ impl Tracker {
         self.policy
     }
 
+    /// The server's base URL, without a trailing slash.
+    pub fn base(&self) -> &str {
+        &self.base
+    }
+
     /// How many tries this tracker has made after a failed one, over its
     /// life.
     pub fn retries(&self) -> u64 {
