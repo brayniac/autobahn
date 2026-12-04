@@ -967,7 +967,10 @@ reads the newest handoff before recording and returns that handoff if it is
 the record's. If the check before committing refuses it, and the tree is
 clean at the record's commit, the commit is on the remote and the newest
 handoff is the record's, it returns that handoff (with release, the task)
-instead of the refusal. A dispatched worker's own client keeps no records.
+instead of the refusal. So a deliberate repeat of a checkpoint with the same
+body at the same commit within 24 hours writes nothing, and does not extend
+the lease as `write_handoff` does. A dispatched worker's own client keeps no
+records.
 
 Not covered: a `checkpoint` made with no state directory (`Client` with
 `state_dir: None`, as library callers construct it) keeps no record, so only
