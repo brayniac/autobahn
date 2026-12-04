@@ -4,7 +4,7 @@ opened: 2026-12-03
 updated: 2026-12-03
 task: AB-111
 branch: task/ab-111
-prs: []
+prs: [46]
 ---
 # Four intermittent autobahn-client tests
 
