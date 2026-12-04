@@ -997,10 +997,9 @@ ssh unless they configured their own ssh command), so the same hang would
 stop their own git too. Its effect is bounded: the next `git commit` fails
 with git's error naming the lock file, the retried call that runs it is
 bounded by the timeout, and completing a checkpoint record uses
-`ls-remote` and `fetch`, which do not take the index lock. A
-supervisor does not
-set this: its git commands stay in its process group, where recovery kills
-them. A kill that walks the process tree from the client's pid would still
+`ls-remote` and `fetch`, which do not take the index lock. A supervisor's
+git commands do not get a process group of their own: they stay in the
+supervisor's group, where recovery kills them. A kill that walks the process tree from the client's pid would still
 reach git; I don't know whether Claude Code does that on a reconnect
 (Job supervisors, "Decided: the supervisor is detached by a double fork").
 A retry made while the old client's git command still runs can fail on the
