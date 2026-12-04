@@ -51,6 +51,12 @@ Other files git reads that a worker could replace with a FIFO (`config`,
 hooks, `info/sparse-checkout`) are not checked. The hourly `gc` sweep runs
 git in a kept worktree and was not changed. I did not test either.
 
+The round-2 review found more paths that run git without the check: the
+stop path (`stop()`, run on cancel or signal), recovery, and the gc sweep.
+It also found that an unreadable `info/exclude` (EACCES) or a directory
+there now fails the job, where before it counted as absent. All four are
+AB-134.
+
 ## Verification
 
 Dispatch tests `a_fifo_at_git_info_attributes_fails_the_job` and
