@@ -739,6 +739,71 @@ impl Service {
         Ok(p)
     }
 
+    /// Change an attempt's model to `model`. Returns `Invalid` for an empty
+    /// or untrimmed model, an empty reason, or either over the field length
+    /// limit, and `NotFound` when the attempt id does not exist. Either
+    /// error changes nothing.
+    ///
+    /// Records a `model_changed` event in the same transaction, carrying the
+    /// attempt id, the old model (`null` when unset), the new model, the
+    /// reason and `by`, the caller the admin CLI resolved (see
+    /// `Cmd::AttemptSetModel` in the server binary).
+    pub async fn set_attempt_model(
+        &self,
+        attempt_id: &str,
+        model: &str,
+        reason: &str,
+        by: &str,
+    ) -> Result<()> {
+        if model.trim().is_empty() {
+            return Err(Error::Invalid("model is empty".into()));
+        }
+        if model.trim() != model {
+            return Err(Error::Invalid(
+                "model has leading or trailing whitespace".into(),
+            ));
+        }
+        if reason.trim().is_empty() {
+            return Err(Error::Invalid("reason is empty".into()));
+        }
+        check_len("model", model)?;
+        check_len("reason", reason)?;
+        let mut tx = self.write_tx().await?;
+        let (customer_id, old_model): (String, Option<String>) = sqlx::query_as(
+            "SELECT c.id, a.model FROM attempts a JOIN tasks t ON t.id = a.task_id \
+                 JOIN projects p ON p.id = t.project_id JOIN customers c ON c.id = p.customer_id \
+                 WHERE a.id = ?",
+        )
+        .bind(attempt_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| Error::NotFound(format!("attempt {attempt_id:?}")))?;
+        sqlx::query("UPDATE attempts SET model = ? WHERE id = ?")
+            .bind(model)
+            .bind(attempt_id)
+            .execute(&mut *tx)
+            .await?;
+        self.record(
+            &mut tx,
+            None,
+            super::EventScope {
+                customer_id: &customer_id,
+                ..Default::default()
+            },
+            "model_changed",
+            json!({
+                "attempt": attempt_id,
+                "from": old_model,
+                "to": model,
+                "reason": reason,
+                "by": by,
+            }),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Every attempt with stored content from a project opted in to
     /// training now (its own setting, else its customer's), oldest first.
     pub async fn training_attempts(&self) -> Result<Vec<TrainingAttempt>> {
