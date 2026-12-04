@@ -356,6 +356,15 @@ async fn write_job_record(repo: &Repo, branch: &str, remote: &str, merge: &str) 
 /// before creating the worktree.
 pub const MAX_JOB_BRANCH_LEN: usize = 120;
 
+/// Whether [`register_job_branch`] wrote a record for `branch` in
+/// `repo`'s common git directory.
+pub async fn has_job_branch_record(repo: &Repo, branch: &str) -> bool {
+    match common_dir(repo).await {
+        Ok(common) => job_branch_file(&common, branch).exists(),
+        Err(_) => false,
+    }
+}
+
 /// Remove the record [`register_job_branch`] wrote for `branch`. Call it
 /// after removing the config dispatch wrote for it.
 pub async fn forget_job_branch(repo: &Repo, branch: &str) {

@@ -90,6 +90,62 @@ pub struct Config {
     pub dispatch_policy: Option<String>,
     #[serde(default)]
     pub workers: BTreeMap<String, WorkerConfig>,
+    /// How long job directories are kept (docs/design.md, "Job
+    /// directories"). A client.toml with this table is refused by clients
+    /// from before it was added.
+    #[serde(default)]
+    pub gc: GcConfig,
+}
+
+/// `worktree_retention_days` when unset.
+pub const DEFAULT_WORKTREE_RETENTION_DAYS: u64 = 3;
+/// `job_dir_retention_days` when unset.
+pub const DEFAULT_JOB_DIR_RETENTION_DAYS: u64 = 14;
+/// `build_dirs` when unset.
+pub const DEFAULT_BUILD_DIRS: &[&str] = &["target", "node_modules", ".venv"];
+
+/// The `[gc]` table: what the client removes from `<state_dir>/jobs/`.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GcConfig {
+    /// Days after a job ends before its kept worktree is removed, if it
+    /// has no uncommitted change and no commit missing from every remote.
+    /// Default 3; 0 removes it at the next sweep.
+    pub worktree_retention_days: Option<u64>,
+    /// Days after a job ends before its whole job directory is removed,
+    /// once its worktree is gone and its attempt is uploaded. Default 14.
+    pub job_dir_retention_days: Option<u64>,
+    /// Paths relative to a job's worktree removed when the job ends, if git
+    /// ignores them. Default `["target", "node_modules", ".venv"]`; `[]`
+    /// turns it off.
+    pub build_dirs: Option<Vec<String>>,
+}
+
+impl GcConfig {
+    pub fn worktree_retention(&self) -> Duration {
+        days(
+            self.worktree_retention_days
+                .unwrap_or(DEFAULT_WORKTREE_RETENTION_DAYS),
+        )
+    }
+
+    pub fn job_dir_retention(&self) -> Duration {
+        days(
+            self.job_dir_retention_days
+                .unwrap_or(DEFAULT_JOB_DIR_RETENTION_DAYS),
+        )
+    }
+
+    pub fn build_dirs(&self) -> Vec<String> {
+        match &self.build_dirs {
+            Some(v) => v.clone(),
+            None => DEFAULT_BUILD_DIRS.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+}
+
+fn days(n: u64) -> Duration {
+    Duration::from_secs(n.saturating_mul(24 * 60 * 60))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]

@@ -102,6 +102,18 @@ pub const WORKDIR_PLACEHOLDER: &str = "/workspace";
 /// worktree and the trajectory directory) is replaced with in a recorded
 /// trajectory.
 pub const JOBDIR_PLACEHOLDER: &str = "/job";
+/// Set in a worker's environment to [`JOB_TARGET_DIR`] in its job
+/// directory, unless the worker's `env` passes a value through.
+pub const CARGO_TARGET_DIR_ENV: &str = "CARGO_TARGET_DIR";
+
+/// Whether `env` is a dispatched worker's: `AUTOBAHN_WORKER` is set and not
+/// empty. Such a client does not recover, resume or sweep other jobs.
+pub fn in_worker<K: AsRef<str>, V: AsRef<str>>(env: &[(K, V)]) -> bool {
+    env.iter()
+        .any(|(k, v)| k.as_ref() == WORKER_ENV && !v.as_ref().is_empty())
+}
+/// The worker's cargo build directory, in the job directory.
+pub const JOB_TARGET_DIR: &str = "target";
 /// The rendered prompt, in the job directory.
 pub const PROMPT_FILE: &str = "prompt.txt";
 /// Directory in the job directory for the agent's own session record; the
@@ -465,10 +477,7 @@ impl Dispatcher {
     /// Whether this process may act as a finder: never in a dispatched
     /// worker's own client.
     fn may_find(&self) -> bool {
-        !self
-            .parent_env
-            .iter()
-            .any(|(k, v)| k == WORKER_ENV && !v.is_empty())
+        !in_worker(&self.parent_env)
     }
 
     /// Re-read client.toml and make it the config `dispatch` and
@@ -910,6 +919,7 @@ impl Dispatcher {
                 .iter()
                 .map(|d| d.as_millis() as u64)
                 .collect(),
+            build_dirs: Some(self.current().gc.build_dirs()),
         };
         st.job.branch = prepared.branch.clone();
         st.job.base = prepared.base_desc.clone();
@@ -929,6 +939,15 @@ impl Dispatcher {
             handoff_path.display().to_string(),
         ));
         worker_env.push(("AUTOBAHN_JOB_DIR".into(), job_dir.display().to_string()));
+        // Cargo builds into the job directory, which the job's end removes,
+        // so a kept worktree carries no build (docs/design.md, "Job
+        // directories"). A value the worker's `env` passes through wins.
+        if !worker_env.iter().any(|(k, _)| k == CARGO_TARGET_DIR_ENV) {
+            worker_env.push((
+                CARGO_TARGET_DIR_ENV.into(),
+                job_dir.join(JOB_TARGET_DIR).display().to_string(),
+            ));
+        }
         // The worker's own client looks its job up here (`extend_job`,
         // `job_status`); without it, that client uses the default state
         // directory, which is the wrong one when this client is not using it.
@@ -1329,6 +1348,20 @@ impl Dispatcher {
             ));
         }
         Ok(j)
+    }
+
+    /// Run the job-directory sweep (`gc::sweep`) with the current
+    /// client.toml's `[gc]`. `None` in a dispatched worker's own client,
+    /// which leaves other jobs alone.
+    pub async fn sweep_job_dirs(&self) -> Option<crate::gc::Report> {
+        if !self.may_find() {
+            return None;
+        }
+        for w in self.refresh() {
+            tracing::warn!("{w}");
+        }
+        let opts = crate::gc::Options::from_config(&self.current().gc, false);
+        Some(crate::gc::sweep(&self.layout(), &opts).await)
     }
 
     /// Start recovery for every job in this state directory whose owner is
@@ -1871,7 +1904,12 @@ pub(crate) async fn finish(
         message.push_str("\n\n");
         message.push_str(a);
     }
-    repo.commit_all(&branch, &message, true, &[HANDOFF_FILE])
+    // Untracked cargo build directories are build output, which the job's
+    // end removes; they are not committed.
+    let cache = crate::gc::cache_dirs_in(&repo).await;
+    let mut exclude = vec![HANDOFF_FILE];
+    exclude.extend(cache.iter().map(String::as_str));
+    repo.commit_all(&branch, &message, true, &exclude)
         .await
         .map_err(before)?;
     let tip = repo.head().await.map_err(before)?;
@@ -2025,7 +2063,23 @@ pub(crate) async fn worktree_diff(worktree: &Path, hooks: &Path, base: &str) -> 
     let copy = std::path::absolute(worktree.parent()?.join("diff.index")).ok()?;
     std::fs::copy(&index, &copy).ok()?;
     let repo = repo.with_index_file(copy.clone());
-    let _ = repo.git(&["add", "--all", "--intent-to-add"]).await;
+    // Untracked cargo build directories are left out, as from the commit.
+    let mut add = vec![
+        "add".to_string(),
+        "--all".to_string(),
+        "--intent-to-add".to_string(),
+        "--".to_string(),
+        ":/".to_string(),
+    ];
+    add.extend(
+        crate::gc::cache_dirs_in(&repo)
+            .await
+            .iter()
+            .map(|d| format!(":(top,literal,exclude){d}")),
+    );
+    let _ = repo
+        .git(&add.iter().map(String::as_str).collect::<Vec<_>>())
+        .await;
     // Prefixes, colour, rename detection, algorithm, context, file order,
     // path quoting, file modes, blob ids, submodules and external drivers
     // are set here rather than taken from the user's or the worktree's
@@ -2460,7 +2514,8 @@ const TPL_ACCEPTANCE: &str = "Acceptance criteria:\n{acceptance}\n\n";
 const TPL_HANDOFF: &str = "The previous worker ({author}) left this handoff. Read it before doing anything else.\n\n{handoff}\n\n";
 const TPL_TAIL: &str = "You are in a git worktree on a branch of your own. Commit your work with git as you go. \
      Do not push and do not switch branches: after you exit, the process that started you \
-     commits anything left uncommitted and tries to push your branch, and the handoff it \
+     commits anything left uncommitted, except untracked build directories marked with \
+     CACHEDIR.TAG, and tries to push your branch, and the handoff it \
      records says what was pushed.\n\n\
      When you finish or stop, write a handoff to the file {handoff_file} in the root of this \
      worktree, your current directory: markdown with the sections Goal, Done, Decisions (and \
@@ -2686,7 +2741,7 @@ mod tests {
     fn prompt_states_who_pushes_after_the_worker_exits() {
         let p = render_prompt("WEB-1", &serde_json::json!({"title": "t"}), None);
         assert!(
-            p.contains("the process that started you commits anything left uncommitted and tries to push your branch"),
+            p.contains("the process that started you commits anything left uncommitted, except untracked build directories marked with CACHEDIR.TAG, and tries to push your branch"),
             "{p}"
         );
         assert!(p.contains("Name commits in the handoff by sha"), "{p}");
@@ -2704,7 +2759,47 @@ mod tests {
     fn template_version_is_pinned() {
         assert_eq!(
             prompt_template_version(),
-            "34afd343983a098016d77c6e7ecc41075fa0818c42dbb88a10161d426a172ab6"
+            "129e58adbd8c2514a3c89acb4c63f0848f84fc8637e5f0f7f1e64ce63ce17e64"
+        );
+    }
+
+    /// The attempt diff names a changed untracked file but not one inside an
+    /// untracked cargo build directory.
+    #[tokio::test]
+    async fn the_attempt_diff_leaves_out_untracked_cargo_build_dirs() {
+        let t = tempfile::tempdir().unwrap();
+        let wt = t.path().join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let git = |args: &[&str]| {
+            assert!(
+                crate::hygiene::git_command(&wt, args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "t@example.invalid"]);
+        git(&["config", "user.name", "t"]);
+        std::fs::write(wt.join("a.txt"), "a\n").unwrap();
+        git(&["add", "a.txt"]);
+        git(&["commit", "-q", "-m", "base"]);
+        let base = Repo::open(&wt).await.unwrap().head().await.unwrap();
+        std::fs::create_dir_all(wt.join("deep/target-poll")).unwrap();
+        std::fs::write(
+            wt.join("deep/target-poll/CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        std::fs::write(wt.join("deep/target-poll/obj"), "OBJ-CONTENT\n").unwrap();
+        std::fs::write(wt.join("new.txt"), "NEW-CONTENT\n").unwrap();
+        let hooks = t.path().join("hooks");
+        std::fs::create_dir(&hooks).unwrap();
+        let d = worktree_diff(&wt, &hooks, &base).await.unwrap();
+        assert!(d.contains("new.txt") && d.contains("NEW-CONTENT"), "{d}");
+        assert!(
+            !d.contains("target-poll") && !d.contains("OBJ-CONTENT"),
+            "{d}"
         );
     }
 

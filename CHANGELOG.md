@@ -42,8 +42,44 @@ and a `v<digit>` tag builds the server's Debian package.
   task running, was kept alive until the wakeup fired and is now stopped;
   set `result_grace_seconds = 0` to keep the old behaviour. A 0.1.10 client refuses a client.toml with
   `result_grace_seconds`. (AB-110)
+- The first client start after upgrading, and each hour after, sweeps the
+  `jobs/` directory of the client's state directory (`--state-dir` or
+  `AUTOBAHN_STATE_DIR`, default `~/.local/state/autobahn`; docs/design.md,
+  "Job directories"). From every finished job it removes worker scratch
+  (anything in the job directory but the worktree, `trajectory/`,
+  `worker.log`, `prompt.txt`, the hook files and attempt files), ignored
+  `target/`, `node_modules/` and `.venv/` in kept worktrees, and untracked
+  directories holding cargo's `CACHEDIR.TAG`; worktrees of jobs that ended
+  over 3 days ago with no uncommitted change and no commit missing from the
+  remote; and job directories that ended over 14 days ago, once their
+  worktree is gone or clean and no `attempt.pending.json` or
+  `release.pending.json` is left. Directories from clients without
+  supervisor state are included once their files are an hour old. Run
+  `autobahn-client gc --dry-run` first to see what it will remove.
+- When a job ends, its worker scratch and build output are deleted at once,
+  with no retention. Untracked cargo target directories are no longer
+  committed or pushed by the job's finish commit; the job gets one warning
+  listing them with their sizes, and the worker prompt says they are not
+  committed (`prompt_template_version` changes). (AB-120)
+- Workers now get `CARGO_TARGET_DIR` set to the job directory's `target/`;
+  it overrides `build.target-dir` in a project's `.cargo/config.toml`. A
+  script that looks for `./target/` in the worktree has to read
+  `CARGO_TARGET_DIR` (or `cargo metadata`); list `CARGO_TARGET_DIR` in the
+  worker's `env` to pass the client's own value through instead. A 0.1.10
+  client refuses a client.toml with a `[gc]` table. (AB-120)
 
 ### Added
+
+- autobahn-client: `autobahn-client gc [--dry-run] [--state-dir] [--config]`
+  removes build output, worker scratch, kept worktrees and old job
+  directories, and prints each path removed or kept with its size and the
+  bytes freed. client.toml `[gc]` keys `worktree_retention_days` (default
+  3), `job_dir_retention_days` (default 14) and `build_dirs` (default
+  `["target", "node_modules", ".venv"]`). Kept worktrees with unpushed work
+  get a `gc: worktree` warning in `job_status`. `gc` refuses to run inside a
+  dispatched worker unless `--dry-run`. (AB-120)
+  - Library callers: `Config` gains `gc`, `State` gains `ended_at_ms`,
+    `Spec` gains `build_dirs`; new module `gc`.
 
 - `autobahn-client` worker config: `model_name` sets the display name used in
   the commit trailer (for example `Inkling 2 Mini` when `model` is

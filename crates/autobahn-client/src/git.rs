@@ -60,6 +60,7 @@ impl Repo {
             false,
             None,
             None,
+            None,
         )
         .await
         .with_context(|| format!("{} is not inside a git repository", dir.display()))?;
@@ -71,6 +72,7 @@ impl Repo {
                 &["config", "--get", "core.sshCommand"],
                 false,
                 false,
+                None,
                 None,
                 None,
             )
@@ -106,6 +108,15 @@ impl Repo {
     }
 
     pub async fn git(&self, args: &[&str]) -> Result<String> {
+        self.git_input(args, None).await
+    }
+
+    /// Run git with `input` on its standard input.
+    pub async fn git_stdin(&self, args: &[&str], input: &str) -> Result<String> {
+        self.git_input(args, Some(input)).await
+    }
+
+    async fn git_input(&self, args: &[&str], input: Option<&str>) -> Result<String> {
         run(
             &self.root,
             args,
@@ -113,6 +124,7 @@ impl Repo {
             self.strip_billing_env,
             self.index_file.as_deref(),
             self.hooks_path.as_deref(),
+            input,
         )
         .await
     }
@@ -738,6 +750,7 @@ async fn run(
     strip_billing_env: bool,
     index_file: Option<&Path>,
     hooks_path: Option<&Path>,
+    input: Option<&str>,
 ) -> Result<String> {
     let mut cmd = Command::new("git");
     if let Some(h) = hooks_path {
@@ -749,7 +762,13 @@ async fn run(
         .arg(dir)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(std::process::Stdio::null())
+        .stdin(if input.is_some() {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        })
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
     if batch_ssh {
         cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
@@ -764,7 +783,22 @@ async fn run(
             }
         }
     }
-    let out = tokio::time::timeout(GIT_TIMEOUT, cmd.output())
+    let exec = async {
+        let mut child = cmd.spawn()?;
+        if let (Some(data), Some(mut stdin)) = (input, child.stdin.take()) {
+            use tokio::io::AsyncWriteExt;
+            // git may exit before reading everything; its status says why.
+            let data = data.to_owned();
+            let write = tokio::spawn(async move {
+                let _ = stdin.write_all(data.as_bytes()).await;
+            });
+            let out = child.wait_with_output().await;
+            let _ = write.await;
+            return out;
+        }
+        child.wait_with_output().await
+    };
+    let out = tokio::time::timeout(GIT_TIMEOUT, exec)
         .await
         .with_context(|| format!("git {} timed out after {GIT_TIMEOUT:?}", args.join(" ")))?
         .context("could not run git")?;

@@ -19,6 +19,9 @@ use autobahn_client::tracker::Tracker;
 ///
 /// `autobahn-client notices` prints the jobs dispatched from this machine
 /// that failed, timed out or lost their supervisor; see `notices --help`.
+/// `autobahn-client gc [--dry-run]` removes finished jobs' build output,
+/// scratch, and worktrees and job directories past their retention; see
+/// `gc --help`.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
@@ -56,6 +59,8 @@ fn main() -> Result<()> {
         Some("run-job") => std::process::exit(supervisor::run_job_main(&args[2..])),
         // Needs no token or server: a hook runs it (docs/agents.md).
         Some("notices") => std::process::exit(autobahn_client::notices::main(&args[2..])),
+        // Needs no token or server either.
+        Some("gc") => std::process::exit(autobahn_client::gc::main(&args[2..])),
         _ => {}
     }
     tokio::runtime::Builder::new_multi_thread()
@@ -130,6 +135,20 @@ async fn serve() -> Result<()> {
         let ids = resumed.resume_pending_attempts().await;
         if !ids.is_empty() {
             tracing::info!("recorded {} pending attempt(s): {ids:?}", ids.len());
+        }
+        // Then bound the job directories' disk use, now and hourly
+        // (docs/design.md, "Job directories").
+        loop {
+            if let Some(r) = resumed.sweep_job_dirs().await {
+                let removed = r.removed().count();
+                if removed > 0 {
+                    tracing::info!(
+                        "gc: removed {removed} path(s), {}",
+                        autobahn_client::gc::human(r.freed())
+                    );
+                }
+            }
+            tokio::time::sleep(autobahn_client::gc::SWEEP_EVERY).await;
         }
     });
     let mut policy = autobahn_client::tracker::RetryPolicy::INTERACTIVE;

@@ -1,0 +1,1422 @@
+//! Bounding the disk used by `<state_dir>/jobs/` (docs/design.md, "Job
+//! directories"): what is removed when a job ends, and the retention sweep
+//! that runs at client start, hourly, and from `autobahn-client gc`.
+//!
+//! Rules, in the order the sweep applies them to one job directory:
+//!
+//! 1. A job that is not done (its `state.json` phase is not `done`), whose
+//!    supervisor lock is held, or whose control directory is still being
+//!    created, is left alone.
+//! 2. A job directory with no control directory (written by a client from
+//!    before the supervisors) is left alone until nothing in it at its top
+//!    level has changed for [`NO_STATE_QUIET`].
+//! 3. A job directory any process has its working directory in is left
+//!    alone.
+//! 4. Scratch: every entry of the job directory but [`KEEP`] is removed,
+//!    each build directory in the worktree that git ignores (the job spec's
+//!    `build_dirs`, else `[gc] build_dirs`), and each untracked directory
+//!    at any depth that holds cargo's `CACHEDIR.TAG`.
+//! 5. A worktree is removed once the job ended `worktree_retention_days`
+//!    ago, if it has no uncommitted change (untracked files included,
+//!    cargo build directories not) and no commit that is on no
+//!    remote-tracking branch; for a job whose spec has a push target, the
+//!    remote's branches as `git ls-remote` reads them must also contain
+//!    the worktree's HEAD and the job branch. Otherwise it is kept, and
+//!    reported. A job whose worktree is gone but whose branch is left gets
+//!    the branch deleted under the same check, only if the branch still has
+//!    its `autobahn-job-branches` record (a succeeded job's record is
+//!    removed at its end), points at the commit the job recorded, and is
+//!    not checked out in a worktree whose directory exists.
+//! 6. The whole job directory is removed once the job ended
+//!    `job_dir_retention_days` ago, if its worktree is gone and no attempt
+//!    or release is pending for it.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+
+use crate::config::GcConfig;
+use crate::dispatch::{PENDING_ATTEMPT_FILE, PROMPT_FILE, TRAJECTORY_DIR};
+use crate::git::Repo;
+use crate::jobfiles::{self, LOCK_FILE, Layout, Phase};
+use crate::procs;
+use crate::shared_state;
+use crate::supervisor::PENDING_RELEASE_FILE;
+
+/// The entries of a job directory that rule 4 keeps: the worktree, what an
+/// attempt is built from (`trajectory/`, `worker.log`, `prompt.txt`), what
+/// git in the worktree is configured with (`hooks/`, `hooks.gitconfig`),
+/// and attempt files a client from before the control directories wrote
+/// here. Names starting with `attempt.` are kept too, for the temporary
+/// files of an upload in progress.
+pub const KEEP: &[&str] = &[
+    "worktree",
+    TRAJECTORY_DIR,
+    "worker.log",
+    PROMPT_FILE,
+    shared_state::HOOKS_DIR,
+    "hooks.gitconfig",
+];
+
+/// How long a job directory with no control directory must be unchanged
+/// before the sweep touches it.
+pub const NO_STATE_QUIET: Duration = Duration::from_secs(60 * 60);
+
+/// How often a client's MCP server runs the sweep.
+pub const SWEEP_EVERY: Duration = Duration::from_secs(60 * 60);
+
+/// The lock one sweep holds, per state directory.
+pub const GC_LOCK: &str = "gc.lock";
+
+/// The prefix of the warning the sweep leaves in `state.json` for a kept
+/// worktree; a later sweep replaces it.
+const KEPT_WARNING_PREFIX: &str = "gc: worktree ";
+
+/// What the sweep uses.
+#[derive(Debug, Clone)]
+pub struct Options {
+    pub dry_run: bool,
+    pub now_ms: u64,
+    pub worktree_retention: Duration,
+    pub job_dir_retention: Duration,
+    pub build_dirs: Vec<String>,
+    /// Measure kept worktrees and directories too (the CLI does; the
+    /// hourly sweep does not, to avoid walking large trees every hour).
+    pub measure_kept: bool,
+}
+
+impl Options {
+    pub fn from_config(gc: &GcConfig, dry_run: bool) -> Self {
+        Self {
+            dry_run,
+            now_ms: jobfiles::now_ms(),
+            worktree_retention: gc.worktree_retention(),
+            job_dir_retention: gc.job_dir_retention(),
+            build_dirs: gc.build_dirs(),
+            measure_kept: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    /// Removed, or with `dry_run`, would be.
+    Removed,
+    Kept,
+}
+
+/// One thing the sweep removed or kept.
+#[derive(Debug, Clone)]
+pub struct Item {
+    pub job: String,
+    pub path: PathBuf,
+    pub action: Action,
+    /// Bytes on disk (allocated blocks), when measured.
+    pub bytes: Option<u64>,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Report {
+    pub items: Vec<Item>,
+    /// Set when another sweep held the lock and this one did nothing.
+    pub busy: bool,
+    pub dry_run: bool,
+}
+
+impl Report {
+    pub fn removed(&self) -> impl Iterator<Item = &Item> {
+        self.items.iter().filter(|i| i.action == Action::Removed)
+    }
+
+    pub fn kept(&self) -> impl Iterator<Item = &Item> {
+        self.items.iter().filter(|i| i.action == Action::Kept)
+    }
+
+    pub fn freed(&self) -> u64 {
+        self.removed().filter_map(|i| i.bytes).sum()
+    }
+
+    /// The report as the CLI prints it.
+    pub fn render(&self) -> String {
+        if self.busy {
+            return "another gc sweep holds the lock on this state directory; nothing done\n"
+                .into();
+        }
+        let verb = if self.dry_run {
+            "would remove"
+        } else {
+            "removed"
+        };
+        let mut out = String::new();
+        for i in self.removed() {
+            out.push_str(&format!(
+                "{verb} {} ({}): {}\n",
+                i.path.display(),
+                human(i.bytes.unwrap_or(0)),
+                i.reason
+            ));
+        }
+        for i in self.kept() {
+            let size = i
+                .bytes
+                .map(|b| format!(" ({})", human(b)))
+                .unwrap_or_default();
+            out.push_str(&format!("kept {}{size}: {}\n", i.path.display(), i.reason));
+        }
+        out.push_str(&format!(
+            "{verb} {} path(s), {} freed{}; kept {} path(s){}\n",
+            self.removed().count(),
+            human(self.freed()),
+            if self.dry_run { " if run" } else { "" },
+            self.kept().count(),
+            match self.kept().filter_map(|i| i.bytes).sum::<u64>() {
+                0 => String::new(),
+                b => format!(", {} in kept paths measured", human(b)),
+            }
+        ));
+        out
+    }
+}
+
+/// A job warning naming the untracked cargo build directories in `worktree`
+/// (relative paths and sizes), which the finish commit leaves out and the
+/// job's end removes. None when there are none.
+pub async fn cache_dirs_warning(worktree: &Path) -> Option<String> {
+    let dirs = cargo_cache_dirs(worktree).await;
+    if dirs.is_empty() {
+        return None;
+    }
+    let list: Vec<String> = dirs
+        .iter()
+        .map(|(p, rel)| format!("{rel} ({})", human(disk_usage(p))))
+        .collect();
+    Some(format!(
+        "untracked build directories marked with CACHEDIR.TAG are not committed and are removed with the job's build output: {}",
+        list.join(", ")
+    ))
+}
+
+/// Bytes in a short human form, powers of 1024.
+pub fn human(b: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut v = b as f64;
+    let mut u = 0;
+    while v >= 1024.0 && u < UNITS.len() - 1 {
+        v /= 1024.0;
+        u += 1;
+    }
+    if u == 0 {
+        format!("{b} B")
+    } else {
+        format!("{v:.1} {}", UNITS[u])
+    }
+}
+
+/// Bytes allocated on disk for `path` and everything under it, without
+/// following symlinks. Unreadable entries count as 0.
+pub fn disk_usage(path: &Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(m) = std::fs::symlink_metadata(path) else {
+        return 0;
+    };
+    let mut total = m.blocks() * 512;
+    if m.is_dir()
+        && let Ok(rd) = std::fs::read_dir(path)
+    {
+        for e in rd.flatten() {
+            total += disk_usage(&e.path());
+        }
+    }
+    total
+}
+
+fn remove_path(path: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() => std::fs::remove_dir_all(path),
+        Ok(_) => std::fs::remove_file(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether rule 4 keeps the job directory entry `name`.
+pub fn is_kept_entry(name: &str) -> bool {
+    KEEP.contains(&name) || name.starts_with("attempt.")
+}
+
+/// The entries of `job_dir` that rule 4 removes.
+pub fn scratch_entries(job_dir: &Path) -> Vec<PathBuf> {
+    let Ok(rd) = std::fs::read_dir(job_dir) else {
+        return Vec::new();
+    };
+    let mut v: Vec<PathBuf> = rd
+        .flatten()
+        .filter(|e| !e.file_name().to_str().is_some_and(is_kept_entry))
+        .map(|e| e.path())
+        .collect();
+    v.sort();
+    v
+}
+
+/// A configured build directory as a path under `worktree`, or `None` for
+/// one that is empty, absolute, or climbs out with `..`.
+fn build_path(worktree: &Path, rel: &str) -> Option<PathBuf> {
+    let p = Path::new(rel);
+    let ok = !rel.is_empty()
+        && p.components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)));
+    ok.then(|| worktree.join(p))
+}
+
+/// The configured build directories that exist in `worktree` and that git
+/// ignores, as (path, relative name). One git does not ignore can hold
+/// work and is left out.
+pub async fn ignored_build_dirs(worktree: &Path, build_dirs: &[String]) -> Vec<(PathBuf, String)> {
+    let mut out = Vec::new();
+    let present: Vec<(PathBuf, &String)> = build_dirs
+        .iter()
+        .filter_map(|rel| build_path(worktree, rel).map(|p| (p, rel)))
+        .filter(|(p, _)| std::fs::symlink_metadata(p).is_ok())
+        .collect();
+    if present.is_empty() {
+        return out;
+    }
+    let Ok(repo) = open_worktree(worktree).await else {
+        return out;
+    };
+    for (p, rel) in present {
+        // `check-ignore` exits 0 when the path is ignored, 1 when not.
+        if repo.git(&["check-ignore", "-q", "--", rel]).await.is_ok() {
+            out.push((p, rel.clone()));
+        }
+    }
+    out
+}
+
+/// Open `worktree` as a repository, refusing a directory that is not the
+/// top of a worktree (git would otherwise find an enclosing repository).
+async fn open_worktree(worktree: &Path) -> Result<Repo> {
+    let repo = Repo::open(worktree).await?;
+    let top = repo.root.canonicalize().ok();
+    let want = worktree.canonicalize().ok();
+    if top.is_none() || top != want {
+        bail!(
+            "{} is not the top of a git worktree (git found {})",
+            worktree.display(),
+            repo.root.display()
+        );
+    }
+    Ok(repo)
+}
+
+/// What rule 5 found in a worktree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Work {
+    /// Nothing that is not on a remote.
+    None,
+    /// Uncommitted paths and commits on no remote-tracking branch.
+    Unpushed { uncommitted: usize, unpushed: usize },
+    /// Commits the job's remote does not have: `git ls-remote` showed no
+    /// branch tip that contains them, whatever the remote-tracking refs say.
+    NotOnRemote(String),
+    /// The check could not be made, so the worktree is treated as holding
+    /// work.
+    Unknown(String),
+}
+
+impl Work {
+    pub fn describe(&self) -> String {
+        match self {
+            Work::None => "no unpushed work".into(),
+            Work::Unpushed {
+                uncommitted,
+                unpushed,
+            } => format!("{uncommitted} uncommitted path(s) and {unpushed} commit(s) on no remote"),
+            Work::NotOnRemote(e) => e.clone(),
+            Work::Unknown(e) => format!("the check for unpushed work failed: {e}"),
+        }
+    }
+}
+
+/// The first line of the `CACHEDIR.TAG` file cargo writes in every target
+/// directory (the Cache Directory Tagging Specification).
+pub const CACHEDIR_SIGNATURE: &str = "Signature: 8a477f597d28d172789f06886806bc55";
+
+/// Whether `path` is a regular file whose first line is
+/// [`CACHEDIR_SIGNATURE`].
+fn is_cachedir_tag(path: &Path) -> bool {
+    use std::io::Read;
+    if !std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
+        return false;
+    }
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 128];
+    let mut n = 0;
+    while n < buf.len() {
+        match f.read(&mut buf[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(_) => return false,
+        }
+    }
+    let first = buf[..n].split(|&b| b == b'\n').next().unwrap_or(&[]);
+    first == CACHEDIR_SIGNATURE.as_bytes()
+}
+
+/// What `git status` shows in a worktree, with untracked cargo build
+/// directories split out.
+struct Status {
+    /// Paths with a change, untracked files included, but not those under
+    /// `cache_dirs`.
+    uncommitted: usize,
+    /// Untracked directories, relative to the worktree, that hold a
+    /// `CACHEDIR.TAG` with cargo's signature and no tracked file: build
+    /// output, not work. Outermost only.
+    cache_dirs: Vec<String>,
+}
+
+async fn worktree_status(repo: &Repo) -> Result<Status> {
+    // `--no-optional-locks`: no index refresh, so a dry run writes nothing.
+    let out = repo
+        .git(&[
+            "--no-optional-locks",
+            "status",
+            "--porcelain",
+            "-z",
+            "--untracked-files=all",
+        ])
+        .await?;
+    let mut entries: Vec<(String, String)> = Vec::new();
+    let mut tokens = out.split('\0');
+    while let Some(t) = tokens.next() {
+        if t.len() < 4 {
+            continue;
+        }
+        let (xy, path) = (&t[..2], &t[3..]);
+        if xy.starts_with('R') || xy.starts_with('C') {
+            // The rename's source follows as its own field.
+            tokens.next();
+        }
+        entries.push((xy.to_string(), path.to_string()));
+    }
+    let mut candidates: Vec<String> = entries
+        .iter()
+        .filter(|(xy, _)| xy == "??")
+        .filter_map(|(_, p)| p.strip_suffix("/CACHEDIR.TAG").map(String::from))
+        .filter(|d| !d.is_empty() && is_cachedir_tag(&repo.root.join(d).join("CACHEDIR.TAG")))
+        .collect();
+    candidates.sort_by_key(|d| d.len());
+    let mut cache_dirs: Vec<String> = Vec::new();
+    for d in candidates {
+        if cache_dirs.iter().any(|c| d.starts_with(&format!("{c}/"))) {
+            continue;
+        }
+        // A directory with a tracked file in it is not wholly build output.
+        let tracked = repo
+            .git(&["--literal-pathspecs", "ls-files", "-z", "--", &d])
+            .await?;
+        if tracked.is_empty() {
+            cache_dirs.push(d);
+        }
+    }
+    let uncommitted = entries
+        .iter()
+        .filter(|(_, p)| !cache_dirs.iter().any(|c| p.starts_with(&format!("{c}/"))))
+        .count();
+    Ok(Status {
+        uncommitted,
+        cache_dirs,
+    })
+}
+
+/// The untracked cargo build directories in `repo`'s worktree (see
+/// [`Status`]), relative to it. None when the check fails. The finish
+/// commit and the attempt's diff leave them out.
+pub(crate) async fn cache_dirs_in(repo: &Repo) -> Vec<String> {
+    worktree_status(repo)
+        .await
+        .map(|s| s.cache_dirs)
+        .unwrap_or_default()
+}
+
+/// The untracked cargo build directories in `worktree` (see [`Status`]), as
+/// (path, relative name). None when the check fails.
+pub async fn cargo_cache_dirs(worktree: &Path) -> Vec<(PathBuf, String)> {
+    let Ok(repo) = open_worktree(worktree).await else {
+        return Vec::new();
+    };
+    match worktree_status(&repo).await {
+        Ok(st) => st
+            .cache_dirs
+            .into_iter()
+            .map(|d| (worktree.join(&d), d))
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Whether `worktree` holds work that is not on any remote: a change git
+/// status shows (untracked files included, ignored files and untracked
+/// cargo build directories not), or a commit reachable from HEAD and from
+/// no remote-tracking ref.
+pub async fn unpushed_work(worktree: &Path) -> Work {
+    let repo = match open_worktree(worktree).await {
+        Ok(r) => r,
+        Err(e) => return Work::Unknown(format!("{e:#}")),
+    };
+    let uncommitted = match worktree_status(&repo).await {
+        Ok(s) => s.uncommitted,
+        Err(e) => return Work::Unknown(format!("{e:#}")),
+    };
+    let unpushed = match repo
+        .git(&["rev-list", "--count", "HEAD", "--not", "--remotes"])
+        .await
+    {
+        Ok(n) => match n.trim().parse::<usize>() {
+            Ok(n) => n,
+            Err(_) => return Work::Unknown(format!("git rev-list printed {n:?}")),
+        },
+        Err(e) => return Work::Unknown(format!("{e:#}")),
+    };
+    if uncommitted == 0 && unpushed == 0 {
+        Work::None
+    } else {
+        Work::Unpushed {
+            uncommitted,
+            unpushed,
+        }
+    }
+}
+
+/// How long the sweep waits for `git ls-remote`.
+const LS_REMOTE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The number of commits reachable from `tips` that no branch on `remote`
+/// contains, with the branch tips read from the remote now by
+/// `git ls-remote`, so a stale remote-tracking ref does not count. A remote
+/// tip whose commit is not in the local repository is skipped, which can
+/// only make the count larger. Fails when the remote cannot be read.
+async fn commits_not_on_remote(repo: &Repo, remote: &str, tips: &[String]) -> Result<usize> {
+    let out = tokio::time::timeout(
+        LS_REMOTE_TIMEOUT,
+        repo.git(&["ls-remote", "--heads", "--", remote]),
+    )
+    .await
+    .map_err(|_| {
+        anyhow::anyhow!("git ls-remote {remote} timed out after {LS_REMOTE_TIMEOUT:?}")
+    })??;
+    let heads: Vec<&str> = out
+        .lines()
+        .filter_map(|l| l.split_whitespace().next())
+        .filter(|h| h.len() >= 40 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        .collect();
+    // On stdin, so a remote with many branches does not exceed the
+    // argument size limit.
+    let mut input = String::new();
+    for t in tips {
+        input.push_str(t);
+        input.push('\n');
+    }
+    input.push_str("--not\n");
+    for h in heads {
+        input.push_str(h);
+        input.push('\n');
+    }
+    let n = repo
+        .git_stdin(
+            &["rev-list", "--count", "--ignore-missing", "--stdin"],
+            &input,
+        )
+        .await?;
+    n.trim()
+        .parse()
+        .with_context(|| format!("git rev-list printed {n:?}"))
+}
+
+/// For a job whose spec has a push target: check with the remote itself
+/// that it holds the worktree's HEAD (when `worktree` is given) and the
+/// tip of the job's local branch. `Err` says why the work counts as not
+/// pushed.
+async fn confirm_on_remote(spec: &jobfiles::Spec, worktree: Option<&Path>) -> Result<(), Work> {
+    let unknown = |e: anyhow::Error| Work::Unknown(format!("{e:#}"));
+    let repo = Repo::open(&spec.repo_root).await.map_err(unknown)?;
+    let mut tips = Vec::new();
+    if let Some(wt) = worktree {
+        let wt = open_worktree(wt).await.map_err(unknown)?;
+        tips.push(wt.git(&["rev-parse", "HEAD"]).await.map_err(unknown)?);
+    }
+    if !spec.branch.is_empty()
+        && let Ok(t) = repo
+            .git(&[
+                "rev-parse",
+                "--verify",
+                "-q",
+                &format!("refs/heads/{}^{{commit}}", spec.branch),
+            ])
+            .await
+    {
+        tips.push(t);
+    }
+    tips.retain(|t| !t.is_empty());
+    if tips.is_empty() {
+        return Ok(());
+    }
+    match commits_not_on_remote(&repo, &spec.remote, &tips).await {
+        Ok(0) => Ok(()),
+        Ok(n) => Err(Work::NotOnRemote(format!(
+            "{n} commit(s) on no remote branch of {} as `git ls-remote` shows it now \
+             (a remote-tracking ref can be stale)",
+            spec.remote
+        ))),
+        Err(e) => Err(Work::Unknown(format!(
+            "could not read the branches of remote {}: {e:#}",
+            spec.remote
+        ))),
+    }
+}
+
+/// Rule 5's check: [`unpushed_work`], then, for a job whose spec has a
+/// push target, [`confirm_on_remote`]. A directory with no spec gets only
+/// the local check, which reads remote-tracking refs and does not fetch.
+pub async fn check_work(worktree: &Path, spec: Option<&jobfiles::Spec>) -> Work {
+    let w = unpushed_work(worktree).await;
+    if w != Work::None {
+        return w;
+    }
+    match spec.filter(|s| !s.remote.is_empty()) {
+        Some(s) => match confirm_on_remote(s, Some(worktree)).await {
+            Ok(()) => Work::None,
+            Err(w) => w,
+        },
+        None => w,
+    }
+}
+
+/// Rule 4 for one job directory: remove its scratch entries and the build
+/// directories git ignores in its worktree. Returns what was removed (or,
+/// with `dry_run`, would be) and what could not be.
+pub async fn clean_scratch(
+    job: &str,
+    job_dir: &Path,
+    build_dirs: &[String],
+    dry_run: bool,
+) -> Vec<Item> {
+    let mut items = Vec::new();
+    let mut targets: Vec<(PathBuf, String)> = scratch_entries(job_dir)
+        .into_iter()
+        .map(|p| (p, "worker scratch in the job directory".to_string()))
+        .collect();
+    let worktree = job_dir.join("worktree");
+    if worktree.is_dir() {
+        for (p, rel) in ignored_build_dirs(&worktree, build_dirs).await {
+            targets.push((
+                p,
+                format!("build output ({rel}, ignored by git) in the worktree"),
+            ));
+        }
+        for (p, rel) in cargo_cache_dirs(&worktree).await {
+            targets.push((
+                p,
+                format!("cargo build output ({rel}, untracked, has CACHEDIR.TAG) in the worktree"),
+            ));
+        }
+    }
+    for (p, reason) in targets {
+        let bytes = {
+            let p = p.clone();
+            tokio::task::spawn_blocking(move || disk_usage(&p))
+                .await
+                .unwrap_or(0)
+        };
+        let result = if dry_run {
+            Ok(())
+        } else {
+            let p = p.clone();
+            tokio::task::spawn_blocking(move || remove_path(&p))
+                .await
+                .unwrap_or_else(|e| Err(std::io::Error::other(e)))
+        };
+        items.push(match result {
+            Ok(()) => Item {
+                job: job.to_string(),
+                path: p,
+                action: Action::Removed,
+                bytes: Some(bytes),
+                reason,
+            },
+            Err(e) => Item {
+                job: job.to_string(),
+                path: p,
+                action: Action::Kept,
+                bytes: Some(bytes),
+                reason: format!("{reason}; removing it failed: {e}"),
+            },
+        });
+    }
+    items
+}
+
+/// The repository root and branch to remove a worktree with: from the
+/// job's spec when there is one, else from the worktree itself.
+async fn worktree_owner(
+    worktree: &Path,
+    spec: Option<&jobfiles::Spec>,
+) -> Result<(PathBuf, String)> {
+    if let Some(s) = spec {
+        return Ok((s.repo_root.clone(), s.branch.clone()));
+    }
+    let repo = open_worktree(worktree).await?;
+    let common = repo
+        .git(&["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .await?;
+    let common = PathBuf::from(common.trim());
+    if common.file_name().and_then(|n| n.to_str()) != Some(".git") {
+        bail!(
+            "the worktree's repository {} is not a .git directory",
+            common.display()
+        );
+    }
+    let root = common
+        .parent()
+        .context("the repository's .git has no parent")?
+        .to_path_buf();
+    let branch = repo
+        .git(&["symbolic-ref", "--short", "-q", "HEAD"])
+        .await
+        .unwrap_or_default();
+    Ok((root, branch.trim().to_string()))
+}
+
+/// Remove `worktree` through git, its local branch if it is the job's,
+/// and the job-branch record, as the success path does. With no spec, the
+/// branch the worktree has checked out is deleted only if it has an
+/// `autobahn-job-branches` record or starts with `task/`; otherwise it is
+/// kept and the returned note says so.
+async fn remove_worktree(worktree: &Path, spec: Option<&jobfiles::Spec>) -> Result<Option<String>> {
+    let (root, mut branch) = worktree_owner(worktree, spec).await?;
+    let repo = Repo::open(&root)
+        .await
+        .with_context(|| format!("opening the job's repository {}", root.display()))?;
+    let mut note = None;
+    if spec.is_none()
+        && !branch.is_empty()
+        && !branch.starts_with("task/")
+        && !shared_state::has_job_branch_record(&repo, &branch).await
+    {
+        note = Some(format!(
+            "branch {branch} kept: it has no autobahn-job-branches record and does not start \
+             with task/"
+        ));
+        branch.clear();
+    }
+    if branch.is_empty() {
+        let wt = worktree.to_str().context("worktree path is not UTF-8")?;
+        repo.git(&["worktree", "remove", "--force", wt]).await?;
+        let _ = repo.git(&["worktree", "prune"]).await;
+        return Ok(note);
+    }
+    // The job's branch may not be what the worktree has checked out (a
+    // worker that switched branches), so its commits are checked too
+    // before `branch -D`.
+    let full = format!("refs/heads/{branch}");
+    if repo
+        .git(&["show-ref", "--verify", "--quiet", &full])
+        .await
+        .is_ok()
+    {
+        let n = repo
+            .git(&["rev-list", "--count", &full, "--not", "--remotes"])
+            .await?;
+        if n.trim() != "0" {
+            bail!("branch {branch} has {} commit(s) on no remote", n.trim());
+        }
+    }
+    crate::dispatch::remove_worktree_parts(&repo, worktree, &branch).await?;
+    let _ = repo.git(&["worktree", "prune"]).await;
+    shared_state::forget_job_branch(&repo, &branch).await;
+    Ok(note)
+}
+
+/// Whether `branch` is checked out in a worktree of `repo` whose directory
+/// exists. One whose directory is gone (git calls it prunable) does not
+/// count.
+async fn checked_out(repo: &Repo, branch: &str) -> Result<bool> {
+    let list = repo.git(&["worktree", "list", "--porcelain"]).await?;
+    let want = format!("branch refs/heads/{branch}");
+    Ok(list.split("\n\n").any(|block| {
+        let mut lines = block.lines();
+        let path = lines.next().and_then(|l| l.strip_prefix("worktree "));
+        path.is_some_and(|p| Path::new(p).exists()) && block.lines().any(|l| l == want)
+    }))
+}
+
+/// The commit the job recorded for its branch: the handoff's code commit,
+/// else the side branch's.
+fn recorded_commit(ctl: &Path) -> Option<String> {
+    let st = jobfiles::read_state(ctl).ok()?;
+    st.job
+        .code
+        .map(|c| c.commit)
+        .filter(|c| !c.is_empty())
+        .or_else(|| st.side_branch.and_then(|s| s.commit))
+        .filter(|c| !c.is_empty())
+}
+
+/// Whether `tip` (full sha) is the commit `recorded`, which may be
+/// abbreviated (7 to 64 hex characters).
+fn commit_matches(tip: &str, recorded: &str) -> bool {
+    recorded.len() >= 7 && tip.starts_with(recorded)
+}
+
+/// A job whose worktree is gone but whose local branch is left, from a
+/// removal that failed part way: delete the branch and its record if
+/// nothing on it is missing from the remote (rule 5's check), prune git's
+/// worktree list, and clear the earlier `gc: worktree` warning. The branch
+/// is left alone unless it still has its record, points at the commit the
+/// job recorded (`state.json`'s code commit or side branch commit), and is
+/// not checked out in a worktree whose directory exists.
+async fn finish_partial_removal(
+    id: &str,
+    ctl: &Path,
+    worktree: &Path,
+    spec: &jobfiles::Spec,
+    opts: &Options,
+) -> Option<Item> {
+    let repo = Repo::open(&spec.repo_root).await.ok()?;
+    let full = format!("refs/heads/{}", spec.branch);
+    repo.git(&["show-ref", "--verify", "--quiet", &full])
+        .await
+        .ok()?;
+    if checked_out(&repo, &spec.branch).await.unwrap_or(true) {
+        return None;
+    }
+    // Only a branch whose removal failed part way keeps a record; a
+    // succeeded job's record was forgotten, and a branch of that name is
+    // someone else's now.
+    if !shared_state::has_job_branch_record(&repo, &spec.branch).await {
+        return None;
+    }
+    // A record is by name only; the branch must also be where the job left
+    // it, or it is someone's later work.
+    let recorded = recorded_commit(ctl)?;
+    let tip = repo
+        .git(&[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{full}^{{commit}}"),
+        ])
+        .await
+        .ok()?;
+    if !commit_matches(tip.trim(), &recorded) {
+        return None;
+    }
+    let label = format!(
+        "branch {} of the removed worktree {}",
+        spec.branch,
+        worktree.display()
+    );
+    let check: Result<(), Work> = async {
+        let n = repo
+            .git(&["rev-list", "--count", &full, "--not", "--remotes"])
+            .await
+            .map_err(|e| Work::Unknown(format!("{e:#}")))?;
+        let n: usize = n.trim().parse().unwrap_or(usize::MAX);
+        if n != 0 {
+            return Err(Work::Unpushed {
+                uncommitted: 0,
+                unpushed: n,
+            });
+        }
+        if !spec.remote.is_empty() {
+            confirm_on_remote(spec, None).await?;
+        }
+        Ok(())
+    }
+    .await;
+    let failed = |reason: String| {
+        if !opts.dry_run {
+            add_kept_warning(
+                ctl,
+                &format!("{KEPT_WARNING_PREFIX}{} kept: {reason}", worktree.display()),
+            );
+        }
+        Some(kept(id, worktree, reason, opts))
+    };
+    if let Err(w) = check {
+        return failed(format!("{label} kept: {}", w.describe()));
+    }
+    let r: Result<()> = if opts.dry_run {
+        Ok(())
+    } else {
+        async {
+            crate::dispatch::remove_worktree_parts(&repo, worktree, &spec.branch).await?;
+            let _ = repo.git(&["worktree", "prune"]).await;
+            shared_state::forget_job_branch(&repo, &spec.branch).await;
+            Ok(())
+        }
+        .await
+    };
+    match r {
+        Ok(()) => {
+            if !opts.dry_run {
+                clear_kept_warning(ctl);
+            }
+            Some(Item {
+                job: id.to_string(),
+                path: worktree.to_path_buf(),
+                action: Action::Removed,
+                bytes: Some(0),
+                reason: format!("{label}: an earlier removal left the branch; no unpushed work"),
+            })
+        }
+        Err(e) => failed(format!("{label}; deleting it failed: {e:#}")),
+    }
+}
+
+/// When a job directory with no control directory last showed activity, in
+/// ms since the epoch: the newest modification time of its entries other
+/// than `worktree`, and of the files in `trajectory/`, or the directory's
+/// own when there are none. The worktree's time and the directory's own are
+/// left out because removing an entry by hand (a `target/`, say) moves
+/// them; a worker that is still running has its working directory in the
+/// worktree, which rule 3 checks.
+fn last_activity_ms(dir: &Path) -> u64 {
+    let ms = |p: &Path| {
+        std::fs::symlink_metadata(p)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    };
+    let mut newest = None;
+    let mut see = |p: &Path| newest = Some(newest.unwrap_or(0).max(ms(p)));
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            if e.file_name() != "worktree" {
+                see(&e.path());
+            }
+        }
+    }
+    if let Ok(rd) = std::fs::read_dir(dir.join(TRAJECTORY_DIR)) {
+        for e in rd.flatten() {
+            see(&e.path());
+        }
+    }
+    newest.unwrap_or_else(|| ms(dir))
+}
+
+/// Take `gc.lock`, trying for up to [`GC_LOCK_WAIT`]. A sweep that has just
+/// finished can still hold it through a child forked by another thread of
+/// its process that has not yet called `exec` (the descriptor is
+/// close-on-exec), so one failed try is not proof of a second sweep.
+async fn lock_gc(path: &Path) -> std::io::Result<Option<std::fs::File>> {
+    let started = std::time::Instant::now();
+    loop {
+        if let Some(l) = procs::try_lock(path)? {
+            return Ok(Some(l));
+        }
+        if started.elapsed() >= GC_LOCK_WAIT {
+            return Ok(None);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// How long a sweep tries for `gc.lock` before it reports another sweep.
+pub const GC_LOCK_WAIT: Duration = Duration::from_secs(5);
+
+/// Run the sweep over every directory in `<state_dir>/jobs/`. Takes
+/// `locks/gc.lock` for its duration unless `dry_run`; a sweep that finds
+/// it held does nothing and says so.
+pub async fn sweep(layout: &Layout, opts: &Options) -> Report {
+    let mut report = Report {
+        dry_run: opts.dry_run,
+        ..Default::default()
+    };
+    let _gc_lock = if opts.dry_run {
+        None
+    } else {
+        let _ = std::fs::create_dir_all(layout.locks());
+        match lock_gc(&layout.locks().join(GC_LOCK)).await {
+            Ok(Some(l)) => Some(l),
+            Ok(None) => {
+                report.busy = true;
+                return report;
+            }
+            Err(e) => {
+                tracing::warn!("gc: could not take {GC_LOCK}: {e}");
+                report.busy = true;
+                return report;
+            }
+        }
+    };
+    let jobs = layout.state_dir.join("jobs");
+    let mut ids: Vec<String> = std::fs::read_dir(&jobs)
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                .filter_map(|e| e.file_name().to_str().map(String::from))
+                .filter(|n| !n.starts_with('.'))
+                .collect()
+        })
+        .unwrap_or_default();
+    ids.sort();
+    for id in ids {
+        report.items.extend(sweep_job(layout, &id, opts).await);
+    }
+    report
+}
+
+fn kept(job: &str, path: &Path, reason: impl Into<String>, opts: &Options) -> Item {
+    Item {
+        job: job.to_string(),
+        path: path.to_path_buf(),
+        action: Action::Kept,
+        bytes: opts.measure_kept.then(|| disk_usage(path)),
+        reason: reason.into(),
+    }
+}
+
+/// Rules 1 to 6 for one job directory.
+async fn sweep_job(layout: &Layout, id: &str, opts: &Options) -> Vec<Item> {
+    let job_dir = layout.job_dir(id);
+    let ctl = layout.ctl(id);
+    if layout.ctl_tmp(id).exists() {
+        return vec![kept(id, &job_dir, "its job is being dispatched", opts)];
+    }
+    // Rule 1, and the end time for a job with a control directory.
+    let mut lock = None;
+    let mut state = None;
+    let ended_ms;
+    if ctl.join(jobfiles::STATE_FILE).exists() {
+        let st = match jobfiles::read_state(&ctl) {
+            Ok(s) => s,
+            Err(e) => return vec![kept(id, &job_dir, format!("{e:#}"), opts)],
+        };
+        if st.phase != Phase::Done {
+            return vec![kept(
+                id,
+                &job_dir,
+                format!("its job is not done (phase {})", st.phase),
+                opts,
+            )];
+        }
+        match procs::try_lock_existing(&ctl.join(LOCK_FILE)) {
+            Ok(Some(l)) => lock = Some(l),
+            Ok(None) => {
+                return vec![kept(
+                    id,
+                    &job_dir,
+                    "its supervisor lock is held by another process",
+                    opts,
+                )];
+            }
+            Err(e) => {
+                return vec![kept(
+                    id,
+                    &job_dir,
+                    format!("its supervisor lock could not be taken: {e}"),
+                    opts,
+                )];
+            }
+        }
+        // Read again under the lock.
+        let st = match jobfiles::read_state(&ctl) {
+            Ok(s) => s,
+            Err(e) => return vec![kept(id, &job_dir, format!("{e:#}"), opts)],
+        };
+        if st.schema > jobfiles::SCHEMA || matches!(st.phase, Phase::Unknown(_)) {
+            return vec![kept(
+                id,
+                &job_dir,
+                format!(
+                    "state.json is from a newer client (schema {}, phase {})",
+                    st.schema, st.phase
+                ),
+                opts,
+            )];
+        }
+        ended_ms = st.ended_at_ms.unwrap_or(st.updated_at_ms);
+        state = Some(st);
+        if opts.dry_run {
+            // A dry run does not hold a job's lock past the check.
+            lock = None;
+        }
+    } else {
+        // Rule 2.
+        ended_ms = last_activity_ms(&job_dir);
+        let quiet = Duration::from_millis(opts.now_ms.saturating_sub(ended_ms));
+        if quiet < NO_STATE_QUIET {
+            return vec![kept(
+                id,
+                &job_dir,
+                "no supervisor state, and changed within the last hour",
+                opts,
+            )];
+        }
+    }
+    let _lock = lock;
+    // Rule 3.
+    match procs::pids_with_cwd_under(&job_dir) {
+        Ok(pids) if pids.is_empty() => {}
+        Ok(pids) => {
+            return vec![kept(
+                id,
+                &job_dir,
+                format!("in use: process(es) {pids:?} have their working directory in it"),
+                opts,
+            )];
+        }
+        Err(e) => {
+            return vec![kept(
+                id,
+                &job_dir,
+                format!("could not check which processes use it: {e}"),
+                opts,
+            )];
+        }
+    }
+    let age = Duration::from_millis(opts.now_ms.saturating_sub(ended_ms));
+    let worktree = job_dir.join("worktree");
+    let spec = if state.is_some() {
+        match jobfiles::read_spec(&ctl) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                return vec![kept(
+                    id,
+                    &job_dir,
+                    format!("spec.json unreadable: {e:#}"),
+                    opts,
+                )];
+            }
+        }
+    } else {
+        None
+    };
+    let worktree_present = std::fs::symlink_metadata(&worktree).is_ok();
+    let work = if worktree_present && age >= opts.worktree_retention {
+        Some(check_work(&worktree, spec.as_ref()).await)
+    } else {
+        None
+    };
+    // The job's own list when its spec has one; else this client's.
+    let build_dirs = spec
+        .as_ref()
+        .and_then(|s| s.build_dirs.clone())
+        .unwrap_or_else(|| opts.build_dirs.clone());
+    let mut items = Vec::new();
+    if let Some(sp) = &spec
+        && !worktree_present
+        && !sp.branch.is_empty()
+        && age >= opts.worktree_retention
+    {
+        items.extend(finish_partial_removal(id, &ctl, &worktree, sp, opts).await);
+    }
+    let pending = [
+        job_dir.join(PENDING_ATTEMPT_FILE),
+        ctl.join(PENDING_ATTEMPT_FILE),
+        ctl.join(PENDING_RELEASE_FILE),
+    ]
+    .into_iter()
+    .find(|p| p.exists());
+    let dir_due = age >= opts.job_dir_retention;
+    // Rule 6, which takes rules 4 and 5 with it, so the directory is one
+    // item in both a dry run and a real one.
+    if dir_due && pending.is_none() && (!worktree_present || work == Some(Work::None)) {
+        let bytes = {
+            let p = job_dir.clone();
+            tokio::task::spawn_blocking(move || disk_usage(&p))
+                .await
+                .unwrap_or(0)
+        };
+        let r = if opts.dry_run {
+            Ok(None)
+        } else {
+            let wt = if worktree_present {
+                remove_worktree(&worktree, spec.as_ref()).await
+            } else {
+                Ok(None)
+            };
+            match wt {
+                Ok(note) => {
+                    let p = job_dir.clone();
+                    tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&p))
+                        .await
+                        .unwrap_or_else(|e| Err(std::io::Error::other(e)))
+                        .map_err(anyhow::Error::from)
+                        .map(|()| note)
+                }
+                Err(e) => Err(e.context("removing its worktree")),
+            }
+        };
+        items.push(match r {
+            Ok(note) => Item {
+                job: id.to_string(),
+                path: job_dir.clone(),
+                action: Action::Removed,
+                bytes: Some(bytes),
+                reason: format!(
+                    "job directory past its retention ({}), no pending attempt or release, no unpushed work{}",
+                    days_text(opts.job_dir_retention),
+                    note.map(|n| format!("; {n}")).unwrap_or_default()
+                ),
+            },
+            Err(e) => {
+                let reason = format!("job directory past its retention; removing it failed: {e:#}");
+                if state.is_some() && !opts.dry_run {
+                    add_kept_warning(
+                        &ctl,
+                        &format!("{KEPT_WARNING_PREFIX}{} kept: {reason}", worktree.display()),
+                    );
+                }
+                Item {
+                    job: id.to_string(),
+                    path: job_dir.clone(),
+                    action: Action::Kept,
+                    bytes: Some(bytes),
+                    reason,
+                }
+            }
+        });
+        return items;
+    }
+    // Rule 4.
+    items.extend(clean_scratch(id, &job_dir, &build_dirs, opts.dry_run).await);
+    // Rule 5.
+    let mut warning: Option<String> = None;
+    match &work {
+        None => {}
+        Some(Work::None) => {
+            let bytes = {
+                let p = worktree.clone();
+                tokio::task::spawn_blocking(move || disk_usage(&p))
+                    .await
+                    .unwrap_or(0)
+            };
+            let r = if opts.dry_run {
+                Ok(None)
+            } else {
+                remove_worktree(&worktree, spec.as_ref()).await
+            };
+            match r {
+                Ok(note) => items.push(Item {
+                    job: id.to_string(),
+                    path: worktree.clone(),
+                    action: Action::Removed,
+                    bytes: Some(bytes),
+                    reason: format!(
+                        "worktree past its retention ({}), no unpushed work{}",
+                        days_text(opts.worktree_retention),
+                        note.map(|n| format!("; {n}")).unwrap_or_default()
+                    ),
+                }),
+                Err(e) => {
+                    let reason = format!("worktree past its retention; removing it failed: {e:#}");
+                    warning = Some(format!(
+                        "{KEPT_WARNING_PREFIX}{} kept: {reason}",
+                        worktree.display()
+                    ));
+                    items.push(Item {
+                        job: id.to_string(),
+                        path: worktree.clone(),
+                        action: Action::Kept,
+                        bytes: Some(bytes),
+                        reason,
+                    });
+                }
+            }
+        }
+        Some(w) => {
+            let why = match w {
+                Work::Unknown(_) => "kept because",
+                _ => "but holds work not on any remote:",
+            };
+            let reason = format!(
+                "worktree past its retention ({}) {why} {}",
+                days_text(opts.worktree_retention),
+                w.describe()
+            );
+            warning = Some(format!(
+                "{KEPT_WARNING_PREFIX}{} kept: {reason}",
+                worktree.display()
+            ));
+            items.push(kept(id, &worktree, reason, opts));
+        }
+    }
+    match (&warning, &state, opts.dry_run) {
+        (Some(w), Some(_), false) => add_kept_warning(&ctl, w),
+        (None, Some(_), false) if work == Some(Work::None) => clear_kept_warning(&ctl),
+        _ => {}
+    }
+    if dir_due {
+        if let Some(p) = &pending {
+            items.push(kept(
+                id,
+                &job_dir,
+                format!(
+                    "past its retention, but {} is not uploaded yet",
+                    p.display()
+                ),
+                opts,
+            ));
+        } else if worktree_present && work.is_none() {
+            items.push(kept(
+                id,
+                &job_dir,
+                "past its retention, but its worktree is not yet",
+                opts,
+            ));
+        }
+    }
+    items
+}
+
+fn days_text(d: Duration) -> String {
+    let days = d.as_secs() as f64 / 86_400.0;
+    if days.fract() == 0.0 {
+        format!("{days:.0} day(s)")
+    } else {
+        format!("{days:.2} day(s)")
+    }
+}
+
+/// Put `warning` in the job's `state.json`, replacing an earlier sweep's.
+/// The caller holds the job's supervisor lock. Keeps the job's end time.
+fn add_kept_warning(ctl: &Path, warning: &str) {
+    let Ok(mut st) = jobfiles::read_state(ctl) else {
+        return;
+    };
+    if st.job.warnings.iter().any(|w| w == warning) {
+        return;
+    }
+    st.job
+        .warnings
+        .retain(|w| !w.starts_with(KEPT_WARNING_PREFIX));
+    st.job.warnings.push(warning.to_string());
+    if st.ended_at_ms.is_none() {
+        st.ended_at_ms = Some(st.updated_at_ms);
+    }
+    if let Err(e) = jobfiles::write_state(ctl, &mut st, false) {
+        tracing::warn!("gc: writing {}: {e:#}", ctl.display());
+    }
+}
+
+/// Remove the sweep's `gc: worktree` warnings from the job's `state.json`.
+/// The caller holds the job's supervisor lock.
+fn clear_kept_warning(ctl: &Path) {
+    let Ok(mut st) = jobfiles::read_state(ctl) else {
+        return;
+    };
+    if !st
+        .job
+        .warnings
+        .iter()
+        .any(|w| w.starts_with(KEPT_WARNING_PREFIX))
+    {
+        return;
+    }
+    st.job
+        .warnings
+        .retain(|w| !w.starts_with(KEPT_WARNING_PREFIX));
+    if st.ended_at_ms.is_none() {
+        st.ended_at_ms = Some(st.updated_at_ms);
+    }
+    if let Err(e) = jobfiles::write_state(ctl, &mut st, false) {
+        tracing::warn!("gc: writing {}: {e:#}", ctl.display());
+    }
+}
+
+/// `autobahn-client gc`: run the sweep now and print what it removed and
+/// kept.
+pub fn main(args: &[String]) -> i32 {
+    use clap::Parser;
+    /// Remove finished jobs' build output, worker scratch, kept worktrees
+    /// past `[gc] worktree_retention_days` and job directories past
+    /// `[gc] job_dir_retention_days` from the state directory, and print
+    /// what was removed and kept (docs/design.md, "Job directories").
+    /// Never removes a worktree with an uncommitted change or a commit on
+    /// no remote, a directory a process has its working directory in, or a
+    /// running job's files.
+    #[derive(Parser)]
+    #[command(name = "autobahn-client gc")]
+    struct Args {
+        /// Print what would be removed; change nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// The state directory. Default: $AUTOBAHN_STATE_DIR, else
+        /// ~/.local/state/autobahn.
+        #[arg(long, env = "AUTOBAHN_STATE_DIR")]
+        state_dir: Option<PathBuf>,
+        /// Client config to read `[gc]` from. Default: $AUTOBAHN_CONFIG,
+        /// else ~/.config/autobahn/client.toml.
+        #[arg(long)]
+        config: Option<PathBuf>,
+    }
+    let argv = std::iter::once("gc".to_string()).chain(args.iter().cloned());
+    let a = match Args::try_parse_from(argv) {
+        Ok(a) => a,
+        Err(e) => {
+            let _ = e.print();
+            return if e.use_stderr() { 2 } else { 0 };
+        }
+    };
+    // A dispatched worker's own client does not sweep (as
+    // `Dispatcher::may_find`): its supervisor and other jobs' files are
+    // in the same state directory.
+    let env: Vec<(String, String)> = std::env::var_os(crate::dispatch::WORKER_ENV)
+        .map(|v| {
+            vec![(
+                crate::dispatch::WORKER_ENV.to_string(),
+                v.to_string_lossy().into_owned(),
+            )]
+        })
+        .unwrap_or_default();
+    if !a.dry_run && crate::dispatch::in_worker(&env) {
+        eprintln!(
+            "gc: refusing to run inside a dispatched worker (AUTOBAHN_WORKER is set); \
+             --dry-run is allowed"
+        );
+        return 2;
+    }
+    let Some(state_dir) = a.state_dir.clone().or_else(|| {
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state/autobahn"))
+    }) else {
+        eprintln!("gc: HOME is not set and no --state-dir was given");
+        return 2;
+    };
+    let gc = match a
+        .config
+        .clone()
+        .or_else(crate::config::Config::default_path)
+    {
+        Some(p) => match crate::config::Config::load(&p) {
+            Ok(c) => c.gc,
+            Err(e) => {
+                eprintln!("gc: {e:#}");
+                return 2;
+            }
+        },
+        None => GcConfig::default(),
+    };
+    let mut opts = Options::from_config(&gc, a.dry_run);
+    opts.measure_kept = true;
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("gc: {e}");
+            return 1;
+        }
+    };
+    let report = rt.block_on(sweep(&Layout::new(&state_dir), &opts));
+    print!("{}", report.render());
+    if report.busy { 1 } else { 0 }
+}
