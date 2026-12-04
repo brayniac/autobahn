@@ -3701,6 +3701,77 @@ async fn gc_finishes_a_partial_worktree_removal() {
     );
 }
 
+/// A SIGTERM'd job's side branch leaves out an untracked cargo build
+/// directory, and the job gets one warning naming it.
+#[tokio::test]
+async fn the_side_branch_leaves_out_untracked_cargo_build_dirs() {
+    let s = setup().await;
+    let body = GATED.replace(
+        "touch \"$AUTOBAHN_JOB_DIR/started\"",
+        "mkdir -p deep/target-poll\n\
+         printf 'Signature: 8a477f597d28d172789f06886806bc55\\n' > deep/target-poll/CACHEDIR.TAG\n\
+         echo obj > deep/target-poll/obj\n\
+         touch \"$AUTOBAHN_JOB_DIR/started\"",
+    );
+    let body = body.replace("SLEEPER", &sleeper_sh());
+    let d = D::new(worker(&script(&s, "gated-cache.sh", &body))).build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    wait_file(&job_dir(&s, &job.id).join("started"), 30).await;
+    kill(owner_pid(&s, &job.id), libc::SIGTERM);
+    let j = wait_done(&d, &job.id, 60).await;
+    assert_eq!(j.end.as_deref(), Some("terminated"), "{j:?}");
+    let side = format!("task/web-1-{}", job.id);
+    let files = git(
+        &s.remote,
+        &[
+            "ls-tree",
+            "-r",
+            "--name-only",
+            &format!("refs/heads/{side}"),
+        ],
+    );
+    assert!(files.contains("work.txt"), "{files}");
+    assert!(!files.contains("deep/target-poll"), "committed: {files}");
+    let view = d.job(&job.id).await.unwrap();
+    assert!(
+        view.warnings
+            .iter()
+            .any(|w| w.contains("deep/target-poll (") && w.contains("not committed")),
+        "{:?}",
+        view.warnings
+    );
+}
+
+/// A branch of a succeeded job's name that someone re-created from the
+/// remote after the job is not the job's: the sweep leaves it alone.
+#[tokio::test]
+async fn gc_keeps_a_recreated_branch_of_a_succeeded_job() {
+    let s = setup().await;
+    ignore_build_dirs(&s);
+    let (_d, j) = builder_job(&s, 0).await;
+    let ended = ended_ms(&s, &j.id);
+    // A succeeded job's end removed its worktree and branch. Someone
+    // re-creates the branch from origin, then leaves it.
+    assert!(git(&s.repo, &["branch", "--list", &j.branch]).is_empty());
+    git(
+        &s.repo,
+        &[
+            "checkout",
+            "-q",
+            "-b",
+            &j.branch,
+            &format!("origin/{}", j.branch),
+        ],
+    );
+    git(&s.repo, &["checkout", "-q", "main"]);
+    assert!(!git(&s.repo, &["branch", "--list", &j.branch]).is_empty());
+    sweep(&s, &gc_options(ended + 4 * DAY_MS)).await;
+    assert!(
+        !git(&s.repo, &["branch", "--list", &j.branch]).is_empty(),
+        "the sweep deleted a branch that is not the job's"
+    );
+}
+
 /// The job's end removes scratch on the paths that do not reach the
 /// worker's normal end: SIGTERM while running, cancel while queued, and a
 /// start that fails (here, canceled before the gate).
@@ -3831,6 +3902,19 @@ async fn untracked_cargo_build_dirs_are_build_output() {
     );
     assert!(!pushed.contains("target-poll"), "committed: {pushed}");
     assert!(pushed.contains("wrong/notes.txt"), "{pushed}");
+    let w: Vec<&String> = j
+        .warnings
+        .iter()
+        .filter(|w| w.contains("CACHEDIR.TAG"))
+        .collect();
+    assert_eq!(w.len(), 1, "{:?}", j.warnings);
+    assert!(
+        w[0].contains("deep/target-poll (")
+            && w[0].contains("not committed")
+            && !w[0].contains("wrong"),
+        "{}",
+        w[0]
+    );
     let ended = ended_ms(&s, &j.id);
     // A wrong signature, untracked: work.
     std::fs::create_dir_all(wt.join("wrong2")).unwrap();

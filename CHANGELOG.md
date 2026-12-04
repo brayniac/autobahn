@@ -44,7 +44,9 @@ and a `v<digit>` tag builds the server's Debian package.
   `autobahn-client gc --dry-run` first to see what it will remove.
 - When a job ends, its worker scratch and build output are deleted at once,
   with no retention. Untracked cargo target directories are no longer
-  committed or pushed by the job's finish commit.
+  committed or pushed by the job's finish commit; the job gets one warning
+  listing them with their sizes, and the worker prompt says they are not
+  committed (`prompt_template_version` changes). (AB-120)
 - Workers now get `CARGO_TARGET_DIR` set to the job directory's `target/`;
   it overrides `build.target-dir` in a project's `.cargo/config.toml`. A
   script that looks for `./target/` in the worktree has to read

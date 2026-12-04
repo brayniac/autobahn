@@ -177,6 +177,24 @@ impl Report {
     }
 }
 
+/// A job warning naming the untracked cargo build directories in `worktree`
+/// (relative paths and sizes), which the finish commit leaves out and the
+/// job's end removes. None when there are none.
+pub async fn cache_dirs_warning(worktree: &Path) -> Option<String> {
+    let dirs = cargo_cache_dirs(worktree).await;
+    if dirs.is_empty() {
+        return None;
+    }
+    let list: Vec<String> = dirs
+        .iter()
+        .map(|(p, rel)| format!("{rel} ({})", human(disk_usage(p))))
+        .collect();
+    Some(format!(
+        "untracked build directories marked with CACHEDIR.TAG were not committed and were removed as build output: {}",
+        list.join(", ")
+    ))
+}
+
 /// Bytes in a short human form, powers of 1024.
 pub fn human(b: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
@@ -493,11 +511,24 @@ async fn commits_not_on_remote(repo: &Repo, remote: &str, tips: &[String]) -> Re
         .filter_map(|l| l.split_whitespace().next())
         .filter(|h| h.len() >= 40 && h.bytes().all(|b| b.is_ascii_hexdigit()))
         .collect();
-    let mut args: Vec<&str> = vec!["rev-list", "--count", "--ignore-missing"];
-    args.extend(tips.iter().map(String::as_str));
-    args.push("--not");
-    args.extend(heads);
-    let n = repo.git(&args).await?;
+    // On stdin, so a remote with many branches does not exceed the
+    // argument size limit.
+    let mut input = String::new();
+    for t in tips {
+        input.push_str(t);
+        input.push('\n');
+    }
+    input.push_str("--not\n");
+    for h in heads {
+        input.push_str(h);
+        input.push('\n');
+    }
+    let n = repo
+        .git_stdin(
+            &["rev-list", "--count", "--ignore-missing", "--stdin"],
+            &input,
+        )
+        .await?;
     n.trim()
         .parse()
         .with_context(|| format!("git rev-list printed {n:?}"))
@@ -738,6 +769,12 @@ async fn finish_partial_removal(
         .await
         .ok()?;
     if checked_out(&repo, &spec.branch).await.unwrap_or(true) {
+        return None;
+    }
+    // Only a branch whose removal failed part way keeps a record; a
+    // succeeded job's record was forgotten, and a branch of that name is
+    // someone else's now.
+    if !shared_state::has_job_branch_record(&repo, &spec.branch).await {
         return None;
     }
     let label = format!(

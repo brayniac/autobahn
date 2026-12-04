@@ -2525,6 +2525,9 @@ async fn stop(
     if in_worker {
         // 4.
         if let (Some(target), Some(side)) = (prep.push_target.clone(), side.clone()) {
+            if let Some(w) = gc::cache_dirs_warning(sup.worktree()).await {
+                let _ = sup.save(|s| s.job.warnings.push(w));
+            }
             let pushed = push_side_branch(sup, &target, &side).await;
             let (commit, ok) = match &pushed {
                 Ok(c) => (Some(c.clone()), true),
@@ -2728,6 +2731,7 @@ async fn after_worker(sup: &mut Sup, sig: &Signals, lr: LoopResult, prep: &Prepa
     }
     sup.exit_point("after_handoff_removed");
     let mut shared_notes = Vec::new();
+    shared_notes.extend(gc::cache_dirs_warning(sup.worktree()).await);
     if let (Ok(repo), Some(before)) = (
         Repo::open(&sup.spec.repo_root).await,
         prep.shared_before.as_ref(),

@@ -2486,7 +2486,8 @@ const TPL_ACCEPTANCE: &str = "Acceptance criteria:\n{acceptance}\n\n";
 const TPL_HANDOFF: &str = "The previous worker ({author}) left this handoff. Read it before doing anything else.\n\n{handoff}\n\n";
 const TPL_TAIL: &str = "You are in a git worktree on a branch of your own. Commit your work with git as you go. \
      Do not push and do not switch branches: after you exit, the process that started you \
-     commits anything left uncommitted and tries to push your branch, and the handoff it \
+     commits anything left uncommitted, except untracked build directories marked with \
+     CACHEDIR.TAG, and tries to push your branch, and the handoff it \
      records says what was pushed.\n\n\
      When you finish or stop, write a handoff to the file {handoff_file} in the root of this \
      worktree, your current directory: markdown with the sections Goal, Done, Decisions (and \
@@ -2712,7 +2713,7 @@ mod tests {
     fn prompt_states_who_pushes_after_the_worker_exits() {
         let p = render_prompt("WEB-1", &serde_json::json!({"title": "t"}), None);
         assert!(
-            p.contains("the process that started you commits anything left uncommitted and tries to push your branch"),
+            p.contains("the process that started you commits anything left uncommitted, except untracked build directories marked with CACHEDIR.TAG, and tries to push your branch"),
             "{p}"
         );
         assert!(p.contains("Name commits in the handoff by sha"), "{p}");
@@ -2730,7 +2731,47 @@ mod tests {
     fn template_version_is_pinned() {
         assert_eq!(
             prompt_template_version(),
-            "34afd343983a098016d77c6e7ecc41075fa0818c42dbb88a10161d426a172ab6"
+            "129e58adbd8c2514a3c89acb4c63f0848f84fc8637e5f0f7f1e64ce63ce17e64"
+        );
+    }
+
+    /// The attempt diff names a changed untracked file but not one inside an
+    /// untracked cargo build directory.
+    #[tokio::test]
+    async fn the_attempt_diff_leaves_out_untracked_cargo_build_dirs() {
+        let t = tempfile::tempdir().unwrap();
+        let wt = t.path().join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let git = |args: &[&str]| {
+            assert!(
+                crate::hygiene::git_command(&wt, args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "t@example.invalid"]);
+        git(&["config", "user.name", "t"]);
+        std::fs::write(wt.join("a.txt"), "a\n").unwrap();
+        git(&["add", "a.txt"]);
+        git(&["commit", "-q", "-m", "base"]);
+        let base = Repo::open(&wt).await.unwrap().head().await.unwrap();
+        std::fs::create_dir_all(wt.join("deep/target-poll")).unwrap();
+        std::fs::write(
+            wt.join("deep/target-poll/CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        std::fs::write(wt.join("deep/target-poll/obj"), "OBJ-CONTENT\n").unwrap();
+        std::fs::write(wt.join("new.txt"), "NEW-CONTENT\n").unwrap();
+        let hooks = t.path().join("hooks");
+        std::fs::create_dir(&hooks).unwrap();
+        let d = worktree_diff(&wt, &hooks, &base).await.unwrap();
+        assert!(d.contains("new.txt") && d.contains("NEW-CONTENT"), "{d}");
+        assert!(
+            !d.contains("target-poll") && !d.contains("OBJ-CONTENT"),
+            "{d}"
         );
     }
 

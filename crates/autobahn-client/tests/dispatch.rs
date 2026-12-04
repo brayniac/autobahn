@@ -251,7 +251,7 @@ async fn worker_runs_and_hands_off_for_review() {
         "{prompt}"
     );
     assert!(
-        prompt.contains("the process that started you commits anything left uncommitted and tries to push your branch")
+        prompt.contains("the process that started you commits anything left uncommitted, except untracked build directories marked with CACHEDIR.TAG, and tries to push your branch")
             && prompt.contains("Name commits in the handoff by sha")
             && prompt.contains("Opening the pull request is the job of the session that dispatched you"),
         "{prompt}"
