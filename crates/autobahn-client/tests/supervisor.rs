@@ -3704,24 +3704,52 @@ fn tree_listing(dir: &Path) -> Vec<String> {
     out
 }
 
+/// Runs `autobahn-client gc` and returns its stdout.
+///
+/// A child forked by another test thread holds a job's supervisor flock
+/// until it execs (AB-128), so a pass can report `gc::LOCK_HELD` for a job
+/// that is not really in use. The pass is re-run for up to 10 s while its
+/// stdout contains that marker. The `removed` lines of earlier real passes
+/// are carried forward, because those paths are gone and the final pass
+/// will not list them. The summary line also starts with `removed `, so
+/// the last line of each retried pass is skipped.
 async fn gc_cli(s: &Setup, cfg: &Path, dry: bool) -> String {
     wait_jobs_unused(s).await;
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_autobahn-client"));
-    cmd.arg("gc")
-        .arg("--state-dir")
-        .arg(s.tmp.path().join("state"))
-        .arg("--config")
-        .arg(cfg);
-    if dry {
-        cmd.arg("--dry-run");
+    let t0 = std::time::Instant::now();
+    let mut removed = String::new();
+    loop {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_autobahn-client"));
+        cmd.arg("gc")
+            .arg("--state-dir")
+            .arg(s.tmp.path().join("state"))
+            .arg("--config")
+            .arg(cfg);
+        if dry {
+            cmd.arg("--dry-run");
+        }
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        if !stdout.contains(autobahn_client::gc::LOCK_HELD)
+            || t0.elapsed() >= Duration::from_secs(10)
+        {
+            return removed + &stdout;
+        }
+        if !dry {
+            let lines: Vec<&str> = stdout.lines().collect();
+            for l in &lines[..lines.len().saturating_sub(1)] {
+                if l.starts_with("removed ") {
+                    removed.push_str(l);
+                    removed.push('\n');
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let out = cmd.output().unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
 fn listed(out: &str, verb: &str) -> Vec<String> {

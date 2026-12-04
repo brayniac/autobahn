@@ -129,7 +129,9 @@ and 7 (23 of 240); the new helper failed 0 of 240.
   for that pass and tries again later. None skips it for good. The longest
   delay is a pending release or attempt, which waits for the next client
   start.
-- `gc_cli` (tests/supervisor.rs) runs `autobahn-client gc` once, with no
-  retry, so `gc_dry_run_changes_nothing_and_lists_what_gc_removes` can
-  still see a job's lock held for the reason above. It was not seen to
-  fail in 24 loaded runs.
+- Done in AB-133: `gc_cli` (tests/supervisor.rs) re-runs
+  `autobahn-client gc` for up to 10 s while stdout contains
+  `gc::LOCK_HELD`, carrying forward the `removed` lines of earlier real
+  passes. Before this it ran once, so
+  `gc_dry_run_changes_nothing_and_lists_what_gc_removes` could see a
+  job's lock held for the reason above.
