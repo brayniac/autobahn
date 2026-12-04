@@ -739,8 +739,10 @@ impl Service {
         Ok(p)
     }
 
-    /// Change an attempt's model to `model`. Returns `NotFound` and changes
-    /// nothing when the attempt id does not exist.
+    /// Change an attempt's model to `model`. Returns `Invalid` for an empty
+    /// or untrimmed model, an empty reason, or either over the field length
+    /// limit, and `NotFound` when the attempt id does not exist. Either
+    /// error changes nothing.
     ///
     /// Records a `model_changed` event in the same transaction, carrying the
     /// attempt id, the old model (`null` when unset), the new model, the
@@ -752,6 +754,19 @@ impl Service {
         reason: &str,
         by: &str,
     ) -> Result<()> {
+        if model.trim().is_empty() {
+            return Err(Error::Invalid("model is empty".into()));
+        }
+        if model.trim() != model {
+            return Err(Error::Invalid(
+                "model has leading or trailing whitespace".into(),
+            ));
+        }
+        if reason.trim().is_empty() {
+            return Err(Error::Invalid("reason is empty".into()));
+        }
+        check_len("model", model)?;
+        check_len("reason", reason)?;
         let mut tx = self.write_tx().await?;
         let (customer_id, old_model): (String, Option<String>) = sqlx::query_as(
             "SELECT c.id, a.model FROM attempts a JOIN tasks t ON t.id = a.task_id \

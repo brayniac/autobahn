@@ -131,12 +131,16 @@ enum Cmd {
     /// Fill token, turn and timing columns for attempts that have a stored
     /// trajectory and no usage recorded yet.
     TrainingBackfillUsage,
-    /// Change an attempt's model. The new model is stored on the attempt row
-    /// and replaces the worker's reported model in exports and metrics.
-    /// Records a `model_changed` event with the old and new model and a
-    /// human-readable reason.
+    /// Change an attempt's model. Sets `attempts.model`, which
+    /// `list_attempts`, the training export's model fields and the metrics
+    /// labels read. Models named on trajectory turns and the attempt's
+    /// handoff (`handoffs.model`) keep their stored values, so
+    /// `--exclude-model` still matches a corrected attempt whose turns name
+    /// the old model. Records a `model_changed` event with the old and new
+    /// model, the reason and the caller, in the same transaction.
     AttemptSetModel {
-        /// Attempt id, as returned by `training-export` or `list-attempts`.
+        /// Attempt id, the `id` in a training-export record, or one from the MCP tool
+        /// `list_attempts`.
         attempt: String,
         /// The new model identifier.
         model: String,
@@ -302,9 +306,10 @@ async fn main() -> anyhow::Result<()> {
             model,
             reason,
         } => {
-            let by = std::env::var("SUDO_USER")
-                .or_else(|_| std::env::var("USER"))
-                .unwrap_or_else(|_| "admin".into());
+            let by = ["AUTOBAHN_ADMIN_BY", "SUDO_USER", "USER"]
+                .iter()
+                .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
+                .unwrap_or_else(|| "admin".into());
             svc.set_attempt_model(&attempt, &model, &reason, &by)
                 .await?;
             println!("attempt {attempt} model: {model}");

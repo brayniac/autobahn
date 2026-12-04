@@ -66,9 +66,14 @@ and a `v<digit>` tag builds the server's Debian package.
   (run as `sudo autobahn-admin attempt-set-model ...`) corrects the model
   recorded on an attempt. It updates `attempts.model` and records a
   `model_changed` event with the attempt, old model, new model, reason and the
-  OS user who ran it, in one transaction. An unknown attempt id is an error
-  and changes nothing. `list_attempts` and the training export then return the
-  new model. (AB-114)
+  user who ran it, in one transaction. An empty or untrimmed model, an empty
+  reason and an unknown attempt id are errors and change nothing.
+  `list_attempts`, the training export and the metrics `model` label then
+  return the new model; the attempt's counts move from the old label to the
+  new one, which Prometheus reads as a counter reset on the old label. Models
+  on trajectory turns and the handoff keep their stored values. The event is
+  not returned by `catch_up` or any tool; read it with SQL on `events`.
+  (AB-114)
 
 ## 0.1.11 - 2026-12-03
 

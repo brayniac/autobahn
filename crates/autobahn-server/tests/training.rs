@@ -1407,6 +1407,51 @@ async fn set_attempt_model_refuses_unknown_attempt() {
     assert_eq!(n, 0);
 }
 
+/// An empty or untrimmed model, an empty reason and an over-long field are
+/// refused and change nothing.
+#[tokio::test]
+async fn set_attempt_model_validates_its_arguments() {
+    let w = world().await;
+    let t = task(&w, "One").await;
+    let a = attempt(&w, &t, "p", "a", "## Done\n- f").await;
+    let long = "x".repeat(300);
+    for (model, reason) in [
+        ("", "r"),
+        ("  ", "r"),
+        ("m ", "r"),
+        (" m", "r"),
+        ("m", ""),
+        ("m", "  "),
+        (long.as_str(), "r"),
+        ("m", long.as_str()),
+    ] {
+        let err = w
+            .svc
+            .set_attempt_model(&a, model, reason, "root")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Invalid(_)),
+            "{model:?} {reason:?}: {err}"
+        );
+    }
+    let list = w.svc.list_attempts(&w.reviewer, &t).await.unwrap();
+    assert_eq!(
+        list.iter()
+            .find(|x| x.id == a)
+            .unwrap()
+            .agent
+            .model
+            .as_deref(),
+        Some("Qwen3.5-9B")
+    );
+    let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM events WHERE kind = 'model_changed'")
+        .fetch_one(w.svc.pool())
+        .await
+        .unwrap();
+    assert_eq!(n, 0);
+}
+
 /// Pair exports carry the worker template of each side and the labeler
 /// template of each side's newest review.
 #[tokio::test]

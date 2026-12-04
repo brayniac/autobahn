@@ -1,8 +1,8 @@
 #!/bin/sh
-# Run any autobahn-server subcommand except serve (user-add, token-create,
-# token-list, token-revoke, customer-add, member-add, training-opt-in,
-# training-export, export, attempt-set-model) against the service's database, as the service
-# user.
+# Run any autobahn-server subcommand except serve (for example user-add,
+# token-create, export, training-export, project-training,
+# training-backfill-usage, project-rename and attempt-set-model) against the
+# service's database, as the service user.
 #
 #   sudo autobahn-admin user-add brian --name "Brian" --admin
 #   sudo autobahn-admin token-create brian --agent claude-code
@@ -37,4 +37,7 @@ case "${1:-}" in
         ;;
 esac
 db=/var/lib/autobahn/autobahn.db
-exec runuser -u autobahn -- env AUTOBAHN_DB="$db" /usr/bin/autobahn-server "$@"
+# runuser sets USER=autobahn, so pass the caller for the audit event.
+by="${SUDO_USER:-$(logname 2>/dev/null || echo root)}"
+exec runuser -u autobahn -- env AUTOBAHN_DB="$db" AUTOBAHN_ADMIN_BY="$by" \
+    /usr/bin/autobahn-server "$@"
