@@ -4032,7 +4032,9 @@ an excluded project.
 
 Every series is labelled `model` (the attempt's model, empty if unknown),
 `agent` and `project` (key); rows are not deleted, so sums only grow and are typed
-counters.
+counters. The exception is `attempt-set-model` (see "Changing an attempt's
+model"): it moves an attempt's counts from its old `model` label to the new
+one, and Prometheus reads the drop on the old label as a counter reset.
 
 | Series | Extra label | Meaning |
 | --- | --- | --- |
@@ -4086,6 +4088,32 @@ trailing whitespace, a version that is not 64 lowercase hex characters,
 the sha256 of empty input (what a hash command prints when it read
 nothing), and either field over 256 bytes. Attempts follow the same
 rules.
+
+### Changing an attempt's model
+
+An attempt records the model the client's config named, which is wrong when
+that config was stale. `autobahn-admin attempt-set-model <attempt-id> <model>
+--reason <text>` sets `attempts.model` and, in the same database transaction,
+records a `model_changed` event with `{attempt, from, to, reason, by}`. `from`
+is `null` when no model was recorded. `by` is the user who ran the command:
+`autobahn-admin` passes `$SUDO_USER` (else `logname`, else `root`) as
+`AUTOBAHN_ADMIN_BY`, and the binary reads that, then `$SUDO_USER`, `$USER`,
+and falls back to `admin`. The admin CLI has no token actor. The command refuses an empty or untrimmed model,
+an empty reason, and either over 256 bytes. An unknown attempt id is an error
+with a non-zero exit and changes nothing.
+
+Only `attempts.model` changes. `list_attempts`, the training export's model
+fields and the metrics `model` label read it. Models named on trajectory turns
+and the attempt's handoff (`handoffs.model`) keep their stored values, so
+`--exclude-model` still matches a corrected attempt whose turns name the old
+model. The metrics move: the attempt's counts leave the old `model` label and
+appear under the new one, which Prometheus reads as a counter reset on the old
+label.
+
+The event has customer scope and no project, and `catch_up` leaves its kind
+out (it reports only the kinds in `CATCH_UP_KINDS`). No tool or endpoint
+returns the event, so the old model is read with SQL on `events`, for example
+`SELECT data FROM events WHERE kind = 'model_changed'`.
 
 ### Exporting
 
@@ -4308,8 +4336,8 @@ heading, the text of the first heading that has text, else empty; and
 `project_created`, `project_updated`, `project_renamed`,
 `workstream_created` and `workstream_updated`. The other
 recorded kinds, `progress`, `lease_renewed`, `customer_created`,
-`training_opt_in_changed` and `training_changed`, are left out. `holding`
-lists tasks with a live lease at `until`, with the holder.
+`training_opt_in_changed`, `training_changed` and `model_changed`, are left
+out. `holding` lists tasks with a live lease at `until`, with the holder.
 
 The window depends on `since` and `after_event`:
 
