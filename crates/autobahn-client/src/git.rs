@@ -17,6 +17,24 @@ use tokio::process::Command;
 /// Upper bound on any one git command.
 const GIT_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// Whether git commands outlive the call that started them. Set by the MCP
+/// server process only (`main.rs`); a supervisor leaves it off, so its git
+/// commands stay in its process group, where recovery kills them.
+static OUTLIVE_CALLER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Make every later git command in this process run in a process group of
+/// its own and keep running if the call that started it is dropped (the
+/// client exits with a tool call in flight) or this process's group is
+/// killed. A git command killed part-way can leave a lock file such as
+/// `index.lock` that refuses every later command until someone removes it
+/// (docs/design.md, "Interrupted tool calls"). While the call is alive,
+/// [`GIT_TIMEOUT`] still kills the command's group. Once this process has
+/// exited, nothing bounds the command: a hook that never returns keeps
+/// running, with any lock it holds, until someone kills it.
+pub fn outlive_caller() {
+    OUTLIVE_CALLER.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Branches a checkpoint refuses to commit to or push.
 const PROTECTED: &[&str] = &["main", "master"];
 
@@ -768,8 +786,13 @@ async fn run(
             std::process::Stdio::null()
         })
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
+        .stderr(std::process::Stdio::piped());
+    let outlive = OUTLIVE_CALLER.load(std::sync::atomic::Ordering::Relaxed);
+    if outlive {
+        cmd.process_group(0).kill_on_drop(false);
+    } else {
+        cmd.kill_on_drop(true);
+    }
     if batch_ssh {
         cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
     }
@@ -783,8 +806,10 @@ async fn run(
             }
         }
     }
-    let exec = async {
-        let mut child = cmd.spawn()?;
+    let mut child = cmd.spawn().context("could not run git")?;
+    // With `outlive`, git leads its own group; the timeout kills that group.
+    let pgid = child.id().filter(|_| outlive);
+    let exec = async move {
         if let (Some(data), Some(mut stdin)) = (input, child.stdin.take()) {
             use tokio::io::AsyncWriteExt;
             // git may exit before reading everything; its status says why.
@@ -798,10 +823,18 @@ async fn run(
         }
         child.wait_with_output().await
     };
-    let out = tokio::time::timeout(GIT_TIMEOUT, exec)
-        .await
-        .with_context(|| format!("git {} timed out after {GIT_TIMEOUT:?}", args.join(" ")))?
-        .context("could not run git")?;
+    let out = match tokio::time::timeout(GIT_TIMEOUT, exec).await {
+        Ok(out) => out.context("could not run git")?,
+        Err(_) => {
+            if let Some(pg) = pgid {
+                // SAFETY: killpg has no memory-safety preconditions.
+                unsafe {
+                    libc::killpg(pg as i32, libc::SIGKILL);
+                }
+            }
+            bail!("git {} timed out after {GIT_TIMEOUT:?}", args.join(" "));
+        }
+    };
     if !out.status.success() {
         // Some commands (commit) explain themselves on stdout.
         let mut msg = String::from_utf8_lossy(&out.stderr).trim().to_string();

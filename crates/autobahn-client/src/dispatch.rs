@@ -72,6 +72,11 @@ const DEFAULT_UPLOAD_RETRY_DELAYS: [Duration; 3] = [
 
 /// Lease taken for a worker; renewed while it runs.
 pub(crate) const LEASE_MINUTES: i64 = 60;
+/// How long a retried dispatch waits for the recovery of the interrupted
+/// dispatch it found on the task. That recovery makes one `get_task` and at
+/// most one `release_task`, each with the 15-minute supervisor budget, so a
+/// slow server can outlast this; the retry then refuses as before.
+const INTERRUPTED_DISPATCH_WAIT: Duration = Duration::from_secs(30);
 pub(crate) const RENEW_EVERY: Duration = Duration::from_secs(10 * 60);
 /// How much of the worker's log is used as the handoff when it wrote none.
 const LOG_TAIL_BYTES: usize = 8 * 1024;
@@ -719,6 +724,15 @@ impl Dispatcher {
         let resolved: Value = tracker.call("get_task", json!({ "task": task })).await?;
         let task = resolved["task"]["ref"].as_str().unwrap_or(task).to_string();
         let task = task.as_str();
+        // A dispatch that was interrupted (its client killed or exited
+        // before the supervisor started) left a job in `dispatching`. Its
+        // recovery only releases the claim, so a retry of the dispatch waits
+        // for it and then goes on (docs/design.md, "Interrupted tool
+        // calls"). This runs before the task lock is taken, because the
+        // recovery takes it.
+        for (id, _) in self.unfinished_on_task(task) {
+            self.settle_interrupted_dispatch(&id).await?;
+        }
         // 2.
         let Some(task_lock) = procs::try_lock(&layout.task_lock(task))? else {
             match self.unfinished_on_task(task).first() {
@@ -837,6 +851,7 @@ impl Dispatcher {
         if cfg!(debug_assertions) && self.dispatch_hooks.stop_after_claim {
             bail!("dispatch stopped after its claim (test hook)");
         }
+        crate::faults::pause("dispatch_after_claim").await;
         let release_prior = |e: &anyhow::Error| {
             let state = match prior_state.as_str() {
                 "backlog" | "ready" | "review" | "blocked" => prior_state.clone(),
@@ -931,6 +946,7 @@ impl Dispatcher {
             abandon(&id);
             return Err(e);
         }
+        crate::faults::pause("dispatch_before_start").await;
         // 8.
         let mut worker_env = self.worker_env(&w);
         worker_env.extend(prepared.isolation_env.iter().cloned());
@@ -985,6 +1001,49 @@ impl Dispatcher {
         drop(task_lock);
         self.wait_dispatch(&id, status, &tracker, task, &prior_state)
             .await
+    }
+
+    /// If job `id` is a dispatch whose process died before its supervisor
+    /// started (phase `dispatching` with its owner dead, or `recovering`
+    /// from it), start its recovery if nobody has, and wait up to
+    /// [`INTERRUPTED_DISPATCH_WAIT`] for it to reach `done`. `Ok(true)` when
+    /// it did; `Ok(false)` for any other job, or one still not done, which
+    /// the later steps refuse as before.
+    async fn settle_interrupted_dispatch(&self, id: &str) -> Result<bool> {
+        let ctl = self.layout().ctl(id);
+        let from_dispatch =
+            |s: &State| s.recovering_from.as_ref().unwrap_or(&s.phase) == &Phase::Dispatching;
+        let Ok(st) = jobfiles::read_state(&ctl) else {
+            return Ok(false);
+        };
+        if !from_dispatch(&st) {
+            return Ok(false);
+        }
+        if let Some(lock) = procs::try_lock_existing(&ctl.join(LOCK_FILE))? {
+            let st = jobfiles::read_state(&ctl)?;
+            if st.phase == Phase::Done {
+                return Ok(true);
+            }
+            if !from_dispatch(&st) {
+                return Ok(false);
+            }
+            self.find(id, lock, None, st).await?;
+        } else if st.phase == Phase::Dispatching && owner_alive(&st) {
+            // A dispatch in progress, not one that was interrupted. (With
+            // its owner dead, the lock is held by a finder that has not yet
+            // written `recovering`.)
+            return Ok(false);
+        }
+        let started = tokio::time::Instant::now();
+        while started.elapsed() < INTERRUPTED_DISPATCH_WAIT {
+            if procs::try_lock_existing(&ctl.join(LOCK_FILE))?.is_some()
+                && jobfiles::read_state(&ctl).is_ok_and(|s| s.phase == Phase::Done)
+            {
+                return Ok(true);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Ok(false)
     }
 
     /// Create the control directory for `id` under its temporary name, lock
@@ -1280,6 +1339,9 @@ impl Dispatcher {
         let ctl = self.layout().ctl(id);
         std::fs::write(ctl.join(CANCEL_FILE), b"")
             .with_context(|| format!("creating {}", ctl.join(CANCEL_FILE).display()))?;
+        // The supervisor acts on the file whether or not this process is
+        // still running to wait for it.
+        crate::faults::pause("cancel_after_request").await;
         self.wait(id, Duration::from_secs(60)).await
     }
 
@@ -2688,6 +2750,19 @@ pub(crate) async fn forget_if_no_entries(repo: &Repo, branch: &str) {
     }
     if !left {
         shared_state::forget_job_branch(repo, branch).await;
+    }
+}
+
+/// Whether the process recorded as the job's owner is running: the pid
+/// exists and its start time is the recorded one.
+fn owner_alive(st: &State) -> bool {
+    let Some(o) = &st.owner else {
+        return false;
+    };
+    match procs::start_time(o.pid) {
+        procs::ProcRead::Found(s) => o.start.as_ref().is_none_or(|r| *r == s),
+        procs::ProcRead::Failed => true,
+        _ => false,
     }
 }
 

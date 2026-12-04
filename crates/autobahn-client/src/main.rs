@@ -100,10 +100,13 @@ async fn serve() -> Result<()> {
         None => PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?)
             .join(".local/state/autobahn"),
     };
+    // A tool call's git command finishes even if this process exits or its
+    // group is killed mid-call (docs/design.md, "Interrupted tool calls").
+    autobahn_client::git::outlive_caller();
     let dispatcher = Dispatcher::with_options(
         config,
         server.clone(),
-        state_dir,
+        state_dir.clone(),
         std::env::vars().collect(),
         machine.clone(),
         autobahn_client::dispatch::Options {
@@ -121,10 +124,30 @@ async fn serve() -> Result<()> {
     // job's process group.
     let in_worker =
         std::env::var(autobahn_client::dispatch::WORKER_ENV).is_ok_and(|v| !v.is_empty());
+    let mut policy = autobahn_client::tracker::RetryPolicy::INTERACTIVE;
+    // A test may shorten the 60 s a tool call is retried for.
+    if cfg!(debug_assertions)
+        && let Some(ms) = std::env::var("AUTOBAHN_TEST_RETRY_BUDGET_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+    {
+        policy = policy.with_budget(std::time::Duration::from_millis(ms));
+    }
     let resumed = dispatcher.clone();
+    let checkpoints = (
+        state_dir.clone(),
+        server.clone(),
+        Tracker::with_policy(&server, &cli.token, policy),
+    );
     tokio::spawn(async move {
         if in_worker {
             return;
+        }
+        // Record the handoffs of checkpoints a client was stopped between
+        // their push and the server call.
+        let (dir, server, tracker) = checkpoints;
+        for what in autobahn_client::checkpoints::resume(&dir, &server, &tracker).await {
+            tracing::info!("{what}");
         }
         // Recover jobs whose supervisor died, then complete the releases and
         // upload the attempts that are pending.
@@ -151,21 +174,15 @@ async fn serve() -> Result<()> {
             tokio::time::sleep(autobahn_client::gc::SWEEP_EVERY).await;
         }
     });
-    let mut policy = autobahn_client::tracker::RetryPolicy::INTERACTIVE;
-    // A test may shorten the 60 s a tool call is retried for.
-    if cfg!(debug_assertions)
-        && let Some(ms) = std::env::var("AUTOBAHN_TEST_RETRY_BUDGET_MS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-    {
-        policy = policy.with_budget(std::time::Duration::from_millis(ms));
-    }
     let tracker = Tracker::with_policy(&server, &cli.token, policy);
     let client = Client {
         tracker,
         agent: cli.agent,
         default_dir,
         machine,
+        // A dispatched worker's own client refuses checkpoint, so it never
+        // writes or reads a record.
+        state_dir: (!in_worker).then_some(state_dir),
     };
     let service = Mcp::new(
         client,
