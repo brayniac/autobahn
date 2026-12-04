@@ -724,6 +724,15 @@ impl Dispatcher {
         let resolved: Value = tracker.call("get_task", json!({ "task": task })).await?;
         let task = resolved["task"]["ref"].as_str().unwrap_or(task).to_string();
         let task = task.as_str();
+        // A dispatch that was interrupted (its client killed or exited
+        // before the supervisor started) left a job in `dispatching`. Its
+        // recovery only releases the claim, so a retry of the dispatch waits
+        // for it and then goes on (docs/design.md, "Interrupted tool
+        // calls"). This runs before the task lock is taken, because the
+        // recovery takes it.
+        for (id, _) in self.unfinished_on_task(task) {
+            self.settle_interrupted_dispatch(&id).await?;
+        }
         // 2.
         let Some(task_lock) = procs::try_lock(&layout.task_lock(task))? else {
             match self.unfinished_on_task(task).first() {
@@ -736,17 +745,6 @@ impl Dispatcher {
         // 3.
         for (id, phase) in self.unfinished_on_resolved_task(task, &tracker).await {
             let ctl = layout.ctl(&id);
-            // A dispatch that was interrupted (its client killed or exited
-            // before the supervisor started) left a job in `dispatching`.
-            // Its recovery only releases the claim, so a retry of the
-            // dispatch waits for it and then goes on (docs/design.md,
-            // "Interrupted tool calls").
-            if self
-                .settle_interrupted_dispatch(&id, &task_lock)
-                .await?
-            {
-                continue;
-            }
             match procs::try_lock_existing(&ctl.join(LOCK_FILE))? {
                 Some(lock) => {
                     let st = jobfiles::read_state(&ctl)?;
@@ -1006,16 +1004,12 @@ impl Dispatcher {
     }
 
     /// If job `id` is a dispatch whose process died before its supervisor
-    /// started (phase `dispatching`, or `recovering` from it, with its lock
-    /// free or held by its recovery), start its recovery if nobody has, and
-    /// wait up to [`INTERRUPTED_DISPATCH_WAIT`] for it to reach `done`.
-    /// `Ok(true)` when it did; `Ok(false)` for any other job, or one still
-    /// not done, which the caller handles as before.
-    async fn settle_interrupted_dispatch(
-        &self,
-        id: &str,
-        task_lock: &std::fs::File,
-    ) -> Result<bool> {
+    /// started (phase `dispatching` with its owner dead, or `recovering`
+    /// from it), start its recovery if nobody has, and wait up to
+    /// [`INTERRUPTED_DISPATCH_WAIT`] for it to reach `done`. `Ok(true)` when
+    /// it did; `Ok(false)` for any other job, or one still not done, which
+    /// the later steps refuse as before.
+    async fn settle_interrupted_dispatch(&self, id: &str) -> Result<bool> {
         let ctl = self.layout().ctl(id);
         let from_dispatch =
             |s: &State| s.recovering_from.as_ref().unwrap_or(&s.phase) == &Phase::Dispatching;
@@ -1033,11 +1027,11 @@ impl Dispatcher {
             if !from_dispatch(&st) {
                 return Ok(false);
             }
-            self.find(id, lock, Some(task_lock.try_clone()?), st)
-                .await?;
-        } else if st.phase == Phase::Dispatching {
-            // Its dispatch is alive: a dispatch in progress, not one that
-            // was interrupted.
+            self.find(id, lock, None, st).await?;
+        } else if st.phase == Phase::Dispatching && owner_alive(&st) {
+            // A dispatch in progress, not one that was interrupted. (With
+            // its owner dead, the lock is held by a finder that has not yet
+            // written `recovering`.)
             return Ok(false);
         }
         let started = tokio::time::Instant::now();
@@ -2756,6 +2750,19 @@ pub(crate) async fn forget_if_no_entries(repo: &Repo, branch: &str) {
     }
     if !left {
         shared_state::forget_job_branch(repo, branch).await;
+    }
+}
+
+/// Whether the process recorded as the job's owner is running: the pid
+/// exists and its start time is the recorded one.
+fn owner_alive(st: &State) -> bool {
+    let Some(o) = &st.owner else {
+        return false;
+    };
+    match procs::start_time(o.pid) {
+        procs::ProcRead::Found(s) => o.start.as_ref().is_none_or(|r| *r == s),
+        procs::ProcRead::Failed => true,
+        _ => false,
     }
 }
 

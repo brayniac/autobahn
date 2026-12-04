@@ -193,8 +193,9 @@ async fn task(s: &Setup, t: &str) -> Value {
 }
 
 async fn handoffs(s: &Setup, t: &str) -> Vec<Value> {
-    let v = s.svc.list_handoffs(&s.admin, t, None, None).await.unwrap();
-    serde_json::to_value(v).unwrap()["items"]
+    let v = s.svc.list_handoffs(&s.admin, t, 100).await.unwrap();
+    serde_json::to_value(v)
+        .unwrap()
         .as_array()
         .cloned()
         .unwrap_or_default()
