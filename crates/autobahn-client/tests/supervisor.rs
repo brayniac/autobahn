@@ -3135,9 +3135,18 @@ sleep 300"###,
     d2.job(&id).await.unwrap();
     let j = wait_done(&d2, &id, 60).await;
     assert_eq!(j.end.as_deref(), Some("supervisor_lost"), "{j:?}");
+    let err = j.error.as_deref().unwrap_or_default();
+    assert!(
+        err.contains("killed by its after-worker limit (2 s)"),
+        "{j:?}"
+    );
     let t = task(&s, "WEB-1").await;
     let body = t["latest_handoff"]["body"].as_str().unwrap();
     assert!(body.contains("wrote nothing"), "{body}");
+    assert!(
+        body.contains("killed by its after-worker limit (2 s)"),
+        "{body}"
+    );
 }
 
 /// A supervisor whose `owner_pid` hook names a process that has gone kills
