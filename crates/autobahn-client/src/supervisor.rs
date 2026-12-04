@@ -100,6 +100,15 @@ pub struct Hooks {
     /// Overrides the worker's `result_grace_seconds`.
     #[serde(default)]
     pub result_grace_ms: Option<u64>,
+    /// Overrides [`AFTER_WORKER_LIMIT`].
+    #[serde(default)]
+    pub after_worker_limit_ms: Option<u64>,
+    /// The process that started the job (a test binary). Once it is gone,
+    /// the supervisor or recovery process kills the worker's group and its
+    /// own, so a test binary that dies by a signal leaves no `run-job`
+    /// process behind.
+    #[serde(default)]
+    pub owner_pid: Option<i32>,
 }
 
 impl Hooks {
@@ -152,6 +161,100 @@ impl Hooks {
             _ => RENEW_EVERY,
         }
     }
+
+    fn after_worker_limit(&self) -> Duration {
+        match self.after_worker_limit_ms {
+            Some(ms) if cfg!(debug_assertions) => Duration::from_millis(ms),
+            _ => AFTER_WORKER_LIMIT,
+        }
+    }
+
+    fn owner_pid(&self) -> Option<i32> {
+        self.owner_pid.filter(|_| cfg!(debug_assertions))
+    }
+}
+
+/// How long a supervisor may take from the end of its worker to the end of
+/// the job (`finishing`, `uploading` and the cleanup) before it kills its own
+/// process group and leaves the job to recovery. Most steps are bounded on
+/// their own: a git command by its 300 s timeout (git.rs), a server call by
+/// the 15-minute [`RetryPolicy::SUPERVISOR`] budget plus up to 120 s for its
+/// last try (tracker.rs). The longest path makes about five server calls
+/// (release, lease check, release again or write_handoff, the attempt upload)
+/// and a dozen git commands, about 2.5 h if every one ran to its limit. Some
+/// steps are not: `Snapshot::take` (shared_state.rs) reads `info/attributes`
+/// and `info/exclude` with a blocking read, which never returns if a worker
+/// replaces one with a FIFO. This limit bounds those (AB-126).
+pub const AFTER_WORKER_LIMIT: Duration = Duration::from_secs(4 * 60 * 60);
+
+/// The file in the job's control directory the backstop writes before it
+/// kills the supervisor. It holds the limit, e.g. `4 h`; recovery reports it.
+pub const AFTER_WORKER_LIMIT_FILE: &str = "after-worker-limit";
+
+/// A limit as recovery reports it: whole hours as `4 h`, else seconds.
+fn limit_text(limit: Duration) -> String {
+    let s = limit.as_secs();
+    if s > 0 && s.is_multiple_of(3600) {
+        format!("{} h", s / 3600)
+    } else {
+        format!("{s} s")
+    }
+}
+
+/// Kills this process's group when its limit passes before it is dropped.
+struct Backstop {
+    _cancel: std::sync::mpsc::Sender<()>,
+}
+
+impl Backstop {
+    fn start(limit: Duration, id: &str, ctl: &Path) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let id = id.to_string();
+        let marker = ctl.join(AFTER_WORKER_LIMIT_FILE);
+        // A thread of its own, so a stalled runtime cannot delay it.
+        std::thread::spawn(move || {
+            if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(limit) {
+                tracing::error!(
+                    "job {id}: the job did not end within {} s of its worker's end; killing \
+                     this supervisor so recovery finishes the job",
+                    limit.as_secs()
+                );
+                // Recovery reads this to say why the supervisor died.
+                let _ = std::fs::write(&marker, limit_text(limit));
+                kill_own_group();
+            }
+        });
+        Self { _cancel: tx }
+    }
+}
+
+/// SIGKILL this process's group: the supervisor (a session and group leader
+/// after `setsid`) and any git command it started. The worker leads a group
+/// of its own and is not in it.
+fn kill_own_group() {
+    // SAFETY: killpg and getpgrp have no memory-safety preconditions.
+    unsafe {
+        libc::killpg(libc::getpgrp(), libc::SIGKILL);
+        // Not reached unless killpg failed.
+        libc::kill(libc::getpid(), libc::SIGKILL);
+    }
+}
+
+/// A test hook: once `owner` is gone, kill job `id`'s worker group and this
+/// process's group. Checks every 200 ms on a thread of its own.
+fn watch_owner(owner: i32, ctl: PathBuf, id: String) {
+    std::thread::spawn(move || {
+        while procs::pid_exists(owner) {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        eprintln!("run-job {id}: test hook: owner {owner} is gone; killing the job's processes");
+        if let Ok(st) = jobfiles::read_state(&ctl)
+            && let Some(w) = &st.worker
+        {
+            procs::kill_worker_group(w.pid, &w.start, &id, || {});
+        }
+        kill_own_group();
+    });
 }
 
 /// What `dispatch` or a finder passes on the supervisor's stdin: what must
@@ -321,6 +424,9 @@ pub fn run_job_main(args: &[String]) -> i32 {
         }
     };
     let layout = Layout::new(&state_dir);
+    if let Some(owner) = payload.hooks.owner_pid() {
+        watch_owner(owner, layout.ctl(&id), id.clone());
+    }
     rt.block_on(async move {
         let r = if recover {
             recover_main(layout, id.clone(), payload).await
@@ -2663,6 +2769,7 @@ fn now_nanos() -> u128 {
 /// "After the worker" (subsection 1): the `finishing` writes, `finish`,
 /// the fallback, the attempt, `uploading`, the cleanup and the upload.
 async fn after_worker(sup: &mut Sup, sig: &Signals, lr: LoopResult, prep: &Prepared) -> Result<()> {
+    let _backstop = Backstop::start(sup.hooks.after_worker_limit(), &sup.id, &sup.ctl);
     sup.pause_point("after_loop").await;
     // 1.
     let duration_ms = lr.duration.as_millis().min(u64::MAX as u128) as u64;
@@ -3134,6 +3241,7 @@ async fn recover_main(layout: Layout, id: String, payload: Payload) -> Result<()
         .clone()
         .unwrap_or_else(|| st.phase.clone());
     let dead_pid = st.owner.as_ref().map(|o| o.pid).unwrap_or(0);
+    let limit_note = after_worker_limit_note(&sup.ctl);
     // 1. The dead owner's leftover processes.
     if let Some(o) = &st.owner
         && (o.kind == "supervisor" || o.kind == "recovery")
@@ -3472,6 +3580,11 @@ async fn recover_main(layout: Layout, id: String, payload: Payload) -> Result<()
     let st = sup.st();
     sup.save(|s| {
         s.job.warnings.extend(warnings);
+        if outcome_known && let Some(n) = &limit_note {
+            // The recorded result stands; the reason the supervisor died
+            // goes with the warnings.
+            s.job.warnings.push(n.clone());
+        }
         if let Some(a) = attempt_id {
             s.job.attempt = Some(a);
         }
@@ -3489,6 +3602,10 @@ async fn recover_main(layout: Layout, id: String, payload: Payload) -> Result<()
             finish_done(s, end, None);
         } else {
             let mut e = format!("supervisor {dead_pid} exited without finishing, in phase {from}");
+            if let Some(n) = &limit_note {
+                e.push_str("; ");
+                e.push_str(n);
+            }
             if !did.is_empty() {
                 e.push_str("; ");
                 e.push_str(&did.join("; "));
@@ -3497,6 +3614,16 @@ async fn recover_main(layout: Layout, id: String, payload: Payload) -> Result<()
             finish_done(s, End::SupervisorLost, Some(e));
         }
     })
+}
+
+/// "killed by its after-worker limit (4 h)" when the backstop of the job
+/// whose control directory is `ctl` wrote its marker.
+fn after_worker_limit_note(ctl: &Path) -> Option<String> {
+    let limit = std::fs::read_to_string(ctl.join(AFTER_WORKER_LIMIT_FILE)).ok()?;
+    Some(format!(
+        "killed by its after-worker limit ({})",
+        limit.trim()
+    ))
 }
 
 async fn worktree_head(worktree: &Path) -> Option<String> {
@@ -3619,6 +3746,9 @@ async fn recovery_handoff(
         "**The supervisor for job {} died in phase {from}.** Recovery pushed nothing.",
         sup.id
     )];
+    if let Some(n) = after_worker_limit_note(&sup.ctl) {
+        parts.push(format!("The supervisor was {n}."));
+    }
     parts.push(if st.kill_reason.is_some() {
         "Recovery killed processes of the worker's group.".into()
     } else {
