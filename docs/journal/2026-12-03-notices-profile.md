@@ -77,8 +77,12 @@ Tests: `a_job_is_reported_to_its_dispatchers_profile_only`,
 `a_hook_does_not_report_a_job_record_with_no_profile`,
 `any_profile_reports_every_job_and_profile_overrides_the_environment`,
 `the_captured_hook_and_mcp_environments_name_the_profile_and_session`
-(`tests/notices.rs`); `a_recovered_job_keeps_its_dispatchers_profile`
-(`tests/supervisor.rs`).
+(`tests/notices.rs`); `a_recovered_job_keeps_its_dispatchers_profile` and
+`a_job_dispatched_through_a_symlinked_profile_is_reported_to_that_profile`
+(`tests/supervisor.rs`); `profile_dir_resolves_a_symlink_to_its_target`,
+`profile_dir_unset_equals_home_dot_claude`,
+`profile_dir_empty_config_dir_is_unset` and
+`profile_dir_ignores_a_trailing_slash` (`jobfiles.rs` unit tests).
 
 Mutations, each failing the tests named:
 
@@ -87,6 +91,11 @@ Mutations, each failing the tests named:
 - `main` always uses `Scope::Any`: the three hook tests in `tests/notices.rs`
   (the unit tests do not call `main`).
 - `dispatch` does not set `dispatcher`: `a_recovered_job_keeps_its_dispatchers_profile`.
+- `canonicalize` removed from `profile_dir`: `profile_dir_resolves_a_symlink_to_its_target`
+  and the symlinked-profile test in `tests/supervisor.rs`.
+- The `HOME` fallback without `.claude`: `profile_dir_unset_equals_home_dot_claude`.
+- The trailing-separator strip removed: `profile_dir_ignores_a_trailing_slash`.
+- The empty-string filter removed: `profile_dir_empty_config_dir_is_unset`.
 
 No mutation drops the profile in recovery: no recovery code constructs a new
 `State`, so the test covers the dispatch write and the read after recovery.

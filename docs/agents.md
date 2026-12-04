@@ -390,9 +390,11 @@ also records `dispatcher.client_config` (the client.toml it read) and
 `dispatcher.profile` with its own profile: `--profile <dir>`, else its
 `CLAUDE_CONFIG_DIR`, else `~/.claude`. Claude Code passes
 the `CLAUDE_CONFIG_DIR` it was started with to hooks and MCP server
-processes (tests/fixtures/claude-hook-env.txt). A record with no `dispatcher` (written
-by a client before this change) is not reported to any profile; read it with
-`--any-profile`. `--any-profile` reports every job in the state directory.
+processes (tests/fixtures/claude-hook-env.txt). Set `CLAUDE_CONFIG_DIR` to an
+absolute path: a relative one resolves against each process's working
+directory, so the MCP server and a hook can record different profiles. A
+record with no `dispatcher` (written by 0.1.10 or earlier) is not reported to
+any profile; read it with `--any-profile`. `--any-profile` reports every job in the state directory.
 The session is recorded but not compared: sessions in one profile all hear
 about the profile's jobs, including after `/resume`.
 
