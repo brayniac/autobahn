@@ -132,4 +132,6 @@ d036f4a. Tests in tests/supervisor.rs:
   the first full `cargo test --workspace` run on this branch, while other
   worktrees' test runs were active on the machine. It passed 5 of 5 alone and
   in two more full runs of tests/supervisor.rs. I did not check whether it
-  fails on main; neither new hook runs in that test's path.
+  fails on main. Both new threads run in that test's supervisor, but the
+  owner watch acts only once the test binary is gone and the backstop only
+  after 4 h.
