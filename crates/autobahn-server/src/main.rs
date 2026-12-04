@@ -139,8 +139,8 @@ enum Cmd {
     /// the old model. Records a `model_changed` event with the old and new
     /// model, the reason and the caller, in the same transaction.
     AttemptSetModel {
-        /// Attempt id, the `id` in a training-export record, or one from the MCP tool
-        /// `list_attempts`.
+        /// Attempt id, the `id` in a training-export record, or one from the
+        /// MCP tool `list_attempts`.
         attempt: String,
         /// The new model identifier.
         model: String,

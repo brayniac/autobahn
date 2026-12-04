@@ -3974,10 +3974,10 @@ An attempt records the model the client's config named, which is wrong when
 that config was stale. `autobahn-admin attempt-set-model <attempt-id> <model>
 --reason <text>` sets `attempts.model` and, in the same database transaction,
 records a `model_changed` event with `{attempt, from, to, reason, by}`. `from`
-is `null` when no model was recorded. `by` is the user who ran the command: `autobahn-admin` passes
-`$SUDO_USER` (else `logname`, else `root`) as `AUTOBAHN_ADMIN_BY`, and the
-binary reads that, then `$SUDO_USER`, `$USER`, and falls back to `admin`. The
-admin CLI has no token actor. The command refuses an empty or untrimmed model,
+is `null` when no model was recorded. `by` is the user who ran the command:
+`autobahn-admin` passes `$SUDO_USER` (else `logname`, else `root`) as
+`AUTOBAHN_ADMIN_BY`, and the binary reads that, then `$SUDO_USER`, `$USER`,
+and falls back to `admin`. The admin CLI has no token actor. The command refuses an empty or untrimmed model,
 an empty reason, and either over 256 bytes. An unknown attempt id is an error
 with a non-zero exit and changes nothing.
 
@@ -4216,8 +4216,7 @@ heading, the text of the first heading that has text, else empty; and
 `workstream_created` and `workstream_updated`. The other
 recorded kinds, `progress`, `lease_renewed`, `customer_created`,
 `training_opt_in_changed`, `training_changed` and `model_changed`, are left
-out. `holding`
-lists tasks with a live lease at `until`, with the holder.
+out. `holding` lists tasks with a live lease at `until`, with the holder.
 
 The window depends on `since` and `after_event`:
 

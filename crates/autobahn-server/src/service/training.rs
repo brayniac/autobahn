@@ -746,7 +746,8 @@ impl Service {
     ///
     /// Records a `model_changed` event in the same transaction, carrying the
     /// attempt id, the old model (`null` when unset), the new model, the
-    /// reason and `by`, the OS user who ran the admin command.
+    /// reason and `by`, the caller the admin CLI resolved (see
+    /// `Cmd::AttemptSetModel` in the server binary).
     pub async fn set_attempt_model(
         &self,
         attempt_id: &str,

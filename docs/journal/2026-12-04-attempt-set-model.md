@@ -52,7 +52,8 @@ work to the wrong model. The only fix was editing SQL by hand.
 ## Review findings
 
 - The first version, written by the pi-local worker, made `model` optional, so
-  a forgotten argument could clear the model. Fixed by making it a required argument.
+  a forgotten argument could clear the model. Fixed by making it a required
+  argument.
 - An empty model cleared the model and an empty reason was accepted. Fixed by
   the validation above.
 
