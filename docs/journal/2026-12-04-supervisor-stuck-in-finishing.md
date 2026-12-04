@@ -74,7 +74,7 @@ blocked until its 300 s timeout and then `std::fs::read` blocked with no
 children (seen by `sample` at 340 s). With a 3 s test limit, the backstop
 killed the supervisor and its `git status`. So a release supervisor can
 hang in `finishing`, and the backstop is what bounds it. The FIFO read is
-AB-131 (a non-blocking read in `Snapshot::take`) and not fixed here.
+AB-131 (a non-blocking read in `Snapshot::take`, fixed there) and not fixed here.
 
 ## Decisions (and why)
 
@@ -141,8 +141,9 @@ d036f4a, ed02e92 (the marker). Tests in tests/supervisor.rs:
 
 ## Left to do
 
-- `Snapshot::take`'s blocking reads of `info/attributes` and `info/exclude`
-  (Production, above): AB-131.
+- Done in AB-131 (`2026-12-04-fifo-in-git-info.md`): `Snapshot::take`'s
+  blocking reads of `info/attributes` and `info/exclude` (Production, above)
+  are replaced, and a FIFO there fails the job before git runs.
 - When recovery finds the job's result already recorded, the limit note
   goes into the job's warnings (supervisor.rs, `recover_main`). No test
   covers that branch: removing the warnings push leaves

@@ -5,6 +5,17 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ## Unreleased
 
+### Fixed
+
+- autobahn-client: a worker that replaced `.git/info/attributes` or
+  `.git/info/exclude` with a FIFO left its job in `finishing` for the 4 h
+  after-worker limit, which then ended the job `supervisor_lost`. Before any
+  git command in `finishing`, the supervisor now checks both files. If one is
+  not a regular file (or a symlink to one), the job ends `failed` within
+  seconds with an error naming the file, no git command runs, and the worktree
+  is kept. The file in the repository is not touched. A symlink to a regular
+  file is still read and compared. Affects 0.1.12 and earlier. (AB-131)
+
 ## 0.1.12 - 2026-12-04
 
 ### Upgrading from 0.1.11
