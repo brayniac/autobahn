@@ -310,7 +310,7 @@ async fn policy_refuses_before_claiming() {
     let t = s.svc.resolve_task(&s.admin, "WEB-1").await.unwrap();
     assert_eq!(t.state, "ready");
     assert_eq!(t.lease_holder, None);
-    let info = d.workers();
+    let info = d.current_workers().items;
     assert!(info.iter().all(|w| !w.dispatchable && w.refused.is_some()));
 }
 
@@ -2203,7 +2203,7 @@ async fn attribution_off_leaves_the_repositorys_prepare_commit_msg_alone() {
 async fn a_refused_attribution_says_why() {
     let s = setup().await;
     let (d, _) = with_attribution(&s, "a.sh", "true", Some("not a trailer"));
-    let info = d.workers();
+    let info = d.current_workers().items;
     let r = info[0].refused.clone().unwrap();
     assert!(r.contains("attribution") && r.contains("trailer"), "{r}");
 }
@@ -3643,9 +3643,23 @@ printf '{"type":"result","subtype":"success","is_error":false}\n'"###,
 
 /// A client.toml with one worker, `pi-local`, on `model`.
 fn config_file(script: &Path, model: &str) -> String {
+    config_file_with(script, model, None, None)
+}
+
+/// As `config_file`, with a `server` and a `dispatch_policy`.
+fn config_file_with(
+    script: &Path,
+    model: &str,
+    server: Option<&str>,
+    policy: Option<&str>,
+) -> String {
     let mut w = worker(script);
     w.model = Some(model.into());
-    let mut cfg = Config::default();
+    let mut cfg = Config {
+        server: server.map(String::from),
+        dispatch_policy: policy.map(String::from),
+        ..Default::default()
+    };
     cfg.workers.insert("pi-local".into(), w);
     toml::to_string(&cfg).unwrap()
 }
@@ -3665,10 +3679,8 @@ fn dispatcher_on_file(s: &Setup, path: &Path) -> Arc<Dispatcher> {
     )
 }
 
-const STALE: &str = "the worker list and the dispatch policy in your instructions may be stale";
-
-/// `dispatch` and `list_workers` use the client.toml as it is now, and say
-/// that the instructions built at start may be stale.
+/// `dispatch` and `list_workers` use the client.toml as it is now. An edit
+/// that parses is not a warning: nothing in the instructions is stale.
 #[tokio::test]
 async fn dispatch_uses_the_current_client_toml() {
     let s = setup().await;
@@ -3678,24 +3690,20 @@ async fn dispatch_uses_the_current_client_toml() {
     let d = dispatcher_on_file(&s, &path);
 
     // Unchanged file: no warning.
-    let (info, warnings) = d.current_workers();
+    let wl = d.current_workers();
+    let (info, warnings) = (wl.items, wl.warnings);
     assert_eq!(info[0].model.as_deref(), Some("model-a"));
     assert!(warnings.is_empty(), "{warnings:?}");
 
     std::fs::write(&path, config_file(&good, "model-b")).unwrap();
-    let (info, warnings) = d.current_workers();
+    let wl = d.current_workers();
+    let (info, warnings) = (wl.items, wl.warnings);
     assert_eq!(info[0].model.as_deref(), Some("model-b"));
-    assert!(warnings.iter().any(|w| w.contains(STALE)), "{warnings:?}");
-    // The instructions' own list is still the start-up one.
-    assert_eq!(d.workers()[0].model.as_deref(), Some("model-a"));
+    assert!(warnings.is_empty(), "{warnings:?}");
 
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
     assert_eq!(job.model.as_deref(), Some("model-b"));
-    assert!(
-        job.warnings.iter().any(|w| w.contains(STALE)),
-        "{:?}",
-        job.warnings
-    );
+    assert!(job.warnings.is_empty(), "{:?}", job.warnings);
     let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     let t = s.svc.get_task(&s.admin, "WEB-1").await.unwrap();
@@ -3713,7 +3721,8 @@ async fn unparsable_client_toml_keeps_the_last_good_config() {
     let d = dispatcher_on_file(&s, &path);
 
     std::fs::write(&path, "[workers.pi-local\nmodel = ").unwrap();
-    let (info, warnings) = d.current_workers();
+    let wl = d.current_workers();
+    let (info, warnings) = (wl.items, wl.warnings);
     assert_eq!(info[0].model.as_deref(), Some("model-a"));
     assert!(
         warnings.iter().any(|w| w.contains("last good config")),
@@ -3730,10 +3739,13 @@ async fn unparsable_client_toml_keeps_the_last_good_config() {
 
     // A later good rewrite is picked up again.
     std::fs::write(&path, config_file(&good, "model-c")).unwrap();
-    assert_eq!(d.current_workers().0[0].model.as_deref(), Some("model-c"));
+    assert_eq!(
+        d.current_workers().items[0].model.as_deref(),
+        Some("model-c")
+    );
 }
 
-/// A failed `dispatch` still reports that the instructions may be stale.
+/// A failed `dispatch` still carries the warnings `refresh` returned.
 #[tokio::test]
 async fn a_failed_dispatch_carries_the_refresh_warnings() {
     let s = setup().await;
@@ -3742,15 +3754,16 @@ async fn a_failed_dispatch_carries_the_refresh_warnings() {
     std::fs::write(&path, config_file(&good, "model-a")).unwrap();
     let d = dispatcher_on_file(&s, &path);
 
-    // The rewritten file no longer has the worker the instructions name.
-    std::fs::write(&path, toml::to_string(&Config::default()).unwrap()).unwrap();
-    let err = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap_err();
+    // A rewrite that does not parse adds a warning, and the removed
+    // worker's absence is not what the warning is about.
+    std::fs::write(&path, "[workers.other\nmodel = ").unwrap();
+    let err = d.dispatch("WEB-1", "no-such", &s.repo).await.unwrap_err();
     let msg = format!("{err:#}");
-    assert!(msg.contains("pi-local"), "{msg}");
-    assert!(msg.contains(STALE), "{msg}");
+    assert!(msg.contains("no-such"), "{msg}");
+    assert!(msg.contains("last good config"), "{msg}");
     // The cause comes first, then the warnings.
     assert!(
-        msg.find("pi-local").unwrap() < msg.find("warnings:").unwrap(),
+        msg.find("no-such").unwrap() < msg.find("warnings:").unwrap(),
         "{msg}"
     );
 }
@@ -3767,7 +3780,8 @@ async fn an_emptied_client_toml_keeps_the_last_good_config() {
 
     for empty in ["", "  \n\n"] {
         std::fs::write(&path, empty).unwrap();
-        let (info, warnings) = d.current_workers();
+        let wl = d.current_workers();
+        let (info, warnings) = (wl.items, wl.warnings);
         assert_eq!(info.len(), 1, "{info:?}");
         assert!(
             warnings.iter().any(|w| w.contains("is empty")),
@@ -3786,7 +3800,8 @@ async fn a_deleted_client_toml_keeps_the_last_good_config() {
     let d = dispatcher_on_file(&s, &path);
 
     std::fs::remove_file(&path).unwrap();
-    let (info, warnings) = d.current_workers();
+    let wl = d.current_workers();
+    let (info, warnings) = (wl.items, wl.warnings);
     assert_eq!(info.len(), 1, "{info:?}");
     assert_eq!(info[0].model.as_deref(), Some("model-a"));
     assert!(
@@ -3810,7 +3825,10 @@ async fn an_unreadable_client_toml_keeps_the_last_good_config() {
 
     // A readable file is picked up.
     std::fs::write(&path, config_file(&good, "model-a")).unwrap();
-    assert_eq!(d.current_workers().0[0].model.as_deref(), Some("model-a"));
+    assert_eq!(
+        d.current_workers().items[0].model.as_deref(),
+        Some("model-a")
+    );
 
     // Then it becomes unreadable: the warning names the error and the last
     // good config stays in use.
@@ -3819,7 +3837,8 @@ async fn an_unreadable_client_toml_keeps_the_last_good_config() {
         eprintln!("skipped: mode 0o000 does not stop this user reading the file");
         return;
     }
-    let (info, warnings) = d.current_workers();
+    let wl = d.current_workers();
+    let (info, warnings) = (wl.items, wl.warnings);
     assert_eq!(info.len(), 1, "{info:?}");
     assert_eq!(info[0].model.as_deref(), Some("model-a"));
     let reading = format!("reading {}", path.display());
@@ -3855,4 +3874,107 @@ async fn resumption_uses_a_worker_added_after_start() {
     assert_eq!(restarted.resume_pending_attempts().await.len(), 1);
     assert!(pending_files(&s).is_empty());
     assert!(healthy.posts.load(std::sync::atomic::Ordering::SeqCst) > 0);
+}
+
+/// A changed `server` in client.toml is used by the next call, with no
+/// restart; the job already started keeps the URL it started with.
+#[tokio::test]
+async fn a_changed_server_is_used_by_the_next_dispatch() {
+    let s = setup().await;
+    let good = script(&s, "good.sh", GOOD);
+    let path = s.tmp.path().join("client.toml");
+    std::fs::write(&path, config_file_with(&good, "m", Some(&s.base), None)).unwrap();
+    let d = dispatcher_on_file(&s, &path);
+    assert_eq!(d.server(), s.base);
+
+    // A stub that answers every request 404, which is not retried: a call
+    // that uses it fails at once and names it.
+    let stub = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead = format!("http://{}", stub.local_addr().unwrap());
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        loop {
+            let Ok((mut c, _)) = stub.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = c.read(&mut buf).await;
+                let _ = c
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                    )
+                    .await;
+            });
+        }
+    });
+    std::fs::write(&path, config_file_with(&good, "m", Some(&dead), None)).unwrap();
+    assert_eq!(d.server(), dead);
+    let err = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap_err();
+    assert!(format!("{err:#}").contains(&dead), "{err:#}");
+
+    // Back to the live server: the same dispatcher dispatches.
+    std::fs::write(&path, config_file_with(&good, "m", Some(&s.base), None)).unwrap();
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    // The job's spec carries the URL it started with.
+    let layout = autobahn_client::jobfiles::Layout::new(&s.tmp.path().join("state"));
+    let spec = autobahn_client::jobfiles::read_spec(&layout.ctl(&job.id)).unwrap();
+    assert_eq!(spec.server, s.base);
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+}
+
+/// `--server` and AUTOBAHN_URL win over the file, as at start.
+#[tokio::test]
+async fn a_pinned_server_ignores_client_toml() {
+    let s = setup().await;
+    let good = script(&s, "good.sh", GOOD);
+    let path = s.tmp.path().join("client.toml");
+    std::fs::write(&path, config_file(&good, "m")).unwrap();
+    let mut o = opts(None);
+    o.config_path = Some(path.clone());
+    o.server_pinned = true;
+    let d = Dispatcher::with_options(
+        Config::load(&path).unwrap(),
+        s.base.clone(),
+        s.tmp.path().join("state"),
+        vec![],
+        None,
+        o,
+    );
+    std::fs::write(
+        &path,
+        config_file_with(&good, "m", Some("http://127.0.0.1:9"), None),
+    )
+    .unwrap();
+    assert_eq!(d.server(), s.base);
+}
+
+/// `list_workers` returns the dispatch policy as the file reads now.
+#[tokio::test]
+async fn list_workers_returns_the_current_dispatch_policy() {
+    let s = setup().await;
+    let good = script(&s, "good.sh", GOOD);
+    let path = s.tmp.path().join("client.toml");
+    std::fs::write(
+        &path,
+        config_file_with(&good, "m", None, Some("use pi first")),
+    )
+    .unwrap();
+    let d = dispatcher_on_file(&s, &path);
+    assert_eq!(
+        d.current_workers().dispatch_policy.as_deref(),
+        Some("use pi first")
+    );
+    std::fs::write(
+        &path,
+        config_file_with(&good, "m", None, Some("use claude")),
+    )
+    .unwrap();
+    assert_eq!(
+        d.current_workers().dispatch_policy.as_deref(),
+        Some("use claude")
+    );
+    std::fs::write(&path, config_file(&good, "m")).unwrap();
+    assert_eq!(d.current_workers().dispatch_policy, None);
 }

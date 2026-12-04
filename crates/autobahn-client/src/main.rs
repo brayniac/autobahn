@@ -91,6 +91,7 @@ async fn serve() -> Result<()> {
         Some(p) => Config::load(p)?,
         None => Config::default(),
     };
+    let server_pinned = cli.server.is_some();
     let server = cli
         .server
         .or_else(|| config.server.clone())
@@ -111,6 +112,7 @@ async fn serve() -> Result<()> {
         machine.clone(),
         autobahn_client::dispatch::Options {
             config_path,
+            server_pinned,
             ..Default::default()
         },
     );

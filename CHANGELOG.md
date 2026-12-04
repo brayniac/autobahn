@@ -65,6 +65,18 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ### Fixed
 
+- autobahn-client: editing client.toml no longer needs `/mcp reconnect
+  autobahn-client`, except for the value of a `token_env` variable, which is
+  read from the client's environment at start. `server` is re-read on each
+  call: `dispatch`, `pickup` and `checkpoint` use the new URL at the next
+  call (a running job keeps the URL it started with; `--server` and
+  `AUTOBAHN_URL` still win over the file). The MCP instructions no longer
+  list the workers or the `dispatch_policy`, which went stale after an edit
+  and which MCP cannot replace after `initialize`; they tell the session to
+  call `list_workers`, which now returns `dispatch_policy` next to the
+  workers. The "client.toml changed since this session connected" warning is
+  gone, since nothing is stale. `docs/design.md`, "Config reload", lists
+  every key and when it takes effect. (AB-122)
 - autobahn-client: an MCP tool call interrupted by a `/mcp reconnect`, or by
   the client being killed or exiting mid-call, could leave work that needed
   a manual fix; every call can now be interrupted and called again
