@@ -2140,6 +2140,21 @@ and orders its writes so that a recovery can tell what is done:
 7. Upload the attempt, then write `done` with `end` from the result rule
    below and the attempt id or the upload warning.
 
+The after-worker limit (AB-126). A supervisor whose job has not reached
+`done` 4 h after the worker's end (`AFTER_WORKER_LIMIT`, supervisor.rs)
+writes `after-worker-limit` (holding the limit, `4 h`) in the job's control
+directory and SIGKILLs its own process group: the supervisor and the git
+commands it started, not the worker's group, which leads a group of its own.
+The limit runs on a thread of its own, so a stalled async runtime does not
+delay it. Most steps above are bounded on their own (a git command by its
+300 s timeout, a server call by the supervisor's retry budget), about 2.5 h
+if every one ran to its limit. `Snapshot::take` is not: it reads
+`info/attributes` and `info/exclude` with a blocking read, which never
+returns if the worker replaced one with a FIFO. Recovery then finishes the
+job as for any dead supervisor (subsection 2) and adds "killed by its
+after-worker limit (4 h)" to the job's error, or to its warnings when the
+outcome is already known, and to the handoff it writes.
+
 The result rule, used by the supervisor and by recovery: `end` is
 `succeeded` if `job.error` is null; otherwise `finish_input.worker_end` if
 that is not `succeeded`; otherwise `failed`, which after a worker that
@@ -2629,8 +2644,9 @@ In `finishing` and `uploading`, the worker's group is already dead and
 nothing else: `phase` stays, and the current step continues. If the
 process lives to the end, the job ends as it would have, with a warning
 "got <signal> in phase <phase> and finished anyway". If SIGKILL follows,
-a later recovery takes the `finishing` or `uploading` branch of subsection
-2. Starting the stop path here would push from a worktree that `uploading`
+or the after-worker limit ("After the worker", after step 7) passes first
+and the supervisor kills itself, a later recovery takes the `finishing` or
+`uploading` branch of subsection 2. Starting the stop path here would push from a worktree that `uploading`
 may have removed, build a second attempt with a new key, and overwrite
 `end` on a task already in `review`. Logout makes this case likely,
 because the worker and the supervisor get SIGTERM together.

@@ -20,8 +20,8 @@ job can spend after its worker, and stop tests from leaking supervisors.
 
 ## Cause
 
-Identified by reading the code, and the leak reproduced; the original process
-is gone, so the match to it rests on its symptoms.
+Identified by reading the code; the original process is gone, so the match
+to it rests on its symptoms.
 
 - `recovery_after_a_stop_after_result_says_so_in_the_handoff`
   (crates/autobahn-client/tests/supervisor.rs, added in 8a9acdd for AB-110)
@@ -49,20 +49,31 @@ is gone, so the match to it rests on its symptoms.
 
 Reproduced with a script that starts the test binary on that test, SIGKILLs
 it once `pause.paused` exists, waits 3 s and lists `run-job` processes
-naming its sandbox. Without the owner watch (below) a `run-job` process was
-left in 2 of 2 runs (in both it was the recovery the test had started just
-before the kill, which is the same leak one step later). With it, 0 of 7.
+naming its sandbox. The script left a recovery process running 3 s after the
+binary's death in 2 of 2 runs, and none in 7 runs with the owner watch
+(below). The supervisor-in-`pause_at` case itself was not reproduced; the
+test's SIGKILL reached it first both times.
 
 ## Production
 
 The pause hook is compiled only into debug builds (`pause_point` returns at
 once unless `cfg!(debug_assertions)`), so a release supervisor cannot hang
-this way. By reading `after_worker`, every other await between the worker's
-end and the job's end is a git command (300 s timeout, `GIT_TIMEOUT` in
+this way. Most other awaits between the worker's end and the job's end are a
+git command (300 s timeout, `GIT_TIMEOUT` in
 crates/autobahn-client/src/git.rs), a server call (15-minute
 `RetryPolicy::SUPERVISOR` budget plus up to 120 s for the last try,
-crates/autobahn-client/src/tracker.rs), `check_pushed` (a finite list of
-retry delays) or file work. No test drives each of those to its limit.
+crates/autobahn-client/src/tracker.rs) or `check_pushed` (a finite list of
+retry delays). No test drives each of those to its limit.
+
+Some steps are not bounded on their own. `Snapshot::take`
+(crates/autobahn-client/src/shared_state.rs) reads `info/attributes` and
+`info/exclude` with a blocking `std::fs::read`, which never returns if a
+worker replaces one with a FIFO. The /cs:review of 409409c reproduced this:
+in a run of `gc::cache_dirs_warning`, `git status` timed out after 300 s,
+then the read blocked, and the backstop at a 3 s test limit killed the
+supervisor. So a release supervisor can hang in `finishing`, and the
+backstop is what bounds it. The FIFO read is filed as its own task (a
+non-blocking read in `Snapshot::take`) and not fixed here.
 
 ## Decisions (and why)
 
@@ -77,6 +88,12 @@ retry delays) or file work. No test drives each of those to its limit.
   a finish that is slow but progressing. It runs on a thread, not a tokio
   task, so a stalled runtime cannot delay it. Hook `after_worker_limit_ms`
   overrides it in debug builds.
+- A marker: before its SIGKILL the backstop writes `after-worker-limit`
+  (holding the limit, e.g. `4 h`) in the job's control directory. Recovery
+  reads it and adds "killed by its after-worker limit (<limit>)" to the
+  job's error (to its warnings when the outcome is already known) and to the
+  handoff it writes, so a backstop kill is visible in the job record instead
+  of looking like any other dead supervisor.
 - Hook `owner_pid` (debug builds only): `run_job_main` starts a thread that
   checks every 200 ms whether that pid still exists; once it does not, it
   kills the worker's group (`procs::kill_worker_group` with the pid and start
@@ -105,20 +122,26 @@ retry delays) or file work. No test drives each of those to its limit.
 
 ## Shipped
 
-d036f4a. Tests in tests/supervisor.rs:
+d036f4a, ed02e92 (the marker). Tests in tests/supervisor.rs:
 
 - `a_supervisor_stuck_in_finishing_is_killed_at_its_limit`: a result-grace
   stop, then a pause in `finishing` whose file never appears, with a 2 s
   limit; the supervisor is gone within 30 s, its log names the limit, and
-  recovery ends the job `supervisor_lost` with the worker's handoff.
-  Mutation-checked: with `Backstop::start` removed it fails with "still
-  waiting in finishing after its limit".
+  recovery ends the job `supervisor_lost` with the worker's handoff, and
+  the job's error and the handoff both contain "killed by its after-worker
+  limit (2 s)". Mutation-checked: with `Backstop::start` removed it fails
+  with "still waiting in finishing after its limit"; with the marker not
+  written it fails at the job-error assertion; with the handoff line removed
+  it fails at the handoff assertion.
 - `a_supervisor_dies_with_its_test_owner`: `owner_pid` names a `sleep` the
   test kills and reaps; the supervisor and the worker are gone within 10 s.
   Mutation-checked: with the `watch_owner` call removed it fails with
   "outlived its owner".
 
 ## Left to do
+
+- `Snapshot::take`'s blocking reads of `info/attributes` and `info/exclude`
+  (Production, above), filed as its own task.
 
 - The recovery path (`recover_main`) has no backstop of its own. Its steps
   are bounded the same way by reading; not tested.
