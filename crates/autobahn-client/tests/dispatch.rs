@@ -157,6 +157,8 @@ fn opts(retry_delays: Option<Vec<Duration>>) -> Options {
         hooks: autobahn_client::supervisor::Hooks {
             retry_first_delay_ms: Some(10),
             retry_budget_ms: Some(200),
+            // Supervisors die with this binary, even when a signal ends it.
+            owner_pid: Some(std::process::id() as i32),
             ..Default::default()
         },
         ..Options::default()

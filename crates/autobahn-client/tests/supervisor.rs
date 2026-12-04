@@ -227,7 +227,11 @@ struct D {
 impl D {
     fn new(w: WorkerConfig) -> Self {
         Self {
-            hooks: Hooks::default(),
+            // Supervisors die with this binary, even when a signal ends it.
+            hooks: Hooks {
+                owner_pid: Some(std::process::id() as i32),
+                ..Hooks::default()
+            },
             dhooks: DispatchHooks::default(),
             workers: vec![("pi-local".into(), w)],
             state: None,
@@ -736,7 +740,10 @@ fn rotated_after_start(s: &Setup) -> Arc<Dispatcher> {
         Options {
             retry_delays: Some(vec![Duration::from_millis(10); 2]),
             supervisor_program: Some(PathBuf::from(env!("CARGO_BIN_EXE_autobahn-client"))),
-            hooks: Hooks::default(),
+            hooks: Hooks {
+                owner_pid: Some(std::process::id() as i32),
+                ..Hooks::default()
+            },
             dispatch_hooks: DispatchHooks::default(),
             config_path: Some(path.clone()),
         },
@@ -3076,6 +3083,117 @@ sleep 300"###,
         "{body}"
     );
     assert!(body.contains("wrote nothing"), "{body}");
+}
+
+/// A supervisor that stopped a worker after its final result and then waits
+/// forever in `finishing` (here, a pause whose file never appears, as when
+/// the test that set it died) kills itself once `after_worker_limit` passes,
+/// and recovery ends the job (AB-126). Before the backstop such a
+/// supervisor ran for 17 h holding the job's locks.
+#[tokio::test]
+async fn a_supervisor_stuck_in_finishing_is_killed_at_its_limit() {
+    let s = setup().await;
+    let mut w = worker(&script(
+        &s,
+        "alive.sh",
+        r###"printf '## Goal\nfinish\n## Done\nwrote nothing\n' > "$AUTOBAHN_HANDOFF_PATH"
+printf '{"type":"result","subtype":"success","is_error":false}\n'
+sleep 300"###,
+    ));
+    w.agent = "claude-code".into();
+    w.trajectory_format = Some("claude-stream-json".into());
+    w.trajectory_stdout = true;
+    let mut b = D::new(w);
+    // Never created: the supervisor waits at the pause until the limit.
+    b.hooks.pause = Some(("in_finishing".into(), s.tmp.path().join("pause")));
+    b.hooks.progress_every_ms = Some(200);
+    b.hooks.result_grace_ms = Some(0);
+    b.hooks.term_grace_ms = Some(10_000);
+    b.hooks.after_worker_limit_ms = Some(2_000);
+    let d = b.build(&s);
+    let d2 = D::new(quick(&s)).build(&s);
+    let dd = d.clone();
+    let repo = s.repo.clone();
+    let h = tokio::spawn(async move { dd.dispatch("WEB-1", "pi-local", &repo).await });
+    wait_file(&s.tmp.path().join("pause.paused"), 30).await;
+    let id = only_job(&s);
+    let st = state(&s, &id);
+    assert_eq!(st["phase"], "finishing", "{st}");
+    assert_eq!(st["job"]["stopped_after_result"], true, "{st}");
+    let pid = owner_pid(&s, &id);
+    let killed = wait_gone(pid, 30).await;
+    if !killed {
+        kill(pid, libc::SIGKILL);
+    }
+    assert!(
+        killed,
+        "supervisor {pid} still waiting in finishing after its limit"
+    );
+    let log = std::fs::read_to_string(ctl(&s, &id).join("supervisor.log")).unwrap();
+    assert!(log.contains("did not end within 2 s"), "{log}");
+    let _ = h.await;
+    d2.job(&id).await.unwrap();
+    let j = wait_done(&d2, &id, 60).await;
+    assert_eq!(j.end.as_deref(), Some("supervisor_lost"), "{j:?}");
+    let t = task(&s, "WEB-1").await;
+    let body = t["latest_handoff"]["body"].as_str().unwrap();
+    assert!(body.contains("wrote nothing"), "{body}");
+}
+
+/// A supervisor whose `owner_pid` hook names a process that has gone kills
+/// its worker's group and itself, so a test binary ended by a signal leaves
+/// no `run-job` process behind (AB-126).
+#[tokio::test]
+async fn a_supervisor_dies_with_its_test_owner() {
+    let s = setup().await;
+    let w = worker(&script(&s, "long.sh", "sleep 300"));
+    let mut owner = Command::new("sleep").arg("60").spawn().unwrap();
+    let mut b = D::new(w);
+    b.hooks.owner_pid = Some(owner.id() as i32);
+    let d = b.build(&s);
+    let dd = d.clone();
+    let repo = s.repo.clone();
+    let h = tokio::spawn(async move { dd.dispatch("WEB-1", "pi-local", &repo).await });
+    let t = std::time::Instant::now();
+    let id = loop {
+        if let Ok(rd) = std::fs::read_dir(s.tmp.path().join("state/supervisors")) {
+            let ids: Vec<String> = rd
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .filter(|n| !n.starts_with('.'))
+                .collect();
+            if let [id] = ids.as_slice()
+                && std::fs::read(ctl(&s, id).join("state.json"))
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                    .is_some_and(|v| v["worker"]["exec_ok"] == true)
+            {
+                break id.clone();
+            }
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(30),
+            "the worker did not start"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let st = state(&s, &id);
+    let sup = owner_pid(&s, &id);
+    let worker_pid = st["worker"]["pid"].as_i64().unwrap() as i32;
+    assert!(!gone(sup) && !gone(worker_pid), "{st}");
+    owner.kill().unwrap();
+    owner.wait().unwrap();
+    let sup_gone = wait_gone(sup, 10).await;
+    let worker_gone = wait_gone(worker_pid, 10).await;
+    for p in [sup, worker_pid] {
+        kill(p, libc::SIGKILL);
+    }
+    assert!(sup_gone, "supervisor {sup} outlived its owner");
+    assert!(
+        worker_gone,
+        "worker {worker_pid} outlived the supervisor's owner"
+    );
+    let _ = h.await;
 }
 
 // ---------------------------------------------------------------------------
