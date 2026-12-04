@@ -473,8 +473,9 @@ impl Dispatcher {
 
     /// Re-read client.toml and make it the config `dispatch` and
     /// `list_workers` use. Returns warnings: the file cannot be loaded (it
-    /// does not parse, is unreadable, or was deleted or emptied; the last
-    /// good config stays in use), or its text differs from what the
+    /// does not parse, is unreadable, was deleted after a start with it, or
+    /// was emptied after a non-empty start; the last good config stays in
+    /// use), or its text differs from what the
     /// MCP instructions were built from. The server URL stays as at start.
     /// Recovery and pending-upload resumption take a worker's token from
     /// the current config and fall back to the start-up one

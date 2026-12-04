@@ -2814,9 +2814,10 @@ against `worker_actor`.
   deleted after the client started with it, or has been emptied after the
   client started with it non-empty, the last good config stays in use and
   the call returns a warning naming the error: in `warnings` on
-  `list_workers`, in the job's `warnings` on `dispatch`. A client that
-  started without the file goes back to an empty config, with no warning,
-  when the file is deleted or emptied.
+  `list_workers`, in the job's `warnings` on `dispatch`. Otherwise a
+  deleted or emptied file gives an empty config and no load warning; the
+  stale-instructions warning below still appears when the text differs
+  from what the client read at start.
 - The MCP instructions, which list the workers and `dispatch_policy`, are
   fixed when the session connects. When the file's text differs from what
   the client read at start, both calls warn: "client.toml changed since this
