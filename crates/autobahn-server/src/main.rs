@@ -131,6 +131,23 @@ enum Cmd {
     /// Fill token, turn and timing columns for attempts that have a stored
     /// trajectory and no usage recorded yet.
     TrainingBackfillUsage,
+    /// Change an attempt's model. Sets `attempts.model`, which
+    /// `list_attempts`, the training export's model fields and the metrics
+    /// labels read. Models named on trajectory turns and the attempt's
+    /// handoff (`handoffs.model`) keep their stored values, so
+    /// `--exclude-model` still matches a corrected attempt whose turns name
+    /// the old model. Records a `model_changed` event with the old and new
+    /// model, the reason and the caller, in the same transaction.
+    AttemptSetModel {
+        /// Attempt id, the `id` in a training-export record, or one from the
+        /// MCP tool `list_attempts`.
+        attempt: String,
+        /// The new model identifier.
+        model: String,
+        /// Human-readable reason for the change.
+        #[arg(long, required = true)]
+        reason: String,
+    },
     /// Change a project's key, e.g. AB to AUTOBAHN. Every task ref changes
     /// with it (AB-12 becomes AUTOBAHN-12). The old key stays an alias: OLD
     /// and OLD-N keep resolving in every tool and endpoint, and responses
@@ -283,6 +300,19 @@ async fn main() -> anyhow::Result<()> {
         Cmd::TrainingBackfillUsage => {
             let (seen, filled) = svc.backfill_usage().await?;
             println!("{filled} of {seen} attempts without usage filled");
+        }
+        Cmd::AttemptSetModel {
+            attempt,
+            model,
+            reason,
+        } => {
+            let by = ["AUTOBAHN_ADMIN_BY", "SUDO_USER", "USER"]
+                .iter()
+                .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
+                .unwrap_or_else(|| "admin".into());
+            svc.set_attempt_model(&attempt, &model, &reason, &by)
+                .await?;
+            println!("attempt {attempt} model: {model}");
         }
         Cmd::ProjectRename { old, new, force } => {
             let r = svc.rename_project(&old, &new, force).await?;

@@ -31,9 +31,11 @@ To hand a task to a headless worker, call list_workers to see which are configur
 If you are a headless worker started by dispatch, the job's supervisor holds the task's lease and records your handoff. Do not call pickup, checkpoint or dispatch, or the server's claim_task, write_handoff, release_task or complete_task.";
 
 /// Appended for a process that is not a headless worker. It names no
-/// worker and no policy: the instructions are sent once, at `initialize`,
-/// and MCP has no message that replaces them, so `list_workers` returns the
-/// current list and `dispatch_policy` (docs/design.md, "Config reload").
+/// worker and no policy: a client reads the instructions when it chooses
+/// (the `initialize` result, or from protocol 2026-07-28 the
+/// `server/discover` result) and no server notification asks it to read
+/// them again, so `list_workers` returns the current list and
+/// `dispatch_policy` (docs/design.md, "Config reload").
 const DISPATCH_GUIDANCE: &str = "When to dispatch: a task that is small, says what to change, and whose acceptance criteria name a test command that must pass is a candidate for dispatch to a headless worker, unless the user asked you to do it in this session. Before dispatching, call list_workers: it returns the workers configured on this machine, which of them dispatch will accept, what each is good at, and the user's dispatch_policy (free text on how to choose one). Read it on each use; client.toml can change while this session runs. Review the result with review_attempt before complete_task.";
 
 #[derive(Clone)]
@@ -468,7 +470,7 @@ mod tests {
         assert!(extend_target(None, None).is_err());
     }
 
-    /// The instructions are sent once, at `initialize`, so they hold no
+    /// A client may never read the instructions again, so they hold no
     /// config: no worker, model, note or policy text, however client.toml
     /// reads.
     #[test]

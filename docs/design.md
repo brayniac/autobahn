@@ -570,9 +570,8 @@ acceptance criteria name a test go to pi-local; after one rejection,
 dispatch to claude"`. `dispatch` and `list_workers` re-read client.toml on
 each call and use its current `[workers.*]`, `allow_api_billing`,
 `dispatch_policy` and `server` (AB-113, AB-122); see "Config reload" below.
-The MCP instructions are sent once, at initialize, and hold no client.toml
-content. Every process started without `AUTOBAHN_WORKER` set (or with it
-empty) gets, after the static instructions, the guidance on when to
+The MCP instructions hold no client.toml content (see "Config reload").
+Every process started without `AUTOBAHN_WORKER` set (or with it empty) gets, after the static instructions, the guidance on when to
 dispatch, which says to call `list_workers` before dispatching.
 `list_workers` returns the workers (name, agent, model, billing,
 `dispatchable`, `refused`, and `notes`) and the `dispatch_policy` text, both
@@ -3000,7 +2999,9 @@ against `worker_actor`.
 ##### Config reload
 
 Goal (AB-122): editing client.toml never needs `/mcp reconnect
-autobahn-client`, except for the one case in the table.
+autobahn-client`, except for values read from the client's environment,
+which is fixed at start: a `token_env` variable's value and the variables a
+worker's `env` names.
 
 - Each call re-reads the file. If it parses, its contents are used from
   then on. If it does not parse, has become unreadable, holds tokens and is
@@ -3010,13 +3011,12 @@ autobahn-client`, except for the one case in the table.
   error: in `warnings` on `list_workers`, in the job's `warnings` on
   `dispatch`. Otherwise a deleted or emptied file gives an empty config and
   no load warning.
-- The MCP instructions hold no client.toml content. MCP sends instructions
-  once, in the `initialize` result (`InitializeResult.instructions`), and has
-  no notification that replaces them: the notifications a server can send
-  are `notifications/message`, `progress`, `cancelled`, `resources/*`,
-  `prompts/list_changed` and `tools/list_changed`
-  (`rmcp-3.11.0/src/model.rs`, which implements protocol versions up to
-  2026-07-28). So the worker list and `dispatch_policy` are returned by
+- The MCP instructions hold no client.toml content. A client reads the
+  instructions when it chooses: in the `initialize` result, or from protocol
+  2026-07-28 in the `server/discover` result (`ServerPeerInfo.instructions`,
+  rmcp-3.11.0 `src/model.rs`). No server notification asks it to read them
+  again (`ServerNotification`, rmcp-3.11.0 `src/model.rs`), so a change after
+  the client read them would not reach the session. So the worker list and `dispatch_policy` are returned by
   `list_workers`, and the instructions tell the agent to call it before
   dispatching. No "workers at start" line is kept: it would be wrong after
   the first edit and `list_workers` gives the same facts. The tool
@@ -3025,11 +3025,19 @@ autobahn-client`, except for the one case in the table.
 - `server`: re-read per call. `dispatch` uses the URL current at that call,
   and a later `pickup` or `checkpoint` goes to the new URL (the client's
   connection is replaced when the URL differs). A job already running keeps
-  the URL it started with (it is in the job's `spec.json`). `--server` and
+  the URL it started with (it is in the job's `spec.json`). `pickup` and
+  `checkpoint` send the token the client started with (`AUTOBAHN_TOKEN`) to
+  the new URL, so a `server` edit takes effect without a restart only when
+  that token is valid there, for example the same server at a new address.
+  `--server` and
   `AUTOBAHN_URL` still win over the file: when either is set, a change to
-  `server` in the file is ignored. Removing the key keeps the URL in use. A
-  pending attempt or release file written for another URL is left, as before,
-  until the client uses that URL again. A call in progress when the file
+  `server` in the file is ignored. Removing the key returns to the URL the
+  client started with. A pending attempt or release file written for another
+  URL is left, as before, until a client starts with that URL. A checkpoint
+  record is matched only when its server equals the current URL
+  (`lib.rs`). A checkpoint interrupted on URL A and retried after an edit to
+  B records a second handoff, and the A record stays `pushing`, skipped at
+  each start. A call in progress when the file
   changes finishes against the URL it started with.
 - Recovery (`find`, reached through `job_status`, `wait_job` and
   `recover_dead_jobs`) and pending-upload resumption re-read the file, then
@@ -3047,7 +3055,7 @@ Every client.toml key:
 
 | Key | Takes effect |
 | --- | --- |
-| `server` | next call; ignored while `--server` or `AUTOBAHN_URL` is set |
+| `server` | next call; ignored while `--server` or `AUTOBAHN_URL` is set; `pickup` and `checkpoint` still send the start-up `AUTOBAHN_TOKEN`, which must be valid at the new URL |
 | `allow_api_billing` | next `dispatch` and `list_workers` |
 | `dispatch_policy` | next `list_workers` |
 | `workers.<name>`: `agent`, `model`, `billing`, `headless`, `command`, `token`, `max_minutes`, `idle_timeout_minutes`, `result_grace_seconds`, `max_jobs`, `notes`, `trajectory_format`, `trajectory_stdout`, `model_name`, `attribution` | next `dispatch` or `list_workers`; a job already started keeps the spec it started with |
@@ -4069,7 +4077,9 @@ an excluded project.
 
 Every series is labelled `model` (the attempt's model, empty if unknown),
 `agent` and `project` (key); rows are not deleted, so sums only grow and are typed
-counters.
+counters. The exception is `attempt-set-model` (see "Changing an attempt's
+model"): it moves an attempt's counts from its old `model` label to the new
+one, and Prometheus reads the drop on the old label as a counter reset.
 
 | Series | Extra label | Meaning |
 | --- | --- | --- |
@@ -4123,6 +4133,32 @@ trailing whitespace, a version that is not 64 lowercase hex characters,
 the sha256 of empty input (what a hash command prints when it read
 nothing), and either field over 256 bytes. Attempts follow the same
 rules.
+
+### Changing an attempt's model
+
+An attempt records the model the client's config named, which is wrong when
+that config was stale. `autobahn-admin attempt-set-model <attempt-id> <model>
+--reason <text>` sets `attempts.model` and, in the same database transaction,
+records a `model_changed` event with `{attempt, from, to, reason, by}`. `from`
+is `null` when no model was recorded. `by` is the user who ran the command:
+`autobahn-admin` passes `$SUDO_USER` (else `logname`, else `root`) as
+`AUTOBAHN_ADMIN_BY`, and the binary reads that, then `$SUDO_USER`, `$USER`,
+and falls back to `admin`. The admin CLI has no token actor. The command refuses an empty or untrimmed model,
+an empty reason, and either over 256 bytes. An unknown attempt id is an error
+with a non-zero exit and changes nothing.
+
+Only `attempts.model` changes. `list_attempts`, the training export's model
+fields and the metrics `model` label read it. Models named on trajectory turns
+and the attempt's handoff (`handoffs.model`) keep their stored values, so
+`--exclude-model` still matches a corrected attempt whose turns name the old
+model. The metrics move: the attempt's counts leave the old `model` label and
+appear under the new one, which Prometheus reads as a counter reset on the old
+label.
+
+The event has customer scope and no project, and `catch_up` leaves its kind
+out (it reports only the kinds in `CATCH_UP_KINDS`). No tool or endpoint
+returns the event, so the old model is read with SQL on `events`, for example
+`SELECT data FROM events WHERE kind = 'model_changed'`.
 
 ### Exporting
 
@@ -4345,8 +4381,8 @@ heading, the text of the first heading that has text, else empty; and
 `project_created`, `project_updated`, `project_renamed`,
 `workstream_created` and `workstream_updated`. The other
 recorded kinds, `progress`, `lease_renewed`, `customer_created`,
-`training_opt_in_changed` and `training_changed`, are left out. `holding`
-lists tasks with a live lease at `until`, with the holder.
+`training_opt_in_changed`, `training_changed` and `model_changed`, are left
+out. `holding` lists tasks with a live lease at `until`, with the holder.
 
 The window depends on `since` and `after_event`:
 

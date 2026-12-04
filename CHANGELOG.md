@@ -62,17 +62,34 @@ and a `v<digit>` tag builds the server's Debian package.
   after `claude plugin update autobahn-skills@autobahn` once the plugin
   version is raised. For Codex, link the two new skill directories
   (docs/agents.md). (AB-127)
+- `autobahn-server attempt-set-model <attempt-id> <model> --reason <text>`
+  (run as `sudo autobahn-admin attempt-set-model ...`) corrects the model
+  recorded on an attempt. It updates `attempts.model` and records a
+  `model_changed` event with the attempt, old model, new model, reason and the
+  user who ran it, in one transaction. An empty or untrimmed model, an empty
+  reason and an unknown attempt id are errors and change nothing.
+  `list_attempts`, the training export and the metrics `model` label then
+  return the new model; the attempt's counts move from the old label to the
+  new one, which Prometheus reads as a counter reset on the old label. Models
+  on trajectory turns and the handoff keep their stored values. The event is
+  not returned by `catch_up` or any tool; read it with SQL on `events`.
+  (AB-114)
 
 ### Fixed
 
 - autobahn-client: editing client.toml no longer needs `/mcp reconnect
-  autobahn-client`, except for the value of a `token_env` variable, which is
-  read from the client's environment at start. `server` is re-read on each
-  call: `dispatch`, `pickup` and `checkpoint` use the new URL at the next
-  call (a running job keeps the URL it started with; `--server` and
-  `AUTOBAHN_URL` still win over the file). The MCP instructions no longer
+  autobahn-client`, except for values read from the client's environment,
+  which is fixed at start: a `token_env` variable's value and the variables
+  a worker's `env` names. `server` is re-read on each call: `dispatch`,
+  `pickup` and `checkpoint` use the new URL at the next call (a running job
+  keeps the URL it started with; removing the key returns to the URL the
+  client started with; `--server` and `AUTOBAHN_URL` still win over the
+  file). `pickup` and `checkpoint` send the token the client started with
+  (`AUTOBAHN_TOKEN`) to the new URL, so a `server` edit takes effect without
+  a restart only when that token is valid there, for example the same server
+  at a new address. The MCP instructions no longer
   list the workers or the `dispatch_policy`, which went stale after an edit
-  and which MCP cannot replace after `initialize`; they tell the session to
+  and which no server notification can make a client read again; they tell the session to
   call `list_workers`, which now returns `dispatch_policy` next to the
   workers. The "client.toml changed since this session connected" warning is
   gone, since nothing is stale. `docs/design.md`, "Config reload", lists

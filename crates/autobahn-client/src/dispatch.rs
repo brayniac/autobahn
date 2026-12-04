@@ -566,17 +566,25 @@ impl Dispatcher {
     }
 
     /// The server URL now: the command line's or AUTOBAHN_URL's, else the
-    /// current client.toml's `server`, else the one at start (so removing
-    /// the key keeps the URL in use). A job already running keeps the URL
-    /// it started with.
+    /// current client.toml's `server`, else the one at start (removing the
+    /// key returns to the URL the client started with). A job already
+    /// running keeps the URL it started with.
     pub fn server(&self) -> String {
         if self.server_pinned {
             return self.start_server.clone();
         }
         // The warnings are reported by the caller's own refresh.
         let _ = self.refresh();
-        self.current()
-            .server
+        self.server_of(&self.current())
+    }
+
+    /// `server` for a config already read, so a caller that holds a
+    /// snapshot takes the URL from it rather than re-reading the file.
+    fn server_of(&self, cfg: &Config) -> String {
+        if self.server_pinned {
+            return self.start_server.clone();
+        }
+        cfg.server
             .as_deref()
             .map(str::trim)
             .filter(|u| !u.is_empty())
@@ -713,7 +721,7 @@ impl Dispatcher {
     ) -> Result<Job> {
         let warnings = self.refresh();
         let cfg = self.current();
-        let server = self.server();
+        let server = self.server_of(&cfg);
         match self
             .dispatch_with(&cfg, &server, task, worker, repo_dir)
             .await
