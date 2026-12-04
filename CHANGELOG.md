@@ -111,6 +111,13 @@ and a `v<digit>` tag builds the server's Debian package.
   checkpoint's commit and push) now run in their own process group and
   finish if the client exits, instead of being killed part-way, which
   could leave `.git/index.lock` behind. (AB-121)
+- autobahn-client: a supervisor that stopped making progress after its
+  worker ended stayed in `finishing` indefinitely, holding the job's locks,
+  and nothing reported it. A supervisor that has not ended its job 4 h after
+  the worker ended now kills itself, and recovery finishes the job. The
+  job's error says "killed by its after-worker limit (4 h)", or its
+  warnings do when the result was already recorded, as does any handoff
+  recovery writes. (AB-126)
 
 ## 0.1.11 - 2026-12-03
 
