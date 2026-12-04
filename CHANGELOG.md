@@ -5,6 +5,14 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ## Unreleased
 
+### Added
+
+- `autobahn-admin attempt-set-model <attempt-id> <model> --reason <text>`
+  changes an attempt's model (or clears it with `--reason` only and no model
+  argument). Records a `model_changed` event with `{attempt, from, to,
+  reason}` in the same database transaction. The admin CLI requires the
+  database file; this is an admin-only operation.
+
 ## 0.1.11 - 2026-12-03
 
 ### Upgrading from 0.1.10

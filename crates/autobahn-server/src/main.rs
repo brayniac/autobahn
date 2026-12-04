@@ -131,6 +131,19 @@ enum Cmd {
     /// Fill token, turn and timing columns for attempts that have a stored
     /// trajectory and no usage recorded yet.
     TrainingBackfillUsage,
+    /// Change an attempt's model. The new model is stored on the attempt row
+    /// and replaces the worker's reported model in exports and metrics.
+    /// Records a `model_changed` event with the old and new model and a
+    /// human-readable reason.
+    AttemptSetModel {
+        /// Attempt id, as returned by `training-export` or `list-attempts`.
+        attempt: String,
+        /// The new model identifier (or omit to clear it).
+        model: Option<String>,
+        /// Human-readable reason for the change.
+        #[arg(long, required = true)]
+        reason: String,
+    },
     /// Change a project's key, e.g. AB to AUTOBAHN. Every task ref changes
     /// with it (AB-12 becomes AUTOBAHN-12). The old key stays an alias: OLD
     /// and OLD-N keep resolving in every tool and endpoint, and responses
@@ -283,6 +296,14 @@ async fn main() -> anyhow::Result<()> {
         Cmd::TrainingBackfillUsage => {
             let (seen, filled) = svc.backfill_usage().await?;
             println!("{filled} of {seen} attempts without usage filled");
+        }
+        Cmd::AttemptSetModel {
+            attempt,
+            model,
+            reason,
+        } => {
+            let (id, new_model) = svc.set_attempt_model(&attempt, model, &reason).await?;
+            println!("attempt {id} model: {new_model:?}");
         }
         Cmd::ProjectRename { old, new, force } => {
             let r = svc.rename_project(&old, &new, force).await?;

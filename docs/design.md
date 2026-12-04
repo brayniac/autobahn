@@ -3898,6 +3898,19 @@ the sha256 of empty input (what a hash command prints when it read
 nothing), and either field over 256 bytes. Attempts follow the same
 rules.
 
+### Changing an attempt's model
+
+`autobahn-admin attempt-set-model <attempt-id> <model> --reason <text>`
+updates only the `model` column of the attempt row, in the same database
+transaction that records a `model_changed` event carrying `{attempt, from,
+to, reason}`. The old model, the new model (or `null` when cleared), and the
+reason are all in the event payload. An unknown attempt id returns an error.
+The event is not included in `catch_up`.
+
+This command exists for the same reason as `set_training_opt_in` and
+`project-training`: the CLI has no actor context and works directly against
+the database. It is an admin-only operation.
+
 ### Exporting
 
 `training-export DIR` writes JSON Lines from opted-in projects (the

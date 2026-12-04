@@ -1318,6 +1318,69 @@ async fn prompt_template_fields_are_stored_and_exported() {
     assert_eq!(c["prompt_template"]["version"], WORKER_V);
 }
 
+/// `set_attempt_model` updates the attempt row and records an event.
+#[tokio::test]
+async fn set_attempt_model_changes_the_model_and_records_an_event() {
+    let w = world().await;
+    let t = task(&w, "One").await;
+    let a = attempt(&w, &t, "p", "a", "## Done\n- f").await;
+    // The attempt's model was the one from `attempt()`: Qwen3.5-9B.
+    let list = w.svc.list_attempts(&w.reviewer, &t).await.unwrap();
+    assert_eq!(list[0].agent.model.as_deref(), Some("Qwen3.5-9B"));
+    // Change it.
+    let (id, new_model) = w
+        .svc
+        .set_attempt_model(&a, Some("claude-opus-5-5".into()), "typo")
+        .await
+        .unwrap();
+    assert_eq!(id, a);
+    assert_eq!(new_model, Some("claude-opus-5-5".to_string()));
+    let list = w.svc.list_attempts(&w.reviewer, &t).await.unwrap();
+    assert_eq!(list[0].agent.model.as_deref(), Some("claude-opus-5-5"));
+    // Clear it.
+    let (id, new_model) = w
+        .svc
+        .set_attempt_model(&a, None, "remove wrong model")
+        .await
+        .unwrap();
+    assert_eq!(id, a);
+    assert_eq!(new_model, None);
+    let list = w.svc.list_attempts(&w.reviewer, &t).await.unwrap();
+    assert!(list[0].agent.model.is_none());
+}
+
+#[tokio::test]
+async fn set_attempt_model_refuses_unknown_attempt() {
+    let w = world().await;
+    let err = w
+        .svc
+        .set_attempt_model("no-such-attempt", Some("x".into()), "r")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::NotFound(_)), "{err}");
+}
+
+/// A model change is not reported by catch_up.
+#[tokio::test]
+async fn set_attempt_model_not_in_catch_up() {
+    use autobahn_server::service::CatchUpQuery;
+    let w = world().await;
+    let t = task(&w, "One").await;
+    let a = attempt(&w, &t, "p", "a", "## Done\n- f").await;
+    w.svc
+        .set_attempt_model(&a, Some("x".into()), "r")
+        .await
+        .unwrap();
+    let cu = w
+        .svc
+        .catch_up(&w.reviewer, &CatchUpQuery::default())
+        .await
+        .unwrap();
+    for ev in &cu.events {
+        assert_ne!(ev.kind, "model_changed", "{ev:?}");
+    }
+}
+
 /// Pair exports carry the worker template of each side and the labeler
 /// template of each side's newest review.
 #[tokio::test]

@@ -739,6 +739,54 @@ impl Service {
         Ok(p)
     }
 
+    /// Change an attempt's model to `model`, which is stored as a bare
+    /// string on the row. Returns the updated attempt (id, model) or an
+    /// error when the attempt id is not found.
+    ///
+    /// Records a `model_changed` event in the same transaction, carrying the
+    /// attempt id, old and new model (or `null` when unset) and the supplied
+    /// reason.
+    pub async fn set_attempt_model(
+        &self,
+        attempt_id: &str,
+        model: Option<String>,
+        reason: &str,
+    ) -> Result<(String, Option<String>)> {
+        let mut tx = self.write_tx().await?;
+        let (customer_id, old_model): (String, Option<String>) = sqlx::query_as(
+            "SELECT c.id, a.model FROM attempts a JOIN tasks t ON t.id = a.task_id \
+                 JOIN projects p ON p.id = t.project_id JOIN customers c ON c.id = p.customer_id \
+                 WHERE a.id = ?",
+        )
+        .bind(attempt_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| Error::NotFound(format!("attempt {attempt_id:?}")))?;
+        sqlx::query("UPDATE attempts SET model = ? WHERE id = ?")
+            .bind(&model)
+            .bind(attempt_id)
+            .execute(&mut *tx)
+            .await?;
+        self.record(
+            &mut tx,
+            None,
+            super::EventScope {
+                customer_id: &customer_id,
+                ..Default::default()
+            },
+            "model_changed",
+            json!({
+                "attempt": attempt_id,
+                "from": old_model,
+                "to": model,
+                "reason": reason,
+            }),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok((attempt_id.to_string(), model))
+    }
+
     /// Every attempt with stored content from a project opted in to
     /// training now (its own setting, else its customer's), oldest first.
     pub async fn training_attempts(&self) -> Result<Vec<TrainingAttempt>> {
