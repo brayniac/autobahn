@@ -143,8 +143,9 @@ async fn stub_with_busy_timeout(busy_timeout: Duration) -> Stub {
                 let resp = next.run(req).await;
                 if lose {
                     // rmcp answers a request with an SSE stream as soon as it
-                    // has queued it, before the tool runs (stateful mode, rmcp
-                    // 3.11 `handle_post`). Read the stream to its end, so the
+                    // has queued it, before the tool runs (session mode,
+                    // `legacy_session_mode`, the default in rmcp 3.11;
+                    // `handle_post`). Read the stream to its end, so the
                     // server has applied the call before its response is
                     // lost.
                     let _ = axum::body::to_bytes(resp.into_body(), 1 << 20).await;

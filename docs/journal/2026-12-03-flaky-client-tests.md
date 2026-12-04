@@ -49,7 +49,7 @@ rack-ci.
   the task unclaimed.
 - Mechanism: the stub's lost-response fault ran `next.run(req).await` and
   returned a 503 in place of the response. rmcp 3.11's streamable HTTP
-  server in stateful mode queues a request into the session and returns an
+  server in session mode (`legacy_session_mode`, the default) queues a request into the session and returns an
   SSE stream at once, before the tool runs (`handle_post`,
   `transport/streamable_http_server/tower.rs` around line 2234,
   `create_stream`). So the 503 could reach the client before the server
@@ -61,7 +61,7 @@ rack-ci.
 ## a_running_tool_call_keeps_a_quiet_worker_alive
 
 `crates/autobahn-client/tests/dispatch.rs`. Commit 4a0f1b9. Failed twice
-on rack-ci's pi target with "worker timed out: no progress for 1 s, over its
+on rack-ci's pi target (ac9e876, `2026-12-03-busy-503.md`; PR #41) with "worker timed out: no progress for 1 s, over its
 idle timeout of 1 s (idle_timeout_minutes); the last progress was started".
 
 - Mechanism: the idle clock starts at `gate.spawned_at`
