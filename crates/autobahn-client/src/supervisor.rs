@@ -182,9 +182,10 @@ impl Hooks {
 /// last try (tracker.rs). The longest path makes about five server calls
 /// (release, lease check, release again or write_handoff, the attempt upload)
 /// and a dozen git commands, about 2.5 h if every one ran to its limit. Some
-/// steps are not: `Snapshot::take` (shared_state.rs) reads `info/attributes`
-/// and `info/exclude` with a blocking read, which never returns if a worker
-/// replaces one with a FIFO. This limit bounds those (AB-126).
+/// steps are not bounded by any other timer, so this limit is the last bound.
+/// A worker that replaces `info/attributes` or `info/exclude` with a FIFO no
+/// longer reaches it: `after_worker` checks both files before any git command
+/// and fails the job (AB-131).
 pub const AFTER_WORKER_LIMIT: Duration = Duration::from_secs(4 * 60 * 60);
 
 /// The file in the job's control directory the backstop writes before it
@@ -943,6 +944,9 @@ struct Sup {
     slot_lock: Option<File>,
     agent: AgentInfo,
     program: PathBuf,
+    /// Set when a watched file in the git directory is not a regular file:
+    /// no git command runs for the rest of the job (AB-131).
+    git_blocked: std::sync::atomic::AtomicBool,
     /// When the job's lease is thought to expire: `LEASE_MINUTES` after the
     /// supervisor started, which is later than the real expiry by the time
     /// between the claim and the supervisor's start, then the expiry the
@@ -1208,6 +1212,7 @@ fn load(layout: Layout, id: &str, payload: &Payload) -> Result<Sup> {
         slot_lock: None,
         agent,
         program: own_program(),
+        git_blocked: std::sync::atomic::AtomicBool::new(false),
         lease_until: Arc::new(Mutex::new(
             tokio::time::Instant::now() + Duration::from_secs(60 * dispatch::LEASE_MINUTES as u64),
         )),
@@ -2838,12 +2843,34 @@ async fn after_worker(sup: &mut Sup, sig: &Signals, lr: LoopResult, prep: &Prepa
     }
     sup.exit_point("after_handoff_removed");
     let mut shared_notes = Vec::new();
-    shared_notes.extend(gc::cache_dirs_warning(sup.worktree()).await);
-    if let (Ok(repo), Some(before)) = (
-        Repo::open(&sup.spec.repo_root).await,
-        prep.shared_before.as_ref(),
-    ) && let Ok(after) = Snapshot::take(&repo).await
+    // git reads `info/attributes` and `info/exclude` and blocks on a FIFO
+    // until its own 300 s timeout, once per command. Check them first; if one
+    // is not a regular file, run no git command and fail the job. The file is
+    // in the user's repository, so it is left as it is.
+    let bad_watched = match Repo::open(&sup.spec.repo_root).await {
+        Ok(repo) => shared_state::non_regular_watched_file(&repo)
+            .await
+            .unwrap_or(None),
+        Err(_) => None,
+    };
+    sup.git_blocked
+        .store(bad_watched.is_some(), std::sync::atomic::Ordering::Relaxed);
+    if bad_watched.is_none() {
+        shared_notes.extend(gc::cache_dirs_warning(sup.worktree()).await);
+    }
+    if bad_watched.is_none()
+        && let (Ok(repo), Some(before)) = (
+            Repo::open(&sup.spec.repo_root).await,
+            prep.shared_before.as_ref(),
+        )
+        && let Ok(after) = Snapshot::take(&repo).await
     {
+        if !after.warnings.is_empty() {
+            shared_notes.push(format!(
+                "Watched files that are not regular files (not compared): {}",
+                after.warnings.join("; ")
+            ));
+        }
         let changes = after.changes_since(before);
         if !changes.is_empty() {
             shared_notes.push(shared_state::report(&changes));
@@ -2893,20 +2920,30 @@ async fn after_worker(sup: &mut Sup, sig: &Signals, lr: LoopResult, prep: &Prepa
         push_error_after_push: sup.hooks.push_error_after_push,
         after_push: Some(&|| sup.exit_point("after_push")),
     };
-    let finished = dispatch::finish(
-        sup.worktree(),
-        &sup.hooks_dir(),
-        sup.spec.worker_config.attribution_line().as_deref(),
-        &sup.spec.task,
-        sup.tracker.as_deref().context("no token")?,
-        &sup.agent,
-        body.clone(),
-        error.is_none(),
-        lost_state(&sup.st().prior_state),
-        target.clone(),
-        &fhooks,
-    )
-    .await;
+    let finished = if let Some(why) = bad_watched {
+        Err(dispatch::FinishError {
+            err: anyhow!(
+                "{why}; no git command was run and the worktree is kept. Remove or \
+                 replace the file in the repository's git directory"
+            ),
+            at: dispatch::FinishFail::BeforePush,
+        })
+    } else {
+        dispatch::finish(
+            sup.worktree(),
+            &sup.hooks_dir(),
+            sup.spec.worker_config.attribution_line().as_deref(),
+            &sup.spec.task,
+            sup.tracker.as_deref().context("no token")?,
+            &sup.agent,
+            body.clone(),
+            error.is_none(),
+            lost_state(&sup.st().prior_state),
+            target.clone(),
+            &fhooks,
+        )
+        .await
+    };
     // 3.
     match finished {
         Ok((code, handoff)) => {
@@ -3113,7 +3150,11 @@ async fn after_worker(sup: &mut Sup, sig: &Signals, lr: LoopResult, prep: &Prepa
     // 4.
     let st = sup.st();
     let fi = st.finish_input.clone().unwrap_or_default();
-    let diff = dispatch::worktree_diff(sup.worktree(), &sup.hooks_dir(), &st.job.base_commit).await;
+    let diff = if sup.git_blocked.load(std::sync::atomic::Ordering::Relaxed) {
+        None
+    } else {
+        dispatch::worktree_diff(sup.worktree(), &sup.hooks_dir(), &st.job.base_commit).await
+    };
     let key = format!("{}-{}", sup.id, now_nanos());
     let (attempt, notes) = sup.new_attempt(
         &st.job,
@@ -3173,7 +3214,14 @@ async fn job_end_cleanup(sup: &Sup) -> Vec<String> {
         .build_dirs
         .clone()
         .unwrap_or_else(|| crate::config::GcConfig::default().build_dirs());
-    let items = gc::clean_scratch(&sup.id, &sup.spec.job_dir, &build_dirs, false).await;
+    let items = gc::clean_scratch(
+        &sup.id,
+        &sup.spec.job_dir,
+        &build_dirs,
+        false,
+        !sup.git_blocked.load(std::sync::atomic::Ordering::Relaxed),
+    )
+    .await;
     let mut notes: Vec<String> = items
         .iter()
         .filter(|i| i.action == gc::Action::Kept)

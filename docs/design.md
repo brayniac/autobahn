@@ -809,7 +809,15 @@ prevent:
   Reported.
 - Files under the hooks directory, including subdirectories such as
   `hooks/pre-commit.d/`. Reported.
-- `info/attributes` and `info/exclude`. Reported.
+- `info/attributes` and `info/exclude`. Reported. They are opened with
+  `O_NONBLOCK` (a symlink is followed), and only a regular file is read. A
+  watched file that is not one (a FIFO, socket, device or directory, or a
+  symlink to one) fails the job before any git command in `finishing` runs,
+  because git reads these files and a FIFO holds each command until its 300 s
+  timeout (AB-131). The job ends `failed` with an error naming the file, the
+  worktree is kept, `finish`'s commit and push are not attempted, and the
+  worktree diff and the scratch search that run git are skipped. The file is
+  left in the repository's git directory for the owner to remove.
 - `info/grafts` (git still honours it), `rr-cache` (creating it enables
   rerere for the user's merges), `shallow` and `objects/info/alternates`. Not
   compared.
@@ -2146,9 +2154,8 @@ commands it started, not the worker's group, which leads a group of its own.
 The limit runs on a thread of its own, so a stalled async runtime does not
 delay it. Most steps above are bounded on their own (a git command by its
 300 s timeout, a server call by the supervisor's retry budget), about 2.5 h
-if every one ran to its limit. `Snapshot::take` is not: it reads
-`info/attributes` and `info/exclude` with a blocking read, which never
-returns if the worker replaced one with a FIFO. Recovery then finishes the
+if every one ran to its limit. A FIFO the worker put at `info/attributes` or
+`info/exclude` no longer reaches the limit (AB-131, below). Recovery then finishes the
 job as for any dead supervisor (subsection 2) and adds "killed by its
 after-worker limit (4 h)" to the job's error, or to its warnings when the
 outcome is already known, and to the handoff it writes.

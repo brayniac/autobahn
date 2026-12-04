@@ -602,12 +602,14 @@ pub async fn check_work(worktree: &Path, spec: Option<&jobfiles::Spec>) -> Work 
 
 /// Rule 4 for one job directory: remove its scratch entries and the build
 /// directories git ignores in its worktree. Returns what was removed (or,
-/// with `dry_run`, would be) and what could not be.
+/// with `dry_run`, would be) and what could not be. With `use_git` false the
+/// worktree is not searched for build output, because that runs git.
 pub async fn clean_scratch(
     job: &str,
     job_dir: &Path,
     build_dirs: &[String],
     dry_run: bool,
+    use_git: bool,
 ) -> Vec<Item> {
     let mut items = Vec::new();
     let mut targets: Vec<(PathBuf, String)> = scratch_entries(job_dir)
@@ -615,7 +617,7 @@ pub async fn clean_scratch(
         .map(|p| (p, "worker scratch in the job directory".to_string()))
         .collect();
     let worktree = job_dir.join("worktree");
-    if worktree.is_dir() {
+    if use_git && worktree.is_dir() {
         for (p, rel) in ignored_build_dirs(&worktree, build_dirs).await {
             targets.push((
                 p,
@@ -1186,7 +1188,7 @@ async fn sweep_job(layout: &Layout, id: &str, opts: &Options) -> Vec<Item> {
         return items;
     }
     // Rule 4.
-    items.extend(clean_scratch(id, &job_dir, &build_dirs, opts.dry_run).await);
+    items.extend(clean_scratch(id, &job_dir, &build_dirs, opts.dry_run, true).await);
     // Rule 5.
     let mut warning: Option<String> = None;
     match &work {

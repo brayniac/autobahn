@@ -1485,6 +1485,54 @@ fn a_fifo_at_the_handoff_path_is_no_handoff() {
     assert!(h.body.contains("wrote no handoff"), "{}", h.body);
 }
 
+/// A worker that replaces a watched file in the repository's `info`
+/// directory with a FIFO ends its job failed within a bound, with an error
+/// naming the file. No AB-126 backstop is involved: git is not run.
+fn fifo_in_git_info_fails_the_job(name: &'static str) {
+    // On its own thread so a regression, which blocks in open() or in git,
+    // fails at recv_timeout instead of hanging.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let job = rt.block_on(async {
+            let s = setup().await;
+            let w = script(
+                &s,
+                "gitfifo.sh",
+                &format!(
+                    "echo feature > feature.txt\n\
+                     f=\"$(git rev-parse --git-common-dir)/info/{name}\"\n\
+                     rm -f \"$f\"\nmkfifo \"$f\"\nexit 0"
+                ),
+            );
+            let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
+            let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+            d.wait(&job.id, Duration::from_secs(50)).await.unwrap()
+        });
+        let _ = tx.send(job);
+    });
+    let job = rx
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the job did not finish within 60 s: finishing blocked on the FIFO");
+    assert_eq!(job.state, JobState::Failed, "{:?}", job.error);
+    let e = job.error.as_deref().unwrap_or_default();
+    assert!(e.contains(&format!("info/{name}")), "{e}");
+    assert!(e.contains("FIFO"), "{e}");
+}
+
+#[test]
+fn a_fifo_at_git_info_attributes_fails_the_job() {
+    fifo_in_git_info_fails_the_job("attributes");
+}
+
+#[test]
+fn a_fifo_at_git_info_exclude_fails_the_job() {
+    fifo_in_git_info_fails_the_job("exclude");
+}
+
 /// A symlink at the handoff path is not followed.
 #[tokio::test]
 async fn a_symlinked_handoff_is_not_followed() {
