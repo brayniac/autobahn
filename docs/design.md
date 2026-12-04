@@ -942,8 +942,8 @@ lock it holds; calling again after it ends succeeds.
 Checkpoint records. `checkpoint` writes
 `<state_dir>/checkpoints/<task ref in lowercase, hex>.json` after its commit
 and before its push: the server, the caller's actor, the task, `release`
-and its state and note, the handoff with its code, the repository and the
-remote. A lock file next to it is held for the whole call. When the server
+and its state and note, the handoff with its code, the repository, the
+remote, and the id of the task's last `task_claimed` event. A lock file next to it is held for the whole call. When the server
 call succeeds the record becomes `recorded`; a `recorded` record is kept 24
 hours, so a retry after a completed call whose answer was lost finds it,
 and the next client start removes it after that. At start, before
@@ -962,14 +962,16 @@ is free and that were written for its server and its actor:
 - no answer: the record stays for the next start.
 
 A retried `checkpoint` uses the record when it was written for the same
-server, actor and body. If the commit it would push is the record's, it
+server, actor and body, and the task's last `task_claimed` event is the one
+that was last when the record was written (a `pickup` since starts a new
+round). If the commit it would push is the record's, it
 reads the newest handoff before recording and returns that handoff if it is
 the record's. If the check before committing refuses it, and the tree is
 clean at the record's commit, the commit is on the remote and the newest
 handoff is the record's, it returns that handoff (with release, the task)
 instead of the refusal. So a deliberate repeat of a checkpoint with the same
-body at the same commit within 24 hours writes nothing, and does not extend
-the lease as `write_handoff` does. A dispatched worker's own client keeps no
+body at the same commit, with no claim in between, within 24 hours writes
+nothing, and does not extend the lease as `write_handoff` does. A dispatched worker's own client keeps no
 records.
 
 Not covered: a `checkpoint` made with no state directory (`Client` with

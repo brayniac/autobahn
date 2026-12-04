@@ -111,11 +111,18 @@ suspected windows found by reading; each is confirmed or refuted below.
   push that lands after the client died is still covered; at start
   `ls-remote` tells whether the push landed. A `recorded` record is kept
   24 hours so a retry after a lost answer is recognised. The dedupe applies
-  only when a record with the same body and commit exists, so a second
-  checkpoint with a new body or commit writes as before. A deliberate
-  repeat of the same body at the same commit within 24 hours returns the
-  first handoff and writes none, so it does not extend the lease as
-  `write_handoff` would; I judged that acceptable, since nothing changed.
+  only when a record with the same body and commit exists and no
+  `task_claimed` event followed it (the record keeps the last claim's
+  event id). The first version had no claim condition and broke
+  `tests/handoff.rs` `a_codex_session_id_in_the_request_metadata_is_recorded`
+  and `a_codex_model_in_the_request_metadata_is_recorded`, which repeat
+  pickup + checkpoint(release) rounds with the same body at the same
+  commit: the second round's handoff was deduped into the first. With the
+  condition, a new pickup starts a new round. A deliberate repeat of the
+  same body at the same commit with no claim in between, within 24 hours,
+  returns the first handoff and writes none, so it does not extend the
+  lease as `write_handoff` would; I judged that acceptable, since nothing
+  changed.
 - Git outlives the call in the MCP process only. A supervisor's git must
   stay in its process group, because recovery kills a dead supervisor's
   group (`procs::kill_owner_group`, test hook `in_finishing_git`).
@@ -138,6 +145,7 @@ one failed at the asserting line:
 | `already_recorded` not consulted | `a_retried_checkpoint_with_release_records_one_handoff` (refused) |
 | `git::outlive_caller` not called | `a_git_commit_outlives_a_client_that_exits_mid_call` (commit never lands) |
 | cancel file written after the pause point | `a_cancel_whose_client_is_killed_still_cancels` (job not canceled) |
+| the record's claim condition dropped (the first version) | `tests/handoff.rs` codex session-id and model tests (second round's handoff deduped) |
 | supervisor compares against no snapshot | `the_shared_state_report_does_not_need_the_dispatching_client` (no `config: changed`) |
 
 ## Ruled out
