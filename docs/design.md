@@ -40,7 +40,13 @@ same audit record whichever interface it came through.
   can be changed with `project-rename`; its former keys stay usable as
   aliases. See "Renaming a project" below.
 - **task**: `<KEY>-<n>`, numbered per project. States: `backlog`, `ready`,
-  `in_progress`, `review`, `blocked`, `done`, `canceled`.
+  `in_progress`, `review`, `blocked`, `done`, `canceled`. Has at most one
+  workstream and any number of labels.
+- **workstream**: the goal a set of tasks in one project serves, such as
+  "inference gateway" or "worker reliability". See "Workstreams and labels"
+  below.
+- **label**: a short string on a task saying what kind of change it is
+  (`bug`, `perf`, `docs`, `test`). Stored in `task_labels`.
 - **handoff**: the outgoing worker's markdown summary of a task, with an
   optional reference to a pushed commit (repo, branch, SHA) and the agent,
   model, session id and machine that wrote it. Append-only; the newest one is
@@ -108,6 +114,68 @@ Not rewritten:
 - `/metrics` series, which are labelled with the current key. Series under the
   old key stop, and series under the new key start with the project's full
   totals.
+
+## Workstreams and labels
+
+A workstream is the goal a task serves, and is used to plan and steer a
+project; a label says what kind of change a task is, and is used only to
+filter. A kind of work that never ends, such as performance or correctness,
+is a label, because it cannot be finished and does not help decide what to
+do next.
+
+Migration 0011 adds both.
+
+- `workstreams`: `project_id`, `slug` (unique within the project, 1-40
+  characters of a-z, 0-9 or '-', fixed once created; every tool trims and
+  lower-cases a slug before using it, so `Launch` names `launch`), `name`,
+  `goal` (one paragraph), `done_condition` (NULL for a standing workstream, one with no
+  end) and `state` (`active`, `paused` or `done`), with timestamps.
+- `tasks.workstream_id`: nullable; every task that existed before the
+  migration has none. Two triggers, on insert and on an update of
+  `workstream_id` or `project_id`, refuse a `workstream_id` that names no
+  workstream (`workstream not found`) or one in another project
+  (`workstream belongs to another project`), for any writer.
+- `task_labels`: one row per (task, label). A table was chosen over a JSON
+  column on `tasks` so the label filter in `search_tasks` uses the
+  `task_labels_label` index instead of parsing JSON per row, and the
+  primary key keeps a task's labels distinct. Labels are trimmed and
+  lower-cased; each is 1-32 characters of a-z, 0-9, '-', '_' or '.'; a task
+  has at most 10.
+
+Tools:
+
+- `create_workstream`, `update_workstream` (name, goal, done condition,
+  state; an empty done condition clears it) and `list_workstreams` (with
+  each workstream's open and done task counts; open means not `done` or
+  `canceled`). They record `workstream_created` and `workstream_updated` in
+  the project's activity, with the slug in `data.workstream`.
+- `create_task` and `update_task` take `workstream` (a slug in the task's
+  project; on update an empty string clears it) and `labels` (on update, the
+  complete new set; an empty list removes them). A slug that exists only in
+  another project is refused, naming that project if the caller can see it.
+  An update that changes either records `task_updated` with
+  `data.workstream = {from, to}` or `data.labels = {from, to}`; setting
+  the value a task already has records neither. `task_created` carries
+  both.
+- `search_tasks` filters by `workstream` (a slug, matched in every visible
+  project unless `project` is given; empty string for tasks with no
+  workstream) and `label`. `GET /api/tasks` takes the same two parameters.
+- `get_task` and every other tool that returns a task include `workstream`
+  (the slug or null) and `labels` (sorted).
+- `project_brief` keeps `open_tasks`, the flat list of open tasks in
+  state then priority order, and adds two lists that group the refs of
+  those tasks. `by_workstream` holds each active workstream by name,
+  including ones with no open tasks, then each done workstream that still
+  has open tasks, then a group with a null workstream for tasks with none.
+  `paused_workstreams` holds the paused workstreams. Each group's `tasks`
+  is a list of refs (e.g. `WEB-12`) in `open_tasks` order, so a task's
+  fields appear once. The brief covers at most 100 open tasks; the counts
+  on each workstream cover all of them.
+  `GET /api/projects/{key}/workstreams` lists a project's workstreams.
+
+There is no `autobahn-admin` subcommand for workstreams; they are managed
+through the MCP tools above, which any member of the project's customer
+can call.
 
 ## Task leases
 
@@ -4129,7 +4197,8 @@ defined for `attention` above), trimmed; if every non-blank line is a
 heading, the text of the first heading that has text, else empty; and
 `handoff.left_to_do`), `attempt_recorded` (outcome in `data`),
 `attempt_reviewed` (verdict in `data`), `lease_expired`, `doc_written`,
-`project_created`, `project_updated` and `project_renamed`. The other
+`project_created`, `project_updated`, `project_renamed`,
+`workstream_created` and `workstream_updated`. The other
 recorded kinds, `progress`, `lease_renewed`, `customer_created`,
 `training_opt_in_changed` and `training_changed`, are left out. `holding`
 lists tasks with a live lease at `until`, with the holder.
@@ -4214,11 +4283,12 @@ while writes fail.
 |---|---|
 | `whoami` | The calling actor and the customers it can see. |
 | `list_projects` | Projects visible to the caller, with open task counts. |
-| `project_brief` | One call for orientation: summary, open tasks, recent events, doc index. |
+| `project_brief` | One call for orientation: summary, open tasks, their refs grouped by workstream (paused workstreams separately), recent events, doc index. |
 | `create_customer`, `create_project`, `update_project` | Setup. `create_customer` is admin-only. |
-| `search_tasks` | Filter by text, project, state, `mine`. |
+| `search_tasks` | Filter by text, project, state, `mine`, workstream, label. |
 | `get_task` | Task detail and its event history. |
-| `create_task`, `update_task` | Task edits. |
+| `create_task`, `update_task` | Task edits, including workstream and labels. |
+| `create_workstream`, `update_workstream`, `list_workstreams` | A project's goals. See "Workstreams and labels". |
 | `claim_task`, `log_progress`, `release_task`, `complete_task` | Work on a task under a lease. `claim_task` returns the latest handoff; `release_task` accepts one. |
 | `write_handoff`, `list_handoffs` | Checkpoint a task you hold, and read a task's handoffs. |
 | `list_attempts`, `review_attempt` | A task's worker runs, and a structured review of one. |

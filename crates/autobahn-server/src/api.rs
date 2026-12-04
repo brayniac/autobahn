@@ -18,7 +18,7 @@ use crate::error::{Error, Result};
 use crate::mcp::{Mcp, WhoAmI};
 use crate::model::{
     Actor, Attempt, Doc, DocHit, DocSummary, Event, Handoff, NewAttempt, Project, ProjectBrief,
-    Task, TaskDetail, TaskState,
+    Task, TaskDetail, TaskState, Workstream,
 };
 use crate::service::{DocScope, Service, TaskFilter};
 
@@ -51,6 +51,7 @@ pub fn router(svc: Service, config: Config) -> Router {
         .route("/me", get(me))
         .route("/projects", get(projects))
         .route("/projects/{key}", get(project_brief))
+        .route("/projects/{key}/workstreams", get(workstreams))
         .route("/tasks", get(tasks))
         .route("/tasks/{reference}", get(task))
         .route("/tasks/{reference}/handoffs", get(handoffs))
@@ -204,6 +205,14 @@ async fn project_brief(
     Ok(Json(svc.project_brief(&a, &key).await?))
 }
 
+async fn workstreams(
+    State(svc): State<Service>,
+    axum::Extension(a): Me,
+    Path(key): Path<String>,
+) -> Result<Json<Vec<Workstream>>> {
+    Ok(Json(svc.list_workstreams(&a, &key, None).await?))
+}
+
 #[derive(Deserialize)]
 struct TasksQ {
     query: Option<String>,
@@ -215,6 +224,9 @@ struct TasksQ {
     all: bool,
     #[serde(default)]
     mine: bool,
+    /// Workstream slug; empty for tasks with no workstream.
+    workstream: Option<String>,
+    label: Option<String>,
     limit: Option<i64>,
 }
 
@@ -242,6 +254,8 @@ async fn tasks(
         states,
         open_only: !q.all,
         mine: q.mine,
+        workstream: q.workstream,
+        label: q.label,
         limit: q.limit,
     };
     Ok(Json(svc.search_tasks(&a, &f).await?))
