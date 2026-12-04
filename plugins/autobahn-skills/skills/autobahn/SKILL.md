@@ -114,8 +114,9 @@ To stop working on a task without finishing it, call `checkpoint` with
 `release` set. Use `release_state` `blocked` if it cannot proceed without
 someone else, else leave the default, `ready`.
 
-If `checkpoint` fails after the push, the error says so; check
-`list_handoffs` before calling it again. Handoff bodies are limited to
+If `checkpoint` fails after the push, the error says so. Call it again
+with the same body: it records the handoff only if the server does not
+have it. Handoff bodies are limited to
 64 KiB; put longer material in a doc with `write_doc` and link it.
 
 ## 3. Write the handoff
