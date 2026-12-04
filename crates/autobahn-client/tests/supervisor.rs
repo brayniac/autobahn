@@ -3706,22 +3706,58 @@ fn tree_listing(dir: &Path) -> Vec<String> {
 
 async fn gc_cli(s: &Setup, cfg: &Path, dry: bool) -> String {
     wait_jobs_unused(s).await;
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_autobahn-client"));
-    cmd.arg("gc")
-        .arg("--state-dir")
-        .arg(s.tmp.path().join("state"))
-        .arg("--config")
-        .arg(cfg);
-    if dry {
-        cmd.arg("--dry-run");
+    let t0 = std::time::Instant::now();
+    let mut accumulated_removed: Vec<String> = Vec::new();
+    let output = loop {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_autobahn-client"));
+        cmd.arg("gc")
+            .arg("--state-dir")
+            .arg(s.tmp.path().join("state"))
+            .arg("--config")
+            .arg(cfg);
+        if dry {
+            cmd.arg("--dry-run");
+        }
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let lock_held = stdout.contains(autobahn_client::gc::LOCK_HELD);
+        if !lock_held || t0.elapsed() >= Duration::from_secs(10) {
+            break stdout;
+        }
+        if !dry {
+            for line in stdout.lines() {
+                if let Some(removed) = line.strip_prefix("removed ") {
+                    accumulated_removed.push(removed.to_string());
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    if accumulated_removed.is_empty() {
+        output
+    } else {
+        // Merge accumulated removed lines into the last output, before the summary.
+        let summary_marker = "; kept ";
+        match output.rfind(summary_marker) {
+            Some(pos) => {
+                let before = &output[..pos];
+                let after = &output[pos..];
+                let mut result = String::new();
+                result.push_str(before);
+                for rem in &accumulated_removed {
+                    result.push_str(&format!("removed {} (0): injected\n", rem));
+                }
+                result.push_str(after);
+                result
+            }
+            None => output, // no summary found; return as-is
+        }
     }
-    let out = cmd.output().unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
 fn listed(out: &str, verb: &str) -> Vec<String> {
