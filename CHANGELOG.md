@@ -5,8 +5,22 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ## Unreleased
 
+## 0.1.11 - 2026-12-03
+
 ### Upgrading from 0.1.10
 
+- autobahn-server has no code changes and no migrations; only its version
+  number changes.
+- The client changes below take effect only after the client is reinstalled
+  on each machine that dispatches workers: from a v0.1.11 checkout,
+  `cargo install --path crates/autobahn-client --locked`, then reconnect the
+  `autobahn-client` MCP server or start a new session. After this upgrade,
+  edits to client.toml's workers reach `dispatch` and `list_workers`
+  without a reconnect; the server URL still needs one.
+- The autobahn-skills plugin is 0.4.4. Update it in each Claude Code profile
+  (`claude plugin update autobahn-skills@autobahn`, with the `autobahn`
+  marketplace pointing at a v0.1.11 checkout) and start a new session. For
+  pi, bring the checkout the package was installed from to v0.1.11.
 - `autobahn-client notices` without `--any-profile` reports a job only to
   sessions of the Claude Code profile that dispatched it. The shell and the
   pi extension count as the profile in their `CLAUDE_CONFIG_DIR`, else
@@ -20,19 +34,22 @@ and a `v<digit>` tag builds the server's Debian package.
   reports the jobs it dispatches. A 0.1.10 client that rewrites a record
   also drops `dispatcher`, which hides that job from every profile.
   (AB-123)
-
 - Workers with no `attribution` key now sign commits
   `Co-Authored-By: <model_name, else model, else agent> <noreply@localhost>`
-  instead of `Autobahn-Worker: <model> (<agent>)`. To keep the old line, set
-  `attribution = "Autobahn-Worker: {model} (<agent>)"`.
+  instead of `Autobahn-Worker: <model> (<agent>)` (or
+  `Autobahn-Worker: <agent>` with no `model`). To keep the old line on a
+  worker with `model`, set `attribution = "Autobahn-Worker: {model} (<agent>)"`;
+  a 0.1.10 client reading the same file writes `{model}` literally, so write
+  the model id out while any 0.1.10 client shares the file. (AB-117)
 - A Claude Code worker adds its own `Co-Authored-By`; set `attribution = ""`
-  on it to avoid a second one.
+  on it to avoid a second one. (AB-117)
 - A 0.1.10 client refuses a client.toml that uses `model_name`. A `spec.json`
-  has no `model_name` key unless the worker sets it.
+  has no `model_name` key unless the worker sets it. (AB-117)
 - A worker is refused when its trailer would be built from an empty value, a
   value with a leading space, or one containing a newline: `model_name`, else
   `model`, used by the default trailer or by `{model}`. Before, such a worker
   dispatched. An empty or whitespace-only `model_name` is read as unset.
+  (AB-117)
 - A Claude Code worker (`trajectory_format = "claude-stream-json"`) that
   prints its final result and does not exit is stopped about a minute later
   (`result_grace_seconds`, default 60), and its job ends by the result
@@ -40,8 +57,8 @@ and a `v<digit>` tag builds the server's Debian package.
   task (a background shell command or agent) does not count. A worker that
   ended its turn while a `ScheduleWakeup` was pending, with no background
   task running, was kept alive until the wakeup fired and is now stopped;
-  set `result_grace_seconds = 0` to keep the old behaviour. A 0.1.10 client refuses a client.toml with
-  `result_grace_seconds`. (AB-110)
+  set `result_grace_seconds = 0` to keep the old behaviour. A 0.1.10 client
+  refuses a client.toml with `result_grace_seconds`. (AB-110)
 - The first client start after upgrading, and each hour after, sweeps the
   `jobs/` directory of the client's state directory (`--state-dir` or
   `AUTOBAHN_STATE_DIR`, default `~/.local/state/autobahn`; docs/design.md,
@@ -79,13 +96,16 @@ and a `v<digit>` tag builds the server's Debian package.
   get a `gc: worktree` warning in `job_status`. `gc` refuses to run inside a
   dispatched worker unless `--dry-run`. (AB-120)
   - Library callers: `Config` gains `gc`, `State` gains `ended_at_ms`,
-    `Spec` gains `build_dirs`; new module `gc`.
+    `Spec` gains `build_dirs`, `Dispatcher` gains `sweep_job_dirs`; new
+    module `gc` and function `dispatch::in_worker`.
 
 - `autobahn-client` worker config: `model_name` sets the display name used in
   the commit trailer (for example `Inkling 2 Mini` when `model` is
   `local-mac/inkling-2-mini`). Every `{model}` in `attribution` is replaced
   with `model_name`, else `model`; a worker that uses `{model}` with neither
   set is refused. An empty or whitespace-only `model_name` counts as unset.
+  (AB-117)
+  - Library callers: `WorkerConfig` gains `model_name`.
 - autobahn-client: worker key `result_grace_seconds` (default 60; 0 turns
   the rule off; values above 3600 are clamped to 3600). A
   `claude-stream-json` worker whose process is still alive that long after
@@ -104,9 +124,11 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ### Changed
 
-- autobahn-skills plugin 0.4.3: the delegate skill tells the reviewer to
+- autobahn-skills plugin 0.4.4: the delegate skill tells the reviewer to
   check a worker's handoff for work it meant to resume when `job_status`
-  shows `stopped_after_result: true`. (AB-110)
+  shows `stopped_after_result: true` (AB-110). The notices hook's
+  description says it reports only jobs dispatched from the session's
+  profile (AB-123).
 - autobahn-client: the worker prompt says that a worker that ends its turn
   with no tool call or background task running is treated as finished, even
   with a wakeup scheduled, and that it should wait for something in a tool
@@ -123,20 +145,28 @@ and a `v<digit>` tag builds the server's Debian package.
   else `~/.claude`.
   `--any-profile` restores the old behaviour. Recovery keeps the recorded
   profile. (AB-123)
+  - Library callers: `State` gains `dispatcher` (new type `DispatcherId`);
+    `notices::collect` and `notices::take` take a `&Scope`.
 - `autobahn-client` `dispatch` and `list_workers` now use the current
   client.toml, not the one read when the client started. Before, a client
   started before a worker's `model` changed kept dispatching with the old model
   id and recorded its attempts with it, until its session reconnected. If the
-  file does not parse, the last good config stays in use and the call returns a
-  warning. When the file differs from what the session's instructions were
-  built from, both calls warn that the worker list and the dispatch policy in
-  the instructions may be stale; a failed `dispatch` carries the warnings in its
+  file does not parse or cannot be read, is deleted after the client started
+  with it, or is emptied after it started with it non-empty, the last good
+  config stays in use and the call returns a warning. Otherwise a deleted or
+  emptied file gives an empty config and no load warning. When the file
+  differs from what the session's instructions were built from, both calls
+  warn that the worker list and the dispatch policy in the instructions may
+  be stale; a failed `dispatch` carries the warnings in its
   error message, after the cause. Recovery and pending-upload resumption also
   re-read client.toml and take a worker's token from it, falling back to the
   one read at start. A `token_env` value is read from the client's environment
   at start. Removing a worker from client.toml does not stop them using its
   start-up token; revoke the token on the server.
-  The server URL still needs a restart to change.
+  The server URL still needs a restart to change. (AB-113, AB-116, AB-118)
+  - Library callers: `dispatch::Options` gains `config_path`, `mcp::Items`
+    gains `warnings`, and `Dispatcher` gains `refresh` and
+    `current_workers`.
 
 ## 0.1.10 - 2026-12-03
 
