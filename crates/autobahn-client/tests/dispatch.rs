@@ -3278,6 +3278,12 @@ async fn extend_job_moves_the_deadline_up_to_the_cap() {
 /// A child of the worker in a process group of its own, as Claude Code
 /// runs a Bash tool call, counts as progress: a worker that waits silently
 /// on one for three times its idle timeout is not stopped.
+///
+/// The idle clock starts when the worker is spawned, so the idle timeout
+/// must cover the supervisor's start-up writes, the shell and perl
+/// starting, and one 200 ms check before the tool call is first seen.
+/// That took up to 2.0 s on a loaded machine, where a 1 s idle timeout
+/// failed 7 runs in 25 (AB-111, docs/journal/2026-12-03-flaky-client-tests.md).
 #[tokio::test]
 async fn a_running_tool_call_keeps_a_quiet_worker_alive() {
     let s = setup().await;
@@ -3286,11 +3292,11 @@ async fn a_running_tool_call_keeps_a_quiet_worker_alive() {
     let waiting = script(
         &s,
         "waiting.sh",
-        "perl -e 'setpgrp(0, 0); exec @ARGV' sleep 3 &\nwait $!",
+        "perl -e 'setpgrp(0, 0); exec @ARGV' sleep 9 &\nwait $!",
     );
     let d = deadline_dispatcher(&s, &waiting, |h| {
         h.timeout_ms = Some(60_000);
-        h.idle_timeout_ms = Some(1000);
+        h.idle_timeout_ms = Some(3000);
         h.term_grace_ms = Some(1000);
     });
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();

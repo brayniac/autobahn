@@ -295,13 +295,36 @@ fn state(s: &Setup, id: &str) -> Value {
 async fn wait_file(p: &Path, secs: u64) {
     let t = std::time::Instant::now();
     while !p.exists() {
-        assert!(
-            t.elapsed() < Duration::from_secs(secs),
-            "{} did not appear",
-            p.display()
-        );
+        if t.elapsed() >= Duration::from_secs(secs) {
+            // A job file, <state>/jobs/<id>/<name>: say where the job is.
+            let report = match (p.parent(), p.ancestors().nth(3)) {
+                (Some(dir), Some(state))
+                    if p.ancestors().nth(2).is_some_and(|j| j.ends_with("jobs")) =>
+                {
+                    job_report(state, &dir.file_name().unwrap().to_string_lossy())
+                }
+                _ => String::new(),
+            };
+            panic!("{} did not appear in {secs} s{report}", p.display());
+        }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// A job's phase and the end of its supervisor log, for a failure message.
+fn job_report(state: &Path, id: &str) -> String {
+    let ctl = state.join("supervisors").join(id);
+    let phase = std::fs::read(ctl.join("state.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .map(|v| v["phase"].to_string())
+        .unwrap_or_else(|| "unreadable".into());
+    let log = std::fs::read_to_string(ctl.join("supervisor.log")).unwrap_or_default();
+    let tail: String = log
+        .chars()
+        .skip(log.chars().count().saturating_sub(2000))
+        .collect();
+    format!("\njob {id}: phase {phase}; supervisor.log ends:\n{tail}")
 }
 
 /// Whether `pid` is a running process. A zombie counts as gone: on Linux the
@@ -1631,7 +1654,18 @@ async fn the_queue_is_fifo() {
             {
                 break id.clone();
             }
-            assert!(t.elapsed() < Duration::from_secs(60));
+            if t.elapsed() >= Duration::from_secs(60) {
+                let state = s.tmp.path().join("state");
+                let last = order.last().unwrap_or(&a.id);
+                let reports: String = std::iter::once(last)
+                    .chain(ids.iter().filter(|id| !order.contains(*id)))
+                    .map(|id| job_report(&state, id))
+                    .collect();
+                panic!(
+                    "no queued job started within 60 s of job {last} getting go; started so \
+                     far: {order:?}{reports}"
+                );
+            }
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
         order.push(next.clone());

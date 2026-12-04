@@ -85,6 +85,7 @@ Newest first. Entries dated 2026-11-30 are retrospective, reconstructed on
 
 | Opened | Effort | Status | Result |
 | --- | --- | --- | --- |
+| 2026-12-03 | [Four intermittent autobahn-client tests](2026-12-03-flaky-client-tests.md) | open | Retry stub lost the response before rmcp ran the tool (27/200 to 0/200); tool-call test idle timeout 1 s to 3 s (7/25 to 0/25 under load); the two queue tests not reproduced at normal priority, diagnostics added |
 | 2026-12-03 | [Report a job only to the Claude Code profile that dispatched it](2026-12-03-notices-profile.md) | shipped | `dispatcher.profile` written at dispatch; `notices` filters on it (`--profile`, `--any-profile`); records with no profile are not reported without `--any-profile`; session id recorded, not filtered on; state dir via `AUTOBAHN_STATE_DIR` |
 | 2026-12-03 | [Stop a Claude Code worker at its final result when the process does not exit](2026-12-03-stop-after-result.md) | shipped | Cause: a pending `ScheduleWakeup` keeps `claude -p` alive after its result (reproduced); `result_grace_seconds` (60 s) then SIGTERM/SIGKILL, end from the result event; a result while `background_tasks_changed` lists a task is not final (captured); the stopped job's handoff says it was stopped |
 | 2026-12-03 | [Default commit trailer `Co-Authored-By`, `{model}` and `model_name`](2026-12-03-default-trailer-model-name.md) | shipped | Default is `Co-Authored-By: <model_name, else model, else agent> <noreply@localhost>`; `{model}` in `attribution`; `model_name` left out of spec.json when unset |
