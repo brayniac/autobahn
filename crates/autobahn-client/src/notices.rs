@@ -63,9 +63,38 @@ pub struct Args {
     /// and `UserPromptSubmit`, a block decision for `Stop`.
     #[arg(long, value_parser = ["claude"])]
     pub hook: Option<String>,
-    /// Where job records live. Default: ~/.local/state/autobahn.
+    /// Where job records live. Default: ~/.local/state/autobahn. A profile
+    /// whose client uses another state directory sets AUTOBAHN_STATE_DIR in
+    /// its Claude Code settings `env`, so the hook reads the same one.
     #[arg(long, env = "AUTOBAHN_STATE_DIR")]
     pub state_dir: Option<PathBuf>,
+    /// Report only jobs dispatched from this Claude Code profile (a
+    /// `CLAUDE_CONFIG_DIR`). Default: the `CLAUDE_CONFIG_DIR` of this
+    /// process, else ~/.claude.
+    #[arg(long, conflicts_with = "any_profile")]
+    pub profile: Option<PathBuf>,
+    /// Report jobs of every profile, including records with no profile.
+    #[arg(long)]
+    pub any_profile: bool,
+}
+
+/// Which jobs a caller is told about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Scope {
+    /// Every job.
+    Any,
+    /// Jobs whose recorded dispatcher profile is this one. A record with no
+    /// dispatcher (written by a client before AB-123) is not in any profile.
+    Profile(String),
+}
+
+impl Scope {
+    fn admits(&self, st: &State) -> bool {
+        match self {
+            Scope::Any => true,
+            Scope::Profile(p) => st.dispatcher.as_ref().is_some_and(|d| &d.profile == p),
+        }
+    }
 }
 
 /// One thing a lead should hear about.
@@ -84,13 +113,16 @@ pub struct Notice {
 }
 
 /// Every current notice in `layout`, by job id.
-pub fn collect(layout: &Layout, now_ms: u64) -> Vec<Notice> {
+pub fn collect(layout: &Layout, scope: &Scope, now_ms: u64) -> Vec<Notice> {
     let mut out = Vec::new();
     for id in layout.job_ids() {
         let ctl = layout.ctl(&id);
         let Ok(st) = jobfiles::read_state(&ctl) else {
             continue;
         };
+        if !scope.admits(&st) {
+            continue;
+        }
         if let Some(n) = notice_for(&id, &ctl, &st, now_ms) {
             out.push(n);
         }
@@ -318,8 +350,8 @@ impl Marker {
 
 /// The new notices for `session`, recording them as seen; every current
 /// notice, unrecorded, with `all`.
-pub fn take(layout: &Layout, session: &str, all: bool, now_ms: u64) -> Vec<Notice> {
-    let current = collect(layout, now_ms);
+pub fn take(layout: &Layout, scope: &Scope, session: &str, all: bool, now_ms: u64) -> Vec<Notice> {
+    let current = collect(layout, scope, now_ms);
     if all {
         return current;
     }
@@ -431,6 +463,19 @@ pub fn main(args: &[String]) -> i32 {
     };
     let layout = Layout::new(&state_dir);
     let now = jobfiles::now_ms();
+    let scope = if a.any_profile {
+        Scope::Any
+    } else {
+        let given = a.profile.as_ref().map(|p| p.display().to_string());
+        let env = std::env::var("CLAUDE_CONFIG_DIR").ok();
+        let home = std::env::var("HOME").ok();
+        let dir = given.as_deref().or(env.as_deref());
+        match jobfiles::profile_dir(dir, home.as_deref()) {
+            Some(p) => Scope::Profile(p),
+            // No profile can be told: report nothing rather than everything.
+            None => return 0,
+        }
+    };
     match a.hook.as_deref() {
         Some(_) => {
             let mut input = String::new();
@@ -452,14 +497,14 @@ pub fn main(args: &[String]) -> i32 {
             if claude_hook_output(event, "x").is_none() {
                 return 0;
             }
-            let text = render(&take(&layout, &session, a.all, now));
+            let text = render(&take(&layout, &scope, &session, a.all, now));
             if let Some(out) = claude_hook_output(event, &text) {
                 let _ = writeln!(std::io::stdout(), "{out}");
             }
         }
         None => {
             let session = a.session.as_deref().unwrap_or(DEFAULT_SESSION);
-            let text = render(&take(&layout, session, a.all, now));
+            let text = render(&take(&layout, &scope, session, a.all, now));
             let _ = write!(std::io::stdout(), "{text}");
         }
     }
@@ -543,7 +588,13 @@ mod tests {
         }
 
         fn take(&self, session: &str) -> Vec<Notice> {
-            take(&self.layout, session, false, jobfiles::now_ms())
+            take(
+                &self.layout,
+                &Scope::Any,
+                session,
+                false,
+                jobfiles::now_ms(),
+            )
         }
     }
 
@@ -557,6 +608,76 @@ mod tests {
             s.job.error = Some(error);
             s.job.attempt = Some(attempt);
         }
+    }
+
+    fn from_profile(p: &'static str) -> impl FnOnce(&mut State) {
+        move |s| {
+            done(End::Failed, "boom", "att")(s);
+            s.dispatcher = Some(jobfiles::DispatcherId {
+                profile: p.into(),
+                client_config: None,
+                session: None,
+            });
+        }
+    }
+
+    fn collect_for(fx: &Fixture, scope: &Scope) -> Vec<String> {
+        let mut v: Vec<String> = collect(&fx.layout, scope, jobfiles::now_ms())
+            .into_iter()
+            .map(|n| n.job)
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn a_job_is_reported_to_its_dispatchers_profile_only() {
+        let fx = Fixture::new();
+        fx.put("ja", "AB-1", from_profile("/p/a"));
+        fx.put("jb", "AB-2", from_profile("/p/b"));
+        assert_eq!(collect_for(&fx, &Scope::Profile("/p/a".into())), ["ja"]);
+        assert_eq!(collect_for(&fx, &Scope::Profile("/p/b".into())), ["jb"]);
+        assert!(collect_for(&fx, &Scope::Profile("/p/c".into())).is_empty());
+        let n = take(
+            &fx.layout,
+            &Scope::Profile("/p/b".into()),
+            "s",
+            false,
+            jobfiles::now_ms(),
+        );
+        assert_eq!(n.len(), 1);
+        assert_eq!(n[0].task, "AB-2");
+    }
+
+    #[test]
+    fn a_job_record_with_no_profile_is_not_reported_to_a_profile() {
+        let fx = Fixture::new();
+        fx.put("jold", "AB-1", done(End::Failed, "boom", "att"));
+        assert!(collect_for(&fx, &Scope::Profile("/p/a".into())).is_empty());
+        assert_eq!(collect_for(&fx, &Scope::Any), ["jold"]);
+    }
+
+    #[test]
+    fn any_profile_reports_every_job() {
+        let fx = Fixture::new();
+        fx.put("ja", "AB-1", from_profile("/p/a"));
+        fx.put("jb", "AB-2", from_profile("/p/b"));
+        fx.put("jold", "AB-3", done(End::Failed, "boom", "att"));
+        assert_eq!(collect_for(&fx, &Scope::Any), ["ja", "jb", "jold"]);
+    }
+
+    #[test]
+    fn a_rejected_release_follows_the_jobs_profile() {
+        let fx = Fixture::new();
+        fx.put("ja", "AB-1", |s| {
+            from_profile("/p/a")(s);
+            s.job.state = JobState::Succeeded;
+            s.end = Some(End::Succeeded);
+        });
+        let ctl = fx.layout.ctl("ja");
+        std::fs::write(ctl.join(crate::supervisor::REJECTED_RELEASE_FILE), b"{}").unwrap();
+        assert_eq!(collect_for(&fx, &Scope::Profile("/p/a".into())), ["ja"]);
+        assert!(collect_for(&fx, &Scope::Profile("/p/b".into())).is_empty());
     }
 
     #[test]
@@ -672,7 +793,10 @@ mod tests {
         assert_eq!(fx.take("s2").len(), 1, "s2 never saw it");
         assert_eq!(fx.take("s2").len(), 0);
         // --all ignores the marker and does not consume.
-        assert_eq!(take(&fx.layout, "s1", true, jobfiles::now_ms()).len(), 1);
+        assert_eq!(
+            take(&fx.layout, &Scope::Any, "s1", true, jobfiles::now_ms()).len(),
+            1
+        );
         // A new failure still reaches s1.
         fx.put("j2", "AB-11", done(End::Failed, "boom", "a2"));
         let n = fx.take("s1");

@@ -1,0 +1,53 @@
+# Captured 2026-12-03 with Claude Code 2.1.336: CLAUDE_CONFIG_DIR=/tmp/hookcap/profile claude -p hi --mcp-config <stub>
+# Hooks (SessionStart, UserPromptSubmit) and an MCP server process each dumped their CLAUDE*/MCP* environment and the hook its stdin.
+# AUTOBAHN_* lines (the capture ran inside a dispatched worker) and the messaging token are removed.
+=== sessionstart
+CLAUDE_CODE_CHILD_NOTES_DIR=/private/tmp/claude-501/-private-tmp-hookcap/9a5bc244-270d-4fa1-9f25-ffc04bce9ab8/started
+CLAUDE_CODE_CHILD_SESSION=1
+CLAUDE_CODE_ENTRYPOINT=sdk-cli
+CLAUDE_CODE_EXECPATH=/home/user/.local/share/claude/versions/2.1.336
+CLAUDE_CODE_MESSAGING_SOCKET=/tmp/cc-socks/6533.sock
+CLAUDE_CODE_MESSAGING_TOKEN=<redacted>
+CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=10800000
+CLAUDE_CODE_SESSION_ATTENDED=0
+CLAUDE_CODE_SESSION_ID=9a5bc244-270d-4fa1-9f25-ffc04bce9ab8
+CLAUDE_CONFIG_DIR=/tmp/hookcap/profile
+CLAUDE_EFFORT=medium
+CLAUDE_ENV_FILE=/tmp/hookcap/profile/session-env/9a5bc244-270d-4fa1-9f25-ffc04bce9ab8/sessionstart-hook-0.sh
+CLAUDE_PID=6533
+CLAUDE_PROJECT_DIR=/private/tmp/hookcap
+CLAUDECODE=1
+--stdin
+{"session_id":"9a5bc244-270d-4fa1-9f25-ffc04bce9ab8","transcript_path":"/tmp/hookcap/profile/projects/-private-tmp-hookcap/9a5bc244-270d-4fa1-9f25-ffc04bce9ab8.jsonl","cwd":"/private/tmp/hookcap","hook_event_name":"SessionStart","source":"startup"}
+=== userpromptsubmit
+CLAUDE_CODE_CHILD_NOTES_DIR=/private/tmp/claude-501/-private-tmp-hookcap/9a5bc244-270d-4fa1-9f25-ffc04bce9ab8/started
+CLAUDE_CODE_CHILD_SESSION=1
+CLAUDE_CODE_ENTRYPOINT=sdk-cli
+CLAUDE_CODE_EXECPATH=/home/user/.local/share/claude/versions/2.1.336
+CLAUDE_CODE_MESSAGING_SOCKET=/tmp/cc-socks/6533.sock
+CLAUDE_CODE_MESSAGING_TOKEN=<redacted>
+CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=10800000
+CLAUDE_CODE_SESSION_ATTENDED=0
+CLAUDE_CODE_SESSION_ID=9a5bc244-270d-4fa1-9f25-ffc04bce9ab8
+CLAUDE_CONFIG_DIR=/tmp/hookcap/profile
+CLAUDE_EFFORT=medium
+CLAUDE_PID=6533
+CLAUDE_PROJECT_DIR=/private/tmp/hookcap
+CLAUDECODE=1
+--stdin
+{"session_id":"9a5bc244-270d-4fa1-9f25-ffc04bce9ab8","transcript_path":"/tmp/hookcap/profile/projects/-private-tmp-hookcap/9a5bc244-270d-4fa1-9f25-ffc04bce9ab8.jsonl","cwd":"/private/tmp/hookcap","prompt_id":"7a3d52eb-dba2-4fb6-b7d9-19a738956326","permission_mode":"default","hook_event_name":"UserPromptSubmit","prompt":"hi"}
+=== mcp-env
+CLAUDE_CODE_CHILD_NOTES_DIR=/private/tmp/claude-501/-private-tmp-hookcap/9a5bc244-270d-4fa1-9f25-ffc04bce9ab8/started
+CLAUDE_CODE_ENTRYPOINT=sdk-cli
+CLAUDE_CODE_EXECPATH=/home/user/.local/share/claude/versions/2.1.336
+CLAUDE_CODE_LAUNCHED_BY_SESSION_IDS=9a5bc244-270d-4fa1-9f25-ffc04bce9ab8
+CLAUDE_CODE_MESSAGING_SOCKET=/tmp/cc-socks/6533.sock
+CLAUDE_CODE_MESSAGING_TOKEN=<redacted>
+CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=10800000
+CLAUDE_CODE_SESSION_ATTENDED=0
+CLAUDE_CODE_SESSION_ID=9a5bc244-270d-4fa1-9f25-ffc04bce9ab8
+CLAUDE_CONFIG_DIR=/tmp/hookcap/profile
+CLAUDE_EFFORT=medium
+CLAUDE_PID=61745
+CLAUDE_PROJECT_DIR=/private/tmp/hookcap
+CLAUDECODE=1

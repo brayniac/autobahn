@@ -210,7 +210,58 @@ pub struct State {
     /// `tool_call`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_progress: Option<String>,
+    /// Who dispatched the job. Written once by `dispatch` and never changed,
+    /// so a recovery keeps it. Absent in records written before AB-123.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatcher: Option<DispatcherId>,
     pub job: Job,
+}
+
+/// The client that dispatched a job (AB-123). `notices` reports a job only
+/// to a session of the same profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DispatcherId {
+    /// The dispatching client's Claude Code profile: its `CLAUDE_CONFIG_DIR`
+    /// canonicalised, or `~/.claude` when that is unset. See [`profile_dir`].
+    pub profile: String,
+    /// The client config file the dispatcher read, if it read one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_config: Option<PathBuf>,
+    /// The dispatching Claude Code session (`CLAUDE_CODE_SESSION_ID` in the
+    /// MCP server's environment; the same id a hook gets as `session_id`,
+    /// tests/fixtures/claude-hook-env.txt). Recorded for diagnosis; `notices`
+    /// does not filter on it (docs/journal/2026-12-03-notices-profile.md).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+}
+
+/// The profile directory for a `CLAUDE_CONFIG_DIR` value (`None` or empty:
+/// unset) and `HOME`, as the string recorded in [`DispatcherId::profile`] and
+/// compared by `notices`. Canonicalised when the directory exists, so a
+/// symlink and its target are one profile; otherwise the path as given,
+/// with a trailing `/` removed.
+pub fn profile_dir(config_dir: Option<&str>, home: Option<&str>) -> Option<String> {
+    let dir = match config_dir.filter(|d| !d.is_empty()) {
+        Some(d) => PathBuf::from(d),
+        None => PathBuf::from(home.filter(|h| !h.is_empty())?).join(".claude"),
+    };
+    let dir = strip_trailing_separators(dir);
+    let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
+    Some(dir.display().to_string())
+}
+
+/// `p` without trailing `/`, so `/x/prof/` and `/x/prof` compare equal when
+/// the directory does not exist. A path of only separators stays `/`.
+fn strip_trailing_separators(p: PathBuf) -> PathBuf {
+    let s = p.to_string_lossy();
+    let t = s.trim_end_matches(std::path::MAIN_SEPARATOR);
+    if t.len() == s.len() {
+        p
+    } else if t.is_empty() {
+        PathBuf::from(std::path::MAIN_SEPARATOR_STR)
+    } else {
+        PathBuf::from(t)
+    }
 }
 
 impl State {
@@ -242,6 +293,7 @@ impl State {
             max_deadline_ms: None,
             last_progress_ms: None,
             last_progress: None,
+            dispatcher: None,
             job,
         }
     }
@@ -602,6 +654,78 @@ mod tests {
 
     const V1_EXTRA: &str = include_str!("../tests/fixtures/state-v1-extra.json");
     const V2: &str = include_str!("../tests/fixtures/state-v2.json");
+
+    fn tmpdir() -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "ab-profile-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::canonicalize(&d).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn profile_dir_resolves_a_symlink_to_its_target() {
+        let t = tmpdir();
+        let real = t.join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = t.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let got = profile_dir(Some(link.to_str().unwrap()), Some("/h")).unwrap();
+        assert_eq!(got, real.display().to_string());
+        std::fs::remove_dir_all(&t).unwrap();
+    }
+
+    #[test]
+    fn profile_dir_unset_equals_home_dot_claude() {
+        let t = tmpdir();
+        std::fs::create_dir(t.join(".claude")).unwrap();
+        let home = t.to_str().unwrap();
+        let unset = profile_dir(None, Some(home)).unwrap();
+        let explicit = profile_dir(Some(t.join(".claude").to_str().unwrap()), None).unwrap();
+        assert_eq!(unset, explicit);
+        assert_eq!(unset, t.join(".claude").display().to_string());
+        // The fallback also applies when the directory does not exist.
+        assert_eq!(
+            profile_dir(None, Some("/no/such/home")).unwrap(),
+            "/no/such/home/.claude"
+        );
+        std::fs::remove_dir_all(&t).unwrap();
+    }
+
+    #[test]
+    fn profile_dir_empty_config_dir_is_unset() {
+        assert_eq!(
+            profile_dir(Some(""), Some("/no/such/home")),
+            profile_dir(None, Some("/no/such/home"))
+        );
+        assert_eq!(profile_dir(Some(""), None), None);
+        assert_eq!(profile_dir(None, None), None);
+    }
+
+    #[test]
+    fn profile_dir_ignores_a_trailing_slash() {
+        assert_eq!(
+            profile_dir(Some("/no/such/prof/"), None),
+            profile_dir(Some("/no/such/prof"), None)
+        );
+        assert_eq!(
+            profile_dir(Some("/no/such/prof//"), None).unwrap(),
+            "/no/such/prof"
+        );
+        let t = tmpdir();
+        let with = format!("{}/", t.display());
+        assert_eq!(
+            profile_dir(Some(&with), None),
+            profile_dir(Some(t.to_str().unwrap()), None)
+        );
+        std::fs::remove_dir_all(&t).unwrap();
+    }
 
     /// Row 35: a schema-1 file with an extra field and an unknown phase
     /// parses; a schema-2 file parses and is shown with a warning.
