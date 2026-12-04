@@ -242,7 +242,7 @@ async fn create_update_and_list_workstreams() {
     assert!(matches!(dup, Err(Error::Conflict(_))), "{dup:?}");
     workstream(&w, "APP", "reliability", None).await;
 
-    for bad in ["", "Has-Caps", "-lead", "with space", &"x".repeat(41)] {
+    for bad in ["", "under_score", "-lead", "with space", &"x".repeat(41)] {
         let r = w
             .svc
             .create_workstream(
@@ -292,6 +292,37 @@ async fn create_update_and_list_workstreams() {
     assert_eq!(updated.goal, "New goal.");
     assert_eq!(updated.done_condition, None, "empty string clears it");
     assert_eq!(updated.state, "paused");
+
+    // Slugs are lower-cased: "Mixed-Case" is stored as "mixed-case", and
+    // the tools find it by either spelling.
+    let mixed = w
+        .svc
+        .create_workstream(
+            &w.alice,
+            NewWorkstream {
+                project: "APP".into(),
+                slug: " Mixed-Case ".into(),
+                name: "Mixed".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(mixed.slug, "mixed-case");
+    let renamed = w
+        .svc
+        .update_workstream(
+            &w.alice,
+            "APP",
+            "MIXED-case",
+            WorkstreamPatch {
+                name: Some("Renamed".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(renamed.slug, "mixed-case");
 
     let missing = w
         .svc
@@ -444,6 +475,24 @@ async fn task_workstream_and_labels_are_set_cleared_and_recorded() {
     assert_eq!(t.workstream.as_deref(), Some("seo"));
     assert_eq!(t.labels, vec!["docs"]);
 
+    // Setting the same workstream (by another spelling) and the same labels
+    // records neither.
+    let t = w
+        .svc
+        .update_task(
+            &w.alice,
+            &r,
+            TaskPatch {
+                workstream: Some("SEO".into()),
+                labels: Some(vec!["DOCS".into()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(t.workstream.as_deref(), Some("seo"));
+    assert_eq!(t.labels, vec!["docs"]);
+
     let t = w
         .svc
         .update_task(
@@ -467,7 +516,7 @@ async fn task_workstream_and_labels_are_set_cleared_and_recorded() {
         .filter(|e| e.kind == "task_updated")
         .map(|e| &e.data)
         .collect();
-    assert_eq!(updates.len(), 3);
+    assert_eq!(updates.len(), 4);
     assert_eq!(
         updates[0]["workstream"],
         serde_json::json!({ "from": "launch", "to": "seo" })
@@ -478,12 +527,22 @@ async fn task_workstream_and_labels_are_set_cleared_and_recorded() {
     );
     assert!(updates[1].get("workstream").is_none());
     assert!(updates[1].get("labels").is_none());
+    assert!(
+        updates[2].get("workstream").is_none(),
+        "unchanged workstream: {}",
+        updates[2]
+    );
+    assert!(
+        updates[2].get("labels").is_none(),
+        "unchanged labels: {}",
+        updates[2]
+    );
     assert_eq!(
-        updates[2]["workstream"],
+        updates[3]["workstream"],
         serde_json::json!({ "from": "seo", "to": null })
     );
     assert_eq!(
-        updates[2]["labels"],
+        updates[3]["labels"],
         serde_json::json!({ "from": ["docs"], "to": [] })
     );
 
@@ -497,7 +556,7 @@ async fn task_workstream_and_labels_are_set_cleared_and_recorded() {
         feed.iter()
             .filter(|e| e.kind == "task_updated" && e.task.as_deref() == Some(r.as_str()))
             .count(),
-        3
+        4
     );
 
     // Bad labels are refused, and nothing changes.
@@ -622,6 +681,113 @@ async fn a_workstream_from_another_project_is_refused() {
         msg.contains("workstream belongs to another project"),
         "{msg}"
     );
+
+    // The insert trigger: a new WEB task carrying APP's workstream.
+    let insert = |ws: String| {
+        let pool = w.svc.pool().clone();
+        let actor = w.alice.id.clone();
+        async move {
+            sqlx::query(
+                "INSERT INTO tasks (id, project_id, number, title, state, workstream_id, created_by, created_at, updated_at) \
+                 VALUES ('raw', (SELECT id FROM projects WHERE key = 'WEB'), 99, 'raw', 'ready', ?, ?, 1, 1)",
+            )
+            .bind(ws)
+            .bind(actor)
+            .execute(&pool)
+            .await
+        }
+    };
+    let ws_id: String = sqlx::query_scalar("SELECT id FROM workstreams WHERE slug = 'mobile'")
+        .fetch_one(w.svc.pool())
+        .await
+        .unwrap();
+    let msg = insert(ws_id).await.unwrap_err().to_string();
+    assert!(
+        msg.contains("workstream belongs to another project"),
+        "{msg}"
+    );
+    // A workstream_id that names no workstream is reported as not found,
+    // by both triggers.
+    let msg = insert("no-such-id".into()).await.unwrap_err().to_string();
+    assert!(msg.contains("workstream not found"), "{msg}");
+    let raw = sqlx::query(
+        "UPDATE tasks SET workstream_id = 'no-such-id' \
+         WHERE number = 1 AND project_id = (SELECT id FROM projects WHERE key = 'WEB')",
+    )
+    .execute(w.svc.pool())
+    .await;
+    let msg = raw.unwrap_err().to_string();
+    assert!(msg.contains("workstream not found"), "{msg}");
+
+    // Moving a task to another project while it keeps its workstream is
+    // refused too: put a WEB task in WEB's workstream, then move it to APP.
+    workstream(&w, "WEB", "site", None).await;
+    let moved = task_in(&w, "moved", Some("site"), &[]).await;
+    let number: i64 = moved.trim_start_matches("WEB-").parse().unwrap();
+    let raw = sqlx::query(
+        "UPDATE tasks SET project_id = (SELECT id FROM projects WHERE key = 'APP') \
+         WHERE number = ? AND project_id = (SELECT id FROM projects WHERE key = 'WEB')",
+    )
+    .bind(number)
+    .execute(w.svc.pool())
+    .await;
+    let msg = raw.unwrap_err().to_string();
+    assert!(
+        msg.contains("workstream belongs to another project"),
+        "{msg}"
+    );
+}
+
+/// Error messages name the project's current key, not an old key the caller
+/// passed.
+#[tokio::test]
+async fn errors_name_the_current_project_key() {
+    let w = world().await;
+    workstream(&w, "APP", "mobile", None).await;
+    w.svc.rename_project("WEB", "SITE", false).await.unwrap();
+
+    let create = w
+        .svc
+        .create_task(
+            &w.alice,
+            NewTask {
+                project: "web".into(),
+                title: "b".into(),
+                workstream: Some("mobile".into()),
+                ..Default::default()
+            },
+        )
+        .await;
+    match create {
+        Err(Error::Invalid(m)) => {
+            assert!(m.contains("belongs to project APP, not SITE"), "{m}")
+        }
+        other => panic!("{other:?}"),
+    }
+    let missing = w
+        .svc
+        .create_task(
+            &w.alice,
+            NewTask {
+                project: "web".into(),
+                title: "b".into(),
+                workstream: Some("nope".into()),
+                ..Default::default()
+            },
+        )
+        .await;
+    match missing {
+        Err(Error::NotFound(m)) => assert!(m.contains("in project SITE"), "{m}"),
+        other => panic!("{other:?}"),
+    }
+    let upd = w
+        .svc
+        .update_workstream(&w.alice, "web", "nope", WorkstreamPatch::default())
+        .await;
+    match upd {
+        Err(Error::NotFound(m)) => assert!(m.contains("in project SITE"), "{m}"),
+        other => panic!("{other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -698,6 +864,22 @@ async fn search_tasks_filters_by_workstream_and_label() {
         vec![a.clone()],
         "both filters apply together"
     );
+    assert_eq!(
+        search(Some("WEB"), Some(" Launch "), None).await,
+        sorted(vec![&a, &b]),
+        "the workstream filter is trimmed and lower-cased like slugs"
+    );
+    let bad = w
+        .svc
+        .search_tasks(
+            &w.alice,
+            &TaskFilter {
+                workstream: Some("not a slug".into()),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(matches!(bad, Err(Error::Invalid(_))), "{bad:?}");
     assert!(search(Some("WEB"), None, Some("nope")).await.is_empty());
     assert!(search(Some("WEB"), Some("nope"), None).await.is_empty());
 }
@@ -740,13 +922,29 @@ async fn project_brief_groups_open_tasks_by_workstream() {
     w.svc.claim_task(&w.alice, &a2, None, None).await.unwrap();
 
     let b = w.svc.project_brief(&w.alice, "WEB").await.unwrap();
+    // open_tasks is the flat project-wide list, in state then priority
+    // order, holding every open task once, paused workstreams included.
+    let open = refs(&b.open_tasks);
+    assert_eq!(open[0], a2, "in_progress sorts first across workstreams");
+    let mut open_sorted = open.clone();
+    open_sorted.sort();
+    let mut want = vec![
+        z1.clone(),
+        a1.clone(),
+        a2.clone(),
+        none.clone(),
+        p1.clone(),
+        f1.clone(),
+    ];
+    want.sort();
+    assert_eq!(open_sorted, want);
     let groups: Vec<(Option<String>, Vec<String>)> = b
         .by_workstream
         .iter()
         .map(|g| {
             (
                 g.workstream.as_ref().map(|x| x.slug.clone()),
-                refs(&g.tasks),
+                g.tasks.clone(),
             )
         })
         .collect();
@@ -768,7 +966,7 @@ async fn project_brief_groups_open_tasks_by_workstream() {
     let paused: Vec<(String, Vec<String>)> = b
         .paused_workstreams
         .iter()
-        .map(|g| (g.workstream.as_ref().unwrap().slug.clone(), refs(&g.tasks)))
+        .map(|g| (g.workstream.as_ref().unwrap().slug.clone(), g.tasks.clone()))
         .collect();
     assert_eq!(paused, vec![("parked".to_string(), vec![p1.clone()])]);
 

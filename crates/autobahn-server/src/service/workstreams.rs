@@ -66,6 +66,15 @@ fn validate_slug(slug: &str) -> Result<()> {
     }
 }
 
+/// Trim and lower-case a workstream slug, then check it with
+/// `validate_slug`. Every lookup and `create_workstream` go through this, so
+/// "Launch" and "launch" name the same workstream.
+pub(crate) fn normalize_slug(slug: &str) -> Result<String> {
+    let slug = slug.trim().to_ascii_lowercase();
+    validate_slug(&slug)?;
+    Ok(slug)
+}
+
 /// Trim; empty means none.
 fn normalize_done(done: Option<&str>) -> Option<String> {
     done.map(str::trim)
@@ -139,6 +148,8 @@ impl Service {
         project_key: &str,
         slug: &str,
     ) -> Result<String> {
+        let slug = normalize_slug(slug)?;
+        let slug = slug.as_str();
         let id: Option<String> =
             sqlx::query_scalar("SELECT id FROM workstreams WHERE project_id = ? AND slug = ?")
                 .bind(project_id)
@@ -168,8 +179,7 @@ impl Service {
     }
 
     pub async fn create_workstream(&self, actor: &Actor, new: NewWorkstream) -> Result<Workstream> {
-        let slug = new.slug.trim().to_string();
-        validate_slug(&slug)?;
+        let slug = normalize_slug(&new.slug)?;
         let name = new.name.trim();
         if name.is_empty() {
             return Err(Error::Invalid("name is required".into()));
@@ -230,19 +240,17 @@ impl Service {
         {
             return Err(Error::Invalid("name cannot be empty".into()));
         }
+        let slug = normalize_slug(slug)?;
         let p = self.resolve_project(actor, project).await?;
         let mut tx = self.write_tx().await?;
         let id: String =
             sqlx::query_scalar("SELECT id FROM workstreams WHERE project_id = ? AND slug = ?")
                 .bind(&p.id)
-                .bind(slug)
+                .bind(&slug)
                 .fetch_optional(&mut *tx)
                 .await?
                 .ok_or_else(|| {
-                    Error::NotFound(format!(
-                        "workstream {slug:?} in project {}",
-                        project.to_ascii_uppercase()
-                    ))
+                    Error::NotFound(format!("workstream {slug:?} in project {}", p.key))
                 })?;
         let before = self.fetch_workstream(&mut tx, &id).await?;
         let mut qb = QueryBuilder::<Sqlite>::new("UPDATE workstreams SET updated_at = ");

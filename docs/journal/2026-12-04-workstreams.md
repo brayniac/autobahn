@@ -36,13 +36,24 @@ that grouped tasks (`crates/autobahn-server/migrations/` 0001-0010).
 - docs/design.md "Workstreams and labels"; CHANGELOG under Unreleased with
   the upgrade note.
 
-Verification: `cargo test -p autobahn-server --test workstreams` (6 tests:
-migration 0011 on a database migrated to version 10 and populated with raw
-SQL, each tool, cross-project refusal including the trigger, search filters,
-brief grouping) and `--test mcp`
-(`workstream_and_label_arguments_reach_the_service`). Three mutations were
-each seen to fail their test: keeping done workstreams with no open tasks in
-the brief, inverting the label filter, and looking a slug up in any project.
+Verification: `cargo test -p autobahn-server --test workstreams` and
+`--test mcp` (`workstream_and_label_arguments_reach_the_service`) pass, as
+do fmt, clippy and the full workspace test suite. The migration test does
+not use a copy of a production database. It builds a fixture database
+migrated to version 10 with `sqlx::migrate!(...).run_to(10, ...)`, inserts
+a customer, project and two tasks with raw SQL, then opens it with the new
+server and checks the tasks have no workstream and no labels. The other
+tests cover each tool, the cross-project refusal by the service and by both
+triggers, the search filters, the brief grouping and the error messages
+after a project rename.
+
+Mutations each seen to fail a test in the first round: keeping done
+workstreams with no open tasks in the brief, inverting the label filter,
+looking a slug up in any project, and (by the reviewer) removing both
+triggers or the update trigger. Removing the insert trigger turned nothing
+red until the second round added a raw `INSERT` to
+`a_workstream_from_another_project_is_refused`; the second round's
+mutations are in the AB-119 handoff.
 
 ## Decisions (and why)
 
@@ -63,14 +74,28 @@ the brief, inverting the label filter, and looking a slug up in any project.
   that project (`Error::Invalid`); if it exists only in a customer the caller
   cannot see, the error is not found and names no project. The triggers in
   0011 enforce the same rule for writers that bypass the service.
-- `project_brief` replaces `open_tasks` with the groups instead of returning
-  both, to keep the brief from listing every task twice. This removes a
-  field; the CHANGELOG says so under the upgrade note.
+- `project_brief` keeps `open_tasks` as it was (state then priority,
+  project-wide) and adds `by_workstream` and `paused_workstreams`, whose
+  groups hold task refs. The first round replaced `open_tasks` with groups
+  of full tasks; review sent that back because agents read the flat list's
+  project-wide state order and the task asked for grouping, not removal.
+  Refs keep each task's fields in the response once.
 - Active workstreams appear in the brief even with no open tasks, so an
   active goal with nothing queued is visible. Done workstreams appear only
   while they still have open tasks.
-- No admin CLI subcommand: any customer member can manage workstreams over
-  MCP, and `autobahn-server`'s CLI covers only what has no MCP tool.
+- No `autobahn-admin` subcommand for workstreams: they are managed through
+  the MCP tools, which any customer member can call.
+- Workstream slugs are trimmed and lower-cased before every lookup and on
+  create, so `Launch` names `launch`; a string that is not a valid slug
+  after that is refused, in `search_tasks` too.
+- Error messages name the project's current key from the lookup, so a
+  caller using a former key (an alias after a rename) sees the current one.
+- The update trigger fires on `UPDATE OF workstream_id, project_id`, so
+  moving a task between projects cannot leave it in the old project's
+  workstream. Both triggers report a `workstream_id` naming no workstream
+  as `workstream not found` before the cross-project check.
+- `update_task` records `workstream` or `labels` in `task_updated` only
+  when the value changed.
 - Assigning a task to a paused or done workstream is allowed; the task did
   not ask for a rule, and a lead may file follow-up work against a goal
   before reopening it.

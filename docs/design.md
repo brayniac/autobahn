@@ -126,12 +126,15 @@ do next.
 Migration 0011 adds both.
 
 - `workstreams`: `project_id`, `slug` (unique within the project, 1-40
-  characters of a-z, 0-9 or '-', fixed once created), `name`, `goal` (one
+  characters of a-z, 0-9 or '-', fixed once created; every tool trims and
+  lower-cases a slug before using it, so `Launch` names `launch`), `name`, `goal` (one
   paragraph), `done_condition` (NULL for a standing workstream, one with no
   end) and `state` (`active`, `paused` or `done`), with timestamps.
 - `tasks.workstream_id`: nullable; every task that existed before the
-  migration has none. Two triggers refuse a `workstream_id` whose
-  workstream is in another project, for any writer.
+  migration has none. Two triggers, on insert and on an update of
+  `workstream_id` or `project_id`, refuse a `workstream_id` that names no
+  workstream (`workstream not found`) or one in another project
+  (`workstream belongs to another project`), for any writer.
 - `task_labels`: one row per (task, label). A table was chosen over a JSON
   column on `tasks` so the label filter in `search_tasks` uses the
   `task_labels_label` index instead of parsing JSON per row, and the
@@ -150,25 +153,29 @@ Tools:
   project; on update an empty string clears it) and `labels` (on update, the
   complete new set; an empty list removes them). A slug that exists only in
   another project is refused, naming that project if the caller can see it.
-  A change records `task_updated` with
-  `data.workstream = {from, to}` and `data.labels = {from, to}`;
-  `task_created` carries both.
+  An update that changes either records `task_updated` with
+  `data.workstream = {from, to}` or `data.labels = {from, to}`; setting
+  the value a task already has records neither. `task_created` carries
+  both.
 - `search_tasks` filters by `workstream` (a slug, matched in every visible
   project unless `project` is given; empty string for tasks with no
   workstream) and `label`. `GET /api/tasks` takes the same two parameters.
 - `get_task` and every other tool that returns a task include `workstream`
   (the slug or null) and `labels` (sorted).
-- `project_brief` returns `by_workstream`: each active workstream by name,
+- `project_brief` keeps `open_tasks`, the flat list of open tasks in
+  state then priority order, and adds two lists that group the refs of
+  those tasks. `by_workstream` holds each active workstream by name,
   including ones with no open tasks, then each done workstream that still
-  has open tasks, then a group with a null workstream holding open tasks
-  with none. Paused workstreams are listed separately in
-  `paused_workstreams`, with their open tasks. The brief still covers at
-  most 100 open tasks; the counts on each workstream cover all of them.
+  has open tasks, then a group with a null workstream for tasks with none.
+  `paused_workstreams` holds the paused workstreams. Each group's `tasks`
+  is a list of refs (e.g. `WEB-12`) in `open_tasks` order, so a task's
+  fields appear once. The brief covers at most 100 open tasks; the counts
+  on each workstream cover all of them.
   `GET /api/projects/{key}/workstreams` lists a project's workstreams.
 
-There is no admin CLI subcommand for workstreams: any member of the
-project's customer can manage them over MCP, and the CLI only administers
-what has no MCP tool (users, tokens, customers, project renames).
+There is no `autobahn-admin` subcommand for workstreams; they are managed
+through the MCP tools above, which any member of the project's customer
+can call.
 
 ## Task leases
 
@@ -4263,7 +4270,7 @@ while writes fail.
 |---|---|
 | `whoami` | The calling actor and the customers it can see. |
 | `list_projects` | Projects visible to the caller, with open task counts. |
-| `project_brief` | One call for orientation: summary, open tasks grouped by workstream, paused workstreams, recent events, doc index. |
+| `project_brief` | One call for orientation: summary, open tasks, their refs grouped by workstream (paused workstreams separately), recent events, doc index. |
 | `create_customer`, `create_project`, `update_project` | Setup. `create_customer` is admin-only. |
 | `search_tasks` | Filter by text, project, state, `mine`, workstream, label. |
 | `get_task` | Task detail and its event history. |

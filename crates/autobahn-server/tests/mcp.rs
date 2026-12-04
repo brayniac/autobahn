@@ -600,11 +600,21 @@ async fn workstream_and_label_arguments_reach_the_service() {
         brief["paused_workstreams"][0]["workstream"]["slug"],
         "launch"
     );
-    assert_eq!(
-        brief["paused_workstreams"][0]["tasks"]
-            .as_array()
-            .unwrap()
-            .len(),
-        2
-    );
+    let open: Vec<&str> = brief["open_tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["ref"].as_str().unwrap())
+        .collect();
+    assert_eq!(open.len(), 2);
+    let mut grouped: Vec<&str> = brief["paused_workstreams"][0]["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r.as_str().unwrap())
+        .collect();
+    let mut open_sorted = open.clone();
+    open_sorted.sort();
+    grouped.sort();
+    assert_eq!(grouped, open_sorted, "groups hold refs into open_tasks");
 }

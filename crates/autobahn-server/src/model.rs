@@ -183,12 +183,14 @@ pub struct ProjectBrief {
     pub project: Project,
     /// Count of tasks in each state.
     pub counts: std::collections::BTreeMap<String, i64>,
-    /// Open tasks (at most 100) grouped by workstream: active workstreams by
+    /// Open tasks ordered by state then priority.
+    pub open_tasks: Vec<Task>,
+    /// The refs of `open_tasks` grouped by workstream: active workstreams by
     /// name (including ones with no open tasks), then done workstreams that
     /// still have open tasks, then a group with a null workstream for tasks
-    /// with none. Within a group, tasks are ordered by state then priority.
+    /// with none. Within a group, refs keep the order of `open_tasks`.
     pub by_workstream: Vec<WorkstreamTasks>,
-    /// Paused workstreams by name, with their open tasks.
+    /// Paused workstreams by name, with the refs of their open tasks.
     pub paused_workstreams: Vec<WorkstreamTasks>,
     pub recent_events: Vec<Event>,
     pub docs: Vec<DocSummary>,
@@ -246,7 +248,8 @@ pub struct Workstream {
 pub struct WorkstreamTasks {
     /// Null for the group of tasks with no workstream.
     pub workstream: Option<Workstream>,
-    pub tasks: Vec<Task>,
+    /// Task refs (e.g. "WEB-12"), in the order of the brief's `open_tasks`.
+    pub tasks: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]

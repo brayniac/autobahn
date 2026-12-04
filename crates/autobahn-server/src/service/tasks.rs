@@ -5,7 +5,7 @@ use sqlx::{QueryBuilder, Sqlite, SqliteConnection};
 
 use super::handoffs::{agent_json, insert_handoff, validate_agent};
 use super::projects::push_key_match;
-use super::workstreams::{normalize_labels, set_labels};
+use super::workstreams::{normalize_labels, normalize_slug, set_labels};
 use super::{EventScope, Service, fts_query, new_id, push_visible};
 use crate::error::{Error, Result};
 use crate::model::{Actor, AgentInfo, NewHandoff, Task, TaskDetail, TaskState, ts};
@@ -171,14 +171,8 @@ impl Service {
         let workstream_id = match new.workstream.as_deref().map(str::trim) {
             None | Some("") => None,
             Some(slug) => Some(
-                self.workstream_for_task(
-                    &mut tx,
-                    actor,
-                    &p.id,
-                    &new.project.to_ascii_uppercase(),
-                    slug,
-                )
-                .await?,
+                self.workstream_for_task(&mut tx, actor, &p.id, &p.key, slug)
+                    .await?,
             ),
         };
         let number: i64 = sqlx::query_scalar(
@@ -321,13 +315,13 @@ impl Service {
         }
         refresh_fts(&mut tx, &id).await?;
         let task = fetch_task(&mut tx, &id).await?;
-        if workstream_id.is_some() {
+        if workstream_id.is_some() && before.workstream != task.workstream {
             changed.insert(
                 "workstream".into(),
                 json!({ "from": before.workstream, "to": task.workstream }),
             );
         }
-        if labels.is_some() {
+        if labels.is_some() && before.labels != task.labels {
             changed.insert(
                 "labels".into(),
                 json!({ "from": before.labels, "to": task.labels }),
@@ -682,7 +676,8 @@ impl Service {
                 qb.push(" AND t.workstream_id IS NULL");
             }
             Some(slug) => {
-                qb.push(" AND w.slug = ").push_bind(slug.to_string());
+                let slug = normalize_slug(slug)?;
+                qb.push(" AND w.slug = ").push_bind(slug);
             }
         }
         if let Some(label) = &f.label {

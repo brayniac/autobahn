@@ -36,6 +36,8 @@ pub(crate) fn push_key_match(qb: &mut QueryBuilder<Sqlite>, key: &str) {
 pub(crate) struct ProjectRef {
     pub id: String,
     pub customer_id: String,
+    /// The project's current key, even when it was resolved by an alias.
+    pub key: String,
 }
 
 pub fn validate_key(key: &str) -> Result<()> {
@@ -88,19 +90,23 @@ async fn alias_owner(conn: &mut SqliteConnection, key: &str) -> Result<Option<St
     )
 }
 
-/// Split a project's open tasks into the brief's two lists. `workstreams`
-/// is in `list_workstreams` order (active, paused, done, each by name) and
-/// `tasks` in `search_tasks` order, which each group keeps. The first list
+/// Group the refs of a project's open tasks into the brief's two lists.
+/// `workstreams` is in `list_workstreams` order (active, paused, done, each
+/// by name) and `tasks` in `search_tasks` order, which each group keeps. The
+/// first list
 /// holds every active workstream, then each done workstream with an open
 /// task, then the tasks with no workstream (omitted if there are none). The
 /// second holds every paused workstream.
 fn group_by_workstream(
     workstreams: Vec<Workstream>,
-    tasks: Vec<Task>,
+    tasks: &[Task],
 ) -> (Vec<WorkstreamTasks>, Vec<WorkstreamTasks>) {
-    let mut tasks_of: BTreeMap<Option<String>, Vec<Task>> = BTreeMap::new();
+    let mut tasks_of: BTreeMap<Option<String>, Vec<String>> = BTreeMap::new();
     for t in tasks {
-        tasks_of.entry(t.workstream.clone()).or_default().push(t);
+        tasks_of
+            .entry(t.workstream.clone())
+            .or_default()
+            .push(t.reference.clone());
     }
     let mut active = Vec::new();
     let mut paused = Vec::new();
@@ -190,12 +196,17 @@ impl Service {
     pub(crate) async fn resolve_project(&self, actor: &Actor, key: &str) -> Result<ProjectRef> {
         let key = key.to_ascii_uppercase();
         let mut qb =
-            QueryBuilder::<Sqlite>::new("SELECT p.id, p.customer_id FROM projects p WHERE ");
+            QueryBuilder::<Sqlite>::new("SELECT p.id, p.customer_id, p.key FROM projects p WHERE ");
         push_key_match(&mut qb, &key);
         push_visible(&mut qb, actor, "p.customer_id");
-        let row: Option<(String, String)> = qb.build_query_as().fetch_optional(&self.pool).await?;
-        row.map(|(id, customer_id)| ProjectRef { id, customer_id })
-            .ok_or_else(|| Error::NotFound(format!("project {key:?}")))
+        let row: Option<(String, String, String)> =
+            qb.build_query_as().fetch_optional(&self.pool).await?;
+        row.map(|(id, customer_id, key)| ProjectRef {
+            id,
+            customer_id,
+            key,
+        })
+        .ok_or_else(|| Error::NotFound(format!("project {key:?}")))
     }
 
     pub async fn get_project(&self, actor: &Actor, key: &str) -> Result<Project> {
@@ -368,10 +379,11 @@ impl Service {
             )
             .await?;
         let workstreams = self.list_workstreams(actor, &project.key, None).await?;
-        let (by_workstream, paused_workstreams) = group_by_workstream(workstreams, open_tasks);
+        let (by_workstream, paused_workstreams) = group_by_workstream(workstreams, &open_tasks);
         Ok(ProjectBrief {
             counts: counts.into_iter().collect::<BTreeMap<_, _>>(),
             project,
+            open_tasks,
             by_workstream,
             paused_workstreams,
             recent_events,

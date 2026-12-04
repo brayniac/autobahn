@@ -21,22 +21,28 @@ ALTER TABLE tasks ADD COLUMN workstream_id TEXT REFERENCES workstreams(id);
 CREATE INDEX tasks_workstream ON tasks (workstream_id) WHERE workstream_id IS NOT NULL;
 
 -- The service refuses a workstream from another project; these triggers
--- refuse it for any other writer too. A task's project never changes, so
--- checking writes to workstream_id is enough.
+-- refuse it for any other writer too. The update trigger also fires when
+-- project_id changes, so moving a task to another project cannot leave it
+-- in the old project's workstream. A workstream_id that names no
+-- workstream gets its own message rather than "another project".
 CREATE TRIGGER tasks_workstream_project_insert
 BEFORE INSERT ON tasks
 WHEN NEW.workstream_id IS NOT NULL
- AND (SELECT project_id FROM workstreams WHERE id = NEW.workstream_id) IS NOT NEW.project_id
 BEGIN
-    SELECT RAISE(ABORT, 'workstream belongs to another project');
+    SELECT RAISE(ABORT, 'workstream not found')
+    WHERE NOT EXISTS (SELECT 1 FROM workstreams WHERE id = NEW.workstream_id);
+    SELECT RAISE(ABORT, 'workstream belongs to another project')
+    WHERE (SELECT project_id FROM workstreams WHERE id = NEW.workstream_id) IS NOT NEW.project_id;
 END;
 
 CREATE TRIGGER tasks_workstream_project_update
-BEFORE UPDATE OF workstream_id ON tasks
+BEFORE UPDATE OF workstream_id, project_id ON tasks
 WHEN NEW.workstream_id IS NOT NULL
- AND (SELECT project_id FROM workstreams WHERE id = NEW.workstream_id) IS NOT NEW.project_id
 BEGIN
-    SELECT RAISE(ABORT, 'workstream belongs to another project');
+    SELECT RAISE(ABORT, 'workstream not found')
+    WHERE NOT EXISTS (SELECT 1 FROM workstreams WHERE id = NEW.workstream_id);
+    SELECT RAISE(ABORT, 'workstream belongs to another project')
+    WHERE (SELECT project_id FROM workstreams WHERE id = NEW.workstream_id) IS NOT NEW.project_id;
 END;
 
 -- Labels: what kind of change a task is (bug, perf, docs, ...). A table

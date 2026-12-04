@@ -18,13 +18,13 @@ and a `v<digit>` tag builds the server's Debian package.
   labels. (AB-119)
 - After the migration, every 0.1.11 subcommand, `serve` included, exits 1
   against that database with `migration 11 was previously applied but is
-  missing in the resolved migrations`. Rolling back means stopping the
-  service, restoring the backup to `/var/lib/autobahn/autobahn.db` (and
-  removing `autobahn.db-wal` and `autobahn.db-shm`), then installing 0.1.11;
-  writes made after the upgrade are lost.
-- `project_brief` no longer returns `open_tasks`. Open tasks are in
-  `by_workstream` and `paused_workstreams` (below). A script reading
-  `open_tasks` from `GET /api/projects/{key}` must read the groups instead.
+  missing in the resolved migrations`. To roll back, run the rollback
+  snippet under "Upgrading from 0.1.7" (in 0.1.8 below) as root with
+  `autobahn-0.1.7.db` replaced by `autobahn-0.1.11.db` and
+  `autobahn-server=0.1.7-1` by `autobahn-server=0.1.11-1`. It restores the
+  backup with `install -o autobahn -g autobahn -m 0640`, so the service user
+  can open it; a plain `cp` from root leaves a root-owned 0600 file the
+  service cannot read. Writes made after the backup are lost.
 
 ### Added
 
@@ -60,11 +60,11 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ### Changed
 
-- `project_brief` groups open tasks by workstream in `by_workstream` in
-  place of the flat `open_tasks` list: active workstreams by name, then done
-  ones that still have open tasks, then tasks with no workstream last.
-  Paused workstreams are listed separately in `paused_workstreams`.
-  (AB-119)
+- `project_brief` and `GET /api/projects/{key}` add `by_workstream` and
+  `paused_workstreams`, which group the refs of the open tasks:
+  active workstreams by name, then done ones that still have open tasks,
+  then tasks with no workstream last; paused workstreams are listed
+  separately. `open_tasks` is unchanged. (AB-119)
 
 ## 0.1.11 - 2026-12-03
 

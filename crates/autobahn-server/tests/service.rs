@@ -901,10 +901,7 @@ async fn project_brief_collects_state() {
     assert_eq!(b.project.open_tasks, 2);
     assert_eq!(b.counts.get("in_progress"), Some(&1));
     assert_eq!(b.counts.get("ready"), Some(&1));
-    assert_eq!(
-        b.by_workstream[0].tasks[0].reference, a,
-        "in_progress sorts first"
-    );
+    assert_eq!(b.open_tasks[0].reference, a, "in_progress sorts first");
     assert_eq!(b.docs.len(), 1);
     assert_eq!(b.recent_events[0].kind, "doc_written");
 }
@@ -1572,7 +1569,7 @@ async fn rename_changes_refs_and_old_refs_keep_resolving() {
     for key in ["SITE", "WEB"] {
         let brief = w.svc.project_brief(&w.alice, key).await.unwrap();
         assert_eq!(brief.project.key, "SITE");
-        assert_eq!(brief.by_workstream[0].tasks[0].reference, "SITE-1");
+        assert_eq!(brief.open_tasks[0].reference, "SITE-1");
         let found = w
             .svc
             .search_tasks(
