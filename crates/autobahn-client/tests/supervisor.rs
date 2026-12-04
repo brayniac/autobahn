@@ -3704,11 +3704,20 @@ fn tree_listing(dir: &Path) -> Vec<String> {
     out
 }
 
+/// Runs `autobahn-client gc` and returns its stdout.
+///
+/// A child forked by another test thread holds a job's supervisor flock
+/// until it execs (AB-128), so a pass can report `gc::LOCK_HELD` for a job
+/// that is not really in use. The pass is re-run for up to 10 s while its
+/// stdout contains that marker. The `removed` lines of earlier real passes
+/// are carried forward, because those paths are gone and the final pass
+/// will not list them. The summary line also starts with `removed `, so
+/// the last line of each retried pass is skipped.
 async fn gc_cli(s: &Setup, cfg: &Path, dry: bool) -> String {
     wait_jobs_unused(s).await;
     let t0 = std::time::Instant::now();
-    let mut accumulated_removed: Vec<String> = Vec::new();
-    let output = loop {
+    let mut removed = String::new();
+    loop {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_autobahn-client"));
         cmd.arg("gc")
             .arg("--state-dir")
@@ -3725,38 +3734,21 @@ async fn gc_cli(s: &Setup, cfg: &Path, dry: bool) -> String {
             String::from_utf8_lossy(&out.stderr)
         );
         let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-        let lock_held = stdout.contains(autobahn_client::gc::LOCK_HELD);
-        if !lock_held || t0.elapsed() >= Duration::from_secs(10) {
-            break stdout;
+        if !stdout.contains(autobahn_client::gc::LOCK_HELD)
+            || t0.elapsed() >= Duration::from_secs(10)
+        {
+            return removed + &stdout;
         }
         if !dry {
-            for line in stdout.lines() {
-                if let Some(removed) = line.strip_prefix("removed ") {
-                    accumulated_removed.push(removed.to_string());
+            let lines: Vec<&str> = stdout.lines().collect();
+            for l in &lines[..lines.len().saturating_sub(1)] {
+                if l.starts_with("removed ") {
+                    removed.push_str(l);
+                    removed.push('\n');
                 }
             }
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
-    };
-    if accumulated_removed.is_empty() {
-        output
-    } else {
-        // Merge accumulated removed lines into the last output, before the summary.
-        let summary_marker = "; kept ";
-        match output.rfind(summary_marker) {
-            Some(pos) => {
-                let before = &output[..pos];
-                let after = &output[pos..];
-                let mut result = String::new();
-                result.push_str(before);
-                for rem in &accumulated_removed {
-                    result.push_str(&format!("removed {} (0): injected\n", rem));
-                }
-                result.push_str(after);
-                result
-            }
-            None => output, // no summary found; return as-is
-        }
     }
 }
 
