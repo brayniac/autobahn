@@ -693,6 +693,229 @@ async fn a_git_commit_outlives_a_client_that_exits_mid_call() {
     second.close().await;
 }
 
+/// The checkpoint record of WEB-3 (`checkpoints::Records::key("WEB-3")`).
+fn web3_record(s: &Setup) -> PathBuf {
+    state_dir(s).join("checkpoints").join("7765622d33.json")
+}
+
+fn web3_rejected(s: &Setup) -> PathBuf {
+    state_dir(s)
+        .join("checkpoints")
+        .join("7765622d33.rejected.json")
+}
+
+fn record_stage(p: &Path) -> Option<String> {
+    let v: Value = serde_json::from_slice(&std::fs::read(p).ok()?).ok()?;
+    v["stage"].as_str().map(String::from)
+}
+
+/// Start a checkpoint of WEB-3 with `args`, stop the client at `pause`, and
+/// return the remote tip of task/web-3 (if the push happened).
+async fn interrupted_checkpoint(s: &Setup, cfg: &Path, args: Value, pause: &str) -> Option<String> {
+    let mut first = McpProc::start(s, cfg, Some((pause, &pause_file(s)))).await;
+    first.start_call("checkpoint", args).await;
+    wait_paused(s).await;
+    first.stop(Stop::KillGroup).await;
+    assert_eq!(record_stage(&web3_record(s)).as_deref(), Some("pushing"));
+    remote_tip(s, "task/web-3")
+}
+
+async fn expire_leases(s: &Setup) {
+    sqlx::query("UPDATE tasks SET lease_expires_at = 1 WHERE lease_expires_at IS NOT NULL")
+        .execute(s.svc.pool())
+        .await
+        .unwrap();
+    s.svc.sweep_expired_leases().await.unwrap();
+}
+
+/// Window 3, with release, and the lease swept before the next start: a
+/// release is no longer possible, but the caller was the task's last
+/// claimant, so the next client start records the handoff without one. A
+/// retry from that client then records nothing more.
+#[tokio::test]
+async fn a_release_whose_lease_expired_is_recorded_as_a_handoff() {
+    let s = setup().await;
+    let cfg = client_toml(&s, &gated(""));
+    picked_up_with_a_change(&s, &cfg, "WEB-3").await;
+    let args = json!({ "task": "WEB-3", "body": "## Goal\nexpired\n", "release": true,
+                       "release_state": "blocked", "repo_path": s.repo });
+    let pushed = interrupted_checkpoint(&s, &cfg, args.clone(), "checkpoint_after_push")
+        .await
+        .expect("the push");
+    expire_leases(&s).await;
+    let t = task(&s, "WEB-3").await;
+    assert!(t["task"]["lease_holder"].is_null(), "{t}");
+    assert_eq!(t["task"]["state"], "ready", "{t}");
+
+    let mut second = McpProc::start(&s, &cfg, None).await;
+    wait_for_handoff(&s, "WEB-3", &pushed).await;
+    wait_for("the record to be marked recorded", 30, || {
+        record_stage(&web3_record(&s)).as_deref() == Some("recorded")
+    })
+    .await;
+    assert!(!web3_rejected(&s).exists());
+    let t = task(&s, "WEB-3").await;
+    assert_eq!(t["latest_handoff"]["body"], "## Goal\nexpired\n", "{t}");
+    assert_eq!(t["task"]["state"], "ready", "{t}");
+    let r = second.call("checkpoint", args).await;
+    assert_eq!(r["handoff"]["code"]["commit"], pushed.as_str(), "{r}");
+    let commits = handoff_commits(&handoffs(&s, "WEB-3").await);
+    assert_eq!(
+        commits.iter().filter(|c| **c == pushed).count(),
+        1,
+        "{commits:?}"
+    );
+    second.close().await;
+}
+
+/// The same, retried from a new client before its start completes the
+/// record: the retry records the handoff once.
+#[tokio::test]
+async fn a_retried_release_whose_lease_expired_records_the_handoff() {
+    let s = setup().await;
+    let cfg = client_toml(&s, &gated(""));
+    picked_up_with_a_change(&s, &cfg, "WEB-3").await;
+    let args = json!({ "task": "WEB-3", "body": "## Goal\nexpired\n", "release": true,
+                       "repo_path": s.repo });
+    let pushed = interrupted_checkpoint(&s, &cfg, args.clone(), "checkpoint_after_push")
+        .await
+        .expect("the push");
+    expire_leases(&s).await;
+    // Hold the record's lock so the next client's start cannot complete it
+    // first; the retry waits for the lock (`LOCK_WAIT`).
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .open(web3_record(&s).with_extension("lock"))
+        .unwrap();
+    // SAFETY: flock has no memory-safety preconditions.
+    assert_eq!(
+        unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&lock), libc::LOCK_EX) },
+        0
+    );
+    let mut second = McpProc::start(&s, &cfg, None).await;
+    let id = second.next;
+    second.start_call("checkpoint", args).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    drop(lock);
+    let r = second.recv(id).await;
+    assert_ne!(r["isError"], true, "{r}");
+    let r = &r["structuredContent"];
+    assert_eq!(r["handoff"]["code"]["commit"], pushed.as_str(), "{r}");
+    let commits = handoff_commits(&handoffs(&s, "WEB-3").await);
+    assert_eq!(
+        commits.iter().filter(|c| **c == pushed).count(),
+        1,
+        "{commits:?}"
+    );
+    second.close().await;
+}
+
+/// A record left `pushing` whose actor has claimed the task again and
+/// written a newer handoff since (outside this state directory) is not
+/// recorded by the next start: it would put an older handoff on top of the
+/// newer one.
+#[tokio::test]
+async fn a_record_from_an_earlier_claim_is_not_recorded() {
+    let s = setup().await;
+    let cfg = client_toml(&s, &gated(""));
+    picked_up_with_a_change(&s, &cfg, "WEB-3").await;
+    let args = json!({ "task": "WEB-3", "body": "## Goal\nolder\n", "repo_path": s.repo });
+    let pushed = interrupted_checkpoint(&s, &cfg, args, "checkpoint_after_push")
+        .await
+        .expect("the push");
+    let alice = s.svc.authenticate(&s.token).await.unwrap();
+    // A live lease's re-claim is a renewal; a claim after expiry is new.
+    expire_leases(&s).await;
+    s.svc.claim_task(&alice, "WEB-3", None, None).await.unwrap();
+    let newer = autobahn_types::NewHandoff {
+        body: "## Goal\nnewer\n".into(),
+        code: None,
+        agent: None,
+    };
+    s.svc.write_handoff(&alice, "WEB-3", &newer).await.unwrap();
+
+    let second = McpProc::start(&s, &cfg, None).await;
+    wait_file(&web3_rejected(&s), 30).await;
+    let t = task(&s, "WEB-3").await;
+    assert_eq!(t["latest_handoff"]["body"], "## Goal\nnewer\n", "{t}");
+    assert!(!handoff_commits(&handoffs(&s, "WEB-3").await).contains(&pushed));
+    second.close().await;
+}
+
+/// A record whose commit reached the remote, where someone has since pushed
+/// a commit on top that this repository has not fetched: the commit is on
+/// the remote, so the next start records the handoff.
+#[tokio::test]
+async fn a_pushed_commit_built_on_elsewhere_is_still_recorded() {
+    let s = setup().await;
+    let cfg = client_toml(&s, &gated(""));
+    picked_up_with_a_change(&s, &cfg, "WEB-3").await;
+    let args = json!({ "task": "WEB-3", "body": "## Goal\nbuilt on\n", "repo_path": s.repo });
+    let pushed = interrupted_checkpoint(&s, &cfg, args, "checkpoint_after_push")
+        .await
+        .expect("the push");
+    let other = s.tmp.path().join("other");
+    git(
+        s.tmp.path(),
+        &[
+            "clone",
+            "-q",
+            "-b",
+            "task/web-3",
+            s.remote.to_str().unwrap(),
+            other.to_str().unwrap(),
+        ],
+    );
+    git(&other, &["config", "user.name", "bob"]);
+    git(&other, &["config", "user.email", "bob@example.com"]);
+    std::fs::write(other.join("bob.txt"), "bob\n").unwrap();
+    git(&other, &["add", "bob.txt"]);
+    git(&other, &["commit", "-q", "-m", "on top"]);
+    git(&other, &["push", "-q", "origin", "task/web-3"]);
+    let tip = remote_tip(&s, "task/web-3").unwrap();
+    assert_ne!(tip, pushed);
+    let missing = hygiene::git_command(&s.repo, &["cat-file", "-e", &format!("{tip}^{{commit}}")])
+        .output()
+        .unwrap();
+    assert!(!missing.status.success(), "the new tip is already local");
+
+    let second = McpProc::start(&s, &cfg, None).await;
+    wait_for_handoff(&s, "WEB-3", &pushed).await;
+    assert_eq!(
+        task(&s, "WEB-3").await["latest_handoff"]["body"],
+        "## Goal\nbuilt on\n"
+    );
+    second.close().await;
+}
+
+/// design.md's row "checkpoint | the commit and the push": a checkpoint
+/// killed after its commit and before its push leaves a record whose commit
+/// is not on the remote. The next start removes it and records nothing; the
+/// commit stays on the local branch, and a retry pushes it and records the
+/// handoff once.
+#[tokio::test]
+async fn a_checkpoint_killed_before_its_push_leaves_nothing_recorded() {
+    let s = setup().await;
+    let cfg = client_toml(&s, &gated(""));
+    picked_up_with_a_change(&s, &cfg, "WEB-3").await;
+    let args = json!({ "task": "WEB-3", "body": "## Goal\nunpushed\n", "repo_path": s.repo });
+    let tip = interrupted_checkpoint(&s, &cfg, args.clone(), "checkpoint_before_push").await;
+    assert_eq!(tip, None, "the push happened");
+    let head = git(&s.repo, &["rev-parse", "HEAD"]);
+
+    let mut second = McpProc::start(&s, &cfg, None).await;
+    wait_for("the record to be removed", 30, || !web3_record(&s).exists()).await;
+    assert!(!web3_rejected(&s).exists());
+    assert!(handoffs(&s, "WEB-3").await.is_empty());
+    assert!(task(&s, "WEB-3").await["task"]["lease_holder"].is_string());
+    assert_eq!(git(&s.repo, &["rev-parse", "HEAD"]), head);
+    let r = second.call("checkpoint", args).await;
+    assert_eq!(r["code"]["commit"], head.as_str(), "{r}");
+    assert_eq!(remote_tip(&s, "task/web-3").as_deref(), Some(head.as_str()));
+    assert_eq!(handoff_commits(&handoffs(&s, "WEB-3").await), vec![head]);
+    second.close().await;
+}
+
 // ---------------------------------------------------------------------------
 // cancel_job
 

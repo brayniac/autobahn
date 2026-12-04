@@ -152,11 +152,17 @@ impl Client {
             .and_then(|r| r.read(&a.task))
             .filter(|r| r.server.trim_end_matches('/') == self.tracker.base().trim_end_matches('/'))
             .filter(|r| r.actor == me && r.handoff.body == a.body && r.claim == claim);
+        // A retry of an interrupted release whose lease has since expired
+        // and been swept: the task is already free, so the retry records
+        // the handoff without a release. A first call is refused instead
+        // (below), before anything is pushed.
+        let lapsed = a.release && prior.is_some() && checkpoints::lapsed_release(&detail, &me);
+        let release = a.release && !lapsed;
         // Refuse a checkpoint the server would refuse, before anything is
         // committed or pushed. The server checks again when the handoff is
         // recorded; this keeps a mistyped reference or a lost lease from
         // producing a push.
-        if let Some(why) = checkpoints::refusal(&detail, &me, a.release) {
+        if let Some(why) = checkpoints::refusal(&detail, &me, release) {
             let e = refused(why);
             // A retry of a call that recorded its handoff (a release leaves
             // no lease, so the check refuses it): return what was recorded.
@@ -240,14 +246,24 @@ impl Client {
                 task: None,
             });
         }
-        let sent = checkpoints::send(&self.tracker, &record)
+        let sent = checkpoints::send(&self.tracker, &record, release)
             .await
             .map_err(recorded)?;
         faults::pause("checkpoint_after_record").await;
         if let Some(r) = &records {
             r.recorded(&mut record);
         }
-        if a.release {
+        if lapsed {
+            // write_handoff returns the handoff; the task is as get_task
+            // showed it, free and in ready or review.
+            let h: Handoff = serde_json::from_value(sent)?;
+            Ok(CheckpointResult {
+                committed,
+                code,
+                handoff: Some(h),
+                task: Some(detail["task"].clone()),
+            })
+        } else if release {
             // release_task returns the task, not the handoff it recorded.
             // Fetch the newest one, and return it only if it is this one.
             let handoff = checkpoints::newest_handoff(&self.tracker, &a.task)

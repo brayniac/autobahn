@@ -251,6 +251,22 @@ pub fn refusal(detail: &Value, me: &str, release: bool) -> Option<String> {
     }
 }
 
+/// Whether a release by `me` on the task in `detail` (`get_task`'s answer)
+/// can no longer happen and is no longer needed: the task is open, nobody
+/// holds its lease (it expired and was swept, so the task is back in ready
+/// or review), and `me` made its last claim. The handoff can still be
+/// recorded, with `write_handoff`.
+pub fn lapsed_release(detail: &Value, me: &str) -> bool {
+    let t = &detail["task"];
+    let last_claimant = detail["history"]
+        .as_array()
+        .and_then(|h| h.iter().rev().find(|e| e["kind"] == "task_claimed"))
+        .and_then(|e| e["actor"].as_str());
+    !matches!(t["state"].as_str(), Some("done" | "canceled"))
+        && t["lease_holder"].is_null()
+        && last_claimant == Some(me)
+}
+
 /// The id of the last `task_claimed` event in `detail` (`get_task`'s
 /// answer).
 pub fn last_claim(detail: &Value) -> Option<i64> {
@@ -263,11 +279,12 @@ pub fn last_claim(detail: &Value) -> Option<i64> {
 }
 
 /// Whether `commit` is on `remote`'s `branch`: the branch's tip, or an
-/// ancestor of it when the tip is in the local object store.
+/// ancestor of it. A tip that is not in the local object store (someone
+/// pushed on top since) is fetched first; if that fetch fails the answer is
+/// an error, not `false`, so a caller keeps its record for a later try.
 pub async fn on_remote(repo: &Repo, remote: &str, branch: &str, commit: &str) -> Result<bool> {
-    let listed = repo
-        .git(&["ls-remote", "--", remote, &format!("refs/heads/{branch}")])
-        .await?;
+    let refname = format!("refs/heads/{branch}");
+    let listed = repo.git(&["ls-remote", "--", remote, &refname]).await?;
     let tip = listed.split_whitespace().next().unwrap_or("");
     if tip.is_empty() {
         return Ok(false);
@@ -275,6 +292,24 @@ pub async fn on_remote(repo: &Repo, remote: &str, branch: &str, commit: &str) ->
     if tip == commit {
         return Ok(true);
     }
+    let known = |c: String| async move { repo.git(&["cat-file", "-e", &c]).await.is_ok() };
+    if !known(format!("{tip}^{{commit}}")).await {
+        repo.git(&[
+            "fetch",
+            "-q",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--",
+            remote,
+            &refname,
+        ])
+        .await
+        .with_context(|| format!("fetching {remote} {refname} to look for {commit}"))?;
+        if !known(format!("{tip}^{{commit}}")).await {
+            bail!("{remote} {refname} is at {tip}, which a fetch did not bring");
+        }
+    }
+    // Both commits are local now, so a failure means "not an ancestor".
     Ok(repo
         .git(&["merge-base", "--is-ancestor", commit, tip])
         .await
@@ -291,9 +326,10 @@ pub async fn newest_handoff(tracker: &Tracker, task: &str) -> Result<Option<Hand
         .and_then(|v| v.into_iter().next()))
 }
 
-/// Record `r`'s handoff (or release) on the server.
-pub async fn send(tracker: &Tracker, r: &Record) -> Result<Value> {
-    if r.release {
+/// Record `r`'s handoff on the server, with `release_task` when `release`
+/// is set and `write_handoff` otherwise.
+pub async fn send(tracker: &Tracker, r: &Record, release: bool) -> Result<Value> {
+    if release {
         tracker
             .call(
                 "release_task",
@@ -323,9 +359,14 @@ pub async fn send(tracker: &Tracker, r: &Record) -> Result<Value> {
 /// - The commit is not on the remote: nothing was published, so the record
 ///   is removed (the commit stays in the local branch).
 /// - The server's newest handoff is the record's: marked `recorded`.
+/// - The task was claimed since the checkpoint started (by anyone, the
+///   actor included): renamed `<name>.rejected.json`, so an older handoff
+///   is not put on top of what the new claim recorded.
 /// - The caller may still hand off: the handoff (or release) is recorded.
-/// - The server would refuse it (someone else claimed the task since, or it
-///   is closed), or refuses the call: renamed `<name>.rejected.json`.
+///   A release whose lease expired and was swept is recorded as a handoff
+///   without the release ([`lapsed_release`]); the task is already free.
+/// - The server would refuse it (the task is closed, say), or refuses the
+///   call: renamed `<name>.rejected.json`.
 /// - No answer, or git fails: left for the next start.
 pub async fn resume(state_dir: &Path, server: &str, tracker: &Tracker) -> Vec<String> {
     let records = Records::new(state_dir);
@@ -424,14 +465,32 @@ async fn resume_one(
         return Ok(Outcome::Done("the handoff was already recorded".into()));
     }
     let detail: Value = tracker.call("get_task", json!({ "task": r.task })).await?;
-    if let Some(why) = refusal(&detail, me, r.release) {
+    if r.claim != last_claim(&detail) {
+        return Ok(Outcome::Reject(
+            "the task was claimed again after the checkpoint started".into(),
+        ));
+    }
+    let lapsed = r.release && lapsed_release(&detail, me);
+    let release = r.release && !lapsed;
+    if let Some(why) = refusal(&detail, me, release) {
         return Ok(Outcome::Reject(why));
     }
-    match send(tracker, r).await {
+    match send(tracker, r, release).await {
         Ok(_) => {
             records.recorded(r);
-            Ok(Outcome::Done(if r.release {
+            Ok(Outcome::Done(if release {
                 "a later client start released the task with the handoff".into()
+            } else if lapsed {
+                format!(
+                    "a later client start recorded the handoff; the lease had expired, so the \
+                     task was already {} and was not released{}",
+                    detail["task"]["state"].as_str().unwrap_or("free"),
+                    match r.release_state {
+                        Some(s) =>
+                            format!(" to {}", serde_json::to_value(s)?.as_str().unwrap_or("?")),
+                        None => String::new(),
+                    }
+                )
             } else {
                 "a later client start recorded the handoff".into()
             }))
@@ -464,5 +523,20 @@ mod tests {
         assert!(refusal(&d(Value::Null, "me"), "me", false).is_none());
         assert!(refusal(&d(Value::Null, "me"), "me", true).is_some());
         assert!(refusal(&d(Value::Null, "you"), "me", false).is_some());
+    }
+
+    #[test]
+    fn a_release_lapses_only_for_the_last_claimant_of_a_free_open_task() {
+        let d = |state: &str, holder: Value, claimant: &str| {
+            json!({
+                "task": { "ref": "AB-1", "state": state, "lease_holder": holder },
+                "history": [ { "kind": "task_claimed", "actor": claimant } ],
+            })
+        };
+        assert!(lapsed_release(&d("ready", Value::Null, "me"), "me"));
+        assert!(lapsed_release(&d("review", Value::Null, "me"), "me"));
+        assert!(!lapsed_release(&d("ready", Value::Null, "you"), "me"));
+        assert!(!lapsed_release(&d("in_progress", json!("me"), "me"), "me"));
+        assert!(!lapsed_release(&d("done", Value::Null, "me"), "me"));
     }
 }
