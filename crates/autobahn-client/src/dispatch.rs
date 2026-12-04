@@ -330,23 +330,41 @@ pub struct Options {
     /// `list_workers` re-read it on each call (see `Dispatcher::refresh`).
     /// Unset: the config never changes.
     pub config_path: Option<PathBuf>,
+    /// The server URL was given on the command line or in AUTOBAHN_URL,
+    /// which win over client.toml: a later change to the file's `server`
+    /// is then ignored.
+    pub server_pinned: bool,
 }
 
-/// Returned by `refresh` when client.toml differs from what the MCP
-/// instructions were built from.
-const STALE_INSTRUCTIONS: &str = "client.toml changed since this session connected; the worker \
-     list and the dispatch policy in your instructions may be stale; reconnect autobahn-client";
+/// What `list_workers` returns.
+#[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema)]
+pub struct WorkerList {
+    pub items: Vec<WorkerInfo>,
+    /// The user's free-text guidance on choosing a worker; absent when
+    /// client.toml has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dispatch_policy: Option<String>,
+    /// Present when client.toml could not be loaded and the last good one
+    /// is in use.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
 
 pub struct Dispatcher {
-    /// The config the process started with. The MCP instructions and the
-    /// server URL come from it and do not change.
+    /// The config the process started with. The last resort for a worker
+    /// that the current file no longer has (recovery needs its token).
     config: Config,
     /// Where `config` came from, and the file's text when it was read.
     config_source: Option<ConfigSource>,
     /// The last config that parsed. `dispatch` and `list_workers` use it
     /// after `refresh`.
     live: std::sync::Mutex<Arc<Config>>,
-    server: String,
+    /// The server URL at start. After that it is `live`'s `server`, unless
+    /// `server_pinned`.
+    start_server: String,
+    /// The URL came from `--server` or AUTOBAHN_URL, which win over the
+    /// file, so a change to the file's `server` is ignored.
+    server_pinned: bool,
     state_dir: PathBuf,
     /// The client process's environment, captured once. Workers get a
     /// filtered copy.
@@ -440,7 +458,8 @@ impl Dispatcher {
             config,
             config_source,
             // Compared with the server a pending file names, so one spelling.
-            server: server.trim_end_matches('/').to_string(),
+            start_server: server.trim_end_matches('/').to_string(),
+            server_pinned: opts.server_pinned,
             state_dir,
             parent_env,
             machine,
@@ -489,8 +508,7 @@ impl Dispatcher {
     /// `list_workers` use. Returns warnings: the file cannot be loaded (it
     /// does not parse, is unreadable, was deleted after a start with it, or
     /// was emptied after a non-empty start; the last good config stays in
-    /// use), or its text differs from what the
-    /// MCP instructions were built from. The server URL stays as at start.
+    /// use). The server URL is re-read too (`server`).
     /// Recovery and pending-upload resumption take a worker's token from
     /// the current config and fall back to the start-up one
     /// (`worker_config`).
@@ -505,10 +523,6 @@ impl Dispatcher {
         let mut warnings = Vec::new();
         let mut live = self.live.lock().unwrap();
         let read = std::fs::read_to_string(&src.path);
-        let text = read.as_ref().ok().cloned();
-        if text != src.text {
-            warnings.push(STALE_INSTRUCTIONS.to_string());
-        }
         // A file that held config at start and is now missing or empty is a
         // failure, not an empty config. The text from this one read is what
         // gets parsed.
@@ -541,11 +555,7 @@ impl Dispatcher {
     /// Re-reads the file first; recovery and resumption run without a
     /// preceding `dispatch`.
     fn worker_config(&self, name: &str) -> Option<WorkerConfig> {
-        for w in self
-            .refresh()
-            .into_iter()
-            .filter(|w| w != STALE_INSTRUCTIONS)
-        {
+        for w in self.refresh() {
             tracing::warn!("{w}");
         }
         self.current()
@@ -555,26 +565,54 @@ impl Dispatcher {
             .cloned()
     }
 
-    /// The user's free-text guidance on choosing a worker, if configured,
-    /// as of process start.
-    pub fn dispatch_policy(&self) -> Option<&str> {
-        self.config
+    /// The server URL now: the command line's or AUTOBAHN_URL's, else the
+    /// current client.toml's `server`, else the one at start (removing the
+    /// key returns to the URL the client started with). A job already
+    /// running keeps the URL it started with.
+    pub fn server(&self) -> String {
+        if self.server_pinned {
+            return self.start_server.clone();
+        }
+        // The warnings are reported by the caller's own refresh.
+        let _ = self.refresh();
+        self.server_of(&self.current())
+    }
+
+    /// `server` for a config already read, so a caller that holds a
+    /// snapshot takes the URL from it rather than re-reading the file.
+    fn server_of(&self, cfg: &Config) -> String {
+        if self.server_pinned {
+            return self.start_server.clone();
+        }
+        cfg.server
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .map(|u| u.trim_end_matches('/').to_string())
+            .unwrap_or_else(|| self.start_server.clone())
+    }
+
+    /// The user's free-text guidance on choosing a worker, in the current
+    /// client.toml, if any.
+    fn policy_of(config: &Config) -> Option<String> {
+        config
             .dispatch_policy
             .as_deref()
             .map(str::trim)
             .filter(|p| !p.is_empty())
+            .map(String::from)
     }
 
-    /// The workers in the config as of process start: what the MCP
-    /// instructions list.
-    pub fn workers(&self) -> Vec<WorkerInfo> {
-        Self::worker_infos(&self.config)
-    }
-
-    /// The workers in the current client.toml, and warnings from `refresh`.
-    pub fn current_workers(&self) -> (Vec<WorkerInfo>, Vec<String>) {
+    /// The workers and the dispatch policy in the current client.toml, and
+    /// warnings from `refresh`.
+    pub fn current_workers(&self) -> WorkerList {
         let warnings = self.refresh();
-        (Self::worker_infos(&self.current()), warnings)
+        let cfg = self.current();
+        WorkerList {
+            items: Self::worker_infos(&cfg),
+            dispatch_policy: Self::policy_of(&cfg),
+            warnings,
+        }
     }
 
     fn worker_infos(config: &Config) -> Vec<WorkerInfo> {
@@ -683,7 +721,11 @@ impl Dispatcher {
     ) -> Result<Job> {
         let warnings = self.refresh();
         let cfg = self.current();
-        match self.dispatch_with(&cfg, task, worker, repo_dir).await {
+        let server = self.server_of(&cfg);
+        match self
+            .dispatch_with(&cfg, &server, task, worker, repo_dir)
+            .await
+        {
             Ok(mut job) => {
                 job.warnings.extend(warnings);
                 Ok(job)
@@ -699,6 +741,7 @@ impl Dispatcher {
     async fn dispatch_with(
         self: &Arc<Self>,
         cfg: &Config,
+        server: &str,
         task: &str,
         worker: &str,
         repo_dir: &Path,
@@ -706,7 +749,7 @@ impl Dispatcher {
         // 1.
         let w = cfg.check_dispatch(worker)?.clone();
         let token = w.resolve_token(worker, &self.parent_env)?;
-        let tracker = Arc::new(Tracker::new(&self.server, &token));
+        let tracker = Arc::new(Tracker::new(server, &token));
         let repo = Repo::open(repo_dir).await?;
         let who: Value = tracker.call("whoami", json!({})).await?;
         let worker_actor = who["actor"]["display"]
@@ -909,7 +952,7 @@ impl Dispatcher {
             timeout_ms: timeout.as_millis() as u64,
             idle_timeout_ms: w.idle_timeout().map(|d| d.as_millis() as u64),
             result_grace_ms: w.result_grace().map(|d| d.as_millis() as u64),
-            server: self.server.clone(),
+            server: server.to_string(),
             machine: self.machine.clone(),
             prompt: prepared.prompt.clone(),
             prompt_sources,
@@ -1195,7 +1238,7 @@ impl Dispatcher {
             task_lock,
             st,
             token,
-            &self.server,
+            &self.server(),
             &self.hooks,
         )
         .await
@@ -1596,6 +1639,7 @@ impl Dispatcher {
     /// supervisor lock is held is skipped; its owner or recovery handles it.
     /// Returns what was done, per job.
     pub async fn resume_pending_releases(&self) -> Vec<String> {
+        let server = self.server();
         let layout = self.layout();
         let mut done = Vec::new();
         for id in layout.job_ids() {
@@ -1621,18 +1665,18 @@ impl Dispatcher {
                     continue;
                 }
             };
-            if p.server.trim_end_matches('/') != self.server {
+            if p.server.trim_end_matches('/') != server {
                 tracing::warn!(
                     "{}: written for {}, this client uses {}; left",
                     file.display(),
                     p.server,
-                    self.server
+                    server
                 );
                 continue;
             }
             let tracker = match self.worker_config(&p.worker) {
                 Some(cfg) => match cfg.resolve_token(&p.worker, &self.parent_env) {
-                    Ok(t) => Tracker::with_policy(&self.server, &t, self.hooks.supervisor_policy()),
+                    Ok(t) => Tracker::with_policy(&server, &t, self.hooks.supervisor_policy()),
                     Err(e) => {
                         tracing::warn!("{}: no token for the worker: {e:#}", file.display());
                         continue;
@@ -1663,6 +1707,7 @@ impl Dispatcher {
     /// later start; one that does not parse, or that the server refuses for
     /// good, is moved to `attempt.rejected.json`.
     pub async fn resume_pending_attempts(&self) -> Vec<String> {
+        let server_now = self.server();
         let mut dirs: Vec<PathBuf> = std::fs::read_dir(self.state_dir.join("jobs"))
             .map(|rd| rd.flatten().map(|e| e.path()).collect())
             .unwrap_or_default();
@@ -1690,11 +1735,11 @@ impl Dispatcher {
                 .and_then(|b| parse_pending(&b))
             {
                 Ok((server, a)) => {
-                    if server.trim_end_matches('/') != self.server {
+                    if server.trim_end_matches('/') != server_now {
                         tracing::warn!(
                             "{}: written for {server}, this client uses {}; left",
                             file.display(),
-                            self.server
+                            server_now
                         );
                         continue;
                     }
@@ -1713,7 +1758,7 @@ impl Dispatcher {
                 .map(|(w, cfg)| cfg.resolve_token(w, &self.parent_env));
             let tracker = match token {
                 Some(Ok(t)) => {
-                    Tracker::with_policy(&self.server, &t, self.hooks.supervisor_policy())
+                    Tracker::with_policy(&server_now, &t, self.hooks.supervisor_policy())
                 }
                 Some(Err(e)) => {
                     tracing::warn!("{}: no token for the worker: {e:#}", file.display());
@@ -1726,7 +1771,7 @@ impl Dispatcher {
             };
             match upload_attempt(
                 &tracker,
-                &self.server,
+                &server_now,
                 &attempt,
                 &dir,
                 &self.retry_delays,

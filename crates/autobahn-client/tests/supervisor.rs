@@ -265,6 +265,7 @@ impl D {
                 hooks: self.hooks,
                 dispatch_hooks: self.dhooks,
                 config_path: None,
+                server_pinned: false,
             },
         )
     }
@@ -739,6 +740,7 @@ fn rotated_after_start(s: &Setup) -> Arc<Dispatcher> {
             hooks: Hooks::default(),
             dispatch_hooks: DispatchHooks::default(),
             config_path: Some(path.clone()),
+            server_pinned: false,
         },
     );
     let mut rotated = Config::default();
@@ -763,6 +765,57 @@ async fn recovery_uses_a_token_rotated_after_start() {
 
     d2.job(&job.id).await.unwrap();
     wait_done(&d2, &job.id, 60).await;
+    assert_eq!(task(&s, "WEB-1").await["task"]["state"], "ready");
+}
+
+/// AB-122: recovery (`find`, reached through `job_status`) sends the
+/// recovery supervisor to the `server` in client.toml as it is now, not the
+/// one at client start. The second dispatcher started with a URL nothing
+/// listens on; the file names the live server. With the start-up URL the
+/// release would fail and the task would stay `in_progress`.
+#[tokio::test]
+async fn recovery_uses_a_server_changed_after_start() {
+    let s = setup().await;
+    // A dispatch that stops after its claim leaves a job in `dispatching`
+    // with no spec.json, so recovery takes the URL from the finder.
+    let mut first = D::new(gated(&s));
+    first.dhooks.stop_after_claim = true;
+    let d = first.build(&s);
+    d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap_err();
+    let ids: Vec<String> = std::fs::read_dir(s.tmp.path().join("state/supervisors"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(ids.len(), 1, "{ids:?}");
+    let job_id = ids[0].clone();
+    assert_eq!(state(&s, &job_id)["phase"], "dispatching");
+
+    let path = s.tmp.path().join("client.toml");
+    let mut cfg = Config::default();
+    cfg.workers.insert("pi-local".into(), gated(&s));
+    cfg.server = Some(s.base.clone());
+    std::fs::write(&path, toml::to_string(&cfg).unwrap()).unwrap();
+    let mut env: Vec<(String, String)> = std::env::vars()
+        .filter(|(k, _)| k != "AUTOBAHN_WORKER")
+        .collect();
+    env.push(("WORKER_TOKEN".into(), s.token.clone()));
+    let d2 = Dispatcher::with_options(
+        cfg,
+        "http://127.0.0.1:1".into(),
+        s.tmp.path().join("state"),
+        env,
+        Some("box".into()),
+        Options {
+            retry_delays: Some(vec![Duration::from_millis(10); 2]),
+            supervisor_program: Some(PathBuf::from(env!("CARGO_BIN_EXE_autobahn-client"))),
+            hooks: Hooks::default(),
+            dispatch_hooks: DispatchHooks::default(),
+            config_path: Some(path),
+            server_pinned: false,
+        },
+    );
+    d2.job(&job_id).await.unwrap();
+    wait_done(&d2, &job_id, 60).await;
     assert_eq!(task(&s, "WEB-1").await["task"]["state"], "ready");
 }
 

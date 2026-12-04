@@ -121,11 +121,20 @@ command = ["true"]
 notes = "NOTESTEXT good at small edits"
 "#;
 
+/// The instructions hold no client.toml content (they cannot be replaced
+/// after `initialize`); `list_workers` returns the workers and the policy.
 #[test]
-fn initialize_instructions_list_workers_only_for_a_non_worker() {
-    let (s, _) = run_with(None, CONFIG, &[]);
-    for want in ["When to dispatch", "pi-local", "NOTESTEXT", "POLICYTEXT"] {
+fn initialize_instructions_send_a_non_worker_to_list_workers() {
+    let (s, r) = run_with(None, CONFIG, &[("list_workers", json!({}))]);
+    for want in ["When to dispatch", "call list_workers"] {
         assert!(s.contains(want), "{want} missing: {s}");
+    }
+    for not in ["pi-local", "NOTESTEXT", "POLICYTEXT"] {
+        assert!(!s.contains(not), "{not} present: {s}");
+    }
+    let t = text(&r[0]);
+    for want in ["pi-local", "NOTESTEXT", "POLICYTEXT"] {
+        assert!(t.contains(want), "{want} missing from list_workers: {t}");
     }
     let (s, _) = run_with(Some("job-1"), CONFIG, &[]);
     assert!(s.contains("headless worker"), "{s}");

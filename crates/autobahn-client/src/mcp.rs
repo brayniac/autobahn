@@ -13,7 +13,7 @@ use serde::Deserialize;
 
 use autobahn_types::TaskState;
 
-use crate::dispatch::{Dispatcher, Job, WorkerInfo};
+use crate::dispatch::{Dispatcher, Job, WorkerList};
 use crate::{CheckpointArgs, CheckpointResult, Client, PickupArgs, PickupResult};
 
 const INSTRUCTIONS: &str = "autobahn-client couples git with the autobahn tracker on this machine.
@@ -30,13 +30,19 @@ To hand a task to a headless worker, call list_workers to see which are configur
 
 If you are a headless worker started by dispatch, the job's supervisor holds the task's lease and records your handoff. Do not call pickup, checkpoint or dispatch, or the server's claim_task, write_handoff, release_task or complete_task.";
 
-/// Appended, with the worker list, for a process that is not a headless
-/// worker and has at least one dispatchable worker.
-const DISPATCH_GUIDANCE: &str = "When to dispatch: a task that is small, says what to change, and whose acceptance criteria name a test command that must pass is a candidate for dispatch to one of the workers below, unless the user asked you to do it in this session. Review the result with review_attempt before complete_task.";
+/// Appended for a process that is not a headless worker. It names no
+/// worker and no policy: a client reads the instructions when it chooses
+/// (the `initialize` result, or from protocol 2026-07-28 the
+/// `server/discover` result) and no server notification asks it to read
+/// them again, so `list_workers` returns the current list and
+/// `dispatch_policy` (docs/design.md, "Config reload").
+const DISPATCH_GUIDANCE: &str = "When to dispatch: a task that is small, says what to change, and whose acceptance criteria name a test command that must pass is a candidate for dispatch to a headless worker, unless the user asked you to do it in this session. Before dispatching, call list_workers: it returns the workers configured on this machine, which of them dispatch will accept, what each is good at, and the user's dispatch_policy (free text on how to choose one). Read it on each use; client.toml can change while this session runs. Review the result with review_attempt before complete_task.";
 
 #[derive(Clone)]
 pub struct Mcp {
-    client: Arc<Client>,
+    /// Replaced when client.toml's `server` changes; read it through
+    /// `Mcp::client`.
+    client: Arc<std::sync::Mutex<Arc<Client>>>,
     dispatcher: Arc<Dispatcher>,
     /// The job id from `AUTOBAHN_WORKER`, when dispatch started this
     /// process's agent. Such a process may not take the task's lease.
@@ -47,11 +53,23 @@ pub struct Mcp {
 impl Mcp {
     pub fn new(client: Client, dispatcher: Arc<Dispatcher>, worker_job: Option<String>) -> Self {
         Self {
-            client: Arc::new(client),
+            client: Arc::new(std::sync::Mutex::new(Arc::new(client))),
             dispatcher,
             worker_job: worker_job.filter(|j| !j.is_empty()),
             tool_router: Self::tool_router(),
         }
+    }
+
+    /// The client for the server URL now (`Dispatcher::server`): a change
+    /// to `server` in client.toml takes effect at the next call. A call
+    /// already running keeps the client it started with.
+    fn client(&self) -> Arc<Client> {
+        let server = self.dispatcher.server();
+        let mut cur = self.client.lock().unwrap();
+        if cur.tracker.base() != server {
+            *cur = Arc::new(cur.for_server(&server));
+        }
+        cur.clone()
     }
 }
 
@@ -233,7 +251,7 @@ impl Mcp {
     ) -> Result<Json<CheckpointResult>, String> {
         self.refuse_in_worker("checkpoint")?;
         out(self
-            .client
+            .client()
             .checkpoint(CheckpointArgs {
                 task: p.task,
                 body: p.body,
@@ -250,11 +268,10 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Headless workers configured on this machine: agent, model, billing, whether policy allows dispatching them, and notes on what each is good at."
+        description = "Headless workers configured on this machine, read from client.toml now: agent, model, billing, whether dispatch will accept each, and notes on what each is good at. Also the user's dispatch_policy, free text on how to choose a worker, when client.toml has one. Call it before dispatching."
     )]
-    async fn list_workers(&self) -> Result<Json<Items<WorkerInfo>>, String> {
-        let (items, warnings) = self.dispatcher.current_workers();
-        Ok(Json(Items { items, warnings }))
+    async fn list_workers(&self) -> Result<Json<WorkerList>, String> {
+        Ok(Json(self.dispatcher.current_workers()))
     }
 
     #[tool(
@@ -267,7 +284,7 @@ impl Mcp {
         self.refuse_in_worker("dispatch")?;
         let dir = p
             .repo_path
-            .unwrap_or_else(|| self.client.default_dir.clone());
+            .unwrap_or_else(|| self.client().default_dir.clone());
         out(self.dispatcher.dispatch(&p.task, &p.worker, &dir).await)
     }
 
@@ -340,7 +357,7 @@ impl Mcp {
     ) -> Result<Json<PickupResult>, String> {
         self.refuse_in_worker("pickup")?;
         out(self
-            .client
+            .client()
             .pickup(PickupArgs {
                 task: p.task,
                 model: model(p.model, &ctx),
@@ -364,49 +381,18 @@ impl ServerHandler for Mcp {
             "autobahn-client",
             env!("CARGO_PKG_VERSION"),
         ))
-        .with_instructions(build_instructions(
-            &self.dispatcher,
-            self.worker_job.is_some(),
-        ))
+        .with_instructions(build_instructions(self.worker_job.is_some()))
     }
 }
 
-/// The static instructions, plus for a process that is not a headless worker
-/// the dispatchable workers and the user's `dispatch_policy`. Only names,
-/// agent, model and notes are shown; never a token, env or command.
-fn build_instructions(dispatcher: &Dispatcher, is_worker: bool) -> String {
+/// The instructions: static text only. A process that is not a headless
+/// worker also gets the dispatch guidance, which refers to `list_workers`
+/// for the live worker list and policy.
+fn build_instructions(is_worker: bool) -> String {
     let mut out = INSTRUCTIONS.to_string();
-    if is_worker {
-        return out;
-    }
-    let workers: Vec<WorkerInfo> = dispatcher
-        .workers()
-        .into_iter()
-        .filter(|w| w.dispatchable)
-        .collect();
-    if workers.is_empty() {
-        return out;
-    }
-    out.push_str("\n\n");
-    out.push_str(DISPATCH_GUIDANCE);
-    out.push_str("\n\nWorkers configured on this machine that can be dispatched:");
-    for w in &workers {
-        out.push_str(&format!(
-            "\n- {}: agent {}, model {}",
-            one_line(&w.name),
-            one_line(&w.agent),
-            one_line(w.model.as_deref().unwrap_or("default"))
-        ));
-        if let Some(n) = w.notes.as_deref() {
-            let n = one_line(n);
-            if !n.is_empty() {
-                out.push_str(&format!(". {n}"));
-            }
-        }
-    }
-    if let Some(p) = dispatcher.dispatch_policy() {
-        out.push_str("\n\nThe user's dispatch policy:\n");
-        out.push_str(p);
+    if !is_worker {
+        out.push_str("\n\n");
+        out.push_str(DISPATCH_GUIDANCE);
     }
     out
 }
@@ -427,12 +413,6 @@ fn extend_target(worker_job: Option<&str>, job: Option<String>) -> Result<String
         (None, Some(j)) => Ok(j),
         (None, None) => Err("extend_job needs a job id".to_string()),
     }
-}
-
-/// `s` with every run of whitespace, newlines included, replaced by one
-/// space, so a config value cannot add lines to the worker list.
-fn one_line(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]
@@ -490,113 +470,104 @@ mod tests {
         assert!(extend_target(None, None).is_err());
     }
 
+    /// A client may never read the instructions again, so they hold no
+    /// config: no worker, model, note or policy text, however client.toml
+    /// reads.
     #[test]
-    fn instructions_list_dispatchable_workers_and_policy() {
-        let s = build_instructions(&dispatcher(), false);
-        assert!(s.contains("pi-local"), "{s}");
-        assert!(s.contains("agent pi,"), "{s}");
-        assert!(s.contains("qwen"), "{s}");
-        assert!(s.contains("good at small edits"), "{s}");
-        assert!(s.contains("after one rejection, dispatch to claude"), "{s}");
-        assert!(s.contains("small, says what to change"), "{s}");
+    fn instructions_hold_no_client_toml_content() {
+        for is_worker in [false, true] {
+            let s = build_instructions(is_worker);
+            for fact in [
+                "pi-local",
+                "qwen",
+                "good at small edits",
+                "after one rejection, dispatch to claude",
+                "REFUSEDNOTE",
+                "interactive",
+            ] {
+                assert!(!s.contains(fact), "{fact} in {s}");
+            }
+        }
     }
 
     #[test]
-    fn instructions_omit_a_refused_worker() {
-        let s = build_instructions(&dispatcher(), false);
-        assert!(!s.contains("interactive"), "{s}");
-        assert!(!s.contains("REFUSEDNOTE"), "{s}");
+    fn instructions_send_a_dispatcher_to_list_workers() {
+        let s = build_instructions(false);
+        assert!(s.contains("small, says what to change"), "{s}");
+        assert!(
+            s.contains("call list_workers") && s.contains("dispatch_policy"),
+            "{s}"
+        );
     }
 
     #[test]
     fn worker_process_gets_static_instructions_only() {
-        let s = build_instructions(&dispatcher(), true);
+        let s = build_instructions(true);
         assert_eq!(s, INSTRUCTIONS);
-        assert!(!s.contains("pi-local") && !s.contains("after one rejection"));
         assert!(!s.contains("When to dispatch"), "{s}");
     }
 
     #[test]
-    fn no_dispatchable_worker_means_no_guidance_or_policy() {
-        let mut cfg = Config {
-            dispatch_policy: Some("after one rejection, dispatch to claude".into()),
-            ..Default::default()
-        };
-        let mut refused = worker(Some("REFUSEDNOTE"));
-        refused.headless = false;
-        cfg.workers.insert("interactive".into(), refused);
-        let d = Dispatcher::new(cfg, "http://x".into(), "/tmp/x".into(), vec![], None);
-        let s = build_instructions(&d, false);
-        assert_eq!(s, INSTRUCTIONS);
-    }
-
-    #[test]
-    fn worker_name_and_model_stay_on_one_line() {
-        let mut cfg = Config::default();
-        let mut w = worker(None);
-        w.model = Some("x\n- fake: agent y".into());
-        w.attribution = Some(String::new());
-        cfg.workers.insert("a\nb".into(), w);
-        let d = Dispatcher::new(cfg, "http://x".into(), "/tmp/x".into(), vec![], None);
-        let s = build_instructions(&d, false);
-        let list = s.split("can be dispatched:").nth(1).unwrap();
+    fn list_workers_returns_workers_and_policy() {
+        let l = dispatcher().current_workers();
+        let pi = l.items.iter().find(|w| w.name == "pi-local").unwrap();
+        assert!(pi.dispatchable);
+        assert_eq!(pi.notes.as_deref(), Some("good at small edits"));
         assert_eq!(
-            list.lines().filter(|l| l.starts_with("- ")).count(),
-            1,
-            "{s}"
+            l.dispatch_policy.as_deref(),
+            Some("after one rejection, dispatch to claude")
         );
+        let refused = l.items.iter().find(|w| w.name == "interactive").unwrap();
+        assert!(!refused.dispatchable);
+        let json = serde_json::to_string(&l).unwrap();
+        for secret in ["SECRETTOKEN", "SECRETENV", "SECRETCMD"] {
+            assert!(!json.contains(secret), "{secret} in {json}");
+        }
     }
 
     #[test]
-    fn multi_line_notes_stay_on_one_line() {
-        let mut cfg = Config::default();
-        cfg.workers.insert(
-            "pi-local".into(),
-            worker(Some("first\n## x\n- y\n\n  last")),
-        );
-        let s = build_instructions(&dispatcher_with(cfg, vec![]), false);
-        assert!(
-            s.contains("pi-local: agent pi, model qwen. first ## x - y last"),
-            "{s}"
-        );
-        assert!(!s.contains("\n## x") && !s.contains("\n- y"), "{s}");
-    }
-
-    #[test]
-    fn blank_dispatch_policy_adds_no_section() {
+    fn a_blank_dispatch_policy_is_left_out_of_list_workers() {
         for p in ["", "  \n\t "] {
-            let mut cfg = Config {
+            let cfg = Config {
                 dispatch_policy: Some(p.into()),
                 ..Default::default()
             };
-            cfg.workers.insert("pi-local".into(), worker(None));
-            let s = build_instructions(&dispatcher_with(cfg, vec![]), false);
-            assert!(s.contains("pi-local"), "{p:?}: {s}");
-            assert!(!s.contains("dispatch policy"), "{p:?}: {s}");
+            let l = dispatcher_with(cfg, vec![]).current_workers();
+            assert_eq!(l.dispatch_policy, None, "{p:?}");
+            let json = serde_json::to_string(&l).unwrap();
+            assert!(!json.contains("dispatch_policy"), "{json}");
         }
     }
 
+    /// `pickup` and `checkpoint` go to the server named in client.toml now.
     #[test]
-    fn instructions_never_include_secrets() {
-        let mut cfg = Config::default();
-        let mut w = worker(Some("ok"));
-        w.token = Some("SECRETTOKEN".into());
-        w.token_env = Some("MY_TOKEN_VAR".into());
-        w.env = vec!["SECRETENV".into(), "MY_TOKEN_VAR".into()];
-        cfg.workers.insert("pi-local".into(), w);
-        let env = vec![
-            ("SECRETENV".to_string(), "SECRETENVVALUE".to_string()),
-            ("MY_TOKEN_VAR".to_string(), "SECRETTOKENVALUE".to_string()),
-        ];
-        let s = build_instructions(&dispatcher_with(cfg, env), false);
-        assert!(s.contains("pi-local"), "{s}");
-        for secret in ["SECRETTOKEN", "SECRETENV", "SECRETCMD", "MY_TOKEN_VAR"] {
-            assert!(!s.contains(secret), "{secret} in {s}");
-        }
-        let s = build_instructions(&dispatcher(), false);
-        for secret in ["SECRETTOKEN", "SECRETENV", "SECRETCMD"] {
-            assert!(!s.contains(secret), "{secret} in {s}");
-        }
+    fn the_tools_use_the_current_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("client.toml");
+        std::fs::write(&path, "server = \"http://a.example:1\"\n").unwrap();
+        let d = Dispatcher::with_options(
+            Config::load(&path).unwrap(),
+            "http://a.example:1".into(),
+            dir.path().join("state"),
+            vec![],
+            None,
+            crate::dispatch::Options {
+                config_path: Some(path.clone()),
+                ..Default::default()
+            },
+        );
+        let client = crate::Client {
+            tracker: crate::tracker::Tracker::new("http://a.example:1", "t"),
+            agent: "claude-code".into(),
+            default_dir: dir.path().to_path_buf(),
+            machine: None,
+            state_dir: None,
+        };
+        let mcp = super::Mcp::new(client, d, None);
+        assert_eq!(mcp.client().tracker.base(), "http://a.example:1");
+        std::fs::write(&path, "server = \"http://b.example:2/\"\n").unwrap();
+        assert_eq!(mcp.client().tracker.base(), "http://b.example:2");
+        assert_eq!(mcp.client().agent, "claude-code");
     }
 
     #[test]
