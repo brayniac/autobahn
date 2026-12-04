@@ -13,10 +13,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::{
     Actor, AgentInfo, Attempt, Customer, Doc, DocHit, DocSummary, Handoff, NewHandoff, NewReview,
-    Project, ProjectBrief, ProjectStatus, Review, Task, TaskDetail, TaskState,
+    Project, ProjectBrief, ProjectStatus, Review, Task, TaskDetail, TaskState, Workstream,
+    WorkstreamState,
 };
 use crate::service::{
-    AttentionItem, CatchUp, CatchUpQuery, DocScope, NewTask, Service, TaskFilter, TaskPatch,
+    AttentionItem, CatchUp, CatchUpQuery, DocScope, NewTask, NewWorkstream, Service, TaskFilter,
+    TaskPatch, WorkstreamPatch,
 };
 
 const INSTRUCTIONS: &str = "autobahn tracks tasks and project knowledge for a team of people and agents.
@@ -144,6 +146,11 @@ pub struct SearchTasksArgs {
     /// Only tasks assigned to or leased by you (any of your user's actors).
     #[serde(default)]
     pub mine: bool,
+    /// Only tasks in the workstream with this slug. Empty string: only tasks
+    /// with no workstream.
+    pub workstream: Option<String>,
+    /// Only tasks carrying this label.
+    pub label: Option<String>,
     /// Default 50.
     pub limit: Option<i64>,
 }
@@ -168,6 +175,13 @@ pub struct CreateTaskArgs {
     pub priority: Option<i64>,
     /// Default backlog. Use ready if someone can pick it up now.
     pub state: Option<TaskState>,
+    /// Slug of the workstream (the goal) the task serves, in the same
+    /// project. See list_workstreams.
+    pub workstream: Option<String>,
+    /// What kind of change it is, e.g. bug, perf, docs, test. Lower-case,
+    /// 1-32 characters of a-z, 0-9, '-', '_' or '.'; at most 10.
+    #[serde(default)]
+    pub labels: Vec<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -181,9 +195,51 @@ pub struct UpdateTaskArgs {
     pub state: Option<TaskState>,
     /// Actor name ("alice" or "alice/claude-code"). Empty string unassigns.
     pub assignee: Option<String>,
+    /// Workstream slug in the task's project. Empty string clears it.
+    pub workstream: Option<String>,
+    /// Replaces all of the task's labels. An empty list removes them.
+    pub labels: Option<Vec<String>>,
     /// Edit even though another actor holds the lease. Recorded in the history.
     #[serde(default)]
     pub force: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct CreateWorkstreamArgs {
+    /// Project key.
+    pub project: String,
+    /// Identifies the workstream within the project: 1-40 characters of a-z,
+    /// 0-9 or '-', e.g. "inference-gateway". Cannot be changed later.
+    pub slug: String,
+    pub name: String,
+    /// One paragraph: what the workstream is for.
+    #[serde(default)]
+    pub goal: String,
+    /// When the workstream is finished. Omit for a standing workstream.
+    pub done_condition: Option<String>,
+    /// Default active.
+    pub state: Option<WorkstreamState>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct UpdateWorkstreamArgs {
+    /// Project key.
+    pub project: String,
+    /// The workstream's slug.
+    pub workstream: String,
+    pub name: Option<String>,
+    pub goal: Option<String>,
+    /// Empty string clears it, making the workstream standing.
+    pub done_condition: Option<String>,
+    pub state: Option<WorkstreamState>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct ListWorkstreamsArgs {
+    /// Project key.
+    pub project: String,
+    /// Only workstreams in this state. Default all.
+    pub state: Option<WorkstreamState>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -397,7 +453,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Orientation for a project in one call: summary, task counts by state, open tasks, the last 20 events and the doc index. Call this before working on a project."
+        description = "Orientation for a project in one call: summary, task counts by state, open tasks grouped by workstream, the last 20 events and the doc index. by_workstream lists active workstreams by name (with open and done task counts, even if nothing is open), then done workstreams that still have open tasks, then a group with workstream null for tasks with no workstream; paused_workstreams lists paused ones separately with their open tasks. Call this before working on a project."
     )]
     async fn project_brief(
         &self,
@@ -459,7 +515,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Find tasks by text, project, customer, state or assignment. Results are ordered in_progress, review, blocked, ready, backlog, then by priority."
+        description = "Find tasks by text, project, customer, state, assignment, workstream or label. Results are ordered in_progress, review, blocked, ready, backlog, then by priority."
     )]
     async fn search_tasks(
         &self,
@@ -474,6 +530,8 @@ impl Mcp {
             states: p.states,
             open_only: p.open_only.unwrap_or(true),
             mine: p.mine,
+            workstream: p.workstream,
+            label: p.label,
             limit: p.limit,
         };
         list(self.svc.search_tasks(&a, &f).await)
@@ -492,7 +550,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Create a task. Write the body so someone with no context can start, and give acceptance criteria."
+        description = "Create a task. Write the body so someone with no context can start, and give acceptance criteria. Optionally set the workstream (the goal it serves, in the same project) and labels (what kind of change it is)."
     )]
     async fn create_task(
         &self,
@@ -511,13 +569,15 @@ impl Mcp {
                     acceptance: p.acceptance,
                     priority: p.priority,
                     state: p.state,
+                    workstream: p.workstream,
+                    labels: p.labels,
                 },
             )
             .await)
     }
 
     #[tool(
-        description = "Edit a task's fields, state or assignee. Fails if another actor holds the lease unless force is set."
+        description = "Edit a task's fields, state, assignee, workstream or labels. A workstream must be in the task's own project. Fails if another actor holds the lease unless force is set."
     )]
     async fn update_task(
         &self,
@@ -532,9 +592,73 @@ impl Mcp {
             priority: p.priority,
             state: p.state,
             assignee: p.assignee,
+            workstream: p.workstream,
+            labels: p.labels,
             force: p.force,
         };
         out(self.svc.update_task(&a, &p.task, patch).await)
+    }
+
+    #[tool(
+        description = "Create a workstream: the goal a set of tasks in one project serves, e.g. \"inference gateway\". Give a done condition for a bounded goal; omit it for a standing one such as \"worker reliability\". A kind of change that never ends (performance, correctness) is a label on tasks, not a workstream."
+    )]
+    async fn create_workstream(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<CreateWorkstreamArgs>,
+    ) -> Out<Workstream> {
+        let a = actor(&parts)?;
+        out(self
+            .svc
+            .create_workstream(
+                &a,
+                NewWorkstream {
+                    project: p.project,
+                    slug: p.slug,
+                    name: p.name,
+                    goal: p.goal,
+                    done_condition: p.done_condition,
+                    state: p.state,
+                },
+            )
+            .await)
+    }
+
+    #[tool(
+        description = "Change a workstream's name, goal, done condition or state (active, paused or done). The slug cannot change."
+    )]
+    async fn update_workstream(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<UpdateWorkstreamArgs>,
+    ) -> Out<Workstream> {
+        let a = actor(&parts)?;
+        out(self
+            .svc
+            .update_workstream(
+                &a,
+                &p.project,
+                &p.workstream,
+                WorkstreamPatch {
+                    name: p.name,
+                    goal: p.goal,
+                    done_condition: p.done_condition,
+                    state: p.state,
+                },
+            )
+            .await)
+    }
+
+    #[tool(
+        description = "A project's workstreams with their open and done task counts: active first, then paused, then done, each by name."
+    )]
+    async fn list_workstreams(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<ListWorkstreamsArgs>,
+    ) -> Out<List<Workstream>> {
+        let a = actor(&parts)?;
+        list(self.svc.list_workstreams(&a, &p.project, p.state).await)
     }
 
     #[tool(
@@ -741,7 +865,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Structured events in a time window for one project, a list of projects or every project you can see: tasks created, claimed, released, completed or updated, handoffs (title line and Left to do), attempts and review verdicts, expired leases; plus which tasks are held now and by whom. Events are oldest first. This returns data only: summarise it and pick out themes yourself. With neither since nor after_event, the window starts after your mark (24 hours back if you have none). A call with no since and no after_event over all visible projects moves that mark: to the last event returned if the result is truncated (call again for the rest), otherwise to the newest event. A call that names projects, or gives since or after_event, leaves the mark alone; continue a truncated one by repeating it with after_event set to the last event's id. The mark is shared by every session of your actor; another session's catch-up moves it. Event kinds also include doc_written, project_created, project_updated and project_renamed."
+        description = "Structured events in a time window for one project, a list of projects or every project you can see: tasks created, claimed, released, completed or updated, handoffs (title line and Left to do), attempts and review verdicts, expired leases; plus which tasks are held now and by whom. Events are oldest first. This returns data only: summarise it and pick out themes yourself. With neither since nor after_event, the window starts after your mark (24 hours back if you have none). A call with no since and no after_event over all visible projects moves that mark: to the last event returned if the result is truncated (call again for the rest), otherwise to the newest event. A call that names projects, or gives since or after_event, leaves the mark alone; continue a truncated one by repeating it with after_event set to the last event's id. The mark is shared by every session of your actor; another session's catch-up moves it. Event kinds also include doc_written, project_created, project_updated, project_renamed, workstream_created and workstream_updated."
     )]
     async fn catch_up(
         &self,

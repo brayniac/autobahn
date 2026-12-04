@@ -7,7 +7,10 @@ use sqlx::{QueryBuilder, Sqlite, SqliteConnection};
 
 use super::{EventScope, Service, TaskFilter, new_id, push_visible, unique_to_conflict};
 use crate::error::{Error, Result, after_commit};
-use crate::model::{Actor, Customer, Project, ProjectBrief, ProjectRename, ProjectStatus};
+use crate::model::{
+    Actor, Customer, Project, ProjectBrief, ProjectRename, ProjectStatus, Task, Workstream,
+    WorkstreamTasks,
+};
 
 pub(super) const PROJECT_SELECT: &str = "SELECT p.id, c.slug AS customer, p.key, p.name, p.summary, p.repo, p.status, \
     (SELECT COUNT(*) FROM tasks t WHERE t.project_id = p.id AND t.state NOT IN ('done', 'canceled')) AS open_tasks, \
@@ -83,6 +86,45 @@ async fn alias_owner(conn: &mut SqliteConnection, key: &str) -> Result<Option<St
             .fetch_optional(conn)
             .await?,
     )
+}
+
+/// Split a project's open tasks into the brief's two lists. `workstreams`
+/// is in `list_workstreams` order (active, paused, done, each by name) and
+/// `tasks` in `search_tasks` order, which each group keeps. The first list
+/// holds every active workstream, then each done workstream with an open
+/// task, then the tasks with no workstream (omitted if there are none). The
+/// second holds every paused workstream.
+fn group_by_workstream(
+    workstreams: Vec<Workstream>,
+    tasks: Vec<Task>,
+) -> (Vec<WorkstreamTasks>, Vec<WorkstreamTasks>) {
+    let mut tasks_of: BTreeMap<Option<String>, Vec<Task>> = BTreeMap::new();
+    for t in tasks {
+        tasks_of.entry(t.workstream.clone()).or_default().push(t);
+    }
+    let mut active = Vec::new();
+    let mut paused = Vec::new();
+    for w in workstreams {
+        let tasks = tasks_of.remove(&Some(w.slug.clone())).unwrap_or_default();
+        match w.state.as_str() {
+            "paused" => paused.push(WorkstreamTasks {
+                workstream: Some(w),
+                tasks,
+            }),
+            "done" if tasks.is_empty() => {}
+            _ => active.push(WorkstreamTasks {
+                workstream: Some(w),
+                tasks,
+            }),
+        }
+    }
+    if let Some(tasks) = tasks_of.remove(&None) {
+        active.push(WorkstreamTasks {
+            workstream: None,
+            tasks,
+        });
+    }
+    (active, paused)
 }
 
 impl Service {
@@ -325,10 +367,13 @@ impl Service {
                 },
             )
             .await?;
+        let workstreams = self.list_workstreams(actor, &project.key, None).await?;
+        let (by_workstream, paused_workstreams) = group_by_workstream(workstreams, open_tasks);
         Ok(ProjectBrief {
             counts: counts.into_iter().collect::<BTreeMap<_, _>>(),
             project,
-            open_tasks,
+            by_workstream,
+            paused_workstreams,
             recent_events,
             docs,
         })

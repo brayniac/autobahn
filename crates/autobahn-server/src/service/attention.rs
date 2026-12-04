@@ -30,10 +30,12 @@ const MAX_DETAIL_CHARS: usize = 2000;
 /// what changed. The other three record account and data-retention settings
 /// that no task or doc depends on; `get_project` reports a project's
 /// effective training setting.
-const CATCH_UP_KINDS: [&str; 13] = [
+const CATCH_UP_KINDS: [&str; 15] = [
     "project_created",
     "project_updated",
     "project_renamed",
+    "workstream_created",
+    "workstream_updated",
     "doc_written",
     "task_created",
     "task_claimed",
