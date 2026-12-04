@@ -5,6 +5,8 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ## Unreleased
 
+## 0.1.12 - 2026-12-04
+
 ### Upgrading from 0.1.11
 
 - Take a backup before installing: the snippet under "Upgrading from 0.1.7"
@@ -25,6 +27,24 @@ and a `v<digit>` tag builds the server's Debian package.
   backup with `install -o autobahn -g autobahn -m 0640`, so the service user
   can open it; a plain `cp` from root leaves a root-owned 0600 file the
   service cannot read. Writes made after the backup are lost.
+- The client changes below take effect only after the client is reinstalled
+  on each machine that runs it: from a v0.1.12 checkout,
+  `cargo install --path crates/autobahn-client --locked`, then reconnect the
+  `autobahn-client` MCP server or start a new session. A supervisor
+  started by the 0.1.11 binary keeps running 0.1.11's code, so the 4 h
+  after-worker limit (AB-126) applies only to jobs dispatched after the
+  reinstall.
+- The autobahn-skills plugin is 0.4.5. It adds the `lead-suspend` and
+  `lead-resume` skills and changes the `autobahn` and `delegate` skills
+  (see Added and Changed). Update it in each Claude Code profile
+  (`claude plugin update autobahn-skills@autobahn`, with the `autobahn`
+  marketplace pointing at a v0.1.12 checkout) and start a new session. For
+  Codex, link the two new skill directories with the `ln` lines in
+  docs/agents.md; edits to the existing skills reach Codex through the
+  existing links. For pi, bring the checkout the package was installed from
+  to v0.1.12. Update the plugin after reinstalling the client: the
+  `autobahn` skill's retry after a failed `checkpoint` relies on the 0.1.12
+  client, and with a 0.1.11 client it records a second handoff.
 
 ### Added
 
@@ -38,7 +58,10 @@ and a `v<digit>` tag builds the server's Debian package.
   (AB-119)
 - Labels: zero or more short strings per task saying what kind of change it
   is (`bug`, `perf`, `docs`), set with `labels` on `create_task` and
-  `update_task`. (AB-119)
+  `update_task`. Labels are trimmed and lower-cased; each is 1-32
+  characters of `a-z`, `0-9`, `-`, `_` or `.`, and a task has at most 10.
+  `labels` on `update_task` replaces the task's labels; an empty list
+  removes them. (AB-119)
 - `search_tasks` and `GET /api/tasks` filter by `workstream` (empty string
   for tasks with none) and `label`. Every returned task carries
   `workstream` and `labels`. (AB-119)
@@ -58,10 +81,9 @@ and a `v<digit>` tag builds the server's Debian package.
   running or unreviewed, reviews in progress, decisions not yet filed and
   the next dispatches. `lead-resume` reads the newest such doc, reviews the
   finished jobs per the `delegate` skill, and continues the dispatches. In
-  Claude Code they are `au:lead-suspend` and `au:lead-resume`; they appear
-  after `claude plugin update autobahn-skills@autobahn` once the plugin
-  version is raised. For Codex, link the two new skill directories
-  (docs/agents.md). (AB-127)
+  Claude Code they are `au:lead-suspend` and `au:lead-resume`. They reach
+  Claude Code, Codex and pi after the plugin update under Upgrading.
+  (AB-127)
 - `autobahn-server attempt-set-model <attempt-id> <model> --reason <text>`
   (run as `sudo autobahn-admin attempt-set-model ...`) corrects the model
   recorded on an attempt. It updates `attempts.model` and records a
@@ -74,6 +96,15 @@ and a `v<digit>` tag builds the server's Debian package.
   on trajectory turns and the handoff keep their stored values. The event is
   not returned by `catch_up` or any tool; read it with SQL on `events`.
   (AB-114)
+
+### Changed
+
+- autobahn-skills plugin 0.4.5: the `autobahn` skill says to call
+  `checkpoint` again with the same body when it fails after the push,
+  instead of checking `list_handoffs` first (AB-121). The `delegate` skill
+  says to follow `dispatch_policy` from `list_workers` when choosing a
+  worker (AB-122). The plugin's description, its marketplace entry and the
+  `autobahn` skill's description name the lead skills (AB-127).
 
 ### Fixed
 
@@ -93,24 +124,36 @@ and a `v<digit>` tag builds the server's Debian package.
   `dispatch_policy` next to the workers. The "client.toml changed since this
   session connected" warning is gone, since nothing is stale. `docs/design.md`,
   "Config reload", lists every key and when it takes effect. (AB-122)
-- autobahn-client: an MCP tool call interrupted by a `/mcp reconnect`, or by
-  the client being killed or exiting mid-call, could leave work that needed
-  a manual fix; every call can now be interrupted and called again
-  (docs/design.md, "Interrupted tool calls"). A `checkpoint` stopped
-  between its push and the server call left the pushed commit with no
-  handoff and the lease held; the next client start now records the
-  handoff (or the release) from `<state_dir>/checkpoints/`. If the lease
-  expired before then, the handoff is still recorded, without the release,
-  since the task is already free. A retried `checkpoint` with the same body
-  no longer records a second handoff, and a retried
-  `checkpoint(release=true)` whose release went through returns it instead
-  of refusing with "has no lease to release". A retried `dispatch` after
-  one interrupted before its worker started waits for that one's recovery
-  and starts one job, where it refused with "is being recovered" or
-  "already has a job". Git commands the MCP server runs (pickup's checkout,
-  checkpoint's commit and push) now run in their own process group and
-  finish if the client exits, instead of being killed part-way, which
-  could leave `.git/index.lock` behind. (AB-121)
+  - Library callers: `Dispatcher::current_workers` returns a `WorkerList`
+    (`items`, `dispatch_policy`, `warnings`) instead of a tuple, and
+    `Dispatcher::workers` and `Dispatcher::dispatch_policy` are removed;
+    use `current_workers`. `dispatch::Options` gains `server_pinned`;
+    `Dispatcher` gains `server`, `Client` gains `for_server`, and `Tracker`
+    gains `for_server` and `base`.
+- autobahn-client: an MCP tool call interrupted by a `/mcp reconnect`, or by the
+  client being killed or exiting mid-call, could leave work that needed a manual
+  fix; every call can now be interrupted and called again (docs/design.md,
+  "Interrupted tool calls"). A `checkpoint` stopped between its push and the
+  server call left the pushed commit with no handoff and the lease held; the
+  next client start now records the handoff (or the release) from
+  `<state_dir>/checkpoints/`. If the lease expired before then and the task has
+  not been claimed since, the handoff is still recorded, without the release,
+  since the task is already free. If the task has been claimed since, has been
+  closed, or the server refuses the handoff, it is not recorded; the record is
+  kept as `<state_dir>/checkpoints/<name>.rejected.json` and removed by the
+  first client start after it is 30 days old. A retried `checkpoint` with the
+  same body no longer records a second handoff, and a retried
+  `checkpoint(release=true)` whose release went through returns it instead of
+  refusing with "has no lease to release". A retried `dispatch` after one
+  interrupted before its worker started waits for that one's recovery and starts
+  one job, where it refused with "is being recovered" or "already has a job".
+  Git commands the MCP server runs (pickup's checkout, checkpoint's commit and
+  push) now run in their own process group and finish if the client exits,
+  instead of being killed part-way, which could leave `.git/index.lock` behind.
+  (AB-121)
+  - Library callers: `Client` gains `state_dir` (`None` keeps no checkpoint
+    record); new modules `checkpoints` and `faults` and function
+    `git::outlive_caller`.
 - autobahn-client: a supervisor that stopped making progress after its
   worker ended stayed in `finishing` indefinitely, holding the job's locks,
   and nothing reported it. A supervisor that has not ended its job 4 h after
@@ -118,6 +161,10 @@ and a `v<digit>` tag builds the server's Debian package.
   job's error says "killed by its after-worker limit (4 h)", or its
   warnings do when the result was already recorded, as does any handoff
   recovery writes. (AB-126)
+  - Library callers: `supervisor::Hooks` gains `after_worker_limit_ms` and
+    `owner_pid`, which only debug builds read; new constants
+    `supervisor::AFTER_WORKER_LIMIT` and
+    `supervisor::AFTER_WORKER_LIMIT_FILE`.
 
 ## 0.1.11 - 2026-12-03
 
