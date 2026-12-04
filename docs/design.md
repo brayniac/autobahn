@@ -2035,6 +2035,17 @@ try again on their next poll; a single `job_status` call returns the
 state without starting recovery. `dispatch` step 3 refuses with "already has a job" where it
 would have started the recovery and refused with "is being recovered".
 
+`notices` reports a job only to the profile that dispatched it (AB-123).
+`dispatch` writes `dispatcher` (`profile`, `client_config`, `session`) into
+`state.json` once, from its own environment; no later write by the same or a newer client changes it, and
+recovery reads and rewrites the same `State`, so it keeps it. `notices`
+skips a job whose `dispatcher.profile` differs from the caller's profile
+(`--profile`, else `CLAUDE_CONFIG_DIR`, else `~/.claude`), and a job with
+no `dispatcher`; `--any-profile` skips the check. The check is in
+`collect`, so `release_rejected` notices follow it. The dispatching token's
+actor is not recorded: the client holds only the worker's actor from
+`whoami`, and the lead's token would need another server call.
+
 Decided for stage 1: recovery kills a live worker, pushes nothing and
 does not run `finish`. The state it releases into, and whether it writes a
 handoff, depend on the phase it recovers from (below). Stage 2 (AB-52)

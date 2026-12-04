@@ -2947,12 +2947,27 @@ async fn a_job_past_its_timeout_is_killed_without_waiting() {
         before_ms + 1000,
         now + 1000
     );
-    let n = autobahn_client::notices::take(&layout, "lead", false, now);
+    let n = autobahn_client::notices::take(
+        &layout,
+        &autobahn_client::notices::Scope::Any,
+        "lead",
+        false,
+        now,
+    );
     assert_eq!(n.len(), 1, "{n:?}");
     assert_eq!(n[0].task, "WEB-1");
     assert_eq!(n[0].state, "timed_out");
     assert_eq!(n[0].attempt.as_deref(), Some(attempts[0].id.as_str()));
-    assert!(autobahn_client::notices::take(&layout, "lead", false, now).is_empty());
+    assert!(
+        autobahn_client::notices::take(
+            &layout,
+            &autobahn_client::notices::Scope::Any,
+            "lead",
+            false,
+            now
+        )
+        .is_empty()
+    );
 }
 
 /// A dispatcher for the deadline tests (AB-65): `pi-local` runs `script`,
@@ -3072,9 +3087,15 @@ wait"###,
     let layout = autobahn_client::jobfiles::Layout::new(&s.tmp.path().join("state"));
     let grace = autobahn_client::notices::OVERDUE_GRACE.as_millis() as u64;
     let overdue = |now: u64| {
-        autobahn_client::notices::take(&layout, "lead", true, now)
-            .iter()
-            .any(|n| n.job == job.id && n.state == "overdue")
+        autobahn_client::notices::take(
+            &layout,
+            &autobahn_client::notices::Scope::Any,
+            "lead",
+            true,
+            now,
+        )
+        .iter()
+        .any(|n| n.job == job.id && n.state == "overdue")
     };
     assert!(!overdue(deadline + grace - 1000));
     assert!(overdue(deadline + grace + 1000));

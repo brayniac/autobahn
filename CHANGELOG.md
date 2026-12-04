@@ -7,6 +7,20 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ### Upgrading from 0.1.10
 
+- `autobahn-client notices` without `--any-profile` reports a job only to
+  sessions of the Claude Code profile that dispatched it. The shell and the
+  pi extension count as the profile in their `CLAUDE_CONFIG_DIR`, else
+  `~/.claude`. A job dispatched by an older client has no recorded profile
+  and is not reported without `--any-profile`; run
+  `autobahn-client notices --all --any-profile` to read those. A profile
+  whose client uses a non-default state directory must set
+  `AUTOBAHN_STATE_DIR` in its settings `env` for the hook to read it.
+  Restart running Claude Code sessions, or reconnect their MCP client, after
+  upgrading: an old MCP client writes no dispatcher, so the new hook never
+  reports the jobs it dispatches. A 0.1.10 client that rewrites a record
+  also drops `dispatcher`, which hides that job from every profile.
+  (AB-123)
+
 - Workers with no `attribution` key now sign commits
   `Co-Authored-By: <model_name, else model, else agent> <noreply@localhost>`
   instead of `Autobahn-Worker: <model> (<agent>)`. To keep the old line, set
@@ -64,6 +78,15 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ### Fixed
 
+- `autobahn-client notices` told every session that shared a state directory
+  about every job in it, so a session in one Claude Code profile saw the task
+  refs and errors of jobs dispatched from another. `dispatch` now records the
+  dispatching profile (`CLAUDE_CONFIG_DIR`, else `~/.claude`), the client config
+  path and the Claude session id in the job's `state.json`; `notices` reports a
+  job only when the profile matches `--profile` or its own `CLAUDE_CONFIG_DIR`,
+  else `~/.claude`.
+  `--any-profile` restores the old behaviour. Recovery keeps the recorded
+  profile. (AB-123)
 - `autobahn-client` `dispatch` and `list_workers` now use the current
   client.toml, not the one read when the client started. Before, a client
   started before a worker's `model` changed kept dispatching with the old model
