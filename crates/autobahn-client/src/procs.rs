@@ -666,6 +666,77 @@ impl FdPlacement {
     }
 }
 
+/// The working directory of every process this user can read, as (pid,
+/// cwd). A process whose cwd cannot be read (another user's, or one that
+/// exited meanwhile) is left out. An error means the process list itself
+/// could not be read.
+pub fn process_cwds() -> io::Result<Vec<(i32, std::path::PathBuf)>> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let mut out = Vec::new();
+        for (pid, _, _) in all_processes()? {
+            // SAFETY: a zeroed proc_vnodepathinfo is a valid value, and the
+            // size passed is its size.
+            let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
+            let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
+            let got = unsafe {
+                libc::proc_pidinfo(
+                    pid,
+                    libc::PROC_PIDVNODEPATHINFO,
+                    0,
+                    (&mut info as *mut libc::proc_vnodepathinfo).cast(),
+                    size,
+                )
+            };
+            if got != size {
+                continue;
+            }
+            // `vip_path` is a MAXPATHLEN buffer split into 32 rows.
+            let bytes: Vec<u8> = info
+                .pvi_cdir
+                .vip_path
+                .iter()
+                .flatten()
+                .map(|c| *c as u8)
+                .take_while(|b| *b != 0)
+                .collect();
+            if !bytes.is_empty() {
+                out.push((
+                    pid,
+                    std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&bytes)),
+                ));
+            }
+        }
+        Ok(out)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut out = Vec::new();
+        for e in std::fs::read_dir("/proc")?.flatten() {
+            let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<i32>().ok()) else {
+                continue;
+            };
+            if let Ok(cwd) = std::fs::read_link(e.path().join("cwd")) {
+                out.push((pid, cwd));
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// The processes whose working directory is `dir` or inside it, this one
+/// included. `dir` is compared after resolving symlinks (on macOS `/var`
+/// is `/private/var`, and the kernel reports the resolved path).
+pub fn pids_with_cwd_under(dir: &Path) -> io::Result<Vec<i32>> {
+    let real = dir.canonicalize()?;
+    Ok(process_cwds()?
+        .into_iter()
+        .filter(|(_, cwd)| cwd.starts_with(&real))
+        .map(|(pid, _)| pid)
+        .collect())
+}
+
 /// Whether `pid` exists (`kill(pid, 0)` does not fail with `ESRCH`).
 pub fn pid_exists(pid: i32) -> bool {
     // SAFETY: kill with signal 0 only checks.

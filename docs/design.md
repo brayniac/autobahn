@@ -661,7 +661,8 @@ Before writing the config, dispatch writes a record file (remote and merge) for
 the branch in `autobahn-job-branches` in the repository's common git
 directory, and it removes the file after removing the config. A job whose
 worktree is kept (the worker failed, or the push or cleanup failed) keeps its
-record. So does a failed spawn whose cleanup left entries behind. Nothing
+record. So does a failed spawn whose cleanup left entries behind. The gc
+sweep removes the record with the kept worktree ("Job directories"). Nothing
 removes the record when that branch is deleted later.
 
 A worker can write record files, so a record never makes a change silent.
@@ -888,7 +889,8 @@ created; the job directory stays.
 When a job succeeds, its work is pushed, so the client removes the worktree
 and the local branch it created; otherwise that branch could not be checked
 out in the main repository (git refuses a branch checked out in another
-worktree). A failed job keeps its worktree for inspection.
+worktree). A failed job keeps its worktree for inspection, until the
+retention in "Job directories" below has passed.
 
 ### Job supervisors
 
@@ -3280,7 +3282,7 @@ New tests, each with the mutation that must turn it red and why it does:
 | 31 | FIFO: five jobs queued behind a gated job, with `queue_poll_offset_ms` making later tickets poll first; they start in dispatch order. | Let every queued job try the slots (remove the "first may try" rule). | The newest polls first and takes the slot. |
 | 32 | Slot kept through recovery: `max_jobs = 1`; SIGKILL the first job's supervisor while its gated worker waits; queue a second job whose `Dispatcher` has `pause` at `before_kill`, so the recovery its round starts pauses with the first worker alive. `started` does not appear for the second job for 3 s; create the pause path; the first worker is killed and the second job starts. | Remove the slot check. | Slot 0's lock closed with the dead supervisor, so the second job takes it and starts while the first worker runs. |
 | 33 | A worker's own client: SIGKILL a job's supervisor; an `Mcp` built with `worker_job = Some(<other id>)` on the same state directory calls `job_status` and `cancel_job` for that job. `job_status` returns the dead owner's phase, the job's `supervisor.lock` is free afterwards, and `cancel_job` returns the `refuse_in_worker` error without creating `cancel`. | Remove the `AUTOBAHN_WORKER` check before `job_status` starts recovery. | `job_status` acts as a finder: the phase becomes `recovering` and the lock is held. |
-| 34 | SIGPIPE in the worker: a worker `/bin/sh -c 'kill -PIPE $$; touch "$AUTOBAHN_JOB_DIR/survived"'`. After the job ends, `survived` does not exist. | Replace `CommandExt::exec` in `exec-worker` with `libc::execvp`. | `exec-worker`'s Rust runtime set SIGPIPE to `SIG_IGN`, the shell inherits it, ignores its own SIGPIPE and creates `survived`. (Measured on Darwin 27.2: `/bin/sh` running that command died with SIGPIPE at `SIG_DFL` and created the file with it at `SIG_IGN`.) |
+| 34 | SIGPIPE in the worker: a worker `/bin/sh -c 'kill -PIPE $$; touch "$AUTOBAHN_JOB_DIR/trajectory/survived"'`. After the job ends, `trajectory/survived` does not exist (`trajectory/` is kept at the job's end; the rest of the job directory is not). | Replace `CommandExt::exec` in `exec-worker` with `libc::execvp`. | `exec-worker`'s Rust runtime set SIGPIPE to `SIG_IGN`, the shell inherits it, ignores its own SIGPIPE and creates `survived`. (Measured on Darwin 27.2: `/bin/sh` running that command died with SIGPIPE at `SIG_DFL` and created the file with it at `SIG_IGN`.) |
 | 35 | State-file compatibility: a committed `schema: 1` fixture with an extra field and an unknown `phase` parses; a `schema: 2` fixture is shown with a warning and not recovered. | Add `deny_unknown_fields` to the state type. | The first fixture fails to parse. |
 | 36 | The group-kill rule, as a unit test on Linux and macOS: in one process group, the leader is started with `AUTOBAHN_WORKER` and then execs with an environment without it; a second member has the variable; a third has neither. Kill with the leader's pid and start time: the first two are killed and the third is not. A group with no matching member is left alone. | Kill the whole group with `killpg`. | The third process is killed. |
 | 37 | SIGTERM while uploading: a worker that writes its handoff and exits 0; `pause` at `in_uploading`; SIGTERM the supervisor once `<path>.paused` exists, then create the path. `wait_job` reports `end = succeeded` with a warning naming SIGTERM and phase `uploading`; `state.json` has `stopped_by = SIGTERM`; the remote has no `<remote_branch>-<job id>` branch; the server has exactly one attempt, with `outcome = succeeded`; the task is in `review`. | Start the stop path in any phase where `worker` is recorded, as 108bb8f did. | `worker` is recorded, so the mutated path writes `stopping`. The worktree still exists at `in_uploading`, so its step 4 pushes the side branch, and its step 6 writes `end = terminated`. The paused upload never runs. |
@@ -3454,6 +3456,148 @@ Where the AB-48 code differs from the text above, and why.
 - Row 23's mutation has no effect: the side push names a commit id, and
   `git push --set-upstream` sets no upstream for a commit id. The test goes
   red when the side push names `HEAD` with `set_upstream`.
+
+### Job directories
+
+Status: implemented in AB-120 (`gc.rs`, `job_end_cleanup` in
+`supervisor.rs`, `[gc]` in `config.rs`). The reasons for each rule are in
+`docs/journal/2026-12-03-job-dir-gc.md`.
+
+#### What a job directory holds
+
+`<state_dir>/jobs/<id>/`:
+
+| Entry | Written by | Read by | Kept |
+|---|---|---|---|
+| `worktree/` | the supervisor (`git worktree add`) | the worker; `finish`; recovery (handoff file, diff) | removed when the job succeeds; otherwise until the worktree retention, and only without unpushed work |
+| `worker.log` | the worker's stderr (and stdout without `trajectory_stdout`) | the handoff fallback; recovery | with the directory |
+| `prompt.txt` | `dispatch` | people (the prompt is in `spec.json` for the attempt) | with the directory |
+| `trajectory/` | the worker | the attempt, at the job's end or recovery's | with the directory |
+| `hooks/`, `hooks.gitconfig` | `dispatch` (hook isolation) | git in the worktree; `worktree_diff` | with the directory |
+| `attempt.pending.json`, `attempt.rejected.json`, `attempt.*` | clients from before the control directories | `resume_pending_attempts` | with the directory; a pending file blocks the directory's removal |
+| `target/` | cargo, through `CARGO_TARGET_DIR` | the worker | removed at the job's end |
+| anything else | the worker (clones, copies, scripts) | the worker | removed at the job's end |
+
+The attempt is built and written to `attempt.pending.json` in the control
+directory before the job's end removes anything, so the upload and its
+resumption read no job-directory file. Recovery from `finishing` builds the
+attempt from `trajectory/`, `worker.log` and the worktree, which are kept.
+
+A reviewer or lead must not keep files in a job directory: anything outside
+the kept entries above is removed at the job's end and by the sweep.
+
+#### Build output
+
+Two kinds of path in a worktree are build output, removed at the job's end
+and by the sweep:
+
+- each `build_dirs` path (default `target`, `node_modules`, `.venv`) that
+  exists in the worktree and that `git check-ignore` reports ignored. A
+  path git does not ignore can hold work and stays. The list is `[gc]
+  build_dirs` when the job was dispatched, kept in `spec.json`; for a job
+  with no spec, or a spec from before AB-120, the sweeping client's.
+- an untracked directory, at any depth, that holds a `CACHEDIR.TAG` file
+  whose first line is `Signature: 8a477f597d28d172789f06886806bc55`
+  (cargo writes one in every target directory, including one given with
+  `--target-dir`) and no tracked file. It is not committed by the job's
+  finish or side-branch commit, is left out of the attempt's diff, and
+  does not count as an uncommitted change in rule 5. A `CACHEDIR.TAG` with
+  any other first line is work.
+
+#### At the job's end
+
+The supervisor sets `CARGO_TARGET_DIR=<job dir>/target` in the worker's
+environment unless the worker's `env` passes a value through. It overrides
+`build.target-dir` in a project's `.cargo/config.toml`. `job_end_cleanup`
+removes every entry of the job directory but those kept in the table above,
+and the build output in the worktree. It runs, before the `done` write, at
+these ends:
+
+- the worker's end (`after_worker`), after the attempt upload;
+- a stop by SIGTERM, SIGINT or SIGHUP, after the side-branch push and the
+  attempt upload. A SIGKILL during it leaves the job in `stopping`, which
+  recovery finishes; the sweep removes what is left;
+- a cancel while queued;
+- a start that failed before a worker program ran (`failed_start`, which
+  includes a cancel before the gate).
+
+Recovery does not run it; the sweep does that work for a recovered job.
+A job whose worktree stays gets a warning saying so. What could not be
+removed is a warning too.
+
+#### The sweep
+
+The sweep runs in each client's MCP server at start, after recovery and the
+pending uploads, then every hour; never in a dispatched worker's own client.
+It acts on that client's state directory (`--state-dir` or
+`AUTOBAHN_STATE_DIR`). `autobahn-client gc` runs it once and prints each path
+removed or kept, with its size, and the bytes freed; `--dry-run` changes
+nothing and prints what would be removed. `gc` without `--dry-run` refuses to
+run when `AUTOBAHN_WORKER` is set and not empty (inside a dispatched worker),
+the same check that keeps a worker's client from recovering jobs. The sweep
+takes `locks/gc.lock` (a dry run does not), so a second sweep on the same
+state directory does nothing. Clients with different `[gc]` settings that
+share a state directory each sweep it with their own retentions, so the
+shortest retention wins. For each `jobs/<id>/`:
+
+1. A job whose `supervisors/.<id>.tmp/` exists, whose `state.json` phase is
+   not `done`, or whose `supervisor.lock` is held, is left alone. A job that
+   is done is handled under its `supervisor.lock`, so no supervisor or
+   recovery runs on it at the same time.
+2. A directory with no control directory comes from a client from before
+   the supervisors. It is left alone until its entries other than
+   `worktree/`, and the files in `trajectory/`, are an hour old. The
+   worktree's time and the directory's own are not used: deleting a
+   `target/` by hand moves them.
+3. A directory any process has its working directory in is left alone:
+   `proc_pidinfo(PROC_PIDVNODEPATHINFO)` on macOS, `/proc/*/cwd` on Linux.
+   If the process list cannot be read, the directory is left alone.
+4. Scratch and build output are removed as at the job's end.
+5. Once the job ended `[gc] worktree_retention_days` ago (default 3), its
+   worktree is removed if all of these hold:
+   - `git status --porcelain --untracked-files=all` lists nothing outside
+     untracked cargo build directories;
+   - `git rev-list HEAD --not --remotes` lists nothing, and the job's local
+     branch has no commit on no remote-tracking ref either (a worker may
+     have switched branches, leaving it ahead of `HEAD`);
+   - for a job whose spec names a remote, `git ls-remote --heads <remote>`
+     returns branch tips that contain the worktree's `HEAD` and the job
+     branch's tip (`git rev-list --count <tips> --not <remote tips>` is 0).
+     A remote-tracking ref can outlive the branch it tracked, so the
+     remote is read, not the local refs. A remote that cannot be read
+     within 30 s keeps the worktree. A directory with no control directory
+     has no spec; it gets only the local-ref checks, which do not fetch.
+
+   The removal is the success path's: `git worktree remove --force`, `git
+   worktree prune`, `git branch -D` of the job's branch (which removes its
+   config), and the job-branch record. The repository and branch come from
+   `spec.json`, or for a directory with no control directory from the
+   worktree (`--git-common-dir`, `HEAD`); that branch is deleted only if it
+   has an `autobahn-job-branches` record or starts with `task/`, and
+   otherwise kept. A worktree with work, or one whose check fails, is kept;
+   the sweep prints why and puts a warning starting `gc: worktree` in
+   `state.json`, which `job_status` shows. A later removal clears it.
+
+   A job whose worktree is gone but whose branch still exists (a removal
+   that failed part way) gets the branch deleted under the same checks,
+   unless a worktree whose directory exists has it checked out. The
+   sweep then prunes git's worktree list, removes the job-branch record
+   and clears the `gc: worktree` warning.
+6. Once the job ended `[gc] job_dir_retention_days` ago (default 14), the
+   whole directory is removed, with its worktree under rule 5's conditions,
+   unless `attempt.pending.json` (in it or in the control directory) or
+   `release.pending.json` is there.
+
+A job's end time is `ended_at_ms` in `state.json`, set when the phase becomes
+`done`; for a job from an older client, `updated_at_ms`; for a directory
+with no control directory, the time in rule 2. The sweep writes `state.json`
+only to add or clear its warning, and keeps `ended_at_ms`. Control
+directories are not removed.
+
+The first sweep after upgrading removes, from every finished job: scratch,
+build output in kept worktrees, worktrees of jobs that ended over three days
+ago with no unpushed work, and job directories that ended over fourteen days
+ago. On a machine with old jobs the first sweep can free most of `jobs/`.
 
 ## Training data
 

@@ -168,6 +168,31 @@ start in order as slots free up. Clients from before `max_jobs` was added
 refuse a client.toml that has it, so upgrade every client that reads the
 file before adding it.
 
+Job directories (`<state dir>/jobs/<job id>/`) are bounded. Workers build
+into `CARGO_TARGET_DIR=<job dir>/target`, unless the worker's `env` lists
+`CARGO_TARGET_DIR` to pass the client's value through. When a job ends, the
+supervisor removes everything in its job directory but the worktree,
+`trajectory/`, `worker.log`, `prompt.txt`, the hook files and attempt
+files, plus each `build_dirs` path in the worktree that git ignores and
+each untracked directory holding cargo's `CACHEDIR.TAG`. Do not keep files
+of your own in a job directory. A sweep at client start and hourly, or
+`autobahn-client gc [--dry-run]` now, removes a finished job's kept worktree
+after `worktree_retention_days` and the whole job directory after
+`job_dir_retention_days`. It never removes a worktree with an uncommitted
+change or a commit the remote does not have (checked with `git ls-remote`;
+it says so in `job_status` warnings and in `gc`'s output), a directory a
+process has its working directory in, or a job that is still running.
+Clients sharing a state directory with different `[gc]` settings each
+sweep it, so the shortest retention wins. Clients from before this table
+refuse a client.toml that has it.
+
+```toml
+[gc]
+worktree_retention_days = 3   # default 3; 0 removes at the next sweep
+job_dir_retention_days = 14   # default 14
+build_dirs = ["target", "node_modules", ".venv"]   # the default; [] turns it off
+```
+
 Stopping a supervisor with SIGTERM, SIGINT or SIGHUP while its worker runs
 stops the worker, commits what the worker left to a side branch named
 `<remote_branch>-<job id>` (for example `task/web-1-<job id>`), pushes it,

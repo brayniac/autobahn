@@ -210,6 +210,11 @@ pub struct State {
     /// `tool_call`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_progress: Option<String>,
+    /// When the job reached `done`, in ms since the epoch. The retention
+    /// rules in `gc` count from it; for a job without it (written by an
+    /// older client) they count from `updated_at_ms`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at_ms: Option<u64>,
     pub job: Job,
 }
 
@@ -242,6 +247,7 @@ impl State {
             max_deadline_ms: None,
             last_progress_ms: None,
             last_progress: None,
+            ended_at_ms: None,
             job,
         }
     }
@@ -313,6 +319,11 @@ pub struct Spec {
     pub warnings: Vec<String>,
     pub prior_state: String,
     pub retry_delays_ms: Vec<u64>,
+    /// `[gc] build_dirs` when the job was dispatched: removed from the
+    /// worktree when the job ends, if git ignores them. `None` (a spec
+    /// from before AB-120) uses the default list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_dirs: Option<Vec<String>>,
 }
 
 impl Spec {
@@ -371,6 +382,7 @@ impl Spec {
             warnings: Vec::new(),
             prior_state: st.prior_state.clone(),
             retry_delays_ms: Vec::new(),
+            build_dirs: None,
         }
     }
 

@@ -15,6 +15,7 @@
 
 pub mod config;
 pub mod dispatch;
+pub mod gc;
 pub mod git;
 pub mod jobfiles;
 pub mod mcp;

@@ -219,6 +219,8 @@ struct D {
     dhooks: DispatchHooks,
     workers: Vec<(String, WorkerConfig)>,
     state: Option<PathBuf>,
+    /// Added to the parent environment the dispatcher is built with.
+    extra_env: Vec<(String, String)>,
 }
 
 impl D {
@@ -228,6 +230,7 @@ impl D {
             dhooks: DispatchHooks::default(),
             workers: vec![("pi-local".into(), w)],
             state: None,
+            extra_env: Vec::new(),
         }
     }
 
@@ -240,6 +243,10 @@ impl D {
             .filter(|(k, _)| k != "AUTOBAHN_WORKER")
             .collect();
         env.push(("WORKER_TOKEN".into(), s.token.clone()));
+        for (k, v) in self.extra_env {
+            env.retain(|(e, _)| *e != k);
+            env.push((k, v));
+        }
         Dispatcher::with_options(
             cfg,
             s.base.clone(),
@@ -1585,12 +1592,13 @@ async fn the_worker_starts_with_sigpipe_at_default() {
     w.command = vec![
         "/bin/sh".into(),
         "-c".into(),
-        "kill -PIPE $$; touch \"$AUTOBAHN_JOB_DIR/survived\"".into(),
+        "kill -PIPE $$; touch \"$AUTOBAHN_JOB_DIR/trajectory/survived\"".into(),
     ];
     let d = D::new(w).build(&s);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
     wait_done(&d, &job.id, 60).await;
-    assert!(!job_dir(&s, &job.id).join("survived").exists());
+    // In trajectory/, which the job's end keeps.
+    assert!(!job_dir(&s, &job.id).join("trajectory/survived").exists());
 }
 
 /// Row 36: the worker-group kill rule.
@@ -2939,4 +2947,940 @@ sleep 300"###,
         "{body}"
     );
     assert!(body.contains("wrote nothing"), "{body}");
+}
+
+// ---------------------------------------------------------------------------
+// Job directories (docs/design.md, "Job directories"): build output and
+// scratch removed at job end, and the retention sweep (`gc`).
+
+/// A worker that commits work, leaves build output in the worktree and in
+/// `$CARGO_TARGET_DIR`, scratch in the job directory and a trajectory file,
+/// then exits with `$1` (0 or 3).
+const BUILDER: &str = r#"
+echo work > work.txt
+git add work.txt
+git commit -q -m work
+mkdir -p target/debug node_modules/pkg "$CARGO_TARGET_DIR/debug"
+echo obj > target/debug/obj
+echo pkg > node_modules/pkg/index.js
+echo bin > "$CARGO_TARGET_DIR/debug/bin"
+mkdir -p "$AUTOBAHN_JOB_DIR/scratch/clone" "$AUTOBAHN_JOB_DIR/rk"
+echo s > "$AUTOBAHN_JOB_DIR/scratch/clone/file"
+echo r > "$AUTOBAHN_JOB_DIR/rk/file"
+echo loose > "$AUTOBAHN_JOB_DIR/mutate.py"
+echo "$CARGO_TARGET_DIR" > "$AUTOBAHN_JOB_DIR/trajectory/cargo-target"
+printf '## Goal\nb\n## Done\nbuilt\n' > "$AUTOBAHN_HANDOFF_PATH"
+exit EXIT
+"#;
+
+/// Ignore `target/` and `node_modules/` in the test repository, as a Rust
+/// or Node project does.
+fn ignore_build_dirs(s: &Setup) {
+    std::fs::write(s.repo.join(".gitignore"), "target/\nnode_modules/\n").unwrap();
+    git(&s.repo, &["add", ".gitignore"]);
+    git(&s.repo, &["commit", "-q", "-m", "ignore build output"]);
+    git(&s.repo, &["push", "-q", "origin", "main"]);
+}
+
+async fn builder_job(s: &Setup, exit: i32) -> (Arc<Dispatcher>, autobahn_client::dispatch::Job) {
+    let body = BUILDER.replace("EXIT", &exit.to_string());
+    let d = D::new(worker(&script(s, &format!("builder{exit}.sh"), &body))).build(s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let j = wait_done(&d, &job.id, 60).await;
+    (d, j)
+}
+
+fn gc_options(now_ms: u64) -> autobahn_client::gc::Options {
+    autobahn_client::gc::Options {
+        dry_run: false,
+        now_ms,
+        worktree_retention: Duration::from_secs(3 * 86_400),
+        job_dir_retention: Duration::from_secs(14 * 86_400),
+        build_dirs: vec!["target".into(), "node_modules".into(), ".venv".into()],
+        measure_kept: false,
+    }
+}
+
+const DAY_MS: u64 = 86_400_000;
+
+fn ended_ms(s: &Setup, id: &str) -> u64 {
+    state(s, id)["ended_at_ms"].as_u64().expect("ended_at_ms")
+}
+
+/// Wait up to 10 s until no process has its working directory under the
+/// state directory's `jobs/`: a `git commit` in a test can leave a
+/// detached `git gc --auto` there for a moment, and the sweep correctly
+/// leaves a directory in use alone.
+async fn wait_jobs_unused(s: &Setup) {
+    let jobs = s.tmp.path().join("state/jobs");
+    for _ in 0..200 {
+        match autobahn_client::procs::pids_with_cwd_under(&jobs) {
+            Ok(p) if !p.is_empty() => tokio::time::sleep(Duration::from_millis(50)).await,
+            _ => return,
+        }
+    }
+}
+
+async fn sweep(s: &Setup, opts: &autobahn_client::gc::Options) -> autobahn_client::gc::Report {
+    wait_jobs_unused(s).await;
+    sweep_now(s, opts).await
+}
+
+/// [`sweep`] without the wait.
+async fn sweep_now(s: &Setup, opts: &autobahn_client::gc::Options) -> autobahn_client::gc::Report {
+    let layout = autobahn_client::jobfiles::Layout::new(&s.tmp.path().join("state"));
+    autobahn_client::gc::sweep(&layout, opts).await
+}
+
+fn removed_paths(r: &autobahn_client::gc::Report) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = r.removed().map(|i| i.path.clone()).collect();
+    v.sort();
+    v
+}
+
+fn worktree_listed(s: &Setup, wt: &Path) -> bool {
+    let list = git(&s.repo, &["worktree", "list", "--porcelain"]);
+    let real = wt.canonicalize().unwrap_or_else(|_| wt.to_path_buf());
+    list.lines().any(|l| {
+        l.strip_prefix("worktree ")
+            .is_some_and(|p| Path::new(p) == wt || Path::new(p) == real)
+    })
+}
+
+/// Build output and worker scratch are removed when a job ends, on success
+/// and on failure; what an attempt or recovery reads stays.
+#[tokio::test]
+async fn a_job_end_removes_build_output_and_scratch() {
+    for exit in [0, 3] {
+        let s = setup().await;
+        ignore_build_dirs(&s);
+        let (_d, j) = builder_job(&s, exit).await;
+        let jd = job_dir(&s, &j.id);
+        assert_eq!(
+            std::fs::read_to_string(jd.join("trajectory/cargo-target"))
+                .unwrap()
+                .trim(),
+            jd.join("target").display().to_string(),
+            "CARGO_TARGET_DIR is the job directory's target/"
+        );
+        for gone in ["target", "scratch", "rk", "mutate.py"] {
+            assert!(!jd.join(gone).exists(), "exit {exit}: {gone} is left");
+        }
+        for kept in [
+            "trajectory",
+            "worker.log",
+            "prompt.txt",
+            "hooks",
+            "hooks.gitconfig",
+        ] {
+            assert!(jd.join(kept).exists(), "exit {exit}: {kept} was removed");
+        }
+        let wt = jd.join("worktree");
+        if exit == 0 {
+            assert_eq!(j.state, JobState::Succeeded, "{j:?}");
+            assert!(!wt.exists(), "a succeeded job's worktree is removed");
+        } else {
+            assert_eq!(j.state, JobState::Failed, "{j:?}");
+            assert!(
+                wt.join("work.txt").exists(),
+                "a failed job's worktree is kept"
+            );
+            assert!(
+                !wt.join("target").exists(),
+                "target/ is left in the kept worktree"
+            );
+            assert!(!wt.join("node_modules").exists(), "node_modules/ is left");
+            assert!(
+                j.warnings.iter().any(|w| w.contains("is kept")),
+                "{:?}",
+                j.warnings
+            );
+        }
+        assert_eq!(attempts(&s, "WEB-1").await.len(), 1, "exit {exit}");
+    }
+}
+
+/// A failed job's kept worktree is removed once its retention has passed,
+/// with its branch, and the whole job directory after the longer one.
+#[tokio::test]
+async fn gc_removes_a_kept_worktree_after_its_retention() {
+    let s = setup().await;
+    ignore_build_dirs(&s);
+    let (_d, j) = builder_job(&s, 3).await;
+    let jd = job_dir(&s, &j.id);
+    let wt = jd.join("worktree");
+    let ended = ended_ms(&s, &j.id);
+    // Within the retention: nothing.
+    let r = sweep(&s, &gc_options(ended + 2 * DAY_MS)).await;
+    assert!(removed_paths(&r).is_empty(), "{}", r.render());
+    assert!(wt.exists());
+    // Past it: the worktree, its git entry and its local branch.
+    let r = sweep(&s, &gc_options(ended + 4 * DAY_MS)).await;
+    assert_eq!(removed_paths(&r), vec![wt.clone()], "{}", r.render());
+    assert!(!wt.exists());
+    assert!(!worktree_listed(&s, &wt));
+    assert!(
+        git(&s.repo, &["branch", "--list", &j.branch]).is_empty(),
+        "branch {} is left",
+        j.branch
+    );
+    assert!(jd.join("worker.log").exists(), "the job directory stays");
+    // Past the job directory's retention: the directory.
+    let r = sweep(&s, &gc_options(ended + 15 * DAY_MS)).await;
+    assert_eq!(removed_paths(&r), vec![jd.clone()], "{}", r.render());
+    assert!(!jd.exists());
+}
+
+/// A worktree with an uncommitted change, or a commit on no remote, is
+/// kept past every retention, and the job's warnings say so.
+#[tokio::test]
+async fn gc_never_removes_a_worktree_with_unpushed_work() {
+    for how in ["untracked", "modified", "commit", "switched", "detached"] {
+        let s = setup().await;
+        ignore_build_dirs(&s);
+        let (d, j) = builder_job(&s, 3).await;
+        let jd = job_dir(&s, &j.id);
+        let wt = jd.join("worktree");
+        match how {
+            "untracked" => std::fs::write(wt.join("new.txt"), "new\n").unwrap(),
+            "modified" => std::fs::write(wt.join("work.txt"), "changed\n").unwrap(),
+            _ => {
+                if how == "detached" {
+                    // A commit on HEAD only; the job's branch stays pushed.
+                    git(&wt, &["checkout", "-q", "--detach"]);
+                }
+                std::fs::write(wt.join("more.txt"), "more\n").unwrap();
+                git(&wt, &["add", "more.txt"]);
+                git(&wt, &["commit", "-q", "-m", "local only"]);
+                if how == "switched" {
+                    // HEAD on the pushed commit, the job's branch ahead.
+                    git(&wt, &["checkout", "-q", "-b", "elsewhere", "HEAD~1"]);
+                }
+            }
+        }
+        let ended = ended_ms(&s, &j.id);
+        let r = sweep(&s, &gc_options(ended + 30 * DAY_MS)).await;
+        assert!(removed_paths(&r).is_empty(), "{how}: {}", r.render());
+        assert!(wt.exists(), "{how}");
+        assert!(jd.exists(), "{how}");
+        // The worktree, or the job directory when the whole-directory rule
+        // tried to remove it with its worktree.
+        let kept: Vec<_> = r.kept().filter(|i| i.path == wt || i.path == jd).collect();
+        assert_eq!(kept.len(), 1, "{how}: {}", r.render());
+        assert!(
+            kept[0].reason.contains("on no remote"),
+            "{}",
+            kept[0].reason
+        );
+        let view = d.job(&j.id).await.unwrap();
+        let w: Vec<_> = view
+            .warnings
+            .iter()
+            .filter(|w| w.starts_with("gc: worktree "))
+            .collect();
+        assert_eq!(w.len(), 1, "{how}: {:?}", view.warnings);
+        // A second sweep does not add a second warning.
+        sweep(&s, &gc_options(ended + 31 * DAY_MS)).await;
+        let view = d.job(&j.id).await.unwrap();
+        assert_eq!(
+            view.warnings
+                .iter()
+                .filter(|w| w.starts_with("gc: worktree "))
+                .count(),
+            1
+        );
+    }
+}
+
+/// A job directory a live process has its working directory in is left
+/// alone, then swept once the process has exited.
+#[tokio::test]
+async fn gc_never_touches_a_dir_in_use() {
+    let s = setup().await;
+    ignore_build_dirs(&s);
+    let (_d, j) = builder_job(&s, 3).await;
+    let jd = job_dir(&s, &j.id);
+    std::fs::create_dir_all(jd.join("scratch")).unwrap();
+    std::fs::write(jd.join("scratch/file"), "x").unwrap();
+    wait_jobs_unused(&s).await;
+    let mut child = Command::new("sleep")
+        .arg("60")
+        .current_dir(jd.join("scratch"))
+        .spawn()
+        .unwrap();
+    let ended = ended_ms(&s, &j.id);
+    let r = sweep_now(&s, &gc_options(ended + 30 * DAY_MS)).await;
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(removed_paths(&r).is_empty(), "{}", r.render());
+    assert!(jd.join("scratch/file").exists());
+    assert!(jd.join("worktree").exists());
+    let kept: Vec<_> = r.kept().collect();
+    assert!(
+        kept.iter()
+            .any(|i| i.path == jd && i.reason.contains(&child.id().to_string())),
+        "{}",
+        r.render()
+    );
+    let r = sweep(&s, &gc_options(ended + 30 * DAY_MS)).await;
+    assert_eq!(removed_paths(&r), vec![jd.clone()], "{}", r.render());
+}
+
+/// Set the modification time of `dir` and everything in it to `ago` in
+/// the past.
+fn age_tree(dir: &Path, ago: Duration) {
+    let t = std::time::SystemTime::now() - ago;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(p) = stack.pop() {
+        let m = std::fs::symlink_metadata(&p).unwrap();
+        if m.is_dir() {
+            for e in std::fs::read_dir(&p).unwrap().flatten() {
+                stack.push(e.path());
+            }
+        }
+        if !m.is_symlink() {
+            let f = std::fs::File::open(&p).unwrap();
+            f.set_modified(t).unwrap();
+        }
+    }
+}
+
+/// A job directory as a client from before the supervisors left it: no
+/// control directory, a worktree on a pushed branch, scratch, an ignored
+/// `target/` and an unignored `node_modules/`.
+fn old_job_dir(s: &Setup, id: &str) -> PathBuf {
+    let jd = s.tmp.path().join("state/jobs").join(id);
+    std::fs::create_dir_all(&jd).unwrap();
+    let wt = jd.join("worktree");
+    git(
+        &s.repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "task/old-1",
+            wt.to_str().unwrap(),
+            "main",
+        ],
+    );
+    std::fs::write(wt.join(".gitignore"), "target/\n").unwrap();
+    git(&wt, &["add", ".gitignore"]);
+    git(&wt, &["commit", "-q", "-m", "old work"]);
+    git(&wt, &["push", "-q", "-u", "origin", "task/old-1"]);
+    std::fs::create_dir_all(wt.join("target/debug")).unwrap();
+    std::fs::write(wt.join("target/debug/obj"), "o").unwrap();
+    std::fs::create_dir_all(jd.join("tgt-wt-main")).unwrap();
+    std::fs::write(jd.join("tgt-wt-main/f"), "x").unwrap();
+    for f in ["worker.log", "prompt.txt", "attempt.rejected.json"] {
+        std::fs::write(jd.join(f), "x").unwrap();
+    }
+    jd
+}
+
+/// A job directory with no supervisor state: left alone while recently
+/// changed; then scratch and ignored build output go, an unignored build
+/// directory stays; the worktree goes after its retention (found from the
+/// worktree itself), and the directory after its own.
+#[tokio::test]
+async fn gc_handles_a_job_dir_with_no_supervisor_state() {
+    let s = setup().await;
+    let jd = old_job_dir(&s, "6b000000-1-0");
+    let wt = jd.join("worktree");
+    // node_modules is not ignored in this worktree, so it is work.
+    std::fs::create_dir_all(wt.join("node_modules")).unwrap();
+    std::fs::write(wt.join("node_modules/x"), "x").unwrap();
+    git(&wt, &["add", "node_modules"]);
+    git(&wt, &["commit", "-q", "-m", "vendored"]);
+    git(&wt, &["push", "-q"]);
+    let now = autobahn_client::jobfiles::now_ms();
+    let r = sweep(&s, &gc_options(now)).await;
+    assert!(removed_paths(&r).is_empty(), "{}", r.render());
+    assert!(
+        r.kept()
+            .any(|i| i.reason.contains("changed within the last hour"))
+    );
+    age_tree(&jd, Duration::from_secs(2 * 86_400));
+    let r = sweep(&s, &gc_options(now)).await;
+    assert_eq!(
+        removed_paths(&r),
+        vec![jd.join("tgt-wt-main"), wt.join("target")],
+        "{}",
+        r.render()
+    );
+    assert!(
+        wt.join("node_modules/x").exists(),
+        "a tracked node_modules/ was removed"
+    );
+    for kept in ["worker.log", "prompt.txt", "attempt.rejected.json"] {
+        assert!(jd.join(kept).exists(), "{kept}");
+    }
+    let r = sweep(&s, &gc_options(now + 2 * DAY_MS)).await;
+    assert_eq!(removed_paths(&r), vec![wt.clone()], "{}", r.render());
+    assert!(!worktree_listed(&s, &wt));
+    assert!(git(&s.repo, &["branch", "--list", "task/old-1"]).is_empty());
+    // A pending attempt from that client keeps the directory.
+    std::fs::write(jd.join("attempt.pending.json"), "{}").unwrap();
+    // Aged with the rest, so the pending file, not its new time, keeps it.
+    age_tree(&jd, Duration::from_secs(2 * 86_400));
+    let r = sweep(&s, &gc_options(now + 13 * DAY_MS)).await;
+    assert!(removed_paths(&r).is_empty(), "{}", r.render());
+    assert!(
+        r.kept().any(|i| i.reason.contains("is not uploaded yet")),
+        "{}",
+        r.render()
+    );
+    std::fs::remove_file(jd.join("attempt.pending.json")).unwrap();
+    let r = sweep(&s, &gc_options(now + 13 * DAY_MS)).await;
+    assert_eq!(removed_paths(&r), vec![jd.clone()], "{}", r.render());
+}
+
+/// Every path under `dir` with its kind, size and modification time.
+fn tree_listing(dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(p) = stack.pop() {
+        let Ok(m) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        out.push(format!(
+            "{} {} {} {:?}",
+            p.display(),
+            m.is_dir(),
+            m.len(),
+            m.modified().ok()
+        ));
+        if m.is_dir()
+            && let Ok(rd) = std::fs::read_dir(&p)
+        {
+            for e in rd.flatten() {
+                stack.push(e.path());
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+async fn gc_cli(s: &Setup, cfg: &Path, dry: bool) -> String {
+    wait_jobs_unused(s).await;
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_autobahn-client"));
+    cmd.arg("gc")
+        .arg("--state-dir")
+        .arg(s.tmp.path().join("state"))
+        .arg("--config")
+        .arg(cfg);
+    if dry {
+        cmd.arg("--dry-run");
+    }
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn listed(out: &str, verb: &str) -> Vec<String> {
+    let mut v: Vec<String> = out
+        .lines()
+        .filter_map(|l| l.strip_prefix(&format!("{verb} ")))
+        .filter_map(|l| l.split_once(" (").map(|(p, _)| p.to_string()))
+        .collect();
+    v.sort();
+    v
+}
+
+/// `gc --dry-run` changes nothing, and lists the paths `gc` then removes.
+#[tokio::test]
+async fn gc_dry_run_changes_nothing_and_lists_what_gc_removes() {
+    let s = setup().await;
+    ignore_build_dirs(&s);
+    // A failed job past its worktree retention (0 days) with new scratch,
+    // and one with unpushed work; an old-client directory past both.
+    let (_d, a) = builder_job(&s, 3).await;
+    std::fs::create_dir_all(job_dir(&s, &a.id).join("review-target")).unwrap();
+    std::fs::write(job_dir(&s, &a.id).join("review-target/f"), "x").unwrap();
+    let body = BUILDER.replace("EXIT", "3");
+    let d = D::new(worker(&script(&s, "builder-b.sh", &body))).build(&s);
+    let b = d.dispatch("WEB-2", "pi-local", &s.repo).await.unwrap();
+    let b = wait_done(&d, &b.id, 60).await;
+    std::fs::write(job_dir(&s, &b.id).join("worktree/dirty.txt"), "x").unwrap();
+    let old = old_job_dir(&s, "6b000000-1-0");
+    age_tree(&old, Duration::from_secs(2 * 86_400));
+    let cfg = s.tmp.path().join("gc.toml");
+    std::fs::write(
+        &cfg,
+        "[gc]\nworktree_retention_days = 0\njob_dir_retention_days = 1\n",
+    )
+    .unwrap();
+    let before = (
+        tree_listing(&s.tmp.path().join("state")),
+        tree_listing(&s.repo.join(".git")),
+    );
+    let dry = gc_cli(&s, &cfg, true).await;
+    let after = (
+        tree_listing(&s.tmp.path().join("state")),
+        tree_listing(&s.repo.join(".git")),
+    );
+    if before != after {
+        let changed: Vec<_> = before
+            .0
+            .iter()
+            .chain(before.1.iter())
+            .filter(|l| !after.0.contains(l) && !after.1.contains(l))
+            .collect();
+        panic!("gc --dry-run changed files: {changed:#?}\n{dry}");
+    }
+    let would = listed(&dry, "would remove");
+    let a_wt = job_dir(&s, &a.id).join("worktree");
+    assert!(would.contains(&a_wt.display().to_string()), "{dry}");
+    assert!(would.contains(&old.display().to_string()), "{dry}");
+    assert!(
+        !would
+            .iter()
+            .any(|p| p.starts_with(&job_dir(&s, &b.id).join("worktree").display().to_string())),
+        "{dry}"
+    );
+    let real = gc_cli(&s, &cfg, false).await;
+    assert_eq!(
+        would,
+        listed(&real, "removed"),
+        "dry run:\n{dry}\nrun:\n{real}"
+    );
+    assert!(!a_wt.exists() && !old.exists());
+    assert!(job_dir(&s, &b.id).join("worktree/dirty.txt").exists());
+    assert!(real.contains("freed"), "{real}");
+}
+
+/// Rule 1: a job that is not done is left alone at any age, and the report
+/// says why.
+#[tokio::test]
+async fn gc_leaves_a_running_job_alone() {
+    let s = setup().await;
+    let d = D::new(gated(&s)).build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let jd = job_dir(&s, &job.id);
+    wait_file(&jd.join("started"), 30).await;
+    std::fs::create_dir_all(jd.join("scratch")).unwrap();
+    let now = autobahn_client::jobfiles::now_ms();
+    let r = sweep_now(&s, &gc_options(now + 30 * DAY_MS)).await;
+    std::fs::write(jd.join("go"), "").unwrap();
+    assert!(removed_paths(&r).is_empty(), "{}", r.render());
+    assert!(
+        r.kept()
+            .any(|i| i.path == jd && i.reason.contains("not done")),
+        "{}",
+        r.render()
+    );
+    assert!(jd.join("scratch").exists());
+    wait_done(&d, &job.id, 60).await;
+}
+
+/// Rule 1: a done job whose supervisor lock another process holds is left
+/// alone, then swept once the lock is free.
+#[tokio::test]
+async fn gc_skips_a_done_job_whose_supervisor_lock_is_held() {
+    let s = setup().await;
+    ignore_build_dirs(&s);
+    let (_d, j) = builder_job(&s, 3).await;
+    let jd = job_dir(&s, &j.id);
+    let ended = ended_ms(&s, &j.id);
+    // The supervisor writes `done` before it exits and drops the lock.
+    let path = ctl(&s, &j.id).join("supervisor.lock");
+    let mut lock = None;
+    for _ in 0..200 {
+        lock = autobahn_client::procs::try_lock(&path).unwrap();
+        if lock.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let lock = lock.expect("the supervisor lock is free within 10 s of the job's end");
+    let r = sweep(&s, &gc_options(ended + 30 * DAY_MS)).await;
+    assert!(removed_paths(&r).is_empty(), "{}", r.render());
+    assert!(
+        r.kept()
+            .any(|i| i.path == jd && i.reason.contains("lock is held")),
+        "{}",
+        r.render()
+    );
+    assert!(jd.join("worktree").exists());
+    drop(lock);
+    let r = sweep(&s, &gc_options(ended + 30 * DAY_MS)).await;
+    assert_eq!(removed_paths(&r), vec![jd.clone()], "{}", r.render());
+}
+
+/// Rule 5 for a job with a push target: a remote-tracking ref left behind
+/// after the remote deleted the branch does not make a commit pushed, and a
+/// remote that cannot be read keeps the worktree.
+#[tokio::test]
+async fn gc_checks_the_remote_itself_before_removing_a_worktree() {
+    let s = setup().await;
+    ignore_build_dirs(&s);
+    let (d, j) = builder_job(&s, 3).await;
+    let wt = job_dir(&s, &j.id).join("worktree");
+    std::fs::write(wt.join("more.txt"), "more\n").unwrap();
+    git(&wt, &["add", "more.txt"]);
+    git(
+        &wt,
+        &["commit", "-q", "-m", "pushed, then deleted on the remote"],
+    );
+    git(&wt, &["push", "-q", "origin", "HEAD:refs/heads/gone-later"]);
+    git(
+        &s.repo,
+        &["rev-parse", "--verify", "refs/remotes/origin/gone-later"],
+    );
+    let tip = git(&wt, &["rev-parse", "HEAD"]);
+    // The remote deletes the branch; the local tracking ref stays.
+    git(&s.remote, &["update-ref", "-d", "refs/heads/gone-later"]);
+    git(
+        &s.repo,
+        &["rev-parse", "--verify", "refs/remotes/origin/gone-later"],
+    );
+    let ended = ended_ms(&s, &j.id);
+    let r = sweep(&s, &gc_options(ended + 30 * DAY_MS)).await;
+    assert!(removed_paths(&r).is_empty(), "stale ref: {}", r.render());
+    assert!(wt.exists());
+    let why: Vec<_> = r
+        .kept()
+        .filter(|i| i.path == wt || i.path == job_dir(&s, &j.id))
+        .collect();
+    assert!(
+        why.iter().any(|i| i.reason.contains("ls-remote")),
+        "{}",
+        r.render()
+    );
+    let view = d.job(&j.id).await.unwrap();
+    assert!(
+        view.warnings.iter().any(|w| w.contains("ls-remote")),
+        "{:?}",
+        view.warnings
+    );
+    // The commit is back on the remote, but the remote cannot be read.
+    git(&s.remote, &["update-ref", "refs/heads/gone-later", &tip]);
+    let url = git(&s.repo, &["remote", "get-url", "origin"]);
+    let missing = s.tmp.path().join("no-such-remote.git");
+    git(
+        &s.repo,
+        &["remote", "set-url", "origin", missing.to_str().unwrap()],
+    );
+    let r = sweep(&s, &gc_options(ended + 30 * DAY_MS)).await;
+    assert!(removed_paths(&r).is_empty(), "unreachable: {}", r.render());
+    assert!(
+        r.kept().any(|i| i
+            .reason
+            .contains("could not read the branches of remote origin")),
+        "{}",
+        r.render()
+    );
+    // Reachable and holding the commit: removed.
+    git(&s.repo, &["remote", "set-url", "origin", &url]);
+    let r = sweep(&s, &gc_options(ended + 30 * DAY_MS)).await;
+    assert_eq!(
+        removed_paths(&r),
+        vec![job_dir(&s, &j.id)],
+        "{}",
+        r.render()
+    );
+}
+
+/// `gc` refuses to run in a dispatched worker's environment, except with
+/// `--dry-run`.
+#[tokio::test]
+async fn gc_refuses_to_run_inside_a_worker() {
+    let s = setup().await;
+    let cfg = s.tmp.path().join("gc.toml");
+    std::fs::write(&cfg, "").unwrap();
+    let run = |dry: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_autobahn-client"));
+        cmd.arg("gc")
+            .arg("--state-dir")
+            .arg(s.tmp.path().join("state"))
+            .arg("--config")
+            .arg(&cfg)
+            .env("AUTOBAHN_WORKER", "6b000000-1-0");
+        if dry {
+            cmd.arg("--dry-run");
+        }
+        cmd.output().unwrap()
+    };
+    let out = run(false);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("refusing to run inside a dispatched worker"),
+        "{out:?}"
+    );
+    assert!(!s.tmp.path().join("state/locks/gc.lock").exists());
+    let out = run(true);
+    assert!(out.status.success(), "{out:?}");
+}
+
+/// The sweep removes the build directories the job's spec lists, whatever
+/// the sweeping client's `[gc] build_dirs` says.
+#[tokio::test]
+async fn gc_uses_the_build_dirs_of_the_jobs_spec() {
+    let s = setup().await;
+    ignore_build_dirs(&s);
+    let (_d, j) = builder_job(&s, 3).await;
+    let wt = job_dir(&s, &j.id).join("worktree");
+    std::fs::create_dir_all(wt.join("node_modules/pkg")).unwrap();
+    std::fs::write(wt.join("node_modules/pkg/index.js"), "x").unwrap();
+    let ended = ended_ms(&s, &j.id);
+    let mut opts = gc_options(ended + DAY_MS);
+    opts.build_dirs = vec![];
+    let r = sweep(&s, &opts).await;
+    assert_eq!(
+        removed_paths(&r),
+        vec![wt.join("node_modules")],
+        "{}",
+        r.render()
+    );
+}
+
+/// A worktree with no supervisor state is removed with the branch it has
+/// checked out only if that branch is a job branch; `main` stays.
+#[tokio::test]
+async fn gc_keeps_a_non_job_branch_of_a_worktree_with_no_supervisor_state() {
+    let s = setup().await;
+    let jd = s.tmp.path().join("state/jobs/6b000000-2-0");
+    std::fs::create_dir_all(&jd).unwrap();
+    let wt = jd.join("worktree");
+    git(&s.repo, &["checkout", "-q", "--detach"]);
+    git(
+        &s.repo,
+        &["worktree", "add", "-q", wt.to_str().unwrap(), "main"],
+    );
+    std::fs::write(jd.join("worker.log"), "x").unwrap();
+    age_tree(&jd, Duration::from_secs(4 * 86_400));
+    let r = sweep(&s, &gc_options(autobahn_client::jobfiles::now_ms())).await;
+    assert_eq!(removed_paths(&r), vec![wt.clone()], "{}", r.render());
+    assert!(
+        r.removed().any(|i| i.reason.contains("branch main kept")),
+        "{}",
+        r.render()
+    );
+    assert!(!worktree_listed(&s, &wt));
+    assert_eq!(git(&s.repo, &["branch", "--list", "main"]).trim(), "main");
+}
+
+/// A worktree removed while its branch was left (a removal that failed part
+/// way) gets its branch deleted, and the earlier warning cleared, once the
+/// branch has nothing the remote lacks.
+#[tokio::test]
+async fn gc_finishes_a_partial_worktree_removal() {
+    let s = setup().await;
+    ignore_build_dirs(&s);
+    let (d, j) = builder_job(&s, 3).await;
+    let jd = job_dir(&s, &j.id);
+    let wt = jd.join("worktree");
+    std::fs::remove_dir_all(&wt).unwrap();
+    let c = ctl(&s, &j.id);
+    let mut st = autobahn_client::jobfiles::read_state(&c).unwrap();
+    st.job.warnings.push(format!(
+        "gc: worktree {} kept: worktree past its retention; removing it failed: test",
+        wt.display()
+    ));
+    autobahn_client::jobfiles::write_state(&c, &mut st, false).unwrap();
+    assert!(!git(&s.repo, &["branch", "--list", &j.branch]).is_empty());
+    let ended = ended_ms(&s, &j.id);
+    let r = sweep(&s, &gc_options(ended + 4 * DAY_MS)).await;
+    assert_eq!(removed_paths(&r), vec![wt.clone()], "{}", r.render());
+    assert!(
+        git(&s.repo, &["branch", "--list", &j.branch]).is_empty(),
+        "branch {} is left",
+        j.branch
+    );
+    assert!(!worktree_listed(&s, &wt));
+    let view = d.job(&j.id).await.unwrap();
+    assert!(
+        !view.warnings.iter().any(|w| w.starts_with("gc: worktree ")),
+        "{:?}",
+        view.warnings
+    );
+}
+
+/// The job's end removes scratch on the paths that do not reach the
+/// worker's normal end: SIGTERM while running, cancel while queued, and a
+/// start that fails (here, canceled before the gate).
+#[tokio::test]
+async fn a_stopped_canceled_or_failed_start_job_end_removes_scratch() {
+    // SIGTERM while the worker runs.
+    {
+        let s = setup().await;
+        let d = D::new(gated(&s)).build(&s);
+        let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+        let jd = job_dir(&s, &job.id);
+        wait_file(&jd.join("started"), 30).await;
+        std::fs::create_dir_all(jd.join("scratch")).unwrap();
+        kill(owner_pid(&s, &job.id), libc::SIGTERM);
+        let j = wait_done(&d, &job.id, 60).await;
+        assert_eq!(j.end.as_deref(), Some("terminated"), "{j:?}");
+        assert!(!jd.join("scratch").exists(), "SIGTERM: scratch is left");
+        assert!(jd.join("worker.log").exists());
+    }
+    // Cancel while queued.
+    {
+        let s = setup().await;
+        let mut w = gated(&s);
+        w.max_jobs = Some(1);
+        let d = D::new(w).build(&s);
+        let a = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+        wait_file(&job_dir(&s, &a.id).join("started"), 30).await;
+        let b = d.dispatch("WEB-2", "pi-local", &s.repo).await.unwrap();
+        assert_eq!(b.phase.as_deref(), Some("queued"));
+        let jd = job_dir(&s, &b.id);
+        std::fs::create_dir_all(jd.join("scratch")).unwrap();
+        let j = d.cancel(&b.id).await.unwrap();
+        assert_eq!(j.end.as_deref(), Some("canceled"), "{j:?}");
+        assert!(!jd.join("scratch").exists(), "queued: scratch is left");
+        std::fs::write(job_dir(&s, &a.id).join("go"), "").unwrap();
+        wait_done(&d, &a.id, 60).await;
+    }
+    // Canceled before the gate, which ends through the failed-start path.
+    {
+        let s = setup().await;
+        let p = s.tmp.path().join("pause");
+        let mut b = D::new(gated(&s));
+        b.hooks.pause = Some(("before_gate".into(), p.clone()));
+        let d = b.build(&s);
+        let d2 = D::new(gated(&s)).build(&s);
+        let dd = d.clone();
+        let repo = s.repo.clone();
+        let h = tokio::spawn(async move { dd.dispatch("WEB-1", "pi-local", &repo).await });
+        wait_file(&s.tmp.path().join("pause.paused"), 30).await;
+        let id = std::fs::read_dir(s.tmp.path().join("state/supervisors"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .find(|n| !n.starts_with('.'))
+            .unwrap();
+        let jd = job_dir(&s, &id);
+        std::fs::create_dir_all(jd.join("scratch")).unwrap();
+        std::fs::write(ctl(&s, &id).join("cancel"), "").unwrap();
+        std::fs::write(&p, "").unwrap();
+        let job = h.await.unwrap().unwrap();
+        let j = wait_done(&d2, &job.id, 60).await;
+        assert_eq!(j.end.as_deref(), Some("canceled"), "{j:?}");
+        assert!(!jd.join("scratch").exists(), "start: scratch is left");
+    }
+}
+
+/// A worker's `env` that lists `CARGO_TARGET_DIR` passes the client's value
+/// through in place of the job directory's `target/`.
+#[tokio::test]
+async fn a_worker_env_listing_cargo_target_dir_passes_it_through() {
+    let s = setup().await;
+    let mut w = worker(&script(
+        &s,
+        "target.sh",
+        "echo \"$CARGO_TARGET_DIR\" > \"$AUTOBAHN_JOB_DIR/trajectory/cargo-target\"\n\
+         printf '## Goal\\nt\\n' > \"$AUTOBAHN_HANDOFF_PATH\"",
+    ));
+    w.env = vec!["CARGO_TARGET_DIR".into()];
+    let mine = s.tmp.path().join("my-target").display().to_string();
+    let mut b = D::new(w);
+    b.extra_env.push(("CARGO_TARGET_DIR".into(), mine.clone()));
+    let d = b.build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let j = wait_done(&d, &job.id, 60).await;
+    let got = std::fs::read_to_string(job_dir(&s, &j.id).join("trajectory/cargo-target")).unwrap();
+    assert_eq!(got.trim(), mine);
+}
+
+/// A worker that leaves untracked cargo target directories (`--target-dir`
+/// somewhere git does not ignore) and an untracked directory with a
+/// `CACHEDIR.TAG` that is not cargo's.
+const CACHE_BUILDER: &str = r#"
+echo work > work.txt
+git add work.txt
+git commit -q -m work
+mkdir -p deep/target-poll/debug wrong
+printf 'Signature: 8a477f597d28d172789f06886806bc55\n# cargo\n' > deep/target-poll/CACHEDIR.TAG
+echo obj > deep/target-poll/debug/obj
+printf 'Signature: 0000\n' > wrong/CACHEDIR.TAG
+echo mine > wrong/notes.txt
+printf '## Goal\nc\n## Done\nbuilt\n' > "$AUTOBAHN_HANDOFF_PATH"
+exit 3
+"#;
+
+/// An untracked directory holding cargo's `CACHEDIR.TAG` is build output:
+/// left out of the finish commit, removed at job end and by the sweep, and
+/// not counted as work. One with a different signature is work.
+#[tokio::test]
+async fn untracked_cargo_build_dirs_are_build_output() {
+    let s = setup().await;
+    let d = D::new(worker(&script(&s, "cache.sh", CACHE_BUILDER))).build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let j = wait_done(&d, &job.id, 60).await;
+    let wt = job_dir(&s, &j.id).join("worktree");
+    assert!(
+        !wt.join("deep/target-poll").exists(),
+        "job end left it: {}",
+        git(&wt, &["status", "--porcelain", "--untracked-files=all"]),
+    );
+    let pushed = git(
+        &s.remote,
+        &[
+            "ls-tree",
+            "-r",
+            "--name-only",
+            &format!("refs/heads/{}", j.branch),
+        ],
+    );
+    assert!(!pushed.contains("target-poll"), "committed: {pushed}");
+    assert!(pushed.contains("wrong/notes.txt"), "{pushed}");
+    let ended = ended_ms(&s, &j.id);
+    // A wrong signature, untracked: work.
+    std::fs::create_dir_all(wt.join("wrong2")).unwrap();
+    std::fs::write(wt.join("wrong2/CACHEDIR.TAG"), "Signature: 0000\n").unwrap();
+    std::fs::write(wt.join("wrong2/notes.txt"), "mine\n").unwrap();
+    // A tagged directory that also holds a tracked file: work.
+    std::fs::create_dir_all(wt.join("mixed")).unwrap();
+    std::fs::write(wt.join("mixed/keep.txt"), "keep\n").unwrap();
+    git(&wt, &["add", "mixed/keep.txt"]);
+    git(&wt, &["commit", "-q", "-m", "keep"]);
+    git(
+        &wt,
+        &[
+            "push",
+            "-q",
+            "origin",
+            &format!("HEAD:refs/heads/{}", j.branch),
+        ],
+    );
+    std::fs::write(
+        wt.join("mixed/CACHEDIR.TAG"),
+        "Signature: 8a477f597d28d172789f06886806bc55\n",
+    )
+    .unwrap();
+    std::fs::write(wt.join("mixed/obj"), "o").unwrap();
+    let r = sweep(&s, &gc_options(ended + 4 * DAY_MS)).await;
+    assert!(removed_paths(&r).is_empty(), "{}", r.render());
+    assert!(
+        r.kept()
+            .any(|i| i.path == wt && i.reason.contains("4 uncommitted")),
+        "{}",
+        r.render()
+    );
+    // Only a cargo target directory untracked: clean, so the worktree goes.
+    std::fs::remove_dir_all(wt.join("wrong2")).unwrap();
+    std::fs::remove_file(wt.join("mixed/CACHEDIR.TAG")).unwrap();
+    std::fs::remove_file(wt.join("mixed/obj")).unwrap();
+    std::fs::create_dir_all(wt.join("t2/debug")).unwrap();
+    std::fs::write(
+        wt.join("t2/CACHEDIR.TAG"),
+        "Signature: 8a477f597d28d172789f06886806bc55\n",
+    )
+    .unwrap();
+    std::fs::write(wt.join("t2/debug/obj"), "o").unwrap();
+    let r = sweep(&s, &gc_options(ended + 4 * DAY_MS)).await;
+    assert!(
+        r.removed().any(|i| i.path == wt.join("t2")),
+        "{}",
+        r.render()
+    );
+    assert!(r.removed().any(|i| i.path == wt), "{}", r.render());
+    assert!(!wt.exists());
 }

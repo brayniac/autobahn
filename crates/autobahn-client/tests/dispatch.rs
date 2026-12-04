@@ -184,7 +184,7 @@ fn dispatcher(s: &Setup, workers: Vec<(&str, WorkerConfig)>) -> Arc<Dispatcher> 
 }
 
 const GOOD: &str = r#"
-env > "$AUTOBAHN_JOB_DIR/env.txt"
+env > "$AUTOBAHN_JOB_DIR/../../env-$AUTOBAHN_WORKER.txt"
 printf '%s' "$1" > "$AUTOBAHN_JOB_DIR/prompt.txt"
 echo feature > feature.txt
 git add feature.txt && git commit -q -m "add feature"
@@ -256,7 +256,16 @@ async fn worker_runs_and_hands_off_for_review() {
             && prompt.contains("Opening the pull request is the job of the session that dispatched you"),
         "{prompt}"
     );
-    let env = std::fs::read_to_string(job_dir.join("env.txt")).unwrap();
+    // In the state directory: the job's end removes it from the job
+    // directory, and in trajectory/ it would be uploaded with the attempt.
+    let env = std::fs::read_to_string(
+        job_dir
+            .ancestors()
+            .nth(2)
+            .unwrap()
+            .join(format!("env-{}.txt", job.id)),
+    )
+    .unwrap();
     assert!(env.contains("PATH="));
     assert!(
         env.lines()
@@ -525,11 +534,13 @@ async fn a_normal_exit_kills_the_workers_background_children() {
     let bg = script(
         &s,
         "bg.sh",
-        "sleep 30 >/dev/null 2>&1 &\necho $! > \"$AUTOBAHN_JOB_DIR/child.pid\"\nexit 0",
+        "sleep 30 >/dev/null 2>&1 &\necho $! > \"$AUTOBAHN_JOB_DIR/trajectory/child.pid\"\nexit 0",
     );
     let d = dispatcher(&s, vec![("pi-local", worker(&bg))]);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let pid_file = job.log.parent().unwrap().join("child.pid");
+    // In trajectory/, which the job's end keeps (docs/design.md, "Job
+    // directories").
+    let pid_file = job.log.parent().unwrap().join("trajectory/child.pid");
     let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     let pid = std::fs::read_to_string(&pid_file)

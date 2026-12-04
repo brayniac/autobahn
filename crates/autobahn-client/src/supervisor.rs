@@ -33,6 +33,7 @@ use crate::dispatch::{
     PENDING_ATTEMPT_FILE, PROMPT_TEMPLATE_NAME, REJECTED_ATTEMPT_FILE, RENEW_EVERY, TRAJECTORY_DIR,
     TRAJECTORY_STDOUT_FILE, UploadMode, cap, handoff_body, read_regular_limited, truncated,
 };
+use crate::gc;
 use crate::git::{PushTarget, Repo};
 use crate::jobfiles::{
     self, CANCEL_FILE, End, FinishInput, LOCK_FILE, Layout, Owner, Phase, SUPERVISOR_LOG,
@@ -1555,7 +1556,12 @@ async fn queue_stage(sup: &mut Sup, max: u32) -> Result<Next<()>> {
             } else {
                 format!("canceled; {what}")
             };
-            sup.save(|s| finish_done(s, End::Canceled, Some(error)))?;
+            // No worker ran; this removes scratch only.
+            let gc_notes = job_end_cleanup(sup).await;
+            sup.save(|s| {
+                s.job.warnings.extend(gc_notes);
+                finish_done(s, End::Canceled, Some(error));
+            })?;
             return Ok(Next::Ended);
         }
         tokio::select! {
@@ -1737,6 +1743,7 @@ async fn find_if_dead(sup: &Sup, id: &str, pred: impl Fn(&State) -> bool) {
 /// Mark the state `done` with `end` and `error`.
 fn finish_done(s: &mut State, end: End, error: Option<String>) {
     s.phase = Phase::Done;
+    s.ended_at_ms = Some(jobfiles::now_ms());
     s.job.state = if end == End::Succeeded {
         JobState::Succeeded
     } else {
@@ -1833,8 +1840,11 @@ async fn failed_start(sup: &Sup, end: End, error: String) -> Result<()> {
             error = format!("{error}; {what}");
         }
     }
+    // No worker program ran, and every caller has reaped the gate.
+    let gc_notes = job_end_cleanup(sup).await;
     sup.save(|s| {
         s.worker = None;
+        s.job.warnings.extend(gc_notes);
         finish_done(s, end, Some(error));
     })
 }
@@ -2573,7 +2583,16 @@ async fn stop(
     if let Some(what) = not_released {
         error = format!("{error}; {what}");
     }
-    sup.save(|s| finish_done(s, End::Terminated, Some(error)))
+    // The worker's group is killed, and the attempt is uploaded (or was
+    // refused); what it was built from stays. Before the `done` write, as
+    // on the other paths, so a caller that sees `done` sees the cleanup and
+    // the task lock is free. A SIGKILL during it leaves the job in
+    // `stopping`, which recovery finishes; the sweep removes what is left.
+    let gc_notes = job_end_cleanup(sup).await;
+    sup.save(|s| {
+        s.job.warnings.extend(gc_notes);
+        finish_done(s, End::Terminated, Some(error));
+    })
 }
 
 /// Commit what the worker left and push it to the side branch. On failure,
@@ -2597,7 +2616,10 @@ async fn push_side_branch(
         message.push_str("\n\n");
         message.push_str(&a);
     }
-    repo.commit_all(&branch, &message, true, &[HANDOFF_FILE])
+    let cache = gc::cache_dirs_in(&repo).await;
+    let mut exclude = vec![HANDOFF_FILE];
+    exclude.extend(cache.iter().map(String::as_str));
+    repo.commit_all(&branch, &message, true, &exclude)
         .await
         .map_err(|e| (None, e))?;
     let tip = repo.head().await.map_err(|e| (None, e))?;
@@ -3008,8 +3030,12 @@ async fn after_worker(sup: &mut Sup, sig: &Signals, lr: LoopResult, prep: &Prepa
     // 7.
     let r = sup.upload(&attempt, UploadMode::InJob).await;
     sup.exit_point("after_pending_removed");
+    // 8. Build output and worker scratch; the attempt is in the pending
+    // file or on the server, and the files it was built from stay.
+    let gc_notes = job_end_cleanup(sup).await;
     let seen = sig.seen_in.lock().ok().and_then(|s| s.clone());
     sup.save(|s| {
+        s.job.warnings.extend(gc_notes);
         match r {
             Ok(a) => s.job.attempt = Some(a),
             Err(e) => s
@@ -3025,6 +3051,45 @@ async fn after_worker(sup: &mut Sup, sig: &Signals, lr: LoopResult, prep: &Prepa
         let end = result_end(&s.job.error, &s.finish_input);
         finish_done(s, end, None);
     })
+}
+
+/// Remove the job's build output and worker scratch (`gc::clean_scratch`)
+/// when the job ends. Returns warnings: what could not be removed, and that
+/// a kept worktree stays until the sweep's retention.
+async fn job_end_cleanup(sup: &Sup) -> Vec<String> {
+    let build_dirs = sup
+        .spec
+        .build_dirs
+        .clone()
+        .unwrap_or_else(|| crate::config::GcConfig::default().build_dirs());
+    let items = gc::clean_scratch(&sup.id, &sup.spec.job_dir, &build_dirs, false).await;
+    let mut notes: Vec<String> = items
+        .iter()
+        .filter(|i| i.action == gc::Action::Kept)
+        .map(|i| format!("{}: {}", i.path.display(), i.reason))
+        .collect();
+    let freed: u64 = items
+        .iter()
+        .filter(|i| i.action == gc::Action::Removed)
+        .filter_map(|i| i.bytes)
+        .sum();
+    if freed > 0 {
+        tracing::info!(
+            "job {}: removed {} of build output and scratch",
+            sup.id,
+            gc::human(freed)
+        );
+    }
+    if sup.worktree().exists() {
+        notes.push(format!(
+            "the worktree {} is kept; `autobahn-client gc` and the client's hourly sweep remove it \
+             after [gc] worktree_retention_days (default {}) if it has no uncommitted change and \
+             no commit missing from every remote",
+            sup.worktree().display(),
+            crate::config::DEFAULT_WORKTREE_RETENTION_DAYS
+        ));
+    }
+    notes
 }
 
 /// The result rule: `succeeded` if `error` is null; otherwise the worker's
