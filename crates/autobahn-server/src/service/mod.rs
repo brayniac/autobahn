@@ -8,6 +8,7 @@ mod handoffs;
 mod projects;
 mod tasks;
 mod training;
+mod workstreams;
 
 pub use attention::{
     ATTENTION_KINDS, AttentionItem, CatchUp, CatchUpEvent, CatchUpQuery, HandoffSummary, Holding,
@@ -19,6 +20,7 @@ pub use tasks::{NewTask, TaskFilter, TaskPatch};
 pub use training::{
     MAX_DIFF_BYTES, MAX_PROMPT_BYTES, MAX_TRAJECTORY_BYTES, TrainingAttempt, unsupported,
 };
+pub use workstreams::{MAX_LABEL_LEN, MAX_LABELS, NewWorkstream, WorkstreamPatch};
 
 use std::str::FromStr;
 use std::time::Duration;

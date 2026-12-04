@@ -5,16 +5,20 @@ use sqlx::{QueryBuilder, Sqlite, SqliteConnection};
 
 use super::handoffs::{agent_json, insert_handoff, validate_agent};
 use super::projects::push_key_match;
+use super::workstreams::{normalize_labels, normalize_slug, set_labels};
 use super::{EventScope, Service, fts_query, new_id, push_visible};
 use crate::error::{Error, Result};
 use crate::model::{Actor, AgentInfo, NewHandoff, Task, TaskDetail, TaskState, ts};
 
 const TASK_SELECT: &str = "SELECT p.key || '-' || t.number AS ref, t.id, t.project_id, p.customer_id, \
     p.key AS project, t.title, t.body, t.acceptance, t.state, t.priority, \
-    an.display AS assignee, ln.display AS lease_holder, t.lease_actor_id, t.lease_expires_at, \
+    an.display AS assignee, w.slug AS workstream, \
+    (SELECT json_group_array(label) FROM (SELECT label FROM task_labels l WHERE l.task_id = t.id ORDER BY label)) AS labels, \
+    ln.display AS lease_holder, t.lease_actor_id, t.lease_expires_at, \
     cn.display AS created_by, t.created_at, t.updated_at \
     FROM tasks t JOIN projects p ON p.id = t.project_id \
     LEFT JOIN actor_names an ON an.id = t.assignee_actor_id \
+    LEFT JOIN workstreams w ON w.id = t.workstream_id \
     LEFT JOIN actor_names ln ON ln.id = t.lease_actor_id \
     JOIN actor_names cn ON cn.id = t.created_by \
     WHERE 1=1";
@@ -31,6 +35,9 @@ pub struct NewTask {
     pub acceptance: String,
     pub priority: Option<i64>,
     pub state: Option<TaskState>,
+    /// Workstream slug in the task's project. None or empty for none.
+    pub workstream: Option<String>,
+    pub labels: Vec<String>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -42,6 +49,10 @@ pub struct TaskPatch {
     pub state: Option<TaskState>,
     /// Actor display name ("alice" or "alice/claude-code"); empty string unassigns.
     pub assignee: Option<String>,
+    /// Workstream slug in the task's project; empty string clears it.
+    pub workstream: Option<String>,
+    /// Replaces the task's labels; an empty list removes them all.
+    pub labels: Option<Vec<String>>,
     /// Override a lease held by another actor.
     pub force: bool,
 }
@@ -55,6 +66,11 @@ pub struct TaskFilter {
     pub open_only: bool,
     /// Tasks assigned to or leased by any actor of the caller's user.
     pub mine: bool,
+    /// Tasks in the workstream with this slug (in any visible project unless
+    /// `project` is set). Empty string: tasks with no workstream.
+    pub workstream: Option<String>,
+    /// Tasks carrying this label.
+    pub label: Option<String>,
     pub limit: Option<i64>,
 }
 
@@ -143,6 +159,7 @@ impl Service {
             return Err(Error::Invalid("title is required".into()));
         }
         check_priority(new.priority)?;
+        let labels = normalize_labels(&new.labels)?;
         let state = new.state.unwrap_or(TaskState::Backlog);
         if state == TaskState::InProgress {
             return Err(Error::Invalid(
@@ -151,6 +168,13 @@ impl Service {
         }
         let p = self.resolve_project(actor, &new.project).await?;
         let mut tx = self.write_tx().await?;
+        let workstream_id = match new.workstream.as_deref().map(str::trim) {
+            None | Some("") => None,
+            Some(slug) => Some(
+                self.workstream_for_task(&mut tx, actor, &p.id, &p.key, slug)
+                    .await?,
+            ),
+        };
         let number: i64 = sqlx::query_scalar(
             "UPDATE projects SET next_number = next_number + 1, updated_at = ? WHERE id = ? RETURNING next_number - 1",
         )
@@ -161,8 +185,8 @@ impl Service {
         let id = new_id();
         let now = self.clock.now();
         sqlx::query(
-            "INSERT INTO tasks (id, project_id, number, title, body, acceptance, state, priority, created_by, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO tasks (id, project_id, number, title, body, acceptance, state, priority, workstream_id, created_by, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(&p.id)
@@ -172,11 +196,13 @@ impl Service {
         .bind(&new.acceptance)
         .bind(state.as_str())
         .bind(new.priority.unwrap_or(2))
+        .bind(&workstream_id)
         .bind(&actor.id)
         .bind(now)
         .bind(now)
         .execute(&mut *tx)
         .await?;
+        set_labels(&mut tx, &id, &labels).await?;
         refresh_fts(&mut tx, &id).await?;
         let task = fetch_task(&mut tx, &id).await?;
         self.record(
@@ -184,7 +210,7 @@ impl Service {
             Some(actor),
             scope(&task),
             "task_created",
-            json!({ "title": task.title, "state": task.state }),
+            json!({ "title": task.title, "state": task.state, "workstream": task.workstream, "labels": task.labels }),
         )
         .await?;
         tx.commit().await?;
@@ -208,6 +234,7 @@ impl Service {
         {
             return Err(Error::Invalid("title cannot be empty".into()));
         }
+        let labels = patch.labels.as_deref().map(normalize_labels).transpose()?;
         let id = self.resolve_task(actor, reference).await?.id;
         let mut tx = self.write_tx().await?;
         let before = fetch_task(&mut tx, &id).await?;
@@ -226,6 +253,15 @@ impl Service {
             Some("") => Some(None),
             Some(name) => Some(Some(
                 self.assignable_actor(&mut tx, &before.customer_id, name)
+                    .await?,
+            )),
+        };
+
+        let workstream_id = match patch.workstream.as_deref().map(str::trim) {
+            None => None,
+            Some("") => Some(None),
+            Some(slug) => Some(Some(
+                self.workstream_for_task(&mut tx, actor, &before.project_id, &before.project, slug)
                     .await?,
             )),
         };
@@ -266,13 +302,31 @@ impl Service {
             qb.push(", assignee_actor_id = ").push_bind(a.clone());
             changed.insert("assignee".into(), json!(patch.assignee));
         }
+        if let Some(w) = &workstream_id {
+            qb.push(", workstream_id = ").push_bind(w.clone());
+        }
         if overridden.is_some() {
             changed.insert("forced_over_lease".into(), json!(before.lease_holder));
         }
         qb.push(" WHERE id = ").push_bind(id.clone());
         qb.build().execute(&mut *tx).await?;
+        if let Some(l) = &labels {
+            set_labels(&mut tx, &id, l).await?;
+        }
         refresh_fts(&mut tx, &id).await?;
         let task = fetch_task(&mut tx, &id).await?;
+        if workstream_id.is_some() && before.workstream != task.workstream {
+            changed.insert(
+                "workstream".into(),
+                json!({ "from": before.workstream, "to": task.workstream }),
+            );
+        }
+        if labels.is_some() && before.labels != task.labels {
+            changed.insert(
+                "labels".into(),
+                json!({ "from": before.labels, "to": task.labels }),
+            );
+        }
         self.record(
             &mut tx,
             Some(actor),
@@ -615,6 +669,23 @@ impl Service {
             qb.push(")");
         } else if f.open_only {
             qb.push(" AND t.state NOT IN ('done', 'canceled')");
+        }
+        match f.workstream.as_deref().map(str::trim) {
+            None => {}
+            Some("") => {
+                qb.push(" AND t.workstream_id IS NULL");
+            }
+            Some(slug) => {
+                let slug = normalize_slug(slug)?;
+                qb.push(" AND w.slug = ").push_bind(slug);
+            }
+        }
+        if let Some(label) = &f.label {
+            qb.push(
+                " AND EXISTS (SELECT 1 FROM task_labels l WHERE l.task_id = t.id AND l.label = ",
+            )
+            .push_bind(label.trim().to_lowercase())
+            .push(")");
         }
         if f.mine {
             qb.push(" AND (t.assignee_actor_id IN (SELECT id FROM actors WHERE user_id = ")

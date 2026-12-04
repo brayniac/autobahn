@@ -485,3 +485,136 @@ async fn former_keys_resolve_over_mcp_and_the_api() {
 
 #[path = "../../../test-support/hygiene.rs"]
 mod hygiene;
+
+#[tokio::test]
+async fn workstream_and_label_arguments_reach_the_service() {
+    let (svc, base) = serve().await;
+    svc.create_user("alice", "Alice", false).await.unwrap();
+    svc.create_customer(None, "acme", "Acme").await.unwrap();
+    svc.add_member("acme", "alice").await.unwrap();
+    let (alice_actor, tok) = svc
+        .create_token("alice", Some("claude-code"), "")
+        .await
+        .unwrap();
+    svc.create_project(&alice_actor, "acme", "WEB", "Website", "", None)
+        .await
+        .unwrap();
+    svc.create_project(&alice_actor, "acme", "APP", "App", "", None)
+        .await
+        .unwrap();
+    let c = connect(&base, &tok).await;
+    let ok = |r: &CallToolResult| {
+        assert_ne!(r.is_error, Some(true), "{}", text(r));
+        r.structured_content.clone().unwrap()
+    };
+
+    let ws = ok(&call(
+        &c,
+        "create_workstream",
+        json!({ "project": "WEB", "slug": "launch", "name": "Launch", "goal": "Ship it.", "done_condition": "Live." }),
+    )
+    .await);
+    assert_eq!(ws["slug"], "launch");
+    assert_eq!(ws["done_condition"], "Live.");
+    assert_eq!(ws["state"], "active");
+    ok(&call(
+        &c,
+        "create_workstream",
+        json!({ "project": "APP", "slug": "mobile", "name": "Mobile" }),
+    )
+    .await);
+
+    let t = ok(&call(
+        &c,
+        "create_task",
+        json!({ "project": "WEB", "title": "a", "workstream": "launch", "labels": ["bug"] }),
+    )
+    .await);
+    assert_eq!(t["workstream"], "launch");
+    assert_eq!(t["labels"], json!(["bug"]));
+    ok(&call(&c, "create_task", json!({ "project": "WEB", "title": "b" })).await);
+
+    let t = ok(&call(
+        &c,
+        "update_task",
+        json!({ "task": "WEB-2", "workstream": "launch", "labels": ["perf", "docs"] }),
+    )
+    .await);
+    assert_eq!(t["labels"], json!(["docs", "perf"]));
+
+    let refused = call(
+        &c,
+        "update_task",
+        json!({ "task": "WEB-2", "workstream": "mobile" }),
+    )
+    .await;
+    assert_eq!(refused.is_error, Some(true));
+    assert!(
+        text(&refused).contains("belongs to project APP"),
+        "{}",
+        text(&refused)
+    );
+
+    let got = ok(&call(&c, "get_task", json!({ "task": "WEB-2" })).await);
+    assert_eq!(got["task"]["workstream"], "launch");
+    assert_eq!(got["task"]["labels"], json!(["docs", "perf"]));
+
+    let found = ok(&call(
+        &c,
+        "search_tasks",
+        json!({ "project": "WEB", "workstream": "launch", "label": "perf" }),
+    )
+    .await);
+    let refs: Vec<&str> = found["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["ref"].as_str().unwrap())
+        .collect();
+    assert_eq!(refs, vec!["WEB-2"]);
+
+    let upd = ok(&call(
+        &c,
+        "update_workstream",
+        json!({ "project": "WEB", "workstream": "launch", "state": "paused", "done_condition": "" }),
+    )
+    .await);
+    assert_eq!(upd["state"], "paused");
+    assert_eq!(upd["done_condition"], Value::Null);
+
+    let listed = ok(&call(&c, "list_workstreams", json!({ "project": "WEB" })).await);
+    assert_eq!(listed["items"][0]["slug"], "launch");
+    assert_eq!(listed["items"][0]["open_tasks"], 2);
+    assert_eq!(listed["items"][0]["done_tasks"], 0);
+    let none = ok(&call(
+        &c,
+        "list_workstreams",
+        json!({ "project": "WEB", "state": "active" }),
+    )
+    .await);
+    assert_eq!(none["items"], json!([]));
+
+    let brief = ok(&call(&c, "project_brief", json!({ "project": "WEB" })).await);
+    assert_eq!(brief["by_workstream"], json!([]));
+    assert_eq!(
+        brief["paused_workstreams"][0]["workstream"]["slug"],
+        "launch"
+    );
+    let open: Vec<&str> = brief["open_tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["ref"].as_str().unwrap())
+        .collect();
+    assert_eq!(open.len(), 2);
+    let mut grouped: Vec<&str> = brief["paused_workstreams"][0]["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r.as_str().unwrap())
+        .collect();
+    let mut open_sorted = open.clone();
+    open_sorted.sort();
+    grouped.sort();
+    assert_eq!(grouped, open_sorted, "groups hold refs into open_tasks");
+}
