@@ -85,6 +85,7 @@ Newest first. Entries dated 2026-11-30 are retrospective, reconstructed on
 
 | Opened | Effort | Status | Result |
 | --- | --- | --- | --- |
+| 2026-12-04 | [Lead suspend and resume skills](2026-12-04-lead-handoff-skills.md) | shipped | `lead-suspend` writes `handoffs/lead-<date>` (jobs, reviews in progress, unfiled decisions, next dispatches, project practice); `lead-resume` reads the newest one, reviews finished jobs per `delegate`, then dispatches; a skill cannot rename the session |
 | 2026-12-03 | [Bound the disk used by job directories](2026-12-03-job-dir-gc.md) | shipped | Workers build into `CARGO_TARGET_DIR=<job dir>/target`; job end removes scratch and ignored build dirs; a sweep (start, hourly, `autobahn-client gc [--dry-run]`) removes worktrees after 3 days and job dirs after 14, never unpushed work or a dir a process is in |
 | 2026-12-03 | [Four intermittent autobahn-client tests](2026-12-03-flaky-client-tests.md) | open | Retry stub lost the response before rmcp ran the tool (27/200 to 0/200); tool-call test idle timeout 1 s to 3 s (7/25 to 0/25 under load); the two queue tests not reproduced at normal priority, diagnostics added |
 | 2026-12-03 | [Report a job only to the Claude Code profile that dispatched it](2026-12-03-notices-profile.md) | shipped | `dispatcher.profile` written at dispatch; `notices` filters on it (`--profile`, `--any-profile`); records with no profile are not reported without `--any-profile`; session id recorded, not filtered on; state dir via `AUTOBAHN_STATE_DIR` |
