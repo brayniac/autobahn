@@ -4,7 +4,7 @@ opened: 2026-12-04
 updated: 2026-12-04
 task: AB-114
 branch: task/ab-114
-prs: [53]
+prs: [53, 58]
 ---
 # Correct an attempt's recorded model
 
