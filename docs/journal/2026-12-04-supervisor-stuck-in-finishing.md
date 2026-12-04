@@ -127,3 +127,9 @@ d036f4a. Tests in tests/supervisor.rs:
   tests/interrupt.rs dispatches through a spawned `autobahn-client` MCP
   process, whose supervisors get no `owner_pid`; there is no option to pass
   one through the MCP process yet.
+- `gc_skips_a_done_job_whose_supervisor_lock_is_held` failed once at
+  tests/supervisor.rs:3759 (the second sweep did not remove the job dir) in
+  the first full `cargo test --workspace` run on this branch, while other
+  worktrees' test runs were active on the machine. It passed 5 of 5 alone and
+  in two more full runs of tests/supervisor.rs. I did not check whether it
+  fails on main; neither new hook runs in that test's path.
