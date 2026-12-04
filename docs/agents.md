@@ -380,9 +380,30 @@ dispatched worker is not told about other jobs.
 Each notice is printed once per `--session <id>` (default `default`). The
 notices already printed for a session are listed in
 `<state_dir>/notices/<sha256 of the session id>.seen`. `--all` prints every
-current notice and leaves that file alone. The command reports every job
-in the state directory, not only those this session dispatched, because a
-job record does not say which session dispatched it.
+current notice and leaves that file alone.
+
+A job is reported only to the Claude Code profile that dispatched it. At
+dispatch the client records `dispatcher.profile` in `state.json`: its
+`CLAUDE_CONFIG_DIR`, canonicalised, or `~/.claude` when that is unset. It
+also records `dispatcher.client_config` (the client.toml it read) and
+`dispatcher.session` (its `CLAUDE_CODE_SESSION_ID`). `notices` compares
+`dispatcher.profile` with its own profile: `--profile <dir>`, else its
+`CLAUDE_CONFIG_DIR`, else `~/.claude`. Claude Code passes
+the `CLAUDE_CONFIG_DIR` it was started with to hooks and MCP server
+processes (tests/fixtures/claude-hook-env.txt). Set `CLAUDE_CONFIG_DIR` to an
+absolute path: a relative one resolves against each process's working
+directory, so the MCP server and a hook can record different profiles. A
+record with no `dispatcher` (written by 0.1.10 or earlier) is not reported to
+any profile; read it with `--any-profile`. `--any-profile` reports every job in the state directory.
+The session is recorded but not compared: sessions in one profile all hear
+about the profile's jobs, including after `/resume`.
+
+The `Stop`, `UserPromptSubmit` and `SessionStart` hooks read the state
+directory from `AUTOBAHN_STATE_DIR`. A profile whose client uses another
+one (`--state-dir`, for example `~/.local/state/autobahn-work` with
+`client-work.toml`) sets `AUTOBAHN_STATE_DIR` in the `env` of that
+profile's `settings.json`. client.toml has no state directory key, so
+`notices` cannot read it from there.
 
 `--session` can also be set with `AUTOBAHN_SESSION`. `--hook claude` reads
 a Claude Code hook's JSON from stdin and prints the hook's JSON reply. It
@@ -434,7 +455,9 @@ turn.
 | `agent_before_settle` | the notices, appended; the run continues once |
 | every 60 s while the session is idle | the notices, sent with `deliverAs: "followUp"` and `triggerTurn: true`, which starts a turn |
 
-Set `AUTOBAHN_CLIENT` to the binary's path if `autobahn-client` is not on
+pi's notices count as the profile in pi's `CLAUDE_CONFIG_DIR`, else
+`~/.claude`, so the extension reports only that profile's jobs. Set
+`AUTOBAHN_CLIENT` to the binary's path if `autobahn-client` is not on
 pi's `PATH`. Under `pi -p` the first two work. The timer does not help
 there, because pi exits when the run ends.
 

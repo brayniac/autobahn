@@ -11,6 +11,15 @@ use serde_json::json;
 
 /// Write a job record for a job that timed out.
 fn timed_out_job(state_dir: &Path, id: &str, task: &str) {
+    timed_out_job_of(state_dir, id, task, Some(PROFILE))
+}
+
+/// The profile the hook runs in, unless a test says otherwise.
+const PROFILE: &str = "/profiles/lead";
+
+/// [`timed_out_job`], dispatched from `profile` (`None`: a record written by
+/// a client before AB-123, with no dispatcher).
+fn timed_out_job_of(state_dir: &Path, id: &str, task: &str, profile: Option<&str>) {
     let layout = Layout::new(state_dir);
     let ctl = layout.ctl(id);
     std::fs::create_dir_all(&ctl).unwrap();
@@ -27,6 +36,11 @@ fn timed_out_job(state_dir: &Path, id: &str, task: &str) {
     let mut st = State::new(job, "ready".into(), "w".into());
     st.phase = Phase::Done;
     st.end = Some(End::TimedOut);
+    st.dispatcher = profile.map(|p| jobfiles::DispatcherId {
+        profile: p.into(),
+        client_config: None,
+        session: None,
+    });
     jobfiles::write_state(&ctl, &mut st, false).unwrap();
 }
 
@@ -44,6 +58,18 @@ fn run_with(
     worker: Option<&str>,
     session: Option<&str>,
 ) -> (i32, String) {
+    run_as(PROFILE, state_dir, args, stdin, worker, session)
+}
+
+/// [`run_with`], in the Claude Code profile `profile` (`CLAUDE_CONFIG_DIR`).
+fn run_as(
+    profile: &str,
+    state_dir: &Path,
+    args: &[&str],
+    stdin: &str,
+    worker: Option<&str>,
+    session: Option<&str>,
+) -> (i32, String) {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_autobahn-client"));
     cmd.arg("notices")
         .args(args)
@@ -51,6 +77,7 @@ fn run_with(
         .arg(state_dir)
         .env_remove("AUTOBAHN_WORKER")
         .env_remove("AUTOBAHN_SESSION")
+        .env("CLAUDE_CONFIG_DIR", profile)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -155,3 +182,115 @@ fn a_hook_keys_the_marker_on_its_own_session_id_over_autobahn_session() {
 
 #[path = "../../../test-support/hygiene.rs"]
 mod hygiene;
+
+fn hook_input(session: &str) -> String {
+    json!({"session_id": session, "hook_event_name": "UserPromptSubmit", "prompt": "x"}).to_string()
+}
+
+#[test]
+fn a_hook_reports_a_job_only_to_its_dispatchers_profile() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    timed_out_job_of(dir, "ja", "AB-1", Some("/profiles/a"));
+    timed_out_job_of(dir, "jb", "AB-2", Some("/profiles/b"));
+    let hook = ["--hook", "claude"];
+    let (code, out) = run_as("/profiles/a", dir, &hook, &hook_input("s"), None, None);
+    assert_eq!(code, 0);
+    assert!(out.contains("AB-1"), "{out}");
+    assert!(!out.contains("AB-2"), "{out}");
+    let (_, out) = run_as("/profiles/b", dir, &hook, &hook_input("s"), None, None);
+    assert!(out.contains("AB-2") && !out.contains("AB-1"), "{out}");
+    let (_, out) = run_as("/profiles/c", dir, &hook, &hook_input("s"), None, None);
+    assert_eq!(out, "");
+}
+
+#[test]
+fn a_hook_does_not_report_a_job_record_with_no_profile() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    timed_out_job_of(dir, "jold", "AB-9", None);
+    let (_, out) = run_as(
+        "/profiles/a",
+        dir,
+        &["--hook", "claude"],
+        &hook_input("s"),
+        None,
+        None,
+    );
+    assert_eq!(out, "");
+}
+
+#[test]
+fn any_profile_reports_every_job_and_profile_overrides_the_environment() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    timed_out_job_of(dir, "ja", "AB-1", Some("/profiles/a"));
+    timed_out_job_of(dir, "jb", "AB-2", Some("/profiles/b"));
+    timed_out_job_of(dir, "jold", "AB-9", None);
+    let (_, out) = run_as(
+        "/profiles/c",
+        dir,
+        &["--all", "--any-profile"],
+        "",
+        None,
+        None,
+    );
+    for t in ["AB-1", "AB-2", "AB-9"] {
+        assert!(out.contains(t), "{t} missing: {out}");
+    }
+    let (_, out) = run_as(
+        "/profiles/c",
+        dir,
+        &["--all", "--profile", "/profiles/b"],
+        "",
+        None,
+        None,
+    );
+    assert!(
+        out.contains("AB-2") && !out.contains("AB-1") && !out.contains("AB-9"),
+        "{out}"
+    );
+}
+
+/// What Claude Code 2.1.336 gave a hook and an MCP server process
+/// (tests/fixtures/claude-hook-env.txt): `CLAUDE_CONFIG_DIR` in both, and
+/// the hook's `session_id` equal to the MCP server's `CLAUDE_CODE_SESSION_ID`.
+#[test]
+fn the_captured_hook_and_mcp_environments_name_the_profile_and_session() {
+    let cap = include_str!("fixtures/claude-hook-env.txt");
+    let mut sections = std::collections::HashMap::new();
+    let mut cur = String::new();
+    for line in cap.lines().filter(|l| !l.starts_with('#')) {
+        if let Some(name) = line.strip_prefix("=== ") {
+            cur = name.to_string();
+        } else {
+            sections
+                .entry(cur.clone())
+                .or_insert_with(Vec::new)
+                .push(line);
+        }
+    }
+    let var = |sec: &str, k: &str| {
+        sections[sec]
+            .iter()
+            .find_map(|l| l.strip_prefix(&format!("{k}=")))
+            .map(String::from)
+    };
+    let hook_profile = var("sessionstart", "CLAUDE_CONFIG_DIR").unwrap();
+    assert_eq!(
+        var("userpromptsubmit", "CLAUDE_CONFIG_DIR"),
+        Some(hook_profile.clone())
+    );
+    assert_eq!(var("mcp-env", "CLAUDE_CONFIG_DIR"), Some(hook_profile));
+    let stdin: serde_json::Value = serde_json::from_str(
+        sections["sessionstart"]
+            .iter()
+            .find(|l| l.starts_with('{'))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        var("mcp-env", "CLAUDE_CODE_SESSION_ID").as_deref(),
+        stdin["session_id"].as_str()
+    );
+}

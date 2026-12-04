@@ -221,6 +221,7 @@ struct D {
     state: Option<PathBuf>,
     /// Added to the parent environment the dispatcher is built with.
     extra_env: Vec<(String, String)>,
+    profile: Option<String>,
 }
 
 impl D {
@@ -231,6 +232,7 @@ impl D {
             workers: vec![("pi-local".into(), w)],
             state: None,
             extra_env: Vec::new(),
+            profile: None,
         }
     }
 
@@ -240,13 +242,17 @@ impl D {
             cfg.workers.insert(n, w);
         }
         let mut env: Vec<(String, String)> = std::env::vars()
-            .filter(|(k, _)| k != "AUTOBAHN_WORKER")
+            .filter(|(k, _)| k != "AUTOBAHN_WORKER" && k != "CLAUDE_CONFIG_DIR")
             .collect();
         env.push(("WORKER_TOKEN".into(), s.token.clone()));
         for (k, v) in self.extra_env {
             env.retain(|(e, _)| *e != k);
             env.push((k, v));
         }
+        env.push((
+            "CLAUDE_CONFIG_DIR".into(),
+            self.profile.unwrap_or_else(|| profile_a(s)),
+        ));
         Dispatcher::with_options(
             cfg,
             s.base.clone(),
@@ -262,6 +268,11 @@ impl D {
             },
         )
     }
+}
+
+/// The Claude Code profile the test dispatchers run in (AB-123).
+fn profile_a(s: &Setup) -> String {
+    s.tmp.path().join("profile-a").display().to_string()
 }
 
 fn gated_script() -> String {
@@ -291,13 +302,36 @@ fn state(s: &Setup, id: &str) -> Value {
 async fn wait_file(p: &Path, secs: u64) {
     let t = std::time::Instant::now();
     while !p.exists() {
-        assert!(
-            t.elapsed() < Duration::from_secs(secs),
-            "{} did not appear",
-            p.display()
-        );
+        if t.elapsed() >= Duration::from_secs(secs) {
+            // A job file, <state>/jobs/<id>/<name>: say where the job is.
+            let report = match (p.parent(), p.ancestors().nth(3)) {
+                (Some(dir), Some(state))
+                    if p.ancestors().nth(2).is_some_and(|j| j.ends_with("jobs")) =>
+                {
+                    job_report(state, &dir.file_name().unwrap().to_string_lossy())
+                }
+                _ => String::new(),
+            };
+            panic!("{} did not appear in {secs} s{report}", p.display());
+        }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// A job's phase and the end of its supervisor log, for a failure message.
+fn job_report(state: &Path, id: &str) -> String {
+    let ctl = state.join("supervisors").join(id);
+    let phase = std::fs::read(ctl.join("state.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .map(|v| v["phase"].to_string())
+        .unwrap_or_else(|| "unreadable".into());
+    let log = std::fs::read_to_string(ctl.join("supervisor.log")).unwrap_or_default();
+    let tail: String = log
+        .chars()
+        .skip(log.chars().count().saturating_sub(2000))
+        .collect();
+    format!("\njob {id}: phase {phase}; supervisor.log ends:\n{tail}")
 }
 
 /// Whether `pid` is a running process. A zombie counts as gone: on Linux the
@@ -762,6 +796,90 @@ async fn recovery_kills_a_live_worker_and_releases() {
     assert!(job.worktree.exists());
     assert_eq!(git(&s.remote, &["branch", "--list"]), base_tip);
     assert!(attempts(&s, "WEB-1").await.is_empty());
+}
+
+/// AB-123: the dispatcher's profile is written at dispatch and a recovery
+/// of the job keeps it.
+#[tokio::test]
+async fn a_recovered_job_keeps_its_dispatchers_profile() {
+    let s = setup().await;
+    let d = D::new(gated(&s)).build(&s);
+    let d2 = D::new(gated(&s)).build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let want = profile_a(&s);
+    assert_eq!(state(&s, &job.id)["dispatcher"]["profile"], want.as_str());
+    kill_supervisor(&s, &job.id).await;
+    d2.job(&job.id).await.unwrap();
+    let j = wait_done(&d2, &job.id, 60).await;
+    assert_eq!(j.end.as_deref(), Some("supervisor_lost"), "{j:?}");
+    assert_eq!(state(&s, &job.id)["dispatcher"]["profile"], want.as_str());
+    // The recovered job is reported to its profile and to no other.
+    let layout = autobahn_client::jobfiles::Layout::new(&s.tmp.path().join("state"));
+    let now = autobahn_client::jobfiles::now_ms();
+    let scope = |p: &str| autobahn_client::notices::Scope::Profile(p.into());
+    let a = autobahn_client::notices::collect(&layout, &scope(&want), now);
+    assert_eq!(a.len(), 1, "{a:?}");
+    let b = autobahn_client::notices::collect(&layout, &scope("/some/other/profile"), now);
+    assert!(b.is_empty(), "{b:?}");
+}
+
+/// AB-123: a dispatcher whose `CLAUDE_CONFIG_DIR` is a symlink to an existing
+/// profile directory records the target, and `notices --hook claude` run in
+/// the target's profile reports the job, one run through the link does too,
+/// and another profile does not hear of it.
+#[tokio::test]
+async fn a_job_dispatched_through_a_symlinked_profile_is_reported_to_that_profile() {
+    let s = setup().await;
+    let real = s.tmp.path().join("real-profile");
+    std::fs::create_dir(&real).unwrap();
+    let real = std::fs::canonicalize(&real).unwrap();
+    let link = s.tmp.path().join("link-profile");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let mut b = D::new(gated(&s));
+    b.profile = Some(link.display().to_string());
+    let d = b.build(&s);
+    let mut b2 = D::new(gated(&s));
+    b2.profile = Some(link.display().to_string());
+    let d2 = b2.build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    assert_eq!(
+        state(&s, &job.id)["dispatcher"]["profile"],
+        real.display().to_string().as_str()
+    );
+    kill_supervisor(&s, &job.id).await;
+    let j = wait_done(&d2, &job.id, 60).await;
+    assert_eq!(j.end.as_deref(), Some("supervisor_lost"), "{j:?}");
+    let st = s.tmp.path().join("state");
+    let hook = |profile: &Path, session: &str| {
+        use std::io::Write;
+        let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_autobahn-client"))
+            .args(["notices", "--hook", "claude", "--state-dir"])
+            .arg(&st)
+            .env_remove("AUTOBAHN_WORKER")
+            .env_remove("AUTOBAHN_SESSION")
+            .env("CLAUDE_CONFIG_DIR", profile)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        c.stdin
+            .take()
+            .unwrap()
+            .write_all(
+                format!(
+                    r#"{{"session_id":"{session}","hook_event_name":"UserPromptSubmit","prompt":"p"}}"#
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        String::from_utf8_lossy(&c.wait_with_output().unwrap().stdout).into_owned()
+    };
+    let other = s.tmp.path().join("other-profile");
+    assert_eq!(hook(&other, "s1"), "", "another profile must hear nothing");
+    let out = hook(&real, "s2");
+    assert!(out.contains("WEB-1"), "the target profile: {out:?}");
+    let out = hook(&link, "s3");
+    assert!(out.contains("WEB-1"), "the link profile: {out:?}");
 }
 
 /// Recovery releases a lost job's task into `review` or `blocked` when it
@@ -1543,7 +1661,18 @@ async fn the_queue_is_fifo() {
             {
                 break id.clone();
             }
-            assert!(t.elapsed() < Duration::from_secs(60));
+            if t.elapsed() >= Duration::from_secs(60) {
+                let state = s.tmp.path().join("state");
+                let last = order.last().unwrap_or(&a.id);
+                let reports: String = std::iter::once(last)
+                    .chain(ids.iter().filter(|id| !order.contains(*id)))
+                    .map(|id| job_report(&state, id))
+                    .collect();
+                panic!(
+                    "no queued job started within 60 s of job {last} getting go; started so \
+                     far: {order:?}{reports}"
+                );
+            }
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
         order.push(next.clone());

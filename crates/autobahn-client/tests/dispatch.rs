@@ -2958,12 +2958,27 @@ async fn a_job_past_its_timeout_is_killed_without_waiting() {
         before_ms + 1000,
         now + 1000
     );
-    let n = autobahn_client::notices::take(&layout, "lead", false, now);
+    let n = autobahn_client::notices::take(
+        &layout,
+        &autobahn_client::notices::Scope::Any,
+        "lead",
+        false,
+        now,
+    );
     assert_eq!(n.len(), 1, "{n:?}");
     assert_eq!(n[0].task, "WEB-1");
     assert_eq!(n[0].state, "timed_out");
     assert_eq!(n[0].attempt.as_deref(), Some(attempts[0].id.as_str()));
-    assert!(autobahn_client::notices::take(&layout, "lead", false, now).is_empty());
+    assert!(
+        autobahn_client::notices::take(
+            &layout,
+            &autobahn_client::notices::Scope::Any,
+            "lead",
+            false,
+            now
+        )
+        .is_empty()
+    );
 }
 
 /// A dispatcher for the deadline tests (AB-65): `pi-local` runs `script`,
@@ -3083,9 +3098,15 @@ wait"###,
     let layout = autobahn_client::jobfiles::Layout::new(&s.tmp.path().join("state"));
     let grace = autobahn_client::notices::OVERDUE_GRACE.as_millis() as u64;
     let overdue = |now: u64| {
-        autobahn_client::notices::take(&layout, "lead", true, now)
-            .iter()
-            .any(|n| n.job == job.id && n.state == "overdue")
+        autobahn_client::notices::take(
+            &layout,
+            &autobahn_client::notices::Scope::Any,
+            "lead",
+            true,
+            now,
+        )
+        .iter()
+        .any(|n| n.job == job.id && n.state == "overdue")
     };
     assert!(!overdue(deadline + grace - 1000));
     assert!(overdue(deadline + grace + 1000));
@@ -3268,6 +3289,12 @@ async fn extend_job_moves_the_deadline_up_to_the_cap() {
 /// A child of the worker in a process group of its own, as Claude Code
 /// runs a Bash tool call, counts as progress: a worker that waits silently
 /// on one for three times its idle timeout is not stopped.
+///
+/// The idle clock starts when the worker is spawned, so the idle timeout
+/// must cover the supervisor's start-up writes, the shell and perl
+/// starting, and one 200 ms check before the tool call is first seen.
+/// That took up to 2.0 s on a loaded machine, where a 1 s idle timeout
+/// failed 7 runs in 25 (AB-111, docs/journal/2026-12-03-flaky-client-tests.md).
 #[tokio::test]
 async fn a_running_tool_call_keeps_a_quiet_worker_alive() {
     let s = setup().await;
@@ -3276,11 +3303,11 @@ async fn a_running_tool_call_keeps_a_quiet_worker_alive() {
     let waiting = script(
         &s,
         "waiting.sh",
-        "perl -e 'setpgrp(0, 0); exec @ARGV' sleep 3 &\nwait $!",
+        "perl -e 'setpgrp(0, 0); exec @ARGV' sleep 9 &\nwait $!",
     );
     let d = deadline_dispatcher(&s, &waiting, |h| {
         h.timeout_ms = Some(60_000);
-        h.idle_timeout_ms = Some(1000);
+        h.idle_timeout_ms = Some(3000);
         h.term_grace_ms = Some(1000);
     });
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();

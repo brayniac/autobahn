@@ -454,6 +454,26 @@ impl Dispatcher {
         Layout::new(&self.state_dir)
     }
 
+    /// The dispatcher identity recorded in a new job (AB-123): this
+    /// client's Claude Code profile and its config file. `None` when the
+    /// profile cannot be told (`CLAUDE_CONFIG_DIR` and `HOME` both unset);
+    /// `notices` then never reports the job without `--any-profile`.
+    fn dispatcher_id(&self) -> Option<jobfiles::DispatcherId> {
+        let get = |k: &str| {
+            self.parent_env
+                .iter()
+                .find(|(n, _)| n == k)
+                .map(|(_, v)| v.as_str())
+        };
+        Some(jobfiles::DispatcherId {
+            profile: jobfiles::profile_dir(get("CLAUDE_CONFIG_DIR"), get("HOME"))?,
+            client_config: self.config_source.as_ref().map(|c| c.path.clone()),
+            session: get("CLAUDE_CODE_SESSION_ID")
+                .filter(|v| !v.is_empty())
+                .map(String::from),
+        })
+    }
+
     /// Whether this process may act as a finder: never in a dispatched
     /// worker's own client.
     fn may_find(&self) -> bool {
@@ -773,6 +793,7 @@ impl Dispatcher {
             stopped_after_result: false,
         };
         let mut st = State::new(job, prior_state.clone(), worker_actor.clone());
+        st.dispatcher = self.dispatcher_id();
         let ctl_lock = self.create_ctl(&id, &mut st)?;
         let ctl = layout.ctl(&id);
         let abandon = |id: &str| {
