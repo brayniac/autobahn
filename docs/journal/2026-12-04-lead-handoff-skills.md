@@ -47,16 +47,21 @@ Make both procedures skills in `plugins/autobahn-skills`.
   usable by other owners.
 - Separate skills rather than one with two modes, so each one's
   description matches its own trigger phrases.
-- lead-resume skips a finished job whose task has left `review` or whose
-  attempt already has a review. `job_status` lists every job finished in
-  the last 24 hours (`Dispatcher::jobs_with` in
-  `crates/autobahn-client/src/dispatch.rs`), reviewed or not, and the
-  server accepts several reviews per attempt, so without the check a
-  resume repeats the previous lead's reviews.
-- lead-suspend records tasks the session holds and allows one
-  `checkpoint` with `release` for a held task with uncommitted work;
-  otherwise the lease expires and lead-resume handles the task by its
-  state.
+- `job_status` lists every job finished in the last 24 hours
+  (`Dispatcher::jobs_with` in `crates/autobahn-client/src/dispatch.rs`),
+  reviewed or not, and the server accepts several reviews per attempt.
+  lead-resume therefore skips a job only when its task is done or
+  canceled, a later attempt exists, or someone else holds the lease. A
+  recorded verdict that was not acted on (for example an accept followed
+  by a suspend before the merge) is carried out without a second review.
+  A first draft skipped every task that had left `review`, which dropped
+  failed jobs (their task returns to `ready`); the review of 931983e..d455ea9
+  caught it.
+- lead-suspend finds the tasks the session holds from its own pickups,
+  checked against `whoami`, not `search_tasks` with `mine: true`: that
+  filter matches every actor of the user (server `service/tasks.rs`), so it
+  includes dispatched workers' leases. It allows one `checkpoint` with
+  `release` for a held task with uncommitted work.
 - Session renaming: a skill is instructions to the model, and Claude Code's
   `/rename` is a built-in command the model cannot run. `lead-resume` ends
   by giving the person the `/rename <KEY>` line. Reopen if Claude Code

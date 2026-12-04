@@ -26,6 +26,7 @@ before acting on it.
 | `get_task` | autobahn | a task's state, latest handoff and history |
 | `job_status` | autobahn-client | a job's state, or every job in this client's state directory |
 | `wait_job` | autobahn-client | wait for a job; keep each call under 120 s in Claude Code |
+| `whoami` | autobahn | your own actor, to tell your leases from others' |
 | `list_attempts` | autobahn | attempt ids, base commits and existing reviews for a task's worker runs |
 | `pickup` | autobahn-client | check out a worker's commit to review it |
 | `review_attempt` | autobahn | record the verdict on a worker's run |
@@ -62,9 +63,10 @@ Collect, without duplicates:
 ## 3. Handle each item
 
 First, for each finished job and each task in `review`: `get_task` and
-`list_attempts`. If the task is no longer in `review`, or the job's attempt
-already has a review, it was handled; skip it unless the doc lists it under
-"Reviews in progress". Then:
+`list_attempts`. Skip it if the task is `done` or `canceled`, if a later
+job or attempt exists for the task, or if someone other than you holds its
+lease. Otherwise handle it below, even if its attempt already has a
+review:
 
 - **Running.** Keep it watched until it ends: `wait_job` in the foreground
   with `timeout_seconds` under 120, repeated (the `delegate` skill,
@@ -78,7 +80,12 @@ already has a review, it was handled; skip it unless the doc lists it under
   id. Use the doc's "Check in review" notes. Then merge per "How the lead
   works here" and `complete_task`, or `checkpoint` with `release` and a
   handoff whose Left to do lists each finding.
-- **Finished, failed, timed out or canceled.** Handle it as the `delegate`
+- **In `review`, attempt already reviewed.** The verdict was recorded
+  and not acted on. Do not record another review. Carry it out: for
+  accept, merge per "How the lead works here" and `complete_task`; for
+  reject, `pickup` and `checkpoint` with `release` and a handoff listing
+  the review's findings.
+- **Finished, failed, timed out or canceled, attempt not yet reviewed.** Handle it as the `delegate`
   skill, section 1, step 6 says. If the attempt has work, review it per
   section 2 before recording a verdict. Re-dispatch per the dispatch
   policy, or leave it with a note if the failure needs the person.
@@ -88,9 +95,11 @@ already has a review, it was handled; skip it unless the doc lists it under
 - **In `review` with no job.** The attempt id and base commit are in
   `list_attempts`. Review it as above.
 - **Listed under "Tasks this session holds".** The previous lead's lease
-  expires 30 minutes after its last progress. Once the task has left
-  `in_progress`, handle it by its state; if it was released with a
-  checkpoint, read that handoff.
+  expires 30 minutes after its last progress. If `lease_holder` is your
+  own actor (`whoami`; the next lead usually runs under the same token),
+  `pickup` it now and continue what the doc lists for it. Otherwise
+  handle it by its state once it has left `in_progress`; if it was
+  released with a checkpoint, read that handoff.
 - **In `in_progress` and not listed under "Tasks this session holds".**
   Someone else holds it. Leave it.
 

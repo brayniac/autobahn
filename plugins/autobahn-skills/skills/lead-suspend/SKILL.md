@@ -23,7 +23,8 @@ is for the lead's view across tasks.
 | `job_status` | autobahn-client | every job in this client's state directory, unfinished or finished in the last 24 hours |
 | `list_attempts` | autobahn | a task's worker runs, their attempt ids and base commits, and their reviews |
 | `project_brief` | autobahn | open tasks by state, recent activity and the doc index |
-| `search_tasks` | autobahn | tasks in `review` or `in_progress`, and tasks this session holds |
+| `search_tasks` | autobahn | tasks in `review` or `in_progress` |
+| `whoami` | autobahn | your own actor, to tell your leases from workers' |
 | `get_task` | autobahn | a task's state, latest handoff and history |
 | `checkpoint` | autobahn-client | only to release a task this session holds with uncommitted work |
 | `list_docs` | autobahn | find an earlier lead handoff |
@@ -56,15 +57,21 @@ From the moment the person asks to suspend:
 2. For each of this project's jobs, record: job id, task, worker, model,
    phase, the attempt id (empty while the job runs; the next lead reads it
    from `job_status` or `list_attempts` once the job uploads it), and
-   `base_commit`. A finished job whose attempt already has a review from
-   this session, or whose task is no longer in `review`, goes under "Done
-   this session", not "Finished, not reviewed".
+   `base_commit`. A finished job goes under "Done this session" only once
+   its verdict has been carried out: merged and completed, sent back with
+   `checkpoint`, or re-dispatched. Otherwise it goes under "Finished, not
+   reviewed", or under "Reviews in progress" with the verdict recorded and
+   not yet acted on.
 3. `search_tasks` with `states: ["review", "in_progress"]` for the
    project. A task in `review` with no job above was dispatched from
    another machine or state directory, or finished more than 24 hours ago;
    get its attempt and base commit from `list_attempts`.
-4. Tasks this session holds: `search_tasks` with `mine: true` and
-   `states: ["in_progress"]`. For each, record why it is held (a review in
+4. Tasks this session holds: the tasks this session called `pickup` on.
+   Confirm each with `get_task`: keep it if `lease_holder` is your own
+   actor (`whoami`) and no job from item 1 is running on it. Do not use
+   `search_tasks` with `mine: true` for this; it also returns tasks held
+   by dispatched workers and by your user's other sessions, because they
+   run as other actors of the same user. For each, record why it is held (a review in
    progress, work in a checkout) and the checkout's path. If the checkout
    has uncommitted work, `checkpoint` with `release` for that task, with a
    handoff that says what the work is; that is the one `checkpoint` this

@@ -263,8 +263,8 @@ used in `codex exec`; see "Codex headless" below.
 | "Hand off WEB-12" / "I'm stopping for today" | `checkpoint` with `release`: the handoff, then the task goes back to ready |
 | "Dispatch WEB-14 to a local worker" | `list_workers`, `dispatch`, then `wait_job` and a review of the result |
 | "WEB-12 is done" | `complete_task` |
-| "I'm closing this lead session" | `lead-suspend`: writes the project doc `handoffs/lead-<date>` |
-| "Read the lead handoff and carry on" | `lead-resume`: reviews finished jobs, then makes the listed dispatches |
+| "I'm closing this lead session" | `lead-suspend`: writes the project doc `handoffs/lead-<date>` (new in this release; not yet used through the skill) |
+| "Read the lead handoff and carry on" | `lead-resume`: reviews finished jobs, then makes the listed dispatches (new in this release; not yet used through the skill) |
 
 A task belongs to a project, and a project to a customer. Create customers
 with `sudo autobahn-admin customer-add <slug> --name <name>` and give users
