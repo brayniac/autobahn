@@ -221,7 +221,7 @@ impl Config {
 
     /// Parse `text`, the contents of the file at `path`, and check the
     /// file's mode if it holds tokens.
-    pub fn parse(path: &Path, text: &str) -> Result<Self> {
+    pub(crate) fn parse(path: &Path, text: &str) -> Result<Self> {
         let cfg: Config =
             toml::from_str(text).with_context(|| format!("parsing {}", path.display()))?;
         #[cfg(unix)]
