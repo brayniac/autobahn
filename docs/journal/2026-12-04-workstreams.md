@@ -52,8 +52,13 @@ workstreams with no open tasks in the brief, inverting the label filter,
 looking a slug up in any project, and (by the reviewer) removing both
 triggers or the update trigger. Removing the insert trigger turned nothing
 red until the second round added a raw `INSERT` to
-`a_workstream_from_another_project_is_refused`; the second round's
-mutations are in the AB-119 handoff.
+`a_workstream_from_another_project_is_refused`. Second-round mutations,
+each seen to fail a test: removing the insert trigger; dropping
+`project_id` from the update trigger; dropping the update trigger's
+`workstream not found` check; recording `workstream` or `labels` in
+`task_updated` when unchanged; `normalize_slug` without lower-casing; the
+typed key in `update_workstream`'s or `create_task`'s error; an empty
+`open_tasks` in the brief.
 
 ## Decisions (and why)
 

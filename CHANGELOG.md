@@ -46,6 +46,11 @@ and a `v<digit>` tag builds the server's Debian package.
   (`task_updated` with `workstream` and `labels` as `{from, to}`) and the
   project activity; `workstream_created` and `workstream_updated` are new
   event kinds, included in `catch_up`. (AB-119)
+- `project_brief` and `GET /api/projects/{key}` add `by_workstream` and
+  `paused_workstreams`, which group the refs of the open tasks:
+  active workstreams by name, then done ones that still have open tasks,
+  then tasks with no workstream last; paused workstreams are listed
+  separately. `open_tasks` is unchanged. (AB-119)
 - autobahn-skills: two skills for handing a lead session (the agent that
   dispatches, reviews and merges a project's tasks) to the next one.
   `lead-suspend` stops new work and writes the project doc
@@ -57,14 +62,6 @@ and a `v<digit>` tag builds the server's Debian package.
   after `claude plugin update autobahn-skills@autobahn` once the plugin
   version is raised. For Codex, link the two new skill directories
   (docs/agents.md). (AB-127)
-
-### Changed
-
-- `project_brief` and `GET /api/projects/{key}` add `by_workstream` and
-  `paused_workstreams`, which group the refs of the open tasks:
-  active workstreams by name, then done ones that still have open tasks,
-  then tasks with no workstream last; paused workstreams are listed
-  separately. `open_tasks` is unchanged. (AB-119)
 
 ## 0.1.11 - 2026-12-03
 

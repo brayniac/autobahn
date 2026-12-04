@@ -127,8 +127,8 @@ Migration 0011 adds both.
 
 - `workstreams`: `project_id`, `slug` (unique within the project, 1-40
   characters of a-z, 0-9 or '-', fixed once created; every tool trims and
-  lower-cases a slug before using it, so `Launch` names `launch`), `name`, `goal` (one
-  paragraph), `done_condition` (NULL for a standing workstream, one with no
+  lower-cases a slug before using it, so `Launch` names `launch`), `name`,
+  `goal` (one paragraph), `done_condition` (NULL for a standing workstream, one with no
   end) and `state` (`active`, `paused` or `done`), with timestamps.
 - `tasks.workstream_id`: nullable; every task that existed before the
   migration has none. Two triggers, on insert and on an update of
