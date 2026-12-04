@@ -8,7 +8,7 @@
     {
       "name": "autobahn-skills",
       "source": "./plugins/autobahn-skills",
-      "description": "How agents work on autobahn tasks: pick up, checkpoint, write handoffs, delegate to headless workers, and review their results."
+      "description": "How agents work on autobahn tasks: pick up, checkpoint, write handoffs, delegate to headless workers, review their results, and hand a lead session to the next one."
     }
   ]
 }
