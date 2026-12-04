@@ -3830,6 +3830,68 @@ async fn gc_finishes_a_partial_worktree_removal() {
     );
 }
 
+/// A failed job's worktree and branch are kept when this client cannot
+/// read the job's files: `spec.json` that does not parse, or a
+/// `state.json` from a newer client. Both reasons show in a dry run.
+#[tokio::test]
+async fn gc_keeps_a_job_whose_files_this_client_cannot_read() {
+    for case in ["corrupt-spec", "newer-schema"] {
+        let s = setup().await;
+        ignore_build_dirs(&s);
+        let (_d, j) = builder_job(&s, 3).await;
+        let c = ctl(&s, &j.id);
+        let ended = ended_ms(&s, &j.id);
+        let wt = job_dir(&s, &j.id).join("worktree");
+        let want = if case == "corrupt-spec" {
+            std::fs::write(c.join("spec.json"), b"{ not json").unwrap();
+            "spec.json unreadable"
+        } else {
+            let mut v = state(&s, &j.id);
+            v["schema"] = (autobahn_client::jobfiles::SCHEMA + 1).into();
+            std::fs::write(c.join("state.json"), serde_json::to_vec(&v).unwrap()).unwrap();
+            "newer client"
+        };
+        let mut o = gc_options(ended + 20 * DAY_MS);
+        o.dry_run = true;
+        let r = sweep(&s, &o).await;
+        assert!(
+            r.render().contains(want),
+            "{case}: no '{want}' in {}",
+            r.render()
+        );
+        assert!(removed_paths(&r).is_empty(), "{case}: {}", r.render());
+        let r = sweep(&s, &gc_options(ended + 20 * DAY_MS)).await;
+        assert!(removed_paths(&r).is_empty(), "{case}: {}", r.render());
+        assert!(wt.exists(), "{case}: worktree removed");
+        assert!(
+            !git(&s.repo, &["branch", "--list", &j.branch]).is_empty(),
+            "{case}: branch deleted"
+        );
+    }
+}
+
+/// A failed job's worktree removed by hand leaves its branch and record.
+/// If the branch is later moved off the job's commit, the sweep keeps it.
+#[tokio::test]
+async fn gc_keeps_a_branch_that_is_not_at_the_jobs_commit() {
+    let s = setup().await;
+    ignore_build_dirs(&s);
+    let (_d, j) = builder_job(&s, 3).await;
+    let wt = job_dir(&s, &j.id).join("worktree");
+    git(
+        &s.repo,
+        &["worktree", "remove", "--force", wt.to_str().unwrap()],
+    );
+    git(&s.repo, &["branch", "-f", &j.branch, "origin/main"]);
+    let ended = ended_ms(&s, &j.id);
+    let r = sweep(&s, &gc_options(ended + 4 * DAY_MS)).await;
+    assert!(
+        !git(&s.repo, &["branch", "--list", &j.branch]).is_empty(),
+        "the sweep deleted a branch that is not at the job's commit: {}",
+        r.render()
+    );
+}
+
 /// A SIGTERM'd job's side branch leaves out an untracked cargo build
 /// directory, and the job gets one warning naming it.
 #[tokio::test]

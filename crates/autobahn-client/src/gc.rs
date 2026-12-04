@@ -23,7 +23,10 @@
 //!    remote's branches as `git ls-remote` reads them must also contain
 //!    the worktree's HEAD and the job branch. Otherwise it is kept, and
 //!    reported. A job whose worktree is gone but whose branch is left gets
-//!    the branch deleted under the same check.
+//!    the branch deleted under the same check, only if the branch still has
+//!    its `autobahn-job-branches` record (a succeeded job's record is
+//!    removed at its end), points at the commit the job recorded, and is
+//!    not checked out in a worktree whose directory exists.
 //! 6. The whole job directory is removed once the job ended
 //!    `job_dir_retention_days` ago, if its worktree is gone and no attempt
 //!    or release is pending for it.
@@ -190,7 +193,7 @@ pub async fn cache_dirs_warning(worktree: &Path) -> Option<String> {
         .map(|(p, rel)| format!("{rel} ({})", human(disk_usage(p))))
         .collect();
     Some(format!(
-        "untracked build directories marked with CACHEDIR.TAG were not committed and were removed as build output: {}",
+        "untracked build directories marked with CACHEDIR.TAG are not committed and are removed with the job's build output: {}",
         list.join(", ")
     ))
 }
@@ -751,11 +754,31 @@ async fn checked_out(repo: &Repo, branch: &str) -> Result<bool> {
     }))
 }
 
+/// The commit the job recorded for its branch: the handoff's code commit,
+/// else the side branch's.
+fn recorded_commit(ctl: &Path) -> Option<String> {
+    let st = jobfiles::read_state(ctl).ok()?;
+    st.job
+        .code
+        .map(|c| c.commit)
+        .filter(|c| !c.is_empty())
+        .or_else(|| st.side_branch.and_then(|s| s.commit))
+        .filter(|c| !c.is_empty())
+}
+
+/// Whether `tip` (full sha) is the commit `recorded`, which may be
+/// abbreviated (7 to 64 hex characters).
+fn commit_matches(tip: &str, recorded: &str) -> bool {
+    recorded.len() >= 7 && tip.starts_with(recorded)
+}
+
 /// A job whose worktree is gone but whose local branch is left, from a
 /// removal that failed part way: delete the branch and its record if
 /// nothing on it is missing from the remote (rule 5's check), prune git's
-/// worktree list, and clear the earlier `gc: worktree` warning. A branch
-/// checked out in some worktree belongs to that worktree and is left alone.
+/// worktree list, and clear the earlier `gc: worktree` warning. The branch
+/// is left alone unless it still has its record, points at the commit the
+/// job recorded (`state.json`'s code commit or side branch commit), and is
+/// not checked out in a worktree whose directory exists.
 async fn finish_partial_removal(
     id: &str,
     ctl: &Path,
@@ -775,6 +798,21 @@ async fn finish_partial_removal(
     // succeeded job's record was forgotten, and a branch of that name is
     // someone else's now.
     if !shared_state::has_job_branch_record(&repo, &spec.branch).await {
+        return None;
+    }
+    // A record is by name only; the branch must also be where the job left
+    // it, or it is someone's later work.
+    let recorded = recorded_commit(ctl)?;
+    let tip = repo
+        .git(&[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{full}^{{commit}}"),
+        ])
+        .await
+        .ok()?;
+    if !commit_matches(tip.trim(), &recorded) {
         return None;
     }
     let label = format!(
@@ -993,6 +1031,17 @@ async fn sweep_job(layout: &Layout, id: &str, opts: &Options) -> Vec<Item> {
             Ok(s) => s,
             Err(e) => return vec![kept(id, &job_dir, format!("{e:#}"), opts)],
         };
+        if st.schema > jobfiles::SCHEMA || matches!(st.phase, Phase::Unknown(_)) {
+            return vec![kept(
+                id,
+                &job_dir,
+                format!(
+                    "state.json is from a newer client (schema {}, phase {})",
+                    st.schema, st.phase
+                ),
+                opts,
+            )];
+        }
         ended_ms = st.ended_at_ms.unwrap_or(st.updated_at_ms);
         state = Some(st);
         if opts.dry_run {
@@ -1035,7 +1084,21 @@ async fn sweep_job(layout: &Layout, id: &str, opts: &Options) -> Vec<Item> {
     }
     let age = Duration::from_millis(opts.now_ms.saturating_sub(ended_ms));
     let worktree = job_dir.join("worktree");
-    let spec = state.as_ref().and_then(|_| jobfiles::read_spec(&ctl).ok());
+    let spec = if state.is_some() {
+        match jobfiles::read_spec(&ctl) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                return vec![kept(
+                    id,
+                    &job_dir,
+                    format!("spec.json unreadable: {e:#}"),
+                    opts,
+                )];
+            }
+        }
+    } else {
+        None
+    };
     let worktree_present = std::fs::symlink_metadata(&worktree).is_ok();
     let work = if worktree_present && age >= opts.worktree_retention {
         Some(check_work(&worktree, spec.as_ref()).await)
@@ -1099,7 +1162,7 @@ async fn sweep_job(layout: &Layout, id: &str, opts: &Options) -> Vec<Item> {
                 action: Action::Removed,
                 bytes: Some(bytes),
                 reason: format!(
-                    "job directory past its retention ({}), attempt uploaded, no unpushed work{}",
+                    "job directory past its retention ({}), no pending attempt or release, no unpushed work{}",
                     days_text(opts.job_dir_retention),
                     note.map(|n| format!("; {n}")).unwrap_or_default()
                 ),

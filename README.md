@@ -179,8 +179,11 @@ of your own in a job directory. A sweep at client start and hourly, or
 `autobahn-client gc [--dry-run]` now, removes a finished job's kept worktree
 after `worktree_retention_days` and the whole job directory after
 `job_dir_retention_days`. It never removes a worktree with an uncommitted
-change or a commit the remote does not have (checked with `git ls-remote`;
-it says so in `job_status` warnings and in `gc`'s output), a directory a
+change or a commit on no remote-tracking ref, and for a job whose spec
+names a remote, `git ls-remote` must also show the commits (a kept
+worktree is reported in `job_status` warnings and in `gc`'s output). A
+kept worktree's ignored files go with it after `worktree_retention_days`.
+It never removes a directory a
 process has its working directory in, or a job that is still running.
 Clients sharing a state directory with different `[gc]` settings each
 sweep it, so the shortest retention wins. Clients from before this table

@@ -3591,7 +3591,12 @@ shortest retention wins. For each `jobs/<id>/`:
 
    A job whose worktree is gone but whose branch still exists (a removal
    that failed part way) gets the branch deleted under the same checks,
-   unless a worktree whose directory exists has it checked out. The
+   only if the branch still has its `autobahn-job-branches` record,
+   points at the commit the job recorded (`state.json`'s code commit, else
+   its side branch commit), and is not checked out in a worktree whose
+   directory exists. A succeeded job's record is removed at its end, so a
+   branch of that name created later is kept. A job with neither commit
+   recorded keeps its branch. The
    sweep then prunes git's worktree list, removes the job-branch record
    and clears the `gc: worktree` warning.
 6. Once the job ended `[gc] job_dir_retention_days` ago (default 14), the
