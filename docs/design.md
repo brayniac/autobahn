@@ -229,8 +229,10 @@ models.
 - Records the handoff with `write_handoff`, or `release_task` when
   `release` is set. The repo URL is recorded with credentials removed, and
   the server rejects a URL that still contains them. If the server call
-  fails after the push, the error says the commit is pushed and that the
-  handoff may or may not be recorded.
+  fails after the push, the error says the commit is pushed, that the
+  handoff may or may not be recorded, and that calling `checkpoint` again
+  with the same body records it only if the server does not have it
+  ("Interrupted tool calls").
 
 `pickup`:
 
@@ -394,7 +396,7 @@ again because the server may have applied it.
 | `write_handoff` | yes | A repeat stores a second handoff with the same body, code and agent. Readers take the newest handoff, which is the same. |
 | `POST /api/attempts` | yes | The attempt carries an idempotency key, and the server returns the stored attempt for a key it has seen ("Recording an attempt"). |
 | `claim_task` | no | A repeat by the same actor succeeds and records `lease_renewed` after the first claim. For a job, a `lease_renewed` after the job's claim fails the lease check (condition 2). `dispatch` returns the error; the worker's actor keeps the lease until it expires. `pickup` can be called again. |
-| `release_task` | no | A repeat after a release that was applied is refused, because the caller no longer holds the lease. A supervisor already handles a release with no answer: `finish` reports `FinishFail::Release`, and the supervisor makes the fallback release under the lease check (Job supervisors, subsection 3; test hooks `release_response_lost` and `fallback_release_no_response`). `checkpoint` says the handoff may or may not be recorded. |
+| `release_task` | no | A repeat after a release that was applied is refused, because the caller no longer holds the lease. A supervisor already handles a release with no answer: `finish` reports `FinishFail::Release`, and the supervisor makes the fallback release under the lease check (Job supervisors, subsection 3; test hooks `release_response_lost` and `fallback_release_no_response`). `checkpoint` says the handoff may or may not be recorded; a retried `checkpoint` with the same body returns the recorded handoff instead of the refusal ("Interrupted tool calls"). |
 | `create_task`, `complete_task`, `update_task`, `review_attempt` | not called by the client | Agents call these on the server's own MCP endpoint. |
 
 Reads (`whoami`, `get_task`, `list_handoffs` and the other query tools) are
@@ -650,8 +652,13 @@ limit, is not. A difference is added
 to the job's warnings. It is not added to the handoff body, which is recorded
 as the worker's own text. Nothing is restored: the user may have edited the
 same files during the job, so the report can name a change the worker did not
-make. If the client exits during a job, the snapshot is lost and nothing is
-reported.
+make. The job's supervisor takes both snapshots and holds the first in its
+memory, so the report does not depend on the dispatching client: a client
+killed during the job still gets the report
+(`tests/interrupt.rs`, `the_shared_state_report_does_not_need_the_dispatching_client`).
+If the supervisor dies before the comparison, the first snapshot is lost
+and recovery adds the warning "no shared repository state comparison was
+made: the supervisor died before it".
 
 Job-branch entries: dispatch writes `branch.<b>.remote` and `branch.<b>.merge`
 for each job branch. Several client processes can dispatch into one repository
@@ -891,6 +898,83 @@ and the local branch it created; otherwise that branch could not be checked
 out in the main repository (git refuses a branch checked out in another
 worktree). A failed job keeps its worktree for inspection, until the
 retention in "Job directories" below has passed.
+
+### Interrupted tool calls
+
+Status: AB-121. The person can reconnect the client (`/mcp reconnect
+autobahn-client`), or the client can be killed or exit, at any point in a
+tool call. This section says what each call leaves and what completes it.
+A running job is not affected: its supervisor is detached (Job
+supervisors, test rows 1 and 2).
+
+"Killed" covers SIGKILL to the client's process group and the client
+exiting on end of stdin with a call in flight, which drops the call's
+future at its current await. Each case below has a test in
+`crates/autobahn-client/tests/interrupt.rs` that stops the client at a
+pause point (`AUTOBAHN_TEST_PAUSE=<name>=<path>`, `faults.rs`, honoured
+only in debug builds), or during a git hook.
+
+Git commands outlive the call. In the MCP server process (`main.rs` calls
+`git::outlive_caller`), each git command runs in a process group of its own
+and is not killed when the call's future is dropped, so a client exit or a
+signal to the client's group does not stop it part-way. A git command
+killed part-way can leave a lock file (`index.lock` while `git commit`
+runs its hooks) that refuses every later command until someone removes it.
+The 300 s timeout still kills the command's group. A supervisor does not
+set this: its git commands stay in its process group, where recovery kills
+them. A kill that walks the process tree from the client's pid would still
+reach git; I don't know whether Claude Code does that on a reconnect
+(Job supervisors, "Decided: the supervisor is detached by a double fork").
+A retry made while the old client's git command still runs can fail on the
+lock it holds; calling again after it ends succeeds.
+
+| Call | Interrupted between | What completes it |
+| --- | --- | --- |
+| `dispatch` | the claim and the supervisor's start | The job's `state.json` is written in phase `dispatching` before the claim, and the MCP process makes no worktree, branch or branch config (the supervisor's `prepare` does). The next client start, or any `job_status`, `wait_job` or `dispatch` on this state directory, recovers the job: recovery from `dispatching` removes the job directory and, if the server shows the job's claim, releases it into the state it was dispatched from. A retried `dispatch` of the same task first waits up to 30 s for that recovery (starting it if nobody has), then makes one new job. |
+| `dispatch` | the supervisor's start and the return | The supervisor runs; `job_status` and `wait_job` report it. A retried `dispatch` refuses because the task has a job. |
+| `pickup` | the claim and the checkout | The claim stands, as when the checkout is skipped. A retried `pickup` claims again (a claim by the lease holder renews the lease and records `lease_renewed`) and checks out. Nothing completes it without a retry; the lease expires as any lease does. |
+| `checkpoint` | the push and the server call | The record (below) names the pushed commit and the handoff. The next client start records the handoff, or the release, if the caller may still hand off. A retried `checkpoint` with the same body records nothing more when the server already has the handoff, and is not refused for want of a lease after a release it made. |
+| `checkpoint` | the commit and the push | The commit is local; nothing is published. A retry pushes it. The next client start removes the record, since the commit is not on the remote. |
+| `cancel_job` | the cancel request and the wait | The supervisor acts on the cancel file in the control directory. A retried `cancel_job` writes it again and returns the job. |
+| `extend_job` | the request and the wait | The supervisor applies the request file. A retry writes a new request. |
+| `wait_job`, `job_status`, `list_workers` | anywhere | They change nothing, except that `wait_job` and `job_status` may start a recovery, which runs in its own detached process. |
+
+Checkpoint records. `checkpoint` writes
+`<state_dir>/checkpoints/<task ref in lowercase, hex>.json` after its commit
+and before its push: the server, the caller's actor, the task, `release`
+and its state and note, the handoff with its code, the repository and the
+remote. A lock file next to it is held for the whole call. When the server
+call succeeds the record becomes `recorded`; a `recorded` record is kept 24
+hours, so a retry after a completed call whose answer was lost finds it,
+and the next client start removes it after that. At start, before
+recovering jobs, the client goes through the `pushing` records whose lock
+is free and that were written for its server and its actor:
+
+- the commit is not on the remote branch (`ls-remote`, or not an ancestor
+  of its tip): the record is removed;
+- the server's newest handoff has the record's body and commit and the
+  caller as author: the record becomes `recorded`;
+- the server would take the handoff (the rules `checkpoint` checks before
+  committing): `write_handoff`, or `release_task` with the record's state
+  and note;
+- the server would refuse it or refuses the call, or the repository is
+  gone: the record is renamed `<name>.rejected.json` and not sent again;
+- no answer: the record stays for the next start.
+
+A retried `checkpoint` uses the record when it was written for the same
+server, actor and body. If the commit it would push is the record's, it
+reads the newest handoff before recording and returns that handoff if it is
+the record's. If the check before committing refuses it, and the tree is
+clean at the record's commit, the commit is on the remote and the newest
+handoff is the record's, it returns that handoff (with release, the task)
+instead of the refusal. A dispatched worker's own client keeps no records.
+
+Not covered: a `checkpoint` made with no state directory (`Client` with
+`state_dir: None`, as library callers construct it) keeps no record, so only
+a retry completes it, and a retry after a recorded handoff writes a second
+one. A record is completed only at client start; a client that stays up
+does not look for records another client left. A retry with a different
+body records a new handoff.
 
 ### Job supervisors
 

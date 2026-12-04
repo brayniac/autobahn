@@ -153,10 +153,7 @@ fn job_dir(s: &Setup, id: &str) -> PathBuf {
 }
 
 fn job_state(s: &Setup, id: &str) -> Value {
-    let p = state_dir(s)
-        .join("supervisors")
-        .join(id)
-        .join("state.json");
+    let p = state_dir(s).join("supervisors").join(id).join("state.json");
     serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap()
 }
 
@@ -268,10 +265,7 @@ impl McpProc {
             .stderr(std::process::Stdio::null())
             .process_group(0);
         if let Some((name, path)) = pause {
-            cmd.env(
-                "AUTOBAHN_TEST_PAUSE",
-                format!("{name}={}", path.display()),
-            );
+            cmd.env("AUTOBAHN_TEST_PAUSE", format!("{name}={}", path.display()));
         }
         let mut child = cmd.spawn().unwrap();
         let stdin = child.stdin.take();
@@ -424,7 +418,10 @@ async fn a_dispatch_killed_after_its_claim_is_released_by_the_next_client() {
         .call("wait_job", json!({ "job": id, "timeout_seconds": 60 }))
         .await;
     assert_eq!(done["state"], "succeeded", "{done}");
-    assert_eq!(s.svc.list_attempts(&s.admin, "WEB-1").await.unwrap().len(), 1);
+    assert_eq!(
+        s.svc.list_attempts(&s.admin, "WEB-1").await.unwrap().len(),
+        1
+    );
     assert_eq!(task(&s, "WEB-1").await["task"]["state"], "review");
     second.close().await;
 }
@@ -471,7 +468,10 @@ async fn a_retried_dispatch_after_an_interrupted_one_makes_one_job() {
         .call("wait_job", json!({ "job": id, "timeout_seconds": 60 }))
         .await;
     assert_eq!(done["state"], "succeeded", "{done}");
-    assert_eq!(s.svc.list_attempts(&s.admin, "WEB-1").await.unwrap().len(), 1);
+    assert_eq!(
+        s.svc.list_attempts(&s.admin, "WEB-1").await.unwrap().len(),
+        1
+    );
     second.close().await;
 }
 
@@ -575,7 +575,10 @@ async fn a_checkpoint_killed_after_its_push_is_recorded_by_the_next_client() {
 async fn wait_for_handoff(s: &Setup, t: &str, commit: &str) {
     let started = std::time::Instant::now();
     loop {
-        if handoff_commits(&handoffs(s, t).await).iter().any(|c| c == commit) {
+        if handoff_commits(&handoffs(s, t).await)
+            .iter()
+            .any(|c| c == commit)
+        {
             return;
         }
         assert!(
@@ -711,7 +714,9 @@ async fn a_cancel_whose_client_is_killed_still_cancels() {
     wait_file(&job_dir(&s, &id).join("started"), 30).await;
     let mut canceller =
         McpProc::start(&s, &cfg, Some(("cancel_after_request", &pause_file(&s)))).await;
-    canceller.start_call("cancel_job", json!({ "job": id })).await;
+    canceller
+        .start_call("cancel_job", json!({ "job": id }))
+        .await;
     wait_paused(&s).await;
     canceller.stop(Stop::KillGroup).await;
     let done = first

@@ -239,9 +239,7 @@ pub fn refusal(detail: &Value, me: &str, release: bool) -> Option<String> {
         Some(h) => Some(format!(
             "{reference} is leased by {h}, not you ({me}); pickup first"
         )),
-        None if release => Some(format!(
-            "{reference} has no lease to release; pickup first"
-        )),
+        None if release => Some(format!("{reference} has no lease to release; pickup first")),
         None if last_claimant == Some(me) => None,
         None => Some(format!(
             "you do not hold the lease on {reference} and were not its last holder; pickup first"

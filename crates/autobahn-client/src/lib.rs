@@ -302,9 +302,11 @@ impl Client {
     }
 
     async fn whoami_for_checkpoint(&self) -> Result<String> {
-        let me: Value = self.tracker.call("whoami", json!({})).await.map_err(|e| {
-            anyhow::anyhow!("checkpoint refused, nothing committed: {e:#}")
-        })?;
+        let me: Value = self
+            .tracker
+            .call("whoami", json!({}))
+            .await
+            .map_err(|e| anyhow::anyhow!("checkpoint refused, nothing committed: {e:#}"))?;
         Ok(me["actor"]["display"]
             .as_str()
             .unwrap_or_default()

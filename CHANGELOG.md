@@ -5,6 +5,23 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ## Unreleased
 
+### Changed
+
+- autobahn-client: every MCP tool call can be interrupted (a `/mcp
+  reconnect`, or the client killed or exiting mid-call) and called again
+  (docs/design.md, "Interrupted tool calls"). A `checkpoint` stopped
+  between its push and the server call is recorded by the next client
+  start, from `<state_dir>/checkpoints/`; a retried `checkpoint` with the
+  same body no longer records a second handoff, and a retried
+  `checkpoint(release=true)` whose release went through returns it instead
+  of refusing with "has no lease to release". A retried `dispatch` after
+  one interrupted before its worker started waits for that one's recovery
+  and starts one job, where it refused with "is being recovered" or
+  "already has a job". Git commands the MCP server runs (pickup's checkout,
+  checkpoint's commit and push) now run in their own process group and
+  finish if the client exits, instead of being killed part-way, which
+  could leave `.git/index.lock` behind. (AB-121)
+
 ## 0.1.11 - 2026-12-03
 
 ### Upgrading from 0.1.10
