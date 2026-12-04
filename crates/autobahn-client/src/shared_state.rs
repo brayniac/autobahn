@@ -423,6 +423,68 @@ fn read_record(path: &Path) -> Option<String> {
     Some(body)
 }
 
+/// Read a watched file without blocking on a FIFO and without following a
+/// symlink. Returns `(Some(bytes), None)` for regular files,
+/// `(None, Some(warning))` for non-regular files that exist, and
+/// `(None, None)` for files that do not exist (silently skip, matching the
+/// original `std::fs::read` behavior in `Snapshot::take`).
+///
+/// A worker that replaces `info/attributes` or `info/exclude` with a FIFO
+/// can block `Snapshot::take` via a plain `std::fs::read`. This function
+/// opens with `O_NONBLOCK | O_NOFOLLOW`, checks the type on the open handle
+/// (no TOCTOU gap), and reads only if it is a regular file.
+fn read_watched_file(path: &Path) -> (Option<Vec<u8>>, Option<String>) {
+    use std::io::Read;
+    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+    let f = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // File does not exist: silently skip, matching the original
+            // `if let Ok(b) = std::fs::read(...)` behavior.
+            return (None, None);
+        }
+        Err(e) => {
+            return (None, Some(format!("{}: {e}", path.display())));
+        }
+    };
+    let md = match f.metadata() {
+        Ok(md) => md,
+        Err(e) => {
+            return (None, Some(format!("{}: metadata: {e}", path.display())));
+        }
+    };
+    // A FIFO, symlink, or device node: read the content here would block or
+    // be wrong. Report it and leave it out of the snapshot.
+    if !md.is_file() {
+        let suffix = if md.is_symlink() {
+            "link"
+        } else if md.file_type().is_char_device() {
+            "char device"
+        } else if md.file_type().is_block_device() {
+            "block device"
+        } else if md.file_type().is_fifo() {
+            "FIFO"
+        } else {
+            "special file"
+        };
+        let warning = format!(
+            "{}: {suffix} instead of a regular file, not compared",
+            path.display()
+        );
+        (None, Some(warning))
+    } else {
+        let mut content = Vec::new();
+        if f.take(MAX_RECORD_BYTES).read_to_end(&mut content).is_err() {
+            return (None, Some(format!("{}: read error", path.display())));
+        }
+        (Some(content), None)
+    }
+}
+
 fn unhex(s: &str) -> Option<String> {
     if !s.len().is_multiple_of(2) || !s.is_ascii() {
         return None;
@@ -657,17 +719,41 @@ pub struct Snapshot {
     record_files: BTreeSet<String>,
     /// The local branches (`refs/heads/`, without the prefix).
     heads: BTreeSet<String>,
+    /// Warnings for watched files that are not regular files (FIFO, symlink,
+    /// etc.). These are not stored in `entries` because their content would
+    /// block or be misleading. The caller reports them as warnings.
+    pub warnings: Vec<String>,
 }
 
 impl Snapshot {
     /// Read the shared state of the repository `repo` belongs to. Missing
-    /// files are recorded as absent.
+    /// files are recorded as absent. Non-regular watched files (FIFO, symlink,
+    /// etc.) are reported in `warnings` and excluded from `entries`.
     pub async fn take(repo: &Repo) -> Result<Self> {
         let common = common_dir(repo).await?;
         let mut entries = BTreeMap::new();
+        let mut warnings = Vec::new();
         for f in WATCHED_FILES {
-            if let Ok(b) = std::fs::read(common.join(f)) {
-                entries.insert((*f).to_string(), b);
+            let path = common.join(f);
+            match read_watched_file(&path) {
+                (Some(content), None) => {
+                    entries.insert((*f).to_string(), content);
+                }
+                (None, Some(w)) => {
+                    // File exists but is not a regular file (FIFO, symlink,
+                    // etc.): `changes_since` treats it as changed (it was in
+                    // the previous snapshot as bytes, now it is absent).
+                    warnings.push(w);
+                }
+                (None, None) => {
+                    // File does not exist: silently skip, matching the
+                    // original `if let Ok(b) = std::fs::read(...)` behavior.
+                    // `changes_since` will still report removal when the file
+                    // previously existed.
+                }
+                // A regular file with a warning is impossible by design:
+                // the warning path is taken only when `is_file()` is false.
+                (Some(_), Some(_)) => unreachable!(),
             }
         }
         // Records are read before and after the config. Dispatch writes a
@@ -739,6 +825,7 @@ impl Snapshot {
             recorded,
             record_files,
             heads,
+            warnings,
         })
     }
 
@@ -1698,5 +1785,128 @@ mod tests {
         );
         forget_job_branch(&r1, "task/shared").await;
         drop(t1);
+    }
+
+    /// `Snapshot::take` does not block when a watched file is replaced by a
+    /// FIFO. It reports a warning and the file shows as "removed" in the
+    /// diff (it was a regular file before, absent from `entries` now).
+    #[tokio::test]
+    async fn a_fifo_in_info_does_not_block() {
+        let (t, r) = repo().await;
+        let before = Snapshot::take(&r).await.unwrap();
+        let git = t.path().join(".git");
+        // `info/exclude` exists from git init (or not; either way it is
+        // a regular file or absent). Replace it with a FIFO.
+        let fifo = git.join("info");
+        std::fs::create_dir_all(&fifo).unwrap();
+        let fifo_path = fifo.join("exclude");
+        let _ = std::fs::remove_file(&fifo_path);
+        let pipe = std::process::Command::new("mkfifo")
+            .args([fifo_path.as_os_str()])
+            .status()
+            .unwrap();
+        assert!(pipe.success());
+        // `Snapshot::take` must not block here. Use tokio::time::timeout
+        // to ensure it returns within a reasonable time.
+        let result =
+            tokio::time::timeout(std::time::Duration::from_secs(5), Snapshot::take(&r)).await;
+        let after = match result {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => panic!("Snapshot::take failed: {e:#}"),
+            Err(_) => panic!("Snapshot::take blocked (FIFO)"),
+        };
+        // The FIFO is not a regular file: it shows as removed from entries.
+        assert!(
+            after
+                .changes_since(&before)
+                .iter()
+                .any(|l| l.contains("info/exclude")),
+            "expected info/exclude in changes, got {:?}",
+            after.changes_since(&before)
+        );
+        // And a warning is present.
+        assert!(
+            after
+                .warnings
+                .iter()
+                .any(|w| w.contains("info/exclude") && w.contains("FIFO")),
+            "expected FIFO warning, got {:?}",
+            after.warnings
+        );
+    }
+
+    /// A symlink in a watched path is also detected: opened with O_NOFOLLOW,
+    /// the symlink itself is the file, not the target.
+    #[tokio::test]
+    async fn a_symlink_in_info_is_detected_and_warned() {
+        let (t, r) = repo().await;
+        let before = Snapshot::take(&r).await.unwrap();
+        let git = t.path().join(".git");
+        let info = git.join("info");
+        std::fs::create_dir_all(&info).unwrap();
+        let exclude = info.join("exclude");
+        // Remove if it exists, replace with symlink.
+        let _ = std::fs::remove_file(&exclude);
+        std::os::unix::fs::symlink("/nonexistent", &exclude).unwrap();
+        let after = Snapshot::take(&r).await.unwrap();
+        assert!(
+            after
+                .changes_since(&before)
+                .iter()
+                .any(|l| l.contains("info/exclude")),
+            "expected info/exclude in changes, got {:?}",
+            after.changes_since(&before)
+        );
+        assert!(
+            after
+                .warnings
+                .iter()
+                .any(|w| w.contains("info/exclude") && w.contains("link")),
+            "expected link warning, got {:?}",
+            after.warnings
+        );
+    }
+
+    /// A FIFO in `info/attributes` (the other watched file) is also handled.
+    #[tokio::test]
+    async fn a_fifo_in_attributes_is_detected_and_warned() {
+        let (t, r) = repo().await;
+        let git = t.path().join(".git");
+        let info = git.join("info");
+        std::fs::create_dir_all(&info).unwrap();
+        let attributes = info.join("attributes");
+        // Create it as a regular file so it exists before replacement.
+        std::fs::write(&attributes, "# regular file\n").unwrap();
+        let before = Snapshot::take(&r).await.unwrap();
+        // Now replace with a FIFO.
+        let _ = std::fs::remove_file(&attributes);
+        let pipe = std::process::Command::new("mkfifo")
+            .args([attributes.as_os_str()])
+            .status()
+            .unwrap();
+        assert!(pipe.success());
+        let result =
+            tokio::time::timeout(std::time::Duration::from_secs(5), Snapshot::take(&r)).await;
+        let after = match result {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => panic!("Snapshot::take failed: {e:#}"),
+            Err(_) => panic!("Snapshot::take blocked on info/attributes"),
+        };
+        assert!(
+            after
+                .changes_since(&before)
+                .iter()
+                .any(|l| l.contains("info/attributes")),
+            "expected info/attributes in changes, got {:?}",
+            after.changes_since(&before)
+        );
+        assert!(
+            after
+                .warnings
+                .iter()
+                .any(|w| w.contains("info/attributes") && w.contains("FIFO")),
+            "expected FIFO warning, got {:?}",
+            after.warnings
+        );
     }
 }

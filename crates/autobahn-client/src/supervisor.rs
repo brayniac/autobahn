@@ -2844,6 +2844,12 @@ async fn after_worker(sup: &mut Sup, sig: &Signals, lr: LoopResult, prep: &Prepa
         prep.shared_before.as_ref(),
     ) && let Ok(after) = Snapshot::take(&repo).await
     {
+        if !after.warnings.is_empty() {
+            shared_notes.push(format!(
+                "Watched files that are not regular files (not compared): {}",
+                after.warnings.join("; ")
+            ));
+        }
         let changes = after.changes_since(before);
         if !changes.is_empty() {
             shared_notes.push(shared_state::report(&changes));
