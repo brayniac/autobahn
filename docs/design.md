@@ -3037,7 +3037,10 @@ worker's `env` names.
   record is matched only when its server equals the current URL
   (`lib.rs`). A checkpoint interrupted on URL A and retried after an edit to
   B records a second handoff, and the A record stays `pushing`, skipped at
-  each start. A call in progress when the file
+  each start. Recovery with the live URL is tested for a job in
+  `dispatching`, the only state where the URL passed to the recovery
+  supervisor is used; start-up resumption of pending releases and attempts
+  with it is not. A call in progress when the file
   changes finishes against the URL it started with.
 - Recovery (`find`, reached through `job_status`, `wait_job` and
   `recover_dead_jobs`) and pending-upload resumption re-read the file, then
