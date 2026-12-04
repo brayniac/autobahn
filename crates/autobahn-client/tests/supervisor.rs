@@ -265,6 +265,7 @@ impl D {
                 hooks: self.hooks,
                 dispatch_hooks: self.dhooks,
                 config_path: None,
+                server_pinned: false,
             },
         )
     }
@@ -739,6 +740,7 @@ fn rotated_after_start(s: &Setup) -> Arc<Dispatcher> {
             hooks: Hooks::default(),
             dispatch_hooks: DispatchHooks::default(),
             config_path: Some(path.clone()),
+            server_pinned: false,
         },
     );
     let mut rotated = Config::default();
