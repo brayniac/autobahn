@@ -367,6 +367,11 @@ impl Tracker {
         }
     }
 
+    /// A tracker for another server with this one's token and retry policy.
+    pub fn for_server(&self, base: &str) -> Self {
+        Self::with_policy(base, &self.token, self.policy)
+    }
+
     pub fn policy(&self) -> RetryPolicy {
         self.policy
     }

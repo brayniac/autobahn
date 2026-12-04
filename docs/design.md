@@ -564,23 +564,21 @@ Policy, checked before anything is claimed:
 - The task must have no lease, and no job for it may be running in this
   state directory ("Job supervisors", subsection 5).
 
-The config may also set a top-level `dispatch_policy` string: free text on
-how to choose a worker, for example `dispatch_policy = "small tasks whose
-acceptance criteria name a test go to pi-local; after one rejection,
-dispatch to claude"`. `dispatch` and `list_workers` re-read client.toml on
-each call and use its current `[workers.*]` and `allow_api_billing` (AB-113).
-The MCP instructions are built at initialize from the file as it was at
-start, so the instructions can go stale; see "Config reload" below. Each MCP
-initialize returns the static instructions. A process
-started without `AUTOBAHN_WORKER` set (or with it empty) that has at least
-one dispatchable worker also gets guidance on when to dispatch, the
-entries `list_workers` returns with `dispatchable` true (a refused worker is
-left out) with name, agent, model and `notes` each on one line, then the
-policy text. The `notes` and `dispatch_policy` text goes into every such
-session's instructions. A process with `AUTOBAHN_WORKER` set to a non-empty
-value gets the static instructions only; a dispatched worker's client has it set only when the
-agent passes its environment to stdio MCP servers (see "Headless-worker
-guard" below). Tokens, `env` and `command` are never included.
+The config may also set a top-level `dispatch_policy` string: free text on how
+to choose a worker, for example `dispatch_policy = "small tasks whose acceptance
+criteria name a test go to pi-local; after one rejection, dispatch to claude"`.
+`dispatch` and `list_workers` re-read client.toml on each call and use its
+current `[workers.*]`, `allow_api_billing`, `dispatch_policy` and `server`
+(AB-113, AB-122); see "Config reload" below. The MCP instructions hold no
+client.toml content (see "Config reload"). Every process started without
+`AUTOBAHN_WORKER` set (or with it empty) gets, after the static instructions,
+the guidance on when to dispatch, which says to call `list_workers` before
+dispatching. `list_workers` returns the workers (name, agent, model, billing,
+`dispatchable`, `refused`, and `notes`) and the `dispatch_policy` text, both
+from the file as it is at that call. A process with `AUTOBAHN_WORKER` set to a
+non-empty value gets the static instructions only; a dispatched worker's client
+has it set only when the agent passes its environment to stdio MCP servers (see
+"Headless-worker guard" below). Tokens, `env` and `command` are never returned.
 
 A worker runs with its environment cleared and rebuilt from an allowlist
 (PATH, HOME, locale, XDG dirs, and names the worker config lists). Billing
@@ -1224,9 +1222,9 @@ File and line references are to `crates/autobahn-client/src` at commit
   an API-billed worker can include an API key. The worker's token is
   resolved at dispatch time from the worker's `token` or from `token_env` in
   the client's environment (`dispatch.rs:308`, `config.rs:285-297`).
-  client.toml is read at startup for the server URL and the MCP
-  instructions, and again on each `dispatch` and `list_workers` call for the
-  workers; recovery and pending-upload resumption look a worker up in the
+  client.toml is read again on each `dispatch`, `list_workers`, `pickup` and
+  `checkpoint` call, so the server URL, the workers and the policy follow
+  the file; recovery and pending-upload resumption look a worker up in the
   current file, else the start-up one (see "Config reload"). A `token_env`
   value is read from the client's environment at start.
 - `WorkerConfig` is `#[serde(deny_unknown_fields)]` (`config.rs:101`), as is
@@ -3015,36 +3013,83 @@ against `worker_actor`.
 
 ##### Config reload
 
-- Each call re-reads the file. If it parses, its `[workers.*]` and
-  `allow_api_billing` are used from then on. If it does not parse, has
-  become unreadable, holds tokens and is group- or world-readable, has been
-  deleted after the client started with it, or has been emptied after the
-  client started with it non-empty, the last good config stays in use and
-  the call returns a warning naming the error: in `warnings` on
-  `list_workers`, in the job's `warnings` on `dispatch`. Otherwise a
-  deleted or emptied file gives an empty config and no load warning; the
-  stale-instructions warning below still appears when the text differs
-  from what the client read at start.
-- The MCP instructions, which list the workers and `dispatch_policy`, are
-  fixed when the session connects. When the file's text differs from what
-  the client read at start, both calls warn: "client.toml changed since this
-  session connected; the worker list and the dispatch policy in your
-  instructions may be stale; reconnect autobahn-client". A comment-only edit
-  also triggers it.
-- Not reloaded: the server URL (`server` in client.toml or `--server`). A
-  server URL change still needs a restart of the client.
+Goal (AB-122): editing client.toml never needs `/mcp reconnect
+autobahn-client`, except for values read from the client's environment,
+which is fixed at start: a `token_env` variable's value and the variables a
+worker's `env` names.
+
+- Each call re-reads the file. If it parses, its contents are used from
+  then on. If it does not parse, has become unreadable, holds tokens and is
+  group- or world-readable, has been deleted after the client started with
+  it, or has been emptied after the client started with it non-empty, the
+  last good config stays in use and the call returns a warning naming the
+  error: in `warnings` on `list_workers`, in the job's `warnings` on
+  `dispatch`. Otherwise a deleted or emptied file gives an empty config and
+  no load warning.
+- The MCP instructions hold no client.toml content. A client reads the
+  instructions when it chooses: in the `initialize` result, or from protocol
+  2026-07-28 in the `server/discover` result (`ServerPeerInfo.instructions`,
+  rmcp-3.11.0 `src/model.rs`). No server notification asks it to read them again
+  (`ServerNotification`, rmcp-3.11.0 `src/model.rs`), so a change after the
+  client read them would not reach the session. So the worker list and
+  `dispatch_policy` are returned by `list_workers`, and the instructions tell
+  the agent to call it before dispatching. No "workers at start" line is kept:
+  it would be wrong after the first edit and `list_workers` gives the same
+  facts. The tool descriptions embed no config either, so
+  `notifications/tools/list_changed` is never needed and is not sent.
+- `server`: re-read per call. `dispatch` uses the URL current at that call, and
+  a later `pickup` or `checkpoint` goes to the new URL (the client's connection
+  is replaced when the URL differs). A job already running keeps the URL it
+  started with (it is in the job's `spec.json`). `pickup` and `checkpoint` send
+  the token the client started with (`AUTOBAHN_TOKEN`) to the new URL, so a
+  `server` edit takes effect without a restart only when that token is valid
+  there, for example the same server at a new address. `--server` and
+  `AUTOBAHN_URL` still win over the file: when either is set, a change to
+  `server` in the file is ignored. Removing the key returns to the URL the
+  client started with. A pending attempt or release file written for another URL
+  is left, as before, until a client starts with that URL. A checkpoint record
+  is matched only when its server equals the current URL (`lib.rs`). A
+  checkpoint interrupted on URL A and retried after an edit to B records a
+  second handoff, and the A record stays `pushing`, skipped at each start.
+  Recovery with the live URL is tested for a job in `dispatching`, the only
+  state where the URL passed to the recovery supervisor is used; start-up
+  resumption of pending releases and attempts with it is not. A call in progress
+  when the file changes finishes against the URL it started with.
 - Recovery (`find`, reached through `job_status`, `wait_job` and
   `recover_dead_jobs`) and pending-upload resumption re-read the file, then
   look a worker up in the current config first and fall back to the start-up
-  config. A worker added since start is found and a rotated token is used.
-  A `token_env` value is read from the client's environment at start.
-  Removing a worker from client.toml does not stop recovery or resumption
-  using its start-up token; revoke the token on the server.
+  config. A worker added since start is found and a rotated inline `token` is
+  used. Removing a worker from client.toml does not stop recovery or
+  resumption using its start-up token; revoke the token on the server.
 - When `dispatch` fails, its error message carries the warnings after
   `warnings:`.
 - The start-up text is read by the Dispatcher when it is built, apart from
-  the parse in `main`; a write between the two is reported as a change on the
-  first call.
+  the parse in `main`. It is used only to tell a file that held config at
+  start from one that did not.
+
+Every client.toml key:
+
+| Key | Takes effect |
+| --- | --- |
+| `server` | next call; ignored while `--server` or `AUTOBAHN_URL` is set; `pickup` and `checkpoint` still send the start-up `AUTOBAHN_TOKEN`, which must be valid at the new URL |
+| `allow_api_billing` | next `dispatch` and `list_workers` |
+| `dispatch_policy` | next `list_workers` |
+| `workers.<name>`: `agent`, `model`, `billing`, `headless`, `command`, `token`, `max_minutes`, `idle_timeout_minutes`, `result_grace_seconds`, `max_jobs`, `notes`, `trajectory_format`, `trajectory_stdout`, `model_name`, `attribution` | next `dispatch` or `list_workers`; a job already started keeps the spec it started with |
+| `workers.<name>.token_env` | the variable's name, next call; its value is read from the client's environment, which is fixed when the client starts, so a new value needs a restart |
+| `workers.<name>.env` | the names, next `dispatch`; the values are read from the client's environment at start, so a variable the client did not start with is not passed until a restart |
+| `gc.*` | next sweep (at start and hourly) |
+
+Read once at start, not from client.toml, and so needing a restart: the
+client's own environment (`AUTOBAHN_TOKEN`, the values `token_env` and `env`
+name, `AUTOBAHN_WORKER`, and the billing and profile variables); `--agent`,
+`--repo`, `--machine` and `--state-dir`; and the start-up resumption of
+checkpoint records, pending releases and pending attempts, which runs once
+at start (and, for pending files, again only at the next start).
+Decision: `token_env` stays an environment variable, documented as the one
+case that needs a restart. A `token_file` key would add a second way to
+supply a token and a permissions check for it; the inline `token` key
+(read from the file at each call, with the existing group/world-readable
+refusal) already gives a no-restart option.
 
 The token is resolved in `dispatch` as now (`dispatch.rs:308`) and passed on
 stdin, never in argv (visible in `ps`) or on disk.
@@ -4107,16 +4152,16 @@ rules.
 
 ### Changing an attempt's model
 
-An attempt records the model the client's config named, which is wrong when
-that config was stale. `autobahn-admin attempt-set-model <attempt-id> <model>
+An attempt records the model the client's config named, which is wrong when that
+config was stale. `autobahn-admin attempt-set-model <attempt-id> <model>
 --reason <text>` sets `attempts.model` and, in the same database transaction,
 records a `model_changed` event with `{attempt, from, to, reason, by}`. `from`
 is `null` when no model was recorded. `by` is the user who ran the command:
 `autobahn-admin` passes `$SUDO_USER` (else `logname`, else `root`) as
-`AUTOBAHN_ADMIN_BY`, and the binary reads that, then `$SUDO_USER`, `$USER`,
-and falls back to `admin`. The admin CLI has no token actor. The command refuses an empty or untrimmed model,
-an empty reason, and either over 256 bytes. An unknown attempt id is an error
-with a non-zero exit and changes nothing.
+`AUTOBAHN_ADMIN_BY`, and the binary reads that, then `$SUDO_USER`, `$USER`, and
+falls back to `admin`. The admin CLI has no token actor. The command refuses an
+empty or untrimmed model, an empty reason, and either over 256 bytes. An unknown
+attempt id is an error with a non-zero exit and changes nothing.
 
 Only `attempts.model` changes. `list_attempts`, the training export's model
 fields and the metrics `model` label read it. Models named on trajectory turns
