@@ -5,6 +5,56 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ## Unreleased
 
+### Upgrading from 0.1.11
+
+- Take a backup before installing: the snippet under "Upgrading from 0.1.7"
+  (in 0.1.8 below) works unchanged with `autobahn-0.1.7.db` replaced by
+  `autobahn-0.1.11.db` throughout.
+- Installing the package restarts autobahn-server, and that start applies
+  migration 0011: a new `workstreams` table, a nullable `workstream_id`
+  column on `tasks`, a `task_labels` table, and two triggers on `tasks`.
+  Any `autobahn-admin` command run with the new binary applies it too. It
+  changes no existing rows; every existing task has no workstream and no
+  labels. (AB-119)
+- After the migration, every 0.1.11 subcommand, `serve` included, exits 1
+  against that database with `migration 11 was previously applied but is
+  missing in the resolved migrations`. Rolling back means stopping the
+  service, restoring the backup to `/var/lib/autobahn/autobahn.db` (and
+  removing `autobahn.db-wal` and `autobahn.db-shm`), then installing 0.1.11;
+  writes made after the upgrade are lost.
+- `project_brief` no longer returns `open_tasks`. Open tasks are in
+  `by_workstream` and `paused_workstreams` (below). A script reading
+  `open_tasks` from `GET /api/projects/{key}` must read the groups instead.
+
+### Added
+
+- Workstreams: the goal a set of tasks in one project serves, with a slug,
+  name, one-paragraph goal, optional done condition and a state of
+  `active`, `paused` or `done`. New MCP tools `create_workstream`,
+  `update_workstream` and `list_workstreams` (with open and done task
+  counts), and `GET /api/projects/{key}/workstreams`. A task has at most
+  one workstream, set with `workstream` on `create_task` and `update_task`
+  (empty string clears it); a workstream from another project is refused.
+  (AB-119)
+- Labels: zero or more short strings per task saying what kind of change it
+  is (`bug`, `perf`, `docs`), set with `labels` on `create_task` and
+  `update_task`. (AB-119)
+- `search_tasks` and `GET /api/tasks` filter by `workstream` (empty string
+  for tasks with none) and `label`. Every returned task carries
+  `workstream` and `labels`. (AB-119)
+- Workstream and label changes are recorded in the task history
+  (`task_updated` with `workstream` and `labels` as `{from, to}`) and the
+  project activity; `workstream_created` and `workstream_updated` are new
+  event kinds, included in `catch_up`. (AB-119)
+
+### Changed
+
+- `project_brief` groups open tasks by workstream in `by_workstream` in
+  place of the flat `open_tasks` list: active workstreams by name, then done
+  ones that still have open tasks, then tasks with no workstream last.
+  Paused workstreams are listed separately in `paused_workstreams`.
+  (AB-119)
+
 ## 0.1.11 - 2026-12-03
 
 ### Upgrading from 0.1.10

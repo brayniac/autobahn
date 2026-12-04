@@ -3,7 +3,7 @@
 use autobahn_server::error::Error;
 use autobahn_server::model::{Actor, TaskState, WorkstreamState};
 use autobahn_server::service::{
-    NewTask, NewWorkstream, Service, TaskFilter, TaskPatch, WorkstreamPatch,
+    CatchUpQuery, NewTask, NewWorkstream, Service, TaskFilter, TaskPatch, WorkstreamPatch,
 };
 
 struct World {
@@ -372,6 +372,24 @@ async fn create_update_and_list_workstreams() {
         serde_json::json!({ "from": "active", "to": "paused" })
     );
     assert_eq!(upd.data["done_condition"], serde_json::Value::Null);
+
+    // catch_up reports both kinds.
+    let cu = w
+        .svc
+        .catch_up(
+            &w.alice,
+            &CatchUpQuery {
+                since: Some(0),
+                after_event: None,
+                projects: vec!["WEB".into()],
+                limit: None,
+            },
+        )
+        .await
+        .unwrap();
+    let kinds: Vec<&str> = cu.events.iter().map(|e| e.kind.as_str()).collect();
+    assert!(kinds.contains(&"workstream_created"), "{kinds:?}");
+    assert!(kinds.contains(&"workstream_updated"), "{kinds:?}");
 }
 
 #[tokio::test]
