@@ -46,6 +46,17 @@ and a `v<digit>` tag builds the server's Debian package.
   (`task_updated` with `workstream` and `labels` as `{from, to}`) and the
   project activity; `workstream_created` and `workstream_updated` are new
   event kinds, included in `catch_up`. (AB-119)
+- autobahn-skills: two skills for handing a lead session (the agent that
+  dispatches, reviews and merges a project's tasks) to the next one.
+  `lead-suspend` stops new work and writes the project doc
+  `handoffs/lead-<YYYY-MM-DD>` ("Lead handoff <date>") with the jobs still
+  running or unreviewed, reviews in progress, decisions not yet filed and
+  the next dispatches. `lead-resume` reads the newest such doc, reviews the
+  finished jobs per the `delegate` skill, and continues the dispatches. In
+  Claude Code they are `au:lead-suspend` and `au:lead-resume`; they appear
+  after `claude plugin update autobahn-skills@autobahn` once the plugin
+  version is raised. For Codex, link the two new skill directories
+  (docs/agents.md). (AB-127)
 
 ### Changed
 

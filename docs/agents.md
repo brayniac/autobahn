@@ -175,6 +175,8 @@ printf '\n[mcp_servers.autobahn-client.env]\nAUTOBAHN_TOKEN = "%s"\nAUTOBAHN_URL
 mkdir -p "$C/skills"
 ln -sfn /path/to/autobahn/plugins/autobahn-skills/skills/autobahn "$C/skills/autobahn"
 ln -sfn /path/to/autobahn/plugins/autobahn-skills/skills/delegate "$C/skills/delegate"
+ln -sfn /path/to/autobahn/plugins/autobahn-skills/skills/lead-suspend "$C/skills/lead-suspend"
+ln -sfn /path/to/autobahn/plugins/autobahn-skills/skills/lead-resume "$C/skills/lead-resume"
 ```
 
 A later `codex mcp add autobahn ...` or `codex mcp add autobahn-client ...`
@@ -208,7 +210,7 @@ A 401 from `autobahn` means the token is wrong or revoked.
 |---|---|
 | Claude Code marketplace | `autobahn` (this repository's `.claude-plugin/marketplace.json`) |
 | Claude Code plugin | installed as `autobahn-skills@autobahn`; its skills use the prefix `au` |
-| Skills | `autobahn` and `delegate`; in Claude Code, `au:autobahn` and `au:delegate` |
+| Skills | `autobahn`, `delegate`, `lead-suspend` and `lead-resume`; in Claude Code, `au:autobahn`, `au:delegate`, `au:lead-suspend` and `au:lead-resume` |
 | Skill source | `plugins/autobahn-skills/skills/<name>/SKILL.md` |
 | pi package | this repository; the root `package.json` points pi at the skills directory and the notices extension |
 | MCP servers | `autobahn` (shared server) and `autobahn-client` (local) |
@@ -236,11 +238,15 @@ The agent loads a skill when a request matches its description. It loads
 `autobahn` for picking up, resuming or starting a task (references like
 `WEB-12`), checkpointing, handing off, or ending a session with work in
 progress. It loads `delegate` for dispatching a task to a headless worker,
-a dispatched job finishing, or reviewing a worker's attempt. In Claude Code
-you can also run them directly with `/au:autobahn` and `/au:delegate`.
+a dispatched job finishing, or reviewing a worker's attempt. It loads
+`lead-suspend` when the person ends a lead session (the session that
+dispatches, reviews and merges a project's tasks) or asks for a lead
+handoff, and `lead-resume` when they start a lead session from a lead
+handoff doc. In Claude Code you can also run them directly with
+`/au:autobahn`, `/au:delegate`, `/au:lead-suspend` and `/au:lead-resume`.
 
-A headless worker started by `dispatch` follows its prompt, not either
-skill: the job's supervisor holds the task's lease and records the
+A headless worker started by `dispatch` follows its prompt, not these
+skills: the job's supervisor holds the task's lease and records the
 worker's handoff.
 
 Requests and the tools they lead to. These have been used from Claude Code
@@ -257,6 +263,8 @@ used in `codex exec`; see "Codex headless" below.
 | "Hand off WEB-12" / "I'm stopping for today" | `checkpoint` with `release`: the handoff, then the task goes back to ready |
 | "Dispatch WEB-14 to a local worker" | `list_workers`, `dispatch`, then `wait_job` and a review of the result |
 | "WEB-12 is done" | `complete_task` |
+| "I'm closing this lead session" | `lead-suspend`: writes the project doc `handoffs/lead-<date>` (new in this release; not yet used through the skill) |
+| "Read the lead handoff and carry on" | `lead-resume`: reviews finished jobs, then makes the listed dispatches (new in this release; not yet used through the skill) |
 
 A task belongs to a project, and a project to a customer. Create customers
 with `sudo autobahn-admin customer-add <slug> --name <name>` and give users
