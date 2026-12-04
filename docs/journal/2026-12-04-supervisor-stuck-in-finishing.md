@@ -1,0 +1,129 @@
+---
+status: shipped
+opened: 2026-12-04
+updated: 2026-12-04
+task: AB-126
+branch: task/ab-126
+prs: []
+---
+# A supervisor started by a test hung in `finishing` for 17 h
+
+## Goal
+
+A `run-job` supervisor left by a test ran 17 h 44 min with parent pid 1, in
+phase `finishing`, after the AB-110 result-grace stop. Its `supervisor.log`
+had one line, "stopped after its result: ... had not exited 0 s later
+(result_grace_seconds); it exited after SIGTERM". It had no children and no
+network sockets, its tokio workers were parked, and it ignored SIGTERM
+(AB-126, "Observed"). Find the await that never returned, bound the time a
+job can spend after its worker, and stop tests from leaking supervisors.
+
+## Cause
+
+Identified by reading the code, and the leak reproduced; the original process
+is gone, so the match to it rests on its symptoms.
+
+- `recovery_after_a_stop_after_result_says_so_in_the_handoff`
+  (crates/autobahn-client/tests/supervisor.rs, added in 8a9acdd for AB-110)
+  is the only test that combines a `claude-stream-json` worker, a result
+  grace stop and a pause in `finishing`. Its worker prints a result event
+  and sleeps, so the stop note reads "0 s later ... it exited after
+  SIGTERM", the observed line.
+- The debug hook `pause = ("in_finishing", path)` makes the supervisor call
+  `pause_at` (crates/autobahn-client/src/supervisor.rs), which writes
+  `<path>.paused` and sleeps in 50 ms steps until `<path>` exists. Nothing
+  else bounds it. The test never creates `<path>`: it reads `state.json` and
+  SIGKILLs the supervisor. If the test binary dies after the supervisor
+  reaches the pause and before that SIGKILL, the supervisor waits forever.
+  The 50 ms timer is the only thing that wakes the runtime, which matches the
+  parked workers in `sample`.
+- After the worker stage, `Signals::record_only` puts the SIGTERM handler in
+  record mode, so SIGTERM is written to `state.json` and does not stop the
+  supervisor. That is why SIGTERM was ignored.
+- test-support/hygiene.rs kills processes naming the sandbox at process exit,
+  but its header says "A run ended by a signal skips the check". The leaked
+  supervisor's state dir was under `$TMPDIR/autobahn-test-87715-*`, a hygiene
+  sandbox, so the test binary did not reach its exit check: it was killed by
+  a signal, most likely when the AB-111 worker running it was stopped. I
+  don't know which signal or why.
+
+Reproduced with a script that starts the test binary on that test, SIGKILLs
+it once `pause.paused` exists, waits 3 s and lists `run-job` processes
+naming its sandbox. Without the owner watch (below) a `run-job` process was
+left in 2 of 2 runs (in both it was the recovery the test had started just
+before the kill, which is the same leak one step later). With it, 0 of 7.
+
+## Production
+
+The pause hook is compiled only into debug builds (`pause_point` returns at
+once unless `cfg!(debug_assertions)`), so a release supervisor cannot hang
+this way. By reading `after_worker`, every other await between the worker's
+end and the job's end is a git command (300 s timeout, `GIT_TIMEOUT` in
+crates/autobahn-client/src/git.rs), a server call (15-minute
+`RetryPolicy::SUPERVISOR` budget plus up to 120 s for the last try,
+crates/autobahn-client/src/tracker.rs), `check_pushed` (a finite list of
+retry delays) or file work. No test drives each of those to its limit.
+
+## Decisions (and why)
+
+- A backstop: `Backstop` (supervisor.rs) starts a thread at the start of
+  `after_worker` that SIGKILLs the supervisor's process group (itself and any
+  git command it started; the worker leads its own group) if the job has not
+  ended `AFTER_WORKER_LIMIT` (4 h) after the worker's end. Dropping it at the
+  end of `after_worker` cancels it. The job is then left to recovery, which
+  already handles a supervisor that dies at any point in `finishing` or
+  `uploading` (the `exit_after` hook tests). 4 h is above the sum of the
+  per-step bounds on the longest path, about 2.5 h, so it does not cut short
+  a finish that is slow but progressing. It runs on a thread, not a tokio
+  task, so a stalled runtime cannot delay it. Hook `after_worker_limit_ms`
+  overrides it in debug builds.
+- Hook `owner_pid` (debug builds only): `run_job_main` starts a thread that
+  checks every 200 ms whether that pid still exists; once it does not, it
+  kills the worker's group (`procs::kill_worker_group` with the pid and start
+  time from `state.json`) and then its own group. The test dispatchers in
+  tests/supervisor.rs and tests/dispatch.rs set it to the test binary's pid.
+  This covers the case hygiene cannot: a test binary ended by a signal. It
+  applies to recovery processes as well, since `start_recovery` passes the
+  same hooks.
+
+## Ruled out
+
+- A server call against a test server that has gone away: every tracker call
+  has a budget and a per-try timeout, and the process had no sockets.
+  Reopen if a supervisor is found stuck with a socket open.
+- A child or group reap that was already done: the worker-stage waits all
+  end before `finishing`, and nothing in `after_worker` waits on the worker.
+  Reopen if a hang is seen in `stopping` or the worker stage.
+- A channel whose sender was dropped: `after_worker` awaits no channel; the
+  signal watch is not awaited after the worker stage.
+- Kill-on-drop in each test's `Setup`: a test that panics drops `Setup`, but
+  hygiene already kills and reports leftovers when the binary exits normally,
+  and a binary killed by a signal runs no destructors. The owner watch covers
+  both. Reopen if leftovers have to be attributed to a single test.
+- Bounding `pause_at` itself: the backstop already bounds it, and the owner
+  watch ends it within 200 ms of the test binary's death.
+
+## Shipped
+
+d036f4a. Tests in tests/supervisor.rs:
+
+- `a_supervisor_stuck_in_finishing_is_killed_at_its_limit`: a result-grace
+  stop, then a pause in `finishing` whose file never appears, with a 2 s
+  limit; the supervisor is gone within 30 s, its log names the limit, and
+  recovery ends the job `supervisor_lost` with the worker's handoff.
+  Mutation-checked: with `Backstop::start` removed it fails with "still
+  waiting in finishing after its limit".
+- `a_supervisor_dies_with_its_test_owner`: `owner_pid` names a `sleep` the
+  test kills and reaps; the supervisor and the worker are gone within 10 s.
+  Mutation-checked: with the `watch_owner` call removed it fails with
+  "outlived its owner".
+
+## Left to do
+
+- The recovery path (`recover_main`) has no backstop of its own. Its steps
+  are bounded the same way by reading; not tested.
+- On macOS, a process started by a test that detaches and does not name the
+  sandbox is still not found by hygiene (its header, "Limitations").
+  tests/interrupt.rs dispatches through a spawned `autobahn-client` MCP
+  process, whose supervisors get no `owner_pid`; there is no option to pass
+  one through the MCP process yet.
