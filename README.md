@@ -262,7 +262,8 @@ All routes need `Authorization: Bearer <token>`.
 | `GET /api/me` | Caller and visible customers |
 | `GET /api/projects?customer=&include_inactive=` | Projects |
 | `GET /api/projects/{KEY}` | Project brief |
-| `GET /api/tasks?query=&project=&customer=&states=a,b&all=&mine=&limit=` | Tasks |
+| `GET /api/projects/{KEY}/workstreams` | The project's workstreams with open and done task counts |
+| `GET /api/tasks?query=&project=&customer=&states=a,b&all=&mine=&workstream=&label=&limit=` | Tasks (`workstream=` with an empty value: tasks with no workstream) |
 | `GET /api/tasks/{KEY-N}` | Task, latest handoff and history |
 | `GET /api/tasks/{KEY-N}/handoffs?limit=` | Handoffs, newest first |
 | `GET /api/docs?customer=&project=` | Doc index |

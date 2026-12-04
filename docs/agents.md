@@ -199,7 +199,7 @@ Then `unset T`.
 | Agent | Command | Expect |
 |---|---|---|
 | Claude Code | `claude mcp list` | `autobahn` and `autobahn-client` both `Connected` |
-| pi | `pi mcp list` | `autobahn: connected, 23 tools` and `autobahn-client: connected, 7 tools` |
+| pi | `pi mcp list` | `autobahn: connected, 27 tools` and `autobahn-client: connected, 8 tools` |
 | Codex | `codex mcp list` | Both servers `enabled`, `autobahn` with `Bearer token` auth. This lists the config and does not connect. |
 
 A 401 from `autobahn` means the token is wrong or revoked.

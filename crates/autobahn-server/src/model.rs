@@ -1,5 +1,5 @@
 use schemars::JsonSchema;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// Timestamps are stored as Unix milliseconds and serialized as RFC 3339.
 pub mod ts {
@@ -97,6 +97,11 @@ pub struct Task {
     /// 0 = urgent, 1 = high, 2 = normal, 3 = low.
     pub priority: i64,
     pub assignee: Option<String>,
+    /// Slug of the workstream (the goal) the task serves, if any.
+    pub workstream: Option<String>,
+    /// What kind of change the task is (bug, perf, docs, ...), sorted.
+    #[sqlx(json)]
+    pub labels: Vec<String>,
     pub lease_holder: Option<String>,
     #[serde(skip)]
     pub lease_actor_id: Option<String>,
@@ -180,8 +185,71 @@ pub struct ProjectBrief {
     pub counts: std::collections::BTreeMap<String, i64>,
     /// Open tasks ordered by state then priority.
     pub open_tasks: Vec<Task>,
+    /// The refs of `open_tasks` grouped by workstream: active workstreams by
+    /// name (including ones with no open tasks), then done workstreams that
+    /// still have open tasks, then a group with a null workstream for tasks
+    /// with none. Within a group, refs keep the order of `open_tasks`.
+    pub by_workstream: Vec<WorkstreamTasks>,
+    /// Paused workstreams by name, with the refs of their open tasks.
+    pub paused_workstreams: Vec<WorkstreamTasks>,
     pub recent_events: Vec<Event>,
     pub docs: Vec<DocSummary>,
+}
+
+/// State of a workstream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkstreamState {
+    Active,
+    Paused,
+    Done,
+}
+
+impl WorkstreamState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WorkstreamState::Active => "active",
+            WorkstreamState::Paused => "paused",
+            WorkstreamState::Done => "done",
+        }
+    }
+}
+
+/// The goal a group of tasks in one project serves.
+#[derive(Debug, Clone, Serialize, JsonSchema, sqlx::FromRow)]
+pub struct Workstream {
+    #[serde(skip)]
+    pub id: String,
+    /// Project key.
+    pub project: String,
+    /// Identifies the workstream within its project, e.g. "inference-gateway".
+    pub slug: String,
+    pub name: String,
+    /// One paragraph: what the workstream is for.
+    pub goal: String,
+    /// When the workstream is finished. Null for a standing workstream.
+    pub done_condition: Option<String>,
+    /// active, paused or done.
+    pub state: String,
+    /// Tasks not in done or canceled.
+    pub open_tasks: i64,
+    /// Tasks in done.
+    pub done_tasks: i64,
+    #[serde(serialize_with = "ts::ser")]
+    #[schemars(with = "String")]
+    pub created_at: i64,
+    #[serde(serialize_with = "ts::ser")]
+    #[schemars(with = "String")]
+    pub updated_at: i64,
+}
+
+/// One workstream's open tasks in a project brief.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct WorkstreamTasks {
+    /// Null for the group of tasks with no workstream.
+    pub workstream: Option<Workstream>,
+    /// Task refs (e.g. "WEB-12"), in the order of the brief's `open_tasks`.
+    pub tasks: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
