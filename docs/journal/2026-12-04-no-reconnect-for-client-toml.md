@@ -51,10 +51,11 @@ MCP instructions fixed at start.
   `list_workers` returns the same facts.
 - No tool description embeds config, so `tools/list_changed` is not sent.
 - `token_env` stays an environment variable. Values read from the client's
-  environment, which is fixed at start (a `token_env` variable's value and
-  the variables a worker's `env` names), are the case that needs a restart. A `token_file` key adds a second source and a permission check;
-  the inline `token` already reloads. Reopen if the owner wants
-  token rotation without editing client.toml.
+  environment, which is fixed at start (a `token_env` variable's value and the
+  variables a worker's `env` names), are the case that needs a restart. A
+  `token_file` key adds a second source and a permission check; the inline
+  `token` already reloads. Reopen if the owner wants token rotation without
+  editing client.toml.
 - A running job keeps the URL in its `spec.json`. Pending attempt and release
   files for another URL are left until a client starts with that URL.
   Removing `server` returns to the start URL; the last URL used is not

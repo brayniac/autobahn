@@ -564,22 +564,21 @@ Policy, checked before anything is claimed:
 - The task must have no lease, and no job for it may be running in this
   state directory ("Job supervisors", subsection 5).
 
-The config may also set a top-level `dispatch_policy` string: free text on
-how to choose a worker, for example `dispatch_policy = "small tasks whose
-acceptance criteria name a test go to pi-local; after one rejection,
-dispatch to claude"`. `dispatch` and `list_workers` re-read client.toml on
-each call and use its current `[workers.*]`, `allow_api_billing`,
-`dispatch_policy` and `server` (AB-113, AB-122); see "Config reload" below.
-The MCP instructions hold no client.toml content (see "Config reload").
-Every process started without `AUTOBAHN_WORKER` set (or with it empty) gets, after the static instructions, the guidance on when to
-dispatch, which says to call `list_workers` before dispatching.
-`list_workers` returns the workers (name, agent, model, billing,
+The config may also set a top-level `dispatch_policy` string: free text on how
+to choose a worker, for example `dispatch_policy = "small tasks whose acceptance
+criteria name a test go to pi-local; after one rejection, dispatch to claude"`.
+`dispatch` and `list_workers` re-read client.toml on each call and use its
+current `[workers.*]`, `allow_api_billing`, `dispatch_policy` and `server`
+(AB-113, AB-122); see "Config reload" below. The MCP instructions hold no
+client.toml content (see "Config reload"). Every process started without
+`AUTOBAHN_WORKER` set (or with it empty) gets, after the static instructions,
+the guidance on when to dispatch, which says to call `list_workers` before
+dispatching. `list_workers` returns the workers (name, agent, model, billing,
 `dispatchable`, `refused`, and `notes`) and the `dispatch_policy` text, both
-from the file as it is at that call. A process with `AUTOBAHN_WORKER` set to
-a non-empty value gets the static instructions only; a dispatched worker's
-client has it set only when the agent passes its environment to stdio MCP
-servers (see "Headless-worker guard" below). Tokens, `env` and `command` are
-never returned.
+from the file as it is at that call. A process with `AUTOBAHN_WORKER` set to a
+non-empty value gets the static instructions only; a dispatched worker's client
+has it set only when the agent passes its environment to stdio MCP servers (see
+"Headless-worker guard" below). Tokens, `env` and `command` are never returned.
 
 A worker runs with its environment cleared and rebuilt from an allowlist
 (PATH, HOME, locale, XDG dirs, and names the worker config lists). Billing
@@ -3014,34 +3013,32 @@ worker's `env` names.
 - The MCP instructions hold no client.toml content. A client reads the
   instructions when it chooses: in the `initialize` result, or from protocol
   2026-07-28 in the `server/discover` result (`ServerPeerInfo.instructions`,
-  rmcp-3.11.0 `src/model.rs`). No server notification asks it to read them
-  again (`ServerNotification`, rmcp-3.11.0 `src/model.rs`), so a change after
-  the client read them would not reach the session. So the worker list and `dispatch_policy` are returned by
-  `list_workers`, and the instructions tell the agent to call it before
-  dispatching. No "workers at start" line is kept: it would be wrong after
-  the first edit and `list_workers` gives the same facts. The tool
-  descriptions embed no config either, so `notifications/tools/list_changed`
-  is never needed and is not sent.
-- `server`: re-read per call. `dispatch` uses the URL current at that call,
-  and a later `pickup` or `checkpoint` goes to the new URL (the client's
-  connection is replaced when the URL differs). A job already running keeps
-  the URL it started with (it is in the job's `spec.json`). `pickup` and
-  `checkpoint` send the token the client started with (`AUTOBAHN_TOKEN`) to
-  the new URL, so a `server` edit takes effect without a restart only when
-  that token is valid there, for example the same server at a new address.
-  `--server` and
+  rmcp-3.11.0 `src/model.rs`). No server notification asks it to read them again
+  (`ServerNotification`, rmcp-3.11.0 `src/model.rs`), so a change after the
+  client read them would not reach the session. So the worker list and
+  `dispatch_policy` are returned by `list_workers`, and the instructions tell
+  the agent to call it before dispatching. No "workers at start" line is kept:
+  it would be wrong after the first edit and `list_workers` gives the same
+  facts. The tool descriptions embed no config either, so
+  `notifications/tools/list_changed` is never needed and is not sent.
+- `server`: re-read per call. `dispatch` uses the URL current at that call, and
+  a later `pickup` or `checkpoint` goes to the new URL (the client's connection
+  is replaced when the URL differs). A job already running keeps the URL it
+  started with (it is in the job's `spec.json`). `pickup` and `checkpoint` send
+  the token the client started with (`AUTOBAHN_TOKEN`) to the new URL, so a
+  `server` edit takes effect without a restart only when that token is valid
+  there, for example the same server at a new address. `--server` and
   `AUTOBAHN_URL` still win over the file: when either is set, a change to
   `server` in the file is ignored. Removing the key returns to the URL the
-  client started with. A pending attempt or release file written for another
-  URL is left, as before, until a client starts with that URL. A checkpoint
-  record is matched only when its server equals the current URL
-  (`lib.rs`). A checkpoint interrupted on URL A and retried after an edit to
-  B records a second handoff, and the A record stays `pushing`, skipped at
-  each start. Recovery with the live URL is tested for a job in
-  `dispatching`, the only state where the URL passed to the recovery
-  supervisor is used; start-up resumption of pending releases and attempts
-  with it is not. A call in progress when the file
-  changes finishes against the URL it started with.
+  client started with. A pending attempt or release file written for another URL
+  is left, as before, until a client starts with that URL. A checkpoint record
+  is matched only when its server equals the current URL (`lib.rs`). A
+  checkpoint interrupted on URL A and retried after an edit to B records a
+  second handoff, and the A record stays `pushing`, skipped at each start.
+  Recovery with the live URL is tested for a job in `dispatching`, the only
+  state where the URL passed to the recovery supervisor is used; start-up
+  resumption of pending releases and attempts with it is not. A call in progress
+  when the file changes finishes against the URL it started with.
 - Recovery (`find`, reached through `job_status`, `wait_job` and
   `recover_dead_jobs`) and pending-upload resumption re-read the file, then
   look a worker up in the current config first and fall back to the start-up
@@ -4139,16 +4136,16 @@ rules.
 
 ### Changing an attempt's model
 
-An attempt records the model the client's config named, which is wrong when
-that config was stale. `autobahn-admin attempt-set-model <attempt-id> <model>
+An attempt records the model the client's config named, which is wrong when that
+config was stale. `autobahn-admin attempt-set-model <attempt-id> <model>
 --reason <text>` sets `attempts.model` and, in the same database transaction,
 records a `model_changed` event with `{attempt, from, to, reason, by}`. `from`
 is `null` when no model was recorded. `by` is the user who ran the command:
 `autobahn-admin` passes `$SUDO_USER` (else `logname`, else `root`) as
-`AUTOBAHN_ADMIN_BY`, and the binary reads that, then `$SUDO_USER`, `$USER`,
-and falls back to `admin`. The admin CLI has no token actor. The command refuses an empty or untrimmed model,
-an empty reason, and either over 256 bytes. An unknown attempt id is an error
-with a non-zero exit and changes nothing.
+`AUTOBAHN_ADMIN_BY`, and the binary reads that, then `$SUDO_USER`, `$USER`, and
+falls back to `admin`. The admin CLI has no token actor. The command refuses an
+empty or untrimmed model, an empty reason, and either over 256 bytes. An unknown
+attempt id is an error with a non-zero exit and changes nothing.
 
 Only `attempts.model` changes. `list_attempts`, the training export's model
 fields and the metrics `model` label read it. Models named on trajectory turns

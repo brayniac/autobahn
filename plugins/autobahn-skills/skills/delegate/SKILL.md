@@ -49,9 +49,9 @@ passes. It does not suit a task that needs judgement the task body does not
 supply.
 
 1. `list_workers`. Follow its `dispatch_policy`, if present, and pick a worker
-   whose `notes` fit the task. A worker with
-   `dispatchable` false cannot run headless (interactive-only, or it would
-   bill per token); do not try to work around that.
+   whose `notes` fit the task. A worker with `dispatchable` false cannot run
+   headless (interactive-only, or it would bill per token); do not try to work
+   around that.
 2. If the task body would not let a stranger start, improve it with
    `update_task` first. The worker sees the task's title, body and
    acceptance criteria, the latest handoff, and the code; nothing else.
