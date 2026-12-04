@@ -1,10 +1,10 @@
 ---
-status: open
+status: shipped
 opened: 2026-12-04
 updated: 2026-12-04
 task: AB-114
 branch: task/ab-114
-prs: []
+prs: [53, 58]
 ---
 # Correct an attempt's recorded model
 
@@ -82,18 +82,50 @@ work to the wrong model. The only fix was editing SQL by hand.
   and has no token actor, as with `project-training`. Reopen if a
   non-operator needs to correct models.
 
-## Left to do (lead, after release and a database backup)
+## Applied in production (2026-12-04)
 
-Back up the database, then upgrade the server and run:
+The server was upgraded to 0.1.12-1 (#57). Before the corrections a backup
+was taken with `sqlite3 .backup` to
+`/root/autobahn-0.1.12-pre-attempt-set-model.db` on the autobahn VM
+(integrity_check ok, 582 tasks).
 
-- Attempt 01a23af3-fe54-75aa-912a-8cfafb1547ed (started
-  07:09:58Z), to `inkling-2-mini`.
-- Attempt 01a23cc9-6b59-76e1-a293-b49ef304e711 (created 16:42:42Z),
-  to `inkling-2-mini`.
+The model id: before the corrections, 11 attempts were recorded as
+`local-mac/inkling-2-mini` (2026-12-03 08:14:50Z to 21:57:21Z), so that is
+the label the client used while inkling-2-mini was configured.
 
-Both are recorded as `local-mac/qwen3.8-27b`; the engine on :8081 served only
-inkling-2-mini from 2026-12-03T06:41:24Z (task body). I did not confirm the
-exact model id the engine reported; `inkling-2-mini` is the name used in
-`docs/journal/2026-12-02-inkling-vs-qwen-pi-local.md`. Check it against a
-correctly labelled attempt before running. Record the commands here, and set
-the entry to shipped with the PR.
+Attempts labelled `local-mac/qwen3.8-27b` and created after
+2026-12-03T06:41:24Z, when :8081 began serving only inkling-2-mini (AB-114
+task body; the time is not recorded in the tree): three,
+not the two the task listed. The third is 01a23d9e-08e6-7680-971d-a392870a755d
+(20:34:56Z). In all three stored pi trajectories every request names
+`"model":"qwen3.8-27b"` and every reply carries
+`"responseModel":"inkling-2-mini"`, with no other responseModel: 61, 31 and
+36 replies. In 01a23cc9, two of its 33 turns timed out (`stopReason` `error`)
+and got no reply; the `--reason` text recorded in the events says "every
+turn", which is true only of the replies. All three were corrected:
+
+```sh
+for id in 01a23af3-fe54-75aa-912a-8cfafb1547ed \
+          01a23cc9-6b59-76e1-a293-b49ef304e711 \
+          01a23d9e-08e6-7680-971d-a392870a755d; do
+  sudo autobahn-admin attempt-set-model $id local-mac/inkling-2-mini \
+    --reason "AB-114: :8081 served only inkling-2-mini from 2026-12-03T06:41:24Z; every turn of this trajectory has responseModel inkling-2-mini; the client config still named qwen3.8-27b"
+done
+```
+
+Each exited 0. Checked with:
+
+```sh
+sudo sqlite3 /var/lib/autobahn/autobahn.db "SELECT id, model FROM attempts
+  WHERE id IN ('01a23af3-fe54-75aa-912a-8cfafb1547ed',
+  '01a23cc9-6b59-76e1-a293-b49ef304e711', '01a23d9e-08e6-7680-971d-a392870a755d');
+  SELECT id, json_extract(data, '$.from'), json_extract(data, '$.to')
+  FROM events WHERE kind = 'model_changed';"
+```
+
+`attempts.model` is now `local-mac/inkling-2-mini` for all three, and events
+6834, 6835 and 6836 (`model_changed`, by `brian`) hold the old and new values.
+
+## Left to do
+
+Nothing.
