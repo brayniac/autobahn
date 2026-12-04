@@ -14,7 +14,7 @@ commits: [ee2c7a8]
 `gc_skips_a_done_job_whose_supervisor_lock_is_held`
 (`crates/autobahn-client/tests/supervisor.rs`) failed once at its final
 `assert_eq!(removed_paths(&r), vec![jd])`, on a loaded machine, with the
-report not kept (AB-128). Find which rule kept the job directory and fix
+its report was not captured (AB-128). Find which rule kept the job directory and fix
 the test or gc.
 
 Outcome: the rule was rule 1, "its supervisor lock is held by another
@@ -48,9 +48,8 @@ the supervisor test binary directly (`/tmp` scripts, not committed).
 open the lock file with `O_CLOEXEC` and take a `flock`. The test process
 starts supervisors through `supervisor.rs`'s launch, which sets a
 `pre_exec` closure, so std forks there instead of using `posix_spawn`. A
-child forked while some thread of the process has a lock file open
-inherits the open file description, and with it the `flock`, until it
-calls `exec`. Closing the parent's descriptor does not release the lock
+child forked while some thread of the process holds a `flock` inherits
+the open file description, and with it the lock, until it calls `exec`. Closing the parent's descriptor does not release the lock
 while the child holds it. A Python check (fork, parent closes, child
 sleeps 1 s before `execv`) showed the lock held after the parent's close
 and free after the child's exec.
@@ -122,6 +121,15 @@ and 7 (23 of 240); the new helper failed 0 of 240.
   `the_finder_does_not_wait_for_recovery` (1).
 - The same fork inheritance applies to any lock the MCP client process
   holds while it launches supervisors, gc's `gc.lock` included (`lock_gc`
-  already retries for 5 s for this reason). Whether recovery or a client
-  start can mistake an inherited lock for a live supervisor was not
-  checked.
+  already retries for 5 s for this reason). The review of this change
+  traced every consumer of "lock held" by reading: `observe` behind
+  `job_status` and `wait_job` (dispatch.rs), queued supervisors'
+  `find_if_dead`, dispatch's job check, notices, gc, and the client-start
+  passes `recover_dead_jobs` and `resume_pending_*`. Each skips the job
+  for that pass and tries again later. None skips it for good. The longest
+  delay is a pending release or attempt, which waits for the next client
+  start.
+- `gc_cli` (tests/supervisor.rs) runs `autobahn-client gc` once, with no
+  retry, so `gc_dry_run_changes_nothing_and_lists_what_gc_removes` can
+  still see a job's lock held for the reason above. It was not seen to
+  fail in 24 loaded runs.

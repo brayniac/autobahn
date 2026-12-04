@@ -3161,10 +3161,10 @@ async fn sweep(s: &Setup, opts: &autobahn_client::gc::Options) -> autobahn_clien
 
 /// [`sweep_now`], repeated for up to 10 s while the report keeps a job
 /// because its supervisor lock is held. A supervisor writes `done` before
-/// it exits and drops the lock. And once this process has had a lock file
-/// open (a dispatcher checking a job, a sweep, a test), a child that
-/// another test thread forked meanwhile holds the lock until it calls
-/// `exec`: `pre_exec` spawns fork, and the descriptor is close-on-exec
+/// it exits and drops the lock. And while this process holds a lock (a
+/// dispatcher checking a job, a sweep, a test), a child that another test
+/// thread forks holds it until it calls `exec`: `pre_exec` spawns fork,
+/// and the descriptor is close-on-exec
 /// (AB-128). A sweep that finds a job's lock held leaves that job alone, so
 /// repeating it changes nothing for that job; what earlier passes of a real
 /// sweep removed is carried into the returned report.
@@ -3668,7 +3668,7 @@ async fn gc_skips_a_done_job_whose_supervisor_lock_is_held() {
     assert!(removed_paths(&r).is_empty(), "{}", r.render());
     assert!(
         r.kept()
-            .any(|i| i.path == jd && i.reason.contains("lock is held")),
+            .any(|i| i.path == jd && i.reason == autobahn_client::gc::LOCK_HELD),
         "{}",
         r.render()
     );
