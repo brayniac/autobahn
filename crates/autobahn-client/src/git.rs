@@ -27,8 +27,10 @@ static OUTLIVE_CALLER: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 /// client exits with a tool call in flight) or this process's group is
 /// killed. A git command killed part-way can leave a lock file such as
 /// `index.lock` that refuses every later command until someone removes it
-/// (docs/design.md, "Interrupted tool calls"). The timeout still kills the
-/// command's group.
+/// (docs/design.md, "Interrupted tool calls"). While the call is alive,
+/// [`GIT_TIMEOUT`] still kills the command's group. Once this process has
+/// exited, nothing bounds the command: a hook that never returns keeps
+/// running, with any lock it holds, until someone kills it.
 pub fn outlive_caller() {
     OUTLIVE_CALLER.store(true, std::sync::atomic::Ordering::Relaxed);
 }

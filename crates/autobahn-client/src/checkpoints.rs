@@ -37,6 +37,8 @@ pub const DIR: &str = "checkpoints";
 pub const VERSION: u32 = 1;
 /// How long a `recorded` record is kept.
 pub const RECORDED_TTL: Duration = Duration::from_secs(24 * 3600);
+/// How long a `.rejected.json` record is kept after it was last written.
+pub const REJECTED_TTL: Duration = Duration::from_secs(30 * 24 * 3600);
 /// How long a checkpoint waits for another holder of the record's lock (a
 /// client start completing it) before it refuses.
 pub const LOCK_WAIT: Duration = Duration::from_secs(120);
@@ -203,6 +205,32 @@ impl Records {
         v.sort();
         v
     }
+
+    /// Remove the `.rejected.json` records last written more than
+    /// [`REJECTED_TTL`] before `now`. Returns the paths removed.
+    fn expire_rejected(&self, now: std::time::SystemTime) -> Vec<PathBuf> {
+        let Ok(rd) = std::fs::read_dir(&self.dir) else {
+            return Vec::new();
+        };
+        let mut removed = Vec::new();
+        for p in rd.flatten().map(|e| e.path()) {
+            if !p
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().ends_with(".rejected.json"))
+            {
+                continue;
+            }
+            let old = std::fs::metadata(&p)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|m| now.duration_since(m).ok())
+                .is_some_and(|age| age > REJECTED_TTL);
+            if old && std::fs::remove_file(&p).is_ok() {
+                removed.push(p);
+            }
+        }
+        removed
+    }
 }
 
 fn read_file(p: &Path) -> Result<Record> {
@@ -368,9 +396,16 @@ pub async fn send(tracker: &Tracker, r: &Record, release: bool) -> Result<Value>
 /// - The server would refuse it (the task is closed, say), or refuses the
 ///   call: renamed `<name>.rejected.json`.
 /// - No answer, or git fails: left for the next start.
+///
+/// Before that, `.rejected.json` records older than [`REJECTED_TTL`] are
+/// removed.
 pub async fn resume(state_dir: &Path, server: &str, tracker: &Tracker) -> Vec<String> {
     let records = Records::new(state_dir);
-    let mut done = Vec::new();
+    let mut done: Vec<String> = records
+        .expire_rejected(std::time::SystemTime::now())
+        .into_iter()
+        .map(|p| format!("removed {}, rejected over 30 days ago", p.display()))
+        .collect();
     let mut me: Option<String> = None;
     for p in records.json_files() {
         let Ok(Some(_lock)) = procs::try_lock(&Records::lock_path_of(&p)) else {
@@ -523,6 +558,32 @@ mod tests {
         assert!(refusal(&d(Value::Null, "me"), "me", false).is_none());
         assert!(refusal(&d(Value::Null, "me"), "me", true).is_some());
         assert!(refusal(&d(Value::Null, "you"), "me", false).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_start_removes_only_old_rejected_records() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join(DIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = std::time::SystemTime::now();
+        let age = |name: &str, secs: u64| {
+            let p = dir.join(name);
+            std::fs::write(&p, "{}").unwrap();
+            let f = std::fs::File::options().write(true).open(&p).unwrap();
+            f.set_modified(now - Duration::from_secs(secs)).unwrap();
+            p
+        };
+        let day = 24 * 3600;
+        let old = age("61.rejected.json", 31 * day);
+        let young = age("62.rejected.json", 29 * day);
+        let lock = age("61.lock", 31 * day);
+        // No `pushing` record, so the tracker is never called.
+        let tracker = Tracker::new("http://127.0.0.1:9", "t");
+        let done = resume(tmp.path(), "http://127.0.0.1:9", &tracker).await;
+        assert!(!old.exists());
+        assert!(young.exists());
+        assert!(lock.exists());
+        assert_eq!(done.len(), 1, "{done:?}");
     }
 
     #[test]
