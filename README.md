@@ -207,12 +207,15 @@ MCP servers and so stops every job; on Linux a supervisor is named
 
 ### The skills
 
-`plugins/autobahn-skills` holds two skills. `autobahn` is the procedure
+`plugins/autobahn-skills` holds four skills. `autobahn` is the procedure
 agents follow to pick up a task, checkpoint and hand off; `delegate` is the
 procedure for dispatching a task to a headless worker and reviewing the
-result. The servers' own instructions and tool descriptions are the
-fallback for an agent without them. In Claude Code they are `au:autobahn`
-and `au:delegate`; docs/agents.md has the details. Install them in each
+result. `lead-suspend` and `lead-resume` hand a lead session (the one that
+dispatches, reviews and merges a project's tasks) to the next one through
+the project doc `handoffs/lead-<date>`. The servers' own instructions and
+tool descriptions are the fallback for an agent without them. In Claude
+Code they are `au:autobahn`, `au:delegate`, `au:lead-suspend` and
+`au:lead-resume`; docs/agents.md has the details. Install them in each
 agent (paths are relative to a checkout of this repository):
 
 ```sh
@@ -228,7 +231,7 @@ mkdir -p ~/.codex/skills
 for s in "$PWD"/plugins/autobahn-skills/skills/*/; do ln -sfn "${s%/}" ~/.codex/skills/; done
 ```
 
-A test (`crates/autobahn-client/tests/skill.rs`) fails if either skill's
+A test (`crates/autobahn-client/tests/skill.rs`) fails if a skill's
 tool table names a tool its server does not have, or if the `autobahn`
 skill's table leaves out a client tool.
 

@@ -138,8 +138,8 @@ enum Cmd {
     AttemptSetModel {
         /// Attempt id, as returned by `training-export` or `list-attempts`.
         attempt: String,
-        /// The new model identifier (or omit to clear it).
-        model: Option<String>,
+        /// The new model identifier.
+        model: String,
         /// Human-readable reason for the change.
         #[arg(long, required = true)]
         reason: String,
@@ -302,8 +302,12 @@ async fn main() -> anyhow::Result<()> {
             model,
             reason,
         } => {
-            let (id, new_model) = svc.set_attempt_model(&attempt, model, &reason).await?;
-            println!("attempt {id} model: {new_model:?}");
+            let by = std::env::var("SUDO_USER")
+                .or_else(|_| std::env::var("USER"))
+                .unwrap_or_else(|_| "admin".into());
+            svc.set_attempt_model(&attempt, &model, &reason, &by)
+                .await?;
+            println!("attempt {attempt} model: {model}");
         }
         Cmd::ProjectRename { old, new, force } => {
             let r = svc.rename_project(&old, &new, force).await?;

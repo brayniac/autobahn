@@ -1318,67 +1318,93 @@ async fn prompt_template_fields_are_stored_and_exported() {
     assert_eq!(c["prompt_template"]["version"], WORKER_V);
 }
 
-/// `set_attempt_model` updates the attempt row and records an event.
+/// Setting the model changes what `list_attempts` and the training export
+/// return and writes exactly one event with the old and new model, the
+/// reason and the actor.
 #[tokio::test]
 async fn set_attempt_model_changes_the_model_and_records_an_event() {
     let w = world().await;
+    w.svc.set_training_opt_in("acme", true).await.unwrap();
     let t = task(&w, "One").await;
     let a = attempt(&w, &t, "p", "a", "## Done\n- f").await;
-    // The attempt's model was the one from `attempt()`: Qwen3.5-9B.
+    let other = attempt(&w, &t, "p2", "b", "## Done\n- f").await;
+    for id in [&a, &other] {
+        w.svc
+            .review_attempt(&w.reviewer, &t, id, &accept())
+            .await
+            .unwrap();
+    }
+    let model_of = |list: &[autobahn_server::model::Attempt], id: &str| {
+        list.iter()
+            .find(|x| x.id == id)
+            .unwrap()
+            .agent
+            .model
+            .clone()
+    };
     let list = w.svc.list_attempts(&w.reviewer, &t).await.unwrap();
-    assert_eq!(list[0].agent.model.as_deref(), Some("Qwen3.5-9B"));
-    // Change it.
-    let (id, new_model) = w
-        .svc
-        .set_attempt_model(&a, Some("claude-opus-5-5".into()), "typo")
+    assert_eq!(model_of(&list, &a).as_deref(), Some("Qwen3.5-9B"));
+
+    w.svc
+        .set_attempt_model(&a, "inkling-2-mini", "stale config", "root")
         .await
         .unwrap();
-    assert_eq!(id, a);
-    assert_eq!(new_model, Some("claude-opus-5-5".to_string()));
+
     let list = w.svc.list_attempts(&w.reviewer, &t).await.unwrap();
-    assert_eq!(list[0].agent.model.as_deref(), Some("claude-opus-5-5"));
-    // Clear it.
-    let (id, new_model) = w
-        .svc
-        .set_attempt_model(&a, None, "remove wrong model")
-        .await
-        .unwrap();
-    assert_eq!(id, a);
-    assert_eq!(new_model, None);
-    let list = w.svc.list_attempts(&w.reviewer, &t).await.unwrap();
-    assert!(list[0].agent.model.is_none());
+    assert_eq!(model_of(&list, &a).as_deref(), Some("inkling-2-mini"));
+    assert_eq!(model_of(&list, &other).as_deref(), Some("Qwen3.5-9B"));
+    let (dir, _) = export(&w, &[]).await;
+    let sft = lines(dir.path(), "sft.jsonl");
+    let get = |id: &str| sft.iter().find(|r| r["id"] == id).unwrap()["model"].clone();
+    assert_eq!(get(&a), "inkling-2-mini");
+    assert_eq!(get(&other), "Qwen3.5-9B");
+
+    let rows: Vec<(String,)> =
+        sqlx::query_as("SELECT data FROM events WHERE kind = 'model_changed'")
+            .fetch_all(w.svc.pool())
+            .await
+            .unwrap();
+    assert_eq!(rows.len(), 1);
+    let data: Value = serde_json::from_str(&rows[0].0).unwrap();
+    assert_eq!(
+        data,
+        serde_json::json!({
+            "attempt": a,
+            "from": "Qwen3.5-9B",
+            "to": "inkling-2-mini",
+            "reason": "stale config",
+            "by": "root",
+        })
+    );
 }
 
+/// An unknown attempt id is refused and nothing is written.
 #[tokio::test]
 async fn set_attempt_model_refuses_unknown_attempt() {
     let w = world().await;
+    let t = task(&w, "One").await;
+    let a = attempt(&w, &t, "p", "a", "## Done\n- f").await;
     let err = w
         .svc
-        .set_attempt_model("no-such-attempt", Some("x".into()), "r")
+        .set_attempt_model("no-such-attempt", "x", "r", "root")
         .await
         .unwrap_err();
     assert!(matches!(err, Error::NotFound(_)), "{err}");
-}
-
-/// A model change is not reported by catch_up.
-#[tokio::test]
-async fn set_attempt_model_not_in_catch_up() {
-    use autobahn_server::service::CatchUpQuery;
-    let w = world().await;
-    let t = task(&w, "One").await;
-    let a = attempt(&w, &t, "p", "a", "## Done\n- f").await;
-    w.svc
-        .set_attempt_model(&a, Some("x".into()), "r")
+    let list = w.svc.list_attempts(&w.reviewer, &t).await.unwrap();
+    assert_eq!(
+        list.iter()
+            .find(|x| x.id == a)
+            .unwrap()
+            .agent
+            .model
+            .as_deref(),
+        Some("Qwen3.5-9B")
+    );
+    let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM events WHERE kind = 'model_changed'")
+        .fetch_one(w.svc.pool())
         .await
         .unwrap();
-    let cu = w
-        .svc
-        .catch_up(&w.reviewer, &CatchUpQuery::default())
-        .await
-        .unwrap();
-    for ev in &cu.events {
-        assert_ne!(ev.kind, "model_changed", "{ev:?}");
-    }
+    assert_eq!(n, 0);
 }
 
 /// Pair exports carry the worker template of each side and the labeler

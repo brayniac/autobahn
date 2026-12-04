@@ -739,19 +739,19 @@ impl Service {
         Ok(p)
     }
 
-    /// Change an attempt's model to `model`, which is stored as a bare
-    /// string on the row. Returns the updated attempt (id, model) or an
-    /// error when the attempt id is not found.
+    /// Change an attempt's model to `model`. Returns `NotFound` and changes
+    /// nothing when the attempt id does not exist.
     ///
     /// Records a `model_changed` event in the same transaction, carrying the
-    /// attempt id, old and new model (or `null` when unset) and the supplied
-    /// reason.
+    /// attempt id, the old model (`null` when unset), the new model, the
+    /// reason and `by`, the OS user who ran the admin command.
     pub async fn set_attempt_model(
         &self,
         attempt_id: &str,
-        model: Option<String>,
+        model: &str,
         reason: &str,
-    ) -> Result<(String, Option<String>)> {
+        by: &str,
+    ) -> Result<()> {
         let mut tx = self.write_tx().await?;
         let (customer_id, old_model): (String, Option<String>) = sqlx::query_as(
             "SELECT c.id, a.model FROM attempts a JOIN tasks t ON t.id = a.task_id \
@@ -763,7 +763,7 @@ impl Service {
         .await?
         .ok_or_else(|| Error::NotFound(format!("attempt {attempt_id:?}")))?;
         sqlx::query("UPDATE attempts SET model = ? WHERE id = ?")
-            .bind(&model)
+            .bind(model)
             .bind(attempt_id)
             .execute(&mut *tx)
             .await?;
@@ -780,11 +780,12 @@ impl Service {
                 "from": old_model,
                 "to": model,
                 "reason": reason,
+                "by": by,
             }),
         )
         .await?;
         tx.commit().await?;
-        Ok((attempt_id.to_string(), model))
+        Ok(())
     }
 
     /// Every attempt with stored content from a project opted in to

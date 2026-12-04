@@ -3900,16 +3900,16 @@ rules.
 
 ### Changing an attempt's model
 
-`autobahn-admin attempt-set-model <attempt-id> <model> --reason <text>`
-updates only the `model` column of the attempt row, in the same database
-transaction that records a `model_changed` event carrying `{attempt, from,
-to, reason}`. The old model, the new model (or `null` when cleared), and the
-reason are all in the event payload. An unknown attempt id returns an error.
-The event is not included in `catch_up`.
-
-This command exists for the same reason as `set_training_opt_in` and
-`project-training`: the CLI has no actor context and works directly against
-the database. It is an admin-only operation.
+An attempt records the model the client's config named, which is wrong when
+that config was stale. `autobahn-admin attempt-set-model <attempt-id> <model>
+--reason <text>` sets `attempts.model` and, in the same database transaction,
+records a `model_changed` event with `{attempt, from, to, reason, by}`. `from`
+is `null` when no model was recorded. `by` is the OS user running the command
+(`$SUDO_USER`, else `$USER`, else `admin`), because the admin CLI has no token
+actor. An unknown attempt id is an error with a non-zero exit and changes
+nothing. `list_attempts` and the training export return the new model; the
+old one remains in the event. The event has customer scope and no project, so
+`catch_up` does not report it.
 
 ### Exporting
 
