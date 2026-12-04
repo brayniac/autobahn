@@ -62,6 +62,39 @@ and a `v<digit>` tag builds the server's Debian package.
   after `claude plugin update autobahn-skills@autobahn` once the plugin
   version is raised. For Codex, link the two new skill directories
   (docs/agents.md). (AB-127)
+- `autobahn-server attempt-set-model <attempt-id> <model> --reason <text>`
+  (run as `sudo autobahn-admin attempt-set-model ...`) corrects the model
+  recorded on an attempt. It updates `attempts.model` and records a
+  `model_changed` event with the attempt, old model, new model, reason and the
+  user who ran it, in one transaction. An empty or untrimmed model, an empty
+  reason and an unknown attempt id are errors and change nothing.
+  `list_attempts`, the training export and the metrics `model` label then
+  return the new model; the attempt's counts move from the old label to the
+  new one, which Prometheus reads as a counter reset on the old label. Models
+  on trajectory turns and the handoff keep their stored values. The event is
+  not returned by `catch_up` or any tool; read it with SQL on `events`.
+  (AB-114)
+
+### Fixed
+
+- autobahn-client: an MCP tool call interrupted by a `/mcp reconnect`, or by
+  the client being killed or exiting mid-call, could leave work that needed
+  a manual fix; every call can now be interrupted and called again
+  (docs/design.md, "Interrupted tool calls"). A `checkpoint` stopped
+  between its push and the server call left the pushed commit with no
+  handoff and the lease held; the next client start now records the
+  handoff (or the release) from `<state_dir>/checkpoints/`. If the lease
+  expired before then, the handoff is still recorded, without the release,
+  since the task is already free. A retried `checkpoint` with the same body
+  no longer records a second handoff, and a retried
+  `checkpoint(release=true)` whose release went through returns it instead
+  of refusing with "has no lease to release". A retried `dispatch` after
+  one interrupted before its worker started waits for that one's recovery
+  and starts one job, where it refused with "is being recovered" or
+  "already has a job". Git commands the MCP server runs (pickup's checkout,
+  checkpoint's commit and push) now run in their own process group and
+  finish if the client exits, instead of being killed part-way, which
+  could leave `.git/index.lock` behind. (AB-121)
 
 ## 0.1.11 - 2026-12-03
 

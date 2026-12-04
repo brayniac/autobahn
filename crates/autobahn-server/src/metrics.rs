@@ -2,7 +2,10 @@
 //!
 //! Every series is labelled `model` (the attempt's worker model, empty if
 //! unknown), `agent` and `project` (key). Rows are never deleted, so the
-//! sums only grow and are exposed as counters.
+//! sums only grow and are exposed as counters, with one exception:
+//! `attempt-set-model` moves an attempt's counts from its old `model` label
+//! to the new one, and Prometheus reads the drop on the old label as a
+//! counter reset.
 
 use std::fmt::Write;
 

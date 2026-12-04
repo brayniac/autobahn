@@ -137,12 +137,14 @@ async fn setup() -> Setup {
         agent: "claude-code".into(),
         default_dir: alice_dir.clone(),
         machine: Some("laptop".into()),
+        state_dir: None,
     };
     let bob = Client {
         tracker: Tracker::new(&base, &bob_tok),
         agent: "codex".into(),
         default_dir: bob_dir.clone(),
         machine: Some("desktop".into()),
+        state_dir: None,
     };
     Setup {
         svc,

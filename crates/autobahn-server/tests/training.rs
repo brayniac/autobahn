@@ -1318,6 +1318,140 @@ async fn prompt_template_fields_are_stored_and_exported() {
     assert_eq!(c["prompt_template"]["version"], WORKER_V);
 }
 
+/// Setting the model changes what `list_attempts` and the training export
+/// return and writes exactly one event with the old and new model, the
+/// reason and the actor.
+#[tokio::test]
+async fn set_attempt_model_changes_the_model_and_records_an_event() {
+    let w = world().await;
+    w.svc.set_training_opt_in("acme", true).await.unwrap();
+    let t = task(&w, "One").await;
+    let a = attempt(&w, &t, "p", "a", "## Done\n- f").await;
+    let other = attempt(&w, &t, "p2", "b", "## Done\n- f").await;
+    for id in [&a, &other] {
+        w.svc
+            .review_attempt(&w.reviewer, &t, id, &accept())
+            .await
+            .unwrap();
+    }
+    let model_of = |list: &[autobahn_server::model::Attempt], id: &str| {
+        list.iter()
+            .find(|x| x.id == id)
+            .unwrap()
+            .agent
+            .model
+            .clone()
+    };
+    let list = w.svc.list_attempts(&w.reviewer, &t).await.unwrap();
+    assert_eq!(model_of(&list, &a).as_deref(), Some("Qwen3.5-9B"));
+
+    w.svc
+        .set_attempt_model(&a, "inkling-2-mini", "stale config", "root")
+        .await
+        .unwrap();
+
+    let list = w.svc.list_attempts(&w.reviewer, &t).await.unwrap();
+    assert_eq!(model_of(&list, &a).as_deref(), Some("inkling-2-mini"));
+    assert_eq!(model_of(&list, &other).as_deref(), Some("Qwen3.5-9B"));
+    let (dir, _) = export(&w, &[]).await;
+    let sft = lines(dir.path(), "sft.jsonl");
+    let get = |id: &str| sft.iter().find(|r| r["id"] == id).unwrap()["model"].clone();
+    assert_eq!(get(&a), "inkling-2-mini");
+    assert_eq!(get(&other), "Qwen3.5-9B");
+
+    let rows: Vec<(String,)> =
+        sqlx::query_as("SELECT data FROM events WHERE kind = 'model_changed'")
+            .fetch_all(w.svc.pool())
+            .await
+            .unwrap();
+    assert_eq!(rows.len(), 1);
+    let data: Value = serde_json::from_str(&rows[0].0).unwrap();
+    assert_eq!(
+        data,
+        serde_json::json!({
+            "attempt": a,
+            "from": "Qwen3.5-9B",
+            "to": "inkling-2-mini",
+            "reason": "stale config",
+            "by": "root",
+        })
+    );
+}
+
+/// An unknown attempt id is refused and nothing is written.
+#[tokio::test]
+async fn set_attempt_model_refuses_unknown_attempt() {
+    let w = world().await;
+    let t = task(&w, "One").await;
+    let a = attempt(&w, &t, "p", "a", "## Done\n- f").await;
+    let err = w
+        .svc
+        .set_attempt_model("no-such-attempt", "x", "r", "root")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::NotFound(_)), "{err}");
+    let list = w.svc.list_attempts(&w.reviewer, &t).await.unwrap();
+    assert_eq!(
+        list.iter()
+            .find(|x| x.id == a)
+            .unwrap()
+            .agent
+            .model
+            .as_deref(),
+        Some("Qwen3.5-9B")
+    );
+    let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM events WHERE kind = 'model_changed'")
+        .fetch_one(w.svc.pool())
+        .await
+        .unwrap();
+    assert_eq!(n, 0);
+}
+
+/// An empty or untrimmed model, an empty reason and an over-long field are
+/// refused and change nothing.
+#[tokio::test]
+async fn set_attempt_model_validates_its_arguments() {
+    let w = world().await;
+    let t = task(&w, "One").await;
+    let a = attempt(&w, &t, "p", "a", "## Done\n- f").await;
+    let long = "x".repeat(300);
+    for (model, reason) in [
+        ("", "r"),
+        ("  ", "r"),
+        ("m ", "r"),
+        (" m", "r"),
+        ("m", ""),
+        ("m", "  "),
+        (long.as_str(), "r"),
+        ("m", long.as_str()),
+    ] {
+        let err = w
+            .svc
+            .set_attempt_model(&a, model, reason, "root")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Invalid(_)),
+            "{model:?} {reason:?}: {err}"
+        );
+    }
+    let list = w.svc.list_attempts(&w.reviewer, &t).await.unwrap();
+    assert_eq!(
+        list.iter()
+            .find(|x| x.id == a)
+            .unwrap()
+            .agent
+            .model
+            .as_deref(),
+        Some("Qwen3.5-9B")
+    );
+    let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM events WHERE kind = 'model_changed'")
+        .fetch_one(w.svc.pool())
+        .await
+        .unwrap();
+    assert_eq!(n, 0);
+}
+
 /// Pair exports carry the worker template of each side and the labeler
 /// template of each side's newest review.
 #[tokio::test]

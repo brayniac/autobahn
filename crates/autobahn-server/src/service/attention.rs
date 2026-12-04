@@ -25,11 +25,11 @@ pub const DEFAULT_CATCH_UP_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
 const MAX_DETAIL_CHARS: usize = 2000;
 
 /// Event kinds `catch_up` reports. `progress`, `lease_renewed`,
-/// `customer_created`, `training_opt_in_changed` and `training_changed` are
-/// left out. Progress notes and renewals are frequent and say little about
-/// what changed. The other three record account and data-retention settings
-/// that no task or doc depends on; `get_project` reports a project's
-/// effective training setting.
+/// `customer_created`, `training_opt_in_changed`, `training_changed` and
+/// `model_changed` are left out. Progress notes and renewals are frequent and
+/// say little about what changed. The other four record account,
+/// data-retention and attempt-label changes that no task or doc depends on;
+/// `get_project` reports a project's effective training setting.
 const CATCH_UP_KINDS: [&str; 15] = [
     "project_created",
     "project_updated",
