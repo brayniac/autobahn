@@ -1,5 +1,5 @@
 ---
-status: open
+status: shipped
 opened: 2026-12-04
 updated: 2026-12-04
 task: AB-128
@@ -99,9 +99,21 @@ and 7 (23 of 240); the new helper failed 0 of 240.
   control directory) is found to misread a forked child's lock as a live
   supervisor.
 
+## Verification
+
+- 51 full runs of the supervisor binary with the fix, three copies at once,
+  `--test-threads=32`: the target test passed 51 of 51 and no gc test
+  failed. In one run another test's output split the target's result line,
+  but that run printed no `FAILED`. The same runs had `the_queue_is_fifo`
+  fail 3 times and `recovery_kills_a_dead_workers_leftover_group` once.
+- `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets
+  --locked -- -D warnings` pass. `cargo test --workspace --all-targets
+  --locked` failed once on `the_queue_is_fifo` (AB-124) at load average
+  about 100 from other agents' work, then passed with `--no-fail-fast` on
+  the next run.
+
 ## Left to do
 
-- The 50-run check under load (see the PR body).
 - Other tests that failed under three or four concurrent copies of the
   supervisor binary, not investigated here: `the_queue_is_fifo` (5 times,
   at its 60 s wait; AB-124), `slots_are_per_worker` (2),
