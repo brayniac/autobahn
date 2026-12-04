@@ -1,5 +1,5 @@
 {
-  "description": "Tell a lead when a job it dispatched failed, timed out, or lost its supervisor (autobahn-client notices).",
+  "description": "Tell a lead when a job dispatched from its Claude Code profile failed, timed out, or lost its supervisor (autobahn-client notices, which reports a job only to the profile that dispatched it).",
   "hooks": {
     "SessionStart": [
       {

@@ -5,15 +5,21 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ## Unreleased
 
-### Added
-
-- `autobahn-client` worker config: `model_name` sets the display name used in
-  the commit trailer (for example `Inkling 2 Mini` when `model` is
-  `local-mac/inkling-2-mini`). Every `{model}` in `attribution` is replaced
-  with `model_name`, else `model`; a worker that uses `{model}` with neither
-  set is refused. An empty or whitespace-only `model_name` counts as unset.
-
 ### Upgrading from 0.1.10
+
+- `autobahn-client notices` without `--any-profile` reports a job only to
+  sessions of the Claude Code profile that dispatched it. The shell and the
+  pi extension count as the profile in their `CLAUDE_CONFIG_DIR`, else
+  `~/.claude`. A job dispatched by an older client has no recorded profile
+  and is not reported without `--any-profile`; run
+  `autobahn-client notices --all --any-profile` to read those. A profile
+  whose client uses a non-default state directory must set
+  `AUTOBAHN_STATE_DIR` in its settings `env` for the hook to read it.
+  Restart running Claude Code sessions, or reconnect their MCP client, after
+  upgrading: an old MCP client writes no dispatcher, so the new hook never
+  reports the jobs it dispatches. A 0.1.10 client that rewrites a record
+  also drops `dispatcher`, which hides that job from every profile.
+  (AB-123)
 
 - Workers with no `attribution` key now sign commits
   `Co-Authored-By: <model_name, else model, else agent> <noreply@localhost>`
@@ -27,9 +33,60 @@ and a `v<digit>` tag builds the server's Debian package.
   value with a leading space, or one containing a newline: `model_name`, else
   `model`, used by the default trailer or by `{model}`. Before, such a worker
   dispatched. An empty or whitespace-only `model_name` is read as unset.
+- A Claude Code worker (`trajectory_format = "claude-stream-json"`) that
+  prints its final result and does not exit is stopped about a minute later
+  (`result_grace_seconds`, default 60), and its job ends by the result
+  event. A result printed while Claude Code lists a running background
+  task (a background shell command or agent) does not count. A worker that
+  ended its turn while a `ScheduleWakeup` was pending, with no background
+  task running, was kept alive until the wakeup fired and is now stopped;
+  set `result_grace_seconds = 0` to keep the old behaviour. A 0.1.10 client refuses a client.toml with
+  `result_grace_seconds`. (AB-110)
+
+### Added
+
+- `autobahn-client` worker config: `model_name` sets the display name used in
+  the commit trailer (for example `Inkling 2 Mini` when `model` is
+  `local-mac/inkling-2-mini`). Every `{model}` in `attribution` is replaced
+  with `model_name`, else `model`; a worker that uses `{model}` with neither
+  set is refused. An empty or whitespace-only `model_name` counts as unset.
+- autobahn-client: worker key `result_grace_seconds` (default 60; 0 turns
+  the rule off; values above 3600 are clamped to 3600). A
+  `claude-stream-json` worker whose process is still alive that long after
+  its final `result` event is stopped with SIGTERM, then SIGKILL. 0.1.10 and
+  earlier waited for the process to exit, which a pending `ScheduleWakeup`
+  delayed until the wakeup fired. A result written while the last
+  `background_tasks_changed` line in the stream lists a task is not final.
+  The job ends `failed` if the event has `is_error: true` or a `subtype`
+  other than `success`, else `succeeded`, and is not `timed_out`;
+  `job_status` shows `stopped_after_result` and a warning, and the handoff
+  recorded on the server starts with a note that the worker was stopped
+  after its final result. (AB-110)
+  - Library callers: `WorkerConfig` gains `result_grace_seconds`, `Spec`
+    gains `result_grace_ms`, `Job` gains `stopped_after_result` and
+    `supervisor::Hooks` gains `result_grace_ms`.
+
+### Changed
+
+- autobahn-skills plugin 0.4.3: the delegate skill tells the reviewer to
+  check a worker's handoff for work it meant to resume when `job_status`
+  shows `stopped_after_result: true`. (AB-110)
+- autobahn-client: the worker prompt says that a worker that ends its turn
+  with no tool call or background task running is treated as finished, even
+  with a wakeup scheduled, and that it should wait for something in a tool
+  call or a background task. `prompt_template_version` changes. (AB-110)
 
 ### Fixed
 
+- `autobahn-client notices` told every session that shared a state directory
+  about every job in it, so a session in one Claude Code profile saw the task
+  refs and errors of jobs dispatched from another. `dispatch` now records the
+  dispatching profile (`CLAUDE_CONFIG_DIR`, else `~/.claude`), the client config
+  path and the Claude session id in the job's `state.json`; `notices` reports a
+  job only when the profile matches `--profile` or its own `CLAUDE_CONFIG_DIR`,
+  else `~/.claude`.
+  `--any-profile` restores the old behaviour. Recovery keeps the recorded
+  profile. (AB-123)
 - `autobahn-client` `dispatch` and `list_workers` now use the current
   client.toml, not the one read when the client started. Before, a client
   started before a worker's `model` changed kept dispatching with the old model

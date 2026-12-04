@@ -1,0 +1,16 @@
+{"type":"system","subtype":"hook_started","written_at":"2026-12-03T16:22:07.865Z"}
+{"type":"system","subtype":"hook_response","written_at":"2026-12-03T16:22:08.074Z"}
+{"type":"system","subtype":"init","written_at":"2026-12-03T16:22:08.645Z"}
+{"type":"assistant"}
+{"type":"rate_limit_event","written_at":"2026-12-03T16:22:11.244Z"}
+{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b3qi5iirj","task_type":"local_bash"}],"written_at":"2026-12-03T16:22:13.115Z"}
+{"type":"system","subtype":"task_started","task_id":"b3qi5iirj","task_type":"local_bash","is_backgrounded":true,"written_at":"2026-12-03T16:22:13.116Z"}
+{"type":"user"}
+{"type":"assistant"}
+{"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn","result":"Started the background sleep.","written_at":"2026-12-03T16:22:14.053Z"}
+{"type":"system","subtype":"task_updated","task_id":"b3qi5iirj","patch":{"status":"completed"},"written_at":"2026-12-03T16:23:28.181Z"}
+{"type":"system","subtype":"task_notification","task_id":"b3qi5iirj","status":"completed","written_at":"2026-12-03T16:23:28.181Z"}
+{"type":"system","subtype":"background_tasks_changed","tasks":[],"written_at":"2026-12-03T16:23:28.181Z"}
+{"type":"system","subtype":"init","written_at":"2026-12-03T16:23:28.376Z"}
+{"type":"assistant"}
+{"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn","result":"finished","written_at":"2026-12-03T16:23:30.281Z"}
