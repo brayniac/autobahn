@@ -40,7 +40,18 @@ suspected windows found by reading; each is confirmed or refuted below.
   interruption.
 - docs/design.md "Interrupted tool calls"; the shared-state paragraph
   corrected.
-- `crates/autobahn-client/tests/interrupt.rs`: nine tests.
+- `crates/autobahn-client/tests/interrupt.rs`: fourteen tests.
+- After review of 00a8a1a (f095324, e1a9669 and the commit after them):
+  - a `pushing` record with release whose lease expired and was swept is
+    recorded with `write_handoff` (`checkpoints::lapsed_release`), at
+    start and on a retry, when the caller made the task's last claim;
+  - `resume_one` rejects a record whose claim is no longer the task's last,
+    as the retry already did;
+  - `on_remote` fetches a remote tip that is not in the local object store
+    before the ancestry check, and returns an error if the fetch fails;
+  - `.rejected.json` records are removed at start after 30 days
+    (`REJECTED_TTL`);
+  - design.md, git.rs: a git command is unbounded once the client exits.
 
 ## Findings per window
 
@@ -68,7 +79,22 @@ suspected windows found by reading; each is confirmed or refuted below.
    and a retry after an applied `write_handoff` stored a second handoff.
    Tests `a_checkpoint_killed_after_its_push_is_recorded_by_the_next_client`,
    `a_retried_checkpoint_records_one_handoff`,
-   `a_retried_checkpoint_with_release_records_one_handoff`.
+   `a_retried_checkpoint_with_release_records_one_handoff`,
+   `a_checkpoint_killed_before_its_push_leaves_nothing_recorded`.
+   The review of 00a8a1a found three gaps by reading, and each was
+   reproduced by a test that failed before the fix:
+   - a release whose lease expired before the next start was rejected
+     ("has no lease to release"), leaving the push with no handoff, at
+     start and on a retry
+     (`a_release_whose_lease_expired_is_recorded_as_a_handoff`,
+     `a_retried_release_whose_lease_expired_records_the_handoff`);
+   - the start did not compare the record's claim with the task's last, so
+     a record from before a newer claim and handoff by the same actor was
+     recorded on top of the newer handoff
+     (`a_record_from_an_earlier_claim_is_not_recorded`);
+   - `on_remote` returned "not pushed" when the remote tip was a commit the
+     repository had not fetched, and the record was removed
+     (`a_pushed_commit_built_on_elsewhere_is_still_recorded`).
 4. `cancel_job`. Refuted: the cancel file is written before the wait and
    the supervisor reads it. Test
    `a_cancel_whose_client_is_killed_still_cancels`.
@@ -123,6 +149,27 @@ suspected windows found by reading; each is confirmed or refuted below.
   returns the first handoff and writes none, so it does not extend the
   lease as `write_handoff` would; I judged that acceptable, since nothing
   changed.
+- A release whose lease lapsed is recorded as a handoff, without the
+  release, only when a record of the same round exists (start, or a retry
+  with the same body and claim). The push has already landed in that case,
+  and the task is already free, so recording the handoff gives the next
+  claimant the commit. The record's `release_state` and note are not
+  applied: with no lease the caller cannot set the state, and a task the
+  caller meant to block is back in ready. A first `checkpoint(release)`
+  with no lease is still refused before anything is pushed. Reopen if the
+  server gains a way to set the state of a task without a lease.
+- `on_remote` fetches an unknown tip rather than returning an error at
+  once, so the common case (someone pushed on top) completes in one start;
+  a failed fetch leaves the record for the next start.
+- No watchdog for a git command left running after the client exits. The
+  commands are the person's own git with their hooks, so the same hang
+  stops their own git; the next commit fails naming the lock file, and
+  completing a record needs only `ls-remote` and `fetch`. Reopen if a hung
+  hook after a reconnect is seen in practice.
+- `checkpoints/` growth: `.rejected.json` removed after 30 days; `.lock`
+  files kept, because unlinking a lock file another process has open lets
+  two processes hold it; records are one per task, so the directory is
+  bounded by the number of tasks checkpointed.
 - Git outlives the call in the MCP process only. A supervisor's git must
   stay in its process group, because recovery kills a dead supervisor's
   group (`procs::kill_owner_group`, test hook `in_finishing_git`).
@@ -146,6 +193,13 @@ one failed at the asserting line:
 | `git::outlive_caller` not called | `a_git_commit_outlives_a_client_that_exits_mid_call` (commit never lands) |
 | cancel file written after the pause point | `a_cancel_whose_client_is_killed_still_cancels` (job not canceled) |
 | the record's claim condition dropped (the first version) | `tests/handoff.rs` codex session-id and model tests (second round's handoff deduped) |
+| `resume_one`'s claim comparison skipped (M8) | `a_record_from_an_earlier_claim_is_not_recorded` (no rejected record in 30 s) |
+| `resume_one`'s lapsed release forced off (M9) | `a_release_whose_lease_expired_is_recorded_as_a_handoff` (no handoff in 60 s) |
+| `Client::checkpoint`'s lapsed release forced off (M10) | `a_retried_release_whose_lease_expired_records_the_handoff` (refused) |
+| `on_remote` skips the fetch of an unknown tip (M11) | `a_pushed_commit_built_on_elsewhere_is_still_recorded` (no handoff in 60 s) |
+| `resume_one` keeps a record whose commit is not on the remote (M12) | `a_checkpoint_killed_before_its_push_leaves_nothing_recorded` (record not removed) |
+| `expire_rejected` removes nothing (M13) | unit test `checkpoints::tests::a_start_removes_only_old_rejected_records` |
+| retried release's `existing` path returns no task (M14) | `a_retried_checkpoint_with_release_records_one_handoff` |
 | supervisor compares against no snapshot | `the_shared_state_report_does_not_need_the_dispatching_client` (no `config: changed`) |
 
 ## Ruled out
