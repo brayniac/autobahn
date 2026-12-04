@@ -194,7 +194,7 @@ pub const AFTER_WORKER_LIMIT_FILE: &str = "after-worker-limit";
 /// A limit as recovery reports it: whole hours as `4 h`, else seconds.
 fn limit_text(limit: Duration) -> String {
     let s = limit.as_secs();
-    if s > 0 && s % 3600 == 0 {
+    if s > 0 && s.is_multiple_of(3600) {
         format!("{} h", s / 3600)
     } else {
         format!("{s} s")
