@@ -2639,17 +2639,17 @@ A signal after the gate byte and before `worker.exec_ok` is recorded (step
 pipe then gives an `exec` errno the stop path continues as the start-stage
 path (step 2 below).
 
-In `finishing` and `uploading`, the worker's group is already dead and
-`finish` has started or returned. The supervisor writes `stopped_by` and
-nothing else: `phase` stays, and the current step continues. If the
-process lives to the end, the job ends as it would have, with a warning
-"got <signal> in phase <phase> and finished anyway". If SIGKILL follows,
-or the after-worker limit ("After the worker", after step 7) passes first
-and the supervisor kills itself, a later recovery takes the `finishing` or
-`uploading` branch of subsection 2. Starting the stop path here would push from a worktree that `uploading`
-may have removed, build a second attempt with a new key, and overwrite
-`end` on a task already in `review`. Logout makes this case likely,
-because the worker and the supervisor get SIGTERM together.
+In `finishing` and `uploading`, the worker's group is already dead and `finish`
+has started or returned. The supervisor writes `stopped_by` and nothing else:
+`phase` stays, and the current step continues. If the process lives to the end,
+the job ends as it would have, with a warning "got <signal> in phase <phase> and
+finished anyway". If SIGKILL follows, or the after-worker limit ("After the
+worker", after step 7) passes first and the supervisor kills itself, a later
+recovery takes the `finishing` or `uploading` branch of subsection 2. Starting
+the stop path here would push from a worktree that `uploading` may have removed,
+build a second attempt with a new key, and overwrite `end` on a task already in
+`review`. Logout makes this case likely, because the worker and the supervisor
+get SIGTERM together.
 
 In `stopping` a further signal is ignored. In the queue, start and worker
 stages the stop path does the fast parts first:

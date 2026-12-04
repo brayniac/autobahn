@@ -68,12 +68,13 @@ retry delays). No test drives each of those to its limit.
 Some steps are not bounded on their own. `Snapshot::take`
 (crates/autobahn-client/src/shared_state.rs) reads `info/attributes` and
 `info/exclude` with a blocking `std::fs::read`, which never returns if a
-worker replaces one with a FIFO. The /cs:review of 409409c reproduced this:
-in a run of `gc::cache_dirs_warning`, `git status` timed out after 300 s,
-then the read blocked, and the backstop at a 3 s test limit killed the
-supervisor. So a release supervisor can hang in `finishing`, and the
-backstop is what bounds it. The FIFO read is filed as its own task (a
-non-blocking read in `Snapshot::take`) and not fixed here.
+worker replaces one with a FIFO. The /cs:review of 409409c reproduced this
+in two runs. With no limit, `git status` in `gc::cache_dirs_warning`
+blocked until its 300 s timeout and then `std::fs::read` blocked with no
+children (seen by `sample` at 340 s). With a 3 s test limit, the backstop
+killed the supervisor and its `git status`. So a release supervisor can
+hang in `finishing`, and the backstop is what bounds it. The FIFO read is
+AB-131 (a non-blocking read in `Snapshot::take`) and not fixed here.
 
 ## Decisions (and why)
 
@@ -141,8 +142,11 @@ d036f4a, ed02e92 (the marker). Tests in tests/supervisor.rs:
 ## Left to do
 
 - `Snapshot::take`'s blocking reads of `info/attributes` and `info/exclude`
-  (Production, above), filed as its own task.
-
+  (Production, above): AB-131.
+- When recovery finds the job's result already recorded, the limit note
+  goes into the job's warnings (supervisor.rs, `recover_main`). No test
+  covers that branch: removing the warnings push leaves
+  `a_supervisor_stuck_in_finishing_is_killed_at_its_limit` passing.
 - The recovery path (`recover_main`) has no backstop of its own. Its steps
   are bounded the same way by reading; not tested.
 - On macOS, a process started by a test that detaches and does not name the
