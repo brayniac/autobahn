@@ -137,13 +137,27 @@ impl Client {
             None => None,
         };
         let me = self.whoami_for_checkpoint().await?;
-        // The record an earlier, interrupted call of this checkpoint left.
+        let refused = |msg: String| anyhow::anyhow!("checkpoint refused, nothing committed: {msg}");
+        let detail: Value = self
+            .tracker
+            .call("get_task", json!({ "task": a.task }))
+            .await
+            .map_err(|e| refused(format!("{e:#}")))?;
+        let claim = checkpoints::last_claim(&detail);
+        // The record an earlier, interrupted call of this checkpoint left:
+        // same server, actor and body, and no claim of the task since (a
+        // pickup since starts a new round, whose checkpoint must write).
         let prior = records
             .as_ref()
             .and_then(|r| r.read(&a.task))
             .filter(|r| r.server.trim_end_matches('/') == self.tracker.base().trim_end_matches('/'))
-            .filter(|r| r.actor == me && r.handoff.body == a.body);
-        if let Err(e) = self.check_can_hand_off(&a.task, a.release, &me).await {
+            .filter(|r| r.actor == me && r.handoff.body == a.body && r.claim == claim);
+        // Refuse a checkpoint the server would refuse, before anything is
+        // committed or pushed. The server checks again when the handoff is
+        // recorded; this keeps a mistyped reference or a lost lease from
+        // producing a push.
+        if let Some(why) = checkpoints::refusal(&detail, &me, a.release) {
+            let e = refused(why);
             // A retry of a call that recorded its handoff (a release leaves
             // no lease, so the check refuses it): return what was recorded.
             if let (Some(rec), Some(records)) = (prior, &records)
@@ -186,6 +200,7 @@ impl Client {
             repo_root: repo.root.clone(),
             remote: target.remote.clone(),
             stage: checkpoints::Stage::Pushing,
+            claim,
             updated_ms: 0,
         };
         if let Some(r) = &records {
@@ -311,25 +326,6 @@ impl Client {
             .as_str()
             .unwrap_or_default()
             .to_string())
-    }
-
-    /// Refuse a checkpoint the server would refuse, before anything is
-    /// committed or pushed: a task that does not exist or is closed, one
-    /// leased to another actor, one with no lease that the caller was not
-    /// the last to claim, and, with `release`, one with no lease.
-    /// The server checks again when the handoff is recorded; this only
-    /// keeps a mistyped reference or a lost lease from producing a push.
-    async fn check_can_hand_off(&self, task: &str, release: bool, me: &str) -> Result<()> {
-        let refused = |msg: String| anyhow::anyhow!("checkpoint refused, nothing committed: {msg}");
-        let detail: Value = self
-            .tracker
-            .call("get_task", json!({ "task": task }))
-            .await
-            .map_err(|e| refused(format!("{e:#}")))?;
-        match checkpoints::refusal(&detail, me, release) {
-            Some(why) => Err(refused(why)),
-            None => Ok(()),
-        }
     }
 
     /// Claim a task and check out the commit its latest handoff points at.

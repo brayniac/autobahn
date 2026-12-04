@@ -70,6 +70,10 @@ pub struct Record {
     /// The remote name pushed to.
     pub remote: String,
     pub stage: Stage,
+    /// The id of the task's last `task_claimed` event when the checkpoint
+    /// started. A retry is recognised only while it is still the last.
+    #[serde(default)]
+    pub claim: Option<i64>,
     pub updated_ms: u64,
 }
 
@@ -245,6 +249,17 @@ pub fn refusal(detail: &Value, me: &str, release: bool) -> Option<String> {
             "you do not hold the lease on {reference} and were not its last holder; pickup first"
         )),
     }
+}
+
+/// The id of the last `task_claimed` event in `detail` (`get_task`'s
+/// answer).
+pub fn last_claim(detail: &Value) -> Option<i64> {
+    detail["history"]
+        .as_array()?
+        .iter()
+        .rev()
+        .find(|e| e["kind"] == "task_claimed")
+        .and_then(|e| e["id"].as_i64())
 }
 
 /// Whether `commit` is on `remote`'s `branch`: the branch's tip, or an
