@@ -63,6 +63,10 @@ pub const KEEP: &[&str] = &[
 /// before the sweep touches it.
 pub const NO_STATE_QUIET: Duration = Duration::from_secs(60 * 60);
 
+/// The reason a done job is kept when another process holds its
+/// supervisor lock.
+pub const LOCK_HELD: &str = "its supervisor lock is held by another process";
+
 /// How often a client's MCP server runs the sweep.
 pub const SWEEP_EVERY: Duration = Duration::from_secs(60 * 60);
 
@@ -1010,12 +1014,7 @@ async fn sweep_job(layout: &Layout, id: &str, opts: &Options) -> Vec<Item> {
         match procs::try_lock_existing(&ctl.join(LOCK_FILE)) {
             Ok(Some(l)) => lock = Some(l),
             Ok(None) => {
-                return vec![kept(
-                    id,
-                    &job_dir,
-                    "its supervisor lock is held by another process",
-                    opts,
-                )];
+                return vec![kept(id, &job_dir, LOCK_HELD, opts)];
             }
             Err(e) => {
                 return vec![kept(

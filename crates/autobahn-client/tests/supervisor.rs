@@ -414,7 +414,8 @@ async fn kill_supervisor(s: &Setup, id: &str) -> i32 {
     pid
 }
 
-/// Wait until a job's supervisor lock is free and its phase is done.
+/// Wait until a job's phase is done. The supervisor writes `done` before
+/// it exits, so its lock can still be held.
 async fn wait_done(d: &Dispatcher, id: &str, secs: u64) -> autobahn_client::dispatch::Job {
     let j = d.wait(id, Duration::from_secs(secs)).await.unwrap();
     if j.phase.as_deref() != Some("done") {
@@ -3330,12 +3331,44 @@ async fn wait_jobs_unused(s: &Setup) {
     }
 }
 
+/// Sweep once no process is in a job directory (giving up after 10 s), and
+/// again while it keeps a job for a held supervisor lock (see
+/// [`sweep_now_unlocked`]).
 async fn sweep(s: &Setup, opts: &autobahn_client::gc::Options) -> autobahn_client::gc::Report {
     wait_jobs_unused(s).await;
-    sweep_now(s, opts).await
+    sweep_now_unlocked(s, opts).await
 }
 
-/// [`sweep`] without the wait.
+/// [`sweep_now`], repeated for up to 10 s while the report keeps a job
+/// because its supervisor lock is held. A supervisor writes `done` before
+/// it exits and drops the lock. And while this process holds a lock (a
+/// dispatcher checking a job, a sweep, a test), a child that another test
+/// thread forks holds it until it calls `exec`: `pre_exec` spawns fork,
+/// and the descriptor is close-on-exec
+/// (AB-128). A sweep that finds a job's lock held leaves that job alone, so
+/// repeating it changes nothing for that job; what earlier passes of a real
+/// sweep removed is carried into the returned report.
+async fn sweep_now_unlocked(
+    s: &Setup,
+    opts: &autobahn_client::gc::Options,
+) -> autobahn_client::gc::Report {
+    let t0 = std::time::Instant::now();
+    let mut removed = Vec::new();
+    loop {
+        let mut r = sweep_now(s, opts).await;
+        let held = r.kept().any(|i| i.reason == autobahn_client::gc::LOCK_HELD);
+        if !held || t0.elapsed() >= Duration::from_secs(10) {
+            r.items.splice(0..0, removed);
+            return r;
+        }
+        if !opts.dry_run {
+            removed.extend(r.removed().cloned());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// One sweep, with none of [`sweep`]'s waits or retries.
 async fn sweep_now(s: &Setup, opts: &autobahn_client::gc::Options) -> autobahn_client::gc::Report {
     let layout = autobahn_client::jobfiles::Layout::new(&s.tmp.path().join("state"));
     autobahn_client::gc::sweep(&layout, opts).await
@@ -3518,7 +3551,7 @@ async fn gc_never_touches_a_dir_in_use() {
         .spawn()
         .unwrap();
     let ended = ended_ms(&s, &j.id);
-    let r = sweep_now(&s, &gc_options(ended + 30 * DAY_MS)).await;
+    let r = sweep_now_unlocked(&s, &gc_options(ended + 30 * DAY_MS)).await;
     let _ = child.kill();
     let _ = child.wait();
     assert!(removed_paths(&r).is_empty(), "{}", r.render());
@@ -3796,7 +3829,9 @@ async fn gc_skips_a_done_job_whose_supervisor_lock_is_held() {
     let (_d, j) = builder_job(&s, 3).await;
     let jd = job_dir(&s, &j.id);
     let ended = ended_ms(&s, &j.id);
-    // The supervisor writes `done` before it exits and drops the lock.
+    // The supervisor writes `done` before it exits and drops the lock, and
+    // a child forked by another test thread can hold it for a moment after
+    // (see `sweep_now_unlocked`).
     let path = ctl(&s, &j.id).join("supervisor.lock");
     let mut lock = None;
     for _ in 0..200 {
@@ -3807,16 +3842,20 @@ async fn gc_skips_a_done_job_whose_supervisor_lock_is_held() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let lock = lock.expect("the supervisor lock is free within 10 s of the job's end");
-    let r = sweep(&s, &gc_options(ended + 30 * DAY_MS)).await;
+    // Not `sweep`: it would retry for 10 s on the lock this test holds.
+    wait_jobs_unused(&s).await;
+    let r = sweep_now(&s, &gc_options(ended + 30 * DAY_MS)).await;
     assert!(removed_paths(&r).is_empty(), "{}", r.render());
     assert!(
         r.kept()
-            .any(|i| i.path == jd && i.reason.contains("lock is held")),
+            .any(|i| i.path == jd && i.reason == autobahn_client::gc::LOCK_HELD),
         "{}",
         r.render()
     );
     assert!(jd.join("worktree").exists());
     drop(lock);
+    // A child another test thread forked while `lock` was open holds the
+    // lock until it calls `exec`; `sweep` sweeps again until it is free.
     let r = sweep(&s, &gc_options(ended + 30 * DAY_MS)).await;
     assert_eq!(removed_paths(&r), vec![jd.clone()], "{}", r.render());
 }
