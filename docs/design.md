@@ -810,14 +810,29 @@ prevent:
 - Files under the hooks directory, including subdirectories such as
   `hooks/pre-commit.d/`. Reported.
 - `info/attributes` and `info/exclude`. Reported. They are opened with
-  `O_NONBLOCK` (a symlink is followed), and only a regular file is read. A
-  watched file that is not one (a FIFO, socket, device or directory, or a
-  symlink to one) fails the job before any git command in `finishing` runs,
-  because git reads these files and a FIFO holds each command until its 300 s
-  timeout (AB-131). The job ends `failed` with an error naming the file, the
-  worktree is kept, `finish`'s commit and push are not attempted, and the
-  worktree diff and the scratch search that run git are skipped. The file is
-  left in the repository's git directory for the owner to remove.
+  `O_NONBLOCK` (a symlink is followed), and only a regular file is read. Git
+  reads these files, and a FIFO, socket, character device or block device (or
+  a symlink to one) holds each git command until its 300 s timeout (AB-131).
+  So when one of those is at either path, no git command runs:
+  - in `finishing`, the job ends `failed` with an error naming the file, the
+    worktree is kept, `finish`'s commit and push are not attempted, and the
+    worktree diff and the scratch search that run git are skipped;
+  - on the stop path (SIGTERM or a signal to the supervisor), the cache
+    directory check, the side-branch commit and push, and the worktree diff
+    are skipped, and the job's error says no git command was run (AB-134);
+  - in recovery, the handoff's head, push check and diff are skipped, and the
+    handoff says so (AB-134);
+  - in the client's gc sweep, a worktree whose common directory has such a
+    file is kept with no git command run in it, and the sweep's item says so
+    (AB-134). The common directory is read from the worktree's `.git` and
+    `commondir` files, with no git command.
+
+  Any other file that cannot be read or compared (a directory, or an open or
+  read error such as EACCES) does not block git, and git itself only warns
+  about an unreadable exclude file. It is reported as a shared-state warning
+  ("Watched files that are not regular files (not compared)") and the job is
+  not failed, as before AB-131 when such a file counted as absent. The file
+  is left in the repository's git directory for the owner to remove.
 - `info/grafts` (git still honours it), `rr-cache` (creating it enables
   rerere for the user's merges), `shallow` and `objects/info/alternates`. Not
   compared.

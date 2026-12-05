@@ -1,7 +1,7 @@
 ---
 status: shipped
 opened: 2026-12-04
-updated: 2026-12-04
+updated: 2026-12-05
 task: AB-131
 branch: task/ab-131
 prs: [60]
@@ -48,14 +48,31 @@ review, see `2026-12-04-supervisor-stuck-in-finishing.md`).
 ## Not covered
 
 Other files git reads that a worker could replace with a FIFO (`config`,
-hooks, `info/sparse-checkout`) are not checked. The hourly `gc` sweep runs
-git in a kept worktree and was not changed. I did not test either.
+hooks, `info/sparse-checkout`) are not checked. Dispatch time is not checked.
 
-The round-2 review found more paths that run git without the check: the
-stop path (`stop()`, run on cancel or signal), recovery, and the gc sweep.
-It also found that an unreadable `info/exclude` (EACCES) or a directory
-there now fails the job, where before it counted as absent. All four are
-AB-134.
+## Follow-up (AB-134)
+
+The round-2 review found paths that ran git without the check, and that an
+unreadable `info/exclude` (EACCES) or a directory there failed the job where
+before it counted as absent. AB-134 changed:
+
+- The stop path (`stop()` in `supervisor.rs`), recovery (`recovery_handoff`,
+  `build_recovered_attempt`, `finish_attempt`) and the gc sweep
+  (`gc::sweep_job`) now check first (`Sup::check_git_blocked`,
+  `gc::blocked_git_in`) and run no git command when a watched file blocks. The
+  stop path says so in the job's error, recovery in its handoff, the sweep in
+  its kept item. The sweep finds the common directory without git
+  (`gc::worktree_common_dir`).
+- Only a FIFO, socket, or character or block device (symlinks followed) is
+  blocking. `read_watched_file` returns `WatchedErr::Blocks` for those and
+  `WatchedErr::Unreadable` for the rest, which is a warning. The function
+  `non_regular_watched_file` is now `blocking_watched_file`.
+- The `bounded` test helper reports a panicking test body as a panic.
+  The dispatch tests also assert that the worktree is kept and the FIFO is
+  untouched.
+
+Not covered: the sweep's `finish_partial_removal` (worktree already gone) runs
+git in the main repository and does not check.
 
 ## Verification
 
@@ -66,3 +83,12 @@ removing the pre-git check fails both dispatch tests (about 51 s each);
 restoring `std::fs::read` in `Snapshot::take` fails three unit tests at their
 10 s timeout; adding `O_NOFOLLOW` fails the symlink-to-regular and
 symlink-to-FIFO tests.
+
+AB-134 tests: `a_sigterm_with_a_fifo_at_git_info_runs_no_git`
+(`tests/supervisor.rs`), `gc_keeps_a_worktree_with_a_fifo_in_its_git_info_without_running_git`,
+`an_unreadable_git_info_exclude_warns_and_the_job_succeeds`
+(`tests/dispatch.rs`) and unit tests in `shared_state.rs`. Mutations, each seen
+red: no check on the stop path (job stays `stopping`, 56 s); no check in the
+sweep (no return in 10 s); open errors treated as blocking (mode 000 tests
+fail); a FIFO treated as non-blocking (both FIFO dispatch tests and two unit
+tests fail).
