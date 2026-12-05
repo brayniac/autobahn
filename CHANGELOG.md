@@ -24,6 +24,12 @@ and a `v<digit>` tag builds the server's Debian package.
   at a different repository still refuses the push. Present in 0.1.12 and
   earlier. (AB-137)
 
+### Changed
+
+- autobahn-client: `job_status`'s output schema no longer lists a top-level
+  `warnings`, which was never present in its output. Per-job `warnings` are
+  unchanged. Library callers: `mcp::Items` loses `warnings`.
+
 ## 0.1.12 - 2026-12-04
 
 ### Upgrading from 0.1.11
