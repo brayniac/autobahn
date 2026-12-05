@@ -811,21 +811,26 @@ prevent:
   `hooks/pre-commit.d/`. Reported.
 - `info/attributes` and `info/exclude`. Reported. They are opened with
   `O_NONBLOCK` (a symlink is followed), and only a regular file is read. Git
-  reads these files, and a FIFO, socket, character device or block device (or
-  a symlink to one) holds each git command until its 300 s timeout (AB-131).
-  So when one of those is at either path, no git command runs:
+  reads these files, and a FIFO (or a symlink to one) holds each git command
+  until its 300 s timeout (AB-131). Character and block devices are treated the
+  same way as a precaution. A socket cannot be opened (EOPNOTSUPP), so it is
+  reported as unreadable like any other file that cannot be read. So when a
+  FIFO or device is at either path, no git command runs:
   - in `finishing`, the job ends `failed` with an error naming the file, the
     worktree is kept, `finish`'s commit and push are not attempted, and the
     worktree diff and the scratch search that run git are skipped;
   - on the stop path (SIGTERM or a signal to the supervisor), the cache
     directory check, the side-branch commit and push, and the worktree diff
-    are skipped, and the job's error says no git command was run (AB-134);
+    are skipped, and the job's error and the release handoff say no git
+    command was run (AB-134);
   - in recovery, the handoff's head, push check and diff are skipped, and the
     handoff says so (AB-134);
   - in the client's gc sweep, a worktree whose common directory has such a
     file is kept with no git command run in it, and the sweep's item says so
     (AB-134). The common directory is read from the worktree's `.git` and
-    `commondir` files, with no git command.
+    `commondir` files, with no git command. Both are read without blocking, and a
+    FIFO at either counts as blocking. A `.git` that is a symlink to a
+    directory is followed.
 
   Any other file that cannot be read or compared (a directory, or an open or
   read error such as EACCES) does not block git, and git itself only warns

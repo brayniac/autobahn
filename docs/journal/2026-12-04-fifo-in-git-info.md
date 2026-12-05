@@ -63,16 +63,27 @@ before it counted as absent. AB-134 changed:
   stop path says so in the job's error, recovery in its handoff, the sweep in
   its kept item. The sweep finds the common directory without git
   (`gc::worktree_common_dir`).
-- Only a FIFO, socket, or character or block device (symlinks followed) is
-  blocking. `read_watched_file` returns `WatchedErr::Blocks` for those and
+- Only a FIFO, or a character or block device (symlinks followed) is
+  blocking. A socket's open fails at once (EOPNOTSUPP), so it is unreadable,
+  not blocking. `read_watched_file` returns `WatchedErr::Blocks` for those and
   `WatchedErr::Unreadable` for the rest, which is a warning. The function
   `non_regular_watched_file` is now `blocking_watched_file`.
 - The `bounded` test helper reports a panicking test body as a panic.
   The dispatch tests also assert that the worktree is kept and the FIFO is
   untouched.
 
+Round 2 of AB-134 found that the check itself could block: `worktree_common_dir`
+read `commondir` with `read_to_string`, so a FIFO there hung the stop path,
+recovery and the sweep. It also missed a `.git` that is a symlink to a
+directory. `worktree_common_dir` now returns `CommonDir::{Path, Blocked,
+Unknown}`, reads `.git` and `commondir` with `read_watched_file`, and follows
+the symlink. The stop path's release handoff is written after the check and
+says no git ran.
+
 Not covered: the sweep's `finish_partial_removal` (worktree already gone) runs
-git in the main repository and does not check.
+git in the main repository and does not check. A reviewer ran its git commands
+against a FIFO at `info/exclude` and at `info/attributes` on git 2.54 and none
+blocked.
 
 ## Verification
 
@@ -92,3 +103,10 @@ red: no check on the stop path (job stays `stopping`, 56 s); no check in the
 sweep (no return in 10 s); open errors treated as blocking (mode 000 tests
 fail); a FIFO treated as non-blocking (both FIFO dispatch tests and two unit
 tests fail).
+
+Round 2 tests: `gc_keeps_a_worktree_with_a_fifo_at_commondir_without_blocking`
+and `gc_keeps_a_worktree_with_a_symlinked_dot_git_and_a_fifo_without_running_git`
+(`tests/supervisor.rs`), `the_recovery_no_git_note_has_no_run_of_spaces`, and the
+handoff assertions in `a_sigterm_with_a_fifo_at_git_info_runs_no_git`.
+Mutations, each seen red: `read_to_string` for `commondir` (sweep does not
+return in 10 s); `symlink_metadata` for the `.git` directory test (same).
