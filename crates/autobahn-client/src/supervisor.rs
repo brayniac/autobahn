@@ -955,6 +955,17 @@ struct Sup {
 }
 
 impl Sup {
+    /// The watched git file (`info/attributes`, `info/exclude`) in the
+    /// worktree's common directory that would block git, if any. Sets
+    /// `git_blocked`. Run before a git command on a path where the worker may
+    /// have planted a FIFO (stop path, recovery).
+    fn check_git_blocked(&self) -> Option<String> {
+        let b = gc::blocked_git_in(self.worktree());
+        self.git_blocked
+            .store(b.is_some(), std::sync::atomic::Ordering::Relaxed);
+        b
+    }
+
     fn st(&self) -> State {
         self.state
             .lock()
@@ -2633,9 +2644,21 @@ async fn stop(
         }
     }
     let mut code = None;
+    // A FIFO the worker put at `info/attributes` or `info/exclude` blocks every
+    // git command until its 300 s timeout. With one there, run no git.
+    let blocked = if in_worker {
+        sup.check_git_blocked()
+    } else {
+        None
+    };
+    let blocked_note = blocked
+        .as_ref()
+        .map(|b| format!("no git command was run (no side-branch push, no diff), because {b}"));
     if in_worker {
         // 4.
-        if let (Some(target), Some(side)) = (prep.push_target.clone(), side.clone()) {
+        if let (Some(target), Some(side)) = (prep.push_target.clone(), side.clone())
+            && blocked.is_none()
+        {
             if let Some(w) = gc::cache_dirs_warning(sup.worktree()).await {
                 let _ = sup.save(|s| s.job.warnings.push(w));
             }
@@ -2663,7 +2686,10 @@ async fn stop(
             })?;
         }
         // 5.
-        let error = format!("stopped by {name} in phase {phase_before}");
+        let mut error = format!("stopped by {name} in phase {phase_before}");
+        if let Some(n) = &blocked_note {
+            error = format!("{error}; {n}");
+        }
         let mut job = sup.st().job;
         job.error = Some(error.clone());
         let fi = FinishInput {
@@ -2676,8 +2702,11 @@ async fn stop(
             body: None,
             handoff_is_workers: false,
         };
-        let diff =
-            dispatch::worktree_diff(sup.worktree(), &sup.hooks_dir(), &job.base_commit).await;
+        let diff = if blocked.is_some() {
+            None
+        } else {
+            dispatch::worktree_diff(sup.worktree(), &sup.hooks_dir(), &job.base_commit).await
+        };
         let key = format!("{}-{}", sup.id, now_nanos());
         let (attempt, notes) = sup.new_attempt(&job, &fi, code, None, diff, key);
         let r = sup.upload(&attempt, UploadMode::InJob).await;
@@ -2694,6 +2723,9 @@ async fn stop(
     }
     // 6.
     let mut error = format!("stopped by {name} in phase {phase_before}");
+    if let Some(n) = blocked_note {
+        error = format!("{error}; {n}");
+    }
     if let Some(what) = not_released {
         error = format!("{error}; {what}");
     }
@@ -2848,7 +2880,7 @@ async fn after_worker(sup: &mut Sup, sig: &Signals, lr: LoopResult, prep: &Prepa
     // is not a regular file, run no git command and fail the job. The file is
     // in the user's repository, so it is left as it is.
     let bad_watched = match Repo::open(&sup.spec.repo_root).await {
-        Ok(repo) => shared_state::non_regular_watched_file(&repo)
+        Ok(repo) => shared_state::blocking_watched_file(&repo)
             .await
             .unwrap_or(None),
         Err(_) => None,
@@ -3465,7 +3497,11 @@ async fn recover_main(layout: Layout, id: String, payload: Payload) -> Result<()
                                     "its handoff was refused ({e:#}); the worktree {} is kept, \
                                      last commit {}",
                                     sup.worktree().display(),
-                                    worktree_head(sup.worktree()).await.unwrap_or_default()
+                                    if sup.check_git_blocked().is_some() {
+                                        "(unknown: git is blocked)".to_string()
+                                    } else {
+                                        worktree_head(sup.worktree()).await.unwrap_or_default()
+                                    }
                                 )),
                             }
                         } else {
@@ -3713,13 +3749,17 @@ fn build_recovered_attempt_sync(sup: &Sup, id: &str, diff: Option<String>) -> Re
 
 fn build_recovered_attempt(sup: &mut Sup, id: &str) -> Result<()> {
     let st = sup.st();
-    let diff = tokio::task::block_in_place(|| {
-        tokio::runtime::Handle::current().block_on(dispatch::worktree_diff(
-            sup.worktree(),
-            &sup.hooks_dir(),
-            &st.job.base_commit,
-        ))
-    });
+    let diff = if sup.check_git_blocked().is_some() {
+        None
+    } else {
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(dispatch::worktree_diff(
+                sup.worktree(),
+                &sup.hooks_dir(),
+                &st.job.base_commit,
+            ))
+        })
+    };
     build_recovered_attempt_sync(sup, id, diff)
 }
 
@@ -3732,8 +3772,11 @@ async fn finish_attempt(sup: &mut Sup, id: &str) -> Result<Option<String>> {
     }
     if !sup.ctl.join(PENDING_ATTEMPT_FILE).is_file() {
         let st = sup.st();
-        let diff =
-            dispatch::worktree_diff(sup.worktree(), &sup.hooks_dir(), &st.job.base_commit).await;
+        let diff = if sup.check_git_blocked().is_some() {
+            None
+        } else {
+            dispatch::worktree_diff(sup.worktree(), &sup.hooks_dir(), &st.job.base_commit).await
+        };
         build_recovered_attempt_sync(sup, id, diff)?;
     }
     resume_pending(sup).await
@@ -3747,7 +3790,12 @@ async fn recovery_handoff(
     swept: bool,
 ) -> NewHandoff {
     let st = sup.st();
-    let head = worktree_head(sup.worktree()).await;
+    let blocked = sup.check_git_blocked();
+    let head = if blocked.is_some() {
+        None
+    } else {
+        worktree_head(sup.worktree()).await
+    };
     let moved = head
         .as_deref()
         .is_some_and(|h| !st.job.base_commit.is_empty() && h != st.job.base_commit);
@@ -3816,6 +3864,11 @@ async fn recovery_handoff(
     }
     if let Some(n) = check_note {
         parts.push(n);
+    }
+    if let Some(b) = &blocked {
+        parts.push(format!(
+            "No git command was run in the worktree (no head, push check or diff), because {b}              and git would block on it."
+        ));
     }
     if st.finish_returned {
         if let Some(e) = &st.job.error {

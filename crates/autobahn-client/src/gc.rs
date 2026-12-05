@@ -299,6 +299,35 @@ pub async fn ignored_build_dirs(worktree: &Path, build_dirs: &[String]) -> Vec<(
     out
 }
 
+/// The git common directory of `worktree`, read from the files git writes
+/// (`.git` as a directory, or a `gitdir:` file plus the `commondir` file),
+/// with no git command. `None` when it cannot be worked out.
+pub fn worktree_common_dir(worktree: &Path) -> Option<PathBuf> {
+    let dot_git = worktree.join(".git");
+    let md = std::fs::symlink_metadata(&dot_git).ok()?;
+    if md.is_dir() {
+        return Some(dot_git);
+    }
+    // A FIFO planted at `.git` must not be read.
+    if !std::fs::metadata(&dot_git).ok()?.is_file() {
+        return None;
+    }
+    let text = std::fs::read_to_string(&dot_git).ok()?;
+    let gitdir = text.lines().next()?.strip_prefix("gitdir:")?.trim();
+    let gitdir = worktree.join(gitdir);
+    match std::fs::read_to_string(gitdir.join("commondir")) {
+        Ok(c) => Some(gitdir.join(c.trim())),
+        Err(_) => Some(gitdir),
+    }
+}
+
+/// A message naming the watched file (`info/attributes`, `info/exclude`) in
+/// `worktree`'s common directory that would block git, if there is one.
+/// Checked with no git command, before any is run in a kept worktree.
+pub fn blocked_git_in(worktree: &Path) -> Option<String> {
+    crate::shared_state::blocking_watched_file_in(&worktree_common_dir(worktree)?)
+}
+
 /// Open `worktree` as a repository, refusing a directory that is not the
 /// top of a worktree (git would otherwise find an enclosing repository).
 async fn open_worktree(worktree: &Path) -> Result<Repo> {
@@ -1101,7 +1130,24 @@ async fn sweep_job(layout: &Layout, id: &str, opts: &Options) -> Vec<Item> {
         None
     };
     let worktree_present = std::fs::symlink_metadata(&worktree).is_ok();
-    let work = if worktree_present && age >= opts.worktree_retention {
+    // Git blocks on a FIFO at `info/attributes` or `info/exclude` until its
+    // 300 s timeout, once per command, and this sweep holds the job's lock
+    // meanwhile. With one there, run no git in the worktree and keep it.
+    let blocked = if worktree_present {
+        let w = worktree.clone();
+        tokio::task::spawn_blocking(move || blocked_git_in(&w))
+            .await
+            .unwrap_or(None)
+    } else {
+        None
+    };
+    let work = if let Some(b) = &blocked {
+        (age >= opts.worktree_retention).then(|| {
+            Work::Unknown(format!(
+                "no git command was run in it, because {b} and git would block on it"
+            ))
+        })
+    } else if worktree_present && age >= opts.worktree_retention {
         Some(check_work(&worktree, spec.as_ref()).await)
     } else {
         None
@@ -1188,7 +1234,16 @@ async fn sweep_job(layout: &Layout, id: &str, opts: &Options) -> Vec<Item> {
         return items;
     }
     // Rule 4.
-    items.extend(clean_scratch(id, &job_dir, &build_dirs, opts.dry_run, true).await);
+    items.extend(clean_scratch(id, &job_dir, &build_dirs, opts.dry_run, blocked.is_none()).await);
+    if let (Some(b), None) = (&blocked, &work) {
+        // Not past its retention, so rule 5 reports nothing; say why no git ran.
+        items.push(kept(
+            id,
+            &worktree,
+            format!("no git command was run in it, because {b} and git would block on it"),
+            opts,
+        ));
+    }
     // Rule 5.
     let mut warning: Option<String> = None;
     match &work {
