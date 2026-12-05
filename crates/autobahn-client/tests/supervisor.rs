@@ -3473,6 +3473,66 @@ async fn gc_removes_a_kept_worktree_after_its_retention() {
     assert!(!jd.exists());
 }
 
+/// A kept worktree whose common directory has a FIFO at `info/exclude` is
+/// kept by the sweep with no git command run in it (AB-134 item 3): git
+/// would wait out its 300 s timeout per command while the sweep holds the
+/// job's lock. The sweep runs on its own thread and the test fails at
+/// `recv_timeout` instead of hanging.
+#[test]
+fn gc_keeps_a_worktree_with_a_fifo_in_its_git_info_without_running_git() {
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let s = setup().await;
+            ignore_build_dirs(&s);
+            let (_d, j) = builder_job(&s, 3).await;
+            let wt = job_dir(&s, &j.id).join("worktree");
+            let ended = ended_ms(&s, &j.id);
+            let fifo = s.repo.join(".git/info/exclude");
+            let _ = std::fs::remove_file(&fifo);
+            std::fs::create_dir_all(fifo.parent().unwrap()).unwrap();
+            let st = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap();
+            assert!(st.success());
+            wait_jobs_unused(&s).await;
+            let _ = ready_tx.send(());
+            let t0 = std::time::Instant::now();
+            // Past the worktree's retention, and in its first days too.
+            let past = sweep_now(&s, &gc_options(ended + 4 * DAY_MS)).await;
+            let within = sweep_now(&s, &gc_options(ended + DAY_MS)).await;
+            let out = (
+                t0.elapsed(),
+                past.render(),
+                within.render(),
+                removed_paths(&past).len() + removed_paths(&within).len(),
+                wt.exists(),
+                worktree_listed(&s, &wt),
+            );
+            let _ = tx.send(out);
+        });
+    });
+    ready_rx
+        .recv_timeout(Duration::from_secs(120))
+        .expect("the setup did not finish");
+    let (elapsed, past, within, removed, wt_exists, listed) = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the sweep did not return within 10 s: it ran git in the worktree");
+    assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
+    assert_eq!(removed, 0, "{past}\n{within}");
+    assert!(wt_exists && listed, "the worktree must be kept");
+    for r in [&past, &within] {
+        assert!(r.contains("no git command was run"), "{r}");
+        assert!(r.contains("info/exclude"), "{r}");
+    }
+}
+
 /// A worktree with an uncommitted change, or a commit on no remote, is
 /// kept past every retention, and the job's warnings say so.
 #[tokio::test]

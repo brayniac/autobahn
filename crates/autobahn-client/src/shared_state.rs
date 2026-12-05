@@ -1820,8 +1820,15 @@ mod tests {
                 .unwrap();
             let _ = tx.send(rt.block_on(f));
         });
-        rx.recv_timeout(std::time::Duration::from_secs(10))
-            .expect("did not finish in 10 s (blocked on a FIFO?)")
+        match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+            Ok(v) => v,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("the test body panicked (see its message above)")
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                panic!("did not finish in 10 s (blocked on a FIFO?)")
+            }
+        }
     }
 
     fn mkfifo(path: &std::path::Path) {
@@ -1924,6 +1931,50 @@ mod tests {
                 after.warnings
             );
             assert!(blocking_watched_file(&r).await.unwrap().is_some());
+            drop(t);
+        });
+    }
+
+    /// A file that cannot be read (mode 000) or a directory is a warning and
+    /// is not compared, and it does not count as blocking: git does not block
+    /// on it.
+    #[test]
+    fn an_unreadable_file_or_a_directory_warns_and_is_not_blocking() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        bounded(async {
+            let (t, r) = repo().await;
+            let info = t.path().join(".git/info");
+            std::fs::create_dir_all(&info).unwrap();
+            let ex = info.join("exclude");
+            std::fs::write(&ex, "x\n").unwrap();
+            std::fs::set_permissions(&ex, std::fs::Permissions::from_mode(0o000)).unwrap();
+            std::fs::create_dir_all(info.join("attributes")).unwrap();
+            let after = Snapshot::take(&r).await.unwrap();
+            assert_eq!(after.warnings.len(), 2, "{:?}", after.warnings);
+            assert!(!after.entries.contains_key("info/exclude"));
+            assert_eq!(blocking_watched_file(&r).await.unwrap(), None);
+            std::fs::set_permissions(&ex, std::fs::Permissions::from_mode(0o644)).unwrap();
+            drop(t);
+        });
+    }
+
+    /// A FIFO at either watched file blocks; a regular or absent file does
+    /// not.
+    #[test]
+    fn a_fifo_is_blocking_and_a_regular_file_is_not() {
+        bounded(async {
+            let (t, r) = repo().await;
+            let info = t.path().join(".git/info");
+            std::fs::create_dir_all(&info).unwrap();
+            assert_eq!(blocking_watched_file(&r).await.unwrap(), None);
+            std::fs::write(info.join("exclude"), "x\n").unwrap();
+            assert_eq!(blocking_watched_file(&r).await.unwrap(), None);
+            mkfifo(&info.join("attributes"));
+            let m = blocking_watched_file(&r).await.unwrap().unwrap();
+            assert!(m.contains("info/attributes") && m.contains("FIFO"), "{m}");
             drop(t);
         });
     }

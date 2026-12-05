@@ -1485,9 +1485,16 @@ fn a_fifo_at_the_handoff_path_is_no_handoff() {
     assert!(h.body.contains("wrote no handoff"), "{}", h.body);
 }
 
+/// True if `path` is a FIFO (not followed).
+fn is_fifo(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_fifo())
+}
+
 /// A worker that replaces a watched file in the repository's `info`
 /// directory with a FIFO ends its job failed within a bound, with an error
-/// naming the file. No AB-126 backstop is involved: git is not run.
+/// naming the file. No AB-126 backstop is involved: git is not run. The
+/// worktree is kept and the FIFO is left where it is.
 fn fifo_in_git_info_fails_the_job(name: &'static str) {
     // On its own thread so a regression, which blocks in open() or in git,
     // fails at recv_timeout instead of hanging.
@@ -1497,7 +1504,7 @@ fn fifo_in_git_info_fails_the_job(name: &'static str) {
             .enable_all()
             .build()
             .unwrap();
-        let job = rt.block_on(async {
+        let out = rt.block_on(async {
             let s = setup().await;
             let w = script(
                 &s,
@@ -1510,17 +1517,24 @@ fn fifo_in_git_info_fails_the_job(name: &'static str) {
             );
             let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
             let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-            d.wait(&job.id, Duration::from_secs(50)).await.unwrap()
+            let job = d.wait(&job.id, Duration::from_secs(50)).await.unwrap();
+            let fifo = s.repo.join(".git/info").join(name);
+            let fifo_ok = is_fifo(&fifo);
+            let kept = job.worktree.exists();
+            (job, fifo_ok, kept)
         });
-        let _ = tx.send(job);
+        let _ = tx.send(out);
     });
-    let job = rx
+    let (job, fifo_ok, kept) = rx
         .recv_timeout(Duration::from_secs(60))
         .expect("the job did not finish within 60 s: finishing blocked on the FIFO");
     assert_eq!(job.state, JobState::Failed, "{:?}", job.error);
     let e = job.error.as_deref().unwrap_or_default();
     assert!(e.contains(&format!("info/{name}")), "{e}");
     assert!(e.contains("FIFO"), "{e}");
+    assert!(!job.cleaned_up, "the worktree must be kept");
+    assert!(kept, "the worktree must be kept");
+    assert!(fifo_ok, "the FIFO must be left untouched");
 }
 
 #[test]
@@ -1531,6 +1545,100 @@ fn a_fifo_at_git_info_attributes_fails_the_job() {
 #[test]
 fn a_fifo_at_git_info_exclude_fails_the_job() {
     fifo_in_git_info_fails_the_job("exclude");
+}
+
+/// A job canceled while its worker has a FIFO at `info/exclude` ends within
+/// a bound: the stop path runs no git command (AB-134 item 1), so it does
+/// not wait out several 300 s git timeouts. The error says git was skipped.
+#[test]
+fn canceling_a_job_with_a_fifo_at_git_info_does_not_wait_for_git() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let out = rt.block_on(async {
+            let s = setup().await;
+            let w = script(
+                &s,
+                "stopfifo.sh",
+                "echo feature > feature.txt\n\
+                 f=\"$(git rev-parse --git-common-dir)/info/exclude\"\n\
+                 rm -f \"$f\"\nmkfifo \"$f\"\necho planted\nexec sleep 120",
+            );
+            let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
+            let job = d.dispatch("WEB-2", "pi-local", &s.repo).await.unwrap();
+            let fifo = s.repo.join(".git/info/exclude");
+            for _ in 0..100 {
+                if is_fifo(&fifo) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            let job = d.cancel(&job.id).await.unwrap();
+            let kept = job.worktree.exists();
+            (job, is_fifo(&fifo), kept)
+        });
+        let _ = tx.send(out);
+    });
+    let (job, fifo_ok, kept) = rx
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the canceled job did not end within 60 s: the stop path ran git");
+    assert_eq!(job.state, JobState::Failed, "{:?}", job.error);
+    let e = job.error.as_deref().unwrap_or_default();
+    assert!(e.contains("canceled"), "{e}");
+    assert!(e.contains("no git command was run"), "{e}");
+    assert!(e.contains("info/exclude"), "{e}");
+    assert!(kept, "the worktree must be kept");
+    assert!(fifo_ok, "the FIFO must be left untouched");
+}
+
+/// A watched file that git warns about but does not block on (mode 000) is a
+/// shared-state warning, not a failure (AB-134 item 4).
+#[test]
+fn an_unreadable_git_info_exclude_warns_and_the_job_succeeds() {
+    use std::os::unix::fs::PermissionsExt;
+    // Root reads mode 000 files, so the test would not exercise the case.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let job = rt.block_on(async {
+            let s = setup().await;
+            let w = script(
+                &s,
+                "unreadable.sh",
+                "f=\"$(git rev-parse --git-common-dir)/info/exclude\"\n\
+                 mkdir -p \"$(dirname \"$f\")\"\n: > \"$f\"\nchmod 000 \"$f\"\n\
+                 printf 'done' > \"$AUTOBAHN_HANDOFF_PATH\"\necho feature > feature.txt",
+            );
+            let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
+            let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+            let job = d.wait(&job.id, Duration::from_secs(50)).await.unwrap();
+            // Let the test's own cleanup remove the repository.
+            let f = s.repo.join(".git/info/exclude");
+            let _ = std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644));
+            job
+        });
+        let _ = tx.send(job);
+    });
+    let job = rx
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the job did not finish within 60 s");
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    assert!(
+        job.warnings
+            .iter()
+            .any(|w| w.contains("info/exclude") && w.contains("not compared")),
+        "{:?}",
+        job.warnings
+    );
 }
 
 /// A symlink at the handoff path is not followed.
