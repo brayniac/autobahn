@@ -24,6 +24,12 @@ and a `v<digit>` tag builds the server's Debian package.
   the sweep keeps the worktree, runs no git in it and no longer holds the
   job's lock for the timeouts. (AB-134)
 
+### Changed
+
+- autobahn-client: `job_status`'s output schema no longer lists a top-level
+  `warnings`, which was never present in its output. Per-job `warnings` are
+  unchanged. Library callers: `mcp::Items` loses `warnings`.
+
 ## 0.1.12 - 2026-12-04
 
 ### Upgrading from 0.1.11
