@@ -299,33 +299,59 @@ pub async fn ignored_build_dirs(worktree: &Path, build_dirs: &[String]) -> Vec<(
     out
 }
 
+/// What [`worktree_common_dir`] found.
+#[derive(Debug, PartialEq)]
+pub enum CommonDir {
+    Path(PathBuf),
+    /// A file read on the way (`.git` or `commondir`) is a FIFO or device,
+    /// so git would block on it too. The message names the file.
+    Blocked(String),
+    /// Cannot be worked out from the files.
+    Unknown,
+}
+
 /// The git common directory of `worktree`, read from the files git writes
-/// (`.git` as a directory, or a `gitdir:` file plus the `commondir` file),
-/// with no git command. `None` when it cannot be worked out.
-pub fn worktree_common_dir(worktree: &Path) -> Option<PathBuf> {
+/// (`.git` as a directory or a symlink to one, or a `gitdir:` file plus the
+/// `commondir` file), with no git command. Both files are read without
+/// blocking on a FIFO a worker planted in their place.
+pub fn worktree_common_dir(worktree: &Path) -> CommonDir {
+    use crate::shared_state::{WatchedErr, read_watched_file};
     let dot_git = worktree.join(".git");
-    let md = std::fs::symlink_metadata(&dot_git).ok()?;
-    if md.is_dir() {
-        return Some(dot_git);
+    // `metadata` follows a symlink, so `.git -> ../main/.git` counts as a directory.
+    if std::fs::metadata(&dot_git).is_ok_and(|md| md.is_dir()) {
+        return CommonDir::Path(dot_git);
     }
-    // A FIFO planted at `.git` must not be read.
-    if !std::fs::metadata(&dot_git).ok()?.is_file() {
-        return None;
-    }
-    let text = std::fs::read_to_string(&dot_git).ok()?;
-    let gitdir = text.lines().next()?.strip_prefix("gitdir:")?.trim();
+    let text = match read_watched_file(&dot_git) {
+        Ok(Some(b)) => String::from_utf8_lossy(&b).into_owned(),
+        Err(WatchedErr::Blocks(m)) => return CommonDir::Blocked(m),
+        _ => return CommonDir::Unknown,
+    };
+    let Some(gitdir) = text
+        .lines()
+        .next()
+        .and_then(|l| l.strip_prefix("gitdir:"))
+        .map(str::trim)
+    else {
+        return CommonDir::Unknown;
+    };
     let gitdir = worktree.join(gitdir);
-    match std::fs::read_to_string(gitdir.join("commondir")) {
-        Ok(c) => Some(gitdir.join(c.trim())),
-        Err(_) => Some(gitdir),
+    match read_watched_file(&gitdir.join("commondir")) {
+        Ok(Some(c)) => CommonDir::Path(gitdir.join(String::from_utf8_lossy(&c).trim())),
+        Err(WatchedErr::Blocks(m)) => CommonDir::Blocked(m),
+        _ => CommonDir::Path(gitdir),
     }
 }
 
-/// A message naming the watched file (`info/attributes`, `info/exclude`) in
-/// `worktree`'s common directory that would block git, if there is one.
-/// Checked with no git command, before any is run in a kept worktree.
+/// A message naming the file (`.git`, `commondir`, or the watched
+/// `info/attributes` and `info/exclude` in the common directory) that would
+/// block git in `worktree`, if there is one. Checked with no git command,
+/// before any is run in a kept worktree.
 pub fn blocked_git_in(worktree: &Path) -> Option<String> {
-    crate::shared_state::blocking_watched_file_in(&worktree_common_dir(worktree)?)
+    match worktree_common_dir(worktree) {
+        CommonDir::Path(p) => crate::shared_state::blocking_watched_file_in(&p),
+        CommonDir::Blocked(m) => Some(m),
+        CommonDir::Unknown => None,
+    }
 }
 
 /// Open `worktree` as a repository, refusing a directory that is not the

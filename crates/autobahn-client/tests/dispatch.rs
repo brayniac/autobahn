@@ -1548,8 +1548,9 @@ fn a_fifo_at_git_info_exclude_fails_the_job() {
 }
 
 /// A job canceled while its worker has a FIFO at `info/exclude` ends within
-/// a bound: the stop path runs no git command (AB-134 item 1), so it does
-/// not wait out several 300 s git timeouts. The error says git was skipped.
+/// a bound and says git was skipped. This covers the AB-131 `after_worker`
+/// path; the stop path (AB-134 item 1) is covered by
+/// `a_sigterm_with_a_fifo_at_git_info_runs_no_git` in tests/supervisor.rs.
 #[test]
 fn canceling_a_job_with_a_fifo_at_git_info_does_not_wait_for_git() {
     let (tx, rx) = std::sync::mpsc::channel();

@@ -1084,10 +1084,20 @@ while :; do sleep 0.1; done
                 use std::os::unix::fs::FileTypeExt;
                 std::fs::symlink_metadata(&fifo).is_ok_and(|m| m.file_type().is_fifo())
             };
-            let _ = tx.send((j, job_dir(&s, &job.id).join("worktree").exists(), is_fifo));
+            let t = task(&s, "WEB-1").await;
+            let handoff = t["latest_handoff"]["body"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            let _ = tx.send((
+                j,
+                job_dir(&s, &job.id).join("worktree").exists(),
+                is_fifo,
+                handoff,
+            ));
         });
     });
-    let (j, kept, is_fifo) = rx
+    let (j, kept, is_fifo, handoff) = rx
         .recv_timeout(Duration::from_secs(60))
         .expect("the job did not end within 60 s: the stop path ran git");
     assert_eq!(j.end.as_deref(), Some("terminated"), "{j:?}");
@@ -1096,6 +1106,11 @@ while :; do sleep 0.1; done
     assert!(e.contains("info/exclude"), "{e}");
     assert!(kept, "the worktree must be kept");
     assert!(is_fifo, "the FIFO must be left untouched");
+    assert!(
+        handoff.contains("No git command was run"),
+        "the release handoff must say no git ran: {handoff}"
+    );
+    assert!(!handoff.contains("is being pushed"), "{handoff}");
 }
 
 /// Row 43: recovery kills a dead worker's leftover group. Row 60: and
@@ -3518,13 +3533,21 @@ async fn gc_removes_a_kept_worktree_after_its_retention() {
     assert!(!jd.exists());
 }
 
-/// A kept worktree whose common directory has a FIFO at `info/exclude` is
-/// kept by the sweep with no git command run in it (AB-134 item 3): git
-/// would wait out its 300 s timeout per command while the sweep holds the
-/// job's lock. The sweep runs on its own thread and the test fails at
-/// `recv_timeout` instead of hanging.
-#[test]
-fn gc_keeps_a_worktree_with_a_fifo_in_its_git_info_without_running_git() {
+fn mkfifo_at(path: &Path) {
+    let _ = std::fs::remove_file(path);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let st = std::process::Command::new("mkfifo")
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(st.success());
+}
+
+/// Run the sweep over a kept worktree after `plant` has put something that
+/// blocks git in place. The sweep runs on its own thread and the test fails at
+/// `recv_timeout` instead of hanging. Asserts that the sweep returns within
+/// 10 s, removes nothing, keeps the worktree and reports that no git ran.
+fn gc_keeps_a_blocked_worktree(plant: fn(&Setup, &Path), names: &[&str], check_listed: bool) {
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -3538,14 +3561,7 @@ fn gc_keeps_a_worktree_with_a_fifo_in_its_git_info_without_running_git() {
             let (_d, j) = builder_job(&s, 3).await;
             let wt = job_dir(&s, &j.id).join("worktree");
             let ended = ended_ms(&s, &j.id);
-            let fifo = s.repo.join(".git/info/exclude");
-            let _ = std::fs::remove_file(&fifo);
-            std::fs::create_dir_all(fifo.parent().unwrap()).unwrap();
-            let st = std::process::Command::new("mkfifo")
-                .arg(&fifo)
-                .status()
-                .unwrap();
-            assert!(st.success());
+            plant(&s, &wt);
             wait_jobs_unused(&s).await;
             let _ = ready_tx.send(());
             let t0 = std::time::Instant::now();
@@ -3558,7 +3574,7 @@ fn gc_keeps_a_worktree_with_a_fifo_in_its_git_info_without_running_git() {
                 within.render(),
                 removed_paths(&past).len() + removed_paths(&within).len(),
                 wt.exists(),
-                worktree_listed(&s, &wt),
+                !check_listed || worktree_listed(&s, &wt),
             );
             let _ = tx.send(out);
         });
@@ -3566,16 +3582,69 @@ fn gc_keeps_a_worktree_with_a_fifo_in_its_git_info_without_running_git() {
     ready_rx
         .recv_timeout(Duration::from_secs(120))
         .expect("the setup did not finish");
-    let (elapsed, past, within, removed, wt_exists, listed) = rx
-        .recv_timeout(Duration::from_secs(10))
-        .expect("the sweep did not return within 10 s: it ran git in the worktree");
+    let (elapsed, past, within, removed, wt_exists, listed) =
+        match rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(v) => v,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("the test body panicked (see its message above)")
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                panic!("the sweep did not return within 10 s: it ran git in the worktree")
+            }
+        };
     assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
     assert_eq!(removed, 0, "{past}\n{within}");
     assert!(wt_exists && listed, "the worktree must be kept");
     for r in [&past, &within] {
         assert!(r.contains("no git command was run"), "{r}");
-        assert!(r.contains("info/exclude"), "{r}");
+        for n in names {
+            assert!(r.contains(n), "{n} missing: {r}");
+        }
     }
+}
+
+/// A kept worktree whose common directory has a FIFO at `info/exclude` is
+/// kept by the sweep with no git command run in it (AB-134 item 3): git
+/// would wait out its 300 s timeout per command while the sweep holds the
+/// job's lock.
+#[test]
+fn gc_keeps_a_worktree_with_a_fifo_in_its_git_info_without_running_git() {
+    gc_keeps_a_blocked_worktree(
+        |s, _wt| mkfifo_at(&s.repo.join(".git/info/exclude")),
+        &["info/exclude"],
+        true,
+    );
+}
+
+/// The check itself must not block: a FIFO planted at the worktree's
+/// `commondir` file is reported, not read.
+#[test]
+fn gc_keeps_a_worktree_with_a_fifo_at_commondir_without_blocking() {
+    gc_keeps_a_blocked_worktree(
+        |s, wt| {
+            let text = std::fs::read_to_string(wt.join(".git")).unwrap();
+            let gitdir = text.trim().strip_prefix("gitdir:").unwrap().trim();
+            mkfifo_at(&wt.join(gitdir).join("commondir"));
+            let _ = s;
+        },
+        &["commondir"],
+        false,
+    );
+}
+
+/// A `.git` that is a symlink to the main repository's `.git` directory
+/// is followed: the FIFO at its `info/exclude` is found.
+#[test]
+fn gc_keeps_a_worktree_with_a_symlinked_dot_git_and_a_fifo_without_running_git() {
+    gc_keeps_a_blocked_worktree(
+        |s, wt| {
+            std::fs::remove_file(wt.join(".git")).unwrap();
+            std::os::unix::fs::symlink(s.repo.join(".git"), wt.join(".git")).unwrap();
+            mkfifo_at(&s.repo.join(".git/info/exclude"));
+        },
+        &["info/exclude"],
+        false,
+    );
 }
 
 /// A worktree with an uncommitted change, or a commit on no remote, is

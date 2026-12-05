@@ -426,8 +426,10 @@ fn read_record(path: &Path) -> Option<String> {
 /// Why a watched file was not read.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum WatchedErr {
-    /// A FIFO, socket, or character or block device (also behind a symlink).
-    /// Git blocks when it opens one of these.
+    /// A FIFO, or a character or block device (also behind a symlink). Git
+    /// blocks on a FIFO; devices are treated the same as a precaution. A
+    /// socket is not here: opening one fails at once (EOPNOTSUPP), so it is
+    /// `Unreadable`.
     Blocks(String),
     /// Any other file that cannot be read: a directory, or an open, metadata
     /// or read error such as EACCES. Git does not block on these (it warns on
@@ -470,8 +472,6 @@ pub(crate) fn read_watched_file(path: &Path) -> std::result::Result<Option<Vec<u
         let ft = md.file_type();
         let (blocks, kind) = if ft.is_fifo() {
             (true, "a FIFO")
-        } else if ft.is_socket() {
-            (true, "a socket")
         } else if ft.is_char_device() {
             (true, "a character device")
         } else if ft.is_block_device() {
@@ -496,7 +496,7 @@ pub(crate) fn read_watched_file(path: &Path) -> std::result::Result<Option<Vec<u
 }
 
 /// The first watched file of the repository whose type blocks an open or read
-/// (a FIFO, socket, or character or block device, or a symlink to one), as an
+/// (a FIFO, or a character or block device, or a symlink to one), as an
 /// error message that names it. Run before git commands outside the worker's
 /// control: git reads these files and blocks on such a file until its own
 /// timeout. An unreadable file or a directory does not count.

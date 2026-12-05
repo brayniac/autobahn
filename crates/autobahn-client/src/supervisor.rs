@@ -944,7 +944,7 @@ struct Sup {
     slot_lock: Option<File>,
     agent: AgentInfo,
     program: PathBuf,
-    /// Set when a watched file in the git directory is not a regular file:
+    /// Set when a watched file in the git directory is a FIFO or device:
     /// no git command runs for the rest of the job (AB-131).
     git_blocked: std::sync::atomic::AtomicBool,
     /// When the job's lease is thought to expire: `LEASE_MINUTES` after the
@@ -2589,23 +2589,43 @@ async fn stop(
         .push_target
         .as_ref()
         .map(|t| format!("{}-{}", t.remote_branch, sup.id));
+    // A FIFO the worker put at `info/attributes` or `info/exclude` blocks every
+    // git command until its 300 s timeout. With one there, run no git.
+    let blocked = if in_worker {
+        sup.check_git_blocked()
+    } else {
+        None
+    };
+    let blocked_note = blocked
+        .as_ref()
+        .map(|b| format!("no git command was run (no side-branch push, no diff), because {b}"));
     // 3.
     let mut not_released = None;
     if !st.released {
         if in_worker {
             let target = prep.push_target.clone();
+            let what_happens = match &blocked {
+                Some(b) => format!(
+                    "No git command was run, because {b}; the worker's output is only in \
+                     worktree {} on {}.",
+                    sup.worktree().display(),
+                    sup.machine()
+                ),
+                None => format!(
+                    "The worker's output is being pushed to `{}/{}`; that branch has it if the \
+                     push completed, otherwise worktree {} on {} has it.",
+                    target
+                        .as_ref()
+                        .map(|t| t.remote.as_str())
+                        .unwrap_or("origin"),
+                    side.as_deref().unwrap_or(""),
+                    sup.worktree().display(),
+                    sup.machine()
+                ),
+            };
             let body = cap(format!(
-                "**The job was stopped by {name}** (job {}). The worker's output is being pushed \
-                 to `{}/{}`; that branch has it if the push completed, otherwise worktree {} on {} \
-                 has it.\n\n{}",
+                "**The job was stopped by {name}** (job {}). {what_happens}\n\n{}",
                 sup.id,
-                target
-                    .as_ref()
-                    .map(|t| t.remote.as_str())
-                    .unwrap_or("origin"),
-                side.as_deref().unwrap_or(""),
-                sup.worktree().display(),
-                sup.machine(),
                 handoff_body(
                     written.0.as_deref(),
                     &sup.log(),
@@ -2644,16 +2664,6 @@ async fn stop(
         }
     }
     let mut code = None;
-    // A FIFO the worker put at `info/attributes` or `info/exclude` blocks every
-    // git command until its 300 s timeout. With one there, run no git.
-    let blocked = if in_worker {
-        sup.check_git_blocked()
-    } else {
-        None
-    };
-    let blocked_note = blocked
-        .as_ref()
-        .map(|b| format!("no git command was run (no side-branch push, no diff), because {b}"));
     if in_worker {
         // 4.
         if let (Some(target), Some(side)) = (prep.push_target.clone(), side.clone())
@@ -2877,7 +2887,7 @@ async fn after_worker(sup: &mut Sup, sig: &Signals, lr: LoopResult, prep: &Prepa
     let mut shared_notes = Vec::new();
     // git reads `info/attributes` and `info/exclude` and blocks on a FIFO
     // until its own 300 s timeout, once per command. Check them first; if one
-    // is not a regular file, run no git command and fail the job. The file is
+    // is a FIFO or device, run no git command and fail the job. The file is
     // in the user's repository, so it is left as it is.
     let bad_watched = match Repo::open(&sup.spec.repo_root).await {
         Ok(repo) => shared_state::blocking_watched_file(&repo)
@@ -2899,7 +2909,7 @@ async fn after_worker(sup: &mut Sup, sig: &Signals, lr: LoopResult, prep: &Prepa
     {
         if !after.warnings.is_empty() {
             shared_notes.push(format!(
-                "Watched files that are not regular files (not compared): {}",
+                "Watched files that could not be read (not compared): {}",
                 after.warnings.join("; ")
             ));
         }
@@ -3783,6 +3793,14 @@ async fn finish_attempt(sup: &mut Sup, id: &str) -> Result<Option<String>> {
 }
 
 /// The recovery handoff (subsection 2).
+/// The recovery handoff's line for a worktree where git would block.
+fn recovery_no_git_note(b: &str) -> String {
+    format!(
+        "No git command was run in the worktree (no head, push check or diff), because {b} \
+         and git would block on it."
+    )
+}
+
 async fn recovery_handoff(
     sup: &Sup,
     from: &Phase,
@@ -3866,9 +3884,7 @@ async fn recovery_handoff(
         parts.push(n);
     }
     if let Some(b) = &blocked {
-        parts.push(format!(
-            "No git command was run in the worktree (no head, push check or diff), because {b}              and git would block on it."
-        ));
+        parts.push(recovery_no_git_note(b));
     }
     if st.finish_returned {
         if let Some(e) = &st.job.error {
@@ -3938,6 +3954,13 @@ mod tests {
         assert_eq!(lease_left(&t, now + 60 * 60 * 1000), Some(Duration::ZERO));
         assert_eq!(lease_left(&json!({ "lease_expires_at": null }), now), None);
         assert_eq!(lease_left(&json!({ "lease_expires_at": 1 }), now), None);
+    }
+
+    #[test]
+    fn the_recovery_no_git_note_has_no_run_of_spaces() {
+        let n = recovery_no_git_note("/x/info/exclude is a FIFO");
+        assert!(!n.contains("  "), "{n}");
+        assert!(n.contains("is a FIFO and git would block"), "{n}");
     }
 
     fn ev(id: i64, kind: &str, actor: Option<&str>, data: Value) -> Value {
