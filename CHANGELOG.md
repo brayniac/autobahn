@@ -16,6 +16,12 @@ and a `v<digit>` tag builds the server's Debian package.
   worktree is kept. The file in the repository is not touched. A symlink to a
   regular file is still read and compared. (AB-131)
 
+### Changed
+
+- autobahn-client: `job_status`'s output schema no longer lists a top-level
+  `warnings`, which was never present in its output. Per-job `warnings` are
+  unchanged. Library callers: `mcp::Items` loses `warnings`.
+
 ## 0.1.12 - 2026-12-04
 
 ### Upgrading from 0.1.11
