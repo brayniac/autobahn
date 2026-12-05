@@ -1053,6 +1053,51 @@ async fn a_sigterm_releases_into_review_when_dispatched_from_it() {
     assert_eq!(t["latest_handoff"]["author"], "alice/pi-local");
 }
 
+/// SIGTERM to the supervisor while the worker has a FIFO at `info/exclude`:
+/// the stop path runs no git command (AB-134 item 1), so the job ends within
+/// a bound instead of waiting out several 300 s git timeouts, and its error
+/// says git was skipped. The worktree and the FIFO are left as they are.
+#[test]
+fn a_sigterm_with_a_fifo_at_git_info_runs_no_git() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let s = setup().await;
+            let body = r#"
+echo work > work.txt
+f="$(git rev-parse --git-common-dir)/info/exclude"
+rm -f "$f"; mkfifo "$f"
+touch "$AUTOBAHN_JOB_DIR/started"
+while :; do sleep 0.1; done
+"#;
+            let d = D::new(worker(&script(&s, "stopfifo.sh", body))).build(&s);
+            let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+            wait_file(&job_dir(&s, &job.id).join("started"), 30).await;
+            kill(owner_pid(&s, &job.id), libc::SIGTERM);
+            let j = wait_done(&d, &job.id, 55).await;
+            let fifo = s.repo.join(".git/info/exclude");
+            let is_fifo = {
+                use std::os::unix::fs::FileTypeExt;
+                std::fs::symlink_metadata(&fifo).is_ok_and(|m| m.file_type().is_fifo())
+            };
+            let _ = tx.send((j, job_dir(&s, &job.id).join("worktree").exists(), is_fifo));
+        });
+    });
+    let (j, kept, is_fifo) = rx
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the job did not end within 60 s: the stop path ran git");
+    assert_eq!(j.end.as_deref(), Some("terminated"), "{j:?}");
+    let e = j.error.as_deref().unwrap_or_default();
+    assert!(e.contains("no git command was run"), "{e}");
+    assert!(e.contains("info/exclude"), "{e}");
+    assert!(kept, "the worktree must be kept");
+    assert!(is_fifo, "the FIFO must be left untouched");
+}
+
 /// Row 43: recovery kills a dead worker's leftover group. Row 60: and
 /// keeps the worker's handoff text.
 #[tokio::test]
