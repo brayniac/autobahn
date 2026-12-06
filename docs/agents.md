@@ -404,8 +404,18 @@ absolute path: a relative one resolves against each process's working
 directory, so the MCP server and a hook can record different profiles. A
 record with no `dispatcher` (written by 0.1.10 or earlier) is not reported to
 any profile; read it with `--any-profile`. `--any-profile` reports every job in the state directory.
-The session is recorded but not compared: sessions in one profile all hear
-about the profile's jobs, including after `/resume`.
+Within the profile, the dispatching session is told first. The session whose
+id equals the job's `dispatcher.session` is told as soon as the notice exists.
+Any other session in the profile is told only once the notice is 30 minutes
+old (`FALLBACK_DELAY` in `notices.rs`) and only if the dispatching session has
+not taken it, that is, the key is not in
+`<state_dir>/notices/<sha256 of dispatcher.session>.seen`. The 30 minutes count
+from when the notice first existed: the job's last state write for an ended job
+or a lost supervisor, the deadline plus the 2-minute grace for `overdue`, and
+the rename of the kept release for `release_rejected`. A notice still reaches
+someone when the dispatching session ended or was resumed under another id. A
+record with no `dispatcher.session` is told to every session in the profile.
+`--any-profile` and `--all` ignore the dispatching session.
 
 The `Stop`, `UserPromptSubmit` and `SessionStart` hooks read the state
 directory from `AUTOBAHN_STATE_DIR`. A profile whose client uses another

@@ -41,6 +41,13 @@ const MARKER_TTL: Duration = Duration::from_secs(14 * 24 * 3600);
 /// 10,000 characters with a file path and a preview, and a notice line can
 /// be about 450 characters.
 pub const MAX_PER_CALL: usize = 15;
+/// Sessions in the dispatching profile other than the dispatching session
+/// are told of a notice only this long after the notice first existed (the
+/// job's end, or when it became overdue or lost its supervisor), and only if
+/// the dispatching session has not taken it by then. It lets a notice reach
+/// someone when the dispatching session ended or was resumed under another
+/// id.
+pub const FALLBACK_DELAY: Duration = Duration::from_secs(30 * 60);
 /// The session id used when the caller passes none.
 pub const DEFAULT_SESSION: &str = "default";
 
@@ -110,6 +117,11 @@ pub struct Notice {
     pub state: String,
     pub error: Option<String>,
     pub attempt: Option<String>,
+    /// The job's `dispatcher.session`, if recorded.
+    pub dispatcher_session: Option<String>,
+    /// When the notice first existed, in ms since the epoch; the
+    /// [`FALLBACK_DELAY`] counts from here.
+    pub since_ms: u64,
 }
 
 /// Every current notice in `layout`, by job id.
@@ -169,11 +181,17 @@ fn rejected_release(id: &str, ctl: &Path, st: &State, now_ms: u64) -> Option<Not
             file.display()
         )),
         attempt: st.job.attempt.clone(),
+        dispatcher_session: dispatcher_session(st),
+        since_ms: at_ms,
     })
 }
 
+fn dispatcher_session(st: &State) -> Option<String> {
+    st.dispatcher.as_ref().and_then(|d| d.session.clone())
+}
+
 fn notice_for(id: &str, ctl: &Path, st: &State, now_ms: u64) -> Option<Notice> {
-    let make = |state: &str, error: Option<String>| Notice {
+    let make = |state: &str, error: Option<String>, since_ms: u64| Notice {
         key: format!("{id}:{state}"),
         job: id.to_string(),
         task: st.job.task.clone(),
@@ -181,6 +199,8 @@ fn notice_for(id: &str, ctl: &Path, st: &State, now_ms: u64) -> Option<Notice> {
         state: state.to_string(),
         error,
         attempt: st.job.attempt.clone(),
+        dispatcher_session: dispatcher_session(st),
+        since_ms,
     };
     if st.phase == Phase::Done {
         let end = st.end.as_ref()?;
@@ -190,7 +210,7 @@ fn notice_for(id: &str, ctl: &Path, st: &State, now_ms: u64) -> Option<Notice> {
         if now_ms.saturating_sub(st.updated_at_ms) > WINDOW.as_millis() as u64 {
             return None;
         }
-        return Some(make(end.as_str(), st.job.error.clone()));
+        return Some(make(end.as_str(), st.job.error.clone(), st.updated_at_ms));
     }
     // Not done: the supervisor (or dispatch, or a recovery) holds the lock
     // for as long as it owns the job. A lock anyone can take means the
@@ -215,6 +235,7 @@ fn notice_for(id: &str, ctl: &Path, st: &State, now_ms: u64) -> Option<Notice> {
                     .map(|e| format!(" ({e})"))
                     .unwrap_or_default()
             )),
+            st.updated_at_ms,
         ));
     }
     if st.phase == Phase::Running
@@ -227,6 +248,7 @@ fn notice_for(id: &str, ctl: &Path, st: &State, now_ms: u64) -> Option<Notice> {
                 "still running {} s past its deadline",
                 (now_ms - deadline) / 1000
             )),
+            deadline.saturating_add(OVERDUE_GRACE.as_millis() as u64),
         ));
     }
     None
@@ -371,9 +393,13 @@ pub fn take(layout: &Layout, scope: &Scope, session: &str, all: bool, now_ms: u6
         let _ = f.set_modified(std::time::SystemTime::now());
     }
     let seen = marker.read();
+    // Only a profile scope narrows by session; `--any-profile` reports every
+    // job to every session.
+    let by_session = matches!(scope, Scope::Profile(_));
     let fresh: Vec<Notice> = current
         .iter()
         .filter(|n| !seen.contains(&n.key))
+        .filter(|n| !by_session || for_session(&layout.state_dir, n, session, now_ms))
         // `job_status` on a `supervisor_gone` job starts its recovery. When
         // the phase it stopped in gives no outcome, the recovery ends it
         // `supervisor_lost`, which is the same failure. When the outcome is
@@ -407,6 +433,28 @@ pub fn take(layout: &Layout, scope: &Scope, session: &str, all: bool, now_ms: u6
     }
     prune_markers(&layout.state_dir.join("notices"));
     fresh
+}
+
+/// Whether `session` is told of `n`: the dispatching session at once, any
+/// other session only after [`FALLBACK_DELAY`] and only if the dispatching
+/// session's marker lacks the notice. A notice with no recorded dispatching
+/// session goes to every session.
+fn for_session(state_dir: &Path, n: &Notice, session: &str, now_ms: u64) -> bool {
+    let Some(d) = n.dispatcher_session.as_deref() else {
+        return true;
+    };
+    if d == session {
+        return true;
+    }
+    if now_ms < n.since_ms.saturating_add(FALLBACK_DELAY.as_millis() as u64) {
+        return false;
+    }
+    let taken = Marker::new(state_dir, d).read();
+    // The dispatcher told of `supervisor_gone` has the same failure as the
+    // `supervisor_lost` that recovery ends it with (see `take`).
+    !(taken.contains(&n.key)
+        || n.state == End::SupervisorLost.as_str()
+            && taken.contains(&format!("{}:supervisor_gone", n.job)))
 }
 
 /// Remove seen-marker and lock files not modified in [`MARKER_TTL`].
@@ -647,6 +695,96 @@ mod tests {
         );
         assert_eq!(n.len(), 1);
         assert_eq!(n[0].task, "AB-2");
+    }
+
+    /// A failed job dispatched from profile `/p/a` by session `disp`
+    /// (or by no recorded session), ended at `ended_ms`.
+    fn dispatched_by(session: Option<&'static str>, ended_ms: u64) -> impl FnOnce(&mut State) {
+        move |s| {
+            from_profile("/p/a")(s);
+            s.dispatcher.as_mut().unwrap().session = session.map(String::from);
+            s.updated_at_ms = ended_ms;
+        }
+    }
+
+    fn take_at(fx: &Fixture, scope: &Scope, session: &str, now_ms: u64) -> Vec<Notice> {
+        take(&fx.layout, scope, session, false, now_ms)
+    }
+
+    const END: u64 = 1_000_000_000_000;
+    const DELAY: u64 = FALLBACK_DELAY.as_millis() as u64;
+
+    #[test]
+    fn the_dispatching_session_gets_the_notice_at_once() {
+        let fx = Fixture::new();
+        fx.put("j", "AB-1", dispatched_by(Some("disp"), END));
+        let scope = Scope::Profile("/p/a".into());
+        assert_eq!(take_at(&fx, &scope, "disp", END + 1).len(), 1);
+    }
+
+    #[test]
+    fn another_session_in_the_profile_waits_for_the_fallback_delay() {
+        let fx = Fixture::new();
+        fx.put("j", "AB-1", dispatched_by(Some("disp"), END));
+        let scope = Scope::Profile("/p/a".into());
+        assert!(take_at(&fx, &scope, "other", END + 1).is_empty());
+        assert!(take_at(&fx, &scope, "other", END + DELAY - 1).is_empty());
+        // Not recorded as seen while it waits: it arrives once the delay is up.
+        assert_eq!(take_at(&fx, &scope, "other", END + DELAY).len(), 1);
+    }
+
+    #[test]
+    fn after_the_delay_another_session_gets_it_only_if_the_dispatcher_has_not_taken_it() {
+        let fx = Fixture::new();
+        fx.put("j1", "AB-1", dispatched_by(Some("disp"), END));
+        fx.put("j2", "AB-2", dispatched_by(Some("disp"), END));
+        let scope = Scope::Profile("/p/a".into());
+        // The dispatcher takes j1 and j2, then j3 is added that it has not seen.
+        assert_eq!(take_at(&fx, &scope, "disp", END + 1).len(), 2);
+        fx.put("j3", "AB-3", dispatched_by(Some("disp"), END));
+        let n = take_at(&fx, &scope, "other", END + DELAY);
+        assert_eq!(n.iter().map(|n| n.job.as_str()).collect::<Vec<_>>(), ["j3"]);
+    }
+
+    #[test]
+    fn a_record_without_a_dispatching_session_goes_to_every_session_in_the_profile() {
+        let fx = Fixture::new();
+        fx.put("j", "AB-1", dispatched_by(None, END));
+        let scope = Scope::Profile("/p/a".into());
+        assert_eq!(take_at(&fx, &scope, "s1", END + 1).len(), 1);
+        assert_eq!(take_at(&fx, &scope, "s2", END + 1).len(), 1);
+    }
+
+    #[test]
+    fn any_profile_and_all_ignore_the_dispatching_session() {
+        let fx = Fixture::new();
+        fx.put("j", "AB-1", dispatched_by(Some("disp"), END));
+        assert_eq!(take_at(&fx, &Scope::Any, "other", END + 1).len(), 1);
+        let scope = Scope::Profile("/p/a".into());
+        assert_eq!(take(&fx.layout, &scope, "other", true, END + 1).len(), 1);
+    }
+
+    #[test]
+    fn the_delay_counts_from_when_a_job_became_overdue() {
+        let fx = Fixture::new();
+        let _held = {
+            fx.put("j", "AB-1", |s| {
+                s.phase = Phase::Running;
+                s.deadline_ms = Some(END);
+                s.dispatcher = Some(jobfiles::DispatcherId {
+                    profile: "/p/a".into(),
+                    client_config: None,
+                    session: Some("disp".into()),
+                });
+            });
+            fx.hold("j")
+        };
+        let scope = Scope::Profile("/p/a".into());
+        let overdue = END + OVERDUE_GRACE.as_millis() as u64;
+        assert!(take_at(&fx, &scope, "other", overdue + DELAY - 1).is_empty());
+        assert_eq!(take_at(&fx, &scope, "other", overdue + DELAY).len(), 1);
+        // The dispatching session was never told, so it still is, at once.
+        assert_eq!(take_at(&fx, &scope, "disp", overdue + 1).len(), 1);
     }
 
     #[test]

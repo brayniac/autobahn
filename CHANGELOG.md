@@ -5,6 +5,17 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ## Unreleased
 
+### Changed
+
+- autobahn-client: `notices` tells the dispatching session first. A session
+  whose id equals the job's `dispatcher.session` hears of the job as soon as
+  the notice exists. Other sessions in the same profile hear of it only 30
+  minutes after the notice first existed, and only if the dispatching session
+  has not taken it. Before, every session in the profile was told at once, so
+  leads sharing a `CLAUDE_CONFIG_DIR` heard of each other's failed jobs. A
+  record with no `dispatcher.session` is still told to every session in the
+  profile, and `--any-profile` and `--all` are unchanged. (AB-136)
+
 ### Fixed
 
 - autobahn-client: a worker that replaced `.git/info/attributes` or
