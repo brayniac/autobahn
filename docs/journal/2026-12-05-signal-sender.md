@@ -4,7 +4,7 @@ opened: 2026-12-05
 updated: 2026-12-05
 task: AB-135
 branch: task/ab-135
-prs: []
+prs: [65]
 ---
 # Record who sent SIGTERM/SIGINT to a supervisor
 
