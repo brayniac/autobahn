@@ -1574,9 +1574,11 @@ async fn signal_sender_is_recorded(sig: i32, name: &str) {
     wait_file(&job_dir(&s, &job.id).join("started"), 30).await;
     let target = owner_pid(&s, &job.id);
     // The shell's `kill` builtin sends from the shell, which stays alive
-    // afterwards so its executable path can be read.
+    // afterwards so its executable path can be read. The trailing `:` keeps
+    // `sleep` from being the last command, which dash would exec in place of
+    // itself.
     let mut sender = Command::new("sh")
-        .args(["-c", &format!("kill -{sig} {target}; sleep 20")])
+        .args(["-c", &format!("kill -{sig} {target}; sleep 20; :")])
         .spawn()
         .unwrap();
     let sender_pid = sender.id() as i32;

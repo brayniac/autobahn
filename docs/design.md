@@ -2661,12 +2661,12 @@ signal. The cost is up to a second of latency.
 Signals to the supervisor: SIGTERM, SIGINT and SIGHUP mean the supervisor is
 being stopped and may soon get SIGKILL. After tokio's handlers are installed,
 the supervisor wraps its SIGTERM and SIGINT handlers with an `SA_SIGINFO`
-handler that stores `si_pid` and `si_uid` in one atomic per signal (first
-sender wins) and then calls tokio's handler; the only work in the handler is
-that atomic store. The executable path is read outside the handler, when the
-stop path or the record-only path runs, so a sender that exited in between
-has none. Decided: what it does depends on
-the stage the supervisor is in, and signals act only at named points.
+handler that stores `si_pid` and `si_uid` in one atomic per signal (first sender
+wins) and then calls tokio's handler; the handler does that one atomic store and
+the call. The executable path is read outside the handler, when the stop path or
+the record-only path runs, so a sender that exited in between has none. Decided:
+what it does depends on the stage the supervisor is in, and signals act only at
+named points.
 
 - The supervisor installs its handlers before its first `state.json`
   write, and that write comes before it starts any child process, git or

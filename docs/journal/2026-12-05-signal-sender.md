@@ -1,5 +1,5 @@
 ---
-status: open
+status: shipped
 opened: 2026-12-05
 updated: 2026-12-05
 task: AB-135
@@ -11,9 +11,11 @@ prs: []
 ## Goal
 
 A job ended `failed` with `stopped by SIGTERM in phase running` well before
-its deadline and nothing recorded the sender (AB-135, 2026-12-04). A likely
-source was a test agent's cleanup that matched processes by name, since real
-supervisors share the `autobahn-client` name. The supervisor now records
+its deadline and nothing recorded the sender (job
+6b130907-30018-2-35572f20, 2026-12-04, from the AB-135 task body). The task
+body names a test agent's cleanup that matched processes by name as a likely
+but unconfirmed source, since real supervisors share the `autobahn-client`
+name. The supervisor now records
 `si_pid`, `si_uid` and the sender's executable path.
 
 ## What shipped
@@ -28,7 +30,8 @@ supervisors share the `autobahn-client` name. The supervisor now records
 - Tests: `sigterm_sender_pid_and_uid_are_recorded` and
   `sigint_sender_pid_and_uid_are_recorded` in
   `crates/autobahn-client/tests/supervisor.rs`, and unit tests in
-  `procs.rs` (`sender_tests`).
+  `procs.rs` (`sender_tests`), including
+  `exe_path_caps_a_long_executable_path`.
 - `docs/design.md` (Job supervisors) and `CHANGELOG.md` (Unreleased).
 
 ## Decisions
@@ -56,7 +59,8 @@ supervisors share the `autobahn-client` name. The supervisor now records
   with a parser that stops at the argument count by structure and a policy
   for secrets in argv.
 - Reading siginfo through tokio's signal stream: tokio's `Signal` gives no
-  `si_pid`, so the handler wrap is needed.
+  `si_pid`, so the handler wrap is needed. Reopen if tokio's `Signal` exposes
+  `siginfo`.
 
 ## Limits
 
@@ -73,9 +77,17 @@ supervisors share the `autobahn-client` name. The supervisor now records
   methods on Linux. The signal code was copied into a standalone crate pinned
   to `libc = "=0.2.191"`; `cargo check --target aarch64-unknown-linux-gnu`
   and `--target x86_64-unknown-linux-gnu` both passed.
-- Mutation checks: see the task's handoff.
+- Mutation checks, each reverted, each red:
+  - the handler's store removed: both integration tests fail;
+  - the path not resolved (`exe: None`): `a_sender_records_pid_uid_and_path`
+    and both integration tests fail;
+  - the pid-0 check removed: `a_signal_from_pid_zero_records_no_sender` fails;
+  - the cap removed at its call site in `exe_path`:
+    `exe_path_caps_a_long_executable_path` fails;
+  - the uid stored as the pid: both integration tests fail.
+- The full crate and the two integration tests on Linux are checked by
+  rack-ci on the PR.
 
 ## Left to do
 
-- Confirm on a Linux host (rack-ci pi target) that the full crate builds and
-  the two tests pass; only the signal code was checked there.
+Nothing.

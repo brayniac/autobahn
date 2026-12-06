@@ -989,6 +989,33 @@ mod sender_tests {
         );
     }
 
+    /// `exe_path` caps a real process's path, not only the helper.
+    #[test]
+    fn exe_path_caps_a_long_executable_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut long = dir.path().to_path_buf();
+        while long.as_os_str().len() <= EXE_CAP + 20 {
+            long.push("d".repeat(40));
+        }
+        std::fs::create_dir_all(&long).unwrap();
+        let bin = long.join("sleeper");
+        std::fs::copy("/bin/sleep", &bin).unwrap();
+        let mut child = std::process::Command::new(&bin).arg("20").spawn().unwrap();
+        let got = exe_path(child.id() as i32);
+        let _ = child.kill();
+        let _ = child.wait();
+        let got = got.expect("the child's path");
+        assert!(got.len() <= EXE_CAP, "{} bytes", got.len());
+        // The real path may be canonicalised (/private/var on macOS).
+        let real = std::fs::canonicalize(&bin).unwrap();
+        let real = real.to_string_lossy();
+        assert!(real.len() > EXE_CAP);
+        assert!(
+            real.starts_with(&got) || bin.to_string_lossy().starts_with(&got),
+            "{got} is not a prefix of {real}"
+        );
+    }
+
     #[test]
     fn a_signal_from_pid_zero_records_no_sender() {
         let slot = SenderSlot::new();
