@@ -4,7 +4,7 @@ opened: 2026-12-04
 updated: 2026-12-05
 task: AB-131
 branch: task/ab-131
-prs: [60]
+prs: [60, 63]
 ---
 # A FIFO in the git info directory held a supervisor in finishing
 
