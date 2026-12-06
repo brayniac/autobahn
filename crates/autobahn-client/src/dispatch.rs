@@ -2037,19 +2037,22 @@ pub(crate) async fn finish(
     // The commit is WIP on a task branch; review and CI gate the merge. The
     // repository's pre-push gate (a cold build in a fresh worktree can pass
     // the git timeout) is not run here.
-    // `target` (remote name and branch) was fixed at spawn; the remote's URL
-    // is checked against the one read then before pushing.
+    // `target` (remote name and branch) was fixed at spawn. The remote's URL
+    // must still name the same repository: the check compares normalized
+    // URLs, so https and ssh spellings of one repository match. The push goes
+    // to the remote by name, so it uses the current URL, and the handoff's
+    // `code.repo` records the current URL too.
     let url_now = repo
         .git(&["remote", "get-url", &target.remote])
         .await
         .map(|u| redact_repo_url(&u))
         .ok();
-    if url_now.as_deref() != Some(target.url.as_str()) {
+    let Some(url_now) = url_now.filter(|u| normalize_url(u) == normalize_url(&target.url)) else {
         return Err(before(anyhow!(
             "remote {} is gone or its URL changed during the job; not pushing",
             target.remote
         )));
-    }
+    };
     if let Err(err) = repo.push_no_verify(&target, &tip).await {
         return Err(FinishError {
             err,
@@ -2070,7 +2073,7 @@ pub(crate) async fn finish(
         f();
     }
     let code = CodeRef {
-        repo: target.url.clone(),
+        repo: url_now,
         branch: Some(target.remote_branch.clone()),
         commit: tip,
     };

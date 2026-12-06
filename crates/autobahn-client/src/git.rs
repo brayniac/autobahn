@@ -851,7 +851,11 @@ async fn run(
 /// `ssh://git@github.com:22/a/b`, and `https://github.com/a/b.git` all
 /// become `github.com/a/b`. Host forms are lowercased (hosts and the common
 /// forges are case-insensitive). Local paths and `file://` URLs become the
-/// path without a trailing slash or `.git`, case preserved.
+/// path without a trailing slash or `.git`, case preserved. `dispatch::finish`
+/// uses it to decide whether the remote still names the repository read at
+/// spawn, so the job may push; the port, a `<helper>::` prefix and the
+/// difference between `host/a/b` as a relative path and as a hosted URL are
+/// not distinguished.
 pub fn normalize_url(url: &str) -> String {
     let u = url.trim();
     let trim = |s: &str| -> String {
