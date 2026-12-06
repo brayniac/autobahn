@@ -9,14 +9,16 @@ and a `v<digit>` tag builds the server's Debian package.
 
 - autobahn-client: `notices` tells the dispatching session first. A session
   whose id equals the job's `dispatcher.session`, or whose Claude Code process
-  has the job's recorded `dispatcher.socket` (so a `/clear` does not change
-  it), hears of the job as soon as
-  the notice exists. Other sessions in the same profile hear of it only 30
-  minutes after the notice first existed, and only if the dispatching session
-  has not taken it. Before, every session in the profile was told at once, so
-  leads sharing a `CLAUDE_CONFIG_DIR` heard of each other's failed jobs. A
-  record with no `dispatcher.session` is still told to every session in the
-  profile, and `--any-profile` and `--all` are unchanged. (AB-136)
+  has the job's recorded `dispatcher.socket`, hears of the job as soon as the
+  notice exists. Other sessions in the same profile hear of it only 30 minutes
+  after the notice first existed, and only if the dispatching session has not
+  taken it. Before, every session in the profile was told at once, so leads
+  sharing a `CLAUDE_CONFIG_DIR` heard of each other's failed jobs. A record with
+  no `dispatcher.session` is still told to every session in the profile, and
+  `--any-profile` and `--all` are unchanged. (AB-136)
+- autobahn-client: `job_status`'s output schema no longer lists a top-level
+  `warnings`, which was never present in its output. Per-job `warnings` are
+  unchanged. Library callers: `mcp::Items` loses `warnings`.
 
 ### Fixed
 
@@ -49,11 +51,17 @@ and a `v<digit>` tag builds the server's Debian package.
   at a different repository still refuses the push. Present in 0.1.12 and
   earlier. (AB-137)
 
-### Changed
+### Added
 
-- autobahn-client: `job_status`'s output schema no longer lists a top-level
-  `warnings`, which was never present in its output. Per-job `warnings` are
-  unchanged. Library callers: `mcp::Items` loses `warnings`.
+- autobahn-client: a job stopped by SIGTERM or SIGINT now records who sent
+  it. The job's error reads `stopped by SIGTERM from pid 123 (uid 501:
+  /path/to/cmd) in phase running`, and `state.json` has `stopped_by_sender`
+  with `pid`, `uid` and the sender's executable path (at most 256 bytes) when
+  the sender was still running at the lookup. Only the path is recorded, never
+  the arguments. A `kill` from a process that has already exited records pid
+  and uid without a path, and the path can belong to another process if the
+  sender's pid was reused first. The sender of SIGHUP, or of a signal sent by
+  the kernel or the terminal (pid 0), is not named.
 
 ## 0.1.12 - 2026-12-04
 

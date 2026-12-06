@@ -170,6 +170,9 @@ pub struct State {
     pub recovering_from: Option<Phase>,
     #[serde(default)]
     pub stopped_by: Option<String>,
+    /// Who sent the signal in `stopped_by` (`si_pid`, `si_uid`, command line).
+    #[serde(default)]
+    pub stopped_by_sender: Option<crate::procs::SignalSender>,
     #[serde(default)]
     pub kill_reason: Option<String>,
     #[serde(default)]
@@ -293,6 +296,7 @@ impl State {
             handoff_written: false,
             recovering_from: None,
             stopped_by: None,
+            stopped_by_sender: None,
             kill_reason: None,
             owner: None,
             worker: None,
