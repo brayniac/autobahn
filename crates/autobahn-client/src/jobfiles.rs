@@ -238,6 +238,13 @@ pub struct DispatcherId {
     /// first and the rest of the profile after `notices::FALLBACK_DELAY`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
+    /// The dispatching Claude Code process's `CLAUDE_CODE_MESSAGING_SOCKET`.
+    /// A hook and the MCP server of one Claude Code process have the same
+    /// value, and it does not change on `/clear`, which changes the hook's
+    /// `session_id` but not the MCP server's `CLAUDE_CODE_SESSION_ID`.
+    /// `notices` counts a session with the same socket as the dispatcher.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket: Option<String>,
 }
 
 /// The profile directory for a `CLAUDE_CONFIG_DIR` value (`None` or empty:

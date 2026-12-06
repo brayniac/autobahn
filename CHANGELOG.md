@@ -8,7 +8,9 @@ and a `v<digit>` tag builds the server's Debian package.
 ### Changed
 
 - autobahn-client: `notices` tells the dispatching session first. A session
-  whose id equals the job's `dispatcher.session` hears of the job as soon as
+  whose id equals the job's `dispatcher.session`, or whose Claude Code process
+  has the job's recorded `dispatcher.socket` (so a `/clear` does not change
+  it), hears of the job as soon as
   the notice exists. Other sessions in the same profile hear of it only 30
   minutes after the notice first existed, and only if the dispatching session
   has not taken it. Before, every session in the profile was told at once, so

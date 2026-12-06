@@ -119,6 +119,8 @@ pub struct Notice {
     pub attempt: Option<String>,
     /// The job's `dispatcher.session`, if recorded.
     pub dispatcher_session: Option<String>,
+    /// The job's `dispatcher.socket`, if recorded.
+    pub dispatcher_socket: Option<String>,
     /// When the notice first existed, in ms since the epoch; the
     /// [`FALLBACK_DELAY`] counts from here.
     pub since_ms: u64,
@@ -182,12 +184,17 @@ fn rejected_release(id: &str, ctl: &Path, st: &State, now_ms: u64) -> Option<Not
         )),
         attempt: st.job.attempt.clone(),
         dispatcher_session: dispatcher_session(st),
+        dispatcher_socket: dispatcher_socket(st),
         since_ms: at_ms,
     })
 }
 
 fn dispatcher_session(st: &State) -> Option<String> {
     st.dispatcher.as_ref().and_then(|d| d.session.clone())
+}
+
+fn dispatcher_socket(st: &State) -> Option<String> {
+    st.dispatcher.as_ref().and_then(|d| d.socket.clone())
 }
 
 fn notice_for(id: &str, ctl: &Path, st: &State, now_ms: u64) -> Option<Notice> {
@@ -200,6 +207,7 @@ fn notice_for(id: &str, ctl: &Path, st: &State, now_ms: u64) -> Option<Notice> {
         error,
         attempt: st.job.attempt.clone(),
         dispatcher_session: dispatcher_session(st),
+        dispatcher_socket: dispatcher_socket(st),
         since_ms,
     };
     if st.phase == Phase::Done {
@@ -207,10 +215,13 @@ fn notice_for(id: &str, ctl: &Path, st: &State, now_ms: u64) -> Option<Notice> {
         if !reported(end) {
             return None;
         }
+        // The end time, not the last state write: later writes (a kept
+        // release sent on a client start, gc's warnings) move `updated_at_ms`.
+        let ended = st.ended_at_ms.unwrap_or(st.updated_at_ms);
         if now_ms.saturating_sub(st.updated_at_ms) > WINDOW.as_millis() as u64 {
             return None;
         }
-        return Some(make(end.as_str(), st.job.error.clone(), st.updated_at_ms));
+        return Some(make(end.as_str(), st.job.error.clone(), ended));
     }
     // Not done: the supervisor (or dispatch, or a recovery) holds the lock
     // for as long as it owns the job. A lock anyone can take means the
@@ -370,9 +381,38 @@ impl Marker {
     }
 }
 
-/// The new notices for `session`, recording them as seen; every current
-/// notice, unrecorded, with `all`.
+/// The caller of `take`: its session id and, when known, the
+/// `CLAUDE_CODE_MESSAGING_SOCKET` of its Claude Code process.
+#[derive(Debug, Clone, Copy)]
+pub struct Caller<'a> {
+    pub session: &'a str,
+    pub socket: Option<&'a str>,
+}
+
+/// [`take_as`] for a caller with no known socket.
 pub fn take(layout: &Layout, scope: &Scope, session: &str, all: bool, now_ms: u64) -> Vec<Notice> {
+    take_as(
+        layout,
+        scope,
+        Caller {
+            session,
+            socket: None,
+        },
+        all,
+        now_ms,
+    )
+}
+
+/// The new notices for `caller`, recording them as seen; every current
+/// notice, unrecorded, with `all`.
+pub fn take_as(
+    layout: &Layout,
+    scope: &Scope,
+    caller: Caller<'_>,
+    all: bool,
+    now_ms: u64,
+) -> Vec<Notice> {
+    let session = caller.session;
     let current = collect(layout, scope, now_ms);
     if all {
         return current;
@@ -399,7 +439,7 @@ pub fn take(layout: &Layout, scope: &Scope, session: &str, all: bool, now_ms: u6
     let fresh: Vec<Notice> = current
         .iter()
         .filter(|n| !seen.contains(&n.key))
-        .filter(|n| !by_session || for_session(&layout.state_dir, n, session, now_ms))
+        .filter(|n| !by_session || for_session(&layout.state_dir, n, caller, now_ms))
         // `job_status` on a `supervisor_gone` job starts its recovery. When
         // the phase it stopped in gives no outcome, the recovery ends it
         // `supervisor_lost`, which is the same failure. When the outcome is
@@ -430,28 +470,57 @@ pub fn take(layout: &Layout, scope: &Scope, session: &str, all: bool, now_ms: u6
         if let Err(e) = marker.write(&keys) {
             eprintln!("autobahn-client notices: writing the seen-marker: {e}");
         }
+        // A session that is the dispatcher only by its socket (its id
+        // changed after `/clear`) is not the one `for_session` checks for
+        // `dispatcher.session`; record what it took in the socket's marker.
+        if let Some(sock) = caller.socket {
+            let taken: Vec<&Notice> = fresh
+                .iter()
+                .filter(|n| n.dispatcher_socket.as_deref() == Some(sock))
+                .collect();
+            if !taken.is_empty() {
+                let sm = Marker::new(&layout.state_dir, sock);
+                let mut sk = sm.read();
+                sk.extend(taken.iter().map(|n| n.key.clone()));
+                if let Err(e) = sm.write(&sk) {
+                    eprintln!("autobahn-client notices: writing the socket marker: {e}");
+                }
+            }
+        }
     }
     prune_markers(&layout.state_dir.join("notices"));
     fresh
 }
 
-/// Whether `session` is told of `n`: the dispatching session at once, any
+/// Whether `caller` is told of `n`: the dispatching session at once, any
 /// other session only after [`FALLBACK_DELAY`] and only if the dispatching
-/// session's marker lacks the notice. A notice with no recorded dispatching
+/// session has not taken the notice. A notice with no recorded dispatching
 /// session goes to every session.
-fn for_session(state_dir: &Path, n: &Notice, session: &str, now_ms: u64) -> bool {
+///
+/// The dispatching session is the one whose id equals `dispatcher.session`,
+/// or whose Claude Code process has the recorded `dispatcher.socket`. The
+/// dispatcher has taken the notice when the key is in the marker of
+/// `dispatcher.session` or in the marker of the socket (written by a caller
+/// that matched by socket, see `take_as`).
+fn for_session(state_dir: &Path, n: &Notice, caller: Caller<'_>, now_ms: u64) -> bool {
     let Some(d) = n.dispatcher_session.as_deref() else {
         return true;
     };
-    if d == session {
+    if d == caller.session
+        || matches!((n.dispatcher_socket.as_deref(), caller.socket),
+            (Some(a), Some(b)) if a == b)
+    {
         return true;
     }
     if now_ms < n.since_ms.saturating_add(FALLBACK_DELAY.as_millis() as u64) {
         return false;
     }
-    let taken = Marker::new(state_dir, d).read();
+    let mut taken = Marker::new(state_dir, d).read();
+    if let Some(sock) = n.dispatcher_socket.as_deref() {
+        taken.extend(Marker::new(state_dir, sock).read());
+    }
     // The dispatcher told of `supervisor_gone` has the same failure as the
-    // `supervisor_lost` that recovery ends it with (see `take`).
+    // `supervisor_lost` that recovery ends it with (see `take_as`).
     !(taken.contains(&n.key)
         || n.state == End::SupervisorLost.as_str()
             && taken.contains(&format!("{}:supervisor_gone", n.job)))
@@ -545,7 +614,14 @@ pub fn main(args: &[String]) -> i32 {
             if claude_hook_output(event, "x").is_none() {
                 return 0;
             }
-            let text = render(&take(&layout, &scope, &session, a.all, now));
+            let socket = std::env::var("CLAUDE_CODE_MESSAGING_SOCKET")
+                .ok()
+                .filter(|v| !v.is_empty());
+            let caller = Caller {
+                session: &session,
+                socket: socket.as_deref(),
+            };
+            let text = render(&take_as(&layout, &scope, caller, a.all, now));
             if let Some(out) = claude_hook_output(event, &text) {
                 let _ = writeln!(std::io::stdout(), "{out}");
             }
@@ -665,6 +741,7 @@ mod tests {
                 profile: p.into(),
                 client_config: None,
                 session: None,
+                socket: None,
             });
         }
     }
@@ -746,6 +823,135 @@ mod tests {
         assert_eq!(n.iter().map(|n| n.job.as_str()).collect::<Vec<_>>(), ["j3"]);
     }
 
+    /// [`dispatched_by`] with the dispatcher's socket recorded.
+    fn dispatched_by_socket(
+        session: &'static str,
+        socket: Option<&'static str>,
+        ended_ms: u64,
+    ) -> impl FnOnce(&mut State) {
+        move |s| {
+            dispatched_by(Some(session), ended_ms)(s);
+            s.dispatcher.as_mut().unwrap().socket = socket.map(String::from);
+        }
+    }
+
+    fn take_sock(fx: &Fixture, session: &str, socket: Option<&str>, now_ms: u64) -> Vec<Notice> {
+        take_as(
+            &fx.layout,
+            &Scope::Profile("/p/a".into()),
+            Caller { session, socket },
+            false,
+            now_ms,
+        )
+    }
+
+    #[test]
+    fn the_dispatcher_matched_by_socket_under_another_session_id_gets_the_notice_at_once() {
+        let fx = Fixture::new();
+        fx.put(
+            "j",
+            "AB-1",
+            dispatched_by_socket("disp", Some("/s/1.sock"), END),
+        );
+        // After `/clear` the hook's session id differs; the socket does not.
+        assert_eq!(
+            take_sock(&fx, "cleared", Some("/s/1.sock"), END + 1).len(),
+            1
+        );
+        // A session of another Claude Code process still waits.
+        assert!(take_sock(&fx, "other", Some("/s/2.sock"), END + 1).is_empty());
+        assert!(take_sock(&fx, "bare", None, END + 1).is_empty());
+    }
+
+    #[test]
+    fn after_the_socket_matched_dispatcher_takes_a_notice_others_get_nothing_after_the_delay() {
+        let fx = Fixture::new();
+        fx.put(
+            "j1",
+            "AB-1",
+            dispatched_by_socket("disp", Some("/s/1.sock"), END),
+        );
+        assert_eq!(
+            take_sock(&fx, "cleared", Some("/s/1.sock"), END + 1).len(),
+            1
+        );
+        fx.put(
+            "j2",
+            "AB-2",
+            dispatched_by_socket("disp", Some("/s/1.sock"), END),
+        );
+        let n = take_sock(&fx, "other", Some("/s/2.sock"), END + DELAY);
+        // Only the notice the dispatcher has not taken falls back.
+        assert_eq!(n.iter().map(|n| n.job.as_str()).collect::<Vec<_>>(), ["j2"]);
+    }
+
+    #[test]
+    fn with_no_socket_recorded_only_the_session_id_matches() {
+        let fx = Fixture::new();
+        fx.put("j", "AB-1", dispatched_by_socket("disp", None, END));
+        assert!(take_sock(&fx, "cleared", Some("/s/1.sock"), END + 1).is_empty());
+        assert_eq!(take_sock(&fx, "disp", Some("/s/1.sock"), END + 1).len(), 1);
+    }
+
+    #[test]
+    fn the_delay_counts_from_the_end_not_from_a_later_state_write() {
+        let fx = Fixture::new();
+        fx.put("j", "AB-1", |s| {
+            dispatched_by(Some("disp"), END + 10 * DELAY)(s);
+            s.ended_at_ms = Some(END);
+        });
+        let scope = Scope::Profile("/p/a".into());
+        // `updated_at_ms` is 10 delays after the end; the delay runs from the end.
+        assert_eq!(take_at(&fx, &scope, "other", END + DELAY).len(), 1);
+    }
+
+    #[test]
+    fn a_supervisor_gone_notice_the_dispatcher_took_is_not_repeated_as_supervisor_lost() {
+        let fx = Fixture::new();
+        fx.put("j", "AB-1", |s| {
+            dispatched_by(Some("disp"), END)(s);
+            s.phase = Phase::Running;
+            s.end = None;
+        });
+        let scope = Scope::Profile("/p/a".into());
+        let n = take_at(&fx, &scope, "disp", END + 1);
+        assert_eq!(n[0].state, "supervisor_gone");
+        // Recovery ends the record `supervisor_lost`.
+        fx.put("j", "AB-1", |s| {
+            dispatched_by(Some("disp"), END)(s);
+            s.end = Some(End::SupervisorLost);
+        });
+        assert!(take_at(&fx, &scope, "other", END + DELAY).is_empty());
+        // Control: a dispatcher that never took `supervisor_gone` lets it fall back.
+        fx.put("k", "AB-2", |s| {
+            dispatched_by(Some("other_disp"), END)(s);
+            s.end = Some(End::SupervisorLost);
+        });
+        assert_eq!(take_at(&fx, &scope, "other", END + DELAY).len(), 1);
+    }
+
+    #[test]
+    fn the_delay_for_a_rejected_release_counts_from_the_rename() {
+        use std::os::unix::fs::MetadataExt;
+        let fx = Fixture::new();
+        let now = jobfiles::now_ms();
+        fx.put("j", "AB-1", |s| {
+            dispatched_by(Some("disp"), now)(s);
+            s.end = Some(End::Succeeded);
+        });
+        let file = fx
+            .layout
+            .ctl("j")
+            .join(crate::supervisor::REJECTED_RELEASE_FILE);
+        std::fs::write(&file, b"{}").unwrap();
+        let ctime = std::fs::metadata(&file).unwrap().ctime() as u64 * 1000;
+        let scope = Scope::Profile("/p/a".into());
+        assert!(take_at(&fx, &scope, "other", ctime + DELAY - 1).is_empty());
+        let n = take_at(&fx, &scope, "other", ctime + DELAY);
+        assert_eq!(n.len(), 1);
+        assert_eq!(n[0].state, "release_rejected");
+    }
+
     #[test]
     fn a_record_without_a_dispatching_session_goes_to_every_session_in_the_profile() {
         let fx = Fixture::new();
@@ -775,6 +981,7 @@ mod tests {
                     profile: "/p/a".into(),
                     client_config: None,
                     session: Some("disp".into()),
+                    socket: None,
                 });
             });
             fx.hold("j")
