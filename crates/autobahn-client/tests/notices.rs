@@ -294,6 +294,13 @@ fn the_captured_hook_and_mcp_environments_name_the_profile_and_session() {
         var("mcp-env", "CLAUDE_CODE_SESSION_ID").as_deref(),
         stdin["session_id"].as_str()
     );
+    // The dispatcher is matched by this socket, so both sides must have it.
+    let socket = var("mcp-env", "CLAUDE_CODE_MESSAGING_SOCKET");
+    assert!(socket.is_some());
+    assert_eq!(
+        var("userpromptsubmit", "CLAUDE_CODE_MESSAGING_SOCKET"),
+        socket
+    );
 }
 
 /// [`run_as`] in `PROFILE`, with `CLAUDE_CODE_MESSAGING_SOCKET` set to

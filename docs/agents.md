@@ -393,28 +393,31 @@ current notice and leaves that file alone.
 
 A job is reported only to the Claude Code profile that dispatched it. At
 dispatch the client records `dispatcher.profile` in `state.json`: its
-`CLAUDE_CONFIG_DIR`, canonicalised, or `~/.claude` when that is unset. It
-also records `dispatcher.client_config` (the client.toml it read) and
+`CLAUDE_CONFIG_DIR`, canonicalised, or `~/.claude` when that is unset. It also
+records `dispatcher.client_config` (the client.toml it read) and
 `dispatcher.session` and `dispatcher.socket` (its `CLAUDE_CODE_SESSION_ID` and
-`CLAUDE_CODE_MESSAGING_SOCKET`). `notices` compares
-`dispatcher.profile` with its own profile: `--profile <dir>`, else its
-`CLAUDE_CONFIG_DIR`, else `~/.claude`. Claude Code passes
-the `CLAUDE_CONFIG_DIR` it was started with to hooks and MCP server
-processes (tests/fixtures/claude-hook-env.txt). Set `CLAUDE_CONFIG_DIR` to an
-absolute path: a relative one resolves against each process's working
-directory, so the MCP server and a hook can record different profiles. A
-record with no `dispatcher` (written by 0.1.10 or earlier) is not reported to
-any profile; read it with `--any-profile`. `--any-profile` reports every job in the state directory.
+`CLAUDE_CODE_MESSAGING_SOCKET`). `notices` compares `dispatcher.profile` with
+its own profile: `--profile <dir>`, else its `CLAUDE_CONFIG_DIR`, else
+`~/.claude`. Claude Code passes the `CLAUDE_CONFIG_DIR` it was started with to
+hooks and MCP server processes (tests/fixtures/claude-hook-env.txt). Set
+`CLAUDE_CONFIG_DIR` to an absolute path: a relative one resolves against each
+process's working directory, so the MCP server and a hook can record different
+profiles. A record with no `dispatcher` (written by 0.1.10 or earlier) is not
+reported to any profile; read it with `--any-profile`. `--any-profile` reports
+every job in the state directory.
+
 Within the profile, the dispatching session is told first. A session is the
 dispatching session when its id equals the job's `dispatcher.session`, or when
 its `CLAUDE_CODE_MESSAGING_SOCKET` equals `dispatcher.socket` (both recorded and
-equal). The socket identifies the Claude Code process: a hook and the MCP
-server of one process have the same value, and it survives `/clear`, which
-changes the hook's `session_id` but not the MCP server's
-`CLAUDE_CODE_SESSION_ID` (tests/fixtures/claude-hook-env.txt). A record with no
-`dispatcher.socket` matches by session id only. A later Claude Code process can
-reuse a socket path (it is named after the process id); the job is then told to
-that process at once.
+equal). The socket identifies the Claude Code process: a hook and the MCP server
+of one process have the same value (tests/fixtures/claude-hook-env.txt). A
+session id can change within one process, for example after `/clear`, while the
+MCP server keeps the `CLAUDE_CODE_SESSION_ID` it started with; the socket does
+not change. That `/clear` behaviour is inferred (a process's environment is
+fixed at start, and the socket is named after the Claude Code process id), not
+captured. A record with no `dispatcher.socket` matches by session id only. A
+later Claude Code process can reuse a socket path (it is named after the process
+id); the job is then told to that process at once.
 
 The dispatching session is told as soon as the notice exists. Any other session
 in the profile is told only once the notice is 30 minutes old

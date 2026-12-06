@@ -480,7 +480,11 @@ pub fn take_as(
                 .collect();
             if !taken.is_empty() {
                 let sm = Marker::new(&layout.state_dir, sock);
-                let mut sk = sm.read();
+                let mut sk: BTreeSet<String> = sm
+                    .read()
+                    .into_iter()
+                    .filter(|k| k.split(':').next().is_some_and(|id| live.contains(id)))
+                    .collect();
                 sk.extend(taken.iter().map(|n| n.key.clone()));
                 if let Err(e) = sm.write(&sk) {
                     eprintln!("autobahn-client notices: writing the socket marker: {e}");
@@ -883,6 +887,27 @@ mod tests {
         let n = take_sock(&fx, "other", Some("/s/2.sock"), END + DELAY);
         // Only the notice the dispatcher has not taken falls back.
         assert_eq!(n.iter().map(|n| n.job.as_str()).collect::<Vec<_>>(), ["j2"]);
+    }
+
+    #[test]
+    fn the_socket_marker_drops_keys_whose_record_is_gone() {
+        let fx = Fixture::new();
+        fx.put(
+            "j1",
+            "AB-1",
+            dispatched_by_socket("disp", Some("/s/1.sock"), END),
+        );
+        assert_eq!(take_sock(&fx, "c1", Some("/s/1.sock"), END + 1).len(), 1);
+        fx.layout.remove_ctl("j1");
+        fx.put(
+            "j2",
+            "AB-2",
+            dispatched_by_socket("disp", Some("/s/1.sock"), END),
+        );
+        assert_eq!(take_sock(&fx, "c2", Some("/s/1.sock"), END + 1).len(), 1);
+        let keys = Marker::new(fx.dir.path(), "/s/1.sock").read();
+        assert!(!keys.iter().any(|k| k.starts_with("j1:")), "{keys:?}");
+        assert!(keys.iter().any(|k| k.starts_with("j2:")), "{keys:?}");
     }
 
     #[test]

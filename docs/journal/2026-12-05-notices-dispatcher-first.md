@@ -21,10 +21,13 @@ rest of the profile only after a delay (AB-136, owner decision 2026-12-05).
   `CLAUDE_CODE_MESSAGING_SOCKET` equals the recorded `dispatcher.socket`, is
   told as soon as the notice exists (`crates/autobahn-client/src/notices.rs`,
   `for_session`). The socket is identical in the hook's and the MCP server's
-  environment for one Claude Code process (`tests/fixtures/claude-hook-env.txt`)
-  and survives `/clear`, which changes the hook's `session_id` but not the MCP
-  server's `CLAUDE_CODE_SESSION_ID`; without it the dispatching lead would wait
-  30 minutes for its own jobs after a `/clear` (the reason
+  environment for one Claude Code process (`tests/fixtures/claude-hook-env.txt`,
+  asserted by
+  `the_captured_hook_and_mcp_environments_name_the_profile_and_session`; also
+  seen on live sessions in review). It is expected to survive `/clear`, which is
+  expected to change the hook's `session_id` but not the MCP server's
+  `CLAUDE_CODE_SESSION_ID`; without it the dispatching lead would wait 30
+  minutes for its own jobs after a `/clear` (the reason
   `2026-12-03-notices-profile.md` rejected session filtering). Dispatch records
   it in `dispatcher.socket` (`dispatch.rs`, `dispatcher_id`).
 - "Taken by the dispatcher" is the key in the marker of `dispatcher.session`
@@ -64,6 +67,12 @@ rest of the profile only after a delay (AB-136, owner decision 2026-12-05).
 - A dispatcher marker is pruned after 14 days (`MARKER_TTL`); a notice for a
   job record still inside its window can then be announced again to the rest of
   the profile (`supervisor_gone` and `overdue` records do not age out).
+- The `/clear` behaviour above is inferred, not captured: a process's
+  environment is fixed at start and the socket is named after the Claude Code
+  process id. Nobody has recorded the hook's `session_id` and the MCP server's
+  environment before and after a `/clear`.
+- pi or Codex started from a Claude Code shell inherits that process's session
+  id and socket, so its jobs are told first to the parent Claude Code session.
 - I did not test what a resumed session's `CLAUDE_CODE_SESSION_ID` is in the
   MCP server (the open question in `2026-12-03-notices-profile.md`); the
   fallback covers either answer.
@@ -88,5 +97,6 @@ Nothing.
 
 ## Verification
 
-`cargo test -p autobahn-client --lib --test notices notices` passes (see the
-final gate run in the task handoff).
+`cargo test -p autobahn-client --lib notices::` (29 passed) and
+`cargo test -p autobahn-client --test notices` (9 passed), at the lead's fix
+commit; the workspace gates pass.
