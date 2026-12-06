@@ -1674,6 +1674,7 @@ way: it is kept in `release.pending.json` for the next client start
   "handoff_written": false,
   "recovering_from": null,
   "stopped_by": null,
+  "stopped_by_sender": null,
   "kill_reason": null,
   "owner": { "kind": "supervisor", "pid": 81234, "start": { "macos": "1764590000.004211" } },
   "worker": { "pid": 81240, "start": { "macos": "1764590001.123456" }, "exec_ok": true },
@@ -1780,6 +1781,12 @@ Other fields:
   SIGTERM, SIGINT or SIGHUP: with `phase = stopping` in the queue, start
   and worker stages, and alone from the end of the worker's loop on
   (subsection 3).
+- `stopped_by_sender`: null, or `{ pid, uid, cmdline }` for the process that
+  sent `stopped_by` when it is SIGTERM or SIGINT (SIGHUP's sender is not
+  captured). `pid` and `uid` are `si_pid` and `si_uid`; `cmdline` is null
+  when the sender had already exited or could not be read. The stop path
+  appends `from pid <pid> (uid <uid>: <cmdline>)` to the job's error after the
+  signal name. A signal sent by the kernel has pid 0 and no command line.
 - `kill_reason`: null or `supervisor_lost`. Written by a recovery process
   once it has found a process of the worker's group to kill and before it
   kills it (subsection 2), so a later recovery can say in its handoff that
@@ -2644,7 +2651,13 @@ No pid is ever signalled by `cancel_job`, so a reused pid cannot receive a
 signal. The cost is up to a second of latency.
 
 Signals to the supervisor: SIGTERM, SIGINT and SIGHUP mean the supervisor is
-being stopped and may soon get SIGKILL. Decided: what it does depends on
+being stopped and may soon get SIGKILL. After tokio's handlers are installed,
+the supervisor wraps its SIGTERM and SIGINT handlers with an `SA_SIGINFO`
+handler that stores `si_pid` and `si_uid` in one atomic per signal (first
+sender wins) and then calls tokio's handler; the only work in the handler is
+that atomic store. The command line is read outside the handler, when the
+stop path or the record-only path runs, so a sender that exited in between
+has none. Decided: what it does depends on
 the stage the supervisor is in, and signals act only at named points.
 
 - The supervisor installs its handlers before its first `state.json`

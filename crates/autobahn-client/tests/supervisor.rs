@@ -1565,6 +1565,49 @@ async fn a_supervisor_dead_after_the_pending_file_is_removed_builds_no_attempt()
     assert_eq!(attempts(&s, "WEB-1").await.len(), 1);
 }
 
+/// Send `sig` to the job's supervisor from a child process with a known
+/// PID; the job's error and `state.json` name that PID and this uid.
+async fn signal_sender_is_recorded(sig: i32, name: &str) {
+    let s = setup().await;
+    let d = D::new(gated(&s)).build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    wait_file(&job_dir(&s, &job.id).join("started"), 30).await;
+    let target = owner_pid(&s, &job.id);
+    // The shell's `kill` builtin sends from the shell, which stays alive
+    // afterwards so its command line can be read.
+    let mut sender = Command::new("sh")
+        .args(["-c", &format!("kill -{sig} {target}; sleep 20")])
+        .spawn()
+        .unwrap();
+    let sender_pid = sender.id() as i32;
+    let j = wait_done(&d, &job.id, 60).await;
+    let _ = sender.kill();
+    let _ = sender.wait();
+    // SAFETY: getuid has no preconditions.
+    let uid = unsafe { libc::getuid() };
+    let want = format!("stopped by {name} from pid {sender_pid} (uid {uid}");
+    let error = j.error.clone().unwrap_or_default();
+    assert!(error.contains(&want), "{error}");
+    let st = state(&s, &job.id);
+    assert_eq!(st["stopped_by"], name);
+    assert_eq!(st["stopped_by_sender"]["pid"], sender_pid, "{st}");
+    assert_eq!(st["stopped_by_sender"]["uid"], uid, "{st}");
+    let cmd = st["stopped_by_sender"]["cmdline"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(cmd.contains("sleep 20"), "{st}");
+}
+
+#[tokio::test]
+async fn sigterm_sender_pid_and_uid_are_recorded() {
+    signal_sender_is_recorded(libc::SIGTERM, "SIGTERM").await;
+}
+
+#[tokio::test]
+async fn sigint_sender_pid_and_uid_are_recorded() {
+    signal_sender_is_recorded(libc::SIGINT, "SIGINT").await;
+}
+
 /// Row 22 and row 23: SIGTERM to a running supervisor.
 #[tokio::test]
 async fn sigterm_stops_the_job_and_pushes_a_side_branch() {

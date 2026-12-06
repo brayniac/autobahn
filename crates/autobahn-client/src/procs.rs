@@ -783,3 +783,233 @@ mod tests {
         assert_eq!(a, b);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Who sent a signal.
+
+/// The sender a `SA_SIGINFO` handler saw: `si_pid` and `si_uid`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignalSender {
+    pub pid: i32,
+    pub uid: u32,
+    /// The sender's command line, if it could still be read.
+    #[serde(default)]
+    pub cmdline: Option<String>,
+}
+
+impl SignalSender {
+    /// `from pid 123 (uid 501: /path/to/cmd args)`.
+    pub fn describe(&self) -> String {
+        match &self.cmdline {
+            Some(c) => format!("pid {} (uid {}: {c})", self.pid, self.uid),
+            None => format!("pid {} (uid {})", self.pid, self.uid),
+        }
+    }
+}
+
+const SENDER_UNSET: u64 = u64::MAX;
+
+/// One slot per signal, written by the handler and read outside it.
+/// Packed as `pid << 32 | uid`; the first sender stays.
+pub struct SenderSlot(std::sync::atomic::AtomicU64);
+
+impl SenderSlot {
+    pub const fn new() -> Self {
+        Self(std::sync::atomic::AtomicU64::new(SENDER_UNSET))
+    }
+
+    /// Async-signal-safe: one atomic compare-exchange.
+    fn store(&self, pid: i32, uid: u32) {
+        use std::sync::atomic::Ordering;
+        let v = ((pid as u32 as u64) << 32) | uid as u64;
+        let _ = self
+            .0
+            .compare_exchange(SENDER_UNSET, v, Ordering::SeqCst, Ordering::SeqCst);
+    }
+
+    /// The recorded sender, with its command line resolved now.
+    pub fn get(&self) -> Option<SignalSender> {
+        let v = self.0.load(std::sync::atomic::Ordering::SeqCst);
+        if v == SENDER_UNSET {
+            return None;
+        }
+        let pid = (v >> 32) as u32 as i32;
+        Some(SignalSender {
+            pid,
+            uid: v as u32,
+            cmdline: if pid > 0 { cmdline(pid) } else { None },
+        })
+    }
+}
+
+impl Default for SenderSlot {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub static SIGTERM_SENDER: SenderSlot = SenderSlot::new();
+pub static SIGINT_SENDER: SenderSlot = SenderSlot::new();
+
+static PREV_TERM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static PREV_INT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static PREV_TERM_INFO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PREV_INT_INFO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn sender_handler(sig: libc::c_int, info: *mut libc::siginfo_t, ctx: *mut libc::c_void) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (slot, prev, has_info) = if sig == libc::SIGTERM {
+        (&SIGTERM_SENDER, &PREV_TERM, &PREV_TERM_INFO)
+    } else {
+        (&SIGINT_SENDER, &PREV_INT, &PREV_INT_INFO)
+    };
+    if !info.is_null() {
+        // SAFETY: with SA_SIGINFO the kernel passes a valid siginfo_t.
+        let (pid, uid) = unsafe { ((*info).si_pid, (*info).si_uid) };
+        slot.store(pid, uid);
+    }
+    let p = prev.load(SeqCst);
+    // 0 is SIG_DFL and 1 is SIG_IGN; neither is a function to call.
+    if p > 1 {
+        // SAFETY: `p` was the handler installed before ours, with the
+        // signature its SA_SIGINFO flag says.
+        unsafe {
+            if has_info.load(SeqCst) {
+                let f: extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void) =
+                    std::mem::transmute(p);
+                f(sig, info, ctx);
+            } else {
+                let f: extern "C" fn(libc::c_int) = std::mem::transmute(p);
+                f(sig);
+            }
+        }
+    }
+}
+
+/// Wrap the current SIGTERM and SIGINT handlers (tokio's, installed first)
+/// with one that records `si_pid` and `si_uid` and then calls them. Calling
+/// it twice installs once.
+pub fn install_sender_capture() -> io::Result<()> {
+    use std::sync::atomic::Ordering::SeqCst;
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if DONE.swap(true, SeqCst) {
+        return Ok(());
+    }
+    for (sig, prev, has_info) in [
+        (libc::SIGTERM, &PREV_TERM, &PREV_TERM_INFO),
+        (libc::SIGINT, &PREV_INT, &PREV_INT_INFO),
+    ] {
+        // SAFETY: plain sigaction calls on zeroed structs.
+        unsafe {
+            let mut old: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(sig, std::ptr::null(), &mut old) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            prev.store(old.sa_sigaction, SeqCst);
+            has_info.store(old.sa_flags & libc::SA_SIGINFO != 0, SeqCst);
+            let mut new: libc::sigaction = std::mem::zeroed();
+            new.sa_sigaction = sender_handler as *const () as usize;
+            new.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART;
+            libc::sigemptyset(&mut new.sa_mask);
+            if libc::sigaction(sig, &new, std::ptr::null_mut()) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A process's command line, best effort: `None` if it is gone or
+/// unreadable.
+pub fn cmdline(pid: i32) -> Option<String> {
+    let args = cmdline_args(pid)?;
+    let s = args
+        .iter()
+        .map(|a| String::from_utf8_lossy(a).into_owned())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if s.is_empty() { None } else { Some(s) }
+}
+
+#[cfg(target_os = "linux")]
+fn cmdline_args(pid: i32) -> Option<Vec<Vec<u8>>> {
+    let b = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    Some(
+        b.split(|c| *c == 0)
+            .filter(|a| !a.is_empty())
+            .map(|a| a.to_vec())
+            .collect(),
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn cmdline_args(pid: i32) -> Option<Vec<Vec<u8>>> {
+    let mut mib = [libc::CTL_KERN, libc::KERN_ARGMAX, 0];
+    let mut argmax: libc::c_int = 0;
+    let mut size = std::mem::size_of::<libc::c_int>();
+    // SAFETY: sysctl writes at most `size` bytes to `argmax`.
+    let r = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            2,
+            (&mut argmax as *mut libc::c_int).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if r != 0 || argmax <= 0 {
+        return pidpath(pid);
+    }
+    let mut buf = vec![0u8; argmax as usize];
+    let mut size = buf.len();
+    mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+    // SAFETY: sysctl writes at most `size` bytes to `buf`.
+    let r = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            buf.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if r != 0 || size < 4 {
+        return pidpath(pid);
+    }
+    buf.truncate(size);
+    let argc = i32::from_ne_bytes(buf[..4].try_into().ok()?).max(0) as usize;
+    // After argc: the executable path, NUL padding, then argc strings.
+    let mut rest = &buf[4..];
+    let end = rest.iter().position(|c| *c == 0)?;
+    rest = &rest[end..];
+    let start = rest.iter().position(|c| *c != 0)?;
+    let args: Vec<Vec<u8>> = rest[start..]
+        .split(|c| *c == 0)
+        .take(argc)
+        .map(|a| a.to_vec())
+        .collect();
+    if args.is_empty() {
+        pidpath(pid)
+    } else {
+        Some(args)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn pidpath(pid: i32) -> Option<Vec<Vec<u8>>> {
+    let mut buf = vec![0u8; 4096];
+    // SAFETY: proc_pidpath writes at most the buffer size.
+    let n = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    if n <= 0 {
+        return None;
+    }
+    buf.truncate(n as usize);
+    Some(vec![buf])
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn cmdline_args(_pid: i32) -> Option<Vec<Vec<u8>>> {
+    None
+}

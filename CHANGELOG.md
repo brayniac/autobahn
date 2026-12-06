@@ -36,6 +36,16 @@ and a `v<digit>` tag builds the server's Debian package.
   at a different repository still refuses the push. Present in 0.1.12 and
   earlier. (AB-137)
 
+### Added
+
+- autobahn-client: a job stopped by SIGTERM or SIGINT now records who sent
+  it. The job's error reads `stopped by SIGTERM from pid 123 (uid 501:
+  /path/to/cmd args) in phase running`, and `state.json` has
+  `stopped_by_sender` with `pid`, `uid` and the sender's command line when it
+  could still be read (`/proc/<pid>/cmdline` on Linux, `KERN_PROCARGS2` or
+  `proc_pidpath` on macOS). The sender of SIGHUP, or of a signal sent by the
+  kernel, is not named.
+
 ### Changed
 
 - autobahn-client: `job_status`'s output schema no longer lists a top-level

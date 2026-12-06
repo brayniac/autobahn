@@ -1364,6 +1364,8 @@ impl Signals {
         let mut term = signal(SignalKind::terminate())?;
         let mut int = signal(SignalKind::interrupt())?;
         let mut hup = signal(SignalKind::hangup())?;
+        // After tokio's handlers exist: this one records the sender and calls them.
+        procs::install_sender_capture()?;
         let (tx, rx) = watch::channel(None);
         let mode = Arc::new(AtomicU8::new(MODE_RACE));
         let seen_in = Arc::new(Mutex::new(None));
@@ -1384,6 +1386,16 @@ impl Signals {
             }
         });
         Ok(Self { rx, mode, seen_in })
+    }
+
+    /// The sender of `name`, with its command line resolved here, outside
+    /// the handler. SIGHUP's sender is not captured.
+    fn sender(name: &str) -> Option<procs::SignalSender> {
+        match name {
+            "SIGTERM" => procs::SIGTERM_SENDER.get(),
+            "SIGINT" => procs::SIGINT_SENDER.get(),
+            _ => None,
+        }
     }
 
     /// Switch to record mode; a signal that already arrived is recorded.
@@ -1433,6 +1445,7 @@ fn record_signal(
         return;
     }
     st.stopped_by = Some(name.to_string());
+    st.stopped_by_sender = Signals::sender(name);
     if let Ok(mut s) = seen.lock() {
         *s = Some(st.phase.to_string());
     }
@@ -2546,9 +2559,15 @@ async fn stop(
     sig.ignore();
     let phase_before = sup.st().phase.to_string();
     // 1.
+    let sender = Signals::sender(name);
+    let from = sender
+        .as_ref()
+        .map(|s| format!(" from {}", s.describe()))
+        .unwrap_or_default();
     sup.save(|s| {
         s.phase = Phase::Stopping;
         s.stopped_by = Some(name.to_string());
+        s.stopped_by_sender = sender;
     })?;
     // 2.
     let mut in_worker = matches!(stage, Stage::Worker);
@@ -2696,7 +2715,7 @@ async fn stop(
             })?;
         }
         // 5.
-        let mut error = format!("stopped by {name} in phase {phase_before}");
+        let mut error = format!("stopped by {name}{from} in phase {phase_before}");
         if let Some(n) = &blocked_note {
             error = format!("{error}; {n}");
         }
@@ -2732,7 +2751,7 @@ async fn stop(
         })?;
     }
     // 6.
-    let mut error = format!("stopped by {name} in phase {phase_before}");
+    let mut error = format!("stopped by {name}{from} in phase {phase_before}");
     if let Some(n) = blocked_note {
         error = format!("{error}; {n}");
     }
