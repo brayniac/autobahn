@@ -675,14 +675,12 @@ mod tests {
     const V2: &str = include_str!("../tests/fixtures/state-v2.json");
 
     fn tmpdir() -> PathBuf {
-        let d = std::env::temp_dir().join(format!(
-            "ab-profile-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        // A per-process counter makes the name unique among this process's
+        // tests; a timestamp alone repeats when the clock ticks coarsely.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let d = std::env::temp_dir().join(format!("ab-profile-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         std::fs::canonicalize(&d).unwrap()
     }
