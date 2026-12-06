@@ -5,6 +5,25 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ## Unreleased
 
+## 0.1.13 - 2026-12-05
+
+### Upgrading from 0.1.12
+
+- Every change in this release is in autobahn-client. autobahn-server has no
+  code change and no migration, so installing the 0.1.13 server package is
+  optional.
+- The client changes take effect only after the client is reinstalled on each
+  machine that runs it: from a v0.1.13 checkout,
+  `cargo install --path crates/autobahn-client --locked`, then reconnect the
+  `autobahn-client` MCP server or start a new session. A supervisor started by
+  the 0.1.12 binary keeps running 0.1.12's code until its job ends. On macOS,
+  a worker start or a recovery it launches after the reinstall runs the 0.1.13
+  binary.
+- `notices` matches the dispatcher by socket only for jobs dispatched by a
+  0.1.13 client, which records `dispatcher.socket`. A job dispatched by 0.1.12
+  is matched by session id only. (AB-136)
+- The autobahn-skills plugin is unchanged at 0.4.5.
+
 ### Changed
 
 - autobahn-client: `notices` tells the dispatching session first. A session
@@ -15,10 +34,14 @@ and a `v<digit>` tag builds the server's Debian package.
   taken it. Before, every session in the profile was told at once, so leads
   sharing a `CLAUDE_CONFIG_DIR` heard of each other's failed jobs. A record with
   no `dispatcher.session` is still told to every session in the profile, and
-  `--any-profile` and `--all` are unchanged. (AB-136)
+  `--any-profile` and `--all` are unchanged. Library callers: `DispatcherId`
+  gains `socket`; `notices::Notice` gains `dispatcher_session`,
+  `dispatcher_socket` and `since_ms`; `notices` gains `take_as`, `Caller` and
+  `FALLBACK_DELAY`. `take` keeps its signature and applies the dispatcher-first
+  filter. (AB-136)
 - autobahn-client: `job_status`'s output schema no longer lists a top-level
   `warnings`, which was never present in its output. Per-job `warnings` are
-  unchanged. Library callers: `mcp::Items` loses `warnings`.
+  unchanged. Library callers: `mcp::Items` loses `warnings`. (#61)
 
 ### Fixed
 
@@ -32,7 +55,8 @@ and a `v<digit>` tag builds the server's Debian package.
   The file in the repository is not touched. A symlink to a regular file is
   still read and compared. A directory, or a file that cannot be read (mode
   000), is reported as a warning and not compared; it does not fail the job. A
-  socket cannot be opened, so it is reported as unreadable. (AB-131, AB-134)
+  socket cannot be opened, so it is reported as unreadable. Library callers:
+  `gc::clean_scratch` takes a fifth argument, `use_git`. (AB-131, AB-134)
 - autobahn-client: the same check now runs before git on the stop path
   (SIGTERM to a supervisor), in recovery and in the hourly gc sweep. With a
   FIFO at `info/attributes` or `info/exclude`, a stopped job no longer waits
@@ -53,15 +77,16 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ### Added
 
-- autobahn-client: a job stopped by SIGTERM or SIGINT now records who sent
-  it. The job's error reads `stopped by SIGTERM from pid 123 (uid 501:
-  /path/to/cmd) in phase running`, and `state.json` has `stopped_by_sender`
-  with `pid`, `uid` and the sender's executable path (at most 256 bytes) when
-  the sender was still running at the lookup. Only the path is recorded, never
-  the arguments. A `kill` from a process that has already exited records pid
-  and uid without a path, and the path can belong to another process if the
-  sender's pid was reused first. The sender of SIGHUP, or of a signal sent by
-  the kernel or the terminal (pid 0), is not named.
+- autobahn-client: a job stopped by SIGTERM or SIGINT now records who sent it.
+  The job's error reads `stopped by SIGTERM from pid 123 (uid 501: /path/to/cmd)
+  in phase running`, and `state.json` has `stopped_by_sender` with `pid`, `uid`
+  and the sender's executable path (at most 256 bytes) when the sender was still
+  running at the lookup. Only the path is recorded, never the arguments. A
+  `kill` from a process that has already exited records pid and uid without a
+  path, and the path can belong to another process if the sender's pid was
+  reused first. The sender of SIGHUP, or of a signal sent by the kernel or the
+  terminal (pid 0), is not named. Library callers: `State` gains
+  `stopped_by_sender`. (AB-135)
 
 ## 0.1.12 - 2026-12-04
 
