@@ -393,19 +393,49 @@ current notice and leaves that file alone.
 
 A job is reported only to the Claude Code profile that dispatched it. At
 dispatch the client records `dispatcher.profile` in `state.json`: its
-`CLAUDE_CONFIG_DIR`, canonicalised, or `~/.claude` when that is unset. It
-also records `dispatcher.client_config` (the client.toml it read) and
-`dispatcher.session` (its `CLAUDE_CODE_SESSION_ID`). `notices` compares
-`dispatcher.profile` with its own profile: `--profile <dir>`, else its
-`CLAUDE_CONFIG_DIR`, else `~/.claude`. Claude Code passes
-the `CLAUDE_CONFIG_DIR` it was started with to hooks and MCP server
-processes (tests/fixtures/claude-hook-env.txt). Set `CLAUDE_CONFIG_DIR` to an
-absolute path: a relative one resolves against each process's working
-directory, so the MCP server and a hook can record different profiles. A
-record with no `dispatcher` (written by 0.1.10 or earlier) is not reported to
-any profile; read it with `--any-profile`. `--any-profile` reports every job in the state directory.
-The session is recorded but not compared: sessions in one profile all hear
-about the profile's jobs, including after `/resume`.
+`CLAUDE_CONFIG_DIR`, canonicalised, or `~/.claude` when that is unset. It also
+records `dispatcher.client_config` (the client.toml it read) and
+`dispatcher.session` and `dispatcher.socket` (its `CLAUDE_CODE_SESSION_ID` and
+`CLAUDE_CODE_MESSAGING_SOCKET`). `notices` compares `dispatcher.profile` with
+its own profile: `--profile <dir>`, else its `CLAUDE_CONFIG_DIR`, else
+`~/.claude`. Claude Code passes the `CLAUDE_CONFIG_DIR` it was started with to
+hooks and MCP server processes (tests/fixtures/claude-hook-env.txt). Set
+`CLAUDE_CONFIG_DIR` to an absolute path: a relative one resolves against each
+process's working directory, so the MCP server and a hook can record different
+profiles. A record with no `dispatcher` (written by 0.1.10 or earlier) is not
+reported to any profile; read it with `--any-profile`. `--any-profile` reports
+every job in the state directory.
+
+Within the profile, the dispatching session is told first. A session is the
+dispatching session when its id equals the job's `dispatcher.session`, or when
+its `CLAUDE_CODE_MESSAGING_SOCKET` equals `dispatcher.socket` (both recorded).
+The socket identifies the Claude Code process: a hook and the MCP server of one
+process have the same value (tests/fixtures/claude-hook-env.txt). A session id
+can change within one process, for example after `/clear`, while the MCP server
+keeps the `CLAUDE_CODE_SESSION_ID` it started with; the socket does not change.
+That `/clear` behaviour is inferred (a process's environment is fixed at start,
+and the socket is named after the Claude Code process id), not captured. A
+record with no `dispatcher.socket` matches by session id only. A later Claude
+Code process can reuse a socket path (it is named after the process id); the job
+is then told to that process at once.
+
+The dispatching session is told as soon as the notice exists. Any other session
+in the profile is told only once the notice is 30 minutes old
+(`FALLBACK_DELAY` in `notices.rs`) and only if the dispatching session has not
+taken it, that is, the key is not in
+`<state_dir>/notices/<sha256 of dispatcher.session>.seen` and not in
+`<state_dir>/notices/<sha256 of dispatcher.socket>.seen` (written when a session
+that matched by socket takes a notice). A `supervisor_lost` notice counts as
+taken when `supervisor_gone` for the same job is in one of those markers, so
+a lead told of a lost supervisor is not told again when its recovery ends the
+job `supervisor_lost` and the rest of the profile does not hear of it
+either. The 30 minutes count from when the notice first existed: the job's end
+time (`ended_at_ms`, else its last state write) for an ended job, the last state
+write for a lost supervisor, the deadline plus the 2-minute grace for
+`overdue`, and the rename of the kept release for `release_rejected`. A notice
+still reaches someone when the dispatching session ended or was resumed under
+another id. A record with no `dispatcher.session` is told to every session in
+the profile. `--any-profile` and `--all` ignore the dispatching session.
 
 The `Stop`, `UserPromptSubmit` and `SessionStart` hooks read the state
 directory from `AUTOBAHN_STATE_DIR`. A profile whose client uses another

@@ -495,6 +495,9 @@ impl Dispatcher {
             session: get("CLAUDE_CODE_SESSION_ID")
                 .filter(|v| !v.is_empty())
                 .map(String::from),
+            socket: get("CLAUDE_CODE_MESSAGING_SOCKET")
+                .filter(|v| !v.is_empty())
+                .map(String::from),
         })
     }
 
