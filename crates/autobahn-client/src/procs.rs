@@ -783,3 +783,253 @@ mod tests {
         assert_eq!(a, b);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Who sent a signal.
+
+/// The sender a `SA_SIGINFO` handler saw: `si_pid` and `si_uid`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignalSender {
+    pub pid: i32,
+    pub uid: u32,
+    /// The sender's executable path, if it could still be read. Never its
+    /// arguments.
+    #[serde(default)]
+    pub exe: Option<String>,
+}
+
+impl SignalSender {
+    /// `pid 123 (uid 501: /path/to/cmd)`.
+    pub fn describe(&self) -> String {
+        match &self.exe {
+            Some(c) => format!("pid {} (uid {}: {c})", self.pid, self.uid),
+            None => format!("pid {} (uid {})", self.pid, self.uid),
+        }
+    }
+}
+
+const SENDER_UNSET: u64 = u64::MAX;
+
+/// One slot per signal, written by the handler and read outside it.
+/// Packed as `pid << 32 | uid`; the first sender stays.
+pub struct SenderSlot(std::sync::atomic::AtomicU64);
+
+impl SenderSlot {
+    pub const fn new() -> Self {
+        Self(std::sync::atomic::AtomicU64::new(SENDER_UNSET))
+    }
+
+    /// Async-signal-safe: one atomic compare-exchange.
+    fn store(&self, pid: i32, uid: u32) {
+        use std::sync::atomic::Ordering;
+        let v = ((pid as u32 as u64) << 32) | uid as u64;
+        let _ = self
+            .0
+            .compare_exchange(SENDER_UNSET, v, Ordering::SeqCst, Ordering::SeqCst);
+    }
+
+    /// The recorded sender, with its executable path resolved now. A signal
+    /// with `si_pid` 0 (sent by the kernel or the terminal) has no sender.
+    pub fn get(&self) -> Option<SignalSender> {
+        let v = self.0.load(std::sync::atomic::Ordering::SeqCst);
+        if v == SENDER_UNSET {
+            return None;
+        }
+        let pid = (v >> 32) as u32 as i32;
+        if pid <= 0 {
+            return None;
+        }
+        Some(SignalSender {
+            pid,
+            uid: v as u32,
+            exe: exe_path(pid),
+        })
+    }
+}
+
+impl Default for SenderSlot {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub static SIGTERM_SENDER: SenderSlot = SenderSlot::new();
+pub static SIGINT_SENDER: SenderSlot = SenderSlot::new();
+
+static PREV_TERM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static PREV_INT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static PREV_TERM_INFO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PREV_INT_INFO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn sender_handler(sig: libc::c_int, info: *mut libc::siginfo_t, ctx: *mut libc::c_void) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (slot, prev, has_info) = if sig == libc::SIGTERM {
+        (&SIGTERM_SENDER, &PREV_TERM, &PREV_TERM_INFO)
+    } else {
+        (&SIGINT_SENDER, &PREV_INT, &PREV_INT_INFO)
+    };
+    if !info.is_null() {
+        // SAFETY: with SA_SIGINFO the kernel passes a valid siginfo_t.
+        let (pid, uid) = unsafe { ((*info).si_pid(), (*info).si_uid()) };
+        slot.store(pid, uid);
+    }
+    let p = prev.load(SeqCst);
+    // 0 is SIG_DFL and 1 is SIG_IGN; neither is a function to call.
+    if p > 1 {
+        // SAFETY: `p` was the handler installed before ours, with the
+        // signature its SA_SIGINFO flag says.
+        unsafe {
+            if has_info.load(SeqCst) {
+                let f: extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void) =
+                    std::mem::transmute(p);
+                f(sig, info, ctx);
+            } else {
+                let f: extern "C" fn(libc::c_int) = std::mem::transmute(p);
+                f(sig);
+            }
+        }
+    }
+}
+
+/// Wrap the current SIGTERM and SIGINT handlers (tokio's, installed first)
+/// with one that records `si_pid` and `si_uid` and then calls them. Calling
+/// it twice installs once.
+pub fn install_sender_capture() -> io::Result<()> {
+    use std::sync::atomic::Ordering::SeqCst;
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if DONE.swap(true, SeqCst) {
+        return Ok(());
+    }
+    for (sig, prev, has_info) in [
+        (libc::SIGTERM, &PREV_TERM, &PREV_TERM_INFO),
+        (libc::SIGINT, &PREV_INT, &PREV_INT_INFO),
+    ] {
+        // SAFETY: plain sigaction calls on zeroed structs.
+        unsafe {
+            let mut old: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(sig, std::ptr::null(), &mut old) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            prev.store(old.sa_sigaction, SeqCst);
+            has_info.store(old.sa_flags & libc::SA_SIGINFO != 0, SeqCst);
+            let mut new: libc::sigaction = std::mem::zeroed();
+            new.sa_sigaction = sender_handler as *const () as usize;
+            new.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART;
+            libc::sigemptyset(&mut new.sa_mask);
+            if libc::sigaction(sig, &new, std::ptr::null_mut()) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The longest executable path stored in a `SignalSender`, in bytes.
+pub const EXE_CAP: usize = 256;
+
+/// `s` cut to at most `cap` bytes at a char boundary.
+pub fn truncate_at_boundary(s: &str, cap: usize) -> String {
+    if s.len() <= cap {
+        return s.to_string();
+    }
+    let mut end = cap;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
+/// A process's executable path, best effort: `None` if it is gone or
+/// unreadable. Never its arguments, which can hold secrets.
+pub fn exe_path(pid: i32) -> Option<String> {
+    let p = exe_path_raw(pid)?;
+    if p.is_empty() {
+        return None;
+    }
+    Some(truncate_at_boundary(&p, EXE_CAP))
+}
+
+#[cfg(target_os = "linux")]
+fn exe_path_raw(pid: i32) -> Option<String> {
+    let p = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    Some(p.to_string_lossy().into_owned())
+}
+
+#[cfg(target_os = "macos")]
+fn exe_path_raw(pid: i32) -> Option<String> {
+    let mut buf = vec![0u8; 4096];
+    // SAFETY: proc_pidpath writes at most the buffer size.
+    let n = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    if n <= 0 {
+        return None;
+    }
+    buf.truncate(n as usize);
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn exe_path_raw(_pid: i32) -> Option<String> {
+    None
+}
+
+#[cfg(test)]
+mod sender_tests {
+    use super::*;
+
+    #[test]
+    fn exe_path_is_capped_at_a_char_boundary() {
+        let long = "é".repeat(300);
+        let t = truncate_at_boundary(&long, EXE_CAP);
+        assert_eq!(t.len(), 256);
+        assert_eq!(truncate_at_boundary(&long, 255).len(), 254);
+        assert_eq!(truncate_at_boundary("abc", 256), "abc");
+        assert_eq!(
+            truncate_at_boundary(&"a".repeat(400), EXE_CAP).len(),
+            EXE_CAP
+        );
+    }
+
+    /// `exe_path` caps a real process's path, not only the helper.
+    #[test]
+    fn exe_path_caps_a_long_executable_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut long = dir.path().to_path_buf();
+        while long.as_os_str().len() <= EXE_CAP + 20 {
+            long.push("d".repeat(40));
+        }
+        std::fs::create_dir_all(&long).unwrap();
+        let bin = long.join("sleeper");
+        std::fs::copy("/bin/sleep", &bin).unwrap();
+        let mut child = std::process::Command::new(&bin).arg("20").spawn().unwrap();
+        let got = exe_path(child.id() as i32);
+        let _ = child.kill();
+        let _ = child.wait();
+        let got = got.expect("the child's path");
+        assert!(got.len() <= EXE_CAP, "{} bytes", got.len());
+        // The real path may be canonicalised (/private/var on macOS).
+        let real = std::fs::canonicalize(&bin).unwrap();
+        let real = real.to_string_lossy();
+        assert!(real.len() > EXE_CAP);
+        assert!(
+            real.starts_with(&got) || bin.to_string_lossy().starts_with(&got),
+            "{got} is not a prefix of {real}"
+        );
+    }
+
+    #[test]
+    fn a_signal_from_pid_zero_records_no_sender() {
+        let slot = SenderSlot::new();
+        slot.store(0, 0);
+        assert_eq!(slot.get(), None);
+    }
+
+    #[test]
+    fn a_sender_records_pid_uid_and_path() {
+        let slot = SenderSlot::new();
+        let me = std::process::id() as i32;
+        slot.store(me, 77);
+        let s = slot.get().unwrap();
+        assert_eq!((s.pid, s.uid), (me, 77));
+        assert!(s.exe.is_some());
+    }
+}
