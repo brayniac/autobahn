@@ -408,16 +408,16 @@ every job in the state directory.
 
 Within the profile, the dispatching session is told first. A session is the
 dispatching session when its id equals the job's `dispatcher.session`, or when
-its `CLAUDE_CODE_MESSAGING_SOCKET` equals `dispatcher.socket` (both recorded and
-equal). The socket identifies the Claude Code process: a hook and the MCP server
-of one process have the same value (tests/fixtures/claude-hook-env.txt). A
-session id can change within one process, for example after `/clear`, while the
-MCP server keeps the `CLAUDE_CODE_SESSION_ID` it started with; the socket does
-not change. That `/clear` behaviour is inferred (a process's environment is
-fixed at start, and the socket is named after the Claude Code process id), not
-captured. A record with no `dispatcher.socket` matches by session id only. A
-later Claude Code process can reuse a socket path (it is named after the process
-id); the job is then told to that process at once.
+its `CLAUDE_CODE_MESSAGING_SOCKET` equals `dispatcher.socket` (both recorded).
+The socket identifies the Claude Code process: a hook and the MCP server of one
+process have the same value (tests/fixtures/claude-hook-env.txt). A session id
+can change within one process, for example after `/clear`, while the MCP server
+keeps the `CLAUDE_CODE_SESSION_ID` it started with; the socket does not change.
+That `/clear` behaviour is inferred (a process's environment is fixed at start,
+and the socket is named after the Claude Code process id), not captured. A
+record with no `dispatcher.socket` matches by session id only. A later Claude
+Code process can reuse a socket path (it is named after the process id); the job
+is then told to that process at once.
 
 The dispatching session is told as soon as the notice exists. Any other session
 in the profile is told only once the notice is 30 minutes old

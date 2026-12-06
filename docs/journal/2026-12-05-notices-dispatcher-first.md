@@ -97,6 +97,6 @@ Nothing.
 
 ## Verification
 
-`cargo test -p autobahn-client --lib notices::` (29 passed) and
-`cargo test -p autobahn-client --test notices` (9 passed), at the lead's fix
-commit; the workspace gates pass.
+`cargo test -p autobahn-client --lib notices::` (29 passed) and `cargo test -p
+autobahn-client --test notices` (9 passed), at dd1b2b0; the workspace gates
+pass.
