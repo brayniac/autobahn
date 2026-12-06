@@ -668,6 +668,35 @@ async fn a_changed_remote_url_is_not_pushed_to() {
     assert_eq!(git(&s.remote, &["branch", "--list", "task/*"]), "");
 }
 
+/// A worker (or a migration of the repository's remotes) that respells the
+/// URL of the remote for the same repository does not fail the job: the
+/// check compares normalized URLs, the push uses the current URL, and the
+/// handoff records it.
+#[tokio::test]
+async fn a_respelled_remote_url_for_the_same_repository_is_pushed_to() {
+    let s = setup().await;
+    let respelled = format!("file://{}", s.remote.display());
+    let w = script(
+        &s,
+        "respell.sh",
+        &format!(
+            "git remote set-url origin {respelled}\n\
+             echo x > x.txt\n\
+             printf '## Goal\\nx\\n' > \"$AUTOBAHN_HANDOFF_PATH\""
+        ),
+    );
+    let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    let code = job.code.unwrap();
+    assert_eq!(
+        git(&s.remote, &["rev-parse", "refs/heads/task/web-1"]),
+        code.commit
+    );
+    assert_eq!(code.repo, respelled);
+}
+
 /// A branch this process registered is silent whatever its name looks like:
 /// `main-<job id>` (a dispatch whose remote branch was `main`) has a merge the
 /// tie check refuses for a record-only branch, but memory matches first. The

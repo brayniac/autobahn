@@ -27,6 +27,14 @@ and a `v<digit>` tag builds the server's Debian package.
   `.git` and `commondir` files without blocking on a FIFO planted there, and
   follow a `.git` that is a symlink to a directory, including to the
   worktree's own gitdir. (AB-134)
+- autobahn-client: a job failed with "remote origin is gone or its URL changed
+  during the job; not pushing" when the remote's URL changed to another
+  spelling of the same repository (for example `https://github.com/x/y` to
+  `git@github.com:x/y`) between spawn and finish, and its commits stayed in
+  the worktree. The check now compares normalized URLs, so the job pushes. The
+  push and the handoff's `code.repo` use the current URL. A remote that points
+  at a different repository still refuses the push. Present in 0.1.12 and
+  earlier. (AB-137)
 
 ### Changed
 

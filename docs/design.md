@@ -781,14 +781,19 @@ config and before the worker starts: git's normal precedence
 (`branch.<b>.pushRemote`, `remote.pushDefault`, `branch.<b>.remote`, then
 `origin`), and a merge of `main` or `master` is pushed to a branch named after
 the job's local branch. At the end of the job the client pushes there, not to
-what the branch's config says by then. Before pushing, the remote's URL
-(`git remote get-url`, credentials removed) is compared with the one read at
-spawn; if it differs or the remote is gone, the job fails with "remote <r> is
-gone or its URL changed during the job; not pushing", keeps its worktree and
-pushes nothing. An `insteadOf` change alters what `git remote get-url` prints
-and is refused the same way. `pushurl` and `pushInsteadOf` are read when the
-push runs; a change to them in the repository config is reported as "config:
-changed" and not checked.
+what the branch's config says by then. Before pushing, the remote's URL (`git
+remote get-url`, credentials removed) is compared with the one read at spawn
+after `git::normalize_url`, so `https://host/a/b`, `git@host:a/b` and
+`ssh://git@host/a/b` match. If the normalized URLs differ or the remote is gone,
+the job fails with "remote <r> is gone or its URL changed during the job; not
+pushing", keeps its worktree and pushes nothing. An `insteadOf` change that
+points the remote at a different repository is refused the same way. The push
+and the handoff's `code.repo` use the current URL. The comparison guards against
+an accidental change of repository, not a hostile worker: `normalize_url` drops
+the port, a `<helper>::` prefix, and treats a relative path such as
+`github.com/a/b` as that host's repository. `pushurl` and `pushInsteadOf` are
+read when the push runs; a change to them in the repository config is reported
+as "config: changed" and not checked.
 
 At most the first 1 KiB of a record file is read; anything that is not a
 regular file is skipped.
