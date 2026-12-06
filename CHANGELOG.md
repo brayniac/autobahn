@@ -11,10 +11,22 @@ and a `v<digit>` tag builds the server's Debian package.
   `.git/info/exclude` with a FIFO left its job in `finishing`: in 0.1.12 until
   the 4 h after-worker limit ended it, in 0.1.11 and earlier with no limit.
   Before any git command in `finishing`, the supervisor now checks both files.
-  If one is not a regular file (or a symlink to one), the job ends `failed`
-  within seconds with an error naming the file, no git command runs, and the
-  worktree is kept. The file in the repository is not touched. A symlink to a
-  regular file is still read and compared. (AB-131)
+  If one is a FIFO, or a character or block device (or a symlink to one; devices
+  are treated like a FIFO as a precaution), the job ends `failed` within seconds
+  with an error naming the file, no git command runs, and the worktree is kept.
+  The file in the repository is not touched. A symlink to a regular file is
+  still read and compared. A directory, or a file that cannot be read (mode
+  000), is reported as a warning and not compared; it does not fail the job. A
+  socket cannot be opened, so it is reported as unreadable. (AB-131, AB-134)
+- autobahn-client: the same check now runs before git on the stop path
+  (SIGTERM to a supervisor), in recovery and in the hourly gc sweep. With a
+  FIFO at `info/attributes` or `info/exclude`, a stopped job no longer waits
+  out several 300 s git timeouts (its error says no git command was run), and
+  the sweep keeps the worktree, runs no git in it and no longer holds the
+  job's lock for the timeouts. The sweep and recovery read the worktree's
+  `.git` and `commondir` files without blocking on a FIFO planted there, and
+  follow a `.git` that is a symlink to a directory, including to the
+  worktree's own gitdir. (AB-134)
 - autobahn-client: a job failed with "remote origin is gone or its URL changed
   during the job; not pushing" when the remote's URL changed to another
   spelling of the same repository (for example `https://github.com/x/y` to

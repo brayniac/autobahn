@@ -423,16 +423,37 @@ fn read_record(path: &Path) -> Option<String> {
     Some(body)
 }
 
+/// Why a watched file was not read.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum WatchedErr {
+    /// A FIFO, or a character or block device (also behind a symlink). Git
+    /// blocks on a FIFO; devices are treated the same as a precaution. A
+    /// socket is not here: opening one fails at once (EOPNOTSUPP), so it is
+    /// `Unreadable`.
+    Blocks(String),
+    /// Any other file that cannot be read: a directory, or an open, metadata
+    /// or read error such as EACCES. Git does not block on these (it warns on
+    /// an unreadable exclude file), so they are warned about, not compared.
+    Unreadable(String),
+}
+
+impl WatchedErr {
+    pub(crate) fn message(&self) -> &str {
+        match self {
+            WatchedErr::Blocks(m) | WatchedErr::Unreadable(m) => m,
+        }
+    }
+}
+
 /// Read a watched file without blocking on a FIFO. `Ok(Some(bytes))` is a
 /// regular file (a symlink to one is followed), `Ok(None)` is a file that does
-/// not exist, and `Err(reason)` is anything else: a FIFO, socket, device,
-/// directory, a symlink to one of those, or a file that cannot be read.
+/// not exist, and `Err` is anything else, split by [`WatchedErr`].
 ///
 /// A plain `std::fs::read` blocks forever on a FIFO a worker put in place of
 /// the file. This opens with `O_NONBLOCK`, which returns at once for a FIFO,
 /// then checks the type on the open fd (no gap between check and read) and
 /// reads only a regular file.
-pub(crate) fn read_watched_file(path: &Path) -> std::result::Result<Option<Vec<u8>>, String> {
+pub(crate) fn read_watched_file(path: &Path) -> std::result::Result<Option<Vec<u8>>, WatchedErr> {
     use std::io::Read;
     use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
     let f = match std::fs::OpenOptions::new()
@@ -442,47 +463,56 @@ pub(crate) fn read_watched_file(path: &Path) -> std::result::Result<Option<Vec<u
     {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("{}: {e}", path.display())),
+        Err(e) => return Err(WatchedErr::Unreadable(format!("{}: {e}", path.display()))),
     };
     let md = f
         .metadata()
-        .map_err(|e| format!("{}: metadata: {e}", path.display()))?;
+        .map_err(|e| WatchedErr::Unreadable(format!("{}: metadata: {e}", path.display())))?;
     if !md.is_file() {
         let ft = md.file_type();
-        let kind = if ft.is_fifo() {
-            "a FIFO"
-        } else if ft.is_socket() {
-            "a socket"
+        let (blocks, kind) = if ft.is_fifo() {
+            (true, "a FIFO")
         } else if ft.is_char_device() {
-            "a character device"
+            (true, "a character device")
         } else if ft.is_block_device() {
-            "a block device"
+            (true, "a block device")
         } else if ft.is_dir() {
-            "a directory"
+            (false, "a directory")
         } else {
-            "not a regular file"
+            (false, "not a regular file")
         };
-        return Err(format!("{} is {kind}, not a regular file", path.display()));
+        let m = format!("{} is {kind}, not a regular file", path.display());
+        return Err(if blocks {
+            WatchedErr::Blocks(m)
+        } else {
+            WatchedErr::Unreadable(m)
+        });
     }
     let mut content = Vec::new();
     f.take(MAX_RECORD_BYTES)
         .read_to_end(&mut content)
-        .map_err(|e| format!("{}: read: {e}", path.display()))?;
+        .map_err(|e| WatchedErr::Unreadable(format!("{}: read: {e}", path.display())))?;
     Ok(Some(content))
 }
 
-/// The first watched file of the repository that is not a regular file or a
-/// symlink to one, as an error message that names it. Run before any git
-/// command in `finishing`: git reads these files and blocks on a FIFO until
-/// its own timeout.
-pub async fn non_regular_watched_file(repo: &Repo) -> Result<Option<String>> {
+/// The first watched file of the repository whose type blocks an open or read
+/// (a FIFO, or a character or block device, or a symlink to one), as an
+/// error message that names it. Run before git commands outside the worker's
+/// control: git reads these files and blocks on such a file until its own
+/// timeout. An unreadable file or a directory does not count.
+pub async fn blocking_watched_file(repo: &Repo) -> Result<Option<String>> {
     let common = common_dir(repo).await?;
-    for f in WATCHED_FILES {
-        if let Err(e) = read_watched_file(&common.join(f)) {
-            return Ok(Some(e));
-        }
-    }
-    Ok(None)
+    Ok(blocking_watched_file_in(&common))
+}
+
+/// [`blocking_watched_file`] for a known git common dir.
+pub fn blocking_watched_file_in(common: &Path) -> Option<String> {
+    WATCHED_FILES
+        .iter()
+        .find_map(|f| match read_watched_file(&common.join(f)) {
+            Err(WatchedErr::Blocks(m)) => Some(m),
+            _ => None,
+        })
 }
 
 fn unhex(s: &str) -> Option<String> {
@@ -719,16 +749,18 @@ pub struct Snapshot {
     record_files: BTreeSet<String>,
     /// The local branches (`refs/heads/`, without the prefix).
     heads: BTreeSet<String>,
-    /// Warnings for watched files that are not regular files, or symlinks to
-    /// one (a FIFO, for example). These are not stored in `entries` because their content would
-    /// block or be misleading. The caller reports them as warnings.
+    /// Warnings for watched files that could not be read: a FIFO or device,
+    /// or an unreadable file or directory. These are not stored in `entries`
+    /// because their content would block or be misleading. The caller
+    /// reports them as warnings.
     pub warnings: Vec<String>,
 }
 
 impl Snapshot {
     /// Read the shared state of the repository `repo` belongs to. Missing
-    /// files are recorded as absent. A watched file that is not a regular file,
-    /// or a symlink to one, is reported in `warnings` and excluded from `entries`.
+    /// files are recorded as absent. A watched file that could not be read (a
+    /// FIFO, a device, or an unreadable file or directory) is reported in
+    /// `warnings` and excluded from `entries`.
     pub async fn take(repo: &Repo) -> Result<Self> {
         let common = common_dir(repo).await?;
         let mut entries = BTreeMap::new();
@@ -744,7 +776,7 @@ impl Snapshot {
                 Ok(None) => {}
                 // Not a regular file: left out of the snapshot, so
                 // `changes_since` reports it removed if it was a file before.
-                Err(w) => warnings.push(w),
+                Err(w) => warnings.push(w.message().to_string()),
             }
         }
         // Records are read before and after the config. Dispatch writes a
@@ -1790,8 +1822,15 @@ mod tests {
                 .unwrap();
             let _ = tx.send(rt.block_on(f));
         });
-        rx.recv_timeout(std::time::Duration::from_secs(10))
-            .expect("did not finish in 10 s (blocked on a FIFO?)")
+        match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+            Ok(v) => v,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("the test body panicked (see its message above)")
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                panic!("did not finish in 10 s (blocked on a FIFO?)")
+            }
+        }
     }
 
     fn mkfifo(path: &std::path::Path) {
@@ -1893,7 +1932,51 @@ mod tests {
                 "{:?}",
                 after.warnings
             );
-            assert!(non_regular_watched_file(&r).await.unwrap().is_some());
+            assert!(blocking_watched_file(&r).await.unwrap().is_some());
+            drop(t);
+        });
+    }
+
+    /// A file that cannot be read (mode 000) or a directory is a warning and
+    /// is not compared, and it does not count as blocking: git does not block
+    /// on it.
+    #[test]
+    fn an_unreadable_file_or_a_directory_warns_and_is_not_blocking() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        bounded(async {
+            let (t, r) = repo().await;
+            let info = t.path().join(".git/info");
+            std::fs::create_dir_all(&info).unwrap();
+            let ex = info.join("exclude");
+            std::fs::write(&ex, "x\n").unwrap();
+            std::fs::set_permissions(&ex, std::fs::Permissions::from_mode(0o000)).unwrap();
+            std::fs::create_dir_all(info.join("attributes")).unwrap();
+            let after = Snapshot::take(&r).await.unwrap();
+            assert_eq!(after.warnings.len(), 2, "{:?}", after.warnings);
+            assert!(!after.entries.contains_key("info/exclude"));
+            assert_eq!(blocking_watched_file(&r).await.unwrap(), None);
+            std::fs::set_permissions(&ex, std::fs::Permissions::from_mode(0o644)).unwrap();
+            drop(t);
+        });
+    }
+
+    /// A FIFO at either watched file blocks; a regular or absent file does
+    /// not.
+    #[test]
+    fn a_fifo_is_blocking_and_a_regular_file_is_not() {
+        bounded(async {
+            let (t, r) = repo().await;
+            let info = t.path().join(".git/info");
+            std::fs::create_dir_all(&info).unwrap();
+            assert_eq!(blocking_watched_file(&r).await.unwrap(), None);
+            std::fs::write(info.join("exclude"), "x\n").unwrap();
+            assert_eq!(blocking_watched_file(&r).await.unwrap(), None);
+            mkfifo(&info.join("attributes"));
+            let m = blocking_watched_file(&r).await.unwrap().unwrap();
+            assert!(m.contains("info/attributes") && m.contains("FIFO"), "{m}");
             drop(t);
         });
     }
