@@ -3647,6 +3647,30 @@ fn gc_keeps_a_worktree_with_a_symlinked_dot_git_and_a_fifo_without_running_git()
     );
 }
 
+/// A worktree whose `.git` is a symlink to its own gitdir in the main
+/// repository (`<repo>/.git/worktrees/<name>`) is followed through that
+/// directory's `commondir`: the FIFO at the main repository's
+/// `info/exclude` is found.
+#[test]
+fn gc_keeps_a_worktree_whose_dot_git_links_to_its_gitdir_and_a_fifo_without_running_git() {
+    gc_keeps_a_blocked_worktree(
+        |s, wt| {
+            let text = std::fs::read_to_string(wt.join(".git")).unwrap();
+            let gitdir = text
+                .trim()
+                .strip_prefix("gitdir:")
+                .unwrap()
+                .trim()
+                .to_string();
+            std::fs::remove_file(wt.join(".git")).unwrap();
+            std::os::unix::fs::symlink(&gitdir, wt.join(".git")).unwrap();
+            mkfifo_at(&s.repo.join(".git/info/exclude"));
+        },
+        &["info/exclude"],
+        false,
+    );
+}
+
 /// A worktree with an uncommitted change, or a commit on no remote, is
 /// kept past every retention, and the job's warnings say so.
 #[tokio::test]

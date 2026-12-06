@@ -825,17 +825,20 @@ prevent:
     command was run (AB-134);
   - in recovery, the handoff's head, push check and diff are skipped, and the
     handoff says so (AB-134);
-  - in the client's gc sweep, a worktree whose common directory has such a
-    file is kept with no git command run in it, and the sweep's item says so
+  - in the client's gc sweep, a worktree whose common directory has such a file
+    is kept with no git command run in it, and the sweep's item says so
     (AB-134). The common directory is read from the worktree's `.git` and
-    `commondir` files, with no git command. Both are read without blocking, and a
-    FIFO at either counts as blocking. A `.git` that is a symlink to a
-    directory is followed.
+    `commondir` files, with no git command. Both are read without blocking. A
+    FIFO at `commondir` would block git and counts as blocking; a FIFO at `.git`
+    makes git fail at once, and is treated as blocking too so no git is run. A
+    `.git` that is a symlink to a directory is followed, and that directory's
+    own `commondir` is read when it has one (a link to the worktree's gitdir in
+    the main repository).
 
   Any other file that cannot be read or compared (a directory, or an open or
   read error such as EACCES) does not block git, and git itself only warns
   about an unreadable exclude file. It is reported as a shared-state warning
-  ("Watched files that are not regular files (not compared)") and the job is
+  ("Watched files that could not be read (not compared)") and the job is
   not failed, as before AB-131 when such a file counted as absent. The file
   is left in the repository's git directory for the owner to remove.
 - `info/grafts` (git still honours it), `rr-cache` (creating it enables

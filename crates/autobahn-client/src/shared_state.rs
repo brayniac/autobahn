@@ -749,16 +749,18 @@ pub struct Snapshot {
     record_files: BTreeSet<String>,
     /// The local branches (`refs/heads/`, without the prefix).
     heads: BTreeSet<String>,
-    /// Warnings for watched files that are not regular files, or symlinks to
-    /// one (a FIFO, for example). These are not stored in `entries` because their content would
-    /// block or be misleading. The caller reports them as warnings.
+    /// Warnings for watched files that could not be read: a FIFO or device,
+    /// or an unreadable file or directory. These are not stored in `entries`
+    /// because their content would block or be misleading. The caller
+    /// reports them as warnings.
     pub warnings: Vec<String>,
 }
 
 impl Snapshot {
     /// Read the shared state of the repository `repo` belongs to. Missing
-    /// files are recorded as absent. A watched file that is not a regular file,
-    /// or a symlink to one, is reported in `warnings` and excluded from `entries`.
+    /// files are recorded as absent. A watched file that could not be read (a
+    /// FIFO, a device, or an unreadable file or directory) is reported in
+    /// `warnings` and excluded from `entries`.
     pub async fn take(repo: &Repo) -> Result<Self> {
         let common = common_dir(repo).await?;
         let mut entries = BTreeMap::new();

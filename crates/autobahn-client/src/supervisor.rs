@@ -3792,7 +3792,6 @@ async fn finish_attempt(sup: &mut Sup, id: &str) -> Result<Option<String>> {
     resume_pending(sup).await
 }
 
-/// The recovery handoff (subsection 2).
 /// The recovery handoff's line for a worktree where git would block.
 fn recovery_no_git_note(b: &str) -> String {
     format!(
@@ -3801,6 +3800,7 @@ fn recovery_no_git_note(b: &str) -> String {
     )
 }
 
+/// The recovery handoff (subsection 2).
 async fn recovery_handoff(
     sup: &Sup,
     from: &Phase,

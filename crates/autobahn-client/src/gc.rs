@@ -317,24 +317,28 @@ pub enum CommonDir {
 pub fn worktree_common_dir(worktree: &Path) -> CommonDir {
     use crate::shared_state::{WatchedErr, read_watched_file};
     let dot_git = worktree.join(".git");
-    // `metadata` follows a symlink, so `.git -> ../main/.git` counts as a directory.
-    if std::fs::metadata(&dot_git).is_ok_and(|md| md.is_dir()) {
-        return CommonDir::Path(dot_git);
-    }
-    let text = match read_watched_file(&dot_git) {
-        Ok(Some(b)) => String::from_utf8_lossy(&b).into_owned(),
-        Err(WatchedErr::Blocks(m)) => return CommonDir::Blocked(m),
-        _ => return CommonDir::Unknown,
+    // `metadata` follows a symlink, so `.git -> ../main/.git` counts as a
+    // directory. A `.git` directory can itself be a linked worktree's gitdir
+    // (`.git -> ../main/.git/worktrees/<name>`), so its `commondir` is read
+    // too, as git does.
+    let gitdir = if std::fs::metadata(&dot_git).is_ok_and(|md| md.is_dir()) {
+        dot_git
+    } else {
+        let text = match read_watched_file(&dot_git) {
+            Ok(Some(b)) => String::from_utf8_lossy(&b).into_owned(),
+            Err(WatchedErr::Blocks(m)) => return CommonDir::Blocked(m),
+            _ => return CommonDir::Unknown,
+        };
+        let Some(gitdir) = text
+            .lines()
+            .next()
+            .and_then(|l| l.strip_prefix("gitdir:"))
+            .map(str::trim)
+        else {
+            return CommonDir::Unknown;
+        };
+        worktree.join(gitdir)
     };
-    let Some(gitdir) = text
-        .lines()
-        .next()
-        .and_then(|l| l.strip_prefix("gitdir:"))
-        .map(str::trim)
-    else {
-        return CommonDir::Unknown;
-    };
-    let gitdir = worktree.join(gitdir);
     match read_watched_file(&gitdir.join("commondir")) {
         Ok(Some(c)) => CommonDir::Path(gitdir.join(String::from_utf8_lossy(&c).trim())),
         Err(WatchedErr::Blocks(m)) => CommonDir::Blocked(m),
