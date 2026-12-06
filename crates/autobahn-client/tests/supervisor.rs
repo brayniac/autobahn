@@ -246,7 +246,11 @@ impl D {
             cfg.workers.insert(n, w);
         }
         let mut env: Vec<(String, String)> = std::env::vars()
-            .filter(|(k, _)| k != "AUTOBAHN_WORKER" && k != "CLAUDE_CONFIG_DIR")
+            .filter(|(k, _)| {
+                // The session id of whoever runs the tests would become the
+                // jobs' dispatching session, which `notices` tells first.
+                k != "AUTOBAHN_WORKER" && k != "CLAUDE_CONFIG_DIR" && k != "CLAUDE_CODE_SESSION_ID"
+            })
             .collect();
         env.push(("WORKER_TOKEN".into(), s.token.clone()));
         for (k, v) in self.extra_env {

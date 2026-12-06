@@ -40,6 +40,7 @@ fn timed_out_job_of(state_dir: &Path, id: &str, task: &str, profile: Option<&str
         profile: p.into(),
         client_config: None,
         session: None,
+        socket: None,
     });
     jobfiles::write_state(&ctl, &mut st, false).unwrap();
 }
@@ -293,4 +294,73 @@ fn the_captured_hook_and_mcp_environments_name_the_profile_and_session() {
         var("mcp-env", "CLAUDE_CODE_SESSION_ID").as_deref(),
         stdin["session_id"].as_str()
     );
+    // The dispatcher is matched by this socket, so both sides must have it.
+    let socket = var("mcp-env", "CLAUDE_CODE_MESSAGING_SOCKET");
+    assert!(socket.is_some());
+    assert_eq!(
+        var("userpromptsubmit", "CLAUDE_CODE_MESSAGING_SOCKET"),
+        socket
+    );
+}
+
+/// [`run_as`] in `PROFILE`, with `CLAUDE_CODE_MESSAGING_SOCKET` set to
+/// `socket` (unset for `None`).
+fn run_hook_socket(state_dir: &Path, session: &str, socket: Option<&str>) -> String {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_autobahn-client"));
+    cmd.args(["notices", "--hook", "claude", "--state-dir"])
+        .arg(state_dir)
+        .env_remove("AUTOBAHN_WORKER")
+        .env_remove("AUTOBAHN_SESSION")
+        .env_remove("CLAUDE_CODE_MESSAGING_SOCKET")
+        .env("CLAUDE_CONFIG_DIR", PROFILE)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(s) = socket {
+        cmd.env("CLAUDE_CODE_MESSAGING_SOCKET", s);
+    }
+    let mut child = cmd.spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(hook_input(session).as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// Record `dispatcher.session` and `dispatcher.socket` on job `id`.
+fn set_dispatcher(state_dir: &Path, id: &str, session: &str, socket: Option<&str>) {
+    let ctl = Layout::new(state_dir).ctl(id);
+    let mut st = jobfiles::read_state(&ctl).unwrap();
+    let d = st.dispatcher.as_mut().unwrap();
+    d.session = Some(session.into());
+    d.socket = socket.map(String::from);
+    jobfiles::write_state(&ctl, &mut st, false).unwrap();
+}
+
+#[test]
+fn a_hook_tells_the_dispatching_session_at_once_and_another_session_not_yet() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    timed_out_job(dir, "j", "AB-1");
+    set_dispatcher(dir, "j", "disp", None);
+    let other = run_hook_socket(dir, "other", None);
+    assert_eq!(other, "", "{other}");
+    let disp = run_hook_socket(dir, "disp", None);
+    assert!(disp.contains("AB-1"), "{disp}");
+}
+
+#[test]
+fn a_hook_with_the_dispatchers_socket_is_told_after_its_session_id_changed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    timed_out_job(dir, "j", "AB-1");
+    set_dispatcher(dir, "j", "disp", Some("/tmp/cc-socks/1.sock"));
+    let other = run_hook_socket(dir, "other", Some("/tmp/cc-socks/2.sock"));
+    assert_eq!(other, "", "{other}");
+    let cleared = run_hook_socket(dir, "cleared", Some("/tmp/cc-socks/1.sock"));
+    assert!(cleared.contains("AB-1"), "{cleared}");
 }
