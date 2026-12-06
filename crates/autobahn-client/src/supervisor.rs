@@ -1388,7 +1388,7 @@ impl Signals {
         Ok(Self { rx, mode, seen_in })
     }
 
-    /// The sender of `name`, with its command line resolved here, outside
+    /// The sender of `name`, with its executable path resolved here, outside
     /// the handler. SIGHUP's sender is not captured.
     fn sender(name: &str) -> Option<procs::SignalSender> {
         match name {
@@ -1440,12 +1440,14 @@ fn record_signal(
     seen: &Arc<Mutex<Option<String>>>,
     name: &str,
 ) {
+    // Resolved before the lock: it reads /proc or calls proc_pidpath.
+    let sender = Signals::sender(name);
     let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
     if st.stopped_by.is_some() {
         return;
     }
     st.stopped_by = Some(name.to_string());
-    st.stopped_by_sender = Signals::sender(name);
+    st.stopped_by_sender = sender;
     if let Ok(mut s) = seen.lock() {
         *s = Some(st.phase.to_string());
     }
@@ -3257,9 +3259,14 @@ async fn after_worker(sup: &mut Sup, sig: &Signals, lr: LoopResult, prep: &Prepa
                 .push(format!("the attempt was not recorded on the server: {e:#}")),
         }
         if let (Some(name), Some(phase)) = (s.stopped_by.clone(), seen) {
-            s.job
-                .warnings
-                .push(format!("got {name} in phase {phase} and finished anyway"));
+            let from = s
+                .stopped_by_sender
+                .as_ref()
+                .map(|x| format!(" from {}", x.describe()))
+                .unwrap_or_default();
+            s.job.warnings.push(format!(
+                "got {name}{from} in phase {phase} and finished anyway"
+            ));
         }
         let end = result_end(&s.job.error, &s.finish_input);
         finish_done(s, end, None);

@@ -40,11 +40,13 @@ and a `v<digit>` tag builds the server's Debian package.
 
 - autobahn-client: a job stopped by SIGTERM or SIGINT now records who sent
   it. The job's error reads `stopped by SIGTERM from pid 123 (uid 501:
-  /path/to/cmd args) in phase running`, and `state.json` has
-  `stopped_by_sender` with `pid`, `uid` and the sender's command line when it
-  could still be read (`/proc/<pid>/cmdline` on Linux, `KERN_PROCARGS2` or
-  `proc_pidpath` on macOS). The sender of SIGHUP, or of a signal sent by the
-  kernel, is not named.
+  /path/to/cmd) in phase running`, and `state.json` has `stopped_by_sender`
+  with `pid`, `uid` and the sender's executable path (at most 256 bytes) when
+  the sender was still running at the lookup. Only the path is recorded, never
+  the arguments. A `kill` from a process that has already exited records pid
+  and uid without a path, and the path can belong to another process if the
+  sender's pid was reused first. The sender of SIGHUP, or of a signal sent by
+  the kernel or the terminal (pid 0), is not named.
 
 ### Changed
 

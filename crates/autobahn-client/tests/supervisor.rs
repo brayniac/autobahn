@@ -1574,7 +1574,7 @@ async fn signal_sender_is_recorded(sig: i32, name: &str) {
     wait_file(&job_dir(&s, &job.id).join("started"), 30).await;
     let target = owner_pid(&s, &job.id);
     // The shell's `kill` builtin sends from the shell, which stays alive
-    // afterwards so its command line can be read.
+    // afterwards so its executable path can be read.
     let mut sender = Command::new("sh")
         .args(["-c", &format!("kill -{sig} {target}; sleep 20")])
         .spawn()
@@ -1592,10 +1592,17 @@ async fn signal_sender_is_recorded(sig: i32, name: &str) {
     assert_eq!(st["stopped_by"], name);
     assert_eq!(st["stopped_by_sender"]["pid"], sender_pid, "{st}");
     assert_eq!(st["stopped_by_sender"]["uid"], uid, "{st}");
-    let cmd = st["stopped_by_sender"]["cmdline"]
-        .as_str()
-        .unwrap_or_default();
-    assert!(cmd.contains("sleep 20"), "{st}");
+    // The sender's executable, not its arguments.
+    let exe = st["stopped_by_sender"]["exe"].as_str().unwrap_or_default();
+    // `sh` is bash on macOS and dash or bash on Linux.
+    assert!(
+        ["/sh", "/bash", "/dash"].iter().any(|n| exe.ends_with(n)),
+        "{st}"
+    );
+    assert!(
+        !exe.contains("sleep 20") && !error.contains("sleep 20"),
+        "{st}"
+    );
 }
 
 #[tokio::test]

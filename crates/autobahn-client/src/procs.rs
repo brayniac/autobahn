@@ -792,15 +792,16 @@ mod tests {
 pub struct SignalSender {
     pub pid: i32,
     pub uid: u32,
-    /// The sender's command line, if it could still be read.
+    /// The sender's executable path, if it could still be read. Never its
+    /// arguments.
     #[serde(default)]
-    pub cmdline: Option<String>,
+    pub exe: Option<String>,
 }
 
 impl SignalSender {
-    /// `from pid 123 (uid 501: /path/to/cmd args)`.
+    /// `pid 123 (uid 501: /path/to/cmd)`.
     pub fn describe(&self) -> String {
-        match &self.cmdline {
+        match &self.exe {
             Some(c) => format!("pid {} (uid {}: {c})", self.pid, self.uid),
             None => format!("pid {} (uid {})", self.pid, self.uid),
         }
@@ -827,17 +828,21 @@ impl SenderSlot {
             .compare_exchange(SENDER_UNSET, v, Ordering::SeqCst, Ordering::SeqCst);
     }
 
-    /// The recorded sender, with its command line resolved now.
+    /// The recorded sender, with its executable path resolved now. A signal
+    /// with `si_pid` 0 (sent by the kernel or the terminal) has no sender.
     pub fn get(&self) -> Option<SignalSender> {
         let v = self.0.load(std::sync::atomic::Ordering::SeqCst);
         if v == SENDER_UNSET {
             return None;
         }
         let pid = (v >> 32) as u32 as i32;
+        if pid <= 0 {
+            return None;
+        }
         Some(SignalSender {
             pid,
             uid: v as u32,
-            cmdline: if pid > 0 { cmdline(pid) } else { None },
+            exe: exe_path(pid),
         })
     }
 }
@@ -865,7 +870,7 @@ extern "C" fn sender_handler(sig: libc::c_int, info: *mut libc::siginfo_t, ctx: 
     };
     if !info.is_null() {
         // SAFETY: with SA_SIGINFO the kernel passes a valid siginfo_t.
-        let (pid, uid) = unsafe { ((*info).si_pid, (*info).si_uid) };
+        let (pid, uid) = unsafe { ((*info).si_pid(), (*info).si_uid()) };
         slot.store(pid, uid);
     }
     let p = prev.load(SeqCst);
@@ -919,86 +924,39 @@ pub fn install_sender_capture() -> io::Result<()> {
     Ok(())
 }
 
-/// A process's command line, best effort: `None` if it is gone or
-/// unreadable.
-pub fn cmdline(pid: i32) -> Option<String> {
-    let args = cmdline_args(pid)?;
-    let s = args
-        .iter()
-        .map(|a| String::from_utf8_lossy(a).into_owned())
-        .collect::<Vec<_>>()
-        .join(" ");
-    if s.is_empty() { None } else { Some(s) }
+/// The longest executable path stored in a `SignalSender`, in bytes.
+pub const EXE_CAP: usize = 256;
+
+/// `s` cut to at most `cap` bytes at a char boundary.
+pub fn truncate_at_boundary(s: &str, cap: usize) -> String {
+    if s.len() <= cap {
+        return s.to_string();
+    }
+    let mut end = cap;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
+/// A process's executable path, best effort: `None` if it is gone or
+/// unreadable. Never its arguments, which can hold secrets.
+pub fn exe_path(pid: i32) -> Option<String> {
+    let p = exe_path_raw(pid)?;
+    if p.is_empty() {
+        return None;
+    }
+    Some(truncate_at_boundary(&p, EXE_CAP))
 }
 
 #[cfg(target_os = "linux")]
-fn cmdline_args(pid: i32) -> Option<Vec<Vec<u8>>> {
-    let b = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-    Some(
-        b.split(|c| *c == 0)
-            .filter(|a| !a.is_empty())
-            .map(|a| a.to_vec())
-            .collect(),
-    )
+fn exe_path_raw(pid: i32) -> Option<String> {
+    let p = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    Some(p.to_string_lossy().into_owned())
 }
 
 #[cfg(target_os = "macos")]
-fn cmdline_args(pid: i32) -> Option<Vec<Vec<u8>>> {
-    let mut mib = [libc::CTL_KERN, libc::KERN_ARGMAX, 0];
-    let mut argmax: libc::c_int = 0;
-    let mut size = std::mem::size_of::<libc::c_int>();
-    // SAFETY: sysctl writes at most `size` bytes to `argmax`.
-    let r = unsafe {
-        libc::sysctl(
-            mib.as_mut_ptr(),
-            2,
-            (&mut argmax as *mut libc::c_int).cast(),
-            &mut size,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if r != 0 || argmax <= 0 {
-        return pidpath(pid);
-    }
-    let mut buf = vec![0u8; argmax as usize];
-    let mut size = buf.len();
-    mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
-    // SAFETY: sysctl writes at most `size` bytes to `buf`.
-    let r = unsafe {
-        libc::sysctl(
-            mib.as_mut_ptr(),
-            3,
-            buf.as_mut_ptr().cast(),
-            &mut size,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if r != 0 || size < 4 {
-        return pidpath(pid);
-    }
-    buf.truncate(size);
-    let argc = i32::from_ne_bytes(buf[..4].try_into().ok()?).max(0) as usize;
-    // After argc: the executable path, NUL padding, then argc strings.
-    let mut rest = &buf[4..];
-    let end = rest.iter().position(|c| *c == 0)?;
-    rest = &rest[end..];
-    let start = rest.iter().position(|c| *c != 0)?;
-    let args: Vec<Vec<u8>> = rest[start..]
-        .split(|c| *c == 0)
-        .take(argc)
-        .map(|a| a.to_vec())
-        .collect();
-    if args.is_empty() {
-        pidpath(pid)
-    } else {
-        Some(args)
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn pidpath(pid: i32) -> Option<Vec<Vec<u8>>> {
+fn exe_path_raw(pid: i32) -> Option<String> {
     let mut buf = vec![0u8; 4096];
     // SAFETY: proc_pidpath writes at most the buffer size.
     let n = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
@@ -1006,10 +964,45 @@ fn pidpath(pid: i32) -> Option<Vec<Vec<u8>>> {
         return None;
     }
     buf.truncate(n as usize);
-    Some(vec![buf])
+    Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn cmdline_args(_pid: i32) -> Option<Vec<Vec<u8>>> {
+fn exe_path_raw(_pid: i32) -> Option<String> {
     None
+}
+
+#[cfg(test)]
+mod sender_tests {
+    use super::*;
+
+    #[test]
+    fn exe_path_is_capped_at_a_char_boundary() {
+        let long = "é".repeat(300);
+        let t = truncate_at_boundary(&long, EXE_CAP);
+        assert_eq!(t.len(), 256);
+        assert_eq!(truncate_at_boundary(&long, 255).len(), 254);
+        assert_eq!(truncate_at_boundary("abc", 256), "abc");
+        assert_eq!(
+            truncate_at_boundary(&"a".repeat(400), EXE_CAP).len(),
+            EXE_CAP
+        );
+    }
+
+    #[test]
+    fn a_signal_from_pid_zero_records_no_sender() {
+        let slot = SenderSlot::new();
+        slot.store(0, 0);
+        assert_eq!(slot.get(), None);
+    }
+
+    #[test]
+    fn a_sender_records_pid_uid_and_path() {
+        let slot = SenderSlot::new();
+        let me = std::process::id() as i32;
+        slot.store(me, 77);
+        let s = slot.get().unwrap();
+        assert_eq!((s.pid, s.uid), (me, 77));
+        assert!(s.exe.is_some());
+    }
 }
