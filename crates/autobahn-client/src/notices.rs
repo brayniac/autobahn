@@ -1,7 +1,9 @@
 //! `autobahn-client notices`: the dispatched jobs on this machine a lead has
 //! not been told about. A job is reported when it ended other than
-//! `succeeded`, when it is still running two minutes past its deadline, or
-//! when its supervisor is gone without having written a final state.
+//! `succeeded`, when it is still running two minutes past its deadline,
+//! when its supervisor is gone without having written a final state, or when
+//! the release kept for a later client start could not be sent
+//! (`release_rejected`).
 //!
 //! The command reads the job records in `<state_dir>/supervisors/` and
 //! needs no server or token, so a Claude Code hook or a pi extension can
@@ -52,9 +54,9 @@ pub const FALLBACK_DELAY: Duration = Duration::from_secs(30 * 60);
 pub const DEFAULT_SESSION: &str = "default";
 
 /// Print the dispatched jobs on this machine that failed, timed out, were
-/// canceled, are overdue, or lost their supervisor, and that this session
-/// has not been told about. Prints nothing when there is nothing new.
-/// Always exits 0.
+/// canceled, are overdue, lost their supervisor, or have a kept release that
+/// could not be sent, and that this session has not been told about. Prints
+/// nothing when there is nothing new. Always exits 0.
 #[derive(Parser, Debug)]
 #[command(name = "autobahn-client notices")]
 pub struct Args {
@@ -113,7 +115,7 @@ pub struct Notice {
     pub task: String,
     pub worker: String,
     /// The job's `end` (`failed`, `timed_out`, ...), or `overdue`, or
-    /// `supervisor_gone`.
+    /// `supervisor_gone`, or `release_rejected`.
     pub state: String,
     pub error: Option<String>,
     pub attempt: Option<String>,
@@ -153,8 +155,9 @@ pub fn collect(layout: &Layout, scope: &Scope, now_ms: u64) -> Vec<Notice> {
 /// the job ends other than `succeeded` (`failed`, or the worker's own end
 /// such as `timed_out`) with an error that names the file, so the notice
 /// for that end covers it. A later client start sends it, and renames it
-/// `release.rejected.json` when the server refuses it, someone else has
-/// taken the task since, or the file cannot be read. The job's record does not change then, so this is
+/// `release.rejected.json` when the server refused them, the task was
+/// claimed, released, completed or moved since, or the kept file could not
+/// be read. The job's record does not change then, so this is
 /// a separate notice: the worker's handoff did not reach the server.
 fn rejected_release(id: &str, ctl: &Path, st: &State, now_ms: u64) -> Option<Notice> {
     if st.phase != Phase::Done {

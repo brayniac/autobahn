@@ -695,8 +695,9 @@ fn lease_check_on(v: &Value, job_id: &str, worker_actor: &str) -> LeaseCheck {
 /// budget, in its control directory. The next client start completes it
 /// ([`complete_pending_release`]).
 pub const PENDING_RELEASE_FILE: &str = "release.pending.json";
-/// Where a pending release goes when the server refused it, or the task has
-/// been taken by someone else since, so it is not sent again.
+/// Where a pending release goes when the server refused it, the task was
+/// claimed, released, completed or moved since, or the kept file could not
+/// be read, so it is not sent again.
 pub const REJECTED_RELEASE_FILE: &str = "release.rejected.json";
 
 /// A release and handoff kept for a later client start.
