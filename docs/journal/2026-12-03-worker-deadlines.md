@@ -175,7 +175,13 @@ follow-up. What was done with each:
    500 ms before the deadline; with the deadline-branch `apply_extends`
    replaced by an empty list it failed 5 runs in 5 on macOS (the tool
    returned the "worker stopped before the supervisor applied the
-   extension" warning).
+   extension" warning). The test detects the regression only while the
+   supervisor's poll ticks fall less than 500 ms after each whole second
+   from the spawn; the review measured 35-173 ms on macOS. On a host where
+   the offset passes 500 ms the test passes without the fix rather than
+   failing with it. Not changed: a hook to offset the poll, as
+   `queue_poll_offset_ms` does for the queue, would remove the dependence;
+   add one if the offset on the pi is found near 500 ms.
 2. `extend_job_moves_the_deadline_up_to_the_cap` had about 0.9 s of slack.
    Its idle timeout is now 5000 ms (about 4 s between the extension and the
    idle deadline) and the check that the worker outlives the idle timeout
@@ -187,7 +193,7 @@ follow-up. What was done with each:
    difference once it exceeds 5 s (`DEADLINE_DRIFT`). Only the arithmetic
    (`suspended_ms`) has a unit test; a suspend cannot be produced in a test,
    the same limit as the worker stage's existing drift rewrite. The
-   `OVERDUE_GRACE` comment in `notices.rs` says so.
+   `OVERDUE_GRACE` comment in `notices.rs` describes the rewrite.
 4. design.md: "kills it at its timeout" now says it stops the worker at its
    deadline; the `timeout_ms` hook overrides the cap (`max_minutes`).
 5. `procs::child_outside_group` and design.md "Worker deadlines" say a

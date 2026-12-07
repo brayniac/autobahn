@@ -3359,13 +3359,13 @@ not count.
 (1-1440). It writes `extend.<ms>-<pid>-<random>` in the control directory,
 holding `{"until_ms": now + minutes}`, one file per request so two
 requests never overwrite each other. The supervisor reads these files on
-its 1 s poll, and again when the deadline fires so a request made in the
-last second is not lost (AB-107), moves the idle deadline to at least
-`until_ms`, writes `state.json`, then removes the files, so the tool reads
-the new deadline once its file is gone. At the deadline it also runs a
-progress check first, and stops the worker only if neither moved the
-deadline. The tool waits up to 5 s for that, and returns the
-job with a warning when the supervisor did not apply it (the worker reached
+its 1 s poll and again when the deadline fires, moves the idle deadline to
+at least `until_ms`, writes `state.json`, then removes the files, so the
+tool reads the new deadline once its file is gone. When the deadline fires,
+the supervisor also runs a progress check, and stops the worker only if
+neither the requests nor the check moved the deadline (AB-107). The tool
+waits up to 5 s for its file to be removed, and returns the job with a
+warning when the supervisor did not apply it (the worker reached
 its deadline meanwhile, the supervisor is not running, or it was started by
 an older client, which ignores the file) or when the cap cut the extension.
 It refuses a job already past its `deadline_ms`, whose worker is being
@@ -3601,9 +3601,10 @@ finder passes its own hooks on.
   - `in_uploading`: in the supervisor, after the `uploading` write and
     before the worktree removal ("After the worker", steps 5 and 6);
   - `before_kill`: in a recovery process, before step 2.
-- `timeout_ms`: overrides the worker's cap (`max_minutes`) in the supervisor. A test
-  cannot reach a supervisor's clock with `tokio::time::pause` and
-  `advance`, which act only on the runtime of the process that calls them.
+- `timeout_ms`: overrides the worker's cap (`max_minutes`) in the
+  supervisor. A test cannot reach a supervisor's clock with
+  `tokio::time::pause` and `advance`, which act only on the runtime of the
+  process that calls them.
 - `queue_poll_offset_ms`: a delay before each queue round, so a test can
   make later tickets poll first.
 - `release_response_lost`: in the supervisor, `finish` returns an error
