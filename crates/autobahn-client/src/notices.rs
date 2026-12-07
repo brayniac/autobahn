@@ -55,10 +55,12 @@ pub const FALLBACK_DELAY: Duration = Duration::from_secs(30 * 60);
 /// The session id used when the caller passes none.
 pub const DEFAULT_SESSION: &str = "default";
 
-/// Print the dispatched jobs on this machine that ended other than succeeded
-/// (failed, timed out, canceled, start_failed, terminated, supervisor_lost),
-/// are overdue, or have a kept release that could not be sent, and that this session has not been told about. Prints
-/// nothing when there is nothing new. Always exits 0.
+/// Print the dispatched jobs on this machine that ended other than
+/// succeeded (`failed`, `timed_out`, `canceled`, `start_failed`,
+/// `terminated`, `supervisor_lost`), are overdue, have no live supervisor
+/// and no final state (`supervisor_gone`), or have a kept release that
+/// could not be sent, and that this session has not been told about.
+/// Prints nothing when there is nothing new. Always exits 0.
 #[derive(Parser, Debug)]
 #[command(name = "autobahn-client notices")]
 pub struct Args {
