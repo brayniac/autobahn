@@ -63,6 +63,17 @@ and a `v<digit>` tag builds the server's Debian package.
   commits were then not pushed. A rebase is now detected by its `rebase-merge`
   or `rebase-apply` directory. A checkpoint during a `git am` that has not
   finished is now refused. Affects 0.1.0 to 0.1.13. (AB-141)
+- autobahn-client: jobs dispatched concurrently from one repository no longer
+  warn "Shared repository state changed while the worker ran: config: changed"
+  because of each other's job-branch upstreams, as they could in 0.1.13 and earlier.
+  The "Branch upstreams set during the job" and "Job-branch upstreams removed
+  during the job" lines for those branches remain. A job's snapshot could see
+  another job's new branch before that job wrote its record, or see the
+  record still present after that job's cleanup had removed the branch and
+  its upstream. The supervisor now writes the record before it creates the
+  branch, and a removal counts as another job's cleanup once the upstream and
+  the branch are gone. An upstream set on a branch that existed before the job
+  with no record still warns.
 
 ## 0.1.13 - 2026-12-05
 

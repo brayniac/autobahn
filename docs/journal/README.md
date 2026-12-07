@@ -85,6 +85,7 @@ Newest first. Entries dated 2026-11-30 are retrospective, reconstructed on
 
 | Opened | Effort | Status | Result |
 | --- | --- | --- | --- |
+| 2026-12-07 | [Concurrent dispatches: write the job branch's record before the branch](2026-12-07-job-branch-record-before-branch.md) | shipped | Supervisor writes the record before `worktree add -b`, closing the window where another job saw the branch with no record; preexisting-branch check kept (owner); removal counts once keys and branch are gone, record may remain |
 | 2026-12-07 | [`complete` deletes a finished task's branches](2026-12-07-complete-deletes-task-branch.md) | shipped | Client `complete` calls `complete_task`, then deletes merged `task/<ref>` (fast-forward, squash via `merge-tree`, or PR head via `gh`), merged local job branches and clean job worktrees; unmerged work kept with a warning |
 | 2026-12-07 | [Worker prompt: keep the job's CARGO_TARGET_DIR](2026-12-07-keep-job-target-dir.md) | shipped | Prompt line, docs for repositories that share a target dir; empty-target-dir check declined |
 | 2026-12-07 | [A kept release's attempt records the handoff and the worker's outcome](2026-12-07-kept-release-attempt-handoff.md) | shipped | Completing `release.pending.json` at client start rewrites `attempt.pending.json`: `succeeded` when the release was the job's only failure (`worker_succeeded`), the recorded handoff's id when the worker wrote it (`workers_handoff`); the attempt waits for its release; control and mutation checked |

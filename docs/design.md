@@ -828,19 +828,24 @@ Entries are handled by who created the branch:
   that match another autobahn job's record (check if you did not expect
   another dispatch): `<branch> -> <remote> <merge>`". A branch with only one
   of the two keys is labelled ("remote <r>, merge not set"). If the local
-  branch already existed before the job, the entry is reported as "config:
-  changed" instead, because dispatch writes upstreams only for branches it
-  has just created.
+  branch already existed before the job with no record file, the entry is
+  reported as "config: changed" instead, because dispatch writes upstreams
+  only for branches it has just created. The supervisor writes the record
+  before `git worktree add -b` creates the branch and sets the upstream after
+  it, so another job's snapshot never sees a job branch without its record.
+  A failed `worktree add` removes the record again.
 - A `branch.<b>.remote` or `.merge` key present both before and after with a
   different value is reported as "config: changed", whatever the records say.
   So is the removal of a key that is not in this process's memory, with one
   exception: if every entry the branch had before was matched only by a record,
-  and after the job both keys, the record file and the local branch are all
-  gone, that matches what another job's cleanup does. It is listed on its own line:
+  and after the job both keys and the local branch are gone, that matches what
+  another job's cleanup does. The record file may remain, because cleanup runs
+  `git branch -D`, which removes the branch and its config section, before it
+  removes the record. It is listed on its own line:
   "Job-branch upstreams removed during the job that matched another autobahn
   job's record: `<branch> (<remote> <merge>)`". A worker can forge such a
-  removal, and it then appears on that line. Any part left (one key, the
-  record or the branch) is "config: changed".
+  removal, and it then appears on that line. A key or the local branch left
+  is "config: changed".
   Dispatch never changes an existing value.
 
 A record matches only when the recorded merge is `refs/heads/<branch>` or the
