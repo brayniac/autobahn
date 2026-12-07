@@ -610,7 +610,7 @@ mod tests {
     fn instructions_keep_a_headless_worker_off_the_lease() {
         assert!(
             INSTRUCTIONS.contains("If you are a headless worker started by dispatch")
-                && INSTRUCTIONS.contains("Do not call pickup, checkpoint or dispatch"),
+                && INSTRUCTIONS.contains("Do not call pickup, checkpoint, complete or dispatch"),
             "{INSTRUCTIONS}"
         );
     }
