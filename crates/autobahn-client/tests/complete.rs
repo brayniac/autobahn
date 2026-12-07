@@ -380,3 +380,30 @@ async fn a_clean_worktree_outside_the_jobs_dir_is_kept() {
         g.warnings
     );
 }
+
+/// The record dispatch wrote for a job branch goes with the branch.
+#[tokio::test]
+async fn deleting_a_job_branch_removes_its_record() {
+    let s = setup().await;
+    work(&s, "a.txt").await;
+    git(
+        &s.alice_dir,
+        &["push", "--quiet", "origin", "task/web-1:main"],
+    );
+    git(&s.alice_dir, &["switch", "--quiet", "main"]);
+    let repo = autobahn_client::git::Repo::open(&s.alice_dir)
+        .await
+        .unwrap();
+    autobahn_client::shared_state::register_job_branch(
+        &repo,
+        "task/web-1",
+        "origin",
+        "refs/heads/task/web-1",
+    )
+    .await
+    .unwrap();
+    assert!(autobahn_client::shared_state::has_job_branch_record(&repo, "task/web-1").await);
+    let g = complete(&s).await.git.unwrap();
+    assert_eq!(g.deleted_local_branches, vec!["task/web-1"]);
+    assert!(!autobahn_client::shared_state::has_job_branch_record(&repo, "task/web-1").await);
+}

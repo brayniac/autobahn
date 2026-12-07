@@ -2076,7 +2076,10 @@ async fn add_job_worktree(
     // A branch made after dispatch chose the name is someone else's; stop
     // before writing a record that would cover it.
     if branch_exists(repo, branch).await {
-        bail!("branch {branch} already exists");
+        bail!(
+            "branch {branch} was created after dispatch chose the name; dispatch again to get \
+             an {branch}-<job id> name"
+        );
     }
     // The record is written before `worktree add -b` creates the branch.
     // Another job's snapshot that sees the new branch then also sees its

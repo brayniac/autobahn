@@ -80,5 +80,57 @@ async fn same_in_a_linked_worktree() {
     run_case(&wt).await;
 }
 
+/// A stopped `git am` uses rebase-apply; it is named as a git am.
+#[tokio::test]
+async fn stopped_git_am_is_refused_with_the_am_message() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    conflicted(dir);
+    let patch = hygiene::git_command(dir, &["format-patch", "--stdout", "main..topic"])
+        .output()
+        .unwrap()
+        .stdout;
+    std::fs::write(dir.join("p.mbox"), patch).unwrap();
+    git_ok(dir, &["switch", "--quiet", "main"]);
+    assert!(!git(dir, &["am", "p.mbox"]), "am should conflict");
+    let repo = Repo::open(dir).await.unwrap();
+    let err = repo.commit_all("main2", "m", true, &[]).await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("git am is in progress"),
+        "{err:#}"
+    );
+}
+
+/// A range cherry-pick resolved with `git commit` leaves .git/sequencer.
+#[tokio::test]
+async fn unfinished_cherry_pick_sequence_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    conflicted(dir);
+    // Two commits on topic; the first conflicts with main.
+    std::fs::write(dir.join("h"), "h\n").unwrap();
+    git_ok(dir, &["add", "h"]);
+    git_ok(dir, &["commit", "--quiet", "-m", "second"]);
+    git_ok(dir, &["switch", "--quiet", "main"]);
+    assert!(
+        !git(dir, &["cherry-pick", "main..topic"]),
+        "should conflict"
+    );
+    std::fs::write(dir.join("f"), "resolved\n").unwrap();
+    git_ok(dir, &["add", "f"]);
+    git_ok(dir, &["commit", "--quiet", "-m", "resolved"]);
+    assert!(!git(
+        dir,
+        &["rev-parse", "-q", "--verify", "CHERRY_PICK_HEAD"]
+    ));
+    let repo = Repo::open(dir).await.unwrap();
+    std::fs::write(dir.join("g"), "x\n").unwrap();
+    let err = repo.commit_all("main2", "m", true, &[]).await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("sequence is in progress"),
+        "{err:#}"
+    );
+}
+
 #[path = "../../../test-support/hygiene.rs"]
 mod hygiene;

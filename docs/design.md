@@ -282,7 +282,8 @@ models.
   nothing. If either call fails (the server is unreachable), checkpoint
   refuses and nothing is committed or pushed.
 - Refuses before committing if the branch is `main` or `master`, HEAD is
-  detached, a merge, cherry-pick, revert or rebase is in progress, or the
+  detached, a merge, cherry-pick, revert, rebase or `git am` is in progress, a
+  range cherry-pick or revert has picks left in `.git/sequencer`, or the
   index has unmerged paths.
 - Commits the working tree. Untracked files are an error unless
   `include_untracked` is set. If the commit fails (a hook rejects it), the
