@@ -136,6 +136,15 @@ async fn serve() -> Result<()> {
     {
         policy = policy.with_budget(std::time::Duration::from_millis(ms));
     }
+    let mut release_every = autobahn_client::dispatch::PENDING_RELEASE_EVERY;
+    // A test may shorten how often a running client looks for kept releases.
+    if cfg!(debug_assertions)
+        && let Some(ms) = std::env::var("AUTOBAHN_TEST_PENDING_RELEASE_EVERY_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+    {
+        release_every = std::time::Duration::from_millis(ms);
+    }
     let resumed = dispatcher.clone();
     let checkpoints = (
         state_dir.clone(),
@@ -162,6 +171,10 @@ async fn serve() -> Result<()> {
         if !ids.is_empty() {
             tracing::info!("recorded {} pending attempt(s): {ids:?}", ids.len());
         }
+        // A job that ends while this client runs can keep its release; send
+        // it before the job's lease expires (AB-100).
+        let kept = resumed.clone();
+        tokio::spawn(async move { kept.resume_kept_releases_every(release_every).await });
         // Then bound the job directories' disk use, now and hourly
         // (docs/design.md, "Job directories").
         loop {

@@ -442,6 +442,79 @@ async fn a_tool_error_quoting_the_busy_marker_is_not_retried() {
     assert_eq!(t.retries(), 0);
 }
 
+/// A second server over `db`, as the server process is after a restart:
+/// it has none of the first one's MCP sessions. Returns its URL, a count of
+/// the `initialize` requests it gets and a count of its 404 answers.
+async fn restarted_server(db: &std::path::Path) -> (String, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    let svc = Service::open(&format!("sqlite://{}", db.display()))
+        .await
+        .unwrap();
+    let inits = Arc::new(AtomicUsize::new(0));
+    let not_found = Arc::new(AtomicUsize::new(0));
+    let (n, nf) = (inits.clone(), not_found.clone());
+    let app = api::router(
+        svc,
+        api::Config {
+            allowed_hosts: vec![],
+            metrics_exclude_projects: vec![],
+        },
+    )
+    .layer(axum::middleware::from_fn(
+        move |req: axum::extract::Request, next: axum::middleware::Next| {
+            let (n, nf) = (n.clone(), nf.clone());
+            async move {
+                let (parts, body) = req.into_parts();
+                let bytes = axum::body::to_bytes(body, 1 << 20).await.unwrap();
+                if String::from_utf8_lossy(&bytes).contains("\"initialize\"") {
+                    n.fetch_add(1, Ordering::SeqCst);
+                }
+                let resp = next
+                    .run(axum::extract::Request::from_parts(
+                        parts,
+                        axum::body::Body::from(bytes),
+                    ))
+                    .await;
+                if resp.status() == axum::http::StatusCode::NOT_FOUND {
+                    nf.fetch_add(1, Ordering::SeqCst);
+                }
+                resp
+            }
+        },
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (url, inits, not_found)
+}
+
+/// AB-100: the server restarts between two calls on one connection. The
+/// new process does not know the tracker's MCP session, answers its next
+/// request 404, and the tracker initializes a new session and makes the
+/// call, a call that is not safe to repeat included.
+#[tokio::test]
+async fn calls_across_a_server_restart_that_loses_the_session_succeed() {
+    let s = stub().await;
+    let t = Tracker::with_policy(&s.proxy.url(), &s.token, fast(Duration::from_secs(20)));
+    let _: Value = t.call("whoami", json!({})).await.unwrap();
+    s.proxy.stop().await;
+    let (url, inits, not_found) = restarted_server(&s.db).await;
+    s.proxy.restart_to(&url).await;
+    let v: Value = t
+        .call("get_task", json!({ "task": "WEB-1" }))
+        .await
+        .unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(v["task"]["ref"], "WEB-1");
+    // The old session was sent to the new server and refused.
+    assert!(not_found.load(Ordering::SeqCst) >= 1, "no 404");
+    assert_eq!(inits.load(Ordering::SeqCst), 1, "no new session was made");
+    let v: Value = t
+        .call("claim_task", json!({ "task": "WEB-1" }))
+        .await
+        .unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(v["task"]["state"], "in_progress", "{v}");
+    assert_eq!(inits.load(Ordering::SeqCst), 1);
+}
+
 #[path = "support/proxy.rs"]
 mod proxy;
 

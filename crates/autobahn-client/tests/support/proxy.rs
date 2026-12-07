@@ -1,7 +1,8 @@
 //! A TCP forwarder in front of a test server that can be stopped and
 //! started again on the same port. Stopped, it refuses connections and has
 //! closed every connection it was forwarding, as a server that has exited
-//! does.
+//! does. A restart can forward to another upstream, a new server process
+//! over the same database.
 
 use std::net::SocketAddr;
 use std::sync::Mutex;
@@ -11,22 +12,19 @@ use tokio::task::{JoinHandle, JoinSet};
 
 pub struct Proxy {
     addr: SocketAddr,
-    upstream: SocketAddr,
+    upstream: Mutex<SocketAddr>,
     task: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Proxy {
     /// A running proxy to `upstream` (`http://127.0.0.1:N`).
     pub async fn start(upstream: &str) -> Proxy {
-        let upstream: SocketAddr = upstream
-            .trim_start_matches("http://")
-            .parse()
-            .expect("upstream address");
+        let upstream = parse(upstream);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let p = Proxy {
             addr,
-            upstream,
+            upstream: Mutex::new(upstream),
             task: Mutex::new(None),
         };
         p.serve(listener);
@@ -38,7 +36,7 @@ impl Proxy {
     }
 
     fn serve(&self, listener: TcpListener) {
-        let upstream = self.upstream;
+        let upstream = *self.upstream.lock().unwrap();
         let task = tokio::spawn(async move {
             // Dropped with this task, which aborts every forwarding task and
             // closes its sockets.
@@ -66,6 +64,14 @@ impl Proxy {
         }
     }
 
+    /// Listen on the same port again, forwarding to `upstream`
+    /// (`http://127.0.0.1:N`) from now on. Call it while stopped.
+    #[allow(dead_code)]
+    pub async fn restart_to(&self, upstream: &str) {
+        *self.upstream.lock().unwrap() = parse(upstream);
+        self.restart().await;
+    }
+
     /// Listen on the same port again.
     pub async fn restart(&self) {
         let mut tries = 0;
@@ -81,4 +87,11 @@ impl Proxy {
         };
         self.serve(listener);
     }
+}
+
+fn parse(upstream: &str) -> SocketAddr {
+    upstream
+        .trim_start_matches("http://")
+        .parse()
+        .expect("upstream address")
 }
