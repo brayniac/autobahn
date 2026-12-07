@@ -745,10 +745,6 @@ pub struct Snapshot {
     branch_keys: BTreeMap<String, String>,
     /// The entries of `branch_keys` exempted only by a record file.
     recorded: BTreeSet<String>,
-    /// The branches that have a record file.
-    record_files: BTreeSet<String>,
-    /// The local branches (`refs/heads/`, without the prefix).
-    heads: BTreeSet<String>,
     /// Warnings for watched files that could not be read: a FIFO or device,
     /// or an unreadable file or directory. These are not stored in `entries`
     /// because their content would block or be misleading. The caller
@@ -797,7 +793,6 @@ impl Snapshot {
                     .collect()
             })
             .unwrap_or_default();
-        let record_files: BTreeSet<String> = records.keys().cloned().collect();
         let mut branch_keys = BTreeMap::new();
         let mut recorded = BTreeSet::new();
         let config = config.map(|c| {
@@ -834,20 +829,11 @@ impl Snapshot {
         if !replace.is_empty() {
             entries.insert("refs/replace".into(), replace.into_bytes());
         }
-        let heads = repo
-            .git(&["for-each-ref", "--format=%(refname)", "refs/heads"])
-            .await?
-            .lines()
-            .filter_map(|l| l.strip_prefix("refs/heads/"))
-            .map(str::to_string)
-            .collect();
         Ok(Self {
             entries,
             config,
             branch_keys,
             recorded,
-            record_files,
-            heads,
             warnings,
         })
     }
@@ -869,18 +855,17 @@ impl Snapshot {
         // A key that existed before and differs or is gone now is reported
         // even when a record describes the new value, because a worker can
         // write records, unless it is a complete removal of another job's
-        // recorded entries (see [`Snapshot::removed_since`]). A record-only
-        // entry for a branch that existed before is reported too: dispatch
-        // writes upstreams only for branches it has just created.
+        // recorded entries (see [`Snapshot::removed_since`]). New record-only
+        // entries are not a change, including for a branch that already
+        // existed: another job's supervisor creates its branch before it
+        // writes the upstream, so a snapshot can fall between the two. They
+        // are on the informational line ([`Snapshot::record_only_since`]).
         let removed = self.removed_branches(before);
         let altered = before.branch_keys.iter().any(|(k, v)| {
             self.branch_keys.get(k) != Some(v)
                 && !branch_of_key(k).is_some_and(|b| removed.contains(b))
         });
-        let preexisting = self
-            .new_record_keys(before)
-            .any(|k| branch_of_key(k).is_some_and(|b| before.heads.contains(b)));
-        if self.config != before.config || altered || preexisting {
+        if self.config != before.config || altered {
             out.push("config: changed".into());
         }
         out
@@ -893,9 +878,11 @@ impl Snapshot {
             .filter(|k| !before.branch_keys.contains_key(*k))
     }
 
-    /// Branches that were recorded-only in `before` and are completely gone
-    /// now: every entry they had before was record-only, no `remote` or
-    /// `merge` remains, the record file is gone and the local branch is gone.
+    /// Branches that were recorded-only in `before` and whose upstream is
+    /// completely gone now: every entry they had before was record-only and
+    /// no `remote` or `merge` remains. The record file and the local branch
+    /// may remain: the job's cleanup removes the config first and keeps the
+    /// branch until its worktree is collected.
     fn removed_branches<'a>(&self, before: &'a Snapshot) -> BTreeSet<&'a str> {
         let mut out = BTreeSet::new();
         for k in &before.recorded {
@@ -905,9 +892,7 @@ impl Snapshot {
                 .keys()
                 .filter(|k| branch_of_key(k) == Some(b))
                 .all(|k| before.recorded.contains(k));
-            let gone = !self.branch_keys.keys().any(|k| branch_of_key(k) == Some(b))
-                && !self.record_files.contains(b)
-                && !self.heads.contains(b);
+            let gone = !self.branch_keys.keys().any(|k| branch_of_key(k) == Some(b));
             if all_recorded && gone {
                 out.insert(b);
             }
@@ -918,12 +903,11 @@ impl Snapshot {
     /// Branches whose `remote` or `merge` appeared since `before` and match
     /// only a record file, as `<branch> -> <remote> <merge>`. They are not in
     /// [`Snapshot::changes_since`] because a record can be written by a
-    /// worker; they are not silent either. A branch that existed in `before`
-    /// is not here: it is a change.
+    /// worker; they are not silent either.
     pub fn record_only_since(&self, before: &Snapshot) -> Vec<String> {
         let mut by_branch: BTreeMap<&str, (Option<&str>, Option<&str>)> = BTreeMap::new();
         for k in self.new_record_keys(before) {
-            let Some(b) = branch_of_key(k).filter(|b| !before.heads.contains(*b)) else {
+            let Some(b) = branch_of_key(k) else {
                 continue;
             };
             let v = self.branch_keys[k].as_str();
@@ -1590,18 +1574,25 @@ mod tests {
             vec!["task/a (origin refs/heads/task/a)".to_string()]
         );
         assert!(report_removed(&after.removed_since(&before)).contains("task/a"));
-        // b: config removed, record and branch kept.
+        // b: config removed, record and branch kept: the job's own cleanup
+        // order, so informational.
         remove_config("task/b");
         let after = Snapshot::take(&r).await.unwrap();
-        assert_eq!(after.changes_since(&before), vec!["config: changed"]);
+        assert!(after.changes_since(&before).is_empty());
+        assert!(
+            after
+                .removed_since(&before)
+                .iter()
+                .any(|l| l.contains("task/b"))
+        );
         plant(t.path(), "task/b", "origin", "refs/heads/task/b");
         // c: config and record removed, the branch kept.
         remove_config("task/c");
         forget_job_branch(&r, "task/c").await;
         let after = Snapshot::take(&r).await.unwrap();
-        assert_eq!(after.changes_since(&before), vec!["config: changed"]);
+        assert!(after.changes_since(&before).is_empty());
         assert!(
-            !after
+            after
                 .removed_since(&before)
                 .iter()
                 .any(|l| l.contains("task/c"))
@@ -1614,7 +1605,7 @@ mod tests {
         remove_config("task/d");
         git(t.path(), &["branch", "-D", "task/d"]);
         let after = Snapshot::take(&r).await.unwrap();
-        assert_eq!(after.changes_since(&before), vec!["config: changed"]);
+        assert!(after.changes_since(&before).is_empty());
         // d: one key removed, the other kept, with the record and the branch gone.
         plant(t.path(), "task/d", "origin", "refs/heads/task/d");
         git(t.path(), &["config", "--unset", "branch.task/d.merge"]);
@@ -1681,21 +1672,66 @@ mod tests {
         drop(held);
     }
 
-    /// An upstream appearing for a branch that already existed is a change:
-    /// dispatch writes upstreams only for branches it has just created.
+    /// Another job's supervisor creates its branch before it writes the
+    /// upstream, so a snapshot can see the branch first. The upstream that
+    /// appears for it is on the informational line, not a change.
     #[tokio::test]
-    async fn a_record_for_a_branch_that_existed_is_a_change() {
+    async fn a_record_for_a_branch_that_existed_is_informational() {
         let (t, r) = repo().await;
-        git(t.path(), &["branch", "feature-x"]);
+        git(t.path(), &["branch", "task/ab-86"]);
         let before = Snapshot::take(&r).await.unwrap();
-        write_job_record(&r, "feature-x", "origin", "refs/heads/feature-x")
+        write_job_record(&r, "task/ab-86", "origin", "refs/heads/task/ab-86")
             .await
             .unwrap();
-        plant(t.path(), "feature-x", "origin", "refs/heads/feature-x");
+        plant(t.path(), "task/ab-86", "origin", "refs/heads/task/ab-86");
         let after = Snapshot::take(&r).await.unwrap();
-        assert_eq!(after.changes_since(&before), vec!["config: changed"]);
-        assert!(after.record_only_since(&before).is_empty());
-        forget_job_branch(&r, "feature-x").await;
+        assert!(after.changes_since(&before).is_empty());
+        assert_eq!(
+            after.record_only_since(&before),
+            vec!["task/ab-86 -> origin refs/heads/task/ab-86".to_string()]
+        );
+        forget_job_branch(&r, "task/ab-86").await;
+    }
+
+    /// Job B sets and removes its upstream while job A runs, and B's branch
+    /// and worktree outlive the removal. A gets no config change; a hooks
+    /// path or remote URL change in the same window still warns.
+    #[tokio::test]
+    async fn another_jobs_upstream_set_and_removed_during_a_job_is_not_a_change() {
+        let (t, r) = repo().await;
+        let other = Repo::open(t.path()).await.unwrap();
+        let before = Snapshot::take(&r).await.unwrap();
+        git(t.path(), &["branch", "task/ab-77"]);
+        write_job_record(&other, "task/ab-77", "origin", "refs/heads/task/ab-77")
+            .await
+            .unwrap();
+        plant(t.path(), "task/ab-77", "origin", "refs/heads/task/ab-77");
+        let mid = Snapshot::take(&r).await.unwrap();
+        assert!(mid.changes_since(&before).is_empty());
+        git(
+            t.path(),
+            &["config", "--remove-section", "branch.task/ab-77"],
+        );
+        // The branch and the record file are still there.
+        let after = Snapshot::take(&r).await.unwrap();
+        assert!(after.changes_since(&before).is_empty());
+        assert!(after.changes_since(&mid).is_empty());
+        forget_job_branch(&other, "task/ab-77").await;
+        for (k, v) in [
+            ("core.hooksPath", "/tmp/evil-hooks"),
+            ("remote.origin.url", "https://example.invalid/other"),
+        ] {
+            let b = Snapshot::take(&r).await.unwrap();
+            git(t.path(), &["config", k, v]);
+            assert!(
+                Snapshot::take(&r)
+                    .await
+                    .unwrap()
+                    .changes_since(&b)
+                    .contains(&"config: changed".to_string()),
+                "{k}"
+            );
+        }
     }
 
     /// A half-present pair is labelled.
