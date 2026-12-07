@@ -739,8 +739,8 @@ fn lease_check_on(v: &Value, job_id: &str, worker_actor: &str) -> LeaseCheck {
 }
 
 /// Where a finishing job keeps a release that got no response within its
-/// budget, in its control directory. The next client start completes it
-/// ([`complete_pending_release`]).
+/// budget, in its control directory. A running client or the next client
+/// start completes it ([`complete_pending_release`]).
 pub const PENDING_RELEASE_FILE: &str = "release.pending.json";
 /// Where a pending release goes when the server refused it, the task was
 /// claimed, released, completed or moved since, or the kept file could not
@@ -1267,7 +1267,8 @@ impl Sup {
     }
 
     /// Keep a release that got no response within its budget in
-    /// [`PENDING_RELEASE_FILE`], for the next client start to complete.
+    /// [`PENDING_RELEASE_FILE`], for a running client or the next client
+    /// start to complete.
     /// Returns a note for the job's error.
     fn keep_release(
         &self,
@@ -1291,8 +1292,8 @@ impl Sup {
         let path = self.ctl.join(PENDING_RELEASE_FILE);
         match write_json_atomic(&path, &p) {
             Ok(()) => format!(
-                "the release into {state} and its handoff are kept in {}, and sent when the \
-                 client next starts",
+                "the release into {state} and its handoff are kept in {}, and sent by a \
+                 running client, or when a client next starts",
                 path.display()
             ),
             Err(e) => format!(

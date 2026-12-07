@@ -572,9 +572,14 @@ the file's server is the client's:
   accepts it from the last claimant when no one has claimed since). The
   task stays in the state the sweeper left it in. The job's `handoff_written`
   becomes true.
-- The lease check fails (someone else has claimed or released the task), or
-  the server refuses the call: the file is renamed `release.rejected.json`
-  and not sent again.
+- The first event after the claim that fails the lease check is the job's
+  own `task_released` into the kept state: an earlier try of this release
+  was applied and its response was lost. The completion reports the task as
+  already released, the job's `released` becomes true, and the handoff id
+  comes from the event's `handoff_id`.
+- The lease check fails otherwise (someone else has claimed or released the
+  task), or the server refuses the call: the file is renamed
+  `release.rejected.json` and not sent again.
 - The lease check or the call gets no response: the file stays for the next
   start.
 
@@ -583,17 +588,26 @@ If the job's lock is held, the client tries it again every 50 ms for up to
 forked from the client holds a copy of any lock the client held at the fork
 until the child's exec closes it (AB-96).
 
-Only a client start sends a kept release. A job that ran longer than 30
-minutes has at most 30 minutes of lease left when its worker exits, because
-each renewal sets the expiry to 30 minutes ahead, and `release_task` can
-spend up to 17 of them (its 15-minute budget plus up to 2 minutes for the
-try still running when the budget ends) before the release is kept. If no
-client starts before the lease expires, the next start finds only
-`lease_expired` after the claim (unless someone has claimed the task
-since): it writes the handoff, and the task stays in the state the sweeper
-left it in (`review` if it was dispatched from `review`, `blocked` if from
-`blocked`, otherwise `ready`) instead of moving to the kept state. AB-100
-tracks sending kept releases from a running client.
+A running client sends kept releases too (AB-100). Every 60 s
+(`PENDING_RELEASE_EVERY`), if any job's control directory holds a
+`release.pending.json`, it runs the same two steps: the releases, then the
+pending attempts. Its calls are retried for 10 s (`RUNNING_RESUME_BUDGET`)
+instead of 15 minutes, because the job's supervisor lock is held while they
+run; a release that gets no response is tried again on the next pass. A
+dispatched worker's own client does not run these passes.
+
+A job that ran longer than 30 minutes has at most 30 minutes of lease left
+when its worker exits, because each renewal sets the expiry to 30 minutes
+ahead, and `release_task` can spend up to 17 of them (its 15-minute budget
+plus up to 2 minutes for the try still running when the budget ends) before
+the release is kept. If no client is running, or the server stays down,
+until the lease expires, the next pass finds only `lease_expired` after the
+claim (unless someone has claimed the task since): it writes the handoff,
+and the task stays in the state the sweeper left it in (`review` if it was
+dispatched from `review`, `blocked` if from `blocked`, otherwise `ready`)
+instead of moving to the kept state. A pending attempt left by a pass whose
+attempt upload got no response waits for the next client start, since a
+pass runs only while a `release.pending.json` exists.
 
 The file records two facts about the job for its attempt.
 `worker_succeeded` is true when the job had no error other than this
@@ -621,7 +635,10 @@ uploaded as built, `failed` with the release failure as its error.
 Each completion adds a warning to the job saying what a later client start
 did. A release made by `release_checked` (a job canceled while queued, a
 dispatch that died) carries no handoff and is not kept; the lease expires
-and the sweeper returns the task to the state the release would have. A
+and the sweeper returns the task to the state the release would have, except
+for a task dispatched from `backlog`: the release would put it back in
+`backlog` (`release_state`), and the sweeper sends an `in_progress` task
+claimed from any state other than `review` to `ready`. A
 recovery process's release is not kept either: the lease expires, and the
 next client's recovery handles the job.
 
