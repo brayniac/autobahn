@@ -3431,10 +3431,12 @@ async fn extend_job_moves_the_deadline_up_to_the_cap() {
     let s = setup().await;
     let quiet = script(&s, "quiet.sh", "echo started\nexec sleep 300");
     // A cap well past the extension: the deadline moves to about a minute
-    // from now.
+    // from now. The idle timeout leaves about 4 s between the extension
+    // below and the idle deadline, so a slow machine does not make it a
+    // last-second extension.
     let d = deadline_dispatcher(&s, &quiet, |h| {
         h.timeout_ms = Some(600_000);
-        h.idle_timeout_ms = Some(3000);
+        h.idle_timeout_ms = Some(5000);
         h.term_grace_ms = Some(1000);
     });
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
@@ -3465,7 +3467,7 @@ async fn extend_job_moves_the_deadline_up_to_the_cap() {
         v.warnings
     );
     // Past the idle timeout the worker is still running.
-    tokio::time::sleep(Duration::from_millis(4000)).await;
+    tokio::time::sleep(Duration::from_millis(6000)).await;
     assert_eq!(job_state(&s, &job.id).phase.as_str(), "running");
     d.cancel(&job.id).await.unwrap();
     assert!(d.extend(&job.id, 1).await.is_err());
@@ -3492,6 +3494,43 @@ async fn extend_job_moves_the_deadline_up_to_the_cap() {
     let attempts = s.svc.list_attempts(&s.admin, "WEB-2").await.unwrap();
     let ms = attempts[0].duration_ms.unwrap_or(0);
     assert!(ms >= 7000, "duration_ms {ms}");
+}
+
+/// An `extend_job` in the last second before the idle deadline is applied
+/// at the deadline rather than lost. The supervisor reads requests once a
+/// second; its poll ticks fall just after each whole second from the
+/// worker's start, and so does the idle deadline here, so a request made
+/// 500 ms before the deadline is first seen by the deadline branch (AB-107).
+#[tokio::test]
+async fn extend_job_just_before_the_idle_deadline_keeps_the_worker() {
+    let s = setup().await;
+    // No output: the only progress is the start, so the recorded deadline
+    // stays where it was first written.
+    let quiet = script(&s, "silent.sh", "exec sleep 300");
+    let d = deadline_dispatcher(&s, &quiet, |h| {
+        h.timeout_ms = Some(600_000);
+        h.idle_timeout_ms = Some(3000);
+        h.term_grace_ms = Some(1000);
+    });
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let st = running_state_where(&s, &job.id, |st| st.deadline_ms.is_some()).await;
+    let deadline = st.deadline_ms.unwrap();
+    let wait = deadline
+        .saturating_sub(500)
+        .saturating_sub(autobahn_client::jobfiles::now_ms());
+    tokio::time::sleep(Duration::from_millis(wait)).await;
+    let v = d.extend(&job.id, 1).await.unwrap();
+    assert!(v.warnings.is_empty(), "{:?}", v.warnings);
+    assert!(
+        v.deadline_ms.unwrap() > deadline + 50_000,
+        "deadline_ms {:?}, was {deadline}",
+        v.deadline_ms
+    );
+    // Past the old deadline and the grace period after it.
+    let past = (deadline + 2500).saturating_sub(autobahn_client::jobfiles::now_ms());
+    tokio::time::sleep(Duration::from_millis(past)).await;
+    assert_eq!(job_state(&s, &job.id).phase.as_str(), "running");
+    d.cancel(&job.id).await.unwrap();
 }
 
 /// A child of the worker in a process group of its own, as Claude Code

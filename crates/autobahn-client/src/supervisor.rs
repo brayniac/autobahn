@@ -2351,6 +2351,26 @@ async fn worker_stage(
                     deadline.as_mut().reset(dl.at());
                     continue;
                 }
+                // An `extend_job` request or progress since the last poll or
+                // check: `extend_job` accepts a request until the deadline,
+                // and the poll reads requests only once a second.
+                let extends = apply_extends(sup, &mut dl);
+                if let Some(k) = probe.check().await {
+                    dl.progress(tokio::time::Instant::now());
+                    last_kind = k;
+                }
+                if tokio::time::Instant::now() < dl.at() {
+                    deadline.as_mut().reset(dl.at());
+                    let now = Recorded::of(&dl, last_kind);
+                    if sup.save(|s| now.write(s)).is_ok() {
+                        recorded = now;
+                        // After the write, as in the poll below.
+                        for (p, _) in &extends {
+                            let _ = std::fs::remove_file(p);
+                        }
+                    }
+                    continue;
+                }
                 if let Some(seen) = results.as_mut().and_then(|w| w.poll(tokio::time::Instant::now())) {
                     // Past its result, the worker is not idle or over its
                     // cap: it has finished.
@@ -2359,7 +2379,7 @@ async fn worker_stage(
                     break stop_after_result(sup, pgid, child, grace, seen, by).await;
                 }
                 let why = timeout_reason(&dl, last_kind);
-                let how = match term_then_kill(pgid, child, grace, || sup.cancel_requested()).await {
+                let how = match term_then_kill(pgid, child, grace, grace_check(sup)).await {
                     Grace::Exited => "it exited after SIGTERM".to_string(),
                     Grace::Killed => {
                         format!("it got SIGTERM, then SIGKILL {} s later", grace.as_secs())
@@ -2416,14 +2436,9 @@ async fn worker_stage(
                     dispatch::kill_group(pgid, child).await;
                     break (End::Canceled, None, Some("canceled".to_string()), None);
                 }
-                let extends = jobfiles::read_extend_requests(&sup.ctl);
-                for r in extends.iter().filter_map(|(_, r)| r.as_ref()) {
-                    let left = Duration::from_millis(r.until_ms.saturating_sub(jobfiles::now_ms()));
-                    dl.extend(tokio::time::Instant::now() + left);
-                }
+                let extends = apply_extends(sup, &mut dl);
                 if !extends.is_empty() {
                     deadline.as_mut().reset(dl.at());
-                    tracing::info!("job {}: extend_job applied", sup.id);
                 }
                 // The timer's clock stops while the machine is suspended and
                 // the wall clock does not, so the deadline in wall time moves
@@ -2452,6 +2467,21 @@ async fn worker_stage(
         duration: started.elapsed(),
         stop_note,
     }))
+}
+
+/// Apply the job's pending `extend_job` requests to `dl`. Returns the
+/// requests read; the caller removes their files once `state.json` holds
+/// the new deadline.
+fn apply_extends(sup: &Sup, dl: &mut Deadline) -> Vec<(PathBuf, Option<jobfiles::ExtendRequest>)> {
+    let extends = jobfiles::read_extend_requests(&sup.ctl);
+    for r in extends.iter().filter_map(|(_, r)| r.as_ref()) {
+        let left = Duration::from_millis(r.until_ms.saturating_sub(jobfiles::now_ms()));
+        dl.extend(tokio::time::Instant::now() + left);
+    }
+    if !extends.is_empty() {
+        tracing::info!("job {}: extend_job applied", sup.id);
+    }
+    extends
 }
 
 /// What stopped a worker after its final result.
@@ -2511,7 +2541,7 @@ async fn stop_after_result(
 ) -> (End, Option<i32>, Option<String>, Option<String>) {
     let (ev, at) = seen;
     let waited = at.elapsed().as_secs();
-    let how = match term_then_kill(pgid, child, grace, || sup.cancel_requested()).await {
+    let how = match term_then_kill(pgid, child, grace, grace_check(sup)).await {
         Grace::Exited => "it exited after SIGTERM".to_string(),
         Grace::Killed => format!("it got SIGTERM, then SIGKILL {} s later", grace.as_secs()),
         Grace::Canceled => return (End::Canceled, None, Some("canceled".to_string()), None),
@@ -2569,8 +2599,44 @@ enum Grace {
     Canceled,
 }
 
+/// The once-a-second check for `term_then_kill`: whether `cancel_job` was
+/// requested. It also moves `deadline_ms` later by the time the machine
+/// spends suspended during the grace period, which the grace timer does not
+/// count, as the worker stage does before the deadline, so `notices` does
+/// not report a job still in its grace period as overdue.
+fn grace_check(sup: &Sup) -> impl FnMut() -> bool + '_ {
+    let timer = tokio::time::Instant::now();
+    let wall = jobfiles::now_ms();
+    let mut moved = 0;
+    move || {
+        let asleep = suspended_ms(wall, jobfiles::now_ms(), timer.elapsed());
+        if asleep.saturating_sub(moved) > DEADLINE_DRIFT.as_millis() as u64 {
+            let by = asleep - moved;
+            let r = sup.save(|s| {
+                if let Some(d) = &mut s.deadline_ms {
+                    *d = d.saturating_add(by);
+                }
+            });
+            // A failed write (logged by `save`) is tried again next second.
+            if r.is_ok() {
+                moved = asleep;
+            }
+        }
+        sup.cancel_requested()
+    }
+}
+
+/// How much more wall time than timer time has passed since the wall clock
+/// read `wall_start`: the time the machine spent suspended, plus any step
+/// of the wall clock.
+fn suspended_ms(wall_start: u64, wall_now: u64, timer_elapsed: Duration) -> u64 {
+    wall_now
+        .saturating_sub(wall_start)
+        .saturating_sub(timer_elapsed.as_millis() as u64)
+}
+
 /// Send the worker's group SIGTERM and wait up to `grace` for the group to
-/// empty, checking the cancel file once a second, then SIGKILL the group.
+/// empty, running `cancel_requested` once a second, then SIGKILL the group.
 /// The wait goes on after the worker process exits while other members of
 /// its group are still running, so an agent started by a wrapper that dies
 /// on SIGTERM still gets the grace period to write its handoff.
@@ -2578,7 +2644,7 @@ async fn term_then_kill(
     pgid: Option<u32>,
     child: &mut tokio::process::Child,
     grace: Duration,
-    cancel_requested: impl Fn() -> bool,
+    mut cancel_requested: impl FnMut() -> bool,
 ) -> Grace {
     if let Some(pid) = pgid {
         // SAFETY: killpg has no memory-safety preconditions; a stale pid
@@ -4116,6 +4182,20 @@ async fn recovery_handoff(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn time_suspended_is_wall_time_past_timer_time() {
+        // Awake: the clocks agree, within a millisecond of rounding.
+        assert_eq!(suspended_ms(1_000, 4_000, Duration::from_millis(3_000)), 0);
+        assert_eq!(suspended_ms(1_000, 4_000, Duration::from_millis(3_001)), 0);
+        // 90 s asleep in a 3 s timer interval.
+        assert_eq!(
+            suspended_ms(1_000, 94_000, Duration::from_millis(3_000)),
+            90_000
+        );
+        // A wall clock stepped back is not time asleep.
+        assert_eq!(suspended_ms(10_000, 5_000, Duration::from_secs(1)), 0);
+    }
 
     #[test]
     fn a_newer_handoff_by_someone_else_is_not_taken_for_the_kept_one() {
