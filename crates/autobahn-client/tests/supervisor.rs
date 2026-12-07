@@ -3722,7 +3722,9 @@ fn mkfifo_at(path: &Path) {
 /// Run the sweep over a kept worktree after `plant` has put something that
 /// blocks git in place. The sweep runs on its own thread and the test fails at
 /// `recv_timeout` instead of hanging. Asserts that the sweep returns within
-/// 10 s, removes nothing, keeps the worktree and reports that no git ran.
+/// 25 s, removes nothing, keeps the worktree and reports that no git ran.
+/// Each sweep is [`sweep_now_unlocked`], which repeats for up to 10 s while
+/// another process holds the job's supervisor lock; 25 s covers two of them.
 fn gc_keeps_a_blocked_worktree(plant: fn(&Setup, &Path), names: &[&str], check_listed: bool) {
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -3742,8 +3744,8 @@ fn gc_keeps_a_blocked_worktree(plant: fn(&Setup, &Path), names: &[&str], check_l
             let _ = ready_tx.send(());
             let t0 = std::time::Instant::now();
             // Past the worktree's retention, and in its first days too.
-            let past = sweep_now(&s, &gc_options(ended + 4 * DAY_MS)).await;
-            let within = sweep_now(&s, &gc_options(ended + DAY_MS)).await;
+            let past = sweep_now_unlocked(&s, &gc_options(ended + 4 * DAY_MS)).await;
+            let within = sweep_now_unlocked(&s, &gc_options(ended + DAY_MS)).await;
             let out = (
                 t0.elapsed(),
                 past.render(),
@@ -3759,16 +3761,16 @@ fn gc_keeps_a_blocked_worktree(plant: fn(&Setup, &Path), names: &[&str], check_l
         .recv_timeout(Duration::from_secs(120))
         .expect("the setup did not finish");
     let (elapsed, past, within, removed, wt_exists, listed) =
-        match rx.recv_timeout(Duration::from_secs(10)) {
+        match rx.recv_timeout(Duration::from_secs(25)) {
             Ok(v) => v,
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 panic!("the test body panicked (see its message above)")
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                panic!("the sweep did not return within 10 s: it ran git in the worktree")
+                panic!("the sweep did not return within 25 s: it ran git in the worktree")
             }
         };
-    assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
+    assert!(elapsed < Duration::from_secs(25), "{elapsed:?}");
     assert_eq!(removed, 0, "{past}\n{within}");
     assert!(wt_exists && listed, "the worktree must be kept");
     for r in [&past, &within] {
