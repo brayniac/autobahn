@@ -14,13 +14,18 @@ use serde::Deserialize;
 use autobahn_types::TaskState;
 
 use crate::dispatch::{Dispatcher, Job, WorkerList};
-use crate::{CheckpointArgs, CheckpointResult, Client, PickupArgs, PickupResult};
+use crate::{
+    CheckpointArgs, CheckpointResult, Client, CompleteArgs, CompleteResult, PickupArgs,
+    PickupResult,
+};
 
 const INSTRUCTIONS: &str = "autobahn-client couples git with the autobahn tracker on this machine.
 
 To start or resume a task, call pickup. It claims the task and, if the task has a handoff, checks out the pushed commit the handoff points at; with no handoff commit, it puts the repository on the task branch task/<ref in lowercase>. Read latest_handoff before doing anything else. If checkout_skipped is set, the code was not checked out; it says why.
 
 To save your state, call checkpoint with a handoff body. It commits the working tree, pushes the branch, and records the handoff against the pushed commit. Set release=true when you are stopping, so someone else can pick the task up. It refuses, with nothing committed or pushed, if you do not hold the task; call pickup first. Never commit to main or master.
+
+To finish a task whose work is in a git repository, call complete, not the server's complete_task. It completes the task, then deletes task/<ref> on the remote and the task's local branches and idle job worktrees, only where their changes are in the remote's default branch; anything kept is named in git.warnings. Open the pull request from task/<ref> itself.
 
 Every tool is safe to interrupt: if this client is reconnected or stopped during a call, call it again with the same arguments. A repeated pickup or checkpoint finishes what the first one started and does not record a second handoff; a dispatch interrupted before its worker started is released, and a repeated dispatch makes one job. A repeated dispatch refused with \"already has a job\" means the first one made its job; the refusal names it, so check it with job_status.
 
@@ -149,6 +154,22 @@ pub struct CheckpointParams {
 }
 
 #[derive(Deserialize, JsonSchema)]
+pub struct CompleteParams {
+    /// Task reference, e.g. "WEB-12".
+    pub task: String,
+    /// What was done, where the change is (PR, commit, doc), anything left over.
+    pub summary: String,
+    /// done (default) or review. Branches are cleaned up only for done.
+    pub state: Option<TaskState>,
+    /// Your model identifier.
+    pub model: Option<String>,
+    /// Your session id.
+    pub session_id: Option<String>,
+    /// Repository directory. Default: the directory the server started in.
+    pub repo_path: Option<PathBuf>,
+}
+
+#[derive(Deserialize, JsonSchema)]
 pub struct PickupParams {
     /// Task reference, e.g. "WEB-12".
     pub task: String,
@@ -258,6 +279,28 @@ impl Mcp {
                 release: p.release,
                 release_state: p.release_state,
                 note: p.note,
+                repo_path: p.repo_path,
+            })
+            .await)
+    }
+
+    #[tool(
+        description = "Complete a task (the server's complete_task), then delete the task's branches in the repository: task/<ref> on the remote and task/<ref> and task/<ref>-* locally, only when their changes are in the remote's default branch (or, for local ones, on the remote), and job worktrees under the jobs directory that have no uncommitted changes. A branch whose changes are not in the default branch is kept and named in git.warnings with its tip. Use it instead of complete_task for a task whose work is in a git repository."
+    )]
+    async fn complete(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(p): Parameters<CompleteParams>,
+    ) -> Result<Json<CompleteResult>, String> {
+        self.refuse_in_worker("complete")?;
+        out(self
+            .client()
+            .complete(CompleteArgs {
+                task: p.task,
+                summary: p.summary,
+                state: p.state,
+                model: model(p.model, &ctx),
+                session_id: session_id(p.session_id, &ctx),
                 repo_path: p.repo_path,
             })
             .await)

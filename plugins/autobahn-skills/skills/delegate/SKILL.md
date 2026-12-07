@@ -29,7 +29,8 @@ follow the instructions in your prompt.
 | `update_task` | autobahn | edit a task's body or acceptance criteria |
 | `list_attempts` | autobahn | a task's worker runs and their reviews |
 | `review_attempt` | autobahn | record your verdict on a worker's run, claim by claim |
-| `complete_task` | autobahn | finish a task |
+| `complete` | autobahn-client | finish a task whose work is in a git repository, then delete its merged `task/<ref>` branches |
+| `complete_task` | autobahn | finish a task with no git repository |
 
 The client's `dispatch`, `pickup` and `checkpoint` act on the repository
 given as `repo_path`, else on the directory the client was started in.
@@ -135,7 +136,12 @@ Do not complete a task on the worker's word.
      uploaded when the client next starts and then appears in
      `list_attempts`; otherwise the run cannot be reviewed. Do not review
      another attempt in its place.
-5. If it passes, `complete_task` with a summary that says what you checked.
+5. If it passes, open the pull request from the worker's branch `task/<ref>`
+   itself (not a new branch, so GitHub's delete-on-merge removes it), merge
+   it, then call `complete` with a summary that says what you checked. It
+   completes the task and deletes the task's merged branches; read
+   `git.warnings` for any it kept. For a task with no git repository, call
+   `complete_task`.
    If not, `checkpoint` with `release` and a handoff (the format in the
    `autobahn` skill) whose Left to do lists each finding, then dispatch
    again or leave it for someone else.

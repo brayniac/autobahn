@@ -335,6 +335,47 @@ models.
   command uses them (the server validates them on write as well), so a
   handoff cannot inject git options.
 
+`complete`:
+
+- Calls the server's `complete_task` with the task, the summary and
+  `state` (`done`, the default, or `review`). A task already done is not an
+  error: `complete` reads it and runs the cleanup again, so a call
+  interrupted after `complete_task` is repeated with the same arguments.
+- With `state` `done`, cleans up git in the repository at `repo_path` (as
+  `pickup` takes it). The remote is the one matching the project's
+  repository URL, else the one `pickup` would use. The branch is
+  `task/<ref, lowercase>` with the task's current ref. Every step is
+  best effort: a failure becomes an entry in `git.warnings` and the task
+  stays complete. Outside a git repository, `git.warnings` says the cleanup
+  did not run.
+- Remote branch `task/<ref>`: fetches the remote's default branch and the
+  task branch, and deletes the task branch with `git push --delete` when
+  its work is in the default branch. The work is in it when the tip is an
+  ancestor of the default branch; or when `git merge-tree --write-tree`
+  of the tip into the default branch, from their merge base, gives the
+  default branch's own tree (a squash or rebase merge, as long as later
+  commits did not touch the same lines); or when `gh pr list --state
+  merged --head task/<ref>` reports a pull request whose head is the tip
+  (tried only for a remote that is not a local path, and skipped when `gh`
+  is missing or fails). Otherwise it keeps the branch and returns a
+  warning naming it and its tip.
+- Job worktrees: a worktree under `<state_dir>/jobs/` whose branch is
+  `task/<ref>-<suffix>` is removed with `git worktree remove` (no
+  `--force`) when `git status` shows no uncommitted or untracked files.
+  Otherwise it is kept and a warning names it.
+- Local branches `task/<ref>` and `task/<ref>-*`: deleted with
+  `git branch -D` when no worktree has them checked out and the tip is
+  contained in the remote's task branch (as it was before the delete), or
+  its work is in the default branch by the ancestor or merge-tree test
+  above. A branch with commits that are neither is kept and named in a
+  warning with its tip. A branch checked out anywhere is kept and named.
+- Nothing is deleted for `state` `review`: the work may still change.
+- A dispatched worker's client refuses `complete`, as it refuses
+  `checkpoint`.
+- The branch name uses the task's ref at completion. After a project rename
+  (`Renaming a project`), branches made under the old key are not found and
+  stay.
+
 Git runs with the terminal credential prompt disabled and, unless the user
 configured their own ssh command, with ssh in batch mode. Every git command
 has a five-minute timeout, which bounds anything else that blocks, such as a

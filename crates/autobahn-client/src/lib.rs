@@ -7,6 +7,9 @@
 //! - `pickup` claims a task, then fetches and checks out the commit its
 //!   latest handoff points at.
 //!
+//! - `complete` completes the task on the server, then deletes the task's
+//!   merged branches and its idle job worktrees ([`complete`]).
+//!
 //! - `dispatch` starts a configured headless worker on a task in its own
 //!   worktree, subject to the billing policy in [`config`]; see [`dispatch`].
 //!
@@ -14,6 +17,7 @@
 //! commit that was not pushed.
 
 pub mod checkpoints;
+pub mod complete;
 pub mod config;
 pub mod dispatch;
 pub mod faults;
@@ -115,6 +119,26 @@ pub struct PickupResult {
     /// For a task whose latest handoff has no commit, what pickup did to put
     /// the tree on the task branch `task/<ref, lowercase>`.
     pub task_branch: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CompleteArgs {
+    pub task: String,
+    pub summary: String,
+    /// `done` (default) or `review`.
+    pub state: Option<TaskState>,
+    pub model: Option<String>,
+    pub session_id: Option<String>,
+    pub repo_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct CompleteResult {
+    /// The task after `complete_task`.
+    pub task: Value,
+    /// What was deleted in git, and what was kept and why. Absent when the
+    /// task's work is not in a git repository.
+    pub git: Option<complete::Cleanup>,
 }
 
 #[derive(Deserialize)]
@@ -358,6 +382,69 @@ impl Client {
             .as_str()
             .unwrap_or_default()
             .to_string())
+    }
+
+    /// Complete the task on the server, then clean up its git branches.
+    /// The cleanup never fails the call: the task is already complete, so
+    /// a git problem is a warning in the result. Safe to call again: a
+    /// task already done is not an error here, and the cleanup runs again.
+    pub async fn complete(&self, a: CompleteArgs) -> Result<CompleteResult> {
+        let done: Result<Value> = self
+            .tracker
+            .call(
+                "complete_task",
+                json!({
+                    "task": a.task,
+                    "summary": a.summary,
+                    "state": a.state,
+                    "agent": self.agent_info(a.model.clone(), a.session_id.clone()),
+                }),
+            )
+            .await;
+        let task = match done {
+            Ok(t) => t,
+            Err(e) if format!("{e:#}").contains("is already done") => self
+                .tracker
+                .call("get_task", json!({ "task": a.task }))
+                .await
+                .map(|v: Value| v.get("task").cloned().unwrap_or(v))?,
+            Err(e) => return Err(e),
+        };
+        // Only a task that finished has nothing left to push to its branch.
+        let finished = task["state"].as_str() == Some("done");
+        let git = if finished {
+            Some(self.cleanup(&task, &a.task, &a.repo_path).await)
+        } else {
+            None
+        };
+        Ok(CompleteResult { task, git })
+    }
+
+    async fn cleanup(
+        &self,
+        task: &Value,
+        asked: &str,
+        repo_path: &Option<PathBuf>,
+    ) -> complete::Cleanup {
+        let reference = task["ref"].as_str().unwrap_or(asked);
+        let branch = format!("task/{}", reference.to_ascii_lowercase());
+        let project = task["project"].as_str().unwrap_or_default();
+        let run = async {
+            let repo = Repo::open(self.dir(repo_path)).await?;
+            let remote = match self.project_repo(project).await? {
+                Some(url) => repo.remote_for(&url).await?,
+                None => repo.default_remote().await?,
+            };
+            let jobs = self.state_dir.as_ref().map(|d| d.join("jobs"));
+            complete::cleanup(&repo, &remote, &branch, jobs.as_deref()).await
+        };
+        match run.await {
+            Ok(c) => c,
+            Err(e) => complete::Cleanup {
+                warnings: vec![format!("git cleanup of {branch} did not run: {e:#}")],
+                ..Default::default()
+            },
+        }
     }
 
     /// Claim a task and check out the commit its latest handoff points at.

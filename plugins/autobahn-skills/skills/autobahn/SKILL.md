@@ -47,7 +47,8 @@ recorded for a commit that was not pushed.
 | `list_attempts` | autobahn | a task's worker runs and their reviews |
 | `review_attempt` | autobahn | record your verdict on a worker's run, claim by claim |
 | `log_progress` | autobahn | a note on the task; extends your lease |
-| `complete_task` | autobahn | finish a task |
+| `complete` | autobahn-client | finish a task whose work is in a git repository, then delete its merged `task/<ref>` branches |
+| `complete_task` | autobahn | finish a task with no git repository |
 | `create_task` | autobahn | add a task |
 | `update_task` | autobahn | edit a task's body or acceptance criteria |
 | `search_knowledge` | autobahn | search project docs |
@@ -118,6 +119,17 @@ If `checkpoint` fails after the push, the error says so. Call it again
 with the same body: it records the handoff only if the server does not
 have it. Handoff bodies are limited to
 64 KiB; put longer material in a doc with `write_doc` and link it.
+
+## Finish
+
+When the work is merged, call the client's `complete` with a summary, not
+the server's `complete_task`, for a task whose work is in a git repository.
+It calls `complete_task`, then deletes `task/<ref>` on the remote and the
+task's local branches and idle job worktrees, but only when their changes
+are in the remote's default branch. A branch it keeps is named, with its
+tip, in `git.warnings`; read them. Open the pull request from `task/<ref>`
+itself, not a new branch, so GitHub's delete-on-merge removes the remote
+branch. Use `complete_task` for a task with no git repository.
 
 ## 3. Write the handoff
 
