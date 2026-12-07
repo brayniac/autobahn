@@ -85,6 +85,7 @@ Newest first. Entries dated 2026-11-30 are retrospective, reconstructed on
 
 | Opened | Effort | Status | Result |
 | --- | --- | --- | --- |
+| 2026-12-07 | [Worker prompt: keep the job's CARGO_TARGET_DIR](2026-12-07-keep-job-target-dir.md) | shipped | Prompt line, docs for repositories that share a target dir; empty-target-dir check declined |
 | 2026-12-05 | [Record who sent SIGTERM/SIGINT to a supervisor](2026-12-05-signal-sender.md) | shipped | `SA_SIGINFO` capture of `si_pid`/`si_uid` plus the sender's executable path (no argv, 256-byte cap) in `state.json`, the error and the record-mode warning |
 | 2026-12-05 | [Notices: tell the dispatching session first](2026-12-05-notices-dispatcher-first.md) | shipped | Dispatching session told at once; other sessions in the profile after 30 minutes if the dispatcher has not taken the notice; no recorded session keeps every-session behaviour |
 | 2026-12-04 | [gc tests: a forked child held a done job's supervisor lock](2026-12-04-gc-lock-held-flake.md) | shipped | Rule 1 kept it: a child the test process forked (`pre_exec` spawn) held the `O_CLOEXEC` flock until exec; test `sweep` helper re-sweeps while a lock is held (amplifier 23/240 before, 0/240 after) |

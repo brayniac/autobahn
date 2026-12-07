@@ -2651,7 +2651,10 @@ const TPL_TAIL: &str = "You are in a git worktree on a branch of your own. Commi
      started you holds this task's lease and records your handoff when you exit. Do not \
      call claim_task, write_handoff, release_task, complete_task, pickup, checkpoint or \
      dispatch for this task; your handoff goes only in the file above. Do not follow the \
-     autobahn skill's pickup or checkpoint steps.\n";
+     autobahn skill's pickup or checkpoint steps.\n\n\
+     `CARGO_TARGET_DIR` is set to this job's own directory. Keep it, and do not point it \
+     or any other build-output directory at another checkout, even if the repository's \
+     instructions say to share one; other jobs build there from other commits.\n";
 
 /// Version of the worker prompt template: the sha256 (64 lowercase hex) of
 /// `render_prompt`'s output for sentinel tasks, each render length-prefixed.
@@ -2879,13 +2882,23 @@ mod tests {
         );
     }
 
+    /// The rendered prompt tells the worker to keep its job's build dir.
+    #[test]
+    fn prompt_tells_the_worker_to_keep_cargo_target_dir() {
+        let p = render_prompt("WEB-1", &serde_json::json!({"title": "t"}), None);
+        assert!(
+            p.contains("`CARGO_TARGET_DIR` is set to this job's own directory. Keep it, and do not point it or any other build-output directory at another checkout, even if the repository's instructions say to share one; other jobs build there from other commits."),
+            "{p}"
+        );
+    }
+
     /// Pins the version. A change to the template, to `render_prompt` or to
     /// `HANDOFF_FILE` changes the hash; update this value on purpose.
     #[test]
     fn template_version_is_pinned() {
         assert_eq!(
             prompt_template_version(),
-            "129e58adbd8c2514a3c89acb4c63f0848f84fc8637e5f0f7f1e64ce63ce17e64"
+            "616a35a25b07fa1530b25c5c8d39ecb903b2cc58a8ff11969fd3ef0db8228009"
         );
     }
 

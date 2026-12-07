@@ -286,6 +286,20 @@ example:
 dispatch_policy = "small tasks whose acceptance criteria name a test go to pi-local; after one rejection, dispatch to claude; mutation-check pi's tests in review"
 ```
 
+### Preparing a repository for dispatch
+
+Dispatch sets `CARGO_TARGET_DIR=<job dir>/target` for each worker, so a job's
+build output does not mix with another job's. A repository whose instructions
+tell agents in a worktree to point `CARGO_TARGET_DIR` (or another
+build-output variable) at the main checkout's directories, to avoid a cold
+rebuild, defeats that. Jobs on other commits then build into one directory,
+and a worker can link a dependency compiled from another job's base; the
+failure shows as a compile error in code the change did not touch. Exempt
+dispatched workers in those instructions: they can tell from `AUTOBAHN_WORKER`
+being set. The worker prompt also tells the worker to keep its
+`CARGO_TARGET_DIR`, but a worker can still follow repository instructions that
+say the opposite.
+
 ### pi-local's model
 
 The `pi-local` worker runs pi against llama-server on port 8081 of the
