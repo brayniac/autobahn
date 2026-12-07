@@ -100,6 +100,12 @@ pub struct Hooks {
     /// Overrides the worker's `result_grace_seconds`.
     #[serde(default)]
     pub result_grace_ms: Option<u64>,
+    /// At the deadline, before the worker is stopped, move `deadline_ms`
+    /// in state.json and the supervisor's record of it this many ms
+    /// earlier, as a machine suspended that long after the last poll tick
+    /// leaves them.
+    #[serde(default)]
+    pub stale_deadline_ms: Option<u64>,
     /// Overrides [`AFTER_WORKER_LIMIT`].
     #[serde(default)]
     pub after_worker_limit_ms: Option<u64>,
@@ -2417,6 +2423,23 @@ async fn worker_stage(
                         }
                     }
                     continue;
+                }
+                // Test hook: a suspend just before the deadline.
+                if let Some(ms) = sup.hooks.stale_deadline_ms.filter(|_| cfg!(debug_assertions)) {
+                    recorded.deadline_ms = recorded.deadline_ms.saturating_sub(ms);
+                    let _ = sup.save(|s| s.deadline_ms = Some(recorded.deadline_ms));
+                }
+                // Write the deadline as of now before the grace period. If
+                // the machine was suspended with less than a poll tick left,
+                // the deadline fires on wake before a poll tick moves
+                // `deadline_ms`, which is then in the past by the time
+                // suspended, and `grace_check` only counts suspended time
+                // from the SIGTERM on, so `notices` would report the job as
+                // overdue during the grace period.
+                let now = Recorded::of(&dl, last_kind);
+                if recorded.differs(&now, drift) {
+                    // A failed write is logged by `save`; the stop goes on.
+                    let _ = sup.save(|s| now.write(s));
                 }
                 if let Some(seen) = results.as_mut().and_then(|w| w.poll(tokio::time::Instant::now())) {
                     // Past its result, the worker is not idle or over its
