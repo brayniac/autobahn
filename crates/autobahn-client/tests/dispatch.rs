@@ -2655,7 +2655,7 @@ async fn rebase_adds_the_trailer_to_each_rebased_commit() {
 }
 
 /// How the front of the server treats `POST /api/attempts`.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Fault {
     None,
     /// 503 before the request reaches the server.
@@ -2748,6 +2748,14 @@ fn fast_dispatcher(s: &Setup, retries: usize) -> Arc<Dispatcher> {
 }
 
 fn fast_dispatcher_with_token(s: &Setup, retries: usize, token: &str) -> Arc<Dispatcher> {
+    fast_dispatcher_with(
+        s,
+        token,
+        opts(Some(vec![Duration::from_millis(10); retries])),
+    )
+}
+
+fn fast_dispatcher_with(s: &Setup, token: &str, options: Options) -> Arc<Dispatcher> {
     let mut cfg = Config::default();
     cfg.workers
         .insert("pi-local".into(), worker(&script(s, "good.sh", GOOD)));
@@ -2759,7 +2767,7 @@ fn fast_dispatcher_with_token(s: &Setup, retries: usize, token: &str) -> Arc<Dis
         s.tmp.path().join("state"),
         env,
         Some("box".into()),
-        opts(Some(vec![Duration::from_millis(10); retries])),
+        options,
     )
 }
 
@@ -2811,14 +2819,26 @@ async fn a_failed_upload_is_retried_and_stored_once() {
     for fault in [Fault::Refuse, Fault::DropResponse] {
         let mut s = setup().await;
         let front = with_front(&mut s, fault, 2).await;
-        let d = fast_dispatcher(&s, 3);
+        // The tracker retries a 503 until its budget runs out, and never
+        // after it (the `delays` are for other failures). `opts`' 200 ms
+        // budget must cover two faulted tries and their backoff; a
+        // `DropResponse` try first stores the attempt, and under load two of
+        // those took longer than 200 ms (AB-129).
+        let mut o = opts(Some(vec![Duration::from_millis(10); 3]));
+        o.hooks.retry_budget_ms = Some(30_000);
+        let d = fast_dispatcher_with(&s, &s.token, o);
         let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
         let job = settled(&d, &s, &job.id).await;
         assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
         let attempts = s.svc.list_attempts(&s.admin, "WEB-1").await.unwrap();
-        assert_eq!(attempts.len(), 1);
-        assert_eq!(job.attempt.as_deref(), Some(attempts[0].id.as_str()));
-        assert!(job.warnings.is_empty(), "{:?}", job.warnings);
+        assert_eq!(attempts.len(), 1, "{fault:?}: {:?}", job.warnings);
+        assert_eq!(
+            job.attempt.as_deref(),
+            Some(attempts[0].id.as_str()),
+            "{fault:?}: {:?}",
+            job.warnings
+        );
+        assert!(job.warnings.is_empty(), "{fault:?}: {:?}", job.warnings);
         assert_eq!(front.posts.load(std::sync::atomic::Ordering::SeqCst), 3);
         assert!(pending_files(&s).is_empty());
     }
