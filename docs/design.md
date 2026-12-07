@@ -591,8 +591,12 @@ until the child's exec closes it (AB-96).
 A running client sends kept releases too (AB-100). Every 60 s
 (`PENDING_RELEASE_EVERY`), if any job's control directory holds a
 `release.pending.json`, it runs the same two steps: the releases, then the
-pending attempts. The release calls are retried for 10 s (`RUNNING_RESUME_BUDGET`) instead of 15 minutes, because the job's supervisor lock is held while they run; the attempt uploads keep the 15-minute budget and run without the lock. A
-dispatched worker's own client does not run these passes.
+pending attempts. The release calls are retried for 10 s
+(`RUNNING_RESUME_BUDGET`) instead of 15 minutes, because the job's
+supervisor lock is held while they run; a release that gets no response is
+tried again on the next pass. The attempt uploads keep the 15-minute budget
+and run without the lock. A dispatched worker's own client does not run
+these passes.
 
 A job that ran longer than 30 minutes has at most 30 minutes of lease left
 when its worker exits, because each renewal sets the expiry to 30 minutes

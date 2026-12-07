@@ -904,12 +904,15 @@ pub async fn complete_pending_release(
     } else {
         recorded.clone()
     };
-    let need_attempt = p.updates_attempt();
-    let _ = std::fs::remove_file(&file);
+    // Rewrite the pending attempt before removing the release file, so a
+    // client that sees the release gone finds the attempt already updated.
     let mut done = done;
-    if need_attempt && let Some(note) = update_pending_attempt(ctl, p, id.as_deref()) {
+    if p.updates_attempt()
+        && let Some(note) = update_pending_attempt(ctl, p, id.as_deref())
+    {
         done = format!("{done}; {note}");
     }
+    let _ = std::fs::remove_file(&file);
     if let Ok(mut st) = jobfiles::read_state(ctl) {
         if released {
             st.released = true;
