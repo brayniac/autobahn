@@ -173,11 +173,26 @@ impl Repo {
     /// the index has unmerged paths. Committing then would conclude the
     /// operation with whatever is in the tree, conflict markers included.
     async fn ensure_no_operation_in_progress(&self) -> Result<()> {
+        // git leaves REBASE_HEAD behind after a rebase that stopped on a
+        // conflict is continued to the end, so a rebase is detected by its
+        // state directories, as git does. --git-path resolves them for a
+        // linked worktree.
+        for path in ["rebase-merge", "rebase-apply"] {
+            let dir = self.git(&["rev-parse", "--git-path", path]).await?;
+            let dir = PathBuf::from(dir);
+            let dir = if dir.is_absolute() {
+                dir
+            } else {
+                self.root.join(dir)
+            };
+            if dir.exists() {
+                bail!("a rebase is in progress; finish or abort it before checkpointing");
+            }
+        }
         for (head, op) in [
             ("MERGE_HEAD", "merge"),
             ("CHERRY_PICK_HEAD", "cherry-pick"),
             ("REVERT_HEAD", "revert"),
-            ("REBASE_HEAD", "rebase"),
         ] {
             if self.git_ok(&["rev-parse", "-q", "--verify", head]).await {
                 bail!("a {op} is in progress; finish or abort it before checkpointing");
