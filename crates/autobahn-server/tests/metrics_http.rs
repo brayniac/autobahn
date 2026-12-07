@@ -50,6 +50,7 @@ async fn serve(exclude: Vec<String>, allowed_hosts: Vec<String>) -> String {
                 diff: None,
                 prompt_template: None,
                 prompt_template_version: None,
+                usage: None,
                 idempotency_key: None,
             },
         )

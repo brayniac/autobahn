@@ -53,7 +53,9 @@ fn header(out: &mut String, name: &str, kind: &str, help: &str) {
 /// projects whose keys are in `exclude`.
 pub async fn render(svc: &Service, exclude: &[String]) -> Result<String> {
     let excl = serde_json::to_string(exclude).expect("strings serialise");
-    let pool = svc.pool();
+    // One read transaction for every query: SQLite gives it a single
+    // snapshot, so no series counts an attempt that another series misses.
+    let mut tx = svc.pool().begin().await?;
     let mut out = String::new();
 
     // Attempts by outcome.
@@ -62,7 +64,7 @@ pub async fn render(svc: &Service, exclude: &[String]) -> Result<String> {
          WHERE {NOT_EXCLUDED} GROUP BY 1, 2, 3, 4 ORDER BY 1, 2, 3, 4"
     )))
     .bind(&excl)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await?;
     header(
         &mut out,
@@ -84,7 +86,7 @@ pub async fn render(svc: &Service, exclude: &[String]) -> Result<String> {
          JOIN reviews r ON r.attempt_id = a.id WHERE {NOT_EXCLUDED} GROUP BY 1, 2, 3, 4 ORDER BY 1, 2, 3, 4"
     )))
     .bind(&excl)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await?;
     header(
         &mut out,
@@ -108,7 +110,7 @@ pub async fn render(svc: &Service, exclude: &[String]) -> Result<String> {
          WHERE {NOT_EXCLUDED} GROUP BY 1, 2, 3 ORDER BY 1, 2, 3"
     )))
     .bind(&excl)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await?;
     header(
         &mut out,
@@ -163,7 +165,7 @@ pub async fn render(svc: &Service, exclude: &[String]) -> Result<String> {
              {ATTEMPT_JOIN} WHERE {NOT_EXCLUDED} GROUP BY 1, 2, 3 ORDER BY 1, 2, 3"
     )))
     .bind(&excl)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await?;
     let with_usage: Vec<(String, String, String, i64)> = sqlx::query_as(AssertSqlSafe(format!(
         "SELECT {ATTEMPT_LABELS}, COUNT(*) {ATTEMPT_JOIN} \
@@ -173,7 +175,7 @@ pub async fn render(svc: &Service, exclude: &[String]) -> Result<String> {
          GROUP BY 1, 2, 3 ORDER BY 1, 2, 3"
     )))
     .bind(&excl)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await?;
     header(
         &mut out,

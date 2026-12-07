@@ -115,6 +115,7 @@ fn failed_attempt(task: &str, outcome: AttemptOutcome, error: Option<&str>) -> N
         diff: None,
         prompt_template: None,
         prompt_template_version: None,
+        usage: None,
         idempotency_key: None,
     }
 }

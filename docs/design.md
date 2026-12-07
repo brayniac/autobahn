@@ -4113,23 +4113,22 @@ The content:
   Untracked files are added to a copy of the index, so a worktree kept for
   inspection keeps its own.
 
-The trajectory is left out, with a job warning, when it is over 16 MiB
-(counting its files as listed, as read, and once joined with newlines and
-with paths replaced), when one of its files is not UTF-8 or cannot be read
-as a regular file, or when the request would be over 44 MiB once
-JSON-escaped. In it, the worktree's path is replaced with
-`/workspace` and the job directory's with `/job`, each as given and
-canonical, and also in the form Claude Code names a project directory
-with (each UTF-16 code unit other than an ASCII letter or digit as `-`,
-giving `-workspace` and `-job`), since they differ for every job and name local
-directories. A name Claude Code cuts at 200 characters and suffixes with
-a hash is not replaced.
-Other local paths the agent reads or prints stay in. Run pi with
-`--no-skills --no-extensions --no-mcp --no-prompt-templates
---no-context-files`, or its system prompt lists the skills, extensions and
-prompt templates installed on the machine and includes one context file
-(the first of AGENTS.override.md, AGENTS.md and CLAUDE.md) from pi's agent
-directory, the worktree, and each directory above the worktree.
+The trajectory is left out, with a job warning, when it is over 16 MiB (counting
+its files as listed, as read, and once joined with newlines and with paths
+replaced), when one of its files is not UTF-8 or cannot be read as a regular
+file, or when the request would be over 44 MiB once JSON-escaped. When it is
+left out for size, its usage is sent in its place (see Usage and metrics). In
+the trajectory, the worktree's path is replaced with `/workspace` and the job
+directory's with `/job`, each as given and canonical, and also in the form
+Claude Code names a project directory with (each UTF-16 code unit other than an
+ASCII letter or digit as `-`, giving `-workspace` and `-job`), since they differ
+for every job and name local directories. A name Claude Code cuts at 200
+characters and suffixes with a hash is not replaced. Other local paths the agent
+reads or prints stay in. Run pi with `--no-skills --no-extensions --no-mcp
+--no-prompt-templates --no-context-files`, or its system prompt lists the
+skills, extensions and prompt templates installed on the machine and includes
+one context file (the first of AGENTS.override.md, AGENTS.md and CLAUDE.md) from
+pi's agent directory, the worktree, and each directory above the worktree.
 `--no-context-files` also leaves out the repository's own context file.
 
 Each request has a two-minute timeout. Recording does not fail the job, and
@@ -4204,13 +4203,17 @@ database; there is no delete command.
 
 ### Usage and metrics
 
-When an attempt is recorded, the server reads usage from its trajectory
-and stores it in columns of `attempts`. The trajectory is read as sent, so
-usage is kept even when the project is not opted in and the trajectory
-itself is dropped. Each column is NULL when the attempt has no trajectory,
-its format is not listed here, or the usage is missing or does not parse;
-none of these fails the ingest. autobahn-client leaves out a trajectory over
-16 MiB before uploading it, so those attempts have no usage.
+When an attempt is recorded, the server reads usage from its trajectory and
+stores it in columns of `attempts`. The trajectory is read as sent, so usage is
+kept even when the project is not opted in and the trajectory itself is dropped.
+Each column is NULL when the attempt has neither a trajectory nor client-sent
+usage, its format is not listed here, or the usage is missing or does not parse;
+none of these fails the ingest. autobahn-client leaves out a trajectory over 16
+MiB before uploading it, and then sends the usage it read from the files as
+`usage` on the attempt. It reads the files a line at a time and skips a line
+over 16 MiB. The server stores that usage, with the same bounds, only when the
+request has no trajectory; with a trajectory, the server's own extraction is
+used and `usage` is ignored. Extraction runs on a blocking thread.
 
 | Column | `claude-stream-json` (last `result` line) | `pi-session-jsonl` (summed over assistant messages) |
 | --- | --- | --- |
@@ -4232,8 +4235,9 @@ whose trajectory was stored: those recorded while the project was opted in,
 with content inside the size limits. It is safe to re-run.
 
 `GET /metrics` returns Prometheus text, computed from the database on each
-scrape. It needs no token and sits outside the authentication layer. Apart
-from `/healthz`, every other route needs a bearer token. Anyone who can reach
+scrape, all in one read transaction, so a scrape reads one snapshot. It
+needs no token and sits outside the authentication layer. Apart from
+`/healthz`, every other route needs a bearer token. Anyone who can reach
 the listen address can read the project keys, model names, agent names and
 counts in it.
 

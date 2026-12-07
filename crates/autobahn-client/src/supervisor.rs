@@ -1252,6 +1252,7 @@ impl Sup {
             trajectory: None,
             trajectory_format: self.spec.worker_config.trajectory_format.clone(),
             diff,
+            usage: None,
             idempotency_key: Some(key),
         };
         let notes = dispatch::attach_trajectory(

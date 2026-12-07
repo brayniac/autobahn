@@ -27,6 +27,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use autobahn_types::{
     AgentInfo, Attempt, CodeRef, Handoff, NewAttempt, NewHandoff, TextSource, redact_repo_url,
+    usage,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -134,8 +135,12 @@ pub const TRAJECTORY_STDOUT_FILE: &str = "stdout.jsonl";
 const MAX_ATTEMPT_DIFF: usize = 2 * 1024 * 1024;
 /// Largest trajectory uploaded with an attempt.
 const MAX_ATTEMPT_TRAJECTORY: usize = 16 * 1024 * 1024;
+
 /// Largest attempt request body, under the server's 48 MiB limit.
 const MAX_ATTEMPT_BODY: usize = 44 * 1024 * 1024;
+/// Longest trajectory line read for usage. A longer line is skipped, so
+/// reading usage holds at most this much of a file.
+const MAX_USAGE_LINE: usize = 16 * 1024 * 1024;
 /// How long `dispatch` waits for the supervisor to report the job queued,
 /// its worker started, or its start failed: the 300 s git timeout of `git
 /// worktree add` plus a margin.
@@ -2167,9 +2172,11 @@ pub(crate) fn attach_trajectory(
     let mut notes = Vec::new();
     let worktree_real = worktree.canonicalize().ok();
     let job_dir_real = job_dir.canonicalize().ok();
+    let dir = job_dir.join(TRAJECTORY_DIR);
+    let only = stdout_only.then_some(TRAJECTORY_STDOUT_FILE);
     match read_trajectory(
-        &job_dir.join(TRAJECTORY_DIR),
-        stdout_only.then_some(TRAJECTORY_STDOUT_FILE),
+        &dir,
+        only,
         &[
             (Some(worktree.to_path_buf()), WORKDIR_PLACEHOLDER),
             (worktree_real, WORKDIR_PLACEHOLDER),
@@ -2178,13 +2185,22 @@ pub(crate) fn attach_trajectory(
         ],
     ) {
         Ok(t) => attempt.trajectory = t,
-        Err(why) => notes.push(why),
+        Err(why) => {
+            // Too large to upload: the longest runs use the most tokens, so
+            // send the usage in place of the trajectory.
+            attempt.usage = usage_of_files(&dir, only, attempt.trajectory_format.as_deref());
+            notes.push(why);
+        }
     }
     // JSON escaping can grow a trajectory several times over (control
     // bytes become \u00XX); drop it rather than lose the whole attempt to
     // the server's body limit.
     let size = serde_json::to_vec(&attempt).map(|v| v.len()).unwrap_or(0);
     if size > MAX_ATTEMPT_BODY && attempt.trajectory.is_some() {
+        attempt.usage = attempt
+            .trajectory
+            .as_deref()
+            .and_then(|t| usage::extract(attempt.trajectory_format.as_deref(), t));
         attempt.trajectory = None;
         notes.push(format!(
             "the trajectory was left out of the attempt: the request would be {size} bytes, \
@@ -2192,6 +2208,57 @@ pub(crate) fn attach_trajectory(
         ));
     }
     notes
+}
+
+/// Usage read from the trajectory files, one line at a time. A line over
+/// `MAX_USAGE_LINE` bytes is skipped, so memory use is at most one such line
+/// however large the files are. `None` if the format has none or a file is
+/// not a readable regular file with UTF-8 lines.
+fn usage_of_files(dir: &Path, only: Option<&str>, format: Option<&str>) -> Option<usage::Usage> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut ex = usage::LineExtractor::new(format?)?;
+    for (path, _) in list_trajectory_files(dir, only) {
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)
+            .ok()?;
+        if !f.metadata().ok()?.file_type().is_file() {
+            return None;
+        }
+        feed_lines(std::io::BufReader::new(f), MAX_USAGE_LINE, |l| ex.feed(l))?;
+    }
+    ex.finish()
+}
+
+/// Pass each line of `r` to `feed`, without its `\n` or `\r\n`, skipping
+/// lines over `max` bytes (counting a `\r` before the newline) without
+/// holding them. `None` on a read error or a
+/// line that is not UTF-8.
+fn feed_lines(mut r: impl std::io::BufRead, max: usize, mut feed: impl FnMut(&str)) -> Option<()> {
+    use std::io::{BufRead, Read};
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let n = (&mut r)
+            .take(max as u64 + 1)
+            .read_until(b'\n', &mut buf)
+            .ok()?;
+        if n == 0 {
+            return Some(());
+        }
+        if buf.last() == Some(&b'\n') {
+            buf.pop();
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+        } else if n > max {
+            // Over-long: drop the rest of the line unread into memory.
+            r.skip_until(b'\n').ok()?;
+            continue;
+        }
+        feed(std::str::from_utf8(&buf).ok()?);
+    }
 }
 
 /// `git diff` from `base` to the worktree's files, capped. External diff
@@ -3082,6 +3149,78 @@ mod tests {
                 .unwrap_err()
                 .contains("over the limit")
         );
+    }
+
+    /// A line over the cap is skipped and the next one read whole; `\r\n` is
+    /// stripped, and a last line of exactly the cap with no newline is kept.
+    #[test]
+    fn an_over_long_usage_line_is_skipped() {
+        let input = b"short\r\n0123456789abcdef-over\nlast\nexact-len-16byte";
+        let mut fed = Vec::new();
+        feed_lines(&input[..], 16, |l| fed.push(l.to_string())).unwrap();
+        assert_eq!(fed, ["short", "last", "exact-len-16byte"]);
+        // A line that is not UTF-8 gives None.
+        assert!(feed_lines(&b"ok\n\xff\n"[..], 16, |_| {}).is_none());
+    }
+
+    /// A trajectory over the upload cap is left out, and its usage is sent
+    /// in its place.
+    #[test]
+    fn an_over_cap_trajectory_is_replaced_by_its_usage() {
+        let dir = tempfile::tempdir().unwrap();
+        let tdir = dir.path().join(TRAJECTORY_DIR);
+        std::fs::create_dir_all(&tdir).unwrap();
+        let pad = "x".repeat(MAX_ATTEMPT_TRAJECTORY);
+        let text = format!(
+            "{{\"type\":\"system\",\"pad\":\"{pad}\"}}\n\
+             {{\"type\":\"result\",\"num_turns\":4,\"usage\":{{\"output_tokens\":77}}}}\n"
+        );
+        std::fs::write(tdir.join("session.jsonl"), text).unwrap();
+        let mut attempt: NewAttempt = serde_json::from_value(serde_json::json!({
+            "task": "AB-1",
+            "agent": {"agent": "claude-code"},
+            "outcome": "succeeded",
+            "base_commit": "93d4dfc",
+            "prompt": "p",
+            "trajectory_format": "claude-stream-json",
+        }))
+        .unwrap();
+        let notes = attach_trajectory(&mut attempt, dir.path(), dir.path(), false);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(attempt.trajectory.is_none());
+        let u = attempt.usage.unwrap();
+        assert_eq!((u.output_tokens, u.turns), (Some(77), Some(4)));
+    }
+
+    /// A trajectory under the upload cap whose JSON escaping is over the
+    /// request body limit is left out, and its usage is sent instead.
+    #[test]
+    fn a_trajectory_that_escapes_past_the_body_limit_is_replaced_by_its_usage() {
+        let dir = tempfile::tempdir().unwrap();
+        let tdir = dir.path().join(TRAJECTORY_DIR);
+        std::fs::create_dir_all(&tdir).unwrap();
+        // Each \x01 becomes the six bytes \u0001.
+        let junk = "\u{1}".repeat(8 * 1024 * 1024);
+        let text = format!(
+            "{junk}\n{{\"type\":\"result\",\"num_turns\":4,\"usage\":{{\"output_tokens\":77}}}}\n"
+        );
+        assert!(text.len() < MAX_ATTEMPT_TRAJECTORY);
+        std::fs::write(tdir.join("session.jsonl"), text).unwrap();
+        let mut attempt: NewAttempt = serde_json::from_value(serde_json::json!({
+            "task": "AB-1",
+            "agent": {"agent": "claude-code"},
+            "outcome": "succeeded",
+            "base_commit": "93d4dfc",
+            "prompt": "p",
+            "trajectory_format": "claude-stream-json",
+        }))
+        .unwrap();
+        let notes = attach_trajectory(&mut attempt, dir.path(), dir.path(), false);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("over"), "{notes:?}");
+        assert!(attempt.trajectory.is_none());
+        let u = attempt.usage.unwrap();
+        assert_eq!((u.output_tokens, u.turns), (Some(77), Some(4)));
     }
 
     #[test]
