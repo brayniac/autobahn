@@ -5,7 +5,7 @@ updated: 2026-12-07
 task: AB-100
 branch: task/ab-100
 prs: []
-commits: [85f954b, fdef745, ee1e917, 083d44e, 34fe737]
+commits: []
 ---
 # A running client sends kept releases
 
@@ -24,7 +24,7 @@ This came from reading code in the PR #26 review; it was not observed.
 
 ## What shipped
 
-All in 85f954b.
+All in this entry's PR.
 
 - `Dispatcher::resume_kept_releases_every` (`dispatch.rs`): every
   `PENDING_RELEASE_EVERY` (60 s), if `has_pending_releases`, runs the

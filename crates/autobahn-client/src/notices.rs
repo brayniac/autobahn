@@ -184,9 +184,9 @@ fn rejected_release(id: &str, ctl: &Path, st: &State, now_ms: u64) -> Option<Not
         state: "release_rejected".into(),
         error: Some(format!(
             "the release and handoff kept for a running client or the next \
-             client start were not sent: the server refused them, the task was claimed, released, completed or moved since, or the \
-             kept file could not be read; \
-             they are in {}",
+             client start were not sent: the server refused them, the task \
+             was claimed, released, completed or moved since, or the kept \
+             file could not be read; they are in {}",
             file.display()
         )),
         attempt: st.job.attempt.clone(),
