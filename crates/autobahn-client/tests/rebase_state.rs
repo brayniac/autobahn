@@ -78,3 +78,6 @@ async fn same_in_a_linked_worktree() {
     );
     run_case(&wt).await;
 }
+
+#[path = "../../../test-support/hygiene.rs"]
+mod hygiene;
