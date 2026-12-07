@@ -55,8 +55,8 @@ pub const DEFAULT_SESSION: &str = "default";
 
 /// Print the dispatched jobs on this machine that failed, timed out, were
 /// canceled, are overdue, lost their supervisor, or have a kept release that
-/// could not be sent, and that this session has not been told about. Prints nothing when there is nothing new.
-/// Always exits 0.
+/// could not be sent, and that this session has not been told about. Prints
+/// nothing when there is nothing new. Always exits 0.
 #[derive(Parser, Debug)]
 #[command(name = "autobahn-client notices")]
 pub struct Args {
