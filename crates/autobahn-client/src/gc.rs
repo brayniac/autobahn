@@ -878,7 +878,18 @@ async fn finish_partial_removal(
         .await
         .ok()?;
     if !commit_matches(tip.trim(), &recorded) {
-        return None;
+        // The worker switched branches, or someone committed in a kept
+        // worktree. Rule 6 removes the job dir, so nothing else reports it.
+        let short: String = recorded.chars().take(7).collect();
+        return Some(kept(
+            id,
+            worktree,
+            format!(
+                "branch {} kept: branch moved off the job's commit {short}",
+                spec.branch
+            ),
+            opts,
+        ));
     }
     let label = format!(
         "branch {} of the removed worktree {}",
@@ -1091,13 +1102,24 @@ async fn sweep_job(layout: &Layout, id: &str, opts: &Options) -> Vec<Item> {
             Ok(s) => s,
             Err(e) => return vec![kept(id, &job_dir, format!("{e:#}"), opts)],
         };
-        if st.schema > jobfiles::SCHEMA || matches!(st.phase, Phase::Unknown(_)) {
+        if st.schema > jobfiles::SCHEMA {
             return vec![kept(
                 id,
                 &job_dir,
                 format!(
                     "state.json is from a newer client (schema {}, phase {})",
                     st.schema, st.phase
+                ),
+                opts,
+            )];
+        }
+        if matches!(st.phase, Phase::Unknown(_)) {
+            return vec![kept(
+                id,
+                &job_dir,
+                format!(
+                    "state.json changed to a phase this client does not know ({})",
+                    st.phase
                 ),
                 opts,
             )];

@@ -3906,7 +3906,9 @@ shortest retention wins. For each `jobs/<id>/`:
    its side branch commit), and is not checked out in a worktree whose
    directory exists. A succeeded job's record is removed at its end, so a
    branch of that name created later is kept. A job with neither commit
-   recorded keeps its branch. The
+   recorded keeps its branch. A branch that moved off the recorded commit
+   is kept and reported as `branch moved off the job's commit <short sha>`,
+   by `gc` and `gc --dry-run`. The
    sweep then prunes git's worktree list, removes the job-branch record
    and clears the `gc: worktree` warning.
 6. Once the job ended `[gc] job_dir_retention_days` ago (default 14), the
