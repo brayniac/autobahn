@@ -747,7 +747,7 @@ pub const PENDING_RELEASE_FILE: &str = "release.pending.json";
 /// be read, so it is not sent again.
 pub const REJECTED_RELEASE_FILE: &str = "release.rejected.json";
 
-/// A release and handoff kept for a later client start.
+/// A release and handoff kept for a running client or the next client start.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingRelease {
     /// The server it is for.
@@ -918,7 +918,7 @@ pub async fn complete_pending_release(
         } else {
             st.handoff_written = true;
         }
-        st.job.warnings.push(format!("a later client start {done}"));
+        st.job.warnings.push(format!("a kept release was completed: {done}"));
         let _ = jobfiles::write_state(ctl, &mut st, true);
     }
     Ok(done)

@@ -489,8 +489,8 @@ async fn restarted_server(db: &std::path::Path) -> (String, Arc<AtomicUsize>, Ar
 
 /// AB-100: the server restarts between two calls on one connection. The
 /// new process does not know the tracker's MCP session, answers its next
-/// request 404, and the tracker initializes a new session and makes the
-/// call, a call that is not safe to repeat included.
+/// request 404; rmcp's transport initializes a new session and re-sends the
+/// request, so the call succeeds, one that is not safe to repeat included.
 #[tokio::test]
 async fn calls_across_a_server_restart_that_loses_the_session_succeed() {
     let s = stub().await;

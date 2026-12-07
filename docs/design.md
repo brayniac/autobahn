@@ -591,9 +591,7 @@ until the child's exec closes it (AB-96).
 A running client sends kept releases too (AB-100). Every 60 s
 (`PENDING_RELEASE_EVERY`), if any job's control directory holds a
 `release.pending.json`, it runs the same two steps: the releases, then the
-pending attempts. Its calls are retried for 10 s (`RUNNING_RESUME_BUDGET`)
-instead of 15 minutes, because the job's supervisor lock is held while they
-run; a release that gets no response is tried again on the next pass. A
+pending attempts. The release calls are retried for 10 s (`RUNNING_RESUME_BUDGET`) instead of 15 minutes, because the job's supervisor lock is held while they run; the attempt uploads keep the 15-minute budget and run without the lock. A
 dispatched worker's own client does not run these passes.
 
 A job that ran longer than 30 minutes has at most 30 minutes of lease left
@@ -632,8 +630,8 @@ attempt unchanged. A release whose lease check fails, that is refused, or whose
 file cannot be read is renamed `release.rejected.json`; the attempt is then
 uploaded as built, `failed` with the release failure as its error.
 
-Each completion adds a warning to the job saying what a later client start
-did. A release made by `release_checked` (a job canceled while queued, a
+Each completion adds a warning to the job saying what was done with the kept release.
+A release made by `release_checked` (a job canceled while queued, a
 dispatch that died) carries no handoff and is not kept; the lease expires
 and the sweeper returns the task to the state the release would have, except
 for a task dispatched from `backlog`: the release would put it back in
