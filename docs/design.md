@@ -822,18 +822,21 @@ Entries are handled by who created the branch:
   are not reported, whatever the branch's name or merge is. Only branches this
   process created are silent; entries matching only a record are listed on the
   informational line.
-- Another process's branch is matched against its record. An entry that
-  appeared during the job and matches is not reported as "config: changed".
-  It is listed on its own warning line: "Branch upstreams set during the job
-  that match another autobahn job's record (check if you did not expect
-  another dispatch): `<branch> -> <remote> <merge>`". A branch with only one
-  of the two keys is labelled ("remote <r>, merge not set"). If the local
-  branch already existed before the job with no record file, the entry is
-  reported as "config: changed" instead, because dispatch writes upstreams
-  only for branches it has just created. The supervisor writes the record
-  before `git worktree add -b` creates the branch and sets the upstream after
-  it, so another job's snapshot never sees a job branch without its record.
-  A failed `worktree add` removes the record again.
+- Another process's branch is matched against its record. An entry that appeared
+  during the job and matches is not reported as "config: changed". It is listed
+  on its own warning line: "Branch upstreams set during the job that match
+  another autobahn job's record (check if you did not expect another dispatch):
+  `<branch> -> <remote> <merge>`". A branch with only one of the two keys is
+  labelled ("remote <r>, merge not set"). If the local branch already existed
+  before the job with no record file, the entry is reported as "config: changed"
+  instead, because dispatch writes upstreams only for branches it has just
+  created. The supervisor writes the record before `git worktree add -b` creates
+  the branch and sets the upstream after it, so another job's snapshot never
+  sees a job branch without its record. It writes nothing if a local branch of
+  that name already exists (someone made it after dispatch chose the name), and
+  the start fails. When `worktree add` fails, the failed-start cleanup removes
+  the record only if no local branch of that name exists: a branch that does is
+  not this job's, and its record may be another job's.
 - A `branch.<b>.remote` or `.merge` key present both before and after with a
   different value is reported as "config: changed", whatever the records say.
   So is the removal of a key that is not in this process's memory, with one

@@ -46,7 +46,14 @@ In 9c3fa13:
 - `add_job_worktree` (`supervisor.rs`) writes the record, then runs `git
   worktree add -b`, then sets `remote` and `merge`. `prepare` calls it.
 - `failed_start_cleanup` removes the record when no worktree exists, so a
-  failed `worktree add` does not leave it behind.
+  failed `worktree add` does not leave it behind. Changed after review (on
+  the PR branch): it removes the record only when no local branch of that
+  name exists, and `add_job_worktree` refuses before writing the record if
+  the branch already exists. Two tasks whose handoffs name the same branch
+  get the same local name (`dispatch.rs`, the `show-ref` check adds `-<id>`
+  only for a branch that exists at dispatch), so the unconditional removal
+  deleted a running job's record when a second job's start failed on its
+  branch. Test `a_failed_start_on_another_jobs_branch_keeps_its_record`.
 - `Snapshot::changes_since` (`shared_state.rs`) reports a new record-only key
   as a change only when its branch was a local branch with no record file in
   the earlier snapshot (`Snapshot::existed_unrecorded`).
@@ -58,6 +65,12 @@ In 9c3fa13:
 
 - Owner decision, 2026-12-07: keep the AB-35 protection and close the race,
   rather than drop the preexisting-branch check.
+
+- A branch created between `add_job_worktree`'s check and its `worktree
+  add` keeps the record the job wrote, so that branch is treated as a job
+  branch until something removes the record. Removing it instead would
+  delete another job's record in the two-jobs case. The window is a few git
+  commands long.
 
 ## Ruled out
 
@@ -91,6 +104,8 @@ shared_state supervisor::tests::the_record`, each failing the named test:
 - The `heads` condition dropped from `removed_branches`: `a_complete_removal_...`.
 - The record-file condition put back in `removed_branches`: the two-jobs test and `a_complete_removal_...`.
 - The `forget_job_branch` call removed from `failed_start_cleanup`: the supervisor test.
+- The branch-exists guard on that call removed: `a_failed_start_on_another_jobs_branch_keeps_its_record`.
+- The branch-exists check in `add_job_worktree` removed: the same test (its `mine` case).
 
 `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked
 -- -D warnings` and `cargo test --workspace --all-targets --locked` passed on

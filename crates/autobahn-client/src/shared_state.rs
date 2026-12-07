@@ -1332,12 +1332,9 @@ mod tests {
         ] {
             let b = Snapshot::take(&r).await.unwrap();
             git(t.path(), &["config", k, v]);
-            assert!(
-                Snapshot::take(&r)
-                    .await
-                    .unwrap()
-                    .changes_since(&b)
-                    .contains(&"config: changed".to_string()),
+            assert_eq!(
+                Snapshot::take(&r).await.unwrap().changes_since(&b),
+                vec!["config: changed".to_string()],
                 "{k}"
             );
         }
