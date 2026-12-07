@@ -6,6 +6,11 @@ worker that submits experiments and then hits its time limit while waiting
 leaves running experiments that no one is watching and no handoff that names
 them. The rules below prevent that.
 
+`sl-preflight`, `sl-study`, `sl-wait` and `sl-collect` are in the
+`scripts/` directory of the `systemslab` skill, in the `systemslab` plugin
+that SystemsLab publishes. Its `systemslab-study` skill, step 5, states the
+same rules from the study's side.
+
 ## Who submits
 
 The lead session submits and owns the experiment ids. A worker writes and
@@ -26,13 +31,19 @@ and gives a budget.
   state, the context id and the ledger path, even when nothing has finished.
 - That the worker uses the SystemsLab CLI, not the MCP tools, unless the
   task says the MCP server works headless on that instance.
+- The worker's time cap in minutes, and how long before it the worker stops
+  to write its handoff. The worker cannot look the cap up: it is the
+  worker's `max_minutes` in `client.toml` (240 when unset), which
+  `list_workers` does not report.
+- That the worker does not call `extend_job` to wait for experiments.
 
 ## Time limits
 
 A worker's `max_minutes` covers waiting as well as working. The worker
-submits early, records the ids, and stops well before the limit with a
-handoff, rather than blocking on `sl-wait`, `experiment monitor` or
-`wait_for_experiment` until it is stopped. Scoring finished runs is a
+submits early, records the ids, and stops at the point the task body names,
+with a handoff, rather than blocking on `sl-wait`, `experiment monitor` or
+`wait_for_experiment` until it is stopped. `extend_job` is for a step that
+prints nothing for a while; waiting for an experiment is not such a step. Scoring finished runs is a
 separate task or the lead's job in a later session.
 
 ## Reviewing the attempt

@@ -58,7 +58,7 @@ supply.
    acceptance criteria, the latest handoff, and the code; nothing else.
    A task that involves SystemsLab experiments also states who submits,
    the instance, the budget and what the handoff must name
-   (`references/systemslab.md`, beside this file).
+   (`references/systemslab.md` in this skill's directory).
 3. The task must not be leased, including by you. If you picked it up,
    `checkpoint` with `release` first.
 4. `dispatch` (with `repo_path` if needed), then `wait_job` until the job
@@ -109,7 +109,9 @@ Do not complete a task on the worker's word.
    (from `wait_job` or `job_status`), or the previous handoff's commit.
    Check every Done item in the worker's handoff against the diff; small
    models in particular claim work they did not do.
-3. Run the commands under How to verify, and the acceptance criteria.
+3. Run the commands under How to verify, and the acceptance criteria. For
+   a task that submitted SystemsLab experiments, also do "Reviewing the
+   attempt" in `references/systemslab.md`.
 4. Record the review with `review_attempt`, before step 5. It is the
    label that decides whether the run becomes training data, so be exact:
    - `verdict`: `accept` if the work meets the acceptance criteria, else
