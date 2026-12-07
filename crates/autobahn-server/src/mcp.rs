@@ -27,13 +27,13 @@ Orient first: call project_brief for the project you are working on. It returns 
 
 For a task you pick up or claim: call log_progress as you go (each call extends your lease; a lease expires after 30 minutes without progress and a task in progress returns to ready, or to review if it was claimed from review), and call complete_task with a summary of what you did when the task is done.
 
-For a task whose work is in a git repository, use the autobahn-client MCP server when it is connected. Its pickup claims the task and checks out the latest handoff's commit. Its checkpoint commits, pushes and records the handoff against the pushed commit; with release, it also gives the task up. Do not call claim_task, write_handoff or release_task yourself for such a task: write_handoff does not check that the commit was pushed.
+For a task whose work is in a git repository, use the autobahn-client MCP server when it is connected. Its pickup claims the task and checks out the latest handoff's commit. Its checkpoint commits, pushes and records the handoff against the pushed commit; with release, it also gives the task up. Its complete calls complete_task, then deletes the task's merged branches; use it instead of complete_task for such a task. Do not call claim_task, write_handoff or release_task yourself for such a task: write_handoff does not check that the commit was pushed.
 
 Without autobahn-client, or for a task with no git repository: claim_task to take the lease. To save a checkpoint, push any work and call write_handoff. To stop without finishing, push and call release_task with a handoff.
 
 Handoffs: pickup and claim_task return the task's latest handoff. Read it before doing anything else; it is the previous worker's account of what is done, what was decided and what is left, and code.commit is where their work is. A handoff body is markdown with these sections: Goal, Done, Decisions (and why), Ruled out, Left to do, Open questions, How to verify. Write it for a reader with none of your context, who may be a different agent. Set code to the pushed commit, and agent to your agent name, model and session id.
 
-If you are a headless worker started by autobahn-client's dispatch, the job's supervisor process holds the task's lease and records your handoff. Do not call claim_task, write_handoff, release_task or complete_task, and do not call the client's pickup, checkpoint or dispatch.
+If you are a headless worker started by autobahn-client's dispatch, the job's supervisor process holds the task's lease and records your handoff. Do not call claim_task, write_handoff, release_task or complete_task, and do not call the client's pickup, checkpoint, complete or dispatch.
 
 When the work you are asked to do matches a ready task in the project (check project_brief or search_tasks), pick that task up before starting, with the client's pickup when the work is in a git repository, so the work is tracked; checkpoint before stopping so it leaves a handoff.
 

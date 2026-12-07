@@ -5,6 +5,19 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ## Unreleased
 
+### Added
+
+- autobahn-client: `complete` tool. It calls the server's `complete_task`, then
+  deletes `task/<ref>` on the remote when its changes are in the remote's
+  default branch, local `task/<ref>` and `task/<ref>-*` branches whose commits
+  are on the remote or in the default branch, and job worktrees with no
+  uncommitted or untracked files. A branch whose changes are not in the default
+  branch is kept and named in `git.warnings`. The autobahn, delegate and
+  lead-resume skills call it for a task in a git repository and open the pull
+  request from `task/<ref>`; they take effect when the plugin version is raised
+  at release. The worker prompt now lists `complete` among the tools a worker
+  must not call, so `prompt_template_version` changes. (AB-28)
+
 ### Changed
 
 - autobahn-client: the worker prompt tells the worker to keep its job's

@@ -47,7 +47,8 @@ recorded for a commit that was not pushed.
 | `list_attempts` | autobahn | a task's worker runs and their reviews |
 | `review_attempt` | autobahn | record your verdict on a worker's run, claim by claim |
 | `log_progress` | autobahn | a note on the task; extends your lease |
-| `complete_task` | autobahn | finish a task |
+| `complete` | autobahn-client | finish a task whose work is in a git repository, then delete its merged `task/<ref>` branches |
+| `complete_task` | autobahn | finish a task with no git repository |
 | `create_task` | autobahn | add a task |
 | `update_task` | autobahn | edit a task's body or acceptance criteria |
 | `search_knowledge` | autobahn | search project docs |
@@ -143,3 +144,15 @@ Rules:
   tells the next worker nothing they can check.
 - State uncertainty directly: "I don't know whether X".
 - No secrets. Every member of the customer can read a handoff.
+
+## Finish
+
+When the work is merged, call the client's `complete` with a summary, not
+the server's `complete_task`, for a task whose work is in a git repository.
+It calls `complete_task`, then deletes `task/<ref>` on the remote when its
+changes are in the remote's default branch, local `task/<ref>` and
+`task/<ref>-*` branches whose commits are on the remote or in the default
+branch, and job worktrees with no uncommitted or untracked files. A branch it keeps is named, with its
+tip, in `git.warnings`; read them. Open the pull request from `task/<ref>`
+itself, not a new branch, so GitHub's delete-on-merge removes the remote
+branch. Use `complete_task` for a task with no git repository.

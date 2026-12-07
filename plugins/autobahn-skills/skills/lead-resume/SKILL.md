@@ -30,7 +30,8 @@ before acting on it.
 | `list_attempts` | autobahn | attempt ids, base commits and existing reviews for a task's worker runs |
 | `pickup` | autobahn-client | check out a worker's commit to review it |
 | `review_attempt` | autobahn | record the verdict on a worker's run |
-| `complete_task` | autobahn | finish a task after review and merge |
+| `complete` | autobahn-client | finish a task after review and merge, and delete its merged branches |
+| `complete_task` | autobahn | finish a task with no git repository |
 | `checkpoint` | autobahn-client | send a task back with a handoff listing the findings |
 | `dispatch` | autobahn-client | start the next listed dispatch |
 
@@ -78,11 +79,11 @@ review:
   run the acceptance commands, run the review procedure in the doc's "How
   the lead works here", and record `review_attempt` with the job's attempt
   id. Use the doc's "Check in review" notes. Then merge per "How the lead
-  works here" and `complete_task`, or `checkpoint` with `release` and a
+  works here" and `complete`, or `checkpoint` with `release` and a
   handoff whose Left to do lists each finding.
 - **In `review`, attempt already reviewed.** The verdict was recorded
   and not acted on. Do not record another review. Carry it out: for
-  accept, merge per "How the lead works here" and `complete_task`; for
+  accept, merge per "How the lead works here" and `complete`; for
   reject, `pickup` and `checkpoint` with `release` and a handoff listing
   the review's findings.
 - **Finished, failed, timed out or canceled.** Handle it as the
