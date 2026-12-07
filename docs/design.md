@@ -1083,7 +1083,39 @@ to `ready` with a handoff that starts "**The worker's output could not be
 pushed:**", gives the error, and names the kept worktree and the machine.
 The rest is the body it would otherwise have recorded (the worker's
 handoff, or the fallback from its log), cut so the whole stays under the
-server's size limit. It has no commit.
+server's size limit. Its `code` is the code of the handoff the job was
+dispatched from (`base_code`), or none if there was none, so the next dispatch
+starts from the last commit pushed for the task, not from the remote's default
+branch.
+
+Where `finish` pushes (AB-23). Before the push, `finish` asks the remote where
+the task branch is (`git ls-remote`) and picks one of three pushes:
+
+- The branch does not exist, or its commit is an ancestor of the worker's
+  head: a plain push, which fast-forwards it.
+- The branch is still at the job's base commit (the commit the worktree was
+  checked out at) and the head does not descend from it: the worker rewrote
+  its branch, for example by rebasing onto a moved default branch, and nobody
+  else pushed. The branch is replaced with
+  `git push --force-with-lease=refs/heads/<branch>:<base commit>`, so a push
+  that lands between the check and this push makes it fail instead of being
+  overwritten.
+- Otherwise the branch moved during the job and the head does not descend
+  from where it is now. The head is pushed to the job's side branch
+  `<branch>-<job id>`, the name the stop path uses, and the task branch is
+  left as it is.
+
+In every case the job's `code`, and the handoff's, name the branch and commit
+pushed, and a replacement or side-branch push adds a warning to the job saying
+which and why. A head that is not pushed is never recorded as the code. The
+recovery handoff checks the side branch for the head when the task branch does
+not have it. Ruled out: carrying only the previous code forward (it does not
+cover a worker that rewrites history, AB-22 and AB-24 on 2026-11-28 and AB-96
+on 2026-12-07); always pushing to a new branch on a rejection (it moves every
+rebased job off the task branch, which the next dispatch and the reviewer then
+follow, although nobody else's commit was at risk); and deciding from the push's
+error text (git's rejection messages vary by version and locale; the ancestry
+check does not).
 If dispatch fails after claiming, the task is released in the state it was
 in. Dispatch removes the worktree, the local branch and the branch config it
 created; the job directory stays.
@@ -2874,8 +2906,8 @@ id>` on the push target's remote. The released handoff's `code` is
 `base_code`, so the next job on the task starts from the commit this job
 started from and pushes to the task branch (subsection 1, "A handoff
 without the job's commit"). A push of this work to the task branch would
-make that job's push fail as a non-fast-forward (`git.rs:366-392` does not
-force). The push uses a
+leave that job's head not descending from the task branch, so its `finish`
+would push to its own side branch instead (Where `finish` pushes). The push uses a
 `PushTarget` with `remote_branch` set to the side branch and `set_upstream
 = false`, so the local job branch keeps the task branch as its upstream
 (`git.rs:374-376`). A job's own push target already has `set_upstream =
