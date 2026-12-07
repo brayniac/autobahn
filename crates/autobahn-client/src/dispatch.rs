@@ -1733,6 +1733,22 @@ impl Dispatcher {
             if !file.is_file() {
                 continue;
             }
+            // A kept release that will rewrite this attempt when it is made
+            // (it did not get a response at this start, or this start has
+            // not tried it): upload the attempt after the release.
+            let release = dir.join(supervisor::PENDING_RELEASE_FILE);
+            if std::fs::read(&release)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<supervisor::PendingRelease>(&b).ok())
+                .is_some_and(|p| p.updates_attempt())
+            {
+                tracing::info!(
+                    "{}: left until its kept release ({}) is made",
+                    file.display(),
+                    release.display()
+                );
+                continue;
+            }
             let attempt = match std::fs::read(&file)
                 .map_err(anyhow::Error::from)
                 .and_then(|b| parse_pending(&b))

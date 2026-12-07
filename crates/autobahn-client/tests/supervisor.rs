@@ -3199,6 +3199,83 @@ async fn a_release_that_fails_past_its_budget_is_completed_at_the_next_client_st
     assert!(!ctl(&s, &id).join("release.pending.json").exists());
 }
 
+/// AB-97: a worker that exits 0 without writing a handoff, whose release ran
+/// out of budget. The kept release carries a generated handoff, so the
+/// attempt gets no handoff_id, but the release was the job's only failure,
+/// so the attempt is `succeeded`, as the in-job release would have made it.
+#[tokio::test]
+async fn a_kept_release_of_a_worker_with_no_handoff_file_uploads_a_succeeded_attempt() {
+    let mut s = setup().await;
+    let proxy = behind_proxy(&mut s).await;
+    let no_handoff = GATED.replace(
+        "printf '## Goal\\nx\\n## Done\\nwork\\nUNPRINTED-LINE\\n' > \"$AUTOBAHN_HANDOFF_PATH\"\n",
+        "",
+    );
+    assert_ne!(no_handoff, GATED);
+    let w = worker(&script(
+        &s,
+        "no-handoff.sh",
+        &no_handoff.replace("SLEEPER", &sleeper_sh()),
+    ));
+    let id = job_with_a_kept_release_by(&s, &proxy, w).await;
+    let pending: Value =
+        serde_json::from_slice(&std::fs::read(ctl(&s, &id).join("release.pending.json")).unwrap())
+            .unwrap();
+    assert_eq!(pending["workers_handoff"], false, "{pending}");
+    assert_eq!(pending["worker_succeeded"], true, "{pending}");
+    proxy.restart().await;
+    let d = D::new(gated(&s)).build(&s);
+    assert_eq!(retried(|| d.resume_pending_releases()).await.len(), 1);
+    assert_eq!(retried(|| d.resume_pending_attempts()).await.len(), 1);
+    let t = task(&s, "WEB-1").await;
+    assert_eq!(t["task"]["state"], "review");
+    let a = attempts(&s, "WEB-1").await;
+    assert_eq!(a.len(), 1);
+    assert_eq!(a[0].handoff_id, None);
+    assert_eq!(
+        a[0].outcome,
+        autobahn_server::model::AttemptOutcome::Succeeded,
+        "{:?}",
+        a[0].error
+    );
+    assert_eq!(a[0].error, None);
+}
+
+/// AB-97: a client start whose kept release gets no response does not
+/// upload the attempt that release would rewrite. The next start makes the
+/// release, then uploads the rewritten attempt, once.
+#[tokio::test]
+async fn an_attempt_waits_for_its_kept_release_when_the_release_gets_no_response() {
+    let mut s = setup().await;
+    let proxy = behind_proxy(&mut s).await;
+    let id = job_with_a_kept_release(&s, &proxy).await;
+    // The server is still unreachable: the release's lease check gets no
+    // response and the file stays.
+    let mut b = D::new(gated(&s));
+    b.hooks.retry_first_delay_ms = Some(50);
+    b.hooks.retry_budget_ms = Some(500);
+    let d = b.build(&s);
+    assert!(d.resume_pending_releases().await.is_empty());
+    assert!(ctl(&s, &id).join("release.pending.json").is_file());
+    // The server comes back before this start's attempt upload.
+    proxy.restart().await;
+    assert!(retried(|| d.resume_pending_attempts()).await.is_empty());
+    assert!(attempts(&s, "WEB-1").await.is_empty());
+    assert!(ctl(&s, &id).join("attempt.pending.json").is_file());
+    // The next start.
+    assert_eq!(retried(|| d.resume_pending_releases()).await.len(), 1);
+    assert_eq!(retried(|| d.resume_pending_attempts()).await.len(), 1);
+    let h = task(&s, "WEB-1").await["latest_handoff"].clone();
+    let a = attempts(&s, "WEB-1").await;
+    assert_eq!(a.len(), 1);
+    assert!(a[0].handoff_id.is_some());
+    assert_eq!(a[0].handoff_id.as_deref(), h["id"].as_str());
+    assert_eq!(
+        a[0].outcome,
+        autobahn_server::model::AttemptOutcome::Succeeded
+    );
+}
+
 /// `resume_pending_releases` takes the token from client.toml as it is now.
 /// With the start-up token the release is rejected and the task stays
 /// `in_progress`.
