@@ -39,11 +39,7 @@ use serde_json::{Map, Value, json};
 use crate::model::{AttemptOutcome, Review, Verdict, ts};
 use crate::service::{Service, TrainingAttempt, unsupported};
 
-/// The trajectory format autobahn-client records for pi.
-pub const PI_SESSION: &str = "pi-session-jsonl";
-/// The trajectory format autobahn-client records for Claude Code run with
-/// `--output-format stream-json --verbose`.
-pub const CLAUDE_STREAM: &str = "claude-stream-json";
+pub use autobahn_types::{CLAUDE_STREAM, PI_SESSION};
 /// Preference pairs written per prompt, at most.
 const MAX_PAIRS_PER_PROMPT: usize = 4;
 

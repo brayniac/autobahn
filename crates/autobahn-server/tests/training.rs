@@ -133,6 +133,7 @@ async fn attempt_with(
         diff: Some("+def f(): pass".into()),
         prompt_template: None,
         prompt_template_version: None,
+        usage: None,
         idempotency_key: None,
     };
     edit(&mut a);
@@ -429,6 +430,7 @@ async fn attempt_validation() {
         diff: None,
         prompt_template: None,
         prompt_template_version: None,
+        usage: None,
         idempotency_key: None,
     };
     assert!(matches!(
@@ -768,6 +770,7 @@ fn new_attempt(task: &str) -> NewAttempt {
         diff: None,
         prompt_template: None,
         prompt_template_version: None,
+        usage: None,
         idempotency_key: None,
     }
 }
@@ -1129,6 +1132,41 @@ async fn oversize_trajectory_is_not_stored_but_has_usage() {
         .unwrap();
     assert_eq!(stored, None);
     assert_eq!(usage_of(&w, &id).await.0, Some(120));
+}
+
+/// A request with no trajectory may carry client-read usage; it is stored,
+/// bounded. With a trajectory, the server's own extraction wins.
+#[tokio::test]
+async fn client_usage_is_stored_only_without_a_trajectory() {
+    use autobahn_types::usage::{MAX_COUNT, Usage};
+    let w = world().await;
+    let t = task(&w, "One").await;
+    let sent = Usage {
+        input_tokens: Some(7),
+        output_tokens: Some(-5),
+        turns: Some(MAX_COUNT + 1),
+        cost_usd: Some(1.5),
+        ..Default::default()
+    };
+    let s = sent.clone();
+    let none = attempt_with(&w, &t, "p1", "x", "## Done\n- a", |a| {
+        a.trajectory = None;
+        a.usage = Some(s);
+    })
+    .await;
+    assert_eq!(
+        usage_of(&w, &none).await,
+        (Some(7), None, None, None, None, None, Some(1.5))
+    );
+    let s = sent.clone();
+    let with = attempt_with(&w, &t, "p2", "y", "## Done\n- b", |a| {
+        a.trajectory = Some(CLAUDE_USAGE_STREAM.into());
+        a.trajectory_format = Some(dataset::CLAUDE_STREAM.into());
+        a.usage = Some(s);
+    })
+    .await;
+    assert_eq!(usage_of(&w, &with).await.0, Some(120));
+    assert_ne!(usage_of(&w, &with).await.6, Some(1.5));
 }
 
 /// Label values are escaped in the exposition text.

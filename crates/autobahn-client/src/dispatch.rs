@@ -27,6 +27,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use autobahn_types::{
     AgentInfo, Attempt, CodeRef, Handoff, NewAttempt, NewHandoff, TextSource, redact_repo_url,
+    usage,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -134,6 +135,10 @@ pub const TRAJECTORY_STDOUT_FILE: &str = "stdout.jsonl";
 const MAX_ATTEMPT_DIFF: usize = 2 * 1024 * 1024;
 /// Largest trajectory uploaded with an attempt.
 const MAX_ATTEMPT_TRAJECTORY: usize = 16 * 1024 * 1024;
+
+/// Largest trajectory read only to extract its usage, when it is too large
+/// to upload. A longer one is left with no usage.
+const MAX_USAGE_TRAJECTORY: usize = 512 * 1024 * 1024;
 /// Largest attempt request body, under the server's 48 MiB limit.
 const MAX_ATTEMPT_BODY: usize = 44 * 1024 * 1024;
 /// How long `dispatch` waits for the supervisor to report the job queued,
@@ -2167,9 +2172,11 @@ pub(crate) fn attach_trajectory(
     let mut notes = Vec::new();
     let worktree_real = worktree.canonicalize().ok();
     let job_dir_real = job_dir.canonicalize().ok();
+    let dir = job_dir.join(TRAJECTORY_DIR);
+    let only = stdout_only.then_some(TRAJECTORY_STDOUT_FILE);
     match read_trajectory(
-        &job_dir.join(TRAJECTORY_DIR),
-        stdout_only.then_some(TRAJECTORY_STDOUT_FILE),
+        &dir,
+        only,
         &[
             (Some(worktree.to_path_buf()), WORKDIR_PLACEHOLDER),
             (worktree_real, WORKDIR_PLACEHOLDER),
@@ -2178,13 +2185,22 @@ pub(crate) fn attach_trajectory(
         ],
     ) {
         Ok(t) => attempt.trajectory = t,
-        Err(why) => notes.push(why),
+        Err(why) => {
+            // Too large to upload: the longest runs use the most tokens, so
+            // send the usage in place of the trajectory.
+            attempt.usage = usage_of_files(&dir, only, attempt.trajectory_format.as_deref());
+            notes.push(why);
+        }
     }
     // JSON escaping can grow a trajectory several times over (control
     // bytes become \u00XX); drop it rather than lose the whole attempt to
     // the server's body limit.
     let size = serde_json::to_vec(&attempt).map(|v| v.len()).unwrap_or(0);
     if size > MAX_ATTEMPT_BODY && attempt.trajectory.is_some() {
+        attempt.usage = attempt
+            .trajectory
+            .as_deref()
+            .and_then(|t| usage::extract(attempt.trajectory_format.as_deref(), t));
         attempt.trajectory = None;
         notes.push(format!(
             "the trajectory was left out of the attempt: the request would be {size} bytes, \
@@ -2192,6 +2208,20 @@ pub(crate) fn attach_trajectory(
         ));
     }
     notes
+}
+
+/// Usage read from the trajectory files, up to [`MAX_USAGE_TRAJECTORY`]
+/// bytes. `None` if the format has none, the files cannot be read whole or
+/// are over that size.
+fn usage_of_files(dir: &Path, only: Option<&str>, format: Option<&str>) -> Option<usage::Usage> {
+    format?;
+    let files = list_trajectory_files(dir, only);
+    let total: u64 = files.iter().map(|(_, n)| n).sum();
+    if total > MAX_USAGE_TRAJECTORY as u64 {
+        return None;
+    }
+    let text = read_trajectory_files(&files, MAX_USAGE_TRAJECTORY).ok()?;
+    usage::extract(format, &text)
 }
 
 /// `git diff` from `base` to the worktree's files, capped. External diff
@@ -3082,6 +3112,35 @@ mod tests {
                 .unwrap_err()
                 .contains("over the limit")
         );
+    }
+
+    /// A trajectory over the upload cap is left out, and its usage is sent
+    /// in its place.
+    #[test]
+    fn an_over_cap_trajectory_is_replaced_by_its_usage() {
+        let dir = tempfile::tempdir().unwrap();
+        let tdir = dir.path().join(TRAJECTORY_DIR);
+        std::fs::create_dir_all(&tdir).unwrap();
+        let pad = "x".repeat(MAX_ATTEMPT_TRAJECTORY);
+        let text = format!(
+            "{{\"type\":\"system\",\"pad\":\"{pad}\"}}\n\
+             {{\"type\":\"result\",\"num_turns\":4,\"usage\":{{\"output_tokens\":77}}}}\n"
+        );
+        std::fs::write(tdir.join("session.jsonl"), text).unwrap();
+        let mut attempt: NewAttempt = serde_json::from_value(serde_json::json!({
+            "task": "AB-1",
+            "agent": {"agent": "claude-code"},
+            "outcome": "succeeded",
+            "base_commit": "93d4dfc",
+            "prompt": "p",
+            "trajectory_format": "claude-stream-json",
+        }))
+        .unwrap();
+        let notes = attach_trajectory(&mut attempt, dir.path(), dir.path(), false);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(attempt.trajectory.is_none());
+        let u = attempt.usage.unwrap();
+        assert_eq!((u.output_tokens, u.turns), (Some(77), Some(4)));
     }
 
     #[test]

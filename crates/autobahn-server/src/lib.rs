@@ -7,7 +7,7 @@ pub mod mcp;
 pub mod metrics;
 pub mod model;
 pub mod service;
-pub mod usage;
+pub use autobahn_types::usage;
 
 #[cfg(test)]
 #[path = "../../../test-support/hygiene.rs"]

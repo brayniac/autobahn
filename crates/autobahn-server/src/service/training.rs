@@ -268,12 +268,20 @@ impl Service {
         // Usage is read from the trajectory as sent, even when it is dropped
         // for size or because the project is not opted in. A trajectory that
         // does not parse leaves the columns NULL. Parsed before the write
-        // lock is taken, so a large trajectory does not hold it.
-        let usage = a
-            .trajectory
-            .as_deref()
-            .and_then(|t| crate::usage::extract(a.trajectory_format.as_deref(), t))
-            .unwrap_or_default();
+        // lock is taken, so a large trajectory does not hold it, and on a
+        // blocking thread, since parsing a large one takes ~100 ms. Only a
+        // request with no trajectory (the client left one out for its size)
+        // may carry its own usage, which is bounded the same way.
+        let usage = match &a.trajectory {
+            Some(t) => {
+                let (t, format) = (t.clone(), a.trajectory_format.clone());
+                tokio::task::spawn_blocking(move || crate::usage::extract(format.as_deref(), &t))
+                    .await
+                    .map_err(anyhow::Error::from)?
+            }
+            None => a.usage.clone().and_then(|u| u.bounded()),
+        }
+        .unwrap_or_default();
 
         let mut tx = self.write_tx().await?;
         // A retry of an upload that already succeeded. The write
@@ -451,7 +459,12 @@ impl Service {
             let Some(trajectory) = trajectory else {
                 continue;
             };
-            let Some(u) = crate::usage::extract(format.as_deref(), &trajectory) else {
+            let u = tokio::task::spawn_blocking(move || {
+                crate::usage::extract(format.as_deref(), &trajectory)
+            })
+            .await
+            .map_err(anyhow::Error::from)?;
+            let Some(u) = u else {
                 continue;
             };
             sqlx::query(

@@ -132,3 +132,4 @@ Newest first. Entries dated 2026-11-30 are retrospective, reconstructed on
 | 2026-11-30 | [Per-attempt usage and a public `/metrics`](2026-11-30-usage-and-metrics.md) | shipped | Usage columns filled at ingest; unauthenticated `/metrics` behind a Host check, with a project exclusion list |
 | 2026-11-30 | [Concurrent dispatches stop warning about each other](2026-11-30-concurrent-dispatch-warnings.md) | shipped | Job-branch record files plus in-memory entries; a record never makes a change silent |
 | 2026-11-30 | [Retry and resume attempt uploads](2026-11-30-attempt-upload-retry.md) | shipped | Idempotency key, pending file, resume at client start |
+| 2026-12-07 | [Usage and /metrics follow-ups](2026-12-07-usage-followups.md) | shipped | client-extracted usage for trajectories over the upload cap, one read transaction per scrape, pi parse in `spawn_blocking` |

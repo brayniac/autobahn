@@ -5,6 +5,14 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+pub mod usage;
+
+/// The trajectory format autobahn-client records for pi.
+pub const PI_SESSION: &str = "pi-session-jsonl";
+/// The trajectory format autobahn-client records for Claude Code run with
+/// `--output-format stream-json --verbose`.
+pub const CLAUDE_STREAM: &str = "claude-stream-json";
+
 /// Starts the text of a tool error the server returns when a statement
 /// failed with SQLITE_BUSY or SQLITE_LOCKED. The statement did not write and
 /// its transaction was rolled back, so the call was not applied and may be
@@ -195,6 +203,12 @@ pub struct NewAttempt {
     /// ended, uncommitted and untracked files included.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff: Option<String>,
+    /// Usage the client read from a trajectory it left out of the request
+    /// (over its size limit). The server stores it only when the request
+    /// carries no `trajectory`, bounded as its own extraction is; with a
+    /// trajectory it reads usage from that and ignores this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<usage::Usage>,
     /// Chosen by the client once per attempt and sent unchanged on every
     /// retry. A second request from the same actor with the same key returns
     /// the attempt already stored instead of recording another.

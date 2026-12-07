@@ -8,22 +8,50 @@
 //! A field the trajectory does not report is `None`. A trajectory with no
 //! usage at all gives `None` from [`extract`], never an error.
 
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::dataset::{CLAUDE_STREAM, PI_SESSION};
+use crate::{CLAUDE_STREAM, PI_SESSION};
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Usage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_tokens: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_tokens: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_read_tokens: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_tokens: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turns: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,
 }
 
 impl Usage {
+    /// `self` with every field outside the bounds [`extract`] applies
+    /// (`0..=MAX_COUNT`, `0.0..=MAX_COST_USD`, finite) set to `None`, or
+    /// `None` if nothing is left. For usage a client reports itself.
+    pub fn bounded(self) -> Option<Usage> {
+        let c = |v: Option<i64>| v.filter(|n| (0..=MAX_COUNT).contains(n));
+        let u = Usage {
+            input_tokens: c(self.input_tokens),
+            output_tokens: c(self.output_tokens),
+            cache_read_tokens: c(self.cache_read_tokens),
+            cache_write_tokens: c(self.cache_write_tokens),
+            turns: c(self.turns),
+            api_ms: c(self.api_ms),
+            cost_usd: self
+                .cost_usd
+                .filter(|c| c.is_finite() && (0.0..=MAX_COST_USD).contains(c)),
+        };
+        (!u.is_empty()).then_some(u)
+    }
+
     fn is_empty(&self) -> bool {
         *self == Usage::default()
     }
@@ -186,5 +214,32 @@ mod tests {
         assert_eq!(u.output_tokens, Some(MAX_COUNT));
         assert_eq!(u.cost_usd, Some(MAX_COST_USD));
         assert_eq!(u.turns, Some(3));
+    }
+}
+
+#[cfg(test)]
+mod bounded_tests {
+    use super::*;
+
+    #[test]
+    fn bounded_drops_out_of_range_fields() {
+        let u = Usage {
+            input_tokens: Some(5),
+            output_tokens: Some(-1),
+            turns: Some(MAX_COUNT + 1),
+            cost_usd: Some(f64::NAN),
+            ..Default::default()
+        };
+        let b = u.bounded().unwrap();
+        assert_eq!(b.input_tokens, Some(5));
+        assert_eq!((b.output_tokens, b.turns, b.cost_usd), (None, None, None));
+        assert_eq!(
+            Usage {
+                api_ms: Some(-4),
+                ..Default::default()
+            }
+            .bounded(),
+            None
+        );
     }
 }
