@@ -52,10 +52,10 @@ and a `v<digit>` tag builds the server's Debian package.
 ### Fixed
 
 - autobahn-client: an `extend_job` made in the last second before a worker's
-  idle deadline was lost. The tool returned a warning that the extension
-  was not applied, and the job ended `timed_out`. The supervisor now applies pending requests, and checks for
-  progress, when the deadline fires, and stops the worker only if neither
-  moved the deadline. Affects 0.1.10 to 0.1.13. (AB-107)
+  idle deadline was lost. The tool returned a warning that the extension was not
+  applied, and the job ended `timed_out`. The supervisor now applies pending
+  requests, and checks for progress, when the deadline fires, and stops the
+  worker only if neither moved the deadline. Affects 0.1.10 to 0.1.13. (AB-107)
 - autobahn-client: `notices` could report a job as `overdue` when the
   machine was suspended for over a minute during the 60 s between SIGTERM
   and SIGKILL. The supervisor now moves `deadline_ms` later by the time
