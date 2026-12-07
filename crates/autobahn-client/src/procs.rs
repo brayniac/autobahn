@@ -1002,9 +1002,13 @@ mod sender_tests {
         let bin = long.join("sleeper");
         std::fs::copy("/bin/sleep", &bin).unwrap();
         let mut child = std::process::Command::new(&bin).arg("20").spawn().unwrap();
-        // Until the child execs it is a fork of this test binary, and its
-        // exe path is ours (Linux) or unreadable. Poll until a different path
-        // appears (bounded).
+        // On Linux with glibc, spawn uses posix_spawn, whose CLONE_VM|CLONE_VFORK
+        // child releases this process inside execve, before the child switches
+        // to its new mm. Until it does, /proc/<pid>/exe names this test binary.
+        // If the child is preempted after waking us (likely when CPUs are
+        // oversubscribed), the switch waits until it runs again, so the first
+        // read can see our own path. Poll until a readable path that is not
+        // ours appears (bounded).
         let own = exe_path(std::process::id() as i32);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let got = loop {
