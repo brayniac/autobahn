@@ -35,11 +35,14 @@ and a `v<digit>` tag builds the server's Debian package.
   machine". The common case was a dispatch retried after an interrupted one
   (its client exited before the supervisor started), as the new client's
   recovery of the interrupted dispatch finished: 0.1.12 and 0.1.13 promise that
-  retry makes one job. A recovery or supervisor marks its job `done` and
-  releases the job's lock a few milliseconds before the task lock. When the
+  retry makes one job. A recovery or supervisor writes `done` before it exits
+  and closes the task lock, so a dispatch that starts just after a job ends
+  could find the task lock held with no unfinished job. When the
   task lock is held and no unfinished job is on the task, `dispatch` now
   retries the lock for up to 5 s before refusing. A held lock with an
-  unfinished job is still refused at once. (AB-132)
+  unfinished job is still refused at once. A dispatch that meets another
+  dispatch of the same task before that one has written its job now waits
+  up to 5 s instead of being refused at once. (AB-132)
 
 ## 0.1.13 - 2026-12-05
 

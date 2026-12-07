@@ -1868,12 +1868,17 @@ What `dispatch` does, in order:
    the server's `task.ref` from here on, so a former project key and the
    current one take the same task lock. An unknown task fails here, before
    anything is created.
-2. Take `task-<hex>.lock` with `LOCK_NB`, or refuse with "<task> already
-   has a job on this machine (job <id>, phase <phase>)", naming the job
-   from a scan of the control directories (subsection 5), or "<task>
-   already has a dispatch in progress on this machine" when the scan finds
-   none, which is a `dispatch` between this step and step 5. Nothing has
-   been created yet, so a refusal leaves nothing behind.
+2. Take `task-<hex>.lock` with `LOCK_NB`. If it is held, scan the control
+   directories for a job on the task that is not `done` (subsection 5).
+   If the scan finds one, refuse at once with "<task> already has a job on
+   this machine (job <id>, phase <phase>)", naming it. If it finds none,
+   retry the lock every 100 ms for up to 5 s, rescanning each time, then
+   refuse with "<task> already has a dispatch in progress on this
+   machine". A held lock with no unfinished job is either a `dispatch`
+   between this step and step 5, or a recovery or supervisor that has
+   written `done` and has not yet exited and closed the task lock
+   (AB-132). Nothing has been created yet, so a refusal leaves nothing
+   behind.
 3. With the task lock held, scan the control directories for jobs on the
    same task that are not `done`. A job recorded under a different ref with
    the same number (a job started before a project rename) is resolved
@@ -2979,6 +2984,14 @@ on the task (subsection 1, steps 2 and 3). Looking after taking the lock
 means a supervisor that dies between the scan and the lock cannot be
 missed: its task lock was free, so the scan that follows sees its job.
 
+The scan in step 2 reads only `phase` from each `state.json`; it does not
+look at `supervisor.lock`. A job ending writes `done` before its process
+closes the task lock, so a `dispatch` that starts just after a job ends can
+find the task lock held with no unfinished job. Step 2 therefore retries
+for up to 5 s in that case rather than refusing at once. If another
+`dispatch` holds the lock and its job reaches `done` within the 5 s, the
+waiting `dispatch` proceeds, as it would if called again 5 s later.
+
 Holding the lock from before the claim until the job ends makes the check
 and the claim one step: a second dispatch in the same state directory, from
 this client or another, cannot pass the check between the first one's check
@@ -3619,7 +3632,7 @@ New tests, each with the mutation that must turn it red and why it does:
 | 24 | SIGTERM while queued: `max_jobs = 1`, a gated job running, a second job queued; SIGTERM the second's supervisor. Its task is back in its prior state, no worktree exists for it, and its `side_branch` is null. | Run steps 4 and 5 of the SIGTERM path in every stage, not only the worker stage. | Step 4 tries the push and records `side_branch`, which is written once a push has been tried, even a failed one. |
 | 25 | SIGTERM while starting: `pause` at `before_gate`; SIGTERM the supervisor after `<path>.paused` appears. The worktree and job branch are gone, `worker` is null, and the task is in its prior state. | Skip the failed-start cleanup on SIGTERM. | The worktree made before the pause stays. |
 | 26 | Descriptor passing, as a unit test: pass a lock with `(source, target)` where target equals source to a child `sleep 2`, close the parent's copy, and try the lock from a new open file description with `LOCK_NB`: it fails while the child lives. | Remove the move to 10 or above. | `dup2(k, k)` leaves `FD_CLOEXEC` set, the child's copy closes at exec, and the lock is free. |
-| 27 | One job per task: two `Dispatcher` instances on one state directory, the same task and worker (so the same actor). The first has `pause_before_claim`; start it and wait for `<path>.paused`. The second dispatch is refused with "already has a dispatch in progress"; nothing is created under `supervisors/` or `jobs/` for it. Create `<path>`: the first job runs. | Skip the task lock. | The second's scan finds no control directory and its `get_task` sees no holder, so it claims; the first then claims too, which the server accepts from the same actor (`tasks.rs:334`), and two jobs run. |
+| 27 | One job per task: two `Dispatcher` instances on one state directory, the same task and worker (so the same actor). The first has `pause_before_claim`; start it and wait for `<path>.paused`. The second dispatch is refused with "already has a dispatch in progress" after the 5 s wait of step 2; nothing is created under `supervisors/` or `jobs/` for it. Create `<path>`: the first job runs. | Skip the task lock. | The second's scan finds no control directory and its `get_task` sees no holder, so it claims; the first then claims too, which the server accepts from the same actor (`tasks.rs:334`), and two jobs run. |
 | 28 | `max_jobs = 1`: a second task to the same worker returns `phase = queued` with the task claimed; `job_status` shows `position = 1` and the running job; after the first worker exits, the second starts. Cancelling a queued job releases its task into its prior state and leaves no worktree. | Ignore `max_jobs`. | The second job starts at once. |
 | 29 | Slots are per worker: workers A and B with `max_jobs = 1`; A's gated job runs; a job to B starts (`started` appears) within 3 s. | The slot check reads every job with `slot = n`, whatever its worker. | B's check finds A's job with `slot = 0` and a held lock, and yields every round. |
 | 30 | The queue view is per worker: as row 29 with a second job queued for A; its `queue.running` lists only A's running job. | Compute `running` from every job with a non-null `slot`. | B's job, with `slot = 0`, is listed too. |
