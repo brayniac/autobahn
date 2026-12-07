@@ -18,6 +18,19 @@ and a `v<digit>` tag builds the server's Debian package.
   not know, between the sweep's two reads, is kept with its own reason
   instead of the newer-client message. (AB-125)
 
+### Fixed
+
+- autobahn-client: an attempt whose release ran out of budget (kept in
+  `release.pending.json`) was uploaded as `failed` with no `handoff_id`, even
+  after the next client start made the release. When that start makes the
+  release and the attempt is still pending, the attempt now gets the outcome
+  `succeeded` with no error if the release was the job's only failure, and
+  the recorded handoff's id if the handoff is one the worker wrote. A client
+  start whose kept release gets no response leaves such an attempt for a
+  later start instead of uploading it unchanged. Affects 0.1.9 to 0.1.13.
+  Library callers: `supervisor::PendingRelease` gains `workers_handoff` and
+  `worker_succeeded`. (AB-97)
+
 ## 0.1.13 - 2026-12-05
 
 ### Upgrading from 0.1.12

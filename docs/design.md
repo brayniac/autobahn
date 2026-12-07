@@ -535,6 +535,29 @@ left it in (`review` if it was dispatched from `review`, `blocked` if from
 `blocked`, otherwise `ready`) instead of moving to the kept state. AB-100
 tracks sending kept releases from a running client.
 
+The file records two facts about the job for its attempt.
+`worker_succeeded` is true when the job had no error other than this
+release. `workers_handoff` is true when the kept handoff is one the worker
+wrote (it wrote `.autobahn-handoff.md` and succeeded). When the job's
+`attempt.pending.json` is still there, the completion rewrites that attempt
+before it is uploaded, to what the job would have uploaded had the release
+been made in the job ("Recording an attempt"). With `worker_succeeded`,
+`outcome` becomes `succeeded` and `error` is cleared. With
+`workers_handoff`, `handoff_id` becomes the id of the handoff just
+recorded. The id comes from `write_handoff`'s response, or, after
+`release_task` (which returns the task), from the task's newest handoff if
+its body and commit are the kept ones; if another handoff is newer, the
+attempt gets no `handoff_id`. A fallback release and a file written before
+the fields existed have both false, and the attempt is uploaded as built.
+An attempt the job already uploaded is not changed.
+
+`resume_pending_attempts` runs after `resume_pending_releases` and leaves an
+attempt whose control directory still holds a release file with either field
+true. Without this, a start whose release got no response would upload the
+attempt unchanged. A release whose lease check fails, that is refused, or whose
+file cannot be read is renamed `release.rejected.json`; the attempt is then
+uploaded as built, `failed` with the release failure as its error.
+
 Each completion adds a warning to the job saying what a later client start
 did. A release made by `release_checked` (a job canceled while queued, a
 dispatch that died) carries no handoff and is not kept; the lease expires
@@ -3951,6 +3974,17 @@ after the job's handoff is recorded. It carries:
   that changed its title, body or acceptance criteria, from its own
   records. Those actors' models are not recorded;
 - three pieces of content, described below.
+
+The outcome is `succeeded` when the job ended with no error, and `failed`
+otherwise (`new_attempt`). A job whose only failure was a release that ran
+out of budget is built as `failed`, with the release failure as its error
+and no handoff. When a client start completes that release ("A release
+that runs out of budget"), the pending attempt is changed to `succeeded`
+with no error, and gets the recorded handoff's id if the worker wrote that
+handoff. This is the attempt the job would have uploaded had the release
+been made in the job. The attempt describes the worker's run, and leaving
+it `failed` would put a successful run into the training export as a
+failure.
 
 The server accepts an attempt only from an actor that has claimed the
 task, and only with a handoff that actor wrote. Everything else in it,
