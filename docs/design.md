@@ -535,6 +535,17 @@ left it in (`review` if it was dispatched from `review`, `blocked` if from
 `blocked`, otherwise `ready`) instead of moving to the kept state. AB-100
 tracks sending kept releases from a running client.
 
+When the kept handoff is the worker's own, from a worker that succeeded
+(`workers_handoff` in the file), and the job's `attempt.pending.json` is
+still there, the completion rewrites that attempt before it is uploaded:
+`handoff_id` becomes the id of the handoff just recorded, `outcome` becomes
+`succeeded` and `error` is cleared ("Recording an attempt" says why). The
+id comes from `write_handoff`'s response, or, after `release_task` (which
+returns the task), from the task's newest handoff if its body and commit
+are the kept ones. A fallback handoff, the generated handoff of a failed
+worker, and a file written before the field existed are left with the
+attempt as built. An attempt the job already uploaded is not changed.
+
 Each completion adds a warning to the job saying what a later client start
 did. A release made by `release_checked` (a job canceled while queued, a
 dispatch that died) carries no handoff and is not kept; the lease expires
@@ -3949,6 +3960,16 @@ after the job's handoff is recorded. It carries:
   that changed its title, body or acceptance criteria, from its own
   records. Those actors' models are not recorded;
 - three pieces of content, described below.
+
+The outcome is `succeeded` when the worker exited 0 and its work was
+pushed (`AttemptOutcome` in `autobahn-types`), and `failed` otherwise. A
+job whose only failure was a release that ran out of budget is built as
+`failed`, with the release failure as its error and no handoff. When a
+client start completes that release ("A release that runs out of budget"),
+the pending attempt is changed to `succeeded`, with no error and the
+recorded handoff's id: the attempt describes the worker's run, and a
+`failed` outcome with no handoff would put a successful run into the
+training export as a failure with no handoff body.
 
 The server accepts an attempt only from an actor that has claimed the
 task, and only with a handoff that actor wrote. Everything else in it,

@@ -12,6 +12,15 @@ and a `v<digit>` tag builds the server's Debian package.
   the repository's instructions say to. `prompt_template_version` changes.
   (AB-130)
 
+### Fixed
+
+- autobahn-client: an attempt whose release ran out of budget (kept in
+  `release.pending.json`) was uploaded as `failed` with no `handoff_id`, even
+  after the next client start recorded the worker's handoff. When the kept
+  handoff is the worker's and the attempt is still pending, the attempt now
+  records that handoff's id and the outcome `succeeded`. Affects 0.1.10 to
+  0.1.13. (AB-97)
+
 ## 0.1.13 - 2026-12-05
 
 ### Upgrading from 0.1.12
