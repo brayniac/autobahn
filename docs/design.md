@@ -578,6 +578,11 @@ the file's server is the client's:
 - The lease check or the call gets no response: the file stays for the next
   start.
 
+If the job's lock is held, the client tries it again every 50 ms for up to
+1 s (`RESUME_LOCK_WAIT`) before leaving the job for a later start. A child
+forked from the client holds a copy of any lock the client held at the fork
+until the child's exec closes it (AB-96).
+
 Only a client start sends a kept release. A job that ran longer than 30
 minutes has at most 30 minutes of lease left when its worker exits, because
 each renewal sets the expiry to 30 minutes ahead, and `release_task` can
@@ -2719,8 +2724,10 @@ for every job of its worker and for every job its slot check finds
 lock makes recovery run once. Decided: recovery runs in a detached
 process, and every finder returns as soon as that process is started.
 `resume_pending_attempts` scans `supervisors/*/` as well as `jobs/*/` (for
-files from older clients), and skips a control directory whose lock is
-held or whose `phase` is not `done`.
+files from older clients), and skips a control directory whose `phase` is
+not `done` or whose lock is held. A held lock on a directory with an
+`attempt.pending.json` is tried again for up to 1 s first, as
+`resume_pending_releases` does.
 
 #### 3. Cancelling and signals
 

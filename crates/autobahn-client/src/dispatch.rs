@@ -1665,66 +1665,90 @@ impl Dispatcher {
     /// Complete the releases that finished jobs kept because the server did
     /// not answer them within their budget ([`supervisor::PENDING_RELEASE_FILE`]).
     /// Run at client start, before `resume_pending_attempts`. A job whose
-    /// supervisor lock is held is skipped; its owner or recovery handles it.
-    /// Returns what was done, per job.
+    /// supervisor lock stays held for [`RESUME_LOCK_WAIT`] is skipped; its
+    /// owner or recovery handles it. Returns what was done, per job.
     pub async fn resume_pending_releases(&self) -> Vec<String> {
-        let server = self.server();
         let layout = self.layout();
+        let mut todo: Vec<String> = layout
+            .job_ids()
+            .into_iter()
+            .filter(|id| {
+                layout
+                    .ctl(id)
+                    .join(supervisor::PENDING_RELEASE_FILE)
+                    .is_file()
+            })
+            .collect();
         let mut done = Vec::new();
-        for id in layout.job_ids() {
-            let ctl = layout.ctl(&id);
-            let file = ctl.join(supervisor::PENDING_RELEASE_FILE);
-            if !file.is_file() {
-                continue;
-            }
-            let Ok(Some(_lock)) = procs::try_lock_existing(&ctl.join(LOCK_FILE)) else {
-                continue;
-            };
-            if !jobfiles::read_state(&ctl).is_ok_and(|s| s.phase == Phase::Done) {
-                continue;
-            }
-            let p: supervisor::PendingRelease = match std::fs::read(&file)
-                .map_err(anyhow::Error::from)
-                .and_then(|b| serde_json::from_slice(&b).map_err(Into::into))
-            {
-                Ok(p) => p,
-                Err(e) => {
-                    tracing::warn!("{}: unreadable pending release: {e:#}", file.display());
-                    let _ = std::fs::rename(&file, ctl.join(supervisor::REJECTED_RELEASE_FILE));
-                    continue;
+        let mut retry = LockRetry::default();
+        loop {
+            let mut busy = Vec::new();
+            for id in todo {
+                let ctl = layout.ctl(&id);
+                match lock_ctl(&ctl) {
+                    CtlLock::Held(_lock) => done.extend(self.resume_release(&id, &ctl).await),
+                    CtlLock::Busy => busy.push(id),
+                    CtlLock::Absent => {}
                 }
-            };
-            if p.server.trim_end_matches('/') != server {
-                tracing::warn!(
-                    "{}: written for {}, this client uses {}; left",
-                    file.display(),
-                    p.server,
-                    server
-                );
-                continue;
             }
-            let tracker = match self.worker_config(&p.worker) {
-                Some(cfg) => match cfg.resolve_token(&p.worker, &self.parent_env) {
-                    Ok(t) => Tracker::with_policy(&server, &t, self.hooks.supervisor_policy()),
-                    Err(e) => {
-                        tracing::warn!("{}: no token for the worker: {e:#}", file.display());
-                        continue;
-                    }
-                },
-                None => {
-                    tracing::warn!("{}: its worker is not in the config", file.display());
-                    continue;
-                }
-            };
-            match supervisor::complete_pending_release(&tracker, &ctl, &p).await {
-                Ok(what) => {
-                    tracing::info!("job {id}: {what}");
-                    done.push(format!("job {id}: {what}"));
-                }
-                Err(e) => tracing::warn!("job {id}: pending release not completed: {e:#}"),
+            if !retry.again(busy.len()).await {
+                break;
             }
+            todo = busy;
         }
         done
+    }
+
+    /// Complete job `id`'s kept release, with its lock held.
+    async fn resume_release(&self, id: &str, ctl: &Path) -> Option<String> {
+        let server = self.server();
+        let file = ctl.join(supervisor::PENDING_RELEASE_FILE);
+        if !file.is_file() || !jobfiles::read_state(ctl).is_ok_and(|s| s.phase == Phase::Done) {
+            return None;
+        }
+        let p: supervisor::PendingRelease = match std::fs::read(&file)
+            .map_err(anyhow::Error::from)
+            .and_then(|b| serde_json::from_slice(&b).map_err(Into::into))
+        {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!("{}: unreadable pending release: {e:#}", file.display());
+                let _ = std::fs::rename(&file, ctl.join(supervisor::REJECTED_RELEASE_FILE));
+                return None;
+            }
+        };
+        if p.server.trim_end_matches('/') != server {
+            tracing::warn!(
+                "{}: written for {}, this client uses {}; left",
+                file.display(),
+                p.server,
+                server
+            );
+            return None;
+        }
+        let tracker = match self.worker_config(&p.worker) {
+            Some(cfg) => match cfg.resolve_token(&p.worker, &self.parent_env) {
+                Ok(t) => Tracker::with_policy(&server, &t, self.hooks.supervisor_policy()),
+                Err(e) => {
+                    tracing::warn!("{}: no token for the worker: {e:#}", file.display());
+                    return None;
+                }
+            },
+            None => {
+                tracing::warn!("{}: its worker is not in the config", file.display());
+                return None;
+            }
+        };
+        match supervisor::complete_pending_release(&tracker, ctl, &p).await {
+            Ok(what) => {
+                tracing::info!("job {id}: {what}");
+                Some(format!("job {id}: {what}"))
+            }
+            Err(e) => {
+                tracing::warn!("job {id}: pending release not completed: {e:#}");
+                None
+            }
+        }
     }
 
     /// Upload every pending attempt under the state directory: ones an
@@ -1734,23 +1758,39 @@ impl Dispatcher {
     /// still fails, one written for another server, and one the server
     /// answers 403 or 404 (it may be the wrong server or token) stay for a
     /// later start; one that does not parse, or that the server refuses for
-    /// good, is moved to `attempt.rejected.json`.
+    /// good, is moved to `attempt.rejected.json`. A control directory with an
+    /// `attempt.pending.json` whose lock is held is tried again for up to
+    /// [`RESUME_LOCK_WAIT`]; other held directories are skipped.
     pub async fn resume_pending_attempts(&self) -> Vec<String> {
         let server_now = self.server();
         let mut dirs: Vec<PathBuf> = std::fs::read_dir(self.state_dir.join("jobs"))
             .map(|rd| rd.flatten().map(|e| e.path()).collect())
             .unwrap_or_default();
         // Control directories whose job is done and whose lock is free; a
-        // live owner or a recovery uploads its own.
+        // live owner or a recovery uploads its own. One whose lock is held
+        // and that has a pending attempt is tried again for up to
+        // RESUME_LOCK_WAIT.
         let layout = self.layout();
-        for id in layout.job_ids() {
-            let ctl = layout.ctl(&id);
-            let Ok(Some(_lock)) = procs::try_lock_existing(&ctl.join(LOCK_FILE)) else {
-                continue;
-            };
-            if jobfiles::read_state(&ctl).is_ok_and(|s| s.phase == Phase::Done) {
-                dirs.push(ctl);
+        let mut todo = layout.job_ids();
+        let mut retry = LockRetry::default();
+        loop {
+            let mut busy = Vec::new();
+            for id in todo {
+                let ctl = layout.ctl(&id);
+                match lock_ctl(&ctl) {
+                    CtlLock::Held(_lock) => {
+                        if jobfiles::read_state(&ctl).is_ok_and(|s| s.phase == Phase::Done) {
+                            dirs.push(ctl);
+                        }
+                    }
+                    CtlLock::Busy if ctl.join(PENDING_ATTEMPT_FILE).is_file() => busy.push(id),
+                    CtlLock::Busy | CtlLock::Absent => {}
+                }
             }
+            if !retry.again(busy.len()).await {
+                break;
+            }
+            todo = busy;
         }
         let mut recorded = Vec::new();
         for dir in dirs {
@@ -1829,6 +1869,59 @@ impl Dispatcher {
             }
         }
         recorded
+    }
+}
+
+/// How long a client-start resume tries again for a control directory whose
+/// supervisor lock is held before it leaves the job for a later start. A
+/// child forked from this process holds a copy of any lock this process held
+/// at the fork until its exec closes the descriptor (AB-96).
+pub const RESUME_LOCK_WAIT: Duration = Duration::from_secs(1);
+
+/// The outcome of trying a control directory's supervisor lock.
+enum CtlLock {
+    Held(std::fs::File),
+    Busy,
+    /// No lock file, or it could not be opened.
+    Absent,
+}
+
+fn lock_ctl(ctl: &Path) -> CtlLock {
+    let path = ctl.join(LOCK_FILE);
+    match procs::try_lock_existing(&path) {
+        Ok(Some(f)) => CtlLock::Held(f),
+        Ok(None) if path.exists() => CtlLock::Busy,
+        Ok(None) => CtlLock::Absent,
+        Err(e) => {
+            tracing::warn!("{}: {e}", path.display());
+            CtlLock::Absent
+        }
+    }
+}
+
+/// Rounds of a resume over the control directories whose lock was held.
+#[derive(Default)]
+struct LockRetry {
+    deadline: Option<tokio::time::Instant>,
+}
+
+impl LockRetry {
+    /// After a round that found `busy` locks held: wait and return true for
+    /// another round, or return false when none were held or
+    /// [`RESUME_LOCK_WAIT`] has passed since the first round that found one.
+    async fn again(&mut self, busy: usize) -> bool {
+        if busy == 0 {
+            return false;
+        }
+        let deadline = *self
+            .deadline
+            .get_or_insert_with(|| tokio::time::Instant::now() + RESUME_LOCK_WAIT);
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        tokio::time::sleep((deadline - now).min(Duration::from_millis(50))).await;
+        true
     }
 }
 
