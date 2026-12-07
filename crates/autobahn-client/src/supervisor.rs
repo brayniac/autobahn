@@ -907,10 +907,8 @@ pub async fn complete_pending_release(
     let need_attempt = p.updates_attempt();
     let _ = std::fs::remove_file(&file);
     let mut done = done;
-    if need_attempt {
-        if let Some(note) = update_pending_attempt(ctl, p, id.as_deref()) {
-            done = format!("{done}; {note}");
-        }
+    if need_attempt && let Some(note) = update_pending_attempt(ctl, p, id.as_deref()) {
+        done = format!("{done}; {note}");
     }
     if let Ok(mut st) = jobfiles::read_state(ctl) {
         if released {
