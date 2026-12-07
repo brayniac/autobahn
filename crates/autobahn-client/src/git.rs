@@ -169,10 +169,11 @@ impl Repo {
         self.git(&["rev-parse", "--verify", "HEAD"]).await
     }
 
-    /// Fail if a merge, cherry-pick, revert, rebase, git am or a multi-commit
-    /// cherry-pick or revert sequence is in progress, or
-    /// the index has unmerged paths. Committing then would conclude the
-    /// operation with whatever is in the tree, conflict markers included.
+    /// Fail if a merge, cherry-pick, revert, rebase or `git am` is in progress,
+    /// if a cherry-pick or revert sequence has picks left, or if the index has
+    /// unmerged paths. Committing during an operation concludes it with
+    /// whatever is in the tree, conflict markers included; committing during
+    /// a sequence publishes it half applied.
     async fn ensure_no_operation_in_progress(&self) -> Result<()> {
         // git can leave REBASE_HEAD behind after a rebase has finished (when
         // its last pick stopped on a conflict), so a rebase is detected by
@@ -194,8 +195,8 @@ impl Repo {
             }
         }
         // A range cherry-pick or revert resolved with `git commit` instead of
-        // `--continue` removes CHERRY_PICK_HEAD but leaves the sequencer
-        // directory with picks still to run.
+        // `--continue` removes CHERRY_PICK_HEAD or REVERT_HEAD but leaves the
+        // sequencer directory with picks still to run.
         let seq = self.git(&["rev-parse", "--git-path", "sequencer"]).await?;
         let seq = PathBuf::from(seq);
         let seq = if seq.is_absolute() {

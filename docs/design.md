@@ -382,7 +382,7 @@ models.
   2.40 (`--merge-base`); on older git it fails, so the branch is kept and named
   in a warning. A branch with commits that are neither is kept and named in a
   warning with its tip. A branch checked out anywhere is kept and named. Each
-deleted branch's job-branch record is removed with it.
+  deleted branch's job-branch record is removed with it.
 - Nothing is deleted for `state` `review`: the work may still change.
 - A dispatched worker's client refuses `complete`, as it refuses
   `checkpoint`.

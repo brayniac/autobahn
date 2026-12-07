@@ -73,7 +73,8 @@ and a `v<digit>` tag builds the server's Debian package.
 - autobahn-client: a checkpoint or a job's finish committed and pushed while a
   range cherry-pick or revert still had picks to run, as happens when a
   conflict was resolved with `git commit` instead of `--continue` (which
-  removes CHERRY_PICK_HEAD but leaves `.git/sequencer`). Both now refuse.
+  removes CHERRY_PICK_HEAD or REVERT_HEAD but leaves the sequencer
+  directory). Both now refuse.
   Affects 0.1.0 to 0.1.13. (AB-142)
 - autobahn-client: an attempt whose release ran out of budget (kept in
   `release.pending.json`) was uploaded as `failed` with no `handoff_id`, even
@@ -104,8 +105,8 @@ and a `v<digit>` tag builds the server's Debian package.
   2.54 leaves `REBASE_HEAD` behind in that case, and a headless worker's
   commits were then not pushed. A rebase is now detected by its `rebase-merge`
   or `rebase-apply` directory. A checkpoint during a `git am` that has not
-  finished is now refused, with "a git am is in progress". Affects 0.1.0 to 0.1.13.
-  (AB-141)
+  finished is now refused, with "a git am is in progress". Affects 0.1.0 to
+  0.1.13. (AB-141)
 - autobahn-client: jobs dispatched concurrently from one repository no longer
   warn "Shared repository state changed while the worker ran: config: changed"
   because of each other's job-branch upstreams, as they could in 0.1.13 and
