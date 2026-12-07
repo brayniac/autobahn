@@ -554,7 +554,9 @@ An attempt the job already uploaded is not changed.
 `resume_pending_attempts` runs after `resume_pending_releases` and leaves
 an attempt whose control directory still holds a release file with either
 field true. Without this, a start whose release got no response would
-upload the attempt unchanged.
+upload the attempt unchanged. A release that is refused, or whose file
+cannot be read, is renamed `release.rejected.json`; the attempt is then
+uploaded as built, `failed` with the release failure as its error.
 
 Each completion adds a warning to the job saying what a later client start
 did. A release made by `release_checked` (a job canceled while queued, a
