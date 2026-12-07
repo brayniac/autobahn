@@ -72,6 +72,8 @@ in the same round to remove that.
 | df8c344 (settle-only wait), sequential | 272 | 7 |
 | A/B batch 1, same rounds: 693c06b | 272 | 4 |
 | A/B batch 1, same rounds: 4d71d94 | 272 | 0 |
+| A/B batch 2, same rounds: 693c06b | 272 | 5 |
+| A/B batch 2, same rounds: 4d71d94 | 272 | 0 |
 
 The instrumentation in the first row runs only after the refusal, so it does
 not change the race. In A/B batch 1, 4d71d94 had one other failure: `wait_job`
@@ -79,8 +81,10 @@ returned the job still `running` after its 60 s timeout
 (`interrupt.rs:470`), in a copy whose 14 tests took 74 s. That is the
 load slowing the worker past the test's timeout, not a refusal.
 
-4 refusals against 0 in one batch of 272 each is weak on its own (Fisher's
-exact test, two-sided, p about 0.12).
+Batch 1 alone (4 against 0) is weak evidence: Fisher's exact test, two-sided,
+gives p = 0.12. Both batches together give 9 of 544 refused on 693c06b and 0
+of 544 on 4d71d94, p = 0.004. Batch 2 had no failures of any kind on
+4d71d94.
 
 ## What shipped
 
