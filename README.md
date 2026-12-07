@@ -204,8 +204,9 @@ build_dirs = ["target", "node_modules", ".venv"]   # the default; [] turns it of
 
 Stopping a supervisor with SIGTERM, SIGINT or SIGHUP while its worker runs
 stops the worker, commits what the worker left to a side branch named
-`<remote_branch>-<job id>` (for example `task/web-1-<job id>`), pushes it,
-and releases the task with a handoff naming that branch. A job whose
+`<remote_branch>-<job id>` (for example `task/web-1-<job id>`; trailing
+`-<job id>` suffixes of `<remote_branch>` are dropped first, so a job that
+continues on a side branch does not nest the name), pushes it, and releases the task with a handoff naming that branch. A job whose
 worker's head does not fast-forward the task branch pushes to the same side
 branch when someone else moved the task branch during the job; when nobody
 did, it keeps the task branch's commit on `<side branch>-replaced` and

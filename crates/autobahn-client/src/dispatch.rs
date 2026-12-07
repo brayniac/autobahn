@@ -2269,10 +2269,13 @@ pub(crate) async fn finish(
             });
         }
     };
-    let (target, pushed, push_note) = match plan {
+    // Each arm returns the note for a push that succeeded and, separately,
+    // the context for one that failed, so a failed push is never described
+    // as done.
+    let (target, pushed, push_note, tried) = match plan {
         PushPlan::FastForward => {
             let r = repo.push_no_verify(&target, &tip).await;
-            (target, r, None)
+            (target, r, None, None)
         }
         PushPlan::Replace { base } => {
             // The commit the branch is at now leaves it, so it is first kept on
@@ -2296,7 +2299,12 @@ pub(crate) async fn finish(
                          replaced (--force-with-lease={base}) and {base} was kept on {}/{backup}",
                         target.remote, target.remote_branch, target.remote
                     );
-                    (target, r, Some(note))
+                    let tried = format!(
+                        "tried to replace {}/{} with {tip} (--force-with-lease={base}) after \
+                         keeping {base} on {}/{backup}, which stays",
+                        target.remote, target.remote_branch, target.remote
+                    );
+                    (target, r, Some(note), Some(tried))
                 }
                 Err(e) => {
                     let note = format!(
@@ -2311,8 +2319,13 @@ pub(crate) async fn finish(
                         remote_branch: side.to_string(),
                         set_upstream: false,
                     };
+                    let tried = format!(
+                        "{base} could not be kept on {}/{backup} ({e:#}), so {}/{} was left as \
+                         it was; tried to push the work to {}/{side}",
+                        target.remote, target.remote, target.remote_branch, target.remote
+                    );
                     let r = repo.push_no_verify(&side_target, &tip).await;
-                    (side_target, r, Some(note))
+                    (side_target, r, Some(note), Some(tried))
                 }
             }
         }
@@ -2328,13 +2341,18 @@ pub(crate) async fn finish(
                 remote_branch: side.to_string(),
                 set_upstream: false,
             };
+            let tried = format!(
+                "{}/{} moved to {at} during the job and the worker's head {tip} does not \
+                 descend from it; tried to push the work to {}/{side}",
+                target.remote, target.remote_branch, target.remote
+            );
             let r = repo.push_no_verify(&side_target, &tip).await;
-            (side_target, r, Some(note))
+            (side_target, r, Some(note), Some(tried))
         }
     };
     if let Err(err) = pushed {
-        let err = match &push_note {
-            Some(n) => err.context(n.clone()),
+        let err = match tried {
+            Some(t) => err.context(t),
             None => err,
         };
         return Err(FinishError {
