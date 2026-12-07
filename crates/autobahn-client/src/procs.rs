@@ -1003,12 +1003,13 @@ mod sender_tests {
         std::fs::copy("/bin/sleep", &bin).unwrap();
         let mut child = std::process::Command::new(&bin).arg("20").spawn().unwrap();
         // Until the child execs it is a fork of this test binary, and its
-        // exe path is ours. Poll until the path changes (bounded).
+        // exe path is ours (Linux) or unreadable. Poll until a different path
+        // appears (bounded).
         let own = exe_path(std::process::id() as i32);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let got = loop {
             let got = exe_path(child.id() as i32);
-            if got != own || std::time::Instant::now() >= deadline {
+            if (got.is_some() && got != own) || std::time::Instant::now() >= deadline {
                 break got;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
