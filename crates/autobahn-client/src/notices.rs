@@ -32,7 +32,8 @@ pub const WINDOW: Duration = Duration::from_secs(24 * 3600);
 /// the supervisor sends the worker's group SIGTERM, then SIGKILL after up
 /// to 60 s, and moves to `finishing`. It records a move of the deadline of
 /// more than 5 s (progress, time the machine spent suspended) within 10 s,
-/// and an `extend_job` within about 1 s.
+/// and an `extend_job` within about 1 s. Time suspended during the 60 s
+/// moves the recorded deadline later within about 1 s of waking.
 /// So a job still `running` after this has a supervisor that is not acting
 /// on its deadline.
 pub const OVERDUE_GRACE: Duration = Duration::from_secs(120);

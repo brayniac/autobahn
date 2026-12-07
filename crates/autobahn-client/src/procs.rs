@@ -274,8 +274,9 @@ pub fn group_has_live_member(pgid: i32) -> io::Result<bool> {
 /// process group. Claude Code runs each Bash tool call in a process group
 /// of its own, while its MCP servers stay in its group, so for a Claude
 /// Code worker this is "a tool call is running" (docs/design.md, "Worker
-/// deadlines"). A process that left the group and was reparented to init
-/// (a daemon that forked twice) does not count.
+/// deadlines"). A process that left the group and was reparented to a
+/// process outside it (a daemon that forked twice, reparented to init or to
+/// a subreaper such as `systemd --user`) does not count.
 pub fn child_outside_group(pgid: i32) -> io::Result<bool> {
     let all = all_processes()?;
     let members: std::collections::HashSet<i32> = all

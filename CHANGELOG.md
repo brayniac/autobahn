@@ -51,6 +51,15 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ### Fixed
 
+- autobahn-client: an `extend_job` made in the last second before a worker's
+  idle deadline was lost. The tool returned a warning that the extension was not
+  applied, and the job ended `timed_out`. The supervisor now applies pending
+  requests, and checks for progress, when the deadline fires, and stops the
+  worker only if neither moved the deadline. Affects 0.1.10 to 0.1.13. (AB-107)
+- autobahn-client: `notices` could report a job as `overdue` when the
+  machine was suspended for over a minute during the 60 s between SIGTERM
+  and SIGKILL. The supervisor now moves `deadline_ms` later by the time
+  suspended during that wait too. Affects 0.1.10 to 0.1.13. (AB-107)
 - autobahn-client: an attempt whose release ran out of budget (kept in
   `release.pending.json`) was uploaded as `failed` with no `handoff_id`, even
   after the next client start made the release. When that start makes the
@@ -593,7 +602,9 @@ and a `v<digit>` tag builds the server's Debian package.
 - autobahn-client: a dispatched worker's environment includes
   `AUTOBAHN_STATE_DIR`, set to the dispatching client's state directory, so
   the worker's own `autobahn-client` finds its job for `extend_job` and
-  `job_status` when the lead does not use the default directory. (AB-65)
+  `job_status` when the lead does not use the default directory. An
+  `AUTOBAHN_STATE_DIR` named in the worker's `env` allowlist is replaced by
+  this value. (AB-65)
 - autobahn-server answers 503 with `Retry-After: 1` when a request's
   database statement fails with SQLITE_BUSY (`database is locked`, after the
   30 s busy timeout) or SQLITE_LOCKED. An MCP tool call gets a tool error

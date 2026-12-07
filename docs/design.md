@@ -1036,8 +1036,9 @@ to the command line through `{prompt}`, or to stdin when the command has no
 
 Each job runs in its own supervisor process, detached from the client
 (Job supervisors), so it survives the client exiting or being killed. The
-supervisor renews the lease every 10 minutes while the worker runs and kills
-it at its timeout or when any client on the machine calls `cancel_job`.
+supervisor renews the lease every 10 minutes while the worker runs and stops
+it at its deadline (Worker deadlines) or kills it when any client on the
+machine calls `cancel_job`.
 When the worker exits, the supervisor commits what it left, pushes, and
 releases the task with the worker's handoff: to `review` if it exited 0, else `ready`. If the worker
 wrote no handoff, the client writes one from the tail of its log. The
@@ -3350,17 +3351,21 @@ A process that a tool call left running in its own group, as a direct
 child of the worker, keeps counting as progress, and that worker runs to
 its cap. So does a child that one of the worker's MCP servers starts in
 a group of its own, since the MCP servers are members of the worker's
-group. A daemon that forked twice is reparented to init and does not
-count.
+group. A daemon that forked twice is reparented to a process outside the
+worker's group (init, or a subreaper such as `systemd --user`) and does
+not count.
 
 `extend_job`. The MCP tool takes a job id and a number of minutes
 (1-1440). It writes `extend.<ms>-<pid>-<random>` in the control directory,
 holding `{"until_ms": now + minutes}`, one file per request so two
 requests never overwrite each other. The supervisor reads these files on
-its 1 s poll, moves the idle deadline to at least `until_ms`, writes
-`state.json`, then removes the files, so the tool reads the new deadline
-once its file is gone. The tool waits up to 5 s for that, and returns the
-job with a warning when the supervisor did not apply it (the worker reached
+its 1 s poll and again when the deadline fires, moves the idle deadline to
+at least `until_ms`, writes `state.json`, then removes the files, so the
+tool reads the new deadline once its file is gone. When the deadline fires,
+the supervisor also runs a progress check, and stops the worker only if
+neither the requests nor the check moved the deadline (AB-107). The tool
+waits up to 5 s for its file to be removed, and returns the job with a
+warning when the supervisor did not apply it (the worker reached
 its deadline meanwhile, the supervisor is not running, or it was started by
 an older client, which ignores the file) or when the cap cut the extension.
 It refuses a job already past its `deadline_ms`, whose worker is being
@@ -3382,7 +3387,11 @@ exited after SIGTERM", or "it reached its cap of <n> s (max_minutes)". What
 the worker left is committed and pushed as for any other end. A signal to the
 supervisor kills the group at once. `cancel_job` also kills it at once during
 the grace period: the supervisor checks the cancel file once a second there
-too, and the job ends `canceled`.
+too, and the job ends `canceled`. On the same 1 s poll it moves `deadline_ms`
+in `state.json` later by any time the machine spent suspended during the
+grace period, once that exceeds 5 s, so `notices` does not report the job as
+`overdue` while the grace timer, which does not count suspended time, is still
+running (AB-107).
 
 The final result (AB-110, journal `2026-12-03-stop-after-result.md`). A
 worker with `trajectory_format = "claude-stream-json"` has finished at its
@@ -3592,9 +3601,10 @@ finder passes its own hooks on.
   - `in_uploading`: in the supervisor, after the `uploading` write and
     before the worktree removal ("After the worker", steps 5 and 6);
   - `before_kill`: in a recovery process, before step 2.
-- `timeout_ms`: overrides the worker's timeout in the supervisor. A test
-  cannot reach a supervisor's clock with `tokio::time::pause` and
-  `advance`, which act only on the runtime of the process that calls them.
+- `timeout_ms`: overrides the worker's cap (`max_minutes`) in the
+  supervisor. A test cannot reach a supervisor's clock with
+  `tokio::time::pause` and `advance`, which act only on the runtime of the
+  process that calls them.
 - `queue_poll_offset_ms`: a delay before each queue round, so a test can
   make later tickets poll first.
 - `release_response_lost`: in the supervisor, `finish` returns an error
