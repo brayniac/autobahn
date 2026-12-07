@@ -30,6 +30,16 @@ and a `v<digit>` tag builds the server's Debian package.
   later start instead of uploading it unchanged. Affects 0.1.9 to 0.1.13.
   Library callers: `supervisor::PendingRelease` gains `workers_handoff` and
   `worker_succeeded`. (AB-97)
+- autobahn-client: a `dispatch` started just as an earlier job on the same task
+  ended could be refused with "already has a dispatch in progress on this
+  machine". The common case was a dispatch retried after an interrupted one
+  (its client exited before the supervisor started), as the new client's
+  recovery of the interrupted dispatch finished: 0.1.12 and 0.1.13 promise that
+  retry makes one job. A recovery or supervisor marks its job `done` and
+  releases the job's lock a few milliseconds before the task lock. When the
+  task lock is held and no unfinished job is on the task, `dispatch` now
+  retries the lock for up to 5 s before refusing. A held lock with an
+  unfinished job is still refused at once. (AB-132)
 
 ## 0.1.13 - 2026-12-05
 
