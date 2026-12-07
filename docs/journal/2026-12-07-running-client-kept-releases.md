@@ -1,11 +1,11 @@
 ---
 status: shipped
 opened: 2026-12-07
-updated: 2026-12-07
+updated: 2026-12-08
 task: AB-100
 branch: task/ab-100
 prs: []
-commits: [85f954b]
+commits: [85f954b, ee1e917, 083d44e]
 ---
 # A running client sends kept releases
 
@@ -56,6 +56,13 @@ Verification (mutation, one run each):
 - The restart test asserts the new server answered at least one 404 and got
   one `initialize`; both the safe `get_task` and the unsent-only
   `claim_task` succeed after it.
+- `update_pending_attempt` moved before `remove_file` in `complete_pending_release`:
+  `cargo test -p autobahn-client --test supervisor a_running_client_completes a_kept_release_already_applied`
+  passes (commit `ee1e917`).
+- "later client start" text replaced: the three supervisor tests
+  `a_running_client_completes` and `a_kept_release_already_applied` pass,
+  and `calls_across_a_server_restart_that_loses_the_session_succeed` passes
+  (commit `083d44e`).
 
 ## Decisions
 
@@ -78,9 +85,12 @@ Verification (mutation, one run each):
   the client started was never sent by that client.
 - Testing the loop through a library call only: the test drives the real
   binary (`McpProc`), so it fails if `main.rs` does not start the loop.
+- Dropping a `release.pending.json` a client cannot send (another server,
+  a worker missing from `client.toml`, no token): every 60 s it is looked
+  at and its warning logged, which is the desired behavior. If a client
+  should silently skip an un-sendable file instead, reopen condition: a
+  production incident where the 60 s log spam causes a monitoring alert.
 
 ## Left to do
 
-- A `release.pending.json` this client cannot send (another server, a
-  worker missing from `client.toml`, no token) is looked at every 60 s and
-  logs its warning each time.
+None.
