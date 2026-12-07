@@ -77,6 +77,9 @@ pub(crate) const LEASE_MINUTES: i64 = 60;
 /// most one `release_task`, each with the 15-minute supervisor budget, so a
 /// slow server can outlast this; the retry then refuses as before.
 const INTERRUPTED_DISPATCH_WAIT: Duration = Duration::from_secs(30);
+/// How long `dispatch` retries a held task lock when no unfinished job is
+/// on the task (`Dispatcher::take_task_lock`).
+const TASK_LOCK_WAIT: Duration = Duration::from_secs(5);
 pub(crate) const RENEW_EVERY: Duration = Duration::from_secs(10 * 60);
 /// How much of the worker's log is used as the handoff when it wrote none.
 const LOG_TAIL_BYTES: usize = 8 * 1024;
@@ -780,14 +783,7 @@ impl Dispatcher {
             self.settle_interrupted_dispatch(&id).await?;
         }
         // 2.
-        let Some(task_lock) = procs::try_lock(&layout.task_lock(task))? else {
-            match self.unfinished_on_task(task).first() {
-                Some((id, phase)) => {
-                    bail!("{task} already has a job on this machine (job {id}, phase {phase})")
-                }
-                None => bail!("{task} already has a dispatch in progress on this machine"),
-            }
-        };
+        let task_lock = self.take_task_lock(task, TASK_LOCK_WAIT).await?;
         // 3.
         for (id, phase) in self.unfinished_on_resolved_task(task, &tracker).await {
             let ctl = layout.ctl(&id);
@@ -1047,6 +1043,31 @@ impl Dispatcher {
         drop(task_lock);
         self.wait_dispatch(&id, status, &tracker, task, &prior_state)
             .await
+    }
+
+    /// Step 2: take `task`'s lock. A held lock with an unfinished job on the
+    /// task is refused at once. A held lock with none is retried every
+    /// 100 ms for up to `wait`, rescanning each time. The scan reads only
+    /// `phase` from state.json, and a recovery or supervisor writes `done`
+    /// before it exits and closes the task lock, so a dispatch that starts
+    /// just after a job ends can find the task lock held with no unfinished
+    /// job (AB-132). Another dispatch in its steps 2 to 5 also holds it with
+    /// no job yet; once it writes its job, the refusal names that job.
+    async fn take_task_lock(&self, task: &str, wait: Duration) -> Result<std::fs::File> {
+        let path = self.layout().task_lock(task);
+        let started = tokio::time::Instant::now();
+        loop {
+            if let Some(lock) = procs::try_lock(&path)? {
+                return Ok(lock);
+            }
+            if let Some((id, phase)) = self.unfinished_on_task(task).first() {
+                bail!("{task} already has a job on this machine (job {id}, phase {phase})");
+            }
+            if started.elapsed() >= wait {
+                bail!("{task} already has a dispatch in progress on this machine");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 
     /// If job `id` is a dispatch whose process died before its supervisor
@@ -3254,5 +3275,171 @@ mod tests {
             err.contains("over the limit"),
             "expected the size warning, got: {err}"
         );
+    }
+
+    fn test_job(id: &str, task: &str, dir: &Path) -> Job {
+        Job {
+            id: id.into(),
+            task: task.into(),
+            worker: "w".into(),
+            agent: "claude".into(),
+            model: None,
+            billing: Billing::Local,
+            state: JobState::Running,
+            branch: String::new(),
+            base: String::new(),
+            base_commit: String::new(),
+            warnings: Vec::new(),
+            worktree: dir.join("wt"),
+            cleaned_up: false,
+            repo: dir.join("repo"),
+            log: dir.join("log"),
+            exit_code: None,
+            error: None,
+            code: None,
+            handoff: None,
+            attempt: None,
+            phase: None,
+            end: None,
+            queue: None,
+            deadline_ms: None,
+            max_deadline_ms: None,
+            last_progress_ms: None,
+            last_progress: None,
+            stopped_after_result: false,
+        }
+    }
+
+    fn test_dispatcher(dir: &Path) -> Arc<Dispatcher> {
+        let d = Dispatcher::new(
+            Config::default(),
+            "http://x".into(),
+            dir.to_path_buf(),
+            vec![],
+            None,
+        );
+        std::fs::create_dir_all(d.layout().locks()).unwrap();
+        d
+    }
+
+    /// AB-132: a recovery writes `done` before it exits and closes the task
+    /// lock. A dispatch that found the task lock held with no
+    /// unfinished job refused with "already has a dispatch in progress";
+    /// it now waits for the lock.
+    #[tokio::test]
+    async fn the_task_lock_is_waited_for_when_no_job_is_unfinished() {
+        let t = tempfile::tempdir().unwrap();
+        let d = test_dispatcher(t.path());
+        let layout = d.layout();
+        let ctl = layout.ctl("j1");
+        std::fs::create_dir_all(&ctl).unwrap();
+        let mut st = State::new(
+            test_job("j1", "WEB-1", t.path()),
+            "ready".into(),
+            "w".into(),
+        );
+        st.recovering_from = Some(Phase::Dispatching);
+        st.phase = Phase::Done;
+        jobfiles::write_state(&ctl, &mut st, false).unwrap();
+        // The recovery's last moment: the job is done, the task lock held.
+        let held = procs::try_lock(&layout.task_lock("WEB-1"))
+            .unwrap()
+            .unwrap();
+        let take = {
+            let d = d.clone();
+            tokio::spawn(async move { d.take_task_lock("WEB-1", Duration::from_secs(5)).await })
+        };
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!take.is_finished(), "{:?}", take.await);
+        drop(held);
+        let r = tokio::time::timeout(Duration::from_secs(5), take)
+            .await
+            .expect("the lock was not taken once free")
+            .unwrap();
+        assert!(r.is_ok(), "{r:?}");
+    }
+
+    /// A held task lock with an unfinished job on the task is refused at
+    /// once, naming the job; one held past the wait with no job is refused
+    /// as a dispatch in progress.
+    #[tokio::test]
+    async fn a_held_task_lock_is_refused() {
+        let t = tempfile::tempdir().unwrap();
+        let d = test_dispatcher(t.path());
+        let layout = d.layout();
+        let _held = procs::try_lock(&layout.task_lock("WEB-1"))
+            .unwrap()
+            .unwrap();
+        // Bounded, so a mutant that never stops waiting fails, not hangs.
+        let e = tokio::time::timeout(
+            Duration::from_secs(2),
+            d.take_task_lock("WEB-1", Duration::from_millis(300)),
+        )
+        .await
+        .expect("the wait did not end")
+        .unwrap_err();
+        assert!(
+            format!("{e:#}").contains("WEB-1 already has a dispatch in progress"),
+            "{e:#}"
+        );
+        let ctl = layout.ctl("j2");
+        std::fs::create_dir_all(&ctl).unwrap();
+        let mut st = State::new(
+            test_job("j2", "WEB-1", t.path()),
+            "ready".into(),
+            "w".into(),
+        );
+        st.phase = Phase::Running;
+        jobfiles::write_state(&ctl, &mut st, false).unwrap();
+        let started = std::time::Instant::now();
+        let e = d
+            .take_task_lock("WEB-1", Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{e:#}").contains("already has a job on this machine (job j2"),
+            "{e:#}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    /// The scan is repeated on every retry: a job that appears while the
+    /// lock is held (another dispatch writing its job) ends the wait at
+    /// once with a refusal naming it, not after the full wait.
+    #[tokio::test]
+    async fn a_job_written_during_the_wait_is_refused_at_once() {
+        let t = tempfile::tempdir().unwrap();
+        let d = test_dispatcher(t.path());
+        let layout = d.layout();
+        let _held = procs::try_lock(&layout.task_lock("WEB-1"))
+            .unwrap()
+            .unwrap();
+        let started = std::time::Instant::now();
+        let take = {
+            let d = d.clone();
+            tokio::spawn(async move { d.take_task_lock("WEB-1", Duration::from_secs(5)).await })
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!take.is_finished(), "{:?}", take.await);
+        let ctl = layout.ctl("j3");
+        std::fs::create_dir_all(&ctl).unwrap();
+        let mut st = State::new(
+            test_job("j3", "WEB-1", t.path()),
+            "ready".into(),
+            "w".into(),
+        );
+        st.phase = Phase::Running;
+        jobfiles::write_state(&ctl, &mut st, false).unwrap();
+        let e = tokio::time::timeout(Duration::from_secs(6), take)
+            .await
+            .expect("the wait did not end")
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            format!("{e:#}").contains("already has a job on this machine (job j3"),
+            "{e:#}"
+        );
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(1), "took {took:?}");
     }
 }
