@@ -2868,7 +2868,7 @@ async fn stop(
     let side = prep
         .push_target
         .as_ref()
-        .map(|t| format!("{}-{}", t.remote_branch, sup.id));
+        .map(|t| side_branch_name(t, &sup.id));
     // A FIFO the worker put at `info/attributes` or `info/exclude` blocks every
     // git command until its 300 s timeout. With one there, run no git.
     let blocked = if in_worker {
@@ -3029,6 +3029,13 @@ async fn stop(
         s.job.warnings.extend(gc_notes);
         finish_done(s, End::Terminated, Some(error));
     })
+}
+
+/// The job's side branch on the push target's remote: where the stop path
+/// pushes, and where `finish` pushes a head that does not fast-forward a task
+/// branch someone else moved during the job.
+fn side_branch_name(target: &PushTarget, id: &str) -> String {
+    format!("{}-{id}", target.remote_branch)
 }
 
 /// Commit what the worker left and push it to the side branch. On failure,
@@ -3237,6 +3244,7 @@ async fn after_worker(sup: &mut Sup, sig: &Signals, lr: LoopResult, prep: &Prepa
         sup.exit_point("in_finishing_git");
     }
     let target = prep.push_target.clone().context("no push target")?;
+    let base_commit = sup.st().job.base_commit;
     let fhooks = FinishHooks {
         release_response_lost: sup.hooks.release_response_lost,
         push_error_after_push: sup.hooks.push_error_after_push,
@@ -3262,17 +3270,20 @@ async fn after_worker(sup: &mut Sup, sig: &Signals, lr: LoopResult, prep: &Prepa
             error.is_none(),
             lost_state(&sup.st().prior_state),
             target.clone(),
+            &base_commit,
+            &side_branch_name(&target, &sup.id),
             &fhooks,
         )
         .await
     };
     // 3.
     match finished {
-        Ok((code, handoff)) => {
+        Ok(f) => {
             sup.save(|s| {
                 s.finish_returned = true;
-                s.job.code = Some(code);
-                s.job.handoff = handoff;
+                s.job.code = Some(f.code);
+                s.job.handoff = f.handoff;
+                s.job.warnings.extend(f.push_note);
                 s.job.error = error.clone();
                 s.job.exit_code = lr.exit_code;
                 s.released = true;
@@ -3281,9 +3292,15 @@ async fn after_worker(sup: &mut Sup, sig: &Signals, lr: LoopResult, prep: &Prepa
         Err(fe) => {
             let mut pushed: Option<CodeRef> = None;
             let mut check = None;
+            // Where the push went: the task branch, or the side branch when
+            // the worker's head did not fast-forward it.
+            let target = match &fe.at {
+                FinishFail::Push { target: t, .. } => t.clone(),
+                _ => target,
+            };
             match &fe.at {
                 FinishFail::Release { code } => pushed = Some(code.clone()),
-                FinishFail::Push { tip } => {
+                FinishFail::Push { tip, .. } => {
                     let c = check_pushed(
                         sup.worktree(),
                         &sup.hooks_dir(),
@@ -4106,16 +4123,40 @@ async fn recovery_handoff(
     let mut check_note = None;
     if let Some(c) = &st.job.code {
         code = Some(c.clone());
-    } else if moved && let (Some(h), Some(t)) = (head.as_deref(), st.push_target.as_ref()) {
-        match check_pushed(
+    } else if moved && let (Some(h), Some(task_target)) = (head.as_deref(), st.push_target.as_ref())
+    {
+        // `finish` pushes to the task branch, or to the side branch when the
+        // head did not fast-forward a task branch someone else moved; the
+        // side branch is checked only when the task branch does not have it.
+        let side = PushTarget {
+            remote_branch: side_branch_name(task_target, &sup.id),
+            set_upstream: false,
+            ..task_target.clone()
+        };
+        let mut t = task_target;
+        let mut c = check_pushed(
             sup.worktree(),
             &sup.hooks_dir(),
             t,
             h,
             &sup.spec.retry_delays(),
         )
-        .await
+        .await;
+        if c == PushCheck::NotMade
+            && check_pushed(
+                sup.worktree(),
+                &sup.hooks_dir(),
+                &side,
+                h,
+                &sup.spec.retry_delays(),
+            )
+            .await
+                == PushCheck::Made
         {
+            t = &side;
+            c = PushCheck::Made;
+        }
+        match c {
             PushCheck::Made => {
                 code = Some(CodeRef {
                     repo: t.url.clone(),
