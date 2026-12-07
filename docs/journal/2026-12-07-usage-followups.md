@@ -23,8 +23,10 @@ outside one transaction; and `usage::pi` parsed on an async worker thread.
 - `NewAttempt.usage`: set by `attach_trajectory` in
   `crates/autobahn-client/src/dispatch.rs` when the trajectory is left out
   (over 16 MiB, or over the request body limit). `usage_of_files` reads the
-  files a line at a time into `autobahn_types::usage::LineExtractor`, so
-  memory use is one line and there is no size cap.
+  files a line at a time (`feed_lines`) into
+  `autobahn_types::usage::LineExtractor`. A line over `MAX_USAGE_LINE`
+  (16 MiB) is skipped without being held, so memory use is bounded by that;
+  there is no cap on total size. Test `an_over_long_usage_line_is_skipped`.
 - `record_attempt` in `crates/autobahn-server/src/service/training.rs`
   extracts from a sent trajectory in `spawn_blocking`; only a request with no
   trajectory has its `usage` stored, through `Usage::bounded`.

@@ -138,6 +138,9 @@ const MAX_ATTEMPT_TRAJECTORY: usize = 16 * 1024 * 1024;
 
 /// Largest attempt request body, under the server's 48 MiB limit.
 const MAX_ATTEMPT_BODY: usize = 44 * 1024 * 1024;
+/// Longest trajectory line read for usage. A longer line is skipped, so
+/// reading usage holds at most this much of a file.
+const MAX_USAGE_LINE: usize = 16 * 1024 * 1024;
 /// How long `dispatch` waits for the supervisor to report the job queued,
 /// its worker started, or its start failed: the 300 s git timeout of `git
 /// worktree add` plus a margin.
@@ -2207,11 +2210,11 @@ pub(crate) fn attach_trajectory(
     notes
 }
 
-/// Usage read from the trajectory files, one line at a time, so memory use
-/// is one line however large the files are. `None` if the format has none
-/// or a file is not a readable regular file with UTF-8 lines.
+/// Usage read from the trajectory files, one line at a time. A line over
+/// `MAX_USAGE_LINE` bytes is skipped, so memory use is at most one such line
+/// however large the files are. `None` if the format has none or a file is
+/// not a readable regular file with UTF-8 lines.
 fn usage_of_files(dir: &Path, only: Option<&str>, format: Option<&str>) -> Option<usage::Usage> {
-    use std::io::BufRead;
     use std::os::unix::fs::OpenOptionsExt;
     let mut ex = usage::LineExtractor::new(format?)?;
     for (path, _) in list_trajectory_files(dir, only) {
@@ -2223,11 +2226,38 @@ fn usage_of_files(dir: &Path, only: Option<&str>, format: Option<&str>) -> Optio
         if !f.metadata().ok()?.file_type().is_file() {
             return None;
         }
-        for line in std::io::BufReader::new(f).lines() {
-            ex.feed(&line.ok()?);
-        }
+        feed_lines(std::io::BufReader::new(f), MAX_USAGE_LINE, |l| ex.feed(l))?;
     }
     ex.finish()
+}
+
+/// Pass each line of `r` to `feed`, without its `\n` or `\r\n`, skipping
+/// lines over `max` bytes without holding them. `None` on a read error or a
+/// line that is not UTF-8.
+fn feed_lines(mut r: impl std::io::BufRead, max: usize, mut feed: impl FnMut(&str)) -> Option<()> {
+    use std::io::{BufRead, Read};
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let n = (&mut r)
+            .take(max as u64 + 1)
+            .read_until(b'\n', &mut buf)
+            .ok()?;
+        if n == 0 {
+            return Some(());
+        }
+        if buf.last() == Some(&b'\n') {
+            buf.pop();
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+        } else if n > max {
+            // Over-long: drop the rest of the line unread into memory.
+            r.skip_until(b'\n').ok()?;
+            continue;
+        }
+        feed(std::str::from_utf8(&buf).ok()?);
+    }
 }
 
 /// `git diff` from `base` to the worktree's files, capped. External diff
@@ -3122,6 +3152,16 @@ mod tests {
 
     /// A trajectory over the upload cap is left out, and its usage is sent
     /// in its place.
+    #[test]
+    fn an_over_long_usage_line_is_skipped() {
+        let input = b"short\r\n0123456789abcdef-over\nexact-len-16byte\nlast";
+        let mut fed = Vec::new();
+        feed_lines(&input[..], 16, |l| fed.push(l.to_string())).unwrap();
+        assert_eq!(fed, ["short", "exact-len-16byte", "last"]);
+        // A line that is not UTF-8 gives None, as before.
+        assert!(feed_lines(&b"ok\n\xff\n"[..], 16, |_| {}).is_none());
+    }
+
     #[test]
     fn an_over_cap_trajectory_is_replaced_by_its_usage() {
         let dir = tempfile::tempdir().unwrap();

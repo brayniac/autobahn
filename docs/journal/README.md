@@ -49,7 +49,6 @@ optional.
 
 | State | Required in the body |
 | --- | --- |
-| 2026-12-07 | [Usage and /metrics follow-ups](2026-12-07-usage-followups.md) | shipped | client-extracted usage for trajectories over the upload cap, one read transaction per scrape, pi parse in `spawn_blocking` |
 | `open` | The current result or "outcome open". If paused or blocked, the blocker and the condition for restarting. |
 | `shipped` | What landed, the PR or commit, and the verification command and result. |
 | `no-go` | What was tried, the mechanism it failed by, the numbers, and a concrete reopen condition. |
@@ -86,6 +85,7 @@ Newest first. Entries dated 2026-11-30 are retrospective, reconstructed on
 
 | Opened | Effort | Status | Result |
 | --- | --- | --- | --- |
+| 2026-12-07 | [Usage and /metrics follow-ups](2026-12-07-usage-followups.md) | shipped | client-extracted usage for trajectories over the upload cap, one read transaction per scrape, pi parse in `spawn_blocking` |
 | 2026-12-07 | [a_failed_upload_is_retried_and_stored_once: the test's 200 ms retry budget ran out under load](2026-12-07-upload-retry-budget-flake.md) | shipped | The failure was the `job.attempt` assertion, not the warnings one; warning "the attempt was not recorded on the server: ... unreachable for 0.2 s (2 tries): POST /api/attempts: 503" on the `DropResponse` pass; test budget 200 ms to 30 s (5/212 to 0/212 loaded runs); AB-120's race explanation refuted |
 | 2026-12-07 | [Concurrent dispatches: write the job branch's record before the branch](2026-12-07-job-branch-record-before-branch.md) | shipped | Supervisor writes the record before `worktree add -b`, closing the window where another job saw the branch with no record; preexisting-branch check kept (owner); removal counts once keys and branch are gone, record may remain |
 | 2026-12-07 | [`complete` deletes a finished task's branches](2026-12-07-complete-deletes-task-branch.md) | shipped | Client `complete` calls `complete_task`, then deletes merged `task/<ref>` (fast-forward, squash via `merge-tree`, or PR head via `gh`), merged local job branches and clean job worktrees; unmerged work kept with a warning |
