@@ -3198,12 +3198,20 @@ fn held_by_a_forked_child(lock: &Path, ms: u32) -> libc::pid_t {
         );
         std::thread::sleep(Duration::from_millis(10));
     };
-    // SAFETY: the child calls only async-signal-safe functions (usleep,
-    // _exit) before it exits.
+    let keep = std::os::fd::AsRawFd::as_raw_fd(&f);
+    // SAFETY: the child calls only getdtablesize (a read of a limit) and
+    // close, poll and _exit (async-signal-safe in POSIX) before it exits. It
+    // closes the other descriptors it inherited (up to 4096), so it holds no
+    // other test's locks or pipe ends while it waits.
     let pid = unsafe { libc::fork() };
     if pid == 0 {
         unsafe {
-            libc::usleep(ms * 1000);
+            for fd in 3..libc::getdtablesize().min(4096) {
+                if fd != keep {
+                    libc::close(fd);
+                }
+            }
+            libc::poll(std::ptr::null_mut(), 0, ms as i32);
             libc::_exit(0);
         }
     }

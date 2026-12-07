@@ -37,7 +37,9 @@ a process forked from the test binary during the release pass.
 ## Measurements
 
 All on a 16-CPU Mac shared with other sessions. "Run" is one run of the
-whole `supervisor` test binary.
+whole `supervisor` test binary. ffe2ee8, 183b874, 80adee5 and 9a8de4c name
+the worker's builds before the branch was rebased for merge; they are not
+in the tree. The code that shipped is this change's squash commit.
 
 | Build | Runs | Failed | What failed |
 | --- | --- | --- | --- |
@@ -86,14 +88,15 @@ rebased fix; 3 runs of each mutation, all failed):
 - `RESUME_LOCK_WAIT` (1 s), `CtlLock`, `lock_ctl` and `LockRetry` in
   `crates/autobahn-client/src/dispatch.rs`. Both resumes try a held lock
   again every 50 ms until 1 s after the first round that found one held
-  (ffe2ee8). `resume_pending_releases` moved its per-job body into
+  `resume_pending_releases` moved its per-job body into
   `resume_release`.
 - `retried()` removed from `tests/supervisor.rs`; each kept-release test
-  calls each resume once (ffe2ee8).
+  calls each resume once.
 - Test `client_start_resumes_wait_for_a_lock_a_forked_child_holds`: a job
   with a kept release; for each resume, a child forked with the job's lock
   keeps it for 100 ms while the parent's copy is closed; each resume must
-  take the job (ffe2ee8, helper fixed in 183b874).
+  take the job. The helper waits until it holds the lock before it forks,
+  and the child closes every other inherited descriptor before it waits.
 - `docs/design.md` (kept releases; "Who finds dead jobs") and `CHANGELOG.md`
   Unreleased, Fixed.
 

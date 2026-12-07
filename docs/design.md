@@ -562,10 +562,7 @@ itself runs out of budget, the fallback handoff is kept the same way.
 When a client starts, after recovering dead jobs and before uploading
 pending attempts, it completes each `release.pending.json` of a job that is
 done and whose supervisor lock is free, as the worker named in the file, if
-the file's server is the client's. A lock that is held is tried again every
-50 ms for up to 1 s (`RESUME_LOCK_WAIT`) before the job is left for a later
-start: a child forked from the client process holds a copy of any lock the
-client held at the fork until the child's exec closes it (AB-96).
+the file's server is the client's:
 
 - The lease check passes: `release_task` with the kept handoff into the kept
   state. The job's `released` becomes true.
@@ -578,6 +575,11 @@ client held at the fork until the child's exec closes it (AB-96).
   and not sent again.
 - The lease check or the call gets no response: the file stays for the next
   start.
+
+If the job's lock is held, the client tries it again every 50 ms for up to
+1 s (`RESUME_LOCK_WAIT`) before leaving the job for a later start. A child
+forked from the client holds a copy of any lock the client held at the fork
+until the child's exec closes it (AB-96).
 
 Only a client start sends a kept release. A job that ran longer than 30
 minutes has at most 30 minutes of lease left when its worker exits, because

@@ -1758,7 +1758,9 @@ impl Dispatcher {
     /// still fails, one written for another server, and one the server
     /// answers 403 or 404 (it may be the wrong server or token) stay for a
     /// later start; one that does not parse, or that the server refuses for
-    /// good, is moved to `attempt.rejected.json`.
+    /// good, is moved to `attempt.rejected.json`. A control directory with an
+    /// `attempt.pending.json` whose lock is held is tried again for up to
+    /// [`RESUME_LOCK_WAIT`]; other held directories are skipped.
     pub async fn resume_pending_attempts(&self) -> Vec<String> {
         let server_now = self.server();
         let mut dirs: Vec<PathBuf> = std::fs::read_dir(self.state_dir.join("jobs"))
