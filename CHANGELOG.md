@@ -61,15 +61,6 @@ and a `v<digit>` tag builds the server's Debian package.
   machine was suspended for over a minute during the 60 s between SIGTERM
   and SIGKILL. The supervisor now moves `deadline_ms` later by the time
   suspended during that wait too. Affects 0.1.10 to 0.1.13. (AB-107)
-- autobahn-client: `complete` removes the job-branch record of each local
-  branch it deletes. A leftover record made a later `task/<ref>` with no
-  upstream look like a job branch, so setting its upstream to the recorded
-  values was not reported as "config: changed". (AB-142)
-- autobahn-client: `checkpoint` names an unfinished `git am` ("a git am is in
-  progress") instead of calling it a rebase, and refuses while a range
-  cherry-pick or revert has picks left in `.git/sequencer`, which happens when
-  a conflict was resolved with `git commit` instead of `--continue`. Dispatch's
-  "branch already exists" error now says to dispatch again. (AB-142)
 - autobahn-client: a checkpoint or a job's finish committed and pushed while a
   range cherry-pick or revert still had picks to run, as happens when a
   conflict was resolved with `git commit` instead of `--continue` (which
