@@ -100,6 +100,12 @@ pub struct Hooks {
     /// Overrides the worker's `result_grace_seconds`.
     #[serde(default)]
     pub result_grace_ms: Option<u64>,
+    /// At the deadline, before the worker is stopped, move `deadline_ms`
+    /// in state.json and the supervisor's record of it this many ms
+    /// earlier, as a machine suspended that long after the last poll tick
+    /// leaves them.
+    #[serde(default)]
+    pub stale_deadline_ms: Option<u64>,
     /// Overrides [`AFTER_WORKER_LIMIT`].
     #[serde(default)]
     pub after_worker_limit_ms: Option<u64>,
@@ -2401,7 +2407,7 @@ async fn worker_stage(
                 // An `extend_job` request or progress since the last poll or
                 // check: `extend_job` accepts a request until the deadline,
                 // and the poll reads requests only once a second.
-                let extends = apply_extends(sup, &mut dl);
+                let extends = apply_extends(sup, &mut dl, " at the deadline");
                 if let Some(k) = probe.check().await {
                     dl.progress(tokio::time::Instant::now());
                     last_kind = k;
@@ -2418,6 +2424,12 @@ async fn worker_stage(
                     }
                     continue;
                 }
+                // Test hook: a suspend just before the deadline.
+                if let Some(ms) = sup.hooks.stale_deadline_ms.filter(|_| cfg!(debug_assertions)) {
+                    recorded.deadline_ms = recorded.deadline_ms.saturating_sub(ms);
+                    let _ = sup.save(|s| s.deadline_ms = Some(recorded.deadline_ms));
+                }
+                write_before_stop(sup, &dl, last_kind, &recorded, drift);
                 if let Some(seen) = results.as_mut().and_then(|w| w.poll(tokio::time::Instant::now())) {
                     // Past its result, the worker is not idle or over its
                     // cap: it has finished.
@@ -2448,6 +2460,7 @@ async fn worker_stage(
                 match results.as_mut().and_then(|w| w.poll(now)) {
                     Some(seen) if seen.1 + g <= now => {
                         let seen = seen.clone();
+                        write_before_stop(sup, &dl, last_kind, &recorded, drift);
                         break stop_after_result(sup, pgid, child, grace, seen, StopBy::Grace)
                             .await;
                     }
@@ -2483,7 +2496,7 @@ async fn worker_stage(
                     dispatch::kill_group(pgid, child).await;
                     break (End::Canceled, None, Some("canceled".to_string()), None);
                 }
-                let extends = apply_extends(sup, &mut dl);
+                let extends = apply_extends(sup, &mut dl, "");
                 if !extends.is_empty() {
                     deadline.as_mut().reset(dl.at());
                 }
@@ -2516,17 +2529,38 @@ async fn worker_stage(
     }))
 }
 
+/// Write the deadline fields as of now before the worker is sent SIGTERM.
+/// If the machine was suspended with less than a poll tick left, the stop
+/// fires on wake before a poll tick moves `deadline_ms` later by the time
+/// asleep, and `grace_check` only counts suspended time from the SIGTERM
+/// on, so `notices` would report the job as overdue during the grace
+/// period. A failed write is logged by `save`; the stop goes on.
+fn write_before_stop(sup: &Sup, dl: &Deadline, last_kind: Kind, recorded: &Recorded, drift: u64) {
+    let now = Recorded::of(dl, last_kind);
+    if recorded.differs(&now, drift) {
+        let _ = sup.save(|s| now.write(s));
+    }
+}
+
 /// Apply the job's pending `extend_job` requests to `dl`. Returns the
 /// requests read; the caller removes their files once `state.json` holds
-/// the new deadline.
-fn apply_extends(sup: &Sup, dl: &mut Deadline) -> Vec<(PathBuf, Option<jobfiles::ExtendRequest>)> {
+/// the new deadline. `when` ends the log line, so a test can tell the
+/// deadline branch's read from the poll's.
+fn apply_extends(
+    sup: &Sup,
+    dl: &mut Deadline,
+    when: &str,
+) -> Vec<(PathBuf, Option<jobfiles::ExtendRequest>)> {
     let extends = jobfiles::read_extend_requests(&sup.ctl);
+    let mut applied = false;
     for r in extends.iter().filter_map(|(_, r)| r.as_ref()) {
         let left = Duration::from_millis(r.until_ms.saturating_sub(jobfiles::now_ms()));
         dl.extend(tokio::time::Instant::now() + left);
+        applied = true;
     }
-    if !extends.is_empty() {
-        tracing::info!("job {}: extend_job applied", sup.id);
+    // A file that does not parse as a request is not logged.
+    if applied {
+        tracing::info!("job {}: extend_job applied{when}", sup.id);
     }
     extends
 }

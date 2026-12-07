@@ -59,8 +59,11 @@ and a `v<digit>` tag builds the server's Debian package.
   worker only if neither moved the deadline. Affects 0.1.10 to 0.1.13. (AB-107)
 - autobahn-client: `notices` could report a job as `overdue` when the
   machine was suspended for over a minute during the 60 s between SIGTERM
-  and SIGKILL. The supervisor now moves `deadline_ms` later by the time
-  suspended during that wait too. Affects 0.1.10 to 0.1.13. (AB-107)
+  and SIGKILL, or for over a minute starting in the last second before the
+  worker's deadline or before its `result_grace_seconds` stop. The supervisor
+  now moves `deadline_ms` later by the time suspended during that wait too,
+  and writes `deadline_ms` before it sends SIGTERM. Affects 0.1.10 to 0.1.13.
+  (AB-107, AB-143)
 - autobahn-client: a checkpoint or a job's finish committed and pushed while a
   range cherry-pick or revert still had picks to run, as happens when a
   conflict was resolved with `git commit` instead of `--continue` (which

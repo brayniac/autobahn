@@ -3497,10 +3497,17 @@ async fn extend_job_moves_the_deadline_up_to_the_cap() {
 }
 
 /// An `extend_job` in the last second before the idle deadline is applied
-/// at the deadline rather than lost. The supervisor reads requests once a
-/// second; its poll ticks fall just after each whole second from the
-/// worker's start, and so does the idle deadline here, so a request made
-/// 500 ms before the deadline is first seen by the deadline branch (AB-107).
+/// at the deadline rather than lost (AB-107). The supervisor reads requests
+/// at a poll tick once a second and at the deadline. The test estimates
+/// the poll's phase from a junk `extend.probe` file, which the poll removes
+/// after its state.json write (without an "extend_job applied" log, since
+/// it is not a request), and asks for the extension 50 ms after the
+/// estimated last tick before the deadline. The estimate runs late by the
+/// test's own wake-up delay, and a tick can fall in the last milliseconds
+/// before the deadline, so the poll can still read the request; the test
+/// then fails on the supervisor log, which must say the request was applied
+/// at the deadline (AB-143). The supervisor logs at info unless RUST_LOG
+/// says otherwise; a RUST_LOG that hides it fails this test.
 #[tokio::test]
 async fn extend_job_just_before_the_idle_deadline_keeps_the_worker() {
     let s = setup().await;
@@ -3509,16 +3516,32 @@ async fn extend_job_just_before_the_idle_deadline_keeps_the_worker() {
     let quiet = script(&s, "silent.sh", "exec sleep 300");
     let d = deadline_dispatcher(&s, &quiet, |h| {
         h.timeout_ms = Some(600_000);
-        h.idle_timeout_ms = Some(3000);
+        h.idle_timeout_ms = Some(4000);
         h.term_grace_ms = Some(1000);
     });
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
     let st = running_state_where(&s, &job.id, |st| st.deadline_ms.is_some()).await;
     let deadline = st.deadline_ms.unwrap();
-    let wait = deadline
-        .saturating_sub(500)
-        .saturating_sub(autobahn_client::jobfiles::now_ms());
-    tokio::time::sleep(Duration::from_millis(wait)).await;
+    let tick = poll_tick_ms(&s, &job.id).await;
+    // The last poll tick before the deadline, and the request 50 ms after
+    // it. A window under 150 ms between the request and the deadline is too
+    // short to rely on the request missing the poll and reaching the
+    // deadline branch, so the test fails instead of passing on the poll.
+    assert!(
+        tick < deadline,
+        "poll tick {tick} after deadline {deadline}"
+    );
+    let last = tick + (deadline - 1 - tick) / 1000 * 1000;
+    let at = last + 50;
+    assert!(
+        deadline.saturating_sub(at) >= 150,
+        "the last poll tick ({last}) is {} ms before the deadline ({deadline}); \
+         too close to test the deadline branch",
+        deadline - last
+    );
+    let now = autobahn_client::jobfiles::now_ms();
+    assert!(now < at, "too late: now {now}, request due at {at}");
+    tokio::time::sleep(Duration::from_millis(at - now)).await;
     let v = d.extend(&job.id, 1).await.unwrap();
     assert!(v.warnings.is_empty(), "{:?}", v.warnings);
     assert!(
@@ -3526,11 +3549,91 @@ async fn extend_job_just_before_the_idle_deadline_keeps_the_worker() {
         "deadline_ms {:?}, was {deadline}",
         v.deadline_ms
     );
+    // Written before the request file is removed, which `extend` waits for.
+    let ctl = autobahn_client::jobfiles::Layout::new(&s.tmp.path().join("state")).ctl(&job.id);
+    let log = std::fs::read_to_string(ctl.join("supervisor.log")).unwrap_or_default();
+    assert!(
+        log.contains("extend_job applied at the deadline"),
+        "a poll tick applied the request before the deadline; the deadline branch was not \
+         tested. supervisor.log:\n{log}"
+    );
     // Past the old deadline and the grace period after it.
     let past = (deadline + 2500).saturating_sub(autobahn_client::jobfiles::now_ms());
     tokio::time::sleep(Duration::from_millis(past)).await;
     assert_eq!(job_state(&s, &job.id).phase.as_str(), "running");
     d.cancel(&job.id).await.unwrap();
+}
+
+/// The wall time in ms of one of the worker stage's poll ticks: put an
+/// `extend.probe` file that is not a request in the job's control
+/// directory and wait for the poll to remove it, which it does once it has
+/// written state.json.
+async fn poll_tick_ms(s: &Setup, id: &str) -> u64 {
+    let layout = autobahn_client::jobfiles::Layout::new(&s.tmp.path().join("state"));
+    let probe = layout.ctl(id).join("extend.probe");
+    std::fs::write(&probe, "not a request").unwrap();
+    let started = tokio::time::Instant::now();
+    while probe.exists() {
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the poll did not remove {}",
+            probe.display()
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    autobahn_client::jobfiles::now_ms()
+}
+
+/// At the idle deadline the supervisor writes `deadline_ms` as of now
+/// before it sends SIGTERM. A machine suspended with less than a poll tick
+/// left wakes with the deadline firing before a poll tick has moved
+/// `deadline_ms` later by the time asleep; without this write, `notices`
+/// reports the job as overdue for the grace period (AB-143). The
+/// `stale_deadline_ms` hook moves `deadline_ms` two minutes earlier at the
+/// deadline, as such a suspend leaves it.
+#[tokio::test]
+async fn the_deadline_is_written_before_the_grace_period() {
+    let s = setup().await;
+    // Records SIGTERM and keeps running until SIGKILL at the end of the
+    // grace.
+    let termed = s.tmp.path().join("termed");
+    let stubborn = script(
+        &s,
+        "stubborn.sh",
+        &format!(
+            "trap 'touch {}' TERM\nwhile :; do sleep 1; done",
+            termed.display()
+        ),
+    );
+    let d = deadline_dispatcher(&s, &stubborn, |h| {
+        h.timeout_ms = Some(600_000);
+        h.idle_timeout_ms = Some(2000);
+        h.term_grace_ms = Some(4000);
+        h.stale_deadline_ms = Some(120_000);
+    });
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let st = running_state_where(&s, &job.id, |st| st.deadline_ms.is_some()).await;
+    let deadline = st.deadline_ms.unwrap();
+    // Into the grace period: the stop path has run once the worker has its
+    // SIGTERM, however late the supervisor got there.
+    let started = tokio::time::Instant::now();
+    while !termed.exists() {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the worker got no SIGTERM"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let st = job_state(&s, &job.id);
+    assert_eq!(st.phase.as_str(), "running", "{st:?}");
+    let now = autobahn_client::jobfiles::now_ms();
+    let written = st.deadline_ms.unwrap();
+    assert!(
+        written + 1000 >= deadline && written <= now,
+        "deadline_ms {written}: first written {deadline}, now {now}"
+    );
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.end.as_deref(), Some("timed_out"), "{:?}", job.error);
 }
 
 /// A child of the worker in a process group of its own, as Claude Code

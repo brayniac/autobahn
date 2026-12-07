@@ -205,3 +205,56 @@ follow-up. What was done with each:
 7. The `AUTOBAHN_STATE_DIR` override is added to the 0.1.10 CHANGELOG entry
    that introduced it, rather than to Unreleased, because 0.1.10 to 0.1.13
    have shipped with the behaviour; it is not a change in the next release.
+
+## Follow-ups from the review of AB-107 (AB-143)
+
+1. A suspend with less than a poll tick left on the idle timer left
+   `deadline_ms` in the past during the grace period: the deadline fires on
+   wake before a poll tick moves `deadline_ms`, and `grace_check` counts
+   suspended time only from the SIGTERM on. `write_before_stop`
+   (`supervisor.rs`) writes the deadline fields as of now, when they differ
+   from the last write by more than the drift. `worker_stage` calls it
+   before both of its SIGTERM sites: the deadline branch (before
+   `stop_after_result` and `term_then_kill`) and the `result_timer` branch
+   (before `stop_after_result` with `StopBy::Grace`). Test
+   `the_deadline_is_written_before_the_grace_period` (tests/dispatch.rs)
+   uses a new debug hook, `stale_deadline_ms`, which at the deadline moves
+   the recorded `deadline_ms` two minutes earlier, as such a suspend leaves
+   it. The worker script touches a marker file on SIGTERM and the test
+   reads state.json only once the marker exists, so a stop path reached
+   late cannot leave the first-written deadline in place and pass. With the
+   write removed from the deadline branch, state.json held the value
+   120 000 ms before the first-written deadline and the test failed. The
+   `result_timer` call has no test: the hook applies only in the deadline
+   branch, and a test would need a `claude-stream-json` worker that prints
+   a result and stays alive. A real suspend still cannot be produced in a
+   test.
+2. `extend_job_just_before_the_idle_deadline_keeps_the_worker` drops a junk
+   `extend.probe` file into the control directory; the poll removes it
+   after its state.json write, which gives a poll tick's wall time. The
+   test calls `extend` 50 ms after the estimated last tick before the
+   deadline and fails with "too close to test the deadline branch" if that
+   leaves under 150 ms. The estimate is late by the test's wake-up delay
+   (9-71 ms under load, per the review of the first attempt), and a tick
+   can fall in the last 20 ms before the deadline, so the poll can still
+   read the request. The first fix, a check 20 ms before the deadline that
+   the request file was still there, passed with the deadline-branch read
+   removed at an injected offset of 905 ms, where a tick fell about 15 ms
+   before the deadline. The deadline branch now logs "extend_job applied
+   at the deadline" (the poll logs "extend_job applied"), and the test
+   requires that line in supervisor.log, so a request read by the poll
+   fails the test whatever the phase. `apply_extends` no longer logs for a
+   file that does not parse as a request, such as the probe. The idle
+   timeout is 4000 ms (was 3000) to leave room for the probe.
+   Checked on macOS with the poll patched to `interval_at(now + offset,
+   1 s)` in `worker_stage` and the deadline-branch `apply_extends` replaced
+   by an empty list: it failed at offsets 0, 600 and 990 ms on the
+   extension warning, at 905 and 950 ms on the supervisor-log assertion,
+   and at 925 ms on the "too close" guard. With the fix and the offset
+   patch it passed at 950 ms (twice) and failed on the "too close" guard at
+   905 ms; without the patch, by reading the code, the tick falls about 1 s
+   minus the supervisor's start-up time before the deadline, far from that
+   guard. Both tests passed 10 runs in 10 with 16 busy loops on a 16-core
+   machine. A RUST_LOG that hides the supervisor's info lines fails this
+   test. Not done: a permanent poll-offset hook, since the probe measures
+   the phase instead.
