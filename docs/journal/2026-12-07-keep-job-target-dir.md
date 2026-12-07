@@ -30,12 +30,15 @@ stale artifact was inferred, not shown.
 ## Decisions
 
 - Item 3 (note in the job result when the job's `target/` stayed empty although
-  cargo ran) is declined. The client cannot tell that a worker ran cargo: it
-  sees no worker shell, and an empty target dir is also the normal result of a
-  task that runs no build or that reads only. A check keyed on that would warn
-  on legitimate jobs and could not be made reliable cheaply. Reopen if the
-  supervisor gains a record of the worker's process tree or tool calls that
-  shows cargo invocations.
+  cargo ran) is declined. The supervisor does see the worker's process group
+  and its members' environments (`kill_worker_group` in `procs.rs`, the
+  `child_outside_group` poll in `progress.rs`) and, for Claude and pi workers,
+  the tool calls in the trajectory. A poll of the process table misses a cargo
+  run shorter than the poll interval, and reading cargo invocations from the
+  trajectory needs one parser per `trajectory_format`. An empty `target/` is
+  also the normal result of a task that runs no build. Reopen if a
+  stale-artifact failure recurs in a dispatched job, or if the supervisor gains
+  a per-format trajectory parser for another reason.
 
 ## Ruled out
 

@@ -174,7 +174,9 @@ into `CARGO_TARGET_DIR=<job dir>/target`, unless the worker's `env` lists
 instructions tell agents to share another checkout's target directory should
 exempt dispatched workers (`AUTOBAHN_WORKER` is set in their environment); a
 worker that shares one can link another job's artifacts built from another
-commit. When a job ends, the
+commit. The worker prompt tells every worker that `CARGO_TARGET_DIR` is the
+job's own directory and to keep it, including a worker whose `env` passes the
+client's value through. When a job ends, the
 supervisor removes everything in its job directory but the worktree,
 `trajectory/`, `worker.log`, `prompt.txt`, the hook files and attempt
 files, plus each `build_dirs` path in the worktree that git ignores and

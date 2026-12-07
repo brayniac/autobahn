@@ -297,8 +297,8 @@ and a worker can link a dependency compiled from another job's base; the
 failure shows as a compile error in code the change did not touch. Exempt
 dispatched workers in those instructions: they can tell from `AUTOBAHN_WORKER`
 being set. The worker prompt also tells the worker to keep its
-`CARGO_TARGET_DIR`, but repository instructions that say the opposite can
-still win.
+`CARGO_TARGET_DIR`, but a worker can still follow repository instructions that
+say the opposite.
 
 ### pi-local's model
 

@@ -5,7 +5,9 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ## Unreleased
 
-- The worker prompt tells the worker to keep its job's `CARGO_TARGET_DIR` and not
+### Changed
+
+- autobahn-client: the worker prompt tells the worker to keep its job's `CARGO_TARGET_DIR` and not
   point build output at another checkout, even if the repository's instructions
   say to. `prompt_template_version` changes. (AB-130)
 
