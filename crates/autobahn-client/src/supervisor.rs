@@ -713,6 +713,12 @@ pub struct PendingRelease {
     /// The state to release into.
     pub state: String,
     pub handoff: NewHandoff,
+    /// Whether `handoff` is the worker's own, from a worker that succeeded.
+    /// When it is recorded, the job's pending attempt gets its id and the
+    /// outcome `succeeded` (see [`complete_pending_release`]). False for a
+    /// fallback handoff and for a file written before the field existed.
+    #[serde(default)]
+    pub workers_handoff: bool,
 }
 
 /// Write `v` as JSON next to `path`, then rename it into place.
@@ -747,6 +753,9 @@ pub async fn complete_pending_release(
         anyhow!("{why}; moved to {REJECTED_RELEASE_FILE}")
     };
     let check = lease_check(tracker, &p.task, &p.job, &p.worker_actor).await;
+    // The handoff id, when the call's response carries it (`write_handoff`
+    // does; `release_task` returns the task).
+    let mut recorded: Option<String> = None;
     let (done, released) = match check {
         LeaseCheck::Pass => {
             let r = tracker
@@ -773,11 +782,14 @@ pub async fn complete_pending_release(
             let mut args = serde_json::to_value(&p.handoff)?;
             args["task"] = json!(p.task);
             match tracker.call::<Value>("write_handoff", args).await {
-                Ok(_) => (
-                    format!(
-                        "wrote the job's handoff on {} (its lease had expired)",
-                        p.task
-                    ),
+                Ok(v) => (
+                    {
+                        recorded = v["id"].as_str().map(str::to_string);
+                        format!(
+                            "wrote the job's handoff on {} (its lease had expired)",
+                            p.task
+                        )
+                    },
                     false,
                 ),
                 Err(e) if is_refusal(&e) => {
@@ -794,6 +806,16 @@ pub async fn complete_pending_release(
         LeaseCheck::NoResponse(e) => bail!("the lease check got no response; kept: {e}"),
     };
     let _ = std::fs::remove_file(&file);
+    let mut done = done;
+    if p.workers_handoff {
+        let id = match &recorded {
+            Some(id) => Some(id.clone()),
+            None => recorded_handoff_id(tracker, p).await,
+        };
+        if let Some(note) = attach_handoff_to_pending_attempt(ctl, id.as_deref()) {
+            done = format!("{done}; {note}");
+        }
+    }
     if let Ok(mut st) = jobfiles::read_state(ctl) {
         if released {
             st.released = true;
@@ -804,6 +826,49 @@ pub async fn complete_pending_release(
         let _ = jobfiles::write_state(ctl, &mut st, true);
     }
     Ok(done)
+}
+
+/// The id of the handoff a kept release just recorded: the task's newest
+/// handoff, if its body and commit are the kept ones. `release_task` returns
+/// the task, not the handoff, so `finish` looks it up the same way.
+async fn recorded_handoff_id(tracker: &Tracker, p: &PendingRelease) -> Option<String> {
+    let v: Value = tracker
+        .call("list_handoffs", json!({ "task": p.task, "limit": 1 }))
+        .await
+        .ok()?;
+    let latest: Vec<Handoff> = serde_json::from_value(v["items"].clone()).ok()?;
+    let h = latest.into_iter().next()?;
+    let commit = |c: &Option<CodeRef>| c.as_ref().map(|c| c.commit.clone());
+    (h.body == p.handoff.body && commit(&h.code) == commit(&p.handoff.code)).then_some(h.id)
+}
+
+/// Point the job's pending attempt (`ctl`'s [`PENDING_ATTEMPT_FILE`]) at the
+/// worker's handoff that a kept release recorded, and mark it `succeeded`:
+/// the worker succeeded and its work was pushed, and the only failure was
+/// the release, which has now been made. Without `id` (the handoff could not
+/// be found) the attempt is left as it is. Returns a note, or None when
+/// there is no pending attempt (it was uploaded in the job).
+fn attach_handoff_to_pending_attempt(ctl: &Path, id: Option<&str>) -> Option<String> {
+    let path = ctl.join(PENDING_ATTEMPT_FILE);
+    let bytes = std::fs::read(&path).ok()?;
+    let Some(id) = id else {
+        return Some(
+            "the recorded handoff was not found, so the pending attempt has no handoff_id".into(),
+        );
+    };
+    let (server, mut attempt) = match dispatch::parse_pending(&bytes) {
+        Ok(x) => x,
+        Err(e) => return Some(format!("the pending attempt could not be read: {e:#}")),
+    };
+    attempt.handoff_id = Some(id.to_string());
+    attempt.outcome = AttemptOutcome::Succeeded;
+    attempt.error = None;
+    match dispatch::write_pending(&path, &server, &attempt) {
+        Ok(()) => Some(format!(
+            "the pending attempt now records handoff {id} and the outcome succeeded"
+        )),
+        Err(e) => Some(format!("the pending attempt could not be updated: {e:#}")),
+    }
 }
 
 /// Whether the history has a `handoff_written` by `worker_actor` after the
@@ -1046,7 +1111,7 @@ impl Sup {
     /// Keep a release that got no response within its budget in
     /// [`PENDING_RELEASE_FILE`], for the next client start to complete.
     /// Returns a note for the job's error.
-    fn keep_release(&self, state: &str, handoff: &NewHandoff) -> String {
+    fn keep_release(&self, state: &str, handoff: &NewHandoff, workers_handoff: bool) -> String {
         let st = self.st();
         let p = PendingRelease {
             server: self.spec.server.clone(),
@@ -1056,6 +1121,7 @@ impl Sup {
             worker_actor: st.worker_actor.clone(),
             state: state.to_string(),
             handoff: handoff.clone(),
+            workers_handoff,
         };
         let path = self.ctl.join(PENDING_RELEASE_FILE);
         match write_json_atomic(&path, &p) {
@@ -3074,7 +3140,7 @@ async fn after_worker(sup: &mut Sup, sig: &Signals, lr: LoopResult, prep: &Prepa
                     } else {
                         lost_state(&failed)
                     };
-                    let note = sup.keep_release(state, &h);
+                    let note = sup.keep_release(state, &h, is_workers);
                     sup.save(|s| {
                         let prev = s.job.error.take().unwrap_or_default();
                         s.job.error = Some(format!("{prev}; {note}"));
@@ -3158,7 +3224,7 @@ async fn after_worker(sup: &mut Sup, sig: &Signals, lr: LoopResult, prep: &Prepa
                     Ok(_) => released = true,
                     Err(e) if is_unreachable(&e) => {
                         extra.push(format!("the fallback release failed: {e:#}"));
-                        extra.push(sup.keep_release(&fallback_state, &fallback));
+                        extra.push(sup.keep_release(&fallback_state, &fallback, false));
                     }
                     Err(e) => {
                         let no_response = sup.hooks.fallback_release_no_response || !is_refusal(&e);

@@ -2251,6 +2251,22 @@ async fn a_kept_release_of_a_failed_job_records_the_dispatched_from_state() {
         serde_json::from_slice(&std::fs::read(ctl(&s, &id).join("release.pending.json")).unwrap())
             .unwrap();
     assert_eq!(pending["state"], "review", "{pending}");
+    // The handoff is not the worker's, so the attempt keeps its failure and
+    // gets no handoff_id when the release is completed (AB-97).
+    assert_eq!(pending["workers_handoff"], false, "{pending}");
+    proxy.restart().await;
+    let d = D::new(failing_gated(&s)).build(&s);
+    assert_eq!(retried(|| d.resume_pending_releases()).await.len(), 1);
+    assert_eq!(retried(|| d.resume_pending_attempts()).await.len(), 1);
+    let a = attempts(&s, "WEB-1").await;
+    assert_eq!(a.len(), 1);
+    assert_eq!(a[0].handoff_id, None);
+    assert_eq!(
+        a[0].outcome,
+        autobahn_server::model::AttemptOutcome::Failed,
+        "{:?}",
+        a[0].error
+    );
 }
 
 /// AB-85: the `Finishing` recovery release of a failed job goes into the
@@ -3160,7 +3176,24 @@ async fn a_release_that_fails_past_its_budget_is_completed_at_the_next_client_st
     let h = t["latest_handoff"].clone();
     assert!(h["body"].as_str().unwrap().contains("## Done\nwork"), "{h}");
     assert_eq!(h["code"]["commit"], remote_tip(&s, "task/web-1"));
-    assert_eq!(attempts(&s, "WEB-1").await.len(), 1);
+    let a = attempts(&s, "WEB-1").await;
+    assert_eq!(a.len(), 1);
+    // The attempt points at the handoff the later release recorded, and says
+    // the worker succeeded: the release was the only failure (AB-97).
+    assert_eq!(
+        a[0].handoff_id.as_deref(),
+        h["id"].as_str(),
+        "{:?}",
+        a[0].handoff_id
+    );
+    assert!(a[0].handoff_id.is_some());
+    assert_eq!(
+        a[0].outcome,
+        autobahn_server::model::AttemptOutcome::Succeeded,
+        "{:?}",
+        a[0].error
+    );
+    assert_eq!(a[0].error, None);
     let st = state(&s, &id);
     assert_eq!(st["released"], true);
     assert!(!ctl(&s, &id).join("release.pending.json").exists());
@@ -3199,6 +3232,16 @@ async fn a_kept_release_whose_lease_was_swept_writes_the_handoff() {
     assert_eq!(h["code"]["commit"], remote_tip(&s, "task/web-1"));
     assert_eq!(state(&s, &id)["handoff_written"], true);
     assert!(!ctl(&s, &id).join("release.pending.json").exists());
+    // `write_handoff` returns the handoff, and the attempt records its id.
+    assert_eq!(retried(|| d.resume_pending_attempts()).await.len(), 1);
+    let a = attempts(&s, "WEB-1").await;
+    assert_eq!(a.len(), 1);
+    assert!(a[0].handoff_id.is_some());
+    assert_eq!(a[0].handoff_id.as_deref(), h["id"].as_str());
+    assert_eq!(
+        a[0].outcome,
+        autobahn_server::model::AttemptOutcome::Succeeded
+    );
 }
 
 #[path = "support/proxy.rs"]
