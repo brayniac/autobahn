@@ -27,7 +27,7 @@ Outcome: on Linux with glibc, `Command::spawn` without `pre_exec` uses
 `posix_spawn`, whose `CLONE_VM | CLONE_VFORK` child releases the parent
 inside `execve` before it switches to its new mm. Until the child runs
 again, `/proc/<pid>/exe` names the parent's executable. The test now polls
-for a readable path that is not its own (d979e02). Measured on Linux below.
+for a readable path that is not its own (this change). Measured on Linux below.
 
 ## Mechanism
 
@@ -49,7 +49,8 @@ Read from source by the reviewer, not by running code:
 
 The commands are in the specs stored with each SystemsLab experiment. An
 x86 `debian-13-6.12` guest (kernel 6.12.116, 16 vCPU) ran the branch at
-d979e02 with an ignored Linux-only test appended to procs.rs. That test is
+d979e02, the pre-rebase head, whose procs.rs test is identical to the one
+merged, with an ignored Linux-only test appended to procs.rs. That test is
 not in the tree. Each iteration spawns a copy of `/bin/sleep` and reads
 `exe_path(child.id())` once (`nowait`), polls as the fix does (`wait`), or
 spawns with a no-op `pre_exec` to force fork+exec (`fork`). "Contention"
@@ -79,7 +80,8 @@ measurements above are x86_64; glibc's spawn code is the same on both
 architectures, but nothing was measured on aarch64.
 
 Verification of the shipped test: `cargo test -p autobahn-client --lib
---locked exe_path_caps` passed 50 of 50 at d979e02 on the 16-vCPU guest
+--locked exe_path_caps` passed 50 of 50 at d979e02 (pre-rebase head, same
+test) on the 16-vCPU guest
 (01a251e8), and 20 of 20 on macOS after the comment change.
 
 The appended test, for reproducing the table (run with `HAMMER_MODE`
@@ -127,7 +129,8 @@ mod hammer {
             std::thread::sleep(std::time::Duration::from_millis(500));
         }
         let own = exe_path(std::process::id() as i32);
-        let (mut same, mut none) = (0, 0);
+        let mut same = 0;
+        let mut none = 0;
         for _ in 0..iters {
             let mut cmd = std::process::Command::new(&bin);
             cmd.arg("20");
@@ -161,7 +164,7 @@ mod hammer {
 ## Decisions
 
 - Keep the poll (5 ms interval, 5 s bound) and require `Some(path)` that
-  differs from `exe_path(own pid)`. A `None` no longer ends the wait (d979e02).
+  differs from `exe_path(own pid)`. A `None` no longer ends the wait.
 - No production change. The window only affects a `CLONE_VFORK` child
   between clone and the end of `execve`, and glibc's `posix_spawn` child
   sends no signals in that span. `SenderSlot::get` (procs.rs, around line
@@ -183,7 +186,7 @@ mod hammer {
 
 ## Review findings
 
-- Attempt 01a251e7 (d979e02) was rejected: its test comment said the child
+- Attempt 01a251e7 (pre-rebase head d979e02) was rejected: its test comment said the child
   "is a fork of this test binary" until exec, and no mutation check had been
   shown. The comment now states the vfork window, and the table above is the
   mutation check: no wait on one CPU fails 966 to 999 of 1000.
