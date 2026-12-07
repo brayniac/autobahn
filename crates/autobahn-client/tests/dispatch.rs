@@ -166,6 +166,14 @@ fn opts(retry_delays: Option<Vec<Duration>>) -> Options {
 }
 
 fn dispatcher(s: &Setup, workers: Vec<(&str, WorkerConfig)>) -> Arc<Dispatcher> {
+    dispatcher_with(s, workers, opts(None))
+}
+
+fn dispatcher_with(
+    s: &Setup,
+    workers: Vec<(&str, WorkerConfig)>,
+    options: Options,
+) -> Arc<Dispatcher> {
     let mut cfg = Config::default();
     for (n, w) in workers {
         cfg.workers.insert(n.into(), w);
@@ -181,7 +189,7 @@ fn dispatcher(s: &Setup, workers: Vec<(&str, WorkerConfig)>) -> Arc<Dispatcher> 
         s.tmp.path().join("state"),
         env,
         Some("box".into()),
-        opts(None),
+        options,
     )
 }
 
@@ -563,27 +571,137 @@ async fn a_worker_that_rebases_its_branch_still_pushes_its_head() {
         "{:?}",
         second.warnings
     );
+    // The commit the branch was at before the replace is kept.
+    let backup = format!("task/web-1-{}-replaced", second.id);
+    assert_eq!(
+        git(&s.remote, &["rev-parse", &format!("refs/heads/{backup}")]),
+        c1
+    );
 }
 
-/// A worker rewrites its branch while someone else moves task/web-1: the
-/// job does not overwrite their commit, and pushes its head to the side
-/// branch task/web-1-<job id>, which the handoff's code names.
+/// A worker drops the earlier job's work (`git reset --hard` to main) and
+/// commits on top of main. The leased replace of task/web-1 would leave job
+/// 1's commit on no remote branch, so it is first pushed to
+/// task/web-1-<job id>-replaced; the warnings name that branch.
 #[tokio::test]
-async fn a_rewritten_head_goes_to_the_side_branch_when_the_task_branch_moved() {
+async fn a_worker_that_resets_its_branch_leaves_the_old_tip_on_a_backup_branch() {
     let s = setup().await;
     let good = script(&s, "good.sh", GOOD);
     let d = dispatcher(&s, vec![("pi-local", worker(&good))]);
     let first = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
     let first = settled(&d, &s, &first.id).await;
     assert_eq!(first.state, JobState::Succeeded, "{:?}", first.error);
+    let c1 = first.code.unwrap().commit;
     advance_main(&s);
 
     send_back(&s).await;
+    let reset = script(
+        &s,
+        "reset.sh",
+        "git fetch --quiet origin main\n\
+         git reset --quiet --hard FETCH_HEAD\n\
+         echo fresh > fresh.txt\n\
+         git add fresh.txt && git commit -q -m 'start over'\n\
+         printf '## Done\\nstarted over\\n' > \"$AUTOBAHN_HANDOFF_PATH\"",
+    );
+    let d2 = dispatcher(&s, vec![("pi-local", worker(&reset))]);
+    let second = d2.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let second = settled(&d2, &s, &second.id).await;
+    assert_eq!(second.state, JobState::Succeeded, "{:?}", second.error);
+    assert_eq!(second.base_commit, c1);
+    let code = second.code.clone().unwrap();
+    assert_eq!(code.branch.as_deref(), Some("task/web-1"));
+    assert_eq!(
+        git(&s.remote, &["rev-parse", "refs/heads/task/web-1"]),
+        code.commit
+    );
+    let backup = format!("task/web-1-{}-replaced", second.id);
+    assert_eq!(
+        git(&s.remote, &["rev-parse", &format!("refs/heads/{backup}")]),
+        c1
+    );
+    assert!(
+        second.warnings.iter().any(|w| w.contains(&backup)),
+        "{:?}",
+        second.warnings
+    );
+}
+
+/// The remote refuses every branch ending in `-replaced`, so the backup
+/// push fails: the job does not replace task/web-1 (job 1's commit stays
+/// there) and pushes its head to the side branch instead.
+#[tokio::test]
+async fn a_failed_backup_push_sends_the_head_to_the_side_branch() {
+    let s = setup().await;
+    let good = script(&s, "good.sh", GOOD);
+    let d = dispatcher(&s, vec![("pi-local", worker(&good))]);
+    let first = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let first = settled(&d, &s, &first.id).await;
+    assert_eq!(first.state, JobState::Succeeded, "{:?}", first.error);
+    let c1 = first.code.unwrap().commit;
+    advance_main(&s);
+    let hook = s.remote.join("hooks/update");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(
+        &hook,
+        "#!/bin/sh\ncase \"$1\" in *-replaced) echo refused >&2; exit 1;; esac\n",
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    send_back(&s).await;
+    let reset = script(
+        &s,
+        "reset.sh",
+        "git fetch --quiet origin main\n\
+         git reset --quiet --hard FETCH_HEAD\n\
+         echo fresh > fresh.txt\n\
+         git add fresh.txt && git commit -q -m 'start over'\n\
+         printf '## Done\\nstarted over\\n' > \"$AUTOBAHN_HANDOFF_PATH\"",
+    );
+    let d2 = dispatcher(&s, vec![("pi-local", worker(&reset))]);
+    let second = d2.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let second = settled(&d2, &s, &second.id).await;
+    assert_eq!(second.state, JobState::Succeeded, "{:?}", second.error);
+    assert_eq!(git(&s.remote, &["rev-parse", "refs/heads/task/web-1"]), c1);
+    let side = format!("task/web-1-{}", second.id);
+    let code = second.code.clone().unwrap();
+    assert_eq!(code.branch.as_deref(), Some(side.as_str()));
+    assert_eq!(
+        git(&s.remote, &["rev-parse", &format!("refs/heads/{side}")]),
+        code.commit
+    );
+    assert!(
+        second
+            .warnings
+            .iter()
+            .any(|w| w.contains("could not be kept") && w.contains(&side)),
+        "{:?}",
+        second.warnings
+    );
+}
+
+/// Run job 1, move main, then dispatch job 2 with `options`: its worker
+/// rebases onto main while another clone pushes a commit to task/web-1.
+/// Returns job 2 and the other clone's commit.
+async fn rewrite_while_the_task_branch_moves(
+    s: &Setup,
+    options: Options,
+) -> (autobahn_client::dispatch::Job, String) {
+    let good = script(s, "good.sh", GOOD);
+    let d = dispatcher(s, vec![("pi-local", worker(&good))]);
+    let first = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let first = settled(&d, s, &first.id).await;
+    assert_eq!(first.state, JobState::Succeeded, "{:?}", first.error);
+    advance_main(s);
+
+    send_back(s).await;
     // Another pusher's commit on task/web-1, made during the job from a
     // separate clone; then the worker rebases onto main.
     let other = s.tmp.path().join("other");
     let rewrite = script(
-        &s,
+        s,
         "rewrite.sh",
         &format!(
             "git clone --quiet --branch task/web-1 {remote} {other}\n\
@@ -595,11 +713,21 @@ async fn a_rewritten_head_goes_to_the_side_branch_when_the_task_branch_moved() {
             other = other.display(),
         ),
     );
-    let d2 = dispatcher(&s, vec![("pi-local", worker(&rewrite))]);
+    let d2 = dispatcher_with(s, vec![("pi-local", worker(&rewrite))], options);
     let second = d2.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let second = settled(&d2, &s, &second.id).await;
-    assert_eq!(second.state, JobState::Succeeded, "{:?}", second.error);
+    let second = settled(&d2, s, &second.id).await;
     let bob = git(&other, &["rev-parse", "HEAD"]);
+    (second, bob)
+}
+
+/// A worker rewrites its branch while someone else moves task/web-1: the
+/// job does not overwrite their commit, and pushes its head to the side
+/// branch task/web-1-<job id>, which the handoff's code names.
+#[tokio::test]
+async fn a_rewritten_head_goes_to_the_side_branch_when_the_task_branch_moved() {
+    let s = setup().await;
+    let (second, bob) = rewrite_while_the_task_branch_moves(&s, opts(None)).await;
+    assert_eq!(second.state, JobState::Succeeded, "{:?}", second.error);
     assert_eq!(git(&s.remote, &["rev-parse", "refs/heads/task/web-1"]), bob);
     let side = format!("task/web-1-{}", second.id);
     let code = second.code.clone().unwrap();
@@ -612,6 +740,30 @@ async fn a_rewritten_head_goes_to_the_side_branch_when_the_task_branch_moved() {
     assert_eq!(
         hs[0].code.as_ref().unwrap().branch.as_deref(),
         Some(side.as_str())
+    );
+    assert!(
+        second.warnings.iter().any(|w| w.contains(&side)),
+        "{:?}",
+        second.warnings
+    );
+}
+
+/// The same side push, then the release's response is lost: the job fails
+/// at the release, and its code and warnings still name the side branch.
+#[tokio::test]
+async fn a_failed_release_after_a_side_push_names_the_side_branch() {
+    let s = setup().await;
+    let mut o = opts(None);
+    o.hooks.release_response_lost = true;
+    let (second, bob) = rewrite_while_the_task_branch_moves(&s, o).await;
+    assert_eq!(second.state, JobState::Failed, "{:?}", second.error);
+    assert_eq!(git(&s.remote, &["rev-parse", "refs/heads/task/web-1"]), bob);
+    let side = format!("task/web-1-{}", second.id);
+    let code = second.code.clone().expect("the pushed commit is recorded");
+    assert_eq!(code.branch.as_deref(), Some(side.as_str()));
+    assert_eq!(
+        git(&s.remote, &["rev-parse", &format!("refs/heads/{side}")]),
+        code.commit
     );
     assert!(
         second.warnings.iter().any(|w| w.contains(&side)),

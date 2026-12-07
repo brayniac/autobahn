@@ -2092,8 +2092,13 @@ pub(crate) enum FinishFail {
     /// where it tried to push it (the task branch, or the job's side branch
     /// when the tip does not fast-forward the task branch).
     Push { tip: String, target: PushTarget },
-    /// The `release_task` after the push; `code` is what was pushed.
-    Release { code: CodeRef },
+    /// The `release_task` after the push; `code` is what was pushed, and
+    /// `push_note` says where it went when that was not a plain push to the
+    /// task branch (see [`Finished::push_note`]).
+    Release {
+        code: CodeRef,
+        push_note: Option<String>,
+    },
 }
 
 pub(crate) struct FinishError {
@@ -2267,14 +2272,46 @@ pub(crate) async fn finish(
             (target, r, None)
         }
         PushPlan::Replace { base } => {
-            let r = repo.push_no_verify_lease(&target, &tip, &base).await;
-            let note = format!(
-                "the worker's head {tip} does not descend from {}/{} at {base}, the commit the \
-                 job started from, and nobody else pushed it; the branch was replaced \
-                 (--force-with-lease={base})",
-                target.remote, target.remote_branch
-            );
-            (target, r, Some(note))
+            // The commit the branch is at now leaves it, so it is first kept on
+            // a backup branch: no commit already on the remote becomes
+            // unreachable from every remote branch. If the backup cannot be
+            // pushed, the branch is not replaced and the head goes to the side
+            // branch.
+            let backup = format!("{side}-replaced");
+            let backup_target = PushTarget {
+                remote: target.remote.clone(),
+                url: target.url.clone(),
+                remote_branch: backup.clone(),
+                set_upstream: false,
+            };
+            match repo.push_no_verify(&backup_target, &base).await {
+                Ok(()) => {
+                    let r = repo.push_no_verify_lease(&target, &tip, &base).await;
+                    let note = format!(
+                        "the worker's head {tip} does not descend from {}/{} at {base}, the \
+                         commit the job started from, and nobody else pushed it; the branch was \
+                         replaced (--force-with-lease={base}) and {base} was kept on {}/{backup}",
+                        target.remote, target.remote_branch, target.remote
+                    );
+                    (target, r, Some(note))
+                }
+                Err(e) => {
+                    let note = format!(
+                        "the worker's head {tip} does not descend from {}/{} at {base}, and \
+                         {base} could not be kept on {}/{backup} ({e:#}); the branch was left \
+                         as it was and the work was pushed to {}/{side} instead",
+                        target.remote, target.remote_branch, target.remote, target.remote
+                    );
+                    let side_target = PushTarget {
+                        remote: target.remote.clone(),
+                        url: target.url.clone(),
+                        remote_branch: side.to_string(),
+                        set_upstream: false,
+                    };
+                    let r = repo.push_no_verify(&side_target, &tip).await;
+                    (side_target, r, Some(note))
+                }
+            }
         }
         PushPlan::Side { at } => {
             let note = format!(
@@ -2335,13 +2372,13 @@ pub(crate) async fn finish(
     if let Err(err) = released {
         return Err(FinishError {
             err,
-            at: FinishFail::Release { code },
+            at: FinishFail::Release { code, push_note },
         });
     }
     if cfg!(debug_assertions) && fhooks.release_response_lost {
         return Err(FinishError {
             err: anyhow!("autobahn release_task call failed: the response was lost (test hook)"),
-            at: FinishFail::Release { code },
+            at: FinishFail::Release { code, push_note },
         });
     }
     // release_task returns the task, not the handoff; take the newest one
