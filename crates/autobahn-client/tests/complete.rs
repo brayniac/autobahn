@@ -287,3 +287,60 @@ async fn a_job_branch_with_an_uncommitted_worktree_is_kept() {
     assert!(!has_branch(&s.alice_dir, "refs/heads/task/web-1-clean"));
     assert_eq!(g.removed_worktrees.len(), 1);
 }
+
+#[tokio::test]
+async fn a_local_branch_with_an_unpushed_commit_is_kept() {
+    let s = setup().await;
+    work(&s, "a.txt").await;
+    // The remote task branch is merged; the local one has one more commit
+    // that was never pushed.
+    git(
+        &s.alice_dir,
+        &["push", "--quiet", "origin", "task/web-1:main"],
+    );
+    std::fs::write(s.alice_dir.join("extra.txt"), "x\n").unwrap();
+    git(&s.alice_dir, &["add", "extra.txt"]);
+    git(&s.alice_dir, &["commit", "--quiet", "-m", "extra"]);
+    let tip = git(&s.alice_dir, &["rev-parse", "HEAD"]);
+    git(&s.alice_dir, &["switch", "--quiet", "main"]);
+    let g = complete(&s).await.git.unwrap();
+    assert_eq!(
+        g.deleted_remote_branch.as_deref(),
+        Some("origin/task/web-1")
+    );
+    assert!(g.deleted_local_branches.is_empty());
+    assert!(has_branch(&s.alice_dir, "refs/heads/task/web-1"));
+    let w = g.warnings.join("\n");
+    assert!(w.contains("task/web-1") && w.contains(&tip), "{w}");
+}
+
+#[tokio::test]
+async fn a_clean_job_worktree_on_the_task_branch_is_removed_with_it() {
+    let s = setup().await;
+    work(&s, "a.txt").await;
+    git(
+        &s.alice_dir,
+        &["push", "--quiet", "origin", "task/web-1:main"],
+    );
+    // Dispatch names the job branch task/<ref> when that name is free.
+    git(&s.alice_dir, &["switch", "--quiet", "main"]);
+    git(&s.alice_dir, &["branch", "--quiet", "-D", "task/web-1"]);
+    let wt = s._tmp.path().join("state/jobs/j1/worktree");
+    std::fs::create_dir_all(wt.parent().unwrap()).unwrap();
+    git(
+        &s.alice_dir,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "-b",
+            "task/web-1",
+            wt.to_str().unwrap(),
+            "origin/main",
+        ],
+    );
+    let g = complete(&s).await.git.unwrap();
+    assert!(!wt.exists(), "{:?}", g.warnings);
+    assert!(!has_branch(&s.alice_dir, "refs/heads/task/web-1"));
+    assert_eq!(g.deleted_local_branches, vec!["task/web-1"]);
+}

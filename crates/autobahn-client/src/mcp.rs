@@ -25,7 +25,7 @@ To start or resume a task, call pickup. It claims the task and, if the task has 
 
 To save your state, call checkpoint with a handoff body. It commits the working tree, pushes the branch, and records the handoff against the pushed commit. Set release=true when you are stopping, so someone else can pick the task up. It refuses, with nothing committed or pushed, if you do not hold the task; call pickup first. Never commit to main or master.
 
-To finish a task whose work is in a git repository, call complete, not the server's complete_task. It completes the task, then deletes task/<ref> on the remote and the task's local branches and idle job worktrees, only where their changes are in the remote's default branch; anything kept is named in git.warnings. Open the pull request from task/<ref> itself.
+To finish a task whose work is in a git repository, call complete, not the server's complete_task. It completes the task, then deletes task/<ref> on the remote when its changes are in the remote's default branch, local task/<ref> and task/<ref>-* branches whose commits are on the remote or in the default branch, and job worktrees with no uncommitted or untracked files; anything kept is named in git.warnings. Open the pull request from task/<ref> itself.
 
 Every tool is safe to interrupt: if this client is reconnected or stopped during a call, call it again with the same arguments. A repeated pickup or checkpoint finishes what the first one started and does not record a second handoff; a dispatch interrupted before its worker started is released, and a repeated dispatch makes one job. A repeated dispatch refused with \"already has a job\" means the first one made its job; the refusal names it, so check it with job_status.
 
@@ -33,7 +33,7 @@ The handoff body is markdown with these sections: Goal, Done, Decisions (and why
 
 To hand a task to a headless worker, call list_workers to see which are configured and allowed to run headless (and what each is good at), then dispatch. It returns a job id once the job is queued or its worker has started; a failure to start before then is returned as an error; the worker runs in its own git worktree on this machine, in a supervisor process that outlives this client. Use wait_job to wait for it (up to 10 minutes per call) or job_status to check. When the job finishes, the task is in review if the worker succeeded; otherwise it is back in the state it was dispatched from (review or blocked), else ready, with a handoff saying what happened; review the work, record the review with the server's review_attempt (the job's attempt id, the verdict, and each handoff claim checked), then complete the task or send it back.
 
-If you are a headless worker started by dispatch, the job's supervisor holds the task's lease and records your handoff. Do not call pickup, checkpoint or dispatch, or the server's claim_task, write_handoff, release_task or complete_task.";
+If you are a headless worker started by dispatch, the job's supervisor holds the task's lease and records your handoff. Do not call pickup, checkpoint, complete or dispatch, or the server's claim_task, write_handoff, release_task or complete_task.";
 
 /// Appended for a process that is not a headless worker. It names no
 /// worker and no policy: a client reads the instructions when it chooses
@@ -41,7 +41,7 @@ If you are a headless worker started by dispatch, the job's supervisor holds the
 /// `server/discover` result) and no server notification asks it to read
 /// them again, so `list_workers` returns the current list and
 /// `dispatch_policy` (docs/design.md, "Config reload").
-const DISPATCH_GUIDANCE: &str = "When to dispatch: a task that is small, says what to change, and whose acceptance criteria name a test command that must pass is a candidate for dispatch to a headless worker, unless the user asked you to do it in this session. Before dispatching, call list_workers: it returns the workers configured on this machine, which of them dispatch will accept, what each is good at, and the user's dispatch_policy (free text on how to choose one). Read it on each use; client.toml can change while this session runs. Review the result with review_attempt before complete_task.";
+const DISPATCH_GUIDANCE: &str = "When to dispatch: a task that is small, says what to change, and whose acceptance criteria name a test command that must pass is a candidate for dispatch to a headless worker, unless the user asked you to do it in this session. Before dispatching, call list_workers: it returns the workers configured on this machine, which of them dispatch will accept, what each is good at, and the user's dispatch_policy (free text on how to choose one). Read it on each use; client.toml can change while this session runs. Review the result with review_attempt before completing the task (complete for a task in a git repository, else complete_task).";
 
 #[derive(Clone)]
 pub struct Mcp {

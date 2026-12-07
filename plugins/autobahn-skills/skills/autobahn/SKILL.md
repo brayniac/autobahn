@@ -120,17 +120,6 @@ with the same body: it records the handoff only if the server does not
 have it. Handoff bodies are limited to
 64 KiB; put longer material in a doc with `write_doc` and link it.
 
-## Finish
-
-When the work is merged, call the client's `complete` with a summary, not
-the server's `complete_task`, for a task whose work is in a git repository.
-It calls `complete_task`, then deletes `task/<ref>` on the remote and the
-task's local branches and idle job worktrees, but only when their changes
-are in the remote's default branch. A branch it keeps is named, with its
-tip, in `git.warnings`; read them. Open the pull request from `task/<ref>`
-itself, not a new branch, so GitHub's delete-on-merge removes the remote
-branch. Use `complete_task` for a task with no git repository.
-
 ## 3. Write the handoff
 
 The reader has none of your context and may be a different model. Write the
@@ -155,3 +144,15 @@ Rules:
   tells the next worker nothing they can check.
 - State uncertainty directly: "I don't know whether X".
 - No secrets. Every member of the customer can read a handoff.
+
+## Finish
+
+When the work is merged, call the client's `complete` with a summary, not
+the server's `complete_task`, for a task whose work is in a git repository.
+It calls `complete_task`, then deletes `task/<ref>` on the remote when its
+changes are in the remote's default branch, local `task/<ref>` and
+`task/<ref>-*` branches whose commits are on the remote or in the default
+branch, and job worktrees with no uncommitted or untracked files. A branch it keeps is named, with its
+tip, in `git.warnings`; read them. Open the pull request from `task/<ref>`
+itself, not a new branch, so GitHub's delete-on-merge removes the remote
+branch. Use `complete_task` for a task with no git repository.

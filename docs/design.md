@@ -349,25 +349,35 @@ models.
   stays complete. Outside a git repository, `git.warnings` says the cleanup
   did not run.
 - Remote branch `task/<ref>`: fetches the remote's default branch and the
-  task branch, and deletes the task branch with `git push --delete` when
+  task branch, and deletes the task branch with
+  `git push --force-with-lease=<ref>:<tip> --delete` (a push made after the
+  tip was read is not deleted) when
   its work is in the default branch. The work is in it when the tip is an
   ancestor of the default branch; or when `git merge-tree --write-tree`
   of the tip into the default branch, from their merge base, gives the
   default branch's own tree (a squash or rebase merge, as long as later
   commits did not touch the same lines); or when `gh pr list --state
-  merged --head task/<ref>` reports a pull request whose head is the tip
-  (tried only for a remote that is not a local path, and skipped when `gh`
-  is missing or fails). Otherwise it keeps the branch and returns a
+  merged --head task/<ref> --base <default branch> --repo <owner/name>`
+  reports a pull request whose head is the tip (tried only for a GitHub
+  remote URL, and skipped when `gh` is missing or fails). Otherwise it keeps the branch and returns a
   warning naming it and its tip.
 - Job worktrees: a worktree under `<state_dir>/jobs/` whose branch is
-  `task/<ref>-<suffix>` is removed with `git worktree remove` (no
-  `--force`) when `git status` shows no uncommitted or untracked files.
-  Otherwise it is kept and a warning names it.
+  `task/<ref>` or `task/<ref>-<suffix>` (dispatch names a job's branch
+  `task/<ref>` unless that name is taken) is removed with
+  `git worktree remove` (no `--force`) when `git status` shows no
+  uncommitted or untracked files. Ignored files are not checked and go with
+  the worktree. Otherwise the worktree is kept and a warning names it.
+  `complete_task` refuses a task leased by another holder and `claim_task`
+  refuses a done task, so a running job cannot be working on the task. The
+  remaining window is a supervisor that has released the task and is still
+  uploading its attempt: `complete` does not read `supervisors/<id>/lock`,
+  so it can remove that job's clean worktree.
 - Local branches `task/<ref>` and `task/<ref>-*`: deleted with
   `git branch -D` when no worktree has them checked out and the tip is
   contained in the remote's task branch (as it was before the delete), or
   its work is in the default branch by the ancestor or merge-tree test
-  above. A branch with commits that are neither is kept and named in a
+  above. The merge-tree test needs git 2.40 (`--merge-base`); on older git
+  it fails, so the branch is kept and named in a warning. A branch with commits that are neither is kept and named in a
   warning with its tip. A branch checked out anywhere is kept and named.
 - Nothing is deleted for `state` `review`: the work may still change.
 - A dispatched worker's client refuses `complete`, as it refuses

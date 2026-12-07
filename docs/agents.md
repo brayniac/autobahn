@@ -262,7 +262,7 @@ used in `codex exec`; see "Codex headless" below.
 | "Checkpoint" | `checkpoint`: commits, pushes and records a handoff, keeping the task |
 | "Hand off WEB-12" / "I'm stopping for today" | `checkpoint` with `release`: the handoff, then the task goes back to ready |
 | "Dispatch WEB-14 to a local worker" | `list_workers`, `dispatch`, then `wait_job` and a review of the result |
-| "WEB-12 is done" | `complete_task` |
+| "WEB-12 is done" | `complete` for a task in a git repository (completes it, then deletes its merged branches); `complete_task` otherwise |
 | "I'm closing this lead session" | `lead-suspend`: writes the project doc `handoffs/lead-<date>` (not yet used through the skill) |
 | "Read the lead handoff and carry on" | `lead-resume`: reviews finished jobs, then makes the listed dispatches (not yet used through the skill) |
 

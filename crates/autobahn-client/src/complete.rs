@@ -70,7 +70,7 @@ async fn in_default(repo: &Repo, tip: &str, default: &str) -> bool {
 
 /// Whether a merged pull request had `tip` as its head, asked of `gh`.
 /// False when `gh` is missing, not logged in, or says no.
-async fn merged_pr_head(repo: &Repo, remote: &str, branch: &str, tip: &str) -> bool {
+async fn merged_pr_head(repo: &Repo, remote: &str, branch: &str, base: &str, tip: &str) -> bool {
     // A local path or file: URL has no pull requests; gh would only fail.
     let url = repo
         .git(&["remote", "get-url", remote])
@@ -79,11 +79,18 @@ async fn merged_pr_head(repo: &Repo, remote: &str, branch: &str, tip: &str) -> b
     if url.is_empty() || url.starts_with('/') || url.starts_with('.') || url.starts_with("file:") {
         return false;
     }
+    let Some(slug) = github_slug(&url) else {
+        return false;
+    };
     let out = tokio::process::Command::new("gh")
         .current_dir(&repo.root)
         .args([
             "pr",
             "list",
+            "--repo",
+            &slug,
+            "--base",
+            base,
             "--head",
             branch,
             "--state",
@@ -102,6 +109,21 @@ async fn merged_pr_head(repo: &Repo, remote: &str, branch: &str, tip: &str) -> b
             .any(|l| l.trim() == tip),
         _ => false,
     }
+}
+
+/// `owner/name` of a GitHub remote URL (`https://github.com/o/n(.git)`,
+/// `git@github.com:o/n.git`, `ssh://git@github.com/o/n`), else `None`.
+fn github_slug(url: &str) -> Option<String> {
+    let rest = url
+        .strip_prefix("git@github.com:")
+        .or_else(|| url.strip_prefix("ssh://git@github.com/"))
+        .or_else(|| url.strip_prefix("https://github.com/"))
+        .or_else(|| url.strip_prefix("http://github.com/"))?;
+    let rest = rest.trim_end_matches('/');
+    let rest = rest.strip_suffix(".git").unwrap_or(rest);
+    let mut parts = rest.split('/');
+    let (o, n) = (parts.next()?, parts.next()?);
+    (parts.next().is_none() && !o.is_empty() && !n.is_empty()).then(|| format!("{o}/{n}"))
 }
 
 /// Local branches checked out in some worktree, and the worktrees:
@@ -159,10 +181,14 @@ pub async fn cleanup(
             )),
             Ok(_) => {
                 let merged = in_default(repo, tip, &default_ref).await
-                    || merged_pr_head(repo, remote, task_branch, tip).await;
+                    || merged_pr_head(repo, remote, task_branch, &default_name, tip).await;
                 if merged {
                     let target = format!("refs/heads/{task_branch}");
-                    match repo.git(&["push", "--quiet", remote, "--delete", &target]).await {
+                    let lease = format!("--force-with-lease={target}:{tip}");
+                    match repo
+                        .git(&["push", "--quiet", &lease, remote, "--delete", &target])
+                        .await
+                    {
                         Ok(_) => {
                             c.deleted_remote_branch = Some(format!("{remote}/{task_branch}"));
                             // The local tracking ref goes with it.
@@ -193,7 +219,7 @@ pub async fn cleanup(
     if let Some(jobs) = jobs_dir {
         for (path, branch) in &all {
             let Some(b) = branch else { continue };
-            if !is_task_branch(b, task_branch) || b == task_branch || !under(path, jobs) {
+            if !is_task_branch(b, task_branch) || !under(path, jobs) {
                 continue;
             }
             let dirty = match Repo::open(path).await {

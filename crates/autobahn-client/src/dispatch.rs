@@ -2665,9 +2665,9 @@ const TPL_TAIL: &str = "You are in a git worktree on a branch of your own. Commi
      wait for something, run it in a tool call or as a background task, not a wakeup.\n\n\
      You are a headless worker started by autobahn-client's dispatch. The process that \
      started you holds this task's lease and records your handoff when you exit. Do not \
-     call claim_task, write_handoff, release_task, complete_task, pickup, checkpoint or \
-     dispatch for this task; your handoff goes only in the file above. Do not follow the \
-     autobahn skill's pickup or checkpoint steps.\n\n\
+     call claim_task, write_handoff, release_task, complete_task, pickup, checkpoint, \
+     complete or dispatch for this task; your handoff goes only in the file above. Do not \
+     follow the autobahn skill's pickup or checkpoint steps.\n\n\
      `CARGO_TARGET_DIR` is set to this job's own directory. Keep it, and do not point it \
      or any other build-output directory at another checkout, even if the repository's \
      instructions say to share one; other jobs build there from other commits.\n";
@@ -2914,7 +2914,7 @@ mod tests {
     fn template_version_is_pinned() {
         assert_eq!(
             prompt_template_version(),
-            "616a35a25b07fa1530b25c5c8d39ecb903b2cc58a8ff11969fd3ef0db8228009"
+            "3d7f983b3be3570198b41bfa5d7187b7781b28aac031bbbf7582ed91cc583b41"
         );
     }
 
