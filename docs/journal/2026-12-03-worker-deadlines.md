@@ -205,3 +205,33 @@ follow-up. What was done with each:
 7. The `AUTOBAHN_STATE_DIR` override is added to the 0.1.10 CHANGELOG entry
    that introduced it, rather than to Unreleased, because 0.1.10 to 0.1.13
    have shipped with the behaviour; it is not a change in the next release.
+
+## Follow-ups from the review of AB-107 (AB-143)
+
+1. A suspend with less than a poll tick left on the idle timer left
+   `deadline_ms` in the past during the grace period: the deadline fires on
+   wake before a poll tick moves `deadline_ms`, and `grace_check` counts
+   suspended time only from the SIGTERM on. The deadline branch in
+   `worker_stage` (`supervisor.rs`) now writes the deadline fields as of now
+   before the stop (both `term_then_kill` and `stop_after_result`), when
+   they differ from the last write by more than the drift. Test
+   `the_deadline_is_written_before_the_grace_period` (tests/dispatch.rs)
+   uses a new debug hook, `stale_deadline_ms`, which at the deadline moves
+   the recorded `deadline_ms` two minutes earlier, as such a suspend leaves
+   it. With the new write removed, state.json read during the grace held
+   the value 120 000 ms before the first-written deadline and the test
+   failed. A real suspend still cannot be produced in a test.
+2. `extend_job_just_before_the_idle_deadline_keeps_the_worker` no longer
+   depends on the poll phase. It drops a junk `extend.probe` file into the
+   control directory; the poll removes it after its state.json write, which
+   gives a poll tick's wall time. The test calls `extend` 50 ms after the
+   last tick before the deadline and fails with "too close to test the
+   deadline branch" if that leaves under 150 ms. The idle timeout is 4000 ms
+   (was 3000) to leave room for the probe. Checked on macOS with a poll
+   offset patched into `worker_stage` (`interval_at(now + offset)`): with
+   the deadline-branch `apply_extends` replaced by an empty list it failed
+   at offsets 0, 300, 600 and 900 ms on the "worker stopped before the
+   supervisor applied the extension" warning; with the fix it passed at
+   600, 900, 950 and 990 ms. Both tests passed 10 runs in 10 with 16 `yes`
+   processes on a 16-core machine. Not done: a permanent poll-offset hook,
+   since the probe measures the phase instead.

@@ -3523,7 +3523,10 @@ async fn extend_job_just_before_the_idle_deadline_keeps_the_worker() {
     // it. A window under 150 ms between the request and the deadline is too
     // short to rely on the request missing the poll and reaching the
     // deadline branch, so the test fails instead of passing on the poll.
-    assert!(tick < deadline, "poll tick {tick} after deadline {deadline}");
+    assert!(
+        tick < deadline,
+        "poll tick {tick} after deadline {deadline}"
+    );
     let last = tick + (deadline - 1 - tick) / 1000 * 1000;
     let at = last + 50;
     assert!(
