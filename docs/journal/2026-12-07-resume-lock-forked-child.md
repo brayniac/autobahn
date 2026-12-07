@@ -1,5 +1,5 @@
 ---
-status: open
+status: shipped
 opened: 2026-12-07
 updated: 2026-12-07
 task: AB-96
@@ -44,7 +44,7 @@ whole `supervisor` test binary.
 | b9f9552 with `retried()` calling once | 21 | 3 | `a_release_that_fails_past_its_budget_is_completed_at_the_next_client_start` (2), `an_attempt_waits_for_its_kept_release_when_the_release_gets_no_response` (1) |
 | ffe2ee8 (fix, first helper) | 20 + 15 | 2 + 2, plus 1 run with 2 `sigterm_*` tests | the new test's helper precondition, every time; see Cause |
 | 183b874 (helper waits for the lock) | 10 | 0 | then run 11 stalled, see below |
-| 183b874 | 20 | AFTER | |
+| 80adee5 (183b874 rebased onto ffab1bc) | 28 | 2 | run 8: `a_job_survives_its_client_exiting`, `a_job_survives_its_client_being_killed`, see below; run 28: `gc_keeps_a_worktree_whose_dot_git_links_to_its_gitdir_and_a_fifo_without_running_git`, see below |
 
 Run 11 on 183b874 took 507 s instead of about 25 s and failed 11 tests:
 every job they started began in the same second (10:21:45 local), stayed
@@ -56,7 +56,26 @@ machine load without a found mechanism; I don't know whether this is the
 same thing. The run with two `sigterm_*` failures on ffe2ee8 took 74 s and
 overlapped a `cargo clippy` build; its panic messages were not kept.
 
-Mutation checks of the new test on ffe2ee8:
+Runs 1-7 and 9-27 of the 28 runs on 80adee5 passed: 26 passed, 19 of them
+consecutive (9-27). Load average was 50 to 140 on 16 CPUs during the loop.
+Neither failure is in a test that calls either resume, and the new test
+passed in every run.
+
+- Run 8 hung for 600 s. The two tests' `autobahn-client` child processes
+  were stuck in `_dyld_start` (sample(1), 128K footprint) from launch and
+  never reached `main`. Another session's freshly built build script on the
+  same machine (pid 23347) was stuck in `_dyld_start` at the same time. I
+  killed the two clients by pid. I don't know whether the run-11 stall above
+  had the same cause, or what stalls the launches.
+- Run 28: gc kept the job with "its supervisor lock is held by another
+  process". This is the same forked-child mechanism in `gc::sweep`. AB-128
+  (b4af53b) added `sweep_now_unlocked` to retry it in the test helpers, but
+  the fifo tests' shared body in `tests/supervisor.rs` calls `sweep_now`
+  directly, so it can still see a fork-held lock. That exists on main and is
+  outside this task.
+
+Mutation checks of the new test, on ffe2ee8 and again on 9a8de4c (the
+rebased fix; 3 runs of each mutation, all failed):
 - `RESUME_LOCK_WAIT` set to 0 (the old skip in both resumes): fails at the
   release assertion, `left: 0, right: 1`.
 - Only the attempt pass's retry removed (`CtlLock::Busy if false`): fails
@@ -102,7 +121,10 @@ Mutation checks of the new test on ffe2ee8:
 
 ## Left to do
 
-- None for this task. A client start now waits up to 1 s per resume when a
+- The fifo gc tests in `tests/supervisor.rs` call `sweep_now` instead of
+  `sweep_now_unlocked` and can fail on a fork-held lock (run 28 above); a
+  separate task.
+- None else for this task. A client start now waits up to 1 s per resume when a
   job with a kept release or pending attempt has its lock held by a live
   owner.
 
