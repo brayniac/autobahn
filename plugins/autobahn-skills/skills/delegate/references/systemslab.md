@@ -32,19 +32,24 @@ and gives a budget.
 - That the worker uses the SystemsLab CLI, not the MCP tools, unless the
   task says the MCP server works headless on that instance.
 - The worker's time cap in minutes, and how long before it the worker stops
-  to write its handoff. The worker cannot look the cap up: it is the
-  worker's `max_minutes` in `client.toml` (240 when unset), which
-  `list_workers` does not report.
-- That the worker does not call `extend_job` to wait for experiments.
+  to write its handoff. The cap is the worker's `max_minutes` in
+  `client.toml` (240 when unset); `list_workers` does not report it. A
+  worker with the autobahn-client MCP server can read it as
+  `max_deadline_ms` from `job_status`; one without it cannot look it up.
+- That the worker does not call `extend_job` to wait for experiments. The
+  worker's prompt suggests `extend_job` before a long remote wait, so the
+  task body has to say this.
 
 ## Time limits
 
 A worker's `max_minutes` covers waiting as well as working. The worker
 submits early, records the ids, and stops at the point the task body names,
 with a handoff, rather than blocking on `sl-wait`, `experiment monitor` or
-`wait_for_experiment` until it is stopped. `extend_job` is for a step that
-prints nothing for a while; waiting for an experiment is not such a step. Scoring finished runs is a
-separate task or the lead's job in a later session.
+`wait_for_experiment` until it is stopped. `extend_job` defers only the
+idle stop and cannot pass `max_minutes`, so a worker that extends its job
+to wait on an experiment still ends at the cap with the experiment
+unwatched. Scoring finished runs is a separate task or the lead's job in a
+later session.
 
 ## Reviewing the attempt
 
