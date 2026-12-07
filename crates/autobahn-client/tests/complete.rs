@@ -344,3 +344,39 @@ async fn a_clean_job_worktree_on_the_task_branch_is_removed_with_it() {
     assert!(!has_branch(&s.alice_dir, "refs/heads/task/web-1"));
     assert_eq!(g.deleted_local_branches, vec!["task/web-1"]);
 }
+
+/// A clean worktree on `task/<ref>` outside the jobs directory, such as a
+/// lead's review checkout, is kept, and so is its branch.
+#[tokio::test]
+async fn a_clean_worktree_outside_the_jobs_dir_is_kept() {
+    let s = setup().await;
+    work(&s, "a.txt").await;
+    git(
+        &s.alice_dir,
+        &["push", "--quiet", "origin", "task/web-1:main"],
+    );
+    git(&s.alice_dir, &["switch", "--quiet", "main"]);
+    git(&s.alice_dir, &["branch", "--quiet", "-D", "task/web-1"]);
+    let wt = s._tmp.path().join("review/web-1");
+    std::fs::create_dir_all(wt.parent().unwrap()).unwrap();
+    git(
+        &s.alice_dir,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "-b",
+            "task/web-1",
+            wt.to_str().unwrap(),
+            "origin/main",
+        ],
+    );
+    let g = complete(&s).await.git.unwrap();
+    assert!(wt.exists(), "{:?}", g.warnings);
+    assert!(has_branch(&s.alice_dir, "refs/heads/task/web-1"));
+    assert!(
+        g.warnings.iter().any(|w| w.contains("checked out")),
+        "{:?}",
+        g.warnings
+    );
+}
