@@ -1013,10 +1013,16 @@ async fn failed_start_cleanup(repo_root: &Path, worktree: &Path, branch: &str) -
     }
     let repo = Repo::open(repo_root).await?;
     // `git worktree add -b` makes the branch and the worktree together. With
-    // no worktree, the branch of that name is not the job's: a queued job's
-    // `worktree add` fails when someone created the branch after dispatch
-    // chose the name, and that branch and its config must stay.
+    // no worktree, a branch of that name is not the job's: a queued job's
+    // start fails when someone created the branch after dispatch chose the
+    // name, and that branch, its config and its record must stay (the
+    // record may be another job's: two tasks whose handoffs name the same
+    // branch get the same name). With no such branch, a record is the one
+    // `add_job_worktree` wrote before its `worktree add` failed.
     if !dispatch::worktree_present(&repo, worktree).await {
+        if !branch_exists(&repo, branch).await {
+            shared_state::forget_job_branch(&repo, branch).await;
+        }
         return Ok(());
     }
     let cleanup = dispatch::remove_worktree_parts(&repo, worktree, branch).await;
@@ -2001,6 +2007,57 @@ fn finish_done(s: &mut State, end: End, error: Option<String>) {
     s.slot = None;
 }
 
+async fn branch_exists(repo: &Repo, branch: &str) -> bool {
+    repo.git(&[
+        "show-ref",
+        "--verify",
+        "--quiet",
+        &format!("refs/heads/{branch}"),
+    ])
+    .await
+    .is_ok()
+}
+
+/// Create the job's branch and worktree and set the branch's upstream:
+/// the record, then `git worktree add -b`, then the two config entries.
+async fn add_job_worktree(
+    repo: &Repo,
+    branch: &str,
+    remote: &str,
+    remote_branch: &str,
+    wt: &str,
+    base_rev: &str,
+) -> Result<()> {
+    // A branch made after dispatch chose the name is someone else's; stop
+    // before writing a record that would cover it.
+    if branch_exists(repo, branch).await {
+        bail!("branch {branch} already exists");
+    }
+    // The record is written before `worktree add -b` creates the branch.
+    // Another job's snapshot that sees the new branch then also sees its
+    // record, so the upstream set below is not read as one planted on a
+    // branch that existed before that job (AB-92). A failed `worktree add`
+    // leaves the record for `failed_start_cleanup` to remove.
+    shared_state::register_job_branch(
+        repo,
+        branch,
+        remote,
+        &format!("refs/heads/{}", remote_branch),
+    )
+    .await?;
+    repo.git(&["worktree", "add", "--quiet", "-b", branch, wt, base_rev])
+        .await?;
+    repo.git(&["config", &format!("branch.{}.remote", branch), remote])
+        .await?;
+    repo.git(&[
+        "config",
+        &format!("branch.{}.merge", branch),
+        &format!("refs/heads/{}", remote_branch),
+    ])
+    .await?;
+    Ok(())
+}
+
 /// The preparation the supervisor makes in `starting`: the worktree, the
 /// branch config, the push target, the base commit, the snapshot and the
 /// log files.
@@ -2011,34 +2068,14 @@ async fn prepare(sup: &Sup, prep: &mut Prepared) -> Result<(File, File)> {
         .worktree
         .to_str()
         .context("worktree path is not UTF-8")?;
-    repo.git(&[
-        "worktree",
-        "add",
-        "--quiet",
-        "-b",
-        &spec.branch,
-        wt,
-        &spec.base_rev,
-    ])
-    .await?;
-    shared_state::register_job_branch(
+    add_job_worktree(
         &repo,
         &spec.branch,
         &spec.remote,
-        &format!("refs/heads/{}", spec.remote_branch),
+        &spec.remote_branch,
+        wt,
+        &spec.base_rev,
     )
-    .await?;
-    repo.git(&[
-        "config",
-        &format!("branch.{}.remote", spec.branch),
-        &spec.remote,
-    ])
-    .await?;
-    repo.git(&[
-        "config",
-        &format!("branch.{}.merge", spec.branch),
-        &format!("refs/heads/{}", spec.remote_branch),
-    ])
     .await?;
     let push_target = repo.push_target(&spec.branch).await?;
     let base_commit = Repo::open(&spec.worktree).await?.head().await?;
@@ -4122,6 +4159,114 @@ mod tests {
         assert_eq!(lease_left(&t, now + 60 * 60 * 1000), Some(Duration::ZERO));
         assert_eq!(lease_left(&json!({ "lease_expires_at": null }), now), None);
         assert_eq!(lease_left(&json!({ "lease_expires_at": 1 }), now), None);
+    }
+
+    /// `add_job_worktree` writes the branch's record before `git worktree
+    /// add -b` creates the branch, so another job never sees the branch
+    /// without its record (AB-92). A failed `worktree add` shows the order:
+    /// the record is there, and `failed_start_cleanup` removes it.
+    #[tokio::test]
+    async fn the_record_is_written_before_the_branch_and_removed_after_a_failed_add() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        let git = |args: &[&str]| {
+            let st = crate::hygiene::git_command(&root, args).status().unwrap();
+            assert!(st.success(), "git {args:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.name", "t"]);
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "i"]);
+        git(&["remote", "add", "origin", "https://example.invalid/x"]);
+        let repo = Repo::open(&root).await.unwrap();
+        let wt = t.path().join("wt");
+        let wts = wt.to_str().unwrap();
+        let branch = "task/ab-1";
+        let missing = "0123456789012345678901234567890123456789";
+        assert!(
+            add_job_worktree(&repo, branch, "origin", branch, wts, missing)
+                .await
+                .is_err()
+        );
+        assert!(shared_state::has_job_branch_record(&repo, branch).await);
+        failed_start_cleanup(&root, &wt, branch).await.unwrap();
+        assert!(!shared_state::has_job_branch_record(&repo, branch).await);
+        // The successful order: the branch, its record and its upstream.
+        add_job_worktree(&repo, branch, "origin", branch, wts, "HEAD")
+            .await
+            .unwrap();
+        assert!(shared_state::has_job_branch_record(&repo, branch).await);
+        assert_eq!(repo.push_target(branch).await.unwrap().remote, "origin");
+        failed_start_cleanup(&root, &wt, branch).await.unwrap();
+        assert!(!shared_state::has_job_branch_record(&repo, branch).await);
+        assert!(!wt.exists());
+    }
+
+    /// A job that picked a branch name another job already created (two
+    /// tasks whose handoffs name the same branch) fails to start and leaves
+    /// the first job's branch and record alone; a branch that is not a
+    /// job's gets no record.
+    #[tokio::test]
+    async fn a_failed_start_on_another_jobs_branch_keeps_its_record() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        let git = |args: &[&str]| {
+            let st = crate::hygiene::git_command(&root, args).status().unwrap();
+            assert!(st.success(), "git {args:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.name", "t"]);
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "i"]);
+        git(&["remote", "add", "origin", "https://example.invalid/x"]);
+        let repo = Repo::open(&root).await.unwrap();
+        let branch = "feature-x";
+        let wt1 = t.path().join("wt1");
+        let wt2 = t.path().join("wt2");
+        add_job_worktree(
+            &repo,
+            branch,
+            "origin",
+            branch,
+            wt1.to_str().unwrap(),
+            "HEAD",
+        )
+        .await
+        .unwrap();
+        assert!(
+            add_job_worktree(
+                &repo,
+                branch,
+                "origin",
+                branch,
+                wt2.to_str().unwrap(),
+                "HEAD"
+            )
+            .await
+            .is_err()
+        );
+        failed_start_cleanup(&root, &wt2, branch).await.unwrap();
+        assert!(shared_state::has_job_branch_record(&repo, branch).await);
+        assert_eq!(repo.push_target(branch).await.unwrap().remote, "origin");
+        assert!(wt1.exists());
+        // A branch someone made after dispatch chose the name gets no record.
+        git(&["branch", "mine"]);
+        let wt3 = t.path().join("wt3");
+        assert!(
+            add_job_worktree(
+                &repo,
+                "mine",
+                "origin",
+                "mine",
+                wt3.to_str().unwrap(),
+                "HEAD"
+            )
+            .await
+            .is_err()
+        );
+        assert!(!shared_state::has_job_branch_record(&repo, "mine").await);
     }
 
     #[test]

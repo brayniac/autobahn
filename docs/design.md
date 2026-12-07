@@ -822,25 +822,33 @@ Entries are handled by who created the branch:
   are not reported, whatever the branch's name or merge is. Only branches this
   process created are silent; entries matching only a record are listed on the
   informational line.
-- Another process's branch is matched against its record. An entry that
-  appeared during the job and matches is not reported as "config: changed".
-  It is listed on its own warning line: "Branch upstreams set during the job
-  that match another autobahn job's record (check if you did not expect
-  another dispatch): `<branch> -> <remote> <merge>`". A branch with only one
-  of the two keys is labelled ("remote <r>, merge not set"). If the local
-  branch already existed before the job, the entry is reported as "config:
-  changed" instead, because dispatch writes upstreams only for branches it
-  has just created.
+- Another process's branch is matched against its record. An entry that appeared
+  during the job and matches is not reported as "config: changed". It is listed
+  on its own warning line: "Branch upstreams set during the job that match
+  another autobahn job's record (check if you did not expect another dispatch):
+  `<branch> -> <remote> <merge>`". A branch with only one of the two keys is
+  labelled ("remote <r>, merge not set"). If the local branch already existed
+  before the job with no record file, the entry is reported as "config: changed"
+  instead, because dispatch writes upstreams only for branches it has just
+  created. The supervisor writes the record before `git worktree add -b` creates
+  the branch and sets the upstream after it, so another job's snapshot never
+  sees a job branch without its record. It writes nothing if a local branch of
+  that name already exists (someone made it after dispatch chose the name), and
+  the start fails. When `worktree add` fails, the failed-start cleanup removes
+  the record only if no local branch of that name exists: a branch that does is
+  not this job's, and its record may be another job's.
 - A `branch.<b>.remote` or `.merge` key present both before and after with a
   different value is reported as "config: changed", whatever the records say.
   So is the removal of a key that is not in this process's memory, with one
   exception: if every entry the branch had before was matched only by a record,
-  and after the job both keys, the record file and the local branch are all
-  gone, that matches what another job's cleanup does. It is listed on its own line:
+  and after the job both keys and the local branch are gone, that matches what
+  another job's cleanup does. The record file may remain, because cleanup runs
+  `git branch -D`, which removes the branch and its config section, before it
+  removes the record. It is listed on its own line:
   "Job-branch upstreams removed during the job that matched another autobahn
   job's record: `<branch> (<remote> <merge>)`". A worker can forge such a
-  removal, and it then appears on that line. Any part left (one key, the
-  record or the branch) is "config: changed".
+  removal, and it then appears on that line. A key or the local branch left
+  is "config: changed".
   Dispatch never changes an existing value.
 
 A record matches only when the recorded merge is `refs/heads/<branch>` or the
