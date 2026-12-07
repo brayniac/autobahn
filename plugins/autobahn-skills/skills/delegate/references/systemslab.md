@@ -1,0 +1,48 @@
+# Tasks that use SystemsLab
+
+A SystemsLab experiment holds an exclusive host for as long as it runs, can
+wait in a queue for hours, and can cost money on a cloud-backed instance. A
+worker that submits experiments and then hits its time limit while waiting
+leaves running experiments that no one is watching and no handoff that names
+them. The rules below prevent that.
+
+## Who submits
+
+The lead session submits and owns the experiment ids. A worker writes and
+checks specs (`sl-preflight` or `systemslab evaluate`), analyses runs it is
+given, and writes code. It does not submit unless the task body says it may
+and gives a budget.
+
+## What the task body states
+
+- The instance URL. The worker sets it on its commands instead of relying
+  on `SYSTEMSLAB_URL` from its environment.
+- The context id to submit into, or that the worker must not create one.
+- Whether the worker may submit. If it may: at most how many experiments,
+  how many host-hours, and how much money.
+- The ledger path (for example the `sl-study` directory) where every
+  submission is recorded as it happens.
+- What the handoff must contain: every experiment id submitted and its
+  state, the context id and the ledger path, even when nothing has finished.
+- That the worker uses the SystemsLab CLI, not the MCP tools, unless the
+  task says the MCP server works headless on that instance.
+
+## Time limits
+
+A worker's `max_minutes` covers waiting as well as working. The worker
+submits early, records the ids, and stops well before the limit with a
+handoff, rather than blocking on `sl-wait`, `experiment monitor` or
+`wait_for_experiment` until it is stopped. Scoring finished runs is a
+separate task or the lead's job in a later session.
+
+## Reviewing the attempt
+
+- Check every experiment id the handoff names with `systemslab experiment
+  show <id>` on the stated instance, and that the ledger lists the same ids.
+- Check the context for experiments the handoff does not name
+  (`systemslab experiment list --context <ctx>`).
+- A result claim needs the run's own output: a result line or file the job
+  wrote, from a run whose state is `success`. A green experiment whose work
+  was skipped is not a result.
+- An experiment still running when the job ended belongs to the lead now.
+  Record its id in the task, and keep it watched or hand it on.

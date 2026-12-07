@@ -56,6 +56,9 @@ supply.
 2. If the task body would not let a stranger start, improve it with
    `update_task` first. The worker sees the task's title, body and
    acceptance criteria, the latest handoff, and the code; nothing else.
+   A task that involves SystemsLab experiments also states who submits,
+   the instance, the budget and what the handoff must name
+   (`references/systemslab.md`, beside this file).
 3. The task must not be leased, including by you. If you picked it up,
    `checkpoint` with `release` first.
 4. `dispatch` (with `repo_path` if needed), then `wait_job` until the job
