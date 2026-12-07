@@ -136,9 +136,6 @@ const MAX_ATTEMPT_DIFF: usize = 2 * 1024 * 1024;
 /// Largest trajectory uploaded with an attempt.
 const MAX_ATTEMPT_TRAJECTORY: usize = 16 * 1024 * 1024;
 
-/// Largest trajectory read only to extract its usage, when it is too large
-/// to upload. A longer one is left with no usage.
-const MAX_USAGE_TRAJECTORY: usize = 512 * 1024 * 1024;
 /// Largest attempt request body, under the server's 48 MiB limit.
 const MAX_ATTEMPT_BODY: usize = 44 * 1024 * 1024;
 /// How long `dispatch` waits for the supervisor to report the job queued,
@@ -2210,18 +2207,27 @@ pub(crate) fn attach_trajectory(
     notes
 }
 
-/// Usage read from the trajectory files, up to [`MAX_USAGE_TRAJECTORY`]
-/// bytes. `None` if the format has none, the files cannot be read whole or
-/// are over that size.
+/// Usage read from the trajectory files, one line at a time, so memory use
+/// is one line however large the files are. `None` if the format has none
+/// or a file is not a readable regular file with UTF-8 lines.
 fn usage_of_files(dir: &Path, only: Option<&str>, format: Option<&str>) -> Option<usage::Usage> {
-    format?;
-    let files = list_trajectory_files(dir, only);
-    let total: u64 = files.iter().map(|(_, n)| n).sum();
-    if total > MAX_USAGE_TRAJECTORY as u64 {
-        return None;
+    use std::io::BufRead;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut ex = usage::LineExtractor::new(format?)?;
+    for (path, _) in list_trajectory_files(dir, only) {
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)
+            .ok()?;
+        if !f.metadata().ok()?.file_type().is_file() {
+            return None;
+        }
+        for line in std::io::BufReader::new(f).lines() {
+            ex.feed(&line.ok()?);
+        }
     }
-    let text = read_trajectory_files(&files, MAX_USAGE_TRAJECTORY).ok()?;
-    usage::extract(format, &text)
+    ex.finish()
 }
 
 /// `git diff` from `base` to the worktree's files, capped. External diff
@@ -3138,6 +3144,37 @@ mod tests {
         .unwrap();
         let notes = attach_trajectory(&mut attempt, dir.path(), dir.path(), false);
         assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(attempt.trajectory.is_none());
+        let u = attempt.usage.unwrap();
+        assert_eq!((u.output_tokens, u.turns), (Some(77), Some(4)));
+    }
+
+    /// A trajectory under the upload cap whose JSON escaping is over the
+    /// request body limit is left out, and its usage is sent instead.
+    #[test]
+    fn a_trajectory_that_escapes_past_the_body_limit_is_replaced_by_its_usage() {
+        let dir = tempfile::tempdir().unwrap();
+        let tdir = dir.path().join(TRAJECTORY_DIR);
+        std::fs::create_dir_all(&tdir).unwrap();
+        // Each \x01 becomes the six bytes \u0001.
+        let junk = "\u{1}".repeat(8 * 1024 * 1024);
+        let text = format!(
+            "{junk}\n{{\"type\":\"result\",\"num_turns\":4,\"usage\":{{\"output_tokens\":77}}}}\n"
+        );
+        assert!(text.len() < MAX_ATTEMPT_TRAJECTORY);
+        std::fs::write(tdir.join("session.jsonl"), text).unwrap();
+        let mut attempt: NewAttempt = serde_json::from_value(serde_json::json!({
+            "task": "AB-1",
+            "agent": {"agent": "claude-code"},
+            "outcome": "succeeded",
+            "base_commit": "93d4dfc",
+            "prompt": "p",
+            "trajectory_format": "claude-stream-json",
+        }))
+        .unwrap();
+        let notes = attach_trajectory(&mut attempt, dir.path(), dir.path(), false);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("over"), "{notes:?}");
         assert!(attempt.trajectory.is_none());
         let u = attempt.usage.unwrap();
         assert_eq!((u.output_tokens, u.turns), (Some(77), Some(4)));

@@ -60,12 +60,78 @@ impl Usage {
 /// Usage from `trajectory` in `format`, or `None` if the format is not
 /// supported or the trajectory reports none.
 pub fn extract(format: Option<&str>, trajectory: &str) -> Option<Usage> {
-    let u = match format? {
-        CLAUDE_STREAM => claude(trajectory),
-        PI_SESSION => pi(trajectory),
-        _ => return None,
-    };
-    (!u.is_empty()).then_some(u)
+    let mut e = LineExtractor::new(format?)?;
+    for line in trajectory.lines() {
+        e.feed(line);
+    }
+    e.finish()
+}
+
+/// [`extract`] fed one line at a time, so a caller can read a trajectory
+/// from a file without holding it in memory. Memory use is one line.
+pub struct LineExtractor {
+    kind: Kind,
+    /// Claude: the usage of the last `result` line seen.
+    last: Option<Usage>,
+    /// Pi: the running sum.
+    sum: Usage,
+    total_cost: Option<f64>,
+}
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Claude,
+    Pi,
+}
+
+impl LineExtractor {
+    /// `None` if `format` is not one with usage.
+    pub fn new(format: &str) -> Option<Self> {
+        let kind = match format {
+            CLAUDE_STREAM => Kind::Claude,
+            PI_SESSION => Kind::Pi,
+            _ => return None,
+        };
+        Some(Self {
+            kind,
+            last: None,
+            sum: Usage::default(),
+            total_cost: None,
+        })
+    }
+
+    /// One line of the trajectory, without its newline.
+    pub fn feed(&mut self, line: &str) {
+        match self.kind {
+            Kind::Claude => {
+                // Cheap pre-check: skip parsing lines that cannot be a result.
+                if !line.contains("\"result\"") {
+                    return;
+                }
+                if let Ok(v) = serde_json::from_str::<Value>(line)
+                    && v["type"] == "result"
+                {
+                    self.last = Some(claude_result(&v));
+                }
+            }
+            Kind::Pi => {
+                if let Ok(e) = serde_json::from_str::<Value>(line) {
+                    pi_line(&mut self.sum, &mut self.total_cost, &e);
+                }
+            }
+        }
+    }
+
+    pub fn finish(mut self) -> Option<Usage> {
+        let u = match self.kind {
+            Kind::Claude => self.last.unwrap_or_default(),
+            Kind::Pi => {
+                self.sum.cost_usd = self.total_cost;
+                self.sum
+            }
+        };
+        (!u.is_empty()).then_some(u)
+    }
 }
 
 /// Largest token, turn or millisecond count accepted from one field.
@@ -87,14 +153,7 @@ fn cost(v: &Value) -> Option<f64> {
     (c.is_finite() && (0.0..=MAX_COST_USD).contains(&c)).then_some(c)
 }
 
-fn claude(t: &str) -> Usage {
-    let result = t
-        .lines()
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .rfind(|v| v["type"] == "result");
-    let Some(r) = result else {
-        return Usage::default();
-    };
+fn claude_result(r: &Value) -> Usage {
     let u = &r["usage"];
     Usage {
         input_tokens: count(&u["input_tokens"]),
@@ -107,34 +166,25 @@ fn claude(t: &str) -> Usage {
     }
 }
 
-fn pi(t: &str) -> Usage {
+fn pi_line(out: &mut Usage, total_cost: &mut Option<f64>, e: &Value) {
     fn add(acc: &mut Option<i64>, v: Option<i64>) {
         if let Some(v) = v {
             *acc = Some(acc.unwrap_or(0).saturating_add(v).min(MAX_COUNT));
         }
     }
-    let mut out = Usage::default();
-    let mut total_cost: Option<f64> = None;
-    for line in t.lines() {
-        let Ok(e) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        let m = &e["message"];
-        if e["type"] != "message" || m["role"] != "assistant" || !m["usage"].is_object() {
-            continue;
-        }
-        let u = &m["usage"];
-        add(&mut out.input_tokens, count(&u["input"]));
-        add(&mut out.output_tokens, count(&u["output"]));
-        add(&mut out.cache_read_tokens, count(&u["cacheRead"]));
-        add(&mut out.cache_write_tokens, count(&u["cacheWrite"]));
-        add(&mut out.turns, Some(1));
-        if let Some(c) = cost(&u["cost"]) {
-            total_cost = Some((total_cost.unwrap_or(0.0) + c).min(MAX_COST_USD));
-        }
+    let m = &e["message"];
+    if e["type"] != "message" || m["role"] != "assistant" || !m["usage"].is_object() {
+        return;
     }
-    out.cost_usd = total_cost;
-    out
+    let u = &m["usage"];
+    add(&mut out.input_tokens, count(&u["input"]));
+    add(&mut out.output_tokens, count(&u["output"]));
+    add(&mut out.cache_read_tokens, count(&u["cacheRead"]));
+    add(&mut out.cache_write_tokens, count(&u["cacheWrite"]));
+    add(&mut out.turns, Some(1));
+    if let Some(c) = cost(&u["cost"]) {
+        *total_cost = Some((total_cost.unwrap_or(0.0) + c).min(MAX_COST_USD));
+    }
 }
 
 #[cfg(test)]
@@ -205,6 +255,26 @@ mod tests {
         assert_eq!(u.turns, None);
         assert_eq!(u.cost_usd, None);
         assert_eq!(u.input_tokens, Some(4));
+    }
+
+    #[test]
+    fn line_feeding_matches_extract() {
+        let pi = "{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"usage\":{\"input\":3,\"output\":4,\"cost\":{\"total\":0.5}}}}\nnot json\n";
+        let claude = format!(
+            "{{\"type\":\"system\"}}\n{}{}",
+            result_line(",\"num_turns\":1,\"usage\":{\"output_tokens\":5}"),
+            result_line(",\"num_turns\":9,\"usage\":{\"output_tokens\":50}")
+        );
+        for (f, t) in [
+            (PI_SESSION, pi.repeat(3)),
+            (CLAUDE_STREAM, claude),
+            (CLAUDE_STREAM, "garbage\n".to_string()),
+        ] {
+            let mut e = LineExtractor::new(f).unwrap();
+            t.lines().for_each(|l| e.feed(l));
+            assert_eq!(e.finish(), extract(Some(f), &t));
+        }
+        assert!(LineExtractor::new("other").is_none());
     }
 
     #[test]

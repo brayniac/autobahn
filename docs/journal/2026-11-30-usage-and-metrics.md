@@ -66,6 +66,8 @@ did not re-run them for this entry.
 
 ## Left to do
 
+The three items below were done in [2026-12-07-usage-followups.md](2026-12-07-usage-followups.md).
+
 The pull request body behind 83eef78 (not public, "Not covered"); it says the first three were filed as a follow-up
 task, with no key given:
 

@@ -5,6 +5,12 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ## Unreleased
 
+### Upgrading
+
+- Upgrade the server before the clients. A 0.1.12 server accepts an attempt
+  with the new `usage` field and drops it, and an attempt sent without its
+  trajectory has nothing to backfill usage from, so that usage is lost.
+
 ### Added
 
 - autobahn-client: `complete` tool. It calls the server's `complete_task`, then
@@ -30,6 +36,15 @@ and a `v<digit>` tag builds the server's Debian package.
   with no output. A job whose state.json changes to a phase this client does
   not know, between the sweep's two reads, is kept with its own reason
   instead of the newer-client message. (AB-125)
+- autobahn-client: usage is sent with an attempt whose trajectory is left out
+  for size (over 16 MiB, or over the request body limit once escaped). It is
+  read from the trajectory files a line at a time. (AB-38)
+- autobahn-server: client-sent usage is stored, bounded, when the attempt has
+  no trajectory; with a trajectory the server's own extraction is used.
+  Extraction runs in `spawn_blocking`. `/metrics` reads one snapshot. (AB-38)
+- Library callers: `NewAttempt` gains `usage`. `autobahn_server::usage` and
+  the dataset format constants move to autobahn-types and are re-exported.
+  `Usage` gains `Serialize`, `Deserialize`, `JsonSchema` and `bounded`.
 
 ### Fixed
 
