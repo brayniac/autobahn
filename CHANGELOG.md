@@ -56,6 +56,13 @@ and a `v<digit>` tag builds the server's Debian package.
   unfinished job is still refused at once. A dispatch that meets another
   dispatch of the same task before that one has written its job now waits
   up to 5 s instead of being refused at once. (AB-132)
+- autobahn-client: a checkpoint or a job's finish failed with "a rebase is in
+  progress; finish or abort it before checkpointing" after a rebase whose last
+  pick stopped on a conflict had been resolved and continued to the end; git
+  2.54 leaves `REBASE_HEAD` behind in that case, and a headless worker's
+  commits were then not pushed. A rebase is now detected by its `rebase-merge`
+  or `rebase-apply` directory. A checkpoint during a `git am` that has not
+  finished is now refused. Affects 0.1.0 to 0.1.13. (AB-141)
 
 ## 0.1.13 - 2026-12-05
 

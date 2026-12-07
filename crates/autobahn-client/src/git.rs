@@ -173,9 +173,9 @@ impl Repo {
     /// the index has unmerged paths. Committing then would conclude the
     /// operation with whatever is in the tree, conflict markers included.
     async fn ensure_no_operation_in_progress(&self) -> Result<()> {
-        // git leaves REBASE_HEAD behind after a rebase that stopped on a
-        // conflict is continued to the end, so a rebase is detected by its
-        // state directories, as git does. --git-path resolves them for a
+        // git can leave REBASE_HEAD behind after a rebase has finished (when
+        // its last pick stopped on a conflict), so a rebase is detected by
+        // its state directories, as git does. --git-path resolves them for a
         // linked worktree.
         for path in ["rebase-merge", "rebase-apply"] {
             let dir = self.git(&["rev-parse", "--git-path", path]).await?;

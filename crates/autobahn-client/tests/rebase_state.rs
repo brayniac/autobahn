@@ -1,6 +1,7 @@
 //! `commit_all` refuses a rebase that is in progress and accepts one that
-//! finished. git leaves REBASE_HEAD behind after a conflicted rebase is
-//! continued, so the check must not rely on it.
+//! finished. git can leave REBASE_HEAD behind after a rebase has finished
+//! (when its last pick stopped on a conflict), so the check must not rely
+//! on it.
 
 use std::path::Path;
 
