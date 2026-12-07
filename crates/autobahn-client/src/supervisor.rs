@@ -895,17 +895,19 @@ pub async fn complete_pending_release(
         }
         LeaseCheck::NoResponse(e) => bail!("the lease check got no response; kept: {e}"),
     };
+    // The handoff id that a pending attempt may need, before removing
+    // the file that another client could see missing.
+    let id = if p.updates_attempt() && p.workers_handoff && recorded.is_none() {
+        recorded_handoff_id(tracker, p).await
+    } else if !p.workers_handoff {
+        None
+    } else {
+        recorded.clone()
+    };
+    let need_attempt = p.updates_attempt();
     let _ = std::fs::remove_file(&file);
     let mut done = done;
-    if p.updates_attempt() {
-        let id = if !p.workers_handoff {
-            None
-        } else {
-            match &recorded {
-                Some(id) => Some(id.clone()),
-                None => recorded_handoff_id(tracker, p).await,
-            }
-        };
+    if need_attempt {
         if let Some(note) = update_pending_attempt(ctl, p, id.as_deref()) {
             done = format!("{done}; {note}");
         }
