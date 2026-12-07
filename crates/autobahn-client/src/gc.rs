@@ -879,7 +879,9 @@ async fn finish_partial_removal(
         .ok()?;
     if !commit_matches(tip.trim(), &recorded) {
         // The worker switched branches, or someone committed in a kept
-        // worktree. Rule 6 removes the job dir, so nothing else reports it.
+        // worktree. This item is the only report: once rule 6 removes the
+        // job dir, the branch and its record are left with nothing
+        // reporting them.
         let short: String = recorded.chars().take(7).collect();
         return Some(kept(
             id,

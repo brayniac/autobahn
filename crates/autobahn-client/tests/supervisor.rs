@@ -4383,6 +4383,8 @@ async fn gc_keeps_a_branch_that_is_not_at_the_jobs_commit() {
         &s.repo,
         &["worktree", "remove", "--force", wt.to_str().unwrap()],
     );
+    let job_commit = git(&s.repo, &["rev-parse", &j.branch]);
+    let moved = format!("branch moved off the job's commit {}", &job_commit[..7]);
     git(&s.repo, &["branch", "-f", &j.branch, "origin/main"]);
     let ended = ended_ms(&s, &j.id);
     let r = sweep(&s, &gc_options(ended + 4 * DAY_MS)).await;
@@ -4392,19 +4394,14 @@ async fn gc_keeps_a_branch_that_is_not_at_the_jobs_commit() {
         r.render()
     );
     assert!(
-        r.kept()
-            .any(|i| i.reason.contains("branch moved off the job's commit")),
+        r.kept().any(|i| i.reason.contains(&moved)),
         "{}",
         r.render()
     );
     let mut o = gc_options(ended + 4 * DAY_MS);
     o.dry_run = true;
     let r = sweep(&s, &o).await;
-    assert!(
-        r.render().contains("branch moved off the job's commit"),
-        "{}",
-        r.render()
-    );
+    assert!(r.render().contains(&moved), "{}", r.render());
 }
 
 /// A partial removal whose state.json records no commit (no handoff code
