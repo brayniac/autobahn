@@ -87,7 +87,7 @@ rebased fix; 3 runs of each mutation, all failed):
 
 - `RESUME_LOCK_WAIT` (1 s), `CtlLock`, `lock_ctl` and `LockRetry` in
   `crates/autobahn-client/src/dispatch.rs`. Both resumes try a held lock
-  again every 50 ms until 1 s after the first round that found one held
+  again every 50 ms until 1 s after the first round that found one held.
   `resume_pending_releases` moved its per-job body into
   `resume_release`.
 - `retried()` removed from `tests/supervisor.rs`; each kept-release test

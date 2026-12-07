@@ -111,7 +111,7 @@ and a `v<digit>` tag builds the server's Debian package.
   moment by a child process the client had just forked (a supervisor launch
   by `dispatch`, for example). The child holds a copy of the lock until it
   starts its program. The resumes at client start now try a held lock again
-  for up to 1 s before leaving the job. Affects 0.1.9 to 0.1.13. (AB-96)
+  for up to 1 s before leaving the job. Affects 0.1.8 to 0.1.13. (AB-96)
 
 ## 0.1.13 - 2026-12-05
 
