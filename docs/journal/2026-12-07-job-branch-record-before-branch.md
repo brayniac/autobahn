@@ -114,3 +114,13 @@ shared_state supervisor::tests::the_record`, each failing the named test:
 ## Left to do
 
 Nothing for AB-92.
+
+## AB-142 follow-up
+
+- `complete` now forgets the job-branch record of each local branch it deletes.
+- `commit_all` refuses while `sequencer` exists, because picks remain; git
+  removes it when the last pick is committed. Reopen if git ever leaves
+  `sequencer` after a finished sequence.
+- A stopped `git am` and a stopped `git rebase --apply` both use
+  `rebase-apply`. They are told apart by `applying` versus `rebasing`, checked
+  on git 2.54 only.

@@ -23,7 +23,8 @@ and a `v<digit>` tag builds the server's Debian package.
   lead-resume skills call it for a task in a git repository and open the pull
   request from `task/<ref>`; they take effect when the plugin version is raised
   at release. The worker prompt now lists `complete` among the tools a worker
-  must not call, so `prompt_template_version` changes. (AB-28)
+  must not call, so `prompt_template_version` changes. `complete` also removes
+  the job-branch record of each local branch it deletes. (AB-28)
 
 ### Changed
 
@@ -60,6 +61,12 @@ and a `v<digit>` tag builds the server's Debian package.
   machine was suspended for over a minute during the 60 s between SIGTERM
   and SIGKILL. The supervisor now moves `deadline_ms` later by the time
   suspended during that wait too. Affects 0.1.10 to 0.1.13. (AB-107)
+- autobahn-client: a checkpoint or a job's finish committed and pushed while a
+  range cherry-pick or revert still had picks to run, as happens when a
+  conflict was resolved with `git commit` instead of `--continue` (which
+  removes CHERRY_PICK_HEAD or REVERT_HEAD but leaves the sequencer
+  directory). Both now refuse.
+  Affects 0.1.0 to 0.1.13. (AB-142)
 - autobahn-client: an attempt whose release ran out of budget (kept in
   `release.pending.json`) was uploaded as `failed` with no `handoff_id`, even
   after the next client start made the release. When that start makes the
@@ -89,7 +96,8 @@ and a `v<digit>` tag builds the server's Debian package.
   2.54 leaves `REBASE_HEAD` behind in that case, and a headless worker's
   commits were then not pushed. A rebase is now detected by its `rebase-merge`
   or `rebase-apply` directory. A checkpoint during a `git am` that has not
-  finished is now refused. Affects 0.1.0 to 0.1.13. (AB-141)
+  finished is now refused, with "a git am is in progress". Affects 0.1.0 to
+  0.1.13. (AB-141)
 - autobahn-client: jobs dispatched concurrently from one repository no longer
   warn "Shared repository state changed while the worker ran: config: changed"
   because of each other's job-branch upstreams, as they could in 0.1.13 and
