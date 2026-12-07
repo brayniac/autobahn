@@ -425,22 +425,53 @@ impl Repo {
     /// effect only when `rev` names a branch (or is `HEAD` on one); with a
     /// commit id the push succeeds and no upstream is set.
     pub async fn push(&self, t: &PushTarget, rev: &str) -> Result<()> {
-        self.push_with(t, rev, true).await
+        self.push_with(t, rev, true, None).await
     }
 
     /// `push` with `--no-verify`: the repository's pre-push hook does not
     /// run. Dispatch uses this for a worker's WIP commit.
     pub async fn push_no_verify(&self, t: &PushTarget, rev: &str) -> Result<()> {
-        self.push_with(t, rev, false).await
+        self.push_with(t, rev, false, None).await
     }
 
-    async fn push_with(&self, t: &PushTarget, rev: &str, verify: bool) -> Result<()> {
+    /// `push_no_verify` that replaces the remote branch only if it is at
+    /// `expected` (`--force-with-lease=refs/heads/<b>:<expected>`). Dispatch
+    /// uses this for a worker that rewrote its branch's history.
+    pub async fn push_no_verify_lease(
+        &self,
+        t: &PushTarget,
+        rev: &str,
+        expected: &str,
+    ) -> Result<()> {
+        self.push_with(t, rev, false, Some(expected)).await
+    }
+
+    /// The commit `<remote>/<branch>` is at, asked of the remote directly,
+    /// or `None` if the remote has no such branch.
+    pub async fn remote_branch_commit(&self, remote: &str, branch: &str) -> Result<Option<String>> {
+        let listed = self
+            .git(&["ls-remote", "--", remote, &format!("refs/heads/{branch}")])
+            .await?;
+        Ok(listed.split_whitespace().next().map(str::to_string))
+    }
+
+    async fn push_with(
+        &self,
+        t: &PushTarget,
+        rev: &str,
+        verify: bool,
+        lease: Option<&str>,
+    ) -> Result<()> {
         let commit = self.git(&["rev-parse", "--verify", rev]).await?;
         let commit = commit.trim();
         let refspec = format!("{rev}:refs/heads/{}", t.remote_branch);
+        let lease = lease.map(|e| format!("--force-with-lease=refs/heads/{}:{e}", t.remote_branch));
         let mut args = vec!["push", "--quiet"];
         if !verify {
             args.push("--no-verify");
+        }
+        if let Some(l) = &lease {
+            args.push(l);
         }
         if t.set_upstream {
             args.push("--set-upstream");

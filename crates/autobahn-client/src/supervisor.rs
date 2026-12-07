@@ -2902,7 +2902,7 @@ async fn stop(
     let side = prep
         .push_target
         .as_ref()
-        .map(|t| format!("{}-{}", t.remote_branch, sup.id));
+        .map(|t| side_branch_name(t, &sup.id));
     // A FIFO the worker put at `info/attributes` or `info/exclude` blocks every
     // git command until its 300 s timeout. With one there, run no git.
     let blocked = if in_worker {
@@ -3063,6 +3063,32 @@ async fn stop(
         s.job.warnings.extend(gc_notes);
         finish_done(s, End::Terminated, Some(error));
     })
+}
+
+/// The job's side branch on the push target's remote: where the stop path
+/// pushes, and where `finish` pushes a head that does not fast-forward a task
+/// branch someone else moved during the job.
+fn side_branch_name(target: &PushTarget, id: &str) -> String {
+    // A job continuing on an earlier job's side branch names its own side
+    // branch from the branch that one was named from, so the names do not
+    // nest and stay under MAX_JOB_BRANCH_LEN.
+    let mut base = target.remote_branch.as_str();
+    while let Some(b) = strip_job_suffix(base) {
+        base = b;
+    }
+    format!("{base}-{id}")
+}
+
+/// `branch` without a trailing `-<job id>` (the four-part form of
+/// [`crate::shared_state::is_job_id`]), if it has one and something is left.
+fn strip_job_suffix(branch: &str) -> Option<&str> {
+    let mut cut = branch.len();
+    for _ in 0..4 {
+        cut = branch[..cut].rfind('-')?;
+    }
+    let (head, id) = (&branch[..cut], &branch[cut + 1..]);
+    (!head.is_empty() && id.split('-').count() == 4 && crate::shared_state::is_job_id(id))
+        .then_some(head)
 }
 
 /// Commit what the worker left and push it to the side branch. On failure,
@@ -3271,6 +3297,7 @@ async fn after_worker(sup: &mut Sup, sig: &Signals, lr: LoopResult, prep: &Prepa
         sup.exit_point("in_finishing_git");
     }
     let target = prep.push_target.clone().context("no push target")?;
+    let base_commit = sup.st().job.base_commit;
     let fhooks = FinishHooks {
         release_response_lost: sup.hooks.release_response_lost,
         push_error_after_push: sup.hooks.push_error_after_push,
@@ -3296,17 +3323,20 @@ async fn after_worker(sup: &mut Sup, sig: &Signals, lr: LoopResult, prep: &Prepa
             error.is_none(),
             lost_state(&sup.st().prior_state),
             target.clone(),
+            &base_commit,
+            &side_branch_name(&target, &sup.id),
             &fhooks,
         )
         .await
     };
     // 3.
     match finished {
-        Ok((code, handoff)) => {
+        Ok(f) => {
             sup.save(|s| {
                 s.finish_returned = true;
-                s.job.code = Some(code);
-                s.job.handoff = handoff;
+                s.job.code = Some(f.code);
+                s.job.handoff = f.handoff;
+                s.job.warnings.extend(f.push_note);
                 s.job.error = error.clone();
                 s.job.exit_code = lr.exit_code;
                 s.released = true;
@@ -3315,9 +3345,23 @@ async fn after_worker(sup: &mut Sup, sig: &Signals, lr: LoopResult, prep: &Prepa
         Err(fe) => {
             let mut pushed: Option<CodeRef> = None;
             let mut check = None;
+            // Where the push went: the task branch, or the side branch when
+            // the worker's head did not fast-forward it.
+            let target = match &fe.at {
+                FinishFail::Push { target: t, .. } => t.clone(),
+                FinishFail::Release { code, .. } => PushTarget {
+                    remote_branch: code.branch.clone().unwrap_or(target.remote_branch.clone()),
+                    ..target
+                },
+                FinishFail::BeforePush => target,
+            };
+            let mut push_note = None;
             match &fe.at {
-                FinishFail::Release { code } => pushed = Some(code.clone()),
-                FinishFail::Push { tip } => {
+                FinishFail::Release { code, push_note: n } => {
+                    pushed = Some(code.clone());
+                    push_note = n.clone();
+                }
+                FinishFail::Push { tip, .. } => {
                     let c = check_pushed(
                         sup.worktree(),
                         &sup.hooks_dir(),
@@ -3347,6 +3391,7 @@ async fn after_worker(sup: &mut Sup, sig: &Signals, lr: LoopResult, prep: &Prepa
                 s.job.error = Some(msg.clone());
                 s.job.exit_code = lr.exit_code;
                 s.push_check = check.as_ref().map(|(c, _)| c.as_str().to_string());
+                s.job.warnings.extend(push_note.clone());
             })?;
             sup.exit_point("after_finish_error");
             // A release that ran out of budget (`Unreachable`) was never
@@ -3355,7 +3400,7 @@ async fn after_worker(sup: &mut Sup, sig: &Signals, lr: LoopResult, prep: &Prepa
             // applied), so the worker's handoff is kept for the next client
             // start.
             let kept = match &fe.at {
-                FinishFail::Release { code } if is_unreachable(&fe.err) => {
+                FinishFail::Release { code, .. } if is_unreachable(&fe.err) => {
                     let h = NewHandoff {
                         body: body.clone(),
                         code: Some(code.clone()),
@@ -4140,16 +4185,40 @@ async fn recovery_handoff(
     let mut check_note = None;
     if let Some(c) = &st.job.code {
         code = Some(c.clone());
-    } else if moved && let (Some(h), Some(t)) = (head.as_deref(), st.push_target.as_ref()) {
-        match check_pushed(
+    } else if moved && let (Some(h), Some(task_target)) = (head.as_deref(), st.push_target.as_ref())
+    {
+        // `finish` pushes to the task branch, or to the side branch when the
+        // head did not fast-forward a task branch someone else moved; the
+        // side branch is checked only when the task branch does not have it.
+        let side = PushTarget {
+            remote_branch: side_branch_name(task_target, &sup.id),
+            set_upstream: false,
+            ..task_target.clone()
+        };
+        let mut t = task_target;
+        let mut c = check_pushed(
             sup.worktree(),
             &sup.hooks_dir(),
             t,
             h,
             &sup.spec.retry_delays(),
         )
-        .await
+        .await;
+        if c == PushCheck::NotMade
+            && check_pushed(
+                sup.worktree(),
+                &sup.hooks_dir(),
+                &side,
+                h,
+                &sup.spec.retry_delays(),
+            )
+            .await
+                == PushCheck::Made
         {
+            t = &side;
+            c = PushCheck::Made;
+        }
+        match c {
             PushCheck::Made => {
                 code = Some(CodeRef {
                     repo: t.url.clone(),
@@ -4263,6 +4332,35 @@ async fn recovery_handoff(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A side branch of a side branch is named from the task branch, so the
+    /// names do not nest; a branch whose suffix is not a job id is kept.
+    #[test]
+    fn side_branch_names_do_not_nest() {
+        let t = |b: &str| PushTarget {
+            remote: "origin".into(),
+            url: String::new(),
+            remote_branch: b.into(),
+            set_upstream: false,
+        };
+        let id = "6b171221-11687-6-d7cf47ac";
+        assert_eq!(
+            side_branch_name(&t("task/ab-1"), id),
+            format!("task/ab-1-{id}")
+        );
+        let side = side_branch_name(&t("task/ab-1"), "6b170158-11687-0-53a7e32e");
+        assert_eq!(side_branch_name(&t(&side), id), format!("task/ab-1-{id}"));
+        let nested = "task/ab-1-6b170158-11687-0-53a7e32e-6b170159-11687-1-0123abcd";
+        assert_eq!(side_branch_name(&t(nested), id), format!("task/ab-1-{id}"));
+        assert_eq!(
+            side_branch_name(&t("task/ab-1-fix-2-3-x"), id),
+            format!("task/ab-1-fix-2-3-x-{id}")
+        );
+        assert_eq!(
+            side_branch_name(&t("6b170158-11687-0-53a7e32e"), id),
+            format!("6b170158-11687-0-53a7e32e-{id}")
+        );
+    }
 
     #[test]
     fn time_suspended_is_wall_time_past_timer_time() {

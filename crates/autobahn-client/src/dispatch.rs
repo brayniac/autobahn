@@ -2088,10 +2088,17 @@ pub(crate) fn write_pending(path: &Path, server: &str, attempt: &NewAttempt) -> 
 pub(crate) enum FinishFail {
     /// The commit, the tip check or the remote URL check: nothing pushed.
     BeforePush,
-    /// The push itself; `tip` is the commit it tried to push.
-    Push { tip: String },
-    /// The `release_task` after the push; `code` is what was pushed.
-    Release { code: CodeRef },
+    /// The push itself; `tip` is the commit it tried to push and `target`
+    /// where it tried to push it (the task branch, or the job's side branch
+    /// when the tip does not fast-forward the task branch).
+    Push { tip: String, target: PushTarget },
+    /// The `release_task` after the push; `code` is what was pushed, and
+    /// `push_note` says where it went when that was not a plain push to the
+    /// task branch (see [`Finished::push_note`]).
+    Release {
+        code: CodeRef,
+        push_note: Option<String>,
+    },
 }
 
 pub(crate) struct FinishError {
@@ -2109,10 +2116,67 @@ pub(crate) struct FinishHooks<'a> {
     pub after_push: Option<&'a (dyn Fn() + Sync)>,
 }
 
+/// What [`finish`] pushed and released.
+pub(crate) struct Finished {
+    pub code: CodeRef,
+    /// The handoff just written, if `list_handoffs` returned it.
+    pub handoff: Option<Handoff>,
+    /// Set when the push replaced the task branch or went to the side
+    /// branch, saying which and why; for the job's warnings.
+    pub push_note: Option<String>,
+}
+
+/// How [`finish`] pushes the tip, chosen by [`choose_push`].
+#[derive(Debug, PartialEq, Eq)]
+enum PushPlan {
+    /// The remote branch is absent or an ancestor of the tip.
+    FastForward,
+    /// The remote branch is at the job's base commit and the tip does not
+    /// descend from it: the worker rewrote its branch and nobody else pushed.
+    /// Keep the base commit on `<side>-replaced`, then replace the branch,
+    /// leased on the base commit.
+    Replace { base: String },
+    /// The remote branch moved since the job started and the tip does not
+    /// descend from where it is now: push to the side branch.
+    Side { at: String },
+}
+
+/// Choose how to push `tip` to `target`, given the job's `base` commit
+/// (empty if unknown). The remote is asked where the branch is; the
+/// ancestry check runs locally, and a remote commit this repository does not
+/// have is not an ancestor of `tip`.
+async fn choose_push(repo: &Repo, target: &PushTarget, tip: &str, base: &str) -> Result<PushPlan> {
+    let Some(at) = repo
+        .remote_branch_commit(&target.remote, &target.remote_branch)
+        .await?
+    else {
+        return Ok(PushPlan::FastForward);
+    };
+    if at == tip
+        || repo
+            .git(&["merge-base", "--is-ancestor", &at, tip])
+            .await
+            .is_ok()
+    {
+        return Ok(PushPlan::FastForward);
+    }
+    if !base.is_empty() && at == base {
+        return Ok(PushPlan::Replace { base: at });
+    }
+    Ok(PushPlan::Side { at })
+}
+
 /// Commit what the worker left, push it, and release the task with the
 /// handoff: to `review` if the worker succeeded, else `failed_state` (the
 /// state the job's task was dispatched from, by the supervisor's
 /// `lost_state`).
+///
+/// The push goes to `target` when the tip fast-forwards it, replaces it
+/// (leased on `base`, the commit the job started from) when the remote branch
+/// is still at `base`, and otherwise goes to `side`, a branch named for the
+/// job on the same remote. Before a replace, `base` is pushed to
+/// `<side>-replaced`; if that fails, the tip goes to `side` instead. The
+/// returned code names the branch pushed to.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn finish(
     worktree: &Path,
@@ -2125,8 +2189,10 @@ pub(crate) async fn finish(
     succeeded: bool,
     failed_state: &str,
     target: PushTarget,
+    base: &str,
+    side: &str,
     fhooks: &FinishHooks<'_>,
-) -> std::result::Result<(CodeRef, Option<Handoff>), FinishError> {
+) -> std::result::Result<Finished, FinishError> {
     let before = |err: anyhow::Error| FinishError {
         err,
         at: FinishFail::BeforePush,
@@ -2191,10 +2257,107 @@ pub(crate) async fn finish(
             target.remote
         )));
     };
-    if let Err(err) = repo.push_no_verify(&target, &tip).await {
+    let plan = match choose_push(&repo, &target, &tip, base).await {
+        Ok(p) => p,
+        Err(err) => {
+            return Err(FinishError {
+                err: err.context(format!(
+                    "could not read {}/{} before pushing",
+                    target.remote, target.remote_branch
+                )),
+                at: FinishFail::Push { tip, target },
+            });
+        }
+    };
+    // Each arm returns the note for a push that succeeded and, separately,
+    // the context for one that failed, so a failed push is never described
+    // as done.
+    let (target, pushed, push_note, tried) = match plan {
+        PushPlan::FastForward => {
+            let r = repo.push_no_verify(&target, &tip).await;
+            (target, r, None, None)
+        }
+        PushPlan::Replace { base } => {
+            // The commit the branch is at now leaves it, so it is first kept on
+            // a backup branch: no commit already on the remote becomes
+            // unreachable from every remote branch. If the backup cannot be
+            // pushed, the branch is not replaced and the head goes to the side
+            // branch.
+            let backup = format!("{side}-replaced");
+            let backup_target = PushTarget {
+                remote: target.remote.clone(),
+                url: target.url.clone(),
+                remote_branch: backup.clone(),
+                set_upstream: false,
+            };
+            match repo.push_no_verify(&backup_target, &base).await {
+                Ok(()) => {
+                    let r = repo.push_no_verify_lease(&target, &tip, &base).await;
+                    let note = format!(
+                        "the worker's head {tip} does not descend from {}/{} at {base}, the \
+                         commit the job started from, and nobody else pushed it; the branch was \
+                         replaced (--force-with-lease={base}) and {base} was kept on {}/{backup}",
+                        target.remote, target.remote_branch, target.remote
+                    );
+                    let tried = format!(
+                        "tried to replace {}/{} with {tip} (--force-with-lease={base}) after \
+                         keeping {base} on {}/{backup}, which stays",
+                        target.remote, target.remote_branch, target.remote
+                    );
+                    (target, r, Some(note), Some(tried))
+                }
+                Err(e) => {
+                    let note = format!(
+                        "the worker's head {tip} does not descend from {}/{} at {base}, and \
+                         {base} could not be kept on {}/{backup} ({e:#}); the branch was left \
+                         as it was and the work was pushed to {}/{side} instead",
+                        target.remote, target.remote_branch, target.remote, target.remote
+                    );
+                    let side_target = PushTarget {
+                        remote: target.remote.clone(),
+                        url: target.url.clone(),
+                        remote_branch: side.to_string(),
+                        set_upstream: false,
+                    };
+                    let tried = format!(
+                        "pushing {base} to {}/{backup} failed ({e:#}; it may exist on the \
+                         remote), so {}/{} was left as it was; tried to push the work to {}/{side}",
+                        target.remote, target.remote, target.remote_branch, target.remote
+                    );
+                    let r = repo.push_no_verify(&side_target, &tip).await;
+                    (side_target, r, Some(note), Some(tried))
+                }
+            }
+        }
+        PushPlan::Side { at } => {
+            let note = format!(
+                "{}/{} moved to {at} during the job and the worker's head {tip} does not \
+                 descend from it; the work was pushed to {}/{side} instead",
+                target.remote, target.remote_branch, target.remote
+            );
+            let side_target = PushTarget {
+                remote: target.remote.clone(),
+                url: target.url.clone(),
+                remote_branch: side.to_string(),
+                set_upstream: false,
+            };
+            let tried = format!(
+                "{}/{} moved to {at} during the job and the worker's head {tip} does not \
+                 descend from it; tried to push the work to {}/{side}",
+                target.remote, target.remote_branch, target.remote
+            );
+            let r = repo.push_no_verify(&side_target, &tip).await;
+            (side_target, r, Some(note), Some(tried))
+        }
+    };
+    if let Err(err) = pushed {
+        let err = match tried {
+            Some(t) => err.context(t),
+            None => err,
+        };
         return Err(FinishError {
             err,
-            at: FinishFail::Push { tip },
+            at: FinishFail::Push { tip, target },
         });
     }
     if cfg!(debug_assertions) && fhooks.push_error_after_push {
@@ -2204,7 +2367,7 @@ pub(crate) async fn finish(
                 target.remote,
                 target.remote_branch
             ),
-            at: FinishFail::Push { tip },
+            at: FinishFail::Push { tip, target },
         });
     }
     if let Some(f) = fhooks.after_push {
@@ -2230,13 +2393,13 @@ pub(crate) async fn finish(
     if let Err(err) = released {
         return Err(FinishError {
             err,
-            at: FinishFail::Release { code },
+            at: FinishFail::Release { code, push_note },
         });
     }
     if cfg!(debug_assertions) && fhooks.release_response_lost {
         return Err(FinishError {
             err: anyhow!("autobahn release_task call failed: the response was lost (test hook)"),
-            at: FinishFail::Release { code },
+            at: FinishFail::Release { code, push_note },
         });
     }
     // release_task returns the task, not the handoff; take the newest one
@@ -2251,7 +2414,11 @@ pub(crate) async fn finish(
         .into_iter()
         .next()
         .filter(|h| h.body == body && h.code.as_ref().map(|c| &c.commit) == Some(&code.commit));
-    Ok((code, mine))
+    Ok(Finished {
+        code,
+        handoff: mine,
+        push_note,
+    })
 }
 
 /// Read the trajectory into `attempt`, dropping it if the request would be

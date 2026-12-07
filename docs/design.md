@@ -1083,7 +1083,51 @@ to `ready` with a handoff that starts "**The worker's output could not be
 pushed:**", gives the error, and names the kept worktree and the machine.
 The rest is the body it would otherwise have recorded (the worker's
 handoff, or the fallback from its log), cut so the whole stays under the
-server's size limit. It has no commit.
+server's size limit. Its `code` is the code of the handoff the job was
+dispatched from (`base_code`), or none if there was none, so the next dispatch
+starts from the last commit pushed for the task, not from the remote's default
+branch.
+
+Where `finish` pushes (AB-23). Before the push, `finish` asks the remote where
+the task branch is (`git ls-remote`) and `choose_push` picks one of three
+pushes:
+
+- The branch does not exist, or its commit is an ancestor of the worker's
+  head: a plain push, which fast-forwards it.
+- The branch is still at the job's base commit (the commit the worktree was
+  checked out at) and the head does not descend from it: the worker rewrote
+  its branch, for example by rebasing onto a moved default branch or
+  resetting to it, and nobody else pushed. The base commit is first pushed,
+  by commit id, to `<side branch>-replaced` (`task/<ref>-<job id>-replaced`
+  for a job on the task branch), so a commit already on the remote stays on
+  a remote branch. Then the task branch is replaced with
+  `git push --force-with-lease=refs/heads/<branch>:<base commit>`, so a push
+  that lands between the check and this push makes it fail instead of being
+  overwritten. If the backup push fails, the task branch is left as it is
+  and the head goes to the side branch, as in the next case.
+- Otherwise the branch moved during the job and the head does not descend
+  from where it is now. The head is pushed to the job's side branch
+  `<branch>-<job id>`, the name the stop path uses, and the task branch is
+  left as it is.
+
+In every case the job's `code`, and the handoff's, name the branch and commit
+pushed, and a replacement or side-branch push adds a warning to the job saying
+which and why; a replacement's warning names the backup branch. A head that is
+not pushed is never recorded as the code. When the release after a side push
+fails, the fallback handoff names the side branch and the job's warnings keep
+the note. The recovery handoff checks the side branch for the head when the
+task branch does not have it. The choice is made by checking ancestry against
+the commit the remote reports, not by reading git's rejection text, which
+varies by git version and locale.
+
+After a side push the handoff's `code.branch` is the side branch, so the next
+dispatch of the task starts from it and pushes to it. A side branch of a side
+branch is named from the branch the first one was named from
+(`side_branch_name` strips trailing `-<job id>` suffixes), so names do not
+nest. The lead reconciles the side branch with `task/<ref>` before opening the
+pull request. Neither `complete` nor `gc` deletes side branches or
+`-replaced` branches on the remote; they are deleted by hand, with
+`git push <remote> --delete <branch>`.
 If dispatch fails after claiming, the task is released in the state it was
 in. Dispatch removes the worktree, the local branch and the branch config it
 created; the job directory stays.
@@ -1368,8 +1412,10 @@ File and line references are to `crates/autobahn-client/src` at commit
   (`dispatch.rs:1278-1283`, `dispatch.rs:1365`). An ssh push therefore uses
   the client's `SSH_AUTH_SOCK`, which is not in the worker allowlist. Each
   git command has a 300 s timeout (`git.rs:18`) and is spawned with
-  `kill_on_drop(true)` (`git.rs:553`). The push is not forced
-  (`git.rs:366-392`), and passes `--set-upstream` when the target's
+  `kill_on_drop(true)` (`git.rs:553`). At 3920717 the push was not forced
+  (`git.rs:366-392`); since AB-23 `finish` may replace the task branch with a
+  leased push or push to a side branch instead (Where `finish` pushes). It
+  passes `--set-upstream` when the target's
   `set_upstream` is true (`git.rs:374-376`), which `push_target` sets when
   the branch had no upstream (`git.rs:223-235`).
 - After the worker's loop ends, `supervise` reads the handoff file, removes
@@ -1399,6 +1445,10 @@ File and line references are to `crates/autobahn-client/src` at commit
   (the push is not forced, below). That job's own fallback handoff has no
   `code` either, so every later dispatch of the task repeats the failure,
   and none of their prompts has the handoff before the first fallback.
+  Since then the fallback handoff carries `base_code` (subsection 1, "A
+  handoff without the job's commit"), and since AB-23 a head that does not
+  fast-forward the task branch is pushed by replacing the branch or to a
+  side branch (Where `finish` pushes), so the rejection no longer happens.
 - `push_with` returns an error when `git push` fails, which includes a
   timeout after the remote accepted the update, and when the `ls-remote`
   that follows a successful push fails or shows another commit
@@ -2329,28 +2379,25 @@ from the latest handoff's `code` alone (Current behaviour). With
 `base_code`, the next job starts from the commit the failed job started
 from and pushes to the same branch. Its push is a fast-forward unless that
 branch has moved since the failed job started, for example because the
-failed job's push reached it. If the branch moved, the push is rejected as
-a non-fast-forward, that job's handoff carries the same `base_code`, and
-every later job is rejected the same way. Without `code`, the next job
-would start from the remote's default branch, and its push to `task/<task>`
-would be rejected whenever that branch has commits from earlier jobs. A
-null `base_code` means the failed job also started from the default branch,
-so null is correct then. For a job that started from a handoff with `code`,
-this also fixes today's "could not be pushed" fallback, which has `code:
-None` (`dispatch.rs:888-905`); for a job that started from the default
-branch, `base_code` is null and the fallback is as today.
+failed job's push reached it. If the branch moved, the next job's head does
+not descend from it, and `finish` pushes that head to the job's side branch
+(Where `finish` pushes); the handoff names the side branch, so the work is
+recorded. Without `code`, the next job would start from the remote's default
+branch. A null `base_code` means the failed job also started from the
+default branch, so null is correct then. For a job that started from a
+handoff with `code`, this also fixes the "could not be pushed" fallback at
+3920717, which had `code: None`; for a job that started from the default
+branch, `base_code` is null.
 
-Two cases stay unfixed. When every `ls-remote` after a push error fails and
-the push did reach the remote, the fallback handoff has `base_code`, and
-the task branch has moved to the job's commit. The next job starts from
-`base_code` and its push is rejected as a non-fast-forward; its own
-fallback handoff carries the same `base_code`, so every later job on the
-task fails the same way until someone records a handoff with the pushed
-commit. The fallback handoff says the push may have reached the branch, so
-a reader can find the commit, and `push_check = failed` in `state.json`
-records the case. And the next job's prompt renders only the latest
-handoff (`dispatch.rs:560`), so it has the failed job's handoff and not
-the one before it, as today.
+One case is handled but not cleanly. When every `ls-remote` after a push
+error fails and the push did reach the remote, the fallback handoff has
+`base_code`, and the task branch has moved to the job's commit. The next job
+starts from `base_code`, and its head goes to its side branch, because the
+task branch moved since that job started. The fallback handoff says the push
+may have reached the branch, so a reader can find the commit, and
+`push_check = failed` in `state.json` records the case. And the next job's
+prompt renders only the latest handoff, so it has the failed job's handoff
+and not the one before it.
 
 #### 2. A dead supervisor
 
@@ -2874,11 +2921,11 @@ id>` on the push target's remote. The released handoff's `code` is
 `base_code`, so the next job on the task starts from the commit this job
 started from and pushes to the task branch (subsection 1, "A handoff
 without the job's commit"). A push of this work to the task branch would
-make that job's push fail as a non-fast-forward (`git.rs:366-392` does not
-force). The push uses a
+leave that job's head not descending from the task branch, so its `finish`
+would push to its own side branch instead (Where `finish` pushes). The push uses a
 `PushTarget` with `remote_branch` set to the side branch and `set_upstream
 = false`, so the local job branch keeps the task branch as its upstream
-(`git.rs:374-376`). A job's own push target already has `set_upstream =
+(`push_with` passes `--set-upstream` only when `set_upstream` is true). A job's own push target already has `set_upstream =
 false`, because `dispatch` writes `branch.<b>.merge` before `push_target`
 reads it (`dispatch.rs:604-611`, `git.rs:223-224`); the side target sets it
 explicitly rather than copying it. Nothing deletes side branches; the
@@ -3742,7 +3789,7 @@ New tests, each with the mutation that must turn it red and why it does:
 | 53 | The stop path keeps the worker's handoff text: as row 38, with the worker's handoff file containing a line the script does not print. After SIGTERM, the task's newest handoff contains that line. | Step 2 of the stop path does not read `HANDOFF_FILE`. | The line is not in `worker.log`, which holds only the script's output, and step 4 leaves the file out of the side branch's commit, so nothing puts the line in the handoff. |
 | 54 | The worker's text survives a death in step 2: a worker that writes its handoff file, with a line it does not print, and exits 0; `exit_after = after_handoff_removed`. Recovery runs from `finishing` with `finish_returned` false. `state.json` has `finish_input.body` containing the line; the task is `ready`; its newest handoff is by the worker's actor and contains the line; `.autobahn-handoff.md` is not in the worktree. | (a) Remove the handoff file before the second `finishing` write, as ae44da7 did. (b) The recovery handoff ends with the tail of `worker.log` whatever `finish_input.body` holds, as ae44da7 did. | (a) The hook fires after the removal and before the body is written, so neither the file nor `finish_input.body` has the line. (b) The line is not in `worker.log`, so the handoff does not have it. |
 | 55 | A signal before `worker.exec_ok` is recorded, with a program that cannot be executed: the worker program is `/nonexistent/program`; `pause` at `before_status_read`; once `<path>.paused` exists, read `worker.pid` and wait until `ps -o stat= -p <pid>` shows `Z` or prints nothing (the gate has written the errno and exited); SIGTERM the supervisor. The job ends with `end = terminated`; `state.json` has `worker = null`; the worktree and job branch are gone; the task is in its prior state; the remote has no `<remote_branch>-<job id>` branch; the server has no attempt. | The stop path takes the worker-stage path after the group kill without reading the status pipe. | The signal wins at the pause, before step 5 reads anything, so `worker.exec_ok` is not recorded and the buffer is empty; the stop path's read gets the four errno bytes the gate wrote before it exited. The mutated path releases the task to `ready`, commits and pushes the side branch (step 4), and uploads an attempt (step 5), for a program that never ran. |
-| 56 | The next job after the stop path starts from the job's base: dispatch a worker that writes `a.txt` and its handoff and exits 0; it ends `succeeded` with handoff `code.commit` = C1 on the task branch. Move the task to `ready` with `update_task`. Dispatch the gated worker as job B and SIGTERM its supervisor while it waits; B ends `terminated` and the task's newest handoff has `code.commit` = C1. Dispatch job C with a worker that writes `c.txt` and its handoff and exits 0. C's `base_commit` is C1; C ends `succeeded`; the remote task branch's tip is C's commit and its parent (`git rev-parse <tip>^`) is C1. | The stop path's handoff has no `code`, as e5e8fc2 did. | C's latest handoff has no `code`, so its base is the remote default branch's tip (`dispatch.rs:500-510`), not C1, and its push goes to `task/<task>` (`dispatch.rs:480`). That branch is at C1, which is not an ancestor of C's commit, and the push is not forced (`git.rs:366-392`), so it is rejected; C ends `failed` with "could not be pushed", and its `base_commit` is not C1. |
+| 56 | The next job after the stop path starts from the job's base: dispatch a worker that writes `a.txt` and its handoff and exits 0; it ends `succeeded` with handoff `code.commit` = C1 on the task branch. Move the task to `ready` with `update_task`. Dispatch the gated worker as job B and SIGTERM its supervisor while it waits; B ends `terminated` and the task's newest handoff has `code.commit` = C1. Dispatch job C with a worker that writes `c.txt` and its handoff and exits 0. C's `base_commit` is C1; C ends `succeeded`; the remote task branch's tip is C's commit and its parent (`git rev-parse <tip>^`) is C1. | The stop path's handoff has no `code`, as e5e8fc2 did. | C's latest handoff has no `code`, so its base is the remote default branch's tip (`dispatch.rs:500-510`), not C1, and its push goes to `task/<task>` (`dispatch.rs:480`). That branch is at C1, which is not an ancestor of C's commit and is not C's base, so `finish` pushes C's head to C's side branch (Where `finish` pushes); the task branch's tip stays C1, and C's `base_commit` is not C1. |
 | 57 | Dying after the fallback handoff: as row 51, with `exit_after = after_fallback_handoff`. Recovery runs from `finishing` with `finish_returned` true and `released` false; the lease check finds only `lease_expired` after the claim, and the history has the supervisor's `handoff_written` by the worker's actor after the claim, so recovery writes no handoff. Exactly one handoff follows the job's claim: by the worker's actor, with `code.commit` equal to the remote task branch's tip. The server has exactly one attempt for the job, with `outcome = failed` and `code.commit` equal to that tip; `end = failed`. | (a) `finish_returned` and `job.code` are recorded in the write after the fallback, with `released` and `handoff_written`, as e5e8fc2 did. (b) Recovery drops the history test in the swept case. | (a) The state on disk is `finishing` with `finish_returned` false. That branch's swept case writes the recovery handoff, so two handoffs follow the claim, and it uploads no attempt. (b) The swept case writes the recovery handoff on top of the supervisor's, so two handoffs follow the claim. |
 | 58 | A push error after the remote took the commit: a worker that writes its handoff and exits 0, on a task with no handoff (so `base_code` is null); `push_error_after_push`. The `ls-remote` after the error shows the tip, so the push counts as made, and the fallback release to `ready` succeeds. The task is `ready`; its newest handoff has `code.commit` equal to the remote task branch's tip and ends with the worker's handoff text; `job.code.commit` equals that tip; `end = failed`. | Treat every push error as a push not made. | The fallback handoff's `code` is `base_code`, null here, and `job.code` is null. |
 | 59 | A fallback release with no response is retried: as row 58, with `fallback_release_no_response` as well. No event that fails the check follows the job's claim and the holder is the worker's actor, so the lease check passes and the retry releases. The task is `ready` with the fallback handoff, `code.commit` equal to the remote tip; `state.json` has `released = true`. | No retry: a fallback release with no response is treated like a refusal. | Nothing releases the task: it stays `in_progress`, leased by the worker's actor, and no handoff follows the job's claim. |
