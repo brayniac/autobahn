@@ -2407,7 +2407,7 @@ async fn worker_stage(
                 // An `extend_job` request or progress since the last poll or
                 // check: `extend_job` accepts a request until the deadline,
                 // and the poll reads requests only once a second.
-                let extends = apply_extends(sup, &mut dl);
+                let extends = apply_extends(sup, &mut dl, " at the deadline");
                 if let Some(k) = probe.check().await {
                     dl.progress(tokio::time::Instant::now());
                     last_kind = k;
@@ -2496,7 +2496,7 @@ async fn worker_stage(
                     dispatch::kill_group(pgid, child).await;
                     break (End::Canceled, None, Some("canceled".to_string()), None);
                 }
-                let extends = apply_extends(sup, &mut dl);
+                let extends = apply_extends(sup, &mut dl, "");
                 if !extends.is_empty() {
                     deadline.as_mut().reset(dl.at());
                 }
@@ -2544,8 +2544,13 @@ fn write_before_stop(sup: &Sup, dl: &Deadline, last_kind: Kind, recorded: &Recor
 
 /// Apply the job's pending `extend_job` requests to `dl`. Returns the
 /// requests read; the caller removes their files once `state.json` holds
-/// the new deadline.
-fn apply_extends(sup: &Sup, dl: &mut Deadline) -> Vec<(PathBuf, Option<jobfiles::ExtendRequest>)> {
+/// the new deadline. `when` ends the log line, so a test can tell the
+/// deadline branch's read from the poll's.
+fn apply_extends(
+    sup: &Sup,
+    dl: &mut Deadline,
+    when: &str,
+) -> Vec<(PathBuf, Option<jobfiles::ExtendRequest>)> {
     let extends = jobfiles::read_extend_requests(&sup.ctl);
     let mut applied = false;
     for r in extends.iter().filter_map(|(_, r)| r.as_ref()) {
@@ -2555,7 +2560,7 @@ fn apply_extends(sup: &Sup, dl: &mut Deadline) -> Vec<(PathBuf, Option<jobfiles:
     }
     // A file that does not parse as a request is removed without a log.
     if applied {
-        tracing::info!("job {}: extend_job applied", sup.id);
+        tracing::info!("job {}: extend_job applied{when}", sup.id);
     }
     extends
 }

@@ -3498,17 +3498,16 @@ async fn extend_job_moves_the_deadline_up_to_the_cap() {
 
 /// An `extend_job` in the last second before the idle deadline is applied
 /// at the deadline rather than lost (AB-107). The supervisor reads requests
-/// at a poll tick once a second, so the request must come after the last
-/// poll tick before the deadline, or the poll applies it and the deadline
-/// branch is not tested (AB-143). The test estimates the poll's phase from
-/// a junk `extend.probe` file, which the poll removes after its state.json
-/// write, and asks for the extension 50 ms after the estimated last tick
-/// before the deadline. The estimate runs late by the test's own wake-up
-/// delay, so it can name a tick a second early; 20 ms before the deadline
-/// the test checks that the request file is still there, and fails if a
-/// poll tick has already applied it, so the test cannot pass without the
-/// deadline branch reading the request. The junk file is removed without
-/// an "extend_job applied" log.
+/// at a poll tick once a second and at the deadline. The test estimates
+/// the poll's phase from a junk `extend.probe` file, which the poll removes
+/// after its state.json write (without an "extend_job applied" log, since
+/// it is not a request), and asks for the extension 50 ms after the
+/// estimated last tick before the deadline. The estimate runs late by the
+/// test's own wake-up delay, and a tick can fall in the last milliseconds
+/// before the deadline, so the poll can still read the request; the test
+/// then fails on the supervisor log, which must say the request was applied
+/// at the deadline (AB-143). The supervisor logs at info unless RUST_LOG
+/// says otherwise; a RUST_LOG that hides it fails this test.
 #[tokio::test]
 async fn extend_job_just_before_the_idle_deadline_keeps_the_worker() {
     let s = setup().await;
@@ -3543,27 +3542,20 @@ async fn extend_job_just_before_the_idle_deadline_keeps_the_worker() {
     let now = autobahn_client::jobfiles::now_ms();
     assert!(now < at, "too late: now {now}, request due at {at}");
     tokio::time::sleep(Duration::from_millis(at - now)).await;
-    let ctl = autobahn_client::jobfiles::Layout::new(&s.tmp.path().join("state")).ctl(&job.id);
-    let (v, pending) = tokio::join!(d.extend(&job.id, 1), async {
-        let wait = (deadline - 20).saturating_sub(autobahn_client::jobfiles::now_ms());
-        tokio::time::sleep(Duration::from_millis(wait)).await;
-        std::fs::read_dir(&ctl)
-            .unwrap()
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| n.starts_with("extend.") && n != "extend.probe")
-            .collect::<Vec<_>>()
-    });
-    assert!(
-        !pending.is_empty(),
-        "a poll tick applied the request before the deadline; the deadline branch was not tested"
-    );
-    let v = v.unwrap();
+    let v = d.extend(&job.id, 1).await.unwrap();
     assert!(v.warnings.is_empty(), "{:?}", v.warnings);
     assert!(
         v.deadline_ms.unwrap() > deadline + 50_000,
         "deadline_ms {:?}, was {deadline}",
         v.deadline_ms
+    );
+    // Written before the request file is removed, which `extend` waits for.
+    let ctl = autobahn_client::jobfiles::Layout::new(&s.tmp.path().join("state")).ctl(&job.id);
+    let log = std::fs::read_to_string(ctl.join("supervisor.log")).unwrap_or_default();
+    assert!(
+        log.contains("extend_job applied at the deadline"),
+        "a poll tick applied the request before the deadline; the deadline branch was not \
+         tested. supervisor.log:\n{log}"
     );
     // Past the old deadline and the grace period after it.
     let past = (deadline + 2500).saturating_sub(autobahn_client::jobfiles::now_ms());
