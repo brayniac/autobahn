@@ -93,8 +93,8 @@ shared_state supervisor::tests::the_record`, each failing the named test:
 - The `forget_job_branch` call removed from `failed_start_cleanup`: the supervisor test.
 
 `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked
--- -D warnings` and `cargo test --workspace --all-targets --locked` were run
-on the branch; results are in the handoff of this change.
+-- -D warnings` and `cargo test --workspace --all-targets --locked` passed on
+9c3fa13 (2026-12-07, macOS, one run).
 
 ## Left to do
 
