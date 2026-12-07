@@ -2133,7 +2133,8 @@ enum PushPlan {
     FastForward,
     /// The remote branch is at the job's base commit and the tip does not
     /// descend from it: the worker rewrote its branch and nobody else pushed.
-    /// Replace the branch, leased on the base commit.
+    /// Keep the base commit on `<side>-replaced`, then replace the branch,
+    /// leased on the base commit.
     Replace { base: String },
     /// The remote branch moved since the job started and the tip does not
     /// descend from where it is now: push to the side branch.
@@ -2173,7 +2174,9 @@ async fn choose_push(repo: &Repo, target: &PushTarget, tip: &str, base: &str) ->
 /// The push goes to `target` when the tip fast-forwards it, replaces it
 /// (leased on `base`, the commit the job started from) when the remote branch
 /// is still at `base`, and otherwise goes to `side`, a branch named for the
-/// job on the same remote. The returned code names the branch pushed to.
+/// job on the same remote. Before a replace, `base` is pushed to
+/// `<side>-replaced`; if that fails, the tip goes to `side` instead. The
+/// returned code names the branch pushed to.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn finish(
     worktree: &Path,

@@ -52,6 +52,16 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ### Fixed
 
+- autobahn-client: a dispatched job whose worker rewrote its branch (rebased
+  onto a moved default branch, or reset to it) ended `failed` at the push, and
+  its work was not recorded in the handoff; the push was rejected as a
+  non-fast-forward. When the task branch is still at the commit the job
+  started from, the client now keeps that commit on
+  `task/<ref>-<job id>-replaced` and replaces the task branch with
+  `--force-with-lease`; when someone else moved the task branch, it pushes the
+  head to `task/<ref>-<job id>`. The job's code and handoff name the commit and
+  branch pushed, and the job's warnings say which push was made. Nothing
+  deletes these branches. Affects 0.1.0 to 0.1.13. (AB-23)
 - autobahn-client: an `extend_job` made in the last second before a worker's
   idle deadline was lost. The tool returned a warning that the extension was not
   applied, and the job ended `timed_out`. The supervisor now applies pending

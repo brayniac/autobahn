@@ -205,7 +205,12 @@ build_dirs = ["target", "node_modules", ".venv"]   # the default; [] turns it of
 Stopping a supervisor with SIGTERM, SIGINT or SIGHUP while its worker runs
 stops the worker, commits what the worker left to a side branch named
 `<remote_branch>-<job id>` (for example `task/web-1-<job id>`), pushes it,
-and releases the task with a handoff naming that branch. Nothing deletes side branches: delete one with
+and releases the task with a handoff naming that branch. A job whose
+worker's head does not fast-forward the task branch pushes to the same side
+branch when someone else moved the task branch during the job; when nobody
+did, it keeps the task branch's commit on `<side branch>-replaced` and
+replaces the task branch. Nothing deletes side branches or `-replaced`
+branches: delete one with
 `git push <remote> --delete <branch>` once its work has been taken or
 discarded. On macOS, `pkill autobahn-client` matches supervisors as well as
 MCP servers and so stops every job; on Linux a supervisor is named
