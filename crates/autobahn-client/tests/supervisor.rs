@@ -2256,8 +2256,8 @@ async fn a_kept_release_of_a_failed_job_records_the_dispatched_from_state() {
     assert_eq!(pending["workers_handoff"], false, "{pending}");
     proxy.restart().await;
     let d = D::new(failing_gated(&s)).build(&s);
-    assert_eq!(retried(|| d.resume_pending_releases()).await.len(), 1);
-    assert_eq!(retried(|| d.resume_pending_attempts()).await.len(), 1);
+    assert_eq!(d.resume_pending_releases().await.len(), 1);
+    assert_eq!(d.resume_pending_attempts().await.len(), 1);
     let a = attempts(&s, "WEB-1").await;
     assert_eq!(a.len(), 1);
     assert_eq!(a[0].handoff_id, None);
@@ -3098,25 +3098,6 @@ async fn a_queued_job_sees_a_cancel_while_the_server_is_down() {
     wait_done(&d, &a.id, 60).await;
 }
 
-/// Run a client-start resume until it does something, for up to 10 s. A
-/// client start skips a control directory whose lock is held, and a child
-/// forked by another test in this process holds it for a moment, until its
-/// exec closes the descriptor; a later start takes the directory.
-async fn retried<F, Fut>(f: F) -> Vec<String>
-where
-    F: Fn() -> Fut,
-    Fut: std::future::Future<Output = Vec<String>>,
-{
-    let t0 = std::time::Instant::now();
-    loop {
-        let v = f().await;
-        if !v.is_empty() || t0.elapsed() > Duration::from_secs(10) {
-            return v;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-}
-
 /// Dispatch a gated job, stop the server, let the worker finish, and wait
 /// for the job to end with its release kept. Returns the job id.
 async fn job_with_a_kept_release(s: &Setup, proxy: &proxy::Proxy) -> String {
@@ -3139,7 +3120,7 @@ async fn job_with_a_kept_release_by(s: &Setup, proxy: &proxy::Proxy, w: WorkerCo
     assert!(err.contains("release.pending.json"), "{err}");
     let ctl = ctl(s, &job.id);
     // `done` is written before the supervisor exits, and a client start
-    // skips a control directory whose lock is held.
+    // skips a control directory whose lock stays held for RESUME_LOCK_WAIT.
     let t0 = std::time::Instant::now();
     while autobahn_client::procs::try_lock_existing(&ctl.join("supervisor.lock"))
         .unwrap()
@@ -3166,10 +3147,10 @@ async fn a_release_that_fails_past_its_budget_is_completed_at_the_next_client_st
     assert_eq!(task(&s, "WEB-1").await["task"]["state"], "in_progress");
     proxy.restart().await;
     let d = D::new(gated(&s)).build(&s);
-    let done = retried(|| d.resume_pending_releases()).await;
+    let done = d.resume_pending_releases().await;
     assert_eq!(done.len(), 1, "{done:?}");
     assert!(d.resume_pending_releases().await.is_empty());
-    let ids = retried(|| d.resume_pending_attempts()).await;
+    let ids = d.resume_pending_attempts().await;
     assert_eq!(ids.len(), 1);
     let t = task(&s, "WEB-1").await;
     assert_eq!(t["task"]["state"], "review");
@@ -3199,6 +3180,60 @@ async fn a_release_that_fails_past_its_budget_is_completed_at_the_next_client_st
     assert!(!ctl(&s, &id).join("release.pending.json").exists());
 }
 
+/// Take `lock`, fork a child that keeps the copied descriptor for `ms`, then
+/// drop this process's descriptor, so the child alone holds the lock, as a
+/// child forked between a lock and its release does until its exec. Returns
+/// the child's pid.
+fn held_by_a_forked_child(lock: &Path, ms: u32) -> libc::pid_t {
+    let f = autobahn_client::procs::try_lock_existing(lock)
+        .unwrap()
+        .expect("the lock is free");
+    // SAFETY: the child calls only async-signal-safe functions (usleep,
+    // _exit) before it exits.
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        unsafe {
+            libc::usleep(ms * 1000);
+            libc::_exit(0);
+        }
+    }
+    assert!(pid > 0, "fork: {}", std::io::Error::last_os_error());
+    drop(f);
+    assert!(
+        autobahn_client::procs::try_lock_existing(lock)
+            .unwrap()
+            .is_none(),
+        "the child does not hold the lock"
+    );
+    pid
+}
+
+fn reap(pid: libc::pid_t) {
+    let mut status = 0;
+    assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+}
+
+/// AB-96: a client start takes a job whose lock a child forked from the
+/// client holds for a moment, in both resumes.
+#[tokio::test]
+async fn client_start_resumes_wait_for_a_lock_a_forked_child_holds() {
+    let mut s = setup().await;
+    let proxy = behind_proxy(&mut s).await;
+    let id = job_with_a_kept_release(&s, &proxy).await;
+    proxy.restart().await;
+    let d = D::new(gated(&s)).build(&s);
+    let lock = ctl(&s, &id).join("supervisor.lock");
+    let child = held_by_a_forked_child(&lock, 100);
+    let done = d.resume_pending_releases().await;
+    reap(child);
+    assert_eq!(done.len(), 1, "{done:?}");
+    let child = held_by_a_forked_child(&lock, 100);
+    let ids = d.resume_pending_attempts().await;
+    reap(child);
+    assert_eq!(ids.len(), 1, "{ids:?}");
+    assert_eq!(task(&s, "WEB-1").await["task"]["state"], "review");
+}
+
 /// AB-97: a worker that exits 0 without writing a handoff, whose release ran
 /// out of budget. The kept release carries a generated handoff, so the
 /// attempt gets no handoff_id, but the release was the job's only failure,
@@ -3225,8 +3260,8 @@ async fn a_kept_release_of_a_worker_with_no_handoff_file_uploads_a_succeeded_att
     assert_eq!(pending["worker_succeeded"], true, "{pending}");
     proxy.restart().await;
     let d = D::new(gated(&s)).build(&s);
-    assert_eq!(retried(|| d.resume_pending_releases()).await.len(), 1);
-    assert_eq!(retried(|| d.resume_pending_attempts()).await.len(), 1);
+    assert_eq!(d.resume_pending_releases().await.len(), 1);
+    assert_eq!(d.resume_pending_attempts().await.len(), 1);
     let t = task(&s, "WEB-1").await;
     assert_eq!(t["task"]["state"], "review");
     let a = attempts(&s, "WEB-1").await;
@@ -3259,12 +3294,12 @@ async fn an_attempt_waits_for_its_kept_release_when_the_release_gets_no_response
     assert!(ctl(&s, &id).join("release.pending.json").is_file());
     // The server comes back before this start's attempt upload.
     proxy.restart().await;
-    assert!(retried(|| d.resume_pending_attempts()).await.is_empty());
+    assert!(d.resume_pending_attempts().await.is_empty());
     assert!(attempts(&s, "WEB-1").await.is_empty());
     assert!(ctl(&s, &id).join("attempt.pending.json").is_file());
     // The next start.
-    assert_eq!(retried(|| d.resume_pending_releases()).await.len(), 1);
-    assert_eq!(retried(|| d.resume_pending_attempts()).await.len(), 1);
+    assert_eq!(d.resume_pending_releases().await.len(), 1);
+    assert_eq!(d.resume_pending_attempts().await.len(), 1);
     let h = task(&s, "WEB-1").await["latest_handoff"].clone();
     let a = attempts(&s, "WEB-1").await;
     assert_eq!(a.len(), 1);
@@ -3286,7 +3321,7 @@ async fn release_resumption_uses_a_token_rotated_after_start() {
     job_with_a_kept_release(&s, &proxy).await;
     proxy.restart().await;
     let d = rotated_after_start(&s);
-    let done = retried(|| d.resume_pending_releases()).await;
+    let done = d.resume_pending_releases().await;
     assert_eq!(done.len(), 1, "{done:?}");
     assert_eq!(task(&s, "WEB-1").await["task"]["state"], "review");
 }
@@ -3300,7 +3335,7 @@ async fn a_kept_release_whose_lease_was_swept_writes_the_handoff() {
     s.svc.sweep_expired_leases().await.unwrap();
     proxy.restart().await;
     let d = D::new(gated(&s)).build(&s);
-    assert_eq!(retried(|| d.resume_pending_releases()).await.len(), 1);
+    assert_eq!(d.resume_pending_releases().await.len(), 1);
     let t = task(&s, "WEB-1").await;
     // The sweeper put the task back; the job's handoff is on it.
     assert_eq!(t["task"]["state"], "ready");
@@ -3310,7 +3345,7 @@ async fn a_kept_release_whose_lease_was_swept_writes_the_handoff() {
     assert_eq!(state(&s, &id)["handoff_written"], true);
     assert!(!ctl(&s, &id).join("release.pending.json").exists());
     // `write_handoff` returns the handoff, and the attempt records its id.
-    assert_eq!(retried(|| d.resume_pending_attempts()).await.len(), 1);
+    assert_eq!(d.resume_pending_attempts().await.len(), 1);
     let a = attempts(&s, "WEB-1").await;
     assert_eq!(a.len(), 1);
     assert!(a[0].handoff_id.is_some());

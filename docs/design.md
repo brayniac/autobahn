@@ -562,7 +562,10 @@ itself runs out of budget, the fallback handoff is kept the same way.
 When a client starts, after recovering dead jobs and before uploading
 pending attempts, it completes each `release.pending.json` of a job that is
 done and whose supervisor lock is free, as the worker named in the file, if
-the file's server is the client's:
+the file's server is the client's. A lock that is held is tried again every
+50 ms for up to 1 s (`RESUME_LOCK_WAIT`) before the job is left for a later
+start: a child forked from the client process holds a copy of any lock the
+client held at the fork until the child's exec closes it (AB-96).
 
 - The lease check passes: `release_task` with the kept handoff into the kept
   state. The job's `released` becomes true.
@@ -2716,8 +2719,10 @@ for every job of its worker and for every job its slot check finds
 lock makes recovery run once. Decided: recovery runs in a detached
 process, and every finder returns as soon as that process is started.
 `resume_pending_attempts` scans `supervisors/*/` as well as `jobs/*/` (for
-files from older clients), and skips a control directory whose lock is
-held or whose `phase` is not `done`.
+files from older clients), and skips a control directory whose `phase` is
+not `done` or whose lock is held. A held lock on a directory with an
+`attempt.pending.json` is tried again for up to 1 s first, as
+`resume_pending_releases` does.
 
 #### 3. Cancelling and signals
 

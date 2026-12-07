@@ -106,6 +106,12 @@ and a `v<digit>` tag builds the server's Debian package.
   first failure, a failure with different text, and one line when writes
   succeed again. `notices --help` lists every end state and notice it
   reports. (AB-139)
+- autobahn-client: a client start could leave a kept release or a pending
+  attempt for the next start when the job's supervisor lock was held for a
+  moment by a child process the client had just forked (a supervisor launch
+  by `dispatch`, for example). The child holds a copy of the lock until it
+  starts its program. The resumes at client start now try a held lock again
+  for up to 1 s before leaving the job. (AB-96)
 
 ## 0.1.13 - 2026-12-05
 

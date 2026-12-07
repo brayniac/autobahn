@@ -2773,8 +2773,8 @@ fn fast_dispatcher_with(s: &Setup, token: &str, options: Options) -> Arc<Dispatc
 
 /// Wait for a job to reach `done` and for its supervisor to exit. `wait`
 /// returns at `done`, which the supervisor writes before it exits, and
-/// `resume_pending_attempts` skips a control directory whose lock is still
-/// held.
+/// `resume_pending_attempts` skips a control directory whose lock stays held
+/// for `RESUME_LOCK_WAIT`.
 async fn settled(d: &Dispatcher, s: &Setup, id: &str) -> autobahn_client::dispatch::Job {
     let job = d.wait(id, Duration::from_secs(30)).await.unwrap();
     let lock = s
