@@ -246,8 +246,8 @@ follow-up. What was done with each:
    fails the test whatever the phase. `apply_extends` no longer logs for a
    file that does not parse as a request, such as the probe. The idle
    timeout is 4000 ms (was 3000) to leave room for the probe.
-   Checked on macOS with the poll patched to `interval_at(now + offset, 1
-   s)` in `worker_stage` and the deadline-branch `apply_extends` replaced
+   Checked on macOS with the poll patched to `interval_at(now + offset,
+   1 s)` in `worker_stage` and the deadline-branch `apply_extends` replaced
    by an empty list: it failed at offsets 0, 600 and 990 ms on the
    extension warning, at 905 and 950 ms on the supervisor-log assertion,
    and at 925 ms on the "too close" guard. With the fix and the offset
@@ -256,5 +256,5 @@ follow-up. What was done with each:
    minus the supervisor's start-up time before the deadline, far from that
    guard. Both tests passed 10 runs in 10 with 16 busy loops on a 16-core
    machine. A RUST_LOG that hides the supervisor's info lines fails this
-   test. Not done: a permanent
-   poll-offset hook, since the probe measures the phase instead.
+   test. Not done: a permanent poll-offset hook, since the probe measures
+   the phase instead.
