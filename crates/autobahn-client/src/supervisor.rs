@@ -2558,7 +2558,7 @@ fn apply_extends(
         dl.extend(tokio::time::Instant::now() + left);
         applied = true;
     }
-    // A file that does not parse as a request is removed without a log.
+    // A file that does not parse as a request is not logged.
     if applied {
         tracing::info!("job {}: extend_job applied{when}", sup.id);
     }
