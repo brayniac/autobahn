@@ -4383,12 +4383,46 @@ async fn gc_keeps_a_branch_that_is_not_at_the_jobs_commit() {
         &s.repo,
         &["worktree", "remove", "--force", wt.to_str().unwrap()],
     );
+    let job_commit = git(&s.repo, &["rev-parse", &j.branch]);
+    let moved = format!("branch moved off the job's commit {}", &job_commit[..7]);
     git(&s.repo, &["branch", "-f", &j.branch, "origin/main"]);
     let ended = ended_ms(&s, &j.id);
     let r = sweep(&s, &gc_options(ended + 4 * DAY_MS)).await;
     assert!(
         !git(&s.repo, &["branch", "--list", &j.branch]).is_empty(),
         "the sweep deleted a branch that is not at the job's commit: {}",
+        r.render()
+    );
+    assert!(
+        r.kept().any(|i| i.reason.contains(&moved)),
+        "{}",
+        r.render()
+    );
+    let mut o = gc_options(ended + 4 * DAY_MS);
+    o.dry_run = true;
+    let r = sweep(&s, &o).await;
+    assert!(r.render().contains(&moved), "{}", r.render());
+}
+
+/// A partial removal whose state.json records no commit (no handoff code
+/// and no side branch commit) keeps its branch.
+#[tokio::test]
+async fn gc_keeps_the_branch_of_a_job_with_no_recorded_commit() {
+    let s = setup().await;
+    ignore_build_dirs(&s);
+    let (_d, j) = builder_job(&s, 3).await;
+    let wt = job_dir(&s, &j.id).join("worktree");
+    std::fs::remove_dir_all(&wt).unwrap();
+    let c = ctl(&s, &j.id);
+    let mut st = autobahn_client::jobfiles::read_state(&c).unwrap();
+    st.job.code = None;
+    st.side_branch = None;
+    autobahn_client::jobfiles::write_state(&c, &mut st, false).unwrap();
+    let ended = ended_ms(&s, &j.id);
+    let r = sweep(&s, &gc_options(ended + 4 * DAY_MS)).await;
+    assert!(
+        !git(&s.repo, &["branch", "--list", &j.branch]).is_empty(),
+        "the sweep deleted a branch with no recorded commit: {}",
         r.render()
     );
 }

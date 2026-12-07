@@ -11,6 +11,12 @@ and a `v<digit>` tag builds the server's Debian package.
   `CARGO_TARGET_DIR` and not point build output at another checkout, even if
   the repository's instructions say to. `prompt_template_version` changes.
   (AB-130)
+- autobahn-client: `gc` and `gc --dry-run` report a job branch they keep
+  because it moved off the job's recorded commit (`branch <b> kept: branch
+  moved off the job's commit <short sha>`). Before, such a branch was kept
+  with no output. A job whose state.json changes to a phase this client does
+  not know, between the sweep's two reads, is kept with its own reason
+  instead of the newer-client message. (AB-125)
 
 ## 0.1.13 - 2026-12-05
 
