@@ -3499,11 +3499,16 @@ async fn extend_job_moves_the_deadline_up_to_the_cap() {
 /// An `extend_job` in the last second before the idle deadline is applied
 /// at the deadline rather than lost (AB-107). The supervisor reads requests
 /// at a poll tick once a second, so the request must come after the last
-/// poll tick before the deadline, or the poll applies it and the test
-/// passes without the deadline branch reading requests. The test learns
-/// the poll's phase from a junk `extend.probe` file, which the poll removes
-/// after its state.json write, and asks for the extension 50 ms after the
-/// last tick before the deadline (AB-143).
+/// poll tick before the deadline, or the poll applies it and the deadline
+/// branch is not tested (AB-143). The test estimates the poll's phase from
+/// a junk `extend.probe` file, which the poll removes after its state.json
+/// write, and asks for the extension 50 ms after the estimated last tick
+/// before the deadline. The estimate runs late by the test's own wake-up
+/// delay, so it can name a tick a second early; 20 ms before the deadline
+/// the test checks that the request file is still there, and fails if a
+/// poll tick has already applied it, so the test cannot pass without the
+/// deadline branch reading the request. The junk file is removed without
+/// an "extend_job applied" log.
 #[tokio::test]
 async fn extend_job_just_before_the_idle_deadline_keeps_the_worker() {
     let s = setup().await;
@@ -3538,7 +3543,22 @@ async fn extend_job_just_before_the_idle_deadline_keeps_the_worker() {
     let now = autobahn_client::jobfiles::now_ms();
     assert!(now < at, "too late: now {now}, request due at {at}");
     tokio::time::sleep(Duration::from_millis(at - now)).await;
-    let v = d.extend(&job.id, 1).await.unwrap();
+    let ctl = autobahn_client::jobfiles::Layout::new(&s.tmp.path().join("state")).ctl(&job.id);
+    let (v, pending) = tokio::join!(d.extend(&job.id, 1), async {
+        let wait = (deadline - 20).saturating_sub(autobahn_client::jobfiles::now_ms());
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+        std::fs::read_dir(&ctl)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("extend.") && n != "extend.probe")
+            .collect::<Vec<_>>()
+    });
+    assert!(
+        !pending.is_empty(),
+        "a poll tick applied the request before the deadline; the deadline branch was not tested"
+    );
+    let v = v.unwrap();
     assert!(v.warnings.is_empty(), "{:?}", v.warnings);
     assert!(
         v.deadline_ms.unwrap() > deadline + 50_000,
@@ -3582,8 +3602,17 @@ async fn poll_tick_ms(s: &Setup, id: &str) -> u64 {
 #[tokio::test]
 async fn the_deadline_is_written_before_the_grace_period() {
     let s = setup().await;
-    // Ignores SIGTERM, so it runs until SIGKILL at the end of the grace.
-    let stubborn = script(&s, "stubborn.sh", "trap '' TERM\nexec sleep 300");
+    // Records SIGTERM and keeps running until SIGKILL at the end of the
+    // grace.
+    let termed = s.tmp.path().join("termed");
+    let stubborn = script(
+        &s,
+        "stubborn.sh",
+        &format!(
+            "trap 'touch {}' TERM\nwhile :; do sleep 1; done",
+            termed.display()
+        ),
+    );
     let d = deadline_dispatcher(&s, &stubborn, |h| {
         h.timeout_ms = Some(600_000);
         h.idle_timeout_ms = Some(2000);
@@ -3593,9 +3622,16 @@ async fn the_deadline_is_written_before_the_grace_period() {
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
     let st = running_state_where(&s, &job.id, |st| st.deadline_ms.is_some()).await;
     let deadline = st.deadline_ms.unwrap();
-    // Into the grace period.
-    let wait = (deadline + 1500).saturating_sub(autobahn_client::jobfiles::now_ms());
-    tokio::time::sleep(Duration::from_millis(wait)).await;
+    // Into the grace period: the stop path has run once the worker has its
+    // SIGTERM, however late the supervisor got there.
+    let started = tokio::time::Instant::now();
+    while !termed.exists() {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the worker got no SIGTERM"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     let st = job_state(&s, &job.id);
     assert_eq!(st.phase.as_str(), "running", "{st:?}");
     let now = autobahn_client::jobfiles::now_ms();

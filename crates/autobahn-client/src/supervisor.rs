@@ -2429,18 +2429,7 @@ async fn worker_stage(
                     recorded.deadline_ms = recorded.deadline_ms.saturating_sub(ms);
                     let _ = sup.save(|s| s.deadline_ms = Some(recorded.deadline_ms));
                 }
-                // Write the deadline as of now before the grace period. If
-                // the machine was suspended with less than a poll tick left,
-                // the deadline fires on wake before a poll tick moves
-                // `deadline_ms`, which is then in the past by the time
-                // suspended, and `grace_check` only counts suspended time
-                // from the SIGTERM on, so `notices` would report the job as
-                // overdue during the grace period.
-                let now = Recorded::of(&dl, last_kind);
-                if recorded.differs(&now, drift) {
-                    // A failed write is logged by `save`; the stop goes on.
-                    let _ = sup.save(|s| now.write(s));
-                }
+                write_before_stop(sup, &dl, last_kind, &recorded, drift);
                 if let Some(seen) = results.as_mut().and_then(|w| w.poll(tokio::time::Instant::now())) {
                     // Past its result, the worker is not idle or over its
                     // cap: it has finished.
@@ -2471,6 +2460,7 @@ async fn worker_stage(
                 match results.as_mut().and_then(|w| w.poll(now)) {
                     Some(seen) if seen.1 + g <= now => {
                         let seen = seen.clone();
+                        write_before_stop(sup, &dl, last_kind, &recorded, drift);
                         break stop_after_result(sup, pgid, child, grace, seen, StopBy::Grace)
                             .await;
                     }
@@ -2539,16 +2529,32 @@ async fn worker_stage(
     }))
 }
 
+/// Write the deadline fields as of now before the worker is sent SIGTERM.
+/// If the machine was suspended with less than a poll tick left, the stop
+/// fires on wake before a poll tick moves `deadline_ms` later by the time
+/// asleep, and `grace_check` only counts suspended time from the SIGTERM
+/// on, so `notices` would report the job as overdue during the grace
+/// period. A failed write is logged by `save`; the stop goes on.
+fn write_before_stop(sup: &Sup, dl: &Deadline, last_kind: Kind, recorded: &Recorded, drift: u64) {
+    let now = Recorded::of(dl, last_kind);
+    if recorded.differs(&now, drift) {
+        let _ = sup.save(|s| now.write(s));
+    }
+}
+
 /// Apply the job's pending `extend_job` requests to `dl`. Returns the
 /// requests read; the caller removes their files once `state.json` holds
 /// the new deadline.
 fn apply_extends(sup: &Sup, dl: &mut Deadline) -> Vec<(PathBuf, Option<jobfiles::ExtendRequest>)> {
     let extends = jobfiles::read_extend_requests(&sup.ctl);
+    let mut applied = false;
     for r in extends.iter().filter_map(|(_, r)| r.as_ref()) {
         let left = Duration::from_millis(r.until_ms.saturating_sub(jobfiles::now_ms()));
         dl.extend(tokio::time::Instant::now() + left);
+        applied = true;
     }
-    if !extends.is_empty() {
+    // A file that does not parse as a request is removed without a log.
+    if applied {
         tracing::info!("job {}: extend_job applied", sup.id);
     }
     extends
