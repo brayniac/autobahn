@@ -141,6 +141,7 @@ afc8378.
   step 2 starts checking the job lock.
 - Releasing the task lock before writing `done`: opens the reverse window,
   where step 3 finds an unfinished job whose lock is held, and refuses it.
+  Reopen if step 3 stops refusing an unfinished job whose lock is held.
 
 ## Left to do
 
@@ -150,6 +151,6 @@ afc8378.
 ## How to verify
 
 ```sh
-cargo test -p autobahn-client --lib --locked -- task_lock
+cargo test -p autobahn-client --lib --locked -- task_lock a_job_written_during_the_wait
 cargo test -p autobahn-client --test interrupt --locked
 ```
