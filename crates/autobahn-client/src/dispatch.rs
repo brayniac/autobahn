@@ -2232,7 +2232,8 @@ fn usage_of_files(dir: &Path, only: Option<&str>, format: Option<&str>) -> Optio
 }
 
 /// Pass each line of `r` to `feed`, without its `\n` or `\r\n`, skipping
-/// lines over `max` bytes without holding them. `None` on a read error or a
+/// lines over `max` bytes (counting a `\r` before the newline) without
+/// holding them. `None` on a read error or a
 /// line that is not UTF-8.
 fn feed_lines(mut r: impl std::io::BufRead, max: usize, mut feed: impl FnMut(&str)) -> Option<()> {
     use std::io::{BufRead, Read};
@@ -3150,18 +3151,20 @@ mod tests {
         );
     }
 
-    /// A trajectory over the upload cap is left out, and its usage is sent
-    /// in its place.
+    /// A line over the cap is skipped and the next one read whole; `\r\n` is
+    /// stripped, and a last line of exactly the cap with no newline is kept.
     #[test]
     fn an_over_long_usage_line_is_skipped() {
-        let input = b"short\r\n0123456789abcdef-over\nexact-len-16byte\nlast";
+        let input = b"short\r\n0123456789abcdef-over\nlast\nexact-len-16byte";
         let mut fed = Vec::new();
         feed_lines(&input[..], 16, |l| fed.push(l.to_string())).unwrap();
-        assert_eq!(fed, ["short", "exact-len-16byte", "last"]);
-        // A line that is not UTF-8 gives None, as before.
+        assert_eq!(fed, ["short", "last", "exact-len-16byte"]);
+        // A line that is not UTF-8 gives None.
         assert!(feed_lines(&b"ok\n\xff\n"[..], 16, |_| {}).is_none());
     }
 
+    /// A trajectory over the upload cap is left out, and its usage is sent
+    /// in its place.
     #[test]
     fn an_over_cap_trajectory_is_replaced_by_its_usage() {
         let dir = tempfile::tempdir().unwrap();
