@@ -1,7 +1,7 @@
 ---
 status: shipped
 opened: 2026-12-03
-updated: 2026-12-03
+updated: 2026-12-07
 task: AB-65
 branch: task/ab-65
 prs: [34]
@@ -160,3 +160,42 @@ progress (no test failed before the assertion above was added).
   question of whether Claude Code ends its tool calls on SIGTERM.
 - Not run on Linux locally. The PR's rack-ci run on the pi target is the
   first Linux run; `child_outside_group` reads `/proc/*/stat` there.
+
+## Follow-ups from the final review (AB-107)
+
+The final /cs:review of PR #34 (head 778e0f9) left seven findings for a
+follow-up. What was done with each:
+
+1. An `extend_job` in the last second before the idle deadline was lost:
+   `worker_stage` read `extend.*` only on its 1 s poll, and the deadline
+   branch went straight to `term_then_kill`. Fixed: the deadline branch now
+   calls `apply_extends` and `probe.check()` first and continues if the
+   deadline moved (`supervisor.rs`). Test
+   `extend_job_just_before_the_idle_deadline_keeps_the_worker` extends
+   500 ms before the deadline; with the deadline-branch `apply_extends`
+   replaced by an empty list it failed 5 runs in 5 on macOS (the tool
+   returned the "worker stopped before the supervisor applied the
+   extension" warning).
+2. `extend_job_moves_the_deadline_up_to_the_cap` had about 0.9 s of slack.
+   Its idle timeout is now 5000 ms (about 4 s between the extension and the
+   idle deadline) and the check that the worker outlives the idle timeout
+   waits 6 s instead of 4 s.
+3. A suspend during the 60 s SIGTERM grace could make `notices` report
+   `overdue`. Fixed rather than documented: `grace_check` in
+   `supervisor.rs`, run once a second by `term_then_kill`, compares wall
+   time with the grace timer and moves `deadline_ms` later by the
+   difference once it exceeds 5 s (`DEADLINE_DRIFT`). Only the arithmetic
+   (`suspended_ms`) has a unit test; a suspend cannot be produced in a test,
+   the same limit as the worker stage's existing drift rewrite. The
+   `OVERDUE_GRACE` comment in `notices.rs` says so.
+4. design.md: "kills it at its timeout" now says it stops the worker at its
+   deadline; the `timeout_ms` hook overrides the cap (`max_minutes`).
+5. `procs::child_outside_group` and design.md "Worker deadlines" say a
+   double-forked daemon is reparented to a process outside the worker's
+   group (init, or a subreaper such as `systemd --user`).
+6. Not changed: the worker prompt's "then SIGKILL 60 seconds later". The
+   wording changes `prompt_template_version`; change it with the next
+   prompt edit, to "up to 60 seconds later, if the group is still running".
+7. The `AUTOBAHN_STATE_DIR` override is added to the 0.1.10 CHANGELOG entry
+   that introduced it, rather than to Unreleased, because 0.1.10 to 0.1.13
+   have shipped with the behaviour; it is not a change in the next release.
