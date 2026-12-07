@@ -70,9 +70,13 @@ one said `(1 tries)`.
   dump in the trajectory) makes each insert slower.
 
 The AB-120 entry inferred "a dropped-response retry racing the first
-request's insert". That is refuted: the retries carry the same idempotency
-key, and no failure showed two attempts or a conflict. A note in that entry
-points here.
+request's insert". That is refuted by the code: the test's front sends the
+503 for a `DropResponse` try only after the server's insert has finished, so
+the client's next try cannot overlap it, and the server checks the
+idempotency key and inserts inside one `BEGIN IMMEDIATE` transaction
+(`service/training.rs`, `service/mod.rs`). The AB-120 failures were not
+captured with their warnings; that they had this mechanism is inferred from
+the same symptom. A note in that entry points here.
 
 Prediction written before the loaded diagnostic runs: the warning would be
 "the attempt was not recorded on the server", with `Unreachable` after
