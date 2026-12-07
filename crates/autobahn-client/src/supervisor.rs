@@ -918,7 +918,9 @@ pub async fn complete_pending_release(
         } else {
             st.handoff_written = true;
         }
-        st.job.warnings.push(format!("a kept release was completed: {done}"));
+        st.job
+            .warnings
+            .push(format!("a kept release was completed: {done}"));
         let _ = jobfiles::write_state(ctl, &mut st, true);
     }
     Ok(done)
