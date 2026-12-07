@@ -3723,8 +3723,8 @@ fn mkfifo_at(path: &Path) {
 /// blocks git in place. The sweep runs on its own thread and the test fails at
 /// `recv_timeout` instead of hanging. Asserts that the sweep returns within
 /// 25 s, removes nothing, keeps the worktree and reports that no git ran.
-/// (The bound covers two [`sweep_now_unlocked`] calls, each retrying for 10 s
-/// while a lock held by a forked child from another test thread stays open.)
+/// Each sweep is [`sweep_now_unlocked`], which repeats for up to 10 s while
+/// another process holds the job's supervisor lock; 25 s covers two of them.
 fn gc_keeps_a_blocked_worktree(plant: fn(&Setup, &Path), names: &[&str], check_listed: bool) {
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     let (tx, rx) = std::sync::mpsc::channel();
