@@ -2320,8 +2320,8 @@ pub(crate) async fn finish(
                         set_upstream: false,
                     };
                     let tried = format!(
-                        "{base} could not be kept on {}/{backup} ({e:#}), so {}/{} was left as \
-                         it was; tried to push the work to {}/{side}",
+                        "pushing {base} to {}/{backup} failed ({e:#}; it may exist on the \
+                         remote), so {}/{} was left as it was; tried to push the work to {}/{side}",
                         target.remote, target.remote, target.remote_branch, target.remote
                     );
                     let r = repo.push_no_verify(&side_target, &tip).await;
