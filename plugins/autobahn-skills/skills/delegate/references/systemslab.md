@@ -35,7 +35,8 @@ and gives a budget.
   to write its handoff. The cap is the worker's `max_minutes` in
   `client.toml` (240 when unset); `list_workers` does not report it. A
   worker with the autobahn-client MCP server can read it as
-  `max_deadline_ms` from `job_status`; one without it cannot look it up.
+  `max_deadline_ms` from `job_status` for its own job (the id is in
+  `$AUTOBAHN_WORKER`); one without it cannot look it up.
 - That the worker does not call `extend_job` to wait for experiments. The
   worker's prompt suggests `extend_job` before a long remote wait, so the
   task body has to say this.
