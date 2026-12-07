@@ -18,7 +18,8 @@ use autobahn_client::tracker::Tracker;
 /// `claude mcp add autobahn-client -e AUTOBAHN_TOKEN=... -- autobahn-client --agent claude-code`
 ///
 /// `autobahn-client notices` prints the jobs dispatched from this machine
-/// that failed, timed out or lost their supervisor; see `notices --help`.
+/// that ended other than succeeded, are overdue, lost their supervisor, or
+/// have a kept release that could not be sent; see `notices --help`.
 /// `autobahn-client gc [--dry-run]` removes finished jobs' build output,
 /// scratch, and worktrees and job directories past their retention; see
 /// `gc --help`.

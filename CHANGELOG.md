@@ -101,6 +101,11 @@ and a `v<digit>` tag builds the server's Debian package.
   before it creates the branch, and a removal counts as another job's cleanup
   once the upstream and the branch are gone. An upstream set on a branch that
   existed before the job with no record still warns. (AB-92)
+- autobahn-client: a job supervisor logged `writing state.json` once a second
+  while the write kept failing (a full disk, permissions); it now logs the
+  first failure, a failure with different text, and one line when writes
+  succeed again. `notices --help` lists every end state and notice it
+  reports. (AB-139)
 
 ## 0.1.13 - 2026-12-05
 

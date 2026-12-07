@@ -1058,6 +1058,38 @@ struct Sup {
     /// between the claim and the supervisor's start, then the expiry the
     /// server returns for each renewal.
     lease_until: Arc<Mutex<tokio::time::Instant>>,
+    /// The text of the last `state.json` write error, while writes keep
+    /// failing; see [`WriteLog`].
+    write_failing: Mutex<WriteLog>,
+}
+
+/// What `Sup::save` logs about a `state.json` write: the first failure, a
+/// failure whose text differs from the previous one, and the first success
+/// after a failure. A write that fails the same way again logs nothing, since
+/// the poll loop retries once a second.
+#[derive(Default)]
+struct WriteLog {
+    last_error: Option<String>,
+}
+
+enum WriteNote {
+    Failed(String),
+    Recovered,
+}
+
+impl WriteLog {
+    fn note(&mut self, r: Result<(), String>) -> Option<WriteNote> {
+        match r {
+            Ok(()) => self.last_error.take().map(|_| WriteNote::Recovered),
+            Err(e) => {
+                if self.last_error.as_deref() == Some(e.as_str()) {
+                    return None;
+                }
+                self.last_error = Some(e.clone());
+                Some(WriteNote::Failed(e))
+            }
+        }
+    }
 }
 
 impl Sup {
@@ -1084,8 +1116,19 @@ impl Sup {
         f(&mut st);
         let done = st.phase == Phase::Done;
         let r = jobfiles::write_state(&self.ctl, &mut st, done);
-        if let Err(e) = &r {
-            tracing::error!("job {}: writing state.json: {e:#}", self.id);
+        let note = self
+            .write_failing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .note(r.as_ref().map(|_| ()).map_err(|e| format!("{e:#}")));
+        match note {
+            Some(WriteNote::Failed(e)) => {
+                tracing::error!("job {}: writing state.json: {e}", self.id)
+            }
+            Some(WriteNote::Recovered) => {
+                tracing::info!("job {}: writing state.json works again", self.id)
+            }
+            None => {}
         }
         r
     }
@@ -1342,6 +1385,7 @@ fn load(layout: Layout, id: &str, payload: &Payload) -> Result<Sup> {
         lease_until: Arc::new(Mutex::new(
             tokio::time::Instant::now() + Duration::from_secs(60 * dispatch::LEASE_MINUTES as u64),
         )),
+        write_failing: Mutex::new(WriteLog::default()),
     })
 }
 
@@ -4395,6 +4439,32 @@ mod tests {
         assert!(matches!(
             lease_check_on(&v, "j", "a/w"),
             LeaseCheck::Fail(_)
+        ));
+    }
+
+    #[test]
+    fn repeated_identical_write_failures_log_once_and_recovery_once() {
+        let mut log = WriteLog::default();
+        let fail = |e: &str| Err::<(), String>(e.to_string());
+        let mut notes = Vec::new();
+        for _ in 0..50 {
+            notes.extend(log.note(fail("disk full")));
+        }
+        assert_eq!(notes.len(), 1);
+        assert!(matches!(&notes[0], WriteNote::Failed(e) if e == "disk full"));
+        // A different error is logged again.
+        assert!(matches!(
+            log.note(fail("denied")),
+            Some(WriteNote::Failed(_))
+        ));
+        assert!(log.note(fail("denied")).is_none());
+        // Recovery is logged once; a later success is silent.
+        assert!(matches!(log.note(Ok(())), Some(WriteNote::Recovered)));
+        assert!(log.note(Ok(())).is_none());
+        // A failure after recovery is a new first failure.
+        assert!(matches!(
+            log.note(fail("denied")),
+            Some(WriteNote::Failed(_))
         ));
     }
 }

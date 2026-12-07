@@ -46,7 +46,8 @@ const MARKER_TTL: Duration = Duration::from_secs(14 * 24 * 3600);
 pub const MAX_PER_CALL: usize = 15;
 /// Sessions in the dispatching profile other than the dispatching session
 /// are told of a notice only this long after the notice first existed (the
-/// job's end, or when it became overdue or lost its supervisor), and only if
+/// job's end, when it became overdue or lost its supervisor, or when a client
+/// start renamed its kept release to `release.rejected.json`), and only if
 /// the dispatching session has not taken it by then. It lets a notice reach
 /// someone when the dispatching session ended or was resumed under another
 /// id.
@@ -54,10 +55,12 @@ pub const FALLBACK_DELAY: Duration = Duration::from_secs(30 * 60);
 /// The session id used when the caller passes none.
 pub const DEFAULT_SESSION: &str = "default";
 
-/// Print the dispatched jobs on this machine that failed, timed out, were
-/// canceled, are overdue, lost their supervisor, or have a kept release that
-/// could not be sent, and that this session has not been told about. Prints
-/// nothing when there is nothing new. Always exits 0.
+/// Print the dispatched jobs on this machine that ended other than
+/// succeeded (`failed`, `timed_out`, `canceled`, `start_failed`,
+/// `terminated`, `supervisor_lost`), are overdue, have no live supervisor
+/// and no final state (`supervisor_gone`), or have a kept release that
+/// could not be sent, and that this session has not been told about.
+/// Prints nothing when there is nothing new. Always exits 0.
 #[derive(Parser, Debug)]
 #[command(name = "autobahn-client notices")]
 pub struct Args {
