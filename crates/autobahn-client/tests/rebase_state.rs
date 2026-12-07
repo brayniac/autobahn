@@ -101,6 +101,23 @@ async fn stopped_git_am_is_refused_with_the_am_message() {
     );
 }
 
+/// A stopped `git rebase --apply` also uses rebase-apply; it is a rebase.
+#[tokio::test]
+async fn stopped_rebase_apply_is_named_a_rebase() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    conflicted(dir);
+    assert!(
+        !git(dir, &["rebase", "--apply", "main"]),
+        "rebase should conflict"
+    );
+    let repo = Repo::open(dir).await.unwrap();
+    let err = repo.commit_all("topic", "m", true, &[]).await.unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(msg.contains("rebase is in progress"), "{msg}");
+    assert!(!msg.contains("git am"), "{msg}");
+}
+
 /// A range cherry-pick resolved with `git commit` leaves .git/sequencer.
 #[tokio::test]
 async fn unfinished_cherry_pick_sequence_is_refused() {
@@ -127,7 +144,7 @@ async fn unfinished_cherry_pick_sequence_is_refused() {
     std::fs::write(dir.join("g"), "x\n").unwrap();
     let err = repo.commit_all("main2", "m", true, &[]).await.unwrap_err();
     assert!(
-        format!("{err:#}").contains("sequence is in progress"),
+        format!("{err:#}").contains("sequence has picks left"),
         "{err:#}"
     );
 }

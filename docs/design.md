@@ -381,7 +381,8 @@ models.
   branch by the ancestor or merge-tree test above. The merge-tree test needs git
   2.40 (`--merge-base`); on older git it fails, so the branch is kept and named
   in a warning. A branch with commits that are neither is kept and named in a
-  warning with its tip. A branch checked out anywhere is kept and named.
+  warning with its tip. A branch checked out anywhere is kept and named. Each
+deleted branch's job-branch record is removed with it.
 - Nothing is deleted for `state` `review`: the work may still change.
 - A dispatched worker's client refuses `complete`, as it refuses
   `checkpoint`.
@@ -812,8 +813,9 @@ the branch in `autobahn-job-branches` in the repository's common git
 directory, and it removes the file after removing the config. A job whose
 worktree is kept (the worker failed, or the push or cleanup failed) keeps its
 record. So does a failed spawn whose cleanup left entries behind. The gc
-sweep removes the record with the kept worktree ("Job directories"). Nothing
-removes the record when that branch is deleted later.
+sweep removes the record with the kept worktree ("Job directories"), and
+`complete` removes the record of each local branch it deletes. A branch deleted
+any other way keeps its record.
 
 A worker can write record files, so a record never makes a change silent.
 Entries are handled by who created the branch:

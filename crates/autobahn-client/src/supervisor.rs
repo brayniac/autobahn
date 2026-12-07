@@ -2077,8 +2077,8 @@ async fn add_job_worktree(
     // before writing a record that would cover it.
     if branch_exists(repo, branch).await {
         bail!(
-            "branch {branch} was created after dispatch chose the name; dispatch again to get \
-             an {branch}-<job id> name"
+            "branch {branch} was created after dispatch chose the name; dispatch again and it \
+             will pick another name"
         );
     }
     // The record is written before `worktree add -b` creates the branch.

@@ -205,8 +205,9 @@ impl Repo {
         };
         if seq.exists() {
             bail!(
-                "a cherry-pick or revert sequence is in progress; finish it with --continue or \
-                 abort it before checkpointing"
+                "a cherry-pick or revert sequence has picks left; run `git cherry-pick \
+                 --continue` (or `git revert --continue`), or `--quit` to drop the remaining \
+                 picks, before checkpointing"
             );
         }
         for (head, op) in [
