@@ -3185,9 +3185,19 @@ async fn a_release_that_fails_past_its_budget_is_completed_at_the_next_client_st
 /// child forked between a lock and its release does until its exec. Returns
 /// the child's pid.
 fn held_by_a_forked_child(lock: &Path, ms: u32) -> libc::pid_t {
-    let f = autobahn_client::procs::try_lock_existing(lock)
-        .unwrap()
-        .expect("the lock is free");
+    // Another test's child can hold a copy of this lock for a moment, the
+    // race this helper reproduces.
+    let t0 = std::time::Instant::now();
+    let f = loop {
+        if let Some(f) = autobahn_client::procs::try_lock_existing(lock).unwrap() {
+            break f;
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "the lock stayed held"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
     // SAFETY: the child calls only async-signal-safe functions (usleep,
     // _exit) before it exits.
     let pid = unsafe { libc::fork() };
