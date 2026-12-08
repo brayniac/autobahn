@@ -4139,8 +4139,8 @@ sweeps"). One run:
 
 1. Takes `<state_dir>/maintain/<PROJECT>/lock` (flock). If another run holds
    it, logs and exits 0.
-2. Exits 0 if the cursor's `last_sweep` is less than `[maintain]
-   interval_minutes` (default 60) ago. `--force` skips this check. The timer
+2. Exits 0 if the later of the cursor's `last_sweep` and `last_retry` is
+   less than `[maintain] interval_minutes` (default 60) ago. `--force` skips this check. The timer
    may fire more often than the interval; only the interval in client.toml
    decides how often GitHub is read.
 3. Asks the server for a task of the project with label `maintain-sweep` in
@@ -4151,12 +4151,26 @@ sweeps"). One run:
    GitHub or moving the cursor, so the next run reports what this one would
    have. A `ready` one is left by a failed dispatch, a failed job (the job
    returns the task to `ready`), or a run that stopped between creating the
-   task and storing the cursor. The run dispatches that task again, does
-   not read GitHub, and exits 0 (1 if the dispatch fails). If
-   `cursor.pending.json` exists it is stored as the cursor first: it is the
-   cursor the stopped run would have stored. With no open sweep task, a
-   leftover `cursor.pending.json` is deleted, since the run that wrote it
-   created no task.
+   task and storing the cursor. If `cursor.pending.json` exists it is
+   stored as the cursor first: it is the cursor the stopped run would have
+   stored. Then the cursor's `retries` count for that task decides:
+   - Fewer than `MAX_RETRIES` (3): the run increments the count, sets
+     `last_retry` to now, stores the cursor, dispatches the task again,
+     and exits 0 (1 if the dispatch fails) without reading GitHub. The
+     cursor is stored before the dispatch, so a failed dispatch counts as
+     a retry, and the next retry waits for the interval. Without this, a
+     task whose job kept failing was dispatched on every timer tick, and
+     GitHub was not read while it stayed `ready`.
+   - `MAX_RETRIES` already: the run adds a progress note to the task
+     ("dispatched 4 times and is still ready; moved to blocked for the
+     lead"), sets it to `blocked`, logs the task ref, and continues with
+     step 4 as if no sweep task were open. `open_sweep` does not return a
+     `blocked` task, so later sweeps are not held up by it. The cursor
+     that sweep stores has no retry count. The blocked task's items are in
+     its body and are not reported again.
+
+   With no open sweep task, a leftover `cursor.pending.json` is deleted,
+   since the run that wrote it created no task.
 4. Reads the project (`project_brief`) and up to 500 of its tasks, done ones
    included (`search_tasks`), then sweeps each repository with `gh api`,
    GET only:
@@ -4238,7 +4252,7 @@ Code profile, so `notices` reports its failure only with `--any-profile`.
 ### The cursor
 
 `<state_dir>/maintain/<PROJECT>/cursor.json`, written atomically. It holds
-`last_sweep` and, per repository: `since` (the start of its last sweep),
+`last_sweep`, `last_retry` and `retries` (step 3), and, per repository: `since` (the start of its last sweep),
 the open issues and PRs seen with a fingerprint (state and `updated_at`, and
 the head commit for a PR), the last reported CI state and commit, the open
 alerts seen, and the stale branches reported. A closed issue or PR leaves
@@ -4290,16 +4304,31 @@ out of the worker's environment does not stop a worker with a shell.
 `maintain::triage_worker_problems` therefore accepts only a `claude-code`
 worker whose command:
 
+- runs `claude` itself: `command[0]`'s file name is `claude`. The check
+  reads argv, so a wrapper script or `sh -c` could add flags it cannot
+  see;
 - passes `--tools ""`, so the session has no built-in tool (no Bash, Edit,
   Write or WebFetch);
-- passes `--permission-mode dontAsk` and no other mode, so an MCP tool runs
-  only when `--allowedTools` names it;
-- passes `--strict-mcp-config` and an `--mcp-config` (inline JSON or a
-  file) with no stdio server, so the MCP servers of the user's own sessions
-  (autobahn-client's `checkpoint` pushes) and local programs are not
-  loaded;
+- passes `--permission-mode dontAsk` and no other mode, so a tool runs only
+  when an allow rule names it;
+- passes `--setting-sources ""`, so no user, project or local settings file
+  is loaded. Allow rules in those files apply under dontAsk too, so without
+  this flag a rule in `~/.claude/settings.json` could let a tool run that
+  `--allowedTools` does not name;
+- passes `--strict-mcp-config` and `--mcp-config` (inline JSON, or a file,
+  which the check reads) naming exactly one server in total, of `"type":
+  "http"`, whose `url` is the client's server URL (`--server`, else
+  client.toml `server`, else `http://127.0.0.1:7400`) plus `/mcp`, compared
+  without a trailing slash. That is the autobahn server, which has no tool
+  that reaches GitHub or git. Anything else is refused: a stdio server, the
+  user's autobahn-client (its `checkpoint` pushes), a GitHub MCP server
+  over HTTP, or a second server of any kind;
+- names in `--allowedTools` (or `--allowed-tools`) only tools of that
+  server, each starting `mcp__<its name>__`;
 - does not pass `--dangerously-skip-permissions`,
-  `--allow-dangerously-skip-permissions` or `--plugin-dir`.
+  `--allow-dangerously-skip-permissions`, `--settings` (its allow rules
+  and hooks apply whatever `--setting-sources` says), `--add-dir` or
+  `--plugin-dir`.
 
 Any other worker, and any other agent (pi's tool flags are not checked), is
 refused with the list of problems. Headless runs of Claude Code 2.1.339
@@ -4307,7 +4336,9 @@ showed why `--allowedTools` is not used as the restriction: with
 `--dangerously-skip-permissions`, a session given `--allowedTools
 'mcp__autobahn__*'` still listed Bash and ran it. With `--tools ""` the
 session listed no built-in tool and Bash was not run; with `--permission-mode
-dontAsk`, a call to an MCP tool not in `--allowedTools` was denied
+dontAsk`, a call to an MCP tool not in `--allowedTools` was denied, an
+allow rule passed with `--settings` let it run, and `--setting-sources ""`
+stopped the user's settings from loading
 (docs/journal/2026-12-07-maintainer-sweep.md).
 
 The job also carries `no_push` in its spec. The supervisor then commits and

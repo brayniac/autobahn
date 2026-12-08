@@ -45,16 +45,20 @@ and a `v<digit>` tag builds the server's Debian package.
   dispatches nothing. A run within `[maintain] interval_minutes` (default
   60) of the last sweep, or while the previous sweep's task is in progress,
   exits without reading GitHub. A run that finds the previous sweep's task
-  still `ready` dispatches it again instead. A run that can read none of
+  still `ready` dispatches it again instead, at most once per interval;
+  after 3 retries it moves that task to `blocked` and sweeps as usual. A run that can read none of
   the repositories exits 1 and keeps its cursor. Text read from GitHub goes
   into the sweep task inside fenced blocks marked as untrusted. README has
   the triage worker's configuration and launchd and systemd examples.
   (AB-147)
 - autobahn-client: `maintain` refuses a triage worker that could write to
-  GitHub: it accepts only a `claude-code` worker whose command passes
-  `--tools ""`, `--permission-mode dontAsk`, `--strict-mcp-config` and an
-  `--mcp-config` with no stdio server, and not
-  `--dangerously-skip-permissions` or `--plugin-dir`. The triage job is
+  GitHub: it accepts only a `claude-code` worker whose command runs
+  `claude` directly and passes `--tools ""`, `--permission-mode dontAsk`,
+  `--setting-sources ""`, `--strict-mcp-config`, an `--mcp-config` naming
+  only the autobahn server over HTTP at the client's server URL, and
+  `--allowedTools` naming only that server's tools; and not
+  `--dangerously-skip-permissions`, `--settings`, `--add-dir` or
+  `--plugin-dir`. The triage job is
   dispatched with `no_push`: the supervisor commits and pushes nothing the
   worker leaves, and keeps a worktree the worker changed. Library callers:
   `Dispatcher::dispatch_opts` takes `JobOptions`, and `jobfiles::Spec` has

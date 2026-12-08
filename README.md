@@ -282,6 +282,7 @@ headless = true
 command = ["claude", "-p",
   "--permission-mode", "dontAsk",
   "--tools", "",
+  "--setting-sources", "",
   "--strict-mcp-config", "--mcp-config", "/Users/me/.config/autobahn/triage-mcp.json",
   "--allowedTools", "mcp__autobahn__get_task,mcp__autobahn__search_tasks,mcp__autobahn__create_task,mcp__autobahn__log_progress,mcp__autobahn__list_docs,mcp__autobahn__write_doc",
   "--output-format", "stream-json", "--verbose", "--model", "{model}", "{prompt}"]
@@ -290,8 +291,9 @@ trajectory_stdout = true
 token_env = "AUTOBAHN_TOKEN_TRIAGE_WORKER"
 ```
 
-`triage-mcp.json` (mode 600) lists the autobahn server only, with the
-triage worker's token:
+`triage-mcp.json` (mode 600) lists the autobahn server only, at the URL
+`maintain` uses (`--server`, else client.toml `server`) plus `/mcp`, with
+the triage worker's token:
 
 ```json
 {"mcpServers": {"autobahn": {"type": "http", "url": "http://127.0.0.1:7400/mcp",
@@ -301,24 +303,33 @@ triage worker's token:
 The triage worker must not be able to write to GitHub, and `maintain`
 refuses to dispatch one that could. `gh` reads its token from the macOS
 keychain or its own config, so any worker with a shell could use it.
-`maintain` accepts only a `claude-code` worker whose command passes:
+`maintain` accepts only a `claude-code` worker whose command runs
+`claude` directly (not a wrapper script or `sh -c`, whose flags it cannot
+see) and passes:
 
 - `--tools ""`: no built-in tools, so no Bash, Edit, Write or WebFetch.
   `--allowedTools` alone is not enough: with
   `--dangerously-skip-permissions`, a session limited that way still ran
   Bash.
-- `--permission-mode dontAsk`: an MCP tool runs only if `--allowedTools`
-  names it.
-- `--strict-mcp-config` and an `--mcp-config` with no stdio server, so the
-  MCP servers registered for your own sessions are not loaded. The
-  autobahn-client server is one of those, and its `checkpoint` pushes.
+- `--permission-mode dontAsk`: a tool runs only if an allow rule names it.
+  Allow rules come from `--allowedTools` and from settings files.
+- `--setting-sources ""`: no settings file is loaded, so allow rules in
+  your `~/.claude/settings.json` do not apply and `--allowedTools` is the
+  only list.
+- `--strict-mcp-config` and an `--mcp-config` naming exactly one server:
+  `"type": "http"` at the autobahn server's `/mcp`. The MCP servers
+  registered for your own sessions are not loaded. The autobahn-client
+  server is one of those, and its `checkpoint` pushes. A GitHub MCP server
+  is refused too.
+- `--allowedTools` naming only that server's tools (`mcp__autobahn__...`
+  when the server is named `autobahn`).
 
 The command must not pass `--dangerously-skip-permissions`, another
-permission mode, or `--plugin-dir`. `--mcp-config` and `--allowedTools`
-take every following argument up to the next flag, so keep a flag between
-them and `{prompt}`. `maintain` also dispatches the job with `no_push`, so
-the supervisor commits and pushes nothing the worker leaves, and a changed
-worktree is kept for inspection.
+permission mode, `--settings`, `--add-dir` or `--plugin-dir`.
+`--mcp-config` and `--allowedTools` take every following argument up to
+the next flag, so keep a flag between them and `{prompt}`. `maintain` also
+dispatches the job with `no_push`, so the supervisor commits and pushes
+nothing the worker leaves, and a changed worktree is kept for inspection.
 
 `autobahn-client maintain AB --dry-run` prints the diff without storing
 anything; it does not check the worker. A run less than `interval_minutes`
@@ -326,7 +337,8 @@ after the last sweep exits without reading GitHub (`--force` overrides
 this). A run while the previous sweep's task is still `in_progress` logs
 that and skips. A run that finds the previous sweep's task still `ready`
 (its dispatch or its job failed) dispatches that task again and does not
-read GitHub. A run that can read none of the project's repositories (`gh`
+read GitHub; it does so at most once per `interval_minutes`, and after 3
+retries it moves the task to `blocked` for the lead and sweeps as usual. A run that can read none of the project's repositories (`gh`
 missing or logged out) exits 1 and leaves the cursor where it was. Each run
 needs `AUTOBAHN_TOKEN` (the actor that creates the sweep task), the
 worker's token (its `token` or `token_env` in client.toml), `gh` logged in,

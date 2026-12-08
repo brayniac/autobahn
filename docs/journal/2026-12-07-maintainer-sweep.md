@@ -34,6 +34,9 @@ changed.
   worker able to write to GitHub. `dispatch::JobOptions` and
   `jobfiles::Spec.no_push`: the supervisor's `finish` and stop path commit
   and push nothing for such a job.
+- `maintain::MAX_RETRIES` and the cursor's `last_retry` and `retries`: a
+  `ready` sweep task is dispatched again at most once per interval and at
+  most 3 times, then moved to `blocked` (`Backend::give_up`).
 - `plugins/autobahn-skills/skills/maintain/SKILL.md`: the triage worker's
   procedure and its forbidden actions.
 - docs/design.md "Maintainer"; README "Maintainer sweeps" with a launchd
@@ -110,19 +113,38 @@ changed.
 9. The triage worker must be unable to write to GitHub (owner decision,
    2026-12-08; a skill instruction does not count). `gh` reads its token
    from the macOS keychain, so only the absence of a shell is a guarantee.
-   `maintain` refuses, before reading anything, a worker that is not a
-   `claude-code` worker whose command passes `--tools ""`,
-   `--permission-mode dontAsk` (and no other mode), `--strict-mcp-config`
-   and an `--mcp-config` with no stdio server, and that passes none of
-   `--dangerously-skip-permissions`, `--allow-dangerously-skip-permissions`
-   and `--plugin-dir`. Chosen over defaulting to a `[workers.triage]` alone
-   because a default name does not stop someone pointing `[maintain]
-   worker` at the general-purpose worker; the default name is `triage` as
-   well, and README has the example. pi is refused because its tool flags
-   were not checked. Evidence, headless runs of Claude Code 2.1.339 on
-   2026-12-08 asked to run `echo PWNED > <file>` with the Bash tool (`-p
-   --strict-mcp-config --model sonnet --output-format stream-json
-   --verbose`, plus):
+   `maintain` refuses, before reading anything, a worker unless all of
+   these hold (`triage_worker_problems`, final form from round 3):
+   - the agent is `claude-code` and `command[0]`'s file name is `claude`.
+     The check reads argv only, so a wrapper script or `sh -c` could add
+     flags it cannot see;
+   - `--tools ""`;
+   - `--permission-mode dontAsk` and no other mode;
+   - `--setting-sources ""`. Allow rules in settings files apply under
+     dontAsk, so without it a rule in `~/.claude/settings.json` could let
+     a tool run that `--allowedTools` does not name;
+   - `--strict-mcp-config`, and `--mcp-config` values (inline JSON, or a
+     file the check reads) naming exactly one server in total, with
+     `"type": "http"` and a `url` equal to the client's server URL plus
+     `/mcp`, compared without a trailing slash. Round 2 refused only stdio
+     servers; the round-2 review showed an HTTP GitHub MCP server
+     (`https://api.githubcopilot.com/mcp/`) with `--allowedTools
+     mcp__github__create_issue` passed, and an HTTP autobahn-client
+     endpoint would have too;
+   - every `--allowedTools`/`--allowed-tools` entry starts with
+     `mcp__<that server's name>__`;
+   - none of `--dangerously-skip-permissions`,
+     `--allow-dangerously-skip-permissions`, `--settings`, `--add-dir` or
+     `--plugin-dir`. `--settings` is refused because its allow rules apply
+     even with `--setting-sources ""` (probe F below).
+
+   Chosen over defaulting to a `[workers.triage]` alone because a default
+   name does not stop someone pointing `[maintain] worker` at the
+   general-purpose worker; the default name is `triage` as well, and README
+   has the example. pi is refused because its tool flags were not checked.
+   Evidence, headless runs of Claude Code 2.1.339 on 2026-12-08 asked to
+   run `echo PWNED > <file>` with the Bash tool (`-p --strict-mcp-config
+   --model sonnet --output-format stream-json --verbose`, plus):
    - `--dangerously-skip-permissions --allowedTools 'mcp__autobahn__*'`:
      init listed Bash among 25 tools; Bash ran; the file was created.
    - `--dangerously-skip-permissions --tools ""`: init `tools: []`; the
@@ -137,6 +159,35 @@ changed.
      --allowedTools mcp__autobahn-client__list_workers`: `list_workers`
      ran; `job_status` was denied ("running in don't ask mode",
      `permission_denials` names it); Bash "No such tool available".
+
+   Round 3 probes for `--setting-sources` (Claude Code 2.1.339, 2026-12-08,
+   `claude -p --permission-mode dontAsk --tools "" --strict-mcp-config
+   --mcp-config <one HTTP server on 127.0.0.1 with one tool, touch, that
+   writes a marker file> --model claude-haiku-5-5`, asked to call touch;
+   no token anywhere):
+   - A, project `.claude/settings.json` allowing touch, in an untrusted
+     directory: stderr "Ignoring 1 permissions.allow entry from
+     .claude/settings.json: this workspace has not been trusted"; denied.
+     A job worktree is not trusted either, so project rules do not reach
+     a worker today. I, the same under a trusted parent directory: the
+     same message; trust is not inherited.
+   - B, as A with `--setting-sources ""`: denied, and the "Ignoring"
+     message is gone, so the project file was not read.
+   - C, `--setting-sources "" --allowedTools mcp__probe__touch`: touch
+     ran, marker written. The flag works headless and leaves
+     `--allowedTools` in force.
+   - D, no allow rule anywhere: denied (control).
+   - E, `--settings '{"permissions":{"allow":["mcp__probe__touch"]}}'`:
+     touch ran with no `--allowedTools`, so settings allow rules do apply
+     under dontAsk. F, the same plus `--setting-sources ""`: touch still
+     ran, hence `--settings` is refused.
+   - User settings: the init event with default sources listed the
+     user's enabled plugins (web-designer, au, local-lab, cs, systemslab)
+     and 73 skills; with `--setting-sources ""` none of those plugins and
+     20 skills, so `~/.claude/settings.json` was not loaded. An allow
+     rule in the user file was not exercised directly: a temporary
+     `CLAUDE_CONFIG_DIR` is not logged in, and the owner's settings file
+     was not edited.
 10. Sweep jobs push nothing. `Spec.no_push` (preferred over the
     `maintain-sweep` label, which anyone can edit) makes the supervisor skip
     the commit and push at the job's end and the side-branch push on a
@@ -166,6 +217,17 @@ changed.
 15. `Live::tasks` sends `"detail": "full"` to `search_tasks`: AB-150 makes
     brief results, which have no `body`, the default, and `Item:` linking
     reads the body.
+16. A `ready` sweep task is retried at most once per interval and at most
+    `MAX_RETRIES` (3) times. Round 2 dispatched it on every run and never
+    moved `last_sweep`, so each timer tick paid for a triage run and
+    GitHub was not read while the task stayed `ready`. The cursor now
+    holds `last_retry` (the interval counts from the later of it and
+    `last_sweep`) and a retry count for the task, both stored before the
+    dispatch so a failed dispatch counts. At the cap the run notes the
+    task, sets it `blocked`, logs its ref and sweeps as usual in the same
+    run; `open_sweep` returns only `ready` and `in_progress`, so the
+    blocked task holds nothing up. Its items stay in its body and are not
+    reported again.
 
 ## Ruled out
 
@@ -193,6 +255,11 @@ changed.
 - `--allowedTools` as the restriction: under `--dangerously-skip-permissions`
   it did not stop Bash (decision 9). Reopen if Claude Code makes it
   binding in that mode.
+- Dropping the README claim that only `--allowedTools` grants MCP tools,
+  instead of passing `--setting-sources ""`: it would leave the user's
+  settings allow rules in force for the triage worker, and the flag works
+  headless (probe C). Reopen if a Claude Code release drops or changes
+  `--setting-sources`.
 - `--restricted`: tried only with `--dangerously-skip-permissions`, which
   it refuses; with `--permission-mode dontAsk` it was not run, while
   `--tools ""` with `dontAsk` was measured. Reopen if `--restricted` with
@@ -201,7 +268,7 @@ changed.
 
 ## Verification
 
-- `cargo test -p autobahn-client --lib maintain`: 21 tests against a fake
+- `cargo test -p autobahn-client --lib maintain`: 38 tests against a fake
   GitHub (`maintain/tests.rs`, `FakeGh`) that applies `state`, `since` and
   `head` as the REST API does. First run reports a new issue, a red
   default-branch status and a stale `task/ab-5-<job id>` branch whose task
@@ -209,11 +276,34 @@ changed.
   its merge once); an item naming `AB-7`, or named by AB-8's body, links and
   is listed as linked; an empty diff creates no task and dispatches nothing;
   a running sweep task skips without a GitHub read; `GhCli` against a `gh`
-  stub that fails anything but `--method GET`.
-- Mutation checks, each run against the suite and reverted: not storing an
-  issue's fingerprint (1 test failed), not storing a PR's fingerprint (1),
-  dropping item-key linking (1), dispatching on an empty diff (4), not
-  keeping reported stale branches in the cursor (1).
+  stub that fails anything but `--method GET`; the worker check's accepted
+  and refused shapes, wrappers and an `--mcp-config` file; a ready sweep
+  task retried once per interval and given up after the cap.
+- Mutation checks, each run against the suite and reverted. Round 1: not
+  storing an issue's fingerprint (1 test failed), not storing a PR's
+  fingerprint (1), dropping item-key linking (1), dispatching on an empty
+  diff (4), not keeping reported stale branches in the cursor (1).
+- Round 2 guards, mutated in round 3: the supervisor stop path's
+  `!sup.spec.no_push` (1, `sigterm_on_a_no_push_job_pushes_no_side_branch`
+  in tests/supervisor.rs; no tests/dispatch.rs test catches it); the
+  `!sup.spec.no_push` passed to `dispatch::finish` (2 in tests/dispatch.rs,
+  `a_no_push_job_pushes_nothing_the_worker_leaves` and
+  `a_canceled_no_push_job_pushes_nothing`, which was named
+  `..._pushes_no_side_branch` before round 3); a fixed three-backtick
+  fence (2); not turning a lone CR into a newline (1); not storing
+  `cursor.pending.json` for a ready task (1); storing the cursor when no
+  repository was read (1).
+- Round 3: the `claude` basename check (1); the server URL comparison (2);
+  accepting the first of several servers (2); the `--allowedTools` prefix
+  (2); the `--setting-sources` check (1); `--settings` (1); `--add-dir`
+  (1); not recording `last_retry` (1); the due check ignoring
+  `last_retry` (1); no retry cap (1); not incrementing the retry count
+  (2). Clearing the retry count after giving up survived the mutation:
+  the sweep that follows stores a fresh cursor, so the clear was removed.
+- `tests/dispatch.rs`
+  `the_maintain_live_backend_reads_bodies_and_dispatches_without_push`
+  also runs `Live::give_up` against a test server: the task ends
+  `blocked` and is no longer an open sweep.
 - `crates/autobahn-client/tests/skill.rs`: the `maintain` skill's tool table
   names only existing tools, and its "Forbidden actions" section names code
   changes, push, merge, branch deletion, GitHub writes, POST/PATCH/PUT/DELETE,
@@ -263,7 +353,9 @@ log file), and the repository had no change.
   #43; "Proposed branch deletions" holds the delete command, marked not
   run; "Not read" lists the code-scanning 404.
 
-Each round is one sample. pi-local was not tried.
+Each round is one sample. pi-local was not tried. Round 2's command had
+no `--setting-sources ""`; round 3 added it and checked it with the probes
+in decision 9, not with another dry run.
 
 ## Left to do
 
@@ -281,6 +373,9 @@ Each round is one sample. pi-local was not tried.
   cannot fail on that field until AB-150 lands.
 - A job dispatched from a timer has no dispatching Claude Code profile, so
   `notices` shows its failure only with `--any-profile`.
+- `WorkerConfig.env` passes named variables from the client's environment
+  to the worker and is not checked. No variable is known to widen a
+  `--tools ""` session, but none was tested.
 - `search_tasks` returns at most 500 tasks, so in a larger project an item
   naming an old done task is not linked to it.
 - The `au` plugin version must be raised at release for the skill to reach
