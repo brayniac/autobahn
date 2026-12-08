@@ -5,6 +5,21 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ## Unreleased
 
+### Added
+
+- autobahn-client: experiment tasks. A task labelled `experiment` is dispatched with the
+  `autobahn-experiment` prompt template, which adds the experiment rules
+  and the new `experiment` skill to the prompt, and its attempt records
+  that template's name and version. Unlabelled tasks keep
+  `autobahn-dispatch` and its version. A worker that ends with
+  `autobahn-park: systemslab <experiment id>` lines in its handoff parks the
+  task: it is released to `blocked` instead of `review`. The new command
+  `autobahn-client resume <PROJECT> --worker <W>`, meant for a timer,
+  dispatches a parked task again once SystemsLab reports every listed
+  experiment finished. The skill's `references/method-review.md` is the
+  brief for reviewing an experiment's method, recorded with
+  `prompt_template: "autobahn-experiment-review"`. (AB-148)
+
 ## 0.1.15 - 2026-12-08
 
 ### Upgrading from 0.1.14
@@ -44,19 +59,6 @@ and a `v<digit>` tag builds the server's Debian package.
   the brief tool results (AB-150).
 
 ### Added
-
-- autobahn-client: experiment tasks. A task labelled `experiment` is dispatched with the
-  `autobahn-experiment` prompt template, which adds the experiment rules
-  and the new `experiment` skill to the prompt, and its attempt records
-  that template's name and version. Unlabelled tasks keep
-  `autobahn-dispatch` and its version. A worker that ends with
-  `autobahn-park: systemslab <experiment id>` lines in its handoff parks the
-  task: it is released to `blocked` instead of `review`. The new command
-  `autobahn-client resume <PROJECT> --worker <W>`, meant for a timer,
-  dispatches a parked task again once SystemsLab reports every listed
-  experiment finished. The skill's `references/method-review.md` is the
-  brief for reviewing an experiment's method, recorded with
-  `prompt_template: "autobahn-experiment-review"`. (AB-148)
 
 - autobahn-client: `maintain <PROJECT>` subcommand, run from a timer. It
   reads the project's GitHub repositories with `gh api` (GET only): new and
