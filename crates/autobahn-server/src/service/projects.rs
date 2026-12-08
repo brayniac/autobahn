@@ -12,7 +12,7 @@ use crate::model::{
     WorkstreamTasks,
 };
 
-pub(super) const PROJECT_SELECT: &str = "SELECT p.id, c.slug AS customer, p.key, p.name, p.summary, p.repo, p.status, \
+pub(super) const PROJECT_SELECT: &str = "SELECT p.id, c.slug AS customer, p.key, p.name, p.summary, p.repo, p.repos, p.status, \
     (SELECT COUNT(*) FROM tasks t WHERE t.project_id = p.id AND t.state NOT IN ('done', 'canceled')) AS open_tasks, \
     p.created_at, p.updated_at, \
     COALESCE(p.training, c.training_opt_in) != 0 AS training, \
@@ -78,6 +78,48 @@ pub(crate) fn normalize_repo(repo: Option<&str>) -> Result<Option<String>> {
         ))),
         Some(r) => Ok(Some(r.to_string())),
     }
+}
+
+/// Check and normalize the maintainer's repository list: each entry is a
+/// GitHub `owner/name` (letters, digits, '-', '_' and '.'), trimmed; a
+/// `https://github.com/` prefix and a `.git` suffix are removed. Duplicates
+/// are dropped and the order kept.
+pub(crate) fn normalize_repos(repos: &[String]) -> Result<Vec<String>> {
+    const MAX_REPOS: usize = 20;
+    let mut out: Vec<String> = Vec::with_capacity(repos.len());
+    for r in repos {
+        let t = r.trim();
+        let t = t
+            .strip_prefix("https://github.com/")
+            .or_else(|| t.strip_prefix("git@github.com:"))
+            .unwrap_or(t);
+        let t = t.strip_suffix(".git").unwrap_or(t).trim_end_matches('/');
+        let part_ok = |p: &str| {
+            !p.is_empty()
+                && p.len() <= 100
+                && p != "."
+                && p != ".."
+                && p
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+        };
+        let ok = matches!(t.split_once('/'), Some((o, n)) if part_ok(o) && part_ok(n));
+        if !ok {
+            return Err(Error::Invalid(format!(
+                "repos entries must be GitHub owner/name: {r:?}"
+            )));
+        }
+        if !out.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+            out.push(t.to_string());
+        }
+    }
+    if out.len() > MAX_REPOS {
+        return Err(Error::Invalid(format!(
+            "a project may list at most {MAX_REPOS} repos, got {}",
+            out.len()
+        )));
+    }
+    Ok(out)
 }
 
 /// The project id `key` is a former key of, if any.
@@ -276,8 +318,10 @@ impl Service {
         summary: Option<&str>,
         status: Option<ProjectStatus>,
         repo: Option<&str>,
+        repos: Option<&[String]>,
     ) -> Result<Project> {
         let p = self.resolve_project(actor, key).await?;
+        let new_repos = repos.map(normalize_repos).transpose()?;
         // Some("") clears the repo; None leaves it unchanged.
         let new_repo = match repo {
             None => None,
@@ -287,13 +331,18 @@ impl Service {
         sqlx::query(
             "UPDATE projects SET name = COALESCE(?, name), summary = COALESCE(?, summary), \
              status = COALESCE(?, status), repo = CASE WHEN ? THEN ? ELSE repo END, \
-             updated_at = ? WHERE id = ?",
+             repos = COALESCE(?, repos), updated_at = ? WHERE id = ?",
         )
         .bind(name)
         .bind(summary)
         .bind(status.map(ProjectStatus::as_str))
         .bind(new_repo.is_some())
         .bind(new_repo.clone().flatten())
+        .bind(
+            new_repos
+                .as_ref()
+                .map(|r| serde_json::to_string(r).expect("a list of strings serializes")),
+        )
         .bind(self.clock.now())
         .bind(&p.id)
         .execute(&mut *tx)
@@ -310,6 +359,9 @@ impl Service {
         }
         if let Some(r) = &new_repo {
             changed.insert("repo".into(), json!(r));
+        }
+        if let Some(r) = &new_repos {
+            changed.insert("repos".into(), json!(r));
         }
         let scope = EventScope {
             customer_id: &p.customer_id,

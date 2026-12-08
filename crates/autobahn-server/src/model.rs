@@ -62,6 +62,10 @@ pub struct Project {
     pub summary: String,
     /// Repository URL, if the project has one.
     pub repo: Option<String>,
+    /// GitHub repositories (`owner/name`) the maintainer sweeps
+    /// (`autobahn-client maintain`). Empty: the GitHub repository in `repo`.
+    #[sqlx(json)]
+    pub repos: Vec<String>,
     pub status: String,
     /// Tasks not in `done` or `canceled`.
     pub open_tasks: i64,

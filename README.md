@@ -219,15 +219,16 @@ MCP servers and so stops every job; on Linux a supervisor is named
 
 ### The skills
 
-`plugins/autobahn-skills` holds four skills. `autobahn` is the procedure
+`plugins/autobahn-skills` holds five skills. `autobahn` is the procedure
 agents follow to pick up a task, checkpoint and hand off; `delegate` is the
 procedure for dispatching a task to a headless worker and reviewing the
 result. `lead-suspend` and `lead-resume` hand a lead session (the one that
 dispatches, reviews and merges a project's tasks) to the next one through
-the project doc `handoffs/lead-<date>`. The servers' own instructions and
+the project doc `handoffs/lead-<date>`. `maintain` is what a maintainer
+sweep's triage worker follows (see "Maintainer sweeps"). The servers' own instructions and
 tool descriptions are the fallback for an agent without them. In Claude
-Code they are `au:autobahn`, `au:delegate`, `au:lead-suspend` and
-`au:lead-resume`; docs/agents.md has the details. Install them in each
+Code they are `au:autobahn`, `au:delegate`, `au:lead-suspend`,
+`au:lead-resume` and `au:maintain`; docs/agents.md has the details. Install them in each
 agent (paths are relative to a checkout of this repository):
 
 ```sh
@@ -250,6 +251,102 @@ skill's table leaves out a client tool.
 When serving on a hostname other than localhost, pass it with
 `--allowed-host autobahn.example.internal`; `/mcp` rejects requests whose
 `Host` header is not on the list.
+
+### Maintainer sweeps
+
+`autobahn-client maintain <PROJECT>` reads a project's GitHub repositories
+with `gh api` (GET only): new and changed issues and PRs, the default
+branch's commit statuses and check runs, Dependabot, code-scanning and
+secret-scanning alerts the token can read, and `task/*` and `*-replaced`
+branches whose task is done or whose PR merged or closed. When anything is
+new since the last sweep, it creates a task labelled `maintain-sweep` with
+the diff and dispatches a worker to triage it. The worker files tasks, adds
+notes to linked tasks and writes the summary doc `maintain/sweep-<time>`.
+It writes nothing to GitHub. When nothing is new, no task is created and
+nothing is dispatched. docs/design.md, "Maintainer", has the details.
+
+Set the repositories once with `update_project` (`repos`, a list of
+`owner/name`). An empty list sweeps the GitHub repository in the project's
+`repo`. Then configure the sweep in client.toml:
+
+```toml
+[maintain]
+interval_minutes = 60   # least time between sweeps of a project; default 60
+worker = "claude"       # worker that triages a non-empty diff; default "claude"
+```
+
+`autobahn-client maintain AB --dry-run` prints the diff without storing
+anything. A run less than `interval_minutes` after the last sweep exits
+without reading GitHub (`--force` overrides this). A run while the previous
+sweep's task is still `in_progress` logs that and skips. Each run needs
+`AUTOBAHN_TOKEN` (the actor that creates the sweep task), the worker's token
+(its `token` or `token_env` in client.toml), `gh` logged in, and the
+checkout the triage job's worktree is made from (`--repo`, default the
+current directory). Schedule it with launchd or systemd. The timer may fire
+more often than the interval.
+
+macOS, `~/Library/LaunchAgents/local.autobahn-maintain-ab.plist` (mode 600,
+since it holds tokens), loaded with
+`launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.autobahn-maintain-ab.plist`:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>local.autobahn-maintain-ab</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/me/.cargo/bin/autobahn-client</string>
+    <string>maintain</string>
+    <string>AB</string>
+  </array>
+  <key>WorkingDirectory</key><string>/Users/me/src/autobahn</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/Users/me/.local/bin</string>
+    <key>AUTOBAHN_TOKEN</key><string>...</string>
+    <key>AUTOBAHN_TOKEN_CLAUDE_WORKER</key><string>...</string>
+  </dict>
+  <key>StartInterval</key><integer>900</integer>
+  <key>StandardErrorPath</key><string>/Users/me/Library/Logs/autobahn-maintain-ab.log</string>
+</dict>
+</plist>
+```
+
+Linux, a user unit pair enabled with
+`systemctl --user enable --now autobahn-maintain@AB.timer`:
+
+```ini
+# ~/.config/systemd/user/autobahn-maintain@.service
+[Unit]
+Description=autobahn maintainer sweep of %i
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/src/autobahn
+# AUTOBAHN_TOKEN=... and the worker's token variable, mode 600
+EnvironmentFile=%h/.config/autobahn/maintain.env
+ExecStart=%h/.cargo/bin/autobahn-client maintain %i
+# The dispatched job's supervisor is detached and must outlive this run;
+# the default KillMode=control-group would kill it when maintain exits.
+KillMode=process
+
+# ~/.config/systemd/user/autobahn-maintain@.timer
+[Unit]
+Description=autobahn maintainer sweep of %i, every 15 minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=15min
+
+[Install]
+WantedBy=timers.target
+```
+
+Under launchd no extra setting is needed: launchd kills the finished
+job's process group, and the supervisor calls `setsid`, so it is in a
+group of its own.
 
 ## Commands
 

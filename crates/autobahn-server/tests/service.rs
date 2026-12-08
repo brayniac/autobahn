@@ -1473,23 +1473,74 @@ async fn project_repo_can_be_set_and_cleared() {
     // None leaves it alone; an empty string clears it.
     let p = w
         .svc
-        .update_project(&w.alice, "API", Some("API v2"), None, None, None)
+        .update_project(&w.alice, "API", Some("API v2"), None, None, None, None)
         .await
         .unwrap();
     assert_eq!(p.repo.as_deref(), Some("git@github.com:acme/api.git"));
     let p = w
         .svc
-        .update_project(&w.alice, "API", None, None, None, Some(""))
+        .update_project(&w.alice, "API", None, None, None, Some(""), None)
         .await
         .unwrap();
     assert_eq!(p.repo, None);
 
     assert!(matches!(
         w.svc
-            .update_project(&w.alice, "API", None, None, None, Some("a b"))
+            .update_project(&w.alice, "API", None, None, None, Some("a b"), None)
             .await,
         Err(Error::Invalid(_))
     ));
+}
+
+#[tokio::test]
+async fn project_repos_are_normalized_replaced_and_kept() {
+    let w = world().await;
+    let p = w.svc.get_project(&w.alice, "API").await.unwrap();
+    assert!(p.repos.is_empty());
+    let set = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let p = w
+        .svc
+        .update_project(
+            &w.alice,
+            "API",
+            None,
+            None,
+            None,
+            None,
+            Some(&set(&[
+                " acme/api ",
+                "https://github.com/acme/infra.git",
+                "ACME/api",
+            ])),
+        )
+        .await
+        .unwrap();
+    assert_eq!(p.repos, set(&["acme/api", "acme/infra"]));
+    // None leaves the list alone.
+    let p = w
+        .svc
+        .update_project(&w.alice, "API", Some("API v3"), None, None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(p.repos, set(&["acme/api", "acme/infra"]));
+    for bad in ["acme", "acme/api/x", "a b/c", "../x", "acme/.."] {
+        assert!(
+            matches!(
+                w.svc
+                    .update_project(&w.alice, "API", None, None, None, None, Some(&set(&[bad])))
+                    .await,
+                Err(Error::Invalid(_))
+            ),
+            "{bad} accepted"
+        );
+    }
+    // An empty list clears it.
+    let p = w
+        .svc
+        .update_project(&w.alice, "API", None, None, None, None, Some(&[]))
+        .await
+        .unwrap();
+    assert!(p.repos.is_empty());
 }
 
 #[tokio::test]

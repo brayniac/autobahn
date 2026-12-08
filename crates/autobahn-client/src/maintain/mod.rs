@@ -1,0 +1,557 @@
+//! `autobahn-client maintain <PROJECT>`: sweep a project's GitHub
+//! repositories and hand anything new to a triage worker
+//! (docs/design.md, "Maintainer").
+//!
+//! One run:
+//!
+//! 1. Takes `<state_dir>/maintain/<PROJECT>/lock`; another run on the same
+//!    project exits.
+//! 2. Exits if the last sweep was less than `[maintain] interval_minutes`
+//!    ago, unless `--force`.
+//! 3. Exits if a sweep task of the project (label `maintain-sweep`) is
+//!    `in_progress`: the previous sweep's triage is still running or queued.
+//! 4. Reads the project's repos and tasks from the server and runs the
+//!    collector ([`collect::collect`]), which only reads GitHub.
+//! 5. An empty diff: stores the cursor and exits. No task, no dispatch.
+//! 6. Otherwise: writes the diff under `sweeps/`, creates a sweep task whose
+//!    body holds the `maintain` skill and the diff, stores the cursor, and
+//!    dispatches the `[maintain] worker` on the task through the same
+//!    `Dispatcher` as the MCP `dispatch` tool, so the worker's billing
+//!    policy, `headless` and `max_jobs` apply.
+
+pub mod collect;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail};
+use chrono::{DateTime, Utc};
+use serde_json::{Value, json};
+
+use crate::config::Config;
+use crate::dispatch::Dispatcher;
+use crate::tracker::Tracker;
+pub use collect::{Cursor, Diff, GhError, GitHub, TaskInfo};
+
+/// The label every sweep task carries.
+pub const SWEEP_LABEL: &str = "maintain-sweep";
+
+/// The `maintain` skill, copied into each sweep task's body so a worker
+/// without the plugin (pi runs with `--no-skills`) gets the rules too.
+pub const SKILL: &str =
+    include_str!("../../../../plugins/autobahn-skills/skills/maintain/SKILL.md");
+
+/// Tasks read for linking. `search_tasks` returns at most 500; a project
+/// with more misses links to its oldest done tasks.
+const TASK_LIMIT: i64 = 500;
+
+/// [`GitHub`] through `gh api`, with the token `gh` is logged in with.
+/// Every request is a GET.
+pub struct GhCli {
+    /// The `gh` binary. Default: `gh` on PATH.
+    pub program: PathBuf,
+}
+
+impl Default for GhCli {
+    fn default() -> Self {
+        GhCli {
+            program: PathBuf::from("gh"),
+        }
+    }
+}
+
+impl GitHub for GhCli {
+    fn get(&self, path: &str) -> Result<Value, GhError> {
+        let out = std::process::Command::new(&self.program)
+            .args([
+                "api",
+                "--method",
+                "GET",
+                "-H",
+                "Accept: application/vnd.github+json",
+                path,
+            ])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|e| GhError::Other(format!("running gh: {e}")))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            return Err(if err.contains("HTTP 404") || err.contains("HTTP 410") {
+                GhError::NotFound
+            } else if err.contains("HTTP 403") || err.contains("HTTP 401") {
+                GhError::Forbidden
+            } else {
+                GhError::Other(format!("gh api {path}: {}", err.trim()))
+            });
+        }
+        serde_json::from_slice(&out.stdout)
+            .map_err(|e| GhError::Other(format!("gh api {path}: not JSON: {e}")))
+    }
+}
+
+/// A project as the sweep needs it.
+#[derive(Debug, Clone)]
+pub struct ProjectInfo {
+    pub key: String,
+    /// GitHub `owner/name` to sweep.
+    pub repos: Vec<String>,
+}
+
+/// `owner/name` from a GitHub repository URL
+/// (`https://github.com/o/r[.git]`, `git@github.com:o/r[.git]`).
+pub fn github_repo(url: &str) -> Option<String> {
+    let rest = url
+        .trim()
+        .strip_prefix("https://github.com/")
+        .or_else(|| url.trim().strip_prefix("git@github.com:"))
+        .or_else(|| url.trim().strip_prefix("ssh://git@github.com/"))?;
+    let rest = rest.trim_end_matches('/');
+    let rest = rest.strip_suffix(".git").unwrap_or(rest);
+    let (o, n) = rest.split_once('/')?;
+    (!o.is_empty() && !n.is_empty() && !n.contains('/')).then(|| format!("{o}/{n}"))
+}
+
+/// The sweep's calls to the server and the dispatcher. A trait so the
+/// sweep's decisions are tested without either.
+#[allow(async_fn_in_trait)]
+pub trait Backend {
+    async fn project(&self, key: &str) -> Result<ProjectInfo>;
+    /// A sweep task of the project in `in_progress`, if any.
+    async fn running_sweep(&self, key: &str) -> Result<Option<String>>;
+    async fn tasks(&self, key: &str) -> Result<Vec<TaskInfo>>;
+    /// Create the sweep task; returns its ref.
+    async fn create_sweep(&self, key: &str, title: &str, body: &str) -> Result<String>;
+    /// Dispatch the triage worker on `task`; returns the job id.
+    async fn dispatch(&self, task: &str) -> Result<String>;
+}
+
+pub struct SweepOptions {
+    pub project: String,
+    pub state_dir: PathBuf,
+    pub interval: Duration,
+    /// Sweep even if the interval has not passed.
+    pub force: bool,
+    /// Collect and print; store nothing, create no task, dispatch nothing.
+    pub dry_run: bool,
+    pub now: DateTime<Utc>,
+}
+
+#[derive(Debug)]
+pub enum Outcome {
+    /// Another run holds the project's lock.
+    Locked,
+    NotDue { last: DateTime<Utc> },
+    /// The previous sweep's task is still in progress.
+    Running { task: String },
+    Empty { skipped: Vec<String> },
+    DryRun { diff: Diff },
+    Dispatched {
+        task: String,
+        job: String,
+        items: usize,
+    },
+    /// The task was created and the cursor stored, but dispatch failed; the
+    /// task stays `ready` with the diff in its body.
+    NotDispatched {
+        task: String,
+        items: usize,
+        error: String,
+    },
+}
+
+/// `<state_dir>/maintain/<PROJECT>`.
+pub fn project_dir(state_dir: &Path, project: &str) -> PathBuf {
+    state_dir
+        .join("maintain")
+        .join(project.to_ascii_uppercase())
+}
+
+pub fn read_cursor(dir: &Path) -> Result<Cursor> {
+    let p = dir.join("cursor.json");
+    match std::fs::read(&p) {
+        Ok(b) => serde_json::from_slice(&b).with_context(|| format!("parsing {}", p.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Cursor::default()),
+        Err(e) => Err(e).with_context(|| format!("reading {}", p.display())),
+    }
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, bytes).with_context(|| format!("writing {}", tmp.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| format!("renaming to {}", path.display()))
+}
+
+pub fn write_cursor(dir: &Path, c: &Cursor) -> Result<()> {
+    write_atomic(
+        &dir.join("cursor.json"),
+        &serde_json::to_vec_pretty(c).expect("a cursor serializes"),
+    )
+}
+
+/// The sweep task's body: the skill, then the diff.
+pub fn task_body(diff: &Diff, saved: Option<&Path>) -> String {
+    let skill = SKILL
+        .strip_prefix("---")
+        .and_then(|s| s.split_once("\n---\n"))
+        .map(|(_, rest)| rest)
+        .unwrap_or(SKILL)
+        .trim();
+    let repos: Vec<&str> = diff.repos.iter().map(|r| r.repo.as_str()).collect();
+    let mut out = format!(
+        "Maintainer sweep of {} at {}: {} new or changed item(s) in {}.\n\n\
+         You are the maintainer's triage worker. Follow the rules below (the \
+         `maintain` skill). Do not change code, push, or write anything to GitHub.\n\n",
+        diff.project,
+        diff.swept_at.format("%Y-%m-%d %H:%M UTC"),
+        diff.len(),
+        repos.join(", "),
+    );
+    out.push_str(skill);
+    out.push_str("\n\n## The diff\n\n");
+    if let Some(p) = saved {
+        out.push_str(&format!(
+            "The same diff as JSON is at `{}` on the dispatching machine.\n\n",
+            p.display()
+        ));
+    }
+    out.push_str(&collect::render(diff));
+    out
+}
+
+/// One sweep of `o.project`. See the module docs for the steps.
+pub async fn sweep<B: Backend>(gh: &dyn GitHub, backend: &B, o: &SweepOptions) -> Result<Outcome> {
+    let dir = project_dir(&o.state_dir, &o.project);
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let Some(_lock) = crate::procs::try_lock(&dir.join("lock"))
+        .with_context(|| format!("locking {}", dir.join("lock").display()))?
+    else {
+        return Ok(Outcome::Locked);
+    };
+    let cursor = read_cursor(&dir)?;
+    if !o.force
+        && !o.dry_run
+        && let Some(last) = cursor.last_sweep
+        && o.now.signed_duration_since(last).to_std().unwrap_or_default() < o.interval
+    {
+        return Ok(Outcome::NotDue { last });
+    }
+    let project = backend.project(&o.project).await?;
+    if project.repos.is_empty() {
+        bail!(
+            "project {} has no GitHub repository: set repos with update_project, \
+             or a github.com repo URL",
+            project.key
+        );
+    }
+    if !o.dry_run
+        && let Some(task) = backend.running_sweep(&project.key).await?
+    {
+        return Ok(Outcome::Running { task });
+    }
+    let tasks = backend.tasks(&project.key).await?;
+    let input = collect::Input {
+        project: &project.key,
+        repos: &project.repos,
+        tasks: &tasks,
+        now: o.now,
+    };
+    let (mut diff, next) = collect::collect(gh, &input, &cursor);
+    collect::redact_mixed(&mut diff);
+    if o.dry_run {
+        return Ok(Outcome::DryRun { diff });
+    }
+    if diff.is_empty() {
+        write_cursor(&dir, &next)?;
+        return Ok(Outcome::Empty {
+            skipped: diff.skipped,
+        });
+    }
+    let sweeps = dir.join("sweeps");
+    std::fs::create_dir_all(&sweeps)?;
+    let saved = sweeps.join(format!("{}.json", o.now.format("%Y%m%dT%H%M%SZ")));
+    write_atomic(
+        &saved,
+        &serde_json::to_vec_pretty(&diff).expect("a diff serializes"),
+    )?;
+    let title = format!(
+        "Maintainer sweep {}: {} item(s)",
+        o.now.format("%Y-%m-%d %H:%M UTC"),
+        diff.len()
+    );
+    let task = backend
+        .create_sweep(&project.key, &title, &task_body(&diff, Some(&saved)))
+        .await?;
+    // The diff is in the task now; a failed dispatch does not lose it.
+    write_cursor(&dir, &next)?;
+    match backend.dispatch(&task).await {
+        Ok(job) => Ok(Outcome::Dispatched {
+            task,
+            job,
+            items: diff.len(),
+        }),
+        Err(e) => Ok(Outcome::NotDispatched {
+            task,
+            items: diff.len(),
+            error: format!("{e:#}"),
+        }),
+    }
+}
+
+/// [`Backend`] on the autobahn server and this machine's dispatcher.
+pub struct Live {
+    pub tracker: Tracker,
+    pub dispatcher: Arc<Dispatcher>,
+    pub worker: String,
+    pub repo_dir: PathBuf,
+}
+
+impl Backend for Live {
+    async fn project(&self, key: &str) -> Result<ProjectInfo> {
+        let b: Value = self
+            .tracker
+            .call("project_brief", json!({ "project": key }))
+            .await?;
+        let p = &b["project"];
+        let mut repos: Vec<String> = p["repos"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|r| r.as_str().map(String::from))
+            .collect();
+        if repos.is_empty()
+            && let Some(r) = p["repo"].as_str().and_then(github_repo)
+        {
+            repos.push(r);
+        }
+        Ok(ProjectInfo {
+            key: p["key"].as_str().unwrap_or(key).to_string(),
+            repos,
+        })
+    }
+
+    async fn running_sweep(&self, key: &str) -> Result<Option<String>> {
+        let r: Value = self
+            .tracker
+            .call(
+                "search_tasks",
+                json!({ "project": key, "label": SWEEP_LABEL, "states": ["in_progress"], "limit": 1 }),
+            )
+            .await?;
+        Ok(r["items"]
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(|t| t["ref"].as_str())
+            .map(String::from))
+    }
+
+    async fn tasks(&self, key: &str) -> Result<Vec<TaskInfo>> {
+        let r: Value = self
+            .tracker
+            .call(
+                "search_tasks",
+                json!({ "project": key, "open_only": false, "limit": TASK_LIMIT }),
+            )
+            .await?;
+        let items = r["items"].clone();
+        serde_json::from_value(items).context("unexpected search_tasks result")
+    }
+
+    async fn create_sweep(&self, key: &str, title: &str, body: &str) -> Result<String> {
+        let t: Value = self
+            .tracker
+            .call(
+                "create_task",
+                json!({
+                    "project": key,
+                    "title": title,
+                    "body": body,
+                    "acceptance": "Every item in the diff is filed as a task, noted on its linked task, or listed in the summary doc as needing no action; the summary doc for this sweep exists; nothing was written to GitHub.",
+                    "state": "ready",
+                    "labels": [SWEEP_LABEL],
+                }),
+            )
+            .await?;
+        t["ref"]
+            .as_str()
+            .or(t["task"]["ref"].as_str())
+            .map(String::from)
+            .ok_or_else(|| anyhow!("create_task returned no ref: {t}"))
+    }
+
+    async fn dispatch(&self, task: &str) -> Result<String> {
+        let job = self
+            .dispatcher
+            .dispatch(task, &self.worker, &self.repo_dir)
+            .await?;
+        for w in &job.warnings {
+            eprintln!("maintain: dispatch warning: {w}");
+        }
+        Ok(job.id)
+    }
+}
+
+/// `autobahn-client maintain`. Exit status 0 when the sweep ran, was not
+/// due, or was skipped; 1 when it failed or its dispatch failed.
+pub fn main(args: &[String]) -> i32 {
+    use clap::Parser;
+    /// Sweep a project's GitHub repositories (new and changed issues and
+    /// PRs, default-branch CI, alerts, stale task branches) and, when
+    /// anything is new, create a sweep task and dispatch the `[maintain]
+    /// worker` to triage it. Reads GitHub with `gh api` (GET only). Meant to
+    /// run from a timer; a run within `[maintain] interval_minutes` of the
+    /// last sweep exits at once (docs/design.md, "Maintainer").
+    #[derive(Parser)]
+    #[command(name = "autobahn-client maintain")]
+    struct Args {
+        /// Project key, e.g. AB.
+        project: String,
+        /// Sweep even if the interval since the last sweep has not passed.
+        #[arg(long)]
+        force: bool,
+        /// Print the diff as JSON; store no cursor, create no task, dispatch
+        /// nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Repository checkout the triage job's worktree is made from.
+        /// Default: the current directory.
+        #[arg(long)]
+        repo: Option<PathBuf>,
+        /// Worker to dispatch. Default: `[maintain] worker`, else "claude".
+        #[arg(long)]
+        worker: Option<String>,
+        /// autobahn-server base URL. Default: the config file's `server`,
+        /// else http://127.0.0.1:7400.
+        #[arg(long, env = "AUTOBAHN_URL")]
+        server: Option<String>,
+        /// Bearer token for the actor that creates sweep tasks.
+        #[arg(long, env = "AUTOBAHN_TOKEN", hide_env_values = true)]
+        token: String,
+        /// Client config. Default: $AUTOBAHN_CONFIG, else
+        /// ~/.config/autobahn/client.toml.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// The state directory. Default: $AUTOBAHN_STATE_DIR, else
+        /// ~/.local/state/autobahn.
+        #[arg(long, env = "AUTOBAHN_STATE_DIR")]
+        state_dir: Option<PathBuf>,
+    }
+    let argv = std::iter::once("maintain".to_string()).chain(args.iter().cloned());
+    let a = match Args::try_parse_from(argv) {
+        Ok(a) => a,
+        Err(e) => {
+            let _ = e.print();
+            return if e.use_stderr() { 2 } else { 0 };
+        }
+    };
+    let p = a.project.to_ascii_uppercase();
+    let run = async move {
+        let config_path = a.config.or_else(Config::default_path);
+        let config = match &config_path {
+            Some(p) => Config::load(p)?,
+            None => Config::default(),
+        };
+        let server_pinned = a.server.is_some();
+        let server = a
+            .server
+            .or_else(|| config.server.clone())
+            .unwrap_or_else(|| "http://127.0.0.1:7400".to_string());
+        let state_dir = match a.state_dir {
+            Some(d) => d,
+            None => PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?)
+                .join(".local/state/autobahn"),
+        };
+        let repo_dir = match a.repo {
+            Some(d) => d,
+            None => std::env::current_dir().context("no current directory")?,
+        };
+        let worker = a
+            .worker
+            .unwrap_or_else(|| config.maintain.worker().to_string());
+        let interval = config.maintain.interval();
+        let dispatcher = Dispatcher::with_options(
+            config,
+            server.clone(),
+            state_dir.clone(),
+            std::env::vars().collect(),
+            None,
+            crate::dispatch::Options {
+                config_path,
+                server_pinned,
+                ..Default::default()
+            },
+        );
+        let live = Live {
+            tracker: Tracker::new(&server, &a.token),
+            dispatcher,
+            worker,
+            repo_dir,
+        };
+        let o = SweepOptions {
+            project: a.project.clone(),
+            state_dir,
+            interval,
+            force: a.force,
+            dry_run: a.dry_run,
+            now: Utc::now(),
+        };
+        sweep(&GhCli::default(), &live, &o).await
+    };
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("maintain: building the runtime: {e}");
+            return 1;
+        }
+    };
+    match rt.block_on(run) {
+        Ok(Outcome::Locked) => {
+            eprintln!("maintain {p}: another sweep of this project is running; skipped");
+            0
+        }
+        Ok(Outcome::NotDue { last }) => {
+            eprintln!("maintain {p}: last sweep at {last}, within the interval; skipped");
+            0
+        }
+        Ok(Outcome::Running { task }) => {
+            eprintln!(
+                "maintain {p}: the previous sweep's task {task} is still in progress; skipped"
+            );
+            0
+        }
+        Ok(Outcome::Empty { skipped }) => {
+            for s in &skipped {
+                eprintln!("maintain {p}: not read: {s}");
+            }
+            eprintln!("maintain {p}: nothing new");
+            0
+        }
+        Ok(Outcome::DryRun { diff }) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&diff).expect("a diff serializes")
+            );
+            0
+        }
+        Ok(Outcome::Dispatched { task, job, items }) => {
+            eprintln!("maintain {p}: {items} item(s) filed as {task}, job {job}");
+            0
+        }
+        Ok(Outcome::NotDispatched { task, items, error }) => {
+            eprintln!(
+                "maintain {p}: {items} item(s) filed as {task}, which stays ready: dispatch failed: {error}"
+            );
+            1
+        }
+        Err(e) => {
+            eprintln!("maintain {p}: {e:#}");
+            1
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

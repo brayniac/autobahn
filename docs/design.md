@@ -4110,6 +4110,148 @@ build output in kept worktrees, worktrees of jobs that ended over three days
 ago with no unpushed work, and job directories that ended over fourteen days
 ago. On a machine with old jobs the first sweep can free most of `jobs/`.
 
+## Maintainer
+
+The lead triages and dispatches, and workers build. The maintainer watches a
+project's GitHub repositories between lead sessions and turns what it finds
+into tracker records: new and changed issues and PRs, a red default branch,
+Dependabot and security alerts, and task branches left behind (AB-23 leaves
+`<branch>-<job id>` and `<side>-replaced` branches that nothing deletes). It
+does not fix anything, and it writes nothing to GitHub. Code:
+`crates/autobahn-client/src/maintain/`; skill:
+`plugins/autobahn-skills/skills/maintain/SKILL.md`.
+
+### Which repositories
+
+`projects.repos` (migration 0013) is a JSON list of GitHub `owner/name`,
+set with `update_project`'s `repos` (which replaces the list) and returned
+in every project, `project_brief` included. The service trims each entry,
+strips a `https://github.com/` or `git@github.com:` prefix and a `.git`
+suffix, drops duplicates (case-insensitive), and refuses anything that is
+not `owner/name` and more than 20 entries. When `repos` is empty the
+maintainer sweeps the GitHub repository in the project's `repo` URL, if it
+is one. A project with neither is refused with an error naming the fix.
+
+### The collector
+
+`autobahn-client maintain <PROJECT>` runs from a timer (README, "Maintainer
+sweeps"). One run:
+
+1. Takes `<state_dir>/maintain/<PROJECT>/lock` (flock). If another run holds
+   it, logs and exits 0.
+2. Exits 0 if the cursor's `last_sweep` is less than `[maintain]
+   interval_minutes` (default 60) ago. `--force` skips this check. The timer
+   may fire more often than the interval; only the interval in client.toml
+   decides how often GitHub is read.
+3. Asks the server for a task of the project with label `maintain-sweep` in
+   `in_progress`. One exists while the previous sweep's triage job is
+   running or queued (dispatch claims the task before it queues the job). If
+   one exists the run logs "the previous sweep's task AB-N is still in
+   progress; skipped" and exits 0 without reading GitHub or moving the
+   cursor, so the next run reports what this one would have.
+4. Reads the project (`project_brief`) and up to 500 of its tasks, done ones
+   included (`search_tasks`), then sweeps each repository with `gh api`,
+   GET only:
+   - `repos/{r}`: visibility and default branch.
+   - `repos/{r}/issues`: on the first sweep `state=open`; after that
+     `state=all&since=<last sweep's start>`. Issues are new when unseen and
+     open, changed when their state or `updated_at` differs from the cursor,
+     closed when a seen one closed. PR entries in this listing only mark
+     which PRs were updated.
+   - `repos/{r}/pulls?state=open`: a PR is new when unseen, changed when its
+     `updated_at` or head commit differs (a push, a review and a comment all
+     move `updated_at`). The diff gives the old and new head and the latest
+     review state per reviewer (`pulls/{n}/reviews`) and marks a PR from a
+     fork. A seen PR that left the open list and appears in the issues
+     listing is read once (`pulls/{n}`) and reported merged or closed.
+   - `repos/{r}/commits/{default}/status` and `commits/{sha}/check-runs`
+     (rack-ci posts commit statuses; GitHub Actions posts check runs). Red
+     means a status in `failure` or `error`, or a completed check run
+     concluding `failure`, `timed_out`, `cancelled`, `action_required` or
+     `startup_failure`. Red is reported when the (commit, state) pair differs
+     from the last reported one; green is reported once after a reported
+     red. Pending and no-CI report nothing and keep the last state.
+   - `repos/{r}/dependabot/alerts`, `code-scanning/alerts` and
+     `secret-scanning/alerts`, open only. A new alert number is reported
+     once. A listing the token cannot read (403, or 404 when the feature is
+     off) goes in the diff's `skipped` list and keeps the alerts seen
+     before. A secret-scanning alert's `secret` field is never copied.
+   - `repos/{r}/branches`: a branch named `task/*` or `*-replaced` is stale
+     when the task its name starts with (`task/ab-12`, `task/ab-12-<job>`,
+     `task/ab-12-replaced`) is `done` or `canceled`, or when it has no open PR
+     and its latest PR (`pulls?state=all&head=<owner>:<branch>`) merged or
+     closed. Each stale branch is reported once, with the command that would
+     delete it (`gh api -X DELETE repos/{r}/git/refs/heads/<branch>`).
+5. Links each item to tasks: refs of the project (`AB-12`, any case, not
+   preceded by a letter or digit) in an issue or PR's title, body or head
+   branch, kept when the task exists; and tasks whose title or body names
+   the item (`owner/name#12`, or its `/issues/12` or `/pull/12` URL). An
+   item with links is listed under "Linked to a task", so triage notes it on
+   those tasks instead of filing it again.
+6. An empty diff (no item in any repository; `skipped` entries do not
+   count) stores the cursor and exits 0. No task is created and nothing is
+   dispatched.
+7. Otherwise it writes the diff as JSON to
+   `<state_dir>/maintain/<PROJECT>/sweeps/<UTC time>.json`, creates a task
+   titled "Maintainer sweep <time>: N item(s)" in `ready` with label
+   `maintain-sweep`, stores the cursor, and dispatches `[maintain] worker`
+   (default `claude`) on the task with the checkout `--repo` (default the
+   current directory). If the dispatch fails, the run exits 1 and the task
+   stays `ready` with the diff in its body; the next sweep does not report
+   those items again.
+
+`--dry-run` prints the diff as JSON and stores nothing; it ignores the
+interval and the running-sweep check.
+
+The dispatch goes through the same `Dispatcher::dispatch` as the MCP
+`dispatch` tool, so the worker must pass `check_dispatch` (configured,
+`headless`, billing allowed), and its `max_jobs` queues the job when the
+worker is at its limit. `dispatch_policy` is free text for a lead choosing
+a worker; the maintainer does not read it, and the worker is fixed by
+`[maintain] worker`. A job dispatched by a timer has no dispatching Claude
+Code profile, so `notices` reports its failure only with `--any-profile`.
+
+### The cursor
+
+`<state_dir>/maintain/<PROJECT>/cursor.json`, written atomically. It holds
+`last_sweep` and, per repository: `since` (the start of its last sweep),
+the open issues and PRs seen with a fingerprint (state and `updated_at`, and
+the head commit for a PR), the last reported CI state and commit, the open
+alerts seen, and the stale branches reported. A closed issue or PR leaves
+the cursor; a reported branch leaves it when the branch is deleted, and an
+alert when it closes. A repository whose metadata cannot be read is listed
+in `skipped` and keeps its old cursor.
+
+The cursor is local to the machine and state directory that runs the
+sweep. Two machines sweeping one project would each file the same items.
+
+### The diff and the sweep task
+
+The sweep task's body is the `maintain` skill (without its frontmatter),
+then the diff in markdown: per repository, "Not tracked by a task" first,
+then "Linked to a task", then the sources not read. Copying the skill into
+the body means a worker run without the plugin (pi runs with `--no-skills`)
+gets the same rules.
+
+### Triage
+
+The dispatched worker follows the `maintain` skill. It may create tasks
+(`backlog`, or `ready` when the item fully specifies a change), each with
+`Item: owner/name#N <url>` on its body's first line so the next sweep links
+the item; add progress notes to linked tasks; and write one summary doc,
+`maintain/sweep-<YYYY-MM-DD-HHMM>`, with items needing a decision first and
+stale-branch deletions as a command list. It must not change code, push,
+merge, delete branches, or post, label or close anything on GitHub; those
+need the owner.
+
+### Confidentiality
+
+Each repository in the diff carries its visibility. When a project has a
+private repository and a public one, the collector drops issue and PR body
+excerpts from the private repository's items, the rendered diff tells the
+worker to quote those items by link only, and the skill forbids copying
+their titles, bodies or code into task bodies, notes or the summary.
+
 ## Training data
 
 Each dispatched job is recorded as an attempt when it ends, and the
@@ -4831,7 +4973,7 @@ while writes fail.
 | `whoami` | The calling actor and the customers it can see. |
 | `list_projects` | Projects visible to the caller, with open task counts. |
 | `project_brief` | One call for orientation: summary, open tasks, their refs grouped by workstream (paused workstreams separately), recent events, doc index. `detail` brief (default) or full. |
-| `create_customer`, `create_project`, `update_project` | Setup. `create_customer` is admin-only. |
+| `create_customer`, `create_project`, `update_project` | Setup. `create_customer` is admin-only. `update_project` sets `repos`, the GitHub repositories the maintainer sweeps. |
 | `search_tasks` | Filter by text, project, state, `mine`, workstream, label. `detail` brief (default) or full. |
 | `get_task` | Task detail and its event history. `detail` full (default) or brief. |
 | `create_task`, `update_task` | Task edits, including workstream and labels. Return an acknowledgement. |
