@@ -31,6 +31,12 @@ is for the lead's view across tasks.
 | `read_doc` | autobahn | read it, and its version |
 | `write_doc` | autobahn | write the lead handoff |
 
+`search_tasks` and `project_brief` return a brief by default (ref, title,
+state, priority, assignee, lease holder and a 200-character body excerpt),
+and `job_status` with no job id lists jobs without handoff bodies. Call
+`get_task` or `job_status` with the job id for what the handoff doc must
+quote. `write_doc` returns the doc's path and version, not its body.
+
 ## 1. Stop starting things
 
 From the moment the person asks to suspend:

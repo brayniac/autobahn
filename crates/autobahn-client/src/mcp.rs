@@ -11,7 +11,9 @@ use rmcp::{RoleServer, ServerHandler, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use autobahn_types::TaskState;
+use autobahn_types::{Detail, TaskState};
+
+use crate::brief::JobView;
 
 use crate::dispatch::{Dispatcher, Job, WorkerList};
 use crate::{
@@ -108,6 +110,11 @@ pub struct JobStatusParams {
     /// A job id. Omit to list every job on this machine that has not
     /// finished, plus jobs that finished in the last 24 hours.
     pub job: Option<String>,
+    /// `brief`: state, phase, end, attempt, code, base_commit, warnings, error,
+    /// and for one job the Left to do and Open questions sections of its
+    /// handoff. `full`: the whole job with its handoff body. Default: `full`
+    /// for one job, `brief` for the list (which has no handoff).
+    pub detail: Option<Detail>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -192,6 +199,9 @@ pub struct PickupParams {
     pub lease_minutes: Option<i64>,
     /// Repository directory. Default: the directory the server started in.
     pub repo_path: Option<PathBuf>,
+    /// `brief` (default): the full latest handoff and the task without its
+    /// creator and timestamps. `full`: the claim's task unchanged.
+    pub detail: Option<Detail>,
 }
 
 /// The session id Codex sends with each tool call, in the request's
@@ -268,7 +278,7 @@ impl Mcp {
 #[tool_router]
 impl Mcp {
     #[tool(
-        description = "Commit and push the working tree, then record a handoff pointing at the pushed commit. With release=true, also release the task. Refused, with nothing committed or pushed, if you do not hold the task."
+        description = "Commit and push the working tree, then record a handoff pointing at the pushed commit. With release=true, also release the task. Returns the pushed code, the handoff's id and the task's state and lease, not the handoff body or the task body. Refused, with nothing committed or pushed, if you do not hold the task."
     )]
     async fn checkpoint(
         &self,
@@ -294,7 +304,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Complete a task (the server's complete_task), then delete the task's branches in the repository: task/<ref> on the remote and task/<ref> and task/<ref>-* locally, only when their changes are in the remote's default branch (or, for local ones, on the remote), and job worktrees under the jobs directory that have no uncommitted changes. A branch whose changes are not in the default branch is kept and named in git.warnings with its tip. Use it instead of complete_task for a task whose work is in a git repository."
+        description = "Complete a task (the server's complete_task), then delete the task's branches in the repository: task/<ref> on the remote and task/<ref> and task/<ref>-* locally, only when their changes are in the remote's default branch (or, for local ones, on the remote), and job worktrees under the jobs directory that have no uncommitted changes. A branch whose changes are not in the default branch is kept and named in git.warnings with its tip. Returns the task's identity, state and lease, not its body. Use it instead of complete_task for a task whose work is in a git repository."
     )]
     async fn complete(
         &self,
@@ -342,11 +352,12 @@ impl Mcp {
     async fn job_status(
         &self,
         Parameters(p): Parameters<JobStatusParams>,
-    ) -> Result<Json<Items<Job>>, String> {
+    ) -> Result<Json<Items<JobView>>, String> {
         // A dispatched worker's own client reads the state files but starts
         // no recovery.
         let find = self.worker_job.is_none();
-        let items = match p.job {
+        let single = p.job.is_some();
+        let jobs = match p.job {
             Some(id) => vec![
                 self.dispatcher
                     .job_with(&id, find)
@@ -355,6 +366,7 @@ impl Mcp {
             ],
             None => self.dispatcher.jobs_with(find).await,
         };
+        let items = crate::brief::job_views(jobs, single, p.detail);
         Ok(Json(Items { items }))
     }
 
@@ -418,7 +430,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Claim a task and check out the commit its latest handoff points at; with no handoff commit, put the repository on the task branch task/<ref in lowercase>. Returns the handoff; read it first."
+        description = "Claim a task and check out the commit its latest handoff points at; with no handoff commit, put the repository on the task branch task/<ref in lowercase>. Returns the full latest handoff (read it first) and the task; detail full keeps the task's creator and timestamps."
     )]
     async fn pickup(
         &self,
@@ -426,6 +438,7 @@ impl Mcp {
         Parameters(p): Parameters<PickupParams>,
     ) -> Result<Json<PickupResult>, String> {
         self.refuse_in_worker("pickup")?;
+        let detail = p.detail.unwrap_or(Detail::Brief);
         out(self
             .client()
             .pickup(PickupArgs {
@@ -435,7 +448,13 @@ impl Mcp {
                 lease_minutes: p.lease_minutes,
                 repo_path: p.repo_path,
             })
-            .await)
+            .await
+            .map(|mut r| {
+                if detail == Detail::Brief {
+                    r.task = crate::brief::brief_claim_task(&r.task);
+                }
+                r
+            }))
     }
 }
 

@@ -43,6 +43,13 @@ Do not call `claim_task`, `release_task` or `write_handoff` on the server
 directly for a task whose work is in a git repository; `pickup` and
 `checkpoint` call them after the git step succeeds.
 
+`review_attempt` returns the review's id and verdict, not your findings or
+claims, and `update_task`, `complete` and `checkpoint` return the task's
+state and lease, not its body. `job_status` with a job id returns the whole
+job with its handoff; with no job id it returns a brief list without
+handoff bodies, so call it again with the job id for a finished job you
+are about to review. `wait_job` returns the whole job.
+
 ## 1. Dispatch
 
 A headless worker suits a task that is well specified and checkable: the

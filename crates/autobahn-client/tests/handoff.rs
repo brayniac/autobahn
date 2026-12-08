@@ -246,10 +246,10 @@ async fn handoff_across_users_agents_and_clones() {
         .unwrap();
     assert_eq!(rel.committed, None);
     assert_eq!(rel.task.as_ref().unwrap()["state"], "ready");
-    assert_eq!(
-        rel.handoff.unwrap().body,
-        "## Goal\nlogin\n## Left to do\nlogout button"
-    );
+    // The result names the handoff but does not echo its body.
+    let sent = serde_json::to_value(&rel).unwrap();
+    assert!(sent["handoff"]["id"].is_string(), "{sent}");
+    assert!(!sent.to_string().contains("logout button"), "{sent}");
 
     // bob, on another clone with a different agent, picks it up.
     let p = s

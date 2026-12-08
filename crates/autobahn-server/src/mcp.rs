@@ -11,9 +11,10 @@ use rmcp::{ServerHandler, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::brief::{ProjectBriefShort, ProjectBriefView, TaskAck, TaskItem, TaskView};
 use crate::model::{
-    Actor, AgentInfo, Attempt, Customer, Doc, DocHit, DocSummary, Handoff, NewHandoff, NewReview,
-    Project, ProjectBrief, ProjectStatus, Review, Task, TaskDetail, TaskState, Workstream,
+    Actor, AgentInfo, Attempt, Customer, Detail, Doc, DocHit, DocSummary, Handoff, HandoffAck,
+    NewHandoff, NewReview, Project, ProjectStatus, ReviewAck, Task, TaskState, Workstream,
     WorkstreamState,
 };
 use crate::service::accounting::{AttemptUsage, ProjectUsage, TaskUsage};
@@ -102,6 +103,16 @@ pub struct ProjectArg {
 }
 
 #[derive(Deserialize, JsonSchema)]
+pub struct BriefArgs {
+    /// Project key, e.g. "WEB".
+    pub project: String,
+    /// `brief` (default): open tasks as ref, title, state, priority,
+    /// assignee and a 200-character body excerpt, and the 5 newest events.
+    /// `full`: whole tasks and the 20 newest events.
+    pub detail: Option<Detail>,
+}
+
+#[derive(Deserialize, JsonSchema)]
 pub struct CreateCustomerArgs {
     /// Lowercase slug, e.g. "acme".
     pub slug: String,
@@ -154,12 +165,19 @@ pub struct SearchTasksArgs {
     pub label: Option<String>,
     /// Default 50.
     pub limit: Option<i64>,
+    /// `brief` (default): ref, title, state, priority, assignee and a
+    /// 200-character body excerpt. `full`: whole tasks.
+    pub detail: Option<Detail>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 pub struct TaskRef {
     /// Task reference, e.g. "WEB-12".
     pub task: String,
+    /// `full` (default): the task, its latest handoff and its whole history.
+    /// `brief`: the task, the latest handoff without its body, the newest 10
+    /// history events and the number of events of each kind.
+    pub detail: Option<Detail>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -463,15 +481,20 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Orientation for a project in one call: summary, task counts by state, open tasks (ordered by state then priority), the same tasks grouped by workstream, the last 20 events and the doc index. by_workstream lists active workstreams by name (with open and done task counts, even if nothing is open), then done workstreams that still have open tasks, then a group with workstream null for tasks with no workstream; paused_workstreams lists paused ones separately. Each group's tasks are refs into open_tasks. Call this before working on a project."
+        description = "Orientation for a project in one call: summary, task counts by state, open tasks (ordered by state then priority), the same tasks grouped by workstream, the last 20 events and the doc index. by_workstream lists active workstreams by name (with open and done task counts, even if nothing is open), then done workstreams that still have open tasks, then a group with workstream null for tasks with no workstream; paused_workstreams lists paused ones separately. Each group's tasks are refs into open_tasks. Call this before working on a project. detail brief (default) gives open tasks as ref, title, state, priority, assignee and a 200-character body excerpt and the 5 newest events; full gives whole tasks and 20 events."
     )]
     async fn project_brief(
         &self,
         Extension(parts): Extension<Parts>,
-        Parameters(p): Parameters<ProjectArg>,
-    ) -> Out<ProjectBrief> {
+        Parameters(p): Parameters<BriefArgs>,
+    ) -> Out<ProjectBriefView> {
         let a = actor(&parts)?;
-        out(self.svc.project_brief(&a, &p.project).await)
+        out(self.svc.project_brief(&a, &p.project).await.map(|b| {
+            match p.detail.unwrap_or(Detail::Brief) {
+                Detail::Full => ProjectBriefView::Full(b),
+                Detail::Brief => ProjectBriefView::Brief(ProjectBriefShort::new(b)),
+            }
+        }))
     }
 
     #[tool(description = "Create a customer (admins only).")]
@@ -525,14 +548,15 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Find tasks by text, project, customer, state, assignment, workstream or label. Results are ordered in_progress, review, blocked, ready, backlog, then by priority."
+        description = "Find tasks by text, project, customer, state, assignment, workstream or label. Results are ordered in_progress, review, blocked, ready, backlog, then by priority. detail brief (default) returns ref, title, state, priority, assignee and a 200-character body excerpt; full returns whole tasks (body and acceptance); use get_task for one task."
     )]
     async fn search_tasks(
         &self,
         Extension(parts): Extension<Parts>,
         Parameters(p): Parameters<SearchTasksArgs>,
-    ) -> Out<List<Task>> {
+    ) -> Out<List<TaskItem>> {
         let a = actor(&parts)?;
+        let detail = p.detail.unwrap_or(Detail::Brief);
         let f = TaskFilter {
             query: p.query,
             customer: p.customer,
@@ -544,29 +568,43 @@ impl Mcp {
             label: p.label,
             limit: p.limit,
         };
-        list(self.svc.search_tasks(&a, &f).await)
+        list(self.svc.search_tasks(&a, &f).await.map(|v| {
+            v.into_iter()
+                .map(|t| match detail {
+                    Detail::Full => TaskItem::Full(t),
+                    Detail::Brief => TaskItem::Brief(t.into()),
+                })
+                .collect()
+        }))
     }
 
     #[tool(
-        description = "Get a task and its full history (claims, progress notes, state changes, completion summary)."
+        description = "Get a task, its latest handoff and its history (claims, progress notes, state changes, completion summary). detail full (default) returns the whole history; brief leaves the handoff body out and returns the newest 10 events with history_total and history_counts per kind."
     )]
     async fn get_task(
         &self,
         Extension(parts): Extension<Parts>,
         Parameters(p): Parameters<TaskRef>,
-    ) -> Out<TaskDetail> {
+    ) -> Out<TaskView> {
         let a = actor(&parts)?;
-        out(self.svc.get_task(&a, &p.task).await)
+        out(self
+            .svc
+            .get_task(&a, &p.task)
+            .await
+            .map(|d| match p.detail.unwrap_or(Detail::Full) {
+                Detail::Full => TaskView::full(d),
+                Detail::Brief => TaskView::brief(d),
+            }))
     }
 
     #[tool(
-        description = "Create a task. Write the body so someone with no context can start, and give acceptance criteria. Optionally set the workstream (the goal it serves, in the same project) and labels (what kind of change it is)."
+        description = "Create a task. Returns its ref, state, priority and lease, not the body (read it with get_task). Write the body so someone with no context can start, and give acceptance criteria. Optionally set the workstream (the goal it serves, in the same project) and labels (what kind of change it is)."
     )]
     async fn create_task(
         &self,
         Extension(parts): Extension<Parts>,
         Parameters(p): Parameters<CreateTaskArgs>,
-    ) -> Out<Task> {
+    ) -> Out<TaskAck> {
         let a = actor(&parts)?;
         out(self
             .svc
@@ -583,18 +621,32 @@ impl Mcp {
                     labels: p.labels,
                 },
             )
-            .await)
+            .await
+            .map(TaskAck::from))
     }
 
     #[tool(
-        description = "Edit a task's fields, state, assignee, workstream or labels. A workstream must be in the task's own project. Fails if another actor holds the lease unless force is set."
+        description = "Edit a task's fields, state, assignee, workstream or labels. A workstream must be in the task's own project. Fails if another actor holds the lease unless force is set. Returns the task's identity, state and lease and changed, the fields you set, not the body or acceptance."
     )]
     async fn update_task(
         &self,
         Extension(parts): Extension<Parts>,
         Parameters(p): Parameters<UpdateTaskArgs>,
-    ) -> Out<Task> {
+    ) -> Out<TaskAck> {
         let a = actor(&parts)?;
+        let changed: Vec<&'static str> = [
+            ("title", p.title.is_some()),
+            ("body", p.body.is_some()),
+            ("acceptance", p.acceptance.is_some()),
+            ("priority", p.priority.is_some()),
+            ("state", p.state.is_some()),
+            ("assignee", p.assignee.is_some()),
+            ("workstream", p.workstream.is_some()),
+            ("labels", p.labels.is_some()),
+        ]
+        .into_iter()
+        .filter_map(|(name, set)| set.then_some(name))
+        .collect();
         let patch = TaskPatch {
             title: p.title,
             body: p.body,
@@ -606,7 +658,14 @@ impl Mcp {
             labels: p.labels,
             force: p.force,
         };
-        out(self.svc.update_task(&a, &p.task, patch).await)
+        out(self
+            .svc
+            .update_task(&a, &p.task, patch)
+            .await
+            .map(|t| TaskAck {
+                changed,
+                ..TaskAck::from(t)
+            }))
     }
 
     #[tool(
@@ -691,15 +750,19 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Save a handoff (checkpoint) for a task you hold the lease on, without releasing it. Push your work first and set code to the pushed commit. Extends your lease. For a task whose work is in a git repository, use autobahn-client's checkpoint instead when it is connected."
+        description = "Save a handoff (checkpoint) for a task you hold the lease on, without releasing it. Push your work first and set code to the pushed commit. Extends your lease. Returns the handoff id, task, author and code, not the body (list_handoffs reads it). For a task whose work is in a git repository, use autobahn-client's checkpoint instead when it is connected."
     )]
     async fn write_handoff(
         &self,
         Extension(parts): Extension<Parts>,
         Parameters(p): Parameters<WriteHandoffArgs>,
-    ) -> Out<Handoff> {
+    ) -> Out<HandoffAck> {
         let a = actor(&parts)?;
-        out(self.svc.write_handoff(&a, &p.task, &p.handoff).await)
+        out(self
+            .svc
+            .write_handoff(&a, &p.task, &p.handoff)
+            .await
+            .map(|h| HandoffAck::from(&h)))
     }
 
     #[tool(
@@ -715,18 +778,19 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Record your review of a worker's attempt at a task, before completing the task or sending it back. verdict: accept if it meets the acceptance criteria, else reject with findings. claims: check every Done and Decisions claim in the worker's handoff against the diff and the tests, one entry each, with supported true or false and the evidence. corrected_handoff: optionally, the handoff rewritten so every claim in it is true; set corrected_by if another model wrote it. You cannot review your own attempt."
+        description = "Record your review of a worker's attempt at a task, before completing the task or sending it back. verdict: accept if it meets the acceptance criteria, else reject with findings. claims: check every Done and Decisions claim in the worker's handoff against the diff and the tests, one entry each, with supported true or false and the evidence. corrected_handoff: optionally, the handoff rewritten so every claim in it is true; set corrected_by if another model wrote it. You cannot review your own attempt. Returns the review id, attempt, verdict and the number of findings and claims, not their text."
     )]
     async fn review_attempt(
         &self,
         Extension(parts): Extension<Parts>,
         Parameters(p): Parameters<ReviewAttemptArgs>,
-    ) -> Out<Review> {
+    ) -> Out<ReviewAck> {
         let a = actor(&parts)?;
         out(self
             .svc
             .review_attempt(&a, &p.task, &p.attempt, &p.review)
-            .await)
+            .await
+            .map(|r| ReviewAck::from(&r)))
     }
 
     #[tool(
@@ -814,18 +878,19 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Finish a task: move it to done (or review), clear the lease and record a summary of what was done."
+        description = "Finish a task: move it to done (or review), clear the lease and record a summary of what was done. Returns the task's identity, state and lease, not its body."
     )]
     async fn complete_task(
         &self,
         Extension(parts): Extension<Parts>,
         Parameters(p): Parameters<CompleteArgs>,
-    ) -> Out<Task> {
+    ) -> Out<TaskAck> {
         let a = actor(&parts)?;
         out(self
             .svc
             .complete_task(&a, &p.task, &p.summary, p.state, p.agent.as_ref())
-            .await)
+            .await
+            .map(TaskAck::from))
     }
 
     #[tool(

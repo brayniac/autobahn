@@ -191,6 +191,9 @@ async fn a_fast_forward_merged_branch_is_deleted_everywhere() {
     git(&s.alice_dir, &["switch", "--quiet", "main"]);
     let r = complete(&s).await;
     assert_eq!(r.task["state"], "done");
+    // The result names the task and its state; it does not echo the body.
+    assert_eq!(r.task["ref"], "WEB-1");
+    assert!(r.task.get("body").is_none() && r.task.get("acceptance").is_none());
     let g = r.git.unwrap();
     assert_eq!(
         g.deleted_remote_branch.as_deref(),

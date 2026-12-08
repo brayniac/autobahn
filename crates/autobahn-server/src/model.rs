@@ -38,8 +38,9 @@ pub struct Actor {
 }
 
 pub use autobahn_types::{
-    AgentInfo, Attempt, AttemptOutcome, ClaimCheck, CodeRef, Handoff, NewAttempt, NewHandoff,
-    NewReview, ProjectStatus, Review, TaskState, TextSource, Verdict,
+    AgentInfo, Attempt, AttemptOutcome, ClaimCheck, CodeRef, Detail, Handoff, HandoffAck,
+    NewAttempt, NewHandoff, NewReview, ProjectStatus, Review, ReviewAck, TaskState, TextSource,
+    Verdict,
 };
 
 #[derive(Debug, Clone, Serialize, JsonSchema, sqlx::FromRow)]

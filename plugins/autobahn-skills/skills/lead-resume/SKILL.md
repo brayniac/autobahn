@@ -35,6 +35,13 @@ before acting on it.
 | `checkpoint` | autobahn-client | send a task back with a handoff listing the findings |
 | `dispatch` | autobahn-client | start the next listed dispatch |
 
+`search_tasks` and `project_brief` return a brief by default (ref, title,
+state, priority, assignee, lease holder and a 200-character body excerpt);
+pass `detail: "full"` when you need a body or acceptance criteria, or use
+`get_task`. `job_status` with no job id lists jobs without handoff bodies;
+pass the job id for one job's handoff. Write tools return ids, state and
+lease, not the text you sent.
+
 ## 1. Find the doc
 
 If the person named a doc, read that one. Otherwise `list_docs` for the
