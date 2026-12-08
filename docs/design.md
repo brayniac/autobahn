@@ -4366,6 +4366,86 @@ excerpts from the private repository's items, the rendered diff tells the
 worker to quote those items by link only, and the skill forbids copying
 their titles, bodies or code into task bodies, notes or the summary.
 
+## Experiments
+
+Some tasks are questions answered by measurement: does a failure need CPU
+oversubscription, which of three algorithms is fastest on a workload, is a
+flake fixed. Such a task carries the label `experiment`, runs on SystemsLab,
+and its deliverable is a document. Code: `crates/autobahn-client/src/experiment.rs`;
+skill: `plugins/autobahn-skills/skills/experiment/SKILL.md`, with the method
+review in `references/method-review.md`.
+
+### The role
+
+- The lead files the task from the skill's template: question; prediction
+  and the result that would refute it; arms; control; noise floor; host
+  class and image; budget; deliverable.
+- `dispatch` renders a task labelled `experiment` with the
+  `autobahn-experiment` prompt template: the `autobahn-dispatch` parts, then
+  an experiment section (rack rules, no polling, the park protocol, the
+  deliverable, the Results split) and the experiment skill's text, before
+  the common tail. The attempt records `prompt_template:
+  "autobahn-experiment"` and that template's version
+  (`prompt_template_version_of`, the same sentinel renders with the task
+  labelled). An unlabelled task's prompt and version are unchanged.
+- The worker submits within the budget, records the experiment ids, and
+  parks or waits (below). When resumed it reads the runs, writes the doc
+  `experiments/<task ref>-<slug>` (and a journal entry when the repository
+  keeps one), and files any code change as a new task.
+- The lead reviews the attempt for method with a fresh agent briefed with
+  `references/method-review.md`, and records it with `review_attempt`,
+  `prompt_template: "autobahn-experiment-review"` and the file's sha256 as
+  the version. There is no code review unless the deliverable includes code
+  to merge.
+
+### Park and resume
+
+The supervisor stops a worker that shows no progress for its idle timeout
+(20 minutes by default), and `extend_job` cannot pass `max_minutes` (240 by
+default). A worker blocked on `systemslab experiment monitor` for a queued
+or long experiment is stopped with the experiment unwatched. So the worker
+parks:
+
+1. It writes one line `autobahn-park: systemslab <experiment id>` per
+   experiment in its handoff file, with the rest of the handoff, and ends
+   its job.
+2. When the job succeeded and the handoff has at least one such line
+   (`experiment::parked_experiments`: the trimmed line starts with the
+   prefix and the rest is one UUID), `dispatch::finish` releases the task to
+   `blocked` instead of `review`, and the job's warnings say it parked. The
+   kept-release path (a release that ran out of retries, sent at the next
+   client start) chooses the state the same way
+   (`experiment::success_state`). A failed job never parks.
+3. `autobahn-client resume <PROJECT> --worker <W>`, run from a timer, takes
+   `<state_dir>/experiments/<PROJECT>/lock`, lists the project's `blocked`
+   tasks labelled `experiment` with no lease, and reads each one's latest
+   handoff. For a handoff with park lines it asks SystemsLab for each
+   experiment's state (`systemslab api api/v1/experiment/<id>`, field
+   `state`). Any state not in `success`, `failure`, `error`, `cancelled`,
+   `timeout`, or one that cannot be read, leaves the task waiting.
+4. Otherwise it dispatches the task to `--worker` through the same
+   `Dispatcher` as the MCP `dispatch` tool. The resumed worker's prompt
+   includes the parked handoff, so it has the ids.
+
+`<state_dir>/experiments/<PROJECT>/resumed.json` keeps, per task, the
+experiment ids a dispatch has started on, the dispatches tried per parked
+handoff id, and which handoffs the lead was told about. A parked handoff
+whose ids were all resumed on before (a worker that re-parked on finished
+experiments) is not dispatched; the task gets one progress note. A handoff
+whose dispatch failed `MAX_TRIES` (3) times gets one note and stays
+`blocked`. A resumed job that fails returns the task to `blocked` with a
+handoff that has no park lines, so `resume` does not dispatch it again.
+
+A short experiment may be waited for in the job: `extend_job` with the
+minutes needed, then one blocking command. The prompt and the skill forbid
+polling in model turns.
+
+Parking reuses `blocked`. A new task state would need a migration, a state
+machine change, and changes to `attention`, `catch_up`, search ordering and
+every client that switches on states, for a condition the handoff's park
+lines already identify. A parked task therefore appears in `attention`'s
+blocked list; that is the lead's view of what is waiting on the lab.
+
 ## Training data
 
 Each dispatched job is recorded as an attempt when it ends, and the

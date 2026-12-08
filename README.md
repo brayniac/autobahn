@@ -417,6 +417,26 @@ Under launchd no extra setting is needed: launchd kills the finished
 job's process group, and the supervisor calls `setsid`, so it is in a
 group of its own.
 
+### Experiment tasks
+
+A task labelled `experiment` is a question answered by SystemsLab runs
+(the `experiment` skill; docs/design.md, "Experiments"). `dispatch` gives it
+the `autobahn-experiment` prompt. Its worker may park instead of waiting
+for the lab: it writes `autobahn-park: systemslab <experiment id>` lines in
+its handoff, and the task goes to `blocked` instead of `review`.
+
+`autobahn-client resume <PROJECT> --worker <W>` dispatches each parked task
+of the project again once SystemsLab reports every experiment it names as
+finished. It reads states with the `systemslab` CLI on PATH
+(`--systemslab`, `--systemslab-url` to override), needs `AUTOBAHN_TOKEN` and
+the worker's token variable like `maintain`, and dispatches from the
+checkout in `--repo` (default: the current directory). `--dry-run` prints
+each parked task and what it waits on. Run it from a timer, as for
+`maintain` above, with `resume <PROJECT> --worker <W>` in place of
+`maintain <PROJECT>`; every 5 minutes is enough for experiments that run
+for tens of minutes. The worker must be one that can run SystemsLab
+commands (not the triage worker).
+
 ## Commands
 
 | Command | Purpose |
