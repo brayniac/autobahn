@@ -498,6 +498,14 @@ impl McpProc {
     }
 
     async fn start_env(s: &Setup, config: &Path, worker_job: Option<&str>) -> Self {
+        let job: Vec<(&str, &str)> = worker_job
+            .map(|j| ("AUTOBAHN_WORKER", j))
+            .into_iter()
+            .collect();
+        Self::start_env_vars(s, config, &job).await
+    }
+
+    async fn start_env_vars(s: &Setup, config: &Path, vars: &[(&str, &str)]) -> Self {
         use tokio::io::AsyncBufReadExt;
         let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_autobahn-client"));
         cmd.args(["--agent", "test", "--token", &s.token])
@@ -510,7 +518,7 @@ impl McpProc {
             .arg(&s.repo)
             .env_remove("AUTOBAHN_WORKER")
             .env("WORKER_TOKEN", &s.token)
-            .envs(worker_job.map(|j| ("AUTOBAHN_WORKER", j)))
+            .envs(vars.iter().copied())
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
@@ -3105,6 +3113,18 @@ async fn job_with_a_kept_release(s: &Setup, proxy: &proxy::Proxy) -> String {
 }
 
 async fn job_with_a_kept_release_by(s: &Setup, proxy: &proxy::Proxy, w: WorkerConfig) -> String {
+    keep_a_release(s, proxy, w, true).await
+}
+
+/// `job_with_a_kept_release_by`; with `wait_lock`, it also waits for the
+/// job's supervisor lock to be free. A running client takes that lock to try
+/// the kept release, so a test with one running does not wait for it.
+async fn keep_a_release(
+    s: &Setup,
+    proxy: &proxy::Proxy,
+    w: WorkerConfig,
+    wait_lock: bool,
+) -> String {
     let mut d = D::new(w);
     d.hooks.retry_first_delay_ms = Some(50);
     d.hooks.retry_budget_ms = Some(500);
@@ -3122,9 +3142,10 @@ async fn job_with_a_kept_release_by(s: &Setup, proxy: &proxy::Proxy, w: WorkerCo
     // `done` is written before the supervisor exits, and a client start
     // skips a control directory whose lock stays held for RESUME_LOCK_WAIT.
     let t0 = std::time::Instant::now();
-    while autobahn_client::procs::try_lock_existing(&ctl.join("supervisor.lock"))
-        .unwrap()
-        .is_none()
+    while wait_lock
+        && autobahn_client::procs::try_lock_existing(&ctl.join("supervisor.lock"))
+            .unwrap()
+            .is_none()
     {
         assert!(
             t0.elapsed() < Duration::from_secs(10),
@@ -3178,6 +3199,116 @@ async fn a_release_that_fails_past_its_budget_is_completed_at_the_next_client_st
     let st = state(&s, &id);
     assert_eq!(st["released"], true);
     assert!(!ctl(&s, &id).join("release.pending.json").exists());
+}
+
+/// Start a second server over the setup's database, as the server process
+/// is after a restart (it has none of the first one's MCP sessions), and
+/// point `proxy` at it.
+async fn restart_server_behind(s: &Setup, proxy: &proxy::Proxy) {
+    let svc = Service::open(&format!(
+        "sqlite://{}",
+        s.tmp.path().join("db.sqlite").display()
+    ))
+    .await
+    .unwrap();
+    let app = api::router(
+        svc,
+        api::Config {
+            allowed_hosts: vec![],
+            metrics_exclude_projects: vec![],
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    proxy.restart_to(&url).await;
+}
+
+/// AB-100: a release kept while a client process is running is sent by that
+/// client once the server is back, with no client start, and the task ends
+/// in `review`.
+#[tokio::test]
+async fn a_running_client_completes_a_release_kept_after_it_started() {
+    let mut s = setup().await;
+    let proxy = behind_proxy(&mut s).await;
+    let cfg = client_toml(&s);
+    let mut client = McpProc::start_env_vars(
+        &s,
+        &cfg,
+        &[("AUTOBAHN_TEST_PENDING_RELEASE_EVERY_MS", "200")],
+    )
+    .await;
+    // The client's start-up resume has nothing to do; let it finish before
+    // there is a kept release.
+    let _ = client.call("list_workers", json!({})).await;
+    let id = keep_a_release(&s, &proxy, gated(&s), false).await;
+    assert_eq!(task(&s, "WEB-1").await["task"]["state"], "in_progress");
+    restart_server_behind(&s, &proxy).await;
+    let t0 = std::time::Instant::now();
+    while ctl(&s, &id).join("release.pending.json").exists()
+        || attempts(&s, "WEB-1").await.is_empty()
+    {
+        assert!(
+            t0.elapsed() < Duration::from_secs(60),
+            "the running client did not send the kept release"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let t = task(&s, "WEB-1").await;
+    assert_eq!(t["task"]["state"], "review");
+    let h = t["latest_handoff"].clone();
+    assert!(h["body"].as_str().unwrap().contains("## Done\nwork"), "{h}");
+    let a = attempts(&s, "WEB-1").await;
+    assert_eq!(a.len(), 1);
+    assert_eq!(a[0].handoff_id.as_deref(), h["id"].as_str());
+    assert_eq!(state(&s, &id)["released"], true);
+    client.stdin = None;
+    let _ = client.child.wait().await;
+}
+
+/// A kept release whose earlier try was applied and lost its response: the
+/// lease check fails on the job's own `task_released`, and the completion
+/// reports the release as already made.
+#[tokio::test]
+async fn a_kept_release_already_applied_is_reported_as_released() {
+    let mut s = setup().await;
+    let proxy = behind_proxy(&mut s).await;
+    let id = job_with_a_kept_release(&s, &proxy).await;
+    proxy.restart().await;
+    // Apply the kept release as the job's worker, as a try whose response
+    // was lost would have.
+    let pending: Value =
+        serde_json::from_slice(&std::fs::read(ctl(&s, &id).join("release.pending.json")).unwrap())
+            .unwrap();
+    let t = Tracker::new(&s.base, &s.token);
+    let _: Value = t
+        .call(
+            "release_task",
+            json!({ "task": "WEB-1", "state": pending["state"], "handoff": pending["handoff"] }),
+        )
+        .await
+        .unwrap();
+    let d = D::new(gated(&s)).build(&s);
+    let done = d.resume_pending_releases().await;
+    assert_eq!(done.len(), 1, "{done:?}");
+    assert!(done[0].contains("already released"), "{done:?}");
+    assert!(!ctl(&s, &id).join("release.pending.json").exists());
+    assert!(!ctl(&s, &id).join("release.rejected.json").exists());
+    assert_eq!(state(&s, &id)["released"], true);
+    assert_eq!(d.resume_pending_attempts().await.len(), 1);
+    let t = task(&s, "WEB-1").await;
+    assert_eq!(t["task"]["state"], "review");
+    let a = attempts(&s, "WEB-1").await;
+    assert_eq!(
+        a[0].handoff_id.as_deref(),
+        t["latest_handoff"]["id"].as_str()
+    );
+    assert_eq!(
+        a[0].outcome,
+        autobahn_server::model::AttemptOutcome::Succeeded,
+        "{:?}",
+        a[0].error
+    );
 }
 
 /// Take `lock`, fork a child that keeps the copied descriptor for `ms`, then

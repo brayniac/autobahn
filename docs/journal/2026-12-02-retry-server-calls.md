@@ -86,8 +86,10 @@ lease renewal was awaited inside the loop that watches the worker
 - Keeping releases from `release_checked` and from recovery processes in
   `release.pending.json`. They carry no handoff (`release_checked`) or run
   in a process the next client restarts (recovery); the sweeper returns the
-  task to the same state. Reopen if a recovery's handoff is found lost after
-  an outage.
+  task to the same state, except a task dispatched from `backlog`, which
+  `release_state` would release to `backlog` and the sweeper sends to
+  `ready` (corrected 2026-12-07, AB-100). Reopen if a recovery's handoff is
+  found lost after an outage.
 
 ## Verification
 

@@ -38,7 +38,7 @@ use crate::jobfiles::{self, CANCEL_FILE, LOCK_FILE, Layout, Owner, Phase, Spec, 
 use crate::procs;
 use crate::shared_state::{self, Isolation};
 use crate::supervisor::{self, Hooks, Payload};
-use crate::tracker::Tracker;
+use crate::tracker::{RetryPolicy, Tracker};
 
 /// Environment variables every worker gets, if set in the client process.
 /// Everything else is dropped unless the worker config names it.
@@ -1662,12 +1662,60 @@ impl Dispatcher {
         })
     }
 
+    /// Whether any job's control directory holds a kept release
+    /// ([`supervisor::PENDING_RELEASE_FILE`]).
+    pub fn has_pending_releases(&self) -> bool {
+        let layout = self.layout();
+        layout.job_ids().into_iter().any(|id| {
+            layout
+                .ctl(&id)
+                .join(supervisor::PENDING_RELEASE_FILE)
+                .is_file()
+        })
+    }
+
+    /// Send kept releases from a running client (AB-100): every `every`,
+    /// while any job has a [`supervisor::PENDING_RELEASE_FILE`], run
+    /// `resume_pending_releases` and then `resume_pending_attempts`. A
+    /// release kept after this client started would otherwise wait for the
+    /// next client start, and the job's lease can expire first
+    /// (docs/design.md, "A release that runs out of budget"). Never
+    /// returns; run it in a task of its own, never in a dispatched worker's
+    /// client.
+    pub async fn resume_kept_releases_every(&self, every: Duration) {
+        // A job's supervisor lock is held while its release is tried, so a
+        // down server is tried for a short budget and again on a later pass.
+        let mut policy = self.hooks.supervisor_policy();
+        policy.budget = policy.budget.min(RUNNING_RESUME_BUDGET);
+        loop {
+            tokio::time::sleep(every).await;
+            if !self.has_pending_releases() {
+                continue;
+            }
+            for what in self.resume_releases(policy).await {
+                tracing::info!("completed a pending release: {what}");
+            }
+            let ids = self.resume_pending_attempts().await;
+            if !ids.is_empty() {
+                tracing::info!("recorded {} pending attempt(s): {ids:?}", ids.len());
+            }
+        }
+    }
+
     /// Complete the releases that finished jobs kept because the server did
     /// not answer them within their budget ([`supervisor::PENDING_RELEASE_FILE`]).
-    /// Run at client start, before `resume_pending_attempts`. A job whose
+    /// Run at client start, before `resume_pending_attempts`, and from a
+    /// running client by [`Self::resume_kept_releases_every`]. A job whose
     /// supervisor lock stays held for [`RESUME_LOCK_WAIT`] is skipped; its
     /// owner or recovery handles it. Returns what was done, per job.
     pub async fn resume_pending_releases(&self) -> Vec<String> {
+        self.resume_releases(self.hooks.supervisor_policy()).await
+    }
+
+    /// `resume_pending_releases`, with each job's calls retried under
+    /// `policy`. The job's supervisor lock is held for as long as its calls
+    /// take.
+    async fn resume_releases(&self, policy: RetryPolicy) -> Vec<String> {
         let layout = self.layout();
         let mut todo: Vec<String> = layout
             .job_ids()
@@ -1686,7 +1734,9 @@ impl Dispatcher {
             for id in todo {
                 let ctl = layout.ctl(&id);
                 match lock_ctl(&ctl) {
-                    CtlLock::Held(_lock) => done.extend(self.resume_release(&id, &ctl).await),
+                    CtlLock::Held(_lock) => {
+                        done.extend(self.resume_release(&id, &ctl, policy).await)
+                    }
                     CtlLock::Busy => busy.push(id),
                     CtlLock::Absent => {}
                 }
@@ -1700,7 +1750,7 @@ impl Dispatcher {
     }
 
     /// Complete job `id`'s kept release, with its lock held.
-    async fn resume_release(&self, id: &str, ctl: &Path) -> Option<String> {
+    async fn resume_release(&self, id: &str, ctl: &Path, policy: RetryPolicy) -> Option<String> {
         let server = self.server();
         let file = ctl.join(supervisor::PENDING_RELEASE_FILE);
         if !file.is_file() || !jobfiles::read_state(ctl).is_ok_and(|s| s.phase == Phase::Done) {
@@ -1728,7 +1778,7 @@ impl Dispatcher {
         }
         let tracker = match self.worker_config(&p.worker) {
             Some(cfg) => match cfg.resolve_token(&p.worker, &self.parent_env) {
-                Ok(t) => Tracker::with_policy(&server, &t, self.hooks.supervisor_policy()),
+                Ok(t) => Tracker::with_policy(&server, &t, policy),
                 Err(e) => {
                     tracing::warn!("{}: no token for the worker: {e:#}", file.display());
                     return None;
@@ -1871,6 +1921,15 @@ impl Dispatcher {
         recorded
     }
 }
+
+/// How often a running client looks for kept releases
+/// ([`Dispatcher::resume_kept_releases_every`]).
+pub const PENDING_RELEASE_EVERY: Duration = Duration::from_secs(60);
+
+/// The retry budget of a kept release's calls from a running client's pass
+/// ([`Dispatcher::resume_kept_releases_every`]). A pass that runs out of it
+/// leaves the release for the next pass.
+pub const RUNNING_RESUME_BUDGET: Duration = Duration::from_secs(10);
 
 /// How long a client-start resume tries again for a control directory whose
 /// supervisor lock is held before it leaves the job for a later start. A

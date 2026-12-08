@@ -80,6 +80,19 @@ and a `v<digit>` tag builds the server's Debian package.
   removes CHERRY_PICK_HEAD or REVERT_HEAD but leaves the sequencer
   directory). Both now refuse.
   Affects 0.1.0 to 0.1.13. (AB-142)
+- autobahn-client: a release kept in `release.pending.json` was sent only
+  when a client started. If no client started before the job's lease
+  expired, the task went back to `ready` (or `review` or `blocked`, the
+  state it was dispatched from) instead of `review`, with the handoff
+  written. A running client now checks for kept releases every 60 s and
+  sends them, retrying each for 10 s per pass. Affects 0.1.9 to 0.1.13.
+  (AB-100)
+- autobahn-client: a kept release whose earlier try was applied but got no
+  response was renamed `release.rejected.json` with "released nothing: the
+  lease check failed", and its attempt was uploaded as `failed`. It is now
+  reported as already released, the job's `released` is set, and the attempt
+  gets the handoff id the release recorded. Affects 0.1.9 to 0.1.13.
+  (AB-100)
 - autobahn-client: an attempt whose release ran out of budget (kept in
   `release.pending.json`) was uploaded as `failed` with no `handoff_id`, even
   after the next client start made the release. When that start makes the

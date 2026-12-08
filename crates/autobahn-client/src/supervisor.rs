@@ -630,15 +630,56 @@ async fn lease_check_within(
     worker_actor: &str,
     budget: Duration,
 ) -> LeaseCheck {
+    lease_check_task(tracker, task, job_id, worker_actor, budget)
+        .await
+        .0
+}
+
+/// `lease_check_within`, with the `get_task` response it read, when there
+/// was one.
+async fn lease_check_task(
+    tracker: &Tracker,
+    task: &str,
+    job_id: &str,
+    worker_actor: &str,
+    budget: Duration,
+) -> (LeaseCheck, Option<Value>) {
     let v: Value = match tracker
         .call_within("get_task", json!({ "task": task }), budget)
         .await
     {
         Ok(v) => v,
-        Err(e) if is_refusal(&e) => return LeaseCheck::Fail(format!("{e:#}")),
-        Err(e) => return LeaseCheck::NoResponse(format!("{e:#}")),
+        Err(e) if is_refusal(&e) => return (LeaseCheck::Fail(format!("{e:#}")), None),
+        Err(e) => return (LeaseCheck::NoResponse(format!("{e:#}")), None),
     };
-    lease_check_on(&v, job_id, worker_actor)
+    (lease_check_on(&v, job_id, worker_actor), Some(v))
+}
+
+/// The job's own `task_released` into `state`, if it is the first event
+/// after the job's claim that fails the lease check: an earlier try of the
+/// same release was applied and its response was lost. Returns the event's
+/// `handoff_id` (None when it recorded no handoff).
+fn own_release(v: &Value, job_id: &str, worker_actor: &str, state: &str) -> Option<Option<String>> {
+    let claim = claim_event_id(v, job_id, worker_actor)?;
+    let mut after: Vec<&Value> = v["history"]
+        .as_array()?
+        .iter()
+        .filter(|e| e["id"].as_i64().is_some_and(|id| id > claim))
+        .filter(|e| match e["kind"].as_str() {
+            Some(
+                "task_claimed" | "lease_renewed" | "task_released" | "task_completed"
+                | "lease_expired",
+            ) => true,
+            Some("task_updated") => !e["data"]["state"].is_null(),
+            _ => false,
+        })
+        .collect();
+    after.sort_by_key(|e| e["id"].as_i64());
+    let first = after.first()?;
+    (first["kind"] == "task_released"
+        && first["actor"].as_str() == Some(worker_actor)
+        && first["data"]["state"].as_str() == Some(state))
+    .then(|| first["data"]["handoff_id"].as_str().map(str::to_string))
 }
 
 fn claim_event_id(v: &Value, job_id: &str, worker_actor: &str) -> Option<i64> {
@@ -698,15 +739,15 @@ fn lease_check_on(v: &Value, job_id: &str, worker_actor: &str) -> LeaseCheck {
 }
 
 /// Where a finishing job keeps a release that got no response within its
-/// budget, in its control directory. The next client start completes it
-/// ([`complete_pending_release`]).
+/// budget, in its control directory. A running client or the next client
+/// start completes it ([`complete_pending_release`]).
 pub const PENDING_RELEASE_FILE: &str = "release.pending.json";
 /// Where a pending release goes when the server refused it, the task was
 /// claimed, released, completed or moved since, or the kept file could not
 /// be read, so it is not sent again.
 pub const REJECTED_RELEASE_FILE: &str = "release.rejected.json";
 
-/// A release and handoff kept for a later client start.
+/// A release and handoff kept for a running client or the next client start.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingRelease {
     /// The server it is for.
@@ -774,7 +815,14 @@ pub async fn complete_pending_release(
         let _ = std::fs::rename(&file, ctl.join(REJECTED_RELEASE_FILE));
         anyhow!("{why}; moved to {REJECTED_RELEASE_FILE}")
     };
-    let check = lease_check(tracker, &p.task, &p.job, &p.worker_actor).await;
+    let (check, task) = lease_check_task(
+        tracker,
+        &p.task,
+        &p.job,
+        &p.worker_actor,
+        tracker.policy().budget,
+    )
+    .await;
     // The handoff id, when the call's response carries it (`write_handoff`
     // does; `release_task` returns the task).
     let mut recorded: Option<String> = None;
@@ -821,34 +869,59 @@ pub async fn complete_pending_release(
             }
         }
         LeaseCheck::Fail(r) => {
-            return Err(set_aside(format!(
-                "released nothing: the lease check failed: {r}"
-            )));
+            // An earlier try's `release_task` was applied and its response
+            // lost (or the job's own release was kept after a lost response).
+            match task
+                .as_ref()
+                .and_then(|v| own_release(v, &p.job, &p.worker_actor, &p.state))
+            {
+                Some(handoff_id) => {
+                    recorded = handoff_id;
+                    (
+                        format!(
+                            "{} was already released into {} by the job (an earlier try's \
+                             response was lost)",
+                            p.task, p.state
+                        ),
+                        true,
+                    )
+                }
+                None => {
+                    return Err(set_aside(format!(
+                        "released nothing: the lease check failed: {r}"
+                    )));
+                }
+            }
         }
         LeaseCheck::NoResponse(e) => bail!("the lease check got no response; kept: {e}"),
     };
-    let _ = std::fs::remove_file(&file);
+    // The handoff id that a pending attempt may need, before removing
+    // the file that another client could see missing.
+    let id = if p.updates_attempt() && p.workers_handoff && recorded.is_none() {
+        recorded_handoff_id(tracker, p).await
+    } else if !p.workers_handoff {
+        None
+    } else {
+        recorded.clone()
+    };
+    // Rewrite the pending attempt before removing the release file, so a
+    // client that sees the release gone finds the attempt already updated.
     let mut done = done;
-    if p.updates_attempt() {
-        let id = if !p.workers_handoff {
-            None
-        } else {
-            match &recorded {
-                Some(id) => Some(id.clone()),
-                None => recorded_handoff_id(tracker, p).await,
-            }
-        };
-        if let Some(note) = update_pending_attempt(ctl, p, id.as_deref()) {
-            done = format!("{done}; {note}");
-        }
+    if p.updates_attempt()
+        && let Some(note) = update_pending_attempt(ctl, p, id.as_deref())
+    {
+        done = format!("{done}; {note}");
     }
+    let _ = std::fs::remove_file(&file);
     if let Ok(mut st) = jobfiles::read_state(ctl) {
         if released {
             st.released = true;
         } else {
             st.handoff_written = true;
         }
-        st.job.warnings.push(format!("a later client start {done}"));
+        st.job
+            .warnings
+            .push(format!("a kept release was completed: {done}"));
         let _ = jobfiles::write_state(ctl, &mut st, true);
     }
     Ok(done)
@@ -1199,7 +1272,8 @@ impl Sup {
     }
 
     /// Keep a release that got no response within its budget in
-    /// [`PENDING_RELEASE_FILE`], for the next client start to complete.
+    /// [`PENDING_RELEASE_FILE`], for a running client or the next client
+    /// start to complete.
     /// Returns a note for the job's error.
     fn keep_release(
         &self,
@@ -1223,8 +1297,8 @@ impl Sup {
         let path = self.ctl.join(PENDING_RELEASE_FILE);
         match write_json_atomic(&path, &p) {
             Ok(()) => format!(
-                "the release into {state} and its handoff are kept in {}, and sent when the \
-                 client next starts",
+                "the release into {state} and its handoff are kept in {}, and sent by a \
+                 running client, or when a client next starts",
                 path.display()
             ),
             Err(e) => format!(
@@ -4559,6 +4633,50 @@ mod tests {
             LeaseCheck::Fail(r) => assert!(r.contains("event 2"), "{r}"),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn own_release_is_the_jobs_release_into_the_kept_state_first_after_its_claim() {
+        let released = |actor, state| {
+            ev(
+                3,
+                "task_released",
+                Some(actor),
+                json!({ "state": state, "handoff_id": "h1" }),
+            )
+        };
+        let history = |evs: Vec<Value>| {
+            let mut h = vec![claim(1, "j"), ev(2, "progress", Some("a/w"), json!({}))];
+            h.extend(evs);
+            json!({ "task": { "lease_holder": null }, "history": h })
+        };
+        let v = history(vec![released("a/w", "review")]);
+        assert_eq!(
+            own_release(&v, "j", "a/w", "review"),
+            Some(Some("h1".into()))
+        );
+        // Another claimant after the release does not change it.
+        let v = history(vec![
+            released("a/w", "review"),
+            ev(4, "task_claimed", Some("b/x"), json!({})),
+        ]);
+        assert_eq!(
+            own_release(&v, "j", "a/w", "review"),
+            Some(Some("h1".into()))
+        );
+        // Another state, another actor, another job's claim, or a failing
+        // event before the release: not the kept release.
+        let v = history(vec![released("a/w", "ready")]);
+        assert_eq!(own_release(&v, "j", "a/w", "review"), None);
+        let v = history(vec![released("b/x", "review")]);
+        assert_eq!(own_release(&v, "j", "a/w", "review"), None);
+        assert_eq!(own_release(&v, "k", "a/w", "review"), None);
+        let v = json!({ "history": [
+            claim(1, "j"),
+            ev(2, "lease_expired", None, json!({})),
+            released("a/w", "review"),
+        ] });
+        assert_eq!(own_release(&v, "j", "a/w", "review"), None);
     }
 
     #[test]

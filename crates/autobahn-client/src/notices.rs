@@ -2,8 +2,8 @@
 //! not been told about. A job is reported when it ended other than
 //! `succeeded`, when it is still running two minutes past its deadline,
 //! when its supervisor is gone without having written a final state, or when
-//! the release kept for a later client start could not be sent
-//! (`release_rejected`).
+//! the release kept for a running client or the next client start could
+//! not be sent (`release_rejected`).
 //!
 //! The command reads the job records in `<state_dir>/supervisors/` and
 //! needs no server or token, so a Claude Code hook or a pi extension can
@@ -158,10 +158,10 @@ pub fn collect(layout: &Layout, scope: &Scope, now_ms: u64) -> Vec<Notice> {
 /// A release that got no response is kept in `release.pending.json`, and
 /// the job ends other than `succeeded` (`failed`, or the worker's own end
 /// such as `timed_out`) with an error that names the file, so the notice
-/// for that end covers it. A later client start sends it, and renames it
-/// `release.rejected.json` when the server refused them, the task was
-/// claimed, released, completed or moved since, or the kept file could not
-/// be read. The job's record does not change then, so this is
+/// for that end covers it. A running client or the next client start sends
+/// it, and renames it `release.rejected.json` when the server refused them,
+/// the task was claimed, released, completed or moved since, or the kept
+/// file could not be read. The job's record does not change then, so this is
 /// a separate notice: the worker's handoff did not reach the server.
 fn rejected_release(id: &str, ctl: &Path, st: &State, now_ms: u64) -> Option<Notice> {
     if st.phase != Phase::Done {
@@ -183,10 +183,10 @@ fn rejected_release(id: &str, ctl: &Path, st: &State, now_ms: u64) -> Option<Not
         worker: st.job.worker.clone(),
         state: "release_rejected".into(),
         error: Some(format!(
-            "the release and handoff kept for a later client start were not sent: the server \
-             refused them, the task was claimed, released, completed or moved since, or the \
-             kept file could not be read; \
-             they are in {}",
+            "the release and handoff kept for a running client or the next \
+             client start were not sent: the server refused them, the task \
+             was claimed, released, completed or moved since, or the kept \
+             file could not be read; they are in {}",
             file.display()
         )),
         attempt: st.job.attempt.clone(),
@@ -1229,7 +1229,7 @@ mod tests {
         let n = fx.take("s1");
         assert_eq!(n.len(), 1, "{n:?}");
         assert_eq!(n[0].state, "failed");
-        // A later client start, two days after the release was kept, could
+        // A running client or the next client start, two days after the release was kept, could
         // not send it and renamed the file.
         let ctl = fx.layout.ctl("j1");
         let pending = ctl.join(crate::supervisor::PENDING_RELEASE_FILE);
