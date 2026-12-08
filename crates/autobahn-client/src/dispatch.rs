@@ -2254,7 +2254,9 @@ async fn choose_push(repo: &Repo, target: &PushTarget, tip: &str, base: &str) ->
 }
 
 /// Commit what the worker left, push it, and release the task with the
-/// handoff: to `review` if the worker succeeded, else `failed_state` (the
+/// handoff: to `review` if the worker succeeded (`blocked` if `experiment`
+/// is set and the worker parked, [`crate::experiment::success_state`]), else
+/// `failed_state` (the
 /// state the job's task was dispatched from, by the supervisor's
 /// `lost_state`).
 ///
@@ -2274,6 +2276,7 @@ pub(crate) async fn finish(
     agent: &AgentInfo,
     body: String,
     succeeded: bool,
+    experiment: bool,
     failed_state: &str,
     target: PushTarget,
     base: &str,
@@ -2327,6 +2330,7 @@ pub(crate) async fn finish(
             agent,
             body,
             succeeded,
+            experiment,
             failed_state,
             code,
             note,
@@ -2514,6 +2518,7 @@ pub(crate) async fn finish(
         agent,
         body,
         succeeded,
+        experiment,
         failed_state,
         code,
         push_note,
@@ -2530,6 +2535,7 @@ async fn release_after_finish(
     agent: &AgentInfo,
     body: String,
     succeeded: bool,
+    experiment: bool,
     failed_state: &str,
     code: CodeRef,
     push_note: Option<String>,
@@ -2540,16 +2546,18 @@ async fn release_after_finish(
         code: Some(code.clone()),
         agent: Some(agent.clone()),
     };
-    // A worker that succeeded and wrote park lines waits on SystemsLab: the
+    // A worker of an experiment job (dispatched with the experiment prompt
+    // template) that succeeded and wrote park lines waits on SystemsLab: the
     // task goes to `blocked`, and `autobahn-client resume` dispatches it
-    // again when the experiments finish (`crate::experiment`).
-    let parked = if succeeded {
+    // again when the experiments finish (`crate::experiment`). Park lines in
+    // any other job's handoff are text.
+    let parked = if succeeded && experiment {
         crate::experiment::parked_experiments(&body)
     } else {
         Vec::new()
     };
     let state = if succeeded {
-        crate::experiment::success_state(&body)
+        crate::experiment::success_state(&body, experiment)
     } else {
         failed_state
     };

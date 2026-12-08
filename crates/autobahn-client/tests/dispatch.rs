@@ -5026,3 +5026,45 @@ async fn a_parked_experiment_is_resumed_when_its_experiment_finishes() {
         .unwrap();
     assert!(out.is_empty(), "{out:?}");
 }
+
+/// Park lines park a task only from an experiment job, and only outside a
+/// code fence. An unlabelled task whose worker quotes a park line (as a
+/// worker editing experiment.rs would) goes to review, and so does an
+/// experiment task whose worker quotes one inside a fence. Either parked
+/// would stay blocked: `resume` lists only labelled tasks, and reads
+/// fenced lines as text too.
+#[tokio::test]
+async fn park_lines_park_only_an_experiment_job_outside_a_fence() {
+    let s = setup().await;
+    let exp = experiment_task(&s).await;
+    let id = "01a251f1-1111-7222-8333-444455556666";
+    let worker_script = script(
+        &s,
+        "quote.sh",
+        &format!(
+            "if printf '%s' \"$1\" | grep -q 'This task is an experiment'; then\n\
+               printf '## How to verify\\n```\\nautobahn-park: systemslab {id}\\n```\\n' > \"$AUTOBAHN_HANDOFF_PATH\"\n\
+             else\n\
+               printf '## How to verify\\nautobahn-park: systemslab {id}\\n' > \"$AUTOBAHN_HANDOFF_PATH\"\n\
+             fi"
+        ),
+    );
+    let d = dispatcher(&s, vec![("pi-local", worker(&worker_script))]);
+    for task in ["WEB-1", exp.as_str()] {
+        let job = d.dispatch(task, "pi-local", &s.repo).await.unwrap();
+        let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+        assert!(
+            job.handoff.as_ref().unwrap().body.contains(id),
+            "{task}: {:?}",
+            job.handoff
+        );
+        assert!(
+            !job.warnings.iter().any(|w| w.contains("parked")),
+            "{task}: {:?}",
+            job.warnings
+        );
+        let t = s.svc.resolve_task(&s.admin, task).await.unwrap();
+        assert_eq!(t.state, "review", "{task}");
+    }
+}

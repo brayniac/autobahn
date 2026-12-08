@@ -65,11 +65,37 @@ pub fn is_experiment_id(s: &str) -> bool {
 /// The experiment ids in a handoff's park lines, in order, without
 /// duplicates. A park line is a line that, trimmed, starts with
 /// [`PARK_PREFIX`] and is followed by one experiment id; any other line is
-/// ignored, so a malformed id does not park the task.
+/// ignored, so a malformed id does not park the task. Lines inside a fenced
+/// code block (opened by a line starting with ```` ``` ```` or `~~~`) are
+/// not park lines, so a handoff that quotes one does not park.
 pub fn parked_experiments(body: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
+    // The open fence's character and length; it closes on a line of at
+    // least as many of the same character (CommonMark).
+    let mut fence: Option<(u8, usize)> = None;
     for l in body.lines() {
-        if let Some(id) = l.trim().strip_prefix(PARK_PREFIX) {
+        let t = l.trim();
+        let run = |c: u8| t.bytes().take_while(|&b| b == c).count();
+        match fence {
+            Some((c, n)) => {
+                if run(c) >= n && t.bytes().all(|b| b == c) {
+                    fence = None;
+                }
+                continue;
+            }
+            None => {
+                let (bt, tl) = (run(b'`'), run(b'~'));
+                if bt >= 3 {
+                    fence = Some((b'`', bt));
+                    continue;
+                }
+                if tl >= 3 {
+                    fence = Some((b'~', tl));
+                    continue;
+                }
+            }
+        }
+        if let Some(id) = t.strip_prefix(PARK_PREFIX) {
             let id = id.trim().to_ascii_lowercase();
             if is_experiment_id(&id) && !out.contains(&id) {
                 out.push(id);
@@ -80,12 +106,14 @@ pub fn parked_experiments(body: &str) -> Vec<String> {
 }
 
 /// The state a job that succeeded releases its task to: `blocked` when the
-/// handoff parks on experiments, else `review`.
-pub fn success_state(body: &str) -> &'static str {
-    if parked_experiments(body).is_empty() {
-        "review"
-    } else {
+/// job is an experiment job (dispatched with the experiment prompt template)
+/// and its handoff parks on experiments, else `review`. Park lines in any
+/// other job's handoff do not park: nothing would resume the task.
+pub fn success_state(body: &str, experiment: bool) -> &'static str {
+    if experiment && !parked_experiments(body).is_empty() {
         "blocked"
+    } else {
+        "review"
     }
 }
 
@@ -594,6 +622,26 @@ mod tests {
         );
         assert!(parked_experiments("no park lines").is_empty());
         assert!(parked_experiments(&format!("{PARK_PREFIX}{A} extra")).is_empty());
+    }
+
+    #[test]
+    fn park_lines_in_a_fence_are_text() {
+        let body = format!(
+            "```\n{PARK_PREFIX}{A}\n```\n~~~~ text\n{PARK_PREFIX}{A}\n~~~\n\
+             {PARK_PREFIX}{A}\n~~~~\n{PARK_PREFIX}{B}\n"
+        );
+        // The `~~~` line does not close a `~~~~` fence; `~~~~` does.
+        assert_eq!(parked_experiments(&body), vec![B.to_string()]);
+        let unclosed = format!("```rust\n{PARK_PREFIX}{A}\n");
+        assert!(parked_experiments(&unclosed).is_empty());
+    }
+
+    #[test]
+    fn only_an_experiment_job_parks() {
+        let body = format!("{PARK_PREFIX}{A}\n");
+        assert_eq!(success_state(&body, true), "blocked");
+        assert_eq!(success_state(&body, false), "review");
+        assert_eq!(success_state("no park lines", true), "review");
     }
 
     #[test]

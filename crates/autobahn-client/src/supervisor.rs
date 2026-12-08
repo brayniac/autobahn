@@ -1275,6 +1275,12 @@ impl Sup {
         self.ctl.join(CANCEL_FILE).exists()
     }
 
+    /// Whether the job was dispatched with the experiment prompt template.
+    /// Only such a job can park its task (`crate::experiment::success_state`).
+    fn is_experiment(&self) -> bool {
+        self.spec.prompt_template == crate::dispatch::EXPERIMENT_PROMPT_TEMPLATE_NAME
+    }
+
     /// Keep a release that got no response within its budget in
     /// [`PENDING_RELEASE_FILE`], for a running client or the next client
     /// start to complete.
@@ -3406,6 +3412,7 @@ async fn after_worker(sup: &mut Sup, sig: &Signals, lr: LoopResult, prep: &Prepa
             &sup.agent,
             body.clone(),
             error.is_none(),
+            sup.is_experiment(),
             lost_state(&sup.st().prior_state),
             target.clone(),
             &base_commit,
@@ -3495,7 +3502,7 @@ async fn after_worker(sup: &mut Sup, sig: &Signals, lr: LoopResult, prep: &Prepa
                     };
                     let failed = sup.st().prior_state.clone();
                     let state = if error.is_none() {
-                        crate::experiment::success_state(&body)
+                        crate::experiment::success_state(&body, sup.is_experiment())
                     } else {
                         lost_state(&failed)
                     };
