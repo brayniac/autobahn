@@ -1151,6 +1151,44 @@ mod tests {
         assert!(mode & 0o111 != 0);
     }
 
+    /// The handoff line is appended once, after a final line with no
+    /// newline, and git then ignores the file in a linked worktree.
+    #[tokio::test]
+    async fn the_handoff_exclude_line_is_added_once() {
+        let (t, r) = repo().await;
+        let ex = t.path().join(".git/info/exclude");
+        std::fs::create_dir_all(ex.parent().unwrap()).unwrap();
+        std::fs::write(&ex, "*.log").unwrap();
+        assert!(exclude_handoff_file(&r).await.unwrap());
+        assert!(!exclude_handoff_file(&r).await.unwrap());
+        let text = std::fs::read_to_string(&ex).unwrap();
+        let line = handoff_exclude_line();
+        assert!(text.starts_with("*.log\n"), "{text}");
+        assert_eq!(text.lines().filter(|l| *l == line).count(), 1, "{text}");
+        let wt = t.path().join("wt");
+        git(
+            t.path(),
+            &["worktree", "add", "-q", "-b", "w", wt.to_str().unwrap()],
+        );
+        std::fs::write(wt.join(crate::dispatch::HANDOFF_FILE), "notes\n").unwrap();
+        git(&wt, &["check-ignore", "-q", crate::dispatch::HANDOFF_FILE]);
+    }
+
+    /// An `info/exclude` that is a symlink is not written through.
+    #[tokio::test]
+    async fn a_symlinked_exclude_file_is_left_alone() {
+        let (t, r) = repo().await;
+        let info = t.path().join(".git/info");
+        std::fs::create_dir_all(&info).unwrap();
+        let target = t.path().join("dotfiles-exclude");
+        std::fs::write(&target, "x\n").unwrap();
+        let _ = std::fs::remove_file(info.join("exclude"));
+        std::os::unix::fs::symlink(&target, info.join("exclude")).unwrap();
+        let err = exclude_handoff_file(&r).await.unwrap_err();
+        assert!(err.to_string().contains("not a regular file"), "{err:#}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "x\n");
+    }
+
     #[tokio::test]
     async fn a_job_dir_with_a_newline_is_refused() {
         let (_t, r) = repo().await;
