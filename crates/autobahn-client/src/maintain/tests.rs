@@ -1413,7 +1413,7 @@ fn the_triage_mcp_config_file_must_name_only_this_clients_server() {
         std::fs::write(&file, json).unwrap();
         let mut w = triage_worker(RESTRICTED);
         for a in &mut w.command {
-            if a.starts_with('{') {
+            if a.starts_with("{\"") {
                 *a = file.to_str().unwrap().to_string();
             }
         }
@@ -1443,7 +1443,7 @@ fn the_triage_mcp_config_file_must_name_only_this_clients_server() {
     std::fs::remove_file(&file).unwrap();
     let mut w = triage_worker(RESTRICTED);
     for a in &mut w.command {
-        if a.starts_with('{') {
+        if a.starts_with("{\"") {
             *a = file.to_str().unwrap().to_string();
         }
     }
@@ -1590,10 +1590,36 @@ fn a_triage_worker_with_an_unknown_flag_is_refused() {
 fn a_relative_triage_mcp_config_path_is_refused() {
     let mut w = triage_worker(RESTRICTED);
     for a in &mut w.command {
-        if a.starts_with('{') {
+        if a.starts_with("{\"") {
             *a = "triage-mcp.json".to_string();
         }
     }
     let p = triage_worker_problems(&w, SERVER);
     assert!(p.iter().any(|m| m.contains("must be absolute")), "{p:?}");
+}
+
+/// A positional argument is refused unless a flag before it takes a value
+/// or it is `{prompt}` at the end: `claude plugin install ...` is a
+/// subcommand, not a print session.
+#[test]
+fn a_triage_worker_with_a_positional_argument_is_refused() {
+    let mut cmd = vec!["claude", "plugin", "install"];
+    cmd.extend_from_slice(&RESTRICTED[1..]);
+    let p = triage_worker_problems(&triage_worker(&cmd), SERVER);
+    assert!(
+        p.iter()
+            .any(|m| m.contains("\"plugin\"") && m.contains("subcommand")),
+        "{p:?}"
+    );
+    // After a one-value flag's value, a second word is positional.
+    let mut cmd = RESTRICTED.to_vec();
+    let at = cmd.len() - 1;
+    cmd.splice(at..at, ["--model", "sonnet", "extra"]);
+    let p = triage_worker_problems(&triage_worker(&cmd), SERVER);
+    assert!(p.iter().any(|m| m.contains("\"extra\"")), "{p:?}");
+    // {prompt} anywhere but last is refused.
+    let mut cmd = RESTRICTED.to_vec();
+    cmd.pop();
+    cmd.insert(1, "{prompt}");
+    assert!(!triage_worker_problems(&triage_worker(&cmd), SERVER).is_empty());
 }

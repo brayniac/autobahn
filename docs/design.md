@@ -4335,6 +4335,9 @@ worker whose command:
   `--output-format`, `--input-format`, `--verbose`, `--model`,
   `--max-budget-usd` and `--effort`, so a Claude Code flag added later is
   refused until the check lists it;
+- passes no positional argument other than `{prompt}` as the last one.
+  Every other argument is a value of the flag before it; a bare word such
+  as `plugin install` would make claude run a subcommand;
 - gives an `--mcp-config` file as an absolute path. The worker runs in the
   job's worktree, so a relative path could name a different file there.
 

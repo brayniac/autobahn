@@ -144,7 +144,11 @@ changed.
      `--plugin-url` accepted; a list of known flags refuses the next new
      Claude Code flag as well, where a denylist would accept it;
    - an `--mcp-config` file given as a relative path: the check reads it
-     from where `maintain` runs, the worker from the job's worktree.
+     from where `maintain` runs, the worker from the job's worktree;
+   - a positional argument that is not a value of the flag before it,
+     other than `{prompt}` as the last argument. The review of the
+     known-flag list found `claude plugin install ...` accepted, because
+     that list only looked at arguments starting with `-`.
 
    Chosen over defaulting to a `[workers.triage]` alone because a default
    name does not stop someone pointing `[maintain] worker` at the
@@ -309,7 +313,10 @@ changed.
   (2). Clearing the retry count after giving up survived the mutation:
   the sweep that follows stores a fresh cursor, so the clear was removed.
 - After the round-3 review (lead): skipping the known-flag check fails
-  `a_triage_worker_with_an_unknown_flag_is_refused` (1).
+  `a_triage_worker_with_an_unknown_flag_is_refused` (1); accepting every
+  positional argument fails `a_triage_worker_with_a_positional_argument_is_refused`
+  (1). Three tests replaced every argument starting with `{` with a file
+  path, `{prompt}` included; they now match only the JSON argument.
 - `tests/dispatch.rs`
   `the_maintain_live_backend_reads_bodies_and_dispatches_without_push`
   also runs `Live::give_up` against a test server: the task ends

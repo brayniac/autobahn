@@ -330,6 +330,50 @@ pub fn triage_worker_problems(w: &WorkerConfig, server: &str) -> Vec<String> {
             ));
         }
     }
+    // Every other argument must be a value of the flag before it, or
+    // `{prompt}` as the last argument. Anything else is a positional
+    // argument claude could read as a subcommand (`claude plugin install`).
+    const ONE_VALUE: &[&str] = &[
+        "--permission-mode",
+        "--setting-sources",
+        "--output-format",
+        "--input-format",
+        "--model",
+        "--max-budget-usd",
+        "--effort",
+    ];
+    const MANY_VALUES: &[&str] = &[
+        "--tools",
+        "--mcp-config",
+        "--allowedTools",
+        "--allowed-tools",
+        "--disallowedTools",
+        "--disallowed-tools",
+    ];
+    let mut takes = 0usize; // 0: none, 1: one value, 2: values up to the next flag
+    for (i, a) in args.iter().enumerate() {
+        if a.starts_with('-') {
+            takes = if a.contains('=') {
+                0
+            } else if ONE_VALUE.contains(&a.as_str()) {
+                1
+            } else if MANY_VALUES.contains(&a.as_str()) {
+                2
+            } else {
+                0
+            };
+            continue;
+        }
+        match takes {
+            1 => takes = 0,
+            2 => {}
+            _ if a == "{prompt}" && i + 1 == args.len() => {}
+            _ => out.push(format!(
+                "command passes {a:?} where no flag takes a value; claude could read it as \
+                 a subcommand, and only {{prompt}} may stand alone, as the last argument"
+            )),
+        }
+    }
     let modes = values(&["--permission-mode"]);
     if !modes
         .iter()
