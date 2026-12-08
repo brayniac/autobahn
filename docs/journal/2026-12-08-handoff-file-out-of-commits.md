@@ -132,7 +132,8 @@ changes `TPL_TAIL`, so both `autobahn-dispatch` (pinned
   `info/exclude` is not written through.
 - `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets
   --locked -- -D warnings`, `cargo test --workspace --all-targets --locked`:
-  results in the handoff of the job that made this change.
+  all passed on macOS on 2026-12-08 (one run; the autobahn-client lib has
+  216 tests, the dispatch integration tests 131).
 
 ## Left to do
 
