@@ -731,10 +731,8 @@ async fn a_sweep_within_the_interval_exits_unless_forced() {
         .unwrap();
     let n = gh.calls().len();
     let mut o = opts(dir.path(), "2026-12-07T10:30:00Z");
-    assert!(matches!(
-        sweep(&gh, &b, &o).await.unwrap(),
-        Outcome::NotDue { .. }
-    ));
+    let r = sweep(&gh, &b, &o).await.unwrap();
+    assert!(matches!(r, Outcome::NotDue { .. }), "{r:?}");
     assert_eq!(gh.calls().len(), n);
     o.force = true;
     assert!(matches!(

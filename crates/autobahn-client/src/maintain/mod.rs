@@ -227,13 +227,32 @@ pub fn task_body(diff: &Diff, saved: Option<&Path>) -> String {
     out
 }
 
+/// How long [`sweep`] retries the project's lock before reporting it held.
+/// A child another thread forked holds an `O_CLOEXEC` flock until it execs
+/// (docs/journal/2026-12-04-gc-lock-held-flake.md); a concurrent sweep holds
+/// it for its whole run, which is longer.
+const LOCK_WAIT: Duration = Duration::from_secs(1);
+
+async fn take_lock(path: &Path) -> Result<Option<std::fs::File>> {
+    let start = std::time::Instant::now();
+    loop {
+        if let Some(f) =
+            crate::procs::try_lock(path).with_context(|| format!("locking {}", path.display()))?
+        {
+            return Ok(Some(f));
+        }
+        if start.elapsed() >= LOCK_WAIT {
+            return Ok(None);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// One sweep of `o.project`. See the module docs for the steps.
 pub async fn sweep<B: Backend>(gh: &dyn GitHub, backend: &B, o: &SweepOptions) -> Result<Outcome> {
     let dir = project_dir(&o.state_dir, &o.project);
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    let Some(_lock) = crate::procs::try_lock(&dir.join("lock"))
-        .with_context(|| format!("locking {}", dir.join("lock").display()))?
-    else {
+    let Some(_lock) = take_lock(&dir.join("lock")).await? else {
         return Ok(Outcome::Locked);
     };
     let cursor = read_cursor(&dir)?;
