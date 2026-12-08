@@ -14,14 +14,23 @@
 //! 1. Takes `<state_dir>/experiments/<PROJECT>/lock`; another run on the
 //!    same project exits.
 //! 2. Lists the project's `blocked` tasks labelled `experiment` with no
-//!    lease whose latest handoff has park lines ([`Backend::parked`]).
-//! 3. For each, asks SystemsLab for every experiment's state. Any that is
-//!    not terminal, or whose state cannot be read: the task waits.
+//!    lease whose latest handoff has park lines ([`Backend::parked`]). A
+//!    task whose handoffs cannot be listed is reported as an error and the
+//!    pass goes on to the next.
+//! 3. For each, asks SystemsLab for every experiment's state. Any whose
+//!    state cannot be read (no `SYSTEMSLAB_URL`, an unknown id): the task is
+//!    [`Outcome::Unreadable`], and after [`UNREADABLE_NOTE_AFTER`]
+//!    consecutive such passes on one parked handoff it gets one progress
+//!    note. Otherwise, any that is not terminal: the task waits.
 //! 4. A task whose experiments were all resumed on before (a worker re-parked
 //!    on finished experiments) is not dispatched: it gets one progress note
 //!    for the lead.
 //! 5. Otherwise it is dispatched, at most [`MAX_TRIES`] times per parked
 //!    handoff; after that it gets one progress note and is left blocked.
+//!
+//! A note is recorded as sent only after `log_progress` succeeds, so a
+//! failed note is sent again on the next pass. A failure on one task
+//! ([`Outcome::Error`]) does not stop the pass.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -43,6 +52,10 @@ pub const PARK_PREFIX: &str = "autobahn-park: systemslab ";
 /// Dispatches per parked handoff before [`resume`] leaves the task to the
 /// lead.
 pub const MAX_TRIES: u32 = 3;
+
+/// Consecutive passes on which a parked handoff's experiment states could
+/// not be read before [`resume`] adds a progress note for the lead.
+pub const UNREADABLE_NOTE_AFTER: u32 = 3;
 
 /// Whether a task (as `get_task` or `claim_task` returns it) has the
 /// `experiment` label.
@@ -193,8 +206,10 @@ pub struct Parked {
 #[allow(async_fn_in_trait)]
 pub trait Backend {
     /// The project's `blocked` experiment tasks with no lease whose latest
-    /// handoff has park lines.
-    async fn parked(&self, project: &str) -> Result<Vec<Parked>>;
+    /// handoff has park lines, and `(task, error)` for each such candidate
+    /// whose handoffs could not be read. An error for the whole listing is
+    /// the `Err`.
+    async fn parked(&self, project: &str) -> Result<(Vec<Parked>, Vec<(String, String)>)>;
     /// Dispatch the task; returns the job id.
     async fn dispatch(&self, task: &str) -> Result<String>;
     /// Add a progress note to the task.
@@ -204,11 +219,23 @@ pub trait Backend {
 /// What [`resume`] did with one parked task.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
-    /// Some experiment is not finished, or its state could not be read:
-    /// `(id, state or error)` for each such experiment.
+    /// Some experiment is not finished: `(id, state)` for each such
+    /// experiment.
     Waiting {
         task: String,
         pending: Vec<(String, String)>,
+    },
+    /// Some experiment's state could not be read: `(id, error)` for each.
+    /// The task waits; `resume` exits 1.
+    Unreadable {
+        task: String,
+        errors: Vec<(String, String)>,
+    },
+    /// Listing the task's handoffs or adding its note failed; the pass went
+    /// on to the next task, and `resume` exits 1.
+    Error {
+        task: String,
+        error: String,
     },
     Dispatched {
         task: String,
@@ -244,9 +271,14 @@ pub struct TaskRecord {
     /// Dispatches tried, per parked handoff id.
     #[serde(default)]
     pub tries: BTreeMap<String, u32>,
-    /// Parked handoffs the lead has been told about (stale or given up).
+    /// Notes the lead has been sent: a parked handoff id (stale or given
+    /// up), or `unreadable:<handoff id>`.
     #[serde(default)]
     pub noted: BTreeSet<String>,
+    /// Consecutive passes whose experiment states could not be read, per
+    /// parked handoff id. Removed when a pass reads every state.
+    #[serde(default)]
+    pub unreadable: BTreeMap<String, u32>,
 }
 
 /// `<state_dir>/experiments/<PROJECT>`.
@@ -272,15 +304,24 @@ fn write_record(dir: &Path, r: &Record) -> Result<()> {
     )
 }
 
-/// Which parked experiments are not finished: `(id, state or error)`. Empty
-/// means every one is terminal.
-pub fn unfinished(lab: &dyn Lab, experiments: &[String]) -> Vec<(String, String)> {
-    let mut out = Vec::new();
+/// The parked experiments' states, as [`check`] reads them.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Check {
+    /// `(id, state)` for each experiment not in a terminal state.
+    pub pending: Vec<(String, String)>,
+    /// `(id, error)` for each experiment whose state could not be read.
+    pub unreadable: Vec<(String, String)>,
+}
+
+/// Read every parked experiment's state. Both lists empty means every one
+/// is terminal.
+pub fn check(lab: &dyn Lab, experiments: &[String]) -> Check {
+    let mut out = Check::default();
     for id in experiments {
         match lab.state(id) {
             Ok(s) if is_terminal(&s) => {}
-            Ok(s) => out.push((id.clone(), s)),
-            Err(e) => out.push((id.clone(), format!("{e:#}"))),
+            Ok(s) => out.pending.push((id.clone(), s)),
+            Err(e) => out.unreadable.push((id.clone(), format!("{e:#}"))),
         }
     }
     out
@@ -301,41 +342,100 @@ pub async fn resume<B: Backend>(
     };
     let mut record = read_record(&dir)?;
     let mut out = Vec::new();
-    for p in backend.parked(project).await? {
-        let pending = unfinished(lab, &p.experiments);
-        if !pending.is_empty() {
-            out.push(Outcome::Waiting {
+    let (parked, errors) = backend.parked(project).await?;
+    for (task, error) in errors {
+        out.push(Outcome::Error { task, error });
+    }
+    for p in parked {
+        let c = check(lab, &p.experiments);
+        if !c.unreadable.is_empty() {
+            let tr = record.tasks.entry(p.task.clone()).or_default();
+            let n = tr.unreadable.entry(p.handoff.clone()).or_insert(0);
+            *n += 1;
+            let n = *n;
+            let key = format!("unreadable:{}", p.handoff);
+            let due = n >= UNREADABLE_NOTE_AFTER && !tr.noted.contains(&key);
+            write_record(&dir, &record)?;
+            if due {
+                let w: Vec<String> = c
+                    .unreadable
+                    .iter()
+                    .map(|(i, e)| format!("{i} ({e})"))
+                    .collect();
+                let note = format!(
+                    "resume: the state of parked experiment(s) could not be read on {n}                      consecutive passes: {}. The task stays blocked until it can be read;                      check the id and the timer's SystemsLab URL, or remove the                      `experiment` label to stop resuming it.",
+                    w.join("; ")
+                );
+                if let Err(e) = backend.note(&p.task, &note).await {
+                    out.push(Outcome::Error {
+                        task: p.task,
+                        error: format!("adding a note: {e:#}"),
+                    });
+                    continue;
+                }
+                record
+                    .tasks
+                    .entry(p.task.clone())
+                    .or_default()
+                    .noted
+                    .insert(key);
+                write_record(&dir, &record)?;
+            }
+            out.push(Outcome::Unreadable {
                 task: p.task,
-                pending,
+                errors: c.unreadable,
             });
             continue;
         }
         let tr = record.tasks.entry(p.task.clone()).or_default();
-        if p.experiments.iter().all(|e| tr.resumed.contains(e)) {
-            if tr.noted.insert(p.handoff.clone()) {
-                write_record(&dir, &record)?;
-                let note = format!(
-                    "resume: the latest handoff parks on {} again, and the task was already \
-                     dispatched after they finished; not dispatched. A parked handoff must \
-                     name an experiment that has not been resumed on.",
-                    p.experiments.join(", ")
-                );
-                backend.note(&p.task, &note).await?;
-            }
-            out.push(Outcome::Stale { task: p.task });
+        if tr.unreadable.remove(&p.handoff).is_some() {
+            write_record(&dir, &record)?;
+        }
+        if !c.pending.is_empty() {
+            out.push(Outcome::Waiting {
+                task: p.task,
+                pending: c.pending,
+            });
             continue;
         }
+        let tr = record.tasks.entry(p.task.clone()).or_default();
+        let stale = p.experiments.iter().all(|e| tr.resumed.contains(e));
         let tries = tr.tries.get(&p.handoff).copied().unwrap_or(0);
-        if tries >= MAX_TRIES {
-            if tr.noted.insert(p.handoff.clone()) {
+        if stale || tries >= MAX_TRIES {
+            if !tr.noted.contains(&p.handoff) {
+                let note = if stale {
+                    format!(
+                        "resume: the latest handoff parks on {} again, and the task was already \
+                         dispatched after they finished; not dispatched. A parked handoff must \
+                         name an experiment that has not been resumed on.",
+                        p.experiments.join(", ")
+                    )
+                } else {
+                    format!(
+                        "resume: every parked experiment finished, but dispatching the task \
+                         failed {tries} times; left blocked for the lead."
+                    )
+                };
+                if let Err(e) = backend.note(&p.task, &note).await {
+                    out.push(Outcome::Error {
+                        task: p.task,
+                        error: format!("adding a note: {e:#}"),
+                    });
+                    continue;
+                }
+                record
+                    .tasks
+                    .entry(p.task.clone())
+                    .or_default()
+                    .noted
+                    .insert(p.handoff.clone());
                 write_record(&dir, &record)?;
-                let note = format!(
-                    "resume: every parked experiment finished, but dispatching the task \
-                     failed {tries} times; left blocked for the lead."
-                );
-                backend.note(&p.task, &note).await?;
             }
-            out.push(Outcome::GaveUp { task: p.task });
+            out.push(if stale {
+                Outcome::Stale { task: p.task }
+            } else {
+                Outcome::GaveUp { task: p.task }
+            });
             continue;
         }
         // Counted before dispatching, so a run that stops here still counts.
@@ -366,7 +466,7 @@ pub struct Live {
 }
 
 impl Backend for Live {
-    async fn parked(&self, project: &str) -> Result<Vec<Parked>> {
+    async fn parked(&self, project: &str) -> Result<(Vec<Parked>, Vec<(String, String)>)> {
         let r: Value = self
             .tracker
             .call(
@@ -381,6 +481,7 @@ impl Backend for Live {
             )
             .await?;
         let mut out = Vec::new();
+        let mut errors = Vec::new();
         for t in r["items"].as_array().into_iter().flatten() {
             let Some(task) = t["ref"].as_str() else {
                 continue;
@@ -388,10 +489,17 @@ impl Backend for Live {
             if !t["lease_holder"].is_null() {
                 continue;
             }
-            let h: Value = self
+            let h: Value = match self
                 .tracker
                 .call("list_handoffs", json!({ "task": task, "limit": 1 }))
-                .await?;
+                .await
+            {
+                Ok(h) => h,
+                Err(e) => {
+                    errors.push((task.to_string(), format!("listing handoffs: {e:#}")));
+                    continue;
+                }
+            };
             let Some(latest) = h["items"].as_array().and_then(|i| i.first()) else {
                 continue;
             };
@@ -405,7 +513,7 @@ impl Backend for Live {
                 experiments,
             });
         }
-        Ok(out)
+        Ok((out, errors))
     }
 
     async fn dispatch(&self, task: &str) -> Result<String> {
@@ -428,8 +536,21 @@ impl Backend for Live {
     }
 }
 
+/// `resume`'s exit status for a pass's outcomes: 1 when any task could not
+/// be dispatched, had an unreadable experiment state, or failed, else 0.
+pub fn exit_status(outcomes: &[Outcome]) -> i32 {
+    let bad = outcomes.iter().any(|o| {
+        matches!(
+            o,
+            Outcome::NotDispatched { .. } | Outcome::Unreadable { .. } | Outcome::Error { .. }
+        )
+    });
+    i32::from(bad)
+}
+
 /// `autobahn-client resume`. Exit status 0 when the pass ran or was
-/// skipped; 1 when it failed or a dispatch failed.
+/// skipped; 1 when it failed, a dispatch failed, an experiment's state could
+/// not be read, or a task's handoffs or note failed.
 pub fn main(args: &[String]) -> i32 {
     use clap::Parser;
     /// Dispatch a project's parked experiment tasks again once SystemsLab
@@ -456,7 +577,9 @@ pub fn main(args: &[String]) -> i32 {
         /// The `systemslab` binary. Default: `systemslab` on PATH.
         #[arg(long)]
         systemslab: Option<PathBuf>,
-        /// SystemsLab instance. Default: the CLI's own (SYSTEMSLAB_URL).
+        /// SystemsLab instance. Default: the CLI's own (SYSTEMSLAB_URL). A
+        /// timer's environment does not carry a shell's SYSTEMSLAB_URL; pass
+        /// this, or set the variable in the unit.
         #[arg(long)]
         systemslab_url: Option<String>,
         /// autobahn-server base URL. Default: the config file's `server`,
@@ -532,12 +655,23 @@ pub fn main(args: &[String]) -> i32 {
             repo_dir,
         };
         if a.dry_run {
-            let mut out = Vec::new();
-            for t in live.parked(&a.project).await? {
-                let pending = unfinished(&lab, &t.experiments);
-                out.push(Outcome::Waiting {
-                    task: t.task,
-                    pending,
+            let (parked, errors) = live.parked(&a.project).await?;
+            let mut out: Vec<Outcome> = errors
+                .into_iter()
+                .map(|(task, error)| Outcome::Error { task, error })
+                .collect();
+            for t in parked {
+                let c = check(&lab, &t.experiments);
+                out.push(if c.unreadable.is_empty() {
+                    Outcome::Waiting {
+                        task: t.task,
+                        pending: c.pending,
+                    }
+                } else {
+                    Outcome::Unreadable {
+                        task: t.task,
+                        errors: c.unreadable,
+                    }
                 });
             }
             return Ok(Some(out));
@@ -560,7 +694,7 @@ pub fn main(args: &[String]) -> i32 {
             0
         }
         Ok(Some(outcomes)) => {
-            let mut status = 0;
+            let status = exit_status(&outcomes);
             if outcomes.is_empty() {
                 eprintln!("resume {p}: no parked experiment tasks");
             }
@@ -574,11 +708,21 @@ pub fn main(args: &[String]) -> i32 {
                             pending.iter().map(|(i, s)| format!("{i} ({s})")).collect();
                         eprintln!("resume {p}: {task}: waiting on {}", w.join(", "))
                     }
+                    Outcome::Unreadable { task, errors } => {
+                        let w: Vec<String> =
+                            errors.iter().map(|(i, e)| format!("{i} ({e})")).collect();
+                        eprintln!(
+                            "resume {p}: {task}: could not read the state of {}",
+                            w.join(", ")
+                        )
+                    }
+                    Outcome::Error { task, error } => {
+                        eprintln!("resume {p}: {task}: {error}")
+                    }
                     Outcome::Dispatched { task, job } => {
                         eprintln!("resume {p}: {task}: dispatched as job {job}")
                     }
                     Outcome::NotDispatched { task, error } => {
-                        status = 1;
                         eprintln!("resume {p}: {task}: dispatch failed: {error}")
                     }
                     Outcome::Stale { task } => {
@@ -661,13 +805,15 @@ mod tests {
     #[derive(Default)]
     struct FakeBackend {
         parked: Vec<Parked>,
+        list_errors: Vec<(String, String)>,
         fail: bool,
+        fail_notes: std::sync::atomic::AtomicBool,
         dispatched: std::sync::Mutex<Vec<String>>,
         notes: std::sync::Mutex<Vec<String>>,
     }
     impl Backend for FakeBackend {
-        async fn parked(&self, _: &str) -> Result<Vec<Parked>> {
-            Ok(self.parked.clone())
+        async fn parked(&self, _: &str) -> Result<(Vec<Parked>, Vec<(String, String)>)> {
+            Ok((self.parked.clone(), self.list_errors.clone()))
         }
         async fn dispatch(&self, task: &str) -> Result<String> {
             self.dispatched.lock().unwrap().push(task.into());
@@ -677,6 +823,9 @@ mod tests {
             Ok(format!("job-{task}"))
         }
         async fn note(&self, task: &str, _: &str) -> Result<()> {
+            if self.fail_notes.load(std::sync::atomic::Ordering::SeqCst) {
+                bail!("server down");
+            }
             self.notes.lock().unwrap().push(task.into());
             Ok(())
         }
@@ -706,13 +855,6 @@ mod tests {
             parked: vec![parked("h1", &[A, B])],
             ..Default::default()
         };
-        let out = resume(&lab(&[(A, "success")]), &b, dir.path(), "AB")
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(
-            matches!(&out[0], Outcome::Waiting { pending, .. } if pending.len() == 1 && pending[0].0 == B)
-        );
         let out = resume(
             &lab(&[(A, "success"), (B, "pending")]),
             &b,
@@ -771,5 +913,132 @@ mod tests {
         }
         assert_eq!(b.dispatched.lock().unwrap().len(), MAX_TRIES as usize);
         assert_eq!(b.notes.lock().unwrap().len(), 1);
+    }
+
+    /// A state that cannot be read (SystemsLab unreachable, an unknown or
+    /// malformed id) is `Unreadable`, not `Waiting`, and is never
+    /// dispatched. After UNREADABLE_NOTE_AFTER consecutive passes the lead
+    /// gets one note; a failed note is sent again on the next pass. A pass
+    /// that reads every state resets the count.
+    #[test]
+    fn unreadable_and_failed_tasks_exit_1() {
+        let t = || "AB-1".to_string();
+        let e = || vec![(A.to_string(), "not found".to_string())];
+        assert_eq!(exit_status(&[]), 0);
+        assert_eq!(
+            exit_status(&[
+                Outcome::Waiting {
+                    task: t(),
+                    pending: e()
+                },
+                Outcome::Stale { task: t() },
+                Outcome::GaveUp { task: t() },
+                Outcome::Dispatched {
+                    task: t(),
+                    job: "j".into()
+                },
+            ]),
+            0
+        );
+        for o in [
+            Outcome::Unreadable {
+                task: t(),
+                errors: e(),
+            },
+            Outcome::Error {
+                task: t(),
+                error: "x".into(),
+            },
+            Outcome::NotDispatched {
+                task: t(),
+                error: "x".into(),
+            },
+        ] {
+            assert_eq!(exit_status(&[o.clone()]), 1, "{o:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unreadable_states_are_reported_and_noted_once() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let dir = tempfile::tempdir().unwrap();
+        let b = FakeBackend {
+            parked: vec![parked("h1", &[A, B])],
+            ..Default::default()
+        };
+        let one = lab(&[(A, "success")]);
+        for _ in 0..UNREADABLE_NOTE_AFTER - 1 {
+            let out = resume(&one, &b, dir.path(), "AB").await.unwrap().unwrap();
+            assert!(
+                matches!(&out[0], Outcome::Unreadable { errors, .. } if errors.len() == 1 && errors[0].0 == B),
+                "{out:?}"
+            );
+        }
+        assert!(b.notes.lock().unwrap().is_empty());
+        // The note is due, and fails: an error for the task, sent again next
+        // pass.
+        b.fail_notes.store(true, SeqCst);
+        let out = resume(&one, &b, dir.path(), "AB").await.unwrap().unwrap();
+        assert!(matches!(&out[0], Outcome::Error { .. }), "{out:?}");
+        b.fail_notes.store(false, SeqCst);
+        for _ in 0..2 {
+            let out = resume(&one, &b, dir.path(), "AB").await.unwrap().unwrap();
+            assert!(matches!(&out[0], Outcome::Unreadable { .. }), "{out:?}");
+        }
+        assert_eq!(b.notes.lock().unwrap().len(), 1);
+        assert!(b.dispatched.lock().unwrap().is_empty());
+        // Readable again: the count is reset.
+        let pending = lab(&[(A, "success"), (B, "running")]);
+        let out = resume(&pending, &b, dir.path(), "AB")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(&out[0], Outcome::Waiting { .. }), "{out:?}");
+        let r = read_record(&project_dir(dir.path(), "AB")).unwrap();
+        assert!(r.tasks["AB-1"].unreadable.is_empty());
+    }
+
+    /// A task whose handoffs cannot be listed, or whose note fails, is an
+    /// error for that task; the pass goes on to the others.
+    #[tokio::test]
+    async fn one_task_failing_does_not_stop_the_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut stale = parked("h1", &[A]);
+        stale.task = "AB-2".into();
+        let b = FakeBackend {
+            parked: vec![stale.clone(), parked("h2", &[B])],
+            list_errors: vec![("AB-3".into(), "listing handoffs: 500".into())],
+            ..Default::default()
+        };
+        {
+            // AB-2 was already resumed on A: its note is due.
+            let mut r = Record::default();
+            r.tasks
+                .entry("AB-2".into())
+                .or_default()
+                .resumed
+                .insert(A.into());
+            let d = project_dir(dir.path(), "AB");
+            std::fs::create_dir_all(&d).unwrap();
+            write_record(&d, &r).unwrap();
+        }
+        b.fail_notes
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let l = lab(&[(A, "success"), (B, "success")]);
+        let out = resume(&l, &b, dir.path(), "AB").await.unwrap().unwrap();
+        assert!(
+            matches!(&out[0], Outcome::Error { task, .. } if task == "AB-3"),
+            "{out:?}"
+        );
+        assert!(
+            matches!(&out[1], Outcome::Error { task, .. } if task == "AB-2"),
+            "{out:?}"
+        );
+        assert!(
+            matches!(&out[2], Outcome::Dispatched { task, .. } if task == "AB-1"),
+            "{out:?}"
+        );
+        let r = read_record(&project_dir(dir.path(), "AB")).unwrap();
+        assert!(r.tasks["AB-2"].noted.is_empty());
     }
 }
