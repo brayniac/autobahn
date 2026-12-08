@@ -139,3 +139,67 @@ fn the_maintain_skill_states_the_forbidden_actions() {
     // The sweep task's body carries the same section.
     assert!(autobahn_client::maintain::SKILL.contains("## Forbidden actions"));
 }
+
+const EXPERIMENT: &str =
+    include_str!("../../../plugins/autobahn-skills/skills/experiment/SKILL.md");
+const METHOD_REVIEW: &str =
+    include_str!("../../../plugins/autobahn-skills/skills/experiment/references/method-review.md");
+
+/// The experiment skill states the task template, the rack rules, the
+/// no-polling rule, the measured/inferred split and the park line the
+/// client parses; its method-review reference states each check (AB-148).
+#[test]
+fn the_experiment_skill_states_its_rules() {
+    let fm = EXPERIMENT
+        .strip_prefix("---\n")
+        .and_then(|s| s.split_once("\n---\n"))
+        .map(|(f, _)| f)
+        .expect("frontmatter");
+    assert!(fm.lines().any(|l| l == "name: experiment"), "{fm}");
+    for section in [
+        "## Question",
+        "## Prediction",
+        "## Arms",
+        "## Control",
+        "## Noise floor",
+        "## Host class and image",
+        "## Budget",
+        "## Deliverable",
+    ] {
+        assert!(EXPERIMENT.contains(section), "template lacks {section}");
+    }
+    for must in [
+        "one job per host",
+        "Never ssh to a hypervisor",
+        "list_hosts",
+        "Never poll in model turns",
+        "Measured:",
+        "Inferred:",
+        "experiments/<task ref>-<slug>",
+        "references/method-review.md",
+        "references/systemslab.md",
+        "`cs:bench`",
+        "`local-lab:lab`",
+    ] {
+        assert!(EXPERIMENT.contains(must), "experiment skill lacks {must:?}");
+    }
+    assert!(
+        EXPERIMENT.contains(&format!(
+            "`{}<experiment id>`",
+            autobahn_client::experiment::PARK_PREFIX
+        )),
+        "the skill's park line differs from the one the client parses"
+    );
+    for must in [
+        "Prediction first",
+        "Noise floor",
+        "Control",
+        "Traceability",
+        "Labels",
+        "Conclusion",
+        "autobahn-experiment-review",
+        "fresh reviewer agent",
+    ] {
+        assert!(METHOD_REVIEW.contains(must), "method review lacks {must:?}");
+    }
+}

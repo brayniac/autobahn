@@ -4915,7 +4915,7 @@ async fn an_experiment_task_gets_the_experiment_prompt() {
 fn stub_systemslab(s: &Setup, state_file: &Path) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let p = script(
-        &s,
+        s,
         "systemslab",
         &format!(
             "[ \"$1\" = api ] || exit 2\n\
