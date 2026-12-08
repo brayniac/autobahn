@@ -5,7 +5,9 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ## Unreleased
 
-### Upgrading
+## 0.1.14 - 2026-12-07
+
+### Upgrading from 0.1.13
 
 - Upgrade the server before the clients. A server at 0.1.13 or earlier
   accepts an attempt with the new `usage` field and drops it; an attempt sent
@@ -14,6 +16,15 @@ and a `v<digit>` tag builds the server's Debian package.
 - Run `autobahn-admin training-backfill-usage` once after upgrading the
   server. It recomputes usage and fills the new per-turn breakdown for every
   attempt with a stored trajectory. Migration 0012 is additive. (AB-146)
+- The client changes take effect only after the client is reinstalled on each
+  machine that runs it: from a v0.1.14 checkout,
+  `cargo install --path crates/autobahn-client --locked`, then reconnect the
+  `autobahn-client` MCP server or start a new session. A supervisor started by
+  the 0.1.13 binary keeps running 0.1.13's code until its job ends.
+- The autobahn-skills plugin is 0.4.6. The autobahn and lead-resume skills
+  finish a task with the client's `complete` (AB-28); the delegate skill
+  passes review usage to `review_attempt` (AB-146) and states what a task
+  that uses SystemsLab must say (#86).
 
 ### Added
 
