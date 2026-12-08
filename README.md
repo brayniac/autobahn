@@ -325,7 +325,13 @@ see) and passes:
   when the server is named `autobahn`).
 
 The command must not pass `--dangerously-skip-permissions`, another
-permission mode, `--settings`, `--add-dir` or `--plugin-dir`.
+permission mode, `--settings`, `--add-dir`, `--plugin-dir` or
+`--plugin-url`, and it may pass no flag other than these: -p, --print,
+--permission-mode, --tools, --setting-sources, --strict-mcp-config,
+--mcp-config, --allowedTools, --disallowedTools (or their dashed
+spellings), --output-format, --input-format, --verbose, --model,
+--max-budget-usd and --effort. An `--mcp-config` file path must be
+absolute, because the worker runs in the job's worktree.
 `--mcp-config` and `--allowedTools` take every following argument up to
 the next flag, so keep a flag between them and `{prompt}`. `maintain` also
 dispatches the job with `no_push`, so the supervisor commits and pushes

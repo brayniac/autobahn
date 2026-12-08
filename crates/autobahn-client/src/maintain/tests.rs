@@ -1551,3 +1551,49 @@ async fn a_sweep_task_is_given_up_after_the_retry_cap() {
     let c = read_cursor(&project_dir(dir.path(), "AB")).unwrap();
     assert_eq!(c.retries, [("AB-101".to_string(), 1)].into());
 }
+
+/// A flag the check does not know is refused, so a claude flag added later
+/// cannot widen the worker; `--plugin-url` gets its own reason.
+#[test]
+fn a_triage_worker_with_an_unknown_flag_is_refused() {
+    for (extra, want) in [
+        (
+            &["--plugin-url", "https://x/p.zip"][..],
+            "--plugin-url (a plugin",
+        ),
+        (
+            &["--plugin-url=https://x/p.zip"][..],
+            "--plugin-url (a plugin",
+        ),
+        (
+            &["--chrome"][..],
+            "--chrome, which this check does not know",
+        ),
+        (
+            &["--agents", "{}"][..],
+            "--agents, which this check does not know",
+        ),
+    ] {
+        let mut cmd = RESTRICTED.to_vec();
+        let at = cmd.len() - 1;
+        for (i, e) in extra.iter().enumerate() {
+            cmd.insert(at + i, e);
+        }
+        let p = triage_worker_problems(&triage_worker(&cmd), SERVER);
+        assert!(p.iter().any(|m| m.contains(want)), "{extra:?}: {p:?}");
+    }
+}
+
+/// A relative `--mcp-config` path is refused: the worker resolves it from
+/// the job's worktree, not from where `maintain` runs.
+#[test]
+fn a_relative_triage_mcp_config_path_is_refused() {
+    let mut w = triage_worker(RESTRICTED);
+    for a in &mut w.command {
+        if a.starts_with('{') {
+            *a = "triage-mcp.json".to_string();
+        }
+    }
+    let p = triage_worker_problems(&w, SERVER);
+    assert!(p.iter().any(|m| m.contains("must be absolute")), "{p:?}");
+}

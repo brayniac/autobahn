@@ -284,18 +284,50 @@ pub fn triage_worker_problems(w: &WorkerConfig, server: &str) -> Vec<String> {
             ));
         }
     }
-    for (flag, why) in [
+    let refused = [
         ("--dangerously-skip-permissions", "every tool would run"),
         (
             "--allow-dangerously-skip-permissions",
             "every tool could run",
         ),
         ("--plugin-dir", "a plugin can add MCP servers and hooks"),
+        ("--plugin-url", "a plugin can add MCP servers and hooks"),
         ("--settings", "its allow rules and hooks would apply"),
         ("--add-dir", "it widens what the session can reach"),
-    ] {
+    ];
+    for (flag, why) in refused {
         if has(flag) {
             out.push(format!("command passes {flag} ({why})"));
+        }
+    }
+    // Any other flag is refused unless it is one of these, so a claude flag
+    // this check does not know about cannot widen what the worker can do.
+    const KNOWN: &[&str] = &[
+        "-p",
+        "--print",
+        "--permission-mode",
+        "--tools",
+        "--setting-sources",
+        "--strict-mcp-config",
+        "--mcp-config",
+        "--allowedTools",
+        "--allowed-tools",
+        "--disallowedTools",
+        "--disallowed-tools",
+        "--output-format",
+        "--input-format",
+        "--verbose",
+        "--model",
+        "--max-budget-usd",
+        "--effort",
+    ];
+    for a in args.iter().filter(|a| a.starts_with('-')) {
+        let name = a.split_once('=').map_or(a.as_str(), |(n, _)| n);
+        if !KNOWN.contains(&name) && !refused.iter().any(|(f, _)| *f == name) {
+            out.push(format!(
+                "command passes {name}, which this check does not know; only {} are accepted",
+                KNOWN.join(", ")
+            ));
         }
     }
     let modes = values(&["--permission-mode"]);
@@ -333,6 +365,13 @@ pub fn triage_worker_problems(w: &WorkerConfig, server: &str) -> Vec<String> {
     for c in &configs {
         let text = if c.trim_start().starts_with('{') {
             Ok(c.clone())
+        } else if !Path::new(c).is_absolute() {
+            // The worker runs in the job's worktree, so a relative path would
+            // name a different file there than the one read here.
+            Err(format!(
+                "--mcp-config {c}: the path must be absolute (the worker resolves it \
+                 from the job's worktree)"
+            ))
         } else {
             std::fs::read_to_string(c).map_err(|e| format!("--mcp-config {c}: {e}"))
         };

@@ -57,8 +57,9 @@ and a `v<digit>` tag builds the server's Debian package.
   `--setting-sources ""`, `--strict-mcp-config`, an `--mcp-config` naming
   only the autobahn server over HTTP at the client's server URL, and
   `--allowedTools` naming only that server's tools; and not
-  `--dangerously-skip-permissions`, `--settings`, `--add-dir` or
-  `--plugin-dir`. The triage job is
+  `--dangerously-skip-permissions`, `--settings`, `--add-dir`,
+  `--plugin-dir`, `--plugin-url` or any flag outside a fixed list. The
+  triage job is
   dispatched with `no_push`: the supervisor commits and pushes nothing the
   worker leaves, and keeps a worktree the worker changed. Library callers:
   `Dispatcher::dispatch_opts` takes `JobOptions`, and `jobfiles::Spec` has

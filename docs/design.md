@@ -4327,8 +4327,16 @@ worker whose command:
   server, each starting `mcp__<its name>__`;
 - does not pass `--dangerously-skip-permissions`,
   `--allow-dangerously-skip-permissions`, `--settings` (its allow rules
-  and hooks apply whatever `--setting-sources` says), `--add-dir` or
-  `--plugin-dir`.
+  and hooks apply whatever `--setting-sources` says), `--add-dir`,
+  `--plugin-dir` or `--plugin-url`;
+- passes no other flag than `-p`, `--print`, `--permission-mode`,
+  `--tools`, `--setting-sources`, `--strict-mcp-config`, `--mcp-config`,
+  `--allowedTools`, `--disallowedTools` (or their dashed spellings),
+  `--output-format`, `--input-format`, `--verbose`, `--model`,
+  `--max-budget-usd` and `--effort`, so a Claude Code flag added later is
+  refused until the check lists it;
+- gives an `--mcp-config` file as an absolute path. The worker runs in the
+  job's worktree, so a relative path could name a different file there.
 
 Any other worker, and any other agent (pi's tool flags are not checked), is
 refused with the list of problems. Headless runs of Claude Code 2.1.339

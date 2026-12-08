@@ -136,7 +136,15 @@ changed.
    - none of `--dangerously-skip-permissions`,
      `--allow-dangerously-skip-permissions`, `--settings`, `--add-dir` or
      `--plugin-dir`. `--settings` is refused because its allow rules apply
-     even with `--setting-sources ""` (probe F below).
+     even with `--setting-sources ""` (probe F below);
+   - `--plugin-url`, and any flag outside a fixed list (`-p`, `--print`,
+     the required flags, `--allowedTools`/`--disallowedTools`,
+     `--output-format`, `--input-format`, `--verbose`, `--model`,
+     `--max-budget-usd`, `--effort`). The round-3 review found
+     `--plugin-url` accepted; a list of known flags refuses the next new
+     Claude Code flag as well, where a denylist would accept it;
+   - an `--mcp-config` file given as a relative path: the check reads it
+     from where `maintain` runs, the worker from the job's worktree.
 
    Chosen over defaulting to a `[workers.triage]` alone because a default
    name does not stop someone pointing `[maintain] worker` at the
@@ -300,6 +308,8 @@ changed.
   `last_retry` (1); no retry cap (1); not incrementing the retry count
   (2). Clearing the retry count after giving up survived the mutation:
   the sweep that follows stores a fresh cursor, so the clear was removed.
+- After the round-3 review (lead): skipping the known-flag check fails
+  `a_triage_worker_with_an_unknown_flag_is_refused` (1).
 - `tests/dispatch.rs`
   `the_maintain_live_backend_reads_bodies_and_dispatches_without_push`
   also runs `Live::give_up` against a test server: the task ends
