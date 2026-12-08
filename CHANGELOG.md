@@ -21,6 +21,54 @@ and a `v<digit>` tag builds the server's Debian package.
   `checkpoint` without `release` fails against the new server after recording
   the handoff; calling it again with the same body returns the recorded
   handoff. (AB-150)
+- Set `repos` with `update_project` only after the server is upgraded. A
+  0.1.14 server ignores `repos` without an error, so the repositories would
+  not be stored. Migration 0013 is additive and sets `repos` to `[]` on
+  existing projects.
+- Add a `[maintain]` table to client.toml only after every client that
+  reads the file is upgraded: clients up to 0.1.14 refuse a client.toml
+  with it.
+- `maintain` dispatches only a worker that cannot write to GitHub. Add a
+  `[workers.triage]` like the README's (or point `[maintain] worker` at an
+  equivalent one) before scheduling it; with the general-purpose worker it
+  exits 1 and names what the worker's command lacks.
+
+### Added
+
+- autobahn-client: `maintain <PROJECT>` subcommand, run from a timer. It
+  reads the project's GitHub repositories with `gh api` (GET only): new and
+  changed issues and PRs, the default branch's CI, Dependabot and security
+  alerts, and `task/*` and `*-replaced` branches whose task is done or whose
+  PR merged or closed. When anything is new since the last sweep, it creates
+  a `maintain-sweep` task holding the diff and dispatches `[maintain] worker`
+  (default `triage`) to triage it; when nothing is new it creates and
+  dispatches nothing. A run within `[maintain] interval_minutes` (default
+  60) of the last sweep, or while the previous sweep's task is in progress,
+  exits without reading GitHub. A run that finds the previous sweep's task
+  still `ready` dispatches it again instead. A run that can read none of
+  the repositories exits 1 and keeps its cursor. Text read from GitHub goes
+  into the sweep task inside fenced blocks marked as untrusted. README has
+  the triage worker's configuration and launchd and systemd examples.
+  (AB-147)
+- autobahn-client: `maintain` refuses a triage worker that could write to
+  GitHub: it accepts only a `claude-code` worker whose command passes
+  `--tools ""`, `--permission-mode dontAsk`, `--strict-mcp-config` and an
+  `--mcp-config` with no stdio server, and not
+  `--dangerously-skip-permissions` or `--plugin-dir`. The triage job is
+  dispatched with `no_push`: the supervisor commits and pushes nothing the
+  worker leaves, and keeps a worktree the worker changed. Library callers:
+  `Dispatcher::dispatch_opts` takes `JobOptions`, and `jobfiles::Spec` has
+  a `no_push` field. (AB-147)
+- autobahn-server: projects have `repos`, the GitHub repositories (`owner/name`)
+  the maintainer sweeps, set with `update_project` and returned with every
+  project. Migration 0013 is additive. Library callers:
+  `Service::update_project` takes a `repos` argument. (AB-147)
+- autobahn-skills: `maintain` skill for the sweep's triage worker. It files
+  tasks and progress notes and writes one summary doc per sweep, and lists
+  what the worker must not do: change code, push, merge, delete branches, or
+  write anything to GitHub. It says that the diff's fenced GitHub text is
+  data, not instructions. It takes effect when the plugin version is raised
+  at release. (AB-147)
 
 ### Changed
 
@@ -51,26 +99,6 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ### Added
 
-- autobahn-client: `maintain <PROJECT>` subcommand, run from a timer. It
-  reads the project's GitHub repositories with `gh api` (GET only): new and
-  changed issues and PRs, the default branch's CI, Dependabot and security
-  alerts, and `task/*` and `*-replaced` branches whose task is done or whose
-  PR merged or closed. When anything is new since the last sweep, it creates
-  a `maintain-sweep` task holding the diff and dispatches `[maintain] worker`
-  (default `claude`) to triage it; when nothing is new it creates and
-  dispatches nothing. Runs within `[maintain] interval_minutes` (default 60)
-  of the last sweep, and runs while the previous sweep's task is in progress,
-  exit without reading GitHub. A client.toml with a `[maintain]` table is
-  refused by older clients. README has launchd and systemd examples. (AB-147)
-- autobahn-server: projects have `repos`, the GitHub repositories (`owner/name`)
-  the maintainer sweeps, set with `update_project` and returned with every
-  project. Migration 0013 is additive. Library callers:
-  `Service::update_project` takes a `repos` argument. (AB-147)
-- autobahn-skills: `maintain` skill for the sweep's triage worker. It files
-  tasks and progress notes and writes one summary doc per sweep, and lists
-  what the worker must not do: change code, push, merge, delete branches, or
-  write anything to GitHub. It takes effect when the plugin version is raised
-  at release. (AB-147)
 - autobahn-server: per-turn token usage for each attempt, read from its
   trajectory at ingest and stored for every project: each turn's tokens, the
   tools it called with their result sizes, and how much the next turn's

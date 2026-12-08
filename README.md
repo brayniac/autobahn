@@ -267,23 +267,72 @@ nothing is dispatched. docs/design.md, "Maintainer", has the details.
 
 Set the repositories once with `update_project` (`repos`, a list of
 `owner/name`). An empty list sweeps the GitHub repository in the project's
-`repo`. Then configure the sweep in client.toml:
+`repo`. Then configure the sweep and its triage worker in client.toml:
 
 ```toml
 [maintain]
 interval_minutes = 60   # least time between sweeps of a project; default 60
-worker = "claude"       # worker that triages a non-empty diff; default "claude"
+worker = "triage"       # worker that triages a non-empty diff; default "triage"
+
+[workers.triage]
+agent = "claude-code"
+model = "claude-sonnet-5-5"
+billing = "subscription"
+headless = true
+command = ["claude", "-p",
+  "--permission-mode", "dontAsk",
+  "--tools", "",
+  "--strict-mcp-config", "--mcp-config", "/Users/me/.config/autobahn/triage-mcp.json",
+  "--allowedTools", "mcp__autobahn__get_task,mcp__autobahn__search_tasks,mcp__autobahn__create_task,mcp__autobahn__log_progress,mcp__autobahn__list_docs,mcp__autobahn__write_doc",
+  "--output-format", "stream-json", "--verbose", "--model", "{model}", "{prompt}"]
+trajectory_format = "claude-stream-json"
+trajectory_stdout = true
+token_env = "AUTOBAHN_TOKEN_TRIAGE_WORKER"
 ```
 
+`triage-mcp.json` (mode 600) lists the autobahn server only, with the
+triage worker's token:
+
+```json
+{"mcpServers": {"autobahn": {"type": "http", "url": "http://127.0.0.1:7400/mcp",
+  "headers": {"Authorization": "Bearer <the triage worker's token>"}}}}
+```
+
+The triage worker must not be able to write to GitHub, and `maintain`
+refuses to dispatch one that could. `gh` reads its token from the macOS
+keychain or its own config, so any worker with a shell could use it.
+`maintain` accepts only a `claude-code` worker whose command passes:
+
+- `--tools ""`: no built-in tools, so no Bash, Edit, Write or WebFetch.
+  `--allowedTools` alone is not enough: with
+  `--dangerously-skip-permissions`, a session limited that way still ran
+  Bash.
+- `--permission-mode dontAsk`: an MCP tool runs only if `--allowedTools`
+  names it.
+- `--strict-mcp-config` and an `--mcp-config` with no stdio server, so the
+  MCP servers registered for your own sessions are not loaded. The
+  autobahn-client server is one of those, and its `checkpoint` pushes.
+
+The command must not pass `--dangerously-skip-permissions`, another
+permission mode, or `--plugin-dir`. `--mcp-config` and `--allowedTools`
+take every following argument up to the next flag, so keep a flag between
+them and `{prompt}`. `maintain` also dispatches the job with `no_push`, so
+the supervisor commits and pushes nothing the worker leaves, and a changed
+worktree is kept for inspection.
+
 `autobahn-client maintain AB --dry-run` prints the diff without storing
-anything. A run less than `interval_minutes` after the last sweep exits
-without reading GitHub (`--force` overrides this). A run while the previous
-sweep's task is still `in_progress` logs that and skips. Each run needs
-`AUTOBAHN_TOKEN` (the actor that creates the sweep task), the worker's token
-(its `token` or `token_env` in client.toml), `gh` logged in, and the
-checkout the triage job's worktree is made from (`--repo`, default the
-current directory). Schedule it with launchd or systemd. The timer may fire
-more often than the interval.
+anything; it does not check the worker. A run less than `interval_minutes`
+after the last sweep exits without reading GitHub (`--force` overrides
+this). A run while the previous sweep's task is still `in_progress` logs
+that and skips. A run that finds the previous sweep's task still `ready`
+(its dispatch or its job failed) dispatches that task again and does not
+read GitHub. A run that can read none of the project's repositories (`gh`
+missing or logged out) exits 1 and leaves the cursor where it was. Each run
+needs `AUTOBAHN_TOKEN` (the actor that creates the sweep task), the
+worker's token (its `token` or `token_env` in client.toml), `gh` logged in,
+and the checkout the triage job's worktree is made from (`--repo`, default
+the current directory). Schedule it with launchd or systemd. The timer may
+fire more often than the interval.
 
 macOS, `~/Library/LaunchAgents/local.autobahn-maintain-ab.plist` (mode 600,
 since it holds tokens), loaded with
@@ -306,7 +355,7 @@ since it holds tokens), loaded with
   <dict>
     <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/Users/me/.local/bin</string>
     <key>AUTOBAHN_TOKEN</key><string>...</string>
-    <key>AUTOBAHN_TOKEN_CLAUDE_WORKER</key><string>...</string>
+    <key>AUTOBAHN_TOKEN_TRIAGE_WORKER</key><string>...</string>
   </dict>
   <key>StartInterval</key><integer>900</integer>
   <key>StandardErrorPath</key><string>/Users/me/Library/Logs/autobahn-maintain-ab.log</string>

@@ -389,7 +389,10 @@ pub fn task_body(diff: &Diff, saved: Option<&Path>) -> String {
 /// How long [`sweep`] retries the project's lock before reporting it held.
 /// A child another thread forked holds an `O_CLOEXEC` flock until it execs
 /// (docs/journal/2026-12-04-gc-lock-held-flake.md); a concurrent sweep holds
-/// it for its whole run, which is longer.
+/// it for its whole run, which is longer. In the test binary, where other
+/// tests fork children while a sweep runs, the retry makes that flake less
+/// likely. It does not remove the cause: a child that has not exec'd within
+/// 1 s still makes the sweep report `Locked`.
 const LOCK_WAIT: Duration = Duration::from_secs(1);
 
 async fn take_lock(path: &Path) -> Result<Option<std::fs::File>> {
