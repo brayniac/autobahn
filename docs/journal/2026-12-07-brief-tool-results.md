@@ -141,7 +141,7 @@ cut is in the history and handoff.
 
 - `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets
   --locked -- -D warnings`, `cargo test --workspace --all-targets --locked`:
-  see the PR for the final results.
+  all pass (667 tests in the workspace run, 0 failed).
 - Mutation: `brief_task` returning `t.clone()` fails
   `crates/autobahn-client/tests/handoff.rs` (the released task has no `body`
   or `acceptance`); it passed every test before that assertion was added.
