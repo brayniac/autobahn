@@ -8,16 +8,24 @@
 //!    project exits.
 //! 2. Exits if the last sweep was less than `[maintain] interval_minutes`
 //!    ago, unless `--force`.
-//! 3. Exits if a sweep task of the project (label `maintain-sweep`) is
-//!    `in_progress`: the previous sweep's triage is still running or queued.
+//! 3. Looks for a sweep task of the project (label `maintain-sweep`).
+//!    `in_progress`: the previous sweep's triage is still running or
+//!    queued, so it exits. `ready`: its dispatch or job failed, or a run
+//!    stopped after creating it; it dispatches that task again and exits.
+//!    Neither reads GitHub.
 //! 4. Reads the project's repos and tasks from the server and runs the
-//!    collector ([`collect::collect`]), which only reads GitHub.
+//!    collector ([`collect::collect`]), which only reads GitHub. If no
+//!    repository could be read, it fails and stores no cursor.
 //! 5. An empty diff: stores the cursor and exits. No task, no dispatch.
 //! 6. Otherwise: writes the diff under `sweeps/`, creates a sweep task whose
 //!    body holds the `maintain` skill and the diff, stores the cursor, and
 //!    dispatches the `[maintain] worker` on the task through the same
 //!    `Dispatcher` as the MCP `dispatch` tool, so the worker's billing
-//!    policy, `headless` and `max_jobs` apply.
+//!    policy, `headless` and `max_jobs` apply. The job is dispatched with
+//!    `no_push`: nothing the worker leaves is committed or pushed.
+//!
+//! Before any of that, `main` refuses a triage worker that could write to
+//! GitHub ([`triage_worker_problems`]).
 
 pub mod collect;
 
@@ -117,8 +125,9 @@ pub fn github_repo(url: &str) -> Option<String> {
 #[allow(async_fn_in_trait)]
 pub trait Backend {
     async fn project(&self, key: &str) -> Result<ProjectInfo>;
-    /// A sweep task of the project in `in_progress`, if any.
-    async fn running_sweep(&self, key: &str) -> Result<Option<String>>;
+    /// A sweep task of the project in `ready` or `in_progress`, if any:
+    /// its ref and state, an `in_progress` one first.
+    async fn open_sweep(&self, key: &str) -> Result<Option<(String, String)>>;
     async fn tasks(&self, key: &str) -> Result<Vec<TaskInfo>>;
     /// Create the sweep task; returns its ref.
     async fn create_sweep(&self, key: &str, title: &str, body: &str) -> Result<String>;
@@ -147,6 +156,14 @@ pub enum Outcome {
     /// The previous sweep's task is still in progress.
     Running {
         task: String,
+    },
+    /// A sweep task was still `ready` (its dispatch or its job failed, or a
+    /// run stopped between creating it and storing the cursor). It was
+    /// dispatched again and nothing was read from GitHub.
+    Retried {
+        task: String,
+        /// The job id, or why the dispatch failed.
+        job: std::result::Result<String, String>,
     },
     Empty {
         skipped: Vec<String>,
@@ -306,6 +323,10 @@ pub fn check_triage_worker(config: &Config, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// The cursor a run stores once its sweep task exists, in the project's
+/// directory until then.
+const PENDING_CURSOR: &str = "cursor.pending.json";
+
 /// `<state_dir>/maintain/<PROJECT>`.
 pub fn project_dir(state_dir: &Path, project: &str) -> PathBuf {
     state_dir
@@ -414,10 +435,24 @@ pub async fn sweep<B: Backend>(gh: &dyn GitHub, backend: &B, o: &SweepOptions) -
         );
     }
     if !o.dry_run
-        && let Some(task) = backend.running_sweep(&project.key).await?
+        && let Some((task, state)) = backend.open_sweep(&project.key).await?
     {
-        return Ok(Outcome::Running { task });
+        if state == "in_progress" {
+            return Ok(Outcome::Running { task });
+        }
+        // The task holds the diff it was created with. If the run that
+        // created it stopped before storing the cursor, the cursor it would
+        // have stored is in `cursor.pending.json`.
+        let pending = dir.join(PENDING_CURSOR);
+        if pending.exists() {
+            std::fs::rename(&pending, dir.join("cursor.json"))
+                .with_context(|| format!("renaming {}", pending.display()))?;
+        }
+        let job = backend.dispatch(&task).await.map_err(|e| format!("{e:#}"));
+        return Ok(Outcome::Retried { task, job });
     }
+    // Left by a run that stopped before its sweep task was created.
+    let _ = std::fs::remove_file(dir.join(PENDING_CURSOR));
     let tasks = backend.tasks(&project.key).await?;
     let input = collect::Input {
         project: &project.key,
@@ -429,6 +464,15 @@ pub async fn sweep<B: Backend>(gh: &dyn GitHub, backend: &B, o: &SweepOptions) -
     collect::redact_mixed(&mut diff);
     if o.dry_run {
         return Ok(Outcome::DryRun { diff });
+    }
+    if diff.repos.is_empty() {
+        // No repository was read (gh missing or logged out, a token with
+        // no access). Storing the cursor would record a sweep that did not
+        // happen.
+        bail!(
+            "no repository could be read; the cursor is unchanged: {}",
+            diff.skipped.join("; ")
+        );
     }
     if diff.is_empty() {
         write_cursor(&dir, &next)?;
@@ -448,11 +492,19 @@ pub async fn sweep<B: Backend>(gh: &dyn GitHub, backend: &B, o: &SweepOptions) -
         o.now.format("%Y-%m-%d %H:%M UTC"),
         diff.len()
     );
+    // The cursor to store once the task exists. A run that stops between
+    // creating the task and storing the cursor leaves it here, and the next
+    // run, finding the task `ready`, stores it then.
+    write_atomic(
+        &dir.join(PENDING_CURSOR),
+        &serde_json::to_vec_pretty(&next).expect("a cursor serializes"),
+    )?;
     let task = backend
         .create_sweep(&project.key, &title, &task_body(&diff, Some(&saved)))
         .await?;
     // The diff is in the task now; a failed dispatch does not lose it.
-    write_cursor(&dir, &next)?;
+    std::fs::rename(dir.join(PENDING_CURSOR), dir.join("cursor.json"))
+        .context("storing the cursor")?;
     match backend.dispatch(&task).await {
         Ok(job) => Ok(Outcome::Dispatched {
             task,
@@ -499,19 +551,35 @@ impl Backend for Live {
         })
     }
 
-    async fn running_sweep(&self, key: &str) -> Result<Option<String>> {
+    async fn open_sweep(&self, key: &str) -> Result<Option<(String, String)>> {
         let r: Value = self
             .tracker
             .call(
                 "search_tasks",
-                json!({ "project": key, "label": SWEEP_LABEL, "states": ["in_progress"], "limit": 1 }),
+                json!({
+                    "project": key,
+                    "label": SWEEP_LABEL,
+                    "states": ["ready", "in_progress"],
+                    "limit": 50,
+                }),
             )
             .await?;
-        Ok(r["items"]
+        let items: Vec<(String, String)> = r["items"]
             .as_array()
-            .and_then(|a| a.first())
-            .and_then(|t| t["ref"].as_str())
-            .map(String::from))
+            .into_iter()
+            .flatten()
+            .filter_map(|t| {
+                Some((
+                    t["ref"].as_str()?.to_string(),
+                    t["state"].as_str()?.to_string(),
+                ))
+            })
+            .collect();
+        Ok(items
+            .iter()
+            .find(|(_, s)| s == "in_progress")
+            .or_else(|| items.iter().find(|(_, s)| s == "ready"))
+            .cloned())
     }
 
     async fn tasks(&self, key: &str) -> Result<Vec<TaskInfo>> {
@@ -519,7 +587,14 @@ impl Backend for Live {
             .tracker
             .call(
                 "search_tasks",
-                json!({ "project": key, "open_only": false, "limit": TASK_LIMIT }),
+                // `body` is needed for linking (`Item:` lines). AB-150 makes
+                // brief results, which have none, the default.
+                json!({
+                    "project": key,
+                    "open_only": false,
+                    "limit": TASK_LIMIT,
+                    "detail": "full",
+                }),
             )
             .await?;
         let items = r["items"].clone();
@@ -725,6 +800,18 @@ pub fn main(args: &[String]) -> i32 {
                 "maintain {p}: the previous sweep's task {task} is still in progress; skipped"
             );
             0
+        }
+        Ok(Outcome::Retried { task, job: Ok(job) }) => {
+            eprintln!(
+                "maintain {p}: the earlier sweep task {task} was still ready; dispatched it again as job {job}; GitHub not read"
+            );
+            0
+        }
+        Ok(Outcome::Retried { task, job: Err(e) }) => {
+            eprintln!(
+                "maintain {p}: the earlier sweep task {task} is still ready; dispatching it again failed: {e}"
+            );
+            1
         }
         Ok(Outcome::Empty { skipped }) => {
             for s in &skipped {
