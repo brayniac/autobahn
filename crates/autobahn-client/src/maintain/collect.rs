@@ -282,12 +282,7 @@ fn names_item(text: &str, repo: &str, number: u64) -> bool {
 
 /// Tasks an item links to: refs it names that are tasks of the project, and
 /// tasks that name it.
-fn link(
-    tasks: &[TaskInfo],
-    key: &str,
-    texts: &[&str],
-    item: Option<(&str, u64)>,
-) -> Vec<String> {
+fn link(tasks: &[TaskInfo], key: &str, texts: &[&str], item: Option<(&str, u64)>) -> Vec<String> {
     let known: BTreeSet<&str> = tasks.iter().map(|t| t.reference.as_str()).collect();
     let mut out: BTreeSet<String> = texts
         .iter()
@@ -365,7 +360,15 @@ fn sweep_repo(
         ..Default::default()
     };
     issues_and_prs(gh, input, repo, old, &mut next, &mut items, skipped)?;
-    ci(gh, repo, &default_branch, old, &mut next, &mut items, skipped);
+    ci(
+        gh,
+        repo,
+        &default_branch,
+        old,
+        &mut next,
+        &mut items,
+        skipped,
+    );
     alerts(gh, repo, old, &mut next, &mut items, skipped);
     branches(
         gh,
@@ -448,7 +451,12 @@ fn issues_and_prs(
             key: format!("{repo}#{number}"),
             kind: Kind::Issue,
             change,
-            tasks: link(input.tasks, input.project, &[&title, &body], Some((repo, number))),
+            tasks: link(
+                input.tasks,
+                input.project,
+                &[&title, &body],
+                Some((repo, number)),
+            ),
             title,
             url: s(i, "html_url"),
             author: i["user"]["login"].as_str().map(String::from),

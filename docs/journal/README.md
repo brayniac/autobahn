@@ -85,6 +85,7 @@ Newest first. Entries dated 2026-11-30 are retrospective, reconstructed on
 
 | Opened | Effort | Status | Result |
 | --- | --- | --- | --- |
+| 2026-12-07 | [Maintainer: a scheduled sweep of a project's repos into tasks](2026-12-07-maintainer-sweep.md) | shipped | `autobahn-client maintain`: `projects.repos` on the server, local cursor per project and repo, diff in a `maintain-sweep` task with the skill copied in, triage dispatched only for a non-empty diff and skipped while the last sweep task is in progress; no GitHub writes |
 | 2026-12-07 | [Token accounting: per-turn usage, review usage, rollups](2026-12-07-token-accounting.md) | shipped | Per-turn breakdown stored at ingest; review usage from subagent transcripts; task and worker rollups; Claude totals now sum every result line; lead usage deferred |
 | 2026-12-07 | [Brief tool results: no echoes, `detail` on read tools](2026-12-07-brief-tool-results.md) | shipped | Write tools return acknowledgements; `detail` brief/full on get_task, search_tasks, project_brief, job_status, pickup; breaking for parsers |
 | 2026-12-07 | [A running client sends kept releases](2026-12-07-running-client-kept-releases.md) | shipped | Every 60 s while a `release.pending.json` exists, 10 s budget per pass; a release already applied is reported as released |

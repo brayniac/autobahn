@@ -9,14 +9,16 @@ const LEAD_SUSPEND: &str =
     include_str!("../../../plugins/autobahn-skills/skills/lead-suspend/SKILL.md");
 const LEAD_RESUME: &str =
     include_str!("../../../plugins/autobahn-skills/skills/lead-resume/SKILL.md");
+const MAINTAIN: &str = include_str!("../../../plugins/autobahn-skills/skills/maintain/SKILL.md");
 
 /// Each skill's directory name, its SKILL.md, and the fewest rows its tool
 /// table may have (a table shorter than that was probably not parsed).
-const SKILLS: [(&str, &str, usize); 4] = [
+const SKILLS: [(&str, &str, usize); 5] = [
     ("autobahn", SKILL, 10),
     ("delegate", DELEGATE, 10),
     ("lead-suspend", LEAD_SUSPEND, 10),
     ("lead-resume", LEAD_RESUME, 10),
+    ("maintain", MAINTAIN, 6),
 ];
 
 /// Rows of the form "| `tool` | server | ..." from a skill's tool tables:
@@ -113,3 +115,27 @@ fn frontmatter_names_each_skill() {
 
 #[path = "../../../test-support/hygiene.rs"]
 mod hygiene;
+
+/// The maintainer's triage worker is told what it must not do (AB-147).
+#[test]
+fn the_maintain_skill_states_the_forbidden_actions() {
+    let section = MAINTAIN
+        .split("## Forbidden actions")
+        .nth(1)
+        .and_then(|s| s.split("\n## ").next())
+        .expect("maintain skill has a Forbidden actions section");
+    for must in [
+        "Change code",
+        "push",
+        "merge",
+        "Delete a branch",
+        "Write anything to GitHub",
+        "POST, PATCH, PUT or DELETE",
+        "label",
+        "close",
+    ] {
+        assert!(section.contains(must), "Forbidden actions lacks {must:?}");
+    }
+    // The sweep task's body carries the same section.
+    assert!(autobahn_client::maintain::SKILL.contains("## Forbidden actions"));
+}

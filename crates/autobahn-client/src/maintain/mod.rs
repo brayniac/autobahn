@@ -141,11 +141,19 @@ pub struct SweepOptions {
 pub enum Outcome {
     /// Another run holds the project's lock.
     Locked,
-    NotDue { last: DateTime<Utc> },
+    NotDue {
+        last: DateTime<Utc>,
+    },
     /// The previous sweep's task is still in progress.
-    Running { task: String },
-    Empty { skipped: Vec<String> },
-    DryRun { diff: Diff },
+    Running {
+        task: String,
+    },
+    Empty {
+        skipped: Vec<String>,
+    },
+    DryRun {
+        diff: Diff,
+    },
     Dispatched {
         task: String,
         job: String,
@@ -232,7 +240,11 @@ pub async fn sweep<B: Backend>(gh: &dyn GitHub, backend: &B, o: &SweepOptions) -
     if !o.force
         && !o.dry_run
         && let Some(last) = cursor.last_sweep
-        && o.now.signed_duration_since(last).to_std().unwrap_or_default() < o.interval
+        && o.now
+            .signed_duration_since(last)
+            .to_std()
+            .unwrap_or_default()
+            < o.interval
     {
         return Ok(Outcome::NotDue { last });
     }
@@ -413,6 +425,11 @@ pub fn main(args: &[String]) -> i32 {
         /// nothing.
         #[arg(long)]
         dry_run: bool,
+        /// Print the sweep task body for a diff saved under
+        /// `<state_dir>/maintain/<PROJECT>/sweeps/`, and exit. Needs no
+        /// server or token.
+        #[arg(long, value_name = "DIFF_JSON")]
+        render: Option<PathBuf>,
         /// Repository checkout the triage job's worktree is made from.
         /// Default: the current directory.
         #[arg(long)]
@@ -426,7 +443,7 @@ pub fn main(args: &[String]) -> i32 {
         server: Option<String>,
         /// Bearer token for the actor that creates sweep tasks.
         #[arg(long, env = "AUTOBAHN_TOKEN", hide_env_values = true)]
-        token: String,
+        token: Option<String>,
         /// Client config. Default: $AUTOBAHN_CONFIG, else
         /// ~/.config/autobahn/client.toml.
         #[arg(long)]
@@ -443,6 +460,25 @@ pub fn main(args: &[String]) -> i32 {
             let _ = e.print();
             return if e.use_stderr() { 2 } else { 0 };
         }
+    };
+    if let Some(path) = &a.render {
+        let diff: Result<Diff> = std::fs::read(path)
+            .with_context(|| format!("reading {}", path.display()))
+            .and_then(|b| serde_json::from_slice(&b).context("parsing the diff"));
+        return match diff {
+            Ok(d) => {
+                print!("{}", task_body(&d, Some(path)));
+                0
+            }
+            Err(e) => {
+                eprintln!("maintain: {e:#}");
+                1
+            }
+        };
+    }
+    let Some(token) = a.token.clone() else {
+        eprintln!("maintain: --token or AUTOBAHN_TOKEN is required");
+        return 2;
     };
     let p = a.project.to_ascii_uppercase();
     let run = async move {
@@ -482,7 +518,7 @@ pub fn main(args: &[String]) -> i32 {
             },
         );
         let live = Live {
-            tracker: Tracker::new(&server, &a.token),
+            tracker: Tracker::new(&server, &token),
             dispatcher,
             worker,
             repo_dir,

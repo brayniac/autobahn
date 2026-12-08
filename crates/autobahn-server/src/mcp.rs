@@ -532,7 +532,9 @@ impl Mcp {
             .await)
     }
 
-    #[tool(description = "Change a project's name, summary, status, repo or the repos its maintainer sweeps.")]
+    #[tool(
+        description = "Change a project's name, summary, status, repo or the repos its maintainer sweeps."
+    )]
     async fn update_project(
         &self,
         Extension(parts): Extension<Parts>,

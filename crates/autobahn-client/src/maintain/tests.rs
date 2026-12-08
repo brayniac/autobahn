@@ -98,11 +98,7 @@ impl GitHub for FakeGh {
         let r = repos.get(&name).ok_or(GhError::NotFound)?;
         let rest = &parts[3..];
         let paged = |v: Vec<Value>| {
-            if page > 1 {
-                json!([])
-            } else {
-                Value::Array(v)
-            }
+            if page > 1 { json!([]) } else { Value::Array(v) }
         };
         match rest {
             [] => Ok(json!({ "private": r.private, "default_branch": "main" })),
@@ -139,7 +135,7 @@ impl GitHub for FakeGh {
             ["pulls", n] => r
                 .pulls
                 .iter()
-                .find(|x| x["number"].to_string() == *n)
+                .find(|x| x["number"].as_u64().map(|v| v.to_string()).as_deref() == Some(*n))
                 .cloned()
                 .ok_or(GhError::NotFound),
             ["commits", _, "status"] => Ok(r.status.clone()),
@@ -236,7 +232,12 @@ fn items(d: &Diff) -> Vec<(String, Kind, Change)> {
 
 fn first_run_repo() -> FakeRepo {
     FakeRepo {
-        issues: vec![issue(1, "Crash on empty config", "steps...", "2026-12-07T09:00:00Z")],
+        issues: vec![issue(
+            1,
+            "Crash on empty config",
+            "steps...",
+            "2026-12-07T09:00:00Z",
+        )],
         status: json!({ "state": "failure", "sha": "badc0de1", "statuses": [
             { "context": "rack-ci/test", "state": "failure", "target_url": "http://ci/2" }
         ]}),
@@ -255,7 +256,11 @@ fn first_run_reports_new_issue_red_ci_and_stale_branch_and_a_second_reports_noth
         vec![
             ("acme/api#1".into(), Kind::Issue, Change::New),
             ("acme/api@main".into(), Kind::Ci, Change::Failing),
-            (format!("acme/api:{JOB_BRANCH}"), Kind::StaleBranch, Change::New),
+            (
+                format!("acme/api:{JOB_BRANCH}"),
+                Kind::StaleBranch,
+                Change::New
+            ),
         ]
     );
     let branch = &d.repos[0].items[2];
@@ -305,7 +310,13 @@ fn a_stored_cursor_survives_a_round_trip_through_its_file() {
 
 #[test]
 fn a_changed_pr_is_reported_once() {
-    let (i, p) = pr(2, "Add retries", "feature", "aaa111", "2026-12-07T09:30:00Z");
+    let (i, p) = pr(
+        2,
+        "Add retries",
+        "feature",
+        "aaa111",
+        "2026-12-07T09:30:00Z",
+    );
     let gh = FakeGh::with(FakeRepo {
         issues: vec![i],
         pulls: vec![p],
@@ -322,7 +333,13 @@ fn a_changed_pr_is_reported_once() {
 
     // A push to the PR.
     gh.edit(|r| {
-        let (i, p) = pr(2, "Add retries", "feature", "bbb222", "2026-12-07T11:30:00Z");
+        let (i, p) = pr(
+            2,
+            "Add retries",
+            "feature",
+            "bbb222",
+            "2026-12-07T11:30:00Z",
+        );
         r.issues = vec![i];
         r.pulls = vec![p];
     });
@@ -331,7 +348,10 @@ fn a_changed_pr_is_reported_once() {
         items(&d),
         vec![("acme/api#2".into(), Kind::PullRequest, Change::Changed)]
     );
-    assert_eq!(d.repos[0].items[0].detail["new_commits"], "aaa111 -> bbb222");
+    assert_eq!(
+        d.repos[0].items[0].detail["new_commits"],
+        "aaa111 -> bbb222"
+    );
     assert!(run(&gh, &mut c, "2026-12-07T13:00:00Z").is_empty());
 
     // It merges.
@@ -389,10 +409,20 @@ fn a_task_branch_with_a_merged_pr_is_stale_and_one_with_an_open_pr_is_not() {
     let (_, mut merged) = pr(10, "done", "task/ab-7", "s1", "2026-12-07T09:00:00Z");
     merged["state"] = json!("closed");
     merged["merged_at"] = json!("2026-12-07T09:00:00Z");
-    let (_, open) = pr(11, "wip", "task/ab-6-replaced", "s2", "2026-12-07T09:00:00Z");
+    let (_, open) = pr(
+        11,
+        "wip",
+        "task/ab-6-replaced",
+        "s2",
+        "2026-12-07T09:00:00Z",
+    );
     let gh = FakeGh::with(FakeRepo {
         pulls: vec![merged, open],
-        branches: vec!["main".into(), "task/ab-7".into(), "task/ab-6-replaced".into()],
+        branches: vec![
+            "main".into(),
+            "task/ab-7".into(),
+            "task/ab-6-replaced".into(),
+        ],
         ..Default::default()
     });
     let mut c = Cursor::default();
@@ -405,7 +435,10 @@ fn a_task_branch_with_a_merged_pr_is_stale_and_one_with_an_open_pr_is_not() {
         .collect();
     assert_eq!(
         stale,
-        vec![("acme/api:task/ab-7".to_string(), "PR #10 merged".to_string())]
+        vec![(
+            "acme/api:task/ab-7".to_string(),
+            "PR #10 merged".to_string()
+        )]
     );
 }
 
@@ -431,7 +464,8 @@ fn ci_is_reported_when_it_turns_red_on_a_new_commit_and_when_it_recovers() {
     gh.edit(|r| r.check_runs = vec![json!({ "name": "build", "status": "in_progress" })]);
     assert!(run(&gh, &mut c, "2026-12-07T12:00:00Z").is_empty());
     gh.edit(|r| {
-        r.check_runs = vec![json!({ "name": "build", "status": "completed", "conclusion": "success" })];
+        r.check_runs =
+            vec![json!({ "name": "build", "status": "completed", "conclusion": "success" })];
     });
     let d = run(&gh, &mut c, "2026-12-07T13:00:00Z");
     assert_eq!(
@@ -470,7 +504,11 @@ fn a_new_alert_is_reported_once_and_never_carries_the_secret() {
         items(&d),
         vec![
             ("acme/api!dependabot/5".into(), Kind::Alert, Change::New),
-            ("acme/api!secret-scanning/1".into(), Kind::Alert, Change::New),
+            (
+                "acme/api!secret-scanning/1".into(),
+                Kind::Alert,
+                Change::New
+            ),
         ]
     );
     assert_eq!(d.repos[0].items[0].title, "RCE in left-pad");
@@ -607,14 +645,20 @@ async fn triage_is_dispatched_only_when_the_diff_is_not_empty() {
     let o = opts(dir.path(), "2026-12-07T10:00:00Z");
     match sweep(&gh, &b, &o).await.unwrap() {
         Outcome::Dispatched { task, job, items } => {
-            assert_eq!((task.as_str(), job.as_str(), items), ("AB-101", "job-AB-101", 3));
+            assert_eq!(
+                (task.as_str(), job.as_str(), items),
+                ("AB-101", "job-AB-101", 3)
+            );
         }
         o => panic!("{o:?}"),
     }
     let created = b.created.lock().unwrap().clone();
     assert_eq!(created.len(), 1);
     let body = &created[0].1;
-    assert!(body.contains("## Forbidden actions"), "skill not in the body");
+    assert!(
+        body.contains("## Forbidden actions"),
+        "skill not in the body"
+    );
     assert!(body.contains("acme/api#1"));
     let saved: Vec<_> = std::fs::read_dir(project_dir(dir.path(), "AB").join("sweeps"))
         .unwrap()
@@ -697,7 +741,10 @@ async fn a_sweep_within_the_interval_exits_unless_forced() {
         sweep(&gh, &b, &o).await.unwrap(),
         Outcome::Empty { .. }
     ));
-    let o = opts(dir.path(), &(t("2026-12-07T10:30:00Z") + Dur::hours(1)).to_rfc3339());
+    let o = opts(
+        dir.path(),
+        &(t("2026-12-07T10:30:00Z") + Dur::hours(1)).to_rfc3339(),
+    );
     assert!(matches!(
         sweep(&gh, &b, &o).await.unwrap(),
         Outcome::Empty { .. }
@@ -792,4 +839,17 @@ fn gh_cli_sends_get_only() {
     assert_eq!(gh.get("repos/acme/api").unwrap(), json!({ "ok": 1 }));
     let logged = std::fs::read_to_string(&log).unwrap();
     assert!(logged.starts_with("api --method GET"), "{logged}");
+}
+
+/// The recorded diff used for the worker dry run (docs/journal entry for
+/// AB-147) parses as the current format and renders the skill and items.
+#[test]
+fn the_recorded_dry_run_diff_parses_and_renders() {
+    let d: Diff =
+        serde_json::from_str(include_str!("../../tests/fixtures/maintain/sweep.json")).unwrap();
+    assert_eq!(d.len(), 5);
+    let body = task_body(&d, None);
+    assert!(body.contains("## Forbidden actions"));
+    assert!(body.contains("acme/api#41"));
+    assert!(body.contains("(tasks: DRY-1)"));
 }

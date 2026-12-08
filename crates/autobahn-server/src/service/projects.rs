@@ -99,8 +99,7 @@ pub(crate) fn normalize_repos(repos: &[String]) -> Result<Vec<String>> {
                 && p.len() <= 100
                 && p != "."
                 && p != ".."
-                && p
-                    .chars()
+                && p.chars()
                     .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
         };
         let ok = matches!(t.split_once('/'), Some((o, n)) if part_ok(o) && part_ok(n));
@@ -310,6 +309,7 @@ impl Service {
         after_commit(self.get_project(actor, &key).await)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn update_project(
         &self,
         actor: &Actor,
