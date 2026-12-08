@@ -80,7 +80,7 @@ supply.
    "Job supervisors", subsection 2). The supervisor stops a worker that
    shows no progress (output, a commit, a handoff change or a running tool
    call) for the worker's `idle_timeout_minutes`, and any worker at its
-   `max_minutes`. `job_status` shows `deadline_ms` and
+   `max_minutes`. `job_status` with the job id shows `deadline_ms` and
    `last_progress_ms`; if a worker is waiting on something that prints
    nothing, `extend_job` moves its deadline out, up to the cap.
 5. Keep every dispatched job watched until it ends: a `wait_job` call in
@@ -104,7 +104,7 @@ supply.
    (the server's sweeper moved the task) may have written no release at
    all (`docs/design.md`, "Job supervisors"). A handoff written after a
    failed push names the worktree on this machine that holds the work.
-   If `job_status` shows `stopped_after_result: true`, the worker was
+   If `job_status` with the job id shows `stopped_after_result: true`, the worker was
    stopped after its last result; check its handoff for work it meant to
    resume before accepting.
 

@@ -519,7 +519,7 @@ again because the server may have applied it.
 | `write_handoff` | yes | A repeat stores a second handoff with the same body, code and agent. Readers take the newest handoff, which is the same. |
 | `POST /api/attempts` | yes | The attempt carries an idempotency key, and the server returns the stored attempt for a key it has seen ("Recording an attempt"). |
 | `claim_task` | no | A repeat by the same actor succeeds and records `lease_renewed` after the first claim. For a job, a `lease_renewed` after the job's claim fails the lease check (condition 2). `dispatch` returns the error; the worker's actor keeps the lease until it expires. `pickup` can be called again. |
-| `release_task` | no | A repeat after a release that was applied is refused, because the caller no longer holds the lease. A supervisor already handles a release with no answer: `finish` reports `FinishFail::Release`, and the supervisor makes the fallback release under the lease check (Job supervisors, subsection 3; test hooks `release_response_lost` and `fallback_release_no_response`). `checkpoint` says the handoff may or may not be recorded; a retried `checkpoint` with the same body returns the recorded handoff instead of the refusal ("Interrupted tool calls"). |
+| `release_task` | no | A repeat after a release that was applied is refused, because the caller no longer holds the lease. A supervisor already handles a release with no answer: `finish` reports `FinishFail::Release`, and the supervisor makes the fallback release under the lease check (Job supervisors, subsection 3; test hooks `release_response_lost` and `fallback_release_no_response`). `checkpoint` says the handoff may or may not be recorded; a retried `checkpoint` with the same body returns the recorded handoff's acknowledgement instead of the refusal ("Interrupted tool calls"). |
 | `create_task`, `complete_task`, `update_task`, `review_attempt` | not called by the client | Agents call these on the server's own MCP endpoint. |
 
 Reads (`whoami`, `get_task`, `list_handoffs` and the other query tools) are
@@ -4846,9 +4846,9 @@ while writes fail.
 ### Result shapes
 
 Each tool result enters the caller's context and is read again on every later
-turn, so a tool returns what the caller does not already have. The service
-layer and the REST API are unchanged; the shapes below are the MCP results
-(`autobahn-server/src/brief.rs`, `autobahn-types`).
+turn, so a tool returns what the caller does not already have. The shapes
+below are the MCP results (`autobahn-server/src/brief.rs`,
+`autobahn-types`).
 
 Write tools return an acknowledgement and never the text the caller sent:
 
@@ -4858,11 +4858,11 @@ Write tools return an acknowledgement and never the text the caller sent:
 | `update_task` | The same, and `changed`: the names of the fields the call set. |
 | `write_handoff` | `id`, `task`, `author`, `code`, `agent`, `created_at`. No `body`. |
 | `review_attempt` | `id`, `attempt`, `reviewer`, `verdict`, `findings` and `claims` as counts, `created_at`. No findings, claims or corrected handoff. |
-| `write_doc` | The doc summary (path, title, version). It never returned the body. |
-| `claim_task`, `release_task`, `log_progress` | Unchanged: the whole task (`claim_task` also the latest handoff). The client reads the lease from them. |
+| `write_doc` | The doc summary (path, title, version). The body is not in the result. |
+| `claim_task`, `release_task`, `log_progress` | The whole task (`claim_task` also the latest handoff). The client reads the lease from them. |
 
 The client's `checkpoint` returns `committed`, `code`, `handoff` as
-`{id, task, author, code, created_at}` and, with `release`, `task` as the
+`{id, task, author, code, agent, created_at}` and, with `release`, `task` as the
 acknowledgement fields above. `complete` returns `task` as the same fields and
 `git`.
 
@@ -4880,8 +4880,8 @@ The defaults follow who reads the result. A search or an orientation call
 scans many tasks and needs a title and a state; `get_task` is called for one
 task the caller is about to work on or review, and a single finished job is
 what the lead is about to review, so those return everything. `pickup` has
-no history to cut: `claim_task` never returned one. `wait_job`, `dispatch`,
-`cancel_job` and `extend_job` still return the whole job.
+no history to cut: `claim_task` returns none. `wait_job`, `dispatch`,
+`cancel_job` and `extend_job` return the whole job.
 
 Renaming a project's key is not an MCP tool; see "Renaming a project".
 

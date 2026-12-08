@@ -481,7 +481,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Orientation for a project in one call: summary, task counts by state, open tasks (ordered by state then priority), the same tasks grouped by workstream, the last 20 events and the doc index. by_workstream lists active workstreams by name (with open and done task counts, even if nothing is open), then done workstreams that still have open tasks, then a group with workstream null for tasks with no workstream; paused_workstreams lists paused ones separately. Each group's tasks are refs into open_tasks. Call this before working on a project. detail brief (default) gives open tasks as ref, title, state, priority, assignee and a 200-character body excerpt and the 5 newest events; full gives whole tasks and 20 events."
+        description = "Orientation for a project in one call: summary, task counts by state, open tasks (ordered by state then priority), the same tasks grouped by workstream, recent events and the doc index. by_workstream lists active workstreams by name (with open and done task counts, even if nothing is open), then done workstreams that still have open tasks, then a group with workstream null for tasks with no workstream; paused_workstreams lists paused ones separately. Each group's tasks are refs into open_tasks. Call this before working on a project. detail brief (default) gives open tasks as ref, title, state, priority, assignee and a 200-character body excerpt and the 5 newest events; full gives whole tasks and the 20 newest events."
     )]
     async fn project_brief(
         &self,

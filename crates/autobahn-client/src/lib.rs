@@ -209,7 +209,7 @@ impl Client {
         let refused = |msg: String| anyhow::anyhow!("checkpoint refused, nothing committed: {msg}");
         let detail: Value = self
             .tracker
-            .call("get_task", json!({ "task": a.task }))
+            .call("get_task", json!({ "task": a.task, "detail": "full" }))
             .await
             .map_err(|e| refused(format!("{e:#}")))?;
         let claim = checkpoints::last_claim(&detail);
@@ -388,7 +388,7 @@ impl Client {
             .filter(|h| rec.is(h, me))?;
         let task = if rec.release {
             self.tracker
-                .call::<Value>("get_task", json!({ "task": a.task }))
+                .call::<Value>("get_task", json!({ "task": a.task, "detail": "full" }))
                 .await
                 .ok()
                 .map(|v| brief_task(&v["task"]))
@@ -437,7 +437,7 @@ impl Client {
             Ok(t) => t,
             Err(e) if format!("{e:#}").contains("is already done") => self
                 .tracker
-                .call("get_task", json!({ "task": a.task }))
+                .call("get_task", json!({ "task": a.task, "detail": "full" }))
                 .await
                 .map(|v: Value| v.get("task").cloned().unwrap_or(v))?,
             Err(e) => return Err(e),

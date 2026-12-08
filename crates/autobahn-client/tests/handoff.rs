@@ -250,6 +250,12 @@ async fn handoff_across_users_agents_and_clones() {
     let sent = serde_json::to_value(&rel).unwrap();
     assert!(sent["handoff"]["id"].is_string(), "{sent}");
     assert!(!sent.to_string().contains("logout button"), "{sent}");
+    // The released task is the brief: no body or acceptance.
+    let t = rel.task.as_ref().unwrap();
+    assert!(
+        t.get("body").is_none() && t.get("acceptance").is_none(),
+        "{t}"
+    );
 
     // bob, on another clone with a different agent, picks it up.
     let p = s

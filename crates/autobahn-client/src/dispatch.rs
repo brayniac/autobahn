@@ -698,7 +698,7 @@ impl Dispatcher {
                 true
             } else if number(&s.job.task) == number(task) {
                 match tracker
-                    .call::<Value>("get_task", json!({ "task": s.job.task }))
+                    .call::<Value>("get_task", json!({ "task": s.job.task, "detail": "full" }))
                     .await
                 {
                     Ok(v) => v["task"]["ref"]
@@ -775,7 +775,9 @@ impl Dispatcher {
         // uses a former project key (after `project-rename`) or other case;
         // the task lock, the job, the prompt and a new branch's name use the
         // current one, so two spellings of one task take the same lock.
-        let resolved: Value = tracker.call("get_task", json!({ "task": task })).await?;
+        let resolved: Value = tracker
+            .call("get_task", json!({ "task": task, "detail": "full" }))
+            .await?;
         let task = resolved["task"]["ref"].as_str().unwrap_or(task).to_string();
         let task = task.as_str();
         // A dispatch that was interrupted (its client killed or exited
@@ -811,7 +813,9 @@ impl Dispatcher {
             }
         }
         // 4.
-        let current: Value = tracker.call("get_task", json!({ "task": task })).await?;
+        let current: Value = tracker
+            .call("get_task", json!({ "task": task, "detail": "full" }))
+            .await?;
         if let Some(holder) = current["task"]["lease_holder"].as_str() {
             bail!("{task} is leased by {holder}; it can be dispatched once released");
         }

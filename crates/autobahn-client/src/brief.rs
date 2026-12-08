@@ -36,6 +36,8 @@ pub struct JobBrief {
     pub id: String,
     pub task: String,
     pub worker: String,
+    /// The model the worker ran, if known.
+    pub model: Option<String>,
     pub state: JobState,
     pub phase: Option<String>,
     pub end: Option<String>,
@@ -61,6 +63,7 @@ impl JobBrief {
             id: j.id.clone(),
             task: j.task.clone(),
             worker: j.worker.clone(),
+            model: j.model.clone(),
             state: j.state,
             phase: j.phase.clone(),
             end: j.end.clone(),
@@ -133,7 +136,7 @@ mod tests {
             task: "WEB-1".into(),
             worker: "w".into(),
             agent: "claude-code".into(),
-            model: None,
+            model: Some("MODELMARK".into()),
             billing: Billing::Subscription,
             state: JobState::Succeeded,
             branch: "task/web-1".into(),
@@ -194,6 +197,7 @@ mod tests {
         let j = &v[0];
         assert_eq!(j["id"], "j");
         assert_eq!(j["state"], "succeeded");
+        assert_eq!(j["model"], "MODELMARK");
         assert_eq!(j["phase"], "done");
         assert_eq!(j["end"], "succeeded");
         assert_eq!(j["attempt"], "att1");

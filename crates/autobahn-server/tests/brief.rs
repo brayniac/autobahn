@@ -9,7 +9,7 @@ use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig
 use serde_json::{Value, json};
 
 use autobahn_server::api;
-use autobahn_server::model::{AgentInfo, AttemptOutcome, NewAttempt, TaskState, TextSource};
+use autobahn_server::model::{AgentInfo, AttemptOutcome, NewAttempt, TextSource};
 use autobahn_server::service::Service;
 
 type Client = RunningService<rmcp::RoleClient, ClientConfig>;
@@ -410,7 +410,7 @@ async fn get_task_is_full_by_default_and_brief_on_request() {
 }
 
 #[tokio::test]
-async fn an_unknown_state_is_still_rejected() {
+async fn an_unknown_project_is_rejected() {
     // A guard that the helpers above do not hide tool errors.
     let w = world().await;
     let r = call(
@@ -420,12 +420,11 @@ async fn an_unknown_state_is_still_rejected() {
     )
     .await;
     assert_eq!(r.is_error, Some(true));
-    let _ = TaskState::Ready;
 }
 
 /// Result sizes of one scripted dispatch, review and merge, old shape against
-/// new. The old shape of a write tool is the row it returned before AB-146's
-/// follow-up: the task, handoff or review as stored. Run it with
+/// new. The old shape of a write tool is the row it returned before AB-150:
+/// the task, handoff or review as stored. Run it with
 /// `cargo test -p autobahn-server --test brief -- --ignored --nocapture`.
 #[tokio::test]
 #[ignore = "prints a table; run by hand"]

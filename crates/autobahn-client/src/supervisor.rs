@@ -645,7 +645,11 @@ async fn lease_check_task(
     budget: Duration,
 ) -> (LeaseCheck, Option<Value>) {
     let v: Value = match tracker
-        .call_within("get_task", json!({ "task": task }), budget)
+        .call_within(
+            "get_task",
+            json!({ "task": task, "detail": "full" }),
+            budget,
+        )
         .await
     {
         Ok(v) => v,
@@ -994,7 +998,7 @@ async fn handoff_since_claim(
     worker_actor: &str,
 ) -> Option<bool> {
     let v: Value = tracker
-        .call("get_task", json!({ "task": task }))
+        .call("get_task", json!({ "task": task, "detail": "full" }))
         .await
         .ok()?;
     let claim = claim_event_id(&v, job_id, worker_actor)?;
