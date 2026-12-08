@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use autobahn_client::config::{Billing, Config, WorkerConfig};
-use autobahn_client::dispatch::{Dispatcher, HANDOFF_FILE, JobState, Options};
+use autobahn_client::dispatch::{Dispatcher, HANDOFF_FILE, JobOptions, JobState, Options};
 use autobahn_server::api;
 use autobahn_server::model::{Actor, TaskState};
 use autobahn_server::service::{NewTask, Service};
@@ -363,6 +363,69 @@ async fn failed_worker_returns_the_task_to_ready_with_its_output() {
     // A failed job keeps its worktree for inspection.
     assert!(!job.cleaned_up);
     assert!(job.worktree.exists());
+}
+
+/// Every ref on the bare remote.
+fn remote_refs(s: &Setup) -> String {
+    git(&s.remote, &["for-each-ref", "--format=%(refname)"])
+}
+
+/// A job dispatched with `no_push` (a maintainer sweep's triage, AB-147)
+/// commits and pushes nothing, though its worker committed, left a
+/// modified file and an untracked one. The task still goes to review.
+#[tokio::test]
+async fn a_no_push_job_pushes_nothing_the_worker_leaves() {
+    let s = setup().await;
+    let main_sha = git(&s.repo, &["rev-parse", "HEAD"]);
+    let before = remote_refs(&s);
+    let w = script(
+        &s,
+        "nopush.sh",
+        &format!("{GOOD}\necho changed >> README.md\n"),
+    );
+    let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
+    let job = d
+        .dispatch_opts("WEB-1", "pi-local", &s.repo, JobOptions { no_push: true })
+        .await
+        .unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    assert_eq!(remote_refs(&s), before, "a ref was pushed");
+    let code = job.code.unwrap();
+    assert_eq!(code.commit, main_sha);
+    assert_eq!(code.branch, None);
+    assert!(
+        job.warnings
+            .iter()
+            .any(|w| w.contains("no_push") && w.contains("README.md")),
+        "{:?}",
+        job.warnings
+    );
+    let t = s.svc.resolve_task(&s.admin, "WEB-1").await.unwrap();
+    assert_eq!(t.state, "review");
+    // The worktree keeps what the worker left.
+    assert!(job.worktree.join("notes.txt").exists());
+}
+
+/// A canceled `no_push` job pushes no side branch either.
+#[tokio::test]
+async fn a_canceled_no_push_job_pushes_no_side_branch() {
+    let s = setup().await;
+    let before = remote_refs(&s);
+    let w = script(
+        &s,
+        "slow-nopush.sh",
+        "echo x > left.txt\necho started\nexec sleep 30",
+    );
+    let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
+    let job = d
+        .dispatch_opts("WEB-2", "pi-local", &s.repo, JobOptions { no_push: true })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let job = d.cancel(&job.id).await.unwrap();
+    assert_eq!(job.state, JobState::Failed);
+    assert_eq!(remote_refs(&s), before, "a ref was pushed");
 }
 
 #[tokio::test]
