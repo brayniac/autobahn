@@ -365,7 +365,16 @@ impl Repo {
             "--".to_string(),
             ":/".to_string(),
         ];
-        add.extend(exclude.iter().map(|x| format!(":(top,literal,exclude){x}")));
+        // `git add` exits 1 when an exclude pathspec names an untracked path
+        // that git ignores (dispatch's handoff file is in `info/exclude`),
+        // and `--all` skips such a path anyway, so its pathspec is left out.
+        for x in exclude {
+            // check-ignore takes paths, not pathspecs; git runs at the top
+            // of the tree, which `exclude` is relative to.
+            if !self.git_ok(&["check-ignore", "--quiet", "--", x]).await {
+                add.push(format!(":(top,literal,exclude){x}"));
+            }
+        }
         self.git(&add.iter().map(String::as_str).collect::<Vec<_>>())
             .await?;
         for x in exclude {

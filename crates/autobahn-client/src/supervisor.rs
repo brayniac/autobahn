@@ -2223,6 +2223,19 @@ async fn prepare(sup: &Sup, prep: &mut Prepared) -> Result<(File, File)> {
     .await?;
     let push_target = repo.push_target(&spec.branch).await?;
     let base_commit = Repo::open(&spec.worktree).await?.head().await?;
+    // Before the snapshot, so this job does not report its own line as a
+    // change to `info/exclude`.
+    let exclude_warning = shared_state::exclude_handoff_file(&repo)
+        .await
+        .err()
+        .map(|e| {
+            format!(
+                "could not add {} to the repository's info/exclude, so a worker's \
+                 `git add -A` can commit it; the check before pushing still refuses such a \
+                 branch: {e:#}",
+                HANDOFF_FILE
+            )
+        });
     let shared_before = Snapshot::take(&repo).await?;
     let log_file = File::create(sup.log())?;
     let stdout = if spec.worker_config.trajectory_stdout {
@@ -2240,6 +2253,7 @@ async fn prepare(sup: &Sup, prep: &mut Prepared) -> Result<(File, File)> {
     sup.save(|s| {
         s.push_target = Some(push_target);
         s.job.base_commit = base_commit;
+        s.job.warnings.extend(exclude_warning);
     })?;
     Ok((stdout, log_file))
 }
@@ -3210,21 +3224,9 @@ async fn push_side_branch(
         .await
         .map_err(|e| (None, e))?;
     let tip = repo.head().await.map_err(|e| (None, e))?;
-    if repo
-        .git(&[
-            "--no-replace-objects",
-            "cat-file",
-            "-e",
-            &format!("{tip}:{HANDOFF_FILE}"),
-        ])
+    dispatch::refuse_handoff_in_history(&repo, &sup.st().job.base_commit, &tip)
         .await
-        .is_ok()
-    {
-        return Err((
-            Some(tip.clone()),
-            anyhow!("commit {tip} has {HANDOFF_FILE}; not pushing"),
-        ));
-    }
+        .map_err(|e| (Some(tip.clone()), e))?;
     let side_target = PushTarget {
         remote: target.remote.clone(),
         url: target.url.clone(),

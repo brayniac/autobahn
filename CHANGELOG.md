@@ -24,6 +24,21 @@ and a `v<digit>` tag builds the server's Debian package.
   method, recorded with `prompt_template: "autobahn-experiment-review"`.
   (AB-148)
 
+### Fixed
+
+- autobahn-client: a dispatched worker that committed its handoff file
+  `.autobahn-handoff.md` had it pushed in the task branch's history, in
+  0.1.15 and earlier. The client's own commit removed the file, and the
+  check before pushing looked only at that commit. The supervisor now adds
+  `/.autobahn-handoff.md` to the repository's `.git/info/exclude` when it
+  creates a job's worktree, so a worker's `git add -A` leaves the file out.
+  The line stays after the job and also applies to the main worktree. Before
+  pushing, every commit from the job's base commit is checked; if any adds or
+  changes the file (`git add -f`, or a hook), nothing is pushed and the job
+  fails with an error naming those commits. The worker prompt says where the
+  file lives and that it is never committed, so the `autobahn-dispatch` and
+  `autobahn-experiment` template versions change. (AB-153)
+
 ## 0.1.15 - 2026-12-08
 
 ### Upgrading from 0.1.14

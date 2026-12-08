@@ -1536,8 +1536,10 @@ async fn a_new_task_starts_from_the_remote_default_branch() {
     assert!(!files.contains("other.txt"), "{files}");
 }
 
-/// A worker that commits its handoff file along with its work. The file is
-/// still read as the handoff, and the branch tip does not contain it.
+/// A worker that runs `git add -A && git commit` with its handoff file
+/// present. The repository's info/exclude leaves the file out, so no
+/// commit in the pushed branch has it, and it is still read as the
+/// handoff.
 #[tokio::test]
 async fn a_committed_handoff_file_is_read_and_removed() {
     let s = setup().await;
@@ -1559,6 +1561,72 @@ async fn a_committed_handoff_file_is_read_and_removed() {
     );
     assert!(files.contains("feature.txt"), "{files}");
     assert!(!files.contains(HANDOFF_FILE), "{files}");
+    // No commit in the branch's history adds, changes or removes it.
+    let touched = git(
+        &s.remote,
+        &[
+            "log",
+            "--full-history",
+            "--format=%H",
+            "refs/heads/task/web-1",
+            "--",
+            HANDOFF_FILE,
+        ],
+    );
+    assert!(
+        touched.is_empty(),
+        "commits with the handoff file: {touched}"
+    );
+    let exclude = std::fs::read_to_string(s.repo.join(".git/info/exclude")).unwrap();
+    assert!(
+        exclude.lines().any(|l| l == format!("/{HANDOFF_FILE}")),
+        "{exclude}"
+    );
+}
+
+/// A worker that force-adds its handoff file, commits it, and changes it
+/// in a later commit. Neither the task branch nor a side branch is pushed,
+/// and the job's error names both commits.
+#[tokio::test]
+async fn a_force_added_handoff_file_is_not_pushed() {
+    let s = setup().await;
+    let shas = s.tmp.path().join("shas");
+    let w = script(
+        &s,
+        "force.sh",
+        &format!(
+            "echo feature > feature.txt\n\
+             printf '## Done\\nfirst\\n' > \"$AUTOBAHN_HANDOFF_PATH\"\n\
+             git add -A && git add -f \"$AUTOBAHN_HANDOFF_PATH\" && git commit -q -m one\n\
+             git rev-parse HEAD >> '{shas}'\n\
+             echo more >> feature.txt\n\
+             git commit -q -am two\n\
+             printf '## Done\\nsecond\\n' > \"$AUTOBAHN_HANDOFF_PATH\"\n\
+             git commit -q -am three\n\
+             git rev-parse HEAD >> '{shas}'",
+            shas = shas.display()
+        ),
+    );
+    let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Failed, "{:?}", job.error);
+    let err = job.error.clone().unwrap_or_default();
+    let shas = std::fs::read_to_string(&shas).unwrap();
+    let shas: Vec<&str> = shas.lines().collect();
+    assert_eq!(shas.len(), 2, "{shas:?}");
+    for c in &shas {
+        assert!(err.contains(c), "{c} not named in {err}");
+    }
+    assert!(err.contains("not pushing"), "{err}");
+    // Commit "two" does not touch the file and is not named.
+    let two = git(&job.worktree, &["rev-parse", &format!("{}^", shas[1])]);
+    assert!(!err.contains(&two), "{err}");
+    let branches = git(&s.remote, &["branch", "--list", "task/web-1*"]);
+    assert!(branches.trim().is_empty(), "pushed: {branches}");
+    // The handoff is still recorded against the task.
+    let hs = s.svc.list_handoffs(&s.admin, "WEB-1", 1).await.unwrap();
+    assert!(hs[0].body.contains("second"), "{}", hs[0].body);
 }
 
 /// Two tasks rendered from the same template record the same template name
