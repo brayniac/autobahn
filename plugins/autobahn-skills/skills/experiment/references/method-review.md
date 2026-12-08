@@ -49,6 +49,12 @@ experiment id, a log line, a doc section, a timestamp.
 10. Rack. The experiments ran on the host class and image the body named,
     within its budget (count the experiments in the context).
 
+For a parked attempt (its handoff has `autobahn-park:` lines and the task
+is `blocked`), there are no results yet. Check items 1, 2 and 3 against the
+plan (the floor and control are planned and submitted, rather than
+measured) and item 10; mark items 4 to 9 not applicable. The resumed
+attempt gets every item.
+
 Verdict: `accept` when every item passes; `reject` otherwise, with each
 failing item, what would fix it, and whether it needs new runs or only a
 corrected doc.

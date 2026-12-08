@@ -423,7 +423,9 @@ A task labelled `experiment` is a question answered by SystemsLab runs
 (the `experiment` skill; docs/design.md, "Experiments"). `dispatch` gives it
 the `autobahn-experiment` prompt. Its worker may park instead of waiting
 for the lab: it writes `autobahn-park: systemslab <experiment id>` lines in
-its handoff, and the task goes to `blocked` instead of `review`.
+its handoff, and the task goes to `blocked` instead of `review`. Only a job
+dispatched with that prompt parks, and lines inside a code fence do not
+count.
 
 `autobahn-client resume <PROJECT> --worker <W>` dispatches each parked task
 of the project again once SystemsLab reports every experiment it names as
@@ -436,6 +438,16 @@ each parked task and what it waits on. Run it from a timer, as for
 `maintain <PROJECT>`; every 5 minutes is enough for experiments that run
 for tens of minutes. The worker must be one that can run SystemsLab
 commands (not the triage worker).
+
+A timer's environment does not carry your shell's `SYSTEMSLAB_URL`. Pass
+`--systemslab-url` in the timer's command or set `SYSTEMSLAB_URL` in the
+unit (`Environment=` for systemd, `EnvironmentVariables` in the launchd
+plist); without it every state is unreadable. A run exits 1 when any
+experiment's state could not be read, a dispatch failed, or a task's
+handoffs or note could not be read or written; after 3 consecutive
+unreadable runs on one parked handoff the task gets a progress note. To
+stop a parked task from resuming, remove its `experiment` label or record a
+handoff with no park lines.
 
 ## Commands
 

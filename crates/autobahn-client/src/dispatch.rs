@@ -3229,7 +3229,8 @@ const TPL_TAIL: &str = "You are in a git worktree on a branch of your own. Commi
 const TPL_EXPERIMENT: &str = "This task is an experiment (label `experiment`): a question answered by \
      SystemsLab runs, not a change to merge. Follow the experiment skill, which is copied \
      below.\n\n\
-     - Check list_hosts before planning. SystemsLab runs one job per host. Never ssh to a \
+     - Check the hosts before planning (the SystemsLab MCP tool list_hosts, or \
+     `systemslab host list`). SystemsLab runs one job per host. Never ssh to a \
      hypervisor.\n\
      - Write the prediction, and the result that would refute it, into the SystemsLab \
      context's description before the first run.\n\

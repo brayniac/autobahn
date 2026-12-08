@@ -4409,32 +4409,47 @@ parks:
 1. It writes one line `autobahn-park: systemslab <experiment id>` per
    experiment in its handoff file, with the rest of the handoff, and ends
    its job.
-2. When the job succeeded and the handoff has at least one such line
-   (`experiment::parked_experiments`: the trimmed line starts with the
-   prefix and the rest is one UUID), `dispatch::finish` releases the task to
-   `blocked` instead of `review`, and the job's warnings say it parked. The
-   kept-release path (a release that ran out of retries, sent at the next
-   client start) chooses the state the same way
-   (`experiment::success_state`). A failed job never parks.
+2. When the job succeeded, was dispatched with the `autobahn-experiment`
+   prompt template, and the handoff has at least one such line
+   (`experiment::parked_experiments`: outside a ```` ``` ```` or `~~~`
+   fence, the trimmed line starts with the prefix and the rest is one
+   UUID), `dispatch::finish` releases the task to `blocked` instead of
+   `review`, and the job's warnings say it parked. The kept-release path (a
+   release that ran out of retries, sent at the next client start) chooses
+   the state the same way (`experiment::success_state`). A failed job never
+   parks. Park lines in any other job's handoff are text: an unlabelled
+   task parked that way would stay `blocked`, because `resume` lists only
+   labelled tasks.
 3. `autobahn-client resume <PROJECT> --worker <W>`, run from a timer, takes
    `<state_dir>/experiments/<PROJECT>/lock`, lists the project's `blocked`
    tasks labelled `experiment` with no lease, and reads each one's latest
    handoff. For a handoff with park lines it asks SystemsLab for each
    experiment's state (`systemslab api api/v1/experiment/<id>`, field
    `state`). Any state not in `success`, `failure`, `error`, `cancelled`,
-   `timeout`, or one that cannot be read, leaves the task waiting.
+   `timeout` leaves the task waiting. A state that cannot be read (no
+   `SYSTEMSLAB_URL` in the timer's environment, a 404 for an unknown id, a
+   400 for a malformed one) also leaves it waiting, but is reported as
+   unreadable and makes the run exit 1; after 3 consecutive unreadable
+   passes on one parked handoff the task gets one progress note.
 4. Otherwise it dispatches the task to `--worker` through the same
    `Dispatcher` as the MCP `dispatch` tool. The resumed worker's prompt
    includes the parked handoff, so it has the ids.
 
 `<state_dir>/experiments/<PROJECT>/resumed.json` keeps, per task, the
 experiment ids a dispatch has started on, the dispatches tried per parked
-handoff id, and which handoffs the lead was told about. A parked handoff
+handoff id, the consecutive unreadable passes per parked handoff, and
+which notes the lead was sent. A note is recorded as sent only after
+`log_progress` succeeds. A failure on one task (listing its handoffs,
+adding its note) is reported for that task, makes the run exit 1, and does
+not stop the pass over the others. A parked handoff
 whose ids were all resumed on before (a worker that re-parked on finished
 experiments) is not dispatched; the task gets one progress note. A handoff
 whose dispatch failed `MAX_TRIES` (3) times gets one note and stays
 `blocked`. A resumed job that fails returns the task to `blocked` with a
-handoff that has no park lines, so `resume` does not dispatch it again.
+handoff that has no park lines unless the worker wrote some. With none,
+`resume` does not dispatch it again. With some, it is a new parked handoff
+and is resumed again under its own `MAX_TRIES` count, unless every id it
+names was resumed on before.
 
 A short experiment may be waited for in the job: `extend_job` with the
 minutes needed, then one blocking command. The prompt and the skill forbid

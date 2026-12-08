@@ -71,7 +71,8 @@ Add the label `experiment` (`create_task` `labels: ["experiment"]`).
 
 ### Choosing the host class
 
-- Call `list_hosts` on the instance first. Pick a tag that has at least one
+- List the instance's hosts first: the SystemsLab MCP tool `list_hosts`,
+  or `systemslab host list`. Pick a tag that has at least one
   host and is not held for another experiment. A tag with no idle host
   queues behind whatever is running; say so in the body.
 - Use the cheapest class that can show the effect. A guest VM
@@ -107,7 +108,8 @@ Add the label `experiment` (`create_task` `labels: ["experiment"]`).
 
 ## Working the task
 
-1. Read the body. Check every section is filled in. Call `list_hosts`.
+1. Read the body. Check every section is filled in. List the hosts
+   (`list_hosts` or `systemslab host list`).
 2. Write the spec. Check it with `systemslab evaluate` before submitting.
    Put the prediction and the refutation in the context's description
    before the first run; the description's timestamp is the record that
@@ -125,6 +127,9 @@ Add the label `experiment` (`create_task` `labels: ["experiment"]`).
      instead of `review`. `autobahn-client resume <PROJECT>` dispatches the
      task again once every listed experiment is in a terminal state. Do not
      write an `autobahn-park:` line for any other reason: it parks the task.
+     Only a job dispatched with the experiment prompt parks, and a line
+     inside a ```` ``` ```` or `~~~` fence does not count, so quote one in a
+     fence when a handoff must show it.
    - A short experiment may be waited for in the job: call `extend_job`
      with the minutes needed, then run one blocking command
      (`systemslab experiment monitor <id>`). Never poll in model turns:
@@ -133,6 +138,11 @@ Add the label `experiment` (`create_task` `labels: ["experiment"]`).
 5. When resumed, the previous handoff lists the ids. Read each run's
    output (`systemslab logs`, artifacts) from runs whose state is
    `success`. A green experiment whose work was skipped is not a result.
+   If no run succeeded (every one is `failure`, `error`, `cancelled` or
+   `timeout`), say so in Results with each id, its state and the error
+   from its logs, and do not re-submit beyond the budget the task states.
+   Re-submitting within the budget means parking again on the new ids
+   only.
 6. Write the deliverable (below). If the result calls for a code change,
    file it as a new task with `create_task` and cite the doc; do not make
    the change in this task.
@@ -160,6 +170,23 @@ The Results section in the doc and in the handoff has two parts:
   extrapolating, labelled as such, with what it rests on.
 
 One run is one run. Say how many runs a claim rests on.
+
+## Reviewing a parked attempt
+
+A job whose worker parked ends with the task in `blocked`, and its attempt
+holds the plan but no results. Review it for method at park time: the
+prediction and refutation, the arms, the control and the noise floor were
+written before the run (in the context description and the handoff), and
+the submitted experiments match them. Use the method review below with the
+results checks marked not applicable, and record it with `review_attempt`
+on the parked attempt. A plan that fails that review is cheaper to stop
+now, before the lab runs: cancel the experiments and send the task back.
+The resumed attempt gets the full method review, results included.
+
+To stop a parked task from resuming, remove its `experiment` label
+(`update_task`), or record a handoff on it with no `autobahn-park:` lines.
+`autobahn-client resume` lists only `blocked` tasks labelled `experiment`
+whose latest handoff has park lines.
 
 ## Completing
 

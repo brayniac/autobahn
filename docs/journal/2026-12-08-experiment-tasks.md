@@ -49,8 +49,10 @@ identity. Neither needed a login.
   unchanged for unlabelled tasks. The supervisor records the spec's template
   name on the attempt instead of the constant.
 - Park: `dispatch::release_after_finish` and the supervisor's kept-release
-  path use `experiment::success_state`, which returns `blocked` when the
-  succeeded worker's handoff has `autobahn-park: systemslab <uuid>` lines.
+  path use `experiment::success_state(body, experiment)`, which returns
+  `blocked` when the job was dispatched with the `autobahn-experiment`
+  template and the succeeded worker's handoff has
+  `autobahn-park: systemslab <uuid>` lines outside a code fence.
 - Resume: `autobahn-client resume <PROJECT> --worker <W>`
   (`experiment::resume`, `experiment::main`).
 
@@ -80,7 +82,29 @@ identity. Neither needed a login.
   owner prefers not to run a second timer.
 - Readiness: `systemslab api api/v1/experiment/<id>` and its `state` field.
   `experiment show` prints a table for people and has no JSON output in CLI
-  170.0.0; the API returns JSON. An unreadable state counts as not finished.
+  170.0.0; the API returns JSON. An unreadable state counts as not finished,
+  but is reported as `Outcome::Unreadable`, makes the run exit 1, and after
+  3 consecutive unreadable passes on one parked handoff adds one progress
+  note (`experiment::UNREADABLE_NOTE_AFTER`). Round 1 treated it as plain
+  waiting with exit 0; the review of 3de26a2 showed an unset
+  `SYSTEMSLAB_URL`, a 404 and a 400 all became silent waits.
+- Parking needs the experiment template. Round 1 parked any successful job
+  whose handoff had a park line; the review of 3de26a2 reproduced an
+  unlabelled task that quoted one ending `blocked` with nothing to resume
+  it. Now the supervisor passes `spec.prompt_template ==
+  EXPERIMENT_PROMPT_TEMPLATE_NAME` to `finish`, and `parked_experiments`
+  skips lines inside ```` ``` ```` or `~~~` fences. Tests:
+  `park_lines_park_only_an_experiment_job_outside_a_fence` (tests/dispatch.rs),
+  `only_an_experiment_job_parks` and `park_lines_in_a_fence_are_text`
+  (experiment.rs). Mutations (ignore the flag; disable fence detection)
+  each failed the dispatch test.
+- Per-task failures in `resume` (listing a task's handoffs, adding a note)
+  are `Outcome::Error` for that task and the pass continues; a note is
+  recorded in `noted` only after `log_progress` succeeds.
+- Review of a parked attempt: method at park time (prediction, arms,
+  control and floor written before the run), results on the resumed
+  attempt (experiment skill, "Reviewing a parked attempt";
+  `references/method-review.md`).
 - Loop guard: `resumed.json` records the ids each dispatch started on. A
   parked handoff whose ids were all resumed on is not dispatched again (one
   progress note instead), and a handoff whose dispatch failed 3 times gets
@@ -116,12 +140,34 @@ numbers.
 
 ## Ruled out
 
-- See Decisions for the new task state, `maintain` as the trigger, and the
-  running-client background check.
+- A new task state for parked tasks. Reason: it needs a migration, changes
+  to the claim and release SQL in `service/tasks.rs`, `attention`, search
+  ordering, and every client that switches on states, for information the
+  park lines already carry. Reopen if people need to tell "waiting on the
+  lab" from "blocked on a decision" without opening the handoff.
+- `maintain` as the resume trigger. Reason: `maintain` refuses any worker
+  that can write outside the tracker (`triage_worker_problems`) and needs a
+  GitHub repository, and an experiment worker needs a shell. Reopen if
+  `maintain` gains a mode that dispatches non-triage workers.
+- A running client's background check as the resume trigger (as AB-100
+  does for kept releases). Reason: it runs only while some session's stdio
+  client is up, and a parked experiment may finish overnight with no
+  session. Reopen if the owner prefers not to run a second timer, or if
+  clients gain a long-running daemon.
+- Parking on park lines alone, without the experiment template (round 1).
+  Reason: an unlabelled task whose worker quoted a park line ended
+  `blocked`, and `resume` never lists it. Reopen if non-experiment tasks
+  get their own resume path.
 
 ## Review findings
 
-None yet.
+- Review of 3de26a2 (attempt 01a256c6, rejected): park lines parked any
+  task (fixed, see Decisions); unreadable states were silent waits (fixed);
+  a failed note was recorded as sent and aborted the pass (fixed); the
+  CHANGELOG entry landed under 0.1.15 after the rebase (moved to
+  Unreleased); delegate step 6, lead-suspend, the systemslab reference's
+  rule count and `systemslab host list` were missing from the skills
+  (added).
 
 ## Left to do
 
@@ -131,3 +177,5 @@ None yet.
   recorded on its attempt, and its doc compared with the AB-144 table.
 - Record the parked attempts' total usage from the pilot, and a waiting run
   if one is made, in place of the inferred section above.
+- A default worker for `resume` (`[experiment] worker` in `client.toml`);
+  `--worker` is required until then.
