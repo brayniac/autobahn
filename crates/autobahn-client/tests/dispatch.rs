@@ -4749,3 +4749,60 @@ async fn list_workers_returns_the_current_dispatch_policy() {
     std::fs::write(&path, config_file(&good, "m")).unwrap();
     assert_eq!(d.current_workers().dispatch_policy, None);
 }
+
+/// The maintainer's `Live` backend against a real server: `search_tasks`
+/// with `detail: "full"` returns task bodies, which `Item:` linking needs;
+/// a `ready` sweep task is found; and its dispatch writes `no_push` into
+/// the job's spec (AB-147).
+#[tokio::test]
+async fn the_maintain_live_backend_reads_bodies_and_dispatches_without_push() {
+    use autobahn_client::maintain::{Backend, Live, SWEEP_LABEL};
+    let s = setup().await;
+    s.svc
+        .create_task(
+            &s.admin,
+            NewTask {
+                project: "WEB".into(),
+                title: "Maintainer sweep".into(),
+                body: "Item: <https://github.com/acme/api/issues/8>".into(),
+                state: Some(TaskState::Ready),
+                labels: vec![SWEEP_LABEL.into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let slow = script(&s, "slow-live.sh", "exec sleep 30");
+    let d = dispatcher(&s, vec![("pi-local", worker(&slow))]);
+    let live = Live {
+        tracker: autobahn_client::tracker::Tracker::new(&s.base, &s.token),
+        dispatcher: d.clone(),
+        worker: "pi-local".into(),
+        repo_dir: s.repo.clone(),
+    };
+    let tasks = live.tasks("WEB").await.unwrap();
+    let sweep = tasks.iter().find(|t| t.reference == "WEB-3").unwrap();
+    assert_eq!(sweep.body, "Item: <https://github.com/acme/api/issues/8>");
+    assert_eq!(
+        live.open_sweep("WEB").await.unwrap(),
+        Some(("WEB-3".to_string(), "ready".to_string()))
+    );
+    let id = live.dispatch("WEB-3").await.unwrap();
+    let spec: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(
+            s.tmp
+                .path()
+                .join("state/supervisors")
+                .join(&id)
+                .join("spec.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(spec["no_push"], true, "{spec}");
+    assert_eq!(
+        live.open_sweep("WEB").await.unwrap(),
+        Some(("WEB-3".to_string(), "in_progress".to_string()))
+    );
+    d.cancel(&id).await.unwrap();
+}
