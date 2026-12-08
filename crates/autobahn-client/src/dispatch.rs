@@ -323,6 +323,13 @@ struct ConfigSource {
     text: Option<String>,
 }
 
+/// Options for one job ([`Dispatcher::dispatch_opts`]).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct JobOptions {
+    /// Commit and push nothing the worker leaves (`Spec::no_push`).
+    pub no_push: bool,
+}
+
 /// How a [`Dispatcher`] is built beyond its config.
 #[derive(Debug, Clone, Default)]
 pub struct Options {
@@ -730,11 +737,23 @@ impl Dispatcher {
         worker: &str,
         repo_dir: &Path,
     ) -> Result<Job> {
+        self.dispatch_opts(task, worker, repo_dir, JobOptions::default())
+            .await
+    }
+
+    /// [`Dispatcher::dispatch`] with per-job options.
+    pub async fn dispatch_opts(
+        self: &Arc<Self>,
+        task: &str,
+        worker: &str,
+        repo_dir: &Path,
+        opts: JobOptions,
+    ) -> Result<Job> {
         let warnings = self.refresh();
         let cfg = self.current();
         let server = self.server_of(&cfg);
         match self
-            .dispatch_with(&cfg, &server, task, worker, repo_dir)
+            .dispatch_with(&cfg, &server, task, worker, repo_dir, opts)
             .await
         {
             Ok(mut job) => {
@@ -756,6 +775,7 @@ impl Dispatcher {
         task: &str,
         worker: &str,
         repo_dir: &Path,
+        opts: JobOptions,
     ) -> Result<Job> {
         // 1.
         let w = cfg.check_dispatch(worker)?.clone();
@@ -986,6 +1006,7 @@ impl Dispatcher {
                 .map(|d| d.as_millis() as u64)
                 .collect(),
             build_dirs: Some(self.current().gc.build_dirs()),
+            no_push: opts.no_push,
         };
         st.job.branch = prepared.branch.clone();
         st.job.base = prepared.base_desc.clone();
@@ -2254,6 +2275,7 @@ pub(crate) async fn finish(
     target: PushTarget,
     base: &str,
     side: &str,
+    push: bool,
     fhooks: &FinishHooks<'_>,
 ) -> std::result::Result<Finished, FinishError> {
     let before = |err: anyhow::Error| FinishError {
@@ -2267,6 +2289,48 @@ pub(crate) async fn finish(
         .map_err(before)?
         .without_billing_env()
         .with_hooks_path(hooks.to_path_buf());
+    if !push {
+        // A job dispatched with `no_push` (a maintainer sweep's triage):
+        // nothing is committed or pushed, whatever the worker left. The
+        // handoff points at the commit the job started from.
+        let url = repo
+            .git(&["remote", "get-url", &target.remote])
+            .await
+            .map(|u| redact_repo_url(&u))
+            .unwrap_or_else(|_| target.url.clone());
+        let status = repo
+            .git(&["status", "--porcelain", "--untracked-files=all"])
+            .await
+            .unwrap_or_else(|e| format!("(git status failed: {e:#})"));
+        let changed: Vec<&str> = status
+            .lines()
+            .filter(|l| !l.ends_with(HANDOFF_FILE))
+            .collect();
+        let note = (!changed.is_empty()).then(|| {
+            format!(
+                "the job was dispatched with no_push and its worker changed the worktree; \
+                 nothing was committed or pushed, and the worktree is kept: {}",
+                changed.join(", ")
+            )
+        });
+        let code = CodeRef {
+            repo: url,
+            branch: None,
+            commit: base.to_string(),
+        };
+        return release_after_finish(
+            tracker,
+            task,
+            agent,
+            body,
+            succeeded,
+            failed_state,
+            code,
+            note,
+            fhooks,
+        )
+        .await;
+    }
     let branch = repo.branch().await.map_err(before)?;
     // Whatever is left at the handoff path (a directory the client could
     // not remove, or one a process outside the worker's group recreated)
@@ -2441,6 +2505,33 @@ pub(crate) async fn finish(
         branch: Some(target.remote_branch.clone()),
         commit: tip,
     };
+    release_after_finish(
+        tracker,
+        task,
+        agent,
+        body,
+        succeeded,
+        failed_state,
+        code,
+        push_note,
+        fhooks,
+    )
+    .await
+}
+
+/// The end of [`finish`]: release the task with the handoff at `code`.
+#[allow(clippy::too_many_arguments)]
+async fn release_after_finish(
+    tracker: &Tracker,
+    task: &str,
+    agent: &AgentInfo,
+    body: String,
+    succeeded: bool,
+    failed_state: &str,
+    code: CodeRef,
+    push_note: Option<String>,
+    fhooks: &FinishHooks<'_>,
+) -> std::result::Result<Finished, FinishError> {
     let handoff = NewHandoff {
         body: body.clone(),
         code: Some(code.clone()),

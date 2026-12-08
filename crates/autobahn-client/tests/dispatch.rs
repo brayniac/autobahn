@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use autobahn_client::config::{Billing, Config, WorkerConfig};
-use autobahn_client::dispatch::{Dispatcher, HANDOFF_FILE, JobState, Options};
+use autobahn_client::dispatch::{Dispatcher, HANDOFF_FILE, JobOptions, JobState, Options};
 use autobahn_server::api;
 use autobahn_server::model::{Actor, TaskState};
 use autobahn_server::service::{NewTask, Service};
@@ -363,6 +363,74 @@ async fn failed_worker_returns_the_task_to_ready_with_its_output() {
     // A failed job keeps its worktree for inspection.
     assert!(!job.cleaned_up);
     assert!(job.worktree.exists());
+}
+
+/// Every ref on the bare remote.
+fn remote_refs(s: &Setup) -> String {
+    git(&s.remote, &["for-each-ref", "--format=%(refname)"])
+}
+
+/// A job dispatched with `no_push` (a maintainer sweep's triage, AB-147)
+/// commits and pushes nothing, though its worker committed, left a
+/// modified file and an untracked one. The task still goes to review.
+#[tokio::test]
+async fn a_no_push_job_pushes_nothing_the_worker_leaves() {
+    let s = setup().await;
+    let main_sha = git(&s.repo, &["rev-parse", "HEAD"]);
+    let before = remote_refs(&s);
+    let w = script(
+        &s,
+        "nopush.sh",
+        &format!("{GOOD}\necho changed >> README.md\n"),
+    );
+    let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
+    let job = d
+        .dispatch_opts("WEB-1", "pi-local", &s.repo, JobOptions { no_push: true })
+        .await
+        .unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    assert_eq!(remote_refs(&s), before, "a ref was pushed");
+    let code = job.code.unwrap();
+    assert_eq!(code.commit, main_sha);
+    assert_eq!(code.branch, None);
+    assert!(
+        job.warnings
+            .iter()
+            .any(|w| w.contains("no_push") && w.contains("README.md")),
+        "{:?}",
+        job.warnings
+    );
+    let t = s.svc.resolve_task(&s.admin, "WEB-1").await.unwrap();
+    assert_eq!(t.state, "review");
+    // The worktree keeps what the worker left.
+    assert!(job.worktree.join("notes.txt").exists());
+}
+
+/// A canceled `no_push` job pushes nothing either. `cancel` kills the
+/// worker and the job finishes through `dispatch::finish`, so this covers
+/// finish's push guard (without `no_push` it pushes `task/web-2`). The
+/// supervisor's stop path, which pushes a `-<job id>` side branch, is
+/// covered by `sigterm_on_a_no_push_job_pushes_no_side_branch` in
+/// tests/supervisor.rs.
+#[tokio::test]
+async fn a_canceled_no_push_job_pushes_nothing() {
+    let s = setup().await;
+    let before = remote_refs(&s);
+    let w = script(
+        &s,
+        "slow-nopush.sh",
+        "echo x > left.txt\necho started\nexec sleep 30",
+    );
+    let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
+    let job = d
+        .dispatch_opts("WEB-2", "pi-local", &s.repo, JobOptions { no_push: true })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let job = d.cancel(&job.id).await.unwrap();
+    assert_eq!(job.state, JobState::Failed);
+    assert_eq!(remote_refs(&s), before, "a ref was pushed");
 }
 
 #[tokio::test]
@@ -4685,4 +4753,73 @@ async fn list_workers_returns_the_current_dispatch_policy() {
     );
     std::fs::write(&path, config_file(&good, "m")).unwrap();
     assert_eq!(d.current_workers().dispatch_policy, None);
+}
+
+/// The maintainer's `Live` backend against a real server: `search_tasks`
+/// with `detail: "full"` returns task bodies, which `Item:` linking needs;
+/// a `ready` sweep task is found; and its dispatch writes `no_push` into
+/// the job's spec (AB-147).
+#[tokio::test]
+async fn the_maintain_live_backend_reads_bodies_and_dispatches_without_push() {
+    use autobahn_client::maintain::{Backend, Live, SWEEP_LABEL};
+    let s = setup().await;
+    s.svc
+        .create_task(
+            &s.admin,
+            NewTask {
+                project: "WEB".into(),
+                title: "Maintainer sweep".into(),
+                body: "Item: <https://github.com/acme/api/issues/8>".into(),
+                state: Some(TaskState::Ready),
+                labels: vec![SWEEP_LABEL.into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let slow = script(&s, "slow-live.sh", "exec sleep 30");
+    let d = dispatcher(&s, vec![("pi-local", worker(&slow))]);
+    let live = Live {
+        tracker: autobahn_client::tracker::Tracker::new(&s.base, &s.token),
+        dispatcher: d.clone(),
+        worker: "pi-local".into(),
+        repo_dir: s.repo.clone(),
+    };
+    let tasks = live.tasks("WEB").await.unwrap();
+    let sweep = tasks.iter().find(|t| t.reference == "WEB-3").unwrap();
+    assert_eq!(sweep.body, "Item: <https://github.com/acme/api/issues/8>");
+    assert_eq!(
+        live.open_sweep("WEB").await.unwrap(),
+        Some(("WEB-3".to_string(), "ready".to_string()))
+    );
+    let id = live.dispatch("WEB-3").await.unwrap();
+    let spec: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(
+            s.tmp
+                .path()
+                .join("state/supervisors")
+                .join(&id)
+                .join("spec.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(spec["no_push"], true, "{spec}");
+    assert_eq!(
+        live.open_sweep("WEB").await.unwrap(),
+        Some(("WEB-3".to_string(), "in_progress".to_string()))
+    );
+    d.cancel(&id).await.unwrap();
+    // A sweep task past the retry cap goes to blocked with a note, and is
+    // no longer an open sweep.
+    assert_eq!(
+        live.open_sweep("WEB").await.unwrap(),
+        Some(("WEB-3".to_string(), "ready".to_string()))
+    );
+    live.give_up("WEB-3", "gave up after 4 dispatches")
+        .await
+        .unwrap();
+    assert_eq!(live.open_sweep("WEB").await.unwrap(), None);
+    let t = s.svc.resolve_task(&s.admin, "WEB-3").await.unwrap();
+    assert_eq!(t.state, "blocked");
 }

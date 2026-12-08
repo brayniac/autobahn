@@ -387,6 +387,11 @@ pub struct Spec {
     /// from before AB-120) uses the default list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build_dirs: Option<Vec<String>>,
+    /// Commit and push nothing the worker leaves, at its end or when it is
+    /// stopped. Set by `maintain` for a sweep's triage job (AB-147); a
+    /// spec without it pushes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_push: bool,
 }
 
 impl Spec {
@@ -446,6 +451,7 @@ impl Spec {
             prior_state: st.prior_state.clone(),
             retry_delays_ms: Vec::new(),
             build_dirs: None,
+            no_push: false,
         }
     }
 

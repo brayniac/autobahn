@@ -142,6 +142,11 @@ pub struct UpdateProjectArgs {
     pub status: Option<ProjectStatus>,
     /// Repository URL. Empty string clears it.
     pub repo: Option<String>,
+    /// GitHub repositories (`owner/name`) autobahn-client's maintainer
+    /// sweeps for new issues, PRs, CI state, alerts and stale branches.
+    /// Replaces the list; an empty list makes it sweep the GitHub repository
+    /// in repo.
+    pub repos: Option<Vec<String>>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -527,7 +532,9 @@ impl Mcp {
             .await)
     }
 
-    #[tool(description = "Change a project's name, summary, status or repo.")]
+    #[tool(
+        description = "Change a project's name, summary, status, repo or the repos its maintainer sweeps."
+    )]
     async fn update_project(
         &self,
         Extension(parts): Extension<Parts>,
@@ -543,6 +550,7 @@ impl Mcp {
                 p.summary.as_deref(),
                 p.status,
                 p.repo.as_deref(),
+                p.repos.as_deref(),
             )
             .await)
     }

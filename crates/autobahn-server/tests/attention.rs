@@ -845,7 +845,7 @@ async fn catch_up_includes_doc_and_project_events() {
         .await
         .unwrap();
     w.svc
-        .update_project(&w.alice, "API", None, Some("new summary"), None, None)
+        .update_project(&w.alice, "API", None, Some("new summary"), None, None, None)
         .await
         .unwrap();
     let c = w.svc.catch_up(&w.alice, &since(0)).await.unwrap();

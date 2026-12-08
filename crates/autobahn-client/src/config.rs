@@ -95,6 +95,44 @@ pub struct Config {
     /// from before it was added.
     #[serde(default)]
     pub gc: GcConfig,
+    /// The maintainer's sweep (`autobahn-client maintain`; docs/design.md,
+    /// "Maintainer"). A client.toml with this table is refused by clients
+    /// from before it was added.
+    #[serde(default)]
+    pub maintain: MaintainConfig,
+}
+
+/// `interval_minutes` when unset.
+pub const DEFAULT_MAINTAIN_INTERVAL_MINUTES: u64 = 60;
+/// `worker` when unset.
+pub const DEFAULT_MAINTAIN_WORKER: &str = "triage";
+
+/// The `[maintain]` table.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaintainConfig {
+    /// Least time between two sweeps of a project. A timer may run
+    /// `maintain` more often; a run before the interval has passed since
+    /// the last sweep exits without reading anything. Default 60.
+    pub interval_minutes: Option<u64>,
+    /// The worker dispatched to triage a non-empty diff. Default "triage".
+    /// `maintain` refuses a worker that could write to GitHub
+    /// (`maintain::triage_worker_problems`).
+    pub worker: Option<String>,
+}
+
+impl MaintainConfig {
+    pub fn interval(&self) -> Duration {
+        Duration::from_secs(
+            self.interval_minutes
+                .unwrap_or(DEFAULT_MAINTAIN_INTERVAL_MINUTES)
+                .saturating_mul(60),
+        )
+    }
+
+    pub fn worker(&self) -> &str {
+        self.worker.as_deref().unwrap_or(DEFAULT_MAINTAIN_WORKER)
+    }
 }
 
 /// `worktree_retention_days` when unset.

@@ -3060,6 +3060,7 @@ async fn stop(
         // 4.
         if let (Some(target), Some(side)) = (prep.push_target.clone(), side.clone())
             && blocked.is_none()
+            && !sup.spec.no_push
         {
             if let Some(w) = gc::cache_dirs_warning(sup.worktree()).await {
                 let _ = sup.save(|s| s.job.warnings.push(w));
@@ -3403,6 +3404,7 @@ async fn after_worker(sup: &mut Sup, sig: &Signals, lr: LoopResult, prep: &Prepa
             target.clone(),
             &base_commit,
             &side_branch_name(&target, &sup.id),
+            !sup.spec.no_push,
             &fhooks,
         )
         .await
@@ -3653,8 +3655,14 @@ async fn after_worker(sup: &mut Sup, sig: &Signals, lr: LoopResult, prep: &Prepa
         s.job.warnings.extend(notes);
     })?;
     sup.pause_point("in_uploading").await;
-    // 6.
-    if st.job.error.is_none() {
+    // 6. A `no_push` job whose worker changed the worktree keeps it: what
+    // the worker left was not pushed anywhere.
+    let unpushed = sup.spec.no_push
+        && attempt
+            .diff
+            .as_deref()
+            .is_some_and(|d| !d.trim().is_empty());
+    if st.job.error.is_none() && !unpushed {
         let cleaned = remove_job_worktree(&sup.spec).await;
         sup.save(|s| s.job.cleaned_up = cleaned)?;
     }

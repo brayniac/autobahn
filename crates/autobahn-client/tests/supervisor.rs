@@ -1667,6 +1667,34 @@ async fn sigterm_stops_the_job_and_pushes_a_side_branch() {
     );
 }
 
+/// SIGTERM to the supervisor of a `no_push` job (a maintainer sweep's
+/// triage, AB-147): no side branch is pushed.
+#[tokio::test]
+async fn sigterm_on_a_no_push_job_pushes_no_side_branch() {
+    let s = setup().await;
+    let d = D::new(gated(&s)).build(&s);
+    let before = git(&s.remote, &["for-each-ref", "--format=%(refname)"]);
+    let job = d
+        .dispatch_opts(
+            "WEB-1",
+            "pi-local",
+            &s.repo,
+            autobahn_client::dispatch::JobOptions { no_push: true },
+        )
+        .await
+        .unwrap();
+    wait_file(&job_dir(&s, &job.id).join("started"), 30).await;
+    kill(owner_pid(&s, &job.id), libc::SIGTERM);
+    let j = wait_done(&d, &job.id, 60).await;
+    assert_eq!(j.end.as_deref(), Some("terminated"), "{j:?}");
+    assert!(state(&s, &job.id)["side_branch"].is_null());
+    assert_eq!(
+        git(&s.remote, &["for-each-ref", "--format=%(refname)"]),
+        before,
+        "a ref was pushed"
+    );
+}
+
 /// Row 26 is a unit test in procs (descriptor passing).
 #[test]
 fn a_lock_passed_at_its_own_number_stays_held_in_the_child() {

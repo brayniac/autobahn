@@ -25,6 +25,7 @@ pub mod faults;
 pub mod gc;
 pub mod git;
 pub mod jobfiles;
+pub mod maintain;
 pub mod mcp;
 pub mod notices;
 pub mod procs;
