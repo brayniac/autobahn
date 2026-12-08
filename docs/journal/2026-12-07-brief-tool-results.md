@@ -73,10 +73,9 @@ this entry's PR.
   plain-handoff branch: `serde_json::from_value::<Handoff>(sent)`). The 0.1.14
   client fails there with `missing field 'body'` after the handoff is recorded;
   calling `checkpoint` again with the same body returns the recorded handoff.
-  The new client reads the acknowledgement (`HandoffAck`). The server's own use
-  is read for `["id"]` in
-  supervisor.rs (`recorded = v["id"]`); both work with the acknowledgement,
-  which has `id`. `complete_task` is read for `["state"]`, `["ref"]`,
+  The new client reads the acknowledgement (`HandoffAck`). The supervisor
+  reads `["id"]` (supervisor.rs, `recorded = v["id"]`), which the
+  acknowledgement keeps, so it works with both server versions. `complete_task` is read for `["state"]`, `["ref"]`,
   `["project"]` (all kept). `release_task` and `get_task` unchanged.
 - Tests: `crates/autobahn-client/tests/handoff.rs` asserted `handoff.body` and
   `agent`; changed to the acknowledgement (agent kept in `HandoffAck`).
