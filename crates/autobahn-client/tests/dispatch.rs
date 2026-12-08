@@ -407,9 +407,14 @@ async fn a_no_push_job_pushes_nothing_the_worker_leaves() {
     assert!(job.worktree.join("notes.txt").exists());
 }
 
-/// A canceled `no_push` job pushes no side branch either.
+/// A canceled `no_push` job pushes nothing either. `cancel` kills the
+/// worker and the job finishes through `dispatch::finish`, so this covers
+/// finish's push guard (without `no_push` it pushes `task/web-2`). The
+/// supervisor's stop path, which pushes a `-<job id>` side branch, is
+/// covered by `sigterm_on_a_no_push_job_pushes_no_side_branch` in
+/// tests/supervisor.rs.
 #[tokio::test]
-async fn a_canceled_no_push_job_pushes_no_side_branch() {
+async fn a_canceled_no_push_job_pushes_nothing() {
     let s = setup().await;
     let before = remote_refs(&s);
     let w = script(
@@ -4805,4 +4810,16 @@ async fn the_maintain_live_backend_reads_bodies_and_dispatches_without_push() {
         Some(("WEB-3".to_string(), "in_progress".to_string()))
     );
     d.cancel(&id).await.unwrap();
+    // A sweep task past the retry cap goes to blocked with a note, and is
+    // no longer an open sweep.
+    assert_eq!(
+        live.open_sweep("WEB").await.unwrap(),
+        Some(("WEB-3".to_string(), "ready".to_string()))
+    );
+    live.give_up("WEB-3", "gave up after 4 dispatches")
+        .await
+        .unwrap();
+    assert_eq!(live.open_sweep("WEB").await.unwrap(), None);
+    let t = s.svc.resolve_task(&s.admin, "WEB-3").await.unwrap();
+    assert_eq!(t.state, "blocked");
 }

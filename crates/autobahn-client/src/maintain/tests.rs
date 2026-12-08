@@ -633,6 +633,8 @@ struct FakeBackend {
     fail_create: bool,
     created: Mutex<Vec<(String, String)>>,
     dispatched: Mutex<Vec<String>>,
+    /// Tasks moved to blocked by `give_up`, with the note.
+    given_up: Mutex<Vec<(String, String)>>,
 }
 
 impl Backend for FakeBackend {
@@ -662,6 +664,13 @@ impl Backend for FakeBackend {
         }
         self.dispatched.lock().unwrap().push(task.to_string());
         Ok(format!("job-{task}"))
+    }
+    async fn give_up(&self, task: &str, note: &str) -> Result<()> {
+        self.given_up
+            .lock()
+            .unwrap()
+            .push((task.to_string(), note.to_string()));
+        Ok(())
     }
 }
 
@@ -1091,11 +1100,12 @@ async fn a_pending_cursor_is_stored_when_its_ready_task_is_found() {
         Outcome::Retried { .. }
     ));
     assert!(!pd.join("cursor.pending.json").exists());
-    assert_eq!(read_cursor(&pd).unwrap(), c);
-    // An hour on, with AB-101 done, nothing is filed again.
+    let stored = read_cursor(&pd).unwrap();
+    assert_eq!((stored.last_sweep, &stored.repos), (c.last_sweep, &c.repos));
+    // An hour after the retry, with AB-101 done, nothing is filed again.
     let b = FakeBackend::default();
     assert!(matches!(
-        sweep(&gh, &b, &opts(dir.path(), "2026-12-07T11:00:00Z"))
+        sweep(&gh, &b, &opts(dir.path(), "2026-12-07T11:05:00Z"))
             .await
             .unwrap(),
         Outcome::Empty { .. }
@@ -1159,12 +1169,17 @@ command = []"#,
     w
 }
 
+/// The server URL the client is configured with in these tests.
+const SERVER: &str = "http://127.0.0.1:7400/";
+
 const RESTRICTED: &[&str] = &[
     "claude",
     "-p",
     "--permission-mode",
     "dontAsk",
     "--tools",
+    "",
+    "--setting-sources",
     "",
     "--strict-mcp-config",
     "--mcp-config",
@@ -1180,7 +1195,7 @@ const RESTRICTED: &[&str] = &[
 #[test]
 fn the_readme_triage_worker_passes_the_restriction_check() {
     assert_eq!(
-        triage_worker_problems(&triage_worker(RESTRICTED)),
+        triage_worker_problems(&triage_worker(RESTRICTED), SERVER),
         Vec::<String>::new()
     );
 }
@@ -1200,6 +1215,18 @@ fn an_unrestricted_triage_worker_is_refused() {
         v.splice(1..1, extra.iter().map(|s| s.to_string()));
         v
     };
+    let replace_config = |config: &str| -> Vec<String> {
+        RESTRICTED
+            .iter()
+            .map(|s| {
+                if s.starts_with('{') {
+                    config.to_string()
+                } else {
+                    s.to_string()
+                }
+            })
+            .collect()
+    };
     let stdio = r#"{"mcpServers":{"autobahn-client":{"command":"autobahn-client"}}}"#;
     let cases: Vec<(&str, Vec<String>)> = vec![
         ("--tools", without("--tools", 2)),
@@ -1215,8 +1242,60 @@ fn an_unrestricted_triage_worker_is_refused() {
         ),
         ("--strict-mcp-config", without("--strict-mcp-config", 1)),
         ("--mcp-config", without("--mcp-config", 2)),
-        ("stdio", with(&["--mcp-config", stdio])),
+        ("2 servers", with(&["--mcp-config", stdio])),
+        ("must be", replace_config(stdio)),
         ("--plugin-dir", with(&["--plugin-dir", "/x"])),
+        ("--setting-sources", without("--setting-sources", 2)),
+        ("--setting-sources", with(&["--setting-sources", "user"])),
+        (
+            "--settings",
+            with(&[
+                "--settings",
+                r#"{"permissions":{"allow":["mcp__github__create_issue"]}}"#,
+            ]),
+        ),
+        ("--settings", with(&["--settings=/x/settings.json"])),
+        ("--add-dir", with(&["--add-dir", "/"])),
+        // A GitHub MCP server over HTTP, allowlisted.
+        (
+            "mcp__github__create_issue",
+            with(&[
+                "--mcp-config",
+                r#"{"mcpServers":{"github":{"type":"http","url":"https://api.githubcopilot.com/mcp/"}}}"#,
+                "--allowedTools",
+                "mcp__github__create_issue",
+            ]),
+        ),
+        // Two servers: the autobahn server and a foreign one.
+        (
+            "2 servers",
+            with(&[
+                "--mcp-config",
+                r#"{"mcpServers":{"github":{"type":"http","url":"https://api.githubcopilot.com/mcp/"}}}"#,
+            ]),
+        ),
+        // One server, but not this client's autobahn server.
+        (
+            "must be",
+            replace_config(
+                r#"{"mcpServers":{"autobahn":{"type":"http","url":"https://api.githubcopilot.com/mcp/"}}}"#,
+            ),
+        ),
+        (
+            "must be",
+            replace_config(
+                r#"{"mcpServers":{"autobahn":{"type":"sse","url":"http://127.0.0.1:7400/mcp"}}}"#,
+            ),
+        ),
+        // An allowlisted tool of a server that is not loaded.
+        (
+            "mcp__github__create_issue",
+            with(&["--allowedTools", "mcp__github__create_issue"]),
+        ),
+        (
+            "Bash",
+            with(&["--allowed-tools", "mcp__autobahn__get_task,Bash"]),
+        ),
         // The README's general-purpose worker.
         (
             "--tools",
@@ -1238,7 +1317,7 @@ fn an_unrestricted_triage_worker_is_refused() {
     for (what, cmd) in cases {
         let mut w = triage_worker(&[]);
         w.command = cmd.clone();
-        let p = triage_worker_problems(&w);
+        let p = triage_worker_problems(&w, SERVER);
         assert!(
             p.iter().any(|m| m.contains(what)),
             "{what}: {cmd:?} gave {p:?}"
@@ -1246,7 +1325,7 @@ fn an_unrestricted_triage_worker_is_refused() {
     }
     let mut w = triage_worker(RESTRICTED);
     w.agent = "pi".into();
-    assert!(!triage_worker_problems(&w).is_empty());
+    assert!(!triage_worker_problems(&w, SERVER).is_empty());
 }
 
 /// `autobahn-client maintain` refuses an unrestricted worker before it
@@ -1291,4 +1370,184 @@ worker = "claude"
     std::fs::write(&cfg, "").unwrap();
     assert_eq!(main(&args), 1);
     assert!(!state.join("maintain").exists());
+}
+
+/// The check reads claude's own argv. A wrapper script or `sh -c` could add
+/// flags it cannot see, so any program but `claude` is refused, whatever
+/// the arguments after it.
+#[test]
+fn a_triage_worker_run_through_a_wrapper_is_refused() {
+    for program in [
+        "sh",
+        "/usr/local/bin/claude-wrapper",
+        "env",
+        "./run-claude.sh",
+    ] {
+        let mut cmd = RESTRICTED.to_vec();
+        cmd[0] = program;
+        let p = triage_worker_problems(&triage_worker(&cmd), SERVER);
+        assert!(
+            p.len() == 1 && p[0].contains("not claude") && p[0].contains("wrapper"),
+            "{program}: {p:?}"
+        );
+    }
+    let mut cmd = vec!["sh", "-c", "claude \"$@\"", "claude"];
+    cmd.extend_from_slice(&RESTRICTED[1..]);
+    assert!(!triage_worker_problems(&triage_worker(&cmd), SERVER).is_empty());
+    // A path to claude itself is claude.
+    let mut cmd = RESTRICTED.to_vec();
+    cmd[0] = "/opt/homebrew/bin/claude";
+    assert_eq!(
+        triage_worker_problems(&triage_worker(&cmd), SERVER),
+        Vec::<String>::new()
+    );
+}
+
+/// An `--mcp-config` file is read and held to the same rule as inline
+/// JSON; the server URL matches with or without a trailing slash.
+#[test]
+fn the_triage_mcp_config_file_must_name_only_this_clients_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("triage-mcp.json");
+    let with_file = |json: &str| -> Vec<String> {
+        std::fs::write(&file, json).unwrap();
+        let mut w = triage_worker(RESTRICTED);
+        for a in &mut w.command {
+            if a.starts_with('{') {
+                *a = file.to_str().unwrap().to_string();
+            }
+        }
+        triage_worker_problems(&w, "http://127.0.0.1:7400")
+    };
+    assert_eq!(
+        with_file(
+            r#"{"mcpServers":{"autobahn":{"type":"http","url":"http://127.0.0.1:7400/mcp/",
+            "headers":{"Authorization":"Bearer x"}}}}"#
+        ),
+        Vec::<String>::new()
+    );
+    let p = with_file(
+        r#"{"mcpServers":{"autobahn":{"type":"http","url":"http://127.0.0.1:7401/mcp"}}}"#,
+    );
+    assert!(p.iter().any(|m| m.contains("must be")), "{p:?}");
+    let p = with_file(
+        r#"{"mcpServers":{"autobahn":{"type":"http","url":"http://127.0.0.1:7400/mcp"},
+        "autobahn-client":{"type":"http","url":"http://127.0.0.1:7500/mcp"}}}"#,
+    );
+    assert!(p.iter().any(|m| m.contains("2 servers")), "{p:?}");
+    // With the server refused, an allowlisted tool of it is refused too.
+    assert!(
+        p.iter().any(|m| m.contains("mcp__autobahn__create_task")),
+        "{p:?}"
+    );
+    std::fs::remove_file(&file).unwrap();
+    let mut w = triage_worker(RESTRICTED);
+    for a in &mut w.command {
+        if a.starts_with('{') {
+            *a = file.to_str().unwrap().to_string();
+        }
+    }
+    assert!(!triage_worker_problems(&w, SERVER).is_empty());
+}
+
+/// A sweep task whose job keeps failing is dispatched again at most once
+/// per interval, not on every timer tick, and GitHub is not read meanwhile.
+#[tokio::test]
+async fn a_failing_sweep_task_is_retried_once_per_interval() {
+    let dir = tempfile::tempdir().unwrap();
+    let gh = FakeGh::with(first_run_repo());
+    let b = FakeBackend {
+        open: Some(("AB-100".into(), "ready".into())),
+        ..Default::default()
+    };
+    assert!(matches!(
+        sweep(&gh, &b, &opts(dir.path(), "2026-12-07T10:00:00Z"))
+            .await
+            .unwrap(),
+        Outcome::Retried { .. }
+    ));
+    // The next ticks inside the hour: not due, nothing dispatched.
+    for at in ["2026-12-07T10:15:00Z", "2026-12-07T10:59:00Z"] {
+        assert!(
+            matches!(
+                sweep(&gh, &b, &opts(dir.path(), at)).await.unwrap(),
+                Outcome::NotDue { .. }
+            ),
+            "{at}"
+        );
+    }
+    assert_eq!(b.dispatched.lock().unwrap().len(), 1);
+    // A failed dispatch counts too.
+    let failing = FakeBackend {
+        open: Some(("AB-100".into(), "ready".into())),
+        fail_dispatch: true,
+        ..Default::default()
+    };
+    assert!(matches!(
+        sweep(&gh, &failing, &opts(dir.path(), "2026-12-07T11:00:00Z"))
+            .await
+            .unwrap(),
+        Outcome::Retried { job: Err(_), .. }
+    ));
+    assert!(matches!(
+        sweep(&gh, &failing, &opts(dir.path(), "2026-12-07T11:15:00Z"))
+            .await
+            .unwrap(),
+        Outcome::NotDue { .. }
+    ));
+    assert!(gh.calls().is_empty());
+    let c = read_cursor(&project_dir(dir.path(), "AB")).unwrap();
+    assert_eq!(c.last_retry, Some(t("2026-12-07T11:00:00Z")));
+    assert_eq!(c.retries.get("AB-100"), Some(&2));
+}
+
+/// After MAX_RETRIES retries the task is moved to blocked with a note, and
+/// the same run sweeps GitHub as usual, so later sweeps are not held up.
+#[tokio::test]
+async fn a_sweep_task_is_given_up_after_the_retry_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let gh = FakeGh::with(first_run_repo());
+    let b = FakeBackend {
+        open: Some(("AB-100".into(), "ready".into())),
+        ..Default::default()
+    };
+    for h in 10..10 + MAX_RETRIES {
+        let at = format!("2026-12-07T{h}:00:00Z");
+        assert!(
+            matches!(
+                sweep(&gh, &b, &opts(dir.path(), &at)).await.unwrap(),
+                Outcome::Retried { .. }
+            ),
+            "{at}"
+        );
+    }
+    assert_eq!(b.dispatched.lock().unwrap().len(), MAX_RETRIES as usize);
+    assert!(b.given_up.lock().unwrap().is_empty());
+    assert!(gh.calls().is_empty());
+    let at = format!("2026-12-07T{}:00:00Z", 10 + MAX_RETRIES);
+    match sweep(&gh, &b, &opts(dir.path(), &at)).await.unwrap() {
+        Outcome::Dispatched { task, items, .. } => {
+            assert_eq!((task.as_str(), items), ("AB-101", 3));
+        }
+        o => panic!("{o:?}"),
+    }
+    let given_up = b.given_up.lock().unwrap().clone();
+    assert_eq!(given_up.len(), 1);
+    assert_eq!(given_up[0].0, "AB-100");
+    assert!(given_up[0].1.contains("blocked"), "{}", given_up[0].1);
+    assert!(!gh.calls().is_empty(), "GitHub was read after giving up");
+    let c = read_cursor(&project_dir(dir.path(), "AB")).unwrap();
+    assert!(c.retries.is_empty() && c.last_retry.is_none(), "{c:?}");
+    // A different ready task starts its own count.
+    let b2 = FakeBackend {
+        open: Some(("AB-101".into(), "ready".into())),
+        ..Default::default()
+    };
+    let at = format!("2026-12-07T{}:00:00Z", 11 + MAX_RETRIES);
+    assert!(matches!(
+        sweep(&gh, &b2, &opts(dir.path(), &at)).await.unwrap(),
+        Outcome::Retried { .. }
+    ));
+    let c = read_cursor(&project_dir(dir.path(), "AB")).unwrap();
+    assert_eq!(c.retries, [("AB-101".to_string(), 1)].into());
 }

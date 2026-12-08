@@ -133,6 +133,9 @@ pub trait Backend {
     async fn create_sweep(&self, key: &str, title: &str, body: &str) -> Result<String>;
     /// Dispatch the triage worker on `task`; returns the job id.
     async fn dispatch(&self, task: &str) -> Result<String>;
+    /// Move a sweep task that kept failing to `blocked`, with `note` in its
+    /// history.
+    async fn give_up(&self, task: &str, note: &str) -> Result<()>;
 }
 
 pub struct SweepOptions {
@@ -186,7 +189,8 @@ pub enum Outcome {
 }
 
 /// Why `w` may not triage a sweep: each way it could write to GitHub or to
-/// a git remote. Empty when it may.
+/// a git remote. Empty when it may. `server` is the autobahn server URL the
+/// client uses (`--server`, else client.toml `server`).
 ///
 /// The owner's rule (2026-12-08) is that the triage worker must be unable
 /// to write to GitHub; an instruction in the skill does not count. `gh`
@@ -194,18 +198,28 @@ pub enum Outcome {
 /// whatever its environment holds. Accepted is a Claude Code worker whose
 /// command:
 ///
+/// - runs `claude` itself (`command[0]`'s file name is `claude`), so no
+///   wrapper script or `sh -c` adds flags this check cannot see;
 /// - passes `--tools ""`, so no built-in tool exists: no Bash, Edit, Write
 ///   or WebFetch (`--allowedTools` does not do this: under
 ///   `--dangerously-skip-permissions` an allowlisted session still ran Bash,
 ///   docs/journal/2026-12-07-maintainer-sweep.md);
-/// - passes `--permission-mode dontAsk`, so an MCP tool runs only when
-///   `--allowedTools` names it;
-/// - passes `--strict-mcp-config` and `--mcp-config` with no stdio server,
-///   so the user's MCP servers (autobahn-client's `checkpoint` pushes) and
-///   any local program are not loaded;
+/// - passes `--permission-mode dontAsk`, so a tool runs only when an allow
+///   rule names it;
+/// - passes `--setting-sources ""`, so no user, project or local settings
+///   file is loaded and the only allow rules are `--allowedTools`
+///   (settings allow rules apply under dontAsk too);
+/// - passes `--strict-mcp-config` and `--mcp-config` naming exactly one
+///   server, of type `http`, at `<server>/mcp`: the autobahn server, which
+///   has no tool that reaches GitHub. Any other server (the user's
+///   autobahn-client, whose `checkpoint` pushes, or a GitHub MCP server)
+///   is refused;
+/// - names in `--allowedTools` only tools of that server
+///   (`mcp__<name>__...`);
 /// - does not pass `--dangerously-skip-permissions`, a `bypassPermissions`
-///   mode, or `--plugin-dir`.
-pub fn triage_worker_problems(w: &WorkerConfig) -> Vec<String> {
+///   mode, `--settings` (its allow rules and hooks would apply),
+///   `--add-dir` or `--plugin-dir`.
+pub fn triage_worker_problems(w: &WorkerConfig, server: &str) -> Vec<String> {
     let mut out = Vec::new();
     if w.agent != "claude-code" {
         out.push(format!(
@@ -215,23 +229,40 @@ pub fn triage_worker_problems(w: &WorkerConfig) -> Vec<String> {
         return out;
     }
     let args = &w.command;
-    // `--flag value` and `--flag=value`, every occurrence.
-    let values = |flag: &str| -> Vec<Vec<String>> {
+    let program = args.first().map(|p| {
+        Path::new(p)
+            .file_name()
+            .map(|f| f.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    });
+    if program.as_deref() != Some("claude") {
+        out.push(format!(
+            "command runs {:?}, not claude; only claude's own arguments can be checked, \
+             and a wrapper script or `sh -c` could add flags that are not",
+            args.first().map(String::as_str).unwrap_or("")
+        ));
+        return out;
+    }
+    let args = &args[1..];
+    // `--flag value` and `--flag=value`, every occurrence, for each name.
+    let values = |names: &[&str]| -> Vec<Vec<String>> {
         let mut v = Vec::new();
-        let eq = format!("{flag}=");
-        for (i, a) in args.iter().enumerate() {
-            if a == flag {
-                // Commander's variadic options take every argument up to the
-                // next one starting with `-`.
-                v.push(
-                    args[i + 1..]
-                        .iter()
-                        .take_while(|x| !x.starts_with('-'))
-                        .cloned()
-                        .collect(),
-                );
-            } else if let Some(rest) = a.strip_prefix(&eq) {
-                v.push(vec![rest.to_string()]);
+        for flag in names {
+            let eq = format!("{flag}=");
+            for (i, a) in args.iter().enumerate() {
+                if a == flag {
+                    // Commander's variadic options take every argument up to
+                    // the next one starting with `-`.
+                    v.push(
+                        args[i + 1..]
+                            .iter()
+                            .take_while(|x| !x.starts_with('-'))
+                            .cloned()
+                            .collect(),
+                    );
+                } else if let Some(rest) = a.strip_prefix(&eq) {
+                    v.push(vec![rest.to_string()]);
+                }
             }
         }
         v
@@ -240,7 +271,7 @@ pub fn triage_worker_problems(w: &WorkerConfig) -> Vec<String> {
         args.iter()
             .any(|a| a == flag || a.starts_with(&format!("{flag}=")))
     };
-    let tools = values("--tools");
+    let tools = values(&["--tools"]);
     if tools.is_empty() {
         out.push(
             "command has no --tools \"\" (built-in tools, Bash included, are available)".into(),
@@ -253,16 +284,21 @@ pub fn triage_worker_problems(w: &WorkerConfig) -> Vec<String> {
             ));
         }
     }
-    for flag in [
-        "--dangerously-skip-permissions",
-        "--allow-dangerously-skip-permissions",
-        "--plugin-dir",
+    for (flag, why) in [
+        ("--dangerously-skip-permissions", "every tool would run"),
+        (
+            "--allow-dangerously-skip-permissions",
+            "every tool could run",
+        ),
+        ("--plugin-dir", "a plugin can add MCP servers and hooks"),
+        ("--settings", "its allow rules and hooks would apply"),
+        ("--add-dir", "it widens what the session can reach"),
     ] {
         if has(flag) {
-            out.push(format!("command passes {flag}"));
+            out.push(format!("command passes {flag} ({why})"));
         }
     }
-    let modes = values("--permission-mode");
+    let modes = values(&["--permission-mode"]);
     if !modes
         .iter()
         .any(|m| m.first().map(String::as_str) == Some("dontAsk"))
@@ -272,13 +308,28 @@ pub fn triage_worker_problems(w: &WorkerConfig) -> Vec<String> {
     {
         out.push("command must pass --permission-mode dontAsk, and no other mode".into());
     }
+    // `--setting-sources` takes one value; anything after it is positional.
+    let sources = values(&["--setting-sources"]);
+    if sources.is_empty()
+        || sources
+            .iter()
+            .any(|s| !s.first().is_some_and(|v| v.trim().is_empty()))
+    {
+        out.push(
+            "command must pass --setting-sources \"\" (allow rules in the user's settings \
+             would apply under dontAsk)"
+                .into(),
+        );
+    }
     if !has("--strict-mcp-config") {
         out.push("command has no --strict-mcp-config (the user's MCP servers would load)".into());
     }
-    let configs: Vec<String> = values("--mcp-config").into_iter().flatten().collect();
+    let configs: Vec<String> = values(&["--mcp-config"]).into_iter().flatten().collect();
     if configs.is_empty() {
         out.push("command has no --mcp-config naming the autobahn server".into());
     }
+    let want_url = format!("{}/mcp", server.trim_end_matches('/'));
+    let mut servers: Vec<(String, Value)> = Vec::new();
     for c in &configs {
         let text = if c.trim_start().starts_with('{') {
             Ok(c.clone())
@@ -290,16 +341,58 @@ pub fn triage_worker_problems(w: &WorkerConfig) -> Vec<String> {
         });
         match parsed {
             Err(e) => out.push(e),
-            Ok(v) => {
-                for (name, server) in v["mcpServers"].as_object().into_iter().flatten() {
-                    if server.get("command").is_some()
-                        || server["type"].as_str().is_some_and(|t| t == "stdio")
-                    {
-                        out.push(format!(
-                            "--mcp-config {c}: server {name:?} runs a local program (stdio)"
-                        ));
-                    }
-                }
+            Ok(v) => match v["mcpServers"].as_object() {
+                None => out.push(format!("--mcp-config {c}: no mcpServers object")),
+                Some(m) => servers.extend(m.iter().map(|(n, s)| (n.clone(), s.clone()))),
+            },
+        }
+    }
+    let mut server_name = None;
+    match servers.as_slice() {
+        [] if !configs.is_empty() => out.push("--mcp-config names no server".into()),
+        [] => {}
+        [(name, s)] => {
+            let url = s["url"].as_str().unwrap_or("");
+            if s["type"].as_str() != Some("http")
+                || s.get("command").is_some()
+                || url.trim_end_matches('/') != want_url
+            {
+                out.push(format!(
+                    "--mcp-config server {name:?} must be {{\"type\": \"http\", \"url\": \
+                     \"{want_url}\"}}, the autobahn server; it is {s}"
+                ));
+            } else {
+                server_name = Some(name.clone());
+            }
+        }
+        many => out.push(format!(
+            "--mcp-config names {} servers ({}); it must name only the autobahn server",
+            many.len(),
+            many.iter()
+                .map(|(n, _)| n.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+    let prefix = server_name.map(|n| format!("mcp__{n}__"));
+    for list in values(&["--allowedTools", "--allowed-tools"]) {
+        for tool in list
+            .iter()
+            .flat_map(|l| l.split([',', ' ']))
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
+            if !prefix
+                .as_ref()
+                .is_some_and(|p| tool.starts_with(p.as_str()))
+            {
+                out.push(format!(
+                    "--allowedTools {tool:?} is not a tool of the autobahn server{}",
+                    prefix
+                        .as_ref()
+                        .map(|p| format!(" ({p}...)"))
+                        .unwrap_or_default()
+                ));
             }
         }
     }
@@ -308,11 +401,11 @@ pub fn triage_worker_problems(w: &WorkerConfig) -> Vec<String> {
 
 /// Refuse a triage worker that could write to GitHub
 /// ([`triage_worker_problems`]).
-pub fn check_triage_worker(config: &Config, name: &str) -> Result<()> {
+pub fn check_triage_worker(config: &Config, name: &str, server: &str) -> Result<()> {
     let Some(w) = config.workers.get(name) else {
         bail!("[maintain] worker {name:?} is not a configured worker");
     };
-    let problems = triage_worker_problems(w);
+    let problems = triage_worker_problems(w, server);
     if !problems.is_empty() {
         bail!(
             "refusing to dispatch worker {name:?} to triage: it could write to GitHub or a \
@@ -322,6 +415,11 @@ pub fn check_triage_worker(config: &Config, name: &str) -> Result<()> {
     }
     Ok(())
 }
+
+/// How many times a run dispatches a `ready` sweep task again before it
+/// moves the task to `blocked` and sweeps as usual. The run that created
+/// the task dispatched it once already.
+pub const MAX_RETRIES: u32 = 3;
 
 /// The cursor a run stores once its sweep task exists, in the project's
 /// directory until then.
@@ -417,10 +515,10 @@ pub async fn sweep<B: Backend>(gh: &dyn GitHub, backend: &B, o: &SweepOptions) -
     let Some(_lock) = take_lock(&dir.join("lock")).await? else {
         return Ok(Outcome::Locked);
     };
-    let cursor = read_cursor(&dir)?;
+    let mut cursor = read_cursor(&dir)?;
     if !o.force
         && !o.dry_run
-        && let Some(last) = cursor.last_sweep
+        && let Some(last) = cursor.last_sweep.max(cursor.last_retry)
         && o.now
             .signed_duration_since(last)
             .to_std()
@@ -451,8 +549,32 @@ pub async fn sweep<B: Backend>(gh: &dyn GitHub, backend: &B, o: &SweepOptions) -
             std::fs::rename(&pending, dir.join("cursor.json"))
                 .with_context(|| format!("renaming {}", pending.display()))?;
         }
-        let job = backend.dispatch(&task).await.map_err(|e| format!("{e:#}"));
-        return Ok(Outcome::Retried { task, job });
+        cursor = read_cursor(&dir)?;
+        let tries = cursor.retries.get(&task).copied().unwrap_or(0);
+        if tries < MAX_RETRIES {
+            // Recorded before dispatching, so a dispatch that fails or a run
+            // that stops here still counts and waits out the interval.
+            cursor.retries = [(task.clone(), tries + 1)].into();
+            cursor.last_retry = Some(o.now);
+            write_cursor(&dir, &cursor)?;
+            let job = backend.dispatch(&task).await.map_err(|e| format!("{e:#}"));
+            return Ok(Outcome::Retried { task, job });
+        }
+        // Retried MAX_RETRIES times: leave it for the lead and sweep as usual.
+        let note = format!(
+            "maintain: this sweep task was dispatched {} times and is still ready; \
+             moved to blocked for the lead. Its diff is in the body; later sweeps \
+             do not report these items again.",
+            tries + 1
+        );
+        // The cursor the sweep below stores has no retry count; a blocked
+        // task is not returned by `open_sweep` again.
+        backend.give_up(&task, &note).await?;
+        eprintln!(
+            "maintain {}: sweep task {task} is still ready after {MAX_RETRIES} retries; \
+             moved it to blocked for the lead",
+            project.key
+        );
     }
     // Left by a run that stopped before its sweep task was created.
     let _ = std::fs::remove_file(dir.join(PENDING_CURSOR));
@@ -641,6 +763,18 @@ impl Backend for Live {
         }
         Ok(job.id)
     }
+
+    async fn give_up(&self, task: &str, note: &str) -> Result<()> {
+        let _: Value = self
+            .tracker
+            .call("log_progress", json!({ "task": task, "note": note }))
+            .await?;
+        let _: Value = self
+            .tracker
+            .call("update_task", json!({ "task": task, "state": "blocked" }))
+            .await?;
+        Ok(())
+    }
 }
 
 /// `autobahn-client maintain`. Exit status 0 when the sweep ran, was not
@@ -749,7 +883,7 @@ pub fn main(args: &[String]) -> i32 {
             .unwrap_or_else(|| config.maintain.worker().to_string());
         let interval = config.maintain.interval();
         if !a.dry_run {
-            check_triage_worker(&config, &worker)?;
+            check_triage_worker(&config, &worker, &server)?;
         }
         let dispatcher = Dispatcher::with_options(
             config,

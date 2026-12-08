@@ -69,6 +69,15 @@ pub struct Cursor {
     pub last_sweep: Option<DateTime<Utc>>,
     #[serde(default)]
     pub repos: BTreeMap<String, RepoCursor>,
+    /// When a run last dispatched a `ready` sweep task again. The interval
+    /// counts from the later of this and `last_sweep`, so a task whose job
+    /// keeps failing is retried once per interval, not once per timer tick.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_retry: Option<DateTime<Utc>>,
+    /// How many times each `ready` sweep task has been dispatched again.
+    /// Only the task being retried is kept.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub retries: BTreeMap<String, u32>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -367,6 +376,7 @@ pub fn collect(gh: &dyn GitHub, input: &Input, cursor: &Cursor) -> (Diff, Cursor
     let mut next = Cursor {
         last_sweep: Some(input.now),
         repos: BTreeMap::new(),
+        ..Default::default()
     };
     let mut diff = Diff {
         project: input.project.to_string(),
