@@ -1670,7 +1670,11 @@ async fn a_handoff_file_on_a_merged_side_branch_is_not_pushed() {
     assert_eq!(job.state, JobState::Failed, "{:?}", job.error);
     let err = job.error.clone().unwrap_or_default();
     let added = std::fs::read_to_string(&added).unwrap();
-    assert!(err.contains(added.trim()), "{} not named in {err}", added.trim());
+    assert!(
+        err.contains(added.trim()),
+        "{} not named in {err}",
+        added.trim()
+    );
     let branches = git(&s.remote, &["branch", "--list", "task/web-1*"]);
     assert!(branches.trim().is_empty(), "pushed: {branches}");
 }
@@ -1709,7 +1713,12 @@ async fn a_leak_already_on_the_remote_does_not_refuse_a_rebased_job() {
     let leak = git(&s.remote, &["rev-parse", "refs/heads/main^"]);
     let in_branch = git(
         &s.remote,
-        &["merge-base", "--is-ancestor", &leak, "refs/heads/task/web-1"],
+        &[
+            "merge-base",
+            "--is-ancestor",
+            &leak,
+            "refs/heads/task/web-1",
+        ],
     );
     assert!(in_branch.is_empty());
     let files = git(

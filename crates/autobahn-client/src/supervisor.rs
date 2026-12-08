@@ -3226,12 +3226,7 @@ async fn push_side_branch(
         .await
         .map_err(|e| (None, e))?;
     let tip = repo.head().await.map_err(|e| (None, e))?;
-    dispatch::refuse_handoff_in_history(
-        &repo,
-        &target.remote,
-        &sup.st().job.base_commit,
-        &tip,
-    )
+    dispatch::refuse_handoff_in_history(&repo, &target.remote, &sup.st().job.base_commit, &tip)
         .await
         .map_err(|e| (Some(tip.clone()), e))?;
     let side_target = PushTarget {

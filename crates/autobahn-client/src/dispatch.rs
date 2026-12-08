@@ -3286,9 +3286,8 @@ const TPL_TAIL: &str = "You are in a git worktree on a branch of your own. Commi
      When you finish or stop, write a handoff to the file {handoff_file} in the root of this \
      worktree, your current directory: markdown with the sections Goal, Done, Decisions (and \
      why), Ruled out, Left to do, Open questions, How to verify. Write it for a reader with \
-     none of your context. The file is never committed: git ignores it through the \
-     repository's info/exclude, so do not add it with `git add -f`, because a branch whose \
-     history has it is not pushed. It is read and removed when you exit. Name \
+     none of your context. Do not commit it, and do not add it with `git add -f`: a branch \
+     whose history has it is not pushed. It is read and removed when you exit. Name \
      commits in the handoff by sha, and do not say whether they are pushed. Opening the \
      pull request is the job of the session that dispatched you; do not open one.\n\n\
      The process that started you stops you when you have shown no progress for its idle \
@@ -3601,7 +3600,7 @@ mod tests {
     fn template_version_is_pinned() {
         assert_eq!(
             prompt_template_version(),
-            "684f618497bb7ea4f2c1a58f51a9fba81c7ceabf91f8b522532b1f6b2319d717"
+            "c4aeac7cd201fec364c3394d4ab4ef34402a62c885fa262b977e06da153f1fd4"
         );
     }
 
