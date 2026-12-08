@@ -5,6 +5,22 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ## Unreleased
 
+## 0.1.16 - 2026-12-08
+
+### Upgrading from 0.1.15
+
+- Client only; the server stays on 0.1.15 and there is no migration. The
+  client changes take effect only after the client is reinstalled on each
+  machine that runs it: from a v0.1.16 checkout,
+  `cargo install --path crates/autobahn-client --locked`, then reconnect the
+  `autobahn-client` MCP server or start a new session. A supervisor started by
+  the 0.1.15 binary keeps running 0.1.15's code until its job ends.
+- `resume` needs a timer to run it, like `maintain`'s; see the README's
+  "Experiment tasks".
+- The autobahn-skills plugin is 0.4.8: a new `experiment` skill, and the
+  delegate and lead-suspend skills are updated for parked experiment tasks
+  (AB-148).
+
 ### Added
 
 - autobahn-client: experiment tasks. A task labelled `experiment` is

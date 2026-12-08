@@ -110,7 +110,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "autobahn-client"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "anyhow",
  "autobahn-server",
@@ -135,7 +135,7 @@ dependencies = [
 
 [[package]]
 name = "autobahn-server"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "anyhow",
  "autobahn-types",
@@ -161,7 +161,7 @@ dependencies = [
 
 [[package]]
 name = "autobahn-types"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "schemars",
  "serde",
