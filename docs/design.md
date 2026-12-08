@@ -4417,9 +4417,9 @@ parks:
    `review`, and the job's warnings say it parked. The kept-release path (a
    release that ran out of retries, sent at the next client start) chooses
    the state the same way (`experiment::success_state`). A failed job never
-   parks. Park lines in any other job's handoff are text: an unlabelled
-   task parked that way would stay `blocked`, because `resume` lists only
-   labelled tasks.
+   parks. Park lines in any other job's handoff are text. Without this gate an
+   unlabelled task would stay `blocked` with nothing to resume it, because
+   `resume` lists only labelled tasks.
 3. `autobahn-client resume <PROJECT> --worker <W>`, run from a timer, takes
    `<state_dir>/experiments/<PROJECT>/lock`, lists the project's `blocked`
    tasks labelled `experiment` with no lease, and reads each one's latest

@@ -363,7 +363,10 @@ pub async fn resume<B: Backend>(
                     .map(|(i, e)| format!("{i} ({e})"))
                     .collect();
                 let note = format!(
-                    "resume: the state of parked experiment(s) could not be read on {n}                      consecutive passes: {}. The task stays blocked until it can be read;                      check the id and the timer's SystemsLab URL, or remove the                      `experiment` label to stop resuming it.",
+                    "resume: the state of parked experiment(s) could not be read on {n} \
+                     consecutive passes: {}. The task stays blocked until it can be read; \
+                     check the id and the timer's SystemsLab URL, or remove the \
+                     `experiment` label to stop resuming it.",
                     w.join("; ")
                 );
                 if let Err(e) = backend.note(&p.task, &note).await {

@@ -86,10 +86,10 @@ identity. Neither needed a login.
   but is reported as `Outcome::Unreadable`, makes the run exit 1, and after
   3 consecutive unreadable passes on one parked handoff adds one progress
   note (`experiment::UNREADABLE_NOTE_AFTER`). Round 1 treated it as plain
-  waiting with exit 0; the review of 3de26a2 showed an unset
+  waiting with exit 0; the round-1 review (attempt 01a256c6) showed an unset
   `SYSTEMSLAB_URL`, a 404 and a 400 all became silent waits.
 - Parking needs the experiment template. Round 1 parked any successful job
-  whose handoff had a park line; the review of 3de26a2 reproduced an
+  whose handoff had a park line; the round-1 review (attempt 01a256c6) reproduced an
   unlabelled task that quoted one ending `blocked` with nothing to resume
   it. Now the supervisor passes `spec.prompt_template ==
   EXPERIMENT_PROMPT_TEMPLATE_NAME` to `finish`, and `parked_experiments`
@@ -161,7 +161,7 @@ numbers.
 
 ## Review findings
 
-- Review of 3de26a2 (attempt 01a256c6, rejected): park lines parked any
+- Round-1 review (attempt 01a256c6, rejected): park lines parked any
   task (fixed, see Decisions); unreadable states were silent waits (fixed);
   a failed note was recorded as sent and aborted the pass (fixed); the
   CHANGELOG entry landed under 0.1.15 after the rebase (moved to
