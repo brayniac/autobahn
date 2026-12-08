@@ -2258,14 +2258,22 @@ async fn choose_push(repo: &Repo, target: &PushTarget, tip: &str, base: &str) ->
 /// only deletes it is not listed. With an empty `base`, every commit
 /// reachable from `tip` is searched.
 ///
+/// Commits reachable from a remote-tracking ref of `remote` are left out:
+/// they are published already, and a worker that rebased onto the remote's
+/// default branch would otherwise be refused for an earlier leak merged
+/// there, which the lead cannot remove from the branch. A stale tracking
+/// ref leaves out fewer commits, so more are checked.
+///
 /// `--full-history` keeps a side branch that added and then removed the
 /// file, which history simplification would otherwise prune at the merge.
 pub(crate) async fn commits_with_handoff(
     repo: &Repo,
+    remote: &str,
     base: &str,
     tip: &str,
 ) -> Result<Vec<String>> {
     let not_base = format!("^{base}");
+    let remotes = format!("--remotes={remote}");
     let spec = format!(":(top,literal){HANDOFF_FILE}");
     let mut args = vec![
         "--no-replace-objects",
@@ -2276,6 +2284,9 @@ pub(crate) async fn commits_with_handoff(
     ];
     if !base.is_empty() {
         args.push(&not_base);
+    }
+    if !remote.is_empty() {
+        args.extend(["--not", &remotes]);
     }
     args.extend(["--", &spec]);
     let listed = repo.git(&args).await?;
@@ -2297,12 +2308,18 @@ pub(crate) async fn commits_with_handoff(
     Ok(found)
 }
 
-/// Fail, naming the commits, if any commit from `base` to `tip` adds or
-/// changes [`HANDOFF_FILE`]. Checking only `tip` is not enough: the
+/// Fail, naming the commits, if any commit from `base` to `tip` that is
+/// not on `remote` adds or changes [`HANDOFF_FILE`]
+/// ([`commits_with_handoff`]). Checking only `tip` is not enough: the
 /// client's own commit removes the file from the index, so a worker that
 /// committed it leaves a tip without it and a history with it.
-pub(crate) async fn refuse_handoff_in_history(repo: &Repo, base: &str, tip: &str) -> Result<()> {
-    let found = commits_with_handoff(repo, base, tip).await?;
+pub(crate) async fn refuse_handoff_in_history(
+    repo: &Repo,
+    remote: &str,
+    base: &str,
+    tip: &str,
+) -> Result<()> {
+    let found = commits_with_handoff(repo, remote, base, tip).await?;
     if found.is_empty() {
         return Ok(());
     }
@@ -2437,7 +2454,7 @@ pub(crate) async fn finish(
         .await
         .map_err(before)?;
     let tip = repo.head().await.map_err(before)?;
-    refuse_handoff_in_history(&repo, base, &tip)
+    refuse_handoff_in_history(&repo, &target.remote, base, &tip)
         .await
         .map_err(before)?;
     // The commit is WIP on a task branch; review and CI gate the merge. The

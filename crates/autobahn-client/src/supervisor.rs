@@ -3096,6 +3096,8 @@ async fn stop(
                 Ok(c) => (Some(c.clone()), true),
                 Err((c, e)) => {
                     tracing::warn!("job {}: side branch push failed: {e:#}", sup.id);
+                    let w = format!("side branch push refused: {e:#}");
+                    let _ = sup.save(|s| s.job.warnings.push(w));
                     (c.clone(), false)
                 }
             };
@@ -3224,7 +3226,12 @@ async fn push_side_branch(
         .await
         .map_err(|e| (None, e))?;
     let tip = repo.head().await.map_err(|e| (None, e))?;
-    dispatch::refuse_handoff_in_history(&repo, &sup.st().job.base_commit, &tip)
+    dispatch::refuse_handoff_in_history(
+        &repo,
+        &target.remote,
+        &sup.st().job.base_commit,
+        &tip,
+    )
         .await
         .map_err(|e| (Some(tip.clone()), e))?;
     let side_target = PushTarget {
