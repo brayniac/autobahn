@@ -128,8 +128,10 @@ enum Cmd {
         #[arg(long)]
         prompts_may_contain_excluded: bool,
     },
-    /// Fill token, turn and timing columns for attempts that have a stored
-    /// trajectory and no usage recorded yet.
+    /// Recompute token, turn and timing columns and the per-turn breakdown
+    /// for attempts that have a stored trajectory and no usage or no
+    /// breakdown recorded yet (every attempt recorded before the breakdown
+    /// existed). Run once after upgrading.
     TrainingBackfillUsage,
     /// Change an attempt's model. Sets `attempts.model`, which
     /// `list_attempts`, the training export's model fields and the metrics

@@ -1,6 +1,7 @@
 //! The service layer. The MCP server and the HTTP API both call these methods;
 //! every access check and every event write happens here.
 
+pub mod accounting;
 mod attention;
 mod auth;
 mod docs;

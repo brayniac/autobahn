@@ -162,6 +162,7 @@ fn accept() -> NewReview {
         agent: reviewer_agent(),
         prompt_template: None,
         prompt_template_version: None,
+        usage: None,
     }
 }
 
@@ -175,6 +176,7 @@ fn reject(finding: &str) -> NewReview {
         agent: reviewer_agent(),
         prompt_template: None,
         prompt_template_version: None,
+        usage: None,
     }
 }
 

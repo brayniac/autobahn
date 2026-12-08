@@ -90,6 +90,15 @@ pub struct DispatchParams {
 }
 
 #[derive(Deserialize, JsonSchema)]
+pub struct SubagentUsageParams {
+    /// The subagent's agent id, from the Agent tool's result.
+    pub agent_id: String,
+    /// The Claude Code session that started it; needed only if two sessions
+    /// have a subagent with this id.
+    pub session_id: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
 pub struct JobParams {
     pub job: String,
 }
@@ -381,6 +390,31 @@ impl Mcp {
     ) -> Result<Json<Job>, String> {
         let id = extend_target(self.worker_job.as_deref(), p.job)?;
         out(self.dispatcher.extend(&id, p.minutes).await)
+    }
+
+    #[tool(
+        description = "The token usage of a Claude Code subagent on this machine (a reviewer started with the Agent tool), read from its transcript under the Claude Code profile (CLAUDE_CONFIG_DIR, else ~/.claude). Pass the returned usage unchanged as review_attempt's usage. cost_usd is notional, from list prices, and absent for a model whose price is not known."
+    )]
+    async fn subagent_usage(
+        &self,
+        Parameters(p): Parameters<SubagentUsageParams>,
+    ) -> Result<Json<crate::review_usage::SubagentUsage>, String> {
+        let get = |k: &str| std::env::var(k).ok();
+        let profile = crate::jobfiles::profile_dir(
+            get("CLAUDE_CONFIG_DIR").as_deref(),
+            get("HOME").as_deref(),
+        )
+        .ok_or("neither CLAUDE_CONFIG_DIR nor HOME is set")?;
+        out(tokio::task::spawn_blocking(move || {
+            crate::review_usage::subagent_usage(
+                std::path::Path::new(&profile),
+                &p.agent_id,
+                p.session_id.as_deref(),
+            )
+        })
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|r| r))
     }
 
     #[tool(

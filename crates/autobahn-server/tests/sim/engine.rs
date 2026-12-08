@@ -757,6 +757,7 @@ impl Sim {
                     }),
                     prompt_template: None,
                     prompt_template_version: None,
+                    usage: None,
                 };
                 let r = self
                     .svc

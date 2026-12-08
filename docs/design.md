@@ -4301,24 +4301,105 @@ over 16 MiB. The server stores that usage, with the same bounds, only when the
 request has no trajectory; with a trajectory, the server's own extraction is
 used and `usage` is ignored. Extraction runs on a blocking thread.
 
-| Column | `claude-stream-json` (last `result` line) | `pi-session-jsonl` (summed over assistant messages) |
+Claude Code writes one `result` line per segment of a run: a run that ended
+its turn and was woken again by a background task writes several, all at the
+end. Each line's `usage` and `num_turns` cover only its segment and only the
+main thread. Its `modelUsage`, `duration_api_ms` and `total_cost_usd` are
+cumulative and include subagents (Agent tool calls): in one capture with one
+subagent and two result lines, the `usage` fields summed to the main thread's
+3,003,595 cache-read tokens and `modelUsage` reported 4,777,311, the main
+thread plus the subagent's 1,773,716.
+
+| Column | `claude-stream-json` (`result` lines) | `pi-session-jsonl` (summed over assistant messages) |
 | --- | --- | --- |
-| `input_tokens` | `usage.input_tokens` | `usage.input` |
-| `output_tokens` | `usage.output_tokens` | `usage.output` |
-| `cache_read_tokens` | `usage.cache_read_input_tokens` | `usage.cacheRead` |
-| `cache_write_tokens` | `usage.cache_creation_input_tokens` | `usage.cacheWrite` |
-| `turns` | `num_turns` | number of assistant messages with `usage` |
-| `api_ms` | `duration_api_ms` | NULL (not reported) |
-| `cost_usd` | `total_cost_usd` | sum of `usage.cost` (a number, or an object with `total`) |
+| `input_tokens` | last line's `modelUsage[*].inputTokens`, summed over models; without `modelUsage`, `usage.input_tokens` summed over lines | `usage.input` |
+| `output_tokens` | `modelUsage[*].outputTokens`, else `usage.output_tokens` | `usage.output` |
+| `cache_read_tokens` | `modelUsage[*].cacheReadInputTokens`, else `usage.cache_read_input_tokens` | `usage.cacheRead` |
+| `cache_write_tokens` | `modelUsage[*].cacheCreationInputTokens`, else `usage.cache_creation_input_tokens` | `usage.cacheWrite` |
+| `turns` | `num_turns` summed over lines | number of assistant messages with `usage` |
+| `api_ms` | last line's `duration_api_ms` | NULL (not reported) |
+| `cost_usd` | last line's `total_cost_usd` | sum of `usage.cost` (a number, or an object with `total`) |
 
 `cost_usd` is the agent's notional figure; for a subscription it is not a
 charge. Wall time is the existing `duration_ms`. pi's `reasoning` and
 `totalTokens` are not stored.
 
-`autobahn-admin training-backfill-usage` fills these columns for attempts
-that have a stored trajectory and no usage yet. It reaches only attempts
-whose trajectory was stored: those recorded while the project was opted in,
-with content inside the size limits. It is safe to re-run.
+#### Per-turn breakdown
+
+The same parse produces a per-turn breakdown (`autobahn_types::turns`), stored
+as JSON in `attempt_turns`, one row per attempt. It holds counts, tool names
+and tool-result byte sizes and no trajectory content, so it is kept for every
+project, opted in or not. It is about 200 bytes per turn: 114 KB for a 562-turn,
+7.5 MB trajectory, parsed in 23 ms. A turn is one model response: a distinct
+`message.id` among Claude Code's `assistant` events (it writes one event per
+content block, each with the same usage), or one pi assistant message. Each
+turn has its token counts, the tools it called with the byte size of each
+result, the subagent's Agent tool-use id if a subagent made it, and its
+context growth: the next turn's context (`input + cache_read + cache_write`)
+in the same thread minus its own. A trajectory with more than 10,000 turns
+keeps the first 10,000 and counts the rest.
+
+Turn sums of input, cache-read and cache-write tokens, subagents included,
+equal the attempt's columns in most runs. `modelUsage` also counts model calls
+that write no `assistant` event (Haiku calls, for example), so the attempt's
+columns can be larger. Output is exact for pi.
+For `claude-stream-json` it is a lower bound: an `assistant` event's
+`output_tokens` is the count when the message started streaming (1,576 summed
+against 34,903 reported in one capture), so the attempt's column is the one
+to use.
+
+`attempt_usage` (MCP) and `GET /api/attempts/{id}/usage` return the attempt's
+columns and a summary: main-thread and subagent turn counts, context at the
+first, last and largest main-thread turn, tool-result bytes, the ten tool
+calls that added the most context, and the notional cost split into input,
+output, cache-read and cache-write. A tool call's context added is its turn's
+growth shared among the turn's calls by result bytes. With `turns=true` it
+returns every turn. For Claude Code, the cost split weights the attempt's
+token columns by the relative list prices (input 1, output 5, cache read
+0.05, five-minute cache write 1.25, one-hour cache write 2, fitted exactly to
+the `modelUsage` of 675 recorded result lines) and scales them to
+`cost_usd`; the one-hour share of cache writes comes from the turns. The
+split is an approximation when a run mixes models, since one set of ratios is
+applied to every model's tokens. For pi,
+it sums each message's `usage.cost` parts. An attempt sent without a
+trajectory has no breakdown.
+
+#### Review usage
+
+`review_attempt` takes an optional `usage` in the shape of an attempt's,
+stored in the same columns of `reviews` with the same bounds (a field out of
+range is dropped). A review without it is stored as before. When a Claude
+Code subagent did the review, autobahn-client's `subagent_usage` tool reads
+its transcript and returns the `usage` to pass on. Claude Code 2.1 writes a
+subagent's transcript to
+`<profile>/projects/<project dir>/<session id>/subagents/agent-<agent id>.jsonl`
+(`subagent_usage` searches every project directory), with `agent-<agent id>.meta.json` (`description`, `model`, `toolUseId`)
+beside it; the Agent tool's result names the agent id, and the profile is
+`CLAUDE_CONFIG_DIR`, else `~/.claude`. A transcript's `assistant` lines carry
+each message's final usage, so `subagent_usage` sums distinct message ids
+and its output count is exact. The transcript has no cost; `subagent_usage`
+computes a notional one from list prices for the models whose price was
+fitted (`claude-opus-5-5`, $4 per million input tokens; `claude-sonnet-5-5`,
+$2), and leaves it out for others.
+
+#### Rollups
+
+`task_usage` (MCP) and `GET /api/tasks/{ref}/usage` list a task's attempts
+and reviews with their usage, sum each group and both together, and report
+`rounds` (the number of attempts) and whether any attempt was accepted.
+`project_usage` and `GET /api/projects/{key}/usage` group a project's attempts
+by worker and model: attempts, reviewed and accepted attempts, the
+acceptance rate, distinct accepted tasks, attempt and review usage, and
+cost per accepted task, which is the cost of every attempt by that worker and
+model and of their reviews divided by the accepted tasks. Lead sessions
+are not counted; every rollup says so in its `note`.
+
+`autobahn-admin training-backfill-usage` recomputes these columns and the
+breakdown for attempts that have a stored trajectory and either no usage or
+no breakdown, which is every attempt recorded before AB-146. It reaches only
+attempts whose trajectory was stored: those recorded while the project was
+opted in, with content inside the size limits. Attempts without a stored
+trajectory keep the usage they were recorded with. It is safe to re-run.
 
 `GET /metrics` returns Prometheus text, computed from the database on each
 scrape, all in one read transaction, so a scrape reads one snapshot. It
@@ -4365,6 +4446,19 @@ one, and Prometheus reads the drop on the old label as a counter reset.
 | `autobahn_attempt_wall_seconds_total` | | sum of `duration_ms` |
 | `autobahn_attempt_api_seconds_total` | | sum of `api_ms` (Claude Code only) |
 | `autobahn_attempt_cost_usd_total` | | sum of `cost_usd` |
+| `autobahn_reviews_with_usage_total` | `reviewer_model` | reviews recorded with usage |
+| `autobahn_review_tokens_total` | `reviewer_model`, `kind` | reviewers' token sums |
+| `autobahn_review_turns_total` | `reviewer_model` | sum of reviews' `turns` |
+| `autobahn_review_cost_usd_total` | `reviewer_model` | sum of reviews' notional `cost_usd` |
+
+The review series carry the reviewed attempt's `model`, `agent` and
+`project`, so a worker's review overhead lines up with its attempts, and
+`reviewer_model` for the reviewer. They count only reviews recorded with
+usage. Cost per accepted task for a worker and model is
+`(autobahn_attempt_cost_usd_total + sum by (model, agent, project) of
+autobahn_review_cost_usd_total) / autobahn_reviews_total{verdict="accept"}`
+when each attempt has at most one accept review; `project_usage` computes it
+from distinct tasks.
 
 Sums skip NULLs. For a per-attempt token figure, divide by
 `autobahn_attempts_with_usage_total`. `autobahn_attempt_wall_seconds_total`

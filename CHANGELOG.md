@@ -11,8 +11,34 @@ and a `v<digit>` tag builds the server's Debian package.
   accepts an attempt with the new `usage` field and drops it; an attempt sent
   without its trajectory has nothing to backfill usage from, so that usage is
   lost.
+- Run `autobahn-admin training-backfill-usage` once after upgrading the
+  server. It recomputes usage and fills the new per-turn breakdown for every
+  attempt with a stored trajectory. Migration 0012 is additive. (AB-146)
 
 ### Added
+
+- autobahn-server: per-turn token usage for each attempt, read from its
+  trajectory at ingest and stored for every project: each turn's tokens, the
+  tools it called with their result sizes, and how much the next turn's
+  context grew. `attempt_usage` (MCP) and `GET /api/attempts/{id}/usage` return
+  it with a summary: context at the first and last turn, the tool calls that
+  added the most context, and the notional cost split into input, output,
+  cache-read and cache-write. (AB-146)
+- autobahn-server: `review_attempt` takes an optional `usage`, the reviewer's
+  own tokens and notional cost, and reviews return it. A review without it is
+  stored as before. New `/metrics` series `autobahn_review_tokens_total`,
+  `autobahn_review_turns_total`, `autobahn_review_cost_usd_total` and
+  `autobahn_reviews_with_usage_total`, labelled by the reviewed attempt and
+  `reviewer_model`; `--metrics-exclude-project` applies to them. (AB-146)
+- autobahn-server: `task_usage` and `project_usage` (MCP), and
+  `GET /api/tasks/{ref}/usage` and `GET /api/projects/{key}/usage`: a task's
+  attempts and reviews with their usage summed and the rounds it took, and a
+  project's usage, acceptance rate and notional cost per accepted task by
+  worker and model. Lead sessions are not counted. (AB-146)
+- autobahn-client: `subagent_usage` tool. It reads a Claude Code subagent's
+  transcript (a reviewer started with the Agent tool) and returns the `usage`
+  to pass to `review_attempt`. The delegate skill asks for it; it takes
+  effect when the plugin version is raised at release. (AB-146)
 
 - autobahn-client: `complete` tool. It calls the server's `complete_task`, then
   deletes `task/<ref>` on the remote when its changes are in the remote's
@@ -62,6 +88,16 @@ and a `v<digit>` tag builds the server's Debian package.
   head to `task/<ref>-<job id>`. The job's code and handoff name the commit and
   branch pushed, and the job's warnings say which push was made. Nothing
   deletes these branches. Affects 0.1.0 to 0.1.13. (AB-23)
+- autobahn-server: an attempt by Claude Code recorded fewer tokens than it
+  used, while its cost covered the whole run. A run that used a subagent
+  stored only its main thread's tokens, even with a single result line. A run
+  that ended its turn and was woken again by a background task stored only its
+  last segment's tokens and turns, since Claude Code writes one `result` line
+  per segment and the server read the last one. The server now sums `num_turns`
+  over the lines and takes tokens from the last line's `modelUsage`, which
+  covers the whole run with subagents. Present in 0.1.13 and earlier; the
+  backfill corrects attempts whose trajectory was stored. (AB-146)
+
 - autobahn-client: an `extend_job` made in the last second before a worker's
   idle deadline was lost. The tool returned a warning that the extension was not
   applied, and the job ended `timed_out`. The supervisor now applies pending

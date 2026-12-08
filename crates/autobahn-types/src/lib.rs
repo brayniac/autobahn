@@ -5,6 +5,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+pub mod turns;
 pub mod usage;
 
 /// The trajectory format autobahn-client records for pi.
@@ -12,6 +13,10 @@ pub const PI_SESSION: &str = "pi-session-jsonl";
 /// The trajectory format autobahn-client records for Claude Code run with
 /// `--output-format stream-json --verbose`.
 pub const CLAUDE_STREAM: &str = "claude-stream-json";
+/// A Claude Code session or subagent transcript: the `.jsonl` Claude Code
+/// writes under its `projects/<cwd>/` directory. Read by autobahn-client for
+/// review usage; never uploaded as a trajectory.
+pub const CLAUDE_TRANSCRIPT: &str = "claude-transcript-jsonl";
 
 /// Starts the text of a tool error the server returns when a statement
 /// failed with SQLITE_BUSY or SQLITE_LOCKED. The statement did not write and
@@ -317,6 +322,13 @@ pub struct NewReview {
     /// the brief file as committed. The server checks the format only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_template_version: Option<String>,
+    /// The reviewer's own token usage, if known. autobahn-client's
+    /// `subagent_usage` tool reads it from a Claude Code subagent's
+    /// transcript; pass its result here unchanged. Values outside the
+    /// accepted bounds are dropped. Cost is notional, not a charge for
+    /// subscription use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<usage::Usage>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -333,6 +345,9 @@ pub struct Review {
     /// The reviewer's prompt template name and version, if it gave them.
     pub prompt_template: Option<String>,
     pub prompt_template_version: Option<String>,
+    /// The reviewer's usage, if the review was recorded with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<usage::Usage>,
     pub created_at: String,
 }
 

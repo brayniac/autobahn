@@ -1,7 +1,8 @@
 //! Prometheus text exposition, computed from the database on each scrape.
 //!
 //! Every series is labelled `model` (the attempt's worker model, empty if
-//! unknown), `agent` and `project` (key). Rows are never deleted, so the
+//! unknown), `agent` and `project` (key); review usage series are labelled
+//! by the reviewed attempt's and add `reviewer_model`. Rows are never deleted, so the
 //! sums only grow and are exposed as counters, with one exception:
 //! `attempt-set-model` moves an attempt's counts from its old `model` label
 //! to the new one, and Prometheus reads the drop on the old label as a
@@ -263,6 +264,104 @@ pub async fn render(svc: &Service, exclude: &[String]) -> Result<String> {
             out,
             "autobahn_attempt_cost_usd_total{{{}}} {}",
             labels(&r.0, &r.1, &r.2, &[]),
+            r.10
+        );
+    }
+
+    // Review usage: the reviewer's own tokens and cost, labelled by the
+    // reviewed attempt's model, agent and project (so a worker's review
+    // overhead sums with its attempts) and by the reviewer's model.
+    #[allow(clippy::type_complexity)]
+    let rows: Vec<(
+        String,
+        String,
+        String,
+        String,
+        i64,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+    )> = sqlx::query_as(AssertSqlSafe(format!(
+        "SELECT {ATTEMPT_LABELS}, COALESCE(r.model, '') AS reviewer_model, COUNT(*), \
+             TOTAL(r.input_tokens), TOTAL(r.output_tokens), \
+             TOTAL(r.cache_read_tokens), TOTAL(r.cache_write_tokens), \
+             TOTAL(r.turns), TOTAL(r.cost_usd) \
+             {ATTEMPT_JOIN} JOIN reviews r ON r.attempt_id = a.id \
+             WHERE {NOT_EXCLUDED} AND (r.input_tokens IS NOT NULL OR r.output_tokens IS NOT NULL \
+             OR r.cache_read_tokens IS NOT NULL OR r.cache_write_tokens IS NOT NULL \
+             OR r.turns IS NOT NULL OR r.api_ms IS NOT NULL OR r.cost_usd IS NOT NULL) \
+             GROUP BY 1, 2, 3, 4 ORDER BY 1, 2, 3, 4"
+    )))
+    .bind(&excl)
+    .fetch_all(&mut *tx)
+    .await?;
+    header(
+        &mut out,
+        "autobahn_reviews_with_usage_total",
+        "counter",
+        "Reviews recorded with the reviewer's usage; the review token sums cover only these.",
+    );
+    for r in &rows {
+        let _ = writeln!(
+            out,
+            "autobahn_reviews_with_usage_total{{{}}} {}",
+            labels(&r.0, &r.1, &r.2, &[("reviewer_model", &r.3)]),
+            r.4
+        );
+    }
+    header(
+        &mut out,
+        "autobahn_review_tokens_total",
+        "counter",
+        "Tokens used by reviewers, by kind.",
+    );
+    for r in &rows {
+        for (kind, v) in [
+            ("input", r.5),
+            ("output", r.6),
+            ("cache_read", r.7),
+            ("cache_write", r.8),
+        ] {
+            let _ = writeln!(
+                out,
+                "autobahn_review_tokens_total{{{}}} {v}",
+                labels(
+                    &r.0,
+                    &r.1,
+                    &r.2,
+                    &[("reviewer_model", &r.3), ("kind", kind)]
+                )
+            );
+        }
+    }
+    header(
+        &mut out,
+        "autobahn_review_turns_total",
+        "counter",
+        "Reviewer turns across reviews that reported them.",
+    );
+    for r in &rows {
+        let _ = writeln!(
+            out,
+            "autobahn_review_turns_total{{{}}} {}",
+            labels(&r.0, &r.1, &r.2, &[("reviewer_model", &r.3)]),
+            r.9
+        );
+    }
+    header(
+        &mut out,
+        "autobahn_review_cost_usd_total",
+        "counter",
+        "Notional cost of reviews; not a charge for subscription use.",
+    );
+    for r in &rows {
+        let _ = writeln!(
+            out,
+            "autobahn_review_cost_usd_total{{{}}} {}",
+            labels(&r.0, &r.1, &r.2, &[("reviewer_model", &r.3)]),
             r.10
         );
     }
