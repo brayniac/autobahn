@@ -1102,10 +1102,12 @@ client's commit leaves `.autobahn-handoff.md` out and deletes it if the
 worker committed it. Before pushing, the client lists every commit from
 `base_commit` to its commit (`git rev-list --full-history`) that adds or
 changes the file, leaving out commits reachable from the push remote's
-tracking refs (`--not --remotes=<remote>`): those are published already, and
-a worker that rebased onto the default branch would otherwise be refused for
-an earlier leak merged there. If a commit is listed, the client pushes
-nothing and the job fails with an error naming those commits. The same check
+tracking refs (`--not --remotes=<remote>`). If a commit is listed, the
+client pushes nothing and the job fails with an error naming those commits.
+The check refuses only new commits: a branch whose history already has the
+file is left as it is. It reads the tracking refs when the job finishes, so
+a worker that points a `refs/remotes/<remote>/` ref at a commit with the
+file gets that commit past it. The same check
 runs before a push to the job's side branch on the stop path, where a
 refusal is a job warning. Dispatch also refuses a base that has a file at
 that path.
