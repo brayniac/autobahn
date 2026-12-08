@@ -16,6 +16,7 @@
 //! Doing both halves in one call means a handoff is never recorded for a
 //! commit that was not pushed.
 
+pub mod brief;
 pub mod checkpoints;
 pub mod complete;
 pub mod config;
@@ -36,7 +37,7 @@ pub mod tracker;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use autobahn_types::{AgentInfo, CodeRef, Handoff, NewHandoff, TaskState};
+use autobahn_types::{AgentInfo, CodeRef, Handoff, HandoffAck, NewHandoff, TaskState};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -92,9 +93,10 @@ pub struct CheckpointResult {
     /// The commit made for this checkpoint, or null if the tree was clean.
     pub committed: Option<String>,
     pub code: CodeRef,
-    /// The stored handoff (when not releasing).
-    pub handoff: Option<Handoff>,
-    /// The task after release (when releasing).
+    /// The recorded handoff's id and code, not its body (`list_handoffs`
+    /// reads that).
+    pub handoff: Option<HandoffAck>,
+    /// The task after release (when releasing), as `brief_task` shows it.
     pub task: Option<Value>,
 }
 
@@ -135,11 +137,39 @@ pub struct CompleteArgs {
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct CompleteResult {
-    /// The task after `complete_task`.
+    /// The task after `complete_task`, as `brief_task` shows it.
     pub task: Value,
     /// What was deleted in git, and what was kept and why. Absent when the
     /// task's work is not in a git repository.
     pub git: Option<complete::Cleanup>,
+}
+
+/// The fields of a task `checkpoint` and `complete` return: identity, state
+/// and lease, without the body or acceptance. A caller reads those with
+/// `get_task`.
+pub fn brief_task(t: &Value) -> Value {
+    const KEEP: [&str; 11] = [
+        "ref",
+        "project",
+        "title",
+        "state",
+        "priority",
+        "assignee",
+        "workstream",
+        "labels",
+        "lease_holder",
+        "lease_expires_at",
+        "updated_at",
+    ];
+    let mut out = serde_json::Map::new();
+    if let Some(m) = t.as_object() {
+        for k in KEEP {
+            if let Some(v) = m.get(k) {
+                out.insert(k.to_string(), v.clone());
+            }
+        }
+    }
+    Value::Object(out)
 }
 
 #[derive(Deserialize)]
@@ -179,7 +209,7 @@ impl Client {
         let refused = |msg: String| anyhow::anyhow!("checkpoint refused, nothing committed: {msg}");
         let detail: Value = self
             .tracker
-            .call("get_task", json!({ "task": a.task }))
+            .call("get_task", json!({ "task": a.task, "detail": "full" }))
             .await
             .map_err(|e| refused(format!("{e:#}")))?;
         let claim = checkpoints::last_claim(&detail);
@@ -281,10 +311,10 @@ impl Client {
             return Ok(CheckpointResult {
                 committed,
                 code,
-                handoff: Some(h),
+                handoff: Some(HandoffAck::from(&h)),
                 // With release, the task as get_task showed it: released
                 // by the earlier call, or free after its lease expired.
-                task: a.release.then(|| detail["task"].clone()),
+                task: a.release.then(|| brief_task(&detail["task"])),
             });
         }
         let sent = checkpoints::send(&self.tracker, &record, release)
@@ -297,12 +327,12 @@ impl Client {
         if lapsed {
             // write_handoff returns the handoff; the task is as get_task
             // showed it, free and in ready or review.
-            let h: Handoff = serde_json::from_value(sent)?;
+            let h: HandoffAck = serde_json::from_value(sent)?;
             Ok(CheckpointResult {
                 committed,
                 code,
                 handoff: Some(h),
-                task: Some(detail["task"].clone()),
+                task: Some(brief_task(&detail["task"])),
             })
         } else if release {
             // release_task returns the task, not the handoff it recorded.
@@ -311,15 +341,16 @@ impl Client {
                 .await
                 .ok()
                 .flatten()
-                .filter(|h| record.is(h, &me));
+                .filter(|h| record.is(h, &me))
+                .map(|h| HandoffAck::from(&h));
             Ok(CheckpointResult {
                 committed,
                 code,
                 handoff,
-                task: Some(sent),
+                task: Some(brief_task(&sent)),
             })
         } else {
-            let h: Handoff = serde_json::from_value(sent)?;
+            let h: HandoffAck = serde_json::from_value(sent)?;
             Ok(CheckpointResult {
                 committed,
                 code,
@@ -357,10 +388,10 @@ impl Client {
             .filter(|h| rec.is(h, me))?;
         let task = if rec.release {
             self.tracker
-                .call::<Value>("get_task", json!({ "task": a.task }))
+                .call::<Value>("get_task", json!({ "task": a.task, "detail": "full" }))
                 .await
                 .ok()
-                .map(|v| v["task"].clone())
+                .map(|v| brief_task(&v["task"]))
         } else {
             None
         };
@@ -368,7 +399,7 @@ impl Client {
         Some(CheckpointResult {
             committed: None,
             code: rec.handoff.code.clone()?,
-            handoff: Some(h),
+            handoff: Some(HandoffAck::from(&h)),
             task,
         })
     }
@@ -406,7 +437,7 @@ impl Client {
             Ok(t) => t,
             Err(e) if format!("{e:#}").contains("is already done") => self
                 .tracker
-                .call("get_task", json!({ "task": a.task }))
+                .call("get_task", json!({ "task": a.task, "detail": "full" }))
                 .await
                 .map(|v: Value| v.get("task").cloned().unwrap_or(v))?,
             Err(e) => return Err(e),
@@ -418,7 +449,10 @@ impl Client {
         } else {
             None
         };
-        Ok(CompleteResult { task, git })
+        Ok(CompleteResult {
+            task: brief_task(&task),
+            git,
+        })
     }
 
     async fn cleanup(

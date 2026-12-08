@@ -63,6 +63,22 @@ Do not call `claim_task`, `release_task` or `write_handoff` on the server
 directly for a task whose work is in a git repository. The client's
 `pickup` and `checkpoint` call them for you after the git step succeeds.
 
+Write tools return identifiers and state, not what you sent.
+`checkpoint` returns the pushed `code`, the handoff's `id` and, with
+`release`, the task's state and lease. `complete`, `complete_task`,
+`create_task` and `update_task` return the task's ref, state, priority and
+lease. `review_attempt` returns the review id, the verdict and the number
+of findings and claims. To read a body, a handoff or findings back, use
+`get_task`, `list_handoffs` or `list_attempts`.
+
+Read tools take `detail`. `search_tasks` and `project_brief` return
+`brief` by default (a 200-character body excerpt, no acceptance); pass
+`detail: "full"` for whole tasks. `get_task` returns `full` by default;
+`detail: "brief"` gives the newest 10 history events and the count per
+kind. `job_status` with a job id returns `full`, the handoff included; with
+no job id it returns `brief` and leaves handoff bodies out. `pickup`
+returns the full latest handoff either way.
+
 The client's git tools act on the repository given as `repo_path`, else on
 the directory the client was started in. Changing directory in your shell
 does not change which repository they use; pass `repo_path` when the

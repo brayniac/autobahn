@@ -5,6 +5,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+pub mod markdown;
 pub mod turns;
 pub mod usage;
 
@@ -130,6 +131,74 @@ pub struct Handoff {
     pub agent: Option<AgentInfo>,
     /// RFC 3339.
     pub created_at: String,
+}
+
+/// How much a read tool returns. Each read tool documents its default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Detail {
+    /// Identifiers, state and short excerpts; bodies are left out.
+    Brief,
+    /// Everything the tool returned before `detail` existed.
+    #[default]
+    Full,
+}
+
+/// What `write_handoff` returns: the handoff's identity and code, without the
+/// body the caller just sent. Read the body with `list_handoffs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct HandoffAck {
+    pub id: String,
+    /// Task reference, e.g. "WEB-12".
+    pub task: String,
+    pub author: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<CodeRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentInfo>,
+    /// RFC 3339.
+    pub created_at: String,
+}
+
+impl From<&Handoff> for HandoffAck {
+    fn from(h: &Handoff) -> Self {
+        HandoffAck {
+            id: h.id.clone(),
+            task: h.task.clone(),
+            author: h.author.clone(),
+            code: h.code.clone(),
+            agent: h.agent.clone(),
+            created_at: h.created_at.clone(),
+        }
+    }
+}
+
+/// What `review_attempt` returns: the review's identity and verdict, without
+/// the findings, claims or corrected handoff the caller just sent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ReviewAck {
+    pub id: String,
+    pub attempt: String,
+    pub reviewer: String,
+    pub verdict: Verdict,
+    /// How many findings and claim checks were recorded.
+    pub findings: usize,
+    pub claims: usize,
+    pub created_at: String,
+}
+
+impl From<&Review> for ReviewAck {
+    fn from(r: &Review) -> Self {
+        ReviewAck {
+            id: r.id.clone(),
+            attempt: r.attempt.clone(),
+            reviewer: r.reviewer.clone(),
+            verdict: r.verdict,
+            findings: r.findings.len(),
+            claims: r.claims.len(),
+            created_at: r.created_at.clone(),
+        }
+    }
 }
 
 /// How a headless worker's run ended.

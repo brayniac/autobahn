@@ -5,6 +5,29 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ## Unreleased
 
+### Upgrading from 0.1.14
+
+- Breaking, tool results: the server's `create_task`, `update_task`,
+  `complete_task`, `write_handoff` and `review_attempt` no longer return the
+  body, acceptance, handoff body, findings or claims the caller sent, and the
+  client's `checkpoint` and `complete` return the same acknowledgements.
+  `search_tasks` and `project_brief` return briefs by default, and the
+  client's `job_status` list and `pickup` return briefs by default. A parser
+  that reads those fields from a result must read them with `get_task`,
+  `list_handoffs`, `list_attempts` or `detail: "full"`.
+- Upgrade the clients first and restart every session that runs
+  autobahn-client (a running stdio client keeps its old binary), then the
+  server. A new client works against a 0.1.14 server. A 0.1.14 client's
+  `checkpoint` without `release` fails against the new server after recording
+  the handoff; calling it again with the same body returns the recorded
+  handoff. (AB-150)
+
+### Changed
+
+- autobahn-server, autobahn-client: tool results stop echoing what the caller
+  wrote, and read tools take `detail: "brief" | "full"`. Result shapes and
+  defaults are in docs/design.md, "MCP tools". (AB-150)
+
 ## 0.1.14 - 2026-12-07
 
 ### Upgrading from 0.1.13

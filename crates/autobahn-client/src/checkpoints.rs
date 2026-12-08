@@ -499,7 +499,9 @@ async fn resume_one(
         records.recorded(r);
         return Ok(Outcome::Done("the handoff was already recorded".into()));
     }
-    let detail: Value = tracker.call("get_task", json!({ "task": r.task })).await?;
+    let detail: Value = tracker
+        .call("get_task", json!({ "task": r.task, "detail": "full" }))
+        .await?;
     if r.claim != last_claim(&detail) {
         return Ok(Outcome::Reject(
             "the task was claimed again after the checkpoint started".into(),

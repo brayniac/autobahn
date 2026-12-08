@@ -1,0 +1,207 @@
+//! The shapes MCP tools return in place of an echo of what the caller sent
+//! (write tools) and for `detail: "brief"` (read tools). The service layer
+//! and the REST API keep returning the full rows; only `mcp.rs` uses these.
+
+use std::collections::BTreeMap;
+
+use schemars::JsonSchema;
+use serde::Serialize;
+
+use crate::model::{
+    DocSummary, Event, Handoff, HandoffAck, Project, ProjectBrief, Task, TaskDetail,
+    WorkstreamTasks, ts,
+};
+
+/// Characters of a task body in a brief task.
+pub const EXCERPT_CHARS: usize = 200;
+/// History events a brief `get_task` keeps (the newest).
+pub const BRIEF_HISTORY: usize = 10;
+/// Recent events a brief `project_brief` keeps (the newest).
+pub const BRIEF_EVENTS: usize = 5;
+
+/// The first `max` characters of `s`, with `…` appended when cut.
+pub fn excerpt(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        Some((i, _)) => format!("{}…", s[..i].trim_end()),
+        None => s.to_string(),
+    }
+}
+
+/// What a task write returns: identity, state and lease, never the body or
+/// acceptance the caller sent.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct TaskAck {
+    #[serde(rename = "ref")]
+    pub reference: String,
+    pub project: String,
+    pub title: String,
+    pub state: String,
+    pub priority: i64,
+    pub assignee: Option<String>,
+    pub workstream: Option<String>,
+    pub labels: Vec<String>,
+    pub lease_holder: Option<String>,
+    #[serde(serialize_with = "ts::ser_opt")]
+    #[schemars(with = "Option<String>")]
+    pub lease_expires_at: Option<i64>,
+    #[serde(serialize_with = "ts::ser")]
+    #[schemars(with = "String")]
+    pub updated_at: i64,
+    /// For `update_task`: the fields the call set.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub changed: Vec<&'static str>,
+}
+
+impl From<Task> for TaskAck {
+    fn from(t: Task) -> Self {
+        TaskAck {
+            reference: t.reference,
+            project: t.project,
+            title: t.title,
+            state: t.state,
+            priority: t.priority,
+            assignee: t.assignee,
+            workstream: t.workstream,
+            labels: t.labels,
+            lease_holder: t.lease_holder,
+            lease_expires_at: t.lease_expires_at,
+            updated_at: t.updated_at,
+            changed: Vec::new(),
+        }
+    }
+}
+
+/// A task in a search or a brief: no acceptance, a short body excerpt.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct TaskBrief {
+    #[serde(rename = "ref")]
+    pub reference: String,
+    pub project: String,
+    pub title: String,
+    pub state: String,
+    pub priority: i64,
+    pub assignee: Option<String>,
+    pub workstream: Option<String>,
+    pub labels: Vec<String>,
+    pub lease_holder: Option<String>,
+    /// The first 200 characters of the body.
+    pub excerpt: String,
+}
+
+impl From<Task> for TaskBrief {
+    fn from(t: Task) -> Self {
+        TaskBrief {
+            excerpt: excerpt(&t.body, EXCERPT_CHARS),
+            reference: t.reference,
+            project: t.project,
+            title: t.title,
+            state: t.state,
+            priority: t.priority,
+            assignee: t.assignee,
+            workstream: t.workstream,
+            labels: t.labels,
+            lease_holder: t.lease_holder,
+        }
+    }
+}
+
+/// A task as `search_tasks` returns it: the full row or the brief.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum TaskItem {
+    Full(Task),
+    Brief(TaskBrief),
+}
+
+/// The newest handoff in `get_task`: whole, or identity and code only.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum HandoffView {
+    Full(Handoff),
+    Brief(HandoffAck),
+}
+
+/// `get_task`'s result. With `detail: "full"` it has `history` complete and
+/// neither count field; brief has the newest events and the counts.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct TaskView {
+    pub task: Task,
+    pub latest_handoff: Option<HandoffView>,
+    pub history: Vec<Event>,
+    /// Brief only: the number of events in the whole history.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub history_total: Option<usize>,
+    /// Brief only: events per kind over the whole history.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub history_counts: Option<BTreeMap<String, usize>>,
+}
+
+impl TaskView {
+    pub fn full(d: TaskDetail) -> Self {
+        TaskView {
+            task: d.task,
+            latest_handoff: d.latest_handoff.map(HandoffView::Full),
+            history: d.history,
+            history_total: None,
+            history_counts: None,
+        }
+    }
+
+    pub fn brief(d: TaskDetail) -> Self {
+        let mut counts = BTreeMap::new();
+        for e in &d.history {
+            *counts.entry(e.kind.clone()).or_insert(0) += 1;
+        }
+        let total = d.history.len();
+        let history = d
+            .history
+            .into_iter()
+            .skip(total.saturating_sub(BRIEF_HISTORY))
+            .collect();
+        TaskView {
+            task: d.task,
+            latest_handoff: d
+                .latest_handoff
+                .map(|h| HandoffView::Brief(HandoffAck::from(&h))),
+            history,
+            history_total: Some(total),
+            history_counts: Some(counts),
+        }
+    }
+}
+
+/// `project_brief`'s result with `detail: "brief"`: open tasks as
+/// [`TaskBrief`] and only the newest events.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct ProjectBriefShort {
+    pub project: Project,
+    pub counts: BTreeMap<String, i64>,
+    pub open_tasks: Vec<TaskBrief>,
+    pub by_workstream: Vec<WorkstreamTasks>,
+    pub paused_workstreams: Vec<WorkstreamTasks>,
+    pub recent_events: Vec<Event>,
+    pub docs: Vec<DocSummary>,
+}
+
+impl ProjectBriefShort {
+    pub fn new(b: ProjectBrief) -> Self {
+        ProjectBriefShort {
+            project: b.project,
+            counts: b.counts,
+            open_tasks: b.open_tasks.into_iter().map(TaskBrief::from).collect(),
+            by_workstream: b.by_workstream,
+            paused_workstreams: b.paused_workstreams,
+            // `recent_events` is newest first.
+            recent_events: b.recent_events.into_iter().take(BRIEF_EVENTS).collect(),
+            docs: b.docs,
+        }
+    }
+}
+
+/// `project_brief`'s result: the full brief or the short one.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum ProjectBriefView {
+    Full(ProjectBrief),
+    Brief(ProjectBriefShort),
+}

@@ -43,6 +43,13 @@ Do not call `claim_task`, `release_task` or `write_handoff` on the server
 directly for a task whose work is in a git repository; `pickup` and
 `checkpoint` call them after the git step succeeds.
 
+`review_attempt` returns the review's id and verdict, not your findings or
+claims, and `update_task`, `complete` and `checkpoint` return the task's
+state and lease, not its body. `job_status` with a job id returns the whole
+job with its handoff; with no job id it returns a brief list without
+handoff bodies, so call it again with the job id for a finished job you
+are about to review. `wait_job` returns the whole job.
+
 ## 1. Dispatch
 
 A headless worker suits a task that is well specified and checkable: the
@@ -73,7 +80,7 @@ supply.
    "Job supervisors", subsection 2). The supervisor stops a worker that
    shows no progress (output, a commit, a handoff change or a running tool
    call) for the worker's `idle_timeout_minutes`, and any worker at its
-   `max_minutes`. `job_status` shows `deadline_ms` and
+   `max_minutes`. `job_status` with the job id shows `deadline_ms` and
    `last_progress_ms`; if a worker is waiting on something that prints
    nothing, `extend_job` moves its deadline out, up to the cap.
 5. Keep every dispatched job watched until it ends: a `wait_job` call in
@@ -97,7 +104,7 @@ supply.
    (the server's sweeper moved the task) may have written no release at
    all (`docs/design.md`, "Job supervisors"). A handoff written after a
    failed push names the worktree on this machine that holds the work.
-   If `job_status` shows `stopped_after_result: true`, the worker was
+   If `job_status` with the job id shows `stopped_after_result: true`, the worker was
    stopped after its last result; check its handoff for work it meant to
    resume before accepting.
 
