@@ -5,6 +5,8 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ## Unreleased
 
+## 0.1.15 - 2026-12-08
+
 ### Upgrading from 0.1.14
 
 - Breaking, tool results: the server's `create_task`, `update_task`,
@@ -32,6 +34,14 @@ and a `v<digit>` tag builds the server's Debian package.
   `[workers.triage]` like the README's (or point `[maintain] worker` at an
   equivalent one) before scheduling it; with the general-purpose worker it
   exits 1 and names what the worker's command lacks.
+- The client changes take effect only after the client is reinstalled on each
+  machine that runs it: from a v0.1.15 checkout,
+  `cargo install --path crates/autobahn-client --locked`, then reconnect the
+  `autobahn-client` MCP server or start a new session. A supervisor started by
+  the 0.1.14 binary keeps running 0.1.14's code until its job ends.
+- The autobahn-skills plugin is 0.4.7: a new `maintain` skill (AB-147), and
+  the autobahn, delegate, lead-resume and lead-suspend skills are updated for
+  the brief tool results (AB-150).
 
 ### Added
 
