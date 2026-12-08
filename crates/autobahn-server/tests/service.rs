@@ -1495,14 +1495,14 @@ async fn project_repo_can_be_set_and_cleared() {
 #[tokio::test]
 async fn project_repos_are_normalized_replaced_and_kept() {
     let w = world().await;
-    let p = w.svc.get_project(&w.alice, "API").await.unwrap();
+    let p = w.svc.get_project(&w.alice, "WEB").await.unwrap();
     assert!(p.repos.is_empty());
     let set = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     let p = w
         .svc
         .update_project(
             &w.alice,
-            "API",
+            "WEB",
             None,
             None,
             None,
@@ -1519,7 +1519,7 @@ async fn project_repos_are_normalized_replaced_and_kept() {
     // None leaves the list alone.
     let p = w
         .svc
-        .update_project(&w.alice, "API", Some("API v3"), None, None, None, None)
+        .update_project(&w.alice, "WEB", Some("Web v3"), None, None, None, None)
         .await
         .unwrap();
     assert_eq!(p.repos, set(&["acme/api", "acme/infra"]));
@@ -1527,7 +1527,7 @@ async fn project_repos_are_normalized_replaced_and_kept() {
         assert!(
             matches!(
                 w.svc
-                    .update_project(&w.alice, "API", None, None, None, None, Some(&set(&[bad])))
+                    .update_project(&w.alice, "WEB", None, None, None, None, Some(&set(&[bad])))
                     .await,
                 Err(Error::Invalid(_))
             ),
@@ -1537,7 +1537,7 @@ async fn project_repos_are_normalized_replaced_and_kept() {
     // An empty list clears it.
     let p = w
         .svc
-        .update_project(&w.alice, "API", None, None, None, None, Some(&[]))
+        .update_project(&w.alice, "WEB", None, None, None, None, Some(&[]))
         .await
         .unwrap();
     assert!(p.repos.is_empty());
