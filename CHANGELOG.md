@@ -5,9 +5,7 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ## Unreleased
 
-## 0.1.14 - 2026-12-07
-
-### Upgrading from 0.1.13
+### Upgrading from 0.1.14
 
 - Breaking, tool results: the server's `create_task`, `update_task`,
   `complete_task`, `write_handoff` and `review_attempt` no longer return the
@@ -16,12 +14,23 @@ and a `v<digit>` tag builds the server's Debian package.
   `search_tasks` and `project_brief` return briefs by default, and the
   client's `job_status` list and `pickup` return briefs by default. A parser
   that reads those fields from a result must read them with `get_task`,
-  `list_handoffs`, `list_attempts` or `detail: "full"`. Run server and
-  client from the same release: a client from before this change fails a
-  checkpoint against a new server (it cannot parse the acknowledgement as a
-  handoff), and a new client against an old server still works. Upgrade
-  the server first, as above, and restart the clients' MCP sessions.
-  (AB-150)
+  `list_handoffs`, `list_attempts` or `detail: "full"`.
+- Upgrade the clients first and restart every session that runs
+  autobahn-client (a running stdio client keeps its old binary), then the
+  server. A new client works against a 0.1.14 server. A 0.1.14 client's
+  `checkpoint` without `release` fails against the new server after recording
+  the handoff; calling it again with the same body returns the recorded
+  handoff. (AB-150)
+
+### Changed
+
+- autobahn-server, autobahn-client: tool results stop echoing what the caller
+  wrote, and read tools take `detail: "brief" | "full"`. Result shapes and
+  defaults are in docs/design.md, "MCP tools". (AB-150)
+
+## 0.1.14 - 2026-12-07
+
+### Upgrading from 0.1.13
 
 - Upgrade the server before the clients. A server at 0.1.13 or earlier
   accepts an attempt with the new `usage` field and drops it; an attempt sent
@@ -78,11 +87,6 @@ and a `v<digit>` tag builds the server's Debian package.
   the job-branch record of each local branch it deletes. (AB-28)
 
 ### Changed
-
-- autobahn-server, autobahn-client: tool results stop echoing what the caller
-  wrote, and read tools take `detail: "brief" | "full"`. The measured lead
-  session spent about 181k of 480k result characters on echoes. Result
-  shapes and defaults are in docs/design.md, "MCP tools". (AB-150)
 
 - autobahn-client: the worker prompt tells the worker to keep its job's
   `CARGO_TARGET_DIR` and not point build output at another checkout, even if
