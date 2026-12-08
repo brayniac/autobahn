@@ -21,6 +21,7 @@ use crate::model::{
     Actor, AgentInfo, Attempt, AttemptOutcome, ClaimCheck, CodeRef, Customer, NewAttempt,
     NewReview, Project, Review, TextSource, Verdict, ts,
 };
+use crate::usage::Usage;
 
 /// Largest prompt kept, in bytes.
 pub const MAX_PROMPT_BYTES: usize = 256 * 1024;
@@ -45,7 +46,9 @@ const ATTEMPT_SELECT: &str = "SELECT a.id, p.key || '-' || t.number AS task, an.
 
 const REVIEW_SELECT: &str = "SELECT r.id, r.attempt_id, an.display AS reviewer, r.agent, r.model, \
     r.verdict, r.findings, r.claims, r.corrected_handoff, r.corrected_by_agent, r.corrected_by_model, \
-    r.prompt_template, r.prompt_template_version, r.created_at FROM reviews r JOIN actor_names an ON an.id = r.actor_id WHERE 1=1";
+    r.prompt_template, r.prompt_template_version, r.input_tokens, r.output_tokens, \
+    r.cache_read_tokens, r.cache_write_tokens, r.turns, r.api_ms, r.cost_usd, \
+    r.created_at FROM reviews r JOIN actor_names an ON an.id = r.actor_id WHERE 1=1";
 
 #[derive(sqlx::FromRow)]
 struct AttemptRow {
@@ -123,12 +126,29 @@ struct ReviewRow {
     corrected_by_model: Option<String>,
     prompt_template: Option<String>,
     prompt_template_version: Option<String>,
+    input_tokens: Option<i64>,
+    output_tokens: Option<i64>,
+    cache_read_tokens: Option<i64>,
+    cache_write_tokens: Option<i64>,
+    turns: Option<i64>,
+    api_ms: Option<i64>,
+    cost_usd: Option<f64>,
     created_at: i64,
 }
 
 impl From<ReviewRow> for Review {
     fn from(r: ReviewRow) -> Self {
+        let usage = Usage {
+            input_tokens: r.input_tokens,
+            output_tokens: r.output_tokens,
+            cache_read_tokens: r.cache_read_tokens,
+            cache_write_tokens: r.cache_write_tokens,
+            turns: r.turns,
+            api_ms: r.api_ms,
+            cost_usd: r.cost_usd,
+        };
         Review {
+            usage: (usage != Usage::default()).then_some(usage),
             id: r.id,
             attempt: r.attempt_id,
             reviewer: r.reviewer,
@@ -272,16 +292,18 @@ impl Service {
         // blocking thread, since parsing a large one takes ~100 ms. Only a
         // request with no trajectory (the client left one out for its size)
         // may carry its own usage, which is bounded the same way.
-        let usage = match &a.trajectory {
+        // The per-turn breakdown comes from the same parse; it is stored for
+        // every project, since it holds no trajectory content.
+        let (usage, breakdown) = match &a.trajectory {
             Some(t) => {
                 let (t, format) = (t.clone(), a.trajectory_format.clone());
-                tokio::task::spawn_blocking(move || crate::usage::extract(format.as_deref(), &t))
+                tokio::task::spawn_blocking(move || read_usage(format.as_deref(), &t))
                     .await
                     .map_err(anyhow::Error::from)?
             }
-            None => a.usage.clone().and_then(|u| u.bounded()),
-        }
-        .unwrap_or_default();
+            None => (a.usage.clone().and_then(|u| u.bounded()), None),
+        };
+        let usage = usage.unwrap_or_default();
 
         let mut tx = self.write_tx().await?;
         // A retry of an upload that already succeeded. The write
@@ -419,6 +441,13 @@ impl Service {
         .bind(&a.prompt_template_version)
         .execute(&mut *tx)
         .await?;
+        if let Some(b) = &breakdown {
+            sqlx::query("INSERT INTO attempt_turns (attempt_id, breakdown) VALUES (?, ?)")
+                .bind(&id)
+                .bind(b)
+                .execute(&mut *tx)
+                .await?;
+        }
         self.record(
             &mut tx,
             Some(actor),
@@ -436,16 +465,20 @@ impl Service {
         after_commit(self.fetch_attempt(&id).await)
     }
 
-    /// Fill the usage columns of attempts that have a stored trajectory and
-    /// no usage yet. Returns (attempts examined, attempts filled). An
+    /// Recompute usage and the per-turn breakdown of attempts that have a
+    /// stored trajectory and either no usage or no `attempt_turns` row (every
+    /// attempt recorded before AB-146, whose Claude usage counted only the
+    /// last result line). Returns (attempts examined, attempts filled). An
     /// attempt whose trajectory reports no usage stays NULL and is examined
-    /// again on the next run.
+    /// again on the next run, and so is one whose trajectory has usage but
+    /// no turns (a `result` line and no `assistant` event).
     pub async fn backfill_usage(&self) -> Result<(usize, usize)> {
         let ids: Vec<String> = sqlx::query_scalar(
-            "SELECT id FROM attempts \
-             WHERE trajectory IS NOT NULL AND input_tokens IS NULL AND output_tokens IS NULL \
-             AND cache_read_tokens IS NULL AND cache_write_tokens IS NULL AND turns IS NULL \
-             AND api_ms IS NULL AND cost_usd IS NULL",
+            "SELECT a.id FROM attempts a WHERE a.trajectory IS NOT NULL AND ( \
+             NOT EXISTS (SELECT 1 FROM attempt_turns x WHERE x.attempt_id = a.id) \
+             OR (a.input_tokens IS NULL AND a.output_tokens IS NULL \
+             AND a.cache_read_tokens IS NULL AND a.cache_write_tokens IS NULL AND a.turns IS NULL \
+             AND a.api_ms IS NULL AND a.cost_usd IS NULL))",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -459,14 +492,14 @@ impl Service {
             let Some(trajectory) = trajectory else {
                 continue;
             };
-            let u = tokio::task::spawn_blocking(move || {
-                crate::usage::extract(format.as_deref(), &trajectory)
-            })
-            .await
-            .map_err(anyhow::Error::from)?;
+            let (u, breakdown) =
+                tokio::task::spawn_blocking(move || read_usage(format.as_deref(), &trajectory))
+                    .await
+                    .map_err(anyhow::Error::from)?;
             let Some(u) = u else {
                 continue;
             };
+            let mut tx = self.write_tx().await?;
             sqlx::query(
                 "UPDATE attempts SET input_tokens = ?, output_tokens = ?, cache_read_tokens = ?, \
                  cache_write_tokens = ?, turns = ?, api_ms = ?, cost_usd = ? WHERE id = ?",
@@ -479,8 +512,19 @@ impl Service {
             .bind(u.api_ms)
             .bind(u.cost_usd)
             .bind(id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+            if let Some(b) = &breakdown {
+                sqlx::query(
+                    "INSERT INTO attempt_turns (attempt_id, breakdown) VALUES (?, ?) \
+                     ON CONFLICT (attempt_id) DO UPDATE SET breakdown = excluded.breakdown",
+                )
+                .bind(id)
+                .bind(b)
+                .execute(&mut *tx)
+                .await?;
+            }
+            tx.commit().await?;
             filled += 1;
         }
         Ok((ids.len(), filled))
@@ -595,6 +639,14 @@ impl Service {
             ));
         }
 
+        // Bounded as an attempt's client-reported usage is; a review without
+        // usage leaves the columns NULL.
+        let usage = r
+            .usage
+            .clone()
+            .and_then(|u| u.bounded())
+            .unwrap_or_default();
+
         let mut tx = self.write_tx().await?;
         // The caller names the attempt. The client records an attempt after
         // the task is in review, so the task's newest attempt can be an
@@ -626,8 +678,9 @@ impl Service {
         sqlx::query(
             "INSERT INTO reviews (id, attempt_id, actor_id, agent, model, verdict, findings, claims, \
              corrected_handoff, corrected_by_agent, corrected_by_model, prompt_template, \
-             prompt_template_version, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             prompt_template_version, created_at, input_tokens, output_tokens, \
+             cache_read_tokens, cache_write_tokens, turns, api_ms, cost_usd) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(&attempt_id)
@@ -643,6 +696,13 @@ impl Service {
         .bind(&r.prompt_template)
         .bind(&r.prompt_template_version)
         .bind(self.clock.now())
+        .bind(usage.input_tokens)
+        .bind(usage.output_tokens)
+        .bind(usage.cache_read_tokens)
+        .bind(usage.cache_write_tokens)
+        .bind(usage.turns)
+        .bind(usage.api_ms)
+        .bind(usage.cost_usd)
         .execute(&mut *tx)
         .await?;
         let unsupported = r.claims.iter().filter(|c| !c.supported).count();
@@ -658,6 +718,7 @@ impl Service {
                 "findings": r.findings.len(),
                 "claims": r.claims.len(),
                 "unsupported_claims": unsupported,
+                "usage_recorded": usage != Usage::default(),
             }),
         )
         .await?;
@@ -877,6 +938,16 @@ impl Service {
             })
             .collect())
     }
+}
+
+/// Usage and the per-turn breakdown (as JSON) of a trajectory. Either is
+/// `None` if the format has none or the trajectory reports none.
+fn read_usage(format: Option<&str>, trajectory: &str) -> (Option<Usage>, Option<String>) {
+    let usage = crate::usage::extract(format, trajectory);
+    let breakdown = format
+        .and_then(|f| autobahn_types::turns::breakdown(f, trajectory, usage.as_ref()))
+        .and_then(|b| serde_json::to_string(&b).ok());
+    (usage, breakdown)
 }
 
 /// Claims marked unsupported in a review.

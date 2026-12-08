@@ -1,7 +1,16 @@
 //! Token usage and timing read out of an attempt's trajectory.
 //!
-//! - `claude-stream-json`: the last `"type":"result"` line carries `usage`,
-//!   `num_turns`, `duration_api_ms` and `total_cost_usd`.
+//! - `claude-stream-json`: `"type":"result"` lines. A run that ended its
+//!   turn and was woken again (by a background task finishing) writes one
+//!   per segment, all at the end. Each line's `usage` and `num_turns` cover
+//!   only its segment and only the main thread; its `modelUsage`,
+//!   `duration_api_ms` and `total_cost_usd` are cumulative and include
+//!   subagents (fixture `claude-subagent-multi-result.jsonl`, from an AB-107
+//!   job: two result lines, `usage` summing to the main thread's 3,003,595
+//!   cache-read tokens, `modelUsage` 4,777,311 with one subagent). Tokens
+//!   come from the last line's `modelUsage` summed over models, else from
+//!   `usage` summed over the lines; turns are `num_turns` summed; API time
+//!   and cost from the last line.
 //! - `pi-session-jsonl`: each assistant message carries `usage`; the
 //!   attempt's usage is the sum over them.
 //!
@@ -71,8 +80,11 @@ pub fn extract(format: Option<&str>, trajectory: &str) -> Option<Usage> {
 /// from a file without holding it in memory. Memory use is one line.
 pub struct LineExtractor {
     kind: Kind,
-    /// Claude: the usage of the last `result` line seen.
-    last: Option<Usage>,
+    /// Claude: `usage` and `num_turns` summed over the `result` lines, with
+    /// API time and cost from the last.
+    segments: Option<Usage>,
+    /// Claude: the last `result` line's `modelUsage` token sums.
+    model_usage: Option<Usage>,
     /// Pi: the running sum.
     sum: Usage,
     total_cost: Option<f64>,
@@ -94,7 +106,8 @@ impl LineExtractor {
         };
         Some(Self {
             kind,
-            last: None,
+            segments: None,
+            model_usage: None,
             sum: Usage::default(),
             total_cost: None,
         })
@@ -111,7 +124,14 @@ impl LineExtractor {
                 if let Ok(v) = serde_json::from_str::<Value>(line)
                     && v["type"] == "result"
                 {
-                    self.last = Some(claude_result(&v));
+                    let seg = claude_result(&v);
+                    self.segments = Some(match self.segments.take() {
+                        None => seg,
+                        Some(acc) => add_segment(acc, seg),
+                    });
+                    if let Some(m) = model_usage(&v["modelUsage"]) {
+                        self.model_usage = Some(m);
+                    }
                 }
             }
             Kind::Pi => {
@@ -124,7 +144,16 @@ impl LineExtractor {
 
     pub fn finish(mut self) -> Option<Usage> {
         let u = match self.kind {
-            Kind::Claude => self.last.unwrap_or_default(),
+            Kind::Claude => {
+                let mut u = self.segments.unwrap_or_default();
+                if let Some(m) = self.model_usage {
+                    u.input_tokens = m.input_tokens;
+                    u.output_tokens = m.output_tokens;
+                    u.cache_read_tokens = m.cache_read_tokens;
+                    u.cache_write_tokens = m.cache_write_tokens;
+                }
+                u
+            }
             Kind::Pi => {
                 self.sum.cost_usd = self.total_cost;
                 self.sum
@@ -164,6 +193,44 @@ fn claude_result(r: &Value) -> Usage {
         api_ms: count(&r["duration_api_ms"]),
         cost_usd: cost(&r["total_cost_usd"]),
     }
+}
+
+/// `acc` plus a later result line `seg`: counts summed (capped at
+/// [`MAX_COUNT`]), API time and cost replaced by the later line's, which are
+/// cumulative.
+fn add_segment(acc: Usage, seg: Usage) -> Usage {
+    let add = |a: Option<i64>, b: Option<i64>| match (a, b) {
+        (None, None) => None,
+        (a, b) => Some(a.unwrap_or(0).saturating_add(b.unwrap_or(0)).min(MAX_COUNT)),
+    };
+    Usage {
+        input_tokens: add(acc.input_tokens, seg.input_tokens),
+        output_tokens: add(acc.output_tokens, seg.output_tokens),
+        cache_read_tokens: add(acc.cache_read_tokens, seg.cache_read_tokens),
+        cache_write_tokens: add(acc.cache_write_tokens, seg.cache_write_tokens),
+        turns: add(acc.turns, seg.turns),
+        api_ms: seg.api_ms.or(acc.api_ms),
+        cost_usd: seg.cost_usd.or(acc.cost_usd),
+    }
+}
+
+/// Token sums over the models in a `modelUsage` object, or `None` if it is
+/// absent or reports no token count.
+fn model_usage(m: &Value) -> Option<Usage> {
+    let models = m.as_object()?;
+    let mut u = Usage::default();
+    let sum = |acc: &mut Option<i64>, v: &Value| {
+        if let Some(n) = count(v) {
+            *acc = Some(acc.unwrap_or(0).saturating_add(n).min(MAX_COUNT));
+        }
+    };
+    for v in models.values() {
+        sum(&mut u.input_tokens, &v["inputTokens"]);
+        sum(&mut u.output_tokens, &v["outputTokens"]);
+        sum(&mut u.cache_read_tokens, &v["cacheReadInputTokens"]);
+        sum(&mut u.cache_write_tokens, &v["cacheCreationInputTokens"]);
+    }
+    (!u.is_empty()).then_some(u)
 }
 
 fn pi_line(out: &mut Usage, total_cost: &mut Option<f64>, e: &Value) {
@@ -222,14 +289,32 @@ mod tests {
     }
 
     #[test]
-    fn claude_uses_last_result_line() {
+    fn claude_sums_result_segments() {
         let t = format!(
             "{}{}",
-            result_line(",\"num_turns\":1,\"usage\":{\"output_tokens\":5}"),
-            result_line(",\"num_turns\":9,\"usage\":{\"output_tokens\":50}")
+            result_line(
+                ",\"num_turns\":1,\"duration_api_ms\":70,\"total_cost_usd\":2.0,\"usage\":{\"output_tokens\":5}"
+            ),
+            result_line(
+                ",\"num_turns\":9,\"duration_api_ms\":70,\"total_cost_usd\":2.0,\"usage\":{\"output_tokens\":50}"
+            )
         );
         let u = extract(Some(CLAUDE_STREAM), &t).unwrap();
-        assert_eq!((u.turns, u.output_tokens), (Some(9), Some(50)));
+        assert_eq!((u.turns, u.output_tokens), (Some(10), Some(55)));
+        assert_eq!((u.api_ms, u.cost_usd), (Some(70), Some(2.0)));
+    }
+
+    #[test]
+    fn claude_model_usage_replaces_segment_tokens() {
+        let mu = ",\"num_turns\":3,\"usage\":{\"output_tokens\":5,\"cache_read_input_tokens\":10},\
+            \"modelUsage\":{\"a\":{\"inputTokens\":1,\"outputTokens\":20,\"cacheReadInputTokens\":100,\"cacheCreationInputTokens\":7},\
+            \"b\":{\"inputTokens\":2,\"outputTokens\":30,\"cacheReadInputTokens\":200,\"cacheCreationInputTokens\":0}}";
+        let u = extract(Some(CLAUDE_STREAM), &result_line(mu)).unwrap();
+        assert_eq!(u.input_tokens, Some(3));
+        assert_eq!(u.output_tokens, Some(50));
+        assert_eq!(u.cache_read_tokens, Some(300));
+        assert_eq!(u.cache_write_tokens, Some(7));
+        assert_eq!(u.turns, Some(3));
     }
 
     #[test]

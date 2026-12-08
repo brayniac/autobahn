@@ -16,6 +16,7 @@ use crate::model::{
     Project, ProjectBrief, ProjectStatus, Review, Task, TaskDetail, TaskState, Workstream,
     WorkstreamState,
 };
+use crate::service::accounting::{AttemptUsage, ProjectUsage, TaskUsage};
 use crate::service::{
     AttentionItem, CatchUp, CatchUpQuery, DocScope, NewTask, NewWorkstream, Service, TaskFilter,
     TaskPatch, WorkstreamPatch,
@@ -264,6 +265,15 @@ pub struct WriteHandoffArgs {
     pub task: String,
     #[serde(flatten)]
     pub handoff: NewHandoff,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct AttemptUsageArgs {
+    /// Attempt id: the job's `attempt`, or one from list_attempts.
+    pub attempt: String,
+    /// Include every turn, not only the summary. Default false.
+    #[serde(default)]
+    pub turns: bool,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -717,6 +727,42 @@ impl Mcp {
             .svc
             .review_attempt(&a, &p.task, &p.attempt, &p.review)
             .await)
+    }
+
+    #[tool(
+        description = "Token usage of one attempt: its totals and a per-turn summary (context size at the first and last turn, the tool calls that added the most context with their result sizes, and the notional cost split into input, output, cache-read and cache-write). turns=true adds every turn. Cost is notional, not a charge for subscription use."
+    )]
+    async fn attempt_usage(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<AttemptUsageArgs>,
+    ) -> Out<AttemptUsage> {
+        let a = actor(&parts)?;
+        out(self.svc.attempt_usage(&a, &p.attempt, p.turns).await)
+    }
+
+    #[tool(
+        description = "Token usage of a task: each attempt and each review with its usage, their sums, and rounds (the number of attempts). Cost is notional; lead-session usage is not included."
+    )]
+    async fn task_usage(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<TaskArg>,
+    ) -> Out<TaskUsage> {
+        let a = actor(&parts)?;
+        out(self.svc.task_usage(&a, &p.task).await)
+    }
+
+    #[tool(
+        description = "Token usage of a project by worker and model: attempts, acceptance rate, usage of attempts and of their reviews, and notional cost per accepted task."
+    )]
+    async fn project_usage(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<ProjectArg>,
+    ) -> Out<ProjectUsage> {
+        let a = actor(&parts)?;
+        out(self.svc.project_usage(&a, &p.project).await)
     }
 
     #[tool(description = "A task's handoffs, newest first.")]

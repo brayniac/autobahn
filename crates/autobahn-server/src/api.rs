@@ -20,6 +20,7 @@ use crate::model::{
     Actor, Attempt, Doc, DocHit, DocSummary, Event, Handoff, NewAttempt, Project, ProjectBrief,
     Task, TaskDetail, TaskState, Workstream,
 };
+use crate::service::accounting::{AttemptUsage, ProjectUsage, TaskUsage};
 use crate::service::{DocScope, Service, TaskFilter};
 
 /// Request body limit for `POST /api/attempts`: the largest trajectory,
@@ -55,6 +56,9 @@ pub fn router(svc: Service, config: Config) -> Router {
         .route("/tasks", get(tasks))
         .route("/tasks/{reference}", get(task))
         .route("/tasks/{reference}/handoffs", get(handoffs))
+        .route("/tasks/{reference}/usage", get(task_usage))
+        .route("/projects/{key}/usage", get(project_usage))
+        .route("/attempts/{id}/usage", get(attempt_usage))
         .route(
             "/attempts",
             post(record_attempt).layer(DefaultBodyLimit::max(ATTEMPT_BODY_LIMIT)),
@@ -284,6 +288,37 @@ async fn handoffs(
         svc.list_handoffs(&a, &reference, q.limit.unwrap_or(10))
             .await?,
     ))
+}
+
+async fn task_usage(
+    State(svc): State<Service>,
+    axum::Extension(a): Me,
+    Path(reference): Path<String>,
+) -> Result<Json<TaskUsage>> {
+    Ok(Json(svc.task_usage(&a, &reference).await?))
+}
+
+async fn project_usage(
+    State(svc): State<Service>,
+    axum::Extension(a): Me,
+    Path(key): Path<String>,
+) -> Result<Json<ProjectUsage>> {
+    Ok(Json(svc.project_usage(&a, &key).await?))
+}
+
+#[derive(Deserialize)]
+struct TurnsQ {
+    #[serde(default)]
+    turns: bool,
+}
+
+async fn attempt_usage(
+    State(svc): State<Service>,
+    axum::Extension(a): Me,
+    Path(id): Path<String>,
+    Query(q): Query<TurnsQ>,
+) -> Result<Json<AttemptUsage>> {
+    Ok(Json(svc.attempt_usage(&a, &id, q.turns).await?))
 }
 
 async fn record_attempt(

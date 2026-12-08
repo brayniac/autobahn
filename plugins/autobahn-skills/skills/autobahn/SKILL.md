@@ -46,6 +46,7 @@ recorded for a commit that was not pushed.
 | `list_handoffs` | autobahn | earlier handoffs, newest first |
 | `list_attempts` | autobahn | a task's worker runs and their reviews |
 | `review_attempt` | autobahn | record your verdict on a worker's run, claim by claim |
+| `subagent_usage` | autobahn-client | a reviewer subagent's token usage, to pass to `review_attempt` |
 | `log_progress` | autobahn | a note on the task; extends your lease |
 | `complete` | autobahn-client | finish a task whose work is in a git repository, then delete its merged `task/<ref>` branches |
 | `complete_task` | autobahn | finish a task with no git repository |
@@ -55,7 +56,7 @@ recorded for a commit that was not pushed.
 | `write_doc` | autobahn | record something the next person needs beyond this task |
 
 `list_workers`, `dispatch`, `wait_job`, `job_status`, `cancel_job`,
-`extend_job`, `list_attempts` and `review_attempt` are for delegating; see the `delegate`
+`extend_job`, `list_attempts`, `review_attempt` and `subagent_usage` are for delegating; see the `delegate`
 skill.
 
 Do not call `claim_task`, `release_task` or `write_handoff` on the server

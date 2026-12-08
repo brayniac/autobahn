@@ -1587,6 +1587,7 @@ async fn attempt_is_recorded_and_exported() {
                 }),
                 prompt_template: None,
                 prompt_template_version: None,
+                usage: None,
             },
         )
         .await

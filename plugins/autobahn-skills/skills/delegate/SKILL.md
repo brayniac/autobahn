@@ -29,6 +29,7 @@ follow the instructions in your prompt.
 | `update_task` | autobahn | edit a task's body or acceptance criteria |
 | `list_attempts` | autobahn | a task's worker runs and their reviews |
 | `review_attempt` | autobahn | record your verdict on a worker's run, claim by claim |
+| `subagent_usage` | autobahn-client | a reviewer subagent's token usage, to pass to `review_attempt` |
 | `complete` | autobahn-client | finish a task whose work is in a git repository, then delete its merged `task/<ref>` branches |
 | `complete_task` | autobahn | finish a task with no git repository |
 
@@ -136,6 +137,9 @@ Do not complete a task on the worker's word.
      it prints no hash, the file is missing, uncommitted or modified:
      omit both. Omit both too when the brief is not a fixed file. Do not
      send empty strings.
+   - `usage`: if a Claude Code subagent (the Agent tool) did the review,
+     call `subagent_usage` with the agent id from its result and pass the
+     returned `usage` unchanged. Omit it otherwise; do not type numbers.
    - `attempt`: the job's `attempt` id, from `wait_job` or `job_status`.
      If the job has none and its warning says the attempt was kept, it is
      uploaded when the client next starts and then appears in
