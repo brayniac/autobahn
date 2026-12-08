@@ -2253,6 +2253,101 @@ async fn choose_push(repo: &Repo, target: &PushTarget, tip: &str, base: &str) ->
     Ok(PushPlan::Side { at })
 }
 
+/// The commits from `base` (exclusive) to `tip` that add or change
+/// [`HANDOFF_FILE`] at the top of the tree, oldest first. A commit that
+/// only deletes it is not listed. With an empty `base`, every commit
+/// reachable from `tip` is searched.
+///
+/// Commits reachable from a remote-tracking ref of `remote` are left out:
+/// they are published already, and a worker that rebased onto the remote's
+/// default branch would otherwise be refused for an earlier leak merged
+/// there, which the lead cannot remove from the branch. A stale tracking
+/// ref leaves out fewer commits, so more are checked.
+///
+/// `--full-history` keeps a side branch that added and then removed the
+/// file, which history simplification would otherwise prune at the merge.
+pub(crate) async fn commits_with_handoff(
+    repo: &Repo,
+    remote: &str,
+    base: &str,
+    tip: &str,
+) -> Result<Vec<String>> {
+    let not_base = format!("^{base}");
+    let remotes = format!("--remotes={remote}");
+    let spec = format!(":(top,literal){HANDOFF_FILE}");
+    let mut args = vec![
+        "--no-replace-objects",
+        "rev-list",
+        "--reverse",
+        "--full-history",
+        tip,
+    ];
+    if !base.is_empty() {
+        args.push(&not_base);
+    }
+    if !remote.is_empty() {
+        args.extend(["--not", &remotes]);
+    }
+    args.extend(["--", &spec]);
+    let listed = repo.git(&args).await?;
+    let mut found = Vec::new();
+    for c in listed.lines().map(str::trim).filter(|c| !c.is_empty()) {
+        if repo
+            .git(&[
+                "--no-replace-objects",
+                "cat-file",
+                "-e",
+                &format!("{c}:{HANDOFF_FILE}"),
+            ])
+            .await
+            .is_ok()
+        {
+            found.push(c.to_string());
+        }
+    }
+    Ok(found)
+}
+
+/// Fail, naming the commits, if any commit from `base` to `tip` that is
+/// not on `remote` adds or changes [`HANDOFF_FILE`]
+/// ([`commits_with_handoff`]). Checking only `tip` is not enough: the
+/// client's own commit removes the file from the index, so a worker that
+/// committed it leaves a tip without it and a history with it.
+pub(crate) async fn refuse_handoff_in_history(
+    repo: &Repo,
+    remote: &str,
+    base: &str,
+    tip: &str,
+) -> Result<()> {
+    let found = commits_with_handoff(repo, remote, base, tip).await?;
+    if found.is_empty() {
+        return Ok(());
+    }
+    const SHOWN: usize = 10;
+    let mut named = found
+        .iter()
+        .take(SHOWN)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if found.len() > SHOWN {
+        named.push_str(&format!(" and {} more", found.len() - SHOWN));
+    }
+    let since = if base.is_empty() {
+        String::new()
+    } else {
+        format!(" since {base}")
+    };
+    bail!(
+        "{HANDOFF_FILE} is in the branch's history{since}: commit{} {named} add{} or change{} \
+         it (the worker committed it, or a hook staged it); not pushing. Rebuild the branch \
+         without the file before pushing it",
+        if found.len() == 1 { "" } else { "s" },
+        if found.len() == 1 { "s" } else { "" },
+        if found.len() == 1 { "s" } else { "" },
+    )
+}
+
 /// Commit what the worker left, push it, and release the task with the
 /// handoff: to `review` if the worker succeeded (`blocked` if `experiment`
 /// is set and the worker parked, [`crate::experiment::success_state`]), else
@@ -2342,8 +2437,9 @@ pub(crate) async fn finish(
     // Whatever is left at the handoff path (a directory the client could
     // not remove, or one a process outside the worker's group recreated)
     // is left out of the commit. A base containing it would make every
-    // later dispatch of the task fail, so the commit is checked, and that
-    // commit, not HEAD, is what is pushed.
+    // later dispatch of the task fail, and a branch whose history has it
+    // publishes the worker's notes, so every commit from `base` to the new
+    // commit is checked, and that commit, not HEAD, is what is pushed.
     let mut message = format!("wip({task}): worker output");
     if let Some(a) = attribution {
         message.push_str("\n\n");
@@ -2358,20 +2454,9 @@ pub(crate) async fn finish(
         .await
         .map_err(before)?;
     let tip = repo.head().await.map_err(before)?;
-    if repo
-        .git(&[
-            "--no-replace-objects",
-            "cat-file",
-            "-e",
-            &format!("{tip}:{HANDOFF_FILE}"),
-        ])
+    refuse_handoff_in_history(&repo, &target.remote, base, &tip)
         .await
-        .is_ok()
-    {
-        return Err(before(anyhow!(
-            "commit {tip} has {HANDOFF_FILE} (a hook or another process added it); not pushing"
-        )));
-    }
+        .map_err(before)?;
     // The commit is WIP on a task branch; review and CI gate the merge. The
     // repository's pre-push gate (a cold build in a fresh worktree can pass
     // the git timeout) is not run here.
@@ -3201,7 +3286,8 @@ const TPL_TAIL: &str = "You are in a git worktree on a branch of your own. Commi
      When you finish or stop, write a handoff to the file {handoff_file} in the root of this \
      worktree, your current directory: markdown with the sections Goal, Done, Decisions (and \
      why), Ruled out, Left to do, Open questions, How to verify. Write it for a reader with \
-     none of your context. Do not commit it; it is read and removed when you exit. Name \
+     none of your context. Do not commit it, and do not add it with `git add -f`: a branch \
+     whose history has it is not pushed. It is read and removed when you exit. Name \
      commits in the handoff by sha, and do not say whether they are pushed. Opening the \
      pull request is the job of the session that dispatched you; do not open one.\n\n\
      The process that started you stops you when you have shown no progress for its idle \
@@ -3514,7 +3600,7 @@ mod tests {
     fn template_version_is_pinned() {
         assert_eq!(
             prompt_template_version(),
-            "3d7f983b3be3570198b41bfa5d7187b7781b28aac031bbbf7582ed91cc583b41"
+            "c4aeac7cd201fec364c3394d4ab4ef34402a62c885fa262b977e06da153f1fd4"
         );
     }
 

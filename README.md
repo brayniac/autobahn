@@ -114,6 +114,16 @@ other than the worker itself, that are Apple platform binaries such as
 `/bin/sh` or `/usr/bin/git`, because macOS does not return their
 environment; their pids are listed in the job's warnings.
 
+The worker writes its handoff to `.autobahn-handoff.md` at the top of its
+worktree (`$AUTOBAHN_HANDOFF_PATH`). The worker must not commit it. The
+supervisor reads and removes it when the worker exits, and adds
+`/.autobahn-handoff.md` to the repository's `.git/info/exclude` when it creates
+the worktree, so `git add -A` leaves it out. If any commit from the job's base
+commit that is not already on the push remote adds or changes the file
+(`git add -f`, or a hook), the supervisor pushes nothing: the job fails with an
+error naming those commits, or, when the job was stopped, a job warning names
+them.
+
 A client from before job supervisors does not recognise a newer client's
 four-part job ids. When a newer client's job gets the branch name
 `<remote_branch>-<job id>` because the plain name was taken, an older

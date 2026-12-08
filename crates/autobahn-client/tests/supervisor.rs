@@ -2616,6 +2616,41 @@ async fn the_sigterm_commit_leaves_out_the_handoff_file() {
     assert!(body.contains("UNPRINTED-LINE"), "{body}");
 }
 
+/// SIGTERM to the supervisor of a worker that force-added its handoff file
+/// and committed it: the stop path pushes no side branch, and a job warning
+/// names the commit.
+#[tokio::test]
+async fn the_stop_path_does_not_push_a_committed_handoff_file() {
+    let s = setup().await;
+    let body = gated_script().replace(
+        "touch \"$AUTOBAHN_JOB_DIR/started\"",
+        "printf '## Goal\\nx\\n' > \"$AUTOBAHN_HANDOFF_PATH\"\n\
+         git add -A && git add -f \"$AUTOBAHN_HANDOFF_PATH\" && git commit -q -m leak\n\
+         git rev-parse HEAD > \"$AUTOBAHN_JOB_DIR/leak\"\n\
+         touch \"$AUTOBAHN_JOB_DIR/started\"",
+    );
+    let d = D::new(worker(&script(&s, "gated-leak.sh", &body))).build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    wait_file(&job_dir(&s, &job.id).join("started"), 30).await;
+    let leak = std::fs::read_to_string(job_dir(&s, &job.id).join("leak"))
+        .unwrap()
+        .trim()
+        .to_string();
+    kill(owner_pid(&s, &job.id), libc::SIGTERM);
+    let j = wait_done(&d, &job.id, 60).await;
+    assert_eq!(j.end.as_deref(), Some("terminated"), "{j:?}");
+    let branches = git(&s.remote, &["branch", "--list", "task/web-1*"]);
+    assert!(branches.trim().is_empty(), "pushed: {branches}");
+    assert!(
+        j.warnings
+            .iter()
+            .any(|w| w.contains("side branch push refused") && w.contains(&leak)),
+        "{:?}",
+        j.warnings
+    );
+    assert_eq!(state(&s, &job.id)["side_branch"]["pushed"], false);
+}
+
 /// Row 40: the owner-group kill skips a leader from another boot.
 #[cfg(target_os = "linux")]
 #[test]

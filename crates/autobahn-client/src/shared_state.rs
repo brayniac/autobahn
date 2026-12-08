@@ -245,6 +245,79 @@ async fn common_dir(repo: &Repo) -> Result<PathBuf> {
     Ok(PathBuf::from(d))
 }
 
+/// The line [`exclude_handoff_file`] adds to `info/exclude`.
+pub(crate) fn handoff_exclude_line() -> String {
+    format!("/{}", crate::dispatch::HANDOFF_FILE)
+}
+
+/// Make git ignore the worker's handoff file at the top of every worktree
+/// of `repo`, so a worker's `git add -A` or `git commit -a` leaves it out
+/// (`git add -f` still adds it). Git has no per-worktree exclude file: a
+/// linked worktree reads `<common dir>/info/exclude`, so the line goes
+/// there, once, and stays after the job.
+///
+/// Returns `Ok(false)` when the line was already there. An `info/exclude`
+/// that is not a regular file (a symlink to someone's dotfiles, a FIFO) is
+/// left alone and reported as an error; the caller treats it as a warning,
+/// since the check before pushing still stops a commit with the file.
+pub(crate) async fn exclude_handoff_file(repo: &Repo) -> Result<bool> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let info = common_dir(repo).await?.join("info");
+    let path = info.join("exclude");
+    let line = handoff_exclude_line();
+    let existing = match std::fs::symlink_metadata(&path) {
+        Ok(m) if m.file_type().is_file() => {
+            // Not a FIFO or symlink, so the read cannot block or leave the
+            // git directory.
+            let b = crate::dispatch::read_regular_limited(&path, MAX_EXCLUDE_BYTES + 1)
+                .with_context(|| format!("reading {}", path.display()))?;
+            if b.len() as u64 > MAX_EXCLUDE_BYTES {
+                bail!(
+                    "{} is over {MAX_EXCLUDE_BYTES} bytes; {line} was not added",
+                    path.display()
+                );
+            }
+            String::from_utf8_lossy(&b).into_owned()
+        }
+        Ok(_) => bail!(
+            "{} is not a regular file; {line} was not added",
+            path.display()
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    if existing.lines().any(|l| l.trim_end() == line) {
+        return Ok(false);
+    }
+    std::fs::create_dir_all(&info).with_context(|| format!("creating {}", info.display()))?;
+    let mut add = String::new();
+    if !existing.is_empty() && !existing.ends_with('\n') {
+        add.push('\n');
+    }
+    add.push_str("# autobahn dispatch: a worker's handoff file, never committed\n");
+    add.push_str(&line);
+    add.push('\n');
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    if !f.metadata()?.file_type().is_file() {
+        bail!(
+            "{} is not a regular file; {line} was not added",
+            path.display()
+        );
+    }
+    f.write_all(add.as_bytes())
+        .with_context(|| format!("writing {}", path.display()))?;
+    Ok(true)
+}
+
+/// Largest `info/exclude` [`exclude_handoff_file`] reads.
+const MAX_EXCLUDE_BYTES: u64 = 1 << 20;
+
 /// Where the repository's hooks are: `core.hooksPath` if set, else
 /// `<common dir>/hooks`.
 async fn hooks_dir(repo: &Repo) -> Result<PathBuf> {
@@ -1076,6 +1149,44 @@ mod tests {
             .permissions()
             .mode();
         assert!(mode & 0o111 != 0);
+    }
+
+    /// The handoff line is appended once, after a final line with no
+    /// newline, and git then ignores the file in a linked worktree.
+    #[tokio::test]
+    async fn the_handoff_exclude_line_is_added_once() {
+        let (t, r) = repo().await;
+        let ex = t.path().join(".git/info/exclude");
+        std::fs::create_dir_all(ex.parent().unwrap()).unwrap();
+        std::fs::write(&ex, "*.log").unwrap();
+        assert!(exclude_handoff_file(&r).await.unwrap());
+        assert!(!exclude_handoff_file(&r).await.unwrap());
+        let text = std::fs::read_to_string(&ex).unwrap();
+        let line = handoff_exclude_line();
+        assert!(text.starts_with("*.log\n"), "{text}");
+        assert_eq!(text.lines().filter(|l| *l == line).count(), 1, "{text}");
+        let wt = t.path().join("wt");
+        git(
+            t.path(),
+            &["worktree", "add", "-q", "-b", "w", wt.to_str().unwrap()],
+        );
+        std::fs::write(wt.join(crate::dispatch::HANDOFF_FILE), "notes\n").unwrap();
+        git(&wt, &["check-ignore", "-q", crate::dispatch::HANDOFF_FILE]);
+    }
+
+    /// An `info/exclude` that is a symlink is not written through.
+    #[tokio::test]
+    async fn a_symlinked_exclude_file_is_left_alone() {
+        let (t, r) = repo().await;
+        let info = t.path().join(".git/info");
+        std::fs::create_dir_all(&info).unwrap();
+        let target = t.path().join("dotfiles-exclude");
+        std::fs::write(&target, "x\n").unwrap();
+        let _ = std::fs::remove_file(info.join("exclude"));
+        std::os::unix::fs::symlink(&target, info.join("exclude")).unwrap();
+        let err = exclude_handoff_file(&r).await.unwrap_err();
+        assert!(err.to_string().contains("not a regular file"), "{err:#}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "x\n");
     }
 
     #[tokio::test]

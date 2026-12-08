@@ -1536,8 +1536,10 @@ async fn a_new_task_starts_from_the_remote_default_branch() {
     assert!(!files.contains("other.txt"), "{files}");
 }
 
-/// A worker that commits its handoff file along with its work. The file is
-/// still read as the handoff, and the branch tip does not contain it.
+/// A worker that runs `git add -A && git commit` with its handoff file
+/// present. The repository's info/exclude leaves the file out, so no
+/// commit in the pushed branch has it, and it is still read as the
+/// handoff.
 #[tokio::test]
 async fn a_committed_handoff_file_is_read_and_removed() {
     let s = setup().await;
@@ -1553,6 +1555,172 @@ async fn a_committed_handoff_file_is_read_and_removed() {
     let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     assert!(job.handoff.unwrap().body.contains("sloppy"));
+    let files = git(
+        &s.remote,
+        &["ls-tree", "--name-only", "refs/heads/task/web-1"],
+    );
+    assert!(files.contains("feature.txt"), "{files}");
+    assert!(!files.contains(HANDOFF_FILE), "{files}");
+    // No commit in the branch's history adds, changes or removes it.
+    let touched = git(
+        &s.remote,
+        &[
+            "log",
+            "--full-history",
+            "--format=%H",
+            "refs/heads/task/web-1",
+            "--",
+            HANDOFF_FILE,
+        ],
+    );
+    assert!(
+        touched.is_empty(),
+        "commits with the handoff file: {touched}"
+    );
+    let exclude = std::fs::read_to_string(s.repo.join(".git/info/exclude")).unwrap();
+    assert!(
+        exclude.lines().any(|l| l == format!("/{HANDOFF_FILE}")),
+        "{exclude}"
+    );
+}
+
+/// A worker that force-adds its handoff file, commits it, and changes it
+/// in a later commit. Neither the task branch nor a side branch is pushed,
+/// and the job's error names both commits.
+#[tokio::test]
+async fn a_force_added_handoff_file_is_not_pushed() {
+    let s = setup().await;
+    let shas = s.tmp.path().join("shas");
+    let w = script(
+        &s,
+        "force.sh",
+        &format!(
+            "echo feature > feature.txt\n\
+             printf '## Done\\nfirst\\n' > \"$AUTOBAHN_HANDOFF_PATH\"\n\
+             git add -A && git add -f \"$AUTOBAHN_HANDOFF_PATH\" && git commit -q -m one\n\
+             git rev-parse HEAD >> '{shas}'\n\
+             echo more >> feature.txt\n\
+             git commit -q -am two\n\
+             printf '## Done\\nsecond\\n' > \"$AUTOBAHN_HANDOFF_PATH\"\n\
+             git commit -q -am three\n\
+             git rev-parse HEAD >> '{shas}'\n\
+             echo wip > wip.txt",
+            shas = shas.display()
+        ),
+    );
+    let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Failed, "{:?}", job.error);
+    let err = job.error.clone().unwrap_or_default();
+    let shas = std::fs::read_to_string(&shas).unwrap();
+    let shas: Vec<&str> = shas.lines().collect();
+    assert_eq!(shas.len(), 2, "{shas:?}");
+    for c in &shas {
+        assert!(err.contains(c), "{c} not named in {err}");
+    }
+    assert!(err.contains("not pushing"), "{err}");
+    // Commit "two" does not touch the file and is not named.
+    let two = git(&job.worktree, &["rev-parse", &format!("{}^", shas[1])]);
+    assert!(!err.contains(&two), "{err}");
+    // The client's own commit removes the file and commits wip.txt; a
+    // commit that only removes the file is not named.
+    let wip = git(&job.worktree, &["rev-parse", "HEAD"]);
+    assert_ne!(wip, shas[1]);
+    assert!(
+        git(&job.worktree, &["ls-tree", "--name-only", &wip]).contains("wip.txt"),
+        "HEAD is not the client's commit"
+    );
+    assert!(!err.contains(&wip), "{err}");
+    let branches = git(&s.remote, &["branch", "--list", "task/web-1*"]);
+    assert!(branches.trim().is_empty(), "pushed: {branches}");
+    // The handoff is still recorded against the task.
+    let hs = s.svc.list_handoffs(&s.admin, "WEB-1", 1).await.unwrap();
+    assert!(hs[0].body.contains("second"), "{}", hs[0].body);
+}
+
+/// A worker that commits its handoff file on a side branch, removes it
+/// there, and merges the side branch with `--no-ff`. The tip has no file,
+/// and history simplification would prune the side branch at the merge;
+/// the check still finds the commit that added it.
+#[tokio::test]
+async fn a_handoff_file_on_a_merged_side_branch_is_not_pushed() {
+    let s = setup().await;
+    let added = s.tmp.path().join("added");
+    let w = script(
+        &s,
+        "side.sh",
+        &format!(
+            "echo feature > feature.txt\n\
+             git add -A && git commit -q -m feature\n\
+             git switch -q -c side\n\
+             printf '## Done\\nside\\n' > \"$AUTOBAHN_HANDOFF_PATH\"\n\
+             git add -f \"$AUTOBAHN_HANDOFF_PATH\" && git commit -q -m add\n\
+             git rev-parse HEAD > '{added}'\n\
+             git rm -q --cached \"$AUTOBAHN_HANDOFF_PATH\" && git commit -q -m remove\n\
+             git switch -q -\n\
+             echo more >> feature.txt && git commit -q -am more\n\
+             git merge -q --no-ff -m merge side",
+            added = added.display()
+        ),
+    );
+    let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Failed, "{:?}", job.error);
+    let err = job.error.clone().unwrap_or_default();
+    let added = std::fs::read_to_string(&added).unwrap();
+    assert!(
+        err.contains(added.trim()),
+        "{} not named in {err}",
+        added.trim()
+    );
+    let branches = git(&s.remote, &["branch", "--list", "task/web-1*"]);
+    assert!(branches.trim().is_empty(), "pushed: {branches}");
+}
+
+/// The remote's main gains a commit with the handoff file (an earlier leak
+/// merged there) after the job's base, and the worker rebases onto it. That
+/// commit is on the remote already, so it is not counted against the job,
+/// and the branch is pushed.
+#[tokio::test]
+async fn a_leak_already_on_the_remote_does_not_refuse_a_rebased_job() {
+    let s = setup().await;
+    let other = s.tmp.path().join("other");
+    let w = script(
+        &s,
+        "rebase.sh",
+        &format!(
+            "echo feature > feature.txt\n\
+             git add -A && git commit -q -m feature\n\
+             git clone -q '{remote}' '{other}'\n\
+             (cd '{other}' && \
+              echo old > {HANDOFF_FILE} && git add -f {HANDOFF_FILE} && \
+              git -c user.name=o -c user.email=o@local commit -q -m leak && \
+              git rm -q {HANDOFF_FILE} && \
+              git -c user.name=o -c user.email=o@local commit -q -m unleak && \
+              git push -q origin HEAD:main)\n\
+             git fetch -q origin && git rebase -q origin/main\n\
+             printf '## Done\\nrebased\\n' > \"$AUTOBAHN_HANDOFF_PATH\"",
+            remote = s.remote.display(),
+            other = other.display()
+        ),
+    );
+    let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    let leak = git(&s.remote, &["rev-parse", "refs/heads/main^"]);
+    let in_branch = git(
+        &s.remote,
+        &[
+            "merge-base",
+            "--is-ancestor",
+            &leak,
+            "refs/heads/task/web-1",
+        ],
+    );
+    assert!(in_branch.is_empty());
     let files = git(
         &s.remote,
         &["ls-tree", "--name-only", "refs/heads/task/web-1"],
@@ -2213,9 +2381,10 @@ async fn an_unremovable_handoff_directory_is_not_pushed() {
     assert!(!files.contains(HANDOFF_FILE), "{files}");
 }
 
-/// A worker that commits a directory at the handoff path itself and makes
-/// it unremovable: the client's commit takes it out of the index, so the
-/// pushed tip has nothing there even though the directory is still on disk.
+/// A worker that runs `git add -A` with a directory at the handoff path and
+/// makes it unremovable: info/exclude keeps it out of the worker's commit
+/// and the client's commit leaves it out, so the pushed tip has nothing
+/// there even though the directory is still on disk.
 #[tokio::test]
 async fn a_committed_handoff_directory_is_removed_from_the_pushed_tip() {
     let s = setup().await;

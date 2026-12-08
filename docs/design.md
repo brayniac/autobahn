@@ -1081,15 +1081,36 @@ process that left the group and keeps writing breaks; if no result line is in
 the last MiB, the search returns nothing and the fallback uses the tail of
 `stdout.jsonl`. A handoff file up to 256 KiB is used and cut to the body cap;
 a longer one is not used and the fallback body is written instead, starting
-"The worker's handoff file was over 262144 bytes and was not used." The
-commit leaves
-`.autobahn-handoff.md` out and deletes it if the worker committed it, and
-the client does not push a commit that still has it, because dispatch
-refuses a base that has a file at that path. For a
+"The worker's handoff file was over 262144 bytes and was not used." For a
 worker with `trajectory_stdout` the log holds only stderr, and its tail
 follows the `result` text of the last `result` line in `stdout.jsonl`,
 or that line's `subtype` if it has no `result`, or the tail of
 `stdout.jsonl` if there is no `result` line.
+
+The handoff file lives at the top of the job's worktree, and the worker
+must not commit it. When the supervisor creates the worktree it adds the
+line `/.autobahn-handoff.md` to `info/exclude` in the repository's common
+git directory, once, before the shared-state snapshot; git has no
+per-worktree exclude file, so the line also applies to the main worktree
+and stays after the job. A worker's `git add -A` or `git commit -a` then
+leaves the file out; `git add -f` still adds it. If `info/exclude` is not a
+regular file or cannot be written, the line is not added and the job gets a
+warning. The append takes no lock, so two jobs starting at once can each
+append the line; the duplicate does no harm. A job running while another job
+adds the line reports `info/exclude: changed`, once per repository. The
+client's commit leaves `.autobahn-handoff.md` out and deletes it if the
+worker committed it. Before pushing, the client lists every commit from
+`base_commit` to its commit (`git rev-list --full-history`) that adds or
+changes the file, leaving out commits reachable from the push remote's
+tracking refs (`--not --remotes=<remote>`). If a commit is listed, the
+client pushes nothing and the job fails with an error naming those commits.
+The check refuses only new commits: a branch whose history already has the
+file is left as it is. It reads the tracking refs when the job finishes, so
+a worker that points a `refs/remotes/<remote>/` ref at a commit with the
+file gets that commit past it. The same check
+runs before a push to the job's side branch on the stop path, where a
+refusal is a job warning. Dispatch also refuses a base that has a file at
+that path.
 
 The client pushes the worker's commit with `git push --no-verify`, so the
 repository's `pre-push` hook does not run; `checkpoint`'s push still runs
