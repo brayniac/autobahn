@@ -1275,6 +1275,12 @@ impl Sup {
         self.ctl.join(CANCEL_FILE).exists()
     }
 
+    /// Whether the job was dispatched with the experiment prompt template.
+    /// Only such a job can park its task (`crate::experiment::success_state`).
+    fn is_experiment(&self) -> bool {
+        self.spec.prompt_template == crate::dispatch::EXPERIMENT_PROMPT_TEMPLATE_NAME
+    }
+
     /// Keep a release that got no response within its budget in
     /// [`PENDING_RELEASE_FILE`], for a running client or the next client
     /// start to complete.
@@ -1374,7 +1380,13 @@ impl Sup {
             duration_ms: fi.duration_ms,
             prompt: self.spec.prompt.clone(),
             prompt_sources: self.spec.prompt_sources.clone(),
-            prompt_template: Some(PROMPT_TEMPLATE_NAME.to_string()),
+            // A spec written before the experiment template existed has
+            // no name.
+            prompt_template: Some(if self.spec.prompt_template.is_empty() {
+                PROMPT_TEMPLATE_NAME.to_string()
+            } else {
+                self.spec.prompt_template.clone()
+            }),
             prompt_template_version: Some(self.spec.prompt_template_version.clone()),
             trajectory: None,
             trajectory_format: self.spec.worker_config.trajectory_format.clone(),
@@ -3400,6 +3412,7 @@ async fn after_worker(sup: &mut Sup, sig: &Signals, lr: LoopResult, prep: &Prepa
             &sup.agent,
             body.clone(),
             error.is_none(),
+            sup.is_experiment(),
             lost_state(&sup.st().prior_state),
             target.clone(),
             &base_commit,
@@ -3417,6 +3430,7 @@ async fn after_worker(sup: &mut Sup, sig: &Signals, lr: LoopResult, prep: &Prepa
                 s.job.code = Some(f.code);
                 s.job.handoff = f.handoff;
                 s.job.warnings.extend(f.push_note);
+                s.job.warnings.extend(f.park_note);
                 s.job.error = error.clone();
                 s.job.exit_code = lr.exit_code;
                 s.released = true;
@@ -3488,7 +3502,7 @@ async fn after_worker(sup: &mut Sup, sig: &Signals, lr: LoopResult, prep: &Prepa
                     };
                     let failed = sup.st().prior_state.clone();
                     let state = if error.is_none() {
-                        "review"
+                        crate::experiment::success_state(&body, sup.is_experiment())
                     } else {
                         lost_state(&failed)
                     };

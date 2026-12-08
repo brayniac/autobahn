@@ -94,7 +94,11 @@ supply.
    on each prompt, and at the end of a turn, once per session. When a
    notice arrives, handle that job as in step 6.
 6. A job that succeeded leaves the task in `review` with the worker's
-   handoff and pushed commit. A job that failed, timed out, was canceled
+   handoff and pushed commit. The exception is an `experiment` task whose
+   worker parked on SystemsLab experiments: it is left in `blocked`, the
+   job's warnings say it parked, and `autobahn-client resume` dispatches it
+   again when the experiments finish (the `experiment` skill, "Reviewing a
+   parked attempt"). A job that failed, timed out, was canceled
    or lost its supervisor leaves the task in the state it was dispatched
    from if that was `review` or `blocked`, otherwise in `ready`, with a
    handoff that says what happened. A job that never started its worker

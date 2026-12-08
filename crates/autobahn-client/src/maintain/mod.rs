@@ -524,7 +524,7 @@ pub fn read_cursor(dir: &Path) -> Result<Cursor> {
     }
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, bytes).with_context(|| format!("writing {}", tmp.display()))?;
     std::fs::rename(&tmp, path).with_context(|| format!("renaming to {}", path.display()))
@@ -576,7 +576,7 @@ pub fn task_body(diff: &Diff, saved: Option<&Path>) -> String {
 /// 1 s still makes the sweep report `Locked`.
 const LOCK_WAIT: Duration = Duration::from_secs(1);
 
-async fn take_lock(path: &Path) -> Result<Option<std::fs::File>> {
+pub(crate) async fn take_lock(path: &Path) -> Result<Option<std::fs::File>> {
     let start = std::time::Instant::now();
     loop {
         if let Some(f) =

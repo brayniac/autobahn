@@ -11,6 +11,13 @@ them. The rules below prevent that.
 that SystemsLab publishes. Its `systemslab-study` skill, step 5, states the
 same rules from the study's side.
 
+A task whose deliverable is a measurement, not code, is an experiment task:
+label it `experiment` and file it with the `experiment` skill's template.
+That skill builds on this file and changes two rules: its worker parks the
+task while the lab runs instead of stopping at its time cap, and it may
+call `extend_job` and block on one command to wait for a short
+experiment.
+
 ## Who submits
 
 The lead session submits and owns the experiment ids. A worker writes and

@@ -984,8 +984,8 @@ impl Dispatcher {
             machine: self.machine.clone(),
             prompt: prepared.prompt.clone(),
             prompt_sources,
-            prompt_template: PROMPT_TEMPLATE_NAME.to_string(),
-            prompt_template_version: prompt_template_version(),
+            prompt_template: prompt_template_name(&claim.task).to_string(),
+            prompt_template_version: prompt_template_version_of(prompt_template_name(&claim.task)),
             program: prepared.program.clone(),
             args: prepared.args.clone(),
             stdin_prompt: prepared.stdin_prompt,
@@ -2208,6 +2208,9 @@ pub(crate) struct Finished {
     /// Set when the push replaced the task branch or went to the side
     /// branch, saying which and why; for the job's warnings.
     pub push_note: Option<String>,
+    /// Set when the worker parked the task on SystemsLab experiments and it
+    /// was released to `blocked`; for the job's warnings.
+    pub park_note: Option<String>,
 }
 
 /// How [`finish`] pushes the tip, chosen by [`choose_push`].
@@ -2251,7 +2254,9 @@ async fn choose_push(repo: &Repo, target: &PushTarget, tip: &str, base: &str) ->
 }
 
 /// Commit what the worker left, push it, and release the task with the
-/// handoff: to `review` if the worker succeeded, else `failed_state` (the
+/// handoff: to `review` if the worker succeeded (`blocked` if `experiment`
+/// is set and the worker parked, [`crate::experiment::success_state`]), else
+/// `failed_state` (the
 /// state the job's task was dispatched from, by the supervisor's
 /// `lost_state`).
 ///
@@ -2271,6 +2276,7 @@ pub(crate) async fn finish(
     agent: &AgentInfo,
     body: String,
     succeeded: bool,
+    experiment: bool,
     failed_state: &str,
     target: PushTarget,
     base: &str,
@@ -2324,6 +2330,7 @@ pub(crate) async fn finish(
             agent,
             body,
             succeeded,
+            experiment,
             failed_state,
             code,
             note,
@@ -2511,6 +2518,7 @@ pub(crate) async fn finish(
         agent,
         body,
         succeeded,
+        experiment,
         failed_state,
         code,
         push_note,
@@ -2527,6 +2535,7 @@ async fn release_after_finish(
     agent: &AgentInfo,
     body: String,
     succeeded: bool,
+    experiment: bool,
     failed_state: &str,
     code: CodeRef,
     push_note: Option<String>,
@@ -2537,7 +2546,28 @@ async fn release_after_finish(
         code: Some(code.clone()),
         agent: Some(agent.clone()),
     };
-    let state = if succeeded { "review" } else { failed_state };
+    // A worker of an experiment job (dispatched with the experiment prompt
+    // template) that succeeded and wrote park lines waits on SystemsLab: the
+    // task goes to `blocked`, and `autobahn-client resume` dispatches it
+    // again when the experiments finish (`crate::experiment`). Park lines in
+    // any other job's handoff are text.
+    let parked = if succeeded && experiment {
+        crate::experiment::parked_experiments(&body)
+    } else {
+        Vec::new()
+    };
+    let state = if succeeded {
+        crate::experiment::success_state(&body, experiment)
+    } else {
+        failed_state
+    };
+    let park_note = (!parked.is_empty()).then(|| {
+        format!(
+            "the worker parked the task on SystemsLab experiment(s) {}; it was released to \
+             blocked, and `autobahn-client resume` dispatches it again when they finish",
+            parked.join(", ")
+        )
+    });
     let released: Result<Value> = tracker
         .call(
             "release_task",
@@ -2572,6 +2602,7 @@ async fn release_after_finish(
         code,
         handoff: mine,
         push_note,
+        park_note,
     })
 }
 
@@ -3134,6 +3165,25 @@ async fn find_remote(repo: &Repo, url: &str) -> Result<String> {
 /// Name of the worker prompt template, recorded on each attempt.
 pub const PROMPT_TEMPLATE_NAME: &str = "autobahn-dispatch";
 
+/// Name of the prompt template for a task labelled `experiment`
+/// ([`crate::experiment`]): [`PROMPT_TEMPLATE_NAME`]'s parts plus
+/// `TPL_EXPERIMENT` and the experiment skill.
+pub const EXPERIMENT_PROMPT_TEMPLATE_NAME: &str = "autobahn-experiment";
+
+/// The template `render_prompt` uses for `task`.
+pub fn prompt_template_name(task: &Value) -> &'static str {
+    if crate::experiment::is_experiment(task) {
+        EXPERIMENT_PROMPT_TEMPLATE_NAME
+    } else {
+        PROMPT_TEMPLATE_NAME
+    }
+}
+
+/// The `experiment` skill, copied into an experiment task's prompt so a
+/// worker without the plugin (pi runs with `--no-skills`) gets it too.
+const EXPERIMENT_SKILL: &str =
+    include_str!("../../../plugins/autobahn-skills/skills/experiment/SKILL.md");
+
 // The worker prompt template, in the parts `render_prompt` fills in. Each
 // `{name}` is replaced by the task's text, its latest handoff, or (for
 // `{handoff_file}`) `HANDOFF_FILE`. The version identifies the
@@ -3174,6 +3224,33 @@ const TPL_TAIL: &str = "You are in a git worktree on a branch of your own. Commi
      or any other build-output directory at another checkout, even if the repository's \
      instructions say to share one; other jobs build there from other commits.\n";
 
+// Added after the task's text (and handoff) for a task labelled
+// `experiment`, followed by the experiment skill.
+const TPL_EXPERIMENT: &str = "This task is an experiment (label `experiment`): a question answered by \
+     SystemsLab runs, not a change to merge. Follow the experiment skill, which is copied \
+     below.\n\n\
+     - Check the hosts before planning (the SystemsLab MCP tool list_hosts, or \
+     `systemslab host list`). SystemsLab runs one job per host. Never ssh to a \
+     hypervisor.\n\
+     - Write the prediction, and the result that would refute it, into the SystemsLab \
+     context's description before the first run.\n\
+     - Never poll in model turns. To wait for a short experiment, call extend_job and then \
+     run one blocking command (`systemslab experiment monitor <id>`). Otherwise park: \
+     write one line `autobahn-park: systemslab <experiment id>` per submitted experiment \
+     in {handoff_file}, with the rest of the handoff, and end the job. The task then moves \
+     to blocked and is dispatched again when every listed experiment has finished. Write \
+     no such line for any other reason.\n\
+     - When the previous handoff parked, its experiments have finished: read their \
+     results, and do not repeat its `autobahn-park:` lines (cite the ids in other words).\n\
+     - The results go in the autobahn doc `experiments/{reference}-<slug>` (write_doc), and \
+     in a journal entry if the repository keeps one. If the result calls for a code \
+     change, file it as a new task and do not make it.\n\
+     - The handoff has a Results section in two parts. Measured: every number with its \
+     experiment id, the command that produced it, the arm and the run count. Inferred: \
+     every claim not measured in a cited run, labelled, with what it rests on. Name the \
+     doc in Done.\n\n\
+     The experiment skill:\n\n{skill}\n\n";
+
 /// Version of the worker prompt template: the sha256 (64 lowercase hex) of
 /// `render_prompt`'s output for sentinel tasks, each render length-prefixed.
 /// The sentinels take every combination of: title present or absent; body
@@ -3190,6 +3267,14 @@ const TPL_TAIL: &str = "You are in a git worktree on a branch of your own. Commi
 /// empty author) changes the version only if a sentinel reaches it;
 /// whoever adds such a branch must add a sentinel.
 pub fn prompt_template_version() -> String {
+    prompt_template_version_of(PROMPT_TEMPLATE_NAME)
+}
+
+/// [`prompt_template_version`] for the template named `name`
+/// ([`PROMPT_TEMPLATE_NAME`] or [`EXPERIMENT_PROMPT_TEMPLATE_NAME`]): the
+/// same sentinel renders, with the task labelled `experiment` for the
+/// latter.
+pub fn prompt_template_version_of(name: &str) -> String {
     use sha2::{Digest, Sha256};
     let pad = |s: &str| {
         format!(
@@ -3214,6 +3299,9 @@ pub fn prompt_template_version() -> String {
             for acceptance in states("acceptance") {
                 for ho in [None, Some(&handoff)] {
                     let mut task = serde_json::json!({});
+                    if name == EXPERIMENT_PROMPT_TEMPLATE_NAME {
+                        task["labels"] = serde_json::json!([crate::experiment::LABEL]);
+                    }
                     for (k, v) in [
                         ("title", &title),
                         ("body", &body),
@@ -3280,6 +3368,16 @@ pub fn render_prompt(reference: &str, task: &Value, handoff: Option<&Handoff>) -
         p.push_str(&fill(
             TPL_HANDOFF,
             &[("author", &h.author), ("handoff", &h.body)],
+        ));
+    }
+    if prompt_template_name(task) == EXPERIMENT_PROMPT_TEMPLATE_NAME {
+        p.push_str(&fill(
+            TPL_EXPERIMENT,
+            &[
+                ("reference", reference),
+                ("handoff_file", HANDOFF_FILE),
+                ("skill", EXPERIMENT_SKILL.trim()),
+            ],
         ));
     }
     p.push_str(&fill(TPL_TAIL, &[("handoff_file", HANDOFF_FILE)]));

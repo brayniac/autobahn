@@ -23,7 +23,8 @@ is for the lead's view across tasks.
 | `job_status` | autobahn-client | every job in this client's state directory, unfinished or finished in the last 24 hours |
 | `list_attempts` | autobahn | a task's worker runs, their attempt ids and base commits, and their reviews |
 | `project_brief` | autobahn | open tasks by state, recent activity and the doc index |
-| `search_tasks` | autobahn | tasks in `review` or `in_progress` |
+| `search_tasks` | autobahn | tasks in `review` or `in_progress`, and `blocked` tasks labelled `experiment` |
+| `list_handoffs` | autobahn | a parked experiment task's latest handoff, for its park lines |
 | `whoami` | autobahn | your own actor, to tell your leases from workers' |
 | `get_task` | autobahn | a task's state, latest handoff and history |
 | `checkpoint` | autobahn-client | only to release a task this session holds with uncommitted work |
@@ -42,7 +43,7 @@ quote. `write_doc` returns the doc's path and version, not its body.
 From the moment the person asks to suspend:
 
 - Do not call `dispatch` or `pickup`, and do not merge, tag or release.
-  Call `checkpoint` only as step 2 item 4 allows.
+  Call `checkpoint` only as step 2 item 5 allows.
 - Do not wait on jobs (`wait_job`). A running job keeps running and the
   next lead reviews it.
 - Finish only the step in hand if stopping halfway would leave a mess, such
@@ -72,7 +73,13 @@ From the moment the person asks to suspend:
    project. A task in `review` with no job above was dispatched from
    another machine or state directory, or finished more than 24 hours ago;
    get its attempt and base commit from `list_attempts`.
-4. Tasks this session holds: the tasks this session called `pickup` on.
+4. Parked experiment tasks: `search_tasks` with `states: ["blocked"]` and
+   `label: "experiment"`, then the latest handoff of each (`list_handoffs`
+   with `limit: 1`). One whose handoff has `autobahn-park: systemslab <id>`
+   lines is waiting on the lab and `autobahn-client resume` dispatches it
+   when the experiments finish. List each with its experiment ids, the
+   parked attempt, and whether its method review at park time is recorded.
+5. Tasks this session holds: the tasks this session called `pickup` on.
    Confirm each with `get_task`: keep it if `lease_holder` is your own
    actor (`whoami`) and no job from item 1 is running on it. Do not use
    `search_tasks` with `mine: true` for this; it also returns tasks held
@@ -86,18 +93,18 @@ From the moment the person asks to suspend:
    skill allows. Otherwise leave the lease; it expires 30 minutes after
    the last progress and the task returns to the state it was claimed
    from.
-5. For each job or task, write what to check in review: the claims in the
+6. For each job or task, write what to check in review: the claims in the
    worker's handoff you doubt, the acceptance criteria that are hard to
    verify, a file another job also touches.
-6. Reviews in progress: the PR, the head commit the review ran on, each
+7. Reviews in progress: the PR, the head commit the review ran on, each
    finding and whether it is answered, and whether `review_attempt` has
    been recorded.
-7. Decisions made in the session and not yet filed as tasks or written
+8. Decisions made in the session and not yet filed as tasks or written
    anywhere else. File nothing new now; list them.
-8. The next dispatches, in order, each with the worker the dispatch policy
+9. The next dispatches, in order, each with the worker the dispatch policy
    gives it and the reason for the order (a task it waits on, files it
    shares with a running job).
-9. Questions that are the person's to decide and are still open.
+10. Questions that are the person's to decide and are still open.
 
 ## 3. Write the doc
 
@@ -126,6 +133,9 @@ From <agent, model> to the next lead session. As of <YYYY-MM-DD HH:MM>Z.
 
 ## Finished, not reviewed
 | Job | Task | Worker | Attempt | Base | End | Check in review |
+
+## Parked experiment tasks
+| Task | Experiment ids | Parked attempt | Method review at park |
 
 ## Tasks this session holds
 Task, why it is held, checkout path, whether it was released with a

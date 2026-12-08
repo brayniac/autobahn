@@ -21,6 +21,7 @@ pub mod checkpoints;
 pub mod complete;
 pub mod config;
 pub mod dispatch;
+pub mod experiment;
 pub mod faults;
 pub mod gc;
 pub mod git;

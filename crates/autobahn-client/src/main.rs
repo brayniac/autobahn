@@ -24,7 +24,9 @@ use autobahn_client::tracker::Tracker;
 /// scratch, and worktrees and job directories past their retention; see
 /// `gc --help`. `autobahn-client maintain <PROJECT>` sweeps a project's
 /// GitHub repositories and dispatches a triage worker when anything is new;
-/// see `maintain --help`.
+/// see `maintain --help`. `autobahn-client resume <PROJECT> --worker <W>`
+/// dispatches parked experiment tasks again once their SystemsLab
+/// experiments finish; see `resume --help`.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
@@ -66,6 +68,8 @@ fn main() -> Result<()> {
         Some("gc") => std::process::exit(autobahn_client::gc::main(&args[2..])),
         // Run from a timer with its own token; see `maintain --help`.
         Some("maintain") => std::process::exit(autobahn_client::maintain::main(&args[2..])),
+        // Run from a timer with its own token; see `resume --help`.
+        Some("resume") => std::process::exit(autobahn_client::experiment::main(&args[2..])),
         _ => {}
     }
     tokio::runtime::Builder::new_multi_thread()
