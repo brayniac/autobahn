@@ -29,7 +29,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 
-use crate::config::Config;
+use crate::config::{Config, WorkerConfig};
 use crate::dispatch::Dispatcher;
 use crate::tracker::Tracker;
 pub use collect::{Cursor, Diff, GhError, GitHub, TaskInfo};
@@ -166,6 +166,144 @@ pub enum Outcome {
         items: usize,
         error: String,
     },
+}
+
+/// Why `w` may not triage a sweep: each way it could write to GitHub or to
+/// a git remote. Empty when it may.
+///
+/// The owner's rule (2026-12-08) is that the triage worker must be unable
+/// to write to GitHub; an instruction in the skill does not count. `gh`
+/// reads its token from the keychain, so a worker with a shell can write
+/// whatever its environment holds. Accepted is a Claude Code worker whose
+/// command:
+///
+/// - passes `--tools ""`, so no built-in tool exists: no Bash, Edit, Write
+///   or WebFetch (`--allowedTools` does not do this: under
+///   `--dangerously-skip-permissions` an allowlisted session still ran Bash,
+///   docs/journal/2026-12-07-maintainer-sweep.md);
+/// - passes `--permission-mode dontAsk`, so an MCP tool runs only when
+///   `--allowedTools` names it;
+/// - passes `--strict-mcp-config` and `--mcp-config` with no stdio server,
+///   so the user's MCP servers (autobahn-client's `checkpoint` pushes) and
+///   any local program are not loaded;
+/// - does not pass `--dangerously-skip-permissions`, a `bypassPermissions`
+///   mode, or `--plugin-dir`.
+pub fn triage_worker_problems(w: &WorkerConfig) -> Vec<String> {
+    let mut out = Vec::new();
+    if w.agent != "claude-code" {
+        out.push(format!(
+            "agent is {:?}; only a claude-code worker can be checked for a tool allowlist",
+            w.agent
+        ));
+        return out;
+    }
+    let args = &w.command;
+    // `--flag value` and `--flag=value`, every occurrence.
+    let values = |flag: &str| -> Vec<Vec<String>> {
+        let mut v = Vec::new();
+        let eq = format!("{flag}=");
+        for (i, a) in args.iter().enumerate() {
+            if a == flag {
+                // Commander's variadic options take every argument up to the
+                // next one starting with `-`.
+                v.push(
+                    args[i + 1..]
+                        .iter()
+                        .take_while(|x| !x.starts_with('-'))
+                        .cloned()
+                        .collect(),
+                );
+            } else if let Some(rest) = a.strip_prefix(&eq) {
+                v.push(vec![rest.to_string()]);
+            }
+        }
+        v
+    };
+    let has = |flag: &str| {
+        args.iter()
+            .any(|a| a == flag || a.starts_with(&format!("{flag}=")))
+    };
+    let tools = values("--tools");
+    if tools.is_empty() {
+        out.push(
+            "command has no --tools \"\" (built-in tools, Bash included, are available)".into(),
+        );
+    }
+    for t in &tools {
+        if t.len() != 1 || !t[0].trim().is_empty() {
+            out.push(format!(
+                "--tools {t:?} enables built-in tools; it must be \"\""
+            ));
+        }
+    }
+    for flag in [
+        "--dangerously-skip-permissions",
+        "--allow-dangerously-skip-permissions",
+        "--plugin-dir",
+    ] {
+        if has(flag) {
+            out.push(format!("command passes {flag}"));
+        }
+    }
+    let modes = values("--permission-mode");
+    if !modes
+        .iter()
+        .any(|m| m.first().map(String::as_str) == Some("dontAsk"))
+        || modes
+            .iter()
+            .any(|m| m.first().map(String::as_str) != Some("dontAsk"))
+    {
+        out.push("command must pass --permission-mode dontAsk, and no other mode".into());
+    }
+    if !has("--strict-mcp-config") {
+        out.push("command has no --strict-mcp-config (the user's MCP servers would load)".into());
+    }
+    let configs: Vec<String> = values("--mcp-config").into_iter().flatten().collect();
+    if configs.is_empty() {
+        out.push("command has no --mcp-config naming the autobahn server".into());
+    }
+    for c in &configs {
+        let text = if c.trim_start().starts_with('{') {
+            Ok(c.clone())
+        } else {
+            std::fs::read_to_string(c).map_err(|e| format!("--mcp-config {c}: {e}"))
+        };
+        let parsed = text.and_then(|t| {
+            serde_json::from_str::<Value>(&t).map_err(|e| format!("--mcp-config {c}: {e}"))
+        });
+        match parsed {
+            Err(e) => out.push(e),
+            Ok(v) => {
+                for (name, server) in v["mcpServers"].as_object().into_iter().flatten() {
+                    if server.get("command").is_some()
+                        || server["type"].as_str().is_some_and(|t| t == "stdio")
+                    {
+                        out.push(format!(
+                            "--mcp-config {c}: server {name:?} runs a local program (stdio)"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Refuse a triage worker that could write to GitHub
+/// ([`triage_worker_problems`]).
+pub fn check_triage_worker(config: &Config, name: &str) -> Result<()> {
+    let Some(w) = config.workers.get(name) else {
+        bail!("[maintain] worker {name:?} is not a configured worker");
+    };
+    let problems = triage_worker_problems(w);
+    if !problems.is_empty() {
+        bail!(
+            "refusing to dispatch worker {name:?} to triage: it could write to GitHub or a \
+             git remote ({}). Use a worker like README's [workers.triage]",
+            problems.join("; ")
+        );
+    }
+    Ok(())
 }
 
 /// `<state_dir>/maintain/<PROJECT>`.
@@ -413,7 +551,12 @@ impl Backend for Live {
     async fn dispatch(&self, task: &str) -> Result<String> {
         let job = self
             .dispatcher
-            .dispatch(task, &self.worker, &self.repo_dir)
+            .dispatch_opts(
+                task,
+                &self.worker,
+                &self.repo_dir,
+                crate::dispatch::JobOptions { no_push: true },
+            )
             .await?;
         for w in &job.warnings {
             eprintln!("maintain: dispatch warning: {w}");
@@ -453,7 +596,10 @@ pub fn main(args: &[String]) -> i32 {
         /// Default: the current directory.
         #[arg(long)]
         repo: Option<PathBuf>,
-        /// Worker to dispatch. Default: `[maintain] worker`, else "claude".
+        /// Worker to dispatch. Default: `[maintain] worker`, else "triage".
+        /// Refused unless its command leaves it no way to write to GitHub
+        /// (no built-in tools, only allowlisted MCP tools; README,
+        /// "Maintainer").
         #[arg(long)]
         worker: Option<String>,
         /// autobahn-server base URL. Default: the config file's `server`,
@@ -524,6 +670,9 @@ pub fn main(args: &[String]) -> i32 {
             .worker
             .unwrap_or_else(|| config.maintain.worker().to_string());
         let interval = config.maintain.interval();
+        if !a.dry_run {
+            check_triage_worker(&config, &worker)?;
+        }
         let dispatcher = Dispatcher::with_options(
             config,
             server.clone(),

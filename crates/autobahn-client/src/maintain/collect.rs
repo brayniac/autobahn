@@ -208,6 +208,16 @@ fn list(
     items_at: Option<&str>,
     skipped: &mut Vec<String>,
 ) -> Result<Vec<Value>, GhError> {
+    list_paged(gh, path, items_at, skipped).map(|(v, _)| v)
+}
+
+/// [`list`], and whether the listing was cut at [`MAX_PAGES`].
+fn list_paged(
+    gh: &dyn GitHub,
+    path: &str,
+    items_at: Option<&str>,
+    skipped: &mut Vec<String>,
+) -> Result<(Vec<Value>, bool), GhError> {
     let sep = if path.contains('?') { '&' } else { '?' };
     let mut out = Vec::new();
     for page in 1..=MAX_PAGES {
@@ -219,13 +229,52 @@ fn list(
         let n = arr.len();
         out.extend(arr);
         if n < PER_PAGE {
-            return Ok(out);
+            return Ok((out, false));
         }
     }
     skipped.push(format!(
         "{path}: cut at {MAX_PAGES} pages of {PER_PAGE}; the rest was not read"
     ));
-    Ok(out)
+    Ok((out, true))
+}
+
+/// `s` percent-encoded for a URL path or query value. Unreserved characters
+/// (RFC 3986) and the bytes in `keep` are left as they are.
+pub fn pct(s: &str, keep: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) || keep.as_bytes().contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Whether `s` can go into a proposed shell command unquoted: non-empty and
+/// only `[A-Za-z0-9._/-]`, not starting with `-`.
+pub fn shell_safe(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('-')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b))
+}
+
+/// A backtick fence for `text`: one backtick longer than the longest run of
+/// backticks in it, and at least three, so no line of `text` can close it.
+pub fn fence_for(text: &str) -> String {
+    let mut longest = 0;
+    let mut run = 0;
+    for c in text.chars() {
+        if c == '`' {
+            run += 1;
+            longest = longest.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    "`".repeat((longest + 1).max(3))
 }
 
 /// Task refs of the project (`KEY-N`, any case) in `text`, as upper-case
@@ -403,9 +452,28 @@ fn issues_and_prs(
     // closed included, so a close of a seen item is reported.
     let path = match old.since {
         None => format!("repos/{repo}/issues?state=open"),
-        Some(t) => format!("repos/{repo}/issues?state=all&since={}", rfc3339(t)),
+        // Oldest update first, so a listing cut at MAX_PAGES has read a
+        // prefix in update order and the next sweep starts where it stopped.
+        Some(t) => format!(
+            "repos/{repo}/issues?state=all&since={}&sort=updated&direction=asc",
+            rfc3339(t)
+        ),
     };
-    let updated = list(gh, &path, None, skipped)?;
+    let (updated, cut) = list_paged(gh, &path, None, skipped)?;
+    if cut {
+        // What was not read is newer than the last item read. Start the
+        // next sweep there, not at this sweep's start, so it is not lost.
+        // The first sweep (no `since`) keeps none, and the next one lists
+        // every open item again; the fingerprints dedupe what was read.
+        next.since = old.since.and(
+            updated
+                .last()
+                .and_then(|i| i["updated_at"].as_str())
+                .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+                .map(|t| t.with_timezone(&Utc))
+                .or(old.since),
+        );
+    }
     let mut prs_updated: BTreeSet<u64> = BTreeSet::new();
     // Open issues stay in the cursor until they close.
     for (k, v) in &old.items {
@@ -823,7 +891,10 @@ fn branches(
             _ => None,
         };
         if reason.is_none() {
-            let path = format!("repos/{repo}/pulls?state=all&head={owner}:{name}");
+            let path = format!(
+                "repos/{repo}/pulls?state=all&head={}",
+                pct(&format!("{owner}:{name}"), ":/")
+            );
             match list(gh, &path, None, skipped) {
                 Ok(prs) => {
                     if prs.iter().any(|p| p["state"].as_str() == Some("open")) {
@@ -848,16 +919,27 @@ fn branches(
         let mut detail = BTreeMap::new();
         detail.insert("reason".into(), reason);
         detail.insert("sha".into(), s(&b["commit"], "sha"));
-        detail.insert(
-            "delete".into(),
-            format!("gh api -X DELETE repos/{repo}/git/refs/heads/{name}"),
-        );
+        // A branch name may hold `;`, `$`, `|` or a backtick. The command
+        // is proposed only for a name that cannot change its meaning.
+        if shell_safe(repo) && shell_safe(&name) {
+            detail.insert(
+                "delete".into(),
+                format!("gh api -X DELETE repos/{repo}/git/refs/heads/{name}"),
+            );
+        } else {
+            detail.insert(
+                "delete_note".into(),
+                "no command proposed: the branch name has characters outside \
+                 [A-Za-z0-9._/-]; check the name on GitHub and delete it by hand"
+                    .into(),
+            );
+        }
         items.push(Item {
             key: format!("{repo}:{name}"),
             kind: Kind::StaleBranch,
             change: Change::New,
             title: format!("stale branch {name}"),
-            url: format!("https://github.com/{repo}/tree/{name}"),
+            url: format!("https://github.com/{repo}/tree/{}", pct(&name, "/")),
             author: None,
             tasks: task.map(|t| vec![t.reference.clone()]).unwrap_or_default(),
             detail,

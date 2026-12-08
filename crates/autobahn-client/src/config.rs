@@ -105,7 +105,7 @@ pub struct Config {
 /// `interval_minutes` when unset.
 pub const DEFAULT_MAINTAIN_INTERVAL_MINUTES: u64 = 60;
 /// `worker` when unset.
-pub const DEFAULT_MAINTAIN_WORKER: &str = "claude";
+pub const DEFAULT_MAINTAIN_WORKER: &str = "triage";
 
 /// The `[maintain]` table.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -115,7 +115,9 @@ pub struct MaintainConfig {
     /// `maintain` more often; a run before the interval has passed since
     /// the last sweep exits without reading anything. Default 60.
     pub interval_minutes: Option<u64>,
-    /// The worker dispatched to triage a non-empty diff. Default "claude".
+    /// The worker dispatched to triage a non-empty diff. Default "triage".
+    /// `maintain` refuses a worker that could write to GitHub
+    /// (`maintain::triage_worker_problems`).
     pub worker: Option<String>,
 }
 

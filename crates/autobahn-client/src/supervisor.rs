@@ -3060,6 +3060,7 @@ async fn stop(
         // 4.
         if let (Some(target), Some(side)) = (prep.push_target.clone(), side.clone())
             && blocked.is_none()
+            && !sup.spec.no_push
         {
             if let Some(w) = gc::cache_dirs_warning(sup.worktree()).await {
                 let _ = sup.save(|s| s.job.warnings.push(w));
@@ -3403,6 +3404,7 @@ async fn after_worker(sup: &mut Sup, sig: &Signals, lr: LoopResult, prep: &Prepa
             target.clone(),
             &base_commit,
             &side_branch_name(&target, &sup.id),
+            !sup.spec.no_push,
             &fhooks,
         )
         .await
