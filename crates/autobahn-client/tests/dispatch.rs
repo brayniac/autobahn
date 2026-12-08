@@ -4823,3 +4823,206 @@ async fn the_maintain_live_backend_reads_bodies_and_dispatches_without_push() {
     let t = s.svc.resolve_task(&s.admin, "WEB-3").await.unwrap();
     assert_eq!(t.state, "blocked");
 }
+
+/// Create WEB-3, labelled `experiment`.
+async fn experiment_task(s: &Setup) -> String {
+    let t = s
+        .svc
+        .create_task(
+            &s.admin,
+            NewTask {
+                project: "WEB".into(),
+                title: "Does the window need one CPU".into(),
+                body: "## Question\nDoes it?".into(),
+                state: Some(TaskState::Ready),
+                labels: vec!["experiment".into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    t.reference
+}
+
+/// A task labelled `experiment` gets the experiment prompt (the experiment
+/// section and the skill) and its attempt records `autobahn-experiment` and
+/// that template's version. An unlabelled task still gets
+/// `autobahn-dispatch`, with the version it had before the experiment
+/// template existed.
+#[tokio::test]
+async fn an_experiment_task_gets_the_experiment_prompt() {
+    use autobahn_client::dispatch::{
+        EXPERIMENT_PROMPT_TEMPLATE_NAME, PROMPT_TEMPLATE_NAME, prompt_template_version,
+        prompt_template_version_of,
+    };
+    let s = setup().await;
+    let exp = experiment_task(&s).await;
+    let quick = script(
+        &s,
+        "quick.sh",
+        "printf '%s' \"$1\" > \"$AUTOBAHN_JOB_DIR/../../prompt-$AUTOBAHN_WORKER.txt\"\n\
+         printf '## Done\\nnothing\\n' > \"$AUTOBAHN_HANDOFF_PATH\"",
+    );
+    let d = dispatcher(&s, vec![("pi-local", worker(&quick))]);
+    let exp_version = prompt_template_version_of(EXPERIMENT_PROMPT_TEMPLATE_NAME);
+    assert_ne!(exp_version, prompt_template_version());
+    for (task, name, version, experiment) in [
+        (
+            exp.as_str(),
+            EXPERIMENT_PROMPT_TEMPLATE_NAME,
+            exp_version.clone(),
+            true,
+        ),
+        (
+            "WEB-1",
+            PROMPT_TEMPLATE_NAME,
+            prompt_template_version(),
+            false,
+        ),
+    ] {
+        let job = d.dispatch(task, "pi-local", &s.repo).await.unwrap();
+        let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+        let prompt = std::fs::read_to_string(
+            s.tmp
+                .path()
+                .join("state")
+                .join(format!("prompt-{}.txt", job.id)),
+        )
+        .unwrap();
+        assert_eq!(
+            prompt.contains("This task is an experiment (label `experiment`)"),
+            experiment,
+            "{prompt}"
+        );
+        assert_eq!(prompt.contains("# experiment\n"), experiment, "{prompt}");
+        assert_eq!(
+            prompt.contains(&format!("experiments/{task}-<slug>")),
+            experiment
+        );
+        // Both end with the same tail.
+        assert!(prompt.contains("You are a headless worker started by autobahn-client's dispatch"));
+        let a = &s.svc.list_attempts(&s.admin, task).await.unwrap()[0];
+        assert_eq!(a.prompt_template.as_deref(), Some(name), "{task}");
+        assert_eq!(a.prompt_template_version.as_deref(), Some(version.as_str()));
+        let t = s.svc.resolve_task(&s.admin, task).await.unwrap();
+        assert_eq!(t.state, "review");
+    }
+}
+
+/// A stand-in `systemslab` CLI: `systemslab api api/v1/experiment/<id>`
+/// prints the experiment with the state written in `state_file`.
+fn stub_systemslab(s: &Setup, state_file: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let p = script(
+        &s,
+        "systemslab",
+        &format!(
+            "[ \"$1\" = api ] || exit 2\n\
+             id=${{2##*/}}\n\
+             printf '{{\"id\":\"%s\",\"state\":\"%s\"}}\\n' \"$id\" \"$(cat '{}')\"",
+            state_file.display()
+        ),
+    );
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    p
+}
+
+/// The park and resume cycle with a stubbed SystemsLab. The first job's
+/// worker submits (pretends to) and parks: its job ends with the task in
+/// `blocked`. `resume` does not dispatch it while the stub reports the
+/// experiment pending, and does once it reports it finished. The resumed
+/// worker reads the id from its prompt (the parked handoff) and lists it in
+/// its handoff, and the task goes to review.
+#[tokio::test]
+async fn a_parked_experiment_is_resumed_when_its_experiment_finishes() {
+    use autobahn_client::experiment::{Live, Outcome, SystemslabCli, resume};
+    let s = setup().await;
+    let exp = experiment_task(&s).await;
+    let id = "01a251f1-1111-7222-8333-444455556666";
+    let worker_script = script(
+        &s,
+        "exp.sh",
+        &format!(
+            "if printf '%s' \"$1\" | grep -q 'left this handoff'; then\n\
+               got=$(printf '%s\\n' \"$1\" | sed -n 's/^autobahn-park: systemslab //p' | head -1)\n\
+               printf '## Done\\nwrote experiments/{exp}-x\\n## Results\\nMeasured: experiment %s, 0 of 10\\n' \"$got\" > \"$AUTOBAHN_HANDOFF_PATH\"\n\
+             else\n\
+               printf '## Done\\nsubmitted\\n\\nautobahn-park: systemslab {id}\\n' > \"$AUTOBAHN_HANDOFF_PATH\"\n\
+             fi"
+        ),
+    );
+    let d = dispatcher(&s, vec![("pi-local", worker(&worker_script))]);
+
+    // 1. The worker parks.
+    let job = d.dispatch(&exp, "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    assert!(
+        job.warnings
+            .iter()
+            .any(|w| w.contains("parked") && w.contains(id)),
+        "{:?}",
+        job.warnings
+    );
+    let t = s.svc.resolve_task(&s.admin, &exp).await.unwrap();
+    assert_eq!(t.state, "blocked");
+    assert_eq!(t.lease_holder, None);
+
+    // 2. The experiment is still running: nothing is dispatched.
+    let state_file = s.tmp.path().join("lab-state");
+    std::fs::write(&state_file, "pending").unwrap();
+    let lab = SystemslabCli {
+        program: stub_systemslab(&s, &state_file),
+        url: None,
+    };
+    let live = Live {
+        tracker: autobahn_client::tracker::Tracker::new(&s.base, &s.token),
+        dispatcher: d.clone(),
+        worker: "pi-local".into(),
+        repo_dir: s.repo.clone(),
+    };
+    let state_dir = s.tmp.path().join("state");
+    let out = resume(&lab, &live, &state_dir, "WEB")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        out,
+        vec![Outcome::Waiting {
+            task: exp.clone(),
+            pending: vec![(id.to_string(), "pending".to_string())]
+        }]
+    );
+    let t = s.svc.resolve_task(&s.admin, &exp).await.unwrap();
+    assert_eq!(t.state, "blocked");
+    assert_eq!(t.lease_holder, None);
+    assert_eq!(s.svc.list_attempts(&s.admin, &exp).await.unwrap().len(), 1);
+
+    // 3. It finished: the task is dispatched again.
+    std::fs::write(&state_file, "success").unwrap();
+    let out = resume(&lab, &live, &state_dir, "WEB")
+        .await
+        .unwrap()
+        .unwrap();
+    let [Outcome::Dispatched { task, job }] = out.as_slice() else {
+        panic!("{out:?}");
+    };
+    assert_eq!(task, &exp);
+    let job = d.wait(job, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    let body = job.handoff.unwrap().body;
+    assert!(
+        body.contains(&format!("Measured: experiment {id}")),
+        "{body}"
+    );
+    let t = s.svc.resolve_task(&s.admin, &exp).await.unwrap();
+    assert_eq!(t.state, "review");
+
+    // 4. Nothing is parked now.
+    let out = resume(&lab, &live, &state_dir, "WEB")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(out.is_empty(), "{out:?}");
+}
