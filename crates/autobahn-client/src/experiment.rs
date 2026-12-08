@@ -954,7 +954,7 @@ mod tests {
                 error: "x".into(),
             },
         ] {
-            assert_eq!(exit_status(&[o.clone()]), 1, "{o:?}");
+            assert_eq!(exit_status(std::slice::from_ref(&o)), 1, "{o:?}");
         }
     }
 
