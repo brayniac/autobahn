@@ -1,0 +1,407 @@
+//! The intake gate (AB-155): a held actor's tasks are proposed until a
+//! trusted actor accepts them. Exercised through the MCP tools over a real
+//! HTTP server, plus the migration that adds the setting.
+
+use std::borrow::Cow;
+
+use rmcp::ServiceExt;
+use rmcp::model::{CallToolRequestParams, CallToolResult, ClientConfig};
+use rmcp::service::RunningService;
+use rmcp::transport::StreamableHttpClientTransport;
+use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use serde_json::{Value, json};
+
+use autobahn_server::api;
+use autobahn_server::service::Service;
+
+type Conn = RunningService<rmcp::RoleClient, ClientConfig>;
+
+struct World {
+    svc: Service,
+    /// alice's own token: trusted.
+    lead: Conn,
+    /// alice's paper-finder agent: held.
+    finder: Conn,
+}
+
+async fn world() -> World {
+    let svc = Service::open("sqlite::memory:").await.unwrap();
+    let app = api::router(
+        svc.clone(),
+        api::Config {
+            allowed_hosts: vec![],
+            metrics_exclude_projects: vec![],
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let alice = svc.create_user("alice", "Alice", false).await.unwrap();
+    svc.create_customer(None, "acme", "Acme").await.unwrap();
+    svc.add_member("acme", "alice").await.unwrap();
+    svc.create_project(&alice, "acme", "RES", "Research", "", None)
+        .await
+        .unwrap();
+    let (_, lead_tok) = svc.create_token("alice", None, "").await.unwrap();
+    let (finder, finder_tok) = svc
+        .create_token_with_intake("alice", Some("paper-finder"), "", true)
+        .await
+        .unwrap();
+    assert_eq!(finder.intake, "held");
+    World {
+        lead: connect(&base, &lead_tok).await,
+        finder: connect(&base, &finder_tok).await,
+        svc,
+    }
+}
+
+async fn connect(base: &str, token: &str) -> Conn {
+    let cfg =
+        StreamableHttpClientTransportConfig::with_uri(format!("{base}/mcp")).auth_header(token);
+    ClientConfig::default()
+        .serve(StreamableHttpClientTransport::from_config(cfg))
+        .await
+        .unwrap()
+}
+
+async fn call(c: &Conn, tool: &'static str, args: Value) -> CallToolResult {
+    let params = CallToolRequestParams::new(tool).with_arguments(args.as_object().unwrap().clone());
+    c.call_tool(params).await.unwrap()
+}
+
+/// The structured result of a call that must succeed.
+async fn ok(c: &Conn, tool: &'static str, args: Value) -> Value {
+    let r = call(c, tool, args).await;
+    assert_ne!(r.is_error, Some(true), "{tool}: {:?}", r.content);
+    r.structured_content.unwrap()
+}
+
+/// The error text of a call that must fail.
+async fn err(c: &Conn, tool: &'static str, args: Value) -> String {
+    let r = call(c, tool, args).await;
+    assert_eq!(r.is_error, Some(true), "{tool} succeeded: {:?}", r);
+    serde_json::to_string(&r.content).unwrap()
+}
+
+async fn propose(w: &World, title: &str) -> String {
+    let t = ok(
+        &w.finder,
+        "create_task",
+        json!({ "project": "RES", "title": title, "state": "ready" }),
+    )
+    .await;
+    t["ref"].as_str().unwrap().to_string()
+}
+
+fn proposed_refs(attention: &Value) -> Vec<String> {
+    attention["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["kind"] == "proposed")
+        .map(|i| i["task"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_held_actors_task_is_proposed_in_backlog_and_cannot_be_claimed() {
+    let w = world().await;
+    let t = ok(
+        &w.finder,
+        "create_task",
+        json!({ "project": "RES", "title": "Read the new paper", "state": "ready" }),
+    )
+    .await;
+    assert_eq!(t["state"], "backlog", "{t}");
+    assert_eq!(t["proposed"], true, "{t}");
+
+    // The marker shows in get_task, search_tasks (full and brief) and
+    // project_brief.
+    let got = ok(&w.lead, "get_task", json!({ "task": "RES-1" })).await;
+    assert_eq!(got["task"]["proposed"], true);
+    let created = &got["history"][0];
+    assert_eq!(created["kind"], "task_created");
+    assert_eq!(created["data"]["requested_state"], "ready");
+    for detail in ["full", "brief"] {
+        let s = ok(
+            &w.lead,
+            "search_tasks",
+            json!({ "project": "RES", "detail": detail }),
+        )
+        .await;
+        assert_eq!(s["items"][0]["proposed"], true, "{detail}: {s}");
+        let b = ok(
+            &w.lead,
+            "project_brief",
+            json!({ "project": "RES", "detail": detail }),
+        )
+        .await;
+        assert_eq!(b["open_tasks"][0]["proposed"], true, "{detail}: {b}");
+    }
+
+    // Nobody can claim it, the trusted lead included.
+    for c in [&w.lead, &w.finder] {
+        let e = err(c, "claim_task", json!({ "task": "RES-1" })).await;
+        assert!(e.contains("waiting for acceptance"), "{e}");
+        assert!(e.contains("alice/paper-finder"), "{e}");
+    }
+    // Nor complete or release it.
+    let e = err(
+        &w.lead,
+        "complete_task",
+        json!({ "task": "RES-1", "summary": "done" }),
+    )
+    .await;
+    assert!(e.contains("waiting for acceptance"), "{e}");
+    let e = err(
+        &w.lead,
+        "release_task",
+        json!({ "task": "RES-1", "force": true }),
+    )
+    .await;
+    assert!(e.contains("waiting for acceptance"), "{e}");
+    let got = ok(&w.lead, "get_task", json!({ "task": "RES-1" })).await;
+    assert_eq!(got["task"]["state"], "backlog");
+    assert!(got["task"]["lease_holder"].is_null());
+    let me = ok(&w.finder, "whoami", json!({})).await;
+    assert_eq!(me["actor"]["intake"], "held");
+}
+
+#[tokio::test]
+async fn a_held_actor_cannot_change_a_proposed_tasks_state() {
+    let w = world().await;
+    let r = propose(&w, "Read the new paper").await;
+    for state in ["ready", "canceled", "blocked", "review", "done"] {
+        let e = err(
+            &w.finder,
+            "update_task",
+            json!({ "task": r, "state": state }),
+        )
+        .await;
+        assert!(e.contains("held actor cannot change its state"), "{e}");
+    }
+    // Other fields it can still edit.
+    let t = ok(
+        &w.finder,
+        "update_task",
+        json!({ "task": r, "body": "Abstract attached.", "priority": 1 }),
+    )
+    .await;
+    assert_eq!(t["state"], "backlog");
+    assert_eq!(t["proposed"], true);
+    // A held actor cannot accept, its own task or any other.
+    let e = err(&w.finder, "accept_task", json!({ "task": r })).await;
+    assert!(e.contains("held actor cannot accept"), "{e}");
+    // A trusted actor's update_task can only decline.
+    let e = err(&w.lead, "update_task", json!({ "task": r, "state": "ready" })).await;
+    assert!(e.contains("accept_task"), "{e}");
+}
+
+#[tokio::test]
+async fn accept_task_makes_it_claimable_and_records_who_accepted() {
+    let w = world().await;
+    let r = propose(&w, "Read the new paper").await;
+    let a = ok(
+        &w.lead,
+        "accept_task",
+        json!({ "task": r, "state": "ready", "priority": 1 }),
+    )
+    .await;
+    assert_eq!(a["state"], "ready");
+    assert_eq!(a["priority"], 1);
+    assert_eq!(a["proposed"], false);
+
+    let got = ok(&w.lead, "get_task", json!({ "task": r })).await;
+    let ev = got["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "task_accepted")
+        .unwrap_or_else(|| panic!("no task_accepted: {got}"))
+        .clone();
+    assert_eq!(ev["actor"], "alice");
+    assert_eq!(ev["data"]["proposed_by"], "alice/paper-finder");
+    assert_eq!(ev["data"]["state"]["to"], "ready");
+
+    // Accepting twice is refused.
+    let e = err(&w.lead, "accept_task", json!({ "task": r })).await;
+    assert!(e.contains("not proposed"), "{e}");
+
+    // Now the held actor's own worker can claim it, and change its state.
+    let c = ok(&w.finder, "claim_task", json!({ "task": r })).await;
+    assert_eq!(c["task"]["state"], "in_progress");
+    ok(
+        &w.finder,
+        "release_task",
+        json!({ "task": r, "state": "blocked" }),
+    )
+    .await;
+    // accept_task only moves to backlog or ready.
+    let r2 = propose(&w, "Second paper").await;
+    let e = err(
+        &w.lead,
+        "accept_task",
+        json!({ "task": r2, "state": "done" }),
+    )
+    .await;
+    assert!(e.contains("backlog or ready"), "{e}");
+    // Default state is backlog.
+    let a = ok(&w.lead, "accept_task", json!({ "task": r2 })).await;
+    assert_eq!(a["state"], "backlog");
+    assert_eq!(a["priority"], 2);
+}
+
+#[tokio::test]
+async fn attention_lists_proposed_tasks_oldest_first_until_accepted_or_declined() {
+    let w = world().await;
+    let first = propose(&w, "First paper").await;
+    let second = propose(&w, "Second paper").await;
+    let third = propose(&w, "Third paper").await;
+    // A trusted actor's task is not proposed.
+    let own = ok(
+        &w.lead,
+        "create_task",
+        json!({ "project": "RES", "title": "Lead's own", "state": "ready" }),
+    )
+    .await;
+    assert_eq!(own["proposed"], false);
+    assert_eq!(own["state"], "ready");
+
+    let att = ok(&w.lead, "attention", json!({})).await;
+    assert_eq!(
+        proposed_refs(&att),
+        [first.clone(), second.clone(), third.clone()]
+    );
+    let item = att["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["kind"] == "proposed")
+        .unwrap();
+    assert!(
+        item["why"].as_str().unwrap().contains("alice/paper-finder"),
+        "{item}"
+    );
+
+    ok(&w.lead, "accept_task", json!({ "task": first })).await;
+    // Declining is update_task with state canceled, recorded as such.
+    let d = ok(
+        &w.lead,
+        "update_task",
+        json!({ "task": second, "state": "canceled" }),
+    )
+    .await;
+    assert_eq!(d["state"], "canceled");
+    let got = ok(&w.lead, "get_task", json!({ "task": second })).await;
+    let ev = got["history"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(ev["kind"], "task_updated");
+    assert_eq!(ev["actor"], "alice");
+    assert_eq!(ev["data"]["declined"], true, "{ev}");
+    assert_eq!(ev["data"]["state"]["to"], "canceled");
+
+    let att = ok(&w.lead, "attention", json!({ "project": "RES" })).await;
+    assert_eq!(proposed_refs(&att), [third.clone()]);
+
+    // A declined task stays gated: reopening it takes accept_task.
+    let e = err(&w.lead, "claim_task", json!({ "task": second })).await;
+    assert!(e.contains("waiting for acceptance"), "{e}");
+    let e = err(
+        &w.finder,
+        "update_task",
+        json!({ "task": second, "state": "ready" }),
+    )
+    .await;
+    assert!(e.contains("held actor"), "{e}");
+}
+
+#[tokio::test]
+async fn actor_intake_changes_only_new_tasks() {
+    let w = world().await;
+    let before = propose(&w, "Proposed while held").await;
+    let a = w
+        .svc
+        .set_actor_intake("alice", Some("paper-finder"), "trusted")
+        .await
+        .unwrap();
+    assert_eq!(a.intake, "trusted");
+    // The actor is read per request, so the same token is now trusted.
+    let t = ok(
+        &w.finder,
+        "create_task",
+        json!({ "project": "RES", "title": "Made while trusted", "state": "ready" }),
+    )
+    .await;
+    assert_eq!(t["proposed"], false);
+    assert_eq!(t["state"], "ready");
+    let got = ok(&w.lead, "get_task", json!({ "task": before })).await;
+    assert_eq!(got["task"]["proposed"], true);
+
+    assert!(
+        w.svc
+            .set_actor_intake("alice", Some("paper-finder"), "maybe")
+            .await
+            .is_err()
+    );
+    assert!(
+        w.svc
+            .set_actor_intake("alice", Some("nobody"), "held")
+            .await
+            .is_err()
+    );
+    // --held on an existing trusted actor is refused, not silently ignored.
+    let e = w
+        .svc
+        .create_token_with_intake("alice", Some("paper-finder"), "", true)
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("actor-intake"), "{e}");
+    // A new actor is trusted by default.
+    let (fresh, _) = w
+        .svc
+        .create_token("alice", Some("codex"), "")
+        .await
+        .unwrap();
+    assert_eq!(fresh.intake, "trusted");
+}
+
+/// Actors that exist before migration 0014 come out trusted.
+#[tokio::test]
+async fn existing_actors_are_trusted_after_the_migration() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}?mode=rwc", dir.path().join("db").display());
+    {
+        let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+        let mut m = sqlx::migrate!("./migrations");
+        let before: Vec<_> = m
+            .migrations
+            .iter()
+            .filter(|x| x.version < 14)
+            .cloned()
+            .collect();
+        assert_eq!(before.len(), 13);
+        m.migrations = Cow::Owned(before);
+        m.run(&pool).await.unwrap();
+        sqlx::query("INSERT INTO users (id, handle, display_name, is_admin, created_at) VALUES ('u1', 'alice', 'Alice', 0, 0)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for (id, kind, name) in [("a1", "human", "alice"), ("a2", "agent", "claude-code")] {
+            sqlx::query(
+                "INSERT INTO actors (id, user_id, kind, name, created_at) VALUES (?, 'u1', ?, ?, 0)",
+            )
+            .bind(id)
+            .bind(kind)
+            .bind(name)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        pool.close().await;
+    }
+    let svc = Service::open(&url).await.unwrap();
+    for id in ["a1", "a2"] {
+        let a = svc.actor_by_id(id).await.unwrap();
+        assert_eq!(a.intake, "trusted", "{id}");
+        assert!(!a.is_held());
+    }
+}
