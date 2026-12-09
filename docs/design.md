@@ -990,6 +990,19 @@ non-API worker. A Claude Code worker reads MCP servers from
 from `~/.claude.json` otherwise (`CLAUDE_CONFIG_DIR=~/.claude` is a
 different profile from the default; see docs/agents.md).
 
+A name in the worker's `env` that the client's environment lacks is
+reported at dispatch (AB-154, `Dispatcher::missing_env`). `resume` and
+`maintain` refuse before claiming the task, with an error naming the worker
+and the variables (`JobOptions::require_env`), because they run from a shell
+or a timer whose environment often lacks the session's variables: job
+6b197c49-9587-0 (AB-152), resumed from a shell without `CLAUDE_CONFIG_DIR`,
+started Claude Code in the default profile, whose `autobahn` MCP server
+failed with HTTP 401, so the worker could not call `write_doc`. The MCP
+`dispatch` tool records the same report as a job warning and starts the
+worker: a session started without `CLAUDE_CONFIG_DIR` (docs/agents.md,
+"laptop-main") is in the default profile, and a worker started without it
+runs in that same profile.
+
 Job `6b0a797e-45415-0` (Claude Code 2.1.332, `CLAUDE_CONFIG_DIR=~/.claude`)
 had `autobahn` and `autobahn-client` connected and the `au:autobahn` and
 `au:delegate` skills loaded, according to the `init` line of its
@@ -4404,7 +4417,8 @@ review in `references/method-review.md`.
 - `dispatch` renders a task labelled `experiment` with the
   `autobahn-experiment` prompt template: the `autobahn-dispatch` parts, then
   an experiment section (rack rules, no polling, the park protocol, the
-  deliverable, the Results split) and the experiment skill's text, before
+  deliverable and where its text goes when write_doc is unavailable, the
+  Results split) and the experiment skill's text, before
   the common tail. The attempt records `prompt_template:
   "autobahn-experiment"` and that template's version
   (`prompt_template_version_of`, the same sentinel renders with the task

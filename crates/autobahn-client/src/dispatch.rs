@@ -3369,7 +3369,10 @@ const TPL_EXPERIMENT: &str = "This task is an experiment (label `experiment`): a
      results, and do not repeat its `autobahn-park:` lines (cite the ids in other words).\n\
      - The results go in the autobahn doc `experiments/{reference}-<slug>` (write_doc), and \
      in a journal entry if the repository keeps one. If the result calls for a code \
-     change, file it as a new task and do not make it.\n\
+     change, file it as a new task and do not make it. If the autobahn MCP tools \
+     (write_doc) are unavailable to you, put the doc's full text in {handoff_file}, under \
+     its own heading, and not in a file: files you write outside the worktree, including \
+     in the job directory, are deleted when the job ends.\n\
      - The handoff has a Results section in two parts. Measured: every number with its \
      experiment id, the command that produced it, the arm and the run count. Inferred: \
      every claim not measured in a cited run, labelled, with what it rests on. Name the \
