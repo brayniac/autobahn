@@ -40,13 +40,13 @@ use crate::shared_state::{self, Isolation};
 use crate::supervisor::{self, Hooks, Payload};
 use crate::tracker::{RetryPolicy, Tracker};
 
-/// Environment variables every worker gets, if set in the client process.
-/// Everything else is dropped unless the worker config names it.
 /// How to fix a refusal for a worker `env` variable the client lacks.
 const MISSING_ENV_FIX: &str = "set them in the environment this command runs in (for a \
      timer, its EnvironmentFile or EnvironmentVariables), or remove them from the worker's \
      env in client.toml";
 
+/// Environment variables every worker gets, if set in the client process.
+/// Everything else is dropped unless the worker config names it.
 const BASE_ENV: &[&str] = &[
     "PATH",
     "HOME",
@@ -702,8 +702,8 @@ impl Dispatcher {
             ""
         };
         Some(format!(
-            "worker {name} lists {names} in env, and this client's environment does not \
-             set {names}, so the worker starts without them{profile}"
+            "worker {name} lists {names} in env, which this client's environment does not \
+             set, so the worker starts without them{profile}"
         ))
     }
 

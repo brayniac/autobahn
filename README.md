@@ -371,9 +371,10 @@ session's: for a Claude Code worker with `env = ["CLAUDE_CONFIG_DIR"]`, put
 `EnvironmentVariables` (launchd). Without it the worker would start in
 Claude Code's default profile, whose MCP servers may not authenticate, so
 `maintain` and `resume` exit with status 1, naming the missing variables,
-before they take the project lock or read any task. The MCP `dispatch` tool starts the worker and
-puts the same message in the job's warnings, because a session started
-without `CLAUDE_CONFIG_DIR` is in the default profile already.
+before they take the project lock or read any task. The MCP `dispatch` tool
+starts the worker and puts the same message in the job's warnings, because
+a session started without `CLAUDE_CONFIG_DIR` is in the default profile
+already.
 
 macOS, `~/Library/LaunchAgents/local.autobahn-maintain-ab.plist` (mode 600,
 since it holds tokens), loaded with

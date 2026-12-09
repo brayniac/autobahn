@@ -44,7 +44,8 @@ keeps the doc text somewhere that survives the job.
 - `TPL_EXPERIMENT` tells a worker whose autobahn MCP tools are unavailable
   to put the doc's full text in the handoff file, because files it writes
   in the job directory are deleted at the job's end (`job_end_cleanup`,
-  `supervisor.rs`, keeps only `trajectory/` and `worker.log`) and no file
+  `supervisor.rs`, keeps the worktree and the files an attempt is built
+  from, `gc::KEEP`) and no file
   outside the worktree reaches the reviewer. The
   `autobahn-experiment` template version changes with it.
 - README "Maintainer sweeps" and "Experiment tasks" say the worker's `env`
