@@ -50,6 +50,7 @@ async fn setup() -> Setup {
         api::Config {
             allowed_hosts: vec![],
             metrics_exclude_projects: vec![],
+            ui_exclude_projects: vec![],
         },
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3415,6 +3416,7 @@ async fn with_front(s: &mut Setup, fault: Fault, budget: usize) -> Arc<Front> {
         api::Config {
             allowed_hosts: vec![],
             metrics_exclude_projects: vec![],
+            ui_exclude_projects: vec![],
         },
     )
     .layer(middleware::from_fn_with_state(

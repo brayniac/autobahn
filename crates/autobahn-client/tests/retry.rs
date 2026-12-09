@@ -88,6 +88,7 @@ async fn stub_with_busy_timeout(busy_timeout: Duration) -> Stub {
         api::Config {
             allowed_hosts: vec![],
             metrics_exclude_projects: vec![],
+            ui_exclude_projects: vec![],
         },
     )
     .layer(axum::middleware::from_fn(
@@ -457,6 +458,7 @@ async fn restarted_server(db: &std::path::Path) -> (String, Arc<AtomicUsize>, Ar
         api::Config {
             allowed_hosts: vec![],
             metrics_exclude_projects: vec![],
+            ui_exclude_projects: vec![],
         },
     )
     .layer(axum::middleware::from_fn(

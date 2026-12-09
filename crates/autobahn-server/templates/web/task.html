@@ -1,0 +1,77 @@
+{% extends "web/base.html" %}
+{% block content %}
+<h1>{{ task.reference }} · {{ task.title }}</h1>
+<p>
+<a href="/p/{{ task.project|urlencode }}">{{ task.project }}</a>
+· {{ task.state }}
+· <span class="tag p{{ task.priority }}">P{{ task.priority }}</span>
+{% if task.proposed %}<span class="tag proposed">proposed</span>{% endif %}
+{% for l in task.labels %}<span class="tag">{{ l }}</span>{% endfor %}
+</p>
+<table>
+<tr><th>Created by</th><td>{{ task.created_by }}{% if held_creator %} <span class="tag held">held</span>{% endif %}, {{ created }}</td></tr>
+<tr><th>Updated</th><td>{{ updated }}</td></tr>
+{% if let Some(w) = task.workstream %}<tr><th>Workstream</th><td>{{ w }}</td></tr>{% endif %}
+{% if let Some(a) = task.assignee %}<tr><th>Assignee</th><td>{{ a }}</td></tr>{% endif %}
+{% if let Some(l) = task.lease_holder %}<tr><th>Lease</th><td>{{ l }}{% if let Some(e) = lease_expires %} until {{ e }}{% endif %}</td></tr>{% endif %}
+</table>
+
+<section>
+<h2>Body</h2>
+<div class="md">{{ body_html|safe }}</div>
+</section>
+
+<section>
+<h2>Acceptance</h2>
+<div class="md">{{ acceptance_html|safe }}</div>
+</section>
+
+<section>
+<h2>Handoffs</h2>
+{% if handoffs.is_empty() %}<p class="muted">None.</p>{% endif %}
+{% for h in handoffs %}
+<h3>{{ h.created_at }} · {{ h.author }}</h3>
+<p class="muted">{% if let Some(a) = h.agent %}{{ a }}{% endif %}{% if let Some(c) = h.code %} · {{ c }}{% endif %}</p>
+<div class="md">{{ h.body_html|safe }}</div>
+{% endfor %}
+</section>
+
+<section>
+<h2>Attempts</h2>
+{% if attempts.is_empty() %}<p class="muted">None.</p>{% else %}
+<table>
+<tr><th>Recorded</th><th>Attempt</th><th>Worker</th><th>Agent</th><th>Outcome</th><th>Duration</th><th>Reviews</th></tr>
+{% for a in attempts %}
+<tr><td>{{ a.created_at }}</td><td><code>{{ a.id }}</code></td><td>{{ a.worker }}</td><td>{{ a.agent }}</td>
+<td>{{ a.outcome }}{% if let Some(e) = a.error %}<div class="muted">{{ e }}</div>{% endif %}</td>
+<td>{% if let Some(d) = a.duration %}{{ d }}{% endif %}</td>
+<td>{% for r in a.reviews %}<div><strong>{{ r.verdict }}</strong> by {{ r.reviewer }}, {{ r.created_at }}{% if !r.findings.is_empty() %}<ul>{% for f in r.findings %}<li>{{ f }}</li>{% endfor %}</ul>{% endif %}</div>{% endfor %}</td></tr>
+{% endfor %}
+</table>
+{% endif %}
+</section>
+
+<section>
+<h2>Usage</h2>
+<table>
+<tr><th>Rounds</th><td>{{ usage.rounds }}</td></tr>
+<tr><th>Accepted</th><td>{{ usage.accepted }}</td></tr>
+<tr><th>Input tokens</th><td>{{ usage.total.input_tokens }}</td></tr>
+<tr><th>Output tokens</th><td>{{ usage.total.output_tokens }}</td></tr>
+<tr><th>Cache read / write tokens</th><td>{{ usage.total.cache_read_tokens }} / {{ usage.total.cache_write_tokens }}</td></tr>
+<tr><th>Turns</th><td>{{ usage.total.turns }}</td></tr>
+<tr><th>Cost (USD)</th><td>{{ cost }}</td></tr>
+</table>
+<p class="muted">{{ usage.note }}</p>
+</section>
+
+<section>
+<h2>History</h2>
+<table>
+<tr><th>When</th><th>Who</th><th>Event</th><th>Data</th></tr>
+{% for e in history %}
+<tr><td>{{ e.at }}</td><td>{{ e.actor }}</td><td>{{ e.kind }}</td><td><code class="data">{{ e.data }}</code></td></tr>
+{% endfor %}
+</table>
+</section>
+{% endblock %}

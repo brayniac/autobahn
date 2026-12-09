@@ -26,10 +26,12 @@ systemd-units = { unit-name = "autobahn-server", enable = true, start = true, re
 [dependencies]
 autobahn-types = { path = "../autobahn-types" }
 anyhow = "1.0.105"
+askama = "0.16.1"
 axum = "0.8.9"
 chrono = { version = "0.4.45", features = ["serde"] }
 clap = { version = "4.6.10", features = ["derive", "env"] }
 hex = "0.4.3"
+pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"] }
 rand = "0.10.4"
 rmcp = { version = "3.11.0", features = ["server", "transport-streamable-http-server", "macros"] }
 schemars = "1.2.3"

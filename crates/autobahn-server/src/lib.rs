@@ -8,6 +8,7 @@ pub mod mcp;
 pub mod metrics;
 pub mod model;
 pub mod service;
+pub mod web;
 pub use autobahn_types::usage;
 
 #[cfg(test)]

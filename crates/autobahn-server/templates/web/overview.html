@@ -1,0 +1,25 @@
+{% extends "web/base.html" %}
+{% block content %}
+<h1>Projects</h1>
+{% if rows.is_empty() %}
+<p class="muted">No projects.</p>
+{% else %}
+<table>
+<tr><th>Project</th><th>Customer</th><th class="n">Backlog</th><th class="n">Ready</th><th class="n">In progress</th><th class="n">Review</th><th class="n">Blocked</th><th class="n">Proposed</th><th class="n">Attention</th><th>Last activity</th></tr>
+{% for r in rows %}
+<tr>
+<td><a href="/p/{{ r.key|urlencode }}">{{ r.key }}</a> {{ r.name }}{% if r.status != "active" %} <span class="muted">({{ r.status }})</span>{% endif %}</td>
+<td>{{ r.customer }}</td>
+<td class="n">{{ r.backlog }}</td>
+<td class="n">{{ r.ready }}</td>
+<td class="n">{{ r.in_progress }}</td>
+<td class="n">{{ r.review }}</td>
+<td class="n">{{ r.blocked }}</td>
+<td class="n">{{ r.proposed }}</td>
+<td class="n">{{ r.attention }}</td>
+<td>{{ r.last_activity }}</td>
+</tr>
+{% endfor %}
+</table>
+{% endif %}
+{% endblock %}
