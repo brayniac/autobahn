@@ -1,7 +1,7 @@
 ---
 status: shipped
 opened: 2026-12-07
-updated: 2026-12-07
+updated: 2026-12-09
 task: AB-144
 branch: task/ab-144
 prs: []
@@ -67,11 +67,15 @@ The table counts reads that returned the test binary's path.
 | 01a251f1 | 1 | fork | yes | 0 / 1000 |
 | 01a251f1 | 1 | wait | yes | 0 / 1000 |
 
-The window opens with CPU oversubscription. With one CPU the parent runs
-before the child finishes `execve`. The 16-vCPU guest never showed it in 900
-reads. Contention on the parent's mmap lock is not needed: one CPU without
-it gave 999 of 1000. The fork-path control shows 0, and the poll shows 0
-under the worst condition.
+The window is open far more often with CPU oversubscription. With one CPU
+the parent runs before the child finishes `execve`. The 16-vCPU guest never
+showed it in 900 reads here; AB-152 later measured 2 in 3000 at 16 CPUs
+(0.07%, against 99.5% at 1 CPU), so 16 CPUs makes it rare, not impossible
+(autobahn doc `experiments/ab-152-vfork-window-cpus`, experiment
+01a25801). Contention on the parent's mmap lock is not needed: one CPU
+without it gave 999 of 1000. The fork-path control shows 0, and the poll shows 0
+at 1 CPU with contention, where 966 and 978 of 1000 first reads hit the
+window.
 
 The rack-ci pi target is a 3-CPU aarch64 guest (kernel 6.12.116;
 `.rack-ci.toml`, and the console log of 01a251ac). `cargo test --workspace`
