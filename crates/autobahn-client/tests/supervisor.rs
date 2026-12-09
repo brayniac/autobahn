@@ -1679,7 +1679,10 @@ async fn sigterm_on_a_no_push_job_pushes_no_side_branch() {
             "WEB-1",
             "pi-local",
             &s.repo,
-            autobahn_client::dispatch::JobOptions { no_push: true },
+            autobahn_client::dispatch::JobOptions {
+                no_push: true,
+                ..Default::default()
+            },
         )
         .await
         .unwrap();

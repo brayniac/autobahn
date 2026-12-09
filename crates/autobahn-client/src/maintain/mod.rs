@@ -838,7 +838,10 @@ impl Backend for Live {
                 task,
                 &self.worker,
                 &self.repo_dir,
-                crate::dispatch::JobOptions { no_push: true },
+                crate::dispatch::JobOptions {
+                    no_push: true,
+                    require_env: true,
+                },
             )
             .await?;
         for w in &job.warnings {

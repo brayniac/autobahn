@@ -328,6 +328,11 @@ struct ConfigSource {
 pub struct JobOptions {
     /// Commit and push nothing the worker leaves (`Spec::no_push`).
     pub no_push: bool,
+    /// Refuse, before claiming the task, when a name in the worker's `env`
+    /// is absent from the client's environment. Unset, such a name is a job
+    /// warning. `resume` and `maintain` set it: they run from a shell or a
+    /// timer, whose environment often lacks the session's variables (AB-154).
+    pub require_env: bool,
 }
 
 /// How a [`Dispatcher`] is built beyond its config.
@@ -667,6 +672,17 @@ impl Dispatcher {
             .collect()
     }
 
+    /// The names in the worker's `env` that the client's environment does
+    /// not have, in config order. [`Self::worker_env`] passes nothing for
+    /// them, so the worker starts without them.
+    pub fn missing_env(&self, w: &WorkerConfig) -> Vec<String> {
+        w.env
+            .iter()
+            .filter(|n| !self.parent_env.iter().any(|(k, _)| k == *n))
+            .cloned()
+            .collect()
+    }
+
     /// Jobs on `task` that are not `done`, as (id, phase).
     fn unfinished_on_task(&self, task: &str) -> Vec<(String, Phase)> {
         let layout = self.layout();
@@ -779,6 +795,28 @@ impl Dispatcher {
     ) -> Result<Job> {
         // 1.
         let w = cfg.check_dispatch(worker)?.clone();
+        let missing_env = self.missing_env(&w);
+        let missing_env_msg = (!missing_env.is_empty()).then(|| {
+            let names = missing_env.join(", ");
+            let profile = if missing_env.iter().any(|n| n == "CLAUDE_CONFIG_DIR") {
+                " (a Claude Code worker without CLAUDE_CONFIG_DIR runs in the default profile)"
+            } else {
+                ""
+            };
+            format!(
+                "worker {worker} lists {names} in env, and this client's environment \
+                 does not have it, so the worker starts without it{profile}"
+            )
+        });
+        if opts.require_env
+            && let Some(m) = &missing_env_msg
+        {
+            bail!(
+                "{m}; set it in the environment this command runs in (for a timer, \
+                 its EnvironmentFile or EnvironmentVariables), or remove it from the \
+                 worker's env in client.toml"
+            );
+        }
         let token = w.resolve_token(worker, &self.parent_env)?;
         let tracker = Arc::new(Tracker::new(server, &token));
         let repo = Repo::open(repo_dir).await?;
@@ -943,7 +981,7 @@ impl Dispatcher {
             }
         };
         // 7.
-        let prepared = match self
+        let mut prepared = match self
             .prepare(&repo, &w, worker, task, &claim, &id, &worktree)
             .await
         {
@@ -954,6 +992,7 @@ impl Dispatcher {
                 return Err(e);
             }
         };
+        prepared.warnings.extend(missing_env_msg);
         let mut prompt_sources = Vec::new();
         if let Some(author) = claim.task["created_by"].as_str() {
             prompt_sources.push(TextSource {
