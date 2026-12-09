@@ -31,6 +31,21 @@ enum TrainingMode {
     Inherit,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum Intake {
+    Trusted,
+    Held,
+}
+
+impl Intake {
+    fn as_str(self) -> &'static str {
+        match self {
+            Intake::Trusted => autobahn_server::model::INTAKE_TRUSTED,
+            Intake::Held => autobahn_server::model::INTAKE_HELD,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum Cmd {
     /// Run the HTTP server (MCP at /mcp, JSON API at /api).
@@ -68,6 +83,23 @@ enum Cmd {
         agent: Option<String>,
         #[arg(long, default_value = "")]
         label: String,
+        /// Create the actor held: tasks it creates are proposed and wait
+        /// for a trusted actor's accept_task. Without it a new actor is
+        /// trusted. Refused if the actor already exists as trusted; use
+        /// actor-intake to change an existing actor.
+        #[arg(long)]
+        held: bool,
+    },
+    /// Set an actor's intake: trusted (its tasks are created as asked) or
+    /// held (its tasks are proposed, in backlog, until a trusted actor
+    /// accepts them). Tasks it already proposed stay proposed.
+    ActorIntake {
+        handle: String,
+        /// Agent name, e.g. claude-code. Omit for the user's own actor.
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(value_enum)]
+        intake: Intake,
     },
     /// List tokens: id, user, agent, label and times. Never prints a token.
     TokenList {
@@ -230,10 +262,23 @@ async fn main() -> anyhow::Result<()> {
             handle,
             agent,
             label,
+            held,
         } => {
-            let (actor, token) = svc.create_token(&handle, agent.as_deref(), &label).await?;
-            eprintln!("token for {} (shown once):", actor.display);
+            let (actor, token) = svc
+                .create_token_with_intake(&handle, agent.as_deref(), &label, held)
+                .await?;
+            eprintln!("token for {} ({}, shown once):", actor.display, actor.intake);
             println!("{token}");
+        }
+        Cmd::ActorIntake {
+            handle,
+            agent,
+            intake,
+        } => {
+            let actor = svc
+                .set_actor_intake(&handle, agent.as_deref(), intake.as_str())
+                .await?;
+            println!("{} is {}", actor.display, actor.intake);
         }
         Cmd::TokenList { user, all } => {
             print!(

@@ -15,7 +15,7 @@ const TASK_SELECT: &str = "SELECT p.key || '-' || t.number AS ref, t.id, t.proje
     an.display AS assignee, w.slug AS workstream, \
     (SELECT json_group_array(label) FROM (SELECT label FROM task_labels l WHERE l.task_id = t.id ORDER BY label)) AS labels, \
     ln.display AS lease_holder, t.lease_actor_id, t.lease_expires_at, \
-    cn.display AS created_by, t.created_at, t.updated_at \
+    cn.display AS created_by, t.proposed, t.created_at, t.updated_at \
     FROM tasks t JOIN projects p ON p.id = t.project_id \
     LEFT JOIN actor_names an ON an.id = t.assignee_actor_id \
     LEFT JOIN workstreams w ON w.id = t.workstream_id \
@@ -97,6 +97,14 @@ fn foreign_lease(task: &Task, actor: &Actor, now: i64) -> Option<String> {
     }
 }
 
+/// The error for a lease or completion on a proposed task.
+fn proposed_conflict(task: &Task) -> Error {
+    Error::Conflict(format!(
+        "{} was proposed by {} and is waiting for acceptance; a trusted actor accepts it with accept_task",
+        task.reference, task.created_by
+    ))
+}
+
 pub(crate) async fn fetch_task(conn: &mut SqliteConnection, id: &str) -> Result<Task> {
     let mut qb = QueryBuilder::<Sqlite>::new(TASK_SELECT);
     qb.push(" AND t.id = ").push_bind(id.to_string());
@@ -160,12 +168,20 @@ impl Service {
         }
         check_priority(new.priority)?;
         let labels = normalize_labels(&new.labels)?;
-        let state = new.state.unwrap_or(TaskState::Backlog);
-        if state == TaskState::InProgress {
+        let requested = new.state.unwrap_or(TaskState::Backlog);
+        if requested == TaskState::InProgress {
             return Err(Error::Invalid(
                 "create the task, then use claim_task to start it".into(),
             ));
         }
+        // A held actor's task waits in backlog for a trusted actor to
+        // accept it, whatever state was asked for.
+        let proposed = actor.is_held();
+        let state = if proposed {
+            TaskState::Backlog
+        } else {
+            requested
+        };
         let p = self.resolve_project(actor, &new.project).await?;
         let mut tx = self.write_tx().await?;
         let workstream_id = match new.workstream.as_deref().map(str::trim) {
@@ -185,8 +201,8 @@ impl Service {
         let id = new_id();
         let now = self.clock.now();
         sqlx::query(
-            "INSERT INTO tasks (id, project_id, number, title, body, acceptance, state, priority, workstream_id, created_by, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO tasks (id, project_id, number, title, body, acceptance, state, priority, workstream_id, created_by, proposed, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(&p.id)
@@ -198,6 +214,7 @@ impl Service {
         .bind(new.priority.unwrap_or(2))
         .bind(&workstream_id)
         .bind(&actor.id)
+        .bind(proposed)
         .bind(now)
         .bind(now)
         .execute(&mut *tx)
@@ -205,14 +222,13 @@ impl Service {
         set_labels(&mut tx, &id, &labels).await?;
         refresh_fts(&mut tx, &id).await?;
         let task = fetch_task(&mut tx, &id).await?;
-        self.record(
-            &mut tx,
-            Some(actor),
-            scope(&task),
-            "task_created",
-            json!({ "title": task.title, "state": task.state, "workstream": task.workstream, "labels": task.labels }),
-        )
-        .await?;
+        let mut data = json!({ "title": task.title, "state": task.state, "workstream": task.workstream, "labels": task.labels });
+        if proposed {
+            data["proposed"] = json!(true);
+            data["requested_state"] = json!(requested.as_str());
+        }
+        self.record(&mut tx, Some(actor), scope(&task), "task_created", data)
+            .await?;
         tx.commit().await?;
         Ok(task)
     }
@@ -238,6 +254,23 @@ impl Service {
         let id = self.resolve_task(actor, reference).await?.id;
         let mut tx = self.write_tx().await?;
         let before = fetch_task(&mut tx, &id).await?;
+        let declined = before.proposed && patch.state.is_some();
+        if let Some(s) = patch.state
+            && before.proposed
+        {
+            if actor.is_held() {
+                return Err(Error::Forbidden(format!(
+                    "{} is proposed and waiting for acceptance; a held actor cannot change its state",
+                    before.reference
+                )));
+            }
+            if s != TaskState::Canceled {
+                return Err(Error::Invalid(format!(
+                    "{} is proposed; accept it with accept_task, or decline it with state canceled",
+                    before.reference
+                )));
+            }
+        }
         let now = self.clock.now();
         let overridden = foreign_lease(&before, actor, now);
         if let Some(msg) = &overridden
@@ -308,6 +341,11 @@ impl Service {
         if overridden.is_some() {
             changed.insert("forced_over_lease".into(), json!(before.lease_holder));
         }
+        if declined {
+            // A trusted actor declining a proposed task. The task stays
+            // proposed, so reopening it takes accept_task.
+            changed.insert("declined".into(), json!(true));
+        }
         qb.push(" WHERE id = ").push_bind(id.clone());
         qb.build().execute(&mut *tx).await?;
         if let Some(l) = &labels {
@@ -333,6 +371,65 @@ impl Service {
             scope(&task),
             "task_updated",
             changed.into(),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(task)
+    }
+
+    /// Accept a proposed task: clear the marker so it can be claimed, and
+    /// move it to `state` (`backlog`, the default, or `ready`), optionally
+    /// setting its priority. Only a trusted actor may accept. A declined
+    /// (canceled) proposed task can be accepted too, which reopens it.
+    pub async fn accept_task(
+        &self,
+        actor: &Actor,
+        reference: &str,
+        state: Option<TaskState>,
+        priority: Option<i64>,
+    ) -> Result<Task> {
+        check_priority(priority)?;
+        let state = state.unwrap_or(TaskState::Backlog);
+        if !matches!(state, TaskState::Backlog | TaskState::Ready) {
+            return Err(Error::Invalid(
+                "accept_task moves a task to backlog or ready".into(),
+            ));
+        }
+        if actor.is_held() {
+            return Err(Error::Forbidden(
+                "a held actor cannot accept tasks; a trusted actor must".into(),
+            ));
+        }
+        let id = self.resolve_task(actor, reference).await?.id;
+        let mut tx = self.write_tx().await?;
+        let before = fetch_task(&mut tx, &id).await?;
+        if !before.proposed {
+            return Err(Error::Conflict(format!(
+                "{} is not proposed; nothing to accept",
+                before.reference
+            )));
+        }
+        sqlx::query(
+            "UPDATE tasks SET proposed = 0, state = ?, priority = COALESCE(?, priority), \
+             updated_at = ? WHERE id = ?",
+        )
+        .bind(state.as_str())
+        .bind(priority)
+        .bind(self.clock.now())
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
+        let task = fetch_task(&mut tx, &id).await?;
+        self.record(
+            &mut tx,
+            Some(actor),
+            scope(&task),
+            "task_accepted",
+            json!({
+                "proposed_by": before.created_by,
+                "state": { "from": before.state, "to": task.state },
+                "priority": { "from": before.priority, "to": task.priority },
+            }),
         )
         .await?;
         tx.commit().await?;
@@ -383,6 +480,9 @@ impl Service {
         let id = self.resolve_task(actor, reference).await?.id;
         let mut tx = self.write_tx().await?;
         let before = fetch_task(&mut tx, &id).await?;
+        if before.proposed {
+            return Err(proposed_conflict(&before));
+        }
         let now = self.clock.now();
         let n = sqlx::query(
             "UPDATE tasks SET lease_actor_id = ?1, lease_expires_at = ?2, assignee_actor_id = ?1, \
@@ -487,6 +587,9 @@ impl Service {
         let id = self.resolve_task(actor, reference).await?.id;
         let mut tx = self.write_tx().await?;
         let before = fetch_task(&mut tx, &id).await?;
+        if before.proposed {
+            return Err(proposed_conflict(&before));
+        }
         if matches!(before.state.as_str(), "done" | "canceled") {
             return Err(Error::Conflict(format!(
                 "{} is {}; use update_task to reopen it",
@@ -554,6 +657,9 @@ impl Service {
         let id = self.resolve_task(actor, reference).await?.id;
         let mut tx = self.write_tx().await?;
         let before = fetch_task(&mut tx, &id).await?;
+        if before.proposed {
+            return Err(proposed_conflict(&before));
+        }
         let now = self.clock.now();
         if let Some(msg) = foreign_lease(&before, actor, now) {
             return Err(Error::Conflict(msg));

@@ -1,0 +1,10 @@
+-- Per-actor intake gate (AB-155). A `held` actor's tasks are created
+-- proposed: in backlog and refused by claim_task until a trusted actor
+-- accepts them with accept_task. Every actor that exists when this runs is
+-- `trusted`, so current tokens behave as before.
+ALTER TABLE actors ADD COLUMN intake TEXT NOT NULL DEFAULT 'trusted'
+    CHECK (intake IN ('trusted', 'held'));
+
+-- 1 while a task created by a held actor waits for acceptance. A column, not
+-- a label, so the creator cannot clear it with update_task.
+ALTER TABLE tasks ADD COLUMN proposed INTEGER NOT NULL DEFAULT 0;
