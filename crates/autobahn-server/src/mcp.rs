@@ -647,7 +647,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Edit a task's fields, state, assignee, workstream or labels. A workstream must be in the task's own project. A proposed task's state can only be set to canceled (declining it); accept it with accept_task. If your actor is held: you cannot change any task's state or use force, and changing a task's title, body or acceptance makes it proposed again, in backlog, until a trusted actor accepts it (refused while anyone holds its lease, and on a done or canceled task). Fails if another actor holds the lease unless force is set. Returns the task's identity, state and lease and changed, the fields you set, not the body or acceptance."
+        description = "Edit a task's fields, state, assignee, workstream or labels. A workstream must be in the task's own project. A proposed task's state can only be set to canceled (declining it); accept it with accept_task. If your actor is held: you cannot change any task's state or use force, and changing a task's title, body, acceptance or labels makes it proposed again, in backlog, until a trusted actor accepts it (refused while anyone holds its lease, and on a review, blocked, done or canceled task). Fails if another actor holds the lease unless force is set. Returns the task's identity, state and lease and changed, the fields you set, not the body or acceptance."
     )]
     async fn update_task(
         &self,
@@ -768,7 +768,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Take the lease on a task before working on it. Moves backlog, ready or review to in_progress and assigns it to you; if the lease then expires, a task claimed from review returns to review, one claimed from backlog or ready goes to ready, and a blocked task stays blocked. Fails if someone else holds a live lease, or if the task is proposed and waiting for a trusted actor to accept it. Calling it again on your own lease renews it. Returns the task's latest handoff; read it first. For a task whose work is in a git repository, use autobahn-client's pickup instead when it is connected."
+        description = "Take the lease on a task before working on it. Moves backlog, ready or review to in_progress and assigns it to you; if the lease then expires, a task claimed from review returns to review, one claimed from backlog or ready goes to ready, and a blocked task stays blocked. Fails if someone else holds a live lease, if the task is proposed and waiting for a trusted actor to accept it, or if your actor's can_claim setting is off (whoami shows it). Calling it again on your own lease renews it. Returns the task's latest handoff; read it first. For a task whose work is in a git repository, use autobahn-client's pickup instead when it is connected."
     )]
     async fn claim_task(
         &self,

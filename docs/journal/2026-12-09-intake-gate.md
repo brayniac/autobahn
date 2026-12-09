@@ -23,6 +23,12 @@ the gate must mean nothing a held actor wrote into a task is worked on
 before a trusted actor accepted that text, and that worker actors cannot
 accept, enforced by the server. The second round below closes both.
 
+Review 01a25c18 (verdict reject) found a stale accept that still went
+through, held edits that dropped `review` and `blocked` tasks to `backlog`,
+and worker tokens created after the migration that could accept. The owner
+decided on 2026-12-09 to add a per-actor `can_claim` setting and to make a
+held actor's label change re-propose a task. The third round closes these.
+
 ## What changed
 
 - Migration `crates/autobahn-server/migrations/0014_intake_gate.sql` adds
@@ -69,6 +75,26 @@ accept, enforced by the server. The second round below closes both.
     `Actor.can_accept` is shown by `whoami`. CLI: `token-create --worker`
     and `actor-accept HANDLE [--agent NAME] allow|deny`.
     `Service::create_token_with` takes `ActorSettings { held, can_accept }`.
+- Third round (4e427e1, then tests and docs on task/ab-155):
+  - Every `UPDATE tasks` that sets `updated_at` (`update_task`,
+    `accept_task`, `claim_task`, `release_task`, `complete_task`,
+    `sweep_expired_leases` in `src/service/tasks.rs`) takes
+    `MAX(updated_at, now)`, so `updated_at` never moves back. Before, an
+    accept, claim, release, complete or sweep wrote the clock, which could
+    be behind a value the next-second bump had set; a later re-proposal
+    then reused a second an older proposed version had shown, and an accept
+    of that older version passed.
+  - A held actor's label change (compared after `normalize_labels`)
+    re-proposes the task under the same rules as a text edit.
+  - A held text or label edit on a `review` or `blocked` task is refused
+    with a conflict.
+  - `record_attempt` (`src/service/training.rs`) sets `can_accept = 0` for
+    the recording actor.
+  - `actors.can_claim` (integer, default 1), added to migration 0014.
+    `claim_task` refuses an actor with it false (forbidden, naming
+    `can_claim`). `Actor.can_claim` is shown by `whoami`. CLI:
+    `token-create --no-claim` and `actor-claim HANDLE [--agent NAME]
+    allow|deny`. `ActorSettings` gained `can_claim`.
 - autobahn-client needed no code change: `dispatch` and `pickup` claim with
   `claim_task` and return its error. `a_proposed_task_is_not_dispatched`
   (`crates/autobahn-client/tests/dispatch.rs`) and
@@ -108,15 +134,39 @@ accept, enforced by the server. The second round below closes both.
   held actor resubmit a declined task without limit.
 - Setting title, body or acceptance to the value it already has does not
   re-propose: no text changed, so no new text needs accepting.
-- Priority, assignee, workstream and labels edits by a held actor do not
-  re-propose. The owner's decision names the text; these fields do not put
-  new instructions in front of a worker.
+- Priority, assignee and workstream edits by a held actor do not
+  re-propose. Labels did not in the second round either; the owner decided
+  on 2026-12-09 that they do, because a label changes what a worker does
+  (the `experiment` label selects the experiment prompt in
+  autobahn-client, `crates/autobahn-client/src/experiment.rs`).
 - `accept_task`'s `updated_at` is required. No caller outside the server's
   own tests used `accept_task` (grep of the workspace, plugins and prompts).
 - `updated_at` is serialized to the second (`model::ts::fmt`). Rather than
   change the timestamp format every client reads, writes to a proposed task
-  advance `updated_at` to the next second. The cost is an `updated_at` up
-  to one second in the future after rapid edits.
+  advance `updated_at` to the next second. N writes within one second put
+  `updated_at` up to N seconds ahead; event times are unaffected.
+- Third round: every task write takes `MAX(updated_at, now)` rather than
+  adding a `tasks.revision` counter for `accept_task` to compare. The MAX
+  keeps `accept_task`'s argument and every client's reading of
+  `updated_at` as they are, and is one change per `UPDATE tasks`. A
+  revision counter would be exact without the next-second bump but needs a
+  new field in `Task`, the MCP schema and the acceptance flow. Reopen if
+  `updated_at` running ahead of the clock confuses a reader, or a new
+  `UPDATE tasks` site is added without the MAX (the stale-accept test
+  covers the existing six).
+- A held text or label edit on a `review` or `blocked` task is refused
+  rather than re-proposing it. `accept_task` moves a task only to
+  `backlog` or `ready`, so a re-proposed review task would leave
+  `attention`'s review kind and a parked experiment would leave
+  `autobahn-client resume`, with no way back through acceptance.
+- `record_attempt` clears `can_accept` for the recording actor, so the
+  migration's rule holds for worker tokens created later without
+  `--worker`. A worker can still accept during its first run, before its
+  first attempt is recorded; `--worker` is the way to close that.
+- `can_claim` is separate from `intake`, per the owner. Refusing
+  `claim_task` for every held actor would break `maintain` with a held
+  triage worker, because the supervisor claims the sweep task with that
+  worker's own token.
 - `can_accept` is set from `attempts.actor_id`; the attempts table has no
   `recorded_by` column. autobahn-client's dispatch posts attempts with the
   worker's token (`Tracker::new(server, &token)` with the worker's
@@ -134,6 +184,12 @@ accept, enforced by the server. The second round below closes both.
   write rules.
 - Per-project intake: out of scope per the task; reopen if one actor must
   be trusted in one project and held in another.
+- Refusing `claim_task` for every held actor: breaks `maintain` with a held
+  triage worker (see Decisions). Reopen if triage stops claiming its sweep
+  task.
+- Gating a held actor's handoffs instead of a claim setting: the owner
+  chose `can_claim`. Reopen if a held actor that must claim starts writing
+  handoffs that steer workers.
 
 ## Verification
 
@@ -175,12 +231,16 @@ accept, enforced by the server. The second round below closes both.
 
 ## Left to do
 
-- Text a held actor writes outside the task's own fields is not gated: a
-  handoff (`write_handoff`, or `release_task`'s handoff) on a task it
-  leases, `log_progress` notes, and docs (`write_doc`). The next worker
-  reads a handoff before starting. Held actors can still claim accepted
-  tasks. Reopen if held actors are expected to claim tasks; the options are
-  refusing `claim_task` for held actors or gating their handoffs.
+- Text a held actor writes outside the task's own fields is not gated:
+  `log_progress` notes and docs (`write_doc`) from any held actor, and
+  handoffs on tasks it leases from a held actor with `can_claim` on. The
+  next worker reads a handoff before starting. design.md "Intake gate"
+  lists these.
+- Before deploying: on a copy of the live database, list the actors that
+  have attempts (`SELECT DISTINCT an.display FROM attempts JOIN actor_names
+  an ON an.id = attempts.actor_id`); they come out of 0014 unable to
+  accept. 0014 was edited in place across rounds, which is safe only
+  because no database has applied it.
 
 - The web UI inbox for proposed tasks (AB-6).
 - Notifications when a task is proposed: out of scope.

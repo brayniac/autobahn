@@ -39,8 +39,12 @@ same audit record whichever interface it came through.
   changes an existing one. Each actor also has `can_accept`
   (`actors.can_accept`, migration 0014): whether `accept_task` is open to
   it. It is false for worker actors, the ones autobahn-client's dispatch
-  runs workers with; `token-create --worker` creates one so, and
-  `actor-accept` changes an existing one.
+  runs workers with; `token-create --worker` creates one so,
+  `actor-accept` changes an existing one, and recording an attempt sets it
+  false. Each actor also has `can_claim` (`actors.can_claim`, migration
+  0014): whether `claim_task` is open to it. New and existing actors can
+  claim; `token-create --no-claim` creates one that cannot, and
+  `actor-claim` changes an existing one.
 - **token**: a bearer token for one actor. Only the SHA-256 hash is stored.
 - **customer**: the top-level access boundary. A non-admin user sees a customer
   only if they are in `customer_members`.
@@ -52,8 +56,8 @@ same audit record whichever interface it came through.
   `in_progress`, `review`, `blocked`, `done`, `canceled`. Has at most one
   workstream and any number of labels. `proposed` (a column, so the creator
   cannot clear it with `update_task`) is set on a task a held actor created,
-  or whose title, body or acceptance a held actor changed, until a trusted
-  actor accepts it.
+  or whose title, body, acceptance or labels a held actor changed, until a
+  trusted actor accepts it.
 - **workstream**: the goal a set of tasks in one project serves, such as
   "inference gateway" or "worker reliability". See "Workstreams and labels"
   below.
@@ -238,8 +242,9 @@ State transitions, by call:
 | any other state | lease expiry (sweeper) | unchanged |
 | any, not proposed | `update_task` with a state, by a trusted actor | that state; never `in_progress` |
 | any | `update_task` with a state, by a held actor | refused |
-| any, no live lease, not `done` or `canceled` | `update_task` changing title, body or acceptance, by a held actor | `backlog`; proposed |
-| any, with a live lease (anyone's), or `done` or `canceled` | `update_task` changing title, body or acceptance, by a held actor | refused |
+| `backlog` or `ready`, no live lease | `update_task` changing title, body, acceptance or labels, by a held actor | `backlog`; proposed |
+| with a live lease (anyone's), or `review`, `blocked`, `done` or `canceled` | `update_task` changing title, body, acceptance or labels, by a held actor | refused |
+| any | `claim_task` by an actor with `can_claim` false | refused |
 | leased by another actor | `release_task` with `force`, by a held actor | refused |
 | proposed | `create_task` by a held actor | `backlog`, whatever state was asked for |
 | proposed | `claim_task`, `release_task`, `complete_task` | refused |
@@ -255,9 +260,9 @@ lease while the task is open and assigned to the viewer.
 Agents the owner did not start (a paper finder, the maintainer's triage
 worker) create tasks. Their tokens are for `held` actors, so no lead
 session or worker picks up such a task before someone trusted has looked at
-it (AB-155). The gate covers text as well as creation: nothing a held actor
-wrote into a task's title, body or acceptance is claimable until a trusted
-actor has accepted that text.
+it (AB-155). it. The gate covers text as well as creation: nothing a held actor
+wrote into a task's title, body, acceptance or labels is claimable until a
+trusted actor has accepted it.
 
 - `create_task` by a held actor sets `tasks.proposed = 1` and puts the task
   in `backlog` whatever state it asked for. The `task_created` event carries
@@ -270,33 +275,59 @@ actor has accepted that text.
   own or another actor's, proposed or not. It cannot use `force`: not on
   `update_task` over another actor's lease, and not on `release_task`. It
   can still release a lease it holds itself.
-- A held actor's `update_task` that changes a task's title, body or
-  acceptance (to a value different from the current one) makes the task
-  proposed again and moves it to `backlog`, whoever created it and whether
-  or not it was accepted before. The `task_updated` event carries
-  `reproposed: true` and the state change. The task then needs
-  `accept_task` again. Such an edit is refused while anyone holds a live
-  lease on the task, the held actor included, rather than moving the task
-  back to `backlog` under the worker holding it; and it is refused on a
-  `done` or `canceled` task. Its other fields (priority, assignee,
-  workstream, labels) stay editable without re-proposing.
+- A held actor's `update_task` that changes a task's title, body,
+  acceptance or labels (to a value different from the current one; labels
+  are compared after normalising, so a reordering or a change of case is no
+  change) makes the task proposed again and moves it to `backlog`, whoever
+  created it and whether or not it was accepted before. Labels count
+  because they steer workers: the `experiment` label selects the prompt a
+  dispatch uses. The `task_updated` event carries `reproposed: true` and
+  the state change. The task then needs `accept_task` again. Such an edit
+  is refused while anyone holds a live lease on the task, the held actor
+  included, rather than moving the task back to `backlog` under the worker
+  holding it. It is refused on a `review` or `blocked` task, because
+  `accept_task` returns a task only to `backlog` or `ready`: work waiting
+  for review would leave `attention`, and a parked experiment would leave
+  `resume`. It is refused on a `done` or `canceled` task. Its other fields
+  (priority, assignee, workstream) stay editable without re-proposing.
 - A trusted actor accepts with `accept_task` (task, the task's `updated_at`
   as the accepter read it, optional state `backlog` or `ready`, optional
   priority). If the task's `updated_at` differs from the one passed, the
   call is refused with a conflict, so the accepter approves the text it
-  read. `updated_at` is shown to the second, so every write to a proposed
-  task, and every edit that re-proposes one, moves `updated_at` to at least
-  the start of the next second; two versions of a proposed task never show
-  the same `updated_at`. Accepting clears the marker and records
+  read. `updated_at` is shown to the second. No write to a task moves its
+  `updated_at` back: every `UPDATE tasks` sets it to the larger of the old
+  value and the clock. Every write to a proposed task, and every edit that
+  re-proposes one, moves it to at least the start of the second after the
+  old value. So two versions of a proposed task never show the same
+  `updated_at`, even across an accept and a re-proposal. N such writes
+  within one second put `updated_at` up to N seconds ahead of the clock;
+  event times are unaffected. Accepting clears the marker and records
   `task_accepted` with `proposed_by` and the state and priority before and
   after.
 - `accept_task` is refused for a held actor, and for an actor with
   `can_accept` false. Migration 0014 sets `can_accept` false for every
   actor that has recorded an attempt (`attempts.actor_id`: autobahn-client's
   dispatch records attempts with the worker's token), true for the rest.
-  New actors can accept unless created with `token-create --worker`;
-  `actor-accept HANDLE [--agent NAME] allow|deny` changes an existing one.
-  `whoami` shows `can_accept`.
+  New actors can accept unless created with `token-create --worker`.
+  `record_attempt` sets `can_accept` false for the recording actor, so a
+  worker token created after the migration without `--worker` loses it at
+  its first recorded attempt (it can still accept during that first run).
+  `actor-accept HANDLE [--agent NAME] allow|deny` changes an existing
+  actor; allow lasts until its next recorded attempt. `whoami` shows
+  `can_accept`.
+- `claim_task` is refused, with an error naming the `can_claim` setting,
+  for an actor whose `can_claim` is false; autobahn-client's `dispatch` and
+  `pickup` return that error. Holding is separate from claiming. A held
+  actor whose `can_claim` is on (the maintainer's triage worker: the
+  supervisor claims the sweep task with that worker's own token) can claim
+  an accepted task and then write, without review, handoffs on the tasks it
+  leases, which the next worker reads first. Any held actor, claiming or
+  not, can also write docs, add progress notes to tasks it can see, and set
+  priority, assignee and workstream. With `can_claim` off (the paper
+  finder) an actor does no task work: it cannot take a lease, so it cannot
+  write handoffs or complete tasks. `actor-claim HANDLE [--agent NAME]
+  allow|deny` changes an existing actor; leases it already holds run until
+  they end. `whoami` shows `can_claim`.
 - A trusted actor declines with `update_task` state `canceled`. The
   `task_updated` event carries `declined: true`. The task keeps its marker,
   so reopening it takes `accept_task` and a held actor cannot reopen it.
