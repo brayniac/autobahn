@@ -5112,6 +5112,7 @@ kind, so under several kinds at once (for example `review` and
 | `open_questions` | the task is open and its newest handoff has a non-empty "Open questions" section | the handoff's creation time |
 | `lease_expired` | the task is `in_progress` with a lease past its expiry (not yet swept), or the newest `lease_expired` event for the task recorded `in_progress` and sent the task to `ready` (events from before `to` was recorded count as sent to `ready`), the task is `ready` and no claim followed | the lease expiry, or the event time |
 | `blocked` | the task is in state `blocked` | the task's last update |
+| `proposed` | the task is open and proposed (created by a held actor, not yet accepted); `why` names the creator | the task's creation |
 
 Limits of what the server knows:
 
