@@ -5,8 +5,14 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ## Unreleased
 
-### Upgrading
+## 0.1.18 - 2026-12-09
 
+### Upgrading from 0.1.17
+
+- Server release with migration 0014; back up the database before
+  installing it. The autobahn-client source is unchanged since 0.1.17, so
+  a 0.1.17 client works against this server and reinstalling the client is
+  optional.
 - The server runs migration 0014 on start. It adds an intake setting to
   every actor and sets every existing actor to `trusted`, so current
   tokens behave as before. New actors are also `trusted` unless created
