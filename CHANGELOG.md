@@ -9,10 +9,17 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ### Upgrading from 0.1.17
 
-- Server release with migration 0014; back up the database before
-  installing it. The autobahn-client source is unchanged since 0.1.17, so
-  a 0.1.17 client works against this server and reinstalling the client is
-  optional.
+- Server release with migration 0014. Take a backup before installing:
+  the snippet under "Upgrading from 0.1.7" (in 0.1.8 below) works unchanged
+  with `autobahn-0.1.7.db` replaced by `autobahn-0.1.17.db` throughout.
+  After the migration, every 0.1.17 subcommand, `serve` included, exits 1
+  against that database with `migration 14 was previously applied but is
+  missing in the resolved migrations`. To roll back, run the rollback
+  snippet in 0.1.8 with `autobahn-0.1.7.db` replaced by
+  `autobahn-0.1.17.db` and `autobahn-server=0.1.7-1` by
+  `autobahn-server=0.1.17-1`; writes made after the backup are lost.
+- The autobahn-client source is unchanged since 0.1.17, so a 0.1.17 client
+  works against this server and reinstalling the client is optional.
 - The server runs migration 0014 on start. It adds an intake setting to
   every actor and sets every existing actor to `trusted`, so current
   tokens behave as before. New actors are also `trusted` unless created
