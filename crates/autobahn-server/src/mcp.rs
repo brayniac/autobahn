@@ -915,7 +915,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Finish a task: move it to done (or review), clear the lease and record a summary of what was done. Returns the task's identity, state and lease, not its body."
+        description = "Finish a task: move it to done (or review), clear the lease and record a summary of what was done. A held actor, or one that cannot claim, can complete only a task whose lease it holds. Returns the task's identity, state and lease, not its body."
     )]
     async fn complete_task(
         &self,

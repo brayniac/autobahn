@@ -1110,3 +1110,85 @@ async fn claim_task_follows_can_claim() {
         .unwrap();
     ok(&scout, "claim_task", json!({ "task": lead_task })).await;
 }
+
+/// complete_task by a held actor is refused on a task whose lease it does
+/// not hold, to done or to review, and the task keeps its state; once it
+/// holds the lease (it can claim), it completes the task.
+#[tokio::test]
+async fn a_held_actor_completes_only_a_task_it_holds_the_lease_on() {
+    let w = world().await;
+    let mut refs = Vec::new();
+    for (title, state) in [("Ready one", "ready"), ("Backlog one", "backlog")] {
+        let t = ok(
+            &w.lead,
+            "create_task",
+            json!({ "project": "RES", "title": title, "state": state }),
+        )
+        .await;
+        refs.push((t["ref"].as_str().unwrap().to_string(), state));
+    }
+    for (r, state) in &refs {
+        for to in ["done", "review"] {
+            let e = err(
+                &w.finder,
+                "complete_task",
+                json!({ "task": r, "summary": "finished", "state": to }),
+            )
+            .await;
+            assert!(e.contains("holds the lease"), "{e}");
+            let got = ok(&w.lead, "get_task", json!({ "task": r })).await;
+            assert_eq!(got["task"]["state"], *state, "{got}");
+        }
+    }
+
+    let (ready, _) = &refs[0];
+    ok(&w.finder, "claim_task", json!({ "task": ready })).await;
+    let done = ok(
+        &w.finder,
+        "complete_task",
+        json!({ "task": ready, "summary": "finished" }),
+    )
+    .await;
+    assert_eq!(done["state"], "done", "{done}");
+}
+
+/// complete_task by an actor with can_claim off is refused, trusted or
+/// held, on a task nobody leases.
+#[tokio::test]
+async fn an_actor_with_can_claim_off_cannot_complete_a_task() {
+    let w = world().await;
+    let t = ok(
+        &w.lead,
+        "create_task",
+        json!({ "project": "RES", "title": "Lead's", "state": "ready" }),
+    )
+    .await;
+    let r = t["ref"].as_str().unwrap().to_string();
+    for (agent, held) in [("observer", false), ("scout", true)] {
+        let (actor, tok) = w
+            .svc
+            .create_token_with(
+                "alice",
+                Some(agent),
+                "",
+                ActorSettings {
+                    held,
+                    can_accept: true,
+                    can_claim: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(actor.is_held(), held);
+        let c = connect(&w.base, &tok).await;
+        let e = err(
+            &c,
+            "complete_task",
+            json!({ "task": r, "summary": "finished" }),
+        )
+        .await;
+        assert!(e.contains("holds the lease"), "{agent}: {e}");
+        let got = ok(&w.lead, "get_task", json!({ "task": r })).await;
+        assert_eq!(got["task"]["state"], "ready", "{agent}: {got}");
+    }
+}

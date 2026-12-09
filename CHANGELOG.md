@@ -35,7 +35,9 @@ and a `v<digit>` tag builds the server's Debian package.
   `update_task` or `release_task`, and its change to a task's title, body,
   acceptance or labels makes the task proposed again in `backlog` (refused
   while anyone holds the task's lease, and on review, blocked, done or
-  canceled tasks). `accept_task` is refused for worker actors
+  canceled tasks). `complete_task` by a held actor, or by an actor with
+  `can_claim` false, is refused unless it holds the task's lease.
+  `accept_task` is refused for worker actors
   (`can_accept` false). `claim_task` is refused for an actor with
   `can_claim` false, for a held actor that should only propose tasks.
   `updated_at` on a task no longer moves back when it is claimed,

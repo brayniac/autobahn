@@ -245,6 +245,7 @@ State transitions, by call:
 | `backlog` or `ready`, no live lease | `update_task` changing title, body, acceptance or labels, by a held actor | `backlog`; proposed |
 | with a live lease (anyone's), or `review`, `blocked`, `done` or `canceled` | `update_task` changing title, body, acceptance or labels, by a held actor | refused |
 | any | `claim_task` by an actor with `can_claim` false | refused |
+| not leased by the caller | `complete_task` by a held actor or an actor with `can_claim` false | refused |
 | leased by another actor | `release_task` with `force`, by a held actor | refused |
 | proposed | `create_task` by a held actor | `backlog`, whatever state was asked for |
 | proposed | `claim_task`, `release_task`, `complete_task` | refused |
@@ -275,6 +276,10 @@ trusted actor has accepted it.
   own or another actor's, proposed or not. It cannot use `force`: not on
   `update_task` over another actor's lease, and not on `release_task`. It
   can still release a lease it holds itself.
+  `complete_task` by a held actor is refused, as a forbidden call naming
+  the actor, unless the actor holds the task's lease; the same applies to
+  an actor with `can_claim` false, trusted or held. A held actor that can
+  claim completes a task it has claimed.
 - A held actor's `update_task` that changes a task's title, body,
   acceptance or labels (to a value different from the current one; labels
   are compared after normalising, so a reordering or a change of case is no

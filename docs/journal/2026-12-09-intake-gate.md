@@ -95,6 +95,14 @@ held actor's label change re-propose a task. The third round closes these.
     `can_claim`). `Actor.can_claim` is shown by `whoami`. CLI:
     `token-create --no-claim` and `actor-claim HANDLE [--agent NAME]
     allow|deny`. `ActorSettings` gained `can_claim`.
+- Fourth round (task/ab-155, after the rebase onto 11734a2):
+  `complete_task` refuses, as forbidden, a held actor or an actor with
+  `can_claim` false that does not hold the task's lease
+  (`lease_actor_id`). Before, it checked only the proposed marker and a
+  foreign live lease, so review 01a25c36 had a held actor move a trusted
+  actor's unleased `ready` task to `done` and a `backlog` task to
+  `review`, and a trusted actor with `can_claim` off complete a task. A
+  held actor with `can_claim` on completes a task it claimed.
 - autobahn-client needed no code change: `dispatch` and `pickup` claim with
   `claim_task` and return its error. `a_proposed_task_is_not_dispatched`
   (`crates/autobahn-client/tests/dispatch.rs`) and
@@ -228,6 +236,14 @@ held actor's label change re-propose a task. The third round closes these.
   `cargo clippy --all-targets -- -D warnings` exit 0 and
   `cargo fmt --all -- --check` clean after the `catch_up` assertion was
   added to `accept_task_makes_it_claimable_and_records_who_accepted`.
+
+- Fourth round: `cargo test -p autobahn-server --test intake` runs 17
+  tests; new are
+  `a_held_actor_completes_only_a_task_it_holds_the_lease_on` and
+  `an_actor_with_can_claim_off_cannot_complete_a_task`. Mutations of the
+  new `complete_task` check, each restored: the whole check off (2 tests
+  fail); the `is_held()` term removed (1 fails); the `!can_claim` term
+  removed (1 fails); the lease-holder exception removed (2 fail).
 
 ## Left to do
 

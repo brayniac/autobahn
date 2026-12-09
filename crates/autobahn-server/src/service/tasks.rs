@@ -778,6 +778,18 @@ impl Service {
         if before.proposed {
             return Err(proposed_conflict(&before));
         }
+        // A held actor cannot change a task's state, and an actor with
+        // can_claim off does no task work. Either may complete only a task
+        // whose lease it holds (a held actor with can_claim on, such as the
+        // maintainer's triage worker, takes one with claim_task).
+        if (actor.is_held() || !actor.can_claim)
+            && before.lease_actor_id.as_deref() != Some(actor.id.as_str())
+        {
+            return Err(Error::Forbidden(format!(
+                "{} can complete only a task it holds the lease on ({} is not leased by it)",
+                actor.display, before.reference
+            )));
+        }
         let now = self.clock.now();
         if let Some(msg) = foreign_lease(&before, actor, now) {
             return Err(Error::Conflict(msg));
