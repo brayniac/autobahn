@@ -78,8 +78,8 @@ fails naming the worker and only the missing variable, the task stays
 succeeds with the warning. Mutations: making the refusal `if false && ...`
 fails the test at the `unwrap_err`; dropping the warning extend fails it at
 the warnings assert. `cargo test -p autobahn-client` and
-`cargo clippy --all-targets -- -D warnings`: see the handoff of this task
-for the run's result.
+`cargo clippy --all-targets -- -D warnings` both exit 0 on cdf2686 (one run
+each, macOS).
 
 ## Left to do
 
