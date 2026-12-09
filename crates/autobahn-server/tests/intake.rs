@@ -808,9 +808,13 @@ async fn an_accept_of_an_older_proposed_version_is_refused_after_a_reproposal() 
         .unwrap();
     assert!(t.updated_at >= last, "release");
     last = t.updated_at;
+    // A one-minute lease taken ten minutes before `start` has expired
+    // when the sweeper runs eight minutes before it, a clock reading
+    // behind updated_at.
+    clock.set(start - 600_000);
     svc.claim_task(&alice, &r, Some(1), None).await.unwrap();
-    clock.set(start - 120_000);
-    svc.sweep_expired_leases().await.unwrap();
+    clock.set(start - 480_000);
+    assert_eq!(svc.sweep_expired_leases().await.unwrap(), 1);
     let t = svc.get_task(&alice, &r).await.unwrap().task;
     assert!(t.updated_at >= last, "sweep");
     last = t.updated_at;
