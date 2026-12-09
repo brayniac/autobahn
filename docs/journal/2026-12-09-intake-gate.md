@@ -83,8 +83,13 @@ session or dispatched worker picks one up first. Triage is through MCP.
   `a_held_actors_task_is_proposed_in_backlog_and_cannot_be_claimed` and
   `attention_lists_proposed_tasks_oldest_first_until_accepted_or_declined`
   fail; restored.
-- `cargo test --workspace` and `cargo clippy --all-targets -- -D warnings`:
-  results in the handoff of the job that made this change.
+- `cargo test --workspace` at 85c1244: every test binary passed (exit 0).
+  The client tests and the CLI test added after it,
+  `a_proposed_task_is_not_dispatched`,
+  `pickup_of_a_proposed_task_returns_the_servers_refusal` and
+  `token_create_held_and_actor_intake_through_the_binary`, pass on their own.
+- `cargo clippy --all-targets -- -D warnings` and `cargo fmt --all --check`
+  clean at f8fe0b7.
 
 ## Left to do
 
