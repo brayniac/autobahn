@@ -14,7 +14,7 @@ mod workstreams;
 pub use attention::{
     ATTENTION_KINDS, AttentionItem, CatchUp, CatchUpEvent, CatchUpQuery, HandoffSummary, Holding,
 };
-pub use auth::{LAST_USED_INTERVAL_MS, TokenInfo};
+pub use auth::{ActorSettings, LAST_USED_INTERVAL_MS, TokenInfo};
 pub use docs::DocScope;
 pub use projects::validate_key as validate_project_key;
 pub use tasks::{NewTask, TaskFilter, TaskPatch};

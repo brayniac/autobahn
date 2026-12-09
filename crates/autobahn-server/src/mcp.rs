@@ -231,6 +231,10 @@ pub struct UpdateTaskArgs {
 #[derive(Deserialize, JsonSchema)]
 pub struct AcceptTaskArgs {
     pub task: String,
+    /// The task's updated_at as you read it (from get_task), RFC 3339. The
+    /// call is refused if the task changed since, so you accept the text
+    /// you read.
+    pub updated_at: String,
     /// backlog (default) or ready.
     pub state: Option<TaskState>,
     /// 0 urgent, 1 high, 2 normal, 3 low. Omit to keep the creator's.
@@ -643,7 +647,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Edit a task's fields, state, assignee, workstream or labels. A workstream must be in the task's own project. A proposed task's state can only be set to canceled (declining it), and only by a trusted actor; accept it with accept_task. Fails if another actor holds the lease unless force is set. Returns the task's identity, state and lease and changed, the fields you set, not the body or acceptance."
+        description = "Edit a task's fields, state, assignee, workstream or labels. A workstream must be in the task's own project. A proposed task's state can only be set to canceled (declining it); accept it with accept_task. If your actor is held: you cannot change any task's state or use force, and changing a task's title, body or acceptance makes it proposed again, in backlog, until a trusted actor accepts it (refused while anyone holds its lease, and on a done or canceled task). Fails if another actor holds the lease unless force is set. Returns the task's identity, state and lease and changed, the fields you set, not the body or acceptance."
     )]
     async fn update_task(
         &self,
@@ -686,7 +690,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Accept a proposed task (one created by a held actor, marked proposed: true), so it can be claimed. Moves it to state backlog (default) or ready and optionally sets its priority; recorded as a task_accepted event. Only a trusted actor can accept. To decline a proposed task instead, set its state to canceled with update_task."
+        description = "Accept a proposed task (marked proposed: true: created by a held actor, or edited by one), so it can be claimed. Pass updated_at as you read it with get_task; the call is refused if the task changed since, so you accept the text you read. Moves it to state backlog (default) or ready and optionally sets its priority; recorded as a task_accepted event. Refused for a held actor and for a worker actor (one that cannot accept). To decline a proposed task instead, set its state to canceled with update_task."
     )]
     async fn accept_task(
         &self,
@@ -696,7 +700,7 @@ impl Mcp {
         let a = actor(&parts)?;
         out(self
             .svc
-            .accept_task(&a, &p.task, p.state, p.priority)
+            .accept_task(&a, &p.task, &p.updated_at, p.state, p.priority)
             .await
             .map(TaskAck::from))
     }
@@ -889,7 +893,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Stop working on a task without finishing it. Clears your lease and moves it to state (default ready). Push your work and pass a handoff so whoever picks it up can continue. For a task whose work is in a git repository, use autobahn-client's checkpoint with release instead when it is connected."
+        description = "Stop working on a task without finishing it. Clears your lease and moves it to state (default ready). Push your work and pass a handoff so whoever picks it up can continue. force releases another actor's lease; a held actor cannot use it. For a task whose work is in a git repository, use autobahn-client's checkpoint with release instead when it is connected."
     )]
     async fn release_task(
         &self,

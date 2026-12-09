@@ -6,15 +6,34 @@ use super::{Service, new_id, unique_to_conflict};
 use crate::error::{Error, Result, after_commit};
 use crate::model::{Actor, Customer, INTAKE_HELD, INTAKE_TRUSTED};
 
+/// How a new actor is created by [`Service::create_token_with`].
+#[derive(Debug, Clone, Copy)]
+pub struct ActorSettings {
+    /// Create it `held`: its tasks are proposed until a trusted actor
+    /// accepts them.
+    pub held: bool,
+    /// Whether it may accept proposed tasks. False for worker actors.
+    pub can_accept: bool,
+}
+
+impl Default for ActorSettings {
+    fn default() -> Self {
+        ActorSettings {
+            held: false,
+            can_accept: true,
+        }
+    }
+}
+
 /// How stale a token's `last_used_at` may get before a request updates it.
 /// Without a limit every request writes, and that write is the one that
 /// queues behind any other writer.
 pub const LAST_USED_INTERVAL_MS: i64 = 60_000;
 
-const ACTOR_SELECT: &str = "SELECT a.id, u.id AS user_id, u.handle, a.kind, an.display, u.is_admin, a.intake \
+const ACTOR_SELECT: &str = "SELECT a.id, u.id AS user_id, u.handle, a.kind, an.display, u.is_admin, a.intake, a.can_accept \
     FROM actors a JOIN users u ON u.id = a.user_id JOIN actor_names an ON an.id = a.id";
 
-type ActorRow = (String, String, String, String, String, bool, String);
+type ActorRow = (String, String, String, String, String, bool, String, bool);
 
 type TokenRow = (
     String,
@@ -63,6 +82,7 @@ fn actor_from_row(r: ActorRow) -> Actor {
         display: r.4,
         is_admin: r.5,
         intake: r.6,
+        can_accept: r.7,
     }
 }
 
@@ -155,6 +175,31 @@ impl Service {
         label: &str,
         held: bool,
     ) -> Result<(Actor, String)> {
+        self.create_token_with(
+            handle,
+            agent,
+            label,
+            ActorSettings {
+                held,
+                can_accept: true,
+            },
+        )
+        .await
+    }
+
+    /// [`Service::create_token`], creating the actor with `settings` if it
+    /// does not exist. Refuses when the actor exists and `settings` asks
+    /// for `held` or for `can_accept` false and the actor is not already
+    /// so: changing an existing actor is `set_actor_intake`'s and
+    /// `set_actor_can_accept`'s job.
+    pub async fn create_token_with(
+        &self,
+        handle: &str,
+        agent: Option<&str>,
+        label: &str,
+        settings: ActorSettings,
+    ) -> Result<(Actor, String)> {
+        let ActorSettings { held, can_accept } = settings;
         if label.chars().any(char::is_control) {
             return Err(Error::Invalid(format!(
                 "label must not contain control characters: {label:?}"
@@ -186,8 +231,8 @@ impl Service {
             }
             None => ("human", handle),
         };
-        let existing: Option<(String, String)> = sqlx::query_as(
-            "SELECT id, intake FROM actors WHERE user_id = ? AND kind = ? AND name = ?",
+        let existing: Option<(String, String, bool)> = sqlx::query_as(
+            "SELECT id, intake, can_accept FROM actors WHERE user_id = ? AND kind = ? AND name = ?",
         )
         .bind(&user_id)
         .bind(kind)
@@ -195,22 +240,29 @@ impl Service {
         .fetch_optional(&mut *tx)
         .await?;
         let actor_id = match existing {
-            Some((_, intake)) if held && intake != INTAKE_HELD => {
+            Some((_, intake, _)) if held && intake != INTAKE_HELD => {
                 return Err(Error::Conflict(format!(
                     "actor {name:?} of {handle} already exists and is {intake}; \
                      change it with actor-intake"
                 )));
             }
-            Some((id, _)) => id,
+            Some((_, _, true)) if !can_accept => {
+                return Err(Error::Conflict(format!(
+                    "actor {name:?} of {handle} already exists and can accept tasks; \
+                     change it with actor-accept"
+                )));
+            }
+            Some((id, _, _)) => id,
             None => {
                 let id = new_id();
-                sqlx::query("INSERT INTO actors (id, user_id, kind, name, created_at, intake) VALUES (?, ?, ?, ?, ?, ?)")
+                sqlx::query("INSERT INTO actors (id, user_id, kind, name, created_at, intake, can_accept) VALUES (?, ?, ?, ?, ?, ?, ?)")
                     .bind(&id)
                     .bind(&user_id)
                     .bind(kind)
                     .bind(name)
                     .bind(self.clock.now())
                     .bind(if held { INTAKE_HELD } else { INTAKE_TRUSTED })
+                    .bind(can_accept)
                     .execute(&mut *tx)
                     .await
                     .map_err(|e| unique_to_conflict(e, || format!("actor name {name:?} is taken")))?;
@@ -254,6 +306,36 @@ impl Service {
              AND user_id = (SELECT id FROM users WHERE handle = ?) RETURNING id",
         )
         .bind(intake)
+        .bind(kind)
+        .bind(name)
+        .bind(handle)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| match agent {
+            Some(a) => Error::NotFound(format!("agent {a:?} of user {handle:?}")),
+            None => Error::NotFound(format!("user {handle:?}")),
+        })?;
+        self.actor_by_id(&id).await
+    }
+
+    /// Set whether `handle`'s human actor, or its agent actor `agent`, may
+    /// accept proposed tasks with accept_task. Bootstrap operation; no actor
+    /// check.
+    pub async fn set_actor_can_accept(
+        &self,
+        handle: &str,
+        agent: Option<&str>,
+        can_accept: bool,
+    ) -> Result<Actor> {
+        let (kind, name) = match agent {
+            Some(a) => ("agent", a),
+            None => ("human", handle),
+        };
+        let id: String = sqlx::query_scalar(
+            "UPDATE actors SET can_accept = ? WHERE kind = ? AND name = ? \
+             AND user_id = (SELECT id FROM users WHERE handle = ?) RETURNING id",
+        )
+        .bind(can_accept)
         .bind(kind)
         .bind(name)
         .bind(handle)

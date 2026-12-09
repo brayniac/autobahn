@@ -8,3 +8,10 @@ ALTER TABLE actors ADD COLUMN intake TEXT NOT NULL DEFAULT 'trusted'
 -- 1 while a task created by a held actor waits for acceptance. A column, not
 -- a label, so the creator cannot clear it with update_task.
 ALTER TABLE tasks ADD COLUMN proposed INTEGER NOT NULL DEFAULT 0;
+
+-- 1 if the actor may accept proposed tasks with accept_task. Worker actors
+-- may not: an actor that has ever recorded an attempt (attempts.actor_id,
+-- the token autobahn-client's dispatch runs a worker with) starts at 0,
+-- every other actor at 1.
+ALTER TABLE actors ADD COLUMN can_accept INTEGER NOT NULL DEFAULT 1;
+UPDATE actors SET can_accept = 0 WHERE id IN (SELECT actor_id FROM attempts);

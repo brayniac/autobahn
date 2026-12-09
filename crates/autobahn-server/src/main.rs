@@ -46,6 +46,20 @@ impl Intake {
     }
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum Accept {
+    Allow,
+    Deny,
+}
+
+fn accept_word(can_accept: bool) -> &'static str {
+    if can_accept {
+        "can accept tasks"
+    } else {
+        "cannot accept tasks"
+    }
+}
+
 #[derive(Subcommand)]
 enum Cmd {
     /// Run the HTTP server (MCP at /mcp, JSON API at /api).
@@ -89,6 +103,22 @@ enum Cmd {
         /// actor-intake to change an existing actor.
         #[arg(long)]
         held: bool,
+        /// Create the actor as a worker: accept_task is refused for it.
+        /// Use for the token autobahn-client's dispatch runs a worker with.
+        /// Without it a new actor can accept. Refused if the actor already
+        /// exists and can accept; use actor-accept to change it.
+        #[arg(long)]
+        worker: bool,
+    },
+    /// Set whether an actor may accept proposed tasks with accept_task:
+    /// allow, or deny (for worker actors).
+    ActorAccept {
+        handle: String,
+        /// Agent name, e.g. claude-code. Omit for the user's own actor.
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(value_enum)]
+        accept: Accept,
     },
     /// Set an actor's intake: trusted (its tasks are created as asked) or
     /// held (its tasks are proposed, in backlog, until a trusted actor
@@ -263,15 +293,32 @@ async fn main() -> anyhow::Result<()> {
             agent,
             label,
             held,
+            worker,
         } => {
+            let settings = autobahn_server::service::ActorSettings {
+                held,
+                can_accept: !worker,
+            };
             let (actor, token) = svc
-                .create_token_with_intake(&handle, agent.as_deref(), &label, held)
+                .create_token_with(&handle, agent.as_deref(), &label, settings)
                 .await?;
             eprintln!(
-                "token for {} ({}, shown once):",
-                actor.display, actor.intake
+                "token for {} ({}, {}, shown once):",
+                actor.display,
+                actor.intake,
+                accept_word(actor.can_accept)
             );
             println!("{token}");
+        }
+        Cmd::ActorAccept {
+            handle,
+            agent,
+            accept,
+        } => {
+            let actor = svc
+                .set_actor_can_accept(&handle, agent.as_deref(), matches!(accept, Accept::Allow))
+                .await?;
+            println!("{} {}", actor.display, accept_word(actor.can_accept));
         }
         Cmd::ActorIntake {
             handle,

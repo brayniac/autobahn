@@ -254,25 +254,67 @@ impl Service {
         let id = self.resolve_task(actor, reference).await?.id;
         let mut tx = self.write_tx().await?;
         let before = fetch_task(&mut tx, &id).await?;
-        let declined = before.proposed && patch.state.is_some();
+        let now = self.clock.now();
+        let overridden = foreign_lease(&before, actor, now);
+        let held = actor.is_held();
+        // A held actor cannot move any task between states: not its own
+        // proposed task (that is accept_task's job) and not anyone else's.
+        if held && patch.state.is_some() {
+            return Err(Error::Forbidden(format!(
+                "a held actor cannot change a task's state ({}); a trusted actor does",
+                before.reference
+            )));
+        }
+        if held && overridden.is_some() && patch.force {
+            return Err(Error::Forbidden(format!(
+                "{}; a held actor cannot override a lease with force",
+                overridden.as_deref().unwrap_or_default()
+            )));
+        }
         if let Some(s) = patch.state
             && before.proposed
+            && s != TaskState::Canceled
         {
-            if actor.is_held() {
+            return Err(Error::Invalid(format!(
+                "{} is proposed; accept it with accept_task, or decline it with state canceled",
+                before.reference
+            )));
+        }
+        let declined = before.proposed && patch.state.is_some();
+        // A held actor's change to the text of a task makes it proposed
+        // again, in backlog, so nobody works on text no trusted actor has
+        // accepted.
+        let text_changed = patch
+            .title
+            .as_deref()
+            .is_some_and(|t| t.trim() != before.title)
+            || patch.body.as_deref().is_some_and(|b| b != before.body)
+            || patch
+                .acceptance
+                .as_deref()
+                .is_some_and(|a| a != before.acceptance);
+        let reproposes = held && text_changed && !before.proposed;
+        if held && text_changed {
+            if matches!(before.state.as_str(), "done" | "canceled") {
                 return Err(Error::Forbidden(format!(
-                    "{} is proposed and waiting for acceptance; a held actor cannot change its state",
-                    before.reference
+                    "{} is {}; a held actor cannot edit its title, body or acceptance",
+                    before.reference, before.state
                 )));
             }
-            if s != TaskState::Canceled {
-                return Err(Error::Invalid(format!(
-                    "{} is proposed; accept it with accept_task, or decline it with state canceled",
-                    before.reference
+            // Refuse rather than end someone's lease: the edit would move the
+            // task they are working on back to backlog under them.
+            if let (Some(_), Some(exp)) = (&before.lease_actor_id, before.lease_expires_at)
+                && exp > now
+            {
+                return Err(Error::Conflict(format!(
+                    "{} is leased by {} until {}; a held actor's edit of its title, body or \
+                     acceptance makes it proposed again, so it waits until the lease ends",
+                    before.reference,
+                    before.lease_holder.as_deref().unwrap_or("?"),
+                    ts::fmt(exp)
                 )));
             }
         }
-        let now = self.clock.now();
-        let overridden = foreign_lease(&before, actor, now);
         if let Some(msg) = &overridden
             && !patch.force
         {
@@ -280,6 +322,15 @@ impl Service {
                 "{msg}; pass force=true to override"
             )));
         }
+        // accept_task compares the updated_at its caller read, at the
+        // second precision it is shown with. Every write to a proposed task
+        // moves updated_at into a later second, so an accepter who read an
+        // older version is refused.
+        let stamp = if before.proposed || reproposes {
+            now.max((before.updated_at.div_euclid(1000) + 1) * 1000)
+        } else {
+            now
+        };
 
         let assignee_id = match patch.assignee.as_deref() {
             None => None,
@@ -300,7 +351,7 @@ impl Service {
         };
 
         let mut qb = QueryBuilder::<Sqlite>::new("UPDATE tasks SET updated_at = ");
-        qb.push_bind(now);
+        qb.push_bind(stamp);
         let mut changed = serde_json::Map::new();
         if let Some(v) = &patch.title {
             qb.push(", title = ").push_bind(v.trim().to_string());
@@ -330,6 +381,18 @@ impl Service {
                 "state".into(),
                 json!({ "from": before.state, "to": s.as_str() }),
             );
+        }
+        if reproposes {
+            qb.push(
+                ", proposed = 1, state = 'backlog', lease_actor_id = NULL, lease_expires_at = NULL",
+            );
+            changed.insert("reproposed".into(), json!(true));
+            if before.state != TaskState::Backlog.as_str() {
+                changed.insert(
+                    "state".into(),
+                    json!({ "from": before.state, "to": TaskState::Backlog.as_str() }),
+                );
+            }
         }
         if let Some(a) = &assignee_id {
             qb.push(", assignee_actor_id = ").push_bind(a.clone());
@@ -379,15 +442,27 @@ impl Service {
 
     /// Accept a proposed task: clear the marker so it can be claimed, and
     /// move it to `state` (`backlog`, the default, or `ready`), optionally
-    /// setting its priority. Only a trusted actor may accept. A declined
-    /// (canceled) proposed task can be accepted too, which reopens it.
+    /// setting its priority. Only a trusted actor that may accept
+    /// (`can_accept`, false for worker actors) may. `updated_at` is the
+    /// task's updated_at as the caller read it (RFC 3339); if the task
+    /// changed since, the call is refused, so the caller accepts the text it
+    /// read. A declined (canceled) proposed task can be accepted too, which
+    /// reopens it.
     pub async fn accept_task(
         &self,
         actor: &Actor,
         reference: &str,
+        updated_at: &str,
         state: Option<TaskState>,
         priority: Option<i64>,
     ) -> Result<Task> {
+        let read = chrono::DateTime::parse_from_rfc3339(updated_at)
+            .map_err(|e| {
+                Error::Invalid(format!(
+                    "updated_at must be the task's updated_at as you read it (RFC 3339): {e}"
+                ))
+            })?
+            .timestamp_millis();
         check_priority(priority)?;
         let state = state.unwrap_or(TaskState::Backlog);
         if !matches!(state, TaskState::Backlog | TaskState::Ready) {
@@ -400,6 +475,12 @@ impl Service {
                 "a held actor cannot accept tasks; a trusted actor must".into(),
             ));
         }
+        if !actor.can_accept {
+            return Err(Error::Forbidden(format!(
+                "{} cannot accept tasks (it is a worker actor); a lead or person accepts them",
+                actor.display
+            )));
+        }
         let id = self.resolve_task(actor, reference).await?.id;
         let mut tx = self.write_tx().await?;
         let before = fetch_task(&mut tx, &id).await?;
@@ -407,6 +488,15 @@ impl Service {
             return Err(Error::Conflict(format!(
                 "{} is not proposed; nothing to accept",
                 before.reference
+            )));
+        }
+        if before.updated_at.div_euclid(1000) != read.div_euclid(1000) {
+            return Err(Error::Conflict(format!(
+                "{} changed since you read it (updated_at is {}, you read {}); \
+                 read it again with get_task and accept what it says now",
+                before.reference,
+                ts::fmt(before.updated_at),
+                ts::fmt(read)
             )));
         }
         sqlx::query(
@@ -597,6 +687,12 @@ impl Service {
             )));
         }
         let mine = before.lease_actor_id.as_deref() == Some(actor.id.as_str());
+        if !mine && force && actor.is_held() {
+            return Err(Error::Forbidden(format!(
+                "a held actor cannot release a task with force ({} is not leased by you)",
+                before.reference
+            )));
+        }
         if !mine && !force {
             let msg = match &before.lease_holder {
                 Some(h) => format!(

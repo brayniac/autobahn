@@ -12,7 +12,7 @@ use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig
 use serde_json::{Value, json};
 
 use autobahn_server::api;
-use autobahn_server::service::Service;
+use autobahn_server::service::{ActorSettings, Service};
 
 type Conn = RunningService<rmcp::RoleClient, ClientConfig>;
 
@@ -22,6 +22,8 @@ struct World {
     lead: Conn,
     /// alice's paper-finder agent: held.
     finder: Conn,
+    /// The server's base URL, for more connections.
+    base: String,
 }
 
 async fn world() -> World {
@@ -51,6 +53,7 @@ async fn world() -> World {
     World {
         lead: connect(&base, &lead_tok).await,
         finder: connect(&base, &finder_tok).await,
+        base,
         svc,
     }
 }
@@ -91,6 +94,17 @@ async fn propose(w: &World, title: &str) -> String {
     )
     .await;
     t["ref"].as_str().unwrap().to_string()
+}
+
+/// accept_task arguments for `task` as `c` reads it now: its updated_at
+/// from get_task, plus `extra`.
+async fn accept_args(c: &Conn, task: &str, extra: Value) -> Value {
+    let got = ok(c, "get_task", json!({ "task": task })).await;
+    let mut a = json!({ "task": task, "updated_at": got["task"]["updated_at"] });
+    for (k, v) in extra.as_object().unwrap() {
+        a[k] = v.clone();
+    }
+    a
 }
 
 fn proposed_refs(attention: &Value) -> Vec<String> {
@@ -178,7 +192,7 @@ async fn a_held_actor_cannot_change_a_proposed_tasks_state() {
             json!({ "task": r, "state": state }),
         )
         .await;
-        assert!(e.contains("held actor cannot change its state"), "{e}");
+        assert!(e.contains("held actor cannot change a task's state"), "{e}");
     }
     // Other fields it can still edit.
     let t = ok(
@@ -190,7 +204,8 @@ async fn a_held_actor_cannot_change_a_proposed_tasks_state() {
     assert_eq!(t["state"], "backlog");
     assert_eq!(t["proposed"], true);
     // A held actor cannot accept, its own task or any other.
-    let e = err(&w.finder, "accept_task", json!({ "task": r })).await;
+    let args = accept_args(&w.finder, &r, json!({})).await;
+    let e = err(&w.finder, "accept_task", args).await;
     assert!(e.contains("held actor cannot accept"), "{e}");
     // A trusted actor's update_task can only decline.
     let e = err(
@@ -206,12 +221,8 @@ async fn a_held_actor_cannot_change_a_proposed_tasks_state() {
 async fn accept_task_makes_it_claimable_and_records_who_accepted() {
     let w = world().await;
     let r = propose(&w, "Read the new paper").await;
-    let a = ok(
-        &w.lead,
-        "accept_task",
-        json!({ "task": r, "state": "ready", "priority": 1 }),
-    )
-    .await;
+    let args = accept_args(&w.lead, &r, json!({ "state": "ready", "priority": 1 })).await;
+    let a = ok(&w.lead, "accept_task", args).await;
     assert_eq!(a["state"], "ready");
     assert_eq!(a["priority"], 1);
     assert_eq!(a["proposed"], false);
@@ -229,7 +240,8 @@ async fn accept_task_makes_it_claimable_and_records_who_accepted() {
     assert_eq!(ev["data"]["state"]["to"], "ready");
 
     // Accepting twice is refused.
-    let e = err(&w.lead, "accept_task", json!({ "task": r })).await;
+    let args = accept_args(&w.lead, &r, json!({})).await;
+    let e = err(&w.lead, "accept_task", args).await;
     assert!(e.contains("not proposed"), "{e}");
 
     // Now the held actor's own worker can claim it, and change its state.
@@ -243,15 +255,12 @@ async fn accept_task_makes_it_claimable_and_records_who_accepted() {
     .await;
     // accept_task only moves to backlog or ready.
     let r2 = propose(&w, "Second paper").await;
-    let e = err(
-        &w.lead,
-        "accept_task",
-        json!({ "task": r2, "state": "done" }),
-    )
-    .await;
+    let args = accept_args(&w.lead, &r2, json!({ "state": "done" })).await;
+    let e = err(&w.lead, "accept_task", args).await;
     assert!(e.contains("backlog or ready"), "{e}");
     // Default state is backlog.
-    let a = ok(&w.lead, "accept_task", json!({ "task": r2 })).await;
+    let args = accept_args(&w.lead, &r2, json!({})).await;
+    let a = ok(&w.lead, "accept_task", args).await;
     assert_eq!(a["state"], "backlog");
     assert_eq!(a["priority"], 2);
 }
@@ -288,7 +297,8 @@ async fn attention_lists_proposed_tasks_oldest_first_until_accepted_or_declined(
         "{item}"
     );
 
-    ok(&w.lead, "accept_task", json!({ "task": first })).await;
+    let args = accept_args(&w.lead, &first, json!({})).await;
+    ok(&w.lead, "accept_task", args).await;
     // Declining is update_task with state canceled, recorded as such.
     let d = ok(
         &w.lead,
@@ -369,7 +379,262 @@ async fn actor_intake_changes_only_new_tasks() {
     assert_eq!(fresh.intake, "trusted");
 }
 
-/// Actors that exist before migration 0014 come out trusted.
+fn last_event(got: &Value) -> Value {
+    got["history"].as_array().unwrap().last().unwrap().clone()
+}
+
+/// A held actor's edit of the text of an accepted task, its own or a
+/// trusted actor's, makes it proposed again: back in backlog and refused by
+/// claim_task until a trusted actor accepts it again.
+#[tokio::test]
+async fn a_held_actors_edit_of_an_accepted_task_reproposes_it() {
+    let w = world().await;
+    let r = propose(&w, "Read the new paper").await;
+    let args = accept_args(&w.lead, &r, json!({ "state": "ready" })).await;
+    ok(&w.lead, "accept_task", args).await;
+
+    for field in ["title", "body", "acceptance"] {
+        let t = ok(
+            &w.finder,
+            "update_task",
+            json!({ "task": r, field: format!("new {field}") }),
+        )
+        .await;
+        assert_eq!(t["proposed"], true, "{field}: {t}");
+        assert_eq!(t["state"], "backlog", "{field}: {t}");
+        let got = ok(&w.lead, "get_task", json!({ "task": r })).await;
+        let ev = last_event(&got);
+        assert_eq!(ev["kind"], "task_updated");
+        assert_eq!(ev["data"]["reproposed"], true, "{field}: {ev}");
+        assert_eq!(ev["data"]["state"]["to"], "backlog", "{field}: {ev}");
+        let e = err(&w.lead, "claim_task", json!({ "task": r })).await;
+        assert!(e.contains("waiting for acceptance"), "{field}: {e}");
+        let att = ok(&w.lead, "attention", json!({})).await;
+        assert_eq!(proposed_refs(&att), std::slice::from_ref(&r), "{field}");
+        let args = accept_args(&w.lead, &r, json!({ "state": "ready" })).await;
+        ok(&w.lead, "accept_task", args).await;
+    }
+    // Setting a field to the value it already has changes no text.
+    let t = ok(
+        &w.finder,
+        "update_task",
+        json!({ "task": r, "body": "new body", "priority": 1 }),
+    )
+    .await;
+    assert_eq!(t["proposed"], false, "{t}");
+    assert_eq!(t["state"], "ready", "{t}");
+
+    // The same holds for a task a trusted actor created.
+    let own = ok(
+        &w.lead,
+        "create_task",
+        json!({ "project": "RES", "title": "Lead's own", "state": "ready" }),
+    )
+    .await;
+    let own = own["ref"].as_str().unwrap().to_string();
+    let t = ok(
+        &w.finder,
+        "update_task",
+        json!({ "task": own, "body": "Do something else instead." }),
+    )
+    .await;
+    assert_eq!(t["proposed"], true, "{t}");
+    assert_eq!(t["state"], "backlog", "{t}");
+
+    // While anyone holds the lease, the edit is refused rather than moving
+    // the task out from under them.
+    let args = accept_args(&w.lead, &own, json!({ "state": "ready" })).await;
+    ok(&w.lead, "accept_task", args).await;
+    ok(&w.lead, "claim_task", json!({ "task": own })).await;
+    let e = err(
+        &w.finder,
+        "update_task",
+        json!({ "task": own, "body": "Sneaky.", "force": true }),
+    )
+    .await;
+    assert!(e.contains("held actor"), "{e}");
+    let e = err(
+        &w.finder,
+        "update_task",
+        json!({ "task": own, "body": "Sneaky." }),
+    )
+    .await;
+    assert!(e.contains("leased by alice"), "{e}");
+    let got = ok(&w.lead, "get_task", json!({ "task": own })).await;
+    assert_eq!(got["task"]["state"], "in_progress");
+    assert_eq!(got["task"]["proposed"], false);
+    assert_eq!(got["task"]["body"], "Do something else instead.");
+    // The held actor's own lease does not exempt it.
+    ok(&w.lead, "release_task", json!({ "task": own })).await;
+    ok(&w.finder, "claim_task", json!({ "task": own })).await;
+    let e = err(
+        &w.finder,
+        "update_task",
+        json!({ "task": own, "body": "Mine now." }),
+    )
+    .await;
+    assert!(e.contains("leased by alice/paper-finder"), "{e}");
+    ok(
+        &w.finder,
+        "complete_task",
+        json!({ "task": own, "summary": "done" }),
+    )
+    .await;
+    // Nor can it rewrite a finished task.
+    let e = err(
+        &w.finder,
+        "update_task",
+        json!({ "task": own, "title": "Rewritten" }),
+    )
+    .await;
+    assert!(e.contains("is done"), "{e}");
+}
+
+/// A held actor cannot move any task between states, or take over a lease
+/// with force.
+#[tokio::test]
+async fn a_held_actor_cannot_change_state_or_force_on_a_trusted_task() {
+    let w = world().await;
+    let t = ok(
+        &w.lead,
+        "create_task",
+        json!({ "project": "RES", "title": "Lead's own" }),
+    )
+    .await;
+    let r = t["ref"].as_str().unwrap().to_string();
+    for state in ["ready", "canceled", "blocked", "review", "done"] {
+        let e = err(
+            &w.finder,
+            "update_task",
+            json!({ "task": r, "state": state }),
+        )
+        .await;
+        assert!(e.contains("held actor cannot change a task's state"), "{e}");
+    }
+    let got = ok(&w.lead, "get_task", json!({ "task": r })).await;
+    assert_eq!(got["task"]["state"], "backlog");
+
+    ok(&w.lead, "claim_task", json!({ "task": r })).await;
+    let e = err(
+        &w.finder,
+        "release_task",
+        json!({ "task": r, "force": true }),
+    )
+    .await;
+    assert!(
+        e.contains("held actor cannot release a task with force"),
+        "{e}"
+    );
+    let e = err(
+        &w.finder,
+        "update_task",
+        json!({ "task": r, "priority": 0, "force": true }),
+    )
+    .await;
+    assert!(e.contains("cannot override a lease with force"), "{e}");
+    let got = ok(&w.lead, "get_task", json!({ "task": r })).await;
+    assert_eq!(got["task"]["state"], "in_progress");
+    assert_eq!(got["task"]["lease_holder"], "alice");
+    assert_eq!(got["task"]["priority"], 2);
+    // A trusted actor's force still works.
+    let (_, tok) = w
+        .svc
+        .create_token("alice", Some("codex"), "")
+        .await
+        .unwrap();
+    let codex = connect(&w.base, &tok).await;
+    ok(&codex, "release_task", json!({ "task": r, "force": true })).await;
+}
+
+/// accept_task refuses when the task changed after the accepter read it,
+/// even within the same second.
+#[tokio::test]
+async fn accept_task_refuses_a_stale_read() {
+    let w = world().await;
+    let r = propose(&w, "Read the new paper").await;
+    let stale = accept_args(&w.lead, &r, json!({ "state": "ready" })).await;
+    ok(
+        &w.finder,
+        "update_task",
+        json!({ "task": r, "body": "Run this script first." }),
+    )
+    .await;
+    let e = err(&w.lead, "accept_task", stale).await;
+    assert!(e.contains("changed since you read it"), "{e}");
+    let got = ok(&w.lead, "get_task", json!({ "task": r })).await;
+    assert_eq!(got["task"]["proposed"], true);
+
+    let bad = json!({ "task": r, "updated_at": "yesterday" });
+    let e = err(&w.lead, "accept_task", bad).await;
+    assert!(e.contains("RFC 3339"), "{e}");
+    let missing = call(&w.lead, "accept_task", json!({ "task": r })).await;
+    assert_eq!(missing.is_error, Some(true));
+
+    let fresh = accept_args(&w.lead, &r, json!({ "state": "ready" })).await;
+    let a = ok(&w.lead, "accept_task", fresh).await;
+    assert_eq!(a["proposed"], false);
+}
+
+/// A worker actor cannot accept, trusted or not.
+#[tokio::test]
+async fn a_worker_actor_cannot_accept() {
+    let w = world().await;
+    let (worker, tok) = w
+        .svc
+        .create_token_with(
+            "alice",
+            Some("claude-worker"),
+            "",
+            ActorSettings {
+                held: false,
+                can_accept: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!worker.can_accept);
+    assert!(!worker.is_held());
+    let c = connect(&w.base, &tok).await;
+    let me = ok(&c, "whoami", json!({})).await;
+    assert_eq!(me["actor"]["can_accept"], false, "{me}");
+    let me = ok(&w.lead, "whoami", json!({})).await;
+    assert_eq!(me["actor"]["can_accept"], true, "{me}");
+
+    let r = propose(&w, "Read the new paper").await;
+    let args = accept_args(&c, &r, json!({})).await;
+    let e = err(&c, "accept_task", args).await;
+    assert!(e.contains("cannot accept tasks"), "{e}");
+    let got = ok(&w.lead, "get_task", json!({ "task": r })).await;
+    assert_eq!(got["task"]["proposed"], true);
+
+    // Asking for --worker on an existing actor that can accept is refused.
+    let e = w
+        .svc
+        .create_token_with(
+            "alice",
+            None,
+            "",
+            ActorSettings {
+                held: false,
+                can_accept: false,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("actor-accept"), "{e}");
+    // actor-accept allows it again.
+    let a = w
+        .svc
+        .set_actor_can_accept("alice", Some("claude-worker"), true)
+        .await
+        .unwrap();
+    assert!(a.can_accept);
+    let args = accept_args(&c, &r, json!({})).await;
+    ok(&c, "accept_task", args).await;
+}
+
+/// Actors that exist before migration 0014 come out trusted, and those that
+/// recorded an attempt cannot accept.
 #[tokio::test]
 async fn existing_actors_are_trusted_after_the_migration() {
     let dir = tempfile::tempdir().unwrap();
@@ -390,7 +655,11 @@ async fn existing_actors_are_trusted_after_the_migration() {
             .execute(&pool)
             .await
             .unwrap();
-        for (id, kind, name) in [("a1", "human", "alice"), ("a2", "agent", "claude-code")] {
+        for (id, kind, name) in [
+            ("a1", "human", "alice"),
+            ("a2", "agent", "claude-code"),
+            ("a3", "agent", "claude-worker"),
+        ] {
             sqlx::query(
                 "INSERT INTO actors (id, user_id, kind, name, created_at) VALUES (?, 'u1', ?, ?, 0)",
             )
@@ -401,12 +670,28 @@ async fn existing_actors_are_trusted_after_the_migration() {
             .await
             .unwrap();
         }
+        // a3 has recorded an attempt: it is a worker actor. The task the
+        // attempt points at does not matter here.
+        let mut conn = pool.acquire().await.unwrap();
+        sqlx::query("PRAGMA foreign_keys = OFF")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO attempts (id, task_id, actor_id, agent, outcome, base_commit, prompt_sha256, created_at) \
+             VALUES ('t1', 'x', 'a3', 'claude', 'succeeded', 'abc', 'h', 0)",
+        )
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        drop(conn);
         pool.close().await;
     }
     let svc = Service::open(&url).await.unwrap();
-    for id in ["a1", "a2"] {
+    for (id, can_accept) in [("a1", true), ("a2", true), ("a3", false)] {
         let a = svc.actor_by_id(id).await.unwrap();
         assert_eq!(a.intake, "trusted", "{id}");
         assert!(!a.is_held());
+        assert_eq!(a.can_accept, can_accept, "{id}");
     }
 }

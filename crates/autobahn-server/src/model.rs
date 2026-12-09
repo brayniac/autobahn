@@ -38,6 +38,10 @@ pub struct Actor {
     /// "trusted" or "held". Tasks a held actor creates are proposed: they
     /// wait in backlog until a trusted actor accepts them with accept_task.
     pub intake: String,
+    /// Whether accept_task is open to this actor. False for worker actors
+    /// (the ones autobahn-client's dispatch runs workers with), so a worker
+    /// cannot accept a task it or another held actor proposed.
+    pub can_accept: bool,
 }
 
 impl Actor {
