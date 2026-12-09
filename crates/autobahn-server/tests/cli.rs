@@ -180,5 +180,71 @@ async fn token_create_held_and_actor_intake_through_the_binary() {
     assert!(human.is_held());
 }
 
+#[tokio::test]
+async fn token_create_worker_and_actor_accept_through_the_binary() {
+    use autobahn_server::service::Service;
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("autobahn.db");
+    stdout(&run(&db, &["user-add", "brian", "--name", "Brian"]));
+    let worker = run(
+        &db,
+        &[
+            "token-create",
+            "brian",
+            "--agent",
+            "claude-worker",
+            "--worker",
+        ],
+    );
+    stdout(&worker);
+    let err = String::from_utf8_lossy(&worker.stderr);
+    assert!(
+        err.contains("brian/claude-worker (trusted, cannot accept tasks"),
+        "{err}"
+    );
+    // Without --worker a new actor can accept.
+    let plain = run(&db, &["token-create", "brian", "--agent", "codex"]);
+    let err = String::from_utf8_lossy(&plain.stderr);
+    assert!(
+        err.contains("brian/codex (trusted, can accept tasks"),
+        "{err}"
+    );
+    // --worker on an existing actor that can accept is refused.
+    let refused = run(
+        &db,
+        &["token-create", "brian", "--agent", "codex", "--worker"],
+    );
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("actor-accept"));
+
+    assert_eq!(
+        stdout(&run(
+            &db,
+            &["actor-accept", "brian", "--agent", "codex", "deny"]
+        ))
+        .trim(),
+        "brian/codex cannot accept tasks"
+    );
+    assert_eq!(
+        stdout(&run(
+            &db,
+            &["actor-accept", "brian", "--agent", "claude-worker", "allow"]
+        ))
+        .trim(),
+        "brian/claude-worker can accept tasks"
+    );
+    assert!(
+        !run(&db, &["actor-accept", "brian", "maybe"])
+            .status
+            .success()
+    );
+
+    let svc = Service::open(&format!("sqlite://{}", db.display()))
+        .await
+        .unwrap();
+    let (codex, _) = svc.create_token("brian", Some("codex"), "").await.unwrap();
+    assert!(!codex.can_accept);
+}
+
 #[path = "../../../test-support/hygiene.rs"]
 mod hygiene;
