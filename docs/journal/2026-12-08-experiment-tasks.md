@@ -4,7 +4,7 @@ opened: 2026-12-08
 updated: 2026-12-09
 task: AB-148
 branch: task/ab-148
-prs: []
+prs: [93]
 ---
 # Experiment tasks: SystemsLab questions as tasks that park and get a method review
 
@@ -18,9 +18,12 @@ reviewed for method rather than code.
 
 Outcome: the convention, prompt, park/resume path and method review shipped
 in 0.1.16 (#93). The pilot, AB-152, parked on SystemsLab, was resumed by
-`autobahn-client resume`, and passed a park-time method review; the
-resumed attempt's review rejected three statements in its doc, which were
-corrected (autobahn doc `experiments/ab-152-vfork-window-cpus`). The
+`autobahn-client resume`, and passed a park-time method review. The
+resumed attempt's method review (01a25b94) returned reject for the doc
+text: one unsupported claim (that the environment was unchanged, when the
+image build differed), one unsupported phrase ("worst condition"), a
+Cargo.lock comparison not made, and a missing hypothesis. The lead applied
+the corrections (autobahn doc `experiments/ab-152-vfork-window-cpus`). The
 resumed worker had no autobahn MCP because `resume` ran without
 `CLAUDE_CONFIG_DIR` (AB-154).
 
@@ -134,14 +137,23 @@ subscription). Both attempts ran claude-opus-5-5.
 | 01a25b8f (resume, results) | 18 | 140 s | 12,523 | 59,937 | 967,268 | $0.92 |
 | Total | 35 | 232 s | 20,116 | 129,982 | 1,934,587 | $1.83 |
 
-The experiment queued 87 minutes behind other jobs and ran 42 s; no worker
-ran during the queue, and `resume` was run by hand once the experiment was
-`success`. The resumed attempt wrote 59,937 tokens to cache over the whole
-attempt, which is the extra session start inferred before the pilot
-(about 45k for a fresh worker's first turn, plus re-reading the runs). No
-waiting run was made, so the comparison with waiting is still inferred: a
-worker blocked for 87 minutes would have held a job slot and, past the
-prompt cache's lifetime, re-written its context on the next turn.
+The experiment queued 87 minutes behind other jobs and ran about 41 s; no
+worker ran during the queue. `resume` was run by hand about 15 h after the
+experiment reached `success` (no resume timer is installed).
+
+The resumed attempt's first turn had a 41,680-token context (29,608 written
+to cache, 12,072 read). That is the measured cost of the second session
+start, and it is close to the first-turn context of about 45k inferred
+before the pilot (attempt 01a251e7). The rest of its 59,937 cache-write
+tokens came from reading the results and writing the doc, which a waiting
+worker would also have done. This worker had no autobahn MCP tools
+(AB-154), so a normal resume's first turn would be larger, by an amount not
+measured.
+
+No waiting run was made, so the comparison with waiting is still inferred:
+a worker blocked for 87 minutes would have held a job slot and, past the
+prompt cache's 1-hour lifetime (both attempts' cache writes are
+`ephemeral_1h`), re-written its context on the next turn.
 
 ## Ruled out
 
@@ -176,9 +188,10 @@ prompt cache's lifetime, re-written its context on the next turn.
 
 ## Left to do
 
-- AB-154: `resume` and `maintain` started the worker without the variables
-  in the worker's `env` list when the shell lacked them; the pilot's resumed
-  worker ran in another Claude profile and its autobahn MCP returned 401.
+- AB-154: `resume` (observed in the pilot) and `maintain` (same
+  `Dispatcher::worker_env` path) start the worker without the worker's
+  `env` variables when the shell lacks them; the pilot's resumed worker ran
+  in another Claude profile and its autobahn MCP returned 401.
 - A default worker for `resume` (`[experiment] worker` in `client.toml`);
   `--worker` is required until then.
 - A waiting run, if the comparison above needs a measured side.
