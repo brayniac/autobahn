@@ -659,6 +659,11 @@ pub fn main(args: &[String]) -> i32 {
                 ..Default::default()
             },
         );
+        // A refusal here, before the lock, touches no task and counts no
+        // try; dispatch's own check refuses each task (AB-154).
+        if !a.dry_run {
+            dispatcher.require_env(&a.worker)?;
+        }
         let live = Live {
             tracker: Tracker::new(&server, &token),
             dispatcher,

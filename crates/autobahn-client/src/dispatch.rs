@@ -42,6 +42,11 @@ use crate::tracker::{RetryPolicy, Tracker};
 
 /// Environment variables every worker gets, if set in the client process.
 /// Everything else is dropped unless the worker config names it.
+/// How to fix a refusal for a worker `env` variable the client lacks.
+const MISSING_ENV_FIX: &str = "set them in the environment this command runs in (for a \
+     timer, its EnvironmentFile or EnvironmentVariables), or remove them from the worker's \
+     env in client.toml";
+
 const BASE_ENV: &[&str] = &[
     "PATH",
     "HOME",
@@ -683,6 +688,38 @@ impl Dispatcher {
             .collect()
     }
 
+    /// A sentence naming worker `name`'s `env` variables that the client's
+    /// environment does not set, or `None` when it sets them all.
+    fn missing_env_message(&self, name: &str, w: &WorkerConfig) -> Option<String> {
+        let missing = self.missing_env(w);
+        if missing.is_empty() {
+            return None;
+        }
+        let names = missing.join(", ");
+        let profile = if missing.iter().any(|n| n == "CLAUDE_CONFIG_DIR") {
+            " (a Claude Code worker without CLAUDE_CONFIG_DIR runs in the default profile)"
+        } else {
+            ""
+        };
+        Some(format!(
+            "worker {name} lists {names} in env, and this client's environment does not \
+             set {names}, so the worker starts without them{profile}"
+        ))
+    }
+
+    /// Fails, naming the variables, when worker `name` lists in `env` a
+    /// variable the client's environment does not set. `resume` and
+    /// `maintain` call it before taking a project lock or reading any task,
+    /// so a refusal touches no task, retry count or cursor.
+    pub fn require_env(&self, name: &str) -> Result<()> {
+        let cfg = self.current();
+        let w = cfg.check_dispatch(name)?;
+        match self.missing_env_message(name, w) {
+            Some(m) => bail!("{m}; {MISSING_ENV_FIX}"),
+            None => Ok(()),
+        }
+    }
+
     /// Jobs on `task` that are not `done`, as (id, phase).
     fn unfinished_on_task(&self, task: &str) -> Vec<(String, Phase)> {
         let layout = self.layout();
@@ -795,27 +832,11 @@ impl Dispatcher {
     ) -> Result<Job> {
         // 1.
         let w = cfg.check_dispatch(worker)?.clone();
-        let missing_env = self.missing_env(&w);
-        let missing_env_msg = (!missing_env.is_empty()).then(|| {
-            let names = missing_env.join(", ");
-            let profile = if missing_env.iter().any(|n| n == "CLAUDE_CONFIG_DIR") {
-                " (a Claude Code worker without CLAUDE_CONFIG_DIR runs in the default profile)"
-            } else {
-                ""
-            };
-            format!(
-                "worker {worker} lists {names} in env, and this client's environment \
-                 does not have it, so the worker starts without it{profile}"
-            )
-        });
+        let missing_env_msg = self.missing_env_message(worker, &w);
         if opts.require_env
             && let Some(m) = &missing_env_msg
         {
-            bail!(
-                "{m}; set it in the environment this command runs in (for a timer, \
-                 its EnvironmentFile or EnvironmentVariables), or remove it from the \
-                 worker's env in client.toml"
-            );
+            bail!("{m}; {MISSING_ENV_FIX}");
         }
         let token = w.resolve_token(worker, &self.parent_env)?;
         let tracker = Arc::new(Tracker::new(server, &token));
