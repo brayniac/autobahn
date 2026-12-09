@@ -238,6 +238,21 @@ async fn accept_task_makes_it_claimable_and_records_who_accepted() {
     assert_eq!(ev["actor"], "alice");
     assert_eq!(ev["data"]["proposed_by"], "alice/paper-finder");
     assert_eq!(ev["data"]["state"]["to"], "ready");
+    // catch_up reports it.
+    let cu = ok(
+        &w.lead,
+        "catch_up",
+        json!({ "since": "2000-01-01T00:00:00Z", "projects": ["RES"] }),
+    )
+    .await;
+    assert!(
+        cu["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "task_accepted"),
+        "{cu}"
+    );
 
     // Accepting twice is refused.
     let args = accept_args(&w.lead, &r, json!({})).await;

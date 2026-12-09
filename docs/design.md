@@ -36,7 +36,11 @@ same audit record whichever interface it came through.
   tasks are created as asked. A held actor's tasks are proposed and wait for
   a trusted actor to accept them; see "Intake gate" below. New actors are
   trusted; `token-create --held` creates one held, and `actor-intake`
-  changes an existing one.
+  changes an existing one. Each actor also has `can_accept`
+  (`actors.can_accept`, migration 0014): whether `accept_task` is open to
+  it. It is false for worker actors, the ones autobahn-client's dispatch
+  runs workers with; `token-create --worker` creates one so, and
+  `actor-accept` changes an existing one.
 - **token**: a bearer token for one actor. Only the SHA-256 hash is stored.
 - **customer**: the top-level access boundary. A non-admin user sees a customer
   only if they are in `customer_members`.
@@ -47,8 +51,9 @@ same audit record whichever interface it came through.
 - **task**: `<KEY>-<n>`, numbered per project. States: `backlog`, `ready`,
   `in_progress`, `review`, `blocked`, `done`, `canceled`. Has at most one
   workstream and any number of labels. `proposed` (a column, so the creator
-  cannot clear it with `update_task`) is set on a task a held actor created
-  until a trusted actor accepts it.
+  cannot clear it with `update_task`) is set on a task a held actor created,
+  or whose title, body or acceptance a held actor changed, until a trusted
+  actor accepts it.
 - **workstream**: the goal a set of tasks in one project serves, such as
   "inference gateway" or "worker reliability". See "Workstreams and labels"
   below.
@@ -231,13 +236,16 @@ State transitions, by call:
 | `in_progress`, claimed from `review` | lease expiry (sweeper) | `review` |
 | `in_progress`, otherwise | lease expiry (sweeper) | `ready` |
 | any other state | lease expiry (sweeper) | unchanged |
-| any, not proposed | `update_task` with a state | that state; never `in_progress` |
+| any, not proposed | `update_task` with a state, by a trusted actor | that state; never `in_progress` |
+| any | `update_task` with a state, by a held actor | refused |
+| any, no live lease, not `done` or `canceled` | `update_task` changing title, body or acceptance, by a held actor | `backlog`; proposed |
+| any, with a live lease (anyone's), or `done` or `canceled` | `update_task` changing title, body or acceptance, by a held actor | refused |
+| leased by another actor | `release_task` with `force`, by a held actor | refused |
 | proposed | `create_task` by a held actor | `backlog`, whatever state was asked for |
 | proposed | `claim_task`, `release_task`, `complete_task` | refused |
-| proposed | `update_task` with a state, by a held actor | refused |
 | proposed | `update_task` with state `canceled`, by a trusted actor | `canceled` (declined); still proposed |
 | proposed | `update_task` with any other state | refused; use `accept_task` |
-| proposed (any state) | `accept_task` by a trusted actor | `backlog` (default) or `ready`; no longer proposed |
+| proposed (any state) | `accept_task` by a trusted actor that can accept, with the current `updated_at` | `backlog` (default) or `ready`; no longer proposed |
 
 Leases apply to humans too. Once the web UI accepts writes, it will renew a
 lease while the task is open and assigned to the viewer.
@@ -247,7 +255,9 @@ lease while the task is open and assigned to the viewer.
 Agents the owner did not start (a paper finder, the maintainer's triage
 worker) create tasks. Their tokens are for `held` actors, so no lead
 session or worker picks up such a task before someone trusted has looked at
-it (AB-155).
+it (AB-155). The gate covers text as well as creation: nothing a held actor
+wrote into a task's title, body or acceptance is claimable until a trusted
+actor has accepted that text.
 
 - `create_task` by a held actor sets `tasks.proposed = 1` and puts the task
   in `backlog` whatever state it asked for. The `task_created` event carries
@@ -255,12 +265,38 @@ it (AB-155).
 - While a task is proposed, `claim_task`, `release_task` and
   `complete_task` refuse it with a conflict saying it is waiting for
   acceptance and who proposed it. autobahn-client's `dispatch` and `pickup`
-  claim through `claim_task` and return that error. A held actor's
-  `update_task` cannot change its state; its other fields stay editable.
-- A trusted actor accepts with `accept_task` (task, optional state
-  `backlog` or `ready`, optional priority). It clears the marker and
-  records `task_accepted` with `proposed_by` and the state and priority
-  before and after. A held actor's `accept_task` is refused.
+  claim through `claim_task` and return that error.
+- A held actor cannot change the state of any task with `update_task`, its
+  own or another actor's, proposed or not. It cannot use `force`: not on
+  `update_task` over another actor's lease, and not on `release_task`. It
+  can still release a lease it holds itself.
+- A held actor's `update_task` that changes a task's title, body or
+  acceptance (to a value different from the current one) makes the task
+  proposed again and moves it to `backlog`, whoever created it and whether
+  or not it was accepted before. The `task_updated` event carries
+  `reproposed: true` and the state change. The task then needs
+  `accept_task` again. Such an edit is refused while anyone holds a live
+  lease on the task, the held actor included, rather than moving the task
+  back to `backlog` under the worker holding it; and it is refused on a
+  `done` or `canceled` task. Its other fields (priority, assignee,
+  workstream, labels) stay editable without re-proposing.
+- A trusted actor accepts with `accept_task` (task, the task's `updated_at`
+  as the accepter read it, optional state `backlog` or `ready`, optional
+  priority). If the task's `updated_at` differs from the one passed, the
+  call is refused with a conflict, so the accepter approves the text it
+  read. `updated_at` is shown to the second, so every write to a proposed
+  task, and every edit that re-proposes one, moves `updated_at` to at least
+  the start of the next second; two versions of a proposed task never show
+  the same `updated_at`. Accepting clears the marker and records
+  `task_accepted` with `proposed_by` and the state and priority before and
+  after.
+- `accept_task` is refused for a held actor, and for an actor with
+  `can_accept` false. Migration 0014 sets `can_accept` false for every
+  actor that has recorded an attempt (`attempts.actor_id`: autobahn-client's
+  dispatch records attempts with the worker's token), true for the rest.
+  New actors can accept unless created with `token-create --worker`;
+  `actor-accept HANDLE [--agent NAME] allow|deny` changes an existing one.
+  `whoami` shows `can_accept`.
 - A trusted actor declines with `update_task` state `canceled`. The
   `task_updated` event carries `declined: true`. The task keeps its marker,
   so reopening it takes `accept_task` and a held actor cannot reopen it.
@@ -269,8 +305,8 @@ it (AB-155).
   listed.
 - `get_task`, `search_tasks`, `project_brief` and the task write
   acknowledgements carry `proposed`. `whoami` shows the caller's `intake`.
-- Changing an actor's intake (`actor-intake`) affects tasks created after
-  it. Tasks already proposed stay proposed until accepted.
+- Changing an actor's intake (`actor-intake`) affects tasks created and
+  edits made after it. Tasks already proposed stay proposed until accepted.
 
 The setting is per actor, not per project. The web UI (AB-6) is read-only
 and will show proposed tasks as an inbox; triage is through MCP.
@@ -5170,7 +5206,7 @@ Limits of what the server knows:
 in a window, oldest first, for the named projects or, with none named, every
 visible project. It returns data only; the calling agent summarises it
 and finds themes. Event kinds included: `task_created`, `task_claimed`,
-`task_released`, `task_completed`, `task_updated`, `handoff_written` (with
+`task_released`, `task_completed`, `task_updated`, `task_accepted`, `handoff_written` (with
 `handoff.title`, the first non-blank line that is not a `#` heading (as
 defined for `attention` above), trimmed; if every non-blank line is a
 heading, the text of the first heading that has text, else empty; and
@@ -5266,7 +5302,8 @@ while writes fail.
 | `create_customer`, `create_project`, `update_project` | Setup. `create_customer` is admin-only. `update_project` sets `repos`, the GitHub repositories the maintainer sweeps. |
 | `search_tasks` | Filter by text, project, state, `mine`, workstream, label. `detail` brief (default) or full. |
 | `get_task` | Task detail and its event history. `detail` full (default) or brief. |
-| `create_task`, `update_task` | Task edits, including workstream and labels. Return an acknowledgement. |
+| `create_task`, `update_task` | Task edits, including workstream and labels. Return an acknowledgement. A held actor's tasks and text edits are proposed; see "Intake gate". |
+| `accept_task` | Accept a proposed task at the `updated_at` the caller read, to `backlog` or `ready`. Refused for held actors and actors that cannot accept. See "Intake gate". |
 | `create_workstream`, `update_workstream`, `list_workstreams` | A project's goals. See "Workstreams and labels". |
 | `claim_task`, `log_progress`, `release_task`, `complete_task` | Work on a task under a lease. `claim_task` returns the latest handoff; `release_task` accepts one. |
 | `write_handoff`, `list_handoffs` | Checkpoint a task you hold, and read a task's handoffs. |
@@ -5286,7 +5323,7 @@ Write tools return an acknowledgement and never the text the caller sent:
 
 | Tool | Result |
 |---|---|
-| `create_task`, `complete_task` | `ref`, `project`, `title`, `state`, `priority`, `assignee`, `workstream`, `labels`, `lease_holder`, `lease_expires_at`, `updated_at`. No `body`, no `acceptance`. |
+| `create_task`, `complete_task`, `accept_task` | `ref`, `project`, `title`, `state`, `priority`, `assignee`, `workstream`, `labels`, `lease_holder`, `lease_expires_at`, `updated_at`, `proposed`. No `body`, no `acceptance`. |
 | `update_task` | The same, and `changed`: the names of the fields the call set. |
 | `write_handoff` | `id`, `task`, `author`, `code`, `agent`, `created_at`. No `body`. |
 | `review_attempt` | `id`, `attempt`, `reviewer`, `verdict`, `findings` and `claims` as counts, `created_at`. No findings, claims or corrected handoff. |

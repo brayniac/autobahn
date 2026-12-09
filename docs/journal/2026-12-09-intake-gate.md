@@ -16,6 +16,13 @@ maintainer's triage worker) will create tasks. The owner decided on
 held actor's tasks wait until a trusted actor accepts them, so no lead
 session or dispatched worker picks one up first. Triage is through MCP.
 
+Review 01a25bfa (verdict reject) found two gaps in the first attempt: a held
+actor could edit the text of a task after it was accepted, and could change
+the state of tasks it did not create. The owner decided on 2026-12-09 that
+the gate must mean nothing a held actor wrote into a task is worked on
+before a trusted actor accepted that text, and that worker actors cannot
+accept, enforced by the server. The second round below closes both.
+
 ## What changed
 
 - Migration `crates/autobahn-server/migrations/0014_intake_gate.sql` adds
@@ -42,6 +49,26 @@ session or dispatched worker picks one up first. Triage is through MCP.
   `Actor.intake` (so `whoami` shows it).
 - Admin CLI (`src/main.rs`): `token-create --held` creates the actor held;
   `actor-intake HANDLE [--agent NAME] trusted|held` changes one.
+- Second round (f77cda0, 28ca825):
+  - A held actor's `update_task` that changes title, body or acceptance
+    sets `proposed = 1` and state `backlog` on any task, and records
+    `reproposed: true` in `task_updated`. Refused while anyone holds a live
+    lease on the task and on `done`/`canceled` tasks.
+  - A held actor cannot change any task's state with `update_task`, cannot
+    use `force` on `update_task` over another actor's lease, and cannot
+    `release_task` with `force` a lease it does not hold.
+  - `accept_task` requires `updated_at` (RFC 3339) and refuses with a
+    conflict when the task's `updated_at` is in a different second.
+    `update_task` on a proposed task, and an edit that re-proposes one,
+    writes `updated_at = max(now, start of the second after the previous
+    updated_at)`, so each version of a proposed task shows a distinct
+    second-precision `updated_at`.
+  - `actors.can_accept` (integer, default 1), added to migration 0014
+    (0014 is unreleased). The migration sets it to 0 for every
+    `attempts.actor_id`. `accept_task` refuses an actor with it false.
+    `Actor.can_accept` is shown by `whoami`. CLI: `token-create --worker`
+    and `actor-accept HANDLE [--agent NAME] allow|deny`.
+    `Service::create_token_with` takes `ActorSettings { held, can_accept }`.
 - autobahn-client needed no code change: `dispatch` and `pickup` claim with
   `claim_task` and return its error. `a_proposed_task_is_not_dispatched`
   (`crates/autobahn-client/tests/dispatch.rs`) and
@@ -65,8 +92,40 @@ session or dispatched worker picks one up first. Triage is through MCP.
   way to change an existing actor.
 - `actor-intake` does not touch tasks already proposed: making an actor
   trusted is not an acceptance of its earlier tasks.
-- A held actor's `update_task` of a task that is not proposed is unchanged.
-  The task scoped the restriction to proposed tasks.
+- Superseded by the owner's 2026-12-09 decision: the first round left a
+  held actor's `update_task` of a task that is not proposed unchanged,
+  because the task scoped the restriction to proposed tasks. Review
+  01a25bfa showed that let a held actor rewrite an accepted task or move a
+  trusted actor's task to `ready`.
+- A held text edit on a leased task is refused rather than re-proposing it
+  and ending the lease: re-proposing would move the task back to `backlog`
+  under a worker that is running on it, and the worker's later
+  `log_progress` or `complete_task` would then fail without it being told
+  why. The held actor's own lease gets the same refusal, so the rule is
+  one sentence (refused while anyone holds a live lease).
+- A held text edit on a `done` or `canceled` task is refused. Re-proposing
+  would reopen a finished task into the proposed inbox, and would let a
+  held actor resubmit a declined task without limit.
+- Setting title, body or acceptance to the value it already has does not
+  re-propose: no text changed, so no new text needs accepting.
+- Priority, assignee, workstream and labels edits by a held actor do not
+  re-propose. The owner's decision names the text; these fields do not put
+  new instructions in front of a worker.
+- `accept_task`'s `updated_at` is required. No caller outside the server's
+  own tests used `accept_task` (grep of the workspace, plugins and prompts).
+- `updated_at` is serialized to the second (`model::ts::fmt`). Rather than
+  change the timestamp format every client reads, writes to a proposed task
+  advance `updated_at` to the next second. The cost is an `updated_at` up
+  to one second in the future after rapid edits.
+- `can_accept` is set from `attempts.actor_id`; the attempts table has no
+  `recorded_by` column. autobahn-client's dispatch posts attempts with the
+  worker's token (`Tracker::new(server, &token)` with the worker's
+  resolved token in `dispatch_with`, `crates/autobahn-client/src/dispatch.rs`),
+  so that column holds worker actors. An owner who configured their own
+  token as a worker's would come out unable to accept;
+  `actor-accept HANDLE allow` fixes it.
+- `token-create --worker` on an existing actor that can accept is refused,
+  as `--held` is, for the same reason.
 
 ## Ruled out
 
@@ -78,7 +137,9 @@ session or dispatched worker picks one up first. Triage is through MCP.
 
 ## Verification
 
-- `cargo test -p autobahn-server --test intake`: 6 tests pass.
+- First round: `cargo test -p autobahn-server --test intake` ran 5 tests
+  over MCP plus the migration test, 6 in all. (The first handoff said 6
+  over MCP plus one; that was wrong.)
 - Mutation: removing the `before.proposed` check in `claim_task` made
   `a_held_actors_task_is_proposed_in_backlog_and_cannot_be_claimed` and
   `attention_lists_proposed_tasks_oldest_first_until_accepted_or_declined`
@@ -90,8 +151,36 @@ session or dispatched worker picks one up first. Triage is through MCP.
   `token_create_held_and_actor_intake_through_the_binary`, pass on their own.
 - `cargo clippy --all-targets -- -D warnings` and `cargo fmt --all --check`
   clean at f8fe0b7.
+- Second round: `cargo test -p autobahn-server --test intake` runs 9 tests
+  over MCP plus the migration test; all pass. New:
+  `a_held_actors_edit_of_an_accepted_task_reproposes_it`,
+  `a_held_actor_cannot_change_state_or_force_on_a_trusted_task`,
+  `accept_task_refuses_a_stale_read`, `a_worker_actor_cannot_accept`; the
+  migration test now also inserts an attempt and checks `can_accept`.
+  `token_create_worker_and_actor_accept_through_the_binary` in
+  `tests/cli.rs` covers the CLI.
+- Second-round mutations, one at a time, each failed at least one intake
+  test and was restored: re-proposal off (`reproposes = false`); held state
+  check off; held `release_task` force check off; held `update_task` force
+  check off; stale `updated_at` check off; the next-second `updated_at`
+  bump off (the stale-read test fails because both reads fall in the same
+  second; it would pass by chance if the test crossed a second boundary
+  between the two reads); `can_accept` check off; held-edit lease refusal
+  off; held-edit done/canceled refusal off; `claim_task`'s proposed check
+  off; the migration's `UPDATE actors SET can_accept = 0` removed.
+- `cargo test --workspace` at 28ca825: 34 test binaries passed, exit 0.
+  `cargo clippy --all-targets -- -D warnings` exit 0 and
+  `cargo fmt --all -- --check` clean after the `catch_up` assertion was
+  added to `accept_task_makes_it_claimable_and_records_who_accepted`.
 
 ## Left to do
+
+- Text a held actor writes outside the task's own fields is not gated: a
+  handoff (`write_handoff`, or `release_task`'s handoff) on a task it
+  leases, `log_progress` notes, and docs (`write_doc`). The next worker
+  reads a handoff before starting. Held actors can still claim accepted
+  tasks. Reopen if held actors are expected to claim tasks; the options are
+  refusing `claim_task` for held actors or gating their handoffs.
 
 - The web UI inbox for proposed tasks (AB-6).
 - Notifications when a task is proposed: out of scope.

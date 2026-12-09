@@ -11,6 +11,10 @@ and a `v<digit>` tag builds the server's Debian package.
   every actor and sets every existing actor to `trusted`, so current
   tokens behave as before. New actors are also `trusted` unless created
   with `token-create --held`.
+- Migration 0014 also adds `can_accept` to every actor: false for each
+  actor that has recorded an attempt (the worker tokens autobahn-client's
+  dispatch uses), true for the rest. Create new worker tokens with
+  `token-create --worker`; fix a misclassified actor with `actor-accept`.
 
 ### Added
 
@@ -21,13 +25,19 @@ and a `v<digit>` tag builds the server's Debian package.
   acceptance (autobahn-client's `dispatch` and `pickup` return that
   error), and the held actor cannot change its state. A trusted actor
   accepts it with the new MCP tool `accept_task` (state `backlog` or
-  `ready`, optional priority), or declines it with `update_task` state
-  `canceled`; both are recorded in the task's history. `attention` has a
+  `ready`, optional priority, and the task's `updated_at` as read; it is
+  refused if the task changed since), or declines it with `update_task`
+  state `canceled`; both are recorded in the task's history. A held actor
+  cannot change the state of any task, cannot use `force` on
+  `update_task` or `release_task`, and its change to a task's title, body
+  or acceptance makes the task proposed again in `backlog` (refused while
+  anyone holds the task's lease, and on done or canceled tasks).
+  `accept_task` is refused for worker actors (`can_accept` false). `attention` has a
   new kind, `proposed`, listing these tasks oldest first with the creator
   in `why`. Tasks carry a `proposed` field in `get_task`, `search_tasks`,
   `project_brief` and write acknowledgements, and `whoami` shows the
-  caller's `intake`. New admin command `actor-intake` and flag
-  `token-create --held`.
+  caller's `intake` and `can_accept`. New admin commands `actor-intake`
+  and `actor-accept`, and flags `token-create --held` and `--worker`.
 
 ## 0.1.17 - 2026-12-09
 
