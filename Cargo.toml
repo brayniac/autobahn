@@ -5,6 +5,6 @@ members = ["crates/*"]
 [workspace.package]
 # One version for every crate: a v* tag names the server package and the
 # client built from the same commit.
-version = "0.1.16"
+version = "0.1.17"
 edition = "2024"
 license = "MIT OR Apache-2.0"
