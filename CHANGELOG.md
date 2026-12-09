@@ -5,6 +5,17 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ## Unreleased
 
+## 0.1.17 - 2026-12-09
+
+### Upgrading from 0.1.16
+
+- Client only; the server stays on 0.1.15 and there is no migration.
+  Reinstall autobahn-client from a v0.1.17 checkout and reconnect the
+  `autobahn-client` MCP server in each session.
+- A `resume` or `maintain` timer whose worker lists variables in `env`
+  (for example `CLAUDE_CONFIG_DIR`) now exits 1 unless those variables are
+  set in the timer's environment. Add them before upgrading.
+
 ### Changed
 
 - autobahn-client: `resume` and `maintain` exit with status 1, before
