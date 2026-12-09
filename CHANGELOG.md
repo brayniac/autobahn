@@ -10,8 +10,11 @@ and a `v<digit>` tag builds the server's Debian package.
 ### Upgrading from 0.1.16
 
 - Client only; the server stays on 0.1.15 and there is no migration.
-  Reinstall autobahn-client from a v0.1.17 checkout and reconnect the
-  `autobahn-client` MCP server in each session.
+  Reinstall autobahn-client on each machine that runs it: from a v0.1.17
+  checkout, `cargo install --path crates/autobahn-client --locked`, then
+  reconnect the `autobahn-client` MCP server or start a new session. A
+  supervisor started by the 0.1.16 binary keeps running 0.1.16's code until
+  its job ends.
 - A `resume` or `maintain` timer whose worker lists variables in `env`
   (for example `CLAUDE_CONFIG_DIR`) now exits 1 unless those variables are
   set in the timer's environment. Add them before upgrading.
@@ -32,7 +35,9 @@ and a `v<digit>` tag builds the server's Debian package.
 - autobahn-client: the `autobahn-experiment` prompt tells a worker without
   the autobahn MCP tools to put the results doc's full text in its handoff,
   since files it writes in the job directory are deleted when the job ends
-  and no file outside the worktree reaches the reviewer (AB-154).
+  and no file outside the worktree reaches the reviewer. The
+  `autobahn-experiment` template version changes; `autobahn-dispatch`'s
+  does not (AB-154).
 
 ## 0.1.16 - 2026-12-08
 
