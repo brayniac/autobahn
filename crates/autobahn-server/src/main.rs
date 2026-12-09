@@ -31,6 +31,49 @@ enum TrainingMode {
     Inherit,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum Intake {
+    Trusted,
+    Held,
+}
+
+impl Intake {
+    fn as_str(self) -> &'static str {
+        match self {
+            Intake::Trusted => autobahn_server::model::INTAKE_TRUSTED,
+            Intake::Held => autobahn_server::model::INTAKE_HELD,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Accept {
+    Allow,
+    Deny,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Claim {
+    Allow,
+    Deny,
+}
+
+fn claim_word(can_claim: bool) -> &'static str {
+    if can_claim {
+        "can claim tasks"
+    } else {
+        "cannot claim tasks"
+    }
+}
+
+fn accept_word(can_accept: bool) -> &'static str {
+    if can_accept {
+        "can accept tasks"
+    } else {
+        "cannot accept tasks"
+    }
+}
+
 #[derive(Subcommand)]
 enum Cmd {
     /// Run the HTTP server (MCP at /mcp, JSON API at /api).
@@ -68,6 +111,56 @@ enum Cmd {
         agent: Option<String>,
         #[arg(long, default_value = "")]
         label: String,
+        /// Create the actor held: tasks it creates are proposed and wait
+        /// for a trusted actor's accept_task. Without it a new actor is
+        /// trusted. Refused if the actor already exists as trusted; use
+        /// actor-intake to change an existing actor.
+        #[arg(long)]
+        held: bool,
+        /// Create the actor as a worker: accept_task is refused for it.
+        /// Use for the token autobahn-client's dispatch runs a worker with.
+        /// Without it a new actor can accept. Refused if the actor already
+        /// exists and can accept; use actor-accept to change it.
+        #[arg(long)]
+        worker: bool,
+        /// Create the actor unable to claim: claim_task is refused for it,
+        /// so it can propose tasks but not work on them. Without it a new
+        /// actor can claim. Refused if the actor already exists and can
+        /// claim; use actor-claim to change it.
+        #[arg(long)]
+        no_claim: bool,
+    },
+    /// Set whether an actor may take a task's lease with claim_task: allow,
+    /// or deny (for an actor that only proposes tasks). Leases it holds are
+    /// kept until they end.
+    ActorClaim {
+        handle: String,
+        /// Agent name, e.g. claude-code. Omit for the user's own actor.
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(value_enum)]
+        claim: Claim,
+    },
+    /// Set whether an actor may accept proposed tasks with accept_task:
+    /// allow, or deny (for worker actors).
+    ActorAccept {
+        handle: String,
+        /// Agent name, e.g. claude-code. Omit for the user's own actor.
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(value_enum)]
+        accept: Accept,
+    },
+    /// Set an actor's intake: trusted (its tasks are created as asked) or
+    /// held (its tasks are proposed, in backlog, until a trusted actor
+    /// accepts them). Tasks it already proposed stay proposed.
+    ActorIntake {
+        handle: String,
+        /// Agent name, e.g. claude-code. Omit for the user's own actor.
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(value_enum)]
+        intake: Intake,
     },
     /// List tokens: id, user, agent, label and times. Never prints a token.
     TokenList {
@@ -230,10 +323,56 @@ async fn main() -> anyhow::Result<()> {
             handle,
             agent,
             label,
+            held,
+            worker,
+            no_claim,
         } => {
-            let (actor, token) = svc.create_token(&handle, agent.as_deref(), &label).await?;
-            eprintln!("token for {} (shown once):", actor.display);
+            let settings = autobahn_server::service::ActorSettings {
+                held,
+                can_accept: !worker,
+                can_claim: !no_claim,
+            };
+            let (actor, token) = svc
+                .create_token_with(&handle, agent.as_deref(), &label, settings)
+                .await?;
+            eprintln!(
+                "token for {} ({}, {}, {}, shown once):",
+                actor.display,
+                actor.intake,
+                accept_word(actor.can_accept),
+                claim_word(actor.can_claim)
+            );
             println!("{token}");
+        }
+        Cmd::ActorAccept {
+            handle,
+            agent,
+            accept,
+        } => {
+            let actor = svc
+                .set_actor_can_accept(&handle, agent.as_deref(), matches!(accept, Accept::Allow))
+                .await?;
+            println!("{} {}", actor.display, accept_word(actor.can_accept));
+        }
+        Cmd::ActorClaim {
+            handle,
+            agent,
+            claim,
+        } => {
+            let actor = svc
+                .set_actor_can_claim(&handle, agent.as_deref(), matches!(claim, Claim::Allow))
+                .await?;
+            println!("{} {}", actor.display, claim_word(actor.can_claim));
+        }
+        Cmd::ActorIntake {
+            handle,
+            agent,
+            intake,
+        } => {
+            let actor = svc
+                .set_actor_intake(&handle, agent.as_deref(), intake.as_str())
+                .await?;
+            println!("{} is {}", actor.display, actor.intake);
         }
         Cmd::TokenList { user, all } => {
             print!(

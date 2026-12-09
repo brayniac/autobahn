@@ -123,5 +123,192 @@ async fn project_rename_through_the_binary() {
     assert!(out.contains("forced past live leases on: AB-1"), "{out}");
 }
 
+#[tokio::test]
+async fn token_create_held_and_actor_intake_through_the_binary() {
+    use autobahn_server::service::Service;
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("autobahn.db");
+    stdout(&run(&db, &["user-add", "brian", "--name", "Brian"]));
+    let held = run(
+        &db,
+        &["token-create", "brian", "--agent", "finder", "--held"],
+    );
+    stdout(&held);
+    assert!(
+        String::from_utf8_lossy(&held.stderr).contains("brian/finder (held"),
+        "{}",
+        String::from_utf8_lossy(&held.stderr)
+    );
+    // Without --held a new actor is trusted.
+    let plain = run(&db, &["token-create", "brian", "--agent", "codex"]);
+    assert!(String::from_utf8_lossy(&plain.stderr).contains("brian/codex (trusted"));
+    // --held on an existing trusted actor is refused.
+    let refused = run(
+        &db,
+        &["token-create", "brian", "--agent", "codex", "--held"],
+    );
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("actor-intake"));
+
+    assert_eq!(
+        stdout(&run(
+            &db,
+            &["actor-intake", "brian", "--agent", "finder", "trusted"]
+        ))
+        .trim(),
+        "brian/finder is trusted"
+    );
+    assert_eq!(
+        stdout(&run(&db, &["actor-intake", "brian", "held"])).trim(),
+        "brian is held"
+    );
+    assert!(
+        !run(&db, &["actor-intake", "brian", "maybe"])
+            .status
+            .success()
+    );
+    assert!(
+        !run(&db, &["actor-intake", "brian", "--agent", "nobody", "held"])
+            .status
+            .success()
+    );
+
+    let svc = Service::open(&format!("sqlite://{}", db.display()))
+        .await
+        .unwrap();
+    let (human, _) = svc.create_token("brian", None, "").await.unwrap();
+    assert!(human.is_held());
+}
+
+#[tokio::test]
+async fn token_create_worker_and_actor_accept_through_the_binary() {
+    use autobahn_server::service::Service;
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("autobahn.db");
+    stdout(&run(&db, &["user-add", "brian", "--name", "Brian"]));
+    let worker = run(
+        &db,
+        &[
+            "token-create",
+            "brian",
+            "--agent",
+            "claude-worker",
+            "--worker",
+        ],
+    );
+    stdout(&worker);
+    let err = String::from_utf8_lossy(&worker.stderr);
+    assert!(
+        err.contains("brian/claude-worker (trusted, cannot accept tasks"),
+        "{err}"
+    );
+    // Without --worker a new actor can accept.
+    let plain = run(&db, &["token-create", "brian", "--agent", "codex"]);
+    let err = String::from_utf8_lossy(&plain.stderr);
+    assert!(
+        err.contains("brian/codex (trusted, can accept tasks"),
+        "{err}"
+    );
+    // --worker on an existing actor that can accept is refused.
+    let refused = run(
+        &db,
+        &["token-create", "brian", "--agent", "codex", "--worker"],
+    );
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("actor-accept"));
+
+    assert_eq!(
+        stdout(&run(
+            &db,
+            &["actor-accept", "brian", "--agent", "codex", "deny"]
+        ))
+        .trim(),
+        "brian/codex cannot accept tasks"
+    );
+    assert_eq!(
+        stdout(&run(
+            &db,
+            &["actor-accept", "brian", "--agent", "claude-worker", "allow"]
+        ))
+        .trim(),
+        "brian/claude-worker can accept tasks"
+    );
+    assert!(
+        !run(&db, &["actor-accept", "brian", "maybe"])
+            .status
+            .success()
+    );
+
+    let svc = Service::open(&format!("sqlite://{}", db.display()))
+        .await
+        .unwrap();
+    let (codex, _) = svc.create_token("brian", Some("codex"), "").await.unwrap();
+    assert!(!codex.can_accept);
+}
+
+#[tokio::test]
+async fn token_create_no_claim_and_actor_claim_through_the_binary() {
+    use autobahn_server::service::Service;
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("autobahn.db");
+    stdout(&run(&db, &["user-add", "brian", "--name", "Brian"]));
+    let scout = run(
+        &db,
+        &[
+            "token-create",
+            "brian",
+            "--agent",
+            "scout",
+            "--held",
+            "--no-claim",
+        ],
+    );
+    stdout(&scout);
+    let err = String::from_utf8_lossy(&scout.stderr);
+    assert!(
+        err.contains("brian/scout (held, can accept tasks, cannot claim tasks"),
+        "{err}"
+    );
+    let plain = run(&db, &["token-create", "brian", "--agent", "codex"]);
+    let err = String::from_utf8_lossy(&plain.stderr);
+    assert!(err.contains("can claim tasks, shown once"), "{err}");
+    let refused = run(
+        &db,
+        &["token-create", "brian", "--agent", "codex", "--no-claim"],
+    );
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("actor-claim"));
+
+    assert_eq!(
+        stdout(&run(
+            &db,
+            &["actor-claim", "brian", "--agent", "codex", "deny"]
+        ))
+        .trim(),
+        "brian/codex cannot claim tasks"
+    );
+    assert_eq!(
+        stdout(&run(
+            &db,
+            &["actor-claim", "brian", "--agent", "scout", "allow"]
+        ))
+        .trim(),
+        "brian/scout can claim tasks"
+    );
+    assert!(
+        !run(&db, &["actor-claim", "brian", "maybe"])
+            .status
+            .success()
+    );
+
+    let svc = Service::open(&format!("sqlite://{}", db.display()))
+        .await
+        .unwrap();
+    let (codex, _) = svc.create_token("brian", Some("codex"), "").await.unwrap();
+    assert!(!codex.can_claim);
+    let (scout, _) = svc.create_token("brian", Some("scout"), "").await.unwrap();
+    assert!(scout.can_claim);
+}
+
 #[path = "../../../test-support/hygiene.rs"]
 mod hygiene;

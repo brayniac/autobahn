@@ -1075,6 +1075,66 @@ async fn a_leased_or_running_task_is_not_dispatched_twice() {
     d.cancel(&job.id).await.unwrap();
 }
 
+/// A task a held actor proposed is refused at the claim, with the server's
+/// reason, and leaves no job and no lease (AB-155).
+#[tokio::test]
+async fn a_proposed_task_is_not_dispatched() {
+    let s = setup().await;
+    let (finder, _) = s
+        .svc
+        .create_token_with_intake("alice", Some("paper-finder"), "", true)
+        .await
+        .unwrap();
+    let t = s
+        .svc
+        .create_task(
+            &finder,
+            NewTask {
+                project: "WEB".into(),
+                title: "Proposed".into(),
+                state: Some(TaskState::Ready),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(t.proposed);
+    let good = script(&s, "good.sh", GOOD);
+    let d = dispatcher(&s, vec![("pi-local", worker(&good))]);
+    let err = d
+        .dispatch(&t.reference, "pi-local", &s.repo)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("waiting for acceptance"),
+        "{err:#}"
+    );
+    assert!(d.jobs().await.is_empty());
+    let after = s.svc.resolve_task(&s.admin, &t.reference).await.unwrap();
+    assert_eq!(after.state, "backlog");
+    assert!(after.lease_holder.is_none());
+}
+
+/// A dispatch whose worker token cannot claim (can_claim off) is refused
+/// at the claim with the server's reason, and leaves no job and no lease
+/// (AB-155).
+#[tokio::test]
+async fn a_dispatch_with_a_token_that_cannot_claim_is_refused() {
+    let s = setup().await;
+    s.svc
+        .set_actor_can_claim("alice", Some("pi-local"), false)
+        .await
+        .unwrap();
+    let good = script(&s, "good.sh", GOOD);
+    let d = dispatcher(&s, vec![("pi-local", worker(&good))]);
+    let err = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap_err();
+    assert!(format!("{err:#}").contains("can_claim"), "{err:#}");
+    assert!(d.jobs().await.is_empty());
+    let after = s.svc.resolve_task(&s.admin, "WEB-1").await.unwrap();
+    assert_eq!(after.state, "ready");
+    assert!(after.lease_holder.is_none());
+}
+
 #[tokio::test]
 async fn pushes_to_a_remote_not_named_origin() {
     let s = setup().await;

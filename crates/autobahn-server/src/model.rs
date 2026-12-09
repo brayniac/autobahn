@@ -35,7 +35,30 @@ pub struct Actor {
     /// Display name: the user's handle for a human, "handle/agent" for an agent.
     pub display: String,
     pub is_admin: bool,
+    /// "trusted" or "held". Tasks a held actor creates are proposed: they
+    /// wait in backlog until a trusted actor accepts them with accept_task.
+    pub intake: String,
+    /// Whether accept_task is open to this actor. False for worker actors
+    /// (the ones autobahn-client's dispatch runs workers with), so a worker
+    /// cannot accept a task it or another held actor proposed.
+    pub can_accept: bool,
+    /// Whether claim_task is open to this actor. An actor with this off
+    /// (e.g. a held research finder) can propose tasks but not work on any.
+    pub can_claim: bool,
 }
+
+impl Actor {
+    /// Whether this actor's tasks are proposed until a trusted actor
+    /// accepts them.
+    pub fn is_held(&self) -> bool {
+        self.intake == INTAKE_HELD
+    }
+}
+
+/// The intake setting of an actor whose tasks are created as today.
+pub const INTAKE_TRUSTED: &str = "trusted";
+/// The intake setting of an actor whose tasks wait for acceptance.
+pub const INTAKE_HELD: &str = "held";
 
 pub use autobahn_types::{
     AgentInfo, Attempt, AttemptOutcome, ClaimCheck, CodeRef, Detail, Handoff, HandoffAck,
@@ -114,6 +137,10 @@ pub struct Task {
     #[schemars(with = "Option<String>")]
     pub lease_expires_at: Option<i64>,
     pub created_by: String,
+    /// True while the task, created by a held actor, waits for a trusted
+    /// actor to accept it (accept_task) or decline it (update_task with
+    /// state canceled). claim_task refuses a proposed task.
+    pub proposed: bool,
     #[serde(serialize_with = "ts::ser")]
     #[schemars(with = "String")]
     pub created_at: i64,

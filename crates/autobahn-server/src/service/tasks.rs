@@ -15,7 +15,7 @@ const TASK_SELECT: &str = "SELECT p.key || '-' || t.number AS ref, t.id, t.proje
     an.display AS assignee, w.slug AS workstream, \
     (SELECT json_group_array(label) FROM (SELECT label FROM task_labels l WHERE l.task_id = t.id ORDER BY label)) AS labels, \
     ln.display AS lease_holder, t.lease_actor_id, t.lease_expires_at, \
-    cn.display AS created_by, t.created_at, t.updated_at \
+    cn.display AS created_by, t.proposed, t.created_at, t.updated_at \
     FROM tasks t JOIN projects p ON p.id = t.project_id \
     LEFT JOIN actor_names an ON an.id = t.assignee_actor_id \
     LEFT JOIN workstreams w ON w.id = t.workstream_id \
@@ -97,6 +97,14 @@ fn foreign_lease(task: &Task, actor: &Actor, now: i64) -> Option<String> {
     }
 }
 
+/// The error for a lease or completion on a proposed task.
+fn proposed_conflict(task: &Task) -> Error {
+    Error::Conflict(format!(
+        "{} was proposed by {} and is waiting for acceptance; a trusted actor accepts it with accept_task",
+        task.reference, task.created_by
+    ))
+}
+
 pub(crate) async fn fetch_task(conn: &mut SqliteConnection, id: &str) -> Result<Task> {
     let mut qb = QueryBuilder::<Sqlite>::new(TASK_SELECT);
     qb.push(" AND t.id = ").push_bind(id.to_string());
@@ -160,12 +168,20 @@ impl Service {
         }
         check_priority(new.priority)?;
         let labels = normalize_labels(&new.labels)?;
-        let state = new.state.unwrap_or(TaskState::Backlog);
-        if state == TaskState::InProgress {
+        let requested = new.state.unwrap_or(TaskState::Backlog);
+        if requested == TaskState::InProgress {
             return Err(Error::Invalid(
                 "create the task, then use claim_task to start it".into(),
             ));
         }
+        // A held actor's task waits in backlog for a trusted actor to
+        // accept it, whatever state was asked for.
+        let proposed = actor.is_held();
+        let state = if proposed {
+            TaskState::Backlog
+        } else {
+            requested
+        };
         let p = self.resolve_project(actor, &new.project).await?;
         let mut tx = self.write_tx().await?;
         let workstream_id = match new.workstream.as_deref().map(str::trim) {
@@ -185,8 +201,8 @@ impl Service {
         let id = new_id();
         let now = self.clock.now();
         sqlx::query(
-            "INSERT INTO tasks (id, project_id, number, title, body, acceptance, state, priority, workstream_id, created_by, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO tasks (id, project_id, number, title, body, acceptance, state, priority, workstream_id, created_by, proposed, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(&p.id)
@@ -198,6 +214,7 @@ impl Service {
         .bind(new.priority.unwrap_or(2))
         .bind(&workstream_id)
         .bind(&actor.id)
+        .bind(proposed)
         .bind(now)
         .bind(now)
         .execute(&mut *tx)
@@ -205,14 +222,13 @@ impl Service {
         set_labels(&mut tx, &id, &labels).await?;
         refresh_fts(&mut tx, &id).await?;
         let task = fetch_task(&mut tx, &id).await?;
-        self.record(
-            &mut tx,
-            Some(actor),
-            scope(&task),
-            "task_created",
-            json!({ "title": task.title, "state": task.state, "workstream": task.workstream, "labels": task.labels }),
-        )
-        .await?;
+        let mut data = json!({ "title": task.title, "state": task.state, "workstream": task.workstream, "labels": task.labels });
+        if proposed {
+            data["proposed"] = json!(true);
+            data["requested_state"] = json!(requested.as_str());
+        }
+        self.record(&mut tx, Some(actor), scope(&task), "task_created", data)
+            .await?;
         tx.commit().await?;
         Ok(task)
     }
@@ -240,6 +256,77 @@ impl Service {
         let before = fetch_task(&mut tx, &id).await?;
         let now = self.clock.now();
         let overridden = foreign_lease(&before, actor, now);
+        let held = actor.is_held();
+        // A held actor cannot move any task between states: not its own
+        // proposed task (that is accept_task's job) and not anyone else's.
+        if held && patch.state.is_some() {
+            return Err(Error::Forbidden(format!(
+                "a held actor cannot change a task's state ({}); a trusted actor does",
+                before.reference
+            )));
+        }
+        if held && overridden.is_some() && patch.force {
+            return Err(Error::Forbidden(format!(
+                "{}; a held actor cannot override a lease with force",
+                overridden.as_deref().unwrap_or_default()
+            )));
+        }
+        if let Some(s) = patch.state
+            && before.proposed
+            && s != TaskState::Canceled
+        {
+            return Err(Error::Invalid(format!(
+                "{} is proposed; accept it with accept_task, or decline it with state canceled",
+                before.reference
+            )));
+        }
+        let declined = before.proposed && patch.state.is_some();
+        // A held actor's change to the text or labels of a task makes it
+        // proposed again, in backlog, so nobody works on text no trusted
+        // actor has accepted. Labels count because they steer workers (an
+        // `experiment` label changes the prompt a dispatch uses).
+        let text_changed = patch
+            .title
+            .as_deref()
+            .is_some_and(|t| t.trim() != before.title)
+            || patch.body.as_deref().is_some_and(|b| b != before.body)
+            || patch
+                .acceptance
+                .as_deref()
+                .is_some_and(|a| a != before.acceptance)
+            || labels.as_ref().is_some_and(|l| l != &before.labels);
+        let reproposes = held && text_changed && !before.proposed;
+        if held && text_changed {
+            if matches!(before.state.as_str(), "done" | "canceled") {
+                return Err(Error::Forbidden(format!(
+                    "{} is {}; a held actor cannot edit its title, body, acceptance or labels",
+                    before.reference, before.state
+                )));
+            }
+            // Re-proposing moves the task to backlog, and accept_task puts it
+            // back only in backlog or ready: work in review would drop out of
+            // attention and a parked experiment out of `resume`.
+            if matches!(before.state.as_str(), "review" | "blocked") {
+                return Err(Error::Conflict(format!(
+                    "{} is {}; a held actor's edit of its title, body, acceptance or labels \
+                     makes it proposed again in backlog, so it is refused in {}",
+                    before.reference, before.state, before.state
+                )));
+            }
+            // Refuse rather than end someone's lease: the edit would move the
+            // task they are working on back to backlog under them.
+            if let (Some(_), Some(exp)) = (&before.lease_actor_id, before.lease_expires_at)
+                && exp > now
+            {
+                return Err(Error::Conflict(format!(
+                    "{} is leased by {} until {}; a held actor's edit of its title, body, \
+                     acceptance or labels makes it proposed again, so it waits until the lease ends",
+                    before.reference,
+                    before.lease_holder.as_deref().unwrap_or("?"),
+                    ts::fmt(exp)
+                )));
+            }
+        }
         if let Some(msg) = &overridden
             && !patch.force
         {
@@ -247,6 +334,17 @@ impl Service {
                 "{msg}; pass force=true to override"
             )));
         }
+        // accept_task compares the updated_at its caller read, at the
+        // second precision it is shown with. No write to a task moves
+        // updated_at back (every UPDATE takes the MAX), and every write to a
+        // proposed task, or that makes one proposed, moves it into a later
+        // second, so two proposed versions never show the same second and
+        // an accepter who read an older version is refused.
+        let stamp = if before.proposed || reproposes {
+            now.max((before.updated_at.div_euclid(1000) + 1) * 1000)
+        } else {
+            now.max(before.updated_at)
+        };
 
         let assignee_id = match patch.assignee.as_deref() {
             None => None,
@@ -267,7 +365,7 @@ impl Service {
         };
 
         let mut qb = QueryBuilder::<Sqlite>::new("UPDATE tasks SET updated_at = ");
-        qb.push_bind(now);
+        qb.push_bind(stamp);
         let mut changed = serde_json::Map::new();
         if let Some(v) = &patch.title {
             qb.push(", title = ").push_bind(v.trim().to_string());
@@ -298,6 +396,18 @@ impl Service {
                 json!({ "from": before.state, "to": s.as_str() }),
             );
         }
+        if reproposes {
+            qb.push(
+                ", proposed = 1, state = 'backlog', lease_actor_id = NULL, lease_expires_at = NULL",
+            );
+            changed.insert("reproposed".into(), json!(true));
+            if before.state != TaskState::Backlog.as_str() {
+                changed.insert(
+                    "state".into(),
+                    json!({ "from": before.state, "to": TaskState::Backlog.as_str() }),
+                );
+            }
+        }
         if let Some(a) = &assignee_id {
             qb.push(", assignee_actor_id = ").push_bind(a.clone());
             changed.insert("assignee".into(), json!(patch.assignee));
@@ -307,6 +417,11 @@ impl Service {
         }
         if overridden.is_some() {
             changed.insert("forced_over_lease".into(), json!(before.lease_holder));
+        }
+        if declined {
+            // A trusted actor declining a proposed task. The task stays
+            // proposed, so reopening it takes accept_task.
+            changed.insert("declined".into(), json!(true));
         }
         qb.push(" WHERE id = ").push_bind(id.clone());
         qb.build().execute(&mut *tx).await?;
@@ -333,6 +448,92 @@ impl Service {
             scope(&task),
             "task_updated",
             changed.into(),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(task)
+    }
+
+    /// Accept a proposed task: clear the marker so it can be claimed, and
+    /// move it to `state` (`backlog`, the default, or `ready`), optionally
+    /// setting its priority. Only a trusted actor that may accept
+    /// (`can_accept`, false for worker actors) may. `updated_at` is the
+    /// task's updated_at as the caller read it (RFC 3339); if the task
+    /// changed since, the call is refused, so the caller accepts the text it
+    /// read. A declined (canceled) proposed task can be accepted too, which
+    /// reopens it.
+    pub async fn accept_task(
+        &self,
+        actor: &Actor,
+        reference: &str,
+        updated_at: &str,
+        state: Option<TaskState>,
+        priority: Option<i64>,
+    ) -> Result<Task> {
+        let read = chrono::DateTime::parse_from_rfc3339(updated_at)
+            .map_err(|e| {
+                Error::Invalid(format!(
+                    "updated_at must be the task's updated_at as you read it (RFC 3339): {e}"
+                ))
+            })?
+            .timestamp_millis();
+        check_priority(priority)?;
+        let state = state.unwrap_or(TaskState::Backlog);
+        if !matches!(state, TaskState::Backlog | TaskState::Ready) {
+            return Err(Error::Invalid(
+                "accept_task moves a task to backlog or ready".into(),
+            ));
+        }
+        if actor.is_held() {
+            return Err(Error::Forbidden(
+                "a held actor cannot accept tasks; a trusted actor must".into(),
+            ));
+        }
+        if !actor.can_accept {
+            return Err(Error::Forbidden(format!(
+                "{} cannot accept tasks (it is a worker actor); a lead or person accepts them",
+                actor.display
+            )));
+        }
+        let id = self.resolve_task(actor, reference).await?.id;
+        let mut tx = self.write_tx().await?;
+        let before = fetch_task(&mut tx, &id).await?;
+        if !before.proposed {
+            return Err(Error::Conflict(format!(
+                "{} is not proposed; nothing to accept",
+                before.reference
+            )));
+        }
+        if before.updated_at.div_euclid(1000) != read.div_euclid(1000) {
+            return Err(Error::Conflict(format!(
+                "{} changed since you read it (updated_at is {}, you read {}); \
+                 read it again with get_task and accept what it says now",
+                before.reference,
+                ts::fmt(before.updated_at),
+                ts::fmt(read)
+            )));
+        }
+        sqlx::query(
+            "UPDATE tasks SET proposed = 0, state = ?, priority = COALESCE(?, priority), \
+             updated_at = MAX(updated_at, ?) WHERE id = ?",
+        )
+        .bind(state.as_str())
+        .bind(priority)
+        .bind(self.clock.now())
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
+        let task = fetch_task(&mut tx, &id).await?;
+        self.record(
+            &mut tx,
+            Some(actor),
+            scope(&task),
+            "task_accepted",
+            json!({
+                "proposed_by": before.created_by,
+                "state": { "from": before.state, "to": task.state },
+                "priority": { "from": before.priority, "to": task.priority },
+            }),
         )
         .await?;
         tx.commit().await?;
@@ -380,14 +581,25 @@ impl Service {
             .unwrap_or(DEFAULT_LEASE_MINUTES)
             .clamp(1, MAX_LEASE_MINUTES);
         validate_agent(agent)?;
+        if !actor.can_claim {
+            return Err(Error::Forbidden(format!(
+                "{} cannot claim tasks (its can_claim setting is off); \
+                 an admin changes it with actor-claim",
+                actor.display
+            )));
+        }
         let id = self.resolve_task(actor, reference).await?.id;
         let mut tx = self.write_tx().await?;
         let before = fetch_task(&mut tx, &id).await?;
+        if before.proposed {
+            return Err(proposed_conflict(&before));
+        }
         let now = self.clock.now();
         let n = sqlx::query(
             "UPDATE tasks SET lease_actor_id = ?1, lease_expires_at = ?2, assignee_actor_id = ?1, \
              in_progress_from = CASE WHEN state IN ('backlog', 'ready', 'review') THEN state ELSE in_progress_from END, \
-             state = CASE WHEN state IN ('backlog', 'ready', 'review') THEN 'in_progress' ELSE state END, updated_at = ?3 \
+             state = CASE WHEN state IN ('backlog', 'ready', 'review') THEN 'in_progress' ELSE state END, \
+             updated_at = MAX(updated_at, ?3) \
              WHERE id = ?4 AND state NOT IN ('done', 'canceled') \
              AND (lease_actor_id IS NULL OR lease_expires_at <= ?3 OR lease_actor_id = ?1)",
         )
@@ -487,6 +699,9 @@ impl Service {
         let id = self.resolve_task(actor, reference).await?.id;
         let mut tx = self.write_tx().await?;
         let before = fetch_task(&mut tx, &id).await?;
+        if before.proposed {
+            return Err(proposed_conflict(&before));
+        }
         if matches!(before.state.as_str(), "done" | "canceled") {
             return Err(Error::Conflict(format!(
                 "{} is {}; use update_task to reopen it",
@@ -494,6 +709,12 @@ impl Service {
             )));
         }
         let mine = before.lease_actor_id.as_deref() == Some(actor.id.as_str());
+        if !mine && force && actor.is_held() {
+            return Err(Error::Forbidden(format!(
+                "a held actor cannot release a task with force ({} is not leased by you)",
+                before.reference
+            )));
+        }
         if !mine && !force {
             let msg = match &before.lease_holder {
                 Some(h) => format!(
@@ -511,7 +732,7 @@ impl Service {
         sqlx::query(
             "UPDATE tasks SET lease_actor_id = NULL, lease_expires_at = NULL, state = ?1, \
              assignee_actor_id = CASE WHEN ?1 IN ('ready', 'backlog') THEN NULL ELSE assignee_actor_id END, \
-             updated_at = ?2 WHERE id = ?3",
+             updated_at = MAX(updated_at, ?2) WHERE id = ?3",
         )
         .bind(state.as_str())
         .bind(self.clock.now())
@@ -554,6 +775,21 @@ impl Service {
         let id = self.resolve_task(actor, reference).await?.id;
         let mut tx = self.write_tx().await?;
         let before = fetch_task(&mut tx, &id).await?;
+        if before.proposed {
+            return Err(proposed_conflict(&before));
+        }
+        // A held actor cannot change a task's state, and an actor with
+        // can_claim off does no task work. Either may complete only a task
+        // whose lease it holds (a held actor with can_claim on, such as the
+        // maintainer's triage worker, takes one with claim_task).
+        if (actor.is_held() || !actor.can_claim)
+            && before.lease_actor_id.as_deref() != Some(actor.id.as_str())
+        {
+            return Err(Error::Forbidden(format!(
+                "{} can complete only a task it holds the lease on ({} is not leased by it)",
+                actor.display, before.reference
+            )));
+        }
         let now = self.clock.now();
         if let Some(msg) = foreign_lease(&before, actor, now) {
             return Err(Error::Conflict(msg));
@@ -566,7 +802,8 @@ impl Service {
         }
         sqlx::query(
             "UPDATE tasks SET lease_actor_id = NULL, lease_expires_at = NULL, state = ?, \
-             assignee_actor_id = COALESCE(assignee_actor_id, ?), updated_at = ? WHERE id = ?",
+             assignee_actor_id = COALESCE(assignee_actor_id, ?), updated_at = MAX(updated_at, ?) \
+             WHERE id = ?",
         )
         .bind(state.as_str())
         .bind(&actor.id)
@@ -621,7 +858,8 @@ impl Service {
                  assignee_actor_id = CASE WHEN state = 'in_progress' AND in_progress_from IS NOT 'review' \
                  THEN NULL ELSE assignee_actor_id END, \
                  state = CASE WHEN state != 'in_progress' THEN state \
-                 WHEN in_progress_from = 'review' THEN 'review' ELSE 'ready' END, updated_at = ? WHERE id = ?",
+                 WHEN in_progress_from = 'review' THEN 'review' ELSE 'ready' END, \
+                 updated_at = MAX(updated_at, ?) WHERE id = ?",
             )
             .bind(now)
             .bind(id)

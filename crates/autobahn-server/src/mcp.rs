@@ -229,6 +229,19 @@ pub struct UpdateTaskArgs {
 }
 
 #[derive(Deserialize, JsonSchema)]
+pub struct AcceptTaskArgs {
+    pub task: String,
+    /// The task's updated_at as you read it (from get_task), RFC 3339. The
+    /// call is refused if the task changed since, so you accept the text
+    /// you read.
+    pub updated_at: String,
+    /// backlog (default) or ready.
+    pub state: Option<TaskState>,
+    /// 0 urgent, 1 high, 2 normal, 3 low. Omit to keep the creator's.
+    pub priority: Option<i64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
 pub struct CreateWorkstreamArgs {
     /// Project key.
     pub project: String,
@@ -606,7 +619,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Create a task. Returns its ref, state, priority and lease, not the body (read it with get_task). Write the body so someone with no context can start, and give acceptance criteria. Optionally set the workstream (the goal it serves, in the same project) and labels (what kind of change it is)."
+        description = "Create a task. Returns its ref, state, priority, lease and proposed, not the body (read it with get_task). If your actor is held, the task is created proposed, in backlog whatever state you ask for, and cannot be claimed until a trusted actor accepts it. Write the body so someone with no context can start, and give acceptance criteria. Optionally set the workstream (the goal it serves, in the same project) and labels (what kind of change it is)."
     )]
     async fn create_task(
         &self,
@@ -634,7 +647,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Edit a task's fields, state, assignee, workstream or labels. A workstream must be in the task's own project. Fails if another actor holds the lease unless force is set. Returns the task's identity, state and lease and changed, the fields you set, not the body or acceptance."
+        description = "Edit a task's fields, state, assignee, workstream or labels. A workstream must be in the task's own project. A proposed task's state can only be set to canceled (declining it); accept it with accept_task. If your actor is held: you cannot change any task's state or use force, and changing a task's title, body, acceptance or labels makes it proposed again, in backlog, until a trusted actor accepts it (refused while anyone holds its lease, and on a review, blocked, done or canceled task). Fails if another actor holds the lease unless force is set. Returns the task's identity, state and lease and changed, the fields you set, not the body or acceptance."
     )]
     async fn update_task(
         &self,
@@ -674,6 +687,22 @@ impl Mcp {
                 changed,
                 ..TaskAck::from(t)
             }))
+    }
+
+    #[tool(
+        description = "Accept a proposed task (marked proposed: true: created by a held actor, or edited by one), so it can be claimed. Pass updated_at as you read it with get_task; the call is refused if the task changed since, so you accept the text you read. Moves it to state backlog (default) or ready and optionally sets its priority; recorded as a task_accepted event. Refused for a held actor and for a worker actor (one that cannot accept). To decline a proposed task instead, set its state to canceled with update_task."
+    )]
+    async fn accept_task(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<AcceptTaskArgs>,
+    ) -> Out<TaskAck> {
+        let a = actor(&parts)?;
+        out(self
+            .svc
+            .accept_task(&a, &p.task, &p.updated_at, p.state, p.priority)
+            .await
+            .map(TaskAck::from))
     }
 
     #[tool(
@@ -739,7 +768,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Take the lease on a task before working on it. Moves backlog, ready or review to in_progress and assigns it to you; if the lease then expires, a task claimed from review returns to review, one claimed from backlog or ready goes to ready, and a blocked task stays blocked. Fails if someone else holds a live lease. Calling it again on your own lease renews it. Returns the task's latest handoff; read it first. For a task whose work is in a git repository, use autobahn-client's pickup instead when it is connected."
+        description = "Take the lease on a task before working on it. Moves backlog, ready or review to in_progress and assigns it to you; if the lease then expires, a task claimed from review returns to review, one claimed from backlog or ready goes to ready, and a blocked task stays blocked. Fails if someone else holds a live lease, if the task is proposed and waiting for a trusted actor to accept it, or if your actor's can_claim setting is off (whoami shows it). Calling it again on your own lease renews it. Returns the task's latest handoff; read it first. For a task whose work is in a git repository, use autobahn-client's pickup instead when it is connected."
     )]
     async fn claim_task(
         &self,
@@ -864,7 +893,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Stop working on a task without finishing it. Clears your lease and moves it to state (default ready). Push your work and pass a handoff so whoever picks it up can continue. For a task whose work is in a git repository, use autobahn-client's checkpoint with release instead when it is connected."
+        description = "Stop working on a task without finishing it. Clears your lease and moves it to state (default ready). Push your work and pass a handoff so whoever picks it up can continue. force releases another actor's lease; a held actor cannot use it. For a task whose work is in a git repository, use autobahn-client's checkpoint with release instead when it is connected."
     )]
     async fn release_task(
         &self,
@@ -886,7 +915,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Finish a task: move it to done (or review), clear the lease and record a summary of what was done. Returns the task's identity, state and lease, not its body."
+        description = "Finish a task: move it to done (or review), clear the lease and record a summary of what was done. A held actor, or one that cannot claim, can complete only a task whose lease it holds. Returns the task's identity, state and lease, not its body."
     )]
     async fn complete_task(
         &self,
@@ -972,7 +1001,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Everything waiting on a person, across every project you can see (or one project). Each item has kind, project, task, title, why it is waiting and since when (RFC 3339). Order is fixed: kind in the order review (tasks in review), failed_attempt (the task is open, was not claimed after its latest failed attempt was recorded, and no one holds it), open_questions (the latest handoff has a non-empty Open questions section; detail holds it), lease_expired (an in-progress task whose lease ran out), blocked (tasks in state blocked; there is no separate blocked-on-a-decision state); within a kind, oldest first. A task can appear under several kinds."
+        description = "Everything waiting on a person, across every project you can see (or one project). Each item has kind, project, task, title, why it is waiting and since when (RFC 3339). Order is fixed: kind in the order review (tasks in review), failed_attempt (the task is open, was not claimed after its latest failed attempt was recorded, and no one holds it), open_questions (the latest handoff has a non-empty Open questions section; detail holds it), lease_expired (an in-progress task whose lease ran out), blocked (tasks in state blocked; there is no separate blocked-on-a-decision state), proposed (open tasks created by a held actor, waiting for accept_task or a decline; why names the creator); within a kind, oldest first. A task can appear under several kinds."
     )]
     async fn attention(
         &self,
@@ -984,7 +1013,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Structured events in a time window for one project, a list of projects or every project you can see: tasks created, claimed, released, completed or updated, handoffs (title line and Left to do), attempts and review verdicts, expired leases; plus which tasks are held now and by whom. Events are oldest first. This returns data only: summarise it and pick out themes yourself. With neither since nor after_event, the window starts after your mark (24 hours back if you have none). A call with no since and no after_event over all visible projects moves that mark: to the last event returned if the result is truncated (call again for the rest), otherwise to the newest event. A call that names projects, or gives since or after_event, leaves the mark alone; continue a truncated one by repeating it with after_event set to the last event's id. The mark is shared by every session of your actor; another session's catch-up moves it. Event kinds also include doc_written, project_created, project_updated, project_renamed, workstream_created and workstream_updated."
+        description = "Structured events in a time window for one project, a list of projects or every project you can see: tasks created, claimed, released, completed, updated or accepted, handoffs (title line and Left to do), attempts and review verdicts, expired leases; plus which tasks are held now and by whom. Events are oldest first. This returns data only: summarise it and pick out themes yourself. With neither since nor after_event, the window starts after your mark (24 hours back if you have none). A call with no since and no after_event over all visible projects moves that mark: to the last event returned if the result is truncated (call again for the rest), otherwise to the newest event. A call that names projects, or gives since or after_event, leaves the mark alone; continue a truncated one by repeating it with after_event set to the last event's id. The mark is shared by every session of your actor; another session's catch-up moves it. Event kinds also include doc_written, project_created, project_updated, project_renamed, workstream_created and workstream_updated."
     )]
     async fn catch_up(
         &self,

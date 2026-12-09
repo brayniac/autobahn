@@ -4,17 +4,49 @@ use sha2::{Digest, Sha256};
 
 use super::{Service, new_id, unique_to_conflict};
 use crate::error::{Error, Result, after_commit};
-use crate::model::{Actor, Customer};
+use crate::model::{Actor, Customer, INTAKE_HELD, INTAKE_TRUSTED};
+
+/// How a new actor is created by [`Service::create_token_with`].
+#[derive(Debug, Clone, Copy)]
+pub struct ActorSettings {
+    /// Create it `held`: its tasks are proposed until a trusted actor
+    /// accepts them.
+    pub held: bool,
+    /// Whether it may accept proposed tasks. False for worker actors.
+    pub can_accept: bool,
+    /// Whether it may take a lease with claim_task.
+    pub can_claim: bool,
+}
+
+impl Default for ActorSettings {
+    fn default() -> Self {
+        ActorSettings {
+            held: false,
+            can_accept: true,
+            can_claim: true,
+        }
+    }
+}
 
 /// How stale a token's `last_used_at` may get before a request updates it.
 /// Without a limit every request writes, and that write is the one that
 /// queues behind any other writer.
 pub const LAST_USED_INTERVAL_MS: i64 = 60_000;
 
-const ACTOR_SELECT: &str = "SELECT a.id, u.id AS user_id, u.handle, a.kind, an.display, u.is_admin \
+const ACTOR_SELECT: &str = "SELECT a.id, u.id AS user_id, u.handle, a.kind, an.display, u.is_admin, a.intake, a.can_accept, a.can_claim \
     FROM actors a JOIN users u ON u.id = a.user_id JOIN actor_names an ON an.id = a.id";
 
-type ActorRow = (String, String, String, String, String, bool);
+type ActorRow = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    bool,
+    String,
+    bool,
+    bool,
+);
 
 type TokenRow = (
     String,
@@ -62,6 +94,9 @@ fn actor_from_row(r: ActorRow) -> Actor {
         kind: r.3,
         display: r.4,
         is_admin: r.5,
+        intake: r.6,
+        can_accept: r.7,
+        can_claim: r.8,
     }
 }
 
@@ -132,14 +167,57 @@ impl Service {
     }
 
     /// Issue a bearer token for `handle`'s human actor, or for the agent
-    /// actor `agent` (created if it does not exist). Returns the token, which
-    /// is not stored and cannot be recovered.
+    /// actor `agent` (created `trusted` if it does not exist). Returns the
+    /// token, which is not stored and cannot be recovered.
     pub async fn create_token(
         &self,
         handle: &str,
         agent: Option<&str>,
         label: &str,
     ) -> Result<(Actor, String)> {
+        self.create_token_with_intake(handle, agent, label, false)
+            .await
+    }
+
+    /// [`Service::create_token`], creating the actor `held` when `held` is
+    /// set. Refuses when `held` is set and the actor already exists as
+    /// `trusted`: changing an existing actor is `set_actor_intake`'s job.
+    pub async fn create_token_with_intake(
+        &self,
+        handle: &str,
+        agent: Option<&str>,
+        label: &str,
+        held: bool,
+    ) -> Result<(Actor, String)> {
+        self.create_token_with(
+            handle,
+            agent,
+            label,
+            ActorSettings {
+                held,
+                ..ActorSettings::default()
+            },
+        )
+        .await
+    }
+
+    /// [`Service::create_token`], creating the actor with `settings` if it
+    /// does not exist. Refuses when the actor exists and `settings` asks
+    /// for `held` or for `can_accept` false and the actor is not already
+    /// so: changing an existing actor is `set_actor_intake`'s and
+    /// `set_actor_can_accept`'s job.
+    pub async fn create_token_with(
+        &self,
+        handle: &str,
+        agent: Option<&str>,
+        label: &str,
+        settings: ActorSettings,
+    ) -> Result<(Actor, String)> {
+        let ActorSettings {
+            held,
+            can_accept,
+            can_claim,
+        } = settings;
         if label.chars().any(char::is_control) {
             return Err(Error::Invalid(format!(
                 "label must not contain control characters: {label:?}"
@@ -171,23 +249,45 @@ impl Service {
             }
             None => ("human", handle),
         };
-        let existing: Option<String> =
-            sqlx::query_scalar("SELECT id FROM actors WHERE user_id = ? AND kind = ? AND name = ?")
-                .bind(&user_id)
-                .bind(kind)
-                .bind(name)
-                .fetch_optional(&mut *tx)
-                .await?;
+        let existing: Option<(String, String, bool, bool)> = sqlx::query_as(
+            "SELECT id, intake, can_accept, can_claim FROM actors WHERE user_id = ? AND kind = ? AND name = ?",
+        )
+        .bind(&user_id)
+        .bind(kind)
+        .bind(name)
+        .fetch_optional(&mut *tx)
+        .await?;
         let actor_id = match existing {
-            Some(id) => id,
+            Some((_, intake, _, _)) if held && intake != INTAKE_HELD => {
+                return Err(Error::Conflict(format!(
+                    "actor {name:?} of {handle} already exists and is {intake}; \
+                     change it with actor-intake"
+                )));
+            }
+            Some((_, _, true, _)) if !can_accept => {
+                return Err(Error::Conflict(format!(
+                    "actor {name:?} of {handle} already exists and can accept tasks; \
+                     change it with actor-accept"
+                )));
+            }
+            Some((_, _, _, true)) if !can_claim => {
+                return Err(Error::Conflict(format!(
+                    "actor {name:?} of {handle} already exists and can claim tasks; \
+                     change it with actor-claim"
+                )));
+            }
+            Some((id, _, _, _)) => id,
             None => {
                 let id = new_id();
-                sqlx::query("INSERT INTO actors (id, user_id, kind, name, created_at) VALUES (?, ?, ?, ?, ?)")
+                sqlx::query("INSERT INTO actors (id, user_id, kind, name, created_at, intake, can_accept, can_claim) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
                     .bind(&id)
                     .bind(&user_id)
                     .bind(kind)
                     .bind(name)
                     .bind(self.clock.now())
+                    .bind(if held { INTAKE_HELD } else { INTAKE_TRUSTED })
+                    .bind(can_accept)
+                    .bind(can_claim)
                     .execute(&mut *tx)
                     .await
                     .map_err(|e| unique_to_conflict(e, || format!("actor name {name:?} is taken")))?;
@@ -205,6 +305,102 @@ impl Service {
             .await?;
         tx.commit().await?;
         Ok((after_commit(self.actor_by_id(&actor_id).await)?, token))
+    }
+
+    /// Set the intake setting of `handle`'s human actor, or of its agent
+    /// actor `agent`, to `intake` (`trusted` or `held`). Bootstrap
+    /// operation; no actor check. Tasks already created keep their proposed
+    /// marker: making an actor trusted does not accept its proposed tasks.
+    pub async fn set_actor_intake(
+        &self,
+        handle: &str,
+        agent: Option<&str>,
+        intake: &str,
+    ) -> Result<Actor> {
+        if intake != INTAKE_TRUSTED && intake != INTAKE_HELD {
+            return Err(Error::Invalid(format!(
+                "intake must be {INTAKE_TRUSTED} or {INTAKE_HELD}: {intake:?}"
+            )));
+        }
+        let (kind, name) = match agent {
+            Some(a) => ("agent", a),
+            None => ("human", handle),
+        };
+        let id: String = sqlx::query_scalar(
+            "UPDATE actors SET intake = ? WHERE kind = ? AND name = ? \
+             AND user_id = (SELECT id FROM users WHERE handle = ?) RETURNING id",
+        )
+        .bind(intake)
+        .bind(kind)
+        .bind(name)
+        .bind(handle)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| match agent {
+            Some(a) => Error::NotFound(format!("agent {a:?} of user {handle:?}")),
+            None => Error::NotFound(format!("user {handle:?}")),
+        })?;
+        self.actor_by_id(&id).await
+    }
+
+    /// Set whether `handle`'s human actor, or its agent actor `agent`, may
+    /// accept proposed tasks with accept_task. Bootstrap operation; no actor
+    /// check.
+    pub async fn set_actor_can_accept(
+        &self,
+        handle: &str,
+        agent: Option<&str>,
+        can_accept: bool,
+    ) -> Result<Actor> {
+        let (kind, name) = match agent {
+            Some(a) => ("agent", a),
+            None => ("human", handle),
+        };
+        let id: String = sqlx::query_scalar(
+            "UPDATE actors SET can_accept = ? WHERE kind = ? AND name = ? \
+             AND user_id = (SELECT id FROM users WHERE handle = ?) RETURNING id",
+        )
+        .bind(can_accept)
+        .bind(kind)
+        .bind(name)
+        .bind(handle)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| match agent {
+            Some(a) => Error::NotFound(format!("agent {a:?} of user {handle:?}")),
+            None => Error::NotFound(format!("user {handle:?}")),
+        })?;
+        self.actor_by_id(&id).await
+    }
+
+    /// Set whether `handle`'s human actor, or its agent actor `agent`, may
+    /// take a lease with claim_task. Bootstrap operation; no actor check.
+    /// Leases it already holds are kept until they end.
+    pub async fn set_actor_can_claim(
+        &self,
+        handle: &str,
+        agent: Option<&str>,
+        can_claim: bool,
+    ) -> Result<Actor> {
+        let (kind, name) = match agent {
+            Some(a) => ("agent", a),
+            None => ("human", handle),
+        };
+        let id: String = sqlx::query_scalar(
+            "UPDATE actors SET can_claim = ? WHERE kind = ? AND name = ? \
+             AND user_id = (SELECT id FROM users WHERE handle = ?) RETURNING id",
+        )
+        .bind(can_claim)
+        .bind(kind)
+        .bind(name)
+        .bind(handle)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| match agent {
+            Some(a) => Error::NotFound(format!("agent {a:?} of user {handle:?}")),
+            None => Error::NotFound(format!("user {handle:?}")),
+        })?;
+        self.actor_by_id(&id).await
     }
 
     /// Resolve a bearer token to its actor.

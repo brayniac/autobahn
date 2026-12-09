@@ -12,12 +12,13 @@ use crate::model::{Actor, ts};
 use autobahn_types::markdown::{atx_heading, section};
 
 /// The kinds of attention item, in the order `attention` returns them.
-pub const ATTENTION_KINDS: [&str; 5] = [
+pub const ATTENTION_KINDS: [&str; 6] = [
     "review",
     "failed_attempt",
     "open_questions",
     "lease_expired",
     "blocked",
+    "proposed",
 ];
 
 /// How far back a catch-up with no start time and no earlier catch-up looks.
@@ -31,7 +32,7 @@ const MAX_DETAIL_CHARS: usize = 2000;
 /// say little about what changed. The other four record account,
 /// data-retention and attempt-label changes that no task or doc depends on;
 /// `get_project` reports a project's effective training setting.
-const CATCH_UP_KINDS: [&str; 15] = [
+const CATCH_UP_KINDS: [&str; 16] = [
     "project_created",
     "project_updated",
     "project_renamed",
@@ -43,6 +44,7 @@ const CATCH_UP_KINDS: [&str; 15] = [
     "task_released",
     "task_completed",
     "task_updated",
+    "task_accepted",
     "handoff_written",
     "attempt_recorded",
     "attempt_reviewed",
@@ -51,7 +53,8 @@ const CATCH_UP_KINDS: [&str; 15] = [
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct AttentionItem {
-    /// One of review, failed_attempt, open_questions, lease_expired, blocked.
+    /// One of review, failed_attempt, open_questions, lease_expired, blocked,
+    /// proposed.
     pub kind: String,
     pub project: String,
     /// Task reference such as "WEB-12".
@@ -303,6 +306,9 @@ impl Service {
     ///   `review`.
     /// - `blocked`: tasks in state `blocked`. The server has no separate
     ///   "blocked on a decision" state or tag, so every blocked task is listed.
+    /// - `proposed`: open tasks created by a held actor and not yet accepted;
+    ///   since is the task's creation, and `why` names the creator. A
+    ///   declined (canceled) proposed task is not listed.
     pub async fn attention(
         &self,
         actor: &Actor,
@@ -418,6 +424,21 @@ impl Service {
             .await?
         {
             items.push(item("blocked", r, "Blocked".into(), None));
+        }
+
+        let sel = format!(
+            "{TASK_COLS}, t.created_at AS since, cn.display AS extra{TASK_FROM} \
+             JOIN actor_names cn ON cn.id = t.created_by"
+        );
+        let cond = format!("t.proposed = 1 AND {open}");
+        for r in self.rows(actor, &projects, &sel, &cond).await? {
+            let who = r.extra.clone().unwrap_or_else(|| "a held actor".into());
+            items.push(item(
+                "proposed",
+                r,
+                format!("Proposed by {who}; waiting for a trusted actor to accept or decline it"),
+                None,
+            ));
         }
 
         let rank = |k: &str| {

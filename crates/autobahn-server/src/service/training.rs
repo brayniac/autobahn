@@ -441,6 +441,15 @@ impl Service {
         .bind(&a.prompt_template_version)
         .execute(&mut *tx)
         .await?;
+        // The actor that records an attempt is the token a worker runs
+        // with. A worker may not accept proposed tasks (AB-155), so this
+        // applies migration 0014's rule to actors created after it ran.
+        // actor-accept allow lifts it until the actor records another
+        // attempt.
+        sqlx::query("UPDATE actors SET can_accept = 0 WHERE id = ? AND can_accept != 0")
+            .bind(&actor.id)
+            .execute(&mut *tx)
+            .await?;
         if let Some(b) = &breakdown {
             sqlx::query("INSERT INTO attempt_turns (attempt_id, breakdown) VALUES (?, ?)")
                 .bind(&id)

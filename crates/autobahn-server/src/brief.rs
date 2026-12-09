@@ -47,6 +47,8 @@ pub struct TaskAck {
     #[serde(serialize_with = "ts::ser")]
     #[schemars(with = "String")]
     pub updated_at: i64,
+    /// True while the task waits for a trusted actor's accept_task.
+    pub proposed: bool,
     /// For `update_task`: the fields the call set.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub changed: Vec<&'static str>,
@@ -66,6 +68,7 @@ impl From<Task> for TaskAck {
             lease_holder: t.lease_holder,
             lease_expires_at: t.lease_expires_at,
             updated_at: t.updated_at,
+            proposed: t.proposed,
             changed: Vec::new(),
         }
     }
@@ -84,6 +87,8 @@ pub struct TaskBrief {
     pub workstream: Option<String>,
     pub labels: Vec<String>,
     pub lease_holder: Option<String>,
+    /// True while the task waits for a trusted actor's accept_task.
+    pub proposed: bool,
     /// The first 200 characters of the body.
     pub excerpt: String,
 }
@@ -101,6 +106,7 @@ impl From<Task> for TaskBrief {
             workstream: t.workstream,
             labels: t.labels,
             lease_holder: t.lease_holder,
+            proposed: t.proposed,
         }
     }
 }

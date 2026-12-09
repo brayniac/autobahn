@@ -5,6 +5,50 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ## Unreleased
 
+### Upgrading
+
+- The server runs migration 0014 on start. It adds an intake setting to
+  every actor and sets every existing actor to `trusted`, so current
+  tokens behave as before. New actors are also `trusted` unless created
+  with `token-create --held`.
+- Migration 0014 also adds `can_accept` to every actor: false for each
+  actor that has recorded an attempt (the worker tokens autobahn-client's
+  dispatch uses), true for the rest. Create new worker tokens with
+  `token-create --worker`; fix a misclassified actor with `actor-accept`.
+  Recording an attempt later sets it false for that actor too.
+- Migration 0014 also adds `can_claim` to every actor, true for every
+  existing actor, so no current token loses `claim_task`.
+
+### Added
+
+- autobahn-server: per-actor intake gate (AB-155). An actor is `trusted`
+  or `held`. A task a held actor creates is proposed: it goes to
+  `backlog` whatever state was asked for, `claim_task`, `release_task`
+  and `complete_task` refuse it with an error saying it is waiting for
+  acceptance (autobahn-client's `dispatch` and `pickup` return that
+  error), and the held actor cannot change its state. A trusted actor
+  accepts it with the new MCP tool `accept_task` (state `backlog` or
+  `ready`, optional priority, and the task's `updated_at` as read; it is
+  refused if the task changed since), or declines it with `update_task`
+  state `canceled`; both are recorded in the task's history. A held actor
+  cannot change the state of any task, cannot use `force` on
+  `update_task` or `release_task`, and its change to a task's title, body,
+  acceptance or labels makes the task proposed again in `backlog` (refused
+  while anyone holds the task's lease, and on review, blocked, done or
+  canceled tasks). `complete_task` by a held actor, or by an actor with
+  `can_claim` false, is refused unless it holds the task's lease.
+  `accept_task` is refused for worker actors
+  (`can_accept` false). `claim_task` is refused for an actor with
+  `can_claim` false, for a held actor that should only propose tasks.
+  `updated_at` on a task no longer moves back when it is claimed,
+  released, completed, accepted or its lease expires. `attention` has a
+  new kind, `proposed`, listing these tasks oldest first with the creator
+  in `why`. Tasks carry a `proposed` field in `get_task`, `search_tasks`,
+  `project_brief` and write acknowledgements, and `whoami` shows the
+  caller's `intake`, `can_accept` and `can_claim`. New admin commands
+  `actor-intake`, `actor-accept` and `actor-claim`, and flags
+  `token-create --held`, `--worker` and `--no-claim`.
+
 ## 0.1.17 - 2026-12-09
 
 ### Upgrading from 0.1.16
