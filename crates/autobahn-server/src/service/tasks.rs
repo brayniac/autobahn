@@ -281,9 +281,10 @@ impl Service {
             )));
         }
         let declined = before.proposed && patch.state.is_some();
-        // A held actor's change to the text of a task makes it proposed
-        // again, in backlog, so nobody works on text no trusted actor has
-        // accepted.
+        // A held actor's change to the text or labels of a task makes it
+        // proposed again, in backlog, so nobody works on text no trusted
+        // actor has accepted. Labels count because they steer workers (an
+        // `experiment` label changes the prompt a dispatch uses).
         let text_changed = patch
             .title
             .as_deref()
@@ -292,13 +293,24 @@ impl Service {
             || patch
                 .acceptance
                 .as_deref()
-                .is_some_and(|a| a != before.acceptance);
+                .is_some_and(|a| a != before.acceptance)
+            || labels.as_ref().is_some_and(|l| l != &before.labels);
         let reproposes = held && text_changed && !before.proposed;
         if held && text_changed {
             if matches!(before.state.as_str(), "done" | "canceled") {
                 return Err(Error::Forbidden(format!(
-                    "{} is {}; a held actor cannot edit its title, body or acceptance",
+                    "{} is {}; a held actor cannot edit its title, body, acceptance or labels",
                     before.reference, before.state
+                )));
+            }
+            // Re-proposing moves the task to backlog, and accept_task puts it
+            // back only in backlog or ready: work in review would drop out of
+            // attention and a parked experiment out of `resume`.
+            if matches!(before.state.as_str(), "review" | "blocked") {
+                return Err(Error::Conflict(format!(
+                    "{} is {}; a held actor's edit of its title, body, acceptance or labels \
+                     makes it proposed again in backlog, so it is refused in {}",
+                    before.reference, before.state, before.state
                 )));
             }
             // Refuse rather than end someone's lease: the edit would move the
@@ -307,8 +319,8 @@ impl Service {
                 && exp > now
             {
                 return Err(Error::Conflict(format!(
-                    "{} is leased by {} until {}; a held actor's edit of its title, body or \
-                     acceptance makes it proposed again, so it waits until the lease ends",
+                    "{} is leased by {} until {}; a held actor's edit of its title, body, \
+                     acceptance or labels makes it proposed again, so it waits until the lease ends",
                     before.reference,
                     before.lease_holder.as_deref().unwrap_or("?"),
                     ts::fmt(exp)
@@ -323,13 +335,15 @@ impl Service {
             )));
         }
         // accept_task compares the updated_at its caller read, at the
-        // second precision it is shown with. Every write to a proposed task
-        // moves updated_at into a later second, so an accepter who read an
-        // older version is refused.
+        // second precision it is shown with. No write to a task moves
+        // updated_at back (every UPDATE takes the MAX), and every write to a
+        // proposed task, or that makes one proposed, moves it into a later
+        // second, so two proposed versions never show the same second and
+        // an accepter who read an older version is refused.
         let stamp = if before.proposed || reproposes {
             now.max((before.updated_at.div_euclid(1000) + 1) * 1000)
         } else {
-            now
+            now.max(before.updated_at)
         };
 
         let assignee_id = match patch.assignee.as_deref() {
@@ -501,7 +515,7 @@ impl Service {
         }
         sqlx::query(
             "UPDATE tasks SET proposed = 0, state = ?, priority = COALESCE(?, priority), \
-             updated_at = ? WHERE id = ?",
+             updated_at = MAX(updated_at, ?) WHERE id = ?",
         )
         .bind(state.as_str())
         .bind(priority)
@@ -567,6 +581,13 @@ impl Service {
             .unwrap_or(DEFAULT_LEASE_MINUTES)
             .clamp(1, MAX_LEASE_MINUTES);
         validate_agent(agent)?;
+        if !actor.can_claim {
+            return Err(Error::Forbidden(format!(
+                "{} cannot claim tasks (its can_claim setting is off); \
+                 an admin changes it with actor-claim",
+                actor.display
+            )));
+        }
         let id = self.resolve_task(actor, reference).await?.id;
         let mut tx = self.write_tx().await?;
         let before = fetch_task(&mut tx, &id).await?;
@@ -577,7 +598,8 @@ impl Service {
         let n = sqlx::query(
             "UPDATE tasks SET lease_actor_id = ?1, lease_expires_at = ?2, assignee_actor_id = ?1, \
              in_progress_from = CASE WHEN state IN ('backlog', 'ready', 'review') THEN state ELSE in_progress_from END, \
-             state = CASE WHEN state IN ('backlog', 'ready', 'review') THEN 'in_progress' ELSE state END, updated_at = ?3 \
+             state = CASE WHEN state IN ('backlog', 'ready', 'review') THEN 'in_progress' ELSE state END, \
+             updated_at = MAX(updated_at, ?3) \
              WHERE id = ?4 AND state NOT IN ('done', 'canceled') \
              AND (lease_actor_id IS NULL OR lease_expires_at <= ?3 OR lease_actor_id = ?1)",
         )
@@ -710,7 +732,7 @@ impl Service {
         sqlx::query(
             "UPDATE tasks SET lease_actor_id = NULL, lease_expires_at = NULL, state = ?1, \
              assignee_actor_id = CASE WHEN ?1 IN ('ready', 'backlog') THEN NULL ELSE assignee_actor_id END, \
-             updated_at = ?2 WHERE id = ?3",
+             updated_at = MAX(updated_at, ?2) WHERE id = ?3",
         )
         .bind(state.as_str())
         .bind(self.clock.now())
@@ -768,7 +790,8 @@ impl Service {
         }
         sqlx::query(
             "UPDATE tasks SET lease_actor_id = NULL, lease_expires_at = NULL, state = ?, \
-             assignee_actor_id = COALESCE(assignee_actor_id, ?), updated_at = ? WHERE id = ?",
+             assignee_actor_id = COALESCE(assignee_actor_id, ?), updated_at = MAX(updated_at, ?) \
+             WHERE id = ?",
         )
         .bind(state.as_str())
         .bind(&actor.id)
@@ -823,7 +846,8 @@ impl Service {
                  assignee_actor_id = CASE WHEN state = 'in_progress' AND in_progress_from IS NOT 'review' \
                  THEN NULL ELSE assignee_actor_id END, \
                  state = CASE WHEN state != 'in_progress' THEN state \
-                 WHEN in_progress_from = 'review' THEN 'review' ELSE 'ready' END, updated_at = ? WHERE id = ?",
+                 WHEN in_progress_from = 'review' THEN 'review' ELSE 'ready' END, \
+                 updated_at = MAX(updated_at, ?) WHERE id = ?",
             )
             .bind(now)
             .bind(id)

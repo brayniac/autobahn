@@ -15,3 +15,8 @@ ALTER TABLE tasks ADD COLUMN proposed INTEGER NOT NULL DEFAULT 0;
 -- every other actor at 1.
 ALTER TABLE actors ADD COLUMN can_accept INTEGER NOT NULL DEFAULT 1;
 UPDATE actors SET can_accept = 0 WHERE id IN (SELECT actor_id FROM attempts);
+
+-- 1 if the actor may take a lease with claim_task. An actor with 0 can
+-- create (held: propose) tasks, write handoffs and notes, but does no task
+-- work. Every actor that exists when this runs keeps 1.
+ALTER TABLE actors ADD COLUMN can_claim INTEGER NOT NULL DEFAULT 1;

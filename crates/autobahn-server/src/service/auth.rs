@@ -14,6 +14,8 @@ pub struct ActorSettings {
     pub held: bool,
     /// Whether it may accept proposed tasks. False for worker actors.
     pub can_accept: bool,
+    /// Whether it may take a lease with claim_task.
+    pub can_claim: bool,
 }
 
 impl Default for ActorSettings {
@@ -21,6 +23,7 @@ impl Default for ActorSettings {
         ActorSettings {
             held: false,
             can_accept: true,
+            can_claim: true,
         }
     }
 }
@@ -30,10 +33,20 @@ impl Default for ActorSettings {
 /// queues behind any other writer.
 pub const LAST_USED_INTERVAL_MS: i64 = 60_000;
 
-const ACTOR_SELECT: &str = "SELECT a.id, u.id AS user_id, u.handle, a.kind, an.display, u.is_admin, a.intake, a.can_accept \
+const ACTOR_SELECT: &str = "SELECT a.id, u.id AS user_id, u.handle, a.kind, an.display, u.is_admin, a.intake, a.can_accept, a.can_claim \
     FROM actors a JOIN users u ON u.id = a.user_id JOIN actor_names an ON an.id = a.id";
 
-type ActorRow = (String, String, String, String, String, bool, String, bool);
+type ActorRow = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    bool,
+    String,
+    bool,
+    bool,
+);
 
 type TokenRow = (
     String,
@@ -83,6 +96,7 @@ fn actor_from_row(r: ActorRow) -> Actor {
         is_admin: r.5,
         intake: r.6,
         can_accept: r.7,
+        can_claim: r.8,
     }
 }
 
@@ -181,7 +195,7 @@ impl Service {
             label,
             ActorSettings {
                 held,
-                can_accept: true,
+                ..ActorSettings::default()
             },
         )
         .await
@@ -199,7 +213,11 @@ impl Service {
         label: &str,
         settings: ActorSettings,
     ) -> Result<(Actor, String)> {
-        let ActorSettings { held, can_accept } = settings;
+        let ActorSettings {
+            held,
+            can_accept,
+            can_claim,
+        } = settings;
         if label.chars().any(char::is_control) {
             return Err(Error::Invalid(format!(
                 "label must not contain control characters: {label:?}"
@@ -231,8 +249,8 @@ impl Service {
             }
             None => ("human", handle),
         };
-        let existing: Option<(String, String, bool)> = sqlx::query_as(
-            "SELECT id, intake, can_accept FROM actors WHERE user_id = ? AND kind = ? AND name = ?",
+        let existing: Option<(String, String, bool, bool)> = sqlx::query_as(
+            "SELECT id, intake, can_accept, can_claim FROM actors WHERE user_id = ? AND kind = ? AND name = ?",
         )
         .bind(&user_id)
         .bind(kind)
@@ -240,22 +258,28 @@ impl Service {
         .fetch_optional(&mut *tx)
         .await?;
         let actor_id = match existing {
-            Some((_, intake, _)) if held && intake != INTAKE_HELD => {
+            Some((_, intake, _, _)) if held && intake != INTAKE_HELD => {
                 return Err(Error::Conflict(format!(
                     "actor {name:?} of {handle} already exists and is {intake}; \
                      change it with actor-intake"
                 )));
             }
-            Some((_, _, true)) if !can_accept => {
+            Some((_, _, true, _)) if !can_accept => {
                 return Err(Error::Conflict(format!(
                     "actor {name:?} of {handle} already exists and can accept tasks; \
                      change it with actor-accept"
                 )));
             }
-            Some((id, _, _)) => id,
+            Some((_, _, _, true)) if !can_claim => {
+                return Err(Error::Conflict(format!(
+                    "actor {name:?} of {handle} already exists and can claim tasks; \
+                     change it with actor-claim"
+                )));
+            }
+            Some((id, _, _, _)) => id,
             None => {
                 let id = new_id();
-                sqlx::query("INSERT INTO actors (id, user_id, kind, name, created_at, intake, can_accept) VALUES (?, ?, ?, ?, ?, ?, ?)")
+                sqlx::query("INSERT INTO actors (id, user_id, kind, name, created_at, intake, can_accept, can_claim) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
                     .bind(&id)
                     .bind(&user_id)
                     .bind(kind)
@@ -263,6 +287,7 @@ impl Service {
                     .bind(self.clock.now())
                     .bind(if held { INTAKE_HELD } else { INTAKE_TRUSTED })
                     .bind(can_accept)
+                    .bind(can_claim)
                     .execute(&mut *tx)
                     .await
                     .map_err(|e| unique_to_conflict(e, || format!("actor name {name:?} is taken")))?;
@@ -336,6 +361,36 @@ impl Service {
              AND user_id = (SELECT id FROM users WHERE handle = ?) RETURNING id",
         )
         .bind(can_accept)
+        .bind(kind)
+        .bind(name)
+        .bind(handle)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| match agent {
+            Some(a) => Error::NotFound(format!("agent {a:?} of user {handle:?}")),
+            None => Error::NotFound(format!("user {handle:?}")),
+        })?;
+        self.actor_by_id(&id).await
+    }
+
+    /// Set whether `handle`'s human actor, or its agent actor `agent`, may
+    /// take a lease with claim_task. Bootstrap operation; no actor check.
+    /// Leases it already holds are kept until they end.
+    pub async fn set_actor_can_claim(
+        &self,
+        handle: &str,
+        agent: Option<&str>,
+        can_claim: bool,
+    ) -> Result<Actor> {
+        let (kind, name) = match agent {
+            Some(a) => ("agent", a),
+            None => ("human", handle),
+        };
+        let id: String = sqlx::query_scalar(
+            "UPDATE actors SET can_claim = ? WHERE kind = ? AND name = ? \
+             AND user_id = (SELECT id FROM users WHERE handle = ?) RETURNING id",
+        )
+        .bind(can_claim)
         .bind(kind)
         .bind(name)
         .bind(handle)

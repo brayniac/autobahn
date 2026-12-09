@@ -42,6 +42,9 @@ pub struct Actor {
     /// (the ones autobahn-client's dispatch runs workers with), so a worker
     /// cannot accept a task it or another held actor proposed.
     pub can_accept: bool,
+    /// Whether claim_task is open to this actor. An actor with this off
+    /// (e.g. a held research finder) can propose tasks but not work on any.
+    pub can_claim: bool,
 }
 
 impl Actor {

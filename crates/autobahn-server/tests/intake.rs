@@ -12,7 +12,9 @@ use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig
 use serde_json::{Value, json};
 
 use autobahn_server::api;
-use autobahn_server::service::{ActorSettings, Service};
+use autobahn_server::clock::Clock;
+use autobahn_server::model::{AgentInfo, AttemptOutcome, NewAttempt, TaskState, ts};
+use autobahn_server::service::{ActorSettings, NewTask, Service, TaskPatch};
 
 type Conn = RunningService<rmcp::RoleClient, ClientConfig>;
 
@@ -603,6 +605,7 @@ async fn a_worker_actor_cannot_accept() {
             ActorSettings {
                 held: false,
                 can_accept: false,
+                can_claim: true,
             },
         )
         .await
@@ -632,6 +635,7 @@ async fn a_worker_actor_cannot_accept() {
             ActorSettings {
                 held: false,
                 can_accept: false,
+                can_claim: true,
             },
         )
         .await
@@ -708,5 +712,397 @@ async fn existing_actors_are_trusted_after_the_migration() {
         assert_eq!(a.intake, "trusted", "{id}");
         assert!(!a.is_held());
         assert_eq!(a.can_accept, can_accept, "{id}");
+        assert!(a.can_claim, "{id}");
     }
+}
+
+/// The stale accept from review 01a25c18: accept_task, claim, release,
+/// complete and the lease sweeper used to set updated_at to the clock, which
+/// can be behind a value earlier proposed writes bumped forward. A
+/// re-proposal after such a write then reused a second an older proposed
+/// version had shown, and an accept of that older version went through.
+#[tokio::test]
+async fn an_accept_of_an_older_proposed_version_is_refused_after_a_reproposal() {
+    let start = 1_700_000_000_000;
+    let clock = Clock::manual(start);
+    let svc = Service::open_with_clock("sqlite::memory:", clock.clone())
+        .await
+        .unwrap();
+    let alice = svc.create_user("alice", "Alice", false).await.unwrap();
+    svc.create_customer(None, "acme", "Acme").await.unwrap();
+    svc.add_member("acme", "alice").await.unwrap();
+    svc.create_project(&alice, "acme", "RES", "Research", "", None)
+        .await
+        .unwrap();
+    let (lead2, _) = svc.create_token("alice", Some("lead2"), "").await.unwrap();
+    let (finder, _) = svc
+        .create_token_with_intake("alice", Some("paper-finder"), "", true)
+        .await
+        .unwrap();
+    let edit = |body: &'static str| TaskPatch {
+        body: Some(body.into()),
+        ..Default::default()
+    };
+    // The clock does not move: every write below happens at `start`.
+    let r = svc
+        .create_task(
+            &finder,
+            NewTask {
+                project: "RES".into(),
+                title: "Read the new paper".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .reference;
+    let v1 = svc.update_task(&finder, &r, edit("v1")).await.unwrap();
+    let read_v1 = ts::fmt(v1.updated_at);
+    svc.update_task(&finder, &r, edit("v2")).await.unwrap();
+    let v3 = svc.update_task(&finder, &r, edit("v3")).await.unwrap();
+    let accepted = svc
+        .accept_task(
+            &alice,
+            &r,
+            &ts::fmt(v3.updated_at),
+            Some(TaskState::Ready),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        accepted.updated_at >= v3.updated_at,
+        "accept moved updated_at back: {} < {}",
+        accepted.updated_at,
+        v3.updated_at
+    );
+    let evil = svc.update_task(&finder, &r, edit("EVIL")).await.unwrap();
+    assert!(evil.proposed);
+    let e = svc
+        .accept_task(&lead2, &r, &read_v1, Some(TaskState::Ready), None)
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("changed since you read it"), "{e}");
+    let got = svc.get_task(&alice, &r).await.unwrap();
+    assert!(got.task.proposed);
+    assert_eq!(got.task.body, "EVIL");
+
+    // Claim, release, complete and the sweeper do not move it back either.
+    let t = svc
+        .accept_task(
+            &alice,
+            &r,
+            &ts::fmt(evil.updated_at),
+            Some(TaskState::Ready),
+            None,
+        )
+        .await
+        .unwrap();
+    let mut last = t.updated_at;
+    let t = svc.claim_task(&alice, &r, Some(1), None).await.unwrap();
+    assert!(t.updated_at >= last, "claim");
+    last = t.updated_at;
+    let t = svc
+        .release_task(&alice, &r, None, None, None, false)
+        .await
+        .unwrap();
+    assert!(t.updated_at >= last, "release");
+    last = t.updated_at;
+    svc.claim_task(&alice, &r, Some(1), None).await.unwrap();
+    clock.set(start - 120_000);
+    svc.sweep_expired_leases().await.unwrap();
+    let t = svc.get_task(&alice, &r).await.unwrap().task;
+    assert!(t.updated_at >= last, "sweep");
+    last = t.updated_at;
+    let t = svc
+        .update_task(
+            &alice,
+            &r,
+            TaskPatch {
+                priority: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(t.updated_at >= last, "update_task");
+    last = t.updated_at;
+    let t = svc
+        .complete_task(&alice, &r, "done", None, None)
+        .await
+        .unwrap();
+    assert!(t.updated_at >= last, "complete");
+}
+
+/// A held actor's edit of a task in review or blocked is refused: re-
+/// proposing would move it to backlog, and accept_task cannot put it back.
+#[tokio::test]
+async fn a_held_actor_cannot_edit_a_task_in_review_or_blocked() {
+    let w = world().await;
+    let make = |title: &'static str| {
+        let lead = &w.lead;
+        async move {
+            let t = ok(
+                lead,
+                "create_task",
+                json!({ "project": "RES", "title": title, "state": "ready" }),
+            )
+            .await;
+            t["ref"].as_str().unwrap().to_string()
+        }
+    };
+    let review = make("In review").await;
+    ok(&w.lead, "claim_task", json!({ "task": review })).await;
+    ok(
+        &w.lead,
+        "complete_task",
+        json!({ "task": review, "summary": "done", "state": "review" }),
+    )
+    .await;
+    let blocked = make("Parked").await;
+    ok(
+        &w.lead,
+        "update_task",
+        json!({ "task": blocked, "state": "blocked" }),
+    )
+    .await;
+    for (r, state) in [(&review, "review"), (&blocked, "blocked")] {
+        for change in [
+            json!({ "task": r, "body": "Something else." }),
+            json!({ "task": r, "labels": ["experiment"] }),
+        ] {
+            let e = err(&w.finder, "update_task", change.clone()).await;
+            assert!(e.contains(&format!("is {state}")), "{change}: {e}");
+            let got = ok(&w.lead, "get_task", json!({ "task": r })).await;
+            assert_eq!(got["task"]["state"], state, "{change}");
+            assert_eq!(got["task"]["proposed"], false, "{change}");
+        }
+        // Fields that do not re-propose stay open.
+        let t = ok(
+            &w.finder,
+            "update_task",
+            json!({ "task": r, "priority": 1 }),
+        )
+        .await;
+        assert_eq!(t["state"], state);
+    }
+}
+
+/// A held actor's label change re-proposes the task, under the same rules
+/// as a text edit.
+#[tokio::test]
+async fn a_held_actors_label_change_reproposes_the_task() {
+    let w = world().await;
+    let r = propose(&w, "Read the new paper").await;
+    ok(
+        &w.finder,
+        "update_task",
+        json!({ "task": r, "labels": ["paper"] }),
+    )
+    .await;
+    let args = accept_args(&w.lead, &r, json!({ "state": "ready" })).await;
+    ok(&w.lead, "accept_task", args).await;
+
+    // The same labels in another order and case are no change.
+    let t = ok(
+        &w.finder,
+        "update_task",
+        json!({ "task": r, "labels": ["Paper"] }),
+    )
+    .await;
+    assert_eq!(t["proposed"], false, "{t}");
+    assert_eq!(t["state"], "ready", "{t}");
+
+    let t = ok(
+        &w.finder,
+        "update_task",
+        json!({ "task": r, "labels": ["paper", "experiment"] }),
+    )
+    .await;
+    assert_eq!(t["proposed"], true, "{t}");
+    assert_eq!(t["state"], "backlog", "{t}");
+    let got = ok(&w.lead, "get_task", json!({ "task": r })).await;
+    let ev = last_event(&got);
+    assert_eq!(ev["data"]["reproposed"], true, "{ev}");
+    let e = err(&w.lead, "claim_task", json!({ "task": r })).await;
+    assert!(e.contains("waiting for acceptance"), "{e}");
+
+    // Removing labels counts too, and a trusted actor's change does not.
+    let args = accept_args(&w.lead, &r, json!({ "state": "ready" })).await;
+    ok(&w.lead, "accept_task", args).await;
+    let t = ok(&w.lead, "update_task", json!({ "task": r, "labels": [] })).await;
+    assert_eq!(t["proposed"], false, "{t}");
+    let t = ok(
+        &w.finder,
+        "update_task",
+        json!({ "task": r, "labels": ["x"] }),
+    )
+    .await;
+    assert_eq!(t["proposed"], true, "{t}");
+
+    // Refused under a live lease and on a finished task.
+    let args = accept_args(&w.lead, &r, json!({ "state": "ready" })).await;
+    ok(&w.lead, "accept_task", args).await;
+    ok(&w.lead, "claim_task", json!({ "task": r })).await;
+    let e = err(
+        &w.finder,
+        "update_task",
+        json!({ "task": r, "labels": ["y"] }),
+    )
+    .await;
+    assert!(e.contains("leased by alice"), "{e}");
+    ok(
+        &w.lead,
+        "complete_task",
+        json!({ "task": r, "summary": "done" }),
+    )
+    .await;
+    let e = err(
+        &w.finder,
+        "update_task",
+        json!({ "task": r, "labels": ["y"] }),
+    )
+    .await;
+    assert!(e.contains("is done"), "{e}");
+}
+
+/// An actor that records an attempt is a worker actor from then on: it can
+/// no longer accept, whatever it was created as.
+#[tokio::test]
+async fn recording_an_attempt_turns_off_can_accept() {
+    let w = world().await;
+    let (worker, tok) = w
+        .svc
+        .create_token("alice", Some("claude-code"), "")
+        .await
+        .unwrap();
+    assert!(worker.can_accept);
+    let c = connect(&w.base, &tok).await;
+    let t = ok(
+        &w.lead,
+        "create_task",
+        json!({ "project": "RES", "title": "Work", "state": "ready" }),
+    )
+    .await;
+    let work = t["ref"].as_str().unwrap().to_string();
+    ok(&c, "claim_task", json!({ "task": work })).await;
+    w.svc
+        .record_attempt(
+            &worker,
+            &NewAttempt {
+                task: work.clone(),
+                agent: AgentInfo {
+                    agent: "claude".into(),
+                    model: Some("m".into()),
+                    ..Default::default()
+                },
+                worker: Some("claude".into()),
+                outcome: AttemptOutcome::Succeeded,
+                error: None,
+                base_commit: "93d4dfc".into(),
+                code: None,
+                handoff_id: None,
+                duration_ms: Some(1),
+                prompt: "p".into(),
+                prompt_sources: vec![],
+                trajectory: None,
+                trajectory_format: None,
+                diff: None,
+                prompt_template: None,
+                prompt_template_version: None,
+                usage: None,
+                idempotency_key: None,
+            },
+        )
+        .await
+        .unwrap();
+    let a = w.svc.actor_by_id(&worker.id).await.unwrap();
+    assert!(!a.can_accept);
+    let r = propose(&w, "Read the new paper").await;
+    let args = accept_args(&c, &r, json!({})).await;
+    let e = err(&c, "accept_task", args).await;
+    assert!(e.contains("cannot accept tasks"), "{e}");
+    let got = ok(&w.lead, "get_task", json!({ "task": r })).await;
+    assert_eq!(got["task"]["proposed"], true);
+}
+
+/// claim_task is refused for an actor with can_claim off, on any task; a
+/// held actor with can_claim on claims an accepted task.
+#[tokio::test]
+async fn claim_task_follows_can_claim() {
+    let w = world().await;
+    let (scout, tok) = w
+        .svc
+        .create_token_with(
+            "alice",
+            Some("scout"),
+            "",
+            ActorSettings {
+                held: true,
+                can_accept: true,
+                can_claim: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!scout.can_claim);
+    let scout = connect(&w.base, &tok).await;
+    let me = ok(&scout, "whoami", json!({})).await;
+    assert_eq!(me["actor"]["can_claim"], false, "{me}");
+
+    let t = ok(
+        &scout,
+        "create_task",
+        json!({ "project": "RES", "title": "Scouted", "state": "ready" }),
+    )
+    .await;
+    let scouted = t["ref"].as_str().unwrap().to_string();
+    assert_eq!(t["proposed"], true);
+    let args = accept_args(&w.lead, &scouted, json!({ "state": "ready" })).await;
+    ok(&w.lead, "accept_task", args).await;
+    let e = err(&scout, "claim_task", json!({ "task": scouted })).await;
+    assert!(e.contains("can_claim"), "{e}");
+    let t = ok(
+        &w.lead,
+        "create_task",
+        json!({ "project": "RES", "title": "Lead's", "state": "ready" }),
+    )
+    .await;
+    let lead_task = t["ref"].as_str().unwrap().to_string();
+    let e = err(&scout, "claim_task", json!({ "task": lead_task })).await;
+    assert!(e.contains("can_claim"), "{e}");
+    let got = ok(&w.lead, "get_task", json!({ "task": lead_task })).await;
+    assert_eq!(got["task"]["state"], "ready");
+
+    // The finder is held with can_claim on (the default): it claims the
+    // accepted task.
+    let me = ok(&w.finder, "whoami", json!({})).await;
+    assert_eq!(me["actor"]["can_claim"], true, "{me}");
+    ok(&w.finder, "claim_task", json!({ "task": scouted })).await;
+    let got = ok(&w.lead, "get_task", json!({ "task": scouted })).await;
+    assert_eq!(got["task"]["state"], "in_progress");
+    assert_eq!(got["task"]["lease_holder"], "alice/paper-finder");
+
+    // Asking for --no-claim on an existing actor that can claim is refused;
+    // actor-claim allows it again.
+    let e = w
+        .svc
+        .create_token_with(
+            "alice",
+            Some("paper-finder"),
+            "",
+            ActorSettings {
+                held: true,
+                can_accept: true,
+                can_claim: false,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("actor-claim"), "{e}");
+    w.svc
+        .set_actor_can_claim("alice", Some("scout"), true)
+        .await
+        .unwrap();
+    ok(&scout, "claim_task", json!({ "task": lead_task })).await;
 }
