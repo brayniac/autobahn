@@ -123,5 +123,62 @@ async fn project_rename_through_the_binary() {
     assert!(out.contains("forced past live leases on: AB-1"), "{out}");
 }
 
+#[tokio::test]
+async fn token_create_held_and_actor_intake_through_the_binary() {
+    use autobahn_server::service::Service;
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("autobahn.db");
+    stdout(&run(&db, &["user-add", "brian", "--name", "Brian"]));
+    let held = run(
+        &db,
+        &["token-create", "brian", "--agent", "finder", "--held"],
+    );
+    stdout(&held);
+    assert!(
+        String::from_utf8_lossy(&held.stderr).contains("brian/finder (held"),
+        "{}",
+        String::from_utf8_lossy(&held.stderr)
+    );
+    // Without --held a new actor is trusted.
+    let plain = run(&db, &["token-create", "brian", "--agent", "codex"]);
+    assert!(String::from_utf8_lossy(&plain.stderr).contains("brian/codex (trusted"));
+    // --held on an existing trusted actor is refused.
+    let refused = run(
+        &db,
+        &["token-create", "brian", "--agent", "codex", "--held"],
+    );
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("actor-intake"));
+
+    assert_eq!(
+        stdout(&run(
+            &db,
+            &["actor-intake", "brian", "--agent", "finder", "trusted"]
+        ))
+        .trim(),
+        "brian/finder is trusted"
+    );
+    assert_eq!(
+        stdout(&run(&db, &["actor-intake", "brian", "held"])).trim(),
+        "brian is held"
+    );
+    assert!(
+        !run(&db, &["actor-intake", "brian", "maybe"])
+            .status
+            .success()
+    );
+    assert!(
+        !run(&db, &["actor-intake", "brian", "--agent", "nobody", "held"])
+            .status
+            .success()
+    );
+
+    let svc = Service::open(&format!("sqlite://{}", db.display()))
+        .await
+        .unwrap();
+    let (human, _) = svc.create_token("brian", None, "").await.unwrap();
+    assert!(human.is_held());
+}
+
 #[path = "../../../test-support/hygiene.rs"]
 mod hygiene;

@@ -267,7 +267,10 @@ async fn main() -> anyhow::Result<()> {
             let (actor, token) = svc
                 .create_token_with_intake(&handle, agent.as_deref(), &label, held)
                 .await?;
-            eprintln!("token for {} ({}, shown once):", actor.display, actor.intake);
+            eprintln!(
+                "token for {} ({}, shown once):",
+                actor.display, actor.intake
+            );
             println!("{token}");
         }
         Cmd::ActorIntake {

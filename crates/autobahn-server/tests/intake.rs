@@ -193,7 +193,12 @@ async fn a_held_actor_cannot_change_a_proposed_tasks_state() {
     let e = err(&w.finder, "accept_task", json!({ "task": r })).await;
     assert!(e.contains("held actor cannot accept"), "{e}");
     // A trusted actor's update_task can only decline.
-    let e = err(&w.lead, "update_task", json!({ "task": r, "state": "ready" })).await;
+    let e = err(
+        &w.lead,
+        "update_task",
+        json!({ "task": r, "state": "ready" }),
+    )
+    .await;
     assert!(e.contains("accept_task"), "{e}");
 }
 
@@ -300,7 +305,7 @@ async fn attention_lists_proposed_tasks_oldest_first_until_accepted_or_declined(
     assert_eq!(ev["data"]["state"]["to"], "canceled");
 
     let att = ok(&w.lead, "attention", json!({ "project": "RES" })).await;
-    assert_eq!(proposed_refs(&att), [third.clone()]);
+    assert_eq!(proposed_refs(&att), std::slice::from_ref(&third));
 
     // A declined task stays gated: reopening it takes accept_task.
     let e = err(&w.lead, "claim_task", json!({ "task": second })).await;
