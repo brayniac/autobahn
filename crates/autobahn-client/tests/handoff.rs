@@ -336,6 +336,31 @@ async fn pickup_of_a_proposed_task_returns_the_servers_refusal() {
     );
 }
 
+/// pickup by an actor whose can_claim setting is off returns the server's
+/// refusal and leaves the repository alone (AB-155).
+#[tokio::test]
+async fn pickup_by_an_actor_that_cannot_claim_returns_the_servers_refusal() {
+    let s = setup().await;
+    s.svc
+        .set_actor_can_claim("alice", Some("claude-code"), false)
+        .await
+        .unwrap();
+    let head = git(&s.alice_dir, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    let err = s
+        .alice
+        .pickup(PickupArgs {
+            task: "WEB-1".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("can_claim"), "{err:#}");
+    assert_eq!(
+        git(&s.alice_dir, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        head
+    );
+}
+
 #[tokio::test]
 async fn pickup_keeps_the_claim_when_checkout_is_not_possible() {
     let s = setup().await;

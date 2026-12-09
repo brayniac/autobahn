@@ -246,5 +246,69 @@ async fn token_create_worker_and_actor_accept_through_the_binary() {
     assert!(!codex.can_accept);
 }
 
+#[tokio::test]
+async fn token_create_no_claim_and_actor_claim_through_the_binary() {
+    use autobahn_server::service::Service;
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("autobahn.db");
+    stdout(&run(&db, &["user-add", "brian", "--name", "Brian"]));
+    let scout = run(
+        &db,
+        &[
+            "token-create",
+            "brian",
+            "--agent",
+            "scout",
+            "--held",
+            "--no-claim",
+        ],
+    );
+    stdout(&scout);
+    let err = String::from_utf8_lossy(&scout.stderr);
+    assert!(
+        err.contains("brian/scout (held, can accept tasks, cannot claim tasks"),
+        "{err}"
+    );
+    let plain = run(&db, &["token-create", "brian", "--agent", "codex"]);
+    let err = String::from_utf8_lossy(&plain.stderr);
+    assert!(err.contains("can claim tasks, shown once"), "{err}");
+    let refused = run(
+        &db,
+        &["token-create", "brian", "--agent", "codex", "--no-claim"],
+    );
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("actor-claim"));
+
+    assert_eq!(
+        stdout(&run(
+            &db,
+            &["actor-claim", "brian", "--agent", "codex", "deny"]
+        ))
+        .trim(),
+        "brian/codex cannot claim tasks"
+    );
+    assert_eq!(
+        stdout(&run(
+            &db,
+            &["actor-claim", "brian", "--agent", "scout", "allow"]
+        ))
+        .trim(),
+        "brian/scout can claim tasks"
+    );
+    assert!(
+        !run(&db, &["actor-claim", "brian", "maybe"])
+            .status
+            .success()
+    );
+
+    let svc = Service::open(&format!("sqlite://{}", db.display()))
+        .await
+        .unwrap();
+    let (codex, _) = svc.create_token("brian", Some("codex"), "").await.unwrap();
+    assert!(!codex.can_claim);
+    let (scout, _) = svc.create_token("brian", Some("scout"), "").await.unwrap();
+    assert!(scout.can_claim);
+}
+
 #[path = "../../../test-support/hygiene.rs"]
 mod hygiene;
