@@ -1,10 +1,10 @@
 ---
-status: open
+status: shipped
 opened: 2026-12-08
-updated: 2026-12-08
+updated: 2026-12-09
 task: AB-148
 branch: task/ab-148
-prs: []
+prs: [93]
 ---
 # Experiment tasks: SystemsLab questions as tasks that park and get a method review
 
@@ -16,9 +16,16 @@ runs are in `2026-12-07-exe-path-vfork-window.md`. The worker must not be
 stopped by the idle timeout while the lab runs, and the attempt must be
 reviewed for method rather than code.
 
-Outcome so far: the convention, prompt, park/resume path and method review
-are built and tested (below). The pilot (AB-152) and the measured token
-comparison of parking against waiting have not run; see "Left to do".
+Outcome: the convention, prompt, park/resume path and method review shipped
+in 0.1.16 (#93). The pilot, AB-152, parked on SystemsLab, was resumed by
+`autobahn-client resume`, and passed a park-time method review. The
+resumed attempt's method review (01a25b94) returned reject for the doc
+text: one unsupported claim (that the environment was unchanged, when the
+image build differed), one unsupported phrase ("worst condition"), a
+Cargo.lock comparison not made, and a missing hypothesis. The lead applied
+the corrections (autobahn doc `experiments/ab-152-vfork-window-cpus`). The
+resumed worker had no autobahn MCP because `resume` ran without
+`CLAUDE_CONFIG_DIR` (AB-154).
 
 ## Access check
 
@@ -120,23 +127,33 @@ identity. Neither needed a login.
 
 ## Token cost of parking against waiting
 
-Not measured: the pilot has not run, so no attempt has parked. What follows
-is inferred from one earlier attempt and is to be replaced by the pilot's
-numbers.
+Measured on the pilot, AB-152, from each attempt's stream-json `result`
+line (Claude Code's accounting; cost at API rates, the worker bills a
+subscription). Both attempts ran claude-opus-5-5.
 
-- Measured (attempt 01a251e7, AB-144, claude-sonnet-5-5, 16 turns, via
-  `attempt_usage`): context at the first turn 44,578 tokens, cache writes
-  45,102 tokens over the whole attempt, notional cost $0.35, of which cache
-  writes $0.18.
-- Inferred: a parked experiment pays one extra session start, about the
-  first-turn context of a fresh worker (about 45k tokens written to cache)
-  plus the turns the resumed worker spends re-reading the handoff and the
-  runs. A worker that waits in a blocking call pays nothing while it blocks,
-  but if the wait is longer than the prompt cache's lifetime, the next turn
-  writes its whole context to cache again, which is at least as large as a
-  fresh start's. So for waits longer than the cache lifetime the token cost
-  is about the same either way, and parking also frees the job's slot and
-  is not bounded by `max_minutes`.
+| Attempt | Turns | Duration | Output | Cache write | Cache read | Cost |
+| --- | --- | --- | --- | --- | --- | --- |
+| 01a25802 (submit, park) | 17 | 92 s | 7,593 | 70,045 | 967,319 | $0.91 |
+| 01a25b8f (resume, results) | 18 | 140 s | 12,523 | 59,937 | 967,268 | $0.92 |
+| Total | 35 | 232 s | 20,116 | 129,982 | 1,934,587 | $1.83 |
+
+The experiment queued 87 minutes behind other jobs and ran about 41 s; no
+worker ran during the queue. `resume` was run by hand about 15 h after the
+experiment reached `success` (no resume timer is installed).
+
+The resumed attempt's first turn had a 41,680-token context (29,608 written
+to cache, 12,072 read). That is the measured cost of the second session
+start, and it is close to the first-turn context of about 45k inferred
+before the pilot (attempt 01a251e7). The rest of its 59,937 cache-write
+tokens came from reading the results and writing the doc, which a waiting
+worker would also have done. This worker had no autobahn MCP tools
+(AB-154), so a normal resume's first turn would be larger, by an amount not
+measured.
+
+No waiting run was made, so the comparison with waiting is still inferred:
+a worker blocked for 87 minutes would have held a job slot and, past the
+prompt cache's 1-hour lifetime (both attempts' cache writes are
+`ephemeral_1h`), re-written its context on the next turn.
 
 ## Ruled out
 
@@ -171,11 +188,10 @@ numbers.
 
 ## Left to do
 
-- Pilot AB-152 (filed, backlog, labelled `experiment`): needs a client with
-  this change installed and a `resume` timer (or a manual `autobahn-client
-  resume AB --worker <W>` run) with a dispatcher token. Then a method review
-  recorded on its attempt, and its doc compared with the AB-144 table.
-- Record the parked attempts' total usage from the pilot, and a waiting run
-  if one is made, in place of the inferred section above.
+- AB-154: `resume` (observed in the pilot) and `maintain` (same
+  `Dispatcher::worker_env` path) start the worker without the worker's
+  `env` variables when the shell lacks them; the pilot's resumed worker ran
+  in another Claude profile and its autobahn MCP returned 401.
 - A default worker for `resume` (`[experiment] worker` in `client.toml`);
   `--worker` is required until then.
+- A waiting run, if the comparison above needs a measured side.

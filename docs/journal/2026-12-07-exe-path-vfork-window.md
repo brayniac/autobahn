@@ -1,10 +1,10 @@
 ---
 status: shipped
 opened: 2026-12-07
-updated: 2026-12-07
+updated: 2026-12-09
 task: AB-144
 branch: task/ab-144
-prs: []
+prs: [80]
 ---
 # exe_path_caps_a_long_executable_path read the child inside its execve
 
@@ -72,6 +72,15 @@ before the child finishes `execve`. The 16-vCPU guest never showed it in 900
 reads. Contention on the parent's mmap lock is not needed: one CPU without
 it gave 999 of 1000. The fork-path control shows 0, and the poll shows 0
 under the worst condition.
+
+Corrected 2026-12-09 (AB-152, experiment 01a25801, autobahn doc
+`experiments/ab-152-vfork-window-cpus`): "opens with CPU oversubscription"
+is refuted as a statement that the window needs oversubscription. At 16
+CPUs it appeared in 2 of 3000 spawns (0.07%), against 2985 of 3000 (99.5%)
+at 1 CPU, so it is far more frequent with oversubscription and still occurs
+without it. "Worst condition" is unsupported: the poll ran at 1 CPU with
+contention, where 966 and 978 of 1000 first reads hit the window, and 1 CPU
+without contention hit more often (999).
 
 The rack-ci pi target is a 3-CPU aarch64 guest (kernel 6.12.116;
 `.rack-ci.toml`, and the console log of 01a251ac). `cargo test --workspace`
