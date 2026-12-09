@@ -5,6 +5,30 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ## Unreleased
 
+### Upgrading
+
+- The server runs migration 0014 on start. It adds an intake setting to
+  every actor and sets every existing actor to `trusted`, so current
+  tokens behave as before. New actors are also `trusted` unless created
+  with `token-create --held`.
+
+### Added
+
+- autobahn-server: per-actor intake gate (AB-155). An actor is `trusted`
+  or `held`. A task a held actor creates is proposed: it goes to
+  `backlog` whatever state was asked for, `claim_task`, `release_task`
+  and `complete_task` refuse it with an error saying it is waiting for
+  acceptance (autobahn-client's `dispatch` and `pickup` return that
+  error), and the held actor cannot change its state. A trusted actor
+  accepts it with the new MCP tool `accept_task` (state `backlog` or
+  `ready`, optional priority), or declines it with `update_task` state
+  `canceled`; both are recorded in the task's history. `attention` has a
+  new kind, `proposed`, listing these tasks oldest first with the creator
+  in `why`. Tasks carry a `proposed` field in `get_task`, `search_tasks`,
+  `project_brief` and write acknowledgements, and `whoami` shows the
+  caller's `intake`. New admin command `actor-intake` and flag
+  `token-create --held`.
+
 ## 0.1.17 - 2026-12-09
 
 ### Upgrading from 0.1.16

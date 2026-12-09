@@ -31,7 +31,12 @@ same audit record whichever interface it came through.
 - **user**: a person. `is_admin` users see every customer.
 - **actor**: who performed an action. Each user has one human actor and any
   number of agent actors (for example "claude-code on brian's laptop"). An
-  agent actor has its user's access.
+  agent actor has its user's access. Each actor has an intake setting,
+  `trusted` or `held` (`actors.intake`, migration 0014). A trusted actor's
+  tasks are created as asked. A held actor's tasks are proposed and wait for
+  a trusted actor to accept them; see "Intake gate" below. New actors are
+  trusted; `token-create --held` creates one held, and `actor-intake`
+  changes an existing one.
 - **token**: a bearer token for one actor. Only the SHA-256 hash is stored.
 - **customer**: the top-level access boundary. A non-admin user sees a customer
   only if they are in `customer_members`.
@@ -41,7 +46,9 @@ same audit record whichever interface it came through.
   aliases. See "Renaming a project" below.
 - **task**: `<KEY>-<n>`, numbered per project. States: `backlog`, `ready`,
   `in_progress`, `review`, `blocked`, `done`, `canceled`. Has at most one
-  workstream and any number of labels.
+  workstream and any number of labels. `proposed` (a column, so the creator
+  cannot clear it with `update_task`) is set on a task a held actor created
+  until a trusted actor accepts it.
 - **workstream**: the goal a set of tasks in one project serves, such as
   "inference gateway" or "worker reliability". See "Workstreams and labels"
   below.
@@ -224,10 +231,49 @@ State transitions, by call:
 | `in_progress`, claimed from `review` | lease expiry (sweeper) | `review` |
 | `in_progress`, otherwise | lease expiry (sweeper) | `ready` |
 | any other state | lease expiry (sweeper) | unchanged |
-| any | `update_task` with a state | that state; never `in_progress` |
+| any, not proposed | `update_task` with a state | that state; never `in_progress` |
+| proposed | `create_task` by a held actor | `backlog`, whatever state was asked for |
+| proposed | `claim_task`, `release_task`, `complete_task` | refused |
+| proposed | `update_task` with a state, by a held actor | refused |
+| proposed | `update_task` with state `canceled`, by a trusted actor | `canceled` (declined); still proposed |
+| proposed | `update_task` with any other state | refused; use `accept_task` |
+| proposed (any state) | `accept_task` by a trusted actor | `backlog` (default) or `ready`; no longer proposed |
 
 Leases apply to humans too. Once the web UI accepts writes, it will renew a
 lease while the task is open and assigned to the viewer.
+
+## Intake gate
+
+Agents the owner did not start (a paper finder, the maintainer's triage
+worker) create tasks. Their tokens are for `held` actors, so no lead
+session or worker picks up such a task before someone trusted has looked at
+it (AB-155).
+
+- `create_task` by a held actor sets `tasks.proposed = 1` and puts the task
+  in `backlog` whatever state it asked for. The `task_created` event carries
+  `proposed: true` and `requested_state`.
+- While a task is proposed, `claim_task`, `release_task` and
+  `complete_task` refuse it with a conflict saying it is waiting for
+  acceptance and who proposed it. autobahn-client's `dispatch` and `pickup`
+  claim through `claim_task` and return that error. A held actor's
+  `update_task` cannot change its state; its other fields stay editable.
+- A trusted actor accepts with `accept_task` (task, optional state
+  `backlog` or `ready`, optional priority). It clears the marker and
+  records `task_accepted` with `proposed_by` and the state and priority
+  before and after. A held actor's `accept_task` is refused.
+- A trusted actor declines with `update_task` state `canceled`. The
+  `task_updated` event carries `declined: true`. The task keeps its marker,
+  so reopening it takes `accept_task` and a held actor cannot reopen it.
+- `attention` lists open proposed tasks under kind `proposed`, oldest
+  first by creation, with the creator in `why`. A declined task is not
+  listed.
+- `get_task`, `search_tasks`, `project_brief` and the task write
+  acknowledgements carry `proposed`. `whoami` shows the caller's `intake`.
+- Changing an actor's intake (`actor-intake`) affects tasks created after
+  it. Tasks already proposed stay proposed until accepted.
+
+The setting is per actor, not per project. The web UI (AB-6) is read-only
+and will show proposed tasks as an inbox; triage is through MCP.
 
 ## Handoffs
 

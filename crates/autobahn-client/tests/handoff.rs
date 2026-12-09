@@ -295,6 +295,47 @@ async fn handoff_across_users_agents_and_clones() {
     assert_eq!(claims, ["claude-code", "codex"]);
 }
 
+/// pickup of a task a held actor proposed returns the server's refusal and
+/// leaves the repository alone (AB-155).
+#[tokio::test]
+async fn pickup_of_a_proposed_task_returns_the_servers_refusal() {
+    let s = setup().await;
+    let (finder, _) = s
+        .svc
+        .create_token_with_intake("alice", Some("paper-finder"), "", true)
+        .await
+        .unwrap();
+    let t = s
+        .svc
+        .create_task(
+            &finder,
+            NewTask {
+                project: "WEB".into(),
+                title: "Proposed".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let head = git(&s.alice_dir, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    let err = s
+        .alice
+        .pickup(PickupArgs {
+            task: t.reference.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("waiting for acceptance"),
+        "{err:#}"
+    );
+    assert_eq!(
+        git(&s.alice_dir, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        head
+    );
+}
+
 #[tokio::test]
 async fn pickup_keeps_the_claim_when_checkout_is_not_possible() {
     let s = setup().await;
