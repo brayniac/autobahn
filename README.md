@@ -364,6 +364,18 @@ and the checkout the triage job's worktree is made from (`--repo`, default
 the current directory). Schedule it with launchd or systemd. The timer may
 fire more often than the interval.
 
+Every variable the worker's `env` lists in client.toml must also be set in
+the timer's environment, since a timer does not inherit your shell's or
+session's: for a Claude Code worker with `env = ["CLAUDE_CONFIG_DIR"]`, put
+`CLAUDE_CONFIG_DIR` in the EnvironmentFile (systemd) or
+`EnvironmentVariables` (launchd). Without it the worker would start in
+Claude Code's default profile, whose MCP servers may not authenticate, so
+`maintain` and `resume` exit with status 1, naming the missing variables,
+before they take the project lock or read any task. The MCP `dispatch` tool
+starts the worker and puts the same message in the job's warnings, because
+a session started without `CLAUDE_CONFIG_DIR` is in the default profile
+already.
+
 macOS, `~/Library/LaunchAgents/local.autobahn-maintain-ab.plist` (mode 600,
 since it holds tokens), loaded with
 `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.autobahn-maintain-ab.plist`:
@@ -386,6 +398,8 @@ since it holds tokens), loaded with
     <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/Users/me/.local/bin</string>
     <key>AUTOBAHN_TOKEN</key><string>...</string>
     <key>AUTOBAHN_TOKEN_TRIAGE_WORKER</key><string>...</string>
+    <!-- each name in the worker's env, e.g. CLAUDE_CONFIG_DIR -->
+    <key>CLAUDE_CONFIG_DIR</key><string>/Users/me/.claude-work</string>
   </dict>
   <key>StartInterval</key><integer>900</integer>
   <key>StandardErrorPath</key><string>/Users/me/Library/Logs/autobahn-maintain-ab.log</string>
@@ -404,7 +418,8 @@ Description=autobahn maintainer sweep of %i
 [Service]
 Type=oneshot
 WorkingDirectory=%h/src/autobahn
-# AUTOBAHN_TOKEN=... and the worker's token variable, mode 600
+# AUTOBAHN_TOKEN=..., the worker's token variable and each name in the
+# worker's env (CLAUDE_CONFIG_DIR=/home/me/.claude-work), mode 600
 EnvironmentFile=%h/.config/autobahn/maintain.env
 ExecStart=%h/.cargo/bin/autobahn-client maintain %i
 # The dispatched job's supervisor is detached and must outlive this run;
@@ -441,7 +456,8 @@ count.
 of the project again once SystemsLab reports every experiment it names as
 finished. It reads states with the `systemslab` CLI on PATH
 (`--systemslab`, `--systemslab-url` to override), needs `AUTOBAHN_TOKEN` and
-the worker's token variable like `maintain`, and dispatches from the
+the worker's token variable and the worker's `env` variables like
+`maintain` (it exits with status 1 when one is unset), and dispatches from the
 checkout in `--repo` (default: the current directory). `--dry-run` prints
 each parked task and what it waits on. Run it from a timer, as for
 `maintain` above, with `resume <PROJECT> --worker <W>` in place of

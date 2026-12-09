@@ -40,6 +40,11 @@ use crate::shared_state::{self, Isolation};
 use crate::supervisor::{self, Hooks, Payload};
 use crate::tracker::{RetryPolicy, Tracker};
 
+/// How to fix a refusal for a worker `env` variable the client lacks.
+const MISSING_ENV_FIX: &str = "set them in the environment this command runs in (for a \
+     timer, its EnvironmentFile or EnvironmentVariables), or remove them from the worker's \
+     env in client.toml";
+
 /// Environment variables every worker gets, if set in the client process.
 /// Everything else is dropped unless the worker config names it.
 const BASE_ENV: &[&str] = &[
@@ -328,6 +333,11 @@ struct ConfigSource {
 pub struct JobOptions {
     /// Commit and push nothing the worker leaves (`Spec::no_push`).
     pub no_push: bool,
+    /// Refuse, before claiming the task, when a name in the worker's `env`
+    /// is absent from the client's environment. Unset, such a name is a job
+    /// warning. `resume` and `maintain` set it: they run from a shell or a
+    /// timer, whose environment often lacks the session's variables (AB-154).
+    pub require_env: bool,
 }
 
 /// How a [`Dispatcher`] is built beyond its config.
@@ -667,6 +677,49 @@ impl Dispatcher {
             .collect()
     }
 
+    /// The names in the worker's `env` that the client's environment does
+    /// not have, in config order. [`Self::worker_env`] passes nothing for
+    /// them, so the worker starts without them.
+    pub fn missing_env(&self, w: &WorkerConfig) -> Vec<String> {
+        w.env
+            .iter()
+            .filter(|n| !self.parent_env.iter().any(|(k, _)| k == *n))
+            .cloned()
+            .collect()
+    }
+
+    /// A sentence naming worker `name`'s `env` variables that the client's
+    /// environment does not set, or `None` when it sets them all.
+    fn missing_env_message(&self, name: &str, w: &WorkerConfig) -> Option<String> {
+        let missing = self.missing_env(w);
+        if missing.is_empty() {
+            return None;
+        }
+        let names = missing.join(", ");
+        let profile = if missing.iter().any(|n| n == "CLAUDE_CONFIG_DIR") {
+            " (a Claude Code worker without CLAUDE_CONFIG_DIR runs in the default profile)"
+        } else {
+            ""
+        };
+        Some(format!(
+            "worker {name} lists {names} in env, which this client's environment does not \
+             set, so the worker starts without them{profile}"
+        ))
+    }
+
+    /// Fails, naming the variables, when worker `name` lists in `env` a
+    /// variable the client's environment does not set. `resume` and
+    /// `maintain` call it before taking a project lock or reading any task,
+    /// so a refusal touches no task, retry count or cursor.
+    pub fn require_env(&self, name: &str) -> Result<()> {
+        let cfg = self.current();
+        let w = cfg.check_dispatch(name)?;
+        match self.missing_env_message(name, w) {
+            Some(m) => bail!("{m}; {MISSING_ENV_FIX}"),
+            None => Ok(()),
+        }
+    }
+
     /// Jobs on `task` that are not `done`, as (id, phase).
     fn unfinished_on_task(&self, task: &str) -> Vec<(String, Phase)> {
         let layout = self.layout();
@@ -779,6 +832,12 @@ impl Dispatcher {
     ) -> Result<Job> {
         // 1.
         let w = cfg.check_dispatch(worker)?.clone();
+        let missing_env_msg = self.missing_env_message(worker, &w);
+        if opts.require_env
+            && let Some(m) = &missing_env_msg
+        {
+            bail!("{m}; {MISSING_ENV_FIX}");
+        }
         let token = w.resolve_token(worker, &self.parent_env)?;
         let tracker = Arc::new(Tracker::new(server, &token));
         let repo = Repo::open(repo_dir).await?;
@@ -943,7 +1002,7 @@ impl Dispatcher {
             }
         };
         // 7.
-        let prepared = match self
+        let mut prepared = match self
             .prepare(&repo, &w, worker, task, &claim, &id, &worktree)
             .await
         {
@@ -954,6 +1013,7 @@ impl Dispatcher {
                 return Err(e);
             }
         };
+        prepared.warnings.extend(missing_env_msg);
         let mut prompt_sources = Vec::new();
         if let Some(author) = claim.task["created_by"].as_str() {
             prompt_sources.push(TextSource {
@@ -3330,7 +3390,10 @@ const TPL_EXPERIMENT: &str = "This task is an experiment (label `experiment`): a
      results, and do not repeat its `autobahn-park:` lines (cite the ids in other words).\n\
      - The results go in the autobahn doc `experiments/{reference}-<slug>` (write_doc), and \
      in a journal entry if the repository keeps one. If the result calls for a code \
-     change, file it as a new task and do not make it.\n\
+     change, file it as a new task and do not make it. If the autobahn MCP tools \
+     (write_doc) are unavailable to you, put the doc's full text in {handoff_file}, under \
+     its own heading, and not in a file: files you write in the job directory are \
+     deleted when the job ends, and no file outside the worktree reaches the reviewer.\n\
      - The handoff has a Results section in two parts. Measured: every number with its \
      experiment id, the command that produced it, the arm and the run count. Inferred: \
      every claim not measured in a cited run, labelled, with what it rests on. Name the \

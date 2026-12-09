@@ -324,6 +324,53 @@ async fn policy_refuses_before_claiming() {
     assert!(info.iter().all(|w| !w.dispatchable && w.refused.is_some()));
 }
 
+/// AB-154: a worker whose `env` names a variable the client's environment
+/// lacks. With `require_env` (what `resume` and `maintain` pass) dispatch
+/// refuses before claiming and names the variable; without it (the MCP
+/// `dispatch` tool) the job runs and the variable is a job warning.
+#[tokio::test]
+async fn a_missing_env_variable_is_refused_or_warned() {
+    const MISSING: &str = "AB154_NOT_IN_THE_CLIENT_ENV";
+    let s = setup().await;
+    let good = script(&s, "good.sh", GOOD);
+    let mut w = worker(&good);
+    w.env = vec!["UNLISTED_VAR".into(), MISSING.into()];
+    let d = dispatcher(&s, vec![("pi-local", w.clone())]);
+    assert_eq!(d.missing_env(&w), vec![MISSING.to_string()]);
+
+    let require = JobOptions {
+        require_env: true,
+        ..Default::default()
+    };
+    let err = d
+        .dispatch_opts("WEB-1", "pi-local", &s.repo, require)
+        .await
+        .unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(msg.contains("pi-local") && msg.contains(MISSING), "{msg}");
+    assert!(!msg.contains("UNLISTED_VAR"), "{msg}");
+    let t = s.svc.resolve_task(&s.admin, "WEB-1").await.unwrap();
+    assert_eq!(t.state, "ready");
+    assert_eq!(t.lease_holder, None);
+    assert!(!git(&s.repo, &["branch", "--list"]).contains("task/web-1"));
+
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    assert!(
+        job.warnings
+            .iter()
+            .any(|x| x.contains("pi-local") && x.contains(MISSING)),
+        "{:?}",
+        job.warnings
+    );
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    assert!(
+        job.warnings.iter().any(|x| x.contains(MISSING)),
+        "{:?}",
+        job.warnings
+    );
+}
+
 #[tokio::test]
 async fn api_worker_gets_its_key_when_allowed() {
     let s = setup().await;
@@ -385,7 +432,15 @@ async fn a_no_push_job_pushes_nothing_the_worker_leaves() {
     );
     let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
     let job = d
-        .dispatch_opts("WEB-1", "pi-local", &s.repo, JobOptions { no_push: true })
+        .dispatch_opts(
+            "WEB-1",
+            "pi-local",
+            &s.repo,
+            JobOptions {
+                no_push: true,
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
     let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
@@ -424,7 +479,15 @@ async fn a_canceled_no_push_job_pushes_nothing() {
     );
     let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
     let job = d
-        .dispatch_opts("WEB-2", "pi-local", &s.repo, JobOptions { no_push: true })
+        .dispatch_opts(
+            "WEB-2",
+            "pi-local",
+            &s.repo,
+            JobOptions {
+                no_push: true,
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(500)).await;

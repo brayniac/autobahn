@@ -522,7 +522,15 @@ impl Backend for Live {
     async fn dispatch(&self, task: &str) -> Result<String> {
         let job = self
             .dispatcher
-            .dispatch(task, &self.worker, &self.repo_dir)
+            .dispatch_opts(
+                task,
+                &self.worker,
+                &self.repo_dir,
+                crate::dispatch::JobOptions {
+                    require_env: true,
+                    ..Default::default()
+                },
+            )
             .await?;
         for w in &job.warnings {
             eprintln!("resume: dispatch warning: {w}");
@@ -651,6 +659,11 @@ pub fn main(args: &[String]) -> i32 {
                 ..Default::default()
             },
         );
+        // A refusal here, before the lock, touches no task and counts no
+        // try; dispatch's own check refuses each task (AB-154).
+        if !a.dry_run {
+            dispatcher.require_env(&a.worker)?;
+        }
         let live = Live {
             tracker: Tracker::new(&server, &token),
             dispatcher,

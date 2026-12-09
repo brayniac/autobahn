@@ -838,7 +838,10 @@ impl Backend for Live {
                 task,
                 &self.worker,
                 &self.repo_dir,
-                crate::dispatch::JobOptions { no_push: true },
+                crate::dispatch::JobOptions {
+                    no_push: true,
+                    require_env: true,
+                },
             )
             .await?;
         for w in &job.warnings {
@@ -980,6 +983,12 @@ pub fn main(args: &[String]) -> i32 {
                 ..Default::default()
             },
         );
+        // A refusal here, before the lock, files no sweep task and stores
+        // no cursor; dispatch's own check would leave a filed task to be
+        // retried and blocked (AB-154).
+        if !a.dry_run {
+            dispatcher.require_env(&worker)?;
+        }
         let live = Live {
             tracker: Tracker::new(&server, &token),
             dispatcher,
