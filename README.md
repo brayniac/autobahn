@@ -370,8 +370,8 @@ session's: for a Claude Code worker with `env = ["CLAUDE_CONFIG_DIR"]`, put
 `CLAUDE_CONFIG_DIR` in the EnvironmentFile (systemd) or
 `EnvironmentVariables` (launchd). Without it the worker would start in
 Claude Code's default profile, whose MCP servers may not authenticate, so
-`maintain` and `resume` refuse the dispatch before claiming the task and
-name the missing variables. The MCP `dispatch` tool starts the worker and
+`maintain` and `resume` exit with status 1, naming the missing variables,
+before they take the project lock or read any task. The MCP `dispatch` tool starts the worker and
 puts the same message in the job's warnings, because a session started
 without `CLAUDE_CONFIG_DIR` is in the default profile already.
 
@@ -456,7 +456,7 @@ of the project again once SystemsLab reports every experiment it names as
 finished. It reads states with the `systemslab` CLI on PATH
 (`--systemslab`, `--systemslab-url` to override), needs `AUTOBAHN_TOKEN` and
 the worker's token variable and the worker's `env` variables like
-`maintain` (it refuses the dispatch when one is unset), and dispatches from the
+`maintain` (it exits with status 1 when one is unset), and dispatches from the
 checkout in `--repo` (default: the current directory). `--dry-run` prints
 each parked task and what it waits on. Run it from a timer, as for
 `maintain` above, with `resume <PROJECT> --worker <W>` in place of

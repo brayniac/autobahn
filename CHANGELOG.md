@@ -7,9 +7,11 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ### Changed
 
-- autobahn-client: `resume` and `maintain` refuse to dispatch, before
-  claiming the task, when a variable the worker's `env` lists in client.toml
-  is not set in their environment, and name the worker and the variables.
+- autobahn-client: `resume` and `maintain` exit with status 1, before
+  taking the project lock or reading any task, when a variable the worker's
+  `env` lists in client.toml is not set in their environment, and name the
+  worker and the variables. No task is dispatched, no resume try is counted
+  and no sweep task is filed.
   In 0.1.16 the worker started without it; a Claude Code worker with
   `env = ["CLAUDE_CONFIG_DIR"]` run from a timer or shell without it ran in
   the default profile, where the autobahn MCP server can fail to
@@ -18,8 +20,8 @@ and a `v<digit>` tag builds the server's Debian package.
   as before and adds the same message to the job's warnings (AB-154).
 - autobahn-client: the `autobahn-experiment` prompt tells a worker without
   the autobahn MCP tools to put the results doc's full text in its handoff,
-  since files it writes outside the worktree are deleted when the job ends
-  (AB-154).
+  since files it writes in the job directory are deleted when the job ends
+  and no file outside the worktree reaches the reviewer (AB-154).
 
 ## 0.1.16 - 2026-12-08
 

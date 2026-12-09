@@ -992,12 +992,11 @@ different profile from the default; see docs/agents.md).
 
 A name in the worker's `env` that the client's environment lacks is
 reported at dispatch (AB-154, `Dispatcher::missing_env`). `resume` and
-`maintain` refuse before claiming the task, with an error naming the worker
-and the variables (`JobOptions::require_env`), because they run from a shell
-or a timer whose environment often lacks the session's variables: job
-6b197c49-9587-0 (AB-152), resumed from a shell without `CLAUDE_CONFIG_DIR`,
-started Claude Code in the default profile, whose `autobahn` MCP server
-failed with HTTP 401, so the worker could not call `write_doc`. The MCP
+`maintain` exit with an error naming the worker and the variables before
+they take the project lock or read any task (`Dispatcher::require_env`),
+because they run from a shell or a timer whose environment often lacks the
+session's variables; `JobOptions::require_env` makes `dispatch_with` refuse
+the same way before claiming, as a second check. The MCP
 `dispatch` tool records the same report as a job warning and starts the
 worker: a session started without `CLAUDE_CONFIG_DIR` (docs/agents.md,
 "laptop-main") is in the default profile, and a worker started without it
