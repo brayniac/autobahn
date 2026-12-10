@@ -1,7 +1,7 @@
 ---
 status: shipped
 opened: 2026-12-03
-updated: 2026-12-07
+updated: 2026-12-10
 task: AB-65
 branch: task/ab-65
 prs: [34]
@@ -258,3 +258,25 @@ follow-up. What was done with each:
    machine. A RUST_LOG that hides the supervisor's info lines fails this
    test. Not done: a permanent poll-offset hook, since the probe measures
    the phase instead.
+
+## The probe's estimate still lost a race (AB-160)
+
+The AB-143 test estimated the poll's phase and sent `extend` 50 ms after
+the last tick before the deadline. On rack-ci it failed on the
+supervisor-log assertion twice on 2026-12-10 (PR #104 at c206cfc, PR #107
+at 52c2e06; PR #104 touches only the server), so a poll tick still read
+the request on a loaded host. Any estimate of the phase from the test
+process is late by the test's scheduling delay.
+
+Fix: a debug-only hook `poll_ignores_extends` (`supervisor.rs`, `Hooks`)
+makes the poll tick skip `apply_extends`, so only the deadline branch can
+apply a request. The test sets it, calls `extend` once the deadline is
+recorded and needs no phase estimate; `poll_tick_ms` and the "too close"
+guard are removed. The log assertion stays. No behaviour changes outside
+debug builds.
+
+Verified on macOS: 200 runs (8 at a time, with one `yes` per core) passed;
+with the deadline branch's `apply_extends` replaced by an empty list the
+test fails on the supervisor-log/extension assertion. Not checked: the
+history of earlier rack-ci runs of this test beyond the two failures named
+in the task.
