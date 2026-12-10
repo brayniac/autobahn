@@ -12,7 +12,7 @@ same audit record whichever interface it came through.
 |---|---|---|
 | Backend | Rust, axum, sqlx | Single binary; the MCP SDK (`rmcp`) is Rust-native. |
 | Storage | SQLite with FTS5 | One file to back up; full-text search without another service. Postgres if we ever need more than one server process. |
-| Frontend | Server-rendered HTML from autobahn-server: askama templates compiled into the binary, htmx only where a page needs to refresh a fragment | Decided by the owner on 2026-12-09 (AB-6), replacing React + TypeScript + Vite: no Node toolchain in the build, and the pages are read-only views of what the service layer returns. No page uses htmx yet. See "Web UI". |
+| Frontend | Svelte + Vite + TypeScript in `web/`, built into `crates/autobahn-server/web-dist/` (committed) and embedded in the binary; one HTML shell per page with its data embedded as JSON | Decided by the owner on 2026-12-10 (AB-165), replacing askama templates (AB-6, 2026-12-09). Pages move one at a time at the same URLs; `/inbox` is first, the rest are still askama. A cargo build needs no Node. See "Web UI" and `docs/journal/2026-12-10-web-ui-svelte.md`. |
 | Deployment | Self-hosted, small team | Bearer tokens per actor. The web UI has no login yet, and OIDC comes later. Its Host check blocks DNS rebinding from a browser; it does not limit which clients can read. Any client that can connect to the listen address can read every page, so access is limited by the listen address or a firewall. |
 | Knowledge | Markdown in the database, exported to a git repo | DB is the source of truth so access control and versioning live in one place. `autobahn-server export` writes a tree of `.md` files for backup and offline reading. |
 | MCP transport | Streamable HTTP at `/mcp` | Agents on other machines connect to the same server. |
@@ -5509,15 +5509,44 @@ Renaming a project's key is not an MCP tool; see "Renaming a project".
 
 autobahn-server serves read-only HTML pages (AB-6) so the owner can see
 project status, including tasks other actors proposed, without an agent
-session. The code is `crates/autobahn-server/src/web/`; the templates are
-`crates/autobahn-server/templates/web/`, compiled in by askama.
+session. The code is `crates/autobahn-server/src/web/`. The pages are
+moving, one at a time and at the same URLs, from askama templates
+(`crates/autobahn-server/templates/web/`, compiled in) to a Svelte +
+Vite + TypeScript app in `web/` (AB-165). `/inbox` is the first page served
+by the app; the others are still askama. The design and the remaining
+pages are in `docs/journal/2026-12-10-web-ui-svelte.md`.
+
+The app:
+
+- `web/` holds the source, with `package.json`, `package-lock.json` (npm)
+  and `.nvmrc` (Node 26.15.0, enforced by `engines` and
+  `engine-strict`). `npm run build` writes
+  `crates/autobahn-server/web-dist/`, which is committed.
+  `crates/autobahn-server/build.rs` embeds every file in it with
+  `include_bytes!`, so a cargo build, `cargo test` and the release build
+  need no Node, and the binary carries the UI.
+- One HTML shell per page, no client-side router: each page's handler
+  builds its data, and `web::app::shell` puts it, as JSON with `<`, `>` and
+  `&` escaped, in a `<script type="application/json" id="autobahn-data">`
+  element where the shell has its `<!--autobahn:data-->` comment. The
+  handler decides the status code, so a hidden project answers 404 before
+  any shell is served. Each page also has a `.json` endpoint built by the
+  same function.
+- `/assets/{name}` serves the built scripts and stylesheets. Their names
+  carry a content hash, so they are cached for a year as `immutable`.
+- The JSON shapes are the structs in `src/web/app.rs`;
+  `web/src/lib/types/api.ts` is generated from them by ts-rs, and the test
+  `ts_bindings_are_current` fails when the file is stale.
+- CI: `scripts/ci-web.sh` (the `web` check in `.rack-ci.toml`) runs
+  eslint, prettier, svelte-check, vitest and the build, and fails if the
+  build differs from the committed `web-dist/`.
 
 | Route | Page |
 |---|---|
 | `/` | One row per project, active or not: a status badge, tasks in backlog, ready, in progress, review and blocked, proposed tasks, attention items, last activity as a relative time, and notional spend over the period (`?days=`, default 30). Below the table, the three heatmaps across every visible project. |
 | `/p/{KEY}` | Board by state (backlog, ready, in_progress, review, blocked) with ref, title, priority, labels, assignee or lease holder, a `proposed` tag, and the creator when that actor is held; workstreams; recent activity; docs. A task with a workstream shows the workstream's name as a coloured label linking to `/p/{KEY}?ws={slug}`; the colour is the workstream's position by creation time (then slug) in a fixed ten-colour palette, the same on the board, legend and task page, so the first ten workstreams of a project never share one. `?ws={slug}` shows only that workstream's tasks, with a heading that links back to the unfiltered board; `?ws=-` shows the tasks with no workstream (`-` cannot be a slug, so `?ws=none` is a workstream whose slug is `none`); a slug that names no workstream in the project gives an empty board with a note, not an error. The filter reuses `search_tasks`; a filtered board counts its own tasks, and for a known workstream warns when the workstream has more open tasks than the 100 shown. The workstreams table is a legend: each workstream's coloured label (goal on hover) with open and done counts, linking to the filtered board. Below the board and the legend, a usage section for the period (`?days=`, default 30; the period links keep a known `?ws=`): spend per day by kind (chart), spend by kind, by model and worker, the top 10 tasks by spend, and the three heatmaps for the project. |
 | `/p/{KEY}/about` | The project's summary, rendered as markdown, and a link back to `/p/{KEY}`. Linked from the project page only when the summary is not empty. With an empty summary the page says "No summary." |
-| `/inbox` | Proposed tasks, newest first, across projects, with creator and the first 300 characters of the body. |
+| `/inbox` | Proposed tasks, newest first, across projects, with creator and the first 300 characters of the body. Served by the Svelte app (`web/src/pages/Inbox.svelte`). |
 | `/t/{KEY-N}` | Body, acceptance, handoffs (markdown), attempts with review verdicts and findings and each attempt's tokens and notional cost, usage totals with a link to the attempts table, history. A task with a workstream shows the workstream's label next to its state and priority, linking to the filtered board. |
 | `/d/{KEY}/{path}` | One project doc, rendered. |
 | `/activity?hours=N` | The catch-up feed for the last N hours (default 24, at most 720), newest first, 1000 events at most. `catch_up` pages oldest first and the page reads at most 20 pages of 1000: when the window has more events than that, it shows the 1000 events up to the last one read, not the newest, and says so. |
@@ -5527,6 +5556,7 @@ JSON endpoints, beside the pages and under the same Host check, no token:
 
 | Route | Data |
 |---|---|
+| `/inbox.json` | The inbox's data, as embedded in `/inbox`: `items`, each with `reference`, `project`, `title`, `creator`, `created` and `excerpt`. |
 | `/usage.json?days=N` | The `/usage` page's figures. |
 | `/heatmaps.json` | The overview's heatmaps: events, completions, notional cost and tokens per UTC day over the last 365 days, across visible projects. |
 | `/p/{KEY}/usage.json?days=N` | The project page's usage section: `usage` (as `/usage.json`, for the one project, top 10 tasks) and `heatmaps`. A hidden key answers 404, like a missing one. |
@@ -5572,8 +5602,9 @@ review findings are written by agents and, except for project summaries,
 by held actors, so no page passes their markup through. Markdown goes through pulldown-cmark with raw HTML (block and
 inline) turned into escaped text; a link whose scheme is not http, https or
 mailto gets `#` as its target; an image becomes a link to its URL. Every
-other field goes through askama's HTML escaping. Each response carries
-`Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'unsafe-inline'`
+other field goes through askama's HTML escaping, or, on a Svelte page,
+Svelte's text escaping (`{@html}` is refused by eslint). Each response carries
+`Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'`
 (plus `base-uri`, `form-action` and `frame-ancestors` set to `'none'`), so
 only scripts served by autobahn-server itself run: an inline script, or one
 from another origin, that got past the renderer would not.
