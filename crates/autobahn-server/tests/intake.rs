@@ -659,6 +659,51 @@ async fn a_worker_actor_cannot_accept() {
     ok(&c, "accept_task", args).await;
 }
 
+/// Declining a proposed task needs can_accept, for every actor. A worker
+/// actor is refused and the task stays proposed; the lead declines it.
+#[tokio::test]
+async fn declining_a_proposed_task_needs_can_accept() {
+    let w = world().await;
+    let (_, tok) = w
+        .svc
+        .create_token_with(
+            "alice",
+            Some("claude-worker"),
+            "",
+            ActorSettings {
+                held: false,
+                can_accept: false,
+                can_claim: true,
+            },
+        )
+        .await
+        .unwrap();
+    let c = connect(&w.base, &tok).await;
+    let me = ok(&c, "whoami", json!({})).await;
+    assert_eq!(me["actor"]["can_accept"], false, "{me}");
+    assert_eq!(me["actor"]["can_claim"], true, "{me}");
+
+    let r = propose(&w, "Read the new paper").await;
+
+    // The worker actor declines it: refused, and the task is untouched.
+    let e = err(&c, "update_task", json!({ "task": r, "state": "canceled" })).await;
+    assert!(e.contains("cannot decline a proposed task"), "{e}");
+    assert!(e.contains("can_accept"), "{e}");
+    let got = ok(&w.lead, "get_task", json!({ "task": r })).await;
+    assert_eq!(got["task"]["proposed"], true, "{got}");
+    assert_eq!(got["task"]["state"], "backlog", "{got}");
+
+    // A lead (can_accept on) declines the same task.
+    ok(
+        &w.lead,
+        "update_task",
+        json!({ "task": r, "state": "canceled" }),
+    )
+    .await;
+    let got = ok(&w.lead, "get_task", json!({ "task": r })).await;
+    assert_eq!(got["task"]["state"], "canceled", "{got}");
+}
+
 /// Actors that exist before migration 0014 come out trusted, and those that
 /// recorded an attempt cannot accept.
 #[tokio::test]
@@ -1510,7 +1555,8 @@ async fn a_triage_actor_with_can_claim_off_may_decline_a_proposed_task() {
         json!({ "task": kept, "state": "canceled" }),
     )
     .await;
-    assert!(e.contains("can_claim"), "{e}");
+    // Declining needs can_accept, whatever can_claim says.
+    assert!(e.contains("can_accept"), "{e}");
     assert_eq!(state_of(&w, &kept).await, "backlog");
 
     let t = ok(
