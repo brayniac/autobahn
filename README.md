@@ -517,7 +517,8 @@ as Host). Limit access with the listen address or a firewall.
 `/inbox.json`, `/usage.json?days=N`, `/heatmaps.json` and
 `/p/KEY/usage.json?days=N` serve the same data as JSON, under the same Host
 check. The inbox is drawn by JavaScript in the browser, so it needs
-JavaScript enabled; the other pages are being moved to the same app (see
+JavaScript enabled. `/inbox` is served by the Svelte app in `web/`; the other
+pages are askama templates in `crates/autobahn-server/templates/web/` (see
 "Web UI development" below). Costs are notional (the
 agent's figure at list prices). Lead-session usage counts only from server
 0.1.20 on, and only sessions that called `record_lead_usage`. The charts are

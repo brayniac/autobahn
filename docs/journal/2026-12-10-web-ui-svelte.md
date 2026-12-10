@@ -144,8 +144,8 @@ that keeps state between them.
 ### 4. Data
 
 The shell embeds the page's data. The handler builds a struct, serializes
-it with `safe_json` (`<`, `>` and `&` written as `<`, `>`,
-`&`), and `app::shell` puts it in
+it with `safe_json` (`<`, `>` and `&` written as `\u003c`, `\u003e`
+and `\u0026`), and `app::shell` puts it in
 `<script type="application/json" id="autobahn-data">…</script>` where the
 built shell has its `<!--autobahn:data-->` comment. `src/lib/data.ts`
 `pageData()` parses it. Each page also has a `.json` endpoint
@@ -234,7 +234,7 @@ When the last askama page is ported, `'unsafe-inline'` can be dropped from
 - A rendered-page check in a real browser is not in CI. Playwright on the
   pi target needs a Chromium build for aarch64 and its system libraries,
   which `npx playwright install-deps` installs with root; the pi runs as an
-  unprivileged user on a bare OS. That is an infra change (follow-up
+  unprivileged user in a guest without root. That is an infra change (follow-up
   below). For this change, headless Chrome on the development Mac rendered
   the page.
 
@@ -244,14 +244,14 @@ When the last askama page is ported, `'unsafe-inline'` can be dropped from
   scripts/ci-web.sh`. The script runs eslint, prettier, svelte-check,
   vitest, the build, and the `web-dist/` comparison, each step even after
   one fails.
-- The pi target has no Node (bare OS; rack-ci's `onboarding.md` says the pi
-  baseline installs no packages). The script uses `node` if it is the
+- The pi target's guest has no Node and its root is clean each run
+  (brayniac/infra docs/guides/ci.md). The script uses `node` if it is the
   `.nvmrc` version; otherwise it downloads `node-v<version>-<os>-<arch>.tar.gz`
   from nodejs.org into `${XDG_CACHE_HOME:-$HOME/.cache}/autobahn-ci` and
   checks it against a sha256 recorded in the script (copied from that
-  release's `SHASUMS256.txt`). The pi keeps `$HOME` between builds, so the
-  download happens once per version. Changing `.nvmrc` means updating the
-  sums.
+  release's `SHASUMS256.txt`). Because the root is clean each run, every run
+  downloads Node and runs `npm ci`; the infra task to put Node 26 in the
+  image removes the download. Changing `.nvmrc` means updating the sums.
 - The `lint` and `test` checks are unchanged and need no Node.
 - Release (`.rack-release.sh`, cargo-deb): unchanged. The x86 release guest
   builds from the committed `web-dist/`; the `web` check on the tagged
@@ -345,3 +345,4 @@ Mutations, each applied, run, and restored:
 | `{@html i.title}` in `Inbox.svelte` | eslint `svelte/no-at-html-tags`; vitest "renders HTML in titles and bodies as text" |
 | `Inbox.svelte` text changed without rebuilding | `ci-web.sh`'s `web-dist` comparison (exit 1); also the vitest empty-state test |
 | `#[serde(rename = "created_by")]` on `InboxItem::creator` | `ts_bindings_are_current`; after regenerating, svelte-check fails on `Inbox.svelte` and `inbox.test.ts` |
+| `assets()` also tries `asset(&file)`, so `/assets/inbox.html` serves the shell | `the_app_assets_…_cached_immutably` (`/assets/inbox.html: 200`) |

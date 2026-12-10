@@ -5,7 +5,7 @@
 # build makes from the source. Every step runs even after one fails.
 #
 # Node: the version in web/.nvmrc. If `node` on PATH is another version (or
-# missing, as on the bare pi target), this downloads that version's official
+# missing, as on the pi target's guest, whose root is clean each run), this downloads that version's official
 # tarball from nodejs.org into a cache directory and checks it against the
 # sha256 recorded below, which was copied from that release's
 # SHASUMS256.txt. Changing web/.nvmrc means updating these sums.
@@ -71,8 +71,18 @@ ensure_node() {
             rm -f "$tmp"
             return 1
         fi
-        tar -xzf "$tmp" -C "$cache" || { rm -f "$tmp"; return 1; }
+        # Extract beside the final directory and move it into place only
+        # after tar succeeds, so a failed extraction leaves no bin/node.
+        local stage
+        stage=$(mktemp -d "$cache/x.XXXXXX") || { rm -f "$tmp"; return 1; }
+        if ! tar -xzf "$tmp" -C "$stage"; then
+            rm -rf "$stage" "$tmp"
+            return 1
+        fi
         rm -f "$tmp"
+        rm -rf "${cache:?}/node-v$want-$os-$arch"
+        mv "$stage/node-v$want-$os-$arch" "$cache/node-v$want-$os-$arch" || { rm -rf "$stage"; return 1; }
+        rm -rf "$stage"
     fi
     export PATH="$cache/node-v$want-$os-$arch/bin:$PATH"
     [ "$(node --version)" = "v$want" ]

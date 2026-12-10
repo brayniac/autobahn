@@ -12,7 +12,7 @@ same audit record whichever interface it came through.
 |---|---|---|
 | Backend | Rust, axum, sqlx | Single binary; the MCP SDK (`rmcp`) is Rust-native. |
 | Storage | SQLite with FTS5 | One file to back up; full-text search without another service. Postgres if we ever need more than one server process. |
-| Frontend | Svelte + Vite + TypeScript in `web/`, built into `crates/autobahn-server/web-dist/` (committed) and embedded in the binary; one HTML shell per page with its data embedded as JSON | Decided by the owner on 2026-12-10 (AB-165), replacing askama templates (AB-6, 2026-12-09). Pages move one at a time at the same URLs; `/inbox` is first, the rest are still askama. A cargo build needs no Node. See "Web UI" and `docs/journal/2026-12-10-web-ui-svelte.md`. |
+| Frontend | Svelte + Vite + TypeScript in `web/`, built into `crates/autobahn-server/web-dist/` (committed) and embedded in the binary; one HTML shell per page with its data embedded as JSON | Decided by the owner on 2026-12-10 (AB-165), replacing askama templates (AB-6, 2026-12-09). `/inbox` is served by the app; the other pages are askama templates. A cargo build needs no Node. See "Web UI" and `docs/journal/2026-12-10-web-ui-svelte.md`. |
 | Deployment | Self-hosted, small team | Bearer tokens per actor. The web UI has no login yet, and OIDC comes later. Its Host check blocks DNS rebinding from a browser; it does not limit which clients can read. Any client that can connect to the listen address can read every page, so access is limited by the listen address or a firewall. |
 | Knowledge | Markdown in the database, exported to a git repo | DB is the source of truth so access control and versioning live in one place. `autobahn-server export` writes a tree of `.md` files for backup and offline reading. |
 | MCP transport | Streamable HTTP at `/mcp` | Agents on other machines connect to the same server. |
@@ -5509,12 +5509,10 @@ Renaming a project's key is not an MCP tool; see "Renaming a project".
 
 autobahn-server serves read-only HTML pages (AB-6) so the owner can see
 project status, including tasks other actors proposed, without an agent
-session. The code is `crates/autobahn-server/src/web/`. The pages are
-moving, one at a time and at the same URLs, from askama templates
-(`crates/autobahn-server/templates/web/`, compiled in) to a Svelte +
-Vite + TypeScript app in `web/` (AB-165). `/inbox` is the first page served
-by the app; the others are still askama. The design and the remaining
-pages are in `docs/journal/2026-12-10-web-ui-svelte.md`.
+session. The code is `crates/autobahn-server/src/web/`. `/inbox` is served
+by the Svelte app in `web/`; the other pages are askama templates in
+`crates/autobahn-server/templates/web/`. The migration plan and the
+remaining pages are in `docs/journal/2026-12-10-web-ui-svelte.md`.
 
 The app:
 
@@ -5532,7 +5530,7 @@ The app:
   handler decides the status code, so a hidden project answers 404 before
   any shell is served. Each page also has a `.json` endpoint built by the
   same function.
-- `/assets/{name}` serves the built scripts and stylesheets. Their names
+- `/assets/{*file}` serves the built scripts and stylesheets. Their names
   carry a content hash, so they are cached for a year as `immutable`.
 - The JSON shapes are the structs in `src/web/app.rs`;
   `web/src/lib/types/api.ts` is generated from them by ts-rs, and the test

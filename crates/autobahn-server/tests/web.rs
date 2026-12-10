@@ -500,10 +500,34 @@ async fn the_app_assets_a_shell_links_are_embedded_and_cached_immutably() {
         assert_eq!(status, 403, "{link}");
     }
     // An unknown asset and a shell by its file name are not served.
-    for path in ["/assets/nope.js", "/assets/../inbox.html", "/inbox.html"] {
+    for path in [
+        "/assets/nope.js",
+        "/assets/inbox.html",
+        "/assets/../inbox.html",
+        "/inbox.html",
+    ] {
         let (status, _) = get_with(&w.base, path, None).await;
         assert!(status == 404 || status == 401, "{path}: {status}");
     }
+    // reqwest normalises `..` away, so send traversal paths as raw bytes.
+    for path in ["/assets/%2e%2e/inbox.html", "/assets/../inbox.html"] {
+        let status = raw_get_status(&w.base, path).await;
+        assert!(status == 404 || status == 401, "raw {path}: {status}");
+    }
+}
+
+/// The status of `GET path` sent as-is over a TCP connection, with no
+/// client-side path normalisation.
+async fn raw_get_status(base: &str, path: &str) -> u16 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let addr = base.trim_start_matches("http://");
+    let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    conn.write_all(req.as_bytes()).await.unwrap();
+    let mut out = Vec::new();
+    conn.read_to_end(&mut out).await.unwrap();
+    let text = String::from_utf8_lossy(&out);
+    text.split_whitespace().nth(1).unwrap().parse().unwrap()
 }
 
 #[tokio::test]
