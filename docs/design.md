@@ -4942,8 +4942,10 @@ server skips a window that ends at or before the mark (a retried or
 repeated call), refuses a window that starts at or before the mark and ends
 after it, and refuses a session whose windows another user recorded. So a
 message is counted once however often the session is recorded. The mark is
-per session across projects: a session recorded under one project and then
-another is split between them by time, not counted in both.
+per session across projects, so a message is not counted in two projects. A
+session's usage between two recordings goes to the project named in the
+later recording; the timer records for the project of the session's latest
+`record_lead_usage` call.
 
 After a process's first successful `record_lead_usage` for a project and
 session, the client records that pair again every 30 minutes in a
@@ -4954,10 +4956,13 @@ and up to date at suspend. A worker's process (`AUTOBAHN_WORKER` set)
 refuses the tool: a worker's usage is recorded with its attempt.
 
 A window is attributed to a task only when exactly one of the project's
-tasks has a span overlapping it. A task's span runs from its first
-`task_claimed` event (a dispatch or a pickup) to its last `task_completed`
-event; a task canceled without one ends at its last update, and an open task's
-span has no end. A window that overlaps two tasks' spans, or none, stays
+tasks has a lease interval overlapping it. A lease interval runs from a
+`task_claimed` event (a dispatch or a pickup) to the task's next
+`task_released`, `task_completed` or `lease_expired` event, or the
+`task_updated` event of a state change, whichever comes first; a lease still
+held ends at its `lease_expires_at`. A task released to ready has no interval
+after the release, and a task reopened and claimed again has one interval per
+lease. A window that overlaps two tasks' intervals, or none, stays
 unattributed. Attribution is computed when usage is read, so a task
 completed after a window was recorded is attributed correctly.
 

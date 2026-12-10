@@ -7,12 +7,14 @@
 //! charge for subscription use.
 //!
 //! A lead window belongs to its project. It is attributed to a task only
-//! when that task is the only task of the project whose span overlaps the
-//! window. A task's span runs from its first `task_claimed` event (a
-//! dispatch or a pickup) to its last `task_completed` event; a task that
-//! was canceled without one ends at its last update, and an open task's span
-//! has no end. Attributing every overlapping task would count a window once
-//! per task.
+//! when that task is the only task of the project with a lease interval
+//! that overlaps the window. A lease interval runs from a `task_claimed`
+//! event (a dispatch or a pickup) to the task's next `task_released`,
+//! `task_completed` or `lease_expired` event, or the `task_updated` event of
+//! a state change, whichever comes first; a lease still held ends at its
+//! `lease_expires_at`. A task released, reopened and claimed again has one
+//! interval per lease. Attributing every overlapping task would count a
+//! window once per task.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -34,7 +36,7 @@ const TOP_ADDERS: usize = 10;
 pub const COST_NOTE: &str = "cost_usd is notional (the agent's figure at list prices), not a \
     charge for subscription use. Lead-session usage counts only windows recorded with \
     record_lead_usage; a task's lead usage counts only windows during which no other task's \
-    claim-to-complete span overlaps.";
+    lease interval overlaps.";
 
 /// Most windows one record_lead_usage call may carry: a year of days with
 /// two models each.
@@ -133,7 +135,7 @@ pub struct TaskUsage {
     pub attempt_totals: UsageTotals,
     pub review_totals: UsageTotals,
     /// Lead-session windows attributed to this task: those that overlap
-    /// its claim-to-complete span and no other task's.
+    /// one of its lease intervals and no other task's.
     pub lead_windows: Vec<LeadWindowLine>,
     pub lead_totals: UsageTotals,
     /// Attempts, reviews and attributed lead windows together.
@@ -270,23 +272,77 @@ struct LeadRow {
     usage: UsageCols,
 }
 
-/// A task's claim-to-complete span, in Unix ms; `end` is `i64::MAX` while
-/// the task is open.
-#[derive(sqlx::FromRow)]
+/// One lease interval of a task, in Unix ms (see the module docs).
+#[derive(Debug, PartialEq)]
 struct Span {
     task_id: String,
     start: i64,
     end: i64,
 }
 
-/// The task a window `[start, end]` is attributed to: the only span that
-/// overlaps it, else `None`.
-fn attributed(spans: &[Span], start: i64, end: i64) -> Option<&str> {
-    let mut hit = spans.iter().filter(|s| s.start <= end && start <= s.end);
-    match (hit.next(), hit.next()) {
-        (Some(s), None) => Some(&s.task_id),
-        _ => None,
+/// One event that opens or ends a lease, or a task's current lease.
+#[derive(sqlx::FromRow)]
+struct LeaseEvent {
+    task_id: String,
+    at: i64,
+    /// `true` for `task_claimed`, `false` for an event that ends the lease.
+    opens: bool,
+}
+
+/// The lease intervals of `events` (ordered by task, then time). An
+/// interval still open after a task's last event ends at that task's entry
+/// in `open_until`: its `lease_expires_at`, else its `updated_at`.
+fn lease_spans(events: Vec<LeaseEvent>, open_until: &HashMap<String, i64>) -> Vec<Span> {
+    let mut spans = Vec::new();
+    let mut open: Option<(String, i64)> = None;
+    let close = |open: &mut Option<(String, i64)>, spans: &mut Vec<Span>| {
+        if let Some((task_id, start)) = open.take() {
+            let end = open_until
+                .get(&task_id)
+                .copied()
+                .unwrap_or(start)
+                .max(start);
+            spans.push(Span {
+                task_id,
+                start,
+                end,
+            });
+        }
+    };
+    for e in events {
+        if open.as_ref().is_some_and(|(t, _)| *t != e.task_id) {
+            close(&mut open, &mut spans);
+        }
+        match (&open, e.opens) {
+            // A claim while a lease is open (a reclaim after an expiry the
+            // sweep has not recorded yet) continues the interval.
+            (Some(_), true) => {}
+            (None, true) => open = Some((e.task_id, e.at)),
+            (Some((_, start)), false) => {
+                let start = *start;
+                open = None;
+                spans.push(Span {
+                    task_id: e.task_id,
+                    start,
+                    end: e.at.max(start),
+                });
+            }
+            (None, false) => {}
+        }
     }
+    close(&mut open, &mut spans);
+    spans
+}
+
+/// The task a window `[start, end]` is attributed to: the only task with a
+/// span that overlaps it, else `None`.
+fn attributed(spans: &[Span], start: i64, end: i64) -> Option<&str> {
+    let mut hit = spans
+        .iter()
+        .filter(|s| s.start <= end && start <= s.end)
+        .map(|s| s.task_id.as_str());
+    let first = hit.next()?;
+    hit.all(|t| t == first).then_some(first)
 }
 
 /// `YYYY-MM-DD` of the UTC day `day` days after the epoch.
@@ -432,31 +488,19 @@ impl Service {
         let spans = self.task_spans(&project_id).await?;
         let mut lead_totals = UsageTotals::default();
         let mut lead_windows = Vec::new();
-        if let Some(span) = spans.iter().find(|s| s.task_id == task.id) {
-            let rows: Vec<LeadRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-                "SELECT session_id, model, started_at, ended_at, {USAGE_COLS} FROM lead_usage \
-                 WHERE project_id = ? AND started_at <= ? AND ended_at >= ? \
-                 ORDER BY started_at ASC, id ASC"
-            )))
-            .bind(&project_id)
-            .bind(span.end)
-            .bind(span.start)
-            .fetch_all(&self.pool)
-            .await?;
-            for r in rows {
-                if attributed(&spans, r.started_at, r.ended_at) != Some(task.id.as_str()) {
-                    continue;
-                }
-                let usage = r.usage.usage();
-                lead_totals.add(usage.as_ref());
-                lead_windows.push(LeadWindowLine {
-                    session_id: r.session_id,
-                    model: r.model,
-                    started_at: r.started_at,
-                    ended_at: r.ended_at,
-                    usage,
-                });
+        for r in self.lead_rows(&project_id).await? {
+            if attributed(&spans, r.started_at, r.ended_at) != Some(task.id.as_str()) {
+                continue;
             }
+            let usage = r.usage.usage();
+            lead_totals.add(usage.as_ref());
+            lead_windows.push(LeadWindowLine {
+                session_id: r.session_id,
+                model: r.model,
+                started_at: r.started_at,
+                ended_at: r.ended_at,
+                usage,
+            });
         }
         let mut total = attempt_totals.clone();
         total.merge(&review_totals);
@@ -796,22 +840,26 @@ impl Service {
         .await?)
     }
 
-    /// The claim-to-complete span of every task of a project that has been
-    /// claimed (see the module docs).
+    /// The lease intervals of every task of a project (see the module docs).
     async fn task_spans(&self, project_id: &str) -> Result<Vec<Span>> {
-        Ok(sqlx::query_as(
-            "SELECT task_id, start, COALESCE(done, CASE WHEN state IN ('done', 'canceled') \
-             THEN updated_at END, 9223372036854775807) AS end FROM ( \
-               SELECT t.id AS task_id, t.state, t.updated_at, \
-                 (SELECT MIN(at) FROM events e WHERE e.task_id = t.id \
-                    AND e.kind = 'task_claimed') AS start, \
-                 (SELECT MAX(at) FROM events e WHERE e.task_id = t.id \
-                    AND e.kind = 'task_completed') AS done \
-               FROM tasks t WHERE t.project_id = ?) WHERE start IS NOT NULL",
+        let events: Vec<LeaseEvent> = sqlx::query_as(
+            "SELECT e.task_id, e.at, e.kind = 'task_claimed' AS opens FROM events e \
+             JOIN tasks t ON t.id = e.task_id WHERE t.project_id = ? AND (e.kind IN \
+             ('task_claimed', 'task_released', 'task_completed', 'lease_expired') \
+             OR (e.kind = 'task_updated' AND (json_extract(e.data, '$.state') IS NOT NULL \
+             OR json_extract(e.data, '$.reproposed') IS NOT NULL))) \
+             ORDER BY e.task_id, e.at, e.id",
         )
         .bind(project_id)
         .fetch_all(&self.pool)
-        .await?)
+        .await?;
+        let open_until: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT id, COALESCE(lease_expires_at, updated_at) FROM tasks WHERE project_id = ?",
+        )
+        .bind(project_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(lease_spans(events, &open_until.into_iter().collect()))
     }
 }
 

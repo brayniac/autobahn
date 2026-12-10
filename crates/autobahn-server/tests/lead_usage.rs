@@ -1,6 +1,6 @@
 //! Lead-session usage (AB-151): windows recorded per session, reported
 //! unattributed in project_usage, attributed to a task only when that task
-//! is the only one whose claim-to-complete span overlaps the window, never
+//! is the only one with a lease interval that overlaps the window, never
 //! counted twice, and summed per day with attempts and reviews.
 
 use autobahn_server::clock::Clock;
@@ -9,7 +9,7 @@ use autobahn_server::model::{
     Verdict,
 };
 use autobahn_server::service::accounting::NewLeadUsage;
-use autobahn_server::service::{NewTask, Service};
+use autobahn_server::service::{NewTask, Service, TaskPatch};
 use autobahn_types::lead::{DAY_MS, LeadWindow, lead_windows};
 use autobahn_types::usage::Usage;
 
@@ -143,8 +143,8 @@ async fn recorded_lead_usage_is_unattributed_in_project_usage() {
     assert_eq!(u.total.records, 0);
 }
 
-/// A window is attributed to a task only when that task's span (first
-/// claim to last completion) is the only one that overlaps it.
+/// A window is attributed to a task only when that task is the only one
+/// with a lease interval that overlaps it.
 #[tokio::test]
 async fn lead_usage_is_attributed_only_to_the_sole_overlapping_task() {
     let w = world().await;
@@ -187,21 +187,112 @@ async fn lead_usage_is_attributed_only_to_the_sole_overlapping_task() {
     assert_eq!(p.lead.attributed.input_tokens, 101);
     assert_eq!(p.lead.unattributed.input_tokens, 1010);
 
-    // A task claimed and never completed has an open span: a later window
-    // overlaps it alone.
+    // Lease intervals, not first claim to last completion. C is claimed at
+    // 8h and released to ready at 9h: a window after the release is not
+    // C's. D is claimed at 11h, completed at 12h, reopened at 13h, claimed
+    // again at 14h and completed at 15h: a window while it was reopened and
+    // unclaimed is not D's. F is claimed at 16h and moved to blocked at 17h
+    // while leased: a window after that is not F's, though F is edited
+    // again at 19h. E is claimed at 20h and its 30-minute lease is
+    // never renewed: a window after the lease expired is not E's.
     let c = task(&w, "WEB").await;
+    let d = task(&w, "WEB").await;
+    let e = task(&w, "WEB").await;
+    let f = task(&w, "WEB").await;
     set(&w, DAY0 + 8 * HOUR);
     w.svc.claim_task(&w.alice, &c, None, None).await.unwrap();
-    set(&w, DAY0 + 30 * HOUR);
+    set(&w, DAY0 + 9 * HOUR);
+    w.svc
+        .release_task(&w.alice, &c, None, None, None, false)
+        .await
+        .unwrap();
+    set(&w, DAY0 + 11 * HOUR);
+    w.svc.claim_task(&w.alice, &d, None, None).await.unwrap();
+    set(&w, DAY0 + 12 * HOUR);
+    w.svc
+        .complete_task(&w.alice, &d, "done", None, None)
+        .await
+        .unwrap();
+    set(&w, DAY0 + 13 * HOUR);
+    w.svc
+        .update_task(
+            &w.alice,
+            &d,
+            TaskPatch {
+                state: Some(TaskState::Ready),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    set(&w, DAY0 + 14 * HOUR);
+    w.svc.claim_task(&w.alice, &d, None, None).await.unwrap();
+    set(&w, DAY0 + 15 * HOUR);
+    w.svc
+        .complete_task(&w.alice, &d, "done", None, None)
+        .await
+        .unwrap();
+    set(&w, DAY0 + 16 * HOUR);
+    w.svc.claim_task(&w.alice, &f, None, None).await.unwrap();
+    set(&w, DAY0 + 17 * HOUR);
+    w.svc
+        .update_task(
+            &w.alice,
+            &f,
+            TaskPatch {
+                state: Some(TaskState::Blocked),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    set(&w, DAY0 + 19 * HOUR);
+    w.svc
+        .update_task(
+            &w.alice,
+            &f,
+            TaskPatch {
+                priority: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    set(&w, DAY0 + 20 * HOUR);
+    w.svc.claim_task(&w.alice, &e, None, None).await.unwrap();
+    set(&w, DAY0 + 23 * HOUR);
+    let at =
+        |h: i64, m: i64, input| window(DAY0 + h * HOUR + m * MIN, DAY0 + h * HOUR + m * MIN, input);
     record(
         &w,
         "WEB",
         "s1",
-        vec![window(DAY0 + 29 * HOUR, DAY0 + 29 * HOUR, 5)],
+        vec![
+            at(8, 30, 1 << 10),  // C
+            at(10, 0, 1 << 11),  // nobody: C was released at 9h
+            at(11, 30, 1 << 12), // D, first lease
+            at(13, 30, 1 << 13), // nobody: D was reopened, not claimed
+            at(14, 30, 1 << 14), // D, second lease
+            at(16, 30, 1 << 17), // F
+            at(18, 0, 1 << 18),  // nobody: F was moved to blocked at 17h
+            at(20, 10, 1 << 15), // E
+            at(22, 0, 1 << 16),  // nobody: E's lease expired at 20:30
+        ],
     )
     .await;
     let uc = w.svc.task_usage(&w.alice, &c).await.unwrap();
-    assert_eq!(uc.lead_totals.input_tokens, 5);
+    assert_eq!(uc.lead_totals.input_tokens, 1 << 10);
+    let ud = w.svc.task_usage(&w.alice, &d).await.unwrap();
+    assert_eq!(ud.lead_totals.input_tokens, (1 << 12) + (1 << 14));
+    let ue = w.svc.task_usage(&w.alice, &e).await.unwrap();
+    assert_eq!(ue.lead_totals.input_tokens, 1 << 15);
+    let uf = w.svc.task_usage(&w.alice, &f).await.unwrap();
+    assert_eq!(uf.lead_totals.input_tokens, 1 << 17);
+    let p = w.svc.project_usage(&w.alice, "WEB").await.unwrap();
+    assert_eq!(
+        p.lead.unattributed.input_tokens,
+        1010 + (1 << 11) + (1 << 13) + (1 << 16) + (1 << 18)
+    );
 }
 
 /// Recording the same session again counts only windows after its mark:
