@@ -137,7 +137,10 @@ first version. AB-158 also needs a usage read per day per project.
   attributed correctly. Test:
   `lead_usage_is_attributed_only_to_the_sole_overlapping_task`, which
   covers a released task, a reopened task, a task moved to blocked while
-  leased and a lease that expired without renewal.
+  leased, a lease that expired and was swept before the task was edited and
+  claimed again, and a window spanning two leases of one task. Mutations
+  added in review round 2: not matching `lease_expired`, and allowing only
+  one span per window, each fail it.
 - The first version used one span per task, from the first `task_claimed`
   to the last `task_completed`, open-ended for a task not done. A task
   claimed and released to ready kept an open span and blocked or took

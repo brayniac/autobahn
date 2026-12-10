@@ -183,10 +183,13 @@ from this machine by calling `record_lead_usage` with this session's id as
 If the result records 0 windows and its note says "no new messages since"
 a time before this session's recent turns, the session id is stale: after
 `/clear` the client keeps the id of the session that started it. Call it
-again with `session_id` set to the current session's id, the file name
-(without `.jsonl`) of the newest transcript under
-`<profile>/projects/<this directory's entry>/`, where `<profile>` is
-`CLAUDE_CONFIG_DIR`, else `~/.claude`.
+again with `session_id` set to the current session's id: the file name
+(without `.jsonl`) of the transcript under
+`<profile>/projects/<this directory's entry>/` that contains this call's
+result note (grep the directory for the note's text), where `<profile>` is
+`CLAUDE_CONFIG_DIR`, else `~/.claude`. Do not take the newest file: another
+session open in the same directory may have written it. If no file or more
+than one matches, ask the person for the session id.
 
 ## 5. Tell the person
 

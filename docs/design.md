@@ -4942,13 +4942,12 @@ server skips a window that ends at or before the mark (a retried or
 repeated call), refuses a window that starts at or before the mark and ends
 after it, refuses a session whose windows another user recorded, and
 refuses a window that ends more than an hour after the server's time (a
-future mark would make every later window look recorded). A held actor
-cannot record lead usage. So a
-message is counted once however often the session is recorded. The mark is
-per session across projects, so a message is not counted in two projects. A
-session's usage between two recordings goes to the project named in the
-later recording; the timer records for the project of the session's latest
-`record_lead_usage` call.
+future mark would make every later window look recorded). So a message is
+counted once however often the session is recorded. The mark is per session
+across projects, so a message is not counted in two projects. A session's
+usage between two recordings goes to the project named in the later
+recording; the timer records for the project of the session's latest
+`record_lead_usage` call. A held actor cannot record lead usage.
 
 After a process's first successful `record_lead_usage` for a session, the
 client records that session again every 30 minutes in a background task

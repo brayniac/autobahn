@@ -194,7 +194,10 @@ async fn lead_usage_is_attributed_only_to_the_sole_overlapping_task() {
     // unclaimed is not D's. F is claimed at 16h and moved to blocked at 17h
     // while leased: a window after that is not F's, though F is edited
     // again at 19h. E is claimed at 20h and its 30-minute lease is
-    // never renewed: a window after the lease expired is not E's.
+    // never renewed; the sweep clears it at 21h, E is edited at 22:30 and
+    // claimed again at 23h: a window after the lease expired and before the
+    // second claim is not E's. A window from 11:40 to 14:40 overlaps only
+    // D's two leases, so it is D's.
     let c = task(&w, "WEB").await;
     let d = task(&w, "WEB").await;
     let e = task(&w, "WEB").await;
@@ -260,7 +263,22 @@ async fn lead_usage_is_attributed_only_to_the_sole_overlapping_task() {
         .unwrap();
     set(&w, DAY0 + 20 * HOUR);
     w.svc.claim_task(&w.alice, &e, None, None).await.unwrap();
+    set(&w, DAY0 + 21 * HOUR);
+    assert_eq!(w.svc.sweep_expired_leases().await.unwrap(), 1);
+    set(&w, DAY0 + 22 * HOUR + 30 * MIN);
+    w.svc
+        .update_task(
+            &w.alice,
+            &e,
+            TaskPatch {
+                priority: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
     set(&w, DAY0 + 23 * HOUR);
+    w.svc.claim_task(&w.alice, &e, None, None).await.unwrap();
     let at =
         |h: i64, m: i64, input| window(DAY0 + h * HOUR + m * MIN, DAY0 + h * HOUR + m * MIN, input);
     record(
@@ -277,13 +295,22 @@ async fn lead_usage_is_attributed_only_to_the_sole_overlapping_task() {
             at(18, 0, 1 << 18),  // nobody: F was moved to blocked at 17h
             at(20, 10, 1 << 15), // E
             at(22, 0, 1 << 16),  // nobody: E's lease expired at 20:30
+            // D only: spans both of D's leases and the gap between them.
+            window(
+                DAY0 + 11 * HOUR + 40 * MIN,
+                DAY0 + 14 * HOUR + 40 * MIN,
+                1 << 19,
+            ),
         ],
     )
     .await;
     let uc = w.svc.task_usage(&w.alice, &c).await.unwrap();
     assert_eq!(uc.lead_totals.input_tokens, 1 << 10);
     let ud = w.svc.task_usage(&w.alice, &d).await.unwrap();
-    assert_eq!(ud.lead_totals.input_tokens, (1 << 12) + (1 << 14));
+    assert_eq!(
+        ud.lead_totals.input_tokens,
+        (1 << 12) + (1 << 14) + (1 << 19)
+    );
     let ue = w.svc.task_usage(&w.alice, &e).await.unwrap();
     assert_eq!(ue.lead_totals.input_tokens, 1 << 15);
     let uf = w.svc.task_usage(&w.alice, &f).await.unwrap();
