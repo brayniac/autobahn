@@ -1,18 +1,29 @@
 //! Token accounting read back out: one attempt's per-turn breakdown, one
-//! task's usage across its attempts and reviews, and a project's usage by
-//! worker and model.
+//! task's usage across its attempts, reviews and lead windows, a project's
+//! usage by worker and model with its lead-session usage, and a project's
+//! usage per day. Also where lead-session windows are recorded (AB-151).
 //!
 //! Every cost here is notional: the agent's own figure at list prices, not a
-//! charge for subscription use. Lead sessions are not counted (AB-146 left
-//! them to a follow-up), so a task's total covers attempts and reviews only.
+//! charge for subscription use.
+//!
+//! A lead window belongs to its project. It is attributed to a task only
+//! when that task is the only task of the project whose span overlaps the
+//! window. A task's span runs from its first `task_claimed` event (a
+//! dispatch or a pickup) to its last `task_completed` event; a task that
+//! was canceled without one ends at its last update, and an open task's span
+//! has no end. Attributing every overlapping task would count a window once
+//! per task.
+
+use std::collections::{BTreeMap, HashMap};
 
 use schemars::JsonSchema;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::Service;
 use crate::error::{Error, Result};
 use crate::model::Actor;
 use crate::usage::Usage;
+use autobahn_types::lead::{DAY_MS, LeadWindow};
 use autobahn_types::turns::{Breakdown, Summary, Turn, summarize};
 
 /// Tool calls listed in [`AttemptUsage::summary`]'s `top_context_adders`.
@@ -20,7 +31,15 @@ const TOP_ADDERS: usize = 10;
 
 /// Stated on every rollup so a reader does not take the cost as a charge.
 pub const COST_NOTE: &str = "cost_usd is notional (the agent's figure at list prices), not a \
-    charge for subscription use. Lead-session usage is not included.";
+    charge for subscription use. Lead-session usage counts only windows recorded with \
+    record_lead_usage; a task's lead usage counts only windows during which no other task's \
+    claim-to-complete span overlaps.";
+
+/// Most windows one record_lead_usage call may carry: a year of days with
+/// two models each.
+pub const MAX_LEAD_WINDOWS: usize = 732;
+/// Longest session id or model name accepted with lead usage, in bytes.
+const MAX_LEAD_ID: usize = 128;
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct AttemptUsage {
@@ -112,9 +131,37 @@ pub struct TaskUsage {
     pub reviews: Vec<ReviewLine>,
     pub attempt_totals: UsageTotals,
     pub review_totals: UsageTotals,
-    /// Attempts and reviews together.
+    /// Lead-session windows attributed to this task: those that overlap
+    /// its claim-to-complete span and no other task's.
+    pub lead_windows: Vec<LeadWindowLine>,
+    pub lead_totals: UsageTotals,
+    /// Attempts, reviews and attributed lead windows together.
     pub total: UsageTotals,
     pub note: &'static str,
+}
+
+/// One recorded window of a lead session.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct LeadWindowLine {
+    pub session_id: String,
+    pub model: Option<String>,
+    /// Unix ms of the window's first and last message.
+    pub started_at: i64,
+    pub ended_at: i64,
+    pub usage: Option<Usage>,
+}
+
+/// A project's lead-session usage. Every window counts in `totals`, which
+/// is not split among tasks or workers.
+#[derive(Debug, Clone, Default, Serialize, JsonSchema)]
+pub struct LeadTotals {
+    /// Distinct lead sessions with a recorded window.
+    pub sessions: usize,
+    pub totals: UsageTotals,
+    /// The part of `totals` in windows attributed to exactly one task.
+    pub attributed: UsageTotals,
+    /// The rest: windows that overlap no task's span or more than one.
+    pub unattributed: UsageTotals,
 }
 
 /// One worker and model in a project.
@@ -143,7 +190,64 @@ pub struct WorkerUsage {
 pub struct ProjectUsage {
     pub project: String,
     pub workers: Vec<WorkerUsage>,
+    /// Lead-session usage, reported for the project as a whole.
+    pub lead: LeadTotals,
     pub note: &'static str,
+}
+
+/// One UTC day of a project's usage.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct DayUsage {
+    /// `YYYY-MM-DD`, UTC.
+    pub day: String,
+    /// Attempts recorded that day.
+    pub attempts: UsageTotals,
+    /// Reviews recorded that day.
+    pub reviews: UsageTotals,
+    /// Lead windows whose last message was that day. Windows recorded by
+    /// autobahn-client hold one day's messages each, so this splits a
+    /// session that ran for days by message time.
+    pub lead: UsageTotals,
+    pub total: UsageTotals,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct UsageByDay {
+    pub project: String,
+    /// Days with any usage, oldest first.
+    pub days: Vec<DayUsage>,
+    pub note: &'static str,
+}
+
+/// Lead usage for `record_lead_usage`: the windows read from one session's
+/// transcript after [`LeadMark::mark`].
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct NewLeadUsage {
+    pub session_id: String,
+    pub windows: Vec<LeadWindow>,
+}
+
+/// Where a lead session's recorded usage ends.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct LeadMark {
+    pub session_id: String,
+    /// Unix ms of the last message in the session's recorded windows, in
+    /// any project; absent if none is recorded. Only messages after it are
+    /// recorded again.
+    pub mark: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct RecordedLeadUsage {
+    pub project: String,
+    pub session_id: String,
+    /// Windows stored.
+    pub recorded: usize,
+    /// Windows that end at or before the session's mark, so were recorded
+    /// before (a repeated call); not stored again.
+    pub skipped: usize,
+    /// The session's mark after this call.
+    pub mark: Option<i64>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -184,6 +288,61 @@ struct AttemptRow {
     outcome: String,
     #[sqlx(flatten)]
     usage: UsageCols,
+}
+
+#[derive(sqlx::FromRow)]
+struct LeadRow {
+    session_id: String,
+    model: Option<String>,
+    started_at: i64,
+    ended_at: i64,
+    #[sqlx(flatten)]
+    usage: UsageCols,
+}
+
+/// A task's claim-to-complete span, in Unix ms; `end` is `i64::MAX` while
+/// the task is open.
+#[derive(sqlx::FromRow)]
+struct Span {
+    task_id: String,
+    start: i64,
+    end: i64,
+}
+
+/// The task a window `[start, end]` is attributed to: the only span that
+/// overlaps it, else `None`.
+fn attributed<'a>(spans: &'a [Span], start: i64, end: i64) -> Option<&'a str> {
+    let mut hit = spans.iter().filter(|s| s.start <= end && start <= s.end);
+    match (hit.next(), hit.next()) {
+        (Some(s), None) => Some(&s.task_id),
+        _ => None,
+    }
+}
+
+/// `YYYY-MM-DD` of the UTC day `day` days after the epoch.
+fn day_string(day: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(day.saturating_mul(DAY_MS))
+        .map(|t| t.format("%Y-%m-%d").to_string())
+        .unwrap_or_default()
+}
+
+/// Days since the epoch of a `YYYY-MM-DD` date.
+fn parse_day(s: &str) -> Result<i64> {
+    let d = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
+        .map_err(|_| Error::Invalid(format!("not a YYYY-MM-DD date: {s:?}")))?;
+    Ok(d.and_hms_opt(0, 0, 0)
+        .expect("midnight exists")
+        .and_utc()
+        .timestamp_millis()
+        .div_euclid(DAY_MS))
+}
+
+fn valid_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_LEAD_ID
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 #[derive(sqlx::FromRow)]
@@ -296,8 +455,42 @@ impl Service {
                 }
             })
             .collect();
+        let project_id: String = sqlx::query_scalar("SELECT project_id FROM tasks WHERE id = ?")
+            .bind(&task.id)
+            .fetch_one(&self.pool)
+            .await?;
+        let spans = self.task_spans(&project_id).await?;
+        let mut lead_totals = UsageTotals::default();
+        let mut lead_windows = Vec::new();
+        if let Some(span) = spans.iter().find(|s| s.task_id == task.id) {
+            let rows: Vec<LeadRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "SELECT session_id, model, started_at, ended_at, {USAGE_COLS} FROM lead_usage \
+                 WHERE project_id = ? AND started_at <= ? AND ended_at >= ? \
+                 ORDER BY started_at ASC, id ASC"
+            )))
+            .bind(&project_id)
+            .bind(span.end)
+            .bind(span.start)
+            .fetch_all(&self.pool)
+            .await?;
+            for r in rows {
+                if attributed(&spans, r.started_at, r.ended_at) != Some(task.id.as_str()) {
+                    continue;
+                }
+                let usage = r.usage.usage();
+                lead_totals.add(usage.as_ref());
+                lead_windows.push(LeadWindowLine {
+                    session_id: r.session_id,
+                    model: r.model,
+                    started_at: r.started_at,
+                    ended_at: r.ended_at,
+                    usage,
+                });
+            }
+        }
         let mut total = attempt_totals.clone();
         total.merge(&review_totals);
+        total.merge(&lead_totals);
         Ok(TaskUsage {
             task: task.reference,
             rounds: attempts.len(),
@@ -306,6 +499,8 @@ impl Service {
             reviews,
             attempt_totals,
             review_totals,
+            lead_windows,
+            lead_totals,
             total,
             note: COST_NOTE,
         })
@@ -332,8 +527,7 @@ impl Service {
         .bind(&p.id)
         .fetch_all(&self.pool)
         .await?;
-        let mut by_attempt: std::collections::HashMap<String, Vec<ReviewRow>> =
-            std::collections::HashMap::new();
+        let mut by_attempt: HashMap<String, Vec<ReviewRow>> = HashMap::new();
         for r in reviews {
             by_attempt.entry(r.attempt_id.clone()).or_default().push(r);
         }
@@ -386,12 +580,296 @@ impl Service {
                 w
             })
             .collect();
+        let spans = self.task_spans(&p.id).await?;
+        let mut lead = LeadTotals::default();
+        let mut sessions = std::collections::HashSet::new();
+        for r in self.lead_rows(&p.id).await? {
+            let usage = r.usage.usage();
+            lead.totals.add(usage.as_ref());
+            if attributed(&spans, r.started_at, r.ended_at).is_some() {
+                lead.attributed.add(usage.as_ref());
+            } else {
+                lead.unattributed.add(usage.as_ref());
+            }
+            sessions.insert(r.session_id);
+        }
+        lead.sessions = sessions.len();
         Ok(ProjectUsage {
             project: p.key,
             workers,
+            lead,
             note: COST_NOTE,
         })
     }
+
+    /// A project's usage per UTC day across attempts, reviews and lead
+    /// windows, for days `from..=to` (`YYYY-MM-DD`; either may be omitted).
+    /// An attempt or review counts on the day it was recorded, a lead window
+    /// on the day of its last message.
+    pub async fn usage_by_day(
+        &self,
+        actor: &Actor,
+        project: &str,
+        from: Option<&str>,
+        to: Option<&str>,
+    ) -> Result<UsageByDay> {
+        let p = self.resolve_project(actor, project).await?;
+        let from = from.map(parse_day).transpose()?.unwrap_or(i64::MIN);
+        let to = to.map(parse_day).transpose()?.unwrap_or(i64::MAX);
+        #[derive(sqlx::FromRow)]
+        struct Dated {
+            at: i64,
+            #[sqlx(flatten)]
+            usage: UsageCols,
+        }
+        let attempts: Vec<Dated> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT a.created_at AS at, {} FROM attempts a JOIN tasks t ON t.id = a.task_id \
+             WHERE t.project_id = ?",
+            prefixed("a")
+        )))
+        .bind(&p.id)
+        .fetch_all(&self.pool)
+        .await?;
+        let reviews: Vec<Dated> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT r.created_at AS at, {} FROM reviews r JOIN attempts a ON a.id = r.attempt_id \
+             JOIN tasks t ON t.id = a.task_id WHERE t.project_id = ?",
+            prefixed("r")
+        )))
+        .bind(&p.id)
+        .fetch_all(&self.pool)
+        .await?;
+        let lead: Vec<Dated> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT ended_at AS at, {USAGE_COLS} FROM lead_usage WHERE project_id = ?"
+        )))
+        .bind(&p.id)
+        .fetch_all(&self.pool)
+        .await?;
+        #[derive(Default)]
+        struct Day {
+            attempts: UsageTotals,
+            reviews: UsageTotals,
+            lead: UsageTotals,
+        }
+        let mut days: BTreeMap<i64, Day> = BTreeMap::new();
+        let sources: [(Vec<Dated>, fn(&mut Day) -> &mut UsageTotals); 3] = [
+            (attempts, |d| &mut d.attempts),
+            (reviews, |d| &mut d.reviews),
+            (lead, |d| &mut d.lead),
+        ];
+        for (rows, field) in sources {
+            for r in rows {
+                let day = r.at.div_euclid(DAY_MS);
+                if day < from || day > to {
+                    continue;
+                }
+                field(days.entry(day).or_default()).add(r.usage.usage().as_ref());
+            }
+        }
+        let days = days
+            .into_iter()
+            .map(|(day, d)| {
+                let mut total = d.attempts.clone();
+                total.merge(&d.reviews);
+                total.merge(&d.lead);
+                DayUsage {
+                    day: day_string(day),
+                    attempts: d.attempts,
+                    reviews: d.reviews,
+                    lead: d.lead,
+                    total,
+                }
+            })
+            .collect();
+        Ok(UsageByDay {
+            project: p.key,
+            days,
+            note: COST_NOTE,
+        })
+    }
+
+    /// Where lead session `session_id`'s recorded usage ends.
+    pub async fn lead_usage_mark(
+        &self,
+        actor: &Actor,
+        project: &str,
+        session_id: &str,
+    ) -> Result<LeadMark> {
+        self.resolve_project(actor, project).await?;
+        if !valid_session_id(session_id) {
+            return Err(Error::Invalid(format!(
+                "session_id must be 1-{MAX_LEAD_ID} letters, digits, '-' or '_'"
+            )));
+        }
+        let mut conn = self.pool.acquire().await?;
+        let mark = session_mark(&mut conn, actor, session_id).await?;
+        Ok(LeadMark {
+            session_id: session_id.to_string(),
+            mark,
+        })
+    }
+
+    /// Store a lead session's windows for `project`. A window that ends at
+    /// or before the session's mark was recorded by an earlier call and is
+    /// skipped, so sending the same windows again stores nothing. A window
+    /// that starts at or before the mark and ends after it is refused, with
+    /// nothing stored: it would count messages already counted.
+    pub async fn record_lead_usage(
+        &self,
+        actor: &Actor,
+        project: &str,
+        new: &NewLeadUsage,
+    ) -> Result<RecordedLeadUsage> {
+        let p = self.resolve_project(actor, project).await?;
+        if actor.intake == "held" {
+            return Err(Error::Forbidden(
+                "a held actor cannot record lead usage".into(),
+            ));
+        }
+        let session = new.session_id.as_str();
+        if !valid_session_id(session) {
+            return Err(Error::Invalid(format!(
+                "session_id must be 1-{MAX_LEAD_ID} letters, digits, '-' or '_'"
+            )));
+        }
+        if new.windows.len() > MAX_LEAD_WINDOWS {
+            return Err(Error::Invalid(format!(
+                "at most {MAX_LEAD_WINDOWS} windows per call"
+            )));
+        }
+        for w in &new.windows {
+            if w.started_at <= 0 || w.ended_at < w.started_at {
+                return Err(Error::Invalid(format!(
+                    "a window needs 0 < started_at <= ended_at: {} {}",
+                    w.started_at, w.ended_at
+                )));
+            }
+            if w.model.as_ref().is_some_and(|m| m.len() > MAX_LEAD_ID) {
+                return Err(Error::Invalid(format!("model is over {MAX_LEAD_ID} bytes")));
+            }
+        }
+        let mut tx = self.write_tx().await?;
+        let mark = session_mark(&mut tx, actor, session).await?;
+        let mut recorded = 0;
+        let mut skipped = 0;
+        let mut new_mark = mark;
+        let now = self.clock.now();
+        for w in &new.windows {
+            if let Some(m) = mark {
+                if w.ended_at <= m {
+                    skipped += 1;
+                    continue;
+                }
+                if w.started_at <= m {
+                    return Err(Error::Invalid(format!(
+                        "a window ({}..{}) overlaps session {session}'s recorded usage, \
+                         which ends at {m}; read only messages after the mark",
+                        w.started_at, w.ended_at
+                    )));
+                }
+            }
+            let u = w.usage.clone().bounded().unwrap_or_default();
+            let r = sqlx::query(
+                "INSERT INTO lead_usage (id, project_id, actor_id, session_id, model, started_at, \
+                 ended_at, recorded_at, input_tokens, output_tokens, cache_read_tokens, \
+                 cache_write_tokens, turns, api_ms, cost_usd) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(super::new_id())
+            .bind(&p.id)
+            .bind(&actor.id)
+            .bind(session)
+            .bind(&w.model)
+            .bind(w.started_at)
+            .bind(w.ended_at)
+            .bind(now)
+            .bind(u.input_tokens)
+            .bind(u.output_tokens)
+            .bind(u.cache_read_tokens)
+            .bind(u.cache_write_tokens)
+            .bind(u.turns)
+            .bind(u.api_ms)
+            .bind(u.cost_usd)
+            .execute(&mut *tx)
+            .await;
+            match r {
+                Ok(_) => {}
+                Err(sqlx::Error::Database(e)) if e.is_unique_violation() => {
+                    return Err(Error::Invalid(format!(
+                        "two windows of session {session} start at {} with the same model",
+                        w.started_at
+                    )));
+                }
+                Err(e) => return Err(e.into()),
+            }
+            recorded += 1;
+            new_mark = Some(new_mark.map_or(w.ended_at, |m| m.max(w.ended_at)));
+        }
+        tx.commit().await?;
+        Ok(RecordedLeadUsage {
+            project: p.key,
+            session_id: session.to_string(),
+            recorded,
+            skipped,
+            mark: new_mark,
+        })
+    }
+
+    /// Every lead window of a project.
+    async fn lead_rows(&self, project_id: &str) -> Result<Vec<LeadRow>> {
+        Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT session_id, model, started_at, ended_at, {USAGE_COLS} FROM lead_usage \
+             WHERE project_id = ? ORDER BY started_at ASC, id ASC"
+        )))
+        .bind(project_id)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// The claim-to-complete span of every task of a project that has been
+    /// claimed (see the module docs).
+    async fn task_spans(&self, project_id: &str) -> Result<Vec<Span>> {
+        Ok(sqlx::query_as(
+            "SELECT task_id, start, COALESCE(done, CASE WHEN state IN ('done', 'canceled') \
+             THEN updated_at END, 9223372036854775807) AS end FROM ( \
+               SELECT t.id AS task_id, t.state, t.updated_at, \
+                 (SELECT MIN(at) FROM events e WHERE e.task_id = t.id \
+                    AND e.kind = 'task_claimed') AS start, \
+                 (SELECT MAX(at) FROM events e WHERE e.task_id = t.id \
+                    AND e.kind = 'task_completed') AS done \
+               FROM tasks t WHERE t.project_id = ?) WHERE start IS NOT NULL",
+        )
+        .bind(project_id)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+}
+
+/// The latest `ended_at` of session `session_id`'s windows in any project.
+/// Refused if the session's windows were recorded by another user.
+async fn session_mark(
+    conn: &mut sqlx::SqliteConnection,
+    actor: &Actor,
+    session_id: &str,
+) -> Result<Option<i64>> {
+    let other: Option<String> = sqlx::query_scalar(
+        "SELECT a.user_id FROM lead_usage l JOIN actors a ON a.id = l.actor_id \
+         WHERE l.session_id = ? AND a.user_id != ? LIMIT 1",
+    )
+    .bind(session_id)
+    .bind(&actor.user_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if other.is_some() {
+        return Err(Error::Forbidden(format!(
+            "session {session_id}'s lead usage was recorded by another user"
+        )));
+    }
+    Ok(
+        sqlx::query_scalar("SELECT MAX(ended_at) FROM lead_usage WHERE session_id = ?")
+            .bind(session_id)
+            .fetch_one(&mut *conn)
+            .await?,
+    )
 }
 
 /// [`USAGE_COLS`] with each column qualified by `table`.
