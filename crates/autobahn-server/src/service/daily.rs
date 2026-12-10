@@ -12,10 +12,12 @@ use autobahn_types::lead::DAY_MS;
 /// The SQL condition for an event that moved a task to `done`:
 /// `complete_task` and `release_task` record the new state as `state`,
 /// `update_task` as `state.to`. A task moved to done, reopened and done
-/// again counts twice.
+/// again counts twice; an `update_task` that sets a done task to done again
+/// (`from` is `done`) does not count.
 const DONE_EVENT: &str = "((e.kind IN ('task_completed', 'task_released') \
     AND json_extract(e.data, '$.state') = 'done') \
-    OR (e.kind = 'task_updated' AND json_extract(e.data, '$.state.to') = 'done'))";
+    OR (e.kind = 'task_updated' AND json_extract(e.data, '$.state.to') = 'done' \
+    AND json_extract(e.data, '$.state.from') IS NOT 'done'))";
 
 /// One UTC day of a project's events.
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]

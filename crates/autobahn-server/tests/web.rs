@@ -1915,6 +1915,106 @@ async fn a_hidden_project_is_absent_from_usage_pages_json_totals_and_heatmaps() 
     assert!(h.to_string().contains(SECRET_TOKENS), "{h}");
 }
 
+/// The Heatmaps JSON in a page's `data-heatmaps` attribute.
+fn heatmaps_attr(body: &str) -> serde_json::Value {
+    let raw = body
+        .split("data-heatmaps=\"")
+        .nth(1)
+        .unwrap_or_else(|| panic!("no data-heatmaps in {body}"))
+        .split('"')
+        .next()
+        .unwrap()
+        .replace("&#34;", "\"")
+        .replace("&#38;", "&");
+    serde_json::from_str(&raw).unwrap()
+}
+
+#[tokio::test]
+async fn the_overview_heatmaps_leave_out_hidden_projects() {
+    let w = usage_world().await;
+    let h = heatmaps_attr(&page(&w, "/").await);
+    let d = h["days"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["day"] == today(&w))
+        .unwrap();
+    // Same sums as /heatmaps.json: visible projects only.
+    assert!(cents(&d["cost_usd"], 4.25), "{h}");
+    assert_eq!(d["tokens"], 4200, "{h}");
+    assert!(!h.to_string().contains(SECRET_TOKENS), "{h}");
+    // The project page's own heatmaps are WEB's alone.
+    let p = heatmaps_attr(&page(&w, "/p/WEB").await);
+    let d = p["days"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["day"] == today(&w))
+        .unwrap();
+    assert_eq!(d["tokens"], 1700, "{p}");
+}
+
+#[tokio::test]
+async fn completions_count_through_complete_release_and_update() {
+    let w = usage_world().await;
+    let worker = w.svc.authenticate(&w.token).await.unwrap();
+    let alice = w.svc.create_user("carol", "Carol", true).await.unwrap();
+    let mut refs = vec![];
+    for title in ["via release", "via update"] {
+        refs.push(
+            task(
+                &w.svc,
+                &alice,
+                NewTask {
+                    project: "WEB".into(),
+                    title: title.into(),
+                    state: Some(TaskState::Ready),
+                    ..Default::default()
+                },
+            )
+            .await,
+        );
+    }
+    let completed = |h: serde_json::Value| {
+        h["days"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["day"] == today(&w))
+            .map(|d| d["completed"].as_i64().unwrap())
+            .unwrap_or(0)
+    };
+    // WEB-1 was completed by usage_world.
+    assert_eq!(completed(json(&w, "/heatmaps.json").await), 1);
+    w.svc
+        .claim_task(&worker, &refs[0], None, None)
+        .await
+        .unwrap();
+    w.svc
+        .release_task(
+            &worker,
+            &refs[0],
+            Some(TaskState::Done),
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(completed(json(&w, "/heatmaps.json").await), 2);
+    let done = || autobahn_server::service::TaskPatch {
+        state: Some(TaskState::Done),
+        ..Default::default()
+    };
+    w.svc.update_task(&alice, &refs[1], done()).await.unwrap();
+    assert_eq!(completed(json(&w, "/heatmaps.json").await), 3);
+    // Setting a done task to done again moves nothing.
+    w.svc.update_task(&alice, &refs[1], done()).await.unwrap();
+    assert_eq!(completed(json(&w, "/heatmaps.json").await), 3);
+    let p = json(&w, "/p/WEB/usage.json").await;
+    assert_eq!(completed(p["heatmaps"].clone()), 3, "{p}");
+}
+
 #[tokio::test]
 async fn usage_pages_and_json_refuse_a_disallowed_host_and_writes() {
     let w = usage_world().await;
@@ -2152,11 +2252,47 @@ async fn the_period_leaves_out_older_records() {
     .execute(w.svc.pool())
     .await
     .unwrap();
+    // A review of WEB-1's attempt, also ten days back, costing $3.
+    let attempt_id: String = sqlx::query_scalar("SELECT id FROM attempts WHERE model = 'm-usage'")
+        .fetch_one(w.svc.pool())
+        .await
+        .unwrap();
+    let reviewer = w.svc.create_user("rita", "Rita", true).await.unwrap();
+    w.svc
+        .review_attempt(
+            &reviewer,
+            "WEB-1",
+            &attempt_id,
+            &NewReview {
+                verdict: Verdict::Accept,
+                findings: vec![],
+                claims: vec![],
+                corrected_handoff: None,
+                corrected_by: None,
+                agent: Some(AgentInfo {
+                    agent: "claude-code".into(),
+                    model: Some("m-reviewer".into()),
+                    ..Default::default()
+                }),
+                prompt_template: None,
+                prompt_template_version: None,
+                usage: Some(usage_of(100, 10, 3.0)),
+            },
+        )
+        .await
+        .unwrap();
+    sqlx::query("UPDATE reviews SET created_at = created_at - ? WHERE model = 'm-reviewer'")
+        .bind(ten_days)
+        .execute(w.svc.pool())
+        .await
+        .unwrap();
     let month = json(&w, "/usage.json?days=30").await;
-    assert!(cents(&month["kinds"]["total"]["cost_usd"], 4.25), "{month}");
+    assert!(cents(&month["kinds"]["total"]["cost_usd"], 7.25), "{month}");
+    assert!(cents(&month["kinds"]["reviews"]["cost_usd"], 3.0), "{month}");
     let week = json(&w, "/usage.json?days=7").await;
     assert!(cents(&week["kinds"]["total"]["cost_usd"], 0.5), "{week}");
     assert!(cents(&week["kinds"]["attempts"]["cost_usd"], 0.0), "{week}");
+    assert!(cents(&week["kinds"]["reviews"]["cost_usd"], 0.0), "{week}");
     assert!(
         cents(&week["kinds"]["lead_unattributed"]["cost_usd"], 0.0),
         "{week}"
