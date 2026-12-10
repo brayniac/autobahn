@@ -5509,7 +5509,7 @@ session. The code is `crates/autobahn-server/src/web/`; the templates are
 
 | Route | Page |
 |---|---|
-| `/` | One row per active project: tasks in backlog, ready, in progress, review and blocked, proposed tasks, attention items, last event time. |
+| `/` | One row per project, active or not: a status badge, tasks in backlog, ready, in progress, review and blocked, proposed tasks, attention items, last activity as a relative time. |
 | `/p/{KEY}` | Board by state (backlog, ready, in_progress, review, blocked) with ref, title, priority, labels, assignee or lease holder, a `proposed` tag, and the creator when that actor is held; workstreams; recent activity; docs. |
 | `/p/{KEY}/about` | The project's summary, rendered as markdown, and a link back to `/p/{KEY}`. Linked from the project page only when the summary is not empty. With an empty summary the page says "No summary." |
 | `/inbox` | Proposed tasks, newest first, across projects, with creator and the first 300 characters of the body. |
@@ -5560,6 +5560,27 @@ other field goes through askama's HTML escaping. Each response carries
 `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'`
 (plus `base-uri`, `form-action` and `frame-ancestors` set to `'none'`), so a
 script that got past the renderer would not run.
+
+The overview's badge (AB-161) is a word and a colour, never colour alone,
+and its `title` gives the reason. The first rule that matches a project wins,
+in this order:
+
+1. The project's own status is not active (`paused` or `done`): grey, the
+   status as the word ("paused").
+2. Needs you (red): at least one attention item of a kind that waits on a
+   person — `review`, `failed_attempt`, `open_questions`, `lease_expired`
+   or `proposed`. `blocked` is not one of them; it is the next rule.
+3. Moving (green): at least one task in progress.
+4. Waiting (amber): at least one blocked task and nothing above.
+5. Ready (blue): at least one ready task with nobody on it.
+6. Quiet (grey): none of the above.
+
+The counts behind the badge come from the attention list the page already
+reads, so the badge adds no query. The overview's last activity is relative
+("just now" under a minute, then "N min ago", "N h ago", "N d ago", "N
+mo ago", and "never" for a project with no events), computed against the
+server's clock at render time; the cell's `title` carries the exact UTC
+timestamp. `rel_age` is the one place that decides those words.
 
 Limits: the board shows the first 100 open tasks (`project_brief`'s limit)
 and says how many it leaves out; the overview calls `project_brief` once per
