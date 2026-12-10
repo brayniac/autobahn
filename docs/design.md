@@ -4940,7 +4940,10 @@ transcript of 1,139 messages over three days took 25 ms in a release build.
 Recording a session again sends only the messages after its mark. The
 server skips a window that ends at or before the mark (a retried or
 repeated call), refuses a window that starts at or before the mark and ends
-after it, and refuses a session whose windows another user recorded. So a
+after it, refuses a session whose windows another user recorded, and
+refuses a window that ends more than an hour after the server's time (a
+future mark would make every later window look recorded). A held actor
+cannot record lead usage. So a
 message is counted once however often the session is recorded. The mark is
 per session across projects, so a message is not counted in two projects. A
 session's usage between two recordings goes to the project named in the

@@ -41,6 +41,9 @@ pub const COST_NOTE: &str = "cost_usd is notional (the agent's figure at list pr
 /// Most windows one record_lead_usage call may carry: a year of days with
 /// two models each.
 pub const MAX_LEAD_WINDOWS: usize = 732;
+/// How far after the server's time a lead window may end: clock skew
+/// between the lead's machine and the server.
+const MAX_LEAD_SKEW_MS: i64 = 60 * 60 * 1000;
 /// Longest session id or model name accepted with lead usage, in bytes.
 const MAX_LEAD_ID: usize = 128;
 
@@ -735,11 +738,7 @@ impl Service {
         new: &NewLeadUsage,
     ) -> Result<RecordedLeadUsage> {
         let p = self.resolve_project(actor, project).await?;
-        if actor.intake == "held" {
-            return Err(Error::Forbidden(
-                "a held actor cannot record lead usage".into(),
-            ));
-        }
+        super::projects::refuse_held_project_write(actor, "record_lead_usage")?;
         let session = new.session_id.as_str();
         if !valid_session_id(session) {
             return Err(Error::Invalid(format!(
@@ -751,11 +750,21 @@ impl Service {
                 "at most {MAX_LEAD_WINDOWS} windows per call"
             )));
         }
+        let now = self.clock.now();
         for w in &new.windows {
             if w.started_at <= 0 || w.ended_at < w.started_at {
                 return Err(Error::Invalid(format!(
                     "a window needs 0 < started_at <= ended_at: {} {}",
                     w.started_at, w.ended_at
+                )));
+            }
+            // The session's mark is its latest ended_at, and a window at or
+            // before it is skipped, so a window in the future would make the
+            // session unrecordable until then.
+            if w.ended_at > now + MAX_LEAD_SKEW_MS {
+                return Err(Error::Invalid(format!(
+                    "a window ends at {}, more than an hour after the server's time {now}",
+                    w.ended_at
                 )));
             }
             if w.model.as_ref().is_some_and(|m| m.len() > MAX_LEAD_ID) {
@@ -767,7 +776,6 @@ impl Service {
         let mut recorded = 0;
         let mut skipped = 0;
         let mut new_mark = mark;
-        let now = self.clock.now();
         for w in &new.windows {
             if let Some(m) = mark {
                 if w.ended_at <= m {

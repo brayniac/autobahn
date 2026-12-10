@@ -373,6 +373,8 @@ async fn transcript_read_after_the_mark_counts_each_message_once() {
     ]
     .join("\n");
     let read = |t: &str, mark| lead_windows(t, mark);
+    // Recorded after the transcript's messages.
+    set(&w, DAY0 + 4 * HOUR);
     let mark = w
         .svc
         .lead_usage_mark(&w.alice, "WEB", "s1")
@@ -506,6 +508,8 @@ async fn usage_by_day_sums_attempts_reviews_and_lead_windows() {
     set(&w, DAY0 + DAY_MS + HOUR);
     let a2 = attempt(&w, &t, 200).await;
     review(&w, &t, &a2, 20).await;
+    // The lead windows are recorded after their messages.
+    set(&w, DAY0 + DAY_MS + 4 * HOUR);
     record(
         &w,
         "WEB",
@@ -562,4 +566,201 @@ async fn usage_by_day_sums_attempts_reviews_and_lead_windows() {
         .unwrap();
     assert_eq!(api.days.len(), 1);
     assert_eq!(api.days[0].total.input_tokens, 16_000);
+}
+
+/// A window that ends more than an hour after the server's time is refused:
+/// it would move the session's mark into the future and every later window
+/// would be skipped until then.
+#[tokio::test]
+async fn a_window_in_the_future_is_refused() {
+    let w = world().await;
+    set(&w, DAY0 + 10 * HOUR);
+    let e = w
+        .svc
+        .record_lead_usage(
+            &w.alice,
+            "WEB",
+            &NewLeadUsage {
+                session_id: "s1".into(),
+                windows: vec![window(DAY0 + 10 * HOUR, DAY0 + 11 * HOUR + MIN, 1)],
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(format!("{e}").contains("more than an hour after"), "{e}");
+    assert_eq!(
+        w.svc
+            .lead_usage_mark(&w.alice, "WEB", "s1")
+            .await
+            .unwrap()
+            .mark,
+        None
+    );
+    // Within an hour of the server's time (clock skew) is accepted.
+    assert_eq!(
+        record(
+            &w,
+            "WEB",
+            "s1",
+            vec![window(DAY0 + 10 * HOUR, DAY0 + 11 * HOUR, 1)]
+        )
+        .await,
+        (1, 0)
+    );
+}
+
+/// Authorization through a real HTTP server: the MCP tool and the daily
+/// usage route.
+mod http {
+    use rmcp::ServiceExt;
+    use rmcp::model::{CallToolRequestParams, CallToolResult, ClientConfig};
+    use rmcp::service::RunningService;
+    use rmcp::transport::StreamableHttpClientTransport;
+    use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+    use serde_json::{Value, json};
+
+    use autobahn_server::api;
+    use autobahn_server::service::Service;
+
+    type Conn = RunningService<rmcp::RoleClient, ClientConfig>;
+
+    struct Http {
+        base: String,
+        /// alice's token.
+        alice: String,
+        /// alice's held agent.
+        held: String,
+        /// carol, a member of the project's customer.
+        carol: String,
+        /// dave, not a member.
+        dave: String,
+    }
+
+    async fn serve() -> Http {
+        let svc = Service::open("sqlite::memory:").await.unwrap();
+        let app = api::router(
+            svc.clone(),
+            api::Config {
+                allowed_hosts: vec![],
+                metrics_exclude_projects: vec![],
+                ui_exclude_projects: vec![],
+            },
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let alice = svc.create_user("alice", "Alice", false).await.unwrap();
+        svc.create_user("carol", "Carol", false).await.unwrap();
+        svc.create_user("dave", "Dave", false).await.unwrap();
+        svc.create_customer(None, "acme", "Acme").await.unwrap();
+        svc.add_member("acme", "alice").await.unwrap();
+        svc.add_member("acme", "carol").await.unwrap();
+        svc.create_project(&alice, "acme", "WEB", "Web", "", None)
+            .await
+            .unwrap();
+        let (_, alice_tok) = svc.create_token("alice", None, "").await.unwrap();
+        let (held, held_tok) = svc
+            .create_token_with_intake("alice", Some("finder"), "", true)
+            .await
+            .unwrap();
+        assert_eq!(held.intake, "held");
+        let (_, carol_tok) = svc.create_token("carol", None, "").await.unwrap();
+        let (_, dave_tok) = svc.create_token("dave", None, "").await.unwrap();
+        Http {
+            base,
+            alice: alice_tok,
+            held: held_tok,
+            carol: carol_tok,
+            dave: dave_tok,
+        }
+    }
+
+    async fn connect(base: &str, token: &str) -> Conn {
+        let cfg =
+            StreamableHttpClientTransportConfig::with_uri(format!("{base}/mcp")).auth_header(token);
+        ClientConfig::default()
+            .serve(StreamableHttpClientTransport::from_config(cfg))
+            .await
+            .unwrap()
+    }
+
+    async fn call(c: &Conn, tool: &'static str, args: Value) -> CallToolResult {
+        let params =
+            CallToolRequestParams::new(tool).with_arguments(args.as_object().unwrap().clone());
+        c.call_tool(params).await.unwrap()
+    }
+
+    fn record_args(session: &str, start: i64) -> Value {
+        json!({
+            "project": "WEB",
+            "session_id": session,
+            "windows": [{
+                "started_at": start,
+                "ended_at": start,
+                "model": "claude-opus-5-5",
+                "usage": { "input_tokens": 1, "output_tokens": 1, "turns": 1 },
+            }],
+        })
+    }
+
+    /// The error text of a call that must fail.
+    async fn err(c: &Conn, tool: &'static str, args: Value) -> String {
+        let r = call(c, tool, args).await;
+        assert_eq!(r.is_error, Some(true), "{tool} succeeded: {r:?}");
+        serde_json::to_string(&r.content).unwrap()
+    }
+
+    #[tokio::test]
+    async fn record_lead_usage_refuses_a_held_actor_and_another_users_session() {
+        let h = serve().await;
+        let now = chrono::Utc::now().timestamp_millis();
+        let held = connect(&h.base, &h.held).await;
+        let e = err(&held, "record_lead_usage", record_args("s1", now - 1000)).await;
+        assert!(
+            e.contains("is held and cannot call record_lead_usage"),
+            "{e}"
+        );
+
+        let alice = connect(&h.base, &h.alice).await;
+        let r = call(&alice, "record_lead_usage", record_args("s1", now - 1000)).await;
+        assert_ne!(r.is_error, Some(true), "{:?}", r.content);
+        assert_eq!(r.structured_content.unwrap()["recorded"], 1);
+
+        // carol can see the project but not record into alice's session, or
+        // read its mark.
+        let carol = connect(&h.base, &h.carol).await;
+        let e = err(&carol, "record_lead_usage", record_args("s1", now)).await;
+        assert!(e.contains("recorded by another user"), "{e}");
+        let e = err(
+            &carol,
+            "lead_usage_mark",
+            json!({ "project": "WEB", "session_id": "s1" }),
+        )
+        .await;
+        assert!(e.contains("recorded by another user"), "{e}");
+    }
+
+    async fn get(base: &str, path: &str, token: Option<&str>) -> (u16, String) {
+        let mut r = reqwest::Client::new().get(format!("{base}{path}"));
+        if let Some(t) = token {
+            r = r.bearer_auth(t);
+        }
+        let resp = r.send().await.unwrap();
+        (resp.status().as_u16(), resp.text().await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn the_daily_usage_route_needs_a_token_and_the_project() {
+        let h = serve().await;
+        let path = "/api/projects/WEB/usage/daily";
+        assert_eq!(get(&h.base, path, None).await.0, 401);
+        let (status, body) = get(&h.base, path, Some(&h.dave)).await;
+        assert!(matches!(status, 403 | 404), "{status} {body}");
+        let (status, body) = get(&h.base, &format!("{path}?from=12/09/2026"), Some(&h.alice)).await;
+        assert_eq!(status, 400, "{body}");
+        let (status, body) = get(&h.base, &format!("{path}?from=2026-12-09"), Some(&h.alice)).await;
+        assert_eq!(status, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["project"], "WEB");
+    }
 }
