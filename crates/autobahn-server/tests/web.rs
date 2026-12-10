@@ -770,7 +770,9 @@ const DAY: i64 = 86_400_000;
 
 /// One project per badge rule, on a manual clock, all in customer acme:
 ///
-/// - NEEDY: one task of each kind that waits on a person;
+/// - NEEDY: one task of each kind that waits on a person, though one task
+///   covers two kinds: the failed attempt on it is only counted while its
+///   lease is not live, and its expired lease is the lease_expired item;
 /// - BOTH: a task in review and a task in progress;
 /// - MOVING: one task in progress;
 /// - WAITING: a blocked task and a ready task;
@@ -825,11 +827,9 @@ async fn badge_world(ui_exclude: &[&str]) -> World {
         ("NEEDY", "a rejected task", Some(TaskState::Review)),
         ("NEEDY", "a failed attempt", Some(TaskState::Ready)),
         ("NEEDY", "an unanswered handoff", None),
-        ("NEEDY", "an expired lease", None),
         // A task a held actor proposes: the NEEDY badge's proposed item.
         ("NEEDY", "a proposal", None),
         ("BOTH", "a rejected task", Some(TaskState::Review)),
-        ("BOTH", "in progress", None),
         ("BOTH", "in progress", None),
         ("MOVING", "in progress", None),
         ("WAITING", "blocked", Some(TaskState::Blocked)),
@@ -914,7 +914,7 @@ async fn badge_world(ui_exclude: &[&str]) -> World {
     .await
     .unwrap();
 
-    // The NEEDY-4 lease is what the clock is now two minutes past.
+    // NEEDY-2's one-minute lease is what the clock is now two minutes past.
 
     // A project with no events at all: the retention policy has dropped them.
     sqlx::query(
@@ -1017,7 +1017,7 @@ async fn overview_badges_name_the_rule_behind_them() {
 async fn overview_last_activity_is_relative_and_carries_the_exact_time() {
     let w = badge_world(&[]).await;
     // The fixture ends by moving the clock two minutes on, to expire the lease
-    // on NEEDY-4. Put it back, so every event in the fixture reads as an
+    // on NEEDY-2. Put it back, so every event in the fixture reads as an
     // instant of the same time.
     w.svc.clock().set(BADGE_START);
     // Everything in the fixture happened at BADGE_START, so at that instant
