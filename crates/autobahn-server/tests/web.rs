@@ -1587,6 +1587,9 @@ const USAGE_JSON: [&str; 4] = [
     "/p/WEB/usage.json",
 ];
 
+/// autobahn's chart script: its path carries the server version.
+const CHARTS: &str = concat!("/static/charts-", env!("CARGO_PKG_VERSION"), ".js");
+
 fn usage_of(input: i64, output: i64, cost: f64) -> autobahn_server::usage::Usage {
     autobahn_server::usage::Usage {
         input_tokens: Some(input),
@@ -1787,7 +1790,11 @@ async fn usage_page_shows_spend_by_project_model_kind_and_top_tasks() {
         // The charts' data and scripts.
         "data-usage=\"",
         "<script src=\"/static/chart-4.6.3.umd.min.js\" defer></script>",
-        "<script src=\"/static/charts.js\" defer></script>",
+        concat!(
+            "<script src=\"/static/charts-",
+            env!("CARGO_PKG_VERSION"),
+            ".js\" defer></script>"
+        ),
     ] {
         assert!(body.contains(want), "{want} missing: {body}");
     }
@@ -1991,14 +1998,7 @@ async fn completions_count_through_complete_release_and_update() {
         .await
         .unwrap();
     w.svc
-        .release_task(
-            &worker,
-            &refs[0],
-            Some(TaskState::Done),
-            None,
-            None,
-            false,
-        )
+        .release_task(&worker, &refs[0], Some(TaskState::Done), None, None, false)
         .await
         .unwrap();
     assert_eq!(completed(json(&w, "/heatmaps.json").await), 2);
@@ -2022,7 +2022,7 @@ async fn usage_pages_and_json_refuse_a_disallowed_host_and_writes() {
         .iter()
         .chain(USAGE_JSON.iter())
         .copied()
-        .chain(["/static/chart-4.6.3.umd.min.js", "/static/charts.js"])
+        .chain(["/static/chart-4.6.3.umd.min.js", CHARTS])
         .collect();
     let client = reqwest::Client::new();
     for path in paths {
@@ -2055,7 +2055,7 @@ async fn every_ui_response_carries_the_script_csp() {
         .chain(USAGE_PAGES.iter())
         .chain(USAGE_JSON.iter())
         .copied()
-        .chain(["/static/chart-4.6.3.umd.min.js", "/static/charts.js"])
+        .chain(["/static/chart-4.6.3.umd.min.js", CHARTS])
         .collect();
     for path in paths {
         let (status, headers, _) = fetch(&w, path).await;
@@ -2099,8 +2099,18 @@ async fn the_vendored_scripts_are_served_as_javascript_with_the_recorded_checksu
         recorded_chart_sha256()
     );
     assert!(body.starts_with(b"/*!\n * Chart.js v4.6.3"));
-    let (status, headers, body) = fetch(&w, "/static/charts.js").await;
+    assert_eq!(
+        headers.get("cache-control").unwrap(),
+        "public, max-age=31536000, immutable"
+    );
+    let (status, headers, body) = fetch(&w, CHARTS).await;
     assert_eq!(status, 200);
+    assert_eq!(
+        headers.get("cache-control").unwrap(),
+        "public, max-age=31536000, immutable"
+    );
+    // The unversioned path is gone.
+    assert_eq!(fetch(&w, "/static/charts.js").await.0, 401);
     assert_eq!(
         headers.get("content-type").unwrap(),
         "text/javascript; charset=utf-8"
@@ -2288,7 +2298,10 @@ async fn the_period_leaves_out_older_records() {
         .unwrap();
     let month = json(&w, "/usage.json?days=30").await;
     assert!(cents(&month["kinds"]["total"]["cost_usd"], 7.25), "{month}");
-    assert!(cents(&month["kinds"]["reviews"]["cost_usd"], 3.0), "{month}");
+    assert!(
+        cents(&month["kinds"]["reviews"]["cost_usd"], 3.0),
+        "{month}"
+    );
     let week = json(&w, "/usage.json?days=7").await;
     assert!(cents(&week["kinds"]["total"]["cost_usd"], 0.5), "{week}");
     assert!(cents(&week["kinds"]["attempts"]["cost_usd"], 0.0), "{week}");
@@ -2302,6 +2315,54 @@ async fn the_period_leaves_out_older_records() {
     let body = page(&w, "/?days=7").await;
     assert!(
         overview_row(&body, "OPS").contains("<td class=\"n spend\">0.00</td>"),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn a_bad_days_value_never_answers_400() {
+    let w = usage_world().await;
+    for path in [
+        "/?days=abc",
+        "/?days=",
+        "/p/WEB?days=x",
+        "/usage?days=99999999999999999999",
+        "/usage.json?days=1.5",
+        "/p/WEB/usage.json?days=zzz",
+    ] {
+        let (status, _, body) = fetch(&w, path).await;
+        assert_eq!(status, 200, "{path}: {}", String::from_utf8_lossy(&body));
+    }
+    // Unparseable means 30 days; a number outside 1..=365 is clamped.
+    assert_eq!(json(&w, "/usage.json?days=abc").await["days"], 30);
+    assert_eq!(json(&w, "/usage.json?days=").await["days"], 30);
+    assert_eq!(json(&w, "/usage.json?days=-5").await["days"], 1);
+    assert_eq!(json(&w, "/usage.json?days=0").await["days"], 1);
+    assert_eq!(json(&w, "/usage.json?days=400").await["days"], 365);
+    let body = page(&w, "/usage?days=-5").await;
+    let t = today(&w);
+    assert!(body.contains(&format!("{t} to {t} (UTC)")), "{body}");
+}
+
+#[tokio::test]
+async fn an_attempt_with_tokens_and_no_cost_shows_unknown_not_zero() {
+    let w = world(&["SECRET"]).await;
+    let worker = w.svc.authenticate(&w.token).await.unwrap();
+    let no_cost = autobahn_server::usage::Usage {
+        input_tokens: Some(4321),
+        output_tokens: Some(1),
+        cost_usd: None,
+        turns: Some(1),
+        ..Default::default()
+    };
+    usage_attempt(&w, &worker, "WEB-1", "m-nocost", no_cost).await;
+    let body = page(&w, "/t/WEB-1").await;
+    assert!(
+        body.contains("<td class=\"n\">4322</td><td class=\"n\">unknown</td>"),
+        "{body}"
+    );
+    assert!(
+        !body.contains("<td class=\"n\">4322</td><td class=\"n\">0.00</td>"),
         "{body}"
     );
 }

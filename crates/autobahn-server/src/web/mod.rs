@@ -113,7 +113,9 @@ struct WsRow {
 #[derive(Deserialize, Default)]
 struct ProjectQuery {
     ws: Option<String>,
-    /// The usage section's period in days (default 30).
+    /// The usage section's period in days (default 30); see
+    /// [`usage::lenient_days`].
+    #[serde(default, deserialize_with = "usage::lenient_days")]
     days: Option<i64>,
 }
 
@@ -1100,7 +1102,11 @@ async fn task(
                     .into_iter()
                     .flatten()
                     .fold(0i64, i64::saturating_add);
-                    (tokens, format!("{:.2}", u.cost_usd.unwrap_or(0.0)))
+                    (
+                        tokens,
+                        u.cost_usd
+                            .map_or_else(|| "unknown".to_string(), |c| format!("{c:.2}")),
+                    )
                 });
             view
         })

@@ -30,8 +30,10 @@ use autobahn_types::lead::DAY_MS;
 /// how to update it.
 pub const CHART_JS_PATH: &str = "/static/chart-4.6.3.umd.min.js";
 const CHART_JS: &[u8] = include_bytes!("../../static/chart-4.6.3.umd.min.js");
-/// autobahn's own chart script: the heatmaps, and the Chart.js setup.
-pub const CHARTS_JS_PATH: &str = "/static/charts.js";
+/// autobahn's own chart script: the heatmaps, and the Chart.js setup. Its
+/// path carries the server version, so a release that changes the script
+/// changes the URL, and a year of caching is safe.
+pub const CHARTS_JS_PATH: &str = concat!("/static/charts-", env!("CARGO_PKG_VERSION"), ".js");
 const CHARTS_JS: &[u8] = include_bytes!("../../static/charts.js");
 
 /// The period a page covers when the request gives none, the periods it
@@ -57,7 +59,7 @@ async fn script(body: &'static [u8]) -> Response {
     (
         [
             (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
-            (header::CACHE_CONTROL, "public, max-age=3600"),
+            (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
         ],
         body,
     )
@@ -145,8 +147,21 @@ pub(super) fn period_links(path: &str, extra: &str, current: i64) -> Vec<PeriodL
         .collect()
 }
 
+/// Reads `?days=` leniently: an integer is kept (`Period::ending` clamps it
+/// to 1..=365) and anything else, including an empty value or a number
+/// too large for `i64`, becomes `None`, which means 30 days. A bad `days`
+/// never makes a page answer 400.
+pub(super) fn lenient_days<'de, D>(d: D) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<String>::deserialize(d)?;
+    Ok(raw.and_then(|s| s.trim().parse::<i64>().ok()))
+}
+
 #[derive(Deserialize, Default)]
 pub(super) struct DaysQuery {
+    #[serde(default, deserialize_with = "lenient_days")]
     pub days: Option<i64>,
 }
 

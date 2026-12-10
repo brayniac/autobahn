@@ -1,7 +1,9 @@
 # Vendored scripts for the web UI
 
 autobahn-server serves these files from the binary (`include_bytes!` in
-`src/web/usage.rs`) at `/static/<file>`. The pages load nothing from a CDN,
+`src/web/usage.rs`) at `/static/<file>`; `charts.js` is at `/static/charts-<server version>.js`
+(`CHARTS_JS_PATH`), so a release that changes it changes its URL. Both are
+served with `cache-control: public, max-age=31536000, immutable`. The pages load nothing from a CDN,
 and there is no Node toolchain or build step.
 
 | File | What | Source | Licence |
