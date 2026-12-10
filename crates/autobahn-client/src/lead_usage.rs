@@ -54,6 +54,43 @@ pub struct LeadUsageResult {
     /// Set when more windows were read than one call sends; the next call
     /// sends the rest.
     pub more: bool,
+    /// The time (Unix ms) of the transcript's latest assistant message,
+    /// recorded before or not; absent if it has none.
+    pub last_message_at: Option<i64>,
+    /// What was recorded, in a sentence. With no new message it says so and
+    /// names the latest message's time: if the session has been active
+    /// since then, `session_id` names another session (Claude Code keeps
+    /// the id this server started with after `/clear`), so pass the current
+    /// one.
+    pub note: String,
+}
+
+/// The server's refusal of a window that straddles the session's mark.
+const STRADDLE: &str = "overlaps session";
+
+/// The sessions this process records every [`LEAD_USAGE_INTERVAL`], each
+/// with the project it records for. One timer per session: a later
+/// `record_lead_usage` call for another project changes the project the
+/// timer records for, so a session's usage between two recordings goes to
+/// the project named in the later one.
+#[derive(Default)]
+pub struct LeadCadence(std::sync::Mutex<std::collections::HashMap<String, String>>);
+
+impl LeadCadence {
+    /// Record `session` for `project` from now on. Returns `true` when the
+    /// session had no timer, so the caller starts one.
+    pub fn set(&self, session: &str, project: &str) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .insert(session.to_string(), project.to_ascii_uppercase())
+            .is_none()
+    }
+
+    /// The project the timer for `session` records for.
+    pub fn project(&self, session: &str) -> Option<String> {
+        self.0.lock().unwrap().get(session).cloned()
+    }
 }
 
 /// A session id: 1-64 of `[A-Za-z0-9_-]`, so it cannot leave the directory
@@ -96,8 +133,9 @@ pub fn find_session_transcript(profile: &Path, session_id: &str) -> Result<PathB
     }
 }
 
-/// The windows of the transcript at `path` after `after`, read line by line.
-pub fn read_windows(path: &Path, after: Option<i64>) -> Result<Vec<LeadWindow>> {
+/// The windows of the transcript at `path` after `after`, read line by
+/// line, and the time of its latest message.
+pub fn read_windows(path: &Path, after: Option<i64>) -> Result<(Vec<LeadWindow>, Option<i64>)> {
     let len = std::fs::metadata(path)?.len();
     if len > MAX_LEAD_TRANSCRIPT_BYTES {
         bail!(
@@ -120,7 +158,37 @@ pub fn read_windows(path: &Path, after: Option<i64>) -> Result<Vec<LeadWindow>> 
             w.feed(line.trim_end());
         }
     }
-    Ok(w.finish())
+    let last = w.last_message();
+    Ok((w.finish(), last))
+}
+
+/// `ms` as RFC 3339, UTC.
+fn rfc3339(ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms)
+        .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        .unwrap_or_else(|| ms.to_string())
+}
+
+/// [`LeadUsageResult::note`].
+fn note(recorded: usize, skipped: usize, more: bool, last: Option<i64>) -> String {
+    match (recorded + skipped, last) {
+        (_, None) => "the transcript has no assistant message yet".into(),
+        (0, Some(t)) => format!(
+            "no new messages since {}; if this session has been active since then, \
+             session_id is not the current session (after /clear Claude Code keeps the \
+             id it started this server with): pass session_id",
+            rfc3339(t)
+        ),
+        (_, Some(t)) => format!(
+            "recorded {recorded} window(s), {skipped} already recorded; latest message at {}{}",
+            rfc3339(t),
+            if more {
+                "; more days wait for the next call"
+            } else {
+                ""
+            }
+        ),
+    }
 }
 
 /// The first windows of `windows` (ordered by day) that fit one call,
@@ -148,6 +216,26 @@ impl Client {
         session_id: &str,
     ) -> Result<LeadUsageResult> {
         let path = find_session_transcript(profile, session_id)?;
+        // A recording that commits between this call's mark and its send (the
+        // background timer, or another call) moves the mark, and the server
+        // refuses windows that straddle it. Read again from the new mark,
+        // once.
+        let mut retried = false;
+        loop {
+            let r = self.record_from_mark(&path, project, session_id).await;
+            match r {
+                Err(e) if !retried && format!("{e:#}").contains(STRADDLE) => retried = true,
+                r => return r,
+            }
+        }
+    }
+
+    async fn record_from_mark(
+        &self,
+        path: &Path,
+        project: &str,
+        session_id: &str,
+    ) -> Result<LeadUsageResult> {
         let mark: LeadMark = self
             .tracker
             .call(
@@ -156,8 +244,9 @@ impl Client {
             )
             .await?;
         let since = mark.mark;
-        let p = path.clone();
-        let windows = tokio::task::spawn_blocking(move || read_windows(&p, since)).await??;
+        let p = path.to_path_buf();
+        let (windows, last) =
+            tokio::task::spawn_blocking(move || read_windows(&p, since)).await??;
         let (windows, more) = first_call(windows);
         let (recorded, skipped, mark) = if windows.is_empty() {
             (0, 0, since)
@@ -181,6 +270,8 @@ impl Client {
             skipped,
             mark,
             more,
+            last_message_at: last,
+            note: note(recorded, skipped, more, last),
         })
     }
 }
@@ -208,14 +299,27 @@ mod tests {
         // No trailing newline: the last line is still read.
         std::fs::write(dir.join("s1.jsonl"), body).unwrap();
         let p = find_session_transcript(t.path(), "s1").unwrap();
-        let w = read_windows(&p, None).unwrap();
+        let (w, last) = read_windows(&p, None).unwrap();
         assert_eq!(w.len(), 2);
-        let after = read_windows(&p, Some(w[0].ended_at)).unwrap();
+        assert_eq!(last, Some(w[1].ended_at));
+        let (after, last_after) = read_windows(&p, Some(w[0].ended_at)).unwrap();
         assert_eq!(after.len(), 1);
+        assert_eq!(last_after, last);
         assert!(find_session_transcript(t.path(), "s2").is_err());
         for bad in ["../s1", "a/b", ""] {
             assert!(find_session_transcript(t.path(), bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn one_timer_per_session_records_for_the_latest_project() {
+        let c = LeadCadence::default();
+        assert!(c.set("s1", "web"), "the first call starts a timer");
+        assert!(!c.set("s1", "API"), "another project reuses it");
+        assert_eq!(c.project("s1").as_deref(), Some("API"));
+        assert!(c.set("s2", "WEB"), "another session has its own");
+        assert_eq!(c.project("s1").as_deref(), Some("API"));
+        assert_eq!(c.project("s3"), None);
     }
 
     #[test]

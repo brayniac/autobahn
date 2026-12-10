@@ -50,7 +50,15 @@ session's token usage so far as a project-level row, and from then on the
 client records it again every 30 minutes without blocking a turn. The
 session id defaults to the one Claude Code gave the client; pass
 `session_id` only if the call says it is missing. If the call fails, say
-so and carry on; lead-suspend records it again.
+so and carry on; lead-suspend records it again. At the start of a session
+0 windows is normal when the session has not made a model call yet.
+If the result records 0 windows and its note says "no new messages since"
+a time before this session's recent turns, the session id is stale: after
+`/clear` the client keeps the id of the session that started it. Call it
+again with `session_id` set to the current session's id, the file name
+(without `.jsonl`) of the newest transcript under
+`<profile>/projects/<this directory's entry>/`, where `<profile>` is
+`CLAUDE_CONFIG_DIR`, else `~/.claude`.
 
 If the person named a doc, read that one. Otherwise `list_docs` for the
 project and take the doc under `handoffs/lead-` with the latest date in

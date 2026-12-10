@@ -64,6 +64,9 @@ pub struct LeadWindows {
     /// Messages whose first line is at or before the mark; later lines of
     /// the same message are skipped too.
     skipped: HashSet<String>,
+    /// The time of the latest main-thread assistant message with a model
+    /// call behind it, whether or not it is after the mark.
+    last: Option<i64>,
 }
 
 impl LeadWindows {
@@ -74,6 +77,7 @@ impl LeadWindows {
             after,
             kept: HashMap::new(),
             skipped: HashSet::new(),
+            last: None,
         }
     }
 
@@ -104,9 +108,11 @@ impl LeadWindows {
                 let model = m["model"].as_str().map(str::to_string);
                 // "<synthetic>" marks a message Claude Code wrote itself,
                 // with no model call behind it.
-                if self.after.is_some_and(|a| at <= a)
-                    || model.as_deref().is_some_and(|m| m.starts_with('<'))
-                {
+                let synthetic = model.as_deref().is_some_and(|m| m.starts_with('<'));
+                if !synthetic {
+                    self.last = self.last.max(Some(at));
+                }
+                if self.after.is_some_and(|a| at <= a) || synthetic {
                     self.skipped.insert(id.to_string());
                     return;
                 }
@@ -127,6 +133,12 @@ impl LeadWindows {
             msg.cache_write_1h = count(&u["cache_creation"]["ephemeral_1h_input_tokens"]);
             msg.output = msg.output.max(count(&u["output_tokens"]));
         }
+    }
+
+    /// The time (Unix ms) of the latest main-thread, non-synthetic assistant
+    /// message fed, before or after the mark; `None` if there was none.
+    pub fn last_message(&self) -> Option<i64> {
+        self.last
     }
 
     /// The windows, ordered by day, then model. Empty when no message is
@@ -321,5 +333,13 @@ mod tests {
         assert_eq!(turns, 2, "{w:?}");
         let last = w.iter().map(|w| w.ended_at).max().unwrap();
         assert!(lead_windows(&transcript(), Some(last)).is_empty());
+        // The latest message's time is reported with or without a mark, so
+        // a caller can tell "nothing new" from "no messages".
+        let mut lw = LeadWindows::new(Some(last));
+        for line in transcript().lines() {
+            lw.feed(line);
+        }
+        assert_eq!(lw.last_message(), Some(last));
+        assert_eq!(LeadWindows::new(None).last_message(), None);
     }
 }

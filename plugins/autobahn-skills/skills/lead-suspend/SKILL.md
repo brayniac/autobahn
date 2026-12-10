@@ -180,6 +180,14 @@ error in step 5 and do not retry it in a loop. It can be recorded later
 from this machine by calling `record_lead_usage` with this session's id as
 `session_id`; give the id in step 5.
 
+If the result records 0 windows and its note says "no new messages since"
+a time before this session's recent turns, the session id is stale: after
+`/clear` the client keeps the id of the session that started it. Call it
+again with `session_id` set to the current session's id, the file name
+(without `.jsonl`) of the newest transcript under
+`<profile>/projects/<this directory's entry>/`, where `<profile>` is
+`CLAUDE_CONFIG_DIR`, else `~/.claude`.
+
 ## 5. Tell the person
 
 Give the doc's title and path, the number of jobs still running, and the
