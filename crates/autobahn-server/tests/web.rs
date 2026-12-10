@@ -1016,15 +1016,21 @@ async fn unknown_paths_need_a_token() {
 /// lists) after every existing one, with data `{"bulk":1}` .. `{"bulk":<n>}`
 /// in id order.
 async fn bulk_events(w: &World, n: i64) {
+    bulk_events_in(w, "WEB", n, 3_600_000).await;
+}
+
+/// `n` `project_updated` events on project `key`, `age_ms` old.
+async fn bulk_events_in(w: &World, key: &str, n: i64, age_ms: i64) {
     let now = w.svc.clock().now();
     sqlx::query(
         "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < ?1) \
          INSERT INTO events (at, customer_id, project_id, kind, data) \
          SELECT ?2 + i, p.customer_id, p.id, 'project_updated', '{\"bulk\":' || i || '}' \
-         FROM s, projects p WHERE p.key = 'WEB'",
+         FROM s, projects p WHERE p.key = ?3",
     )
     .bind(n)
-    .bind(now - 3_600_000)
+    .bind(now - age_ms)
+    .bind(key)
     .execute(w.svc.pool())
     .await
     .unwrap();
@@ -1047,6 +1053,22 @@ async fn activity_says_when_it_drops_older_events() {
     assert_eq!(activity_items(&data).len(), 1000);
     assert!(has_bulk(&data, 1500));
     assert!(!has_bulk(&data, 500));
+}
+
+#[tokio::test]
+async fn hidden_events_do_not_use_the_activity_budget() {
+    // 1001 hidden events newer than every visible one. If the project list
+    // sent to catch_up included SECRET, they would fill the 1000-event
+    // budget, push the visible events out and raise the notice.
+    let w = world(&["SECRET"]).await;
+    bulk_events_in(&w, "SECRET", 1001, 60_000).await;
+    let (status, json) = get_with(&w.base, "/activity.json", None).await;
+    assert_eq!(status, 200);
+    let data: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(data["dropped_older"], false, "{json}");
+    assert!(data["stopped_at"].is_null(), "{json}");
+    assert!(json.contains("WEB-1"), "{json}");
+    assert_no_hidden("/activity.json", &json);
 }
 
 #[tokio::test]

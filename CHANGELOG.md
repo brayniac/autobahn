@@ -8,7 +8,8 @@ and a `v<digit>` tag builds the server's Debian package.
 ### Upgrading
 
 - A proxy in front of the server must forward `/assets/` and, if it sets its
-  own CSP, allow `style-src 'self'`; otherwise `/inbox` is blank or unstyled.
+  own CSP, allow `style-src 'self'`; otherwise `/inbox` and `/activity` are
+  blank or unstyled.
 
 ### Changed
 

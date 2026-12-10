@@ -55,7 +55,7 @@ Mutations, each applied, run, and restored:
 
 | Mutation | Fails |
 |---|---|
-| Both hidden-project filters removed from `activity_data` (the project list and the event list) | `activity_page_is_the_catch_up_feed`, `activity_json_carries_the_page_data`, `an_exclusion_survives_a_project_rename`. Either filter alone fails nothing: each covers the other. |
+| The project-list filter removed from `activity_data` | `hidden_events_do_not_use_the_activity_budget` (1001 hidden events newer than the visible ones fill the 1000-event budget and raise the `dropped_older` notice). Removing the event filter alone fails nothing, because `catch_up` already scopes events by project; it stays as defence in depth. |
 | `.clamp(1, MAX_ACTIVITY_HOURS)` removed | `activity_hours_default_and_clamp` |
 | `dropped_older = true` removed | `activity_says_when_it_drops_older_events` |
 | `stopped_at = …` removed | `activity_says_when_it_stops_before_the_newest_events` |

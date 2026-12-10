@@ -1281,6 +1281,7 @@ async fn activity_data(
     let items = events
         .into_iter()
         .rev()
+        // Defence in depth: catch_up already scopes events to `projects`.
         .filter(|e| !hidden.has_opt(e.project.as_deref()))
         .map(feed_item)
         .collect();

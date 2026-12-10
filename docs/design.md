@@ -5509,10 +5509,10 @@ Renaming a project's key is not an MCP tool; see "Renaming a project".
 
 autobahn-server serves read-only HTML pages (AB-6) so the owner can see
 project status, including tasks other actors proposed, without an agent
-session. The code is `crates/autobahn-server/src/web/`. `/inbox` and `/activity` are
-served by the Svelte app in `web/`; the other pages are askama templates in
-`crates/autobahn-server/templates/web/`. The migration plan and the
-remaining pages are in `docs/journal/2026-12-10-web-ui-svelte.md`.
+session. The code is `crates/autobahn-server/src/web/`. `/inbox` and
+`/activity` are served by the Svelte app in `web/`; the other pages are askama
+templates in `crates/autobahn-server/templates/web/`. The migration plan and
+the remaining pages are in `docs/journal/2026-12-10-web-ui-svelte.md`.
 
 The app:
 
