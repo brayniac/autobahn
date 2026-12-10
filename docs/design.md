@@ -5426,6 +5426,7 @@ session. The code is `crates/autobahn-server/src/web/`; the templates are
 |---|---|
 | `/` | One row per active project: tasks in backlog, ready, in progress, review and blocked, proposed tasks, attention items, last event time. |
 | `/p/{KEY}` | Board by state (backlog, ready, in_progress, review, blocked) with ref, title, priority, labels, assignee or lease holder, a `proposed` tag, and the creator when that actor is held; workstreams; recent activity; docs. |
+| `/p/{KEY}/about` | The project's summary, rendered as markdown, and a link back to `/p/{KEY}`. Linked from the project page only when the summary is not empty. With an empty summary the page says "No summary." |
 | `/inbox` | Proposed tasks, newest first, across projects, with creator and the first 300 characters of the body. |
 | `/t/{KEY-N}` | Body, acceptance, handoffs (markdown), attempts with review verdicts and findings, usage totals, history. |
 | `/d/{KEY}/{path}` | One project doc, rendered. |
@@ -5458,16 +5459,16 @@ Access:
   customer's projects. `--ui-exclude-project` and
   `AUTOBAHN_UI_EXCLUDE_PROJECTS` list project keys the UI hides: they are
   left out of the overview, the inbox and the activity feed, and their
-  project, task and doc pages answer 404, the same as a key that names
-  nothing. A key matches a current or former key, so a hidden project stays
-  hidden after `project-rename`. When neither is given, the list is the
+  project, task, doc and about pages answer 404, the same as a key that
+  names nothing. A key matches a current or former key, so a hidden
+  project stays hidden after `project-rename`. When neither is given, the list is the
   `/metrics` exclusion list. An empty `AUTOBAHN_UI_EXCLUDE_PROJECTS` hides
   nothing; `serve` logs a warning when it does so while the metrics list
   excludes projects.
 
-Rendering. Task bodies, acceptance, handoffs, docs and review findings are
-written by agents and by held actors, so no page passes their markup
-through. Markdown goes through pulldown-cmark with raw HTML (block and
+Rendering. Task bodies, acceptance, handoffs, docs, project summaries and
+review findings are written by agents and, except for project summaries,
+by held actors, so no page passes their markup through. Markdown goes through pulldown-cmark with raw HTML (block and
 inline) turned into escaped text; a link whose scheme is not http, https or
 mailto gets `#` as its target; an image becomes a link to its URL. Every
 other field goes through askama's HTML escaping. Each response carries

@@ -1,0 +1,6 @@
+{% extends "web/base.html" %}
+{% block content %}
+<h1>{{ project.key }} · {{ project.name }}</h1>
+<p class="muted"><a href="/p/{{ project.key|urlencode }}">back to {{ project.key }}</a></p>
+{% if let Some(body) = summary_html %}<div class="md">{{ body|safe }}</div>{% else %}<p class="muted">No summary.</p>{% endif %}
+{% endblock %}

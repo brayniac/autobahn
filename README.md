@@ -507,6 +507,7 @@ as Host). Limit access with the listen address or a firewall.
 |---|---|
 | `/` | Every active project: open tasks by state, proposed tasks, attention items, last activity |
 | `/p/KEY` | The project's board, workstreams, recent activity and docs |
+| `/p/KEY/about` | The project summary, rendered as markdown; linked from `/p/KEY` when there is one |
 | `/inbox` | Proposed tasks waiting for `accept_task`, newest first |
 | `/t/KEY-N` | A task: body, acceptance, handoffs, attempts and reviews, usage, history |
 | `/d/KEY/path` | A project doc |
