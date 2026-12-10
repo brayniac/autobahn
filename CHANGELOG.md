@@ -22,8 +22,9 @@ and a `v<digit>` tag builds the server's Debian package.
   fails against it. A 0.1.19 client works against the new server.
 - Reinstall the autobahn-skills plugin (0.4.9) to get the lead-resume and
   lead-suspend steps that record lead usage.
-- Dispatch worker tokens (`can_accept` off) can no longer decline a
-  proposed task (see Changed). Leads and triage tokens are unaffected.
+- Actors with `can_accept` off, which includes every dispatch worker
+  token, can no longer decline a proposed task (see Changed). Actors with
+  `can_accept` on are unaffected; `whoami` shows the setting.
 
 ### Added
 
