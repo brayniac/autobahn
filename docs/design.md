@@ -5510,10 +5510,10 @@ session. The code is `crates/autobahn-server/src/web/`; the templates are
 | Route | Page |
 |---|---|
 | `/` | One row per project, active or not: a status badge, tasks in backlog, ready, in progress, review and blocked, proposed tasks, attention items, last activity as a relative time. |
-| `/p/{KEY}` | Board by state (backlog, ready, in_progress, review, blocked) with ref, title, priority, labels, assignee or lease holder, a `proposed` tag, and the creator when that actor is held; workstreams; recent activity; docs. |
+| `/p/{KEY}` | Board by state (backlog, ready, in_progress, review, blocked) with ref, title, priority, labels, assignee or lease holder, a `proposed` tag, and the creator when that actor is held; workstreams; recent activity; docs. A task with a workstream shows the workstream's name as a coloured label linking to `/p/{KEY}?ws={slug}`; the colour is a hash of the slug into a fixed eight-colour palette, so a workstream keeps its colour everywhere. `?ws={slug}` shows only that workstream's tasks, with a heading that links back to the unfiltered board; `?ws=none` shows the tasks with no workstream; a slug that names no workstream in the project gives an empty board with a note, not an error. The filter reuses `search_tasks`, so the board still shows at most 100 tasks. The workstreams table is a legend: each workstream's coloured label (goal on hover) with open and done counts, linking to the filtered board. |
 | `/p/{KEY}/about` | The project's summary, rendered as markdown, and a link back to `/p/{KEY}`. Linked from the project page only when the summary is not empty. With an empty summary the page says "No summary." |
 | `/inbox` | Proposed tasks, newest first, across projects, with creator and the first 300 characters of the body. |
-| `/t/{KEY-N}` | Body, acceptance, handoffs (markdown), attempts with review verdicts and findings, usage totals, history. |
+| `/t/{KEY-N}` | Body, acceptance, handoffs (markdown), attempts with review verdicts and findings, usage totals, history. A task with a workstream shows the workstream's label next to its state and priority, linking to the filtered board. |
 | `/d/{KEY}/{path}` | One project doc, rendered. |
 | `/activity?hours=N` | The catch-up feed for the last N hours (default 24, at most 720), newest first, 1000 events at most. `catch_up` pages oldest first and the page reads at most 20 pages of 1000: when the window has more events than that, it shows the 1000 events up to the last one read, not the newest, and says so. |
 
