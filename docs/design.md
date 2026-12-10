@@ -5427,7 +5427,7 @@ Access:
   catch-up mark.
 - Only GET (and HEAD) is routed; other methods get 405. A path that is
   neither a UI route nor `/healthz` or `/metrics` answers 401 without a
-  valid token, as before the UI, so an unauthenticated caller cannot tell
+  valid token and 404 with one, so an unauthenticated caller cannot tell
   real `/api` routes from missing ones. Accepting or
   declining a proposed task stays in MCP (`accept_task`, `update_task`).
 - The server is multi-tenant, so any client that can connect sees every
