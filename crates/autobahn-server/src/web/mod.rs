@@ -103,7 +103,8 @@ struct WsRow {
 /// The query string of `/p/KEY`. `?ws=<slug>` narrows the board to one
 /// workstream; `?ws=-` to the tasks with no workstream (`-` cannot be a
 /// slug, which starts with a letter or digit, so it cannot clash with a
-/// workstream named `none`); a slug that names no workstream in the project leaves the board empty with a note.
+/// workstream whose slug is `none`); a slug that names no workstream in the
+/// project leaves the board empty with a note.
 #[derive(Deserialize, Default)]
 struct ProjectQuery {
     ws: Option<String>,

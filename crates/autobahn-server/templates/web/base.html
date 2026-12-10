@@ -35,14 +35,15 @@ td.n, th.n { text-align: right; }
 .badge.quiet { background: #ececec; color: #4a4a4a; border-color: #cfcfcf; }
 /* Workstream label colours: a fixed palette of ten, assigned by creation
    order within the project (workstream_colors in src/web/mod.rs). Text is
-   #1d1d1f; every pair is 10.5:1 or better (WCAG AAA is 7:1). None is near
-   .tag.proposed, .tag.held, .tag.p0 or .tag.p1. */
+   #1d1d1f; every pair is 10.5:1 or better (WCAG AAA is 7:1). Any two
+   palette colours are at least CIELAB delta E 10 apart, and each is at
+   least 13 from .tag, .tag.proposed, .tag.held, .tag.p0 and .tag.p1. */
 .tag[class*="ws"] { color: #1d1d1f; }
 .tag.ws0 { background: #c9daf8; } .tag.ws1 { background: #cdeac0; }
 .tag.ws2 { background: #fff08a; } .tag.ws3 { background: #e8c2f0; }
-.tag.ws4 { background: #bdeeee; } .tag.ws5 { background: #dde6bf; }
-.tag.ws6 { background: #b8e8d0; } .tag.ws7 { background: #ccd6e8; }
-.tag.ws8 { background: #e6dcc8; } .tag.ws9 { background: #d0c8ee; }
+.tag.ws4 { background: #bdeeee; } .tag.ws5 { background: #ffc8a0; }
+.tag.ws6 { background: #b8e8d0; } .tag.ws7 { background: #f9c0e0; }
+.tag.ws8 { background: #a8d8f0; } .tag.ws9 { background: #d0c8ee; }
 .md { background: #fff; border: 1px solid #e3e3e3; padding: 4px 12px; margin-bottom: 12px; overflow-x: auto; }
 .md pre { background: #f5f5f5; padding: 8px; overflow-x: auto; }
 h1 .about { font-size: 14px; font-weight: 400; margin-left: 8px; }

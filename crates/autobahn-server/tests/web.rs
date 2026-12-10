@@ -1416,6 +1416,23 @@ async fn a_filtered_board_counts_its_own_tasks_and_warns_past_the_limit() {
     assert!(!body.contains("are not shown"), "{body}");
     let body = page(&w, "/p/WEB?ws=-").await;
     assert!(!body.contains("are not shown"), "{body}");
+    // Past the 100 the board lists, the filtered board says how many of the
+    // workstream's open tasks it leaves out: 101 in "login", 100 shown.
+    for i in 0..100 {
+        task(
+            &w.svc,
+            &alice,
+            NewTask {
+                project: "WEB".into(),
+                title: format!("login-more-{i}"),
+                workstream: Some("login".into()),
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+    let body = page(&w, "/p/WEB?ws=login").await;
+    assert!(body.contains("1 open tasks are not shown"), "{body}");
 }
 
 #[tokio::test]
@@ -1444,10 +1461,41 @@ async fn task_page_shows_the_workstream_label_linking_to_the_filtered_board() {
     )
     .await;
     // "login" is the project's first workstream, so ws0.
-    let cls = 0;
     let body = page(&w, &format!("/t/{with_ws}")).await;
     assert!(
-        body.contains(&format!("tag ws{cls}\" href=\"/p/WEB?ws=login\">Login ")),
+        body.contains("tag ws0\" href=\"/p/WEB?ws=login\">Login "),
+        "{body}"
+    );
+    // A task in the project's second workstream gets ws1 on its page, the
+    // same class the creation-order map gives the board and the legend.
+    w.svc
+        .create_workstream(
+            &alice,
+            autobahn_server::service::NewWorkstream {
+                project: "WEB".into(),
+                slug: "billing".into(),
+                name: "Billing".into(),
+                goal: "g".into(),
+                done_condition: None,
+                state: None,
+            },
+        )
+        .await
+        .unwrap();
+    let second = task(
+        &w.svc,
+        &alice,
+        NewTask {
+            project: "WEB".into(),
+            title: "second-ws".into(),
+            workstream: Some("billing".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let body = page(&w, &format!("/t/{second}")).await;
+    assert!(
+        body.contains("tag ws1\" href=\"/p/WEB?ws=billing\">Billing<"),
         "{body}"
     );
     // A task with no workstream shows no label and no filter link.

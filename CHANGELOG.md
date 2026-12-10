@@ -10,13 +10,13 @@ and a `v<digit>` tag builds the server's Debian package.
 - autobahn-server: the web UI shows each task's workstream and lets the owner
   filter the board by it. A task with a workstream shows the workstream's
   name as a coloured label on the board card and on the task page, linking to
-  `/p/KEY?ws=slug`; the colour is the workstream's position by creation time in a
-  fixed ten-colour palette, so the first ten workstreams of a project never
-  share one. `/p/KEY?ws=slug` shows only that workstream's tasks, `?ws=-` the
-  tasks with no workstream (`?ws=none` is a workstream whose slug is `none`), and an unknown
-  slug gives an empty board with a note. The board's workstreams table is now a
-  legend: each workstream's coloured label, goal on hover, and open and done
-  counts (AB-162).
+  `/p/KEY?ws=slug`; the colour is the workstream's position by creation time
+  in a fixed ten-colour palette, so the first ten workstreams of a project
+  never share one. `/p/KEY?ws=slug` shows only that workstream's tasks,
+  `?ws=-` the tasks with no workstream (`?ws=none` is a workstream whose slug
+  is `none`), and an unknown slug gives an empty board with a note. The
+  board's workstreams table is now a legend: each workstream's coloured
+  label, goal on hover, and open and done counts (AB-162).
 - autobahn-server: the overview page (`/`) replaces its Customer column
   with a status badge and a relative last activity (AB-161). Each row now
   reads, after the project, a badge that says why the project looks the way
