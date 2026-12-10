@@ -1,0 +1,793 @@
+//! Read-only web UI: server-rendered status pages (design milestone 2).
+//!
+//! The pages are served outside the bearer-token layer, like `/metrics`, and
+//! only to requests whose `Host` passes [`crate::api::host_allowed`]. There
+//! is no login: every read runs as [`viewer`], a fixed admin actor that is
+//! not stored in the database. The Host check blocks DNS rebinding from a
+//! browser; it does not limit which clients can read. Any client that can
+//! connect to the listen address sees every customer's projects except the
+//! ones in `exclude` (for example by sending the server's IP as Host). Only GET (and the
+//! HEAD axum answers with it) is routed; every write stays in MCP.
+
+mod markdown;
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+
+use askama::Template;
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::get;
+use axum::{Extension, Router};
+use serde::Deserialize;
+
+use crate::error::Error;
+use crate::model::{
+    Actor, Attempt, DocSummary, Event, INTAKE_TRUSTED, Project, Task, Workstream, ts,
+};
+use crate::service::accounting::TaskUsage;
+use crate::service::{CatchUpEvent, CatchUpQuery, DocScope, Service};
+
+/// The Content-Security-Policy on every page. Pages use one inline
+/// `<style>` and nothing else: no scripts, images, frames or forms.
+const CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; \
+    form-action 'none'; frame-ancestors 'none'";
+
+/// Body excerpt length on the inbox, in characters.
+const EXCERPT_CHARS: usize = 300;
+/// Length of an event's data shown in a feed, in characters.
+const EVENT_DATA_CHARS: usize = 200;
+/// Activity window when the request gives none, and the largest allowed.
+const DEFAULT_ACTIVITY_HOURS: i64 = 24;
+const MAX_ACTIVITY_HOURS: i64 = 24 * 30;
+/// Events the activity page shows at most: the newest ones it read.
+const ACTIVITY_LIMIT: usize = 1000;
+/// catch_up pages the activity page reads at most, and their size. catch_up
+/// pages oldest first, so a window with more than
+/// `ACTIVITY_PAGES * ACTIVITY_PAGE_SIZE` events is shown only up to the last
+/// event read, and the page says so.
+const ACTIVITY_PAGES: usize = 20;
+const ACTIVITY_PAGE_SIZE: i64 = 1000;
+
+/// The board's columns, in order.
+const BOARD_STATES: [(&str, &str); 5] = [
+    ("backlog", "Backlog"),
+    ("ready", "Ready"),
+    ("in_progress", "In progress"),
+    ("review", "Review"),
+    ("blocked", "Blocked"),
+];
+
+struct Ui {
+    /// Project keys the UI leaves out, as configured (upper-case).
+    exclude: Vec<String>,
+}
+
+/// The actor every UI read runs as. An admin, so the service's visibility
+/// checks pass for every customer; it exists only in memory, and the UI
+/// calls no service method that records it.
+fn viewer() -> Actor {
+    Actor {
+        id: "web-ui-viewer".into(),
+        user_id: "web-ui-viewer".into(),
+        handle: "web-ui".into(),
+        kind: "human".into(),
+        display: "web-ui".into(),
+        is_admin: true,
+        intake: INTAKE_TRUSTED.into(),
+        can_accept: false,
+        can_claim: false,
+    }
+}
+
+/// The UI routes, for [`crate::api::router`] to merge outside its
+/// authentication layer. `hosts` are the names `host_allowed` accepts.
+pub fn router(hosts: Arc<Vec<String>>, exclude: Vec<String>) -> Router<Service> {
+    Router::new()
+        .route("/", get(overview))
+        .route("/inbox", get(inbox))
+        .route("/activity", get(activity))
+        .route("/p/{key}", get(project))
+        .route("/t/{reference}", get(task))
+        .route("/d/{project}/{*path}", get(doc))
+        .layer(Extension(Arc::new(Ui { exclude })))
+        .layer(middleware::from_fn(move |req: Request, next: Next| {
+            let hosts = hosts.clone();
+            async move {
+                if !crate::api::host_allowed(req.headers(), &hosts) {
+                    return StatusCode::FORBIDDEN.into_response();
+                }
+                let mut resp = next.run(req).await;
+                let h = resp.headers_mut();
+                h.insert(
+                    header::CONTENT_SECURITY_POLICY,
+                    HeaderValue::from_static(CSP),
+                );
+                h.insert(
+                    header::X_CONTENT_TYPE_OPTIONS,
+                    HeaderValue::from_static("nosniff"),
+                );
+                h.insert(
+                    header::REFERRER_POLICY,
+                    HeaderValue::from_static("no-referrer"),
+                );
+                resp
+            }
+        }))
+}
+
+/// A page handler's error: a service error or a template failure.
+enum WebError {
+    Service(Error),
+    Render(askama::Error),
+}
+
+impl From<Error> for WebError {
+    fn from(e: Error) -> Self {
+        WebError::Service(e)
+    }
+}
+
+impl From<askama::Error> for WebError {
+    fn from(e: askama::Error) -> Self {
+        WebError::Render(e)
+    }
+}
+
+#[derive(Template)]
+#[template(path = "web/error.html")]
+struct ErrorPage {
+    title: String,
+    message: String,
+}
+
+impl IntoResponse for WebError {
+    fn into_response(self) -> Response {
+        let (status, message) = match self {
+            WebError::Service(e) => {
+                let status = e.status();
+                if status.is_server_error() {
+                    tracing::error!(error = %e, "web ui");
+                    (status, "The server could not read this page.".to_string())
+                } else {
+                    (status, e.to_string())
+                }
+            }
+            WebError::Render(e) => {
+                tracing::error!(error = %e, "web ui template");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "The page could not be rendered.".to_string(),
+                )
+            }
+        };
+        let page = ErrorPage {
+            title: status.canonical_reason().unwrap_or("Error").to_string(),
+            message,
+        };
+        match page.render() {
+            Ok(body) => (status, Html(body)).into_response(),
+            Err(_) => status.into_response(),
+        }
+    }
+}
+
+type Page = std::result::Result<Html<String>, WebError>;
+
+/// Current keys of the projects the UI hides. Each configured key may be a
+/// project's current key or a former one; both are hidden, along with the
+/// project's current key, so an exclusion survives `project-rename`.
+struct Hidden(HashSet<String>);
+
+impl Hidden {
+    async fn load(svc: &Service, v: &Actor, ui: &Ui) -> Result<Self, Error> {
+        let mut keys = HashSet::new();
+        for k in &ui.exclude {
+            keys.insert(k.clone());
+            match svc.get_project(v, k).await {
+                Ok(p) => {
+                    keys.insert(p.key);
+                }
+                Err(Error::NotFound(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(Hidden(keys))
+    }
+
+    fn has(&self, key: &str) -> bool {
+        self.0.contains(key)
+    }
+
+    fn has_opt(&self, key: Option<&str>) -> bool {
+        key.is_some_and(|k| self.has(k))
+    }
+
+    /// The project `key` names, or, if it is hidden, the same not-found
+    /// error as for a key that names nothing. `resolve_project` upper-cases
+    /// the key in its message, so this does too: otherwise `/p/secret` and
+    /// `/p/nope` would differ in case and show which key exists.
+    async fn project(&self, svc: &Service, v: &Actor, key: &str) -> Result<Project, Error> {
+        let p = svc.get_project(v, key).await?;
+        if self.has(&p.key) {
+            return Err(Error::NotFound(format!(
+                "project {:?}",
+                key.to_ascii_uppercase()
+            )));
+        }
+        Ok(p)
+    }
+}
+
+fn clip(s: &str, n: usize) -> String {
+    let mut out: String = s.chars().take(n).collect();
+    if s.chars().nth(n).is_some() {
+        out.push('…');
+    }
+    out
+}
+
+fn data_text(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::Null => String::new(),
+        serde_json::Value::Object(m) if m.is_empty() => String::new(),
+        _ => clip(&v.to_string(), EVENT_DATA_CHARS),
+    }
+}
+
+/// One line of a project's recent activity or a task's history.
+struct EventView {
+    at: String,
+    actor: String,
+    kind: String,
+    task: Option<String>,
+    /// (project key, path) of the doc the event is about.
+    doc: Option<(String, String)>,
+    data: String,
+}
+
+impl From<Event> for EventView {
+    fn from(e: Event) -> Self {
+        EventView {
+            at: ts::fmt(e.at),
+            actor: e.actor.unwrap_or_else(|| "server".into()),
+            kind: e.kind,
+            task: e.task,
+            doc: e.project.zip(e.doc),
+            data: data_text(&e.data),
+        }
+    }
+}
+
+// ---- Projects overview ----------------------------------------------------
+
+struct ProjectRow {
+    key: String,
+    name: String,
+    customer: String,
+    status: String,
+    backlog: i64,
+    ready: i64,
+    in_progress: i64,
+    review: i64,
+    blocked: i64,
+    proposed: usize,
+    attention: usize,
+    last_activity: String,
+}
+
+#[derive(Template)]
+#[template(path = "web/overview.html")]
+struct OverviewPage {
+    title: String,
+    rows: Vec<ProjectRow>,
+}
+
+async fn overview(State(svc): State<Service>, Extension(ui): Extension<Arc<Ui>>) -> Page {
+    let v = viewer();
+    let hidden = Hidden::load(&svc, &v, &ui).await?;
+    let mut attention: HashMap<String, (usize, usize)> = HashMap::new();
+    for item in svc.attention(&v, None).await? {
+        let e = attention.entry(item.project).or_default();
+        e.0 += 1;
+        if item.kind == "proposed" {
+            e.1 += 1;
+        }
+    }
+    let mut rows = Vec::new();
+    for p in svc.list_projects(&v, None, false).await? {
+        if hidden.has(&p.key) {
+            continue;
+        }
+        let brief = svc.project_brief(&v, &p.key).await?;
+        let n = |s: &str| brief.counts.get(s).copied().unwrap_or(0);
+        let (attn, proposed) = attention.get(&p.key).copied().unwrap_or_default();
+        rows.push(ProjectRow {
+            backlog: n("backlog"),
+            ready: n("ready"),
+            in_progress: n("in_progress"),
+            review: n("review"),
+            blocked: n("blocked"),
+            proposed,
+            attention: attn,
+            last_activity: brief
+                .recent_events
+                .first()
+                .map(|e| ts::fmt(e.at))
+                .unwrap_or_else(|| "-".into()),
+            key: p.key,
+            name: p.name,
+            customer: p.customer,
+            status: p.status,
+        });
+    }
+    Ok(Html(
+        OverviewPage {
+            title: "Projects".into(),
+            rows,
+        }
+        .render()?,
+    ))
+}
+
+// ---- Project page ---------------------------------------------------------
+
+struct Card {
+    reference: String,
+    title: String,
+    priority: i64,
+    labels: Vec<String>,
+    /// "assignee: x" or "lease: y".
+    who: Option<String>,
+    proposed: bool,
+    /// The creator, when that actor's intake is held.
+    held_creator: Option<String>,
+}
+
+impl Card {
+    fn new(t: Task, held: &HashSet<String>) -> Self {
+        let who = match (&t.assignee, &t.lease_holder) {
+            (Some(a), _) => Some(format!("assignee: {a}")),
+            (None, Some(l)) => Some(format!("lease: {l}")),
+            _ => None,
+        };
+        Card {
+            held_creator: held.contains(&t.created_by).then_some(t.created_by),
+            reference: t.reference,
+            title: t.title,
+            priority: t.priority,
+            labels: t.labels,
+            who,
+            proposed: t.proposed,
+        }
+    }
+}
+
+struct Column {
+    title: &'static str,
+    /// Tasks in this state, which may exceed `cards.len()` when the brief's
+    /// open-task list is truncated.
+    count: i64,
+    cards: Vec<Card>,
+}
+
+#[derive(Template)]
+#[template(path = "web/project.html")]
+struct ProjectPage {
+    title: String,
+    project: Project,
+    columns: Vec<Column>,
+    /// Open tasks the board leaves out (the brief returns at most 100).
+    missing: i64,
+    workstreams: Vec<Workstream>,
+    events: Vec<EventView>,
+    docs: Vec<DocSummary>,
+}
+
+async fn held_set(svc: &Service) -> Result<HashSet<String>, Error> {
+    Ok(svc.held_actor_names().await?.into_iter().collect())
+}
+
+async fn project(
+    State(svc): State<Service>,
+    Extension(ui): Extension<Arc<Ui>>,
+    Path(key): Path<String>,
+) -> Page {
+    let v = viewer();
+    let hidden = Hidden::load(&svc, &v, &ui).await?;
+    let p = hidden.project(&svc, &v, &key).await?;
+    let brief = svc.project_brief(&v, &p.key).await?;
+    let held = held_set(&svc).await?;
+    let mut by_state: BTreeMap<String, Vec<Card>> = BTreeMap::new();
+    let shown = brief.open_tasks.len() as i64;
+    for t in brief.open_tasks {
+        by_state
+            .entry(t.state.clone())
+            .or_default()
+            .push(Card::new(t, &held));
+    }
+    let columns: Vec<Column> = BOARD_STATES
+        .iter()
+        .map(|(state, title)| Column {
+            title,
+            count: brief.counts.get(*state).copied().unwrap_or(0),
+            cards: by_state.remove(*state).unwrap_or_default(),
+        })
+        .collect();
+    let open: i64 = brief
+        .counts
+        .iter()
+        .filter(|(s, _)| s.as_str() != "done" && s.as_str() != "canceled")
+        .map(|(_, n)| n)
+        .sum();
+    let workstreams = svc.list_workstreams(&v, &p.key, None).await?;
+    Ok(Html(
+        ProjectPage {
+            title: format!("{} · {}", p.key, p.name),
+            columns,
+            missing: (open - shown).max(0),
+            workstreams,
+            events: brief.recent_events.into_iter().map(Into::into).collect(),
+            docs: brief.docs,
+            project: brief.project,
+        }
+        .render()?,
+    ))
+}
+
+// ---- Inbox ----------------------------------------------------------------
+
+struct InboxItem {
+    reference: String,
+    project: String,
+    title: String,
+    creator: String,
+    created: String,
+    excerpt: String,
+}
+
+#[derive(Template)]
+#[template(path = "web/inbox.html")]
+struct InboxPage {
+    title: String,
+    items: Vec<InboxItem>,
+}
+
+async fn inbox(State(svc): State<Service>, Extension(ui): Extension<Arc<Ui>>) -> Page {
+    let v = viewer();
+    let hidden = Hidden::load(&svc, &v, &ui).await?;
+    let mut tasks = Vec::new();
+    for item in svc.attention(&v, None).await? {
+        if item.kind != "proposed" || hidden.has(&item.project) {
+            continue;
+        }
+        tasks.push(svc.resolve_task(&v, &item.task).await?);
+    }
+    tasks.sort_by(|a, b| (b.created_at, &b.reference).cmp(&(a.created_at, &a.reference)));
+    let items = tasks
+        .into_iter()
+        .map(|t| InboxItem {
+            excerpt: clip(t.body.trim(), EXCERPT_CHARS),
+            created: ts::fmt(t.created_at),
+            reference: t.reference,
+            project: t.project,
+            title: t.title,
+            creator: t.created_by,
+        })
+        .collect();
+    Ok(Html(
+        InboxPage {
+            title: "Inbox".into(),
+            items,
+        }
+        .render()?,
+    ))
+}
+
+// ---- Task page ------------------------------------------------------------
+
+struct HandoffView {
+    author: String,
+    created_at: String,
+    agent: Option<String>,
+    code: Option<String>,
+    body_html: String,
+}
+
+struct ReviewView {
+    reviewer: String,
+    verdict: &'static str,
+    created_at: String,
+    findings: Vec<String>,
+}
+
+struct AttemptView {
+    id: String,
+    created_at: String,
+    worker: String,
+    agent: String,
+    outcome: &'static str,
+    error: Option<String>,
+    duration: Option<String>,
+    reviews: Vec<ReviewView>,
+}
+
+impl From<Attempt> for AttemptView {
+    fn from(a: Attempt) -> Self {
+        AttemptView {
+            id: a.id,
+            created_at: a.created_at,
+            worker: a.worker.unwrap_or_else(|| "-".into()),
+            agent: match a.agent.model {
+                Some(m) => format!("{} ({m})", a.agent.agent),
+                None => a.agent.agent,
+            },
+            outcome: a.outcome.as_str(),
+            error: a.error,
+            duration: a.duration_ms.map(|ms| format!("{}s", ms / 1000)),
+            reviews: a
+                .reviews
+                .into_iter()
+                .map(|r| ReviewView {
+                    reviewer: r.reviewer,
+                    verdict: r.verdict.as_str(),
+                    created_at: r.created_at,
+                    findings: r.findings,
+                })
+                .collect(),
+        }
+    }
+}
+
+#[derive(Template)]
+#[template(path = "web/task.html")]
+struct TaskPage {
+    title: String,
+    task: Task,
+    held_creator: bool,
+    created: String,
+    updated: String,
+    lease_expires: Option<String>,
+    body_html: String,
+    acceptance_html: String,
+    history: Vec<EventView>,
+    handoffs: Vec<HandoffView>,
+    attempts: Vec<AttemptView>,
+    usage: TaskUsage,
+    cost: String,
+}
+
+async fn task(
+    State(svc): State<Service>,
+    Extension(ui): Extension<Arc<Ui>>,
+    Path(reference): Path<String>,
+) -> Page {
+    let v = viewer();
+    let hidden = Hidden::load(&svc, &v, &ui).await?;
+    let detail = svc.get_task(&v, &reference).await?;
+    if hidden.has(&detail.task.project) {
+        return Err(Error::NotFound(format!("task {reference:?}")).into());
+    }
+    let t = detail.task;
+    let handoffs = svc
+        .list_handoffs(&v, &t.reference, 50)
+        .await?
+        .into_iter()
+        .map(|h| HandoffView {
+            author: h.author,
+            created_at: h.created_at,
+            agent: h.agent.map(|a| match a.model {
+                Some(m) => format!("{} ({m})", a.agent),
+                None => a.agent,
+            }),
+            code: h.code.map(|c| match c.branch {
+                Some(b) => format!("{} {b} @ {}", c.repo, c.commit),
+                None => format!("{} @ {}", c.repo, c.commit),
+            }),
+            body_html: markdown::render(&h.body),
+        })
+        .collect();
+    let attempts = svc
+        .list_attempts(&v, &t.reference)
+        .await?
+        .into_iter()
+        .map(Into::into)
+        .collect();
+    let usage = svc.task_usage(&v, &t.reference).await?;
+    let held = held_set(&svc).await?;
+    Ok(Html(
+        TaskPage {
+            title: format!("{} · {}", t.reference, t.title),
+            held_creator: held.contains(&t.created_by),
+            created: ts::fmt(t.created_at),
+            updated: ts::fmt(t.updated_at),
+            lease_expires: t.lease_expires_at.map(ts::fmt),
+            body_html: markdown::render(&t.body),
+            acceptance_html: markdown::render(&t.acceptance),
+            history: detail.history.into_iter().map(Into::into).collect(),
+            handoffs,
+            attempts,
+            cost: format!("{:.2}", usage.total.cost_usd),
+            usage,
+            task: t,
+        }
+        .render()?,
+    ))
+}
+
+// ---- Doc page -------------------------------------------------------------
+
+#[derive(Template)]
+#[template(path = "web/doc.html")]
+struct DocPage {
+    title: String,
+    project: String,
+    path: String,
+    version: i64,
+    updated_by: String,
+    updated_at: String,
+    body_html: String,
+}
+
+async fn doc(
+    State(svc): State<Service>,
+    Extension(ui): Extension<Arc<Ui>>,
+    Path((project, path)): Path<(String, String)>,
+) -> Page {
+    let v = viewer();
+    let hidden = Hidden::load(&svc, &v, &ui).await?;
+    let p = hidden.project(&svc, &v, &project).await?;
+    let scope = DocScope {
+        customer: None,
+        project: Some(p.key.clone()),
+    };
+    let d = svc.read_doc(&v, &scope, &path, None).await?;
+    Ok(Html(
+        DocPage {
+            title: d.summary.title.clone(),
+            project: p.key,
+            path: d.summary.path,
+            version: d.summary.version,
+            updated_by: d.summary.updated_by,
+            updated_at: ts::fmt(d.summary.updated_at),
+            body_html: markdown::render(&d.body),
+        }
+        .render()?,
+    ))
+}
+
+// ---- Activity -------------------------------------------------------------
+
+struct FeedItem {
+    at: String,
+    actor: String,
+    kind: String,
+    project: Option<String>,
+    task: Option<String>,
+    task_title: Option<String>,
+    data: String,
+    handoff_title: Option<String>,
+    left_to_do: Option<String>,
+}
+
+impl From<CatchUpEvent> for FeedItem {
+    fn from(e: CatchUpEvent) -> Self {
+        let (handoff_title, left_to_do) = match e.handoff {
+            Some(h) => (Some(h.title), h.left_to_do),
+            None => (None, None),
+        };
+        FeedItem {
+            at: ts::fmt(e.at),
+            actor: e.actor.unwrap_or_else(|| "server".into()),
+            kind: e.kind,
+            project: e.project,
+            task: e.task,
+            task_title: e.task_title,
+            data: data_text(&e.data),
+            handoff_title,
+            left_to_do,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct ActivityQ {
+    hours: Option<i64>,
+}
+
+#[derive(Template)]
+#[template(path = "web/activity.html")]
+struct ActivityPage {
+    title: String,
+    hours: i64,
+    /// Older events in the window were dropped to keep the newest
+    /// `ACTIVITY_LIMIT` that were read.
+    dropped_older: bool,
+    /// The read stopped before the end of the window: the time of the last
+    /// event read, which is the newest event shown.
+    stopped_at: Option<String>,
+    events_read_max: usize,
+    limit: usize,
+    items: Vec<FeedItem>,
+}
+
+/// The catch-up feed for the last `hours` (default 24, at most 30 days),
+/// newest first, over every project the UI shows. It passes an explicit
+/// start time, so the call never reads or moves a catch-up mark.
+async fn activity(
+    State(svc): State<Service>,
+    Extension(ui): Extension<Arc<Ui>>,
+    Query(q): Query<ActivityQ>,
+) -> Page {
+    let v = viewer();
+    let hidden = Hidden::load(&svc, &v, &ui).await?;
+    let hours = q
+        .hours
+        .unwrap_or(DEFAULT_ACTIVITY_HOURS)
+        .clamp(1, MAX_ACTIVITY_HOURS);
+    let projects: Vec<String> = svc
+        .list_projects(&v, None, true)
+        .await?
+        .into_iter()
+        .map(|p| p.key)
+        .filter(|k| !hidden.has(k))
+        .collect();
+    // An empty project list means every project to catch_up, so with every
+    // project hidden there is nothing to ask for.
+    let since = svc.clock().now() - hours * 60 * 60 * 1000;
+    let mut events: Vec<CatchUpEvent> = Vec::new();
+    let mut dropped_older = false;
+    let mut stopped_at = None;
+    // catch_up pages oldest first, so read up to ACTIVITY_PAGES pages to
+    // reach the newest events and keep the last ACTIVITY_LIMIT of them.
+    if !projects.is_empty() {
+        let mut after_event = None;
+        let mut complete = false;
+        for _ in 0..ACTIVITY_PAGES {
+            let c = svc
+                .catch_up(
+                    &v,
+                    &CatchUpQuery {
+                        since: Some(since),
+                        after_event,
+                        projects: projects.clone(),
+                        limit: Some(ACTIVITY_PAGE_SIZE),
+                    },
+                )
+                .await?;
+            after_event = c.events.last().map(|e| e.id);
+            events.extend(c.events);
+            if events.len() > ACTIVITY_LIMIT {
+                events.drain(..events.len() - ACTIVITY_LIMIT);
+                dropped_older = true;
+            }
+            if !c.truncated || after_event.is_none() {
+                complete = true;
+                break;
+            }
+        }
+        if !complete {
+            stopped_at = events.last().map(|e| ts::fmt(e.at));
+        }
+    }
+    let items: Vec<FeedItem> = events
+        .into_iter()
+        .rev()
+        .filter(|e| !hidden.has_opt(e.project.as_deref()))
+        .map(Into::into)
+        .collect();
+    Ok(Html(
+        ActivityPage {
+            title: "Activity".into(),
+            hours,
+            dropped_older,
+            stopped_at,
+            events_read_max: ACTIVITY_PAGES * ACTIVITY_PAGE_SIZE as usize,
+            limit: ACTIVITY_LIMIT,
+            items,
+        }
+        .render()?,
+    ))
+}

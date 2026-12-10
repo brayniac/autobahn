@@ -559,4 +559,16 @@ impl Service {
         qb.push(" ORDER BY c.slug");
         Ok(qb.build_query_as().fetch_all(&self.pool).await?)
     }
+
+    /// Display names ("alice/finder") of every actor whose intake is held,
+    /// sorted. The web UI marks the tasks these actors created.
+    pub async fn held_actor_names(&self) -> Result<Vec<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT an.display FROM actors a JOIN actor_names an ON an.id = a.id \
+             WHERE a.intake = ? ORDER BY an.display",
+        )
+        .bind(INTAKE_HELD)
+        .fetch_all(&self.pool)
+        .await?)
+    }
 }

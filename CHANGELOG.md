@@ -5,6 +5,29 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ## Unreleased
 
+### Added
+
+- autobahn-server: a read-only web UI (AB-6). `serve` answers `/` (every
+  active project's task counts by state, proposed tasks, attention items and
+  last activity), `/p/KEY` (board, workstreams, recent activity, docs),
+  `/inbox` (proposed tasks), `/t/KEY-N` (task, handoffs, attempts and
+  reviews, usage, history), `/d/KEY/path` (a doc) and `/activity` (the
+  catch-up feed). The pages need no token and are served only to a `Host`
+  that `/metrics` also accepts (loopback, an IP address, or an
+  `--allowed-host` name); nothing can be changed from them. The Host check
+  blocks DNS rebinding from a browser; it does not limit which clients can
+  read. Any client that can connect to the listen address can read every
+  page (for example by sending the server's IP as Host). Limit access with
+  the listen address or a firewall. Markdown is rendered with raw HTML shown
+  as text.
+- autobahn-server: `serve --ui-exclude-project` and
+  `AUTOBAHN_UI_EXCLUDE_PROJECTS` list projects the web UI hides. When
+  neither is set, the UI hides the projects in the `/metrics` exclusion
+  list, so an existing config shows no excluded project; every other
+  project, for every customer, is visible to any client that can connect.
+  `serve` logs a warning when the UI list is empty and the metrics list is
+  not.
+
 ## 0.1.18 - 2026-12-09
 
 ### Upgrading from 0.1.17

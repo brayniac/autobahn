@@ -1,0 +1,17 @@
+{% extends "web/base.html" %}
+{% block content %}
+<h1>Activity</h1>
+<p class="muted">The last {{ hours }} hours, newest first. Change the window with <code>?hours=N</code> (at most 720).</p>
+{% if let Some(at) = stopped_at %}<p class="muted">The window has more than {{ events_read_max }} events and the page reads only that many, oldest first: it shows the {{ limit }} events up to {{ at }}, not the newest ones. Use a shorter <code>?hours=N</code> to see the newest.</p>{% else if dropped_older %}<p class="muted">The window holds more events than the page shows; only the newest {{ limit }} are listed.</p>{% endif %}
+{% if items.is_empty() %}<p class="muted">No activity.</p>{% else %}
+<table>
+<tr><th>When</th><th>Who</th><th>Event</th><th>Project</th><th>Task</th><th>Detail</th></tr>
+{% for e in items %}
+<tr><td>{{ e.at }}</td><td>{{ e.actor }}</td><td>{{ e.kind }}</td>
+<td>{% if let Some(p) = e.project %}<a href="/p/{{ p|urlencode }}">{{ p }}</a>{% endif %}</td>
+<td>{% if let Some(t) = e.task %}<a href="/t/{{ t|urlencode }}">{{ t }}</a>{% if let Some(tt) = e.task_title %} {{ tt }}{% endif %}{% endif %}</td>
+<td>{% if let Some(h) = e.handoff_title %}<div>{{ h }}</div>{% if let Some(l) = e.left_to_do %}<pre class="data">Left to do: {{ l }}</pre>{% endif %}{% else %}<code class="data">{{ e.data }}</code>{% endif %}</td></tr>
+{% endfor %}
+</table>
+{% endif %}
+{% endblock %}

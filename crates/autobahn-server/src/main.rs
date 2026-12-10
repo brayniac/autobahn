@@ -76,11 +76,11 @@ fn accept_word(can_accept: bool) -> &'static str {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Run the HTTP server (MCP at /mcp, JSON API at /api).
+    /// Run the HTTP server (MCP at /mcp, JSON API at /api, read-only web UI at /).
     Serve {
         #[arg(long, env = "AUTOBAHN_LISTEN", default_value = "127.0.0.1:7400")]
         listen: String,
-        /// Extra hostnames accepted on /mcp and /metrics, e.g. autobahn.internal. Repeatable.
+        /// Extra hostnames accepted on /mcp, /metrics and the web UI, e.g. autobahn.internal. Repeatable.
         #[arg(
             long = "allowed-host",
             env = "AUTOBAHN_ALLOWED_HOSTS",
@@ -94,6 +94,12 @@ enum Cmd {
         /// project key stops the server from starting.
         #[arg(long = "metrics-exclude-project", value_delimiter = ',')]
         metrics_exclude_projects: Vec<String>,
+        /// Project keys the web UI hides. Takes comma-separated keys and may
+        /// be repeated; adds to AUTOBAHN_UI_EXCLUDE_PROJECTS. When neither
+        /// is given, the UI hides the projects left out of /metrics. Setting
+        /// AUTOBAHN_UI_EXCLUDE_PROJECTS to an empty value hides none.
+        #[arg(long = "ui-exclude-project", value_delimiter = ',')]
+        ui_exclude_projects: Vec<String>,
     },
     /// Create a user.
     UserAdd {
@@ -281,6 +287,7 @@ async fn main() -> anyhow::Result<()> {
             listen,
             allowed_hosts,
             metrics_exclude_projects,
+            ui_exclude_projects,
         } => {
             let sweeper = svc.clone();
             tokio::spawn(async move {
@@ -297,13 +304,32 @@ async fn main() -> anyhow::Result<()> {
             let config = serve_config(
                 allowed_hosts,
                 &metrics_exclude_projects,
-                env_exclude(std::env::var("AUTOBAHN_METRICS_EXCLUDE_PROJECTS"))?.as_deref(),
+                env_exclude(
+                    "AUTOBAHN_METRICS_EXCLUDE_PROJECTS",
+                    std::env::var("AUTOBAHN_METRICS_EXCLUDE_PROJECTS"),
+                )?
+                .as_deref(),
+                &ui_exclude_projects,
+                env_exclude(
+                    "AUTOBAHN_UI_EXCLUDE_PROJECTS",
+                    std::env::var("AUTOBAHN_UI_EXCLUDE_PROJECTS"),
+                )?
+                .as_deref(),
             )?;
             tracing::info!(excluded = ?config.metrics_exclude_projects, "projects left out of /metrics");
+            tracing::info!(excluded = ?config.ui_exclude_projects, "projects hidden by the web UI");
+            if let Some(w) = ui_exclusion_warning(&config) {
+                tracing::warn!(metrics_excluded = ?config.metrics_exclude_projects, "{w}");
+            }
             let known: Vec<String> = sqlx_keys(&svc).await?;
             for k in &config.metrics_exclude_projects {
                 if !known.contains(k) {
                     tracing::warn!(project = %k, "metrics exclusion matches no existing project");
+                }
+            }
+            for k in &config.ui_exclude_projects {
+                if !known.contains(k) {
+                    tracing::warn!(project = %k, "web UI exclusion matches no existing project");
                 }
             }
             let app = api::router(svc, config);
@@ -471,34 +497,62 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The router's configuration from the `serve` arguments. The exclusion list
-/// is the `--metrics-exclude-project` values followed by the comma-separated
-/// `env_exclude` (the value of `AUTOBAHN_METRICS_EXCLUDE_PROJECTS`), so
-/// neither source can drop a key the other lists. Fails on an entry that is
-/// not a valid project key.
+/// The router's configuration from the `serve` arguments. Each exclusion
+/// list is its flag's values followed by the comma-separated value of its
+/// environment variable (`env_exclude` for AUTOBAHN_METRICS_EXCLUDE_PROJECTS,
+/// `env_ui_exclude` for AUTOBAHN_UI_EXCLUDE_PROJECTS), so neither source can
+/// drop a key the other lists. The UI list is the metrics list when neither
+/// `--ui-exclude-project` nor AUTOBAHN_UI_EXCLUDE_PROJECTS is given. Fails on
+/// an entry that is not a valid project key.
 fn serve_config(
     allowed_hosts: Vec<String>,
     flag_exclude: &[String],
     env_exclude: Option<&str>,
+    flag_ui_exclude: &[String],
+    env_ui_exclude: Option<&str>,
 ) -> anyhow::Result<api::Config> {
-    let mut raw = flag_exclude.to_vec();
-    raw.extend(env_exclude.unwrap_or("").split(',').map(str::to_string));
+    let list = |flag: &[String], env: Option<&str>| {
+        let mut raw = flag.to_vec();
+        raw.extend(env.unwrap_or("").split(',').map(str::to_string));
+        api::normalize_exclude_projects(&raw).map_err(|e| anyhow::anyhow!(e))
+    };
+    let metrics_exclude_projects = list(flag_exclude, env_exclude)?;
+    let ui_exclude_projects = if flag_ui_exclude.is_empty() && env_ui_exclude.is_none() {
+        metrics_exclude_projects.clone()
+    } else {
+        list(flag_ui_exclude, env_ui_exclude).map_err(|e| anyhow::anyhow!("web UI: {e}"))?
+    };
     Ok(api::Config {
         allowed_hosts,
-        metrics_exclude_projects: api::normalize_exclude_projects(&raw)
-            .map_err(|e| anyhow::anyhow!(e))?,
+        metrics_exclude_projects,
+        ui_exclude_projects,
     })
 }
 
-/// The value of AUTOBAHN_METRICS_EXCLUDE_PROJECTS from `std::env::var`.
-/// A value that is not valid UTF-8 is an error rather than an unset
-/// variable, so the server does not start with the list missing.
-fn env_exclude(var: Result<String, std::env::VarError>) -> anyhow::Result<Option<String>> {
+/// A warning for `serve` to log when the web UI hides nothing while
+/// `/metrics` leaves projects out: that happens only when the UI list was
+/// given empty (an empty AUTOBAHN_UI_EXCLUDE_PROJECTS), which is easy to set
+/// by accident and shows every customer's projects on the UI.
+fn ui_exclusion_warning(config: &api::Config) -> Option<&'static str> {
+    (config.ui_exclude_projects.is_empty() && !config.metrics_exclude_projects.is_empty())
+        .then_some(
+            "the web UI hides no project, but /metrics excludes some; \
+         AUTOBAHN_UI_EXCLUDE_PROJECTS or --ui-exclude-project replaces the metrics list when given",
+        )
+}
+
+/// The value of the exclusion variable `name` from `std::env::var`. A value
+/// that is not valid UTF-8 is an error rather than an unset variable, so the
+/// server does not start with the list missing.
+fn env_exclude(
+    name: &str,
+    var: Result<String, std::env::VarError>,
+) -> anyhow::Result<Option<String>> {
     match var {
         Ok(v) => Ok(Some(v)),
         Err(std::env::VarError::NotPresent) => Ok(None),
         Err(std::env::VarError::NotUnicode(_)) => {
-            anyhow::bail!("AUTOBAHN_METRICS_EXCLUDE_PROJECTS is not valid UTF-8")
+            anyhow::bail!("{name} is not valid UTF-8")
         }
     }
 }
@@ -549,7 +603,7 @@ mod tests {
                 metrics_exclude_projects,
                 ..
             } => {
-                serve_config(allowed_hosts, &metrics_exclude_projects, env)
+                serve_config(allowed_hosts, &metrics_exclude_projects, env, &[], None)
                     .unwrap()
                     .metrics_exclude_projects
             }
@@ -562,13 +616,15 @@ mod tests {
         use std::ffi::OsString;
         use std::os::unix::ffi::OsStringExt;
         let bad = std::env::VarError::NotUnicode(OsString::from_vec(b"SECRET\xff".to_vec()));
-        assert!(env_exclude(Err(bad)).is_err());
+        let n = "AUTOBAHN_UI_EXCLUDE_PROJECTS";
+        let e = env_exclude(n, Err(bad)).unwrap_err();
+        assert!(e.to_string().contains(n), "{e}");
         assert_eq!(
-            env_exclude(Err(std::env::VarError::NotPresent)).unwrap(),
+            env_exclude(n, Err(std::env::VarError::NotPresent)).unwrap(),
             None
         );
         assert_eq!(
-            env_exclude(Ok("SECRET".into())).unwrap().as_deref(),
+            env_exclude(n, Ok("SECRET".into())).unwrap().as_deref(),
             Some("SECRET")
         );
     }
@@ -606,14 +662,102 @@ mod tests {
         );
     }
 
+    /// The web UI's hidden list from `serve` arguments, with `metrics_env`
+    /// and `ui_env` standing in for the two environment variables.
+    fn ui_hidden(args: &[&str], metrics_env: Option<&str>, ui_env: Option<&str>) -> Vec<String> {
+        let mut v = vec!["autobahn-admin", "serve"];
+        v.extend(args);
+        match Cli::try_parse_from(v).unwrap().cmd {
+            Cmd::Serve {
+                allowed_hosts,
+                metrics_exclude_projects,
+                ui_exclude_projects,
+                ..
+            } => {
+                serve_config(
+                    allowed_hosts,
+                    &metrics_exclude_projects,
+                    metrics_env,
+                    &ui_exclude_projects,
+                    ui_env,
+                )
+                .unwrap()
+                .ui_exclude_projects
+            }
+            _ => panic!("not serve"),
+        }
+    }
+
+    #[test]
+    fn ui_exclusion_defaults_to_the_metrics_list() {
+        assert_eq!(
+            ui_hidden(
+                &["--metrics-exclude-project", "secret"],
+                Some("other"),
+                None
+            ),
+            ["SECRET", "OTHER"]
+        );
+        assert!(ui_hidden(&[], None, None).is_empty());
+    }
+
+    #[test]
+    fn ui_exclusion_when_given_replaces_the_metrics_list() {
+        assert_eq!(
+            ui_hidden(
+                &[
+                    "--metrics-exclude-project",
+                    "secret",
+                    "--ui-exclude-project",
+                    "web"
+                ],
+                None,
+                Some("x1, web")
+            ),
+            ["WEB", "X1"]
+        );
+        // An empty variable is a choice to hide nothing.
+        assert!(ui_hidden(&["--metrics-exclude-project", "secret"], None, Some("")).is_empty());
+    }
+
+    #[test]
+    fn an_empty_ui_exclusion_with_a_metrics_exclusion_warns() {
+        let config = |m: &[&str], u: Option<&str>| {
+            serve_config(
+                vec![],
+                &m.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                None,
+                &[],
+                u,
+            )
+            .unwrap()
+        };
+        assert!(ui_exclusion_warning(&config(&["secret"], Some(""))).is_some());
+        // Defaulted to the metrics list, both empty, or a UI list given.
+        assert!(ui_exclusion_warning(&config(&["secret"], None)).is_none());
+        assert!(ui_exclusion_warning(&config(&[], Some(""))).is_none());
+        assert!(ui_exclusion_warning(&config(&["secret"], Some("web"))).is_none());
+    }
+
     #[test]
     fn invalid_exclude_entry_is_refused() {
         for bad in ["\"web\"", "a", "WE B", "1AB", "TOOLONGKEY12"] {
             assert!(
-                serve_config(vec![], &[bad.to_string()], None).is_err(),
+                serve_config(vec![], &[bad.to_string()], None, &[], None).is_err(),
                 "{bad}"
             );
-            assert!(serve_config(vec![], &[], Some(bad)).is_err(), "{bad}");
+            assert!(
+                serve_config(vec![], &[], Some(bad), &[], None).is_err(),
+                "{bad}"
+            );
+            assert!(
+                serve_config(vec![], &[], None, &[bad.to_string()], None).is_err(),
+                "{bad}"
+            );
+            assert!(
+                serve_config(vec![], &[], None, &[], Some(bad)).is_err(),
+                "{bad}"
+            );
         }
     }
 }

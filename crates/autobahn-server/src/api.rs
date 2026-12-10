@@ -1,5 +1,6 @@
-//! HTTP server: bearer-token auth, the MCP endpoint at `/mcp`, and a JSON
-//! API at `/api`. The API is read-only for the web UI, except
+//! HTTP server: bearer-token auth, the MCP endpoint at `/mcp`, a JSON API at
+//! `/api`, and the read-only web UI ([`crate::web`]) at `/`, `/p`, `/t`,
+//! `/d`, `/inbox` and `/activity`. The JSON API is read-only, except
 //! `POST /api/attempts`, which autobahn-client uses to record a worker run
 //! (too large for an MCP call, with its trajectory).
 
@@ -28,11 +29,16 @@ use crate::service::{DocScope, Service, TaskFilter};
 const ATTEMPT_BODY_LIMIT: usize = 48 * 1024 * 1024;
 
 pub struct Config {
-    /// Hostnames accepted in the `Host` header on `/mcp` and `/metrics`. Loopback names are
+    /// Hostnames accepted in the `Host` header on `/mcp`, `/metrics` and the
+    /// web UI. Loopback names are
     /// always accepted.
     pub allowed_hosts: Vec<String>,
     /// Project keys left out of `/metrics` entirely.
     pub metrics_exclude_projects: Vec<String>,
+    /// Project keys the web UI hides: left out of every list and feed, and
+    /// answered with 404 on their own pages. `serve` defaults it to
+    /// `metrics_exclude_projects`.
+    pub ui_exclude_projects: Vec<String>,
 }
 
 pub fn router(svc: Service, config: Config) -> Router {
@@ -48,6 +54,7 @@ pub fn router(svc: Service, config: Config) -> Router {
 
     let exclude = Arc::new(config.metrics_exclude_projects);
     let metrics_hosts = Arc::new(metrics_hosts);
+    let ui = crate::web::router(metrics_hosts.clone(), config.ui_exclude_projects);
     let api = Router::new()
         .route("/me", get(me))
         .route("/projects", get(projects))
@@ -70,10 +77,16 @@ pub fn router(svc: Service, config: Config) -> Router {
         .route("/attention", get(attention))
         .route("/catchup", get(catch_up));
 
+    // The fallback sits inside the authentication layer, so an unknown path
+    // (under /api or not) answers 401 without a valid token, as it did before
+    // the UI routes were merged in, and an unauthenticated caller cannot tell
+    // real /api routes from missing ones.
     Router::new()
         .nest("/api", api)
         .nest_service("/mcp", mcp)
+        .fallback(|| async { Error::NotFound("no such route".into()) })
         .layer(middleware::from_fn_with_state(svc.clone(), authenticate))
+        .merge(ui)
         .route("/healthz", get(|| async { "ok" }))
         .route(
             "/metrics",
@@ -135,7 +148,7 @@ pub fn normalize_exclude_projects(raw: &[String]) -> std::result::Result<Vec<Str
 /// Whether the `Host` header (port removed) is an IP literal or one of
 /// `hosts`. IP literals cannot be DNS-rebound to a browser's origin. A request
 /// without a Host header is refused.
-fn host_allowed(headers: &axum::http::HeaderMap, hosts: &[String]) -> bool {
+pub(crate) fn host_allowed(headers: &axum::http::HeaderMap, hosts: &[String]) -> bool {
     let Some(raw) = headers
         .get(axum::http::header::HOST)
         .and_then(|v| v.to_str().ok())
