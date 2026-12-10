@@ -5,7 +5,7 @@ updated: 2026-12-10
 task: AB-151
 branch: task/ab-151
 prs: []
-commits: [c4d80e6, f5224fd, 1a1cefc, 6792c64]
+commits: [c4d80e6, f5224fd, 1a1cefc, 6792c64, cfde9b9, f04a7a9]
 ---
 # Lead-session usage: project-level windows, attribution, usage per day
 
@@ -154,11 +154,12 @@ first version. AB-158 also needs a usage read per day per project.
 
 ## Verification
 
-- `cargo test --workspace --all-targets --locked`: see the commit that
-  closes this entry for the result.
+- On f04a7a9, 2026-12-10: `cargo fmt --all -- --check` clean;
+  `cargo clippy --workspace --all-targets --locked -- -D warnings` clean;
+  `cargo test --workspace --all-targets --locked` exit 0, no failures.
 - Mutations, each failing exactly its test in
-  `crates/autobahn-server/tests/lead_usage.rs` (run on f5224fd's parent
-  working tree, reverted): attributing to the first overlapping task
+  `crates/autobahn-server/tests/lead_usage.rs` (run on the code committed
+  in f5224fd, then reverted): attributing to the first overlapping task
   instead of the only one fails
   `lead_usage_is_attributed_only_to_the_sole_overlapping_task`; skipping
   no already-recorded window fails
