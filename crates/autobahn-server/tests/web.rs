@@ -1565,3 +1565,569 @@ async fn a_hidden_project_workstream_filter_answers_like_a_missing_one() {
 
 #[path = "../../../test-support/hygiene.rs"]
 mod hygiene;
+
+// ---- Usage pages, heatmaps and JSON (AB-158) -------------------------------
+
+/// The hidden project's figures: each must be absent from every usage page,
+/// JSON document, total and heatmap cell.
+const SECRET_COST: &str = "777.77";
+const SECRET_TOKENS: &str = "7777777";
+
+/// The CSP every UI response carries, written out so a change to the
+/// constant in `src/web/mod.rs` fails the test.
+const WANT_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; \
+    base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+/// The new pages and JSON endpoints.
+const USAGE_PAGES: [&str; 3] = ["/usage", "/", "/p/WEB"];
+const USAGE_JSON: [&str; 4] = [
+    "/usage.json",
+    "/usage.json?days=7",
+    "/heatmaps.json",
+    "/p/WEB/usage.json",
+];
+
+fn usage_of(input: i64, output: i64, cost: f64) -> autobahn_server::usage::Usage {
+    autobahn_server::usage::Usage {
+        input_tokens: Some(input),
+        output_tokens: Some(output),
+        cost_usd: Some(cost),
+        turns: Some(1),
+        ..Default::default()
+    }
+}
+
+async fn usage_attempt(
+    w: &World,
+    who: &autobahn_server::model::Actor,
+    task: &str,
+    model: &str,
+    usage: autobahn_server::usage::Usage,
+) {
+    w.svc
+        .record_attempt(
+            who,
+            &NewAttempt {
+                task: task.into(),
+                agent: AgentInfo {
+                    agent: "pi".into(),
+                    model: Some(model.into()),
+                    ..Default::default()
+                },
+                worker: Some("pi-usage".into()),
+                outcome: AttemptOutcome::Succeeded,
+                error: None,
+                base_commit: "93d4dfc".into(),
+                code: None,
+                handoff_id: None,
+                duration_ms: None,
+                prompt: "p".into(),
+                prompt_sources: vec![],
+                trajectory: None,
+                trajectory_format: None,
+                diff: None,
+                prompt_template: None,
+                prompt_template_version: None,
+                usage: Some(usage),
+                idempotency_key: None,
+            },
+        )
+        .await
+        .unwrap();
+}
+
+async fn usage_lead(
+    w: &World,
+    who: &autobahn_server::model::Actor,
+    project: &str,
+    session: &str,
+    tokens: i64,
+    cost: f64,
+) {
+    let now = w.svc.clock().now();
+    w.svc
+        .record_lead_usage(
+            who,
+            project,
+            &serde_json::from_value(serde_json::json!({
+                "session_id": session,
+                "windows": [{
+                    "started_at": now,
+                    "ended_at": now,
+                    "model": "lead-model",
+                    "usage": { "input_tokens": tokens, "turns": 1, "cost_usd": cost },
+                }],
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+}
+
+/// The base world plus usage, all recorded today:
+///
+/// - WEB: an attempt on WEB-1 by pi-usage/m-usage (1000 + 200 tokens,
+///   $1.25), and a lead window ($0.50, 500 tokens) while WEB-1 holds the
+///   project's only lease, so it is attributed to WEB-1; WEB-1 is then
+///   completed.
+/// - OPS: a lead window ($2.50, 2500 tokens) with no task leased, so it is
+///   unattributed.
+/// - SECRET (hidden): an attempt and a lead window with 7777777 tokens and
+///   $777.77 each, SECRET-2 claimed and completed, and 50 more events.
+///
+/// Visible totals: attempts $1.25, lead $3.00 (of which $2.50
+/// unattributed), $4.25 in all; 4200 tokens.
+async fn usage_world() -> World {
+    let w = world(&["SECRET"]).await;
+    let worker = w.svc.authenticate(&w.token).await.unwrap();
+    let (lead_a, _) = w
+        .svc
+        .create_token("alice", Some("lead-a"), "")
+        .await
+        .unwrap();
+    let (lead_b, _) = w.svc.create_token("bob", Some("lead-b"), "").await.unwrap();
+    usage_attempt(&w, &worker, "WEB-1", "m-usage", usage_of(1000, 200, 1.25)).await;
+    usage_lead(&w, &lead_a, "WEB", "lead-web", 500, 0.5).await;
+    usage_lead(&w, &lead_b, "OPS", "lead-ops", 2500, 2.5).await;
+    w.svc
+        .complete_task(&worker, "WEB-1", "done", None, None)
+        .await
+        .unwrap();
+
+    w.svc
+        .claim_task(&worker, "SECRET-2", None, None)
+        .await
+        .unwrap();
+    usage_attempt(
+        &w,
+        &worker,
+        "SECRET-2",
+        "m-secret",
+        usage_of(7_000_000, 777_777, 777.77),
+    )
+    .await;
+    usage_lead(&w, &lead_a, "SECRET", "lead-secret", 7_777_777, 777.77).await;
+    w.svc
+        .complete_task(&worker, "SECRET-2", "done", None, None)
+        .await
+        .unwrap();
+    let now = w.svc.clock().now();
+    sqlx::query(
+        "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 50) \
+         INSERT INTO events (at, customer_id, project_id, kind, data) \
+         SELECT ?1, p.customer_id, p.id, 'project_updated', '{}' \
+         FROM s, projects p WHERE p.key = 'SECRET'",
+    )
+    .bind(now)
+    .execute(w.svc.pool())
+    .await
+    .unwrap();
+    w
+}
+
+/// GET `path` and return the status, the headers and the body bytes.
+async fn fetch(w: &World, path: &str) -> (u16, reqwest::header::HeaderMap, Vec<u8>) {
+    let resp = reqwest::get(format!("{}{path}", w.base)).await.unwrap();
+    let status = resp.status().as_u16();
+    let headers = resp.headers().clone();
+    (status, headers, resp.bytes().await.unwrap().to_vec())
+}
+
+async fn json(w: &World, path: &str) -> serde_json::Value {
+    let (status, headers, body) = fetch(w, path).await;
+    let body = String::from_utf8(body).unwrap();
+    assert_eq!(status, 200, "{path}: {body}");
+    assert_eq!(
+        headers.get("content-type").unwrap().to_str().unwrap(),
+        "application/json",
+        "{path}"
+    );
+    serde_json::from_str(&body).unwrap()
+}
+
+fn today(w: &World) -> String {
+    chrono::DateTime::from_timestamp_millis(w.svc.clock().now())
+        .unwrap()
+        .format("%Y-%m-%d")
+        .to_string()
+}
+
+/// A number within a cent of `want`.
+fn cents(v: &serde_json::Value, want: f64) -> bool {
+    v.as_f64().is_some_and(|x| (x - want).abs() < 0.005)
+}
+
+#[tokio::test]
+async fn usage_page_shows_spend_by_project_model_kind_and_top_tasks() {
+    let w = usage_world().await;
+    let body = page(&w, "/usage").await;
+    for want in [
+        // By project: WEB attempts 1.25, lead 0.50; OPS lead 2.50, all of
+        // it unattributed.
+        "<a href=\"/p/WEB\">WEB</a> Website</td><td class=\"n\">1.25</td><td class=\"n\">0.00</td><td class=\"n\">0.50</td><td class=\"n\">0.00</td><td class=\"n\">1700</td><td class=\"n\">1.75</td>",
+        "<a href=\"/p/OPS\">OPS</a> Operations</td><td class=\"n\">0.00</td><td class=\"n\">0.00</td><td class=\"n\">2.50</td><td class=\"n\">2.50</td><td class=\"n\">2500</td><td class=\"n\">2.50</td>",
+        // By kind.
+        "<td>Lead sessions</td><td class=\"n\">2</td>",
+        "<td>of which unattributed lead</td>",
+        "<td class=\"n\">4200</td><td class=\"n\">4.25</td></tr>",
+        // By model and worker.
+        "<td>worker attempts</td><td>pi-usage</td><td>m-usage</td>",
+        "<td>lead sessions</td><td><span class=\"muted\">-</span></td><td>lead-model</td>",
+        // Top tasks, linked: WEB-1 has the attempt and the attributed lead.
+        "<a href=\"/t/WEB-1\">WEB-1</a>",
+        "<td class=\"n\">1700</td><td class=\"n\">1.75</td>",
+        // The period and its links.
+        "<strong>30 days</strong>",
+        "href=\"/usage?days=7\"",
+        "href=\"/usage?days=90\"",
+        "href=\"/usage?days=365\"",
+        // The notes.
+        "is notional",
+        "Not counted: lead sessions before server 0.1.20",
+        // The charts' data and scripts.
+        "data-usage=\"",
+        "<script src=\"/static/chart-4.6.3.umd.min.js\" defer></script>",
+        "<script src=\"/static/charts.js\" defer></script>",
+    ] {
+        assert!(body.contains(want), "{want} missing: {body}");
+    }
+    let body = page(&w, "/usage?days=7").await;
+    assert!(body.contains("<strong>7 days</strong>"), "{body}");
+}
+
+#[tokio::test]
+async fn usage_json_carries_the_page_figures() {
+    let w = usage_world().await;
+    let u = json(&w, "/usage.json").await;
+    assert_eq!(u["days"], 30);
+    assert_eq!(u["to"], today(&w));
+    assert!(cents(&u["kinds"]["total"]["cost_usd"], 4.25), "{u}");
+    assert!(cents(&u["kinds"]["attempts"]["cost_usd"], 1.25), "{u}");
+    assert!(cents(&u["kinds"]["lead"]["cost_usd"], 3.0), "{u}");
+    assert!(cents(&u["kinds"]["lead_unattributed"]["cost_usd"], 2.5), "{u}");
+    assert_eq!(u["kinds"]["total"]["tokens"], 4200);
+    let keys: Vec<&str> = u["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["key"].as_str().unwrap())
+        .collect();
+    // Most spend first.
+    assert_eq!(keys, ["OPS", "WEB"], "{u}");
+    assert_eq!(u["top_tasks"][0]["task"], "WEB-1");
+    assert!(cents(&u["top_tasks"][0]["cost_usd"], 1.75), "{u}");
+    let day = &u["daily"].as_array().unwrap()[0];
+    assert_eq!(day["day"], today(&w));
+    assert!(cents(&day["cost_usd"], 4.25), "{u}");
+    assert!(u["note"].as_str().unwrap().contains("notional"));
+    assert!(u["not_covered"].as_str().unwrap().contains("0.1.20"));
+
+    let p = json(&w, "/p/WEB/usage.json").await;
+    assert!(cents(&p["usage"]["kinds"]["total"]["cost_usd"], 1.75), "{p}");
+    assert!(cents(&p["usage"]["kinds"]["lead"]["cost_usd"], 0.5), "{p}");
+    let h = &p["heatmaps"]["days"].as_array().unwrap()[0];
+    assert_eq!(h["day"], today(&w));
+    assert_eq!(h["completed"], 1, "{p}");
+    assert_eq!(h["tokens"], 1700, "{p}");
+}
+
+#[tokio::test]
+async fn heatmaps_count_events_completions_and_spend_per_day() {
+    let w = usage_world().await;
+    let h = json(&w, "/heatmaps.json").await;
+    assert_eq!(h["to"], today(&w));
+    let days = h["days"].as_array().unwrap();
+    let d = days.iter().find(|d| d["day"] == today(&w)).unwrap();
+    // The visible projects' events today, read from the service; the
+    // hidden project's are not in the cell.
+    let mut visible = 0;
+    let admin = w.svc.create_user("viewer", "Viewer", true).await.unwrap();
+    for key in ["WEB", "OPS"] {
+        visible += w
+            .svc
+            .activity_by_day(&admin, key, &today(&w))
+            .await
+            .unwrap()
+            .iter()
+            .map(|a| a.events)
+            .sum::<i64>();
+    }
+    let secret: i64 = w
+        .svc
+        .activity_by_day(&admin, "SECRET", &today(&w))
+        .await
+        .unwrap()
+        .iter()
+        .map(|a| a.events)
+        .sum();
+    assert!(secret > 50, "{secret}");
+    assert_eq!(d["events"], visible, "{h}");
+    // WEB-1 was completed; SECRET-2 was too, and is not counted.
+    assert_eq!(d["completed"], 1, "{h}");
+    assert!(cents(&d["cost_usd"], 4.25), "{h}");
+    assert_eq!(d["tokens"], 4200, "{h}");
+}
+
+#[tokio::test]
+async fn a_hidden_project_is_absent_from_usage_pages_json_totals_and_heatmaps() {
+    let w = usage_world().await;
+    for path in USAGE_PAGES.iter().chain(USAGE_JSON.iter()) {
+        let (status, _, body) = fetch(&w, path).await;
+        let body = String::from_utf8(body).unwrap();
+        assert_eq!(status, 200, "{path}");
+        assert_no_hidden(path, &body);
+        for s in [SECRET_COST, SECRET_TOKENS, "m-secret", "lead-secret"] {
+            assert!(!body.contains(s), "{path} shows {s}: {body}");
+        }
+    }
+    // Its own JSON answers like a missing project's.
+    let (hs, _, _) = fetch(&w, "/p/SECRET/usage.json").await;
+    let (ms, _, _) = fetch(&w, "/p/NOPES/usage.json").await;
+    assert_eq!((hs, ms), (404, 404));
+    // Without the exclusion, the same figures do show: the absence above
+    // is the exclusion's doing.
+    let open = world(&[]).await;
+    let worker = open.svc.authenticate(&open.token).await.unwrap();
+    open.svc
+        .claim_task(&worker, "SECRET-2", None, None)
+        .await
+        .unwrap();
+    usage_attempt(
+        &open,
+        &worker,
+        "SECRET-2",
+        "m-secret",
+        usage_of(7_000_000, 777_777, 777.77),
+    )
+    .await;
+    let body = page(&open, "/usage").await;
+    assert!(body.contains(SECRET_COST) && body.contains("m-secret"), "{body}");
+    let h = json(&open, "/heatmaps.json").await;
+    assert!(h.to_string().contains(SECRET_TOKENS), "{h}");
+}
+
+#[tokio::test]
+async fn usage_pages_and_json_refuse_a_disallowed_host_and_writes() {
+    let w = usage_world().await;
+    let paths: Vec<&str> = USAGE_PAGES
+        .iter()
+        .chain(USAGE_JSON.iter())
+        .copied()
+        .chain(["/static/chart-4.6.3.umd.min.js", "/static/charts.js"])
+        .collect();
+    let client = reqwest::Client::new();
+    for path in paths {
+        let (status, body) = get_with(&w.base, path, Some("evil.example")).await;
+        assert_eq!(status, 403, "{path}");
+        assert!(!body.contains("WEB"), "{path}: {body}");
+        let (status, _) = get_with(&w.base, path, Some("autobahn.internal")).await;
+        assert_eq!(status, 200, "{path}");
+        for method in [
+            reqwest::Method::POST,
+            reqwest::Method::PUT,
+            reqwest::Method::PATCH,
+            reqwest::Method::DELETE,
+        ] {
+            let resp = client
+                .request(method.clone(), format!("{}{path}", w.base))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status().as_u16(), 405, "{method} {path}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn every_ui_response_carries_the_script_csp() {
+    let w = usage_world().await;
+    let paths: Vec<&str> = PAGES
+        .iter()
+        .chain(USAGE_PAGES.iter())
+        .chain(USAGE_JSON.iter())
+        .copied()
+        .chain(["/static/chart-4.6.3.umd.min.js", "/static/charts.js"])
+        .collect();
+    for path in paths {
+        let (status, headers, _) = fetch(&w, path).await;
+        assert_eq!(status, 200, "{path}");
+        assert_eq!(
+            headers
+                .get("content-security-policy")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            WANT_CSP,
+            "{path}"
+        );
+        assert_eq!(headers.get("x-content-type-options").unwrap(), "nosniff");
+    }
+}
+
+/// The sha256 recorded for the vendored Chart.js in static/README.md.
+fn recorded_chart_sha256() -> String {
+    let readme =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/static/README.md")).unwrap();
+    let line = readme
+        .lines()
+        .find(|l| l.contains("chart-4.6.3.umd.min.js sha256:"))
+        .expect("README records the sha256");
+    line.split('`').nth(1).unwrap().to_string()
+}
+
+#[tokio::test]
+async fn the_vendored_scripts_are_served_as_javascript_with_the_recorded_checksum() {
+    use sha2::Digest;
+    let w = world(&["SECRET"]).await;
+    let (status, headers, body) = fetch(&w, "/static/chart-4.6.3.umd.min.js").await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        headers.get("content-type").unwrap(),
+        "text/javascript; charset=utf-8"
+    );
+    assert_eq!(hex::encode(sha2::Sha256::digest(&body)), recorded_chart_sha256());
+    assert!(body.starts_with(b"/*!\n * Chart.js v4.6.3"));
+    let (status, headers, body) = fetch(&w, "/static/charts.js").await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        headers.get("content-type").unwrap(),
+        "text/javascript; charset=utf-8"
+    );
+    let text = String::from_utf8(body).unwrap();
+    // Labels go in as text, never as markup.
+    assert!(text.contains("textContent"));
+    assert!(!text.contains(".innerHTML"), "charts.js assigns innerHTML");
+}
+
+#[tokio::test]
+async fn html_in_titles_and_names_reaches_the_json_escaped() {
+    let w = usage_world().await;
+    // A project whose name is markup, with spend, so it is in /usage.json.
+    let admin = w.svc.create_user("carol", "Carol", true).await.unwrap();
+    w.svc
+        .create_project(&admin, "acme", "HTML", "<u>t-project</u>", "", None)
+        .await
+        .unwrap();
+    usage_lead(&w, &admin, "HTML", "lead-html", 10, 0.01).await;
+    for path in ["/usage.json", "/p/WEB/usage.json"] {
+        let (_, _, body) = fetch(&w, path).await;
+        let body = String::from_utf8(body).unwrap();
+        assert!(!body.contains('<') && !body.contains('>'), "{path}: {body}");
+        // WEB-1's title carries T_TASK; it is a top task in both.
+        assert!(
+            body.contains("\\u003cu\\u003et-task\\u003c/u\\u003e"),
+            "{path}: {body}"
+        );
+        // Parsed, it is the same text.
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(v.to_string().contains(T_TASK), "{path}");
+    }
+    let (_, _, body) = fetch(&w, "/usage.json").await;
+    assert!(
+        String::from_utf8(body)
+            .unwrap()
+            .contains("\\u003cu\\u003et-project\\u003c/u\\u003e")
+    );
+    // On the pages, in tables and in the data attribute, it is escaped too.
+    for path in ["/usage", "/p/WEB"] {
+        let body = page(&w, path).await;
+        assert!(!body.contains("<u>"), "{path}: raw HTML: {body}");
+    }
+    assert!(page(&w, "/usage").await.contains(&escaped("<u>t-project</u>")));
+}
+
+#[tokio::test]
+async fn overview_shows_heatmaps_and_a_spend_column_after_status() {
+    let w = usage_world().await;
+    let body = page(&w, "/").await;
+    let header = body
+        .split("<tr>")
+        .nth(1)
+        .unwrap()
+        .split("</tr>")
+        .next()
+        .unwrap();
+    assert!(
+        header.starts_with("<th>Project</th><th>Status</th>"),
+        "{header}"
+    );
+    assert!(header.ends_with("<th class=\"n\">Spend 30 d (USD)</th>"), "{header}");
+    assert!(overview_row(&body, "WEB").contains("<td class=\"n spend\">1.75</td>"));
+    assert!(overview_row(&body, "OPS").contains("<td class=\"n spend\">2.50</td>"));
+    assert!(body.contains("data-heatmaps=\""), "{body}");
+    assert!(body.contains("Activity, completions and spend"), "{body}");
+    assert!(body.contains("is notional"), "{body}");
+    assert!(body.contains("Not counted:"), "{body}");
+    let body = page(&w, "/?days=7").await;
+    assert!(body.contains("Spend 7 d (USD)"), "{body}");
+}
+
+#[tokio::test]
+async fn project_page_has_a_usage_section_below_the_board_and_legend() {
+    let w = usage_world().await;
+    let body = page(&w, "/p/WEB").await;
+    let at = |s: &str| body.find(s).unwrap_or_else(|| panic!("{s} missing: {body}"));
+    assert!(at("<h2>Board</h2>") < at("<h2>Workstreams</h2>"));
+    assert!(at("<h2>Workstreams</h2>") < at("<h2>Usage</h2>"));
+    assert!(at("<h2>Usage</h2>") < at("<h2>Recent activity</h2>"));
+    for want in [
+        "<td>worker attempts</td><td>pi-usage</td><td>m-usage</td>",
+        "<a href=\"/t/WEB-1\">WEB-1</a>",
+        "<td>Total</td>",
+        "data-heatmaps=\"",
+        "data-usage=\"",
+        "is notional",
+        "Not counted:",
+        "href=\"/p/WEB?days=7\"",
+    ] {
+        assert!(body.contains(want), "{want} missing: {body}");
+    }
+    // OPS's spend is not WEB's.
+    assert!(!body.contains("2.50"), "{body}");
+    // A period link keeps a known workstream filter.
+    let body = page(&w, "/p/WEB?ws=login&days=90").await;
+    assert!(body.contains("<strong>90 days</strong>"), "{body}");
+    assert!(body.contains("href=\"/p/WEB?ws=login&#38;days=7\""), "{body}");
+}
+
+#[tokio::test]
+async fn task_page_shows_usage_per_attempt() {
+    let w = usage_world().await;
+    let body = page(&w, "/t/WEB-1").await;
+    assert!(body.contains("<section id=\"attempts\">"), "{body}");
+    assert!(body.contains("<a href=\"#attempts\">Usage per attempt</a>"), "{body}");
+    // The attempt with usage shows its tokens and cost; the one without
+    // says so.
+    assert!(body.contains("<td class=\"n\">1200</td><td class=\"n\">1.25</td>"), "{body}");
+    assert!(body.contains("no usage</td>"), "{body}");
+}
+
+#[tokio::test]
+async fn the_period_leaves_out_older_records() {
+    let w = usage_world().await;
+    // Move WEB's attempt and OPS's lead window ten days back: in the 30-day
+    // period, not in the 7-day one.
+    let ten_days = 10 * 86_400_000_i64;
+    sqlx::query("UPDATE attempts SET created_at = created_at - ? WHERE model = 'm-usage'")
+        .bind(ten_days)
+        .execute(w.svc.pool())
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE lead_usage SET started_at = started_at - ?1, ended_at = ended_at - ?1 \
+         WHERE session_id = 'lead-ops'",
+    )
+    .bind(ten_days)
+    .execute(w.svc.pool())
+    .await
+    .unwrap();
+    let month = json(&w, "/usage.json?days=30").await;
+    assert!(cents(&month["kinds"]["total"]["cost_usd"], 4.25), "{month}");
+    let week = json(&w, "/usage.json?days=7").await;
+    assert!(cents(&week["kinds"]["total"]["cost_usd"], 0.5), "{week}");
+    assert!(cents(&week["kinds"]["attempts"]["cost_usd"], 0.0), "{week}");
+    assert!(cents(&week["kinds"]["lead_unattributed"]["cost_usd"], 0.0), "{week}");
+    assert_eq!(week["by_model"].as_array().unwrap().len(), 1, "{week}");
+    let body = page(&w, "/?days=7").await;
+    assert!(overview_row(&body, "OPS").contains("<td class=\"n spend\">0.00</td>"), "{body}");
+}
