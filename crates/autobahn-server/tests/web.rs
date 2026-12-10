@@ -2127,7 +2127,8 @@ async fn the_period_leaves_out_older_records() {
     assert!(cents(&week["kinds"]["total"]["cost_usd"], 0.5), "{week}");
     assert!(cents(&week["kinds"]["attempts"]["cost_usd"], 0.0), "{week}");
     assert!(cents(&week["kinds"]["lead_unattributed"]["cost_usd"], 0.0), "{week}");
-    assert_eq!(week["by_model"].as_array().unwrap().len(), 1, "{week}");
+    assert!(!week["by_model"].to_string().contains("m-usage"), "{week}");
+    assert!(month["by_model"].to_string().contains("m-usage"), "{month}");
     let body = page(&w, "/?days=7").await;
     assert!(overview_row(&body, "OPS").contains("<td class=\"n spend\">0.00</td>"), "{body}");
 }
