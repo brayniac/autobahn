@@ -546,7 +546,10 @@ async fn titles_and_names_render_escaped() {
     ] {
         let body = page(&w, path).await;
         for want in wants {
-            assert!(body.contains(&escaped(want)), "{path}: {want} not escaped: {body}");
+            assert!(
+                body.contains(&escaped(want)),
+                "{path}: {want} not escaped: {body}"
+            );
         }
         assert!(!body.contains("<u>"), "{path}: raw HTML: {body}");
     }

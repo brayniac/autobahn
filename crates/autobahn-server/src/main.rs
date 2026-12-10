@@ -534,10 +534,11 @@ fn serve_config(
 /// given empty (an empty AUTOBAHN_UI_EXCLUDE_PROJECTS), which is easy to set
 /// by accident and shows every customer's projects on the UI.
 fn ui_exclusion_warning(config: &api::Config) -> Option<&'static str> {
-    (config.ui_exclude_projects.is_empty() && !config.metrics_exclude_projects.is_empty()).then_some(
-        "the web UI hides no project, but /metrics excludes some; \
+    (config.ui_exclude_projects.is_empty() && !config.metrics_exclude_projects.is_empty())
+        .then_some(
+            "the web UI hides no project, but /metrics excludes some; \
          AUTOBAHN_UI_EXCLUDE_PROJECTS or --ui-exclude-project replaces the metrics list when given",
-    )
+        )
 }
 
 /// The value of the exclusion variable `name` from `std::env::var`. A value
