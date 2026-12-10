@@ -25,6 +25,14 @@ td.n, th.n { text-align: right; }
 .tag.proposed { background: #fde7c6; }
 .tag.held { background: #f8d4d4; }
 .tag.p0 { background: #f8c4c4; } .tag.p1 { background: #fbe0b4; }
+/* Status badges on the projects overview. Each pair is 6.7:1 or more (WCAG AAA
+   for the text). The label is text, so the badge does not rely on colour. */
+.badge { display: inline-block; font-size: 12px; font-weight: 600; padding: 1px 6px; border-radius: 3px; border: 1px solid transparent; white-space: nowrap; }
+.badge.needs-you { background: #fdecea; color: #8a1c12; border-color: #d9a09a; }
+.badge.moving { background: #e8f5e9; color: #1b5e20; border-color: #a9d5ae; }
+.badge.waiting { background: #fff4e0; color: #7a4c00; border-color: #ddc188; }
+.badge.ready { background: #e7f0fb; color: #0b4a8f; border-color: #a8c6e6; }
+.badge.quiet { background: #ececec; color: #4a4a4a; border-color: #cfcfcf; }
 .md { background: #fff; border: 1px solid #e3e3e3; padding: 4px 12px; margin-bottom: 12px; overflow-x: auto; }
 .md pre { background: #f5f5f5; padding: 8px; overflow-x: auto; }
 h1 .about { font-size: 14px; font-weight: 400; margin-left: 8px; }

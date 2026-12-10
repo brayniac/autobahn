@@ -264,11 +264,163 @@ impl From<Event> for EventView {
 
 // ---- Projects overview ----------------------------------------------------
 
+const MINUTE_MS: i64 = 60_000;
+const HOUR_MS: i64 = 60 * MINUTE_MS;
+/// A day, for "N d ago" and as the basis of a month.
+const DAY_MS: i64 = 24 * HOUR_MS;
+/// A month, for "N mo ago": 30 days.
+const MONTH_MS: i64 = 30 * DAY_MS;
+
+/// How long ago `at_ms` was, measured at `now_ms`: "just now" under a
+/// minute, "N min ago" under an hour, "N h ago" up to 48 hours, "N d ago"
+/// up to 60 days and "N mo ago" after that. An age at or before zero (a
+/// clock that went backwards, or a manual clock) reads as "just now".
+///
+/// The unit is never pluralised: "2 min ago", not "2 mins ago", so a table
+/// of rows reads the same whatever the count.
+///
+/// The overview is the only caller; another page that shows a relative time
+/// should call this rather than repeat the thresholds.
+pub fn rel_age(now_ms: i64, at_ms: i64) -> String {
+    // A negative age — a clock that jumped backwards — reads as "just now"
+    // through the first branch below.
+    let age = now_ms - at_ms;
+    let (span, unit) = if age < MINUTE_MS {
+        return "just now".to_string();
+    } else if age < HOUR_MS {
+        (age / MINUTE_MS, "min")
+    } else if age < 48 * HOUR_MS {
+        (age / HOUR_MS, "h")
+    } else if age < 60 * DAY_MS {
+        (age / DAY_MS, "d")
+    } else {
+        (age / MONTH_MS, "mo")
+    };
+    format!("{span} {unit} ago")
+}
+
+/// The attention kinds that make a project read "Needs you", in the order
+/// the badge's reason lists them. `blocked` is not one of them: a blocked
+/// task waits on something outside the project, so it reads as "Waiting".
+const NEEDS_YOU_KINDS: [&str; 5] = [
+    "review",
+    "failed_attempt",
+    "open_questions",
+    "lease_expired",
+    "proposed",
+];
+
+/// What the reason of a badge calls each attention kind: the phrase for a
+/// count of 1, then the phrase for any other count.
+const KIND_PHRASES: [(&str, &str, &str); 6] = [
+    ("review", "in review", "in review"),
+    ("failed_attempt", "failed attempt", "failed attempts"),
+    ("open_questions", "open question", "open questions"),
+    ("lease_expired", "expired lease", "expired leases"),
+    ("proposed", "proposed", "proposed"),
+    ("blocked", "blocked", "blocked"),
+];
+
+/// A project's status badge: the text it shows, its CSS class and the reason
+/// for its `title`. It always carries the text, so it reads without colour.
+struct Badge {
+    label: String,
+    class: &'static str,
+    reason: String,
+}
+
+/// Which badge a project gets, as the first rule that matches:
+///
+/// 1. the project's own status, when it is not active;
+/// 2. "Needs you", when it has attention items of a kind that waits on a
+///    person (see [`NEEDS_YOU_KINDS`]);
+/// 3. "Moving", when a task is in progress;
+/// 4. "Waiting", when a task is blocked;
+/// 5. "Ready", when a task is ready and nobody is on it;
+/// 6. "Quiet".
+fn status_badge(
+    status: &str,
+    attention: &std::collections::HashMap<String, usize>,
+    counts: &std::collections::BTreeMap<String, i64>,
+) -> Badge {
+    let n = |s: &str| counts.get(s).copied().unwrap_or(0);
+    let kinds = |ks: &[&str]| -> Vec<String> {
+        ks.iter()
+            .filter_map(|k| {
+                let c = attention.get(*k).copied().unwrap_or(0);
+                (c > 0).then(|| {
+                    let phrase = KIND_PHRASES
+                        .iter()
+                        .find(|(name, _, _)| name == k)
+                        .map(|(_, one, many)| if c == 1 { *one } else { *many })
+                        .unwrap_or(k);
+                    format!("{c} {phrase}")
+                })
+            })
+            .collect()
+    };
+    if status != "active" {
+        return Badge {
+            label: status.to_string(),
+            class: "quiet",
+            reason: format!("the project is {status}"),
+        };
+    }
+    let needs = kinds(&NEEDS_YOU_KINDS);
+    if !needs.is_empty() {
+        return Badge {
+            label: "Needs you".into(),
+            class: "needs-you",
+            reason: needs.join(", "),
+        };
+    }
+    if n("in_progress") > 0 {
+        return Badge {
+            label: "Moving".into(),
+            class: "moving",
+            reason: format!("{} in progress", n("in_progress")),
+        };
+    }
+    if n("blocked") > 0 {
+        return Badge {
+            label: "Waiting".into(),
+            class: "waiting",
+            reason: format!("{} blocked", n("blocked")),
+        };
+    }
+    if n("ready") > 0 {
+        return Badge {
+            label: "Ready".into(),
+            class: "ready",
+            reason: format!("{} ready", n("ready")),
+        };
+    }
+    let backlog = n("backlog");
+    let open: i64 = counts
+        .iter()
+        .filter(|(s, _)| s.as_str() != "done" && s.as_str() != "canceled")
+        .map(|(_, c)| *c)
+        .sum();
+    let reason = if open > 0 {
+        format!("{backlog} in backlog, nothing started")
+    } else {
+        "no open tasks".to_string()
+    };
+    Badge {
+        label: "Quiet".into(),
+        class: "quiet",
+        reason,
+    }
+}
+
 struct ProjectRow {
     key: String,
     name: String,
+    /// The customer's slug, in the project link's `title`.
     customer: String,
-    status: String,
+    badge: Badge,
+    /// The project is paused or done; such rows sort after the active ones.
+    inactive: bool,
     backlog: i64,
     ready: i64,
     in_progress: i64,
@@ -276,7 +428,11 @@ struct ProjectRow {
     blocked: i64,
     proposed: usize,
     attention: usize,
+    /// "just now", "N min ago", ... or "never".
     last_activity: String,
+    /// The exact UTC time of the last event, in the cell's `title`; empty
+    /// when there are no events.
+    last_activity_at: String,
 }
 
 #[derive(Template)]
@@ -289,22 +445,40 @@ struct OverviewPage {
 async fn overview(State(svc): State<Service>, Extension(ui): Extension<Arc<Ui>>) -> Page {
     let v = viewer();
     let hidden = Hidden::load(&svc, &v, &ui).await?;
-    let mut attention: HashMap<String, (usize, usize)> = HashMap::new();
+    // Attention items by kind, per project. Needs you counts these; the other
+    // badge rules use the task counts from `project_brief`. The badge adds no
+    // query.
+    let mut attention: HashMap<String, HashMap<String, usize>> = HashMap::new();
+    let mut attention_total: HashMap<String, usize> = HashMap::new();
     for item in svc.attention(&v, None).await? {
-        let e = attention.entry(item.project).or_default();
-        e.0 += 1;
-        if item.kind == "proposed" {
-            e.1 += 1;
+        let project = item.project.clone();
+        if hidden.has(&project) {
+            continue;
         }
+        let total = attention_total.entry(project.clone()).or_default();
+        *total += 1;
+        *attention
+            .entry(project)
+            .or_default()
+            .entry(item.kind)
+            .or_default() += 1;
     }
+    let now = svc.clock().now();
     let mut rows = Vec::new();
-    for p in svc.list_projects(&v, None, false).await? {
+    // Every project, not only the active ones: a paused or done project
+    // shows its status as its badge.
+    for p in svc.list_projects(&v, None, true).await? {
         if hidden.has(&p.key) {
             continue;
         }
         let brief = svc.project_brief(&v, &p.key).await?;
         let n = |s: &str| brief.counts.get(s).copied().unwrap_or(0);
-        let (attn, proposed) = attention.get(&p.key).copied().unwrap_or_default();
+        let kinds = attention.get(&p.key).cloned().unwrap_or_default();
+        let (attn, proposed) = if let Some(t) = attention_total.get(&p.key) {
+            (*t, kinds.get("proposed").copied().unwrap_or(0))
+        } else {
+            (0, 0)
+        };
         rows.push(ProjectRow {
             backlog: n("backlog"),
             ready: n("ready"),
@@ -313,17 +487,24 @@ async fn overview(State(svc): State<Service>, Extension(ui): Extension<Arc<Ui>>)
             blocked: n("blocked"),
             proposed,
             attention: attn,
-            last_activity: brief
+            last_activity: match brief.recent_events.first() {
+                Some(e) => rel_age(now, e.at),
+                None => "never".to_string(),
+            },
+            last_activity_at: brief
                 .recent_events
                 .first()
                 .map(|e| ts::fmt(e.at))
-                .unwrap_or_else(|| "-".into()),
+                .unwrap_or_default(),
             key: p.key,
             name: p.name,
             customer: p.customer,
-            status: p.status,
+            inactive: p.status != "active",
+            badge: status_badge(&p.status, &kinds, &brief.counts),
         });
     }
+    // Active projects first, then paused and done ones, each group by key.
+    rows.sort_by(|a, b| (a.inactive, &a.key).cmp(&(b.inactive, &b.key)));
     Ok(Html(
         OverviewPage {
             title: "Projects".into(),
@@ -844,4 +1025,64 @@ async fn activity(
         }
         .render()?,
     ))
+}
+
+#[cfg(test)]
+mod rel_age_tests {
+    use super::rel_age;
+
+    const MINUTE: i64 = 60_000;
+    const HOUR: i64 = 60 * MINUTE;
+    const DAY: i64 = 24 * HOUR;
+    /// A fixed "now", so the tests read as ages.
+    const NOW: i64 = 1_700_000_000_000;
+
+    fn ago(ms: i64) -> String {
+        rel_age(NOW, NOW - ms)
+    }
+
+    #[test]
+    fn just_now_under_a_minute() {
+        assert_eq!(ago(0), "just now");
+        assert_eq!(ago(MINUTE - 1), "just now");
+    }
+
+    #[test]
+    fn minutes_up_to_an_hour() {
+        assert_eq!(ago(MINUTE), "1 min ago");
+        assert_eq!(ago(59 * MINUTE), "59 min ago");
+        // The hour boundary is a minute, not a rounding up.
+        assert_eq!(ago(HOUR - 1), "59 min ago");
+    }
+
+    #[test]
+    fn hours_up_to_48_hours() {
+        assert_eq!(ago(HOUR), "1 h ago");
+        assert_eq!(ago(47 * HOUR), "47 h ago");
+        // 48 hours is already days.
+        assert_eq!(ago(48 * HOUR - 1), "47 h ago");
+    }
+
+    #[test]
+    fn days_from_48_hours_to_60_days() {
+        assert_eq!(ago(48 * HOUR), "2 d ago");
+        assert_eq!(ago(48 * HOUR + 1), "2 d ago");
+        assert_eq!(ago(60 * DAY - 1), "59 d ago");
+    }
+
+    #[test]
+    fn months_past_60_days() {
+        assert_eq!(ago(60 * DAY), "2 mo ago");
+        assert_eq!(ago(90 * DAY), "3 mo ago");
+        assert_eq!(ago(365 * DAY), "12 mo ago");
+    }
+
+    #[test]
+    fn a_time_in_the_future_reads_as_just_now() {
+        assert_eq!(rel_age(NOW, NOW + 1), "just now");
+        assert_eq!(rel_age(NOW, NOW + 366 * DAY), "just now");
+        // A clock that jumped backwards reads as "just now", not as a
+        // negative age.
+        assert_eq!(rel_age(NOW - HOUR, NOW), "just now");
+    }
 }
