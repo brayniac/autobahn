@@ -13,7 +13,7 @@ same audit record whichever interface it came through.
 | Backend | Rust, axum, sqlx | Single binary; the MCP SDK (`rmcp`) is Rust-native. |
 | Storage | SQLite with FTS5 | One file to back up; full-text search without another service. Postgres if we ever need more than one server process. |
 | Frontend | Server-rendered HTML from autobahn-server: askama templates compiled into the binary, htmx only where a page needs to refresh a fragment | Decided by the owner on 2026-12-09 (AB-6), replacing React + TypeScript + Vite: no Node toolchain in the build, and the pages are read-only views of what the service layer returns. No page uses htmx yet. See "Web UI". |
-| Deployment | Self-hosted, small team | Bearer tokens per actor. The web UI has no login yet: it is served to allowed hosts only, and OIDC comes later. |
+| Deployment | Self-hosted, small team | Bearer tokens per actor. The web UI has no login yet, and OIDC comes later. Its Host check blocks DNS rebinding from a browser; it does not limit which clients can read. Any client that can connect to the listen address can read every page, so access is limited by the listen address or a firewall. |
 | Knowledge | Markdown in the database, exported to a git repo | DB is the source of truth so access control and versioning live in one place. `autobahn-server export` writes a tree of `.md` files for backup and offline reading. |
 | MCP transport | Streamable HTTP at `/mcp` | Agents on other machines connect to the same server. |
 
@@ -5405,7 +5405,7 @@ session. The code is `crates/autobahn-server/src/web/`; the templates are
 | `/inbox` | Proposed tasks, newest first, across projects, with creator and the first 300 characters of the body. |
 | `/t/{KEY-N}` | Body, acceptance, handoffs (markdown), attempts with review verdicts and findings, usage totals, history. |
 | `/d/{KEY}/{path}` | One project doc, rendered. |
-| `/activity?hours=N` | The catch-up feed for the last N hours (default 24, at most 720), newest first, the newest 1000 events at most. |
+| `/activity?hours=N` | The catch-up feed for the last N hours (default 24, at most 720), newest first, 1000 events at most. `catch_up` pages oldest first and the page reads at most 20 pages of 1000: when the window has more events than that, it shows the 1000 events up to the last one read, not the newest, and says so. |
 
 Every page reads through the service layer: `list_projects`,
 `project_brief`, `attention`, `resolve_task`, `get_task`, `list_handoffs`,
@@ -5417,22 +5417,29 @@ Access:
 - The routes are outside the bearer-token layer, like `/metrics`. A request
   is answered only if its `Host` passes the same check as `/metrics` and
   `/mcp`: loopback, an IP literal, or a name in `--allowed-host`. Others get
-  403.
+  403. The Host check blocks DNS rebinding from a browser; it does not limit
+  which clients can read. Any client that can connect to the listen address
+  can read every page (for example by sending the server's IP as Host).
+  Limit access with the listen address or a firewall.
 - There is no login. Every read runs as a fixed viewer: an admin actor that
   exists only in memory, so it sees every customer. The activity page passes
   an explicit window to `catch_up`, so the viewer never reads or writes a
   catch-up mark.
-- Only GET (and HEAD) is routed; other methods get 405. Accepting or
+- Only GET (and HEAD) is routed; other methods get 405. A path that is
+  neither a UI route nor `/healthz` or `/metrics` answers 401 without a
+  valid token, as before the UI, so an unauthenticated caller cannot tell
+  real `/api` routes from missing ones. Accepting or
   declining a proposed task stays in MCP (`accept_task`, `update_task`).
-- The server is multi-tenant, so anyone who can reach an allowed host sees
-  every customer's projects. `--ui-exclude-project` and
+- The server is multi-tenant, so any client that can connect sees every
+  customer's projects. `--ui-exclude-project` and
   `AUTOBAHN_UI_EXCLUDE_PROJECTS` list project keys the UI hides: they are
   left out of the overview, the inbox and the activity feed, and their
   project, task and doc pages answer 404, the same as a key that names
   nothing. A key matches a current or former key, so a hidden project stays
   hidden after `project-rename`. When neither is given, the list is the
   `/metrics` exclusion list. An empty `AUTOBAHN_UI_EXCLUDE_PROJECTS` hides
-  nothing.
+  nothing; `serve` logs a warning when it does so while the metrics list
+  excludes projects.
 
 Rendering. Task bodies, acceptance, handoffs, docs and review findings are
 written by agents and by held actors, so no page passes their markup
@@ -5454,8 +5461,8 @@ project.
    for bootstrap (users, tokens, customers), `export`.
 2. Web UI, read-only to start: board, project page, task detail, doc
    browser, activity feed, inbox of proposed tasks. Shipped in AB-6 without
-   a login: network access to allowed hosts only, with OIDC later (see "Web
-   UI"). All writes go through MCP until a user who does not run agents
+   a login: access is limited by the listen address or a firewall, with
+   OIDC later (see "Web UI"). All writes go through MCP until a user who does not run agents
    needs to act from the UI.
 3. Notifications (webhooks or Slack), task dependencies, embeddings for
    knowledge search if FTS turns out to be insufficient.

@@ -498,8 +498,10 @@ handoff with no park lines.
 browser: on the server itself `http://localhost:7400/`, and from another
 machine a name listed in `--allowed-host` (`AUTOBAHN_ALLOWED_HOSTS`) or the
 server's IP address. A request with any other `Host` gets 403. There is no
-login and no token: anyone who can reach the port on an allowed host can
-read every page.
+login and no token. The Host check blocks DNS rebinding from a browser; it
+does not limit which clients can read. Any client that can connect to the
+listen address can read every page (for example by sending the server's IP
+as Host). Limit access with the listen address or a firewall.
 
 | Page | Shows |
 |---|---|
@@ -508,7 +510,7 @@ read every page.
 | `/inbox` | Proposed tasks waiting for `accept_task`, newest first |
 | `/t/KEY-N` | A task: body, acceptance, handoffs, attempts and reviews, usage, history |
 | `/d/KEY/path` | A project doc |
-| `/activity?hours=N` | The catch-up feed for the last N hours (default 24) |
+| `/activity?hours=N` | The catch-up feed for the last N hours (default 24), the newest 1000 events; a window with more than 20,000 events is shown only up to the 20,000th, and the page says so |
 
 Nothing can be changed from the UI; accept or decline a proposed task with
 the MCP tools `accept_task` and `update_task`.
