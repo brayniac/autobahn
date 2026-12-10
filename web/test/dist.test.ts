@@ -9,8 +9,9 @@ const DIST = join(import.meta.dirname, "../../crates/autobahn-server/web-dist");
 const shells = readdirSync(DIST).filter((f) => f.endsWith(".html"));
 
 describe("built shells", () => {
-  it("include the inbox", () => {
+  it("include the ported pages", () => {
     expect(shells).toContain("inbox.html");
+    expect(shells).toContain("activity.html");
   });
 
   for (const shell of shells) {

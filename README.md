@@ -511,13 +511,13 @@ as Host). Limit access with the listen address or a firewall.
 | `/inbox` | Proposed tasks waiting for `accept_task`, newest first |
 | `/t/KEY-N` | A task: body, acceptance, handoffs, attempts and reviews with each attempt's tokens and cost, usage, history |
 | `/d/KEY/path` | A project doc |
-| `/activity?hours=N` | The catch-up feed for the last N hours (default 24), the newest 1000 events; a window with more than 20,000 events is shown only up to the 20,000th, and the page says so |
+| `/activity?hours=N` | The catch-up feed for the last N hours (default 24, at most 720), the newest 1000 events; a window with more than 20,000 events is shown only up to the 20,000th, and the page says so |
 | `/usage?days=N` | Notional spend over the last N days (default 30; 7, 90 and 365 linked) by project, by kind (worker attempts, reviews, lead sessions, unattributed lead), by model and worker, per day, and the top tasks |
 
-`/inbox.json`, `/usage.json?days=N`, `/heatmaps.json` and
+`/inbox.json`, `/activity.json?hours=N`, `/usage.json?days=N`, `/heatmaps.json` and
 `/p/KEY/usage.json?days=N` serve the same data as JSON, under the same Host
-check. The inbox is drawn by JavaScript in the browser, so it needs
-JavaScript enabled. `/inbox` is served by the Svelte app in `web/`; the other
+check. The inbox and the activity feed are drawn by JavaScript in the browser, so
+they need JavaScript enabled. `/inbox` and `/activity` are served by the Svelte app in `web/`; the other
 pages are askama templates in `crates/autobahn-server/templates/web/` (see
 "Web UI development" below). Costs are notional (the
 agent's figure at list prices). Lead-session usage counts only from server

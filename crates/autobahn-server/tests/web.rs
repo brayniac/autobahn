@@ -618,26 +618,155 @@ async fn doc_page_renders_markdown() {
     assert_eq!(status, 404);
 }
 
+/// The activity items of a page or endpoint's data, in order.
+fn activity_items(data: &serde_json::Value) -> &Vec<serde_json::Value> {
+    data["items"].as_array().unwrap()
+}
+
+/// The index of the first item of `kind`.
+fn activity_pos(data: &serde_json::Value, kind: &str) -> usize {
+    activity_items(data)
+        .iter()
+        .position(|i| i["kind"] == kind)
+        .unwrap_or_else(|| panic!("no {kind} in {data}"))
+}
+
 #[tokio::test]
 async fn activity_page_is_the_catch_up_feed() {
     let w = world(&["SECRET"]).await;
     let body = page(&w, "/activity").await;
-    for want in [
-        "task_created",
-        "handoff_written",
-        "attempt_reviewed",
-        "href=\"/t/WEB-1\"",
-        "Rotate the certificates",
-        // The handoff's summary line.
-        "Fix it.",
-    ] {
-        assert!(body.contains(want), "{want} missing: {body}");
+    let data = page_data("/activity", &body);
+    let items = activity_items(&data);
+    assert_eq!(data["hours"], 24);
+    assert_eq!(data["dropped_older"], false);
+    assert!(data["stopped_at"].is_null(), "{data}");
+    assert_eq!(data["limit"], 1000);
+    assert_eq!(data["events_read_max"], 20_000);
+    for kind in ["task_created", "handoff_written", "attempt_reviewed"] {
+        activity_pos(&data, kind);
     }
+    let created = items
+        .iter()
+        .find(|i| i["task"] == "WEB-1" && i["kind"] == "task_created")
+        .unwrap_or_else(|| panic!("{data}"));
+    assert_eq!(created["project"], "WEB");
+    assert!(
+        items.iter().any(|i| i["task_title"]
+            .as_str()
+            .is_some_and(|t| t.contains("Rotate the certificates"))),
+        "{data}"
+    );
+    let handoff = items
+        .iter()
+        .find(|i| i["kind"] == "handoff_written")
+        .unwrap();
+    // The handoff's summary line.
+    assert_eq!(handoff["handoff_title"], "Fix it.");
     assert_no_hidden("/activity", &body);
     // Newest first: the review comes before the claim.
-    let review = body.find("attempt_reviewed").unwrap();
-    let claim = body.find("task_claimed").unwrap();
-    assert!(review < claim, "{body}");
+    assert!(
+        activity_pos(&data, "attempt_reviewed") < activity_pos(&data, "task_claimed"),
+        "{data}"
+    );
+    // The page is the Svelte shell, not a template.
+    assert!(body.contains(r#"<div id="app"></div>"#), "{body}");
+    assert!(!body.contains("<!--autobahn:data-->"), "{body}");
+}
+
+#[tokio::test]
+async fn activity_json_carries_the_page_data() {
+    let w = world(&["SECRET"]).await;
+    let body = page(&w, "/activity?hours=48").await;
+    let resp = reqwest::get(format!("{}/activity.json?hours=48", w.base))
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    assert_eq!(
+        resp.headers().get("content-type").unwrap(),
+        "application/json"
+    );
+    let json = resp.text().await.unwrap();
+    assert_no_hidden("/activity.json", &json);
+    assert!(!json.contains('<'), "{json}");
+    let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(value["hours"], 48);
+    assert_eq!(value, page_data("/activity", &body));
+}
+
+#[tokio::test]
+async fn activity_json_refuses_a_disallowed_host_and_writes() {
+    let w = world(&["SECRET"]).await;
+    let (status, body) = get_with(&w.base, "/activity.json", Some("evil.example")).await;
+    assert_eq!(status, 403);
+    assert!(!body.contains("WEB"), "{body}");
+    let resp = reqwest::Client::new()
+        .post(format!("{}/activity.json", w.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 405);
+    let resp = reqwest::Client::new()
+        .post(format!("{}/activity", w.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 405);
+}
+
+#[tokio::test]
+async fn activity_hours_default_and_clamp() {
+    let w = world(&[]).await;
+    for (q, want) in [
+        ("", 24),
+        ("?hours=6", 6),
+        ("?hours=0", 1),
+        ("?hours=-5", 1),
+        ("?hours=100000", 720),
+        ("?hours=720", 720),
+    ] {
+        let body = page(&w, &format!("/activity{q}")).await;
+        assert_eq!(page_data("/activity", &body)["hours"], want, "{q}");
+        let (status, json) = get_with(&w.base, &format!("/activity.json{q}"), None).await;
+        assert_eq!(status, 200, "{q}");
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["hours"], want, "{q}");
+    }
+}
+
+#[tokio::test]
+async fn activity_hours_that_are_not_a_number_are_refused() {
+    let w = world(&[]).await;
+    let (status, _) = get_with(&w.base, "/activity?hours=abc", None).await;
+    assert_eq!(status, 400);
+    let (status, _) = get_with(&w.base, "/activity.json?hours=abc", None).await;
+    assert_eq!(status, 400);
+}
+
+#[tokio::test]
+async fn activity_hours_bound_the_window() {
+    // The bulk events are one hour old: inside ?hours=2, and outside it
+    // once they are moved two hours further back.
+    let w = world(&[]).await;
+    bulk_events(&w, 3).await;
+    let (_, json) = get_with(&w.base, "/activity.json?hours=2", None).await;
+    let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let n = |v: &serde_json::Value| {
+        activity_items(v)
+            .iter()
+            .filter(|i| {
+                i["kind"] == "project_updated" && i["data"].as_str().unwrap().contains("bulk")
+            })
+            .count()
+    };
+    assert_eq!(n(&v), 3, "{v}");
+    // Move the bulk events out of the two-hour window.
+    sqlx::query("UPDATE events SET at = at - 7200000 WHERE data LIKE '%bulk%'")
+        .execute(w.svc.pool())
+        .await
+        .unwrap();
+    let (_, json) = get_with(&w.base, "/activity.json?hours=2", None).await;
+    let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(n(&v), 0, "{v}");
 }
 
 #[tokio::test]
@@ -690,7 +819,7 @@ async fn an_exclusion_survives_a_project_rename() {
         let (status, _) = get_with(&w.base, path, None).await;
         assert_eq!(status, 404, "{path}");
     }
-    for path in ["/", "/inbox", "/activity"] {
+    for path in ["/", "/inbox", "/activity", "/activity.json"] {
         let body = page(&w, path).await;
         assert!(!body.contains("QUIET"), "{path}: {body}");
         assert_no_hidden(path, &body);
@@ -805,6 +934,22 @@ async fn a_proposed_title_with_html_reaches_the_inbox_escaped() {
     assert!(!body.contains("<u>"), "raw HTML: {body}");
 }
 
+/// The activity feed is a Svelte page too: a task title in an event reaches
+/// the shell and `/activity.json` escaped (web/test/activity.test.ts).
+#[tokio::test]
+async fn a_task_title_with_html_reaches_the_activity_escaped() {
+    let w = world(&["SECRET"]).await;
+    let body = page(&w, "/activity").await;
+    assert!(
+        body.contains("\\u003cu\\u003et-proposed\\u003c/u\\u003e"),
+        "{body}"
+    );
+    assert!(!body.contains("<u>"), "raw HTML: {body}");
+    let (_, json) = get_with(&w.base, "/activity.json", None).await;
+    assert!(json.contains("\\u003cu\\u003et-proposed"), "{json}");
+    assert!(!json.contains("<u>"), "{json}");
+}
+
 #[tokio::test]
 async fn a_hidden_key_answers_like_a_missing_one() {
     let w = world(&["SECRET"]).await;
@@ -885,9 +1030,10 @@ async fn bulk_events(w: &World, n: i64) {
     .unwrap();
 }
 
-/// The data cell of bulk event `i` on the activity page.
-fn bulk_cell(i: i64) -> String {
-    format!(">{{&#34;bulk&#34;:{i}}}</code>")
+/// Whether the activity data lists bulk event `i`.
+fn has_bulk(data: &serde_json::Value, i: i64) -> bool {
+    let want = format!("{{\"bulk\":{i}}}");
+    activity_items(data).iter().any(|e| e["data"] == want)
 }
 
 #[tokio::test]
@@ -895,9 +1041,12 @@ async fn activity_says_when_it_drops_older_events() {
     let w = world(&["SECRET"]).await;
     bulk_events(&w, 1500).await;
     let body = page(&w, "/activity").await;
-    assert!(body.contains("only the newest 1000 are listed"), "{body}");
-    assert!(body.contains(&bulk_cell(1500)), "{body}");
-    assert!(!body.contains(&bulk_cell(500)), "{body}");
+    let data = page_data("/activity", &body);
+    assert_eq!(data["dropped_older"], true, "{body}");
+    assert!(data["stopped_at"].is_null(), "{body}");
+    assert_eq!(activity_items(&data).len(), 1000);
+    assert!(has_bulk(&data, 1500));
+    assert!(!has_bulk(&data, 500));
 }
 
 #[tokio::test]
@@ -905,14 +1054,15 @@ async fn activity_says_when_it_stops_before_the_newest_events() {
     let w = world(&["SECRET"]).await;
     bulk_events(&w, 20_500).await;
     let body = page(&w, "/activity").await;
-    assert!(
-        body.contains("more than 20000 events") && body.contains("not the newest ones"),
-        "{body}"
-    );
-    assert!(!body.contains("only the newest"), "{body}");
+    let data = page_data("/activity", &body);
+    assert!(data["stopped_at"].is_string(), "{body}");
+    assert_eq!(data["events_read_max"], 20_000);
+    assert_eq!(activity_items(&data).len(), 1000);
     // Shown up to the last event read; the newest ones are not reached.
-    assert!(body.contains(&bulk_cell(19_000)), "{body}");
-    assert!(!body.contains(&bulk_cell(20_500)), "{body}");
+    assert!(has_bulk(&data, 19_000));
+    assert!(!has_bulk(&data, 20_500));
+    // The newest item shown is the one the notice names.
+    assert_eq!(activity_items(&data)[0]["at"], data["stopped_at"]);
 }
 
 /// The time every badge fixture is built at, and what it reads as in the

@@ -122,6 +122,45 @@ pub(super) struct InboxItem {
     pub excerpt: String,
 }
 
+/// `/activity` and `/activity.json`: the catch-up feed for the last `hours`,
+/// newest first, over every project the UI shows.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct ActivityData {
+    /// The window, after `?hours=` is defaulted and clamped.
+    pub hours: i64,
+    /// Older events in the window were dropped to keep the newest `limit`.
+    pub dropped_older: bool,
+    /// The read stopped before the end of the window: the time of the last
+    /// event read, which is the newest event shown.
+    pub stopped_at: Option<String>,
+    /// The most events the page reads from the window.
+    pub events_read_max: usize,
+    /// The most events the page lists.
+    pub limit: usize,
+    pub items: Vec<ActivityItem>,
+}
+
+/// One event of the activity feed.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct ActivityItem {
+    /// Event time, formatted by `ts::fmt` (UTC).
+    pub at: String,
+    /// The actor, or `server` when the event has none.
+    pub actor: String,
+    pub kind: String,
+    pub project: Option<String>,
+    /// The task's reference, `KEY-N`.
+    pub task: Option<String>,
+    pub task_title: Option<String>,
+    /// The event's data as JSON text, clipped; empty when it has none.
+    pub data: String,
+    /// Set when the event is a handoff.
+    pub handoff_title: Option<String>,
+    pub left_to_do: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -131,7 +170,12 @@ mod tests {
     /// file lists them. A new page adds its types here.
     fn bindings() -> String {
         let cfg = ts_rs::Config::new().with_large_int("number");
-        let decls = [InboxData::decl(&cfg), InboxItem::decl(&cfg)];
+        let decls = [
+            InboxData::decl(&cfg),
+            InboxItem::decl(&cfg),
+            ActivityData::decl(&cfg),
+            ActivityItem::decl(&cfg),
+        ];
         let mut out = String::from(
             "// Generated from crates/autobahn-server/src/web/app.rs by ts-rs. Do not edit.\n\
              // Regenerate: UPDATE_TS_BINDINGS=1 cargo test -p autobahn-server --lib ts_bindings\n",

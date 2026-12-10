@@ -18,6 +18,7 @@ export default defineConfig({
     rollupOptions: {
       input: {
         inbox: "inbox.html",
+        activity: "activity.html",
       },
     },
   },

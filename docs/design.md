@@ -12,7 +12,7 @@ same audit record whichever interface it came through.
 |---|---|---|
 | Backend | Rust, axum, sqlx | Single binary; the MCP SDK (`rmcp`) is Rust-native. |
 | Storage | SQLite with FTS5 | One file to back up; full-text search without another service. Postgres if we ever need more than one server process. |
-| Frontend | Svelte + Vite + TypeScript in `web/`, built into `crates/autobahn-server/web-dist/` (committed) and embedded in the binary; one HTML shell per page with its data embedded as JSON | Decided by the owner on 2026-12-10 (AB-165), replacing askama templates (AB-6, 2026-12-09). `/inbox` is served by the app; the other pages are askama templates. A cargo build needs no Node. See "Web UI" and `docs/journal/2026-12-10-web-ui-svelte.md`. |
+| Frontend | Svelte + Vite + TypeScript in `web/`, built into `crates/autobahn-server/web-dist/` (committed) and embedded in the binary; one HTML shell per page with its data embedded as JSON | Decided by the owner on 2026-12-10 (AB-165), replacing askama templates (AB-6, 2026-12-09). `/inbox` and `/activity` are served by the app; the other pages are askama templates. A cargo build needs no Node. See "Web UI" and `docs/journal/2026-12-10-web-ui-svelte.md`. |
 | Deployment | Self-hosted, small team | Bearer tokens per actor. The web UI has no login yet, and OIDC comes later. Its Host check blocks DNS rebinding from a browser; it does not limit which clients can read. Any client that can connect to the listen address can read every page, so access is limited by the listen address or a firewall. |
 | Knowledge | Markdown in the database, exported to a git repo | DB is the source of truth so access control and versioning live in one place. `autobahn-server export` writes a tree of `.md` files for backup and offline reading. |
 | MCP transport | Streamable HTTP at `/mcp` | Agents on other machines connect to the same server. |
@@ -5509,8 +5509,8 @@ Renaming a project's key is not an MCP tool; see "Renaming a project".
 
 autobahn-server serves read-only HTML pages (AB-6) so the owner can see
 project status, including tasks other actors proposed, without an agent
-session. The code is `crates/autobahn-server/src/web/`. `/inbox` is served
-by the Svelte app in `web/`; the other pages are askama templates in
+session. The code is `crates/autobahn-server/src/web/`. `/inbox` and `/activity` are
+served by the Svelte app in `web/`; the other pages are askama templates in
 `crates/autobahn-server/templates/web/`. The migration plan and the
 remaining pages are in `docs/journal/2026-12-10-web-ui-svelte.md`.
 
@@ -5547,7 +5547,7 @@ The app:
 | `/inbox` | Proposed tasks, newest first, across projects, with creator and the first 300 characters of the body. Served by the Svelte app (`web/src/pages/Inbox.svelte`). |
 | `/t/{KEY-N}` | Body, acceptance, handoffs (markdown), attempts with review verdicts and findings and each attempt's tokens and notional cost, usage totals with a link to the attempts table, history. A task with a workstream shows the workstream's label next to its state and priority, linking to the filtered board. |
 | `/d/{KEY}/{path}` | One project doc, rendered. |
-| `/activity?hours=N` | The catch-up feed for the last N hours (default 24, at most 720), newest first, 1000 events at most. `catch_up` pages oldest first and the page reads at most 20 pages of 1000: when the window has more events than that, it shows the 1000 events up to the last one read, not the newest, and says so. |
+| `/activity?hours=N` | The catch-up feed for the last N hours (default 24, at most 720), newest first, 1000 events at most. `catch_up` pages oldest first and the page reads at most 20 pages of 1000: when the window has more events than that, it shows the 1000 events up to the last one read, not the newest, and says so. A `?hours=` that is not an integer answers 400; one outside 1 to 720 is clamped. Served by the Svelte app (`web/src/pages/Activity.svelte`). |
 | `/usage?days=N` | Notional spend over the last N UTC days, today included (default 30; 7, 30, 90 and 365 offered; 1 to 365 accepted): by project (attempts, reviews, lead sessions, the unattributed part of lead), per day by kind (chart), by kind, by model and worker, and the top 20 tasks by spend, each linked to `/t/{REF}`. |
 
 JSON endpoints, beside the pages and under the same Host check, no token:
@@ -5555,6 +5555,7 @@ JSON endpoints, beside the pages and under the same Host check, no token:
 | Route | Data |
 |---|---|
 | `/inbox.json` | The inbox's data, as embedded in `/inbox`: `items`, each with `reference`, `project`, `title`, `creator`, `created` and `excerpt`. |
+| `/activity.json?hours=N` | The activity page's data, as embedded in `/activity`: `hours` (after clamping), `dropped_older`, `stopped_at` (the time of the newest event shown when the read stopped early, else null), `events_read_max`, `limit`, and `items`, each with `at`, `actor`, `kind`, `project`, `task`, `task_title`, `data`, `handoff_title` and `left_to_do`. Hidden projects' events are left out. |
 | `/usage.json?days=N` | The `/usage` page's figures. |
 | `/heatmaps.json` | The overview's heatmaps: events, completions, notional cost and tokens per UTC day over the last 365 days, across visible projects. |
 | `/p/{KEY}/usage.json?days=N` | The project page's usage section: `usage` (as `/usage.json`, for the one project, top 10 tasks) and `heatmaps`. A hidden key answers 404, like a missing one. |

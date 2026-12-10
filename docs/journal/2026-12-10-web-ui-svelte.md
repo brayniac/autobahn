@@ -291,7 +291,7 @@ sanitized the string.
 
 | Page | What it needs |
 |---|---|
-| `/activity` | `ActivityData` (hours, the `dropped_older` and `stopped_at` notices, limits, items with handoff title and left-to-do); `/activity.json`. No markdown. Smallest of the rest. |
+| `/activity` | Done in AB-166 ([entry](2026-12-10-web-ui-activity.md)): `ActivityData`, `/activity.json`. |
 | `/p/KEY/about` | `AboutData` with `summary_html` from `markdown::render`; the first `{@html}`, with the per-line eslint exception. |
 | `/d/KEY/path` | Doc page: `DocData` with server-rendered `html`. |
 | `/usage` | Port with the usage JSON already served by `/usage.json`; Chart.js as an npm dependency (4.6.3 exact) and the per-day chart as a component; delete `CHART_JS_PATH` and the checksum test once no askama page loads it. |

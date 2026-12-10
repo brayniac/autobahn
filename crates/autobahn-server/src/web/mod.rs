@@ -160,6 +160,7 @@ pub fn router(hosts: Arc<Vec<String>>, exclude: Vec<String>) -> Router<Service> 
         .route("/inbox", get(inbox))
         .route("/inbox.json", get(inbox_json))
         .route("/activity", get(activity))
+        .route("/activity.json", get(activity_json))
         .route("/p/{key}", get(project))
         .route("/p/{key}/about", get(about))
         .route("/t/{reference}", get(task))
@@ -1196,35 +1197,21 @@ async fn doc(
 
 // ---- Activity -------------------------------------------------------------
 
-struct FeedItem {
-    at: String,
-    actor: String,
-    kind: String,
-    project: Option<String>,
-    task: Option<String>,
-    task_title: Option<String>,
-    data: String,
-    handoff_title: Option<String>,
-    left_to_do: Option<String>,
-}
-
-impl From<CatchUpEvent> for FeedItem {
-    fn from(e: CatchUpEvent) -> Self {
-        let (handoff_title, left_to_do) = match e.handoff {
-            Some(h) => (Some(h.title), h.left_to_do),
-            None => (None, None),
-        };
-        FeedItem {
-            at: ts::fmt(e.at),
-            actor: e.actor.unwrap_or_else(|| "server".into()),
-            kind: e.kind,
-            project: e.project,
-            task: e.task,
-            task_title: e.task_title,
-            data: data_text(&e.data),
-            handoff_title,
-            left_to_do,
-        }
+fn feed_item(e: CatchUpEvent) -> app::ActivityItem {
+    let (handoff_title, left_to_do) = match e.handoff {
+        Some(h) => (Some(h.title), h.left_to_do),
+        None => (None, None),
+    };
+    app::ActivityItem {
+        at: ts::fmt(e.at),
+        actor: e.actor.unwrap_or_else(|| "server".into()),
+        kind: e.kind,
+        project: e.project,
+        task: e.task,
+        task_title: e.task_title,
+        data: data_text(&e.data),
+        handoff_title,
+        left_to_do,
     }
 }
 
@@ -1233,34 +1220,17 @@ struct ActivityQ {
     hours: Option<i64>,
 }
 
-#[derive(Template)]
-#[template(path = "web/activity.html")]
-struct ActivityPage {
-    title: String,
-    hours: i64,
-    /// Older events in the window were dropped to keep the newest
-    /// `ACTIVITY_LIMIT` that were read.
-    dropped_older: bool,
-    /// The read stopped before the end of the window: the time of the last
-    /// event read, which is the newest event shown.
-    stopped_at: Option<String>,
-    events_read_max: usize,
-    limit: usize,
-    items: Vec<FeedItem>,
-}
-
 /// The catch-up feed for the last `hours` (default 24, at most 30 days),
 /// newest first, over every project the UI shows. It passes an explicit
 /// start time, so the call never reads or moves a catch-up mark.
-async fn activity(
-    State(svc): State<Service>,
-    Extension(ui): Extension<Arc<Ui>>,
-    Query(q): Query<ActivityQ>,
-) -> Page {
+async fn activity_data(
+    svc: &Service,
+    ui: &Ui,
+    hours: Option<i64>,
+) -> Result<app::ActivityData, Error> {
     let v = viewer();
-    let hidden = Hidden::load(&svc, &v, &ui).await?;
-    let hours = q
-        .hours
+    let hidden = Hidden::load(svc, &v, ui).await?;
+    let hours = hours
         .unwrap_or(DEFAULT_ACTIVITY_HOURS)
         .clamp(1, MAX_ACTIVITY_HOURS);
     let projects: Vec<String> = svc
@@ -1308,23 +1278,40 @@ async fn activity(
             stopped_at = events.last().map(|e| ts::fmt(e.at));
         }
     }
-    let items: Vec<FeedItem> = events
+    let items = events
         .into_iter()
         .rev()
         .filter(|e| !hidden.has_opt(e.project.as_deref()))
-        .map(Into::into)
+        .map(feed_item)
         .collect();
-    Ok(Html(
-        ActivityPage {
-            title: "Activity".into(),
-            hours,
-            dropped_older,
-            stopped_at,
-            events_read_max: ACTIVITY_PAGES * ACTIVITY_PAGE_SIZE as usize,
-            limit: ACTIVITY_LIMIT,
-            items,
-        }
-        .render()?,
+    Ok(app::ActivityData {
+        hours,
+        dropped_older,
+        stopped_at,
+        events_read_max: ACTIVITY_PAGES * ACTIVITY_PAGE_SIZE as usize,
+        limit: ACTIVITY_LIMIT,
+        items,
+    })
+}
+
+async fn activity(
+    State(svc): State<Service>,
+    Extension(ui): Extension<Arc<Ui>>,
+    Query(q): Query<ActivityQ>,
+) -> Page {
+    Ok(app::shell(
+        "activity.html",
+        &activity_data(&svc, &ui, q.hours).await?,
+    )?)
+}
+
+async fn activity_json(
+    State(svc): State<Service>,
+    Extension(ui): Extension<Arc<Ui>>,
+    Query(q): Query<ActivityQ>,
+) -> Result<Response, WebError> {
+    Ok(usage::json_response(
+        &activity_data(&svc, &ui, q.hours).await?,
     ))
 }
 
