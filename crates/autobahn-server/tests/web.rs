@@ -1432,7 +1432,7 @@ async fn a_filtered_board_counts_its_own_tasks_and_warns_past_the_limit() {
         .await;
     }
     let body = page(&w, "/p/WEB?ws=login").await;
-    assert!(body.contains("1 open tasks are not shown"), "{body}");
+    assert!(body.contains(">1 open tasks are not shown"), "{body}");
 }
 
 #[tokio::test]
