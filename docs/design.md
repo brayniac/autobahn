@@ -5576,11 +5576,11 @@ in this order:
 6. Quiet (grey): none of the above.
 
 Needs you counts the attention list the page already reads; the other rules
-use the task counts from `project_brief`. The badge adds no query. The overview's last activity is relative
-("just now" under a minute, then "N min ago", "N h ago", "N d ago", "N
-mo ago", and "never" for a project with no events), computed against the
-server's clock at render time; the cell's `title` carries the exact UTC
-timestamp. `rel_age` is the one place that decides those words.
+use the task counts from `project_brief`. The badge adds no query. The
+overview's last activity is relative ("just now" under a minute, then "N min
+ago", "N h ago", "N d ago", "N mo ago", and "never" for a project with no
+events), computed against the server's clock at render time; the cell's
+`title` carries the exact UTC timestamp. `rel_age` is the one place that decides those words.
 
 Limits: the board shows the first 100 open tasks (`project_brief`'s limit)
 and says how many it leaves out; the overview calls `project_brief` once per

@@ -75,8 +75,8 @@ and a `v<digit>` tag builds the server's Debian package.
   reads "just now", "N min ago", "N h ago", "N d ago", "N mo ago" or
   "never", measured at the server's clock, with the exact UTC timestamp in
   the cell's `title`. The overview now lists every project, not only the
-  active ones, so a paused project shows its status instead of disappearing. Rows are
-  ordered with active projects first, then by project key.
+  active ones, so a paused project shows its status instead of disappearing.
+  Rows are ordered with active projects first, then by project key.
 
 ## 0.1.19 - 2026-12-10
 
