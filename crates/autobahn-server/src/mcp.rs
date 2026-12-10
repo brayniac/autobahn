@@ -525,7 +525,7 @@ impl Mcp {
         out(self.svc.create_customer(Some(&a), &p.slug, &p.name).await)
     }
 
-    #[tool(description = "Create a project under a customer.")]
+    #[tool(description = "Create a project under a customer. Refused for a held actor.")]
     async fn create_project(
         &self,
         Extension(parts): Extension<Parts>,
@@ -546,7 +546,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Change a project's name, summary, status, repo or the repos its maintainer sweeps."
+        description = "Change a project's name, summary, status, repo or the repos its maintainer sweeps. Refused for a held actor."
     )]
     async fn update_project(
         &self,
@@ -706,7 +706,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Create a workstream: the goal a set of tasks in one project serves, e.g. \"inference gateway\". Give a done condition for a bounded goal; omit it for a standing one such as \"worker reliability\". A kind of change that never ends (performance, correctness) is a label on tasks, not a workstream."
+        description = "Create a workstream: the goal a set of tasks in one project serves, e.g. \"inference gateway\". Give a done condition for a bounded goal; omit it for a standing one such as \"worker reliability\". A kind of change that never ends (performance, correctness) is a label on tasks, not a workstream. Refused for a held actor."
     )]
     async fn create_workstream(
         &self,
@@ -731,7 +731,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Change a workstream's name, goal, done condition or state (active, paused or done). The slug cannot change."
+        description = "Change a workstream's name, goal, done condition or state (active, paused or done). The slug cannot change. Refused for a held actor."
     )]
     async fn update_workstream(
         &self,
@@ -915,7 +915,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Finish a task: move it to done (or review), clear the lease and record a summary of what was done. A held actor, or one that cannot claim, can complete only a task whose lease it holds. Returns the task's identity, state and lease, not its body."
+        description = "Finish a task: move it to done (or review), clear the lease and record a summary of what was done. A held actor, or one that cannot claim, can complete only a task whose lease it holds and that has not expired. Returns the task's identity, state and lease, not its body."
     )]
     async fn complete_task(
         &self,

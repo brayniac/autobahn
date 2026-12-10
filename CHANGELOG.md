@@ -27,6 +27,16 @@ and a `v<digit>` tag builds the server's Debian package.
   project, for every customer, is visible to any client that can connect.
   `serve` logs a warning when the UI list is empty and the metrics list is
   not.
+### Fixed
+
+- A held actor could call `update_project` and rewrite a project's summary
+  (shown first by `project_brief` to every lead and worker) or its `repos`
+  (which `maintain` sweeps). `create_project`, `update_project`,
+  `create_workstream` and `update_workstream` now return a forbidden error
+  for a held actor. `write_doc` is unchanged. Present since 0.1.18 (AB-155).
+- A held actor, or one with `can_claim` off, could complete a task whose own
+  lease had expired but the sweeper had not yet cleared. `complete_task` now
+  refuses it. Present since 0.1.18.
 
 ## 0.1.18 - 2026-12-09
 

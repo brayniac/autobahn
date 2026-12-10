@@ -782,15 +782,16 @@ impl Service {
         // can_claim off does no task work. Either may complete only a task
         // whose lease it holds (a held actor with can_claim on, such as the
         // maintainer's triage worker, takes one with claim_task).
+        let now = self.clock.now();
         if (actor.is_held() || !actor.can_claim)
-            && before.lease_actor_id.as_deref() != Some(actor.id.as_str())
+            && !(before.lease_actor_id.as_deref() == Some(actor.id.as_str())
+                && before.lease_expires_at.is_some_and(|e| e > now))
         {
             return Err(Error::Forbidden(format!(
-                "{} can complete only a task it holds the lease on ({} is not leased by it)",
+                "{} can complete only a task it holds the lease on ({} is not leased by it, or its lease has expired)",
                 actor.display, before.reference
             )));
         }
-        let now = self.clock.now();
         if let Some(msg) = foreign_lease(&before, actor, now) {
             return Err(Error::Conflict(msg));
         }

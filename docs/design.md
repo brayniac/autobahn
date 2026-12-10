@@ -280,7 +280,9 @@ trusted actor has accepted it.
   `complete_task` by a held actor is refused, as a forbidden call naming
   the actor, unless the actor holds the task's lease; the same applies to
   an actor with `can_claim` false, trusted or held. A held actor that can
-  claim completes a task it has claimed.
+  claim completes a task it has claimed, while the lease is live: a lease
+  past `lease_expires_at` that the sweeper has not yet cleared no longer
+  lets it complete (AB-156).
 - A held actor's `update_task` that changes a task's title, body,
   acceptance or labels (to a value different from the current one; labels
   are compared after normalising, so a reordering or a change of case is no
@@ -329,7 +331,13 @@ trusted actor has accepted it.
   an accepted task and then write, without review, handoffs on the tasks it
   leases, which the next worker reads first. Any held actor, claiming or
   not, can also write docs, add progress notes to tasks it can see, and set
-  priority, assignee and workstream. With `can_claim` off (the paper
+  priority, assignee and the workstream of a task. It cannot write a
+  project or workstream row: `create_project`, `update_project`,
+  `create_workstream` and `update_workstream` return a forbidden error
+  naming the actor (AB-156), because `project_brief` shows a project's
+  summary first to every lead and worker and `repos` decides what
+  `maintain` sweeps. `create_customer` is admin-only; `project-rename` and
+  the training settings are CLI-only. With `can_claim` off (the paper
   finder) an actor does no task work: it cannot take a lease, so it cannot
   write handoffs or complete tasks. `actor-claim HANDLE [--agent NAME]
   allow|deny` changes an existing actor; leases it already holds run until

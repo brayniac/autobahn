@@ -174,6 +174,19 @@ fn group_by_workstream(
     (active, paused)
 }
 
+/// A held actor cannot write a project or workstream row: the summary is
+/// shown first by `project_brief` to every lead and worker, and `repos`
+/// decides what `maintain` sweeps.
+pub(super) fn refuse_held_project_write(actor: &Actor, tool: &str) -> Result<()> {
+    if actor.is_held() {
+        return Err(Error::Forbidden(format!(
+            "{} is held and cannot call {tool}: project and workstream writes need a trusted actor",
+            actor.display
+        )));
+    }
+    Ok(())
+}
+
 impl Service {
     /// Create a customer. `actor` is `None` for CLI bootstrap; otherwise it
     /// must be an admin.
@@ -266,6 +279,7 @@ impl Service {
         summary: &str,
         repo: Option<&str>,
     ) -> Result<Project> {
+        refuse_held_project_write(actor, "create_project")?;
         let key = key.to_ascii_uppercase();
         validate_key(&key)?;
         let repo = normalize_repo(repo)?;
@@ -320,6 +334,7 @@ impl Service {
         repo: Option<&str>,
         repos: Option<&[String]>,
     ) -> Result<Project> {
+        refuse_held_project_write(actor, "update_project")?;
         let p = self.resolve_project(actor, key).await?;
         let new_repos = repos.map(normalize_repos).transpose()?;
         // Some("") clears the repo; None leaves it unchanged.
