@@ -281,7 +281,7 @@ struct Span {
 
 /// The task a window `[start, end]` is attributed to: the only span that
 /// overlaps it, else `None`.
-fn attributed<'a>(spans: &'a [Span], start: i64, end: i64) -> Option<&'a str> {
+fn attributed(spans: &[Span], start: i64, end: i64) -> Option<&str> {
     let mut hit = spans.iter().filter(|s| s.start <= end && start <= s.end);
     match (hit.next(), hit.next()) {
         (Some(s), None) => Some(&s.task_id),
@@ -621,7 +621,8 @@ impl Service {
             lead: UsageTotals,
         }
         let mut days: BTreeMap<i64, Day> = BTreeMap::new();
-        let sources: [(Vec<Dated>, fn(&mut Day) -> &mut UsageTotals); 3] = [
+        type Field = fn(&mut Day) -> &mut UsageTotals;
+        let sources: [(Vec<Dated>, Field); 3] = [
             (attempts, |d| &mut d.attempts),
             (reviews, |d| &mut d.reviews),
             (lead, |d| &mut d.lead),
