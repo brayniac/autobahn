@@ -90,6 +90,7 @@ pub fn router(hosts: Arc<Vec<String>>, exclude: Vec<String>) -> Router<Service> 
         .route("/inbox", get(inbox))
         .route("/activity", get(activity))
         .route("/p/{key}", get(project))
+        .route("/p/{key}/about", get(about))
         .route("/t/{reference}", get(task))
         .route("/d/{project}/{*path}", get(doc))
         .layer(Extension(Arc::new(Ui { exclude })))
@@ -432,6 +433,37 @@ async fn project(
             events: brief.recent_events.into_iter().map(Into::into).collect(),
             docs: brief.docs,
             project: brief.project,
+        }
+        .render()?,
+    ))
+}
+
+// ---- Project about page -------------------------------------------------
+
+#[derive(Template)]
+#[template(path = "web/about.html")]
+struct AboutPage {
+    title: String,
+    project: Project,
+    /// The summary as HTML, or `None` when it is empty.
+    summary_html: Option<String>,
+}
+
+/// The project's summary, on its own page and rendered as markdown.
+async fn about(
+    State(svc): State<Service>,
+    Extension(ui): Extension<Arc<Ui>>,
+    Path(key): Path<String>,
+) -> Page {
+    let v = viewer();
+    let hidden = Hidden::load(&svc, &v, &ui).await?;
+    let p = hidden.project(&svc, &v, &key).await?;
+    let summary = p.summary.trim();
+    Ok(Html(
+        AboutPage {
+            title: format!("About {} · {}", p.key, p.name),
+            summary_html: (!summary.is_empty()).then(|| markdown::render(summary)),
+            project: p,
         }
         .render()?,
     ))

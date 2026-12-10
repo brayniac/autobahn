@@ -19,6 +19,12 @@ const T_PROPOSED: &str = "<u>t-proposed</u>";
 const T_WORKSTREAM: &str = "<u>t-ws</u>";
 const T_DOC: &str = "<u>t-doc</u>";
 
+/// The WEB project's summary: markdown that the About page must render as
+/// markup, and raw HTML that must render escaped.
+const WEB_SUMMARY: &str = "The **main** site.\n\n- one item\n- <script>alert('summary')</script>";
+/// What `/p/WEB` must not show once the summary moved to `/p/WEB/about`.
+const NOT_ON_THE_PROJECT_PAGE: [&str; 2] = ["The **main** site", "<strong>main</strong>"];
+
 fn escaped(s: &str) -> String {
     s.replace('<', "&#60;").replace('>', "&#62;")
 }
@@ -45,7 +51,7 @@ async fn world(ui_exclude: &[&str]) -> World {
     svc.create_customer(None, "globex", "Globex").await.unwrap();
     svc.add_member("acme", "alice").await.unwrap();
     svc.add_member("acme", "bob").await.unwrap();
-    svc.create_project(&alice, "acme", "WEB", "Website", "the site", None)
+    svc.create_project(&alice, "acme", "WEB", "Website", WEB_SUMMARY, None)
         .await
         .unwrap();
     svc.create_project(&alice, "acme", "SECRET", "Hush", "", None)
@@ -271,11 +277,12 @@ fn assert_no_hidden(path: &str, body: &str) {
     }
 }
 
-const PAGES: [&str; 6] = [
+const PAGES: [&str; 7] = [
     "/",
     "/inbox",
     "/activity",
     "/p/WEB",
+    "/p/WEB/about",
     "/t/WEB-1",
     "/d/WEB/runbooks/deploy",
 ];
@@ -324,6 +331,49 @@ async fn project_page_shows_board_workstreams_activity_and_docs() {
     // The trusted creator of WEB-1 is not marked.
     assert!(!body.contains("created by alice<"), "{body}");
     assert_no_hidden("/p/WEB", &body);
+}
+
+#[tokio::test]
+async fn project_page_links_to_the_about_page_only_when_there_is_a_summary() {
+    let w = world(&["SECRET"]).await;
+    let body = page(&w, "/p/WEB").await;
+    assert!(
+        body.contains("href=\"/p/WEB/about\""),
+        "About link missing: {body}"
+    );
+    for gone in NOT_ON_THE_PROJECT_PAGE {
+        assert!(!body.contains(gone), "{gone} still on /p/WEB: {body}");
+    }
+    // SECRET has no summary, so no About link.
+    let w = world(&[]).await;
+    let body = page(&w, "/p/SECRET").await;
+    assert!(!body.contains("/about"), "{body}");
+    assert!(body.contains("<h1>SECRET"), "{body}");
+}
+
+#[tokio::test]
+async fn about_page_renders_the_summary_as_markdown() {
+    let w = world(&["SECRET"]).await;
+    let body = page(&w, "/p/WEB/about").await;
+    for want in [
+        "<h1>WEB", // the key, then the name
+        "Website",
+        "<strong>main</strong>",          // **bold**
+        "<li>one item</li>",              // a list
+        "&lt;script&gt;alert('summary')", // raw HTML escaped
+        "href=\"/p/WEB\"",                // a way back
+    ] {
+        assert!(body.contains(want), "{want} missing: {body}");
+    }
+    assert!(!body.contains("<script"), "{body}");
+}
+
+#[tokio::test]
+async fn about_page_of_a_project_without_a_summary_says_so() {
+    let w = world(&[]).await;
+    let body = page(&w, "/p/SECRET/about").await;
+    assert!(body.contains("No summary."), "{body}");
+    assert!(!body.contains("<strong>"), "{body}");
 }
 
 #[tokio::test]
@@ -431,6 +481,7 @@ async fn hidden_project_pages_are_not_found() {
         "/t/SECRET-1",
         "/t/SECRET-2",
         "/d/SECRET/plans",
+        "/p/SECRET/about",
     ] {
         let (status, body) = get_with(&w.base, path, None).await;
         assert_eq!(status, 404, "{path}: {body}");
@@ -448,7 +499,13 @@ async fn an_exclusion_survives_a_project_rename() {
         .rename_project("SECRET", "QUIET", false)
         .await
         .unwrap();
-    for path in ["/p/QUIET", "/t/QUIET-1", "/d/QUIET/plans", "/p/SECRET"] {
+    for path in [
+        "/p/QUIET",
+        "/t/QUIET-1",
+        "/d/QUIET/plans",
+        "/p/SECRET",
+        "/p/QUIET/about",
+    ] {
         let (status, _) = get_with(&w.base, path, None).await;
         assert_eq!(status, 404, "{path}");
     }
@@ -564,6 +621,9 @@ async fn a_hidden_key_answers_like_a_missing_one() {
         ("/p/SECRET", "/p/NOPES"),
         ("/d/secret/plans", "/d/nopes/plans"),
         ("/d/SECRET/plans", "/d/NOPES/plans"),
+        ("/p/SECRET/about", "/p/NOPES/about"),
+        ("/p/secret/about", "/p/nope/about"),
+        ("/p/SECRET/about", "/p/nope/about"),
     ] {
         let (hs, hb) = get_with(&w.base, hidden, None).await;
         let (ms, mb) = get_with(&w.base, missing, None).await;

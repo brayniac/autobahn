@@ -1,8 +1,7 @@
 {% extends "web/base.html" %}
 {% block content %}
-<h1>{{ project.key }} · {{ project.name }}</h1>
+<h1>{{ project.key }} · {{ project.name }}{% if !project.summary.is_empty() %} <a class="about" href="/p/{{ project.key|urlencode }}/about">About</a>{% endif %}</h1>
 <p class="muted">{{ project.customer }} · {{ project.status }}{% if let Some(repo) = project.repo %} · {{ repo }}{% endif %}</p>
-{% if !project.summary.is_empty() %}<p>{{ project.summary }}</p>{% endif %}
 
 <section>
 <h2>Board</h2>

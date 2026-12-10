@@ -14,6 +14,13 @@ and a `v<digit>` tag builds the server's Debian package.
   `can_accept` on, declines. An actor with `can_claim` off and
   `can_accept` on can still decline.
 
+- autobahn-server: the web UI no longer prints a project's summary as plain
+  text above the board. `/p/KEY` links to a new page, `/p/KEY/about`, that
+  shows the summary rendered as markdown (headings, lists, code and links,
+  with raw HTML escaped as text), or says "No summary." The link is there
+  only when the summary is not empty. A project the UI hides still answers
+  404 on `/p/KEY/about`, as it does on `/p/KEY`.
+
 ## 0.1.19 - 2026-12-10
 
 ### Upgrading from 0.1.18
