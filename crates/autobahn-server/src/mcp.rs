@@ -17,7 +17,9 @@ use crate::model::{
     NewHandoff, NewReview, Project, ProjectStatus, ReviewAck, Task, TaskState, Workstream,
     WorkstreamState,
 };
-use crate::service::accounting::{AttemptUsage, ProjectUsage, TaskUsage};
+use crate::service::accounting::{
+    AttemptUsage, LeadMark, NewLeadUsage, ProjectUsage, RecordedLeadUsage, TaskUsage, UsageByDay,
+};
 use crate::service::{
     AttentionItem, CatchUp, CatchUpQuery, DocScope, NewTask, NewWorkstream, Service, TaskFilter,
     TaskPatch, WorkstreamPatch,
@@ -310,6 +312,32 @@ pub struct AttemptUsageArgs {
     /// Include every turn, not only the summary. Default false.
     #[serde(default)]
     pub turns: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct UsageByDayArgs {
+    /// Project key, e.g. "WEB".
+    pub project: String,
+    /// First day, `YYYY-MM-DD` (UTC), inclusive. Default: the earliest.
+    pub from: Option<String>,
+    /// Last day, `YYYY-MM-DD` (UTC), inclusive. Default: the latest.
+    pub to: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct LeadMarkArgs {
+    /// Project key, e.g. "WEB".
+    pub project: String,
+    /// The lead session's Claude Code session id.
+    pub session_id: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct RecordLeadUsageArgs {
+    /// Project key, e.g. "WEB".
+    pub project: String,
+    #[serde(flatten)]
+    pub usage: NewLeadUsage,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -843,7 +871,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Token usage of a task: each attempt and each review with its usage, their sums, and rounds (the number of attempts). Cost is notional; lead-session usage is not included."
+        description = "Token usage of a task: each attempt and each review with its usage, the lead-session windows attributed to it (those that overlap one of its lease intervals and no other task's lease interval), their sums, and rounds (the number of attempts). Cost is notional."
     )]
     async fn task_usage(
         &self,
@@ -855,7 +883,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Token usage of a project by worker and model: attempts, acceptance rate, usage of attempts and of their reviews, and notional cost per accepted task."
+        description = "Token usage of a project by worker and model: attempts, acceptance rate, usage of attempts and of their reviews, and notional cost per accepted task; and the project's lead-session usage (lead), split into the part attributed to one task and the unattributed rest."
     )]
     async fn project_usage(
         &self,
@@ -864,6 +892,48 @@ impl Mcp {
     ) -> Out<ProjectUsage> {
         let a = actor(&parts)?;
         out(self.svc.project_usage(&a, &p.project).await)
+    }
+
+    #[tool(
+        description = "Token usage of a project per UTC day: attempts and reviews on the day they were recorded, lead-session windows on the day of their last message, and the total. from and to (YYYY-MM-DD) bound the days. Cost is notional."
+    )]
+    async fn usage_by_day(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<UsageByDayArgs>,
+    ) -> Out<UsageByDay> {
+        let a = actor(&parts)?;
+        out(self
+            .svc
+            .usage_by_day(&a, &p.project, p.from.as_deref(), p.to.as_deref())
+            .await)
+    }
+
+    #[tool(
+        description = "Where a lead session's recorded usage ends: the time (Unix ms) of the last message in its recorded windows, or none. autobahn-client's record_lead_usage calls this; a lead calls the client's tool, not this one."
+    )]
+    async fn lead_usage_mark(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<LeadMarkArgs>,
+    ) -> Out<LeadMark> {
+        let a = actor(&parts)?;
+        out(self
+            .svc
+            .lead_usage_mark(&a, &p.project, &p.session_id)
+            .await)
+    }
+
+    #[tool(
+        description = "Store a lead session's usage windows (one UTC day and one model each, counts only) for a project. Windows ending at or before the session's mark were recorded before and are skipped; a window straddling the mark is refused. autobahn-client's record_lead_usage reads the transcript and calls this; a lead calls the client's tool, not this one."
+    )]
+    async fn record_lead_usage(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<RecordLeadUsageArgs>,
+    ) -> Out<RecordedLeadUsage> {
+        let a = actor(&parts)?;
+        out(self.svc.record_lead_usage(&a, &p.project, &p.usage).await)
     }
 
     #[tool(description = "A task's handoffs, newest first.")]

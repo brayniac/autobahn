@@ -395,7 +395,37 @@ async fn inbox_lists_proposed_tasks_with_creator_and_excerpt() {
 #[tokio::test]
 async fn task_page_renders_markdown_and_escapes_raw_html() {
     let w = world(&["SECRET"]).await;
+    // A lead window while WEB-1 holds the project's only lease is
+    // attributed to it and shown on its own row.
+    let (lead, _) = w
+        .svc
+        .create_token("alice", Some("claude-code"), "")
+        .await
+        .unwrap();
+    let now = chrono::Utc::now().timestamp_millis();
+    w.svc
+        .record_lead_usage(
+            &lead,
+            "WEB",
+            &serde_json::from_value(serde_json::json!({
+                "session_id": "lead-1",
+                "windows": [{
+                    "started_at": now,
+                    "ended_at": now,
+                    "model": "claude-opus-5-5",
+                    "usage": { "input_tokens": 4321, "output_tokens": 1, "turns": 3, "cost_usd": 1.5 },
+                }],
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
     let body = page(&w, "/t/WEB-1").await;
+    let lead_row = "<tr><th>Lead (attributed)</th><td>1</td><td>4321</td><td>1</td><td>0 / 0</td><td>3</td><td>1.50</td></tr>";
+    assert!(body.contains(lead_row), "{lead_row} missing: {body}");
+    let total_row = "<tr><th>Total</th><td>3</td><td>4321</td>";
+    assert!(body.contains(total_row), "{total_row} missing: {body}");
+    assert!(body.contains("Turns / model calls"), "{body}");
     for want in [
         "Fix the login form",
         "Login <strong>works</strong>",

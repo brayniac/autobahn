@@ -1,0 +1,223 @@
+//! End to end: a real autobahn-server and a Claude Code profile with one
+//! lead-session transcript. record_lead_usage sends the session's usage,
+//! and a second call after the transcript grows sends only the new messages.
+
+use std::io::Write;
+
+use autobahn_client::Client;
+use autobahn_client::tracker::Tracker;
+use autobahn_server::api;
+use autobahn_server::service::Service;
+
+fn msg(id: &str, ts: &str, input: i64) -> String {
+    format!(
+        r#"{{"type":"assistant","timestamp":"{ts}","message":{{"id":"{id}","model":"claude-opus-5-5","content":[{{"type":"text","text":"not sent"}}],"usage":{{"input_tokens":{input},"output_tokens":1}}}}}}"#
+    ) + "\n"
+}
+
+#[tokio::test]
+async fn recording_twice_sends_only_new_messages() {
+    let svc = Service::open("sqlite::memory:").await.unwrap();
+    let app = api::router(
+        svc.clone(),
+        api::Config {
+            allowed_hosts: vec![],
+            metrics_exclude_projects: vec![],
+            ui_exclude_projects: vec![],
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let alice = svc.create_user("alice", "Alice", false).await.unwrap();
+    svc.create_customer(None, "acme", "Acme").await.unwrap();
+    svc.add_member("acme", "alice").await.unwrap();
+    svc.create_project(&alice, "acme", "WEB", "Website", "", None)
+        .await
+        .unwrap();
+    let (_, tok) = svc
+        .create_token("alice", Some("claude-code"), "")
+        .await
+        .unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let client = Client {
+        tracker: Tracker::new(&base, &tok),
+        agent: "claude-code".into(),
+        default_dir: tmp.path().to_path_buf(),
+        machine: None,
+        state_dir: None,
+    };
+
+    let profile = tmp.path().join("profile");
+    let dir = profile.join("projects/-Users-x-repo");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("lead-1.jsonl");
+    std::fs::write(
+        &path,
+        msg("m1", "2026-12-09T23:00:00Z", 1) + &msg("m2", "2026-12-10T01:00:00Z", 2),
+    )
+    .unwrap();
+
+    let r = client
+        .record_lead_usage(&profile, "WEB", "lead-1")
+        .await
+        .unwrap();
+    assert_eq!((r.recorded, r.skipped, r.windows.len()), (2, 0, 2));
+    assert_eq!(r.since, None);
+
+    let again = client
+        .record_lead_usage(&profile, "WEB", "lead-1")
+        .await
+        .unwrap();
+    assert_eq!((again.recorded, again.windows.len()), (0, 0));
+    assert_eq!(again.mark, r.mark);
+    // With nothing new, the result names the latest message's time, so a
+    // lead whose session has been active since can tell its id is stale.
+    assert_eq!(again.last_message_at, r.mark);
+    assert!(
+        again
+            .note
+            .starts_with("no new messages since 2026-12-10T01:00:00Z"),
+        "{}",
+        again.note
+    );
+
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(msg("m3", "2026-12-10T02:00:00Z", 4).as_bytes())
+        .unwrap();
+    let third = client
+        .record_lead_usage(&profile, "WEB", "lead-1")
+        .await
+        .unwrap();
+    assert_eq!((third.recorded, third.windows.len()), (1, 1));
+    assert_eq!(third.since, r.mark);
+
+    let p = svc.project_usage(&alice, "WEB").await.unwrap();
+    assert_eq!(p.lead.totals.input_tokens, 7);
+    assert_eq!(p.lead.totals.turns, 3);
+    let days = svc.usage_by_day(&alice, "WEB", None, None).await.unwrap();
+    let lead: Vec<(String, i64)> = days
+        .days
+        .iter()
+        .map(|d| (d.day.clone(), d.lead.input_tokens))
+        .collect();
+    assert_eq!(
+        lead,
+        [("2026-12-09".to_string(), 1), ("2026-12-10".to_string(), 6)]
+    );
+}
+
+/// A recording that commits between a call's mark and its send (the
+/// background timer, or a second call) moves the session's mark, so the
+/// call's window straddles it and the server refuses it. The client reads
+/// again from the new mark and sends once more, so the call still records
+/// its messages, and none twice.
+#[tokio::test]
+async fn a_call_that_races_another_recording_reads_again_from_the_new_mark() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use autobahn_server::service::accounting::NewLeadUsage;
+    use autobahn_types::lead::LeadWindow;
+    use autobahn_types::usage::Usage;
+    use axum::extract::Request;
+    use axum::middleware::Next;
+
+    let svc = Service::open("sqlite::memory:").await.unwrap();
+    let alice = svc.create_user("alice", "Alice", false).await.unwrap();
+    svc.create_customer(None, "acme", "Acme").await.unwrap();
+    svc.add_member("acme", "alice").await.unwrap();
+    svc.create_project(&alice, "acme", "WEB", "Website", "", None)
+        .await
+        .unwrap();
+    let (lead, tok) = svc
+        .create_token("alice", Some("claude-code"), "")
+        .await
+        .unwrap();
+    let m1 = chrono::DateTime::parse_from_rfc3339("2026-12-10T01:00:00Z")
+        .unwrap()
+        .timestamp_millis();
+
+    // Before the client's first record_lead_usage reaches the server, record
+    // m1 the way the timer would have.
+    let raced = Arc::new(AtomicBool::new(false));
+    let (svc2, raced2) = (svc.clone(), raced.clone());
+    let race = axum::middleware::from_fn(move |req: Request, next: Next| {
+        let (svc, raced, lead) = (svc2.clone(), raced2.clone(), lead.clone());
+        async move {
+            let (parts, body) = req.into_parts();
+            let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+            if std::str::from_utf8(&bytes)
+                .unwrap_or("")
+                .contains("\"record_lead_usage\"")
+                && !raced.swap(true, Ordering::SeqCst)
+            {
+                svc.record_lead_usage(
+                    &lead,
+                    "WEB",
+                    &NewLeadUsage {
+                        session_id: "lead-1".into(),
+                        windows: vec![LeadWindow {
+                            started_at: m1,
+                            ended_at: m1,
+                            model: Some("claude-opus-5-5".into()),
+                            usage: Usage {
+                                input_tokens: Some(1),
+                                output_tokens: Some(1),
+                                turns: Some(1),
+                                ..Default::default()
+                            },
+                        }],
+                    },
+                )
+                .await
+                .unwrap();
+            }
+            next.run(Request::from_parts(parts, axum::body::Body::from(bytes)))
+                .await
+        }
+    });
+    let app = api::router(
+        svc.clone(),
+        api::Config {
+            allowed_hosts: vec![],
+            metrics_exclude_projects: vec![],
+            ui_exclude_projects: vec![],
+        },
+    )
+    .layer(race);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let tmp = tempfile::tempdir().unwrap();
+    let client = Client {
+        tracker: Tracker::new(&base, &tok),
+        agent: "claude-code".into(),
+        default_dir: tmp.path().to_path_buf(),
+        machine: None,
+        state_dir: None,
+    };
+    let profile = tmp.path().join("profile");
+    let dir = profile.join("projects/-Users-x-repo");
+    std::fs::create_dir_all(&dir).unwrap();
+    // One window, 01:00 to 02:00, which straddles the raced mark at 01:00.
+    std::fs::write(
+        dir.join("lead-1.jsonl"),
+        msg("m1", "2026-12-10T01:00:00Z", 1) + &msg("m2", "2026-12-10T02:00:00Z", 2),
+    )
+    .unwrap();
+
+    let r = client
+        .record_lead_usage(&profile, "WEB", "lead-1")
+        .await
+        .unwrap();
+    assert!(raced.load(Ordering::SeqCst));
+    assert_eq!(r.since, Some(m1), "read again from the raced mark");
+    assert_eq!((r.recorded, r.windows.len()), (1, 1));
+    let p = svc.project_usage(&alice, "WEB").await.unwrap();
+    assert_eq!(p.lead.totals.input_tokens, 3, "m1 and m2, each once");
+    assert_eq!(p.lead.totals.records, 2);
+}

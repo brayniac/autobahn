@@ -218,6 +218,7 @@ dependencies = [
 name = "autobahn-types"
 version = "0.1.19"
 dependencies = [
+ "chrono",
  "schemars",
  "serde",
  "serde_json",

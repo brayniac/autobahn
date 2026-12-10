@@ -47,6 +47,7 @@ recorded for a commit that was not pushed.
 | `list_attempts` | autobahn | a task's worker runs and their reviews |
 | `review_attempt` | autobahn | record your verdict on a worker's run, claim by claim |
 | `subagent_usage` | autobahn-client | a reviewer subagent's token usage, to pass to `review_attempt` |
+| `record_lead_usage` | autobahn-client | record a lead session's token usage for its project; see the `lead-resume` and `lead-suspend` skills |
 | `log_progress` | autobahn | a note on the task; extends your lease |
 | `complete` | autobahn-client | finish a task whose work is in a git repository, then delete its merged `task/<ref>` branches |
 | `complete_task` | autobahn | finish a task with no git repository |

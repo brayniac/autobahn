@@ -31,6 +31,7 @@ is for the lead's view across tasks.
 | `list_docs` | autobahn | find an earlier lead handoff |
 | `read_doc` | autobahn | read it, and its version |
 | `write_doc` | autobahn | write the lead handoff |
+| `record_lead_usage` | autobahn-client | record this session's token usage for the project, up to now |
 
 `search_tasks` and `project_brief` return a brief by default (ref, title,
 state, priority, assignee, lease holder and a 200-character body excerpt),
@@ -169,7 +170,28 @@ Each stated in full, with the options.
 Cite a job id, attempt id, commit or PR for each claim. Do not put secrets,
 tokens or anything the project's rules keep out of the tracker in the doc.
 
-## 4. Tell the person
+## 4. Record the session's usage
+
+Call `record_lead_usage` with the project key, after the doc is written so
+the usage includes writing it. It sends this session's token usage since
+the last recording (counts only, no message text) as a project-level row;
+calling it twice does not count anything twice. If it fails, give the
+error in step 5 and do not retry it in a loop. It can be recorded later
+from this machine by calling `record_lead_usage` with this session's id as
+`session_id`; give the id in step 5.
+
+If the result records 0 windows and its note says "no new messages since"
+a time before this session's recent turns, the session id is stale: after
+`/clear` the client keeps the id of the session that started it. Call it
+again with `session_id` set to the current session's id: the file name
+(without `.jsonl`) of the transcript under
+`<profile>/projects/<this directory's entry>/` that contains this call's
+result note (grep the directory for the note's text), where `<profile>` is
+`CLAUDE_CONFIG_DIR`, else `~/.claude`. Do not take the newest file: another
+session open in the same directory may have written it. If no file or more
+than one matches, ask the person for the session id.
+
+## 5. Tell the person
 
 Give the doc's title and path, the number of jobs still running, and the
 first item in Next dispatches. Name `lead-resume` as the skill for the next

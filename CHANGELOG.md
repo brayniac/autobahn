@@ -5,6 +5,47 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ## Unreleased
 
+### Upgrading from 0.1.19
+
+- Server release with migration 0015. Take a backup before installing:
+  the snippet under "Upgrading from 0.1.7" (in 0.1.8 below) works unchanged
+  with `autobahn-0.1.7.db` replaced by `autobahn-0.1.19.db` throughout.
+  After the migration, every 0.1.19 subcommand, `serve` included, exits 1
+  against that database with `migration 15 was previously applied but is
+  missing in the resolved migrations`. To roll back, run the rollback
+  snippet in 0.1.8 with `autobahn-0.1.7.db` replaced by
+  `autobahn-0.1.19.db` and `autobahn-server=0.1.7-1` by
+  `autobahn-server=0.1.19-1`; writes made after the backup are lost.
+- Migration 0015 adds the `lead_usage` table and changes no existing row.
+- Upgrade the server before the client: the new client's
+  `record_lead_usage` calls server tools a 0.1.19 server does not have, and
+  fails against it. A 0.1.19 client works against the new server.
+- Reinstall the autobahn-skills plugin to get the lead-resume and
+  lead-suspend steps that record lead usage.
+
+### Added
+
+- Lead-session token usage (AB-151). autobahn-client's `record_lead_usage`
+  tool reads the lead session's Claude Code transcript and records its
+  usage for a project as windows of one UTC day and one model (counts
+  only, no message text) in the new `lead_usage` table. A second call
+  sends only messages after the last recorded one, so nothing is counted
+  twice. After the first call the client records the session again every
+  30 minutes in the background, for the project of the latest call. The
+  result says when there is no new message since a given time, which after
+  `/clear` means the session id is stale. The lead-resume skill calls it at
+  the start of a lead session and the lead-suspend skill at the end.
+- `project_usage` reports the project's lead-session usage in a new `lead`
+  field, split into the part attributed to one task and the rest.
+  `task_usage` lists the lead windows attributed to the task (windows that
+  overlap one of its leases and no other task's) and includes them in
+  `total`, which before counted attempts and reviews only. The web task
+  page shows attempts, reviews and attributed lead usage on separate rows.
+- autobahn-server: `usage_by_day` (MCP) and
+  `GET /api/projects/{key}/usage/daily`, a project's usage per UTC day
+  across attempts, reviews and lead windows, with optional `from` and `to`
+  days.
+
 ### Changed
 
 - autobahn-server: a worker actor can no longer decline a proposed task.

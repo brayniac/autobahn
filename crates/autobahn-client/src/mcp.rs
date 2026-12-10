@@ -54,6 +54,10 @@ pub struct Mcp {
     /// The job id from `AUTOBAHN_WORKER`, when dispatch started this
     /// process's agent. Such a process may not take the task's lease.
     worker_job: Option<String>,
+    /// The sessions this process records on a cadence
+    /// (`lead_usage::LEAD_USAGE_INTERVAL`), each started by the session's
+    /// first record_lead_usage call, with the project of its latest one.
+    lead_cadence: Arc<crate::lead_usage::LeadCadence>,
     tool_router: ToolRouter<Self>,
 }
 
@@ -63,6 +67,7 @@ impl Mcp {
             client: Arc::new(std::sync::Mutex::new(Arc::new(client))),
             dispatcher,
             worker_job: worker_job.filter(|j| !j.is_empty()),
+            lead_cadence: Default::default(),
             tool_router: Self::tool_router(),
         }
     }
@@ -97,6 +102,16 @@ pub struct SubagentUsageParams {
     pub agent_id: String,
     /// The Claude Code session that started it; needed only if two sessions
     /// have a subagent with this id.
+    pub session_id: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct RecordLeadUsageParams {
+    /// Project key the lead session works on, e.g. "WEB".
+    pub project: String,
+    /// The lead's Claude Code session id. Default: this process's
+    /// CLAUDE_CODE_SESSION_ID, which Claude Code sets to the session that
+    /// started this server.
     pub session_id: Option<String>,
 }
 
@@ -264,6 +279,35 @@ impl Mcp {
         }
     }
 
+    /// Record `session` every `LEAD_USAGE_INTERVAL` until this process
+    /// exits, for `project` until a later call names another project. One
+    /// timer per session. Runs in its own task, so no tool call waits on
+    /// it; a failed recording is reported on stderr and tried again at the
+    /// next interval, and the next call sends what it missed.
+    fn start_lead_cadence(&self, profile: PathBuf, project: String, session: String) {
+        if !self.lead_cadence.set(&session, &project) {
+            return;
+        }
+        let this = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(crate::lead_usage::LEAD_USAGE_INTERVAL).await;
+                let Some(project) = this.lead_cadence.project(&session) else {
+                    return;
+                };
+                if let Err(e) = this
+                    .client()
+                    .record_lead_usage(&profile, &project, &session)
+                    .await
+                {
+                    eprintln!(
+                        "autobahn-client: recording lead usage of {session} for {project}: {e:#}"
+                    );
+                }
+            }
+        });
+    }
+
     /// The names of the tools this server exposes. Used by the test that
     /// keeps the autobahn-skills plugin in step with the servers.
     pub fn tool_names() -> Vec<String> {
@@ -427,6 +471,41 @@ impl Mcp {
         .await
         .map_err(anyhow::Error::from)
         .and_then(|r| r))
+    }
+
+    #[tool(
+        description = "Record this lead session's token usage for a project: reads the session's Claude Code transcript under the profile (CLAUDE_CONFIG_DIR, else ~/.claude) after the last message already recorded, and sends counts only, one window per UTC day and model, as a project-level row. Calling it again sends only newer messages, so it never counts a message twice. After the first call, this server records the session again every 30 minutes in the background until it exits, for the project of the latest call. The result's note says when there is no new message; if the session has been active since the latest message it names, session_id is stale (after /clear), so pass the current one. Call it at the start of a lead session and at lead-suspend. cost_usd is notional, from list prices."
+    )]
+    async fn record_lead_usage(
+        &self,
+        Parameters(p): Parameters<RecordLeadUsageParams>,
+    ) -> Result<Json<crate::lead_usage::LeadUsageResult>, String> {
+        if let Some(job) = &self.worker_job {
+            return Err(format!(
+                "record_lead_usage is refused: this process was started by dispatch (job {job}); \
+                 a worker's usage is recorded with its attempt"
+            ));
+        }
+        let get = |k: &str| std::env::var(k).ok();
+        let profile = crate::jobfiles::profile_dir(
+            get("CLAUDE_CONFIG_DIR").as_deref(),
+            get("HOME").as_deref(),
+        )
+        .ok_or("neither CLAUDE_CONFIG_DIR nor HOME is set")?;
+        let session = p
+            .session_id
+            .filter(|s| !s.is_empty())
+            .or_else(|| get("CLAUDE_CODE_SESSION_ID").filter(|s| !s.is_empty()))
+            .ok_or("no session_id given and CLAUDE_CODE_SESSION_ID is not set")?;
+        let profile = PathBuf::from(profile);
+        let r = self
+            .client()
+            .record_lead_usage(&profile, &p.project, &session)
+            .await;
+        if r.is_ok() {
+            self.start_lead_cadence(profile, p.project, session);
+        }
+        out(r)
     }
 
     #[tool(
@@ -657,6 +736,37 @@ mod tests {
         std::fs::write(&path, "server = \"http://b.example:2/\"\n").unwrap();
         assert_eq!(mcp.client().tracker.base(), "http://b.example:2");
         assert_eq!(mcp.client().agent, "claude-code");
+    }
+
+    /// A process started by dispatch refuses record_lead_usage before it
+    /// reads a transcript or calls the server: a worker's usage is stored
+    /// with its attempt.
+    #[tokio::test]
+    async fn a_worker_process_refuses_record_lead_usage() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = crate::Client {
+            tracker: crate::tracker::Tracker::new("http://127.0.0.1:9", "t"),
+            agent: "claude-code".into(),
+            default_dir: dir.path().to_path_buf(),
+            machine: None,
+            state_dir: None,
+        };
+        let mcp = super::Mcp::new(
+            client,
+            dispatcher_with(Config::default(), vec![]),
+            Some("job-1".into()),
+        );
+        let e = mcp
+            .record_lead_usage(rmcp::handler::server::wrapper::Parameters(
+                super::RecordLeadUsageParams {
+                    project: "WEB".into(),
+                    session_id: Some("s1".into()),
+                },
+            ))
+            .await
+            .err()
+            .expect("refused");
+        assert!(e.contains("started by dispatch (job job-1)"), "{e}");
     }
 
     #[test]

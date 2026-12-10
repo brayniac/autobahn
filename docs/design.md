@@ -4910,6 +4910,76 @@ computes a notional one from list prices for the models whose price was
 fitted (`claude-opus-5-5`, $4 per million input tokens; `claude-sonnet-5-5`,
 $2), and leaves it out for others.
 
+#### Lead-session usage
+
+A lead session (the Claude Code session that dispatches, reviews and merges
+a project's tasks) spans many tasks, so its usage is stored per project in
+`lead_usage` (migration 0015), not per task. Each row is one window of one
+session: the session's messages of one UTC day and one model, with
+`started_at` and `ended_at` set to the Unix-ms times of its first and last
+message, the session id, the model, the recording actor, and the token,
+`turns` and `cost_usd` columns of `attempts` (`api_ms` is NULL: a transcript
+does not record it). It holds counts only.
+
+autobahn-client's `record_lead_usage` tool records it. It takes a project
+key and a session id, defaulting to `CLAUDE_CODE_SESSION_ID`, which Claude
+Code sets in the environment of the MCP servers it starts. It finds
+`<profile>/projects/*/<session id>.jsonl`, asks the server for the
+session's mark with `lead_usage_mark` (the latest `ended_at` of the
+session's windows, in any project), reads the transcript a line at a time,
+and keeps the main-thread `assistant` messages whose first line's
+`timestamp` is after the mark (`autobahn_types::lead`). A message is a
+distinct `message.id`; lines with `isSidechain: true` and messages whose
+model starts with `<` (`<synthetic>`) are skipped, and subagent transcripts
+are not read, because a reviewer subagent's usage is stored with its review.
+The windows go to the server's `record_lead_usage` in one call (at most 732;
+later days wait for the next call). The cost is notional, from the list
+prices `subagent_usage` uses, and absent for other models. Reading a 38 MB
+transcript of 1,139 messages over three days took 25 ms in a release build.
+
+Recording a session again sends only the messages after its mark. The
+server skips a window that ends at or before the mark (a retried or
+repeated call), refuses a window that starts at or before the mark and ends
+after it, refuses a session whose windows another user recorded, and
+refuses a window that ends more than an hour after the server's time (a
+future mark would make every later window look recorded). So a message is
+counted once however often the session is recorded. The mark is per session
+across projects, so a message is not counted in two projects. A session's
+usage between two recordings goes to the project named in the later
+recording; the timer records for the project of the session's latest
+`record_lead_usage` call. A held actor cannot record lead usage.
+
+After a process's first successful `record_lead_usage` for a session, the
+client records that session again every 30 minutes in a background task
+until it exits; no tool call waits on it. There is one timer per session,
+and it records for the project of the session's latest `record_lead_usage`
+call. A call whose send is refused because another recording (the timer,
+or a second call) moved the mark after the call read it reads the
+transcript again from the new mark and sends once more.
+
+The result gives `last_message_at`, the time of the transcript's latest
+assistant message, recorded or not, and a `note`. With nothing new the note
+says "no new messages since <time>". Claude Code keeps the session id it
+started the MCP server with after `/clear`, so a call without `session_id`
+then reads the old session's transcript; a note naming a time before the
+session's recent turns means the id is stale, and the lead-resume and
+lead-suspend skills say to call again with `session_id`. The lead-resume
+skill calls the tool at the start of a lead session and the lead-suspend
+skill at the end, so a session's usage is in the tracker within 30 minutes
+and up to date at suspend. A worker's process (`AUTOBAHN_WORKER` set)
+refuses the tool: a worker's usage is recorded with its attempt.
+
+A window is attributed to a task only when exactly one of the project's
+tasks has a lease interval overlapping it. A lease interval runs from a
+`task_claimed` event (a dispatch or a pickup) to the task's next
+`task_released`, `task_completed` or `lease_expired` event, or the
+`task_updated` event of a state change, whichever comes first; a lease still
+held ends at its `lease_expires_at`. A task released to ready has no interval
+after the release, and a task reopened and claimed again has one interval per
+lease. A window that overlaps two tasks' intervals, or none, stays
+unattributed. Attribution is computed when usage is read, so a task
+completed after a window was recorded is attributed correctly.
+
 #### Rollups
 
 `task_usage` (MCP) and `GET /api/tasks/{ref}/usage` list a task's attempts
@@ -4919,8 +4989,23 @@ and reviews with their usage, sum each group and both together, and report
 by worker and model: attempts, reviewed and accepted attempts, the
 acceptance rate, distinct accepted tasks, attempt and review usage, and
 cost per accepted task, which is the cost of every attempt by that worker and
-model and of their reviews divided by the accepted tasks. Lead sessions
-are not counted; every rollup says so in its `note`.
+model and of their reviews divided by the accepted tasks. Its `lead` field
+reports the project's lead-session usage as a whole: every window in
+`totals`, split into `attributed` (windows attributed to one task) and
+`unattributed`, and the number of sessions. Lead usage is not split among
+workers. `task_usage` lists the lead windows attributed to the task in
+`lead_windows`, sums them in `lead_totals`, and includes them in `total`.
+
+`usage_by_day` (MCP) and `GET /api/projects/{key}/usage/daily` return a
+project's usage per UTC day: attempts and reviews on the day they were
+recorded (`created_at`), lead windows on the day of their last message, and
+the day's total. `from` and `to` (`YYYY-MM-DD`, inclusive) bound the days.
+Windows recorded by autobahn-client hold one day's messages each, so a lead
+session that ran for days is split by message time; a window sent by
+another caller that spans days counts on its end day. An attempt counts on
+the day it was uploaded, not the days its job ran.
+
+Lead usage is not in `/metrics`.
 
 `autobahn-admin training-backfill-usage` recomputes these columns and the
 breakdown for attempts that have a stored trajectory and either no usage or

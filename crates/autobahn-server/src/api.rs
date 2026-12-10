@@ -21,7 +21,7 @@ use crate::model::{
     Actor, Attempt, Doc, DocHit, DocSummary, Event, Handoff, NewAttempt, Project, ProjectBrief,
     Task, TaskDetail, TaskState, Workstream,
 };
-use crate::service::accounting::{AttemptUsage, ProjectUsage, TaskUsage};
+use crate::service::accounting::{AttemptUsage, ProjectUsage, TaskUsage, UsageByDay};
 use crate::service::{DocScope, Service, TaskFilter};
 
 /// Request body limit for `POST /api/attempts`: the largest trajectory,
@@ -65,6 +65,7 @@ pub fn router(svc: Service, config: Config) -> Router {
         .route("/tasks/{reference}/handoffs", get(handoffs))
         .route("/tasks/{reference}/usage", get(task_usage))
         .route("/projects/{key}/usage", get(project_usage))
+        .route("/projects/{key}/usage/daily", get(usage_by_day))
         .route("/attempts/{id}/usage", get(attempt_usage))
         .route(
             "/attempts",
@@ -317,6 +318,24 @@ async fn project_usage(
     Path(key): Path<String>,
 ) -> Result<Json<ProjectUsage>> {
     Ok(Json(svc.project_usage(&a, &key).await?))
+}
+
+#[derive(Deserialize)]
+struct DaysQ {
+    from: Option<String>,
+    to: Option<String>,
+}
+
+async fn usage_by_day(
+    State(svc): State<Service>,
+    axum::Extension(a): Me,
+    Path(key): Path<String>,
+    Query(q): Query<DaysQ>,
+) -> Result<Json<UsageByDay>> {
+    Ok(Json(
+        svc.usage_by_day(&a, &key, q.from.as_deref(), q.to.as_deref())
+            .await?,
+    ))
 }
 
 #[derive(Deserialize)]
