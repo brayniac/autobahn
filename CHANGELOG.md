@@ -5,6 +5,27 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ## Unreleased
 
+## 0.1.19 - 2026-12-10
+
+### Upgrading from 0.1.18
+
+- Server release with no migration. A backup before installing is still
+  advised: the snippet under "Upgrading from 0.1.7" (in 0.1.8 below) works
+  with `autobahn-0.1.7.db` replaced by `autobahn-0.1.18.db`. To roll back,
+  install `autobahn-server=0.1.18-1`; the schema is unchanged, so no
+  restore is needed.
+- `serve` now answers the web UI pages without a token to any client that
+  can connect. Before upgrading, check the listen address and firewall,
+  and, to hide more projects than the `/metrics` exclusion list, set
+  `AUTOBAHN_UI_EXCLUDE_PROJECTS` to every project to hide, including those
+  in that list: when set, it replaces the metrics list rather than adding
+  to it.
+- Held actors, and actors with `can_claim` off, lose calls they could make
+  on 0.1.18 (see Fixed). Trusted actors with `can_claim` on, which includes
+  every actor that existed before 0.1.18, are unaffected.
+- The autobahn-client source is unchanged since 0.1.17, so reinstalling the
+  client is optional.
+
 ### Added
 
 - autobahn-server: a read-only web UI (AB-6). `serve` answers `/` (every
@@ -25,6 +46,8 @@ and a `v<digit>` tag builds the server's Debian package.
   neither is set, the UI hides the projects in the `/metrics` exclusion
   list, so an existing config shows no excluded project; every other
   project, for every customer, is visible to any client that can connect.
+  When either is set, it replaces the metrics list. An entry that is not a
+  valid project key stops `serve` from starting, as for the metrics list.
   `serve` logs a warning when the UI list is empty and the metrics list is
   not.
 
