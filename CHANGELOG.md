@@ -44,8 +44,8 @@ and a `v<digit>` tag builds the server's Debian package.
   call `create_customer`. All three are now refused. `release_task` to
   `backlog`, `ready`, `review` or `blocked` is unchanged. An actor with
   `can_claim` off and `can_accept` on can still decline a proposed task
-  (`update_task` state `canceled`), and any actor may send a task's current
-  state unchanged. Present since 0.1.18.
+  (`update_task` state `canceled`), and an actor with `can_claim` off may
+  send a task's current state unchanged. Present since 0.1.18.
 
 ## 0.1.18 - 2026-12-09
 

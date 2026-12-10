@@ -285,8 +285,9 @@ trusted actor has accepted it.
   sweeper has not cleared does not count. The same applies to an actor with
   `can_claim` false whose lease predates the setting.
 - A held actor, and an actor with `can_claim` false, cannot finish a task
-  any other way: `update_task` with a state different from the task's
-  current one is refused for both, and `release_task` to `done` or
+  any other way: `update_task` with any state is refused for a held actor,
+  and with a state different from the task's current one for an actor
+  with `can_claim` false, and `release_task` to `done` or
   `canceled` is refused for both, with a live lease or not. One exception:
   an actor with `can_claim` false and `can_accept` true (a triage token) may
   decline a proposed task with `update_task` state `canceled`, the
@@ -350,10 +351,11 @@ trusted actor has accepted it.
   actor, so a held agent of an admin user cannot create one;
   `project-rename` and the training settings are CLI-only. With
   `can_claim` off (the paper finder) an actor does no task work: it cannot
-  take a lease, so it cannot write handoffs or complete tasks. `actor-claim HANDLE [--agent NAME]
-  allow|deny` changes an existing actor; leases it already holds run until
-  they end. `whoami` shows `can_claim`.
-- A trusted actor declines with `update_task` state `canceled`. The
+  take a lease, so it cannot write handoffs or complete tasks.
+  `actor-claim HANDLE [--agent NAME] allow|deny` changes an existing
+  actor; leases it already holds run until they end. `whoami` shows `can_claim`.
+- A trusted actor declines with `update_task` state `canceled`, unless
+  its `can_claim` is off and its `can_accept` is off too. The
   `task_updated` event carries `declined: true`. The task keeps its marker,
   so reopening it takes `accept_task` and a held actor cannot reopen it.
 - `attention` lists open proposed tasks under kind `proposed`, oldest

@@ -297,8 +297,8 @@ Review round 2 found that the `update_task` refusal also stopped a triage
 token (`can_claim` false, `can_accept` true) from declining a proposed task,
 and refused a state equal to the current one. The owner decided on
 2026-12-09 that such a token keeps decline: `update_task` allows state
-`canceled` on a proposed task for an actor with `can_accept`, and ignores a
-state equal to the current one. Test
+`canceled` on a proposed task for an actor with `can_accept`, and does not
+refuse a state equal to the current one. Test
 `a_triage_actor_with_can_claim_off_may_decline_a_proposed_task`; removing
 the decline exception, the unchanged-state exception, or the `can_accept`
 condition each fails it.
