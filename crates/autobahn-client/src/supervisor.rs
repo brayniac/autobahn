@@ -106,6 +106,10 @@ pub struct Hooks {
     /// leaves them.
     #[serde(default)]
     pub stale_deadline_ms: Option<u64>,
+    /// The worker stage's poll tick reads no `extend_job` requests, so only
+    /// the deadline branch applies one. Debug builds only.
+    #[serde(default)]
+    pub poll_ignores_extends: bool,
     /// Overrides [`AFTER_WORKER_LIMIT`].
     #[serde(default)]
     pub after_worker_limit_ms: Option<u64>,
@@ -2600,7 +2604,11 @@ async fn worker_stage(
                     dispatch::kill_group(pgid, child).await;
                     break (End::Canceled, None, Some("canceled".to_string()), None);
                 }
-                let extends = apply_extends(sup, &mut dl, "");
+                let extends = if sup.hooks.poll_ignores_extends && cfg!(debug_assertions) {
+                    Vec::new()
+                } else {
+                    apply_extends(sup, &mut dl, "")
+                };
                 if !extends.is_empty() {
                     deadline.as_mut().reset(dl.at());
                 }
