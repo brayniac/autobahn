@@ -5,6 +5,8 @@
 
 <section>
 <h2>Board</h2>
+{% if let Some(f) = ws_filter %}<p><a href="/p/{{ project.key|urlencode }}">Workstream: {{ f }} ✕</a></p>{% endif %}
+{% if let Some(n) = ws_note %}<p class="muted">{{ n }}</p>{% endif %}
 {% if missing > 0 %}<p class="muted">{{ missing }} open tasks are not shown: the board lists the first 100 open tasks.</p>{% endif %}
 <div class="board">
 {% for c in columns %}
@@ -15,6 +17,7 @@
 <a class="ref" href="/t/{{ t.reference|urlencode }}">{{ t.reference }}</a>
 <span class="tag p{{ t.priority }}">P{{ t.priority }}</span>
 {% if t.proposed %}<span class="tag proposed">proposed</span>{% endif %}
+{% if let Some(w) = t.ws %}<a class="tag ws{{ w.color }}" href="/p/{{ project.key|urlencode }}?ws={{ w.slug|urlencode }}">{{ w.name }}</a>{% endif %}
 <div>{{ t.title }}</div>
 {% for l in t.labels %}<span class="tag">{{ l }}</span>{% endfor %}
 {% if let Some(who) = t.who %}<div class="muted">{{ who }}</div>{% endif %}
@@ -32,7 +35,7 @@
 <table>
 <tr><th>Workstream</th><th>State</th><th>Goal</th><th class="n">Open</th><th class="n">Done</th></tr>
 {% for w in workstreams %}
-<tr><td>{{ w.name }} <span class="muted">{{ w.slug }}</span></td><td>{{ w.state }}</td><td>{{ w.goal }}</td><td class="n">{{ w.open_tasks }}</td><td class="n">{{ w.done_tasks }}</td></tr>
+<tr><td><a class="tag ws{{ w.color }}" href="/p/{{ project.key|urlencode }}?ws={{ w.slug|urlencode }}" title="{{ w.goal }}">{{ w.name }}</a> <span class="muted">{{ w.slug }}</span></td><td>{{ w.state }}</td><td>{{ w.goal }}</td><td class="n">{{ w.open_tasks }}</td><td class="n">{{ w.done_tasks }}</td></tr>
 {% endfor %}
 </table>
 {% endif %}

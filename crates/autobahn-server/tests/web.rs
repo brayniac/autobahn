@@ -1126,5 +1126,442 @@ async fn overview_last_activity_is_relative_and_carries_the_exact_time() {
     }
 }
 
+// ---- Workstream labels and the board filter (AB-162) ---------------------------
+
+/// Alice's actor, from the fixture's token.
+async fn alice_of(w: &World) -> autobahn_server::model::Actor {
+    w.svc.authenticate(&w.token).await.unwrap()
+}
+
+/// Whether a board page shows a task with this title among its cards. The
+/// title also appears in the recent-activity feed, so the check is scoped
+/// to the board's cards.
+fn board_has(body: &str, title: &str) -> bool {
+    body.split("<div class=\"card\">")
+        .skip(1)
+        .any(|card| card.contains(&format!("<div>{title}</div>")))
+}
+
+#[tokio::test]
+async fn board_cards_show_a_workstream_label_and_unassigned_tasks_show_none() {
+    let w = world(&["SECRET"]).await;
+    let alice = alice_of(&w).await;
+    let no_ws = task(
+        &w.svc,
+        &alice,
+        NewTask {
+            project: "WEB".into(),
+            title: "no-workstream-card".into(),
+            ..Default::default()
+        },
+    )
+    .await;
+    let with_ws = task(
+        &w.svc,
+        &alice,
+        NewTask {
+            project: "WEB".into(),
+            title: "with-workstream-card".into(),
+            workstream: Some("login".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_ne!(no_ws, with_ws);
+    let body = page(&w, "/p/WEB").await;
+    // The label shows the workstream's name, links to the filtered board and
+    // carries the class derived from the slug.
+    // The fixture's "login" is the project's first workstream, so ws0.
+    let cls = 0;
+    let name = format!("Login {}", escaped(T_WORKSTREAM));
+    assert!(
+        body.contains(&format!(
+            "tag ws{cls}\" href=\"/p/WEB?ws=login\">{name}</a>"
+        )),
+        "{body}"
+    );
+    // The unassigned task's card shows no workstream label.
+    let cards: Vec<&str> = body.split("<div class=\"card\">").collect();
+    let plain = cards
+        .iter()
+        .copied()
+        .find(|c| c.contains("no-workstream-card"))
+        .unwrap_or_else(|| panic!("{no_ws} card missing: {body}"));
+    assert!(!plain.contains("?ws="), "{no_ws} card: {plain}");
+}
+
+#[tokio::test]
+async fn board_filters_by_workstream_and_notes_an_unknown_slug() {
+    let w = world(&["SECRET"]).await;
+    let alice = alice_of(&w).await;
+    task(
+        &w.svc,
+        &alice,
+        NewTask {
+            project: "WEB".into(),
+            title: "ws-login-task".into(),
+            workstream: Some("login".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    task(
+        &w.svc,
+        &alice,
+        NewTask {
+            project: "WEB".into(),
+            title: "ws-none-task".into(),
+            ..Default::default()
+        },
+    )
+    .await;
+    // ?ws=<slug> shows only that workstream's tasks, with a heading that
+    // names the workstream and links back to the unfiltered board.
+    let body = page(&w, "/p/WEB?ws=login").await;
+    assert!(board_has(&body, "ws-login-task"), "{body}");
+    assert!(!board_has(&body, "ws-none-task"), "{body}");
+    let name = format!("Login {}", escaped(T_WORKSTREAM));
+    assert!(
+        body.contains(&format!("<a href=\"/p/WEB\">Workstream: {name} ✕</a>")),
+        "{body}"
+    );
+    // A workstream whose slug is "none" is an ordinary workstream: ?ws=none
+    // filters to it, and ?ws=- is the no-workstream filter.
+    w.svc
+        .create_workstream(
+            &alice,
+            autobahn_server::service::NewWorkstream {
+                project: "WEB".into(),
+                slug: "none".into(),
+                name: "NoneWs".into(),
+                goal: "g".into(),
+                done_condition: None,
+                state: None,
+            },
+        )
+        .await
+        .unwrap();
+    task(
+        &w.svc,
+        &alice,
+        NewTask {
+            project: "WEB".into(),
+            title: "ws-slug-none-task".into(),
+            workstream: Some("none".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let body = page(&w, "/p/WEB?ws=none").await;
+    assert!(board_has(&body, "ws-slug-none-task"), "{body}");
+    assert!(!board_has(&body, "ws-none-task"), "{body}");
+    assert!(!board_has(&body, "ws-login-task"), "{body}");
+    assert!(body.contains("Workstream: NoneWs ✕"), "{body}");
+    // ?ws=- shows only the tasks with no workstream.
+    let body = page(&w, "/p/WEB?ws=-").await;
+    assert!(!board_has(&body, "ws-slug-none-task"), "{body}");
+    assert!(board_has(&body, "ws-none-task"), "{body}");
+    assert!(!board_has(&body, "ws-login-task"), "{body}");
+    assert!(body.contains("Workstream: (none)"), "{body}");
+    // An unknown slug is a 200 with an empty board and a note, not an error.
+    let (status, body) = get_with(&w.base, "/p/WEB?ws=nope", None).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body.contains("no workstream &#34;nope&#34; in this project"),
+        "{body}"
+    );
+    assert!(!board_has(&body, "ws-login-task"), "{body}");
+    assert!(!board_has(&body, "ws-none-task"), "{body}");
+}
+
+#[tokio::test]
+async fn the_workstream_legend_lists_each_workstream_with_counts() {
+    let w = world(&["SECRET"]).await;
+    let alice = alice_of(&w).await;
+    // Created after the fixture's "login", so it takes the next colour.
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    w.svc
+        .create_workstream(
+            &alice,
+            autobahn_server::service::NewWorkstream {
+                project: "WEB".into(),
+                slug: "billing".into(),
+                name: "Billing".into(),
+                goal: "the invoices".into(),
+                done_condition: None,
+                state: None,
+            },
+        )
+        .await
+        .unwrap();
+    for state in [TaskState::Ready, TaskState::Ready, TaskState::Done] {
+        task(
+            &w.svc,
+            &alice,
+            NewTask {
+                project: "WEB".into(),
+                title: "invoice-task".into(),
+                workstream: Some("billing".into()),
+                state: Some(state),
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+    let body = page(&w, "/p/WEB").await;
+    // Each workstream's legend entry is its coloured label, linking to the
+    // filtered board, with the goal on hover. Colours go by creation order:
+    // "login" (fixture) is ws0, "billing" ws1, although "billing" sorts
+    // first by name.
+    assert!(
+        body.contains("tag ws1\" href=\"/p/WEB?ws=billing\" title=\"the invoices\">Billing</a>"),
+        "{body}"
+    );
+    assert!(
+        body.contains("tag ws0\" href=\"/p/WEB?ws=login\" title=\"a working login\">Login "),
+        "{body}"
+    );
+    // The card agrees with the legend.
+    let card = body
+        .split("<div class=\"card\">")
+        .find(|c| c.contains("invoice-task"))
+        .unwrap_or_else(|| panic!("card missing: {body}"));
+    assert!(
+        card.contains("tag ws1\" href=\"/p/WEB?ws=billing\""),
+        "{card}"
+    );
+    // Open 2 (the two ready tasks) and done 1, in that order.
+    let row = body
+        .split("<tr>")
+        .find(|r| r.contains(">Billing</a> <span class=\"muted\">billing</span>"))
+        .unwrap_or_else(|| panic!("legend row missing: {body}"));
+    assert!(
+        row.contains("<td class=\"n\">2</td><td class=\"n\">1</td>"),
+        "{row}"
+    );
+}
+
+#[tokio::test]
+async fn workstream_colours_follow_creation_order_and_wrap_after_ten() {
+    let w = world(&["SECRET"]).await;
+    let alice = alice_of(&w).await;
+    // The fixture's "login" is ws0. Eleven more, each a few ms later: ws1 to
+    // ws9, then ws0 again. Slugs are in reverse alphabetical order, so a
+    // colour by name or by hash order would not match.
+    for i in 0..11 {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let slug = format!("w{:02}", 20 - i);
+        w.svc
+            .create_workstream(
+                &alice,
+                autobahn_server::service::NewWorkstream {
+                    project: "WEB".into(),
+                    slug,
+                    name: format!("N{i}"),
+                    goal: "g".into(),
+                    done_condition: None,
+                    state: None,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let body = page(&w, "/p/WEB").await;
+    for i in 0..11 {
+        let slug = format!("w{:02}", 20 - i);
+        let want = (i + 1) % 10;
+        assert!(
+            body.contains(&format!("tag ws{want}\" href=\"/p/WEB?ws={slug}\"")),
+            "{slug} should be ws{want}: {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_filtered_board_counts_its_own_tasks_and_warns_past_the_limit() {
+    let w = world(&["SECRET"]).await;
+    let alice = alice_of(&w).await;
+    task(
+        &w.svc,
+        &alice,
+        NewTask {
+            project: "WEB".into(),
+            title: "login-ready".into(),
+            workstream: Some("login".into()),
+            state: Some(TaskState::Ready),
+            ..Default::default()
+        },
+    )
+    .await;
+    // The project has more ready tasks than the one in "login".
+    for i in 0..3 {
+        task(
+            &w.svc,
+            &alice,
+            NewTask {
+                project: "WEB".into(),
+                title: format!("other-ready-{i}"),
+                state: Some(TaskState::Ready),
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+    let body = page(&w, "/p/WEB?ws=login").await;
+    // The ready column counts the workstream's tasks (1), not the project's.
+    assert!(
+        body.contains("<h3>Ready (1)</h3>"),
+        "ready count should be the workstream's: {body}"
+    );
+    assert!(!body.contains("are not shown"), "{body}");
+    let body = page(&w, "/p/WEB?ws=-").await;
+    assert!(!body.contains("are not shown"), "{body}");
+    // Past the 100 the board lists, the filtered board says how many of the
+    // workstream's open tasks it leaves out: 101 in "login", 100 shown.
+    for i in 0..100 {
+        task(
+            &w.svc,
+            &alice,
+            NewTask {
+                project: "WEB".into(),
+                title: format!("login-more-{i}"),
+                workstream: Some("login".into()),
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+    let body = page(&w, "/p/WEB?ws=login").await;
+    assert!(body.contains(">1 open tasks are not shown"), "{body}");
+}
+
+#[tokio::test]
+async fn task_page_shows_the_workstream_label_linking_to_the_filtered_board() {
+    let w = world(&["SECRET"]).await;
+    let alice = alice_of(&w).await;
+    let with_ws = task(
+        &w.svc,
+        &alice,
+        NewTask {
+            project: "WEB".into(),
+            title: "labelled".into(),
+            workstream: Some("login".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let no_ws = task(
+        &w.svc,
+        &alice,
+        NewTask {
+            project: "WEB".into(),
+            title: "unlabelled".into(),
+            ..Default::default()
+        },
+    )
+    .await;
+    // "login" is the project's first workstream, so ws0.
+    let body = page(&w, &format!("/t/{with_ws}")).await;
+    assert!(
+        body.contains("tag ws0\" href=\"/p/WEB?ws=login\">Login "),
+        "{body}"
+    );
+    // A task in the project's second workstream gets ws1 on its page, the
+    // same class the creation-order map gives the board and the legend.
+    w.svc
+        .create_workstream(
+            &alice,
+            autobahn_server::service::NewWorkstream {
+                project: "WEB".into(),
+                slug: "billing".into(),
+                name: "Billing".into(),
+                goal: "g".into(),
+                done_condition: None,
+                state: None,
+            },
+        )
+        .await
+        .unwrap();
+    let second = task(
+        &w.svc,
+        &alice,
+        NewTask {
+            project: "WEB".into(),
+            title: "second-ws".into(),
+            workstream: Some("billing".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let body = page(&w, &format!("/t/{second}")).await;
+    assert!(
+        body.contains("tag ws1\" href=\"/p/WEB?ws=billing\">Billing<"),
+        "{body}"
+    );
+    // A task with no workstream shows no label and no filter link.
+    let body = page(&w, &format!("/t/{no_ws}")).await;
+    assert!(!body.contains("?ws="), "{body}");
+}
+
+#[tokio::test]
+async fn a_workstream_name_with_html_renders_escaped() {
+    let w = world(&["SECRET"]).await;
+    let alice = alice_of(&w).await;
+    let ref_ = task(
+        &w.svc,
+        &alice,
+        NewTask {
+            project: "WEB".into(),
+            title: "labelled".into(),
+            workstream: Some("login".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    // The fixture's workstream name is "Login <u>t-ws</u>"; on the board and
+    // the task page the label shows the escaped name, never the raw HTML.
+    for path in ["/p/WEB", "/p/WEB?ws=login", &format!("/t/{ref_}")] {
+        let body = page(&w, path).await;
+        assert!(
+            body.contains(&format!("Login {}</a>", escaped(T_WORKSTREAM))),
+            "{path}: {body}"
+        );
+        assert!(!body.contains("<u>t-ws"), "{path} shows raw HTML");
+    }
+}
+
+#[tokio::test]
+async fn a_hidden_project_workstream_filter_answers_like_a_missing_one() {
+    let w = world(&["SECRET"]).await;
+    for (hidden, missing) in [
+        ("/p/SECRET?ws=login", "/p/nopes?ws=login"),
+        ("/p/secret?ws=-", "/p/nope?ws=-"),
+        ("/p/SECRET?ws=nope", "/p/NOPES?ws=nope"),
+    ] {
+        let (hs, hb) = get_with(&w.base, hidden, None).await;
+        let (ms, mb) = get_with(&w.base, missing, None).await;
+        assert_eq!((hs, ms), (404, 404), "{hidden} {missing}");
+        let norm = |b: &str, k: &str| {
+            b.replace(k, "KEY")
+                .replace(&k.to_ascii_uppercase(), "KEY")
+                .replace(&k.to_ascii_lowercase(), "KEY")
+        };
+        let key = |p: &str| {
+            p.split('/')
+                .nth(2)
+                .unwrap()
+                .split('?')
+                .next()
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(
+            norm(&hb, &key(hidden)),
+            norm(&mb, &key(missing)),
+            "{hidden} vs {missing}"
+        );
+    }
+}
+
 #[path = "../../../test-support/hygiene.rs"]
 mod hygiene;

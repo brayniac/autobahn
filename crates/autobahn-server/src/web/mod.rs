@@ -28,7 +28,7 @@ use crate::model::{
     Actor, Attempt, DocSummary, Event, INTAKE_TRUSTED, Project, Task, Workstream, ts,
 };
 use crate::service::accounting::TaskUsage;
-use crate::service::{CatchUpEvent, CatchUpQuery, DocScope, Service};
+use crate::service::{CatchUpEvent, CatchUpQuery, DocScope, Service, TaskFilter};
 
 /// The Content-Security-Policy on every page. Pages use one inline
 /// `<style>` and nothing else: no scripts, images, frames or forms.
@@ -59,6 +59,56 @@ const BOARD_STATES: [(&str, &str); 5] = [
     ("review", "Review"),
     ("blocked", "Blocked"),
 ];
+
+/// The fixed workstream palette: ten colours, the CSS classes `.ws0` to
+/// `.ws9` in base.html.
+const WS_PALETTE: usize = 10;
+
+/// Palette index per workstream slug for one project. Workstreams are sorted
+/// by `created_at`, then slug, and take the palette in that order (position
+/// mod the palette size), so the first ten workstreams of a project never
+/// share a colour. Workstreams are never deleted, so an index is stable. The
+/// legend, the cards and the task page all use one map per request.
+fn workstream_colors(workstreams: &[Workstream]) -> HashMap<String, usize> {
+    let mut order: Vec<&Workstream> = workstreams.iter().collect();
+    order.sort_by(|a, b| (a.created_at, &a.slug).cmp(&(b.created_at, &b.slug)));
+    order
+        .into_iter()
+        .enumerate()
+        .map(|(i, w)| (w.slug.clone(), i % WS_PALETTE))
+        .collect()
+}
+
+/// The workstream label a board card or the task page shows: the
+/// workstream's name, its slug for the `?ws=` filter link, and its palette
+/// colour.
+struct WsTag {
+    name: String,
+    slug: String,
+    /// Palette index, rendered as the CSS class `ws<color>`.
+    color: usize,
+}
+
+/// One row of the project page's workstream legend, with its palette colour.
+struct WsRow {
+    name: String,
+    slug: String,
+    goal: String,
+    state: String,
+    open_tasks: i64,
+    done_tasks: i64,
+    color: usize,
+}
+
+/// The query string of `/p/KEY`. `?ws=<slug>` narrows the board to one
+/// workstream; `?ws=-` to the tasks with no workstream (`-` cannot be a
+/// slug, which starts with a letter or digit, so it cannot clash with a
+/// workstream whose slug is `none`); a slug that names no workstream in the
+/// project leaves the board empty with a note.
+#[derive(Deserialize, Default)]
+struct ProjectQuery {
+    ws: Option<String>,
+}
 
 struct Ui {
     /// Project keys the UI leaves out, as configured (upper-case).
@@ -521,6 +571,8 @@ struct Card {
     title: String,
     priority: i64,
     labels: Vec<String>,
+    /// The workstream label, when the task has a workstream.
+    ws: Option<WsTag>,
     /// "assignee: x" or "lease: y".
     who: Option<String>,
     proposed: bool,
@@ -529,18 +581,34 @@ struct Card {
 }
 
 impl Card {
-    fn new(t: Task, held: &HashSet<String>) -> Self {
+    fn new(
+        t: Task,
+        held: &HashSet<String>,
+        ws_names: &HashMap<String, String>,
+        colors: &HashMap<String, usize>,
+    ) -> Self {
         let who = match (&t.assignee, &t.lease_holder) {
             (Some(a), _) => Some(format!("assignee: {a}")),
             (None, Some(l)) => Some(format!("lease: {l}")),
             _ => None,
         };
+        // A task's workstream slug always names a workstream of its project
+        // (the foreign key), so the name is found; the slug is the fallback.
+        let ws = t.workstream.as_deref().map(|slug| WsTag {
+            name: ws_names
+                .get(slug)
+                .cloned()
+                .unwrap_or_else(|| slug.to_string()),
+            slug: slug.to_string(),
+            color: colors.get(slug).copied().unwrap_or(0),
+        });
         Card {
             held_creator: held.contains(&t.created_by).then_some(t.created_by),
             reference: t.reference,
             title: t.title,
             priority: t.priority,
             labels: t.labels,
+            ws,
             who,
             proposed: t.proposed,
         }
@@ -563,7 +631,16 @@ struct ProjectPage {
     columns: Vec<Column>,
     /// Open tasks the board leaves out (the brief returns at most 100).
     missing: i64,
-    workstreams: Vec<Workstream>,
+    /// The workstream legend: each workstream with its palette colour and
+    /// open and done counts.
+    workstreams: Vec<WsRow>,
+    /// The workstream the board is filtered by, for the heading above the
+    /// board: a workstream's name, "(none)" or an unknown slug. `None`
+    /// when the board is unfiltered.
+    ws_filter: Option<String>,
+    /// A note when `?ws=` names no workstream in the project; the board
+    /// is empty in that case.
+    ws_note: Option<String>,
     events: Vec<EventView>,
     docs: Vec<DocSummary>,
 }
@@ -576,41 +653,132 @@ async fn project(
     State(svc): State<Service>,
     Extension(ui): Extension<Arc<Ui>>,
     Path(key): Path<String>,
+    Query(q): Query<ProjectQuery>,
 ) -> Page {
     let v = viewer();
     let hidden = Hidden::load(&svc, &v, &ui).await?;
     let p = hidden.project(&svc, &v, &key).await?;
     let brief = svc.project_brief(&v, &p.key).await?;
     let held = held_set(&svc).await?;
+    let workstreams = svc.list_workstreams(&v, &p.key, None).await?;
+    let ws_names: HashMap<String, String> = workstreams
+        .iter()
+        .map(|w| (w.slug.clone(), w.name.clone()))
+        .collect();
+    let colors = workstream_colors(&workstreams);
+
+    // ?ws=<slug> narrows the board to one workstream, ?ws=- to the tasks
+    // with no workstream. The filter goes through search_tasks, the same
+    // call MCP uses, so no new query is needed. A slug that names no
+    // workstream in the project leaves the board empty with a note, not an
+    // error; the slug is checked against the project's workstreams first so
+    // an invalid slug never reaches the service's validation.
+    let ws_sel: Option<String> =
+        q.ws.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+    let ws_known = ws_sel
+        .as_deref()
+        .is_some_and(|s| s == "-" || workstreams.iter().any(|w| w.slug == s));
+    let open_tasks = match ws_sel.as_deref() {
+        None => brief.open_tasks,
+        Some(s) if ws_known => {
+            let workstream = Some(if s == "-" {
+                String::new()
+            } else {
+                s.to_string()
+            });
+            svc.search_tasks(
+                &v,
+                &TaskFilter {
+                    project: Some(p.key.clone()),
+                    open_only: true,
+                    workstream,
+                    limit: Some(100),
+                    ..TaskFilter::default()
+                },
+            )
+            .await?
+        }
+        Some(_) => Vec::new(),
+    };
     let mut by_state: BTreeMap<String, Vec<Card>> = BTreeMap::new();
-    let shown = brief.open_tasks.len() as i64;
-    for t in brief.open_tasks {
+    let shown = open_tasks.len() as i64;
+    for t in open_tasks {
         by_state
             .entry(t.state.clone())
             .or_default()
-            .push(Card::new(t, &held));
+            .push(Card::new(t, &held, &ws_names, &colors));
     }
     let columns: Vec<Column> = BOARD_STATES
         .iter()
         .map(|(state, title)| Column {
             title,
-            count: brief.counts.get(*state).copied().unwrap_or(0),
+            // A filtered board counts only its own cards; an unfiltered one
+            // uses the brief's per-state counts, so a truncated board can
+            // say how many tasks are missing.
+            count: if ws_sel.is_some() {
+                by_state.get(*state).map_or(0, Vec::len) as i64
+            } else {
+                brief.counts.get(*state).copied().unwrap_or(0)
+            },
             cards: by_state.remove(*state).unwrap_or_default(),
         })
         .collect();
-    let open: i64 = brief
-        .counts
-        .iter()
-        .filter(|(s, _)| s.as_str() != "done" && s.as_str() != "canceled")
-        .map(|(_, n)| n)
-        .sum();
-    let workstreams = svc.list_workstreams(&v, &p.key, None).await?;
+    let missing = if let Some(s) = ws_sel.as_deref() {
+        // A known workstream warns past the search limit like the
+        // unfiltered board; the no-workstream group has no count to compare.
+        workstreams
+            .iter()
+            .find(|w| w.slug == s)
+            .map_or(0, |w| (w.open_tasks - shown).max(0))
+    } else {
+        let open: i64 = brief
+            .counts
+            .iter()
+            .filter(|(s, _)| s.as_str() != "done" && s.as_str() != "canceled")
+            .map(|(_, n)| n)
+            .sum();
+        (open - shown).max(0)
+    };
+    let ws_note = ws_sel
+        .as_deref()
+        .filter(|_| !ws_known)
+        .map(|s| format!("no workstream {s:?} in this project"));
+    let ws_filter = ws_sel.map(|s| {
+        if s == "-" {
+            "(none)".to_string()
+        } else {
+            workstreams
+                .iter()
+                .find(|w| w.slug == s)
+                .map(|w| w.name.clone())
+                .unwrap_or_else(|| s.clone())
+        }
+    });
     Ok(Html(
         ProjectPage {
             title: format!("{} · {}", p.key, p.name),
             columns,
-            missing: (open - shown).max(0),
-            workstreams,
+            missing,
+            workstreams: workstreams
+                .into_iter()
+                .map(|w| {
+                    let color = colors.get(&w.slug).copied().unwrap_or(0);
+                    WsRow {
+                        name: w.name,
+                        slug: w.slug,
+                        goal: w.goal,
+                        state: w.state,
+                        open_tasks: w.open_tasks,
+                        done_tasks: w.done_tasks,
+                        color,
+                    }
+                })
+                .collect(),
+            ws_filter,
+            ws_note,
             events: brief.recent_events.into_iter().map(Into::into).collect(),
             docs: brief.docs,
             project: brief.project,
@@ -759,6 +927,9 @@ impl From<Attempt> for AttemptView {
 struct TaskPage {
     title: String,
     task: Task,
+    /// The workstream label next to state and priority, when the task has
+    /// a workstream.
+    ws: Option<WsTag>,
     held_creator: bool,
     created: String,
     updated: String,
@@ -801,6 +972,26 @@ async fn task(
         return Err(Error::NotFound(format!("task {reference:?}")).into());
     }
     let t = detail.task;
+    // The label next to state and priority: the workstream's name, found in
+    // the project's workstream list. The slug always names a workstream of
+    // the task's project (the foreign key), so the slug is the fallback.
+    let ws = match t.workstream.as_deref() {
+        None => None,
+        Some(slug) => {
+            let all = svc.list_workstreams(&v, &t.project, None).await?;
+            let color = workstream_colors(&all).get(slug).copied().unwrap_or(0);
+            let name = all
+                .into_iter()
+                .find(|w| w.slug == slug)
+                .map(|w| w.name)
+                .unwrap_or_else(|| slug.to_string());
+            Some(WsTag {
+                name,
+                slug: slug.to_string(),
+                color,
+            })
+        }
+    };
     let handoffs = svc
         .list_handoffs(&v, &t.reference, 50)
         .await?
@@ -830,6 +1021,7 @@ async fn task(
     Ok(Html(
         TaskPage {
             title: format!("{} · {}", t.reference, t.title),
+            ws,
             held_creator: held.contains(&t.created_by),
             created: ts::fmt(t.created_at),
             updated: ts::fmt(t.updated_at),
