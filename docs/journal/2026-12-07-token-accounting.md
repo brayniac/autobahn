@@ -165,6 +165,7 @@ Round 1 (attempt 01a25292, on ed00108), answered in the commits after it:
   `lead-suspend`, or a client call) as a project-level row with a time
   window, and report it unattributed in `project_usage`; attribute to a task
   only when the window holds one task."
+  Done in AB-151: [2026-12-10-lead-usage.md](2026-12-10-lead-usage.md).
 - After deploy, run `sudo autobahn-admin training-backfill-usage` once on the
   server VM. It recomputes usage and fills the breakdown for attempts with a
   stored trajectory and no breakdown; attempts without a stored trajectory
