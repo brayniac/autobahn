@@ -31,13 +31,16 @@ and a `v<digit>` tag builds the server's Debian package.
   only, no message text) in the new `lead_usage` table. A second call
   sends only messages after the last recorded one, so nothing is counted
   twice. After the first call the client records the session again every
-  30 minutes in the background. The lead-resume skill calls it at the start
-  of a lead session and the lead-suspend skill at the end.
+  30 minutes in the background, for the project of the latest call. The
+  result says when there is no new message since a given time, which after
+  `/clear` means the session id is stale. The lead-resume skill calls it at
+  the start of a lead session and the lead-suspend skill at the end.
 - `project_usage` reports the project's lead-session usage in a new `lead`
   field, split into the part attributed to one task and the rest.
   `task_usage` lists the lead windows attributed to the task (windows that
-  overlap its claim-to-complete span and no other task's) and includes them
-  in `total`, which before counted attempts and reviews only.
+  overlap one of its leases and no other task's) and includes them in
+  `total`, which before counted attempts and reviews only. The web task
+  page shows attempts, reviews and attributed lead usage on separate rows.
 - autobahn-server: `usage_by_day` (MCP) and
   `GET /api/projects/{key}/usage/daily`, a project's usage per UTC day
   across attempts, reviews and lead windows, with optional `from` and `to`
