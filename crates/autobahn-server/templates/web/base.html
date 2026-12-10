@@ -49,7 +49,21 @@ td.n, th.n { text-align: right; }
 h1 .about { font-size: 14px; font-weight: 400; margin-left: 8px; }
 pre.data, code.data { white-space: pre-wrap; word-break: break-all; font-size: 12px; }
 section { margin-bottom: 24px; }
+/* Usage charts and heatmaps (AB-158; static/charts.js draws them). Data
+   colours are their own: the heatmap ramp (#67a9cf, #3690c0, #02818a,
+   #014636 over an empty #e4e6ea) and the kind series (#0072b2 attempts,
+   #d55e00 reviews, #6a3d9a lead) share no colour with the status badges or
+   the workstream labels. No text is drawn over a data colour. */
+.period a, .period strong { margin-right: 8px; }
+.chart { position: relative; height: 260px; background: #fff; border: 1px solid #e3e3e3; padding: 6px; margin-bottom: 12px; }
+.heatmaps { display: flex; flex-wrap: wrap; gap: 16px; }
+.heatmap { background: #fff; border: 1px solid #e3e3e3; padding: 6px 8px; }
+.heatmap h3 { margin: 0 0 4px; font-size: 13px; }
+.heatmap svg text { font-size: 9px; fill: #4a4a4a; }
+.heatmap .toggle button { font: inherit; font-size: 12px; margin-right: 4px; }
+.heatmap .toggle button[aria-pressed="true"] { font-weight: 600; }
 </style>
+{% block scripts %}{% endblock %}
 </head>
 <body>
 <header>
@@ -57,6 +71,7 @@ section { margin-bottom: 24px; }
 <a href="/">Projects</a>
 <a href="/inbox">Inbox</a>
 <a href="/activity">Activity</a>
+<a href="/usage">Usage</a>
 <span class="muted">read-only</span>
 </header>
 <main>

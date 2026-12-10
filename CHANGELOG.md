@@ -5,8 +5,31 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ## Unreleased
 
+### Added
+
+- autobahn-server: the web UI shows token spend and daily activity (AB-158).
+  A new `/usage` page shows notional spend over the last 7, 30 (default),
+  90 or 365 days (`?days=N`) by project, by kind (worker attempts, reviews,
+  lead sessions, and lead usage that could not be attributed to a task), by
+  model and worker, per day, and the top 20 tasks, each linked to its page.
+  The project page gains a usage section below the board and the
+  workstream legend with the same breakdown for the project and its top 10
+  tasks. The overview gains a spend column for the period and, like each
+  project page, three heatmaps of the last 365 days: events per day, tasks
+  completed per day, and spend per day (notional cost, or total tokens with
+  a toggle). The task page shows each attempt's tokens and cost. The same
+  figures are served as JSON at `/usage.json`, `/heatmaps.json` and
+  `/p/KEY/usage.json`, under the pages' Host check. Hidden projects are left
+  out of every figure. Lead-session usage counts only from 0.1.20 on, and
+  only for sessions that called `record_lead_usage`.
+
 ### Changed
 
+- autobahn-server: the web UI's Content-Security-Policy adds `script-src
+  'self'`. The pages load Chart.js 4.6.3 and autobahn's own
+  `charts-<version>.js`, both served from the binary at `/static/`; no CDN
+  is contacted. Inline scripts and scripts from other origins are still
+  refused (AB-158).
 - autobahn-server: the web UI shows each task's workstream and lets the owner
   filter the board by it. A task with a workstream shows the workstream's
   name as a coloured label on the board card and on the task page, linking to

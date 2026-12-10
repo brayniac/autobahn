@@ -1,0 +1,36 @@
+{% extends "web/base.html" %}
+{% block scripts %}{% include "web/scripts.html" %}{% endblock %}
+{% block content %}
+<h1>Usage</h1>
+<p class="period">Period: {% for p in periods %}{% if p.current %}<strong>{{ p.days }} days</strong>{% else %}<a href="{{ p.href }}">{{ p.days }} days</a>{% endif %}{% endfor %}
+<span class="muted">{{ report.period.from }} to {{ report.period.to }} (UTC), today included</span></p>
+<p class="muted">{{ report.note }}</p>
+<p class="muted">{{ report.not_covered }}</p>
+
+<div data-usage="{{ json }}">
+<section>
+<h2>By project</h2>
+<div class="chart"><canvas data-chart="projects" aria-label="Notional cost by project and kind"></canvas></div>
+{% if report.projects.is_empty() %}<p class="muted">No projects.</p>{% else %}
+<table>
+<tr><th>Project</th><th class="n">Worker attempts</th><th class="n">Reviews</th><th class="n">Lead sessions</th><th class="n">Unattributed lead</th><th class="n">Tokens</th><th class="n">Total (USD)</th></tr>
+{% for p in report.projects %}
+<tr><td><a href="/p/{{ p.key|urlencode }}">{{ p.key }}</a> {{ p.name }}</td><td class="n">{{ p.kinds.attempts.cost() }}</td><td class="n">{{ p.kinds.reviews.cost() }}</td><td class="n">{{ p.kinds.lead.cost() }}</td><td class="n">{{ p.kinds.lead_unattributed.cost() }}</td><td class="n">{{ p.kinds.total.tokens }}</td><td class="n">{{ p.kinds.total.cost() }}</td></tr>
+{% endfor %}
+</table>
+<p class="muted">Costs in USD, notional. Unattributed lead is part of lead sessions.</p>
+{% endif %}
+</section>
+
+<section>
+<h2>Per day</h2>
+<div class="chart"><canvas data-chart="daily" aria-label="Notional cost per day by kind"></canvas></div>
+</section>
+
+<section>
+<h2>Breakdown</h2>
+{% include "web/usage_tables.html" %}
+</section>
+</div>
+<p class="muted">Data as JSON: <a href="/usage.json?days={{ report.period.days }}">/usage.json?days={{ report.period.days }}</a>.</p>
+{% endblock %}

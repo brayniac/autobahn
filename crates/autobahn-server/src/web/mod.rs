@@ -10,6 +10,7 @@
 //! HEAD axum answers with it) is routed; every write stays in MCP.
 
 mod markdown;
+mod usage;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -31,9 +32,13 @@ use crate::service::accounting::TaskUsage;
 use crate::service::{CatchUpEvent, CatchUpQuery, DocScope, Service, TaskFilter};
 
 /// The Content-Security-Policy on every page. Pages use one inline
-/// `<style>` and nothing else: no scripts, images, frames or forms.
-const CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; \
-    form-action 'none'; frame-ancestors 'none'";
+/// `<style>` and scripts served from this server (the vendored Chart.js
+/// and `static/charts.js`); no inline script, no fetch, no images, frames
+/// or forms.
+pub const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; \
+    base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+pub use usage::{CHART_JS_PATH, CHARTS_JS_PATH};
 
 /// Body excerpt length on the inbox, in characters.
 const EXCERPT_CHARS: usize = 300;
@@ -108,6 +113,10 @@ struct WsRow {
 #[derive(Deserialize, Default)]
 struct ProjectQuery {
     ws: Option<String>,
+    /// The usage section's period in days (default 30); see
+    /// [`usage::lenient_days`].
+    #[serde(default, deserialize_with = "usage::lenient_days")]
+    days: Option<i64>,
 }
 
 struct Ui {
@@ -137,6 +146,12 @@ fn viewer() -> Actor {
 pub fn router(hosts: Arc<Vec<String>>, exclude: Vec<String>) -> Router<Service> {
     Router::new()
         .route("/", get(overview))
+        .route("/heatmaps.json", get(usage::heatmaps_json))
+        .route("/usage", get(usage::usage_page))
+        .route("/usage.json", get(usage::usage_json))
+        .route("/p/{key}/usage.json", get(usage::project_usage_json))
+        .route(CHART_JS_PATH, get(usage::chart_js))
+        .route(CHARTS_JS_PATH, get(usage::charts_js))
         .route("/inbox", get(inbox))
         .route("/activity", get(activity))
         .route("/p/{key}", get(project))
@@ -483,6 +498,8 @@ struct ProjectRow {
     /// The exact UTC time of the last event, in the cell's `title`; empty
     /// when there are no events.
     last_activity_at: String,
+    /// Notional cost over the overview's period, to the cent.
+    spend: String,
 }
 
 #[derive(Template)]
@@ -490,11 +507,23 @@ struct ProjectRow {
 struct OverviewPage {
     title: String,
     rows: Vec<ProjectRow>,
+    /// The period of the spend column.
+    period: usage::Period,
+    periods: Vec<usage::PeriodLink>,
+    /// The heatmaps' data across visible projects, as JSON.
+    heat_json: String,
+    note: &'static str,
+    not_covered: &'static str,
 }
 
-async fn overview(State(svc): State<Service>, Extension(ui): Extension<Arc<Ui>>) -> Page {
+async fn overview(
+    State(svc): State<Service>,
+    Extension(ui): Extension<Arc<Ui>>,
+    Query(q): Query<usage::DaysQuery>,
+) -> Page {
     let v = viewer();
     let hidden = Hidden::load(&svc, &v, &ui).await?;
+    let period = usage::Period::ending(svc.clock().now(), q.days);
     // Attention items by kind, per project. Needs you counts these; the other
     // badge rules use the task counts from `project_brief`. The badge adds no
     // query.
@@ -522,6 +551,11 @@ async fn overview(State(svc): State<Service>, Extension(ui): Extension<Arc<Ui>>)
             continue;
         }
         let brief = svc.project_brief(&v, &p.key).await?;
+        let spend = svc
+            .usage_in_period(&v, &p.key, Some(&period.from))
+            .await?
+            .total
+            .cost_usd;
         let n = |s: &str| brief.counts.get(s).copied().unwrap_or(0);
         let kinds = attention.get(&p.key).cloned().unwrap_or_default();
         let (attn, proposed) = if let Some(t) = attention_total.get(&p.key) {
@@ -546,6 +580,7 @@ async fn overview(State(svc): State<Service>, Extension(ui): Extension<Arc<Ui>>)
                 .first()
                 .map(|e| ts::fmt(e.at))
                 .unwrap_or_default(),
+            spend: format!("{spend:.2}"),
             key: p.key,
             name: p.name,
             customer: p.customer,
@@ -555,10 +590,17 @@ async fn overview(State(svc): State<Service>, Extension(ui): Extension<Arc<Ui>>)
     }
     // Active projects first, then paused and done ones, each group by key.
     rows.sort_by(|a, b| (a.inactive, &a.key).cmp(&(b.inactive, &b.key)));
+    let visible = usage::visible_projects(&svc, &v, &hidden).await?;
+    let heat = usage::heatmaps(&svc, &v, &visible, now).await?;
     Ok(Html(
         OverviewPage {
             title: "Projects".into(),
             rows,
+            periods: usage::period_links("/", "", period.days),
+            period,
+            heat_json: usage::safe_json(&heat),
+            note: crate::service::accounting::COST_NOTE,
+            not_covered: usage::NOT_COVERED,
         }
         .render()?,
     ))
@@ -643,6 +685,13 @@ struct ProjectPage {
     ws_note: Option<String>,
     events: Vec<EventView>,
     docs: Vec<DocSummary>,
+    /// The usage section: spend over the period and the heatmaps.
+    usage: usage::ProjectUsageData,
+    /// `usage.usage` as JSON, for the charts.
+    usage_json: String,
+    /// `usage.heatmaps` as JSON.
+    heat_json: String,
+    periods: Vec<usage::PeriodLink>,
 }
 
 async fn held_set(svc: &Service) -> Result<HashSet<String>, Error> {
@@ -746,6 +795,19 @@ async fn project(
         .as_deref()
         .filter(|_| !ws_known)
         .map(|s| format!("no workstream {s:?} in this project"));
+    // The period links keep a known ?ws= so changing the period does not
+    // drop the board's filter. A known slug is letters, digits and '-', so
+    // it needs no encoding.
+    let ws_param = match ws_sel.as_deref() {
+        Some(s) if ws_known => format!("ws={s}&"),
+        _ => String::new(),
+    };
+    let usage_data = usage::project_usage_data(&svc, &v, &p.key, &p.name, q.days).await?;
+    let periods = usage::period_links(
+        &format!("/p/{}", p.key),
+        &ws_param,
+        usage_data.usage.period.days,
+    );
     let ws_filter = ws_sel.map(|s| {
         if s == "-" {
             "(none)".to_string()
@@ -782,6 +844,10 @@ async fn project(
             events: brief.recent_events.into_iter().map(Into::into).collect(),
             docs: brief.docs,
             project: brief.project,
+            usage_json: usage::safe_json(&usage_data.usage),
+            heat_json: usage::safe_json(&usage_data.heatmaps),
+            usage: usage_data,
+            periods,
         }
         .render()?,
     ))
@@ -893,6 +959,9 @@ struct AttemptView {
     error: Option<String>,
     duration: Option<String>,
     reviews: Vec<ReviewView>,
+    /// The attempt's tokens (all four kinds) and notional cost, from
+    /// `task_usage`; `None` when it was recorded without usage.
+    spend: Option<(i64, String)>,
 }
 
 impl From<Attempt> for AttemptView {
@@ -908,6 +977,7 @@ impl From<Attempt> for AttemptView {
             outcome: a.outcome.as_str(),
             error: a.error,
             duration: a.duration_ms.map(|ms| format!("{}s", ms / 1000)),
+            spend: None,
             reviews: a
                 .reviews
                 .into_iter()
@@ -1010,13 +1080,37 @@ async fn task(
             body_html: markdown::render(&h.body),
         })
         .collect();
+    let usage = svc.task_usage(&v, &t.reference).await?;
     let attempts = svc
         .list_attempts(&v, &t.reference)
         .await?
         .into_iter()
-        .map(Into::into)
+        .map(|a| {
+            let mut view = AttemptView::from(a);
+            view.spend = usage
+                .attempts
+                .iter()
+                .find(|l| l.id == view.id)
+                .and_then(|l| l.usage.as_ref())
+                .map(|u| {
+                    let tokens = [
+                        u.input_tokens,
+                        u.output_tokens,
+                        u.cache_read_tokens,
+                        u.cache_write_tokens,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .fold(0i64, i64::saturating_add);
+                    (
+                        tokens,
+                        u.cost_usd
+                            .map_or_else(|| "unknown".to_string(), |c| format!("{c:.2}")),
+                    )
+                });
+            view
+        })
         .collect();
-    let usage = svc.task_usage(&v, &t.reference).await?;
     let held = held_set(&svc).await?;
     Ok(Html(
         TaskPage {

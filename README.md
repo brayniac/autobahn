@@ -505,22 +505,30 @@ as Host). Limit access with the listen address or a firewall.
 
 | Page | Shows |
 |---|---|
-| `/` | Every project: a status badge naming the reason (needs you, moving, waiting, ready, quiet, or the project's own status), open tasks by state, proposed tasks, attention items, last activity as a relative time |
-| `/p/KEY` | The project's board, workstreams, recent activity and docs |
+| `/` | Every project: a status badge naming the reason (needs you, moving, waiting, ready, quiet, or the project's own status), open tasks by state, proposed tasks, attention items, last activity as a relative time, notional spend over the period (`?days=N`, default 30); heatmaps of events, completed tasks and spend per day across the listed projects |
+| `/p/KEY` | The project's board, workstreams, usage over the period (`?days=N`: spend by kind and by model and worker, top tasks, and the three heatmaps), recent activity and docs |
 | `/p/KEY/about` | The project summary, rendered as markdown; linked from `/p/KEY` when there is one |
 | `/inbox` | Proposed tasks waiting for `accept_task`, newest first |
-| `/t/KEY-N` | A task: body, acceptance, handoffs, attempts and reviews, usage, history |
+| `/t/KEY-N` | A task: body, acceptance, handoffs, attempts and reviews with each attempt's tokens and cost, usage, history |
 | `/d/KEY/path` | A project doc |
 | `/activity?hours=N` | The catch-up feed for the last N hours (default 24), the newest 1000 events; a window with more than 20,000 events is shown only up to the 20,000th, and the page says so |
+| `/usage?days=N` | Notional spend over the last N days (default 30; 7, 90 and 365 linked) by project, by kind (worker attempts, reviews, lead sessions, unattributed lead), by model and worker, per day, and the top tasks |
+
+`/usage.json?days=N`, `/heatmaps.json` and `/p/KEY/usage.json?days=N` serve
+the same figures as JSON, under the same Host check. Costs are notional (the
+agent's figure at list prices). Lead-session usage counts only from server
+0.1.20 on, and only sessions that called `record_lead_usage`. The charts are
+drawn by Chart.js 4.6.3, served from the binary; see
+`crates/autobahn-server/static/README.md`.
 
 Nothing can be changed from the UI; accept or decline a proposed task with
 the MCP tools `accept_task` and `update_task`.
 
-The server holds every customer's projects, so hide the ones that should
-not be shown with `--ui-exclude-project KEY` (repeatable, comma-separated)
-or `AUTOBAHN_UI_EXCLUDE_PROJECTS=KEY1,KEY2`. A hidden project is left out of
-every list and its pages answer 404. When neither is set, the UI hides the
-projects in the `/metrics` exclusion list; set
+The server holds every customer's projects, so hide the ones that should not be
+shown with `--ui-exclude-project KEY` (repeatable, comma-separated) or
+`AUTOBAHN_UI_EXCLUDE_PROJECTS=KEY1,KEY2`. A hidden project is left out of every
+list, usage total and heatmap, and its pages answer 404. When neither is set,
+the UI hides the projects in the `/metrics` exclusion list; set
 `AUTOBAHN_UI_EXCLUDE_PROJECTS=` (empty) to hide none. See "Web UI" in
 `docs/design.md`.
 

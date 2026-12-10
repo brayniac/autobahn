@@ -5007,6 +5007,11 @@ the day it was uploaded, not the days its job ran.
 
 Lead usage is not in `/metrics`.
 
+`usage_in_period` (service only, used by the web UI) groups a project's
+usage from a UTC day on by kind, by kind, worker and model, and by task, on
+the same days as `usage_by_day`; see "Usage pages and heatmaps" under "Web
+UI".
+
 `autobahn-admin training-backfill-usage` recomputes these columns and the
 breakdown for attempts that have a stored trajectory and either no usage or
 no breakdown, which is every attempt recorded before AB-146. It reaches only
@@ -5509,18 +5514,29 @@ session. The code is `crates/autobahn-server/src/web/`; the templates are
 
 | Route | Page |
 |---|---|
-| `/` | One row per project, active or not: a status badge, tasks in backlog, ready, in progress, review and blocked, proposed tasks, attention items, last activity as a relative time. |
-| `/p/{KEY}` | Board by state (backlog, ready, in_progress, review, blocked) with ref, title, priority, labels, assignee or lease holder, a `proposed` tag, and the creator when that actor is held; workstreams; recent activity; docs. A task with a workstream shows the workstream's name as a coloured label linking to `/p/{KEY}?ws={slug}`; the colour is the workstream's position by creation time (then slug) in a fixed ten-colour palette, the same on the board, legend and task page, so the first ten workstreams of a project never share one. `?ws={slug}` shows only that workstream's tasks, with a heading that links back to the unfiltered board; `?ws=-` shows the tasks with no workstream (`-` cannot be a slug, so `?ws=none` is a workstream whose slug is `none`); a slug that names no workstream in the project gives an empty board with a note, not an error. The filter reuses `search_tasks`; a filtered board counts its own tasks, and for a known workstream warns when the workstream has more open tasks than the 100 shown. The workstreams table is a legend: each workstream's coloured label (goal on hover) with open and done counts, linking to the filtered board. |
+| `/` | One row per project, active or not: a status badge, tasks in backlog, ready, in progress, review and blocked, proposed tasks, attention items, last activity as a relative time, and notional spend over the period (`?days=`, default 30). Below the table, the three heatmaps across every visible project. |
+| `/p/{KEY}` | Board by state (backlog, ready, in_progress, review, blocked) with ref, title, priority, labels, assignee or lease holder, a `proposed` tag, and the creator when that actor is held; workstreams; recent activity; docs. A task with a workstream shows the workstream's name as a coloured label linking to `/p/{KEY}?ws={slug}`; the colour is the workstream's position by creation time (then slug) in a fixed ten-colour palette, the same on the board, legend and task page, so the first ten workstreams of a project never share one. `?ws={slug}` shows only that workstream's tasks, with a heading that links back to the unfiltered board; `?ws=-` shows the tasks with no workstream (`-` cannot be a slug, so `?ws=none` is a workstream whose slug is `none`); a slug that names no workstream in the project gives an empty board with a note, not an error. The filter reuses `search_tasks`; a filtered board counts its own tasks, and for a known workstream warns when the workstream has more open tasks than the 100 shown. The workstreams table is a legend: each workstream's coloured label (goal on hover) with open and done counts, linking to the filtered board. Below the board and the legend, a usage section for the period (`?days=`, default 30; the period links keep a known `?ws=`): spend per day by kind (chart), spend by kind, by model and worker, the top 10 tasks by spend, and the three heatmaps for the project. |
 | `/p/{KEY}/about` | The project's summary, rendered as markdown, and a link back to `/p/{KEY}`. Linked from the project page only when the summary is not empty. With an empty summary the page says "No summary." |
 | `/inbox` | Proposed tasks, newest first, across projects, with creator and the first 300 characters of the body. |
-| `/t/{KEY-N}` | Body, acceptance, handoffs (markdown), attempts with review verdicts and findings, usage totals, history. A task with a workstream shows the workstream's label next to its state and priority, linking to the filtered board. |
+| `/t/{KEY-N}` | Body, acceptance, handoffs (markdown), attempts with review verdicts and findings and each attempt's tokens and notional cost, usage totals with a link to the attempts table, history. A task with a workstream shows the workstream's label next to its state and priority, linking to the filtered board. |
 | `/d/{KEY}/{path}` | One project doc, rendered. |
 | `/activity?hours=N` | The catch-up feed for the last N hours (default 24, at most 720), newest first, 1000 events at most. `catch_up` pages oldest first and the page reads at most 20 pages of 1000: when the window has more events than that, it shows the 1000 events up to the last one read, not the newest, and says so. |
+| `/usage?days=N` | Notional spend over the last N UTC days, today included (default 30; 7, 30, 90 and 365 offered; 1 to 365 accepted): by project (attempts, reviews, lead sessions, the unattributed part of lead), per day by kind (chart), by kind, by model and worker, and the top 20 tasks by spend, each linked to `/t/{REF}`. |
+
+JSON endpoints, beside the pages and under the same Host check, no token:
+
+| Route | Data |
+|---|---|
+| `/usage.json?days=N` | The `/usage` page's figures. |
+| `/heatmaps.json` | The overview's heatmaps: events, completions, notional cost and tokens per UTC day over the last 365 days, across visible projects. |
+| `/p/{KEY}/usage.json?days=N` | The project page's usage section: `usage` (as `/usage.json`, for the one project, top 10 tasks) and `heatmaps`. A hidden key answers 404, like a missing one. |
 
 Every page reads through the service layer: `list_projects`,
 `project_brief`, `attention`, `resolve_task`, `get_task`, `list_handoffs`,
 `list_attempts`, `task_usage`, `read_doc`, `list_workstreams` and
 `catch_up`. The one addition is `held_actor_names`, for the held-creator tag.
+The usage pages (AB-158) add `usage_in_period` and `activity_by_day`; see
+"Usage pages and heatmaps" below.
 
 Access:
 
@@ -5541,15 +5557,15 @@ Access:
   real `/api` routes from missing ones. Accepting or
   declining a proposed task stays in MCP (`accept_task`, `update_task`).
 - The server is multi-tenant, so any client that can connect sees every
-  customer's projects. `--ui-exclude-project` and
-  `AUTOBAHN_UI_EXCLUDE_PROJECTS` list project keys the UI hides: they are
-  left out of the overview, the inbox and the activity feed, and their
-  project, task, doc and about pages answer 404, the same as a key that
-  names nothing. A key matches a current or former key, so a hidden
-  project stays hidden after `project-rename`. When neither is given, the list is the
-  `/metrics` exclusion list. An empty `AUTOBAHN_UI_EXCLUDE_PROJECTS` hides
-  nothing; `serve` logs a warning when it does so while the metrics list
-  excludes projects.
+  customer's projects. `--ui-exclude-project` and `AUTOBAHN_UI_EXCLUDE_PROJECTS`
+  list project keys the UI hides: they are left out of the overview, the inbox,
+  the activity feed, the usage pages, every usage total, chart and heatmap, and
+  the JSON endpoints, and their project, task, doc, about and `usage.json` pages
+  answer 404, the same as a key that names nothing. A key matches a current or
+  former key, so a hidden project stays hidden after `project-rename`. When
+  neither is given, the list is the `/metrics` exclusion list. An empty
+  `AUTOBAHN_UI_EXCLUDE_PROJECTS` hides nothing; `serve` logs a warning when it
+  does so while the metrics list excludes projects.
 
 Rendering. Task bodies, acceptance, handoffs, docs, project summaries and
 review findings are written by agents and, except for project summaries,
@@ -5557,9 +5573,10 @@ by held actors, so no page passes their markup through. Markdown goes through pu
 inline) turned into escaped text; a link whose scheme is not http, https or
 mailto gets `#` as its target; an image becomes a link to its URL. Every
 other field goes through askama's HTML escaping. Each response carries
-`Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'`
-(plus `base-uri`, `form-action` and `frame-ancestors` set to `'none'`), so a
-script that got past the renderer would not run.
+`Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'unsafe-inline'`
+(plus `base-uri`, `form-action` and `frame-ancestors` set to `'none'`), so
+only scripts served by autobahn-server itself run: an inline script, or one
+from another origin, that got past the renderer would not.
 
 The overview's badge (AB-161) is a word and a colour, never colour alone,
 and its `title` gives the reason. The first rule that matches a project wins,
@@ -5583,8 +5600,78 @@ events), computed against the server's clock at render time; the cell's
 `title` carries the exact UTC timestamp. `rel_age` is the one place that decides those words.
 
 Limits: the board shows the first 100 open tasks (`project_brief`'s limit)
-and says how many it leaves out; the overview calls `project_brief` once per
-project.
+and says how many it leaves out; per project the overview calls `project_brief`,
+`usage_in_period`, `activity_by_day` and `usage_by_day`.
+
+### Usage pages and heatmaps
+
+The usage pages are `/usage`, a usage section on `/p/{KEY}`, heatmaps and a
+spend column on `/`, the JSON endpoints in the table above, and per-attempt
+cost on the task page. The code is `crates/autobahn-server/src/web/usage.rs`,
+with the templates `usage.html`, `usage_tables.html`, `heatmaps.html` and
+`scripts.html`.
+
+Data. Every figure comes from the service layer:
+
+- `usage_in_period(project, from)` (new, `service/accounting.rs`): a
+  project's attempts, reviews and lead windows from a UTC day on, grouped by
+  kind, by kind, worker and model, and by task. It counts records on the
+  days `usage_by_day` does (attempts and reviews by `created_at`, lead
+  windows by `ended_at`) and attributes lead windows to tasks as
+  `project_usage` does. `project_usage` and `task_usage` have no period, and
+  `usage_by_day` has no model or task breakdown, which is why it exists.
+- `usage_by_day`: spend per day, for the daily chart and the spend heatmap.
+- `activity_by_day(project, from)` (new SQL, `service/daily.rs`): events
+  per UTC day from the `events` table, and of those the events that moved a
+  task to `done` (`task_completed` or `task_released` with `state` done,
+  `task_updated` with `state.to` done and `state.from` not done). Customer-level
+  events (no project) are not counted. A task done, reopened and done again
+  counts twice; `update_task` setting a done task to done again counts once.
+
+The period is the last N whole UTC days, today included. `?days=` is read
+leniently on every page and endpoint: an integer is clamped to 1 to 365, and
+anything else (empty, text, a number too large for 64 bits) means 30; none of
+them answers 400. A repeated `days` parameter (`?days=7&days=30`) is refused
+with 400. The usage section of `/p/{KEY}?ws=...` covers the whole
+project and ignores the workstream filter. A heatmap covers
+the last 365 days. Tokens are input, output, cache read and cache write
+together. The overview and `/usage` sum over visible projects only: each
+reads `list_projects` and drops hidden keys before any usage call, so a
+hidden project contributes to no row, total, chart or heatmap cell.
+
+Every page that shows a cost repeats `COST_NOTE` and states what is not
+counted: lead sessions before server 0.1.20 and ones that never called
+`record_lead_usage`; tokens and cost of attempts and reviews recorded
+without usage (they count as records only); work outside autobahn attempts,
+reviews and lead sessions; hidden projects.
+
+Charts. The pages load two scripts from the binary (`include_bytes!`):
+`/static/chart-4.6.3.umd.min.js`, Chart.js 4.6.3 vendored byte for byte from
+its npm tarball, and `/static/charts-<server version>.js`, autobahn's own
+script (the version in the path changes the URL on each release); both are
+served with
+`cache-control: public, max-age=31536000, immutable`. Source,
+checksum and the update steps are in
+`crates/autobahn-server/static/README.md`; a test compares the served bytes
+with the recorded sha256. Chart.js draws the bar and line charts on a
+canvas, labels and tooltips included, so a name never becomes markup; it
+has no calendar heatmap, so `charts.js` draws the three heatmaps as SVG built
+with `createElementNS` and `textContent`. The spend heatmap has buttons to
+switch between notional cost and total tokens.
+
+The CSP has no `connect-src`, so the script cannot fetch the JSON
+endpoints. Each page embeds the same JSON in a `data-usage` or
+`data-heatmaps` attribute instead, written by the same function as the
+endpoint. That JSON has `<`, `>` and `&` written as `\u003c`, `\u003e` and
+`\u0026` (`safe_json`), and the attribute goes through askama's HTML
+escaping as well. Every figure the charts show is also in a table on the
+page, except the per-day chart and the heatmaps, which need JavaScript.
+
+Colours. The heatmap ramp is `#e4e6ea` (empty), `#67a9cf`, `#3690c0`,
+`#02818a`, `#014636`; the kind series are `#0072b2` (attempts), `#d55e00`
+(reviews) and `#6a3d9a` (lead), with tokens as a `#1d1d1f` line. None is a
+status-badge or workstream colour. No text is drawn over a data colour; a
+heatmap square's value is in its `title`.
 
 ## Milestones
 

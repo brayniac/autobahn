@@ -37,15 +37,16 @@
 {% endfor %}
 </section>
 
-<section>
+<section id="attempts">
 <h2>Attempts</h2>
 {% if attempts.is_empty() %}<p class="muted">None.</p>{% else %}
 <table>
-<tr><th>Recorded</th><th>Attempt</th><th>Worker</th><th>Agent</th><th>Outcome</th><th>Duration</th><th>Reviews</th></tr>
+<tr><th>Recorded</th><th>Attempt</th><th>Worker</th><th>Agent</th><th>Outcome</th><th>Duration</th><th class="n">Tokens</th><th class="n">Cost (USD)</th><th>Reviews</th></tr>
 {% for a in attempts %}
 <tr><td>{{ a.created_at }}</td><td><code>{{ a.id }}</code></td><td>{{ a.worker }}</td><td>{{ a.agent }}</td>
 <td>{{ a.outcome }}{% if let Some(e) = a.error %}<div class="muted">{{ e }}</div>{% endif %}</td>
 <td>{% if let Some(d) = a.duration %}{{ d }}{% endif %}</td>
+{% if let Some((tokens, cost)) = a.spend %}<td class="n">{{ tokens }}</td><td class="n">{{ cost }}</td>{% else %}<td class="n muted" colspan="2">no usage</td>{% endif %}
 <td>{% for r in a.reviews %}<div><strong>{{ r.verdict }}</strong> by {{ r.reviewer }}, {{ r.created_at }}{% if !r.findings.is_empty() %}<ul>{% for f in r.findings %}<li>{{ f }}</li>{% endfor %}</ul>{% endif %}</div>{% endfor %}</td></tr>
 {% endfor %}
 </table>
@@ -64,6 +65,7 @@
 <tr><th>{{ r.label }}</th><td>{{ r.totals.records }}</td><td>{{ r.totals.input_tokens }}</td><td>{{ r.totals.output_tokens }}</td><td>{{ r.totals.cache_read_tokens }} / {{ r.totals.cache_write_tokens }}</td><td>{{ r.totals.turns }}</td><td>{{ r.cost }}</td></tr>
 {% endfor %}
 </table>
+<p><a href="#attempts">Usage per attempt</a> is in the Attempts table. The project's spend is on <a href="/p/{{ task.project|urlencode }}">its page</a> and on <a href="/usage">Usage</a>.</p>
 <p class="muted">Turns / model calls: an attempt's or review's agent turns; for a lead window, the lead session's model calls in it (one per assistant message). Lead (attributed): lead-session windows during which this task held the only lease in its project. {{ usage.note }}</p>
 </section>
 
