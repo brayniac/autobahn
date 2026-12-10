@@ -3,7 +3,21 @@
 Changes to autobahn-server and autobahn-client. Both are versioned together,
 and a `v<digit>` tag builds the server's Debian package.
 
-## Unreleased
+## 0.1.21 - 2026-12-10
+
+### Upgrading from 0.1.20
+
+- Server release with no migration. A backup before installing is still
+  advised: the snippet under "Upgrading from 0.1.7" (in 0.1.8 below) works
+  with `autobahn-0.1.7.db` replaced by `autobahn-0.1.20.db`. To roll back,
+  install `autobahn-server=0.1.20-1`; the schema is unchanged, so no
+  restore is needed.
+- The only client change is a test hook that release builds ignore, so
+  reinstalling autobahn-client is optional. The autobahn-skills plugin is
+  unchanged (0.4.9).
+- The web UI's Content-Security-Policy now allows scripts from the server
+  itself (`script-src 'self'`). A proxy in front of the server that sets
+  its own CSP must allow the same, or the charts and heatmaps do not draw.
 
 ### Added
 
