@@ -280,7 +280,20 @@ trusted actor has accepted it.
   `complete_task` by a held actor is refused, as a forbidden call naming
   the actor, unless the actor holds the task's lease; the same applies to
   an actor with `can_claim` false, trusted or held. A held actor that can
-  claim completes a task it has claimed.
+  claim completes a task it has claimed while its lease is live
+  (`lease_expires_at` later than the server clock); an expired lease the
+  sweeper has not cleared does not count. The same applies to an actor with
+  `can_claim` false whose lease predates the setting.
+- A held actor, and an actor with `can_claim` false, cannot finish a task
+  any other way: `update_task` with any state is refused for a held actor,
+  and with a state different from the task's current one for an actor
+  with `can_claim` false, and `release_task` to `done` or
+  `canceled` is refused for both, with a live lease or not. One exception:
+  an actor with `can_claim` false and `can_accept` true (a triage token) may
+  decline a proposed task with `update_task` state `canceled`, the
+  counterpart of `accept_task`. `release_task` to `backlog`, `ready`,
+  `review` or `blocked` is not restricted and needs no live lease, so a
+  supervisor can release with a worker token after a slow upload.
 - A held actor's `update_task` that changes a task's title, body,
   acceptance or labels (to a value different from the current one; labels
   are compared after normalising, so a reordering or a change of case is no
@@ -329,12 +342,20 @@ trusted actor has accepted it.
   an accepted task and then write, without review, handoffs on the tasks it
   leases, which the next worker reads first. Any held actor, claiming or
   not, can also write docs, add progress notes to tasks it can see, and set
-  priority, assignee and workstream. With `can_claim` off (the paper
-  finder) an actor does no task work: it cannot take a lease, so it cannot
-  write handoffs or complete tasks. `actor-claim HANDLE [--agent NAME]
-  allow|deny` changes an existing actor; leases it already holds run until
-  they end. `whoami` shows `can_claim`.
-- A trusted actor declines with `update_task` state `canceled`. The
+  priority, assignee and the workstream of a task. It cannot write a
+  project or workstream row: `create_project`, `update_project`,
+  `create_workstream` and `update_workstream` return a forbidden error
+  naming the actor, because `project_brief` shows a project's
+  summary first to every lead and worker and `repos` decides what
+  `maintain` sweeps. `create_customer` is admin-only and also refuses a held
+  actor, so a held agent of an admin user cannot create one;
+  `project-rename` and the training settings are CLI-only. With
+  `can_claim` off (the paper finder) an actor does no task work: it cannot
+  take a lease, so it cannot write handoffs or complete tasks.
+  `actor-claim HANDLE [--agent NAME] allow|deny` changes an existing
+  actor; leases it already holds run until they end. `whoami` shows `can_claim`.
+- A trusted actor declines with `update_task` state `canceled`, unless
+  its `can_claim` is off and its `can_accept` is off too. The
   `task_updated` event carries `declined: true`. The task keeps its marker,
   so reopening it takes `accept_task` and a held actor cannot reopen it.
 - `attention` lists open proposed tasks under kind `proposed`, oldest
@@ -5336,12 +5357,12 @@ while writes fail.
 | `whoami` | The calling actor and the customers it can see. |
 | `list_projects` | Projects visible to the caller, with open task counts. |
 | `project_brief` | One call for orientation: summary, open tasks, their refs grouped by workstream (paused workstreams separately), recent events, doc index. `detail` brief (default) or full. |
-| `create_customer`, `create_project`, `update_project` | Setup. `create_customer` is admin-only. `update_project` sets `repos`, the GitHub repositories the maintainer sweeps. |
+| `create_customer`, `create_project`, `update_project` | Setup. `create_customer` is admin-only. `update_project` sets `repos`, the GitHub repositories the maintainer sweeps. Writes are refused for held actors; see "Intake gate". |
 | `search_tasks` | Filter by text, project, state, `mine`, workstream, label. `detail` brief (default) or full. |
 | `get_task` | Task detail and its event history. `detail` full (default) or brief. |
 | `create_task`, `update_task` | Task edits, including workstream and labels. Return an acknowledgement. A held actor's tasks and text edits are proposed; see "Intake gate". |
 | `accept_task` | Accept a proposed task at the `updated_at` the caller read, to `backlog` or `ready`. Refused for held actors and actors that cannot accept. See "Intake gate". |
-| `create_workstream`, `update_workstream`, `list_workstreams` | A project's goals. See "Workstreams and labels". |
+| `create_workstream`, `update_workstream`, `list_workstreams` | A project's goals. See "Workstreams and labels". Writes are refused for held actors; see "Intake gate". |
 | `claim_task`, `log_progress`, `release_task`, `complete_task` | Work on a task under a lease. `claim_task` returns the latest handoff; `release_task` accepts one. |
 | `write_handoff`, `list_handoffs` | Checkpoint a task you hold, and read a task's handoffs. |
 | `list_attempts`, `review_attempt` | A task's worker runs, and a structured review of one. |

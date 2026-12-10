@@ -515,7 +515,7 @@ impl Mcp {
         }))
     }
 
-    #[tool(description = "Create a customer (admins only).")]
+    #[tool(description = "Create a customer (admins only; refused for a held actor).")]
     async fn create_customer(
         &self,
         Extension(parts): Extension<Parts>,
@@ -525,7 +525,7 @@ impl Mcp {
         out(self.svc.create_customer(Some(&a), &p.slug, &p.name).await)
     }
 
-    #[tool(description = "Create a project under a customer.")]
+    #[tool(description = "Create a project under a customer. Refused for a held actor.")]
     async fn create_project(
         &self,
         Extension(parts): Extension<Parts>,
@@ -546,7 +546,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Change a project's name, summary, status, repo or the repos its maintainer sweeps."
+        description = "Change a project's name, summary, status, repo or the repos its maintainer sweeps. Refused for a held actor."
     )]
     async fn update_project(
         &self,
@@ -647,7 +647,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Edit a task's fields, state, assignee, workstream or labels. A workstream must be in the task's own project. A proposed task's state can only be set to canceled (declining it); accept it with accept_task. If your actor is held: you cannot change any task's state or use force, and changing a task's title, body, acceptance or labels makes it proposed again, in backlog, until a trusted actor accepts it (refused while anyone holds its lease, and on a review, blocked, done or canceled task). Fails if another actor holds the lease unless force is set. Returns the task's identity, state and lease and changed, the fields you set, not the body or acceptance."
+        description = "Edit a task's fields, state, assignee, workstream or labels. A workstream must be in the task's own project. A proposed task's state can only be set to canceled (declining it); accept it with accept_task. If your actor's can_claim is off (whoami shows it), you cannot change a task's state, except to decline a proposed task when your actor can accept. If your actor is held: you cannot change any task's state or use force, and changing a task's title, body, acceptance or labels makes it proposed again, in backlog, until a trusted actor accepts it (refused while anyone holds its lease, and on a review, blocked, done or canceled task). Fails if another actor holds the lease unless force is set. Returns the task's identity, state and lease and changed, the fields you set, not the body or acceptance."
     )]
     async fn update_task(
         &self,
@@ -706,7 +706,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Create a workstream: the goal a set of tasks in one project serves, e.g. \"inference gateway\". Give a done condition for a bounded goal; omit it for a standing one such as \"worker reliability\". A kind of change that never ends (performance, correctness) is a label on tasks, not a workstream."
+        description = "Create a workstream: the goal a set of tasks in one project serves, e.g. \"inference gateway\". Give a done condition for a bounded goal; omit it for a standing one such as \"worker reliability\". A kind of change that never ends (performance, correctness) is a label on tasks, not a workstream. Refused for a held actor."
     )]
     async fn create_workstream(
         &self,
@@ -731,7 +731,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Change a workstream's name, goal, done condition or state (active, paused or done). The slug cannot change."
+        description = "Change a workstream's name, goal, done condition or state (active, paused or done). The slug cannot change. Refused for a held actor."
     )]
     async fn update_workstream(
         &self,
@@ -893,7 +893,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Stop working on a task without finishing it. Clears your lease and moves it to state (default ready). Push your work and pass a handoff so whoever picks it up can continue. force releases another actor's lease; a held actor cannot use it. For a task whose work is in a git repository, use autobahn-client's checkpoint with release instead when it is connected."
+        description = "Stop working on a task without finishing it. Clears your lease and moves it to state (default ready). Push your work and pass a handoff so whoever picks it up can continue. force releases another actor's lease; a held actor cannot use it. A held actor, or one whose can_claim is off, cannot release to done or canceled; use complete_task. For a task whose work is in a git repository, use autobahn-client's checkpoint with release instead when it is connected."
     )]
     async fn release_task(
         &self,
@@ -915,7 +915,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Finish a task: move it to done (or review), clear the lease and record a summary of what was done. A held actor, or one that cannot claim, can complete only a task whose lease it holds. Returns the task's identity, state and lease, not its body."
+        description = "Finish a task: move it to done (or review), clear the lease and record a summary of what was done. A held actor, or one that cannot claim, can complete only a task whose lease it holds and that has not expired. Returns the task's identity, state and lease, not its body."
     )]
     async fn complete_task(
         &self,

@@ -28,6 +28,25 @@ and a `v<digit>` tag builds the server's Debian package.
   `serve` logs a warning when the UI list is empty and the metrics list is
   not.
 
+### Fixed
+
+- A held actor could call `update_project` and rewrite a project's summary
+  (shown first by `project_brief` to every lead and worker) or its `repos`
+  (which `maintain` sweeps). `create_project`, `update_project`,
+  `create_workstream` and `update_workstream` now return a forbidden error
+  for a held actor. `write_doc` is unchanged. Present since 0.1.18 (AB-155).
+- A held actor, or one with `can_claim` off, could complete a task whose own
+  lease had expired but the sweeper had not yet cleared. `complete_task` now
+  refuses it. Present since 0.1.18.
+- A held actor, or one with `can_claim` off, could finish a task with
+  `release_task` to `done` or `canceled`; an actor with `can_claim` off
+  could do it with `update_task`; and a held agent of an admin user could
+  call `create_customer`. All three are now refused. `release_task` to
+  `backlog`, `ready`, `review` or `blocked` is unchanged. An actor with
+  `can_claim` off and `can_accept` on can still decline a proposed task
+  (`update_task` state `canceled`), and an actor with `can_claim` off may
+  send a task's current state unchanged. Present since 0.1.18.
+
 ## 0.1.18 - 2026-12-09
 
 ### Upgrading from 0.1.17

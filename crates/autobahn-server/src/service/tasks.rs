@@ -265,6 +265,21 @@ impl Service {
                 before.reference
             )));
         }
+        // An actor with can_claim off does no task work, so it does not
+        // move tasks between states either. Two exceptions: a state equal to
+        // the current one changes nothing, and an actor with can_accept may
+        // decline a proposed task (state canceled), the counterpart of
+        // accept_task.
+        let declining = before.proposed && patch.state == Some(TaskState::Canceled);
+        if !actor.can_claim
+            && patch.state.is_some_and(|s| s.as_str() != before.state)
+            && !(declining && actor.can_accept)
+        {
+            return Err(Error::Forbidden(format!(
+                "{} cannot change a task's state ({}): its can_claim setting is off",
+                actor.display, before.reference
+            )));
+        }
         if held && overridden.is_some() && patch.force {
             return Err(Error::Forbidden(format!(
                 "{}; a held actor cannot override a lease with force",
@@ -708,6 +723,20 @@ impl Service {
                 before.reference, before.state
             )));
         }
+        // Releasing to done or canceled finishes the task. A held actor, or
+        // one with can_claim off, finishes a task only through complete_task
+        // on a live lease; release to ready, review or blocked stays open.
+        if matches!(state, TaskState::Done | TaskState::Canceled)
+            && (actor.is_held() || !actor.can_claim)
+        {
+            return Err(Error::Forbidden(format!(
+                "{} cannot release {} to {}: a held actor, or one with can_claim off, \
+                 finishes a task only with complete_task on a live lease",
+                actor.display,
+                before.reference,
+                state.as_str()
+            )));
+        }
         let mine = before.lease_actor_id.as_deref() == Some(actor.id.as_str());
         if !mine && force && actor.is_held() {
             return Err(Error::Forbidden(format!(
@@ -782,15 +811,16 @@ impl Service {
         // can_claim off does no task work. Either may complete only a task
         // whose lease it holds (a held actor with can_claim on, such as the
         // maintainer's triage worker, takes one with claim_task).
+        let now = self.clock.now();
         if (actor.is_held() || !actor.can_claim)
-            && before.lease_actor_id.as_deref() != Some(actor.id.as_str())
+            && !(before.lease_actor_id.as_deref() == Some(actor.id.as_str())
+                && before.lease_expires_at.is_some_and(|e| e > now))
         {
             return Err(Error::Forbidden(format!(
-                "{} can complete only a task it holds the lease on ({} is not leased by it)",
+                "{} can complete only a task it holds the lease on ({} is not leased by it, or its lease has expired)",
                 actor.display, before.reference
             )));
         }
-        let now = self.clock.now();
         if let Some(msg) = foreign_lease(&before, actor, now) {
             return Err(Error::Conflict(msg));
         }

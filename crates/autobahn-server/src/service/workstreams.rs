@@ -179,6 +179,7 @@ impl Service {
     }
 
     pub async fn create_workstream(&self, actor: &Actor, new: NewWorkstream) -> Result<Workstream> {
+        super::projects::refuse_held_project_write(actor, "create_workstream")?;
         let slug = normalize_slug(&new.slug)?;
         let name = new.name.trim();
         if name.is_empty() {
@@ -235,6 +236,7 @@ impl Service {
         slug: &str,
         patch: WorkstreamPatch,
     ) -> Result<Workstream> {
+        super::projects::refuse_held_project_write(actor, "update_workstream")?;
         if let Some(n) = &patch.name
             && n.trim().is_empty()
         {
