@@ -264,7 +264,7 @@ follow-up. What was done with each:
 The AB-143 test estimated the poll's phase and sent `extend` 50 ms after
 the last tick before the deadline. On rack-ci it failed on the
 supervisor-log assertion twice on 2026-12-10 (PR #104 at c206cfc, PR #107
-at 52c2e06; PR #104 touches only the server), so a poll tick still read
+at 52c2e06; PR #104 changes no client code), so a poll tick still read
 the request on a loaded host. Any estimate of the phase from the test
 process is late by the test's scheduling delay.
 
@@ -273,10 +273,13 @@ makes the poll tick skip `apply_extends`, so only the deadline branch can
 apply a request. The test sets it, calls `extend` once the deadline is
 recorded and needs no phase estimate; `poll_tick_ms` and the "too close"
 guard are removed. The log assertion stays. No behaviour changes outside
-debug builds.
+debug builds. This reverses the AB-143 decision against a hook: the probe's
+estimate is late by the test's own wake-up delay, which a hook does not
+depend on.
 
 Verified on macOS: 200 runs (8 at a time, with one `yes` per core) passed;
 with the deadline branch's `apply_extends` replaced by an empty list the
-test fails on the supervisor-log/extension assertion. Not checked: the
+test fails on the `v.warnings.is_empty()` assertion (the worker stopped
+before the supervisor applied the extension). Not checked: the
 history of earlier rack-ci runs of this test beyond the two failures named
 in the task.

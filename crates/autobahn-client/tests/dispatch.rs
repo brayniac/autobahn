@@ -4219,10 +4219,8 @@ async fn extend_job_moves_the_deadline_up_to_the_cap() {
 /// An `extend_job` that only the deadline branch can apply keeps the worker
 /// (AB-107). The supervisor reads requests at a poll tick once a second and
 /// at the deadline. The `poll_ignores_extends` hook makes the poll tick skip
-/// requests, so the request is applied at the deadline whatever the poll's
-/// phase and whenever the test sends it (AB-160; AB-143 estimated the
-/// phase and could still lose a race with a tick). The supervisor log must
-/// say the request was applied at the deadline. The supervisor logs at info
+/// requests, so a request sent before the deadline is applied by the
+/// deadline branch whatever the poll's phase. The supervisor log must say the request was applied at the deadline. The supervisor logs at info
 /// unless RUST_LOG says otherwise; a RUST_LOG that hides it fails this test.
 #[tokio::test]
 async fn extend_job_just_before_the_idle_deadline_keeps_the_worker() {
@@ -4240,7 +4238,8 @@ async fn extend_job_just_before_the_idle_deadline_keeps_the_worker() {
     let st = running_state_where(&s, &job.id, |st| st.deadline_ms.is_some()).await;
     let deadline = st.deadline_ms.unwrap();
     // `extend` waits up to 5 s for the supervisor to remove the request,
-    // which it does after the deadline branch's write.
+    // which it does after the deadline branch's write. The deadline is at
+    // most `idle_timeout_ms` (4 s) away, inside that 5 s.
     let v = d.extend(&job.id, 1).await.unwrap();
     assert!(v.warnings.is_empty(), "{:?}", v.warnings);
     assert!(
