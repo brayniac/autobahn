@@ -676,7 +676,11 @@ mod tests {
     #[test]
     fn ui_exclusion_defaults_to_the_metrics_list() {
         assert_eq!(
-            ui_hidden(&["--metrics-exclude-project", "secret"], Some("other"), None),
+            ui_hidden(
+                &["--metrics-exclude-project", "secret"],
+                Some("other"),
+                None
+            ),
             ["SECRET", "OTHER"]
         );
         assert!(ui_hidden(&[], None, None).is_empty());
@@ -686,7 +690,12 @@ mod tests {
     fn ui_exclusion_when_given_replaces_the_metrics_list() {
         assert_eq!(
             ui_hidden(
-                &["--metrics-exclude-project", "secret", "--ui-exclude-project", "web"],
+                &[
+                    "--metrics-exclude-project",
+                    "secret",
+                    "--ui-exclude-project",
+                    "web"
+                ],
                 None,
                 Some("x1, web")
             ),

@@ -29,7 +29,10 @@ pub fn render(src: &str) -> String {
             id,
         }),
         Event::Start(Tag::Image {
-            dest_url, title, id, ..
+            dest_url,
+            title,
+            id,
+            ..
         }) => Event::Start(Tag::Link {
             link_type: LinkType::Inline,
             dest_url: safe_url(dest_url),
@@ -81,7 +84,10 @@ mod tests {
         let out = render("<script>alert(1)</script>\n\ntext <img src=x onerror=alert(2)> more");
         assert!(!out.contains("<script"), "{out}");
         assert!(!out.contains("<img"), "{out}");
-        assert!(out.contains("&lt;script&gt;alert(1)&lt;/script&gt;"), "{out}");
+        assert!(
+            out.contains("&lt;script&gt;alert(1)&lt;/script&gt;"),
+            "{out}"
+        );
         assert!(out.contains("&lt;img src=x onerror=alert(2)&gt;"), "{out}");
     }
 
@@ -103,7 +109,10 @@ mod tests {
     #[test]
     fn ordinary_links_are_kept() {
         for (src, href) in [
-            ("[x](https://example.com/a?b=c)", "https://example.com/a?b=c"),
+            (
+                "[x](https://example.com/a?b=c)",
+                "https://example.com/a?b=c",
+            ),
             ("[x](http://example.com)", "http://example.com"),
             ("[x](mailto:a@example.com)", "mailto:a@example.com"),
             ("[x](/t/AB-1)", "/t/AB-1"),
@@ -128,7 +137,13 @@ mod tests {
     #[test]
     fn markdown_structure_renders() {
         let out = render("# Goal\n\n- a\n- b\n\n`code` and **bold**\n\n| h |\n|---|\n| c |\n");
-        for want in ["<h1>Goal</h1>", "<li>a</li>", "<code>code</code>", "<strong>bold</strong>", "<table>"] {
+        for want in [
+            "<h1>Goal</h1>",
+            "<li>a</li>",
+            "<code>code</code>",
+            "<strong>bold</strong>",
+            "<table>",
+        ] {
             assert!(out.contains(want), "{want} missing: {out}");
         }
     }
