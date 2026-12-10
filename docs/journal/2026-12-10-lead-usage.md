@@ -215,6 +215,10 @@ first version. AB-158 also needs a usage read per day per project.
   no already-recorded window fails
   `recording_a_session_twice_does_not_double_count`; putting every row on
   day 0 fails `usage_by_day_sums_attempts_reviews_and_lead_windows`.
+- On 9858a18 (code as in e4c2a34), 2026-12-10: `cargo fmt --all -- --check`
+  clean; `cargo clippy --workspace --all-targets --locked -- -D warnings`
+  clean; `cargo test --workspace --all-targets --locked` exit 0, no
+  failures. origin/main was still e48ef59, so no rebase was needed.
 - Review round 1 fixes, each with a test seen failing under the stated
   mutation (run, then reverted):
   - Restoring the first version's `accounting.rs` (one span per task)
