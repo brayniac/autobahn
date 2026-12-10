@@ -66,7 +66,7 @@
     var start = from - new Date(from).getUTCDay() * DAY;
     var weeks = Math.floor((to - start) / DAY / 7) + 1;
     var cell = 10, gap = 2, left = 26, top = 14, step = cell + gap;
-    var width = left + weeks * step, height = top + 7 * step + 18;
+    var width = left + weeks * step + 16, height = top + 7 * step + 18;
     var max = 0, total = 0, active = 0;
     dayRange(data.from, data.to).forEach(function (s) {
       var v = byDay[s] ? metric(byDay[s]) : 0;
