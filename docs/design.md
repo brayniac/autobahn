@@ -5557,16 +5557,15 @@ Access:
   real `/api` routes from missing ones. Accepting or
   declining a proposed task stays in MCP (`accept_task`, `update_task`).
 - The server is multi-tenant, so any client that can connect sees every
-  customer's projects. `--ui-exclude-project` and
-  `AUTOBAHN_UI_EXCLUDE_PROJECTS` list project keys the UI hides: they are
-  left out of the overview, the inbox, the activity feed, the usage
-  pages, every usage total, chart and heatmap, and the JSON endpoints, and
-  their project, task, doc, about and `usage.json` pages answer 404, the same as a key that
-  names nothing. A key matches a current or former key, so a hidden
-  project stays hidden after `project-rename`. When neither is given, the list is the
-  `/metrics` exclusion list. An empty `AUTOBAHN_UI_EXCLUDE_PROJECTS` hides
-  nothing; `serve` logs a warning when it does so while the metrics list
-  excludes projects.
+  customer's projects. `--ui-exclude-project` and `AUTOBAHN_UI_EXCLUDE_PROJECTS`
+  list project keys the UI hides: they are left out of the overview, the inbox,
+  the activity feed, the usage pages, every usage total, chart and heatmap, and
+  the JSON endpoints, and their project, task, doc, about and `usage.json` pages
+  answer 404, the same as a key that names nothing. A key matches a current or
+  former key, so a hidden project stays hidden after `project-rename`. When
+  neither is given, the list is the `/metrics` exclusion list. An empty
+  `AUTOBAHN_UI_EXCLUDE_PROJECTS` hides nothing; `serve` logs a warning when it
+  does so while the metrics list excludes projects.
 
 Rendering. Task bodies, acceptance, handoffs, docs, project summaries and
 review findings are written by agents and, except for project summaries,
@@ -5601,12 +5600,12 @@ events), computed against the server's clock at render time; the cell's
 `title` carries the exact UTC timestamp. `rel_age` is the one place that decides those words.
 
 Limits: the board shows the first 100 open tasks (`project_brief`'s limit)
-and says how many it leaves out; the overview calls `project_brief` once per
-project.
+and says how many it leaves out; per project the overview calls `project_brief`,
+`usage_in_period`, `activity_by_day` and `usage_by_day`.
 
 ### Usage pages and heatmaps
 
-AB-158 added `/usage`, a usage section on `/p/{KEY}`, heatmaps and a spend
+`/usage`, a usage section on `/p/{KEY}`, heatmaps and a spend
 column on `/`, the JSON endpoints in the table above, and per-attempt cost on
 the task page. The code is `crates/autobahn-server/src/web/usage.rs`, the
 templates `usage.html`, `usage_tables.html`, `heatmaps.html` and
@@ -5625,10 +5624,15 @@ Data. Every figure comes from the service layer:
 - `activity_by_day(project, from)` (new SQL, `service/daily.rs`): events
   per UTC day from the `events` table, and of those the events that moved a
   task to `done` (`task_completed` or `task_released` with `state` done,
-  `task_updated` with `state.to` done). Customer-level events (no project)
-  are not counted. A task done, reopened and done again counts twice.
+  `task_updated` with `state.to` done and `state.from` not done). Customer-level
+  events (no project) are not counted. A task done, reopened and done again
+  counts twice; `update_task` setting a done task to done again counts once.
 
-The period is the last N whole UTC days, today included. A heatmap covers
+The period is the last N whole UTC days, today included. `?days=` is read
+leniently on every page and endpoint: an integer is clamped to 1 to 365, and
+anything else (empty, text, a number too large for 64 bits) means 30; none of
+them answers 400. The usage section of `/p/{KEY}?ws=...` covers the whole
+project and ignores the workstream filter. A heatmap covers
 the last 365 days. Tokens are input, output, cache read and cache write
 together. The overview and `/usage` sum over visible projects only: each
 reads `list_projects` and drops hidden keys before any usage call, so a
@@ -5642,7 +5646,9 @@ reviews and lead sessions; hidden projects.
 
 Charts. The pages load two scripts from the binary (`include_bytes!`):
 `/static/chart-4.6.3.umd.min.js`, Chart.js 4.6.3 vendored byte for byte from
-its npm tarball, and `/static/charts.js`, autobahn's own script. Source,
+its npm tarball, and `/static/charts-<server version>.js`, autobahn's own script (the version in
+the path changes the URL on each release); both are served with
+`cache-control: public, max-age=31536000, immutable`. Source,
 checksum and the update steps are in
 `crates/autobahn-server/static/README.md`; a test compares the served bytes
 with the recorded sha256. Chart.js draws the bar and line charts on a
@@ -5657,7 +5663,7 @@ endpoints. Each page embeds the same JSON in a `data-usage` or
 endpoint. That JSON has `<`, `>` and `&` written as `\u003c`, `\u003e` and
 `\u0026` (`safe_json`), and the attribute goes through askama's HTML
 escaping as well. Every figure the charts show is also in a table on the
-page, so the page reads without JavaScript except for the heatmaps.
+page, except the per-day chart and the heatmaps, which need JavaScript.
 
 Colours. The heatmap ramp is `#e4e6ea` (empty), `#67a9cf`, `#3690c0`,
 `#02818a`, `#014636`; the kind series are `#0072b2` (attempts), `#d55e00`

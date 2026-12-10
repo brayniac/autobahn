@@ -26,8 +26,8 @@ and a `v<digit>` tag builds the server's Debian package.
 ### Changed
 
 - autobahn-server: the web UI's Content-Security-Policy adds `script-src
-  'self'`. The pages load Chart.js 4.6.3 and autobahn's own `charts.js`, both
-  served from the binary at `/static/`; no CDN is contacted. Inline scripts
+  'self'`. The pages load Chart.js 4.6.3 and autobahn's own `charts-<version>.js`,
+  both served from the binary at `/static/`; no CDN is contacted. Inline scripts
   and scripts from other origins are still refused (AB-158).
 - autobahn-server: the web UI shows each task's workstream and lets the owner
   filter the board by it. A task with a workstream shows the workstream's

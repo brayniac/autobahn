@@ -74,8 +74,8 @@ pub(super) async fn charts_js() -> Response {
     script(CHARTS_JS).await
 }
 
-/// `v` as JSON with `<`, `>` and `&` written as `<`, `>` and
-/// `&`. serde_json writes those characters only inside strings, where
+/// `v` as JSON with `<`, `>` and `&` written as `\u003c`, `\u003e` and `\u0026`.
+/// serde_json writes those characters only inside strings, where
 /// the escapes mean the same, so the text parses to the same value; with
 /// them gone, a name or title cannot close a `<script>` element or start a
 /// tag wherever the JSON ends up.

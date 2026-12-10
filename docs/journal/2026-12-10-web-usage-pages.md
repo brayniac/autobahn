@@ -56,12 +56,13 @@ completed tasks, spend), on the overview and on each project page. Extends
   function, in a `data-usage` or `data-heatmaps` attribute. The endpoints
   still exist and are tested. Reopen if the owner prefers `connect-src
   'self'` over the embedded copy.
-- JSON writes `<`, `>` and `&` as `<`, `>`, `&`
+- JSON writes `<`, `>` and `&` as `\u003c`, `\u003e` and `\u0026`
   (`safe_json`), so a title cannot start a tag wherever the JSON lands; the
   attribute is also escaped by askama.
 - The period is the last N whole UTC days, today included, matching
-  `usage_by_day`'s day boundaries; `?days=` accepts 1 to 365, default 30,
-  and the pages link 7, 30, 90 and 365. Heatmaps always cover 365 days.
+  `usage_by_day`'s day boundaries; `?days=` is lenient: an integer is clamped
+  to 1 to 365 and anything else means 30, never a 400 (round 2); the pages
+  link 7, 30, 90 and 365. Heatmaps always cover 365 days.
 - Tokens shown as one figure are input + output + cache read + cache write
   (`UsageTotals::tokens`).
 - Completions are counted from events, not from task state, so a day keeps
@@ -132,6 +133,41 @@ appeared; titles containing `<u>` showed as text. The screenshots showed the
 last month label clipped at the heatmap's right edge, fixed by widening the
 SVG by 16 px. The toggle was not clicked, and nothing was checked in another
 browser.
+
+## Review round 2
+
+A fresh review found no leak and no XSS; it found these, fixed in this round:
+
+- `update_task` setting a done task to done again recorded `state` from done
+  to done and the heatmap counted it as a completion. `DONE_EVENT` now
+  requires `state.from` IS NOT 'done' (`IS NOT`, so an event without `from`
+  still counts). `src/service/daily.rs`.
+- `?days=` was `Option<i64>`, so `?days=abc` answered 400 on pages. It is now
+  read as a string by `lenient_days` and falls back to 30.
+- The charts script is served at `/static/charts-<CARGO_PKG_VERSION>.js`,
+  and both scripts carry `cache-control: public, max-age=31536000,
+  immutable`.
+- A task page showed "0.00" for an attempt with tokens and no cost; it now
+  shows "unknown".
+- Docs: the design text says which charts need JavaScript, the overview's four
+  per-project calls, and that the project page's usage section ignores `?ws=`.
+
+New tests: `the_overview_heatmaps_leave_out_hidden_projects`,
+`completions_count_through_complete_release_and_update`,
+`a_bad_days_value_never_answers_400`,
+`an_attempt_with_tokens_and_no_cost_shows_unknown_not_zero`; a review ten days
+old added to `the_period_leaves_out_older_records`; the checksum test looks up
+the versioned path and the cache header.
+
+| Mutation | Fails |
+|---|---|
+| I: `task_updated` branch dropped from `DONE_EVENT` | `completions_count_through_complete_release_and_update` |
+| J: `task_released` dropped from `DONE_EVENT` | `completions_count_through_complete_release_and_update` |
+| `state.from` condition removed | `completions_count_through_complete_release_and_update` |
+| K: overview heatmaps built with an empty `Hidden` | `the_overview_heatmaps_leave_out_hidden_projects` |
+| L: reviews query no longer filtered by `r.created_at >= ?` | `the_period_leaves_out_older_records` |
+| `lenient_days` returns an error for a non-integer | `a_bad_days_value_never_answers_400` |
+| Unknown cost rendered as `0.00` | `an_attempt_with_tokens_and_no_cost_shows_unknown_not_zero` |
 
 ## Left to do
 

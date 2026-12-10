@@ -524,11 +524,11 @@ drawn by Chart.js 4.6.3, served from the binary; see
 Nothing can be changed from the UI; accept or decline a proposed task with
 the MCP tools `accept_task` and `update_task`.
 
-The server holds every customer's projects, so hide the ones that should
-not be shown with `--ui-exclude-project KEY` (repeatable, comma-separated)
-or `AUTOBAHN_UI_EXCLUDE_PROJECTS=KEY1,KEY2`. A hidden project is left out of
-every list, usage total and heatmap, and its pages answer 404. When neither is set, the UI hides the
-projects in the `/metrics` exclusion list; set
+The server holds every customer's projects, so hide the ones that should not be
+shown with `--ui-exclude-project KEY` (repeatable, comma-separated) or
+`AUTOBAHN_UI_EXCLUDE_PROJECTS=KEY1,KEY2`. A hidden project is left out of every
+list, usage total and heatmap, and its pages answer 404. When neither is set,
+the UI hides the projects in the `/metrics` exclusion list; set
 `AUTOBAHN_UI_EXCLUDE_PROJECTS=` (empty) to hide none. See "Web UI" in
 `docs/design.md`.
 
