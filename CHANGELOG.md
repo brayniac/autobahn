@@ -13,7 +13,6 @@ and a `v<digit>` tag builds the server's Debian package.
   (`can_accept` off) loses that call; a lead, or any actor with
   `can_accept` on, declines. An actor with `can_claim` off and
   `can_accept` on can still decline.
-
 - autobahn-server: the web UI no longer prints a project's summary as plain
   text above the board. `/p/KEY` links to a new page, `/p/KEY/about`, that
   shows the summary rendered as markdown (headings, lists, code and links,
