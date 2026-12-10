@@ -19,7 +19,7 @@ and a `v<digit>` tag builds the server's Debian package.
   shows the summary rendered as markdown (headings, lists, code and links,
   with raw HTML escaped as text), or says "No summary." The link is there
   only when the summary is not empty. A project the UI hides still answers
-  404 on `/p/KEY/about`, as it does on `/p/KEY`.
+  404 on `/p/KEY/about`, as it does on `/p/KEY` (AB-159).
 
 ## 0.1.19 - 2026-12-10
 
