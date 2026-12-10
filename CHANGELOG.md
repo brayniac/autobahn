@@ -3,7 +3,7 @@
 Changes to autobahn-server and autobahn-client. Both are versioned together,
 and a `v<digit>` tag builds the server's Debian package.
 
-## Unreleased
+## 0.1.20 - 2026-12-10
 
 ### Upgrading from 0.1.19
 
@@ -20,8 +20,11 @@ and a `v<digit>` tag builds the server's Debian package.
 - Upgrade the server before the client: the new client's
   `record_lead_usage` calls server tools a 0.1.19 server does not have, and
   fails against it. A 0.1.19 client works against the new server.
-- Reinstall the autobahn-skills plugin to get the lead-resume and
+- Reinstall the autobahn-skills plugin (0.4.9) to get the lead-resume and
   lead-suspend steps that record lead usage.
+- Actors with `can_accept` off, which includes every dispatch worker
+  token, can no longer decline a proposed task (see Changed). Actors with
+  `can_accept` on are unaffected; `whoami` shows the setting.
 
 ### Added
 
