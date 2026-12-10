@@ -517,14 +517,15 @@ pub fn usage_of_turns(turns: &[Turn], model: Option<&str>) -> Usage {
         t.cache_write_tokens = t.cache_write_tokens.saturating_add(x.cache_write_tokens);
         cw_1h = cw_1h.saturating_add(x.cache_write_1h_tokens);
     }
-    let cost = model.and_then(list_price_per_mtok).map(|p| {
-        let cw_5m = (t.cache_write_tokens - cw_1h).max(0);
-        p * (t.input_tokens as f64
-            + 5.0 * t.output_tokens as f64
-            + 0.05 * t.cache_read_tokens as f64
-            + 1.25 * cw_5m as f64
-            + 2.0 * cw_1h as f64)
-            / 1e6
+    let cost = model.and_then(|m| {
+        list_cost_usd(
+            m,
+            t.input_tokens,
+            t.output_tokens,
+            t.cache_read_tokens,
+            t.cache_write_tokens,
+            cw_1h,
+        )
     });
     Usage {
         input_tokens: Some(t.input_tokens.min(MAX_COUNT)),
@@ -535,6 +536,29 @@ pub fn usage_of_turns(turns: &[Turn], model: Option<&str>) -> Usage {
         api_ms: None,
         cost_usd: cost,
     }
+}
+
+/// Notional cost in USD of the given token counts at `model`'s list price
+/// ([`list_price_per_mtok`]), with the price ratios of [`claude_cost_split`].
+/// `cache_write_1h` is the part of `cache_write` written with a one-hour
+/// lifetime. `None` for a model whose price is not known.
+pub fn list_cost_usd(
+    model: &str,
+    input: i64,
+    output: i64,
+    cache_read: i64,
+    cache_write: i64,
+    cache_write_1h: i64,
+) -> Option<f64> {
+    list_price_per_mtok(model).map(|p| {
+        let cw_5m = (cache_write - cache_write_1h).max(0);
+        p * (input as f64
+            + 5.0 * output as f64
+            + 0.05 * cache_read as f64
+            + 1.25 * cw_5m as f64
+            + 2.0 * cache_write_1h as f64)
+            / 1e6
+    })
 }
 
 /// List price of one million input tokens in USD, for the models whose
@@ -551,7 +575,7 @@ pub fn list_price_per_mtok(model: &str) -> Option<f64> {
     }
 }
 
-fn count(v: &Value) -> i64 {
+pub(crate) fn count(v: &Value) -> i64 {
     v.as_i64()
         .filter(|n| (0..=MAX_COUNT).contains(n))
         .unwrap_or(0)
