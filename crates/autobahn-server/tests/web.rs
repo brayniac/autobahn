@@ -384,20 +384,139 @@ async fn about_page_of_a_project_without_a_summary_says_so() {
     assert!(!body.contains("<strong>"), "{body}");
 }
 
+/// The JSON a Svelte page's shell carries in its
+/// `<script type="application/json" id="autobahn-data">` element.
+fn page_data(path: &str, body: &str) -> serde_json::Value {
+    let start = r#"<script type="application/json" id="autobahn-data">"#;
+    let from = body
+        .find(start)
+        .unwrap_or_else(|| panic!("{path}: no data block: {body}"))
+        + start.len();
+    let len = body[from..].find("</script>").expect("data block closed");
+    serde_json::from_str(&body[from..from + len]).unwrap()
+}
+
 #[tokio::test]
 async fn inbox_lists_proposed_tasks_with_creator_and_excerpt() {
     let w = world(&["SECRET"]).await;
     let body = page(&w, "/inbox").await;
-    for want in [
-        "href=\"/t/WEB-2\"",
-        "Read the caching paper",
-        "alice/finder",
-        "A paper on adaptive caching",
-    ] {
-        assert!(body.contains(want), "{want} missing: {body}");
-    }
+    let data = page_data("/inbox", &body);
+    let items = data["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{data}");
+    let i = &items[0];
+    assert_eq!(i["reference"], "WEB-2");
+    assert_eq!(i["project"], "WEB");
+    assert_eq!(i["title"], format!("Read the caching paper {T_PROPOSED}"));
+    assert_eq!(i["creator"], "alice/finder");
+    assert!(
+        i["excerpt"]
+            .as_str()
+            .unwrap()
+            .starts_with("A paper on adaptive caching"),
+        "{i}"
+    );
+    assert!(i["created"].as_str().unwrap().starts_with("20"), "{i}");
     assert!(!body.contains("WEB-1"), "{body}");
     assert_no_hidden("/inbox", &body);
+    // The page is the Svelte shell: its script and stylesheet, no template.
+    assert!(
+        body.contains(r#"<script type="module" crossorigin src="/assets/"#),
+        "{body}"
+    );
+    assert!(body.contains(r#"<div id="app"></div>"#), "{body}");
+    assert!(!body.contains("<!--autobahn:data-->"), "{body}");
+}
+
+#[tokio::test]
+async fn inbox_json_carries_the_page_data() {
+    let w = world(&["SECRET"]).await;
+    let body = page(&w, "/inbox").await;
+    let resp = reqwest::get(format!("{}/inbox.json", w.base))
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    assert_eq!(
+        resp.headers().get("content-type").unwrap(),
+        "application/json"
+    );
+    let json = resp.text().await.unwrap();
+    assert_no_hidden("/inbox.json", &json);
+    assert!(!json.contains('<'), "{json}");
+    let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(value, page_data("/inbox", &body));
+}
+
+#[tokio::test]
+async fn inbox_json_refuses_a_disallowed_host_and_writes() {
+    let w = world(&["SECRET"]).await;
+    let (status, body) = get_with(&w.base, "/inbox.json", Some("evil.example")).await;
+    assert_eq!(status, 403);
+    assert!(!body.contains("WEB"), "{body}");
+    let resp = reqwest::Client::new()
+        .post(format!("{}/inbox.json", w.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 405);
+}
+
+/// The `/assets/` paths a shell links, in order.
+fn asset_links(body: &str) -> Vec<String> {
+    body.split(['"', '\''])
+        .filter(|s| s.starts_with("/assets/"))
+        .map(str::to_string)
+        .collect()
+}
+
+#[tokio::test]
+async fn the_app_assets_a_shell_links_are_embedded_and_cached_immutably() {
+    let w = world(&["SECRET"]).await;
+    let body = page(&w, "/inbox").await;
+    let links = asset_links(&body);
+    assert!(links.iter().any(|l| l.ends_with(".js")), "{body}");
+    assert!(links.iter().any(|l| l.ends_with(".css")), "{body}");
+    for link in &links {
+        let resp = reqwest::get(format!("{}{link}", w.base)).await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200, "{link}");
+        let h = resp.headers();
+        let want = if link.ends_with(".js") {
+            "text/javascript; charset=utf-8"
+        } else {
+            "text/css; charset=utf-8"
+        };
+        assert_eq!(h.get("content-type").unwrap(), want, "{link}");
+        assert_eq!(
+            h.get("cache-control").unwrap(),
+            "public, max-age=31536000, immutable",
+            "{link}"
+        );
+        assert_eq!(
+            h.get("content-security-policy").unwrap(),
+            WANT_CSP,
+            "{link}"
+        );
+        assert!(!resp.bytes().await.unwrap().is_empty(), "{link}");
+        let (status, _) = get_with(&w.base, link, Some("evil.example")).await;
+        assert_eq!(status, 403, "{link}");
+    }
+    // An unknown asset and a shell by its file name are not served.
+    for path in ["/assets/nope.js", "/assets/../inbox.html", "/inbox.html"] {
+        let (status, _) = get_with(&w.base, path, None).await;
+        assert!(status == 404 || status == 401, "{path}: {status}");
+    }
+}
+
+#[tokio::test]
+async fn a_shell_has_no_inline_script() {
+    let w = world(&["SECRET"]).await;
+    let body = page(&w, "/inbox").await;
+    for tag in body.split("<script").skip(1) {
+        let tag = &tag[..tag.find('>').unwrap()];
+        assert!(
+            tag.contains("src=\"/assets/") || tag.contains(r#"type="application/json""#),
+            "inline script: <script{tag}>"
+        );
+    }
 }
 
 #[tokio::test]
@@ -636,7 +755,6 @@ async fn titles_and_names_render_escaped() {
     for (path, wants) in [
         ("/t/WEB-1", vec![T_TASK]),
         ("/p/WEB", vec![T_TASK, T_PROPOSED, T_WORKSTREAM, T_DOC]),
-        ("/inbox", vec![T_PROPOSED]),
         ("/d/WEB/runbooks/deploy", vec![T_DOC]),
     ] {
         let body = page(&w, path).await;
@@ -648,6 +766,19 @@ async fn titles_and_names_render_escaped() {
         }
         assert!(!body.contains("<u>"), "{path}: raw HTML: {body}");
     }
+}
+
+/// The inbox is a Svelte page: a title reaches it as JSON in the shell,
+/// with `<` and `>` escaped, and Svelte renders it as text (web/test/inbox.test.ts).
+#[tokio::test]
+async fn a_proposed_title_with_html_reaches_the_inbox_escaped() {
+    let w = world(&["SECRET"]).await;
+    let body = page(&w, "/inbox").await;
+    assert!(
+        body.contains("\\u003cu\\u003et-proposed\\u003c/u\\u003e"),
+        "{body}"
+    );
+    assert!(!body.contains("<u>"), "raw HTML: {body}");
 }
 
 #[tokio::test]
@@ -1575,7 +1706,7 @@ const SECRET_TOKENS: &str = "7777777";
 
 /// The CSP every UI response carries, written out so a change to the
 /// constant in `src/web/mod.rs` fails the test.
-const WANT_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; \
+const WANT_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
     base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 /// The new pages and JSON endpoints.

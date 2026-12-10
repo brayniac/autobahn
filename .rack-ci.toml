@@ -33,3 +33,13 @@ run = "CARGO_PROFILE_DEV_DEBUG=line-tables-only SIM_SEEDS=50 cargo test --locked
 [release]
 target = "x86"
 run = "bash .rack-release.sh"
+
+# The web UI (web/): eslint, prettier, svelte-check, vitest, the Vite build,
+# and a check that the committed crates/autobahn-server/web-dist/ matches the
+# source. The pi target has no Node, so the script downloads the version in
+# web/.nvmrc from nodejs.org and checks its recorded sha256. The lint and
+# test checks above need no Node: the server embeds the committed build.
+# See docs/journal/2026-12-10-web-ui-svelte.md.
+[checks.web]
+target = "pi"
+run = "bash scripts/ci-web.sh"

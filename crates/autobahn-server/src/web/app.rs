@@ -1,0 +1,205 @@
+//! The Svelte app's side of the web UI (AB-165): the built files embedded
+//! from `web-dist/` by `build.rs`, the page shells filled with each page's
+//! JSON, and the JSON shapes the app reads.
+//!
+//! Each ported page is one HTML shell built by Vite from `web/<page>.html`.
+//! Its handler builds the page's data, then [`shell`] puts that data, as
+//! JSON in a `<script type="application/json" id="autobahn-data">` element,
+//! where the shell has its `<!--autobahn:data-->` comment. The same function
+//! serves the page's `.json` endpoint, so the page and the endpoint cannot
+//! differ. The page's status code is the handler's: a hidden or missing
+//! project answers 404 before any shell is served.
+//!
+//! The JSON shapes are the Rust structs here. `web/src/lib/types/api.ts` is
+//! generated from them by ts-rs; the test `ts_bindings_are_current` fails
+//! when the two differ. See docs/journal/2026-12-10-web-ui-svelte.md.
+
+use axum::extract::Path;
+use axum::http::{StatusCode, header};
+use axum::response::{Html, IntoResponse, Response};
+use serde::Serialize;
+
+use super::usage::safe_json;
+
+include!(concat!(env!("OUT_DIR"), "/web_assets.rs"));
+
+/// The comment in each built shell that [`shell`] replaces with the data.
+const DATA_MARKER: &str = "<!--autobahn:data-->";
+
+/// The bytes of `path` (relative to `web-dist/`, `/`-separated), if the
+/// build has such a file.
+pub(crate) fn asset(path: &str) -> Option<&'static [u8]> {
+    WEB_ASSETS
+        .iter()
+        .find(|(p, _)| *p == path)
+        .map(|(_, bytes)| *bytes)
+}
+
+/// The content type for a built file, by extension. Vite emits scripts,
+/// stylesheets and, if a page imports them, images and fonts.
+fn content_type(path: &str) -> &'static str {
+    match path.rsplit_once('.').map(|(_, ext)| ext) {
+        Some("js" | "mjs") => "text/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("woff2") => "font/woff2",
+        Some("json") => "application/json",
+        _ => "application/octet-stream",
+    }
+}
+
+/// `GET /assets/{*file}`: a built script or stylesheet. Vite puts a content
+/// hash in every file name under `assets/`, so a changed file has a new
+/// name and a year of immutable caching is safe. The page shells are not
+/// served here; only their handlers serve them, filled with data.
+pub(super) async fn assets(Path(file): Path<String>) -> Response {
+    let path = format!("assets/{file}");
+    match asset(&path) {
+        Some(bytes) => (
+            [
+                (header::CONTENT_TYPE, content_type(&path)),
+                (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// Why a page shell could not be served: the build has no such page, or
+/// the page has no data marker. Either means `web-dist/` does not match
+/// the server; the tests catch both.
+#[derive(Debug)]
+pub(super) struct ShellError(String);
+
+impl std::fmt::Display for ShellError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// The built shell `page` (for example `inbox.html`) with `data` in place
+/// of its marker, as JSON whose `<`, `>` and `&` are escaped, so no string
+/// in it can close the element or start a tag.
+pub(super) fn shell<T: Serialize>(page: &str, data: &T) -> Result<Html<String>, ShellError> {
+    let html = asset(page).ok_or_else(|| ShellError(format!("web-dist has no {page}")))?;
+    let html = std::str::from_utf8(html).map_err(|e| ShellError(format!("{page}: {e}")))?;
+    let (head, tail) = html
+        .split_once(DATA_MARKER)
+        .ok_or_else(|| ShellError(format!("{page} has no {DATA_MARKER}")))?;
+    Ok(Html(format!(
+        "{head}<script type=\"application/json\" id=\"autobahn-data\">{}</script>{tail}",
+        safe_json(data)
+    )))
+}
+
+// ---- Page data ------------------------------------------------------------
+
+/// `/inbox` and `/inbox.json`: the proposed tasks of every project the UI
+/// shows, newest first.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct InboxData {
+    pub items: Vec<InboxItem>,
+}
+
+/// One proposed task on the inbox.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct InboxItem {
+    /// The task's reference, `KEY-N`.
+    pub reference: String,
+    /// The project key.
+    pub project: String,
+    pub title: String,
+    /// The creating actor, `user/agent`.
+    pub creator: String,
+    /// Creation time, formatted by `ts::fmt` (UTC).
+    pub created: String,
+    /// The body's first characters, trimmed (`EXCERPT_CHARS`).
+    pub excerpt: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ts_rs::TS;
+
+    /// The generated TypeScript for every page data type, in the order the
+    /// file lists them. A new page adds its types here.
+    fn bindings() -> String {
+        let cfg = ts_rs::Config::new().with_large_int("number");
+        let decls = [InboxData::decl(&cfg), InboxItem::decl(&cfg)];
+        let mut out = String::from(
+            "// Generated from crates/autobahn-server/src/web/app.rs by ts-rs. Do not edit.\n\
+             // Regenerate: UPDATE_TS_BINDINGS=1 cargo test -p autobahn-server --lib ts_bindings\n",
+        );
+        for d in decls {
+            out.push_str("\nexport ");
+            out.push_str(&d);
+            out.push('\n');
+        }
+        out
+    }
+
+    const BINDINGS: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../web/src/lib/types/api.ts"
+    );
+
+    /// The page JSON shapes and the app's TypeScript types come from one
+    /// place: this test fails when `web/src/lib/types/api.ts` is not what
+    /// ts-rs generates from the structs above.
+    #[test]
+    fn ts_bindings_are_current() {
+        let want = bindings();
+        if std::env::var_os("UPDATE_TS_BINDINGS").is_some() {
+            std::fs::write(BINDINGS, &want).unwrap();
+            return;
+        }
+        let have = std::fs::read_to_string(BINDINGS).unwrap_or_default();
+        assert!(
+            have == want,
+            "{BINDINGS} is stale. Regenerate it with \
+             `UPDATE_TS_BINDINGS=1 cargo test -p autobahn-server --lib ts_bindings`.\n\
+             want:\n{want}\nhave:\n{have}"
+        );
+    }
+
+    #[test]
+    fn the_shell_escapes_the_data_and_fills_the_marker() {
+        let data = InboxData {
+            items: vec![InboxItem {
+                reference: "WEB-1".into(),
+                project: "WEB".into(),
+                title: "</script><script>alert(1)</script> & co".into(),
+                creator: "a/b".into(),
+                created: "2026-12-10 00:00".into(),
+                excerpt: String::new(),
+            }],
+        };
+        let Html(body) = shell("inbox.html", &data).unwrap();
+        assert!(!body.contains(DATA_MARKER), "{body}");
+        assert!(!body.contains("</script><script>alert"), "{body}");
+        assert!(body.contains("\\u003c/script\\u003e"), "{body}");
+        assert!(body.contains("\\u0026 co"), "{body}");
+        assert_eq!(body.matches("id=\"autobahn-data\"").count(), 1);
+    }
+
+    #[test]
+    fn a_page_the_build_lacks_is_an_error() {
+        assert!(shell("nope.html", &()).is_err());
+    }
+
+    #[test]
+    fn content_types_by_extension() {
+        assert_eq!(
+            content_type("assets/a-1.js"),
+            "text/javascript; charset=utf-8"
+        );
+        assert_eq!(content_type("assets/a-1.css"), "text/css; charset=utf-8");
+        assert_eq!(content_type("assets/x"), "application/octet-stream");
+    }
+}

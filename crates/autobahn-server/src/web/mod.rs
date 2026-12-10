@@ -9,6 +9,7 @@
 //! ones in `exclude` (for example by sending the server's IP as Host). Only GET (and the
 //! HEAD axum answers with it) is routed; every write stays in MCP.
 
+mod app;
 mod markdown;
 mod usage;
 
@@ -31,11 +32,14 @@ use crate::model::{
 use crate::service::accounting::TaskUsage;
 use crate::service::{CatchUpEvent, CatchUpQuery, DocScope, Service, TaskFilter};
 
-/// The Content-Security-Policy on every page. Pages use one inline
-/// `<style>` and scripts served from this server (the vendored Chart.js
-/// and `static/charts.js`); no inline script, no fetch, no images, frames
-/// or forms.
-pub const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; \
+/// The Content-Security-Policy on every page. Server-rendered pages use one
+/// inline `<style>`; the Svelte pages link a stylesheet under `/assets/`,
+/// hence `style-src 'self'`. Scripts come only from this server (the
+/// vendored Chart.js, `static/charts.js` and the app's `/assets/`); no
+/// inline script, no fetch, no images, frames or forms. A Svelte page's
+/// data is a `<script type="application/json">` data block, which the
+/// browser does not run, so `script-src` does not apply to it.
+pub const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
     base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 pub use usage::{CHART_JS_PATH, CHARTS_JS_PATH};
@@ -152,7 +156,9 @@ pub fn router(hosts: Arc<Vec<String>>, exclude: Vec<String>) -> Router<Service> 
         .route("/p/{key}/usage.json", get(usage::project_usage_json))
         .route(CHART_JS_PATH, get(usage::chart_js))
         .route(CHARTS_JS_PATH, get(usage::charts_js))
+        .route("/assets/{*file}", get(app::assets))
         .route("/inbox", get(inbox))
+        .route("/inbox.json", get(inbox_json))
         .route("/activity", get(activity))
         .route("/p/{key}", get(project))
         .route("/p/{key}/about", get(about))
@@ -188,6 +194,14 @@ pub fn router(hosts: Arc<Vec<String>>, exclude: Vec<String>) -> Router<Service> 
 enum WebError {
     Service(Error),
     Render(askama::Error),
+    /// A Svelte page's shell is missing from the build or has no data marker.
+    Shell(app::ShellError),
+}
+
+impl From<app::ShellError> for WebError {
+    fn from(e: app::ShellError) -> Self {
+        WebError::Shell(e)
+    }
 }
 
 impl From<Error> for WebError {
@@ -220,6 +234,13 @@ impl IntoResponse for WebError {
                 } else {
                     (status, e.to_string())
                 }
+            }
+            WebError::Shell(e) => {
+                tracing::error!(error = %e, "web ui shell");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "The page could not be rendered.".to_string(),
+                )
             }
             WebError::Render(e) => {
                 tracing::error!(error = %e, "web ui template");
@@ -885,26 +906,15 @@ async fn about(
 }
 
 // ---- Inbox ----------------------------------------------------------------
+//
+// The first page served by the Svelte app (AB-165): `web/src/pages/Inbox.svelte`
+// renders `app::InboxData`.
 
-struct InboxItem {
-    reference: String,
-    project: String,
-    title: String,
-    creator: String,
-    created: String,
-    excerpt: String,
-}
-
-#[derive(Template)]
-#[template(path = "web/inbox.html")]
-struct InboxPage {
-    title: String,
-    items: Vec<InboxItem>,
-}
-
-async fn inbox(State(svc): State<Service>, Extension(ui): Extension<Arc<Ui>>) -> Page {
+/// The inbox's data: the proposed tasks of every project the UI shows,
+/// newest first.
+async fn inbox_data(svc: &Service, ui: &Ui) -> Result<app::InboxData, Error> {
     let v = viewer();
-    let hidden = Hidden::load(&svc, &v, &ui).await?;
+    let hidden = Hidden::load(svc, &v, ui).await?;
     let mut tasks = Vec::new();
     for item in svc.attention(&v, None).await? {
         if item.kind != "proposed" || hidden.has(&item.project) {
@@ -915,7 +925,7 @@ async fn inbox(State(svc): State<Service>, Extension(ui): Extension<Arc<Ui>>) ->
     tasks.sort_by(|a, b| (b.created_at, &b.reference).cmp(&(a.created_at, &a.reference)));
     let items = tasks
         .into_iter()
-        .map(|t| InboxItem {
+        .map(|t| app::InboxItem {
             excerpt: clip(t.body.trim(), EXCERPT_CHARS),
             created: ts::fmt(t.created_at),
             reference: t.reference,
@@ -924,13 +934,18 @@ async fn inbox(State(svc): State<Service>, Extension(ui): Extension<Arc<Ui>>) ->
             creator: t.created_by,
         })
         .collect();
-    Ok(Html(
-        InboxPage {
-            title: "Inbox".into(),
-            items,
-        }
-        .render()?,
-    ))
+    Ok(app::InboxData { items })
+}
+
+async fn inbox(State(svc): State<Service>, Extension(ui): Extension<Arc<Ui>>) -> Page {
+    Ok(app::shell("inbox.html", &inbox_data(&svc, &ui).await?)?)
+}
+
+async fn inbox_json(
+    State(svc): State<Service>,
+    Extension(ui): Extension<Arc<Ui>>,
+) -> Result<Response, WebError> {
+    Ok(usage::json_response(&inbox_data(&svc, &ui).await?))
 }
 
 // ---- Task page ------------------------------------------------------------

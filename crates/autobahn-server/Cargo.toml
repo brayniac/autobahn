@@ -49,3 +49,4 @@ uuid = { version = "1.29.3", features = ["v7"] }
 rmcp = { version = "3.11.0", features = ["client", "transport-streamable-http-client-reqwest"] }
 reqwest = { version = "0.13", default-features = false }
 tempfile = "3"
+ts-rs = "12.0.1"

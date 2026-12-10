@@ -87,7 +87,7 @@ pub(super) fn safe_json<T: Serialize>(v: &T) -> String {
         .replace('&', "\\u0026")
 }
 
-fn json_response<T: Serialize>(v: &T) -> Response {
+pub(super) fn json_response<T: Serialize>(v: &T) -> Response {
     (
         StatusCode::OK,
         [(header::CONTENT_TYPE, "application/json")],

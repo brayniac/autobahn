@@ -1,0 +1,59 @@
+//! Embeds the web UI's built files, `web-dist/`, in the binary.
+//!
+//! `web-dist/` is the output of `npm run build` in `web/` at the repository
+//! root, and it is committed, so a cargo build needs no Node. This script
+//! only lists the files: it writes `$OUT_DIR/web_assets.rs` with one
+//! `include_bytes!` per file, sorted by path, as the slice `WEB_ASSETS` of
+//! (path relative to `web-dist/`, bytes). `src/web/app.rs` includes it.
+//! See docs/journal/2026-12-10-web-ui-svelte.md.
+
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+    let entries =
+        std::fs::read_dir(dir).unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display()));
+    for entry in entries {
+        let path = entry.expect("directory entry").path();
+        if path.is_dir() {
+            walk(&path, out);
+        } else {
+            out.push(path);
+        }
+    }
+}
+
+fn main() {
+    let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("web-dist");
+    // A directory here makes cargo rerun this script when any file under it
+    // changes, is added or is removed.
+    println!("cargo:rerun-if-changed={}", root.display());
+    assert!(
+        root.is_dir(),
+        "{} is missing. It is committed; restore it with `git checkout -- {}`, \
+         or rebuild it with `npm ci && npm run build` in web/.",
+        root.display(),
+        root.display()
+    );
+    let mut files = Vec::new();
+    walk(&root, &mut files);
+    files.sort();
+    let mut code = String::from("pub(crate) static WEB_ASSETS: &[(&str, &[u8])] = &[\n");
+    for f in &files {
+        let rel = f.strip_prefix(&root).unwrap();
+        let rel: Vec<String> = rel
+            .components()
+            .map(|c| c.as_os_str().to_str().expect("UTF-8 file name").to_string())
+            .collect();
+        writeln!(
+            code,
+            "    ({:?}, include_bytes!({:?})),",
+            rel.join("/"),
+            f.display().to_string()
+        )
+        .unwrap();
+    }
+    code.push_str("];\n");
+    let out = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("web_assets.rs");
+    std::fs::write(out, code).expect("write web_assets.rs");
+}
