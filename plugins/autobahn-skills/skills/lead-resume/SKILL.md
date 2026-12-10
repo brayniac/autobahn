@@ -34,6 +34,7 @@ before acting on it.
 | `complete_task` | autobahn | finish a task with no git repository |
 | `checkpoint` | autobahn-client | send a task back with a handoff listing the findings |
 | `dispatch` | autobahn-client | start the next listed dispatch |
+| `record_lead_usage` | autobahn-client | start recording this session's token usage for the project |
 
 `search_tasks` and `project_brief` return a brief by default (ref, title,
 state, priority, assignee, lease holder and a 200-character body excerpt);
@@ -43,6 +44,13 @@ pass the job id for one job's handoff. Write tools return ids, state and
 lease, not the text you sent.
 
 ## 1. Find the doc
+
+First call `record_lead_usage` with the project key. It records this
+session's token usage so far as a project-level row, and from then on the
+client records it again every 30 minutes without blocking a turn. The
+session id defaults to the one Claude Code gave the client; pass
+`session_id` only if the call says it is missing. If the call fails, say
+so and carry on; lead-suspend records it again.
 
 If the person named a doc, read that one. Otherwise `list_docs` for the
 project and take the doc under `handoffs/lead-` with the latest date in

@@ -54,6 +54,10 @@ pub struct Mcp {
     /// The job id from `AUTOBAHN_WORKER`, when dispatch started this
     /// process's agent. Such a process may not take the task's lease.
     worker_job: Option<String>,
+    /// (project, session id) pairs this process records on a cadence
+    /// (`lead_usage::LEAD_USAGE_INTERVAL`), started by the first
+    /// record_lead_usage call for each.
+    lead_cadence: Arc<std::sync::Mutex<std::collections::HashSet<(String, String)>>>,
     tool_router: ToolRouter<Self>,
 }
 
@@ -63,6 +67,7 @@ impl Mcp {
             client: Arc::new(std::sync::Mutex::new(Arc::new(client))),
             dispatcher,
             worker_job: worker_job.filter(|j| !j.is_empty()),
+            lead_cadence: Default::default(),
             tool_router: Self::tool_router(),
         }
     }
@@ -97,6 +102,16 @@ pub struct SubagentUsageParams {
     pub agent_id: String,
     /// The Claude Code session that started it; needed only if two sessions
     /// have a subagent with this id.
+    pub session_id: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct RecordLeadUsageParams {
+    /// Project key the lead session works on, e.g. "WEB".
+    pub project: String,
+    /// The lead's Claude Code session id. Default: this process's
+    /// CLAUDE_CODE_SESSION_ID, which Claude Code sets to the session that
+    /// started this server.
     pub session_id: Option<String>,
 }
 
@@ -264,6 +279,33 @@ impl Mcp {
         }
     }
 
+    /// Record `session` for `project` every `LEAD_USAGE_INTERVAL` until
+    /// this process exits, unless already doing so. Runs in its own task, so
+    /// no tool call waits on it; a failed recording is reported on stderr
+    /// and tried again at the next interval, and the next call sends what it
+    /// missed.
+    fn start_lead_cadence(&self, profile: PathBuf, project: String, session: String) {
+        let key = (project.to_ascii_uppercase(), session.clone());
+        if !self.lead_cadence.lock().unwrap().insert(key) {
+            return;
+        }
+        let this = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(crate::lead_usage::LEAD_USAGE_INTERVAL).await;
+                if let Err(e) = this
+                    .client()
+                    .record_lead_usage(&profile, &project, &session)
+                    .await
+                {
+                    eprintln!(
+                        "autobahn-client: recording lead usage of {session} for {project}: {e:#}"
+                    );
+                }
+            }
+        });
+    }
+
     /// The names of the tools this server exposes. Used by the test that
     /// keeps the autobahn-skills plugin in step with the servers.
     pub fn tool_names() -> Vec<String> {
@@ -427,6 +469,41 @@ impl Mcp {
         .await
         .map_err(anyhow::Error::from)
         .and_then(|r| r))
+    }
+
+    #[tool(
+        description = "Record this lead session's token usage for a project: reads the session's Claude Code transcript under the profile (CLAUDE_CONFIG_DIR, else ~/.claude) after the last message already recorded, and sends counts only, one window per UTC day and model, as a project-level row. Calling it again sends only newer messages, so it never counts a message twice. After the first call, this server records the session again every 30 minutes in the background until it exits. Call it at the start of a lead session and at lead-suspend. cost_usd is notional, from list prices."
+    )]
+    async fn record_lead_usage(
+        &self,
+        Parameters(p): Parameters<RecordLeadUsageParams>,
+    ) -> Result<Json<crate::lead_usage::LeadUsageResult>, String> {
+        if let Some(job) = &self.worker_job {
+            return Err(format!(
+                "record_lead_usage is refused: this process was started by dispatch (job {job}); \
+                 a worker's usage is recorded with its attempt"
+            ));
+        }
+        let get = |k: &str| std::env::var(k).ok();
+        let profile = crate::jobfiles::profile_dir(
+            get("CLAUDE_CONFIG_DIR").as_deref(),
+            get("HOME").as_deref(),
+        )
+        .ok_or("neither CLAUDE_CONFIG_DIR nor HOME is set")?;
+        let session = p
+            .session_id
+            .filter(|s| !s.is_empty())
+            .or_else(|| get("CLAUDE_CODE_SESSION_ID").filter(|s| !s.is_empty()))
+            .ok_or("no session_id given and CLAUDE_CODE_SESSION_ID is not set")?;
+        let profile = PathBuf::from(profile);
+        let r = self
+            .client()
+            .record_lead_usage(&profile, &p.project, &session)
+            .await;
+        if r.is_ok() {
+            self.start_lead_cadence(profile, p.project, session);
+        }
+        out(r)
     }
 
     #[tool(

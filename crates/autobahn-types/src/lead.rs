@@ -145,13 +145,11 @@ impl LeadWindows {
         }
         let mut by: BTreeMap<(i64, Option<String>), Acc> = BTreeMap::new();
         for m in self.kept.into_values() {
-            let a = by
-                .entry((m.at.div_euclid(DAY_MS), m.model))
-                .or_insert(Acc {
-                    start: i64::MAX,
-                    end: i64::MIN,
-                    ..Default::default()
-                });
+            let a = by.entry((m.at.div_euclid(DAY_MS), m.model)).or_insert(Acc {
+                start: i64::MAX,
+                end: i64::MIN,
+                ..Default::default()
+            });
             a.start = a.start.min(m.at);
             a.end = a.end.max(m.at);
             a.n += 1;
@@ -189,6 +187,37 @@ impl LeadWindows {
     }
 }
 
+/// Lead usage for `record_lead_usage`: the windows read from one session's
+/// transcript after [`LeadMark::mark`].
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct NewLeadUsage {
+    pub session_id: String,
+    pub windows: Vec<LeadWindow>,
+}
+
+/// Where a lead session's recorded usage ends.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct LeadMark {
+    pub session_id: String,
+    /// Unix ms of the last message in the session's recorded windows, in
+    /// any project; absent if none is recorded. Only messages after it are
+    /// recorded again.
+    pub mark: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct RecordedLeadUsage {
+    pub project: String,
+    pub session_id: String,
+    /// Windows stored.
+    pub recorded: usize,
+    /// Windows that end at or before the session's mark, so were recorded
+    /// before (a repeated call); not stored again.
+    pub skipped: usize,
+    /// The session's mark after this call.
+    pub mark: Option<i64>,
+}
+
 /// An RFC 3339 timestamp as Unix milliseconds.
 fn parse_ms(s: &str) -> Option<i64> {
     chrono::DateTime::parse_from_rfc3339(s)
@@ -217,12 +246,47 @@ mod tests {
 
     fn transcript() -> String {
         [
-            line("m1", "2026-12-08T23:59:00.000Z", "claude-opus-5-5", 1, 5, false),
+            line(
+                "m1",
+                "2026-12-08T23:59:00.000Z",
+                "claude-opus-5-5",
+                1,
+                5,
+                false,
+            ),
             // Second content block of m1, after midnight: still m1's day.
-            line("m1", "2026-12-09T00:00:01.000Z", "claude-opus-5-5", 1, 7, false),
-            line("m2", "2026-12-09T10:00:00.000Z", "claude-opus-5-5", 2, 3, false),
-            line("m3", "2026-12-09T11:00:00.000Z", "claude-sonnet-5-5", 4, 4, false),
-            line("s1", "2026-12-09T11:30:00.000Z", "claude-opus-5-5", 50, 50, true),
+            line(
+                "m1",
+                "2026-12-09T00:00:01.000Z",
+                "claude-opus-5-5",
+                1,
+                7,
+                false,
+            ),
+            line(
+                "m2",
+                "2026-12-09T10:00:00.000Z",
+                "claude-opus-5-5",
+                2,
+                3,
+                false,
+            ),
+            line(
+                "m3",
+                "2026-12-09T11:00:00.000Z",
+                "claude-sonnet-5-5",
+                4,
+                4,
+                false,
+            ),
+            line(
+                "s1",
+                "2026-12-09T11:30:00.000Z",
+                "claude-opus-5-5",
+                50,
+                50,
+                true,
+            ),
             line("x", "2026-12-09T11:40:00.000Z", "<synthetic>", 0, 0, false),
             r#"{"type":"user","timestamp":"2026-12-09T12:00:00Z","message":{"content":"hi"}}"#
                 .to_string(),

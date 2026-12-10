@@ -17,13 +17,14 @@
 use std::collections::{BTreeMap, HashMap};
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use super::Service;
 use crate::error::{Error, Result};
 use crate::model::Actor;
 use crate::usage::Usage;
-use autobahn_types::lead::{DAY_MS, LeadWindow};
+use autobahn_types::lead::DAY_MS;
+pub use autobahn_types::lead::{LeadMark, NewLeadUsage, RecordedLeadUsage};
 use autobahn_types::turns::{Breakdown, Summary, Turn, summarize};
 
 /// Tool calls listed in [`AttemptUsage::summary`]'s `top_context_adders`.
@@ -217,37 +218,6 @@ pub struct UsageByDay {
     /// Days with any usage, oldest first.
     pub days: Vec<DayUsage>,
     pub note: &'static str,
-}
-
-/// Lead usage for `record_lead_usage`: the windows read from one session's
-/// transcript after [`LeadMark::mark`].
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
-pub struct NewLeadUsage {
-    pub session_id: String,
-    pub windows: Vec<LeadWindow>,
-}
-
-/// Where a lead session's recorded usage ends.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct LeadMark {
-    pub session_id: String,
-    /// Unix ms of the last message in the session's recorded windows, in
-    /// any project; absent if none is recorded. Only messages after it are
-    /// recorded again.
-    pub mark: Option<i64>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct RecordedLeadUsage {
-    pub project: String,
-    pub session_id: String,
-    /// Windows stored.
-    pub recorded: usize,
-    /// Windows that end at or before the session's mark, so were recorded
-    /// before (a repeated call); not stored again.
-    pub skipped: usize,
-    /// The session's mark after this call.
-    pub mark: Option<i64>,
 }
 
 #[derive(sqlx::FromRow)]
