@@ -8,7 +8,8 @@ and a `v<digit>` tag builds the server's Debian package.
 ### Upgrading
 
 - A proxy in front of the server must forward `/assets/` and, if it sets its
-  own CSP, allow `style-src 'self'`; otherwise `/inbox` is blank or unstyled.
+  own CSP, allow `style-src 'self'`; otherwise `/inbox` and `/activity` are
+  blank or unstyled.
 
 ### Changed
 
@@ -22,6 +23,12 @@ and a `v<digit>` tag builds the server's Debian package.
   stylesheet. The header's "read-only" label is lighter, for 7.2:1 contrast
   against the header (it was 2.8:1). Building the server still needs no
   Node; changing the UI needs Node 26.15 (README, "Web UI development").
+- autobahn-server: `/activity` is drawn by the Svelte app too (AB-166). The
+  URL, `?hours=` handling (default 24, clamped to 1 to 720, a non-integer
+  answers 400), the columns, the notices for a window cut to the newest 1000
+  events or read only up to the 20,000th, and what hidden projects show are
+  unchanged; the page now needs JavaScript. Its data is also served as JSON
+  at `/activity.json?hours=N`, under the same Host check.
 
 ## 0.1.21 - 2026-12-10
 
