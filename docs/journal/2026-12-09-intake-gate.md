@@ -315,7 +315,7 @@ declining needs `can_accept` for every actor: `update_task` now refuses state `c
 proposed task when `!actor.can_accept`, with a forbidden error naming the
 actor and the setting
 (`crates/autobahn-server/src/service/tasks.rs`). A `can_claim`-off actor
-with `can_accept` on (the triage token) still declines, so nothing is lost.
+with `can_accept` on (the triage token) still declines, so a project keeps a non-lead way to decline.
 A repeated `canceled` on an already-declined proposed task is refused too,
 since `declining` does not compare against the current state. Test
 `declining_a_proposed_task_needs_can_accept` in

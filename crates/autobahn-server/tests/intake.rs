@@ -659,9 +659,8 @@ async fn a_worker_actor_cannot_accept() {
     ok(&c, "accept_task", args).await;
 }
 
-/// Declining a proposed task needs can_accept, for every actor: decline is
-/// the exact counterpart of accept. A worker actor is refused and the task
-/// stays proposed; the lead declines it.
+/// Declining a proposed task needs can_accept, for every actor. A worker
+/// actor is refused and the task stays proposed; the lead declines it.
 #[tokio::test]
 async fn declining_a_proposed_task_needs_can_accept() {
     let w = world().await;

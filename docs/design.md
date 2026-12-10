@@ -357,8 +357,9 @@ trusted actor has accepted it.
   actor; leases it already holds run until they end. `whoami` shows `can_claim`.
 - Declining a proposed task with `update_task` state `canceled` needs
   `can_accept`, for every actor, so a worker token (`can_accept` false) is
-  refused with a forbidden error that names the actor and the setting. The `task_updated` event carries `declined: true`. The task keeps
-  its marker, so reopening it takes `accept_task` and a held actor cannot
+  refused with a forbidden error that names the actor and the setting.
+  The `task_updated` event carries `declined: true`. The task keeps its
+  marker, so reopening it takes `accept_task` and a held actor cannot
   reopen it.
 - `attention` lists open proposed tasks under kind `proposed`, oldest
   first by creation, with the creator in `why`. A declined task is not
