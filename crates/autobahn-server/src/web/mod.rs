@@ -3,8 +3,10 @@
 //! The pages are served outside the bearer-token layer, like `/metrics`, and
 //! only to requests whose `Host` passes [`crate::api::host_allowed`]. There
 //! is no login: every read runs as [`viewer`], a fixed admin actor that is
-//! not stored in the database, so anyone who can reach an allowed host sees
-//! every customer's projects except the ones in `exclude`. Only GET (and the
+//! not stored in the database. The Host check blocks DNS rebinding from a
+//! browser; it does not limit which clients can read. Any client that can
+//! connect to the listen address sees every customer's projects except the
+//! ones in `exclude` (for example by sending the server's IP as Host). Only GET (and the
 //! HEAD axum answers with it) is routed; every write stays in MCP.
 
 mod markdown;
@@ -40,10 +42,14 @@ const EVENT_DATA_CHARS: usize = 200;
 /// Activity window when the request gives none, and the largest allowed.
 const DEFAULT_ACTIVITY_HOURS: i64 = 24;
 const MAX_ACTIVITY_HOURS: i64 = 24 * 30;
-/// Events the activity page shows at most: the newest ones in the window.
+/// Events the activity page shows at most: the newest ones it read.
 const ACTIVITY_LIMIT: usize = 1000;
-/// catch_up pages (of 1000 events) the activity page reads at most.
+/// catch_up pages the activity page reads at most, and their size. catch_up
+/// pages oldest first, so a window with more than
+/// `ACTIVITY_PAGES * ACTIVITY_PAGE_SIZE` events is shown only up to the last
+/// event read, and the page says so.
 const ACTIVITY_PAGES: usize = 20;
+const ACTIVITY_PAGE_SIZE: i64 = 1000;
 
 /// The board's columns, in order.
 const BOARD_STATES: [(&str, &str); 5] = [
@@ -199,12 +205,17 @@ impl Hidden {
         key.is_some_and(|k| self.has(k))
     }
 
-    /// The project `key` names, or the same not-found error as for a key
-    /// that names nothing if it is hidden.
+    /// The project `key` names, or, if it is hidden, the same not-found
+    /// error as for a key that names nothing. `resolve_project` upper-cases
+    /// the key in its message, so this does too: otherwise `/p/secret` and
+    /// `/p/nope` would differ in case and show which key exists.
     async fn project(&self, svc: &Service, v: &Actor, key: &str) -> Result<Project, Error> {
         let p = svc.get_project(v, key).await?;
         if self.has(&p.key) {
-            return Err(Error::NotFound(format!("project {key:?}")));
+            return Err(Error::NotFound(format!(
+                "project {:?}",
+                key.to_ascii_uppercase()
+            )));
         }
         Ok(p)
     }
@@ -691,7 +702,14 @@ struct ActivityQ {
 struct ActivityPage {
     title: String,
     hours: i64,
-    truncated: bool,
+    /// Older events in the window were dropped to keep the newest
+    /// `ACTIVITY_LIMIT` that were read.
+    dropped_older: bool,
+    /// The read stopped before the end of the window: the time of the last
+    /// event read, which is the newest event shown.
+    stopped_at: Option<String>,
+    events_read_max: usize,
+    limit: usize,
     items: Vec<FeedItem>,
 }
 
@@ -720,9 +738,10 @@ async fn activity(
     // project hidden there is nothing to ask for.
     let since = svc.clock().now() - hours * 60 * 60 * 1000;
     let mut events: Vec<CatchUpEvent> = Vec::new();
-    let mut truncated = false;
-    // catch_up pages oldest first, so read every page to reach the newest
-    // events and keep the last ACTIVITY_LIMIT of them.
+    let mut dropped_older = false;
+    let mut stopped_at = None;
+    // catch_up pages oldest first, so read up to ACTIVITY_PAGES pages to
+    // reach the newest events and keep the last ACTIVITY_LIMIT of them.
     if !projects.is_empty() {
         let mut after_event = None;
         let mut complete = false;
@@ -734,7 +753,7 @@ async fn activity(
                         since: Some(since),
                         after_event,
                         projects: projects.clone(),
-                        limit: Some(1000),
+                        limit: Some(ACTIVITY_PAGE_SIZE),
                     },
                 )
                 .await?;
@@ -742,14 +761,16 @@ async fn activity(
             events.extend(c.events);
             if events.len() > ACTIVITY_LIMIT {
                 events.drain(..events.len() - ACTIVITY_LIMIT);
-                truncated = true;
+                dropped_older = true;
             }
             if !c.truncated || after_event.is_none() {
                 complete = true;
                 break;
             }
         }
-        truncated |= !complete;
+        if !complete {
+            stopped_at = events.last().map(|e| ts::fmt(e.at));
+        }
     }
     let items: Vec<FeedItem> = events
         .into_iter()
@@ -761,7 +782,10 @@ async fn activity(
         ActivityPage {
             title: "Activity".into(),
             hours,
-            truncated,
+            dropped_older,
+            stopped_at,
+            events_read_max: ACTIVITY_PAGES * ACTIVITY_PAGE_SIZE as usize,
+            limit: ACTIVITY_LIMIT,
             items,
         }
         .render()?,

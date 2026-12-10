@@ -318,6 +318,9 @@ async fn main() -> anyhow::Result<()> {
             )?;
             tracing::info!(excluded = ?config.metrics_exclude_projects, "projects left out of /metrics");
             tracing::info!(excluded = ?config.ui_exclude_projects, "projects hidden by the web UI");
+            if let Some(w) = ui_exclusion_warning(&config) {
+                tracing::warn!(metrics_excluded = ?config.metrics_exclude_projects, "{w}");
+            }
             let known: Vec<String> = sqlx_keys(&svc).await?;
             for k in &config.metrics_exclude_projects {
                 if !known.contains(k) {
@@ -526,6 +529,17 @@ fn serve_config(
     })
 }
 
+/// A warning for `serve` to log when the web UI hides nothing while
+/// `/metrics` leaves projects out: that happens only when the UI list was
+/// given empty (an empty AUTOBAHN_UI_EXCLUDE_PROJECTS), which is easy to set
+/// by accident and shows every customer's projects on the UI.
+fn ui_exclusion_warning(config: &api::Config) -> Option<&'static str> {
+    (config.ui_exclude_projects.is_empty() && !config.metrics_exclude_projects.is_empty()).then_some(
+        "the web UI hides no project, but /metrics excludes some; \
+         AUTOBAHN_UI_EXCLUDE_PROJECTS or --ui-exclude-project replaces the metrics list when given",
+    )
+}
+
 /// The value of the exclusion variable `name` from `std::env::var`. A value
 /// that is not valid UTF-8 is an error rather than an unset variable, so the
 /// server does not start with the list missing.
@@ -703,6 +717,25 @@ mod tests {
         );
         // An empty variable is a choice to hide nothing.
         assert!(ui_hidden(&["--metrics-exclude-project", "secret"], None, Some("")).is_empty());
+    }
+
+    #[test]
+    fn an_empty_ui_exclusion_with_a_metrics_exclusion_warns() {
+        let config = |m: &[&str], u: Option<&str>| {
+            serve_config(
+                vec![],
+                &m.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                None,
+                &[],
+                u,
+            )
+            .unwrap()
+        };
+        assert!(ui_exclusion_warning(&config(&["secret"], Some(""))).is_some());
+        // Defaulted to the metrics list, both empty, or a UI list given.
+        assert!(ui_exclusion_warning(&config(&["secret"], None)).is_none());
+        assert!(ui_exclusion_warning(&config(&[], Some(""))).is_none());
+        assert!(ui_exclusion_warning(&config(&["secret"], Some("web"))).is_none());
     }
 
     #[test]

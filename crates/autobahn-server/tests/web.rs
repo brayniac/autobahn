@@ -12,9 +12,22 @@ use autobahn_server::service::{ActorSettings, DocScope, NewTask, Service};
 const XSS_BODY: &str = "Steps:\n\n<script>alert('body')</script>\n\n\
     inline <img src=x onerror=alert(1)> and [click](javascript:alert(2))";
 
+/// HTML put in user-written titles and names; each must render escaped.
+/// askama escapes `<` as `&#60;` and `>` as `&#62;`.
+const T_TASK: &str = "<u>t-task</u>";
+const T_PROPOSED: &str = "<u>t-proposed</u>";
+const T_WORKSTREAM: &str = "<u>t-ws</u>";
+const T_DOC: &str = "<u>t-doc</u>";
+
+fn escaped(s: &str) -> String {
+    s.replace('<', "&#60;").replace('>', "&#62;")
+}
+
 struct World {
     base: String,
     svc: Service,
+    /// A valid bearer token (alice/pi).
+    token: String,
 }
 
 async fn task(svc: &Service, who: &autobahn_server::model::Actor, t: NewTask) -> String {
@@ -54,14 +67,14 @@ async fn world(ui_exclude: &[&str]) -> World {
         )
         .await
         .unwrap();
-    let (worker, _) = svc.create_token("alice", Some("pi"), "").await.unwrap();
+    let (worker, token) = svc.create_token("alice", Some("pi"), "").await.unwrap();
 
     let web1 = task(
         &svc,
         &alice,
         NewTask {
             project: "WEB".into(),
-            title: "Fix the login form".into(),
+            title: format!("Fix the login form {T_TASK}"),
             body: XSS_BODY.into(),
             acceptance: "Login **works**".into(),
             priority: Some(1),
@@ -77,7 +90,7 @@ async fn world(ui_exclude: &[&str]) -> World {
         &finder,
         NewTask {
             project: "WEB".into(),
-            title: "Read the caching paper".into(),
+            title: format!("Read the caching paper {T_PROPOSED}"),
             body: "A paper on adaptive caching that applies to the site.".into(),
             ..Default::default()
         },
@@ -116,6 +129,20 @@ async fn world(ui_exclude: &[&str]) -> World {
         },
     )
     .await;
+
+    svc.create_workstream(
+        &alice,
+        autobahn_server::service::NewWorkstream {
+            project: "WEB".into(),
+            slug: "login".into(),
+            name: format!("Login {T_WORKSTREAM}"),
+            goal: "a working login".into(),
+            done_condition: None,
+            state: None,
+        },
+    )
+    .await
+    .unwrap();
 
     svc.claim_task(&worker, "WEB-1", None, None).await.unwrap();
     svc.write_handoff(
@@ -177,11 +204,12 @@ async fn world(ui_exclude: &[&str]) -> World {
     .await
     .unwrap();
 
+    let doc_title = format!("Deploying the site {T_DOC}");
     for (project, path, title, body) in [
         (
             "WEB",
             "runbooks/deploy",
-            "Deploying the site",
+            doc_title.as_str(),
             "Run `make deploy`.\n\n<script>alert('doc')</script>",
         ),
         ("SECRET", "plans", "hidden-doc-title", "hidden"),
@@ -213,7 +241,7 @@ async fn world(ui_exclude: &[&str]) -> World {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    World { base, svc }
+    World { base, svc, token }
 }
 
 async fn get_with(base: &str, path: &str, host: Option<&str>) -> (u16, String) {
@@ -505,6 +533,130 @@ async fn pages_take_no_writes_and_the_api_still_needs_a_token() {
         .await
         .unwrap();
     assert_eq!(resp.status().as_u16(), 401);
+}
+
+#[tokio::test]
+async fn titles_and_names_render_escaped() {
+    let w = world(&["SECRET"]).await;
+    for (path, wants) in [
+        ("/t/WEB-1", vec![T_TASK]),
+        ("/p/WEB", vec![T_TASK, T_PROPOSED, T_WORKSTREAM, T_DOC]),
+        ("/inbox", vec![T_PROPOSED]),
+        ("/d/WEB/runbooks/deploy", vec![T_DOC]),
+    ] {
+        let body = page(&w, path).await;
+        for want in wants {
+            assert!(body.contains(&escaped(want)), "{path}: {want} not escaped: {body}");
+        }
+        assert!(!body.contains("<u>"), "{path}: raw HTML: {body}");
+    }
+}
+
+#[tokio::test]
+async fn a_hidden_key_answers_like_a_missing_one() {
+    let w = world(&["SECRET"]).await;
+    for (hidden, missing) in [
+        ("/p/secret", "/p/nopes"),
+        ("/p/SeCrEt", "/p/NoPeS"),
+        ("/p/SECRET", "/p/NOPES"),
+        ("/d/secret/plans", "/d/nopes/plans"),
+        ("/d/SECRET/plans", "/d/NOPES/plans"),
+    ] {
+        let (hs, hb) = get_with(&w.base, hidden, None).await;
+        let (ms, mb) = get_with(&w.base, missing, None).await;
+        assert_eq!((hs, ms), (404, 404), "{hidden} {missing}");
+        // Equal once the key is replaced, in any case.
+        let norm = |b: &str, k: &str| {
+            b.replace(k, "KEY")
+                .replace(&k.to_ascii_uppercase(), "KEY")
+                .replace(&k.to_ascii_lowercase(), "KEY")
+        };
+        let key = |p: &str| p.split('/').nth(2).unwrap().to_string();
+        assert_eq!(
+            norm(&hb, &key(hidden)),
+            norm(&mb, &key(missing)),
+            "{hidden} vs {missing}"
+        );
+        assert!(hb.contains("&#34;SECRET&#34;"), "{hidden}: {hb}");
+    }
+}
+
+#[tokio::test]
+async fn unknown_paths_need_a_token() {
+    let w = world(&["SECRET"]).await;
+    let client = reqwest::Client::new();
+    for (method, path) in [
+        (reqwest::Method::GET, "/unknown"),
+        (reqwest::Method::GET, "/api/nope"),
+        (reqwest::Method::POST, "/api/nope"),
+        (reqwest::Method::POST, "/unknown"),
+        (reqwest::Method::POST, "/api/projects"),
+    ] {
+        let resp = client
+            .request(method.clone(), format!("{}{path}", w.base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 401, "{method} {path}");
+    }
+    // With a token, an unknown path is not found.
+    for path in ["/unknown", "/api/nope"] {
+        let resp = client
+            .get(format!("{}{path}", w.base))
+            .bearer_auth(&w.token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 404, "{path}");
+    }
+}
+
+/// Insert `n` `project_updated` events on WEB (a kind the catch-up feed
+/// lists) after every existing one, with data `{"bulk":1}` .. `{"bulk":<n>}`
+/// in id order.
+async fn bulk_events(w: &World, n: i64) {
+    let now = w.svc.clock().now();
+    sqlx::query(
+        "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < ?1) \
+         INSERT INTO events (at, customer_id, project_id, kind, data) \
+         SELECT ?2 + i, p.customer_id, p.id, 'project_updated', '{\"bulk\":' || i || '}' \
+         FROM s, projects p WHERE p.key = 'WEB'",
+    )
+    .bind(n)
+    .bind(now - 3_600_000)
+    .execute(w.svc.pool())
+    .await
+    .unwrap();
+}
+
+/// The data cell of bulk event `i` on the activity page.
+fn bulk_cell(i: i64) -> String {
+    format!(">{{&#34;bulk&#34;:{i}}}</code>")
+}
+
+#[tokio::test]
+async fn activity_says_when_it_drops_older_events() {
+    let w = world(&["SECRET"]).await;
+    bulk_events(&w, 1500).await;
+    let body = page(&w, "/activity").await;
+    assert!(body.contains("only the newest 1000 are listed"), "{body}");
+    assert!(body.contains(&bulk_cell(1500)), "{body}");
+    assert!(!body.contains(&bulk_cell(500)), "{body}");
+}
+
+#[tokio::test]
+async fn activity_says_when_it_stops_before_the_newest_events() {
+    let w = world(&["SECRET"]).await;
+    bulk_events(&w, 20_500).await;
+    let body = page(&w, "/activity").await;
+    assert!(
+        body.contains("more than 20000 events") && body.contains("not the newest ones"),
+        "{body}"
+    );
+    assert!(!body.contains("only the newest"), "{body}");
+    // Shown up to the last event read; the newest ones are not reached.
+    assert!(body.contains(&bulk_cell(19_000)), "{body}");
+    assert!(!body.contains(&bulk_cell(20_500)), "{body}");
 }
 
 #[path = "../../../test-support/hygiene.rs"]

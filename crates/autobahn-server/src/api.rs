@@ -77,9 +77,14 @@ pub fn router(svc: Service, config: Config) -> Router {
         .route("/attention", get(attention))
         .route("/catchup", get(catch_up));
 
+    // The fallback sits inside the authentication layer, so an unknown path
+    // (under /api or not) answers 401 without a valid token, as it did before
+    // the UI routes were merged in, and an unauthenticated caller cannot tell
+    // real /api routes from missing ones.
     Router::new()
         .nest("/api", api)
         .nest_service("/mcp", mcp)
+        .fallback(|| async { Error::NotFound("no such route".into()) })
         .layer(middleware::from_fn_with_state(svc.clone(), authenticate))
         .merge(ui)
         .route("/healthz", get(|| async { "ok" }))

@@ -2,7 +2,7 @@
 {% block content %}
 <h1>Activity</h1>
 <p class="muted">The last {{ hours }} hours, newest first. Change the window with <code>?hours=N</code> (at most 720).</p>
-{% if truncated %}<p class="muted">The window holds more events than the page shows; only the newest 1000 are listed.</p>{% endif %}
+{% if let Some(at) = stopped_at %}<p class="muted">The window has more than {{ events_read_max }} events and the page reads only that many, oldest first: it shows the {{ limit }} events up to {{ at }}, not the newest ones. Use a shorter <code>?hours=N</code> to see the newest.</p>{% else if dropped_older %}<p class="muted">The window holds more events than the page shows; only the newest {{ limit }} are listed.</p>{% endif %}
 {% if items.is_empty() %}<p class="muted">No activity.</p>{% else %}
 <table>
 <tr><th>When</th><th>Who</th><th>Event</th><th>Project</th><th>Task</th><th>Detail</th></tr>
