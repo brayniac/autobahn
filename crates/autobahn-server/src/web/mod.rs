@@ -276,26 +276,25 @@ const MONTH_MS: i64 = 30 * DAY_MS;
 /// up to 60 days and "N mo ago" after that. A time at or after `now_ms` (a
 /// clock that went backwards, or a manual clock) reads as "just now".
 ///
+/// The unit is never pluralised: "2 min ago", not "2 mins ago", so a table
+/// of rows reads the same whatever the count.
+///
 /// The project and task pages both show relative times, so this stays the one
 /// place that decides the words and their thresholds.
 pub fn rel_age(now_ms: i64, at_ms: i64) -> String {
-    let age = (now_ms - at_ms).max(0);
-    let (span, unit): (i64, String) = if age < MINUTE_MS {
+    let age = now_ms.saturating_sub(at_ms).max(0);
+    let (span, unit) = if age < MINUTE_MS {
         return "just now".to_string();
     } else if age < HOUR_MS {
-        (age / MINUTE_MS, "min".into())
+        (age / MINUTE_MS, "min")
     } else if age < 48 * HOUR_MS {
-        (age / HOUR_MS, "h".into())
+        (age / HOUR_MS, "h")
     } else if age < 60 * DAY_MS {
-        (age / DAY_MS, "d".into())
+        (age / DAY_MS, "d")
     } else {
-        (age / MONTH_MS, "mo".into())
+        (age / MONTH_MS, "mo")
     };
-    if span == 1 {
-        format!("1 {unit} ago")
-    } else {
-        format!("{span} {unit}s ago")
-    }
+    format!("{span} {unit} ago")
 }
 
 /// The attention kinds that make a project read "Needs you", in the order
@@ -390,7 +389,7 @@ fn status_badge(
         return Badge {
             label: "Ready".into(),
             class: "ready",
-            reason: format!("{} ready, none started", n("ready")),
+            reason: format!("{} ready", n("ready")),
         };
     }
     let backlog = n("backlog");
@@ -452,7 +451,11 @@ async fn overview(State(svc): State<Service>, Extension(ui): Extension<Arc<Ui>>)
         }
         let total = attention_total.entry(project.clone()).or_default();
         *total += 1;
-        *attention.entry(project).or_default().entry(item.kind).or_default() += 1;
+        *attention
+            .entry(project)
+            .or_default()
+            .entry(item.kind)
+            .or_default() += 1;
     }
     let now = svc.clock().now();
     let mut rows = Vec::new();
@@ -1068,6 +1071,9 @@ mod rel_age_tests {
     #[test]
     fn a_time_in_the_future_reads_as_just_now() {
         assert_eq!(rel_age(NOW, NOW + 1), "just now");
-        assert_eq!(rel_age(NOW, i64::MIN), rel_age(NOW, NOW - 366 * DAY));
+        assert_eq!(rel_age(NOW, NOW + 366 * DAY), "just now");
+        // A clock that jumped backwards reads as "just now", not as a
+        // negative age.
+        assert_eq!(rel_age(NOW - HOUR, NOW), "just now");
     }
 }

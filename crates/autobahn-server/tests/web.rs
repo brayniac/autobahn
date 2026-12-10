@@ -4,8 +4,9 @@
 //! handoff is escaped, and no page accepts a write.
 
 use autobahn_server::api;
+use autobahn_server::clock::Clock;
 use autobahn_server::model::{
-    AgentInfo, AttemptOutcome, NewAttempt, NewHandoff, NewReview, TaskState, Verdict,
+    AgentInfo, AttemptOutcome, NewAttempt, NewHandoff, NewReview, ProjectStatus, TaskState, Verdict,
 };
 use autobahn_server::service::{ActorSettings, DocScope, NewTask, Service};
 
@@ -244,10 +245,17 @@ async fn world(ui_exclude: &[&str]) -> World {
             ui_exclude_projects: ui_exclude.iter().map(|s| s.to_string()).collect(),
         },
     );
+    let base = listen(app).await;
+    World { base, svc, token }
+}
+
+/// Listen on a random port and return its address; the server task runs for
+/// the rest of the test.
+async fn listen(app: axum::Router) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    World { base, svc, token }
+    base
 }
 
 async fn get_with(base: &str, path: &str, host: Option<&str>) -> (u16, String) {
@@ -750,6 +758,304 @@ async fn activity_says_when_it_stops_before_the_newest_events() {
     // Shown up to the last event read; the newest ones are not reached.
     assert!(body.contains(&bulk_cell(19_000)), "{body}");
     assert!(!body.contains(&bulk_cell(20_500)), "{body}");
+}
+
+/// The time every badge fixture is built at, and what it reads as in the
+/// `title` of a last-activity cell.
+const BADGE_START: i64 = 1_700_000_000_000;
+const BADGE_START_UTC: &str = "2023-11-14T22:13:20Z";
+const MINUTE: i64 = 60_000;
+const HOUR: i64 = 3_600_000;
+const DAY: i64 = 86_400_000;
+
+/// One project per badge rule, on a manual clock, all in customer acme:
+///
+/// - NEEDY: one task of each kind that waits on a person;
+/// - BOTH: a task in review and a task in progress;
+/// - MOVING: one task in progress;
+/// - WAITING: a blocked task and a ready task;
+/// - READY: one ready task;
+/// - QUIET: one backlog task;
+/// - EMPTY: no tasks, and no events at all;
+/// - PAUSED: a paused project with a task in progress;
+/// - HUSH: excluded from the UI when the caller asks for that.
+async fn badge_world(ui_exclude: &[&str]) -> World {
+    let clock = Clock::manual(BADGE_START);
+    let svc = Service::open_with_clock("sqlite::memory:", clock.clone())
+        .await
+        .unwrap();
+    let alice = svc.create_user("alice", "Alice", false).await.unwrap();
+    svc.create_customer(None, "acme", "Acme").await.unwrap();
+    svc.add_member("acme", "alice").await.unwrap();
+    let keys = [
+        "NEEDY", "BOTH", "MOVING", "WAITING", "READY", "QUIET", "EMPTY", "PAUSED", "HUSH",
+    ];
+    for key in keys {
+        svc.create_project(&alice, "acme", key, key, "", None)
+            .await
+            .unwrap();
+    }
+    let (finder, _) = svc
+        .create_token_with(
+            "alice",
+            Some("finder"),
+            "",
+            ActorSettings {
+                held: true,
+                can_accept: false,
+                can_claim: false,
+            },
+        )
+        .await
+        .unwrap();
+    let (worker, _) = svc.create_token("alice", Some("pi"), "").await.unwrap();
+
+    let new = |project: &str, title: &str, state: Option<TaskState>| NewTask {
+        project: project.into(),
+        title: title.into(),
+        body: String::new(),
+        acceptance: String::new(),
+        priority: None,
+        state,
+        labels: vec![],
+        ..Default::default()
+    };
+    for (key, title, state) in [
+        // Every kind of attention item NEEDS_YOU_KINDS covers.
+        ("NEEDY", "a rejected task", Some(TaskState::Review)),
+        ("NEEDY", "a failed attempt", Some(TaskState::Ready)),
+        ("NEEDY", "an unanswered handoff", None),
+        ("NEEDY", "an expired lease", None),
+        // A task a held actor proposes: the NEEDY badge's proposed item.
+        ("NEEDY", "a proposal", None),
+        ("BOTH", "a rejected task", Some(TaskState::Review)),
+        ("BOTH", "in progress", None),
+        ("BOTH", "in progress", None),
+        ("MOVING", "in progress", None),
+        ("WAITING", "blocked", Some(TaskState::Blocked)),
+        ("WAITING", "ready", Some(TaskState::Ready)),
+        ("READY", "ready", Some(TaskState::Ready)),
+        ("QUIET", "backlog", None),
+        ("PAUSED", "in progress", None),
+        ("HUSH", "excluded", None),
+    ] {
+        task(&svc, &alice, new(key, title, state)).await;
+    }
+
+    // The failed attempt: the newest attempt on an open task, never claimed
+    // since. Only an actor that has claimed the task may record one, and a
+    // live lease keeps the task off the list, so the claim is a minute long
+    // and the clock moves past it before the attempt is recorded.
+    svc.claim_task(&worker, "NEEDY-2", Some(1), None)
+        .await
+        .unwrap();
+    clock.advance(2 * MINUTE);
+    svc.record_attempt(
+        &worker,
+        &NewAttempt {
+            task: "NEEDY-2".into(),
+            agent: AgentInfo {
+                agent: "pi".into(),
+                model: None,
+                ..Default::default()
+            },
+            worker: Some("pi-local".into()),
+            outcome: AttemptOutcome::Failed,
+            error: Some("the build broke".into()),
+            base_commit: "93d4dfc".into(),
+            code: None,
+            handoff_id: None,
+            duration_ms: None,
+            prompt: String::new(),
+            prompt_sources: vec![],
+            trajectory: None,
+            trajectory_format: None,
+            diff: None,
+            prompt_template: None,
+            prompt_template_version: None,
+            usage: None,
+            idempotency_key: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    // The open-questions handoff: only its last holder may write one.
+    svc.claim_task(&worker, "NEEDY-3", None, None)
+        .await
+        .unwrap();
+    svc.write_handoff(
+        &worker,
+        "NEEDY-3",
+        &NewHandoff {
+            body: "# Goal\n\nFix it.\n\n## Open questions\n\n- which?\n".into(),
+            code: None,
+            agent: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    // A proposal, so the project's proposed item is the held actor's.
+    task(&svc, &finder, new("NEEDY", "a suggestion", None)).await;
+
+    for key in ["BOTH-2", "MOVING-1", "PAUSED-1"] {
+        svc.claim_task(&worker, key, None, None).await.unwrap();
+    }
+    svc.update_project(
+        &alice,
+        "PAUSED",
+        None,
+        None,
+        Some(ProjectStatus::Paused),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    // The NEEDY-4 lease is what the clock is now two minutes past.
+
+    // A project with no events at all: the retention policy has dropped them.
+    sqlx::query(
+        "DELETE FROM events WHERE project_id = (SELECT id FROM projects WHERE key = 'EMPTY')",
+    )
+    .execute(svc.pool())
+    .await
+    .unwrap();
+
+    let app = api::router(
+        svc.clone(),
+        api::Config {
+            allowed_hosts: vec!["autobahn.internal".into()],
+            metrics_exclude_projects: vec![],
+            ui_exclude_projects: ui_exclude.iter().map(|s| s.to_string()).collect(),
+        },
+    );
+    let base = listen(app).await;
+    World {
+        base,
+        svc,
+        token: String::new(),
+    }
+}
+
+/// The status badge of the overview row for project `key`: the label, the
+/// class, and the reason in its `title`.
+fn badge_of(body: &str, key: &str) -> (String, String, String) {
+    let row = overview_row(body, key);
+    let cell = row
+        .split("class=\"badge ")
+        .nth(1)
+        .and_then(|c| c.split("</span>").next())
+        .unwrap_or_else(|| panic!("{key} has no badge: {row}"));
+    let class = cell.split('"').next().unwrap().to_string();
+    let reason = cell
+        .split("title=\"")
+        .nth(1)
+        .and_then(|c| c.split('"').next())
+        .unwrap_or_default()
+        .to_string();
+    let label = cell
+        .split('>')
+        .nth(1)
+        .and_then(|c| c.split('<').next())
+        .unwrap_or_default()
+        .to_string();
+    (label, class, reason)
+}
+
+/// The overview's `<tr>` for project `key`.
+fn overview_row(body: &str, key: &str) -> String {
+    body.split("<tr>")
+        .find(|r| r.contains(&format!("/p/{key}")))
+        .unwrap_or_else(|| panic!("{key} has no row in the overview: {body}"))
+        .to_string()
+}
+
+#[tokio::test]
+async fn overview_badges_name_the_rule_behind_them() {
+    let w = badge_world(&["HUSH"]).await;
+    let body = page(&w, "/").await;
+
+    // The customer column is gone; the customer is in the link's title.
+    assert!(!body.contains("<th>Customer</th>"), "{body}");
+    assert!(
+        overview_row(&body, "READY").contains("title=\"acme\""),
+        "{body}"
+    );
+    assert_no_hidden("/", &body);
+
+    let want = [
+        // Every attention kind that waits on a person, in rule order.
+        (
+            "NEEDY",
+            "Needs you",
+            "needs-you",
+            "1 in review, 1 failed attempts, 1 open questions, 1 expired leases, 1 proposed",
+        ),
+        // A task in review outranks a task in progress.
+        ("BOTH", "Needs you", "needs-you", "1 in review"),
+        // A blocked task outranks a ready one.
+        ("WAITING", "Waiting", "waiting", "1 blocked"),
+        ("MOVING", "Moving", "moving", "1 in progress"),
+        ("READY", "Ready", "ready", "1 ready"),
+        ("QUIET", "Quiet", "quiet", "1 in backlog, nothing started"),
+        // A paused project shows its own status, whatever else is open.
+        ("PAUSED", "paused", "quiet", "the project is paused"),
+    ];
+    for (key, label, class, reason) in want {
+        assert_eq!(
+            badge_of(&body, key),
+            (label.into(), class.into(), reason.into()),
+            "{key}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn overview_last_activity_is_relative_and_carries_the_exact_time() {
+    let w = badge_world(&[]).await;
+    // The fixture ends by moving the clock two minutes on, to expire the lease
+    // on NEEDY-4. Put it back, so every event in the fixture reads as an
+    // instant of the same time.
+    w.svc.clock().set(BADGE_START);
+    // Everything in the fixture happened at BADGE_START, so at that instant
+    // each project with an event reads "just now".
+    let body = page(&w, "/").await;
+    assert!(
+        overview_row(&body, "READY").contains(">just now</td>"),
+        "{body}"
+    );
+    assert!(
+        overview_row(&body, "READY").contains(&format!("title=\"{BADGE_START_UTC}\"")),
+        "{body}"
+    );
+    // A project whose events are gone says so, and has no timestamp.
+    let empty = overview_row(&body, "EMPTY");
+    assert!(empty.contains(">never</td>"), "{body}");
+    assert!(!empty.contains("title=\"20"), "{body}");
+
+    for (age, want) in [
+        (MINUTE - 1, "just now"),
+        (MINUTE, "1 min ago"),
+        (2 * MINUTE, "2 min ago"),
+        (59 * MINUTE, "59 min ago"),
+        (HOUR, "1 h ago"),
+        (2 * HOUR, "2 h ago"),
+        (47 * HOUR, "47 h ago"),
+        (48 * HOUR, "2 d ago"),
+        (59 * DAY, "59 d ago"),
+        (60 * DAY, "2 mo ago"),
+        (400 * DAY, "13 mo ago"),
+    ] {
+        w.svc.clock().set(BADGE_START + age);
+        let body = page(&w, "/").await;
+        assert!(
+            overview_row(&body, "READY").contains(&format!(">{want}</td>")),
+            "{want}: {body}"
+        );
+    }
 }
 
 #[path = "../../../test-support/hygiene.rs"]
