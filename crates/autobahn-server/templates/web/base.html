@@ -33,6 +33,12 @@ td.n, th.n { text-align: right; }
 .badge.waiting { background: #fff4e0; color: #7a4c00; border-color: #ddc188; }
 .badge.ready { background: #e7f0fb; color: #0b4a8f; border-color: #a8c6e6; }
 .badge.quiet { background: #ececec; color: #4a4a4a; border-color: #cfcfcf; }
+/* Workstream label colours: a fixed palette, picked by a hash of the slug
+   (workstream_color in src/web/mod.rs), so a slug keeps its colour. */
+.tag.ws0 { background: #c9daf8; } .tag.ws1 { background: #d9ead3; }
+.tag.ws2 { background: #fff2cc; } .tag.ws3 { background: #fce5cd; }
+.tag.ws4 { background: #f4c7dd; } .tag.ws5 { background: #c8ecec; }
+.tag.ws6 { background: #d9d2e9; } .tag.ws7 { background: #dde6bf; }
 .md { background: #fff; border: 1px solid #e3e3e3; padding: 4px 12px; margin-bottom: 12px; overflow-x: auto; }
 .md pre { background: #f5f5f5; padding: 8px; overflow-x: auto; }
 h1 .about { font-size: 14px; font-weight: 400; margin-left: 8px; }

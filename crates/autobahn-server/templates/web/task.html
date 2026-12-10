@@ -6,6 +6,7 @@
 · {{ task.state }}
 · <span class="tag p{{ task.priority }}">P{{ task.priority }}</span>
 {% if task.proposed %}<span class="tag proposed">proposed</span>{% endif %}
+{% if let Some(w) = ws %}<a class="tag ws{{ w.color }}" href="/p/{{ task.project|urlencode }}?ws={{ w.slug|urlencode }}">{{ w.name }}</a>{% endif %}
 {% for l in task.labels %}<span class="tag">{{ l }}</span>{% endfor %}
 </p>
 <table>
