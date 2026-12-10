@@ -647,7 +647,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Edit a task's fields, state, assignee, workstream or labels. A workstream must be in the task's own project. A proposed task's state can only be set to canceled (declining it); accept it with accept_task. If your actor's can_claim is off (whoami shows it), you cannot change a task's state, except to decline a proposed task when your actor can accept. If your actor is held: you cannot change any task's state or use force, and changing a task's title, body, acceptance or labels makes it proposed again, in backlog, until a trusted actor accepts it (refused while anyone holds its lease, and on a review, blocked, done or canceled task). Fails if another actor holds the lease unless force is set. Returns the task's identity, state and lease and changed, the fields you set, not the body or acceptance."
+        description = "Edit a task's fields, state, assignee, workstream or labels. A workstream must be in the task's own project. A proposed task's state can only be set to canceled (declining it), and declining needs can_accept (whoami shows it), for every actor: accept it with accept_task. If your actor's can_claim is off (whoami shows it), you cannot change a task's state at all. If your actor is held: you cannot change any task's state or use force, and changing a task's title, body, acceptance or labels makes it proposed again, in backlog, until a trusted actor accepts it (refused while anyone holds its lease, and on a review, blocked, done or canceled task). Fails if another actor holds the lease unless force is set. Returns the task's identity, state and lease and changed, the fields you set, not the body or acceptance."
     )]
     async fn update_task(
         &self,
@@ -690,7 +690,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Accept a proposed task (marked proposed: true: created by a held actor, or edited by one), so it can be claimed. Pass updated_at as you read it with get_task; the call is refused if the task changed since, so you accept the text you read. Moves it to state backlog (default) or ready and optionally sets its priority; recorded as a task_accepted event. Refused for a held actor and for a worker actor (one that cannot accept). To decline a proposed task instead, set its state to canceled with update_task."
+        description = "Accept a proposed task (marked proposed: true: created by a held actor, or edited by one), so it can be claimed. Pass updated_at as you read it with get_task; the call is refused if the task changed since, so you accept the text you read. Moves it to state backlog (default) or ready and optionally sets its priority; recorded as a task_accepted event. Refused for a held actor and for a worker actor (one that cannot accept). To decline a proposed task instead, set its state to canceled with update_task; that needs can_accept too, for every actor."
     )]
     async fn accept_task(
         &self,

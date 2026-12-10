@@ -265,12 +265,19 @@ impl Service {
                 before.reference
             )));
         }
+        // Declining a proposed task (state canceled) needs can_accept, for
+        // every actor: it is the counterpart of accept_task.
+        let declining = before.proposed && patch.state == Some(TaskState::Canceled);
+        if declining && !actor.can_accept {
+            return Err(Error::Forbidden(format!(
+                "{} cannot decline a proposed task ({}): declining requires can_accept",
+                actor.display, before.reference
+            )));
+        }
         // An actor with can_claim off does no task work, so it does not
         // move tasks between states either. Two exceptions: a state equal to
-        // the current one changes nothing, and an actor with can_accept may
-        // decline a proposed task (state canceled), the counterpart of
-        // accept_task.
-        let declining = before.proposed && patch.state == Some(TaskState::Canceled);
+        // the current one changes nothing, and declining a proposed task, a
+        // rule the check above already covers.
         if !actor.can_claim
             && patch.state.is_some_and(|s| s.as_str() != before.state)
             && !(declining && actor.can_accept)

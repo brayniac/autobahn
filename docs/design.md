@@ -39,8 +39,9 @@ same audit record whichever interface it came through.
   trusted; `token-create --held` creates one held, and `actor-intake`
   changes an existing one. Each actor also has `can_accept`
   (`actors.can_accept`, migration 0014): whether `accept_task` is open to
-  it. It is false for worker actors, the ones autobahn-client's dispatch
-  runs workers with; `token-create --worker` creates one so,
+  it, and whether it may decline a proposed task (`update_task` with state
+  `canceled`). It is false for worker actors, the ones autobahn-client's
+  dispatch runs workers with; `token-create --worker` creates one so,
   `actor-accept` changes an existing one, and recording an attempt sets it
   false. Each actor also has `can_claim` (`actors.can_claim`, migration
   0014): whether `claim_task` is open to it. New and existing actors can
@@ -250,7 +251,7 @@ State transitions, by call:
 | leased by another actor | `release_task` with `force`, by a held actor | refused |
 | proposed | `create_task` by a held actor | `backlog`, whatever state was asked for |
 | proposed | `claim_task`, `release_task`, `complete_task` | refused |
-| proposed | `update_task` with state `canceled`, by a trusted actor | `canceled` (declined); still proposed |
+| proposed | `update_task` with state `canceled`, by an actor with `can_accept` | `canceled` (declined); still proposed |
 | proposed | `update_task` with any other state | refused; use `accept_task` |
 | proposed (any state) | `accept_task` by a trusted actor that can accept, with the current `updated_at` | `backlog` (default) or `ready`; no longer proposed |
 
@@ -288,11 +289,11 @@ trusted actor has accepted it.
   any other way: `update_task` with any state is refused for a held actor,
   and with a state different from the task's current one for an actor
   with `can_claim` false, and `release_task` to `done` or
-  `canceled` is refused for both, with a live lease or not. One exception:
-  an actor with `can_claim` false and `can_accept` true (a triage token) may
-  decline a proposed task with `update_task` state `canceled`, the
-  counterpart of `accept_task`. `release_task` to `backlog`, `ready`,
-  `review` or `blocked` is not restricted and needs no live lease, so a
+  `canceled` is refused for both, with a live lease or not. An actor with
+  `can_claim` false and `can_accept` true (a triage token) may still decline
+  a proposed task with `update_task` state `canceled`; declining needs
+  `can_accept`, whatever `can_claim` says. `release_task` to `backlog`,
+  `ready`, `review` or `blocked` is not restricted and needs no live lease, so a
   supervisor can release with a worker token after a slow upload.
 - A held actor's `update_task` that changes a task's title, body,
   acceptance or labels (to a value different from the current one; labels
@@ -354,10 +355,14 @@ trusted actor has accepted it.
   take a lease, so it cannot write handoffs or complete tasks.
   `actor-claim HANDLE [--agent NAME] allow|deny` changes an existing
   actor; leases it already holds run until they end. `whoami` shows `can_claim`.
-- A trusted actor declines with `update_task` state `canceled`, unless
-  its `can_claim` is off and its `can_accept` is off too. The
-  `task_updated` event carries `declined: true`. The task keeps its marker,
-  so reopening it takes `accept_task` and a held actor cannot reopen it.
+- Declining a proposed task with `update_task` state `canceled` needs
+  `can_accept`, for every actor: decline is the exact counterpart of
+  `accept_task`, so a dispatch worker token (a held=false, `can_accept`
+  false, `can_claim` true actor) proposes but does not dispose. An actor
+  with `can_accept` off is refused a forbidden error naming it and the
+  setting. The `task_updated` event carries `declined: true`. The task keeps
+  its marker, so reopening it takes `accept_task` and a held actor cannot
+  reopen it.
 - `attention` lists open proposed tasks under kind `proposed`, oldest
   first by creation, with the creator in `why`. A declined task is not
   listed.
