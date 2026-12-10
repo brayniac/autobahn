@@ -3,15 +3,32 @@
 Changes to autobahn-server and autobahn-client. Both are versioned together,
 and a `v<digit>` tag builds the server's Debian package.
 
-## Unreleased
+## 0.1.21 - 2026-12-10
+
+### Upgrading from 0.1.20
+
+- Server release with no migration. A backup before installing is still
+  advised: the snippet under "Upgrading from 0.1.7" (in 0.1.8 below) works
+  with `autobahn-0.1.7.db` replaced by `autobahn-0.1.20.db`. To roll back,
+  install `autobahn-server=0.1.20-1`; the schema is unchanged, so no
+  restore is needed.
+- The only client change is a test hook that release builds ignore, so
+  reinstalling autobahn-client is optional. The autobahn-skills plugin is
+  unchanged (0.4.9).
+- The web UI's Content-Security-Policy now allows scripts from the server
+  itself (`script-src 'self'`). A proxy in front of the server must forward
+  `/static/` and, if it sets its own CSP, allow `script-src 'self'`;
+  otherwise the usage charts are blank and the heatmaps show "The heatmaps
+  need JavaScript."
 
 ### Added
 
 - autobahn-server: the web UI shows token spend and daily activity (AB-158).
-  A new `/usage` page shows notional spend over the last 7, 30 (default),
-  90 or 365 days (`?days=N`) by project, by kind (worker attempts, reviews,
-  lead sessions, and lead usage that could not be attributed to a task), by
-  model and worker, per day, and the top 20 tasks, each linked to its page.
+  A new `/usage` page shows notional spend over the last N days
+  (`?days=N`, 1 to 365, default 30; the page links 7, 30, 90 and 365) by
+  project, by kind (worker attempts, reviews, lead sessions, and lead usage
+  that could not be attributed to a task), by model and worker, per day,
+  and the top 20 tasks, each linked to its page.
   The project page gains a usage section below the board and the
   workstream legend with the same breakdown for the project and its top 10
   tasks. The overview gains a spend column for the period and, like each
