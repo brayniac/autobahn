@@ -272,7 +272,7 @@ const MONTH_MS: i64 = 30 * DAY_MS;
 
 /// How long ago `at_ms` was, measured at `now_ms`: "just now" under a
 /// minute, "N min ago" under an hour, "N h ago" up to 48 hours, "N d ago"
-/// up to 60 days and "N mo ago" after that. A time at or after `now_ms` (a
+/// up to 60 days and "N mo ago" after that. An age at or before zero (a
 /// clock that went backwards, or a manual clock) reads as "just now".
 ///
 /// The unit is never pluralised: "2 min ago", not "2 mins ago", so a table
@@ -281,7 +281,9 @@ const MONTH_MS: i64 = 30 * DAY_MS;
 /// The project and task pages both show relative times, so this stays the one
 /// place that decides the words and their thresholds.
 pub fn rel_age(now_ms: i64, at_ms: i64) -> String {
-    let age = now_ms.saturating_sub(at_ms).max(0);
+    // A negative age — a clock that jumped backwards — reads as "just now"
+    // through the first branch below.
+    let age = now_ms - at_ms;
     let (span, unit) = if age < MINUTE_MS {
         return "just now".to_string();
     } else if age < HOUR_MS {
