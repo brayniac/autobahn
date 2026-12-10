@@ -1,7 +1,8 @@
 # autobahn design
 
 autobahn is a project tracker and knowledge base for a small team working
-across many customer projects. People use a web UI. Agents use an MCP server.
+across many customer projects. People use a web UI (read-only for now; see
+"Web UI"). Agents use an MCP server.
 Both call the same service layer, so an action has the same effect and the
 same audit record whichever interface it came through.
 
@@ -11,8 +12,8 @@ same audit record whichever interface it came through.
 |---|---|---|
 | Backend | Rust, axum, sqlx | Single binary; the MCP SDK (`rmcp`) is Rust-native. |
 | Storage | SQLite with FTS5 | One file to back up; full-text search without another service. Postgres if we ever need more than one server process. |
-| Frontend | React + TypeScript + Vite, embedded in the binary | Milestone 2. |
-| Deployment | Self-hosted, small team | Bearer tokens per actor; web login (OIDC or magic link) in milestone 2. |
+| Frontend | Server-rendered HTML from autobahn-server: askama templates compiled into the binary, htmx only where a page needs to refresh a fragment | Decided by the owner on 2026-12-09 (AB-6), replacing React + TypeScript + Vite: no Node toolchain in the build, and the pages are read-only views of what the service layer returns. No page uses htmx yet. See "Web UI". |
+| Deployment | Self-hosted, small team | Bearer tokens per actor. The web UI has no login yet: it is served to allowed hosts only, and OIDC comes later. |
 | Knowledge | Markdown in the database, exported to a git repo | DB is the source of truth so access control and versioning live in one place. `autobahn-server export` writes a tree of `.md` files for backup and offline reading. |
 | MCP transport | Streamable HTTP at `/mcp` | Agents on other machines connect to the same server. |
 
@@ -5390,12 +5391,71 @@ no history to cut: `claim_task` returns none. `wait_job`, `dispatch`,
 
 Renaming a project's key is not an MCP tool; see "Renaming a project".
 
+## Web UI
+
+autobahn-server serves read-only HTML pages (AB-6) so the owner can see
+project status, including tasks other actors proposed, without an agent
+session. The code is `crates/autobahn-server/src/web/`; the templates are
+`crates/autobahn-server/templates/web/`, compiled in by askama.
+
+| Route | Page |
+|---|---|
+| `/` | One row per active project: tasks in backlog, ready, in progress, review and blocked, proposed tasks, attention items, last event time. |
+| `/p/{KEY}` | Board by state (backlog, ready, in_progress, review, blocked) with ref, title, priority, labels, assignee or lease holder, a `proposed` tag, and the creator when that actor is held; workstreams; recent activity; docs. |
+| `/inbox` | Proposed tasks, newest first, across projects, with creator and the first 300 characters of the body. |
+| `/t/{KEY-N}` | Body, acceptance, handoffs (markdown), attempts with review verdicts and findings, usage totals, history. |
+| `/d/{KEY}/{path}` | One project doc, rendered. |
+| `/activity?hours=N` | The catch-up feed for the last N hours (default 24, at most 720), newest first, the newest 1000 events at most. |
+
+Every page reads through the service layer: `list_projects`,
+`project_brief`, `attention`, `resolve_task`, `get_task`, `list_handoffs`,
+`list_attempts`, `task_usage`, `read_doc`, `list_workstreams` and
+`catch_up`. The one addition is `held_actor_names`, for the held-creator tag.
+
+Access:
+
+- The routes are outside the bearer-token layer, like `/metrics`. A request
+  is answered only if its `Host` passes the same check as `/metrics` and
+  `/mcp`: loopback, an IP literal, or a name in `--allowed-host`. Others get
+  403.
+- There is no login. Every read runs as a fixed viewer: an admin actor that
+  exists only in memory, so it sees every customer. The activity page passes
+  an explicit window to `catch_up`, so the viewer never reads or writes a
+  catch-up mark.
+- Only GET (and HEAD) is routed; other methods get 405. Accepting or
+  declining a proposed task stays in MCP (`accept_task`, `update_task`).
+- The server is multi-tenant, so anyone who can reach an allowed host sees
+  every customer's projects. `--ui-exclude-project` and
+  `AUTOBAHN_UI_EXCLUDE_PROJECTS` list project keys the UI hides: they are
+  left out of the overview, the inbox and the activity feed, and their
+  project, task and doc pages answer 404, the same as a key that names
+  nothing. A key matches a current or former key, so a hidden project stays
+  hidden after `project-rename`. When neither is given, the list is the
+  `/metrics` exclusion list. An empty `AUTOBAHN_UI_EXCLUDE_PROJECTS` hides
+  nothing.
+
+Rendering. Task bodies, acceptance, handoffs, docs and review findings are
+written by agents and by held actors, so no page passes their markup
+through. Markdown goes through pulldown-cmark with raw HTML (block and
+inline) turned into escaped text; a link whose scheme is not http, https or
+mailto gets `#` as its target; an image becomes a link to its URL. Every
+other field goes through askama's HTML escaping. Each response carries
+`Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'`
+(plus `base-uri`, `form-action` and `frame-ancestors` set to `'none'`), so a
+script that got past the renderer would not run.
+
+Limits: the board shows the first 100 open tasks (`project_brief`'s limit)
+and says how many it leaves out; the overview calls `project_brief` once per
+project.
+
 ## Milestones
 
 1. Schema, service layer, lease sweeper, MCP server, read-only JSON API, CLI
    for bootstrap (users, tokens, customers), `export`.
 2. Web UI, read-only to start: board, project page, task detail, doc
-   browser, activity feed, login. All writes go through MCP until a user who
-   does not run agents needs to act from the UI.
+   browser, activity feed, inbox of proposed tasks. Shipped in AB-6 without
+   a login: network access to allowed hosts only, with OIDC later (see "Web
+   UI"). All writes go through MCP until a user who does not run agents
+   needs to act from the UI.
 3. Notifications (webhooks or Slack), task dependencies, embeddings for
    knowledge search if FTS turns out to be insufficient.

@@ -479,7 +479,7 @@ handoff with no park lines.
 
 | Command | Purpose |
 |---|---|
-| `serve` | HTTP server: MCP at `/mcp`, JSON API at `/api`, `/healthz`, unauthenticated `/metrics`. Also runs the lease sweeper. |
+| `serve` | HTTP server: MCP at `/mcp`, JSON API at `/api`, the read-only web UI at `/`, `/healthz`, unauthenticated `/metrics`. Also runs the lease sweeper. |
 | `user-add`, `token-create`, `token-list`, `token-revoke` | Users and bearer tokens. `token-list` shows each token's id, user, agent, label and times, never the token; `token-revoke` takes the token, `--id` or a unique `--label`. |
 | `token-create --held`, `actor-intake HANDLE [--agent NAME] trusted\|held` | An actor's intake setting. A new actor is `trusted` unless `token-create` is given `--held`, so existing bootstrap scripts are unchanged. A held actor's tasks are created proposed, in `backlog`, and cannot be claimed or dispatched until a trusted actor accepts them with the MCP tool `accept_task` (or declines them with `update_task` state `canceled`); `attention` lists them as kind `proposed`. A held actor cannot change any task's state or use `force`, and its edit of a task's title, body, acceptance or labels makes that task proposed again (refused while anyone holds the task's lease, and on a task in `review` or `blocked`). `accept_task` takes the `updated_at` the accepter read and is refused if the task changed since. `--held` is refused for an actor that already exists as trusted; `actor-intake` changes an existing actor, and tasks it already proposed stay proposed. See "Intake gate" in the design doc. |
 | `token-create --worker`, `actor-accept HANDLE [--agent NAME] allow\|deny` | Whether an actor may call `accept_task`. Create worker tokens (the ones in autobahn-client's `client.toml`) with `--worker` so a worker cannot accept a proposed task. A new actor can accept unless given `--worker`. The 0014 migration sets every actor that has recorded an attempt to cannot-accept, and recording an attempt does the same for an actor created later. `whoami` shows `can_accept`. |
@@ -491,6 +491,35 @@ handoff with no park lines.
 | `project-training PROJECT in\|out\|inherit` | Set a project's training setting, overriding its customer's in either direction; `inherit` follows the customer. PROJECT may be a former key. Prints the effective value and where it comes from. `get_project` and `list_projects` show the same as `training` and `training_source`. |
 | `training-export DIR [--exclude-model GLOB]...` | Write reviewed attempts from opted-in projects to `DIR` as JSONL for SFT and DPO. See the design doc. |
 | `training-backfill-usage` | Fill token, turn and timing columns of attempts that have a stored trajectory and no usage yet. `GET /metrics` (no token; see the design doc) serves them as Prometheus text. |
+
+## Web UI
+
+`serve` also serves read-only status pages. Open `http://<host>:7400/` in a
+browser: on the server itself `http://localhost:7400/`, and from another
+machine a name listed in `--allowed-host` (`AUTOBAHN_ALLOWED_HOSTS`) or the
+server's IP address. A request with any other `Host` gets 403. There is no
+login and no token: anyone who can reach the port on an allowed host can
+read every page.
+
+| Page | Shows |
+|---|---|
+| `/` | Every active project: open tasks by state, proposed tasks, attention items, last activity |
+| `/p/KEY` | The project's board, workstreams, recent activity and docs |
+| `/inbox` | Proposed tasks waiting for `accept_task`, newest first |
+| `/t/KEY-N` | A task: body, acceptance, handoffs, attempts and reviews, usage, history |
+| `/d/KEY/path` | A project doc |
+| `/activity?hours=N` | The catch-up feed for the last N hours (default 24) |
+
+Nothing can be changed from the UI; accept or decline a proposed task with
+the MCP tools `accept_task` and `update_task`.
+
+The server holds every customer's projects, so hide the ones that should
+not be shown with `--ui-exclude-project KEY` (repeatable, comma-separated)
+or `AUTOBAHN_UI_EXCLUDE_PROJECTS=KEY1,KEY2`. A hidden project is left out of
+every list and its pages answer 404. When neither is set, the UI hides the
+projects in the `/metrics` exclusion list; set
+`AUTOBAHN_UI_EXCLUDE_PROJECTS=` (empty) to hide none. See "Web UI" in
+`docs/design.md`.
 
 ## JSON API
 
@@ -548,11 +577,14 @@ never overwrites it:
 AUTOBAHN_LISTEN=0.0.0.0:7400
 AUTOBAHN_ALLOWED_HOSTS=autobahn,autobahn.localdomain
 AUTOBAHN_METRICS_EXCLUDE_PROJECTS=KEY1,KEY2
+AUTOBAHN_UI_EXCLUDE_PROJECTS=KEY1,KEY2
 ```
 
 `AUTOBAHN_ALLOWED_HOSTS` is the `--allowed-host` list above.
 `AUTOBAHN_METRICS_EXCLUDE_PROJECTS` lists project keys left out of
 `GET /metrics`, which needs no token (see `docs/design.md`).
+`AUTOBAHN_UI_EXCLUDE_PROJECTS` lists project keys the web UI hides; unset,
+it is the metrics list.
 
 The server speaks plain HTTP. On `0.0.0.0`, bearer tokens cross the network
 in cleartext, so listen there only on a trusted LAN or put a TLS-terminating
