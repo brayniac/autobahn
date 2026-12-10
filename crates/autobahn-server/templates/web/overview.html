@@ -5,11 +5,11 @@
 <p class="muted">No projects.</p>
 {% else %}
 <table>
-<tr><th>Project</th><th>Customer</th><th class="n">Backlog</th><th class="n">Ready</th><th class="n">In progress</th><th class="n">Review</th><th class="n">Blocked</th><th class="n">Proposed</th><th class="n">Attention</th><th>Last activity</th></tr>
+<tr><th>Project</th><th>Status</th><th class="n">Backlog</th><th class="n">Ready</th><th class="n">In progress</th><th class="n">Review</th><th class="n">Blocked</th><th class="n">Proposed</th><th class="n">Attention</th><th>Last activity</th></tr>
 {% for r in rows %}
 <tr>
-<td><a href="/p/{{ r.key|urlencode }}">{{ r.key }}</a> {{ r.name }}{% if r.status != "active" %} <span class="muted">({{ r.status }})</span>{% endif %}</td>
-<td>{{ r.customer }}</td>
+<td><a href="/p/{{ r.key|urlencode }}" title="{{ r.customer }}">{{ r.key }}</a> {{ r.name }}</td>
+<td><span class="badge {{ r.badge.class }}" title="{{ r.badge.reason }}">{{ r.badge.label }}</span></td>
 <td class="n">{{ r.backlog }}</td>
 <td class="n">{{ r.ready }}</td>
 <td class="n">{{ r.in_progress }}</td>
@@ -17,7 +17,7 @@
 <td class="n">{{ r.blocked }}</td>
 <td class="n">{{ r.proposed }}</td>
 <td class="n">{{ r.attention }}</td>
-<td>{{ r.last_activity }}</td>
+<td{% if !r.last_activity_at.is_empty() %} title="{{ r.last_activity_at }}"{% endif %}>{{ r.last_activity }}</td>
 </tr>
 {% endfor %}
 </table>
