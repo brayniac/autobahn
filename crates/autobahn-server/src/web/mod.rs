@@ -279,8 +279,8 @@ const MONTH_MS: i64 = 30 * DAY_MS;
 /// The unit is never pluralised: "2 min ago", not "2 mins ago", so a table
 /// of rows reads the same whatever the count.
 ///
-/// The project and task pages both show relative times, so this stays the one
-/// place that decides the words and their thresholds.
+/// The overview is the only caller; another page that shows a relative time
+/// should call this rather than repeat the thresholds.
 pub fn rel_age(now_ms: i64, at_ms: i64) -> String {
     // A negative age — a clock that jumped backwards — reads as "just now"
     // through the first branch below.
@@ -310,14 +310,15 @@ const NEEDS_YOU_KINDS: [&str; 5] = [
     "proposed",
 ];
 
-/// What the reason of a badge calls each attention kind.
-const KIND_PHRASES: [(&str, &str); 6] = [
-    ("review", "in review"),
-    ("failed_attempt", "failed attempts"),
-    ("open_questions", "open questions"),
-    ("lease_expired", "expired leases"),
-    ("proposed", "proposed"),
-    ("blocked", "blocked"),
+/// What the reason of a badge calls each attention kind: the phrase for a
+/// count of 1, then the phrase for any other count.
+const KIND_PHRASES: [(&str, &str, &str); 6] = [
+    ("review", "in review", "in review"),
+    ("failed_attempt", "failed attempt", "failed attempts"),
+    ("open_questions", "open question", "open questions"),
+    ("lease_expired", "expired lease", "expired leases"),
+    ("proposed", "proposed", "proposed"),
+    ("blocked", "blocked", "blocked"),
 ];
 
 /// A project's status badge: the text it shows, its CSS class and the reason
@@ -350,8 +351,8 @@ fn status_badge(
                 (c > 0).then(|| {
                     let phrase = KIND_PHRASES
                         .iter()
-                        .find(|(name, _)| name == k)
-                        .map(|(_, p)| *p)
+                        .find(|(name, _, _)| name == k)
+                        .map(|(_, one, many)| if c == 1 { *one } else { *many })
                         .unwrap_or(k);
                     format!("{c} {phrase}")
                 })
@@ -418,6 +419,8 @@ struct ProjectRow {
     /// The customer's slug, in the project link's `title`.
     customer: String,
     badge: Badge,
+    /// The project is paused or done; such rows sort after the active ones.
+    inactive: bool,
     backlog: i64,
     ready: i64,
     in_progress: i64,
@@ -442,8 +445,9 @@ struct OverviewPage {
 async fn overview(State(svc): State<Service>, Extension(ui): Extension<Arc<Ui>>) -> Page {
     let v = viewer();
     let hidden = Hidden::load(&svc, &v, &ui).await?;
-    // Attention items by kind, per project: the badge counts them, so no
-    // further query is needed.
+    // Attention items by kind, per project. Needs you counts these; the other
+    // badge rules use the task counts from `project_brief`. The badge adds no
+    // query.
     let mut attention: HashMap<String, HashMap<String, usize>> = HashMap::new();
     let mut attention_total: HashMap<String, usize> = HashMap::new();
     for item in svc.attention(&v, None).await? {
@@ -495,9 +499,12 @@ async fn overview(State(svc): State<Service>, Extension(ui): Extension<Arc<Ui>>)
             key: p.key,
             name: p.name,
             customer: p.customer,
+            inactive: p.status != "active",
             badge: status_badge(&p.status, &kinds, &brief.counts),
         });
     }
+    // Active projects first, then paused and done ones, each group by key.
+    rows.sort_by(|a, b| (a.inactive, &a.key).cmp(&(b.inactive, &b.key)));
     Ok(Html(
         OverviewPage {
             title: "Projects".into(),

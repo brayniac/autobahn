@@ -779,7 +779,11 @@ const DAY: i64 = 86_400_000;
 /// - READY: one ready task;
 /// - QUIET: one backlog task;
 /// - EMPTY: no tasks, and no events at all;
+/// - MIXED: one task in progress and one blocked;
+/// - WAITREV: a blocked task and a task in review;
+/// - TWOQ: two tasks whose handoffs each leave an open question;
 /// - PAUSED: a paused project with a task in progress;
+/// - DONE: a done project that still has a task in review;
 /// - HUSH: excluded from the UI when the caller asks for that.
 async fn badge_world(ui_exclude: &[&str]) -> World {
     let clock = Clock::manual(BADGE_START);
@@ -790,7 +794,8 @@ async fn badge_world(ui_exclude: &[&str]) -> World {
     svc.create_customer(None, "acme", "Acme").await.unwrap();
     svc.add_member("acme", "alice").await.unwrap();
     let keys = [
-        "NEEDY", "BOTH", "MOVING", "WAITING", "READY", "QUIET", "EMPTY", "PAUSED", "HUSH",
+        "NEEDY", "BOTH", "MOVING", "WAITING", "READY", "QUIET", "EMPTY", "PAUSED", "HUSH", "MIXED",
+        "WAITREV", "TWOQ", "DONE",
     ];
     for key in keys {
         svc.create_project(&alice, "acme", key, key, "", None)
@@ -837,6 +842,13 @@ async fn badge_world(ui_exclude: &[&str]) -> World {
         ("READY", "ready", Some(TaskState::Ready)),
         ("QUIET", "backlog", None),
         ("PAUSED", "in progress", None),
+        ("MIXED", "in progress", None),
+        ("MIXED", "blocked", Some(TaskState::Blocked)),
+        ("WAITREV", "blocked", Some(TaskState::Blocked)),
+        ("WAITREV", "a rejected task", Some(TaskState::Review)),
+        ("TWOQ", "first", None),
+        ("TWOQ", "second", None),
+        ("DONE", "a rejected task", Some(TaskState::Review)),
         ("HUSH", "excluded", None),
     ] {
         task(&svc, &alice, new(key, title, state)).await;
@@ -899,7 +911,22 @@ async fn badge_world(ui_exclude: &[&str]) -> World {
     // A proposal, so the project's proposed item is the held actor's.
     task(&svc, &finder, new("NEEDY", "a suggestion", None)).await;
 
-    for key in ["BOTH-2", "MOVING-1", "PAUSED-1"] {
+    for key in ["TWOQ-1", "TWOQ-2"] {
+        svc.claim_task(&worker, key, None, None).await.unwrap();
+        svc.write_handoff(
+            &worker,
+            key,
+            &NewHandoff {
+                body: "# Goal\n\nFix it.\n\n## Open questions\n\n- which?\n".into(),
+                code: None,
+                agent: None,
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    for key in ["BOTH-2", "MOVING-1", "PAUSED-1", "MIXED-1"] {
         svc.claim_task(&worker, key, None, None).await.unwrap();
     }
     svc.update_project(
@@ -914,9 +941,22 @@ async fn badge_world(ui_exclude: &[&str]) -> World {
     .await
     .unwrap();
 
+    svc.update_project(
+        &alice,
+        "DONE",
+        None,
+        None,
+        Some(ProjectStatus::Done),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
     // NEEDY-2's one-minute lease is what the clock is now two minutes past.
 
-    // A project with no events at all: the retention policy has dropped them.
+    // A project with no events: the server never deletes events, so the test
+    // deletes them to reach the "never" path.
     sqlx::query(
         "DELETE FROM events WHERE project_id = (SELECT id FROM projects WHERE key = 'EMPTY')",
     )
@@ -992,10 +1032,20 @@ async fn overview_badges_name_the_rule_behind_them() {
             "NEEDY",
             "Needs you",
             "needs-you",
-            "1 in review, 1 failed attempts, 1 open questions, 1 expired leases, 1 proposed",
+            "1 in review, 1 failed attempt, 1 open question, 1 expired lease, 1 proposed",
         ),
         // A task in review outranks a task in progress.
         ("BOTH", "Needs you", "needs-you", "1 in review"),
+        // Moving outranks Waiting.
+        ("MIXED", "Moving", "moving", "1 in progress"),
+        // Needs you outranks Waiting.
+        ("WAITREV", "Needs you", "needs-you", "1 in review"),
+        // A count above 1 reads in the plural.
+        ("TWOQ", "Needs you", "needs-you", "2 open questions"),
+        // A project with no tasks at all.
+        ("EMPTY", "Quiet", "quiet", "no open tasks"),
+        // A done project shows its status, whatever is still open on it.
+        ("DONE", "done", "quiet", "the project is done"),
         // A blocked task outranks a ready one.
         ("WAITING", "Waiting", "waiting", "1 blocked"),
         ("MOVING", "Moving", "moving", "1 in progress"),
@@ -1011,6 +1061,24 @@ async fn overview_badges_name_the_rule_behind_them() {
             "{key}"
         );
     }
+
+    // Active projects first, then paused and done ones, each group by key.
+    let order: Vec<&str> = [
+        "BOTH", "EMPTY", "MIXED", "MOVING", "NEEDY", "QUIET", "READY", "TWOQ", "WAITING",
+        "WAITREV", "DONE", "PAUSED",
+    ]
+    .into();
+    let at: Vec<usize> = order
+        .iter()
+        .map(|k| {
+            body.find(&format!("href=\"/p/{k}\""))
+                .unwrap_or_else(|| panic!("{k} has no link: {body}"))
+        })
+        .collect();
+    assert!(
+        at.windows(2).all(|w| w[0] < w[1]),
+        "row order {at:?}: {body}"
+    );
 }
 
 #[tokio::test]

@@ -5575,8 +5575,8 @@ in this order:
 5. Ready (blue): at least one ready task with nobody on it.
 6. Quiet (grey): none of the above.
 
-The counts behind the badge come from the attention list the page already
-reads, so the badge adds no query. The overview's last activity is relative
+Needs you counts the attention list the page already reads; the other rules
+use the task counts from `project_brief`. The badge adds no query. The overview's last activity is relative
 ("just now" under a minute, then "N min ago", "N h ago", "N d ago", "N
 mo ago", and "never" for a project with no events), computed against the
 server's clock at render time; the cell's `title` carries the exact UTC
