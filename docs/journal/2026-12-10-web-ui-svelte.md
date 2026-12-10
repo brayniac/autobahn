@@ -233,9 +233,8 @@ When the last askama page is ported, `'unsafe-inline'` can be dropped from
   `/assets/` scripts, no `<style>`, no `on*=` attributes).
 - A rendered-page check in a real browser is not in CI. Playwright on the
   pi target needs a Chromium build for aarch64 and its system libraries,
-  which `npx playwright install-deps` installs with root; the pi runs as an
-  unprivileged user in a guest without root. That is an infra change (follow-up
-  below). For this change, headless Chrome on the development Mac rendered
+  which `npx playwright install-deps` installs with root; the check runs as
+  an unprivileged user. That is an infra change (follow-up below). For this change, headless Chrome on the development Mac rendered
   the page.
 
 ### 7. CI and release
