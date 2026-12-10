@@ -5,6 +5,25 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ## Unreleased
 
+## 0.1.19 - 2026-12-10
+
+### Upgrading from 0.1.18
+
+- Server release with no migration. A backup before installing is still
+  advised: the snippet under "Upgrading from 0.1.7" (in 0.1.8 below) works
+  with `autobahn-0.1.7.db` replaced by `autobahn-0.1.18.db`. To roll back,
+  install `autobahn-server=0.1.18-1`; the schema is unchanged, so no
+  restore is needed.
+- `serve` now answers the web UI pages without a token to any client that
+  can connect. Before upgrading, check the listen address and firewall,
+  and set `AUTOBAHN_UI_EXCLUDE_PROJECTS` if the UI should hide projects
+  other than those in the `/metrics` exclusion list.
+- Held actors, and actors with `can_claim` off, lose calls they could make
+  on 0.1.18 (see Fixed). Trusted actors with `can_claim` on, which includes
+  every actor that existed before 0.1.18, are unaffected.
+- The autobahn-client source is unchanged since 0.1.17, so reinstalling the
+  client is optional.
+
 ### Added
 
 - autobahn-server: a read-only web UI (AB-6). `serve` answers `/` (every
