@@ -1804,7 +1804,10 @@ async fn usage_json_carries_the_page_figures() {
     assert!(cents(&u["kinds"]["total"]["cost_usd"], 4.25), "{u}");
     assert!(cents(&u["kinds"]["attempts"]["cost_usd"], 1.25), "{u}");
     assert!(cents(&u["kinds"]["lead"]["cost_usd"], 3.0), "{u}");
-    assert!(cents(&u["kinds"]["lead_unattributed"]["cost_usd"], 2.5), "{u}");
+    assert!(
+        cents(&u["kinds"]["lead_unattributed"]["cost_usd"], 2.5),
+        "{u}"
+    );
     assert_eq!(u["kinds"]["total"]["tokens"], 4200);
     let keys: Vec<&str> = u["projects"]
         .as_array()
@@ -1823,7 +1826,10 @@ async fn usage_json_carries_the_page_figures() {
     assert!(u["not_covered"].as_str().unwrap().contains("0.1.20"));
 
     let p = json(&w, "/p/WEB/usage.json").await;
-    assert!(cents(&p["usage"]["kinds"]["total"]["cost_usd"], 1.75), "{p}");
+    assert!(
+        cents(&p["usage"]["kinds"]["total"]["cost_usd"], 1.75),
+        "{p}"
+    );
     assert!(cents(&p["usage"]["kinds"]["lead"]["cost_usd"], 0.5), "{p}");
     let h = &p["heatmaps"]["days"].as_array().unwrap()[0];
     assert_eq!(h["day"], today(&w));
@@ -1901,7 +1907,10 @@ async fn a_hidden_project_is_absent_from_usage_pages_json_totals_and_heatmaps() 
     )
     .await;
     let body = page(&open, "/usage").await;
-    assert!(body.contains(SECRET_COST) && body.contains("m-secret"), "{body}");
+    assert!(
+        body.contains(SECRET_COST) && body.contains("m-secret"),
+        "{body}"
+    );
     let h = json(&open, "/heatmaps.json").await;
     assert!(h.to_string().contains(SECRET_TOKENS), "{h}");
 }
@@ -1985,7 +1994,10 @@ async fn the_vendored_scripts_are_served_as_javascript_with_the_recorded_checksu
         headers.get("content-type").unwrap(),
         "text/javascript; charset=utf-8"
     );
-    assert_eq!(hex::encode(sha2::Sha256::digest(&body)), recorded_chart_sha256());
+    assert_eq!(
+        hex::encode(sha2::Sha256::digest(&body)),
+        recorded_chart_sha256()
+    );
     assert!(body.starts_with(b"/*!\n * Chart.js v4.6.3"));
     let (status, headers, body) = fetch(&w, "/static/charts.js").await;
     assert_eq!(status, 200);
@@ -2033,7 +2045,11 @@ async fn html_in_titles_and_names_reaches_the_json_escaped() {
         let body = page(&w, path).await;
         assert!(!body.contains("<u>"), "{path}: raw HTML: {body}");
     }
-    assert!(page(&w, "/usage").await.contains(&escaped("<u>t-project</u>")));
+    assert!(
+        page(&w, "/usage")
+            .await
+            .contains(&escaped("<u>t-project</u>"))
+    );
 }
 
 #[tokio::test]
@@ -2051,7 +2067,10 @@ async fn overview_shows_heatmaps_and_a_spend_column_after_status() {
         header.starts_with("<th>Project</th><th>Status</th>"),
         "{header}"
     );
-    assert!(header.ends_with("<th class=\"n\">Spend 30 d (USD)</th>"), "{header}");
+    assert!(
+        header.ends_with("<th class=\"n\">Spend 30 d (USD)</th>"),
+        "{header}"
+    );
     assert!(overview_row(&body, "WEB").contains("<td class=\"n spend\">1.75</td>"));
     assert!(overview_row(&body, "OPS").contains("<td class=\"n spend\">2.50</td>"));
     assert!(body.contains("data-heatmaps=\""), "{body}");
@@ -2066,7 +2085,10 @@ async fn overview_shows_heatmaps_and_a_spend_column_after_status() {
 async fn project_page_has_a_usage_section_below_the_board_and_legend() {
     let w = usage_world().await;
     let body = page(&w, "/p/WEB").await;
-    let at = |s: &str| body.find(s).unwrap_or_else(|| panic!("{s} missing: {body}"));
+    let at = |s: &str| {
+        body.find(s)
+            .unwrap_or_else(|| panic!("{s} missing: {body}"))
+    };
     assert!(at("<h2>Board</h2>") < at("<h2>Workstreams</h2>"));
     assert!(at("<h2>Workstreams</h2>") < at("<h2>Usage</h2>"));
     assert!(at("<h2>Usage</h2>") < at("<h2>Recent activity</h2>"));
@@ -2087,7 +2109,10 @@ async fn project_page_has_a_usage_section_below_the_board_and_legend() {
     // A period link keeps a known workstream filter.
     let body = page(&w, "/p/WEB?ws=login&days=90").await;
     assert!(body.contains("<strong>90 days</strong>"), "{body}");
-    assert!(body.contains("href=\"/p/WEB?ws=login&#38;days=7\""), "{body}");
+    assert!(
+        body.contains("href=\"/p/WEB?ws=login&#38;days=7\""),
+        "{body}"
+    );
 }
 
 #[tokio::test]
@@ -2095,10 +2120,16 @@ async fn task_page_shows_usage_per_attempt() {
     let w = usage_world().await;
     let body = page(&w, "/t/WEB-1").await;
     assert!(body.contains("<section id=\"attempts\">"), "{body}");
-    assert!(body.contains("<a href=\"#attempts\">Usage per attempt</a>"), "{body}");
+    assert!(
+        body.contains("<a href=\"#attempts\">Usage per attempt</a>"),
+        "{body}"
+    );
     // The attempt with usage shows its tokens and cost; the one without
     // says so.
-    assert!(body.contains("<td class=\"n\">1200</td><td class=\"n\">1.25</td>"), "{body}");
+    assert!(
+        body.contains("<td class=\"n\">1200</td><td class=\"n\">1.25</td>"),
+        "{body}"
+    );
     assert!(body.contains("no usage</td>"), "{body}");
 }
 
@@ -2126,9 +2157,15 @@ async fn the_period_leaves_out_older_records() {
     let week = json(&w, "/usage.json?days=7").await;
     assert!(cents(&week["kinds"]["total"]["cost_usd"], 0.5), "{week}");
     assert!(cents(&week["kinds"]["attempts"]["cost_usd"], 0.0), "{week}");
-    assert!(cents(&week["kinds"]["lead_unattributed"]["cost_usd"], 0.0), "{week}");
+    assert!(
+        cents(&week["kinds"]["lead_unattributed"]["cost_usd"], 0.0),
+        "{week}"
+    );
     assert!(!week["by_model"].to_string().contains("m-usage"), "{week}");
     assert!(month["by_model"].to_string().contains("m-usage"), "{month}");
     let body = page(&w, "/?days=7").await;
-    assert!(overview_row(&body, "OPS").contains("<td class=\"n spend\">0.00</td>"), "{body}");
+    assert!(
+        overview_row(&body, "OPS").contains("<td class=\"n spend\">0.00</td>"),
+        "{body}"
+    );
 }

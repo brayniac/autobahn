@@ -811,16 +811,17 @@ impl Service {
         .bind(since)
         .fetch_all(&self.pool)
         .await?;
-        let names: HashMap<String, (String, String)> = sqlx::query_as::<_, (String, String, String)>(
-            "SELECT t.id, p.key || '-' || t.number, t.title FROM tasks t \
+        let names: HashMap<String, (String, String)> =
+            sqlx::query_as::<_, (String, String, String)>(
+                "SELECT t.id, p.key || '-' || t.number, t.title FROM tasks t \
              JOIN projects p ON p.id = t.project_id WHERE t.project_id = ?",
-        )
-        .bind(&p.id)
-        .fetch_all(&self.pool)
-        .await?
-        .into_iter()
-        .map(|(id, reference, title)| (id, (reference, title)))
-        .collect();
+            )
+            .bind(&p.id)
+            .fetch_all(&self.pool)
+            .await?
+            .into_iter()
+            .map(|(id, reference, title)| (id, (reference, title)))
+            .collect();
 
         let mut out = PeriodUsage {
             project: p.key.clone(),
@@ -842,10 +843,7 @@ impl Service {
             lead: UsageTotals,
         }
         let mut tasks: HashMap<String, PerTask> = HashMap::new();
-        for (kind, rows) in [
-            (SpendKind::Attempt, attempts),
-            (SpendKind::Review, reviews),
-        ] {
+        for (kind, rows) in [(SpendKind::Attempt, attempts), (SpendKind::Review, reviews)] {
             for r in rows {
                 let usage = r.usage.usage();
                 let t = tasks.entry(r.task_id).or_default();
@@ -902,7 +900,10 @@ impl Service {
         out.tasks = tasks
             .into_iter()
             .map(|(id, t)| {
-                let (task, title) = names.get(&id).cloned().unwrap_or_else(|| (id, String::new()));
+                let (task, title) = names
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| (id, String::new()));
                 let mut total = t.attempts.clone();
                 total.merge(&t.reviews);
                 total.merge(&t.lead);

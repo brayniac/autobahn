@@ -598,9 +598,15 @@ mod tests {
         // 2026-12-10T12:00:00Z
         let now = 1_796_904_000_000;
         let p = Period::ending(now, None);
-        assert_eq!((p.days, p.from.as_str(), p.to.as_str()), (30, "2026-11-11", "2026-12-10"));
+        assert_eq!(
+            (p.days, p.from.as_str(), p.to.as_str()),
+            (30, "2026-11-11", "2026-12-10")
+        );
         let p = Period::ending(now, Some(1));
-        assert_eq!((p.from.as_str(), p.to.as_str()), ("2026-12-10", "2026-12-10"));
+        assert_eq!(
+            (p.from.as_str(), p.to.as_str()),
+            ("2026-12-10", "2026-12-10")
+        );
         assert_eq!(Period::ending(now, Some(0)).days, 1);
         assert_eq!(Period::ending(now, Some(10_000)).days, 365);
     }
@@ -609,7 +615,10 @@ mod tests {
     fn safe_json_escapes_markup_and_parses_to_the_same_value() {
         let v = serde_json::json!({"t": "</script><u>a & b</u>"});
         let s = safe_json(&v);
-        assert!(!s.contains('<') && !s.contains('>') && !s.contains('&'), "{s}");
+        assert!(
+            !s.contains('<') && !s.contains('>') && !s.contains('&'),
+            "{s}"
+        );
         assert_eq!(serde_json::from_str::<serde_json::Value>(&s).unwrap(), v);
     }
 }
