@@ -56,13 +56,14 @@
 <table>
 <tr><th>Rounds</th><td>{{ usage.rounds }}</td></tr>
 <tr><th>Accepted</th><td>{{ usage.accepted }}</td></tr>
-<tr><th>Input tokens</th><td>{{ usage.total.input_tokens }}</td></tr>
-<tr><th>Output tokens</th><td>{{ usage.total.output_tokens }}</td></tr>
-<tr><th>Cache read / write tokens</th><td>{{ usage.total.cache_read_tokens }} / {{ usage.total.cache_write_tokens }}</td></tr>
-<tr><th>Turns</th><td>{{ usage.total.turns }}</td></tr>
-<tr><th>Cost (USD)</th><td>{{ cost }}</td></tr>
 </table>
-<p class="muted">{{ usage.note }}</p>
+<table>
+<tr><th></th><th>Records</th><th>Input tokens</th><th>Output tokens</th><th>Cache read / write tokens</th><th>Turns / model calls</th><th>Cost (USD)</th></tr>
+{% for r in usage_rows %}
+<tr><th>{{ r.label }}</th><td>{{ r.totals.records }}</td><td>{{ r.totals.input_tokens }}</td><td>{{ r.totals.output_tokens }}</td><td>{{ r.totals.cache_read_tokens }} / {{ r.totals.cache_write_tokens }}</td><td>{{ r.totals.turns }}</td><td>{{ r.cost }}</td></tr>
+{% endfor %}
+</table>
+<p class="muted">Turns / model calls: an attempt's or review's agent turns; for a lead window, the lead session's model calls in it (one per assistant message). Lead (attributed): lead-session windows during which this task held the only lease in its project. {{ usage.note }}</p>
 </section>
 
 <section>

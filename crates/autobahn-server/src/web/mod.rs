@@ -588,7 +588,24 @@ struct TaskPage {
     handoffs: Vec<HandoffView>,
     attempts: Vec<AttemptView>,
     usage: TaskUsage,
+    usage_rows: Vec<UsageRow>,
+}
+
+/// One row of the task page's usage table.
+struct UsageRow {
+    label: &'static str,
+    totals: crate::service::accounting::UsageTotals,
     cost: String,
+}
+
+impl UsageRow {
+    fn new(label: &'static str, totals: &crate::service::accounting::UsageTotals) -> Self {
+        Self {
+            label,
+            cost: format!("{:.2}", totals.cost_usd),
+            totals: totals.clone(),
+        }
+    }
 }
 
 async fn task(
@@ -641,7 +658,12 @@ async fn task(
             history: detail.history.into_iter().map(Into::into).collect(),
             handoffs,
             attempts,
-            cost: format!("{:.2}", usage.total.cost_usd),
+            usage_rows: vec![
+                UsageRow::new("Attempts", &usage.attempt_totals),
+                UsageRow::new("Reviews", &usage.review_totals),
+                UsageRow::new("Lead (attributed)", &usage.lead_totals),
+                UsageRow::new("Total", &usage.total),
+            ],
             usage,
             task: t,
         }
