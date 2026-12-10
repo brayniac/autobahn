@@ -124,13 +124,19 @@ Mutations, each run against the full `web` test binary and restored:
 | Lead windows not filtered by the period | `the_period_leaves_out_older_records` |
 | `/p/KEY/usage.json` skips the hidden check | hidden-project test |
 
-Not verified: the charts were not looked at in a browser in this change;
-the JavaScript was checked with `node --check` only.
+Browser check: a temporary test (not committed) served the test world with
+events spread over 200 past days, and headless Chrome took screenshots of
+`/`, `/usage` and `/p/WEB` under the real CSP. The bar chart, the daily bar
+and line chart and the three heatmaps drew; the cost and tokens buttons
+appeared; titles containing `<u>` showed as text. The screenshots showed the
+last month label clipped at the heatmap's right edge, fixed by widening the
+SVG by 16 px. The toggle was not clicked, and nothing was checked in another
+browser.
 
 ## Left to do
 
-- Look at `/usage`, `/` and a project page in a browser, and check the
-  heatmap and chart colours on screen.
+- Click the heatmap's cost/tokens toggle in a real browser; only its
+  initial state was seen.
 - The overview now calls `usage_in_period` per project for the spend column
   and `activity_by_day` and `usage_by_day` per project for the heatmaps, on
   top of `project_brief`; with many projects this may be slow. Not measured.
