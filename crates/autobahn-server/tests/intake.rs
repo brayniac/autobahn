@@ -1455,3 +1455,85 @@ async fn a_held_agent_of_an_admin_cannot_create_a_customer() {
     )
     .await;
 }
+
+/// update_task (AB-156): an actor with can_claim off and can_accept on (a
+/// triage token) may decline a proposed task, the counterpart of
+/// accept_task, and may send a task's current state unchanged; every other
+/// state change stays refused. Without can_accept, declining is refused too.
+#[tokio::test]
+async fn a_triage_actor_with_can_claim_off_may_decline_a_proposed_task() {
+    let w = world().await;
+    let (_, tok) = w
+        .svc
+        .create_token_with(
+            "alice",
+            Some("triager"),
+            "",
+            ActorSettings {
+                held: false,
+                can_accept: true,
+                can_claim: false,
+            },
+        )
+        .await
+        .unwrap();
+    let triager = connect(&w.base, &tok).await;
+    let (_, tok) = w
+        .svc
+        .create_token_with(
+            "alice",
+            Some("observer"),
+            "",
+            ActorSettings {
+                held: false,
+                can_accept: false,
+                can_claim: false,
+            },
+        )
+        .await
+        .unwrap();
+    let observer = connect(&w.base, &tok).await;
+
+    let declined = propose(&w, "Declined by triage").await;
+    ok(
+        &triager,
+        "update_task",
+        json!({ "task": declined, "state": "canceled" }),
+    )
+    .await;
+    assert_eq!(state_of(&w, &declined).await, "canceled");
+
+    let kept = propose(&w, "Not declinable without can_accept").await;
+    let e = err(
+        &observer,
+        "update_task",
+        json!({ "task": kept, "state": "canceled" }),
+    )
+    .await;
+    assert!(e.contains("can_claim"), "{e}");
+    assert_eq!(state_of(&w, &kept).await, "backlog");
+
+    let t = ok(
+        &w.lead,
+        "create_task",
+        json!({ "project": "RES", "title": "Trusted", "state": "ready" }),
+    )
+    .await;
+    let r = t["ref"].as_str().unwrap().to_string();
+    let e = err(
+        &triager,
+        "update_task",
+        json!({ "task": r, "state": "canceled" }),
+    )
+    .await;
+    assert!(e.contains("can_claim"), "{e}");
+    assert_eq!(state_of(&w, &r).await, "ready");
+    let got = ok(
+        &triager,
+        "update_task",
+        json!({ "task": r, "state": "ready", "priority": 1 }),
+    )
+    .await;
+    assert_eq!(got["priority"], 1, "{got}");
+    assert_eq!(state_of(&w, &r).await, "ready");
+}

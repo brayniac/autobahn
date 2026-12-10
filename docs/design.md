@@ -285,11 +285,14 @@ trusted actor has accepted it.
   sweeper has not cleared does not count. The same applies to an actor with
   `can_claim` false whose lease predates the setting.
 - A held actor, and an actor with `can_claim` false, cannot finish a task
-  any other way: `update_task` with a state is refused for both, and
-  `release_task` to `done` or `canceled` is refused for both, with a live
-  lease or not. `release_task` to `ready`, `review` or `blocked` is not
-  restricted and needs no live lease, so a supervisor can release with a
-  worker token after a slow upload.
+  any other way: `update_task` with a state different from the task's
+  current one is refused for both, and `release_task` to `done` or
+  `canceled` is refused for both, with a live lease or not. One exception:
+  an actor with `can_claim` false and `can_accept` true (a triage token) may
+  decline a proposed task with `update_task` state `canceled`, the
+  counterpart of `accept_task`. `release_task` to `backlog`, `ready`,
+  `review` or `blocked` is not restricted and needs no live lease, so a
+  supervisor can release with a worker token after a slow upload.
 - A held actor's `update_task` that changes a task's title, body,
   acceptance or labels (to a value different from the current one; labels
   are compared after normalising, so a reordering or a change of case is no
@@ -345,9 +348,9 @@ trusted actor has accepted it.
   summary first to every lead and worker and `repos` decides what
   `maintain` sweeps. `create_customer` is admin-only and also refuses a held
   actor, so a held agent of an admin user cannot create one;
-  `project-rename` and the training settings are CLI-only. With `can_claim` off (the paper
-  finder) an actor does no task work: it cannot take a lease, so it cannot
-  write handoffs or complete tasks. `actor-claim HANDLE [--agent NAME]
+  `project-rename` and the training settings are CLI-only. With
+  `can_claim` off (the paper finder) an actor does no task work: it cannot
+  take a lease, so it cannot write handoffs or complete tasks. `actor-claim HANDLE [--agent NAME]
   allow|deny` changes an existing actor; leases it already holds run until
   they end. `whoami` shows `can_claim`.
 - A trusted actor declines with `update_task` state `canceled`. The
