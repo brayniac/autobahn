@@ -166,7 +166,8 @@ pub struct LeadTotals {
     pub totals: UsageTotals,
     /// The part of `totals` in windows attributed to exactly one task.
     pub attributed: UsageTotals,
-    /// The rest: windows that overlap no task's span or more than one.
+    /// The rest: windows that overlap no task's lease interval, or the
+    /// intervals of more than one task.
     pub unattributed: UsageTotals,
 }
 

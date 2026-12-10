@@ -871,7 +871,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Token usage of a task: each attempt and each review with its usage, the lead-session windows attributed to it (those that overlap its claim-to-complete span and no other task's), their sums, and rounds (the number of attempts). Cost is notional."
+        description = "Token usage of a task: each attempt and each review with its usage, the lead-session windows attributed to it (those that overlap one of its lease intervals and no other task's lease interval), their sums, and rounds (the number of attempts). Cost is notional."
     )]
     async fn task_usage(
         &self,

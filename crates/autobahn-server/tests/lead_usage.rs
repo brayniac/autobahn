@@ -294,7 +294,7 @@ async fn lead_usage_is_attributed_only_to_the_sole_overlapping_task() {
             at(16, 30, 1 << 17), // F
             at(18, 0, 1 << 18),  // nobody: F was moved to blocked at 17h
             at(20, 10, 1 << 15), // E
-            at(22, 0, 1 << 16),  // nobody: E's lease expired at 20:30
+            at(22, 0, 1 << 16),  // nobody: E's lease was swept at 21h
             // D only: spans both of D's leases and the gap between them.
             window(
                 DAY0 + 11 * HOUR + 40 * MIN,
