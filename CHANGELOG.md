@@ -3,6 +3,25 @@
 Changes to autobahn-server and autobahn-client. Both are versioned together,
 and a `v<digit>` tag builds the server's Debian package.
 
+## Unreleased
+
+### Changed
+
+- autobahn-server: the overview page (`/`) replaces its Customer column
+  with a status badge and a relative last activity (AB-161). Each row now
+  reads, after the project, a badge that says why the project looks the way
+  it does: the project's own status when it is paused or done, otherwise
+  Needs you (an attention item that waits on a person), Moving (a task in
+  progress), Waiting (a blocked task), Ready (a task nobody has started)
+  or Quiet. The first matching rule wins and the badge's `title` gives the
+  counts behind it; the badge is a word and a colour, never colour alone.
+  The customer's slug moved to the project link's `title`. Last activity now
+  reads "just now", "N min ago", "N h ago", "N d ago", "N mo ago" or
+  "never", measured at the server's clock, with the exact UTC timestamp in
+  the cell's `title`. The overview now lists every project, not only the
+  active ones, so a paused project shows its status instead of disappearing.
+  Rows are ordered with active projects first, then by project key.
+
 ## 0.1.20 - 2026-12-10
 
 ### Upgrading from 0.1.19
@@ -63,20 +82,6 @@ and a `v<digit>` tag builds the server's Debian package.
   with raw HTML escaped as text), or says "No summary." The link is there
   only when the summary is not empty. A project the UI hides still answers
   404 on `/p/KEY/about`, as it does on `/p/KEY` (AB-159).
-- autobahn-server: the overview page (`/`) replaces its Customer column
-  with a status badge and a relative last activity (AB-161). Each row now
-  reads, after the project, a badge that says why the project looks the way
-  it does: the project's own status when it is paused or done, otherwise
-  Needs you (an attention item that waits on a person), Moving (a task in
-  progress), Waiting (a blocked task), Ready (a task nobody has started)
-  or Quiet. The first matching rule wins and the badge's `title` gives the
-  counts behind it; the badge is a word and a colour, never colour alone.
-  The customer's slug moved to the project link's `title`. Last activity now
-  reads "just now", "N min ago", "N h ago", "N d ago", "N mo ago" or
-  "never", measured at the server's clock, with the exact UTC timestamp in
-  the cell's `title`. The overview now lists every project, not only the
-  active ones, so a paused project shows its status instead of disappearing.
-  Rows are ordered with active projects first, then by project key.
 
 ## 0.1.19 - 2026-12-10
 
