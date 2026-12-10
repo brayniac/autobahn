@@ -274,3 +274,21 @@ after its own lease expired; the check in `service/tasks.rs` now requires a
 live lease. Tests are `a_held_actor_cannot_write_projects_or_workstreams` and
 `a_held_actor_cannot_complete_a_task_after_its_own_lease_expires` in
 `crates/autobahn-server/tests/intake.rs`; each fails with its gate removed.
+
+Review round 1 of AB-156 found three more routes. `release_task` to `done`
+or `canceled` finished a task for a held actor (with an expired lease, or a
+live one for `canceled`), `update_task` with a state worked for an actor with
+`can_claim` off, and `create_customer` checked only `is_admin`, so a held
+agent of an admin user could create a customer. `release_task` now refuses
+`done` and `canceled` for held and `can_claim`-off actors and keeps release to
+`ready`, `review` and `blocked` open, because supervisors release with the
+worker token into those states
+(`crates/autobahn-client/src/supervisor.rs`); `update_task` refuses a state
+for `can_claim`-off actors; `create_customer` calls
+`refuse_held_project_write`. Tests in `tests/intake.rs`:
+`a_held_actor_cannot_release_a_task_to_done_or_canceled`,
+`an_actor_with_can_claim_off_cannot_finish_a_task_any_way` and
+`a_held_agent_of_an_admin_cannot_create_a_customer`. Mutations: disabling the
+`release_task` gate fails the first two, disabling the `update_task`
+`can_claim` gate fails the second, and removing the `create_customer` call
+fails the third.

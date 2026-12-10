@@ -265,6 +265,14 @@ impl Service {
                 before.reference
             )));
         }
+        // An actor with can_claim off does no task work, so it does not
+        // move tasks between states either.
+        if !actor.can_claim && patch.state.is_some() {
+            return Err(Error::Forbidden(format!(
+                "{} cannot change a task's state ({}): its can_claim setting is off",
+                actor.display, before.reference
+            )));
+        }
         if held && overridden.is_some() && patch.force {
             return Err(Error::Forbidden(format!(
                 "{}; a held actor cannot override a lease with force",
@@ -706,6 +714,20 @@ impl Service {
             return Err(Error::Conflict(format!(
                 "{} is {}; use update_task to reopen it",
                 before.reference, before.state
+            )));
+        }
+        // Releasing to done or canceled finishes the task. A held actor, or
+        // one with can_claim off, finishes a task only through complete_task
+        // on a live lease; release to ready, review or blocked stays open.
+        if matches!(state, TaskState::Done | TaskState::Canceled)
+            && (actor.is_held() || !actor.can_claim)
+        {
+            return Err(Error::Forbidden(format!(
+                "{} cannot release {} to {}: a held actor, or one with can_claim off, \
+                 finishes a task only with complete_task on a live lease",
+                actor.display,
+                before.reference,
+                state.as_str()
             )));
         }
         let mine = before.lease_actor_id.as_deref() == Some(actor.id.as_str());

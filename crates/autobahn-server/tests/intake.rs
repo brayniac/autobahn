@@ -1325,3 +1325,133 @@ async fn a_held_actor_cannot_complete_a_task_after_its_own_lease_expires() {
     .await;
     assert_eq!(done["state"], "done", "{done}");
 }
+
+/// Tasks of `w.lead`'s, claimed by `c`, in state in_progress with a live lease.
+async fn claimed_by(w: &World, c: &Conn, title: &str) -> String {
+    let t = ok(
+        &w.lead,
+        "create_task",
+        json!({ "project": "RES", "title": title, "state": "ready" }),
+    )
+    .await;
+    let r = t["ref"].as_str().unwrap().to_string();
+    ok(c, "claim_task", json!({ "task": r })).await;
+    r
+}
+
+async fn state_of(w: &World, r: &str) -> Value {
+    ok(&w.lead, "get_task", json!({ "task": r })).await["task"]["state"].clone()
+}
+
+/// release_task (AB-156): a held actor cannot finish a task through it,
+/// with an expired lease (done) or a live one (canceled); release to review
+/// still works.
+#[tokio::test]
+async fn a_held_actor_cannot_release_a_task_to_done_or_canceled() {
+    let clock = Clock::manual(1_700_000_000_000);
+    let w = world_with_clock(clock.clone()).await;
+    let r = claimed_by(&w, &w.finder, "Expired").await;
+    clock.advance(31 * 60 * 1000);
+    let e = err(
+        &w.finder,
+        "release_task",
+        json!({ "task": r, "state": "done" }),
+    )
+    .await;
+    assert!(e.contains("cannot release"), "{e}");
+    assert_eq!(state_of(&w, &r).await, "in_progress");
+
+    let r2 = claimed_by(&w, &w.finder, "Live").await;
+    let e = err(
+        &w.finder,
+        "release_task",
+        json!({ "task": r2, "state": "canceled" }),
+    )
+    .await;
+    assert!(e.contains("cannot release"), "{e}");
+    assert_eq!(state_of(&w, &r2).await, "in_progress");
+    ok(
+        &w.finder,
+        "release_task",
+        json!({ "task": r2, "state": "review" }),
+    )
+    .await;
+    assert_eq!(state_of(&w, &r2).await, "review");
+
+    // A trusted actor may release to done.
+    let r3 = claimed_by(&w, &w.lead, "Lead").await;
+    ok(
+        &w.lead,
+        "release_task",
+        json!({ "task": r3, "state": "done" }),
+    )
+    .await;
+    assert_eq!(state_of(&w, &r3).await, "done");
+}
+
+/// A trusted actor with can_claim off: complete_task after the setting is
+/// turned off (lease expired), release_task to done and update_task state
+/// are all refused.
+#[tokio::test]
+async fn an_actor_with_can_claim_off_cannot_finish_a_task_any_way() {
+    let clock = Clock::manual(1_700_000_000_000);
+    let w = world_with_clock(clock.clone()).await;
+    let (_, tok) = w
+        .svc
+        .create_token("alice", Some("observer"), "")
+        .await
+        .unwrap();
+    let c = connect(&w.base, &tok).await;
+    let r = claimed_by(&w, &c, "Claimed first").await;
+    w.svc
+        .set_actor_can_claim("alice", Some("observer"), false)
+        .await
+        .unwrap();
+    clock.advance(31 * 60 * 1000);
+    let e = err(&c, "complete_task", json!({ "task": r, "summary": "x" })).await;
+    assert!(e.contains("lease"), "{e}");
+    let e = err(&c, "release_task", json!({ "task": r, "state": "done" })).await;
+    assert!(e.contains("cannot release"), "{e}");
+    assert_eq!(state_of(&w, &r).await, "in_progress");
+
+    let r2 = claimed_by(&w, &w.lead, "Lead's").await;
+    let e = err(&c, "update_task", json!({ "task": r2, "state": "done" })).await;
+    assert!(e.contains("can_claim"), "{e}");
+    assert_eq!(state_of(&w, &r2).await, "in_progress");
+    ok(
+        &w.lead,
+        "update_task",
+        json!({ "task": r2, "state": "done" }),
+    )
+    .await;
+}
+
+/// create_customer (AB-156): a held agent of an admin user is refused.
+#[tokio::test]
+async fn a_held_agent_of_an_admin_cannot_create_a_customer() {
+    let w = world().await;
+    let admin = w.svc.create_user("root", "Root", true).await.unwrap();
+    let (_, root_tok) = w.svc.create_token("root", None, "").await.unwrap();
+    let (_, held_tok) = w
+        .svc
+        .create_token_with_intake("root", Some("bot"), "", true)
+        .await
+        .unwrap();
+    let root = connect(&w.base, &root_tok).await;
+    let held = connect(&w.base, &held_tok).await;
+    let e = err(
+        &held,
+        "create_customer",
+        json!({ "slug": "evil", "name": "Evil" }),
+    )
+    .await;
+    assert!(e.contains("held"), "{e}");
+    let customers = w.svc.list_customers(&admin).await.unwrap();
+    assert!(customers.iter().all(|c| c.slug != "evil"));
+    ok(
+        &root,
+        "create_customer",
+        json!({ "slug": "good", "name": "Good" }),
+    )
+    .await;
+}

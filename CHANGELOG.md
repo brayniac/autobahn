@@ -27,6 +27,7 @@ and a `v<digit>` tag builds the server's Debian package.
   project, for every customer, is visible to any client that can connect.
   `serve` logs a warning when the UI list is empty and the metrics list is
   not.
+
 ### Fixed
 
 - A held actor could call `update_project` and rewrite a project's summary
@@ -37,6 +38,11 @@ and a `v<digit>` tag builds the server's Debian package.
 - A held actor, or one with `can_claim` off, could complete a task whose own
   lease had expired but the sweeper had not yet cleared. `complete_task` now
   refuses it. Present since 0.1.18.
+- A held actor, or one with `can_claim` off, could finish a task with
+  `release_task` to `done` or `canceled`; an actor with `can_claim` off
+  could do it with `update_task`; and a held agent of an admin user could
+  call `create_customer`. All three are now refused. `release_task` to
+  `ready`, `review` or `blocked` is unchanged. Present since 0.1.18.
 
 ## 0.1.18 - 2026-12-09
 
@@ -163,6 +169,7 @@ and a `v<digit>` tag builds the server's Debian package.
   `references/method-review.md` is the brief for reviewing an experiment's
   method, recorded with `prompt_template: "autobahn-experiment-review"`.
   (AB-148)
+
 
 ### Fixed
 
@@ -349,6 +356,7 @@ and a `v<digit>` tag builds the server's Debian package.
   `Usage` gains `Serialize`, `Deserialize`, `JsonSchema` and `bounded`.
   (AB-38)
 
+
 ### Fixed
 
 - autobahn-client: a dispatched job whose worker rewrote its branch (rebased
@@ -493,6 +501,7 @@ and a `v<digit>` tag builds the server's Debian package.
 - autobahn-client: `job_status`'s output schema no longer lists a top-level
   `warnings`, which was never present in its output. Per-job `warnings` are
   unchanged. Library callers: `mcp::Items` loses `warnings`. (#61)
+
 
 ### Fixed
 
@@ -639,6 +648,7 @@ and a `v<digit>` tag builds the server's Debian package.
   says to follow `dispatch_policy` from `list_workers` when choosing a
   worker (AB-122). The plugin's description, its marketplace entry and the
   `autobahn` skill's description name the lead skills (AB-127).
+
 
 ### Fixed
 
@@ -828,6 +838,7 @@ and a `v<digit>` tag builds the server's Debian package.
   with no tool call or background task running is treated as finished, even
   with a wakeup scheduled, and that it should wait for something in a tool
   call or a background task. `prompt_template_version` changes. (AB-110)
+
 
 ### Fixed
 
@@ -1276,6 +1287,7 @@ and a `v<digit>` tag builds the server's Debian package.
   "approve"` for both MCP servers and `env_vars = ["AUTOBAHN_WORKER"]` for
   `autobahn-client`. The approval mode applies to every tool on both servers,
   in interactive Codex sessions too. (#16)
+
 
 ### Fixed
 

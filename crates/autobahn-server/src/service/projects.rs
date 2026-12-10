@@ -196,10 +196,11 @@ impl Service {
         slug: &str,
         name: &str,
     ) -> Result<Customer> {
-        if let Some(a) = actor
-            && !a.is_admin
-        {
-            return Err(Error::Forbidden("only admins can create customers".into()));
+        if let Some(a) = actor {
+            refuse_held_project_write(a, "create_customer")?;
+            if !a.is_admin {
+                return Err(Error::Forbidden("only admins can create customers".into()));
+            }
         }
         validate_slug(slug)?;
         let mut tx = self.write_tx().await?;
