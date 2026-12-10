@@ -5605,10 +5605,10 @@ and says how many it leaves out; per project the overview calls `project_brief`,
 
 ### Usage pages and heatmaps
 
-`/usage`, a usage section on `/p/{KEY}`, heatmaps and a spend
-column on `/`, the JSON endpoints in the table above, and per-attempt cost on
-the task page. The code is `crates/autobahn-server/src/web/usage.rs`, the
-templates `usage.html`, `usage_tables.html`, `heatmaps.html` and
+The usage pages are `/usage`, a usage section on `/p/{KEY}`, heatmaps and a
+spend column on `/`, the JSON endpoints in the table above, and per-attempt
+cost on the task page. The code is `crates/autobahn-server/src/web/usage.rs`,
+with the templates `usage.html`, `usage_tables.html`, `heatmaps.html` and
 `scripts.html`.
 
 Data. Every figure comes from the service layer:
@@ -5631,7 +5631,8 @@ Data. Every figure comes from the service layer:
 The period is the last N whole UTC days, today included. `?days=` is read
 leniently on every page and endpoint: an integer is clamped to 1 to 365, and
 anything else (empty, text, a number too large for 64 bits) means 30; none of
-them answers 400. The usage section of `/p/{KEY}?ws=...` covers the whole
+them answers 400. A repeated `days` parameter (`?days=7&days=30`) is refused
+with 400. The usage section of `/p/{KEY}?ws=...` covers the whole
 project and ignores the workstream filter. A heatmap covers
 the last 365 days. Tokens are input, output, cache read and cache write
 together. The overview and `/usage` sum over visible projects only: each
@@ -5646,8 +5647,9 @@ reviews and lead sessions; hidden projects.
 
 Charts. The pages load two scripts from the binary (`include_bytes!`):
 `/static/chart-4.6.3.umd.min.js`, Chart.js 4.6.3 vendored byte for byte from
-its npm tarball, and `/static/charts-<server version>.js`, autobahn's own script (the version in
-the path changes the URL on each release); both are served with
+its npm tarball, and `/static/charts-<server version>.js`, autobahn's own
+script (the version in the path changes the URL on each release); both are
+served with
 `cache-control: public, max-age=31536000, immutable`. Source,
 checksum and the update steps are in
 `crates/autobahn-server/static/README.md`; a test compares the served bytes
