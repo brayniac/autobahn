@@ -1,4 +1,5 @@
 {% extends "web/base.html" %}
+{% block scripts %}{% include "web/scripts.html" %}{% endblock %}
 {% block content %}
 <h1>{{ project.key }} · {{ project.name }}{% if !project.summary.trim().is_empty() %} <a class="about" href="/p/{{ project.key|urlencode }}/about">About</a>{% endif %}</h1>
 <p class="muted">{{ project.customer }} · {{ project.status }}{% if let Some(repo) = project.repo %} · {{ repo }}{% endif %}</p>
@@ -39,6 +40,22 @@
 {% endfor %}
 </table>
 {% endif %}
+</section>
+
+<section>
+<h2>Usage</h2>
+{% let report = usage.usage %}
+<p class="period">Period: {% for p in periods %}{% if p.current %}<strong>{{ p.days }} days</strong>{% else %}<a href="{{ p.href }}">{{ p.days }} days</a>{% endif %}{% endfor %}
+<span class="muted">{{ report.period.from }} to {{ report.period.to }} (UTC), today included</span></p>
+<p class="muted">{{ report.note }}</p>
+<p class="muted">{{ report.not_covered }}</p>
+<div data-usage="{{ usage_json }}">
+<div class="chart"><canvas data-chart="daily" aria-label="Notional cost per day by kind"></canvas></div>
+</div>
+{% include "web/usage_tables.html" %}
+<h3>Activity, completions and spend</h3>
+{% include "web/heatmaps.html" %}
+<p class="muted">Data as JSON: <a href="/p/{{ project.key|urlencode }}/usage.json?days={{ report.period.days }}">/p/{{ project.key }}/usage.json?days={{ report.period.days }}</a>.</p>
 </section>
 
 <section>

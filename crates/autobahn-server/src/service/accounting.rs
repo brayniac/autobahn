@@ -95,7 +95,16 @@ impl UsageTotals {
         self.cost_usd += u.cost_usd.unwrap_or(0.0);
     }
 
-    fn merge(&mut self, o: &UsageTotals) {
+    /// Every token the totals count: input, output, cache read and cache
+    /// write together.
+    pub fn tokens(&self) -> i64 {
+        self.input_tokens
+            .saturating_add(self.output_tokens)
+            .saturating_add(self.cache_read_tokens)
+            .saturating_add(self.cache_write_tokens)
+    }
+
+    pub fn merge(&mut self, o: &UsageTotals) {
         self.records += o.records;
         self.with_usage += o.with_usage;
         self.input_tokens = self.input_tokens.saturating_add(o.input_tokens);
@@ -223,6 +232,62 @@ pub struct UsageByDay {
     pub project: String,
     /// Days with any usage, oldest first.
     pub days: Vec<DayUsage>,
+    pub note: &'static str,
+}
+
+/// What a period's usage is grouped by: who did the work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SpendKind {
+    /// A worker attempt.
+    Attempt,
+    /// A review of an attempt.
+    Review,
+    /// A lead-session window.
+    Lead,
+}
+
+/// One kind, worker and model's usage in a period. A review or a lead
+/// window has no worker.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct ModelSpend {
+    pub kind: SpendKind,
+    pub worker: Option<String>,
+    pub model: Option<String>,
+    pub totals: UsageTotals,
+}
+
+/// One task's usage in a period: its attempts, the reviews of them, and the
+/// lead windows attributed to it.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct TaskSpend {
+    pub task: String,
+    pub title: String,
+    pub attempts: UsageTotals,
+    pub reviews: UsageTotals,
+    pub lead: UsageTotals,
+    pub total: UsageTotals,
+}
+
+/// A project's usage from a UTC day on: the same records as
+/// [`Service::usage_by_day`], counted on the same days, grouped by kind, by
+/// worker and model, and by task.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct PeriodUsage {
+    pub project: String,
+    /// First day counted, `YYYY-MM-DD` (UTC); absent for all time.
+    pub from: Option<String>,
+    pub attempts: UsageTotals,
+    pub reviews: UsageTotals,
+    /// Lead windows; `attributed` and `unattributed` split `totals` as in
+    /// [`ProjectUsage::lead`].
+    pub lead: LeadTotals,
+    pub total: UsageTotals,
+    /// Ordered by kind, worker, then model.
+    pub by_model: Vec<ModelSpend>,
+    /// Every task with a record in the period, most notional cost first,
+    /// then most tokens, then by reference.
+    pub tasks: Vec<TaskSpend>,
     pub note: &'static str,
 }
 
@@ -704,6 +769,161 @@ impl Service {
             days,
             note: COST_NOTE,
         })
+    }
+
+    /// A project's usage from UTC day `from` (`YYYY-MM-DD`) on, or over all
+    /// time with `None`. An attempt or review counts when it was recorded, a
+    /// lead window when its last message was, as in [`Self::usage_by_day`];
+    /// lead windows are attributed to tasks as in [`Self::project_usage`].
+    pub async fn usage_in_period(
+        &self,
+        actor: &Actor,
+        project: &str,
+        from: Option<&str>,
+    ) -> Result<PeriodUsage> {
+        let p = self.resolve_project(actor, project).await?;
+        let from_day = from.map(parse_day).transpose()?;
+        let since = from_day.map_or(i64::MIN, |d| d.saturating_mul(DAY_MS));
+        #[derive(sqlx::FromRow)]
+        struct Row {
+            task_id: String,
+            worker: Option<String>,
+            model: Option<String>,
+            #[sqlx(flatten)]
+            usage: UsageCols,
+        }
+        let attempts: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT a.task_id, a.worker, a.model, {} FROM attempts a \
+             JOIN tasks t ON t.id = a.task_id WHERE t.project_id = ? AND a.created_at >= ?",
+            prefixed("a")
+        )))
+        .bind(&p.id)
+        .bind(since)
+        .fetch_all(&self.pool)
+        .await?;
+        let reviews: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT a.task_id, NULL AS worker, r.model, {} FROM reviews r \
+             JOIN attempts a ON a.id = r.attempt_id JOIN tasks t ON t.id = a.task_id \
+             WHERE t.project_id = ? AND r.created_at >= ?",
+            prefixed("r")
+        )))
+        .bind(&p.id)
+        .bind(since)
+        .fetch_all(&self.pool)
+        .await?;
+        let names: HashMap<String, (String, String)> = sqlx::query_as::<_, (String, String, String)>(
+            "SELECT t.id, p.key || '-' || t.number, t.title FROM tasks t \
+             JOIN projects p ON p.id = t.project_id WHERE t.project_id = ?",
+        )
+        .bind(&p.id)
+        .fetch_all(&self.pool)
+        .await?
+        .into_iter()
+        .map(|(id, reference, title)| (id, (reference, title)))
+        .collect();
+
+        let mut out = PeriodUsage {
+            project: p.key.clone(),
+            from: from_day.map(day_string),
+            attempts: UsageTotals::default(),
+            reviews: UsageTotals::default(),
+            lead: LeadTotals::default(),
+            total: UsageTotals::default(),
+            by_model: Vec::new(),
+            tasks: Vec::new(),
+            note: COST_NOTE,
+        };
+        type ModelKey = (SpendKind, Option<String>, Option<String>);
+        let mut models: BTreeMap<ModelKey, UsageTotals> = BTreeMap::new();
+        #[derive(Default)]
+        struct PerTask {
+            attempts: UsageTotals,
+            reviews: UsageTotals,
+            lead: UsageTotals,
+        }
+        let mut tasks: HashMap<String, PerTask> = HashMap::new();
+        for (kind, rows) in [
+            (SpendKind::Attempt, attempts),
+            (SpendKind::Review, reviews),
+        ] {
+            for r in rows {
+                let usage = r.usage.usage();
+                let t = tasks.entry(r.task_id).or_default();
+                let (kind_total, task_total) = match kind {
+                    SpendKind::Attempt => (&mut out.attempts, &mut t.attempts),
+                    _ => (&mut out.reviews, &mut t.reviews),
+                };
+                kind_total.add(usage.as_ref());
+                task_total.add(usage.as_ref());
+                models
+                    .entry((kind, r.worker, r.model))
+                    .or_default()
+                    .add(usage.as_ref());
+            }
+        }
+        let spans = self.task_spans(&p.id).await?;
+        let mut sessions = std::collections::HashSet::new();
+        for r in self.lead_rows(&p.id).await? {
+            if r.ended_at < since {
+                continue;
+            }
+            let usage = r.usage.usage();
+            out.lead.totals.add(usage.as_ref());
+            match attributed(&spans, r.started_at, r.ended_at) {
+                Some(task_id) => {
+                    out.lead.attributed.add(usage.as_ref());
+                    tasks
+                        .entry(task_id.to_string())
+                        .or_default()
+                        .lead
+                        .add(usage.as_ref());
+                }
+                None => out.lead.unattributed.add(usage.as_ref()),
+            }
+            models
+                .entry((SpendKind::Lead, None, r.model))
+                .or_default()
+                .add(usage.as_ref());
+            sessions.insert(r.session_id);
+        }
+        out.lead.sessions = sessions.len();
+        out.total = out.attempts.clone();
+        out.total.merge(&out.reviews);
+        out.total.merge(&out.lead.totals);
+        out.by_model = models
+            .into_iter()
+            .map(|((kind, worker, model), totals)| ModelSpend {
+                kind,
+                worker,
+                model,
+                totals,
+            })
+            .collect();
+        out.tasks = tasks
+            .into_iter()
+            .map(|(id, t)| {
+                let (task, title) = names.get(&id).cloned().unwrap_or_else(|| (id, String::new()));
+                let mut total = t.attempts.clone();
+                total.merge(&t.reviews);
+                total.merge(&t.lead);
+                TaskSpend {
+                    task,
+                    title,
+                    attempts: t.attempts,
+                    reviews: t.reviews,
+                    lead: t.lead,
+                    total,
+                }
+            })
+            .collect();
+        out.tasks.sort_by(|a, b| {
+            b.total
+                .cost_usd
+                .total_cmp(&a.total.cost_usd)
+                .then(b.total.tokens().cmp(&a.total.tokens()))
+                .then_with(|| a.task.cmp(&b.task))
+        });
+        Ok(out)
     }
 
     /// Where lead session `session_id`'s recorded usage ends.
