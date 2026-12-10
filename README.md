@@ -520,8 +520,9 @@ under the same Host check. The inbox and the activity feed are drawn by
 JavaScript in the browser, so they need JavaScript enabled. `/inbox` and
 `/activity` are served by the Svelte app in `web/`; the other pages are askama
 templates in `crates/autobahn-server/templates/web/` (see "Web UI development"
-below). Costs are notional (the agent's figure at list prices). Lead-session usage counts only from server
-0.1.20 on, and only sessions that called `record_lead_usage`. The charts are
+below). Costs are notional (the agent's figure at list prices).
+Lead-session usage counts only from server 0.1.20 on, and only sessions that
+called `record_lead_usage`. The charts are
 drawn by Chart.js 4.6.3, served from the binary; see
 `crates/autobahn-server/static/README.md`.
 
