@@ -2693,3 +2693,52 @@ async fn an_attempt_with_tokens_and_no_cost_shows_unknown_not_zero() {
         "{body}"
     );
 }
+
+/// AB-172: every page, askama and Svelte alike, links the one theme
+/// stylesheet and has no inline `<style>`; the stylesheet is served from
+/// `/assets/` with immutable caching and holds the light set and the
+/// `prefers-color-scheme: dark` set.
+#[tokio::test]
+async fn every_page_links_the_theme_stylesheet() {
+    let w = usage_world().await;
+    let theme = autobahn_server::web::THEME_CSS_PATH;
+    assert!(
+        theme.starts_with("/assets/theme-") && theme.ends_with(".css"),
+        "{theme}"
+    );
+    let link = format!("<link rel=\"stylesheet\" href=\"{theme}\">");
+    let mut paths: Vec<&str> = PAGES.iter().chain(USAGE_PAGES.iter()).copied().collect();
+    paths.sort();
+    paths.dedup();
+    for path in paths {
+        let body = page(&w, path).await;
+        assert_eq!(body.matches(&link).count(), 1, "{path} links {theme} once: {body}");
+        assert!(!body.contains("<style"), "{path} has an inline <style>");
+    }
+    // The error page is a template too.
+    let (status, body) = get_with(&w.base, "/p/NOPE", None).await;
+    assert_eq!(status, 404);
+    assert!(body.contains(&link), "the 404 page: {body}");
+
+    let (status, headers, body) = fetch(&w, theme).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        headers.get("content-type").unwrap(),
+        "text/css; charset=utf-8"
+    );
+    assert_eq!(
+        headers.get("cache-control").unwrap(),
+        "public, max-age=31536000, immutable"
+    );
+    let css = String::from_utf8(body).unwrap();
+    assert!(css.contains("color-scheme:light dark"), "{css}");
+    // The build minifies, so the media query has no space after the colon.
+    let (light, dark) = css
+        .split_once("@media (prefers-color-scheme:dark)")
+        .expect("a prefers-color-scheme: dark set");
+    for var in ["--bg:", "--text:", "--badge-ready-bg:", "--ws0:", "--heat-4:", "--chart-lead:"] {
+        assert!(light.contains(var), "light set lacks {var}");
+        let dark_root = &dark[..dark.find('}').unwrap()];
+        assert!(dark_root.contains(var), "dark set lacks {var}");
+    }
+}

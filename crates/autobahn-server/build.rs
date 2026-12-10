@@ -5,6 +5,11 @@
 //! only lists the files: it writes `$OUT_DIR/web_assets.rs` with one
 //! `include_bytes!` per file, sorted by path, as the slice `WEB_ASSETS` of
 //! (path relative to `web-dist/`, bytes). `src/web/app.rs` includes it.
+//!
+//! It also writes `THEME_CSS_PATH`, the URL of the theme stylesheet the
+//! build made from `web/src/theme.css` (`/assets/theme-<hash>.css`), which
+//! the askama pages link. A `web-dist/` with no theme file, or more than
+//! one, stops the build. See docs/journal/2026-12-10-web-ui-theme.md.
 //! See docs/journal/2026-12-10-web-ui-svelte.md.
 
 use std::fmt::Write as _;
@@ -54,6 +59,25 @@ fn main() {
         .unwrap();
     }
     code.push_str("];\n");
+    let themes: Vec<String> = files
+        .iter()
+        .map(|f| f.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/"))
+        .filter(|p| p.starts_with("assets/theme-") && p.ends_with(".css"))
+        .collect();
+    assert!(
+        themes.len() == 1,
+        "{} should hold exactly one assets/theme-*.css, built from web/src/theme.css; \
+         it holds {:?}. Rebuild it with `npm ci && npm run build` in web/.",
+        root.display(),
+        themes
+    );
+    writeln!(
+        code,
+        "/// The theme stylesheet's URL: `web/src/theme.css` as built into `web-dist/`.\n\
+         pub const THEME_CSS_PATH: &str = {:?};",
+        format!("/{}", themes[0])
+    )
+    .unwrap();
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("web_assets.rs");
     std::fs::write(out, code).expect("write web_assets.rs");
 }

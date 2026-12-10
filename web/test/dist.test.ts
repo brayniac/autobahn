@@ -26,5 +26,14 @@ describe("built shells", () => {
       expect(html).not.toMatch(/<style\b/);
       expect(html).not.toMatch(/\son[a-z]+=/i);
     });
+
+    it(`${shell} links the theme stylesheet first`, () => {
+      const html = readFileSync(join(DIST, shell), "utf8");
+      const sheets = [
+        ...html.matchAll(/<link rel="stylesheet"[^>]*href="([^"]+)"/g),
+      ].map((m) => m[1]);
+      expect(sheets[0]).toMatch(/^\/assets\/theme-[\w-]+\.css$/);
+      expect(sheets.filter((h) => h.includes("/theme-"))).toHaveLength(1);
+    });
   }
 });
