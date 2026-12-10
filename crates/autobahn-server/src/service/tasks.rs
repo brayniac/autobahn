@@ -276,11 +276,9 @@ impl Service {
         }
         // An actor with can_claim off does no task work, so it does not
         // move tasks between states either. Two exceptions: a state equal to
-        // the current one changes nothing, and declining a proposed task, a
-        // rule the check above already covers.
-        if !actor.can_claim
-            && patch.state.is_some_and(|s| s.as_str() != before.state)
-            && !(declining && actor.can_accept)
+        // the current one changes nothing, and declining a proposed task
+        // (the check above already required can_accept).
+        if !actor.can_claim && patch.state.is_some_and(|s| s.as_str() != before.state) && !declining
         {
             return Err(Error::Forbidden(format!(
                 "{} cannot change a task's state ({}): its can_claim setting is off",

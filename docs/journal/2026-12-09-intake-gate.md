@@ -301,7 +301,9 @@ and refused a state equal to the current one. The owner decided on
 refuse a state equal to the current one. Test
 `a_triage_actor_with_can_claim_off_may_decline_a_proposed_task`; removing
 the decline exception, the unchanged-state exception, or the `can_accept`
-condition each fails it.
+condition each fails it. Since AB-157 the `can_accept` condition is enforced
+by the earlier decline check, is no longer part of this exception, and is
+covered by `declining_a_proposed_task_needs_can_accept`.
 
 ## Follow-up 2026-12-10 (AB-157)
 
@@ -309,14 +311,13 @@ Review round 3 of #102 found that a dispatch worker token (`can_claim` on,
 `can_accept` off) could not accept a proposed task but could decline it with
 `update_task` state `canceled`, because the AB-156 decline exception only
 lifted the `can_claim` refusal. The owner decided on 2026-12-10 that
-declining needs `can_accept` for every actor, so decline is the exact
-counterpart of accept: `update_task` now refuses state `canceled` on a
+declining needs `can_accept` for every actor: `update_task` now refuses state `canceled` on a
 proposed task when `!actor.can_accept`, with a forbidden error naming the
 actor and the setting
 (`crates/autobahn-server/src/service/tasks.rs`). A `can_claim`-off actor
 with `can_accept` on (the triage token) still declines, so nothing is lost.
-A same-state `canceled` on an already-declined proposed task is outside the
-rule and was left alone. Test
+A repeated `canceled` on an already-declined proposed task is refused too,
+since `declining` does not compare against the current state. Test
 `declining_a_proposed_task_needs_can_accept` in
 `crates/autobahn-server/tests/intake.rs` goes through MCP: the worker actor
 is refused and the task stays proposed in `backlog`, then the lead declines

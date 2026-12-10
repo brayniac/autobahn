@@ -251,7 +251,7 @@ State transitions, by call:
 | leased by another actor | `release_task` with `force`, by a held actor | refused |
 | proposed | `create_task` by a held actor | `backlog`, whatever state was asked for |
 | proposed | `claim_task`, `release_task`, `complete_task` | refused |
-| proposed | `update_task` with state `canceled`, by an actor with `can_accept` | `canceled` (declined); still proposed |
+| proposed | `update_task` with state `canceled`, by a trusted actor with `can_accept` | `canceled` (declined); still proposed |
 | proposed | `update_task` with any other state | refused; use `accept_task` |
 | proposed (any state) | `accept_task` by a trusted actor that can accept, with the current `updated_at` | `backlog` (default) or `ready`; no longer proposed |
 
@@ -356,11 +356,8 @@ trusted actor has accepted it.
   `actor-claim HANDLE [--agent NAME] allow|deny` changes an existing
   actor; leases it already holds run until they end. `whoami` shows `can_claim`.
 - Declining a proposed task with `update_task` state `canceled` needs
-  `can_accept`, for every actor: decline is the exact counterpart of
-  `accept_task`, so a dispatch worker token (a held=false, `can_accept`
-  false, `can_claim` true actor) proposes but does not dispose. An actor
-  with `can_accept` off is refused a forbidden error naming it and the
-  setting. The `task_updated` event carries `declined: true`. The task keeps
+  `can_accept`, for every actor, so a worker token (`can_accept` false) is
+  refused with a forbidden error that names the actor and the setting. The `task_updated` event carries `declined: true`. The task keeps
   its marker, so reopening it takes `accept_task` and a held actor cannot
   reopen it.
 - `attention` lists open proposed tasks under kind `proposed`, oldest

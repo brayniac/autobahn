@@ -9,10 +9,9 @@ and a `v<digit>` tag builds the server's Debian package.
 
 - autobahn-server: a worker actor can no longer decline a proposed task.
   `update_task` with state `canceled` on a proposed task now needs
-  `can_accept`, for every actor, so declining is the exact counterpart of
-  `accept_task` (AB-157). Every dispatch worker token (`can_accept` off,
-  `can_claim` on) loses that call: it proposes, and a lead or an actor with
-  `can_accept` on declines. An actor with `can_claim` off and
+  `can_accept`, for every actor (AB-157). Every dispatch worker token
+  (`can_accept` off) loses that call; a lead, or any actor with
+  `can_accept` on, declines. An actor with `can_claim` off and
   `can_accept` on can still decline.
 
 ## 0.1.19 - 2026-12-10
