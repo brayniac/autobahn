@@ -3,6 +3,26 @@
 Changes to autobahn-server and autobahn-client. Both are versioned together,
 and a `v<digit>` tag builds the server's Debian package.
 
+## Unreleased
+
+### Upgrading
+
+- A proxy in front of the server must forward `/assets/` and, if it sets its
+  own CSP, allow `style-src 'self'`; otherwise `/inbox` is blank or unstyled.
+
+### Changed
+
+- autobahn-server: `/inbox` is drawn in the browser by a Svelte app built
+  into the binary, the first web UI page to move off server-rendered
+  templates (AB-165). The URL, the columns and what hidden projects show are
+  unchanged; the page now needs JavaScript. Its data is also served as JSON
+  at `/inbox.json`, under the same Host check. The app's scripts and
+  stylesheet are served from `/assets/` with a year of immutable caching,
+  and the Content-Security-Policy's `style-src` adds `'self'` for the
+  stylesheet. The header's "read-only" label is lighter, for 7.2:1 contrast
+  against the header (it was 2.8:1). Building the server still needs no
+  Node; changing the UI needs Node 26.15 (README, "Web UI development").
+
 ## 0.1.21 - 2026-12-10
 
 ### Upgrading from 0.1.20

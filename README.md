@@ -514,8 +514,12 @@ as Host). Limit access with the listen address or a firewall.
 | `/activity?hours=N` | The catch-up feed for the last N hours (default 24), the newest 1000 events; a window with more than 20,000 events is shown only up to the 20,000th, and the page says so |
 | `/usage?days=N` | Notional spend over the last N days (default 30; 7, 90 and 365 linked) by project, by kind (worker attempts, reviews, lead sessions, unattributed lead), by model and worker, per day, and the top tasks |
 
-`/usage.json?days=N`, `/heatmaps.json` and `/p/KEY/usage.json?days=N` serve
-the same figures as JSON, under the same Host check. Costs are notional (the
+`/inbox.json`, `/usage.json?days=N`, `/heatmaps.json` and
+`/p/KEY/usage.json?days=N` serve the same data as JSON, under the same Host
+check. The inbox is drawn by JavaScript in the browser, so it needs
+JavaScript enabled. `/inbox` is served by the Svelte app in `web/`; the other
+pages are askama templates in `crates/autobahn-server/templates/web/` (see
+"Web UI development" below). Costs are notional (the
 agent's figure at list prices). Lead-session usage counts only from server
 0.1.20 on, and only sessions that called `record_lead_usage`. The charts are
 drawn by Chart.js 4.6.3, served from the binary; see
@@ -626,6 +630,32 @@ Once rack-ci's configuration on delta lists `brayniac/autobahn` with
 cargo test
 cargo clippy --all-targets
 ```
+
+These need no Node: the web UI's built files are committed in
+`crates/autobahn-server/web-dist/` and embedded by `build.rs`.
+
+### Web UI development
+
+The web UI's source is in `web/` (Svelte, Vite, TypeScript). Changing it
+needs the Node version in `web/.nvmrc` (26.15.0; `nvm use` picks it up) and
+npm 11.21 or later in the 11 line:
+
+```sh
+cd web
+npm ci              # install exactly package-lock.json
+npm run build       # rebuild crates/autobahn-server/web-dist/; commit the result
+npm test            # vitest
+npm run check       # svelte-check
+npm run lint        # eslint and prettier --check
+npm run format      # prettier --write
+npm run ci          # everything CI runs, including the web-dist comparison
+```
+
+Commit `web-dist/` with the source change; CI fails if the committed build
+differs from what the source builds. After changing a page's data struct in
+`crates/autobahn-server/src/web/app.rs`, regenerate the TypeScript types
+with `UPDATE_TS_BINDINGS=1 cargo test -p autobahn-server --lib ts_bindings`.
+See `docs/journal/2026-12-10-web-ui-svelte.md`.
 
 ## License
 
