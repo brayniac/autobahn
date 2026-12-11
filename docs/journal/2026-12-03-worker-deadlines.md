@@ -1,7 +1,7 @@
 ---
 status: shipped
 opened: 2026-12-03
-updated: 2026-12-10
+updated: 2026-12-11
 task: AB-65
 branch: task/ab-65
 prs: [34]
@@ -157,7 +157,9 @@ progress (no test failed before the assertion above was added).
   Claude Code tool call in its own group outlives a stop, and a
   background process a tool call leaves as a direct child of the worker
   keeps the worker running to its cap. Filed as AB-104, with the open
-  question of whether Claude Code ends its tool calls on SIGTERM.
+  question of whether Claude Code ends its tool calls on SIGTERM. Done in
+  AB-104 ([2026-12-11-stop-tool-calls.md](2026-12-11-stop-tool-calls.md)):
+  the stop signals those groups; the background-child rule was kept.
 - Not run on Linux locally. The PR's rack-ci run on the pi target is the
   first Linux run; `child_outside_group` reads `/proc/*/stat` there.
 

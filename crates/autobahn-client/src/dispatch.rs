@@ -3230,15 +3230,40 @@ pub(crate) fn cap(body: String) -> String {
 }
 
 /// SIGKILL the worker's process group (it was started as its own group
-/// leader), then reap the worker.
+/// leader) and the groups of its descendants in other groups (its running
+/// tool calls, [`crate::procs::outside_groups`]), then reap the worker.
 pub(crate) async fn kill_group(pgid: Option<u32>, child: &mut tokio::process::Child) {
+    kill_group_with(pgid, child, crate::procs::OutsideGroups::default()).await;
+}
+
+/// [`kill_group`], also sending SIGKILL to the groups in `known`, found
+/// earlier (at the SIGTERM, before the worker exited and its children were
+/// reparented), that still have a member recorded then with the same
+/// start time.
+pub(crate) async fn kill_group_with(
+    pgid: Option<u32>,
+    child: &mut tokio::process::Child,
+    mut known: crate::procs::OutsideGroups,
+) {
     if let Some(pid) = pgid {
+        // Before the kill: once a member dies, its children are reparented
+        // and no longer traceable to the worker. Walk only while the group
+        // id is still the worker's: the worker is unreaped, or the group
+        // has a live member. An empty group's id can be reused by an
+        // unrelated group, whose members the walk would take for the
+        // worker's.
+        let unreaped = matches!(child.try_wait(), Ok(None));
+        let walk = unreaped || crate::procs::group_has_live_member(pid as i32).unwrap_or(false);
+        if walk && let Ok(now) = crate::procs::outside_groups(pid as i32) {
+            known.merge(now);
+        }
         // SAFETY: killpg has no memory-safety preconditions; a stale pid
         // fails with ESRCH, which is ignored.
         unsafe {
             libc::killpg(pid as libc::pid_t, libc::SIGKILL);
         }
     }
+    known.signal(libc::SIGKILL);
     let _ = child.kill().await;
 }
 

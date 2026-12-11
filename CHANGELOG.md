@@ -5,6 +5,17 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ## Unreleased
 
+### Changed
+
+- autobahn-client: stopping a dispatched job now also signals the worker's
+  descendants in other process groups, such as a running Claude Code Bash
+  tool call or pi bash tool (AB-104). At a deadline or the `max_minutes` cap
+  they get SIGTERM with the worker, then SIGKILL when the grace period ends
+  or the worker's group has exited. On `cancel_job` or a signal to the
+  supervisor they get SIGKILL with the worker's group. Before, they could
+  keep running after the job ended. Recovery after a lost supervisor still
+  kills only the worker's group.
+
 ## 0.1.23 - 2026-12-11
 
 ### Upgrading from 0.1.22
