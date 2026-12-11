@@ -55,6 +55,7 @@ export default defineConfig({
         doc: "doc.html",
         usage: "usage.html",
         overview: "overview.html",
+        project: "project.html",
       },
     },
   },

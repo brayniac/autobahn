@@ -399,12 +399,9 @@ function colourLiteral(text: string, file: string): string | undefined {
 }
 
 describe("no colour literal outside theme.css", () => {
-  const sources = [
-    ...files(join(WEB, "src"), /\.(css|svelte|ts)$/).filter(
-      (p) => p !== THEME && !p.includes("/types/"),
-    ),
-    join(SERVER, "static/charts.js"),
-  ];
+  const sources = files(join(WEB, "src"), /\.(css|svelte|ts)$/).filter(
+    (p) => p !== THEME && !p.includes("/types/"),
+  );
   for (const p of sources) {
     it(relative(ROOT, p), () => {
       const text = readFileSync(p, "utf8");

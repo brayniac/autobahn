@@ -1,0 +1,221 @@
+<script lang="ts">
+  import Layout from "../lib/Layout.svelte";
+  import Heatmap from "../lib/Heatmap.svelte";
+  import UsageChart from "../lib/UsageChart.svelte";
+  import UsageTables from "../lib/UsageTables.svelte";
+  import { docHref, projectHref, taskHref, wsHref } from "../lib/data";
+  import type { ProjectData } from "../lib/types/api";
+
+  let { data }: { data: ProjectData } = $props();
+</script>
+
+<svelte:head>
+  <title>{data.key} · {data.name} · autobahn</title>
+</svelte:head>
+
+<Layout>
+  <h1>
+    {data.key} · {data.name}
+    {#if data.has_summary}
+      <a class="about" href="{projectHref(data.key)}/about">About</a>
+    {/if}
+  </h1>
+  <p class="muted">
+    {data.customer} · {data.status}{#if data.repo !== null}
+      · {data.repo}{/if}
+  </p>
+
+  <section>
+    <h2>Board</h2>
+    {#if data.ws_filter !== null}
+      <p>
+        <a href={projectHref(data.key)}>Workstream: {data.ws_filter} ✕</a>
+      </p>
+    {/if}
+    {#if data.ws_note !== null}
+      <p class="muted">{data.ws_note}</p>
+    {/if}
+    {#if data.missing > 0}
+      <p class="muted">
+        {data.missing} open tasks are not shown: the board lists the first 100 open
+        tasks.
+      </p>
+    {/if}
+    <div class="board">
+      {#each data.columns as c (c.title)}
+        <div class="col">
+          <h3>{c.title} ({c.count})</h3>
+          {#each c.cards as t (t.reference)}
+            <div class="card">
+              <a class="ref" href={taskHref(t.reference)}>{t.reference}</a>
+              <span class="tag p{t.priority}">P{t.priority}</span>
+              {#if t.proposed}<span class="tag proposed">proposed</span>{/if}
+              {#if t.ws !== null}
+                <a
+                  class="tag ws{t.ws.color}"
+                  href={wsHref(data.key, t.ws.slug)}
+                >
+                  {t.ws.name}
+                </a>
+              {/if}
+              <div>{t.title}</div>
+              {#each t.labels as l (l)}<span class="tag">{l}</span>{/each}
+              {#if t.who !== null}<div class="muted">{t.who}</div>{/if}
+              {#if t.held_creator !== null}
+                <div>
+                  <span class="tag held">held</span> created by {t.held_creator}
+                </div>
+              {/if}
+            </div>
+          {/each}
+        </div>
+      {/each}
+    </div>
+  </section>
+
+  <section>
+    <h2>Workstreams</h2>
+    {#if data.workstreams.length === 0}
+      <p class="muted">None.</p>
+    {:else}
+      <div class="scroll-x">
+        <table>
+          <thead>
+            <tr>
+              <th>Workstream</th><th>State</th><th>Goal</th><th class="n">
+                Open
+              </th><th class="n">Done</th>
+            </tr>
+          </thead>
+          <tbody>
+            {#each data.workstreams as w (w.slug)}
+              <tr>
+                <td>
+                  <a
+                    class="tag ws{w.color}"
+                    href={wsHref(data.key, w.slug)}
+                    title={w.goal}
+                  >
+                    {w.name}
+                  </a>
+                  <span class="muted">{w.slug}</span>
+                </td>
+                <td>{w.state}</td>
+                <td>{w.goal}</td>
+                <td class="n">{w.open_tasks}</td>
+                <td class="n">{w.done_tasks}</td>
+              </tr>
+            {/each}
+          </tbody>
+        </table>
+      </div>
+    {/if}
+  </section>
+
+  <!-- The usage section covers the whole project and ignores ?ws=. -->
+  <section>
+    <h2>Usage</h2>
+    <p class="period">
+      Period:
+      {#each data.period_links as p (p.days)}
+        {#if p.current}
+          <strong>{p.days} days</strong>
+        {:else}
+          <a href={p.href}>{p.days} days</a>
+        {/if}
+      {/each}
+      <span class="muted">
+        {data.usage.from} to {data.usage.to} (UTC), today included
+      </span>
+    </p>
+    <p class="muted">{data.usage.note}</p>
+    <p class="muted">{data.usage.not_covered}</p>
+    <UsageChart
+      report={data.usage}
+      kind="daily"
+      label="Notional cost per day by kind"
+    />
+    <UsageTables report={data.usage} />
+    <h3>Activity, completions and spend</h3>
+    <Heatmap data={data.heatmaps} />
+    <p class="muted">
+      Each square is one UTC day over the last 365 days. Activity: events
+      recorded about the project, its tasks or its docs. Completed: events that
+      moved a task to done (complete_task, release_task or update_task). Spend:
+      attempts, reviews and lead windows on the day they were recorded (a lead
+      window on the day of its last message).
+    </p>
+    <p class="muted">
+      Data as JSON: <a
+        href="{projectHref(data.key)}/usage.json?days={data.usage.days}"
+      >
+        /p/{data.key}/usage.json?days={data.usage.days}
+      </a>.
+    </p>
+  </section>
+
+  <section>
+    <h2>Recent activity</h2>
+    {#if data.events.length === 0}
+      <p class="muted">None.</p>
+    {:else}
+      <div class="scroll-x">
+        <table>
+          <thead>
+            <tr>
+              <th>When</th><th>Who</th><th>Event</th><th>About</th><th>Data</th>
+            </tr>
+          </thead>
+          <tbody>
+            {#each data.events as e, n (n)}
+              <tr>
+                <td>{e.at}</td>
+                <td>{e.actor}</td>
+                <td>{e.kind}</td>
+                <td>
+                  {#if e.task !== null}
+                    <a href={taskHref(e.task)}>{e.task}</a>
+                  {:else if e.doc !== null}
+                    <a href={docHref(e.doc.project, e.doc.path)}>
+                      {e.doc.path}
+                    </a>
+                  {/if}
+                </td>
+                <td><code class="data">{e.data}</code></td>
+              </tr>
+            {/each}
+          </tbody>
+        </table>
+      </div>
+    {/if}
+  </section>
+
+  <section>
+    <h2>Docs</h2>
+    {#if data.docs.length === 0}
+      <p class="muted">None.</p>
+    {:else}
+      <div class="scroll-x">
+        <table>
+          <thead>
+            <tr>
+              <th>Path</th><th>Title</th><th class="n">Version</th><th>
+                Updated by
+              </th>
+            </tr>
+          </thead>
+          <tbody>
+            {#each data.docs as d (d.path)}
+              <tr>
+                <td><a href={docHref(data.key, d.path)}>{d.path}</a></td>
+                <td>{d.title}</td>
+                <td class="n">{d.version}</td>
+                <td>{d.updated_by}</td>
+              </tr>
+            {/each}
+          </tbody>
+        </table>
+      </div>
+    {/if}
+  </section>
+</Layout>

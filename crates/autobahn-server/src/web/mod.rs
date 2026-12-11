@@ -27,7 +27,7 @@ use serde::Deserialize;
 
 use crate::error::Error;
 use crate::model::{
-    Actor, Attempt, DocSummary, Event, INTAKE_TRUSTED, Project, Task, Workstream, ts,
+    Actor, Attempt, Event, INTAKE_TRUSTED, Project, Task, Workstream, ts,
 };
 use crate::service::accounting::TaskUsage;
 use crate::service::{CatchUpEvent, CatchUpQuery, DocScope, Service, TaskFilter};
@@ -37,8 +37,7 @@ use crate::service::{CatchUpEvent, CatchUpQuery, DocScope, Service, TaskFilter};
 /// their own, hence `style-src 'self'`. No page has an inline `<style>`
 /// since AB-172; `'unsafe-inline'` stays until the last askama page is
 /// ported (docs/journal/2026-12-10-web-ui-theme.md). Scripts come only
-/// from this server (the vendored Chart.js, `static/charts.js` and the
-/// app's `/assets/`); no inline script, no fetch, no images, frames or
+/// from this server (the app's `/assets/`); no inline script, no fetch, no images, frames or
 /// forms. A Svelte page's data is a `<script type="application/json">`
 /// data block, which the browser does not run, so `script-src` does not
 /// apply to it.
@@ -46,7 +45,6 @@ pub const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' '
     base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 pub use app::THEME_CSS_PATH;
-pub use usage::{CHART_JS_PATH, CHARTS_JS_PATH};
 
 /// Body excerpt length on the inbox, in characters.
 const EXCERPT_CHARS: usize = 300;
@@ -90,27 +88,6 @@ fn workstream_colors(workstreams: &[Workstream]) -> HashMap<String, usize> {
         .enumerate()
         .map(|(i, w)| (w.slug.clone(), i % WS_PALETTE))
         .collect()
-}
-
-/// The workstream label a board card or the task page shows: the
-/// workstream's name, its slug for the `?ws=` filter link, and its palette
-/// colour.
-struct WsTag {
-    name: String,
-    slug: String,
-    /// Palette index, rendered as the CSS class `ws<color>`.
-    color: usize,
-}
-
-/// One row of the project page's workstream legend, with its palette colour.
-struct WsRow {
-    name: String,
-    slug: String,
-    goal: String,
-    state: String,
-    open_tasks: i64,
-    done_tasks: i64,
-    color: usize,
 }
 
 /// The query string of `/p/KEY`. `?ws=<slug>` narrows the board to one
@@ -159,8 +136,6 @@ pub fn router(hosts: Arc<Vec<String>>, exclude: Vec<String>) -> Router<Service> 
         .route("/usage", get(usage::usage_page))
         .route("/usage.json", get(usage::usage_json))
         .route("/p/{key}/usage.json", get(usage::project_usage_json))
-        .route(CHART_JS_PATH, get(usage::chart_js))
-        .route(CHARTS_JS_PATH, get(usage::charts_js))
         .route("/assets/{*file}", get(app::assets))
         .route("/inbox", get(inbox))
         .route("/inbox.json", get(inbox_json))
@@ -646,21 +621,7 @@ async fn overview_data(
 
 // ---- Project page ---------------------------------------------------------
 
-struct Card {
-    reference: String,
-    title: String,
-    priority: i64,
-    labels: Vec<String>,
-    /// The workstream label, when the task has a workstream.
-    ws: Option<WsTag>,
-    /// "assignee: x" or "lease: y".
-    who: Option<String>,
-    proposed: bool,
-    /// The creator, when that actor's intake is held.
-    held_creator: Option<String>,
-}
-
-impl Card {
+impl app::BoardCard {
     fn new(
         t: Task,
         held: &HashSet<String>,
@@ -674,7 +635,7 @@ impl Card {
         };
         // A task's workstream slug always names a workstream of its project
         // (the foreign key), so the name is found; the slug is the fallback.
-        let ws = t.workstream.as_deref().map(|slug| WsTag {
+        let ws = t.workstream.as_deref().map(|slug| app::WsTag {
             name: ws_names
                 .get(slug)
                 .cloned()
@@ -682,7 +643,7 @@ impl Card {
             slug: slug.to_string(),
             color: colors.get(slug).copied().unwrap_or(0),
         });
-        Card {
+        app::BoardCard {
             held_creator: held.contains(&t.created_by).then_some(t.created_by),
             reference: t.reference,
             title: t.title,
@@ -693,43 +654,6 @@ impl Card {
             proposed: t.proposed,
         }
     }
-}
-
-struct Column {
-    title: &'static str,
-    /// Tasks in this state, which may exceed `cards.len()` when the brief's
-    /// open-task list is truncated.
-    count: i64,
-    cards: Vec<Card>,
-}
-
-#[derive(Template)]
-#[template(path = "web/project.html")]
-struct ProjectPage {
-    title: String,
-    project: Project,
-    columns: Vec<Column>,
-    /// Open tasks the board leaves out (the brief returns at most 100).
-    missing: i64,
-    /// The workstream legend: each workstream with its palette colour and
-    /// open and done counts.
-    workstreams: Vec<WsRow>,
-    /// The workstream the board is filtered by, for the heading above the
-    /// board: a workstream's name, "(none)" or an unknown slug. `None`
-    /// when the board is unfiltered.
-    ws_filter: Option<String>,
-    /// A note when `?ws=` names no workstream in the project; the board
-    /// is empty in that case.
-    ws_note: Option<String>,
-    events: Vec<EventView>,
-    docs: Vec<DocSummary>,
-    /// The usage section: spend over the period and the heatmaps.
-    usage: usage::ProjectUsageData,
-    /// `usage.usage` as JSON, for the charts.
-    usage_json: String,
-    /// `usage.heatmaps` as JSON.
-    heat_json: String,
-    periods: Vec<usage::PeriodLink>,
 }
 
 async fn held_set(svc: &Service) -> Result<HashSet<String>, Error> {
@@ -745,6 +669,7 @@ async fn project(
     let v = viewer();
     let hidden = Hidden::load(&svc, &v, &ui).await?;
     let p = hidden.project(&svc, &v, &key).await?;
+    // `brief.project` is the same project; `p` is moved into the data below.
     let brief = svc.project_brief(&v, &p.key).await?;
     let held = held_set(&svc).await?;
     let workstreams = svc.list_workstreams(&v, &p.key, None).await?;
@@ -790,17 +715,17 @@ async fn project(
         }
         Some(_) => Vec::new(),
     };
-    let mut by_state: BTreeMap<String, Vec<Card>> = BTreeMap::new();
+    let mut by_state: BTreeMap<String, Vec<app::BoardCard>> = BTreeMap::new();
     let shown = open_tasks.len() as i64;
     for t in open_tasks {
         by_state
             .entry(t.state.clone())
             .or_default()
-            .push(Card::new(t, &held, &ws_names, &colors));
+            .push(app::BoardCard::new(t, &held, &ws_names, &colors));
     }
-    let columns: Vec<Column> = BOARD_STATES
+    let columns: Vec<app::BoardColumn> = BOARD_STATES
         .iter()
-        .map(|(state, title)| Column {
+        .map(|(state, title)| app::BoardColumn {
             title,
             // A filtered board counts only its own cards; an unfiltered one
             // uses the brief's per-state counts, so a truncated board can
@@ -857,16 +782,23 @@ async fn project(
                 .unwrap_or_else(|| s.clone())
         }
     });
-    Ok(Html(
-        ProjectPage {
-            title: format!("{} · {}", p.key, p.name),
+    let usage::ProjectUsageData { usage, heatmaps } = usage_data;
+    Ok(app::shell(
+        "project.html",
+        &app::ProjectData {
+            key: p.key,
+            name: p.name,
+            customer: p.customer,
+            status: p.status,
+            repo: p.repo,
+            has_summary: !p.summary.trim().is_empty(),
             columns,
             missing,
             workstreams: workstreams
                 .into_iter()
                 .map(|w| {
                     let color = colors.get(&w.slug).copied().unwrap_or(0);
-                    WsRow {
+                    app::WsRow {
                         name: w.name,
                         slug: w.slug,
                         goal: w.goal,
@@ -879,16 +811,36 @@ async fn project(
                 .collect(),
             ws_filter,
             ws_note,
-            events: brief.recent_events.into_iter().map(Into::into).collect(),
-            docs: brief.docs,
-            project: brief.project,
-            usage_json: usage::safe_json(&usage_data.usage),
-            heat_json: usage::safe_json(&usage_data.heatmaps),
-            usage: usage_data,
-            periods,
-        }
-        .render()?,
-    ))
+            usage,
+            heatmaps,
+            period_links: periods,
+            events: brief
+                .recent_events
+                .into_iter()
+                .map(|e| {
+                    let e = EventView::from(e);
+                    app::EventRow {
+                        at: e.at,
+                        actor: e.actor,
+                        kind: e.kind,
+                        task: e.task,
+                        doc: e.doc.map(|(project, path)| app::DocRef { project, path }),
+                        data: e.data,
+                    }
+                })
+                .collect(),
+            docs: brief
+                .docs
+                .into_iter()
+                .map(|d| app::DocRow {
+                    path: d.path,
+                    title: d.title,
+                    version: d.version,
+                    updated_by: d.updated_by,
+                })
+                .collect(),
+        },
+    )?)
 }
 
 // ---- Project about page -------------------------------------------------
@@ -1034,7 +986,7 @@ struct TaskPage {
     task: Task,
     /// The workstream label next to state and priority, when the task has
     /// a workstream.
-    ws: Option<WsTag>,
+    ws: Option<app::WsTag>,
     held_creator: bool,
     created: String,
     updated: String,
@@ -1090,7 +1042,7 @@ async fn task(
                 .find(|w| w.slug == slug)
                 .map(|w| w.name)
                 .unwrap_or_else(|| slug.to_string());
-            Some(WsTag {
+            Some(app::WsTag {
                 name,
                 slug: slug.to_string(),
                 color,
