@@ -64,9 +64,10 @@
   --badge-quiet-border: #cfcfcf;
 
   /* Workstream labels (AB-162): ten colours assigned by creation order
-     within the project (workstream_colors in src/web/mod.rs). Any two are
-     at least CIELAB delta E 10 apart, and each is at least 13 from the
-     --tag-* colours. */
+     within the project (workstream_colors in src/web/mod.rs). In each set
+     any two are at least CIELAB delta E 10 apart (light 10.4, dark 11.4),
+     and each is at least 13 from that set's --tag-* colours (light 13.1,
+     dark 15.4). */
   --ws-text: #1d1d1f;
   --ws0: #c9daf8;
   --ws1: #cdeac0;
@@ -465,6 +466,14 @@ section {
     display: block;
     max-width: 100%;
     overflow-x: auto;
+  }
+  /* Event data breaks anywhere, so without a floor its column would
+     shrink to a character's width and the rows would grow very tall; with
+     it, the table grows wider and scrolls. */
+  table pre.data,
+  table code.data {
+    display: block;
+    min-width: 20em;
   }
 }
 

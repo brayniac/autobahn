@@ -5538,6 +5538,26 @@ The app:
 - CI: `scripts/ci-web.sh` (the `web` check in `.rack-ci.toml`) runs
   eslint, prettier, svelte-check, vitest and the build, and fails if the
   build differs from the committed `web-dist/`.
+- Theme (AB-172): one stylesheet, `web/src/theme.css`, styles every page.
+  Vite builds it as its own entry to `assets/theme-<hash>.css`; a Vite
+  plugin links it from each page shell ahead of the page's own stylesheet,
+  and `build.rs` writes its URL as `web::THEME_CSS_PATH`, which
+  `templates/web/base.html` links. No page has an inline `<style>`. The
+  file holds the colours as custom properties (a light set, and a dark set
+  under `@media (prefers-color-scheme: dark)`), `color-scheme: light dark`,
+  spacing and font sizes, the shared rules, and the only media queries.
+  Dark mode follows the system setting; there is no toggle and no script
+  for it. It is the only file in the UI with a hex colour
+  (`web/test/theme.test.ts` checks that, and that every text-over-colour
+  pair is at least 4.5:1 in both sets).
+- Layout down to a 360 px wide screen: the header wraps; the board's five
+  columns wrap to fewer per row and stack to one (`auto-fit`, 180 px
+  minimum); below 1100 px every table scrolls sideways inside its own box;
+  a heatmap keeps its drawn size and scrolls inside its box; below 760 px,
+  or on a coarse pointer, header links, links in table cells, card
+  references and period links are at least 44 px tall and wide, and a
+  workstream label link gets an invisible 44 px hit area. No page scrolls
+  sideways at page level.
 
 | Route | Page |
 |---|---|
@@ -5697,11 +5717,17 @@ endpoint. That JSON has `<`, `>` and `&` written as `\u003c`, `\u003e` and
 escaping as well. Every figure the charts show is also in a table on the
 page, except the per-day chart and the heatmaps, which need JavaScript.
 
-Colours. The heatmap ramp is `#e4e6ea` (empty), `#67a9cf`, `#3690c0`,
-`#02818a`, `#014636`; the kind series are `#0072b2` (attempts), `#d55e00`
-(reviews) and `#6a3d9a` (lead), with tokens as a `#1d1d1f` line. None is a
-status-badge or workstream colour. No text is drawn over a data colour; a
-heatmap square's value is in its `title`.
+Colours come from the theme's variables. In the light set the heatmap ramp
+is `#e4e6ea` (empty), `#67a9cf`, `#3690c0`, `#02818a`, `#014636`; the kind
+series are `#0072b2` (attempts), `#d55e00` (reviews) and `#6a3d9a` (lead),
+with tokens as a `#1d1d1f` line. The dark set has a ramp from `#2a2e34`
+(empty) to `#a0e6e0`, so busier days are brighter, and the series
+`#56b4e9`, `#e69f00`, `#b294d9` with a `#e6e6e6` tokens line. None is a
+status-badge or workstream colour. A heatmap square carries the class
+`l0`..`l4` and the theme fills it; `static/charts.js` reads `--chart-*`
+when it draws and redraws the charts when `prefers-color-scheme` changes.
+No text is drawn over a data colour; a heatmap square's value is in its
+`title`.
 
 ## Milestones
 
