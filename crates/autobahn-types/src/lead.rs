@@ -397,6 +397,25 @@ mod tests {
     }
 
     #[test]
+    fn a_subagent_transcript_counts_its_sidechain_lines() {
+        // s1 is the only sidechain message in transcript().
+        let mut sub = LeadWindows::subagent(None);
+        let mut main = LeadWindows::new(None);
+        for line in transcript().lines() {
+            sub.feed(line);
+            main.feed(line);
+        }
+        let turns = |w: Vec<LeadWindow>| w.iter().map(|w| w.usage.turns.unwrap()).sum::<i64>();
+        assert_eq!(turns(sub.finish()) - turns(main.finish()), 1);
+        let (u, start, end) = sum_windows(&lead_windows(&transcript(), None)).unwrap();
+        assert_eq!(u.turns, Some(3));
+        assert_eq!(u.input_tokens, Some(7));
+        assert_eq!(start, parse_ms("2026-12-08T23:59:00Z").unwrap());
+        assert_eq!(end, parse_ms("2026-12-09T11:00:00Z").unwrap());
+        assert!(sum_windows(&[]).is_none());
+    }
+
+    #[test]
     fn only_messages_after_the_mark() {
         let mark = parse_ms("2026-12-08T23:59:00Z").unwrap();
         // m1's first line is at the mark, so its later line is skipped too.

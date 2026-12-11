@@ -356,7 +356,9 @@ impl Client {
         // again from the new mark, once.
         let mut retried = false;
         loop {
-            let r = self.record_from_mark(path, project, session_id, agent).await;
+            let r = self
+                .record_from_mark(path, project, session_id, agent)
+                .await;
             match r {
                 Err(e) if !retried && format!("{e:#}").contains(STRADDLE) => retried = true,
                 r => return r,

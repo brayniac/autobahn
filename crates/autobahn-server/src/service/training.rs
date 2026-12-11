@@ -661,7 +661,9 @@ impl Service {
         if let Some(w) = &r.usage_window {
             super::accounting::check_stream_ids(&w.session_id, Some(&w.agent_id))?;
             if r.usage.is_none() {
-                return Err(Error::Invalid("usage_window is set but usage is not".into()));
+                return Err(Error::Invalid(
+                    "usage_window is set but usage is not".into(),
+                ));
             }
             if w.started_at <= 0 || w.ended_at < w.started_at {
                 return Err(Error::Invalid(format!(
@@ -699,13 +701,9 @@ impl Service {
         // removed, so each message counts once, on the review.
         let mut lead_removed = 0;
         if let Some(w) = &r.usage_window {
-            let (_, prev) = super::accounting::stream_mark(
-                &mut tx,
-                actor,
-                &w.session_id,
-                Some(&w.agent_id),
-            )
-            .await?;
+            let (_, prev) =
+                super::accounting::stream_mark(&mut tx, actor, &w.session_id, Some(&w.agent_id))
+                    .await?;
             if let Some(m) = prev
                 && w.started_at <= m
             {

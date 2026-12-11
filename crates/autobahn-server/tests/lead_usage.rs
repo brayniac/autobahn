@@ -338,7 +338,7 @@ async fn recording_a_session_twice_does_not_double_count() {
     assert_eq!(record(&w, "WEB", "s1", first.clone()).await, (0, 2));
     let mark = w
         .svc
-        .lead_usage_mark(&w.alice, "WEB", "s1")
+        .lead_usage_mark(&w.alice, "WEB", "s1", None)
         .await
         .unwrap()
         .mark;
@@ -379,7 +379,7 @@ async fn recording_a_session_twice_does_not_double_count() {
     // Another user cannot record into, or read the mark of, this session.
     let e = w
         .svc
-        .lead_usage_mark(&w.carol, "WEB", "s1")
+        .lead_usage_mark(&w.carol, "WEB", "s1", None)
         .await
         .unwrap_err();
     assert!(format!("{e}").contains("another user"), "{e}");
@@ -406,7 +406,7 @@ async fn transcript_read_after_the_mark_counts_each_message_once() {
     set(&w, DAY0 + 4 * HOUR);
     let mark = w
         .svc
-        .lead_usage_mark(&w.alice, "WEB", "s1")
+        .lead_usage_mark(&w.alice, "WEB", "s1", None)
         .await
         .unwrap()
         .mark;
@@ -416,7 +416,7 @@ async fn transcript_read_after_the_mark_counts_each_message_once() {
     // The second read, from the mark, sees only m3.
     let mark = w
         .svc
-        .lead_usage_mark(&w.alice, "WEB", "s1")
+        .lead_usage_mark(&w.alice, "WEB", "s1", None)
         .await
         .unwrap()
         .mark;
@@ -427,7 +427,7 @@ async fn transcript_read_after_the_mark_counts_each_message_once() {
     // A third read with nothing new records nothing.
     let mark = w
         .svc
-        .lead_usage_mark(&w.alice, "WEB", "s1")
+        .lead_usage_mark(&w.alice, "WEB", "s1", None)
         .await
         .unwrap()
         .mark;
@@ -523,6 +523,150 @@ async fn review(w: &World, t: &str, attempt: &str, input: i64) {
         )
         .await
         .unwrap();
+}
+
+/// A review recorded with a subagent's usage window (AB-181): it must start
+/// after the agent's previous review, it removes the agent's lead windows
+/// inside it, it is refused while a lead window of the agent ends after it,
+/// and lead windows of the agent are then recorded only after it.
+#[tokio::test]
+async fn a_review_window_takes_the_agents_lead_windows_and_moves_its_mark() {
+    let w = world().await;
+    let t = task(&w, "WEB").await;
+    set(&w, DAY0 + HOUR);
+    let a = attempt(&w, &t, 1).await;
+    set(&w, DAY0 + 10 * HOUR);
+    let sub = |windows| NewLeadUsage {
+        session_id: "s1".into(),
+        agent_id: Some("a1".into()),
+        windows,
+    };
+    let rec = |windows| {
+        let n = sub(windows);
+        let w = &w;
+        async move { w.svc.record_lead_usage(&w.alice, "WEB", &n).await }
+    };
+    rec(vec![window(DAY0 + 10 * MIN, DAY0 + 20 * MIN, 1)])
+        .await
+        .unwrap();
+    rec(vec![window(DAY0 + 30 * MIN, DAY0 + 40 * MIN, 2)])
+        .await
+        .unwrap();
+    // The agent's windows have their own mark; the session's own has none.
+    let m = |agent: Option<&'static str>| {
+        let w = &w;
+        async move {
+            w.svc
+                .lead_usage_mark(&w.alice, "WEB", "s1", agent)
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(m(None).await.mark, None);
+    assert_eq!(m(Some("a1")).await.mark, Some(DAY0 + 40 * MIN));
+    let reviewed = |start: i64, end: i64| {
+        let w = &w;
+        let (t, a) = (t.clone(), a.clone());
+        async move {
+            w.svc
+                .review_attempt(
+                    &w.reviewer,
+                    &t,
+                    &a,
+                    &NewReview {
+                        usage_window: Some(autobahn_types::lead::ReviewUsageWindow {
+                            session_id: "s1".into(),
+                            agent_id: "a1".into(),
+                            started_at: start,
+                            ended_at: end,
+                        }),
+                        usage_omitted: None,
+                        verdict: Verdict::Accept,
+                        findings: vec![],
+                        claims: vec![],
+                        corrected_handoff: None,
+                        corrected_by: None,
+                        agent: Some(AgentInfo {
+                            agent: "claude-code".into(),
+                            model: Some("claude-opus-5-5".into()),
+                            ..Default::default()
+                        }),
+                        prompt_template: None,
+                        prompt_template_version: None,
+                        usage: Some(Usage {
+                            input_tokens: Some(3),
+                            ..Default::default()
+                        }),
+                    },
+                )
+                .await
+                .map_err(|e| e.to_string())
+        }
+    };
+    // The second lead window ends after this review window: read again.
+    let e = reviewed(DAY0 + 5 * MIN, DAY0 + 35 * MIN).await.unwrap_err();
+    assert!(e.contains("read the transcript again"), "{e}");
+    reviewed(DAY0 + 5 * MIN, DAY0 + 45 * MIN).await.unwrap();
+    let p = w.svc.project_usage(&w.alice, "WEB").await.unwrap();
+    assert_eq!(
+        p.lead.totals.input_tokens, 0,
+        "both lead windows were taken"
+    );
+    let mark = m(Some("a1")).await;
+    assert_eq!(
+        (mark.mark, mark.review_mark),
+        (Some(DAY0 + 45 * MIN), Some(DAY0 + 45 * MIN))
+    );
+    // A second review must start after the first.
+    let e = reviewed(DAY0 + 45 * MIN, DAY0 + 50 * MIN)
+        .await
+        .unwrap_err();
+    assert!(e.contains("overlaps agent a1's last review"), "{e}");
+    // Lead windows inside the review are skipped, one across its end refused.
+    let r = rec(vec![window(DAY0 + 41 * MIN, DAY0 + 44 * MIN, 4)])
+        .await
+        .unwrap();
+    assert_eq!((r.recorded, r.skipped), (0, 1));
+    let e = rec(vec![window(DAY0 + 44 * MIN, DAY0 + 50 * MIN, 4)])
+        .await
+        .unwrap_err();
+    assert!(
+        e.to_string().contains("overlaps agent a1 of session s1"),
+        "{e}"
+    );
+    // A usage window without usage is refused.
+    let e = w
+        .svc
+        .review_attempt(
+            &w.reviewer,
+            &t,
+            &a,
+            &NewReview {
+                usage_window: Some(autobahn_types::lead::ReviewUsageWindow {
+                    session_id: "s1".into(),
+                    agent_id: "a1".into(),
+                    started_at: DAY0 + 60 * MIN,
+                    ended_at: DAY0 + 61 * MIN,
+                }),
+                usage_omitted: None,
+                verdict: Verdict::Accept,
+                findings: vec![],
+                claims: vec![],
+                corrected_handoff: None,
+                corrected_by: None,
+                agent: Some(AgentInfo {
+                    agent: "claude-code".into(),
+                    model: Some("claude-opus-5-5".into()),
+                    ..Default::default()
+                }),
+                prompt_template: None,
+                prompt_template_version: None,
+                usage: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("usage is not"), "{e}");
 }
 
 /// usage_by_day puts attempts and reviews on the day they were recorded and
@@ -622,7 +766,7 @@ async fn a_window_in_the_future_is_refused() {
     assert!(format!("{e}").contains("more than an hour after"), "{e}");
     assert_eq!(
         w.svc
-            .lead_usage_mark(&w.alice, "WEB", "s1")
+            .lead_usage_mark(&w.alice, "WEB", "s1", None)
             .await
             .unwrap()
             .mark,

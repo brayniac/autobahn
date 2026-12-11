@@ -297,9 +297,7 @@ impl Client {
             let Some((usage, started_at, ended_at)) = sum_windows(&windows) else {
                 bail!(
                     "agent {agent} has no messages after its last recorded review{};                      check reviewer_agent_id, or pass no_usage_reason",
-                    since
-                        .map(|m| format!(" (Unix ms {m})"))
-                        .unwrap_or_default()
+                    since.map(|m| format!(" (Unix ms {m})")).unwrap_or_default()
                 );
             };
             review.usage = Some(usage);

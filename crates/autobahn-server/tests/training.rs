@@ -149,8 +149,6 @@ fn reviewer_agent() -> Option<AgentInfo> {
 }
 
 fn accept() -> NewReview {
-    usage_window: None,
-    usage_omitted: None,
     NewReview {
         usage_window: None,
         usage_omitted: None,
@@ -171,8 +169,6 @@ fn accept() -> NewReview {
 }
 
 fn reject(finding: &str) -> NewReview {
-    usage_window: None,
-    usage_omitted: None,
     NewReview {
         usage_window: None,
         usage_omitted: None,
