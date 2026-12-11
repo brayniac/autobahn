@@ -5682,29 +5682,37 @@ in this order:
 
 1. The project's own status is not active (`paused` or `done`): grey, the
    status as the word ("paused").
-2. Needs you (red): at least one attention item of a kind the owner has
-   to decide — `open_questions` (the latest handoff of a task that is neither
-   in review nor in progress after a claim from review has open questions)
-   or `proposed` (tasks waiting for `accept_task`). `blocked` is not one of
-   them; it is a later rule.
+2. Needs you (red): at least one `proposed` attention item (a task waiting
+   for `accept_task`), or at least one open task (not done or canceled)
+   labelled `needs-owner`. The lead puts that label on a task whose question
+   only the owner can answer, and removes it once the owner answers (the
+   `delegate`, `lead-resume` and `lead-suspend` skills). The reason counts
+   them as "N owner decision(s)" and "N proposed", in that order. `blocked`
+   is not one of them; it is a later rule.
 3. With lead (indigo): no kind above, and at least one item of kind
-   `review`, `failed_attempt` or `lease_expired`, or an `open_questions`
-   item on a task in review or in progress after a claim from review
-   (`in_progress_from = 'review'`). The lead session or an agent handles
-   these, so the owner has nothing to do. The reason names the
-   question as "open question in review"; the order is review, open question
-   in review, failed attempt, expired lease. The attention service and the
-   MCP `attention` tool list the question as `open_questions`; only the
-   overview reclassifies it, and it learns which tasks were claimed from
-   review with one extra query per page load (`Service::claimed_from_review`).
+   `review`, `failed_attempt`, `open_questions` or `lease_expired`, in that
+   order in the reason. An `open_questions` item is a handoff's Open
+   questions section on a task without the label, whatever the task's state:
+   most are for the next worker or the lead, and the lead labels the ones
+   that are the owner's. An `open_questions` item on a labelled task is not
+   counted here; the task is counted once, as its owner decision. The
+   reason names the item "open question". AB-175 and AB-176 had a separate
+   kind, "open question in review", for a question on a task in review or
+   claimed from review; it is folded into "open question", since every
+   unlabelled question now reads With lead. The attention service and the
+   MCP `attention` tool are unchanged: they list every question as
+   `open_questions` and know nothing of the label.
 4. Moving (green): at least one task in progress.
 5. Waiting (amber): at least one blocked task and nothing above.
 6. Ready (blue): at least one ready task with nobody on it.
 7. Quiet (grey): none of the above.
 
 Needs you and With lead count the attention list the page already reads,
-plus the refs from `Service::claimed_from_review` (one query); the other
-rules use the task counts from `project_brief`. The overview's last
+plus the open tasks labelled `needs-owner` from
+`Service::open_tasks_labelled` (one query for the page, not one per
+project); the other rules use the task counts from `project_brief`. The
+row's attention column and `/overview.json` count the same items as the
+badge, so a labelled task with an open question counts once. The overview's last
 activity is relative ("just now" under a minute, then "N min ago",
 "N h ago", "N d ago", "N mo ago", and "never" for a project
 with no events), computed against the server's clock at render time; the
