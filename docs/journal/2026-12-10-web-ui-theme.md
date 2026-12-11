@@ -356,7 +356,7 @@ other badges; the workstream chips, heatmap and chart series cover yellow,
 orange, pink, cyan, mint, teal, sky blue, vermillion and a purple
 (`--chart-lead` #6a3d9a, `--ws9` lavender). Every hue has some neighbour;
 indigo was chosen because it sits between the ready badge's blue (about
-212 degrees) and the chart purple (about 275 degrees), and the badge always
+212 degrees) and the chart purple (about 268 degrees), and the badge always
 shows its word as well as its colour. I did not compute delta E against the
 palette for this token.
 

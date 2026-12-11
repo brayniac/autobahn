@@ -1276,6 +1276,7 @@ fn failed_attempt(task: &str) -> NewAttempt {
 /// - PAUSED: a paused project with a task in progress;
 /// - DONE: a done project that still has a task in review;
 /// - FAILONLY: a failed attempt on a released task, nothing else;
+/// - LEADTWO: a task in review and a failed attempt on a released task;
 /// - LEASEONLY: one task whose one-minute lease has run out, nothing else;
 /// - PROPONLY: one proposal from a held actor, nothing else;
 /// - QREV: an open question and a task in review;
@@ -1303,6 +1304,7 @@ async fn badge_world(ui_exclude: &[&str]) -> World {
         "TWOQ",
         "DONE",
         "FAILONLY",
+        "LEADTWO",
         "LEASEONLY",
         "PROPONLY",
         "QREV",
@@ -1360,6 +1362,8 @@ async fn badge_world(ui_exclude: &[&str]) -> World {
         ("TWOQ", "second", None),
         ("DONE", "a rejected task", Some(TaskState::Review)),
         ("FAILONLY", "failed once", Some(TaskState::Ready)),
+        ("LEADTWO", "a rejected task", Some(TaskState::Review)),
+        ("LEADTWO", "failed once", Some(TaskState::Ready)),
         ("LEASEONLY", "lease runs out", Some(TaskState::Ready)),
         ("QREV", "a rejected task", Some(TaskState::Review)),
         ("QREV", "an unanswered handoff", None),
@@ -1381,6 +1385,16 @@ async fn badge_world(ui_exclude: &[&str]) -> World {
         .await
         .unwrap();
     svc.release_task(&worker, "FAILONLY-1", None, None, None, false)
+        .await
+        .unwrap();
+    // LEADTWO: the same, beside a task in review.
+    svc.claim_task(&worker, "LEADTWO-2", None, None)
+        .await
+        .unwrap();
+    svc.record_attempt(&worker, &failed_attempt("LEADTWO-2"))
+        .await
+        .unwrap();
+    svc.release_task(&worker, "LEADTWO-2", None, None, None, false)
         .await
         .unwrap();
     // LEASEONLY: a one-minute lease the clock passes below.
@@ -1557,6 +1571,13 @@ async fn overview_badges_name_the_rule_behind_them() {
         ("BOTH", "With lead", "with-lead", "1 in review"),
         ("FAILONLY", "With lead", "with-lead", "1 failed attempt"),
         ("LEASEONLY", "With lead", "with-lead", "1 expired lease"),
+        // Two lead kinds, in the order review, failed attempt, expired lease.
+        (
+            "LEADTWO",
+            "With lead",
+            "with-lead",
+            "1 in review, 1 failed attempt",
+        ),
         ("PROPONLY", "Needs you", "needs-you", "1 proposed"),
         // Needs you outranks With lead.
         ("QREV", "Needs you", "needs-you", "1 open question"),
@@ -1591,6 +1612,7 @@ async fn overview_badges_name_the_rule_behind_them() {
         "BOTH",
         "EMPTY",
         "FAILONLY",
+        "LEADTWO",
         "LEASEONLY",
         "MIXED",
         "MOVING",

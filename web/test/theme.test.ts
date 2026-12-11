@@ -117,7 +117,14 @@ describe("theme.css", () => {
 
   it("has the meaning colours", () => {
     for (const k of [
-      ...["needs-you", "moving", "waiting", "ready", "quiet"].flatMap((b) =>
+      ...[
+        "needs-you",
+        "with-lead",
+        "moving",
+        "waiting",
+        "ready",
+        "quiet",
+      ].flatMap((b) =>
         ["bg", "text", "border"].map((p) => `--badge-${b}-${p}`),
       ),
       ...Array.from({ length: 10 }, (_, i) => `--ws${i}`),

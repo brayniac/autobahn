@@ -562,9 +562,9 @@ async fn overview(
     let v = viewer();
     let hidden = Hidden::load(&svc, &v, &ui).await?;
     let period = usage::Period::ending(svc.clock().now(), q.days);
-    // Attention items by kind, per project. Needs you and With lead count these; the other
-    // badge rules use the task counts from `project_brief`. The badge adds no
-    // query.
+    // Attention items by kind, per project. Needs you and With lead count
+    // these; the other badge rules use the task counts from `project_brief`.
+    // The badge adds no query.
     let mut attention: HashMap<String, HashMap<String, usize>> = HashMap::new();
     let mut attention_total: HashMap<String, usize> = HashMap::new();
     for item in svc.attention(&v, None).await? {
