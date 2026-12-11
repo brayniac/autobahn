@@ -5510,7 +5510,8 @@ Renaming a project's key is not an MCP tool; see "Renaming a project".
 autobahn-server serves read-only HTML pages (AB-6) so the owner can see
 project status, including tasks other actors proposed, without an agent
 session. The code is `crates/autobahn-server/src/web/`. Every page except
-the task page `/t/{REF}` is served by the Svelte app in `web/`. The task page and the error page are askama templates in
+the task page `/t/{REF}` is served by the Svelte app in `web/`. The task
+page and the error page are askama templates in
 `crates/autobahn-server/templates/web/`. The migration plan and the remaining
 page are in `docs/journal/2026-12-10-web-ui-svelte.md`.
 

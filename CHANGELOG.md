@@ -5,12 +5,11 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ## Unreleased
 
-### Upgrading
+### Upgrading from 0.1.23
 
-- A proxy in front of the server must forward `/assets/`; otherwise
-  `/`, `/usage`, `/p/KEY`, `/p/KEY/about` and `/d/KEY/path`, now drawn by
-  scripts from `/assets/`, are blank, as `/inbox` and `/activity` already are
-  (0.1.22). Nothing is served from `/static/` any more (see Removed).
+- A proxy in front of the server must forward `/assets/`; otherwise `/p/KEY`,
+  now drawn by scripts from `/assets/`, is blank. Nothing is served from
+  `/static/` any more (see Removed).
 
 ### Changed
 
@@ -28,46 +27,6 @@ and a `v<digit>` tag builds the server's Debian package.
 
   The cost heatmap rounds a half cent to even, as the usage tables do
   ($0.125 shows as $0.12; it showed $0.13).
-- autobahn-server: the overview `/` is drawn by the Svelte app too (AB-169).
-  The URL, `?days=` (the spend column's period), the rows and their order,
-  the badges and the reasons in their `title`, the counts, the relative last
-  activity and its exact time, the spend, the notes and the tab title are
-  unchanged; the page now needs JavaScript, and adds a link to its JSON. The
-  cost heatmap rounds a half cent to even, as the spend column does ($0.125
-  shows as $0.12; it showed $0.13). The badge and the relative time
-  are still decided by the server. The rows and heatmaps are also served as
-  JSON at `/overview.json`, under the same Host check. The heatmaps are
-  drawn by the app's own bundle, with the same colour steps and the
-  cost/tokens toggle; `/` no longer loads the vendored `chart.js` and
-  `charts.js`.
-- autobahn-server: the overview's "Needs you" badge now means only what the
-  owner decides: a handoff with open questions or a proposed task waiting for
-  `accept_task`. A project whose attention items are a task in review, a
-  failed attempt or an expired lease reads "With lead" (indigo) instead,
-  since the lead session handles those (AB-173). A project with both kinds
-  still reads "Needs you"; the badge's `title` counts the kinds behind the
-  badge shown.
-- autobahn-server: an open question on a task in review, or on a task in
-  progress after being claimed from review (how the lead or a dispatched
-  worker holds a task taken back from review), now counts toward the
-  overview's "With lead", with the reason "open question in review" (AB-175,
-  AB-176). An open question on a task claimed from ready or backlog, or in any
-  other state, still makes the project read "Needs you". The `attention` tool
-  output is unchanged.
-- autobahn-server: `/usage` is drawn by the Svelte app too (AB-168). The URL,
-  `?days=` (1 to 365, anything else means 30), the figures (costs
-  round to the same cents), the notes, the tab title and `/usage.json` are
-  unchanged; the page now needs JavaScript, and an empty database no longer
-  draws an empty projects chart.
-  Its two charts are drawn by Chart.js 4.6.3 from the app's own bundle, with
-  the theme's colours and a redraw when the system colour scheme changes.
-- autobahn-server: `/p/KEY/about` and `/d/KEY/path` are drawn by the Svelte
-  app too (AB-167). The URLs, the markdown rendering (done by the server,
-  with raw HTML escaped and unsafe link schemes removed), the 404 for a
-  hidden or missing project or doc, the tab title and the styling are
-  unchanged; the pages now need JavaScript. Their data is also served as
-  JSON at `/p/KEY/about.json` and `/d.json/KEY/path`, under the same Host
-  check.
 
 ### Removed
 
@@ -76,6 +35,63 @@ and a `v<digit>` tag builds the server's Debian package.
   (AB-170). No page loads them since `/p/KEY` moved to the Svelte app, which
   bundles Chart.js 4.6.3 from npm. The paths now answer 401 like any unknown
   path without a token.
+
+## 0.1.23 - 2026-12-11
+
+### Upgrading from 0.1.22
+
+- Server release with no migration. A backup before installing is still
+  advised: the snippet under "Upgrading from 0.1.7" (in 0.1.8 below) works
+  with `autobahn-0.1.7.db` replaced by `autobahn-0.1.22.db`. To roll back,
+  install `autobahn-server=0.1.22-1`; the schema is unchanged, so no
+  restore is needed.
+- The client and the autobahn-skills plugin are unchanged; reinstalling
+  either is not needed.
+- A proxy in front of the server must forward `/assets/`; otherwise
+  `/`, `/usage`, `/p/KEY/about` and `/d/KEY/path`, now drawn by scripts from
+  `/assets/`, are blank, as `/inbox` and `/activity` already are (0.1.22).
+
+### Changed
+
+- autobahn-server: the overview `/` is drawn by the Svelte app too (AB-169).
+  The URL, `?days=` (the spend column's period), the rows and their order, the
+  badges and their reasons (as changed by the next two entries), the counts,
+  the relative last activity and its exact time, the spend, the notes and the
+  tab title are unchanged; the page now needs JavaScript, and adds a link to
+  its JSON. The cost heatmap rounds a half cent to even, as the spend column
+  does ($0.125 shows as $0.12; it showed $0.13). The badge and the relative
+  time are still decided by the server. The rows and heatmaps are also served
+  as JSON at `/overview.json`, under the same Host check. The heatmaps are
+  drawn by the app's own bundle, with the same colour steps and the cost/tokens
+  toggle; `/` no longer loads the vendored `chart.js` and `charts.js` (`/p/KEY`
+  still does).
+- autobahn-server: the overview's "Needs you" badge now means only what the
+  owner decides: a handoff with open questions or a proposed task waiting for
+  `accept_task`. A project whose attention items are a task in review, a failed
+  attempt or an expired lease reads "With lead" (indigo) instead (AB-173). A
+  project with both kinds still reads "Needs you"; the badge's `title` counts
+  the kinds behind the badge shown.
+- autobahn-server: an open question on a task in review, or on a task in
+  progress after being claimed from review (how the lead or a dispatched
+  worker holds a task taken back from review), now counts toward the
+  overview's "With lead", with the reason "open question in review" (AB-175,
+  AB-176). An open question on a task claimed from ready or backlog, or in any
+  other state, still makes the project read "Needs you". The `attention` tool
+  output is unchanged.
+- autobahn-server: `/usage` is drawn by the Svelte app too (AB-168). The URL,
+  `?days=` (an integer is clamped to 1 to 365; a missing or non-integer value
+  means 30), the figures (costs round to the same cents), the notes, the tab
+  title and `/usage.json` are unchanged; the page now needs JavaScript, and
+  with no visible projects, the projects chart is not drawn. Its two charts are
+  drawn by Chart.js 4.6.3 from the app's own bundle, with the theme's colours
+  and a redraw when the system colour scheme changes.
+- autobahn-server: `/p/KEY/about` and `/d/KEY/path` are drawn by the Svelte
+  app too (AB-167). The URLs, the markdown rendering (done by the server,
+  with raw HTML escaped and unsafe link schemes removed), the 404 for a
+  hidden or missing project or doc, the tab title and the styling are
+  unchanged; the pages now need JavaScript. Their data is also served as
+  JSON at `/p/KEY/about.json` and `/d.json/KEY/path`, under the same Host
+  check.
 
 ## 0.1.22 - 2026-12-10
 
