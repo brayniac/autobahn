@@ -5,6 +5,56 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ## Unreleased
 
+### Upgrading
+
+- Server release with migration 0016. Take a backup before installing, as
+  for 0.1.20 (migration 0015). Migration 0016 adds a nullable `agent_id`
+  to `lead_usage`, rebuilds the `lead_usage_window` unique index with it,
+  and adds four nullable `usage_*` columns and an index to `reviews`. It
+  changes no existing row.
+- Upgrade the server before the client. Against an older server the new
+  client's `record_lead_usage` gets the session's own mark for every
+  subagent, so it can record a subagent's messages as the session's own or
+  fail with "overlaps session", and its `review_attempt` records the usage
+  without the window, so the agent's next review counts the same messages
+  again. An older client works against the new server.
+- Reinstall autobahn-client and the autobahn-skills plugin (0.4.11).
+
+### Added
+
+- autobahn-client: a `review_attempt` tool (AB-181). It takes the server's
+  `review_attempt` arguments plus `reviewer_agent_id`, the Claude Code
+  subagent that did the review, and records the review with that agent's
+  usage since its last recorded review, read from its transcript. A second
+  review by the same agent (a re-review through `SendMessage`) records only
+  the new round. A call with none of `reviewer_agent_id`, `usage` and
+  `no_usage_reason` is refused. Before this, a review's `usage` was optional
+  and leads left it out: on 2026-12-11, 2 of 27 reviews had usage.
+- autobahn-client: `record_lead_usage` also records the session's
+  subagents, each `<session>/subagents/agent-*.jsonl` after its own mark,
+  as lead usage (AB-181). Watcher and search agents, and reviewers of
+  reviews that have no attempt (a re-review after the lead's own fixes, a
+  release PR's pre-merge review), were counted nowhere before. A subagent's
+  messages already counted on one of its reviews are not counted again,
+  and a review recorded after them removes the agent's lead windows it
+  covers. The result lists the subagents recorded in `subagents` and
+  failures in `subagent_errors`.
+- autobahn-server: `review_attempt` accepts `usage_window` (set by the
+  client's tool) and `usage_omitted`; `lead_usage_mark` and
+  `record_lead_usage` accept `agent_id`, and `lead_usage_mark` returns
+  `review_mark` for a subagent.
+
+### Changed
+
+- autobahn-skills 0.4.11: `delegate`, `lead-resume` and the `autobahn` tool
+  table record reviews with autobahn-client's `review_attempt` and
+  `reviewer_agent_id` in place of passing `subagent_usage`'s result, which
+  counted every earlier round again. `lead-suspend` lists the reviewer's
+  agent id with each review in progress. `lead-resume` and `lead-suspend`
+  say that `record_lead_usage` includes subagents.
+- autobahn-client: `subagent_usage`'s description says it returns the
+  agent's whole transcript and is not for recording a review.
+
 ## 0.1.24 - 2026-12-11
 
 ### Upgrading from 0.1.23
