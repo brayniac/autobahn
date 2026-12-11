@@ -359,29 +359,166 @@ async fn project_page_links_to_the_about_page_only_when_there_is_a_summary() {
     assert!(body.contains("<h1>SECRET"), "{body}");
 }
 
-#[tokio::test]
-async fn about_page_renders_the_summary_as_markdown() {
-    let w = world(&["SECRET"]).await;
-    let body = page(&w, "/p/WEB/about").await;
-    for want in [
-        "<h1>WEB", // the key, then the name
-        "Website",
-        "<strong>main</strong>",          // **bold**
-        "<li>one item</li>",              // a list
-        "&lt;script&gt;alert('summary')", // raw HTML escaped
-        "href=\"/p/WEB\"",                // a way back
-    ] {
-        assert!(body.contains(want), "{want} missing: {body}");
-    }
-    assert!(!body.contains("<script"), "{body}");
+/// A page's JSON from its `.json` endpoint, and the same data from the
+/// page's shell; they must be equal.
+async fn json_and_shell(w: &World, page_path: &str, json_path: &str) -> serde_json::Value {
+    let body = page(w, page_path).await;
+    let resp = reqwest::get(format!("{}{json_path}", w.base))
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200, "{json_path}");
+    assert_eq!(
+        resp.headers().get("content-type").unwrap(),
+        "application/json"
+    );
+    let text = resp.text().await.unwrap();
+    // `<`, `>` and `&` are escaped, so no string in it can start a tag.
+    assert!(!text.contains('<') && !text.contains('>'), "{text}");
+    let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(value, page_data(page_path, &body));
+    value
 }
 
 #[tokio::test]
-async fn about_page_of_a_project_without_a_summary_says_so() {
+async fn about_data_carries_the_summary_as_sanitised_html() {
+    let w = world(&["SECRET"]).await;
+    let data = json_and_shell(&w, "/p/WEB/about", "/p/WEB/about.json").await;
+    assert_eq!(data["key"], "WEB");
+    assert!(data["name"].as_str().unwrap().contains("Website"), "{data}");
+    let html = data["summary_html"].as_str().unwrap();
+    for want in [
+        "<strong>main</strong>",          // **bold**
+        "<li>one item</li>",              // a list
+        "&lt;script&gt;alert('summary')", // raw HTML escaped
+    ] {
+        assert!(html.contains(want), "{want} missing: {html}");
+    }
+    assert!(!html.contains("<script"), "{html}");
+}
+
+/// The sanitiser runs on the server, before the HTML is put in the JSON:
+/// `<script>`, an `on*=` attribute and a `javascript:` link do not survive
+/// as markup in the shell, the `.json` endpoint or the rendered fields.
+#[tokio::test]
+async fn markdown_with_script_or_onerror_reaches_the_json_sanitised() {
+    let w = world(&["SECRET"]).await;
+    let alice = w.svc.authenticate(&w.token).await.unwrap();
+    w.svc
+        .write_doc(
+            &alice,
+            &DocScope {
+                customer: None,
+                project: Some("WEB".into()),
+            },
+            "xss",
+            "xss",
+            XSS_BODY,
+            "test",
+            None,
+        )
+        .await
+        .unwrap();
+    let about = json_and_shell(&w, "/p/WEB/about", "/p/WEB/about.json").await;
+    let doc = json_and_shell(&w, "/d/WEB/xss", "/d.json/WEB/xss").await;
+    for (what, html) in [
+        ("about", about["summary_html"].as_str().unwrap()),
+        ("doc", doc["html"].as_str().unwrap()),
+    ] {
+        assert!(!html.contains("<script"), "{what}: {html}");
+        assert!(!html.contains("<img"), "{what}: {html}");
+        assert!(!html.contains("javascript:"), "{what}: {html}");
+    }
+    let html = doc["html"].as_str().unwrap();
+    assert!(html.contains("&lt;script&gt;alert("), "{html}");
+    assert!(
+        html.contains("&lt;img src=x onerror=alert(1)&gt;"),
+        "{html}"
+    );
+    assert!(html.contains("href=\"#\""), "{html}");
+}
+
+#[tokio::test]
+async fn about_data_of_a_project_without_a_summary_has_no_html() {
     let w = world(&[]).await;
-    let body = page(&w, "/p/SECRET/about").await;
-    assert!(body.contains("No summary."), "{body}");
-    assert!(!body.contains("<strong>"), "{body}");
+    let data = json_and_shell(&w, "/p/SECRET/about", "/p/SECRET/about.json").await;
+    assert!(data["summary_html"].is_null(), "{data}");
+}
+
+#[tokio::test]
+async fn doc_data_carries_the_doc_and_its_rendered_body() {
+    let w = world(&["SECRET"]).await;
+    let data = json_and_shell(&w, "/d/WEB/runbooks/deploy", "/d.json/WEB/runbooks/deploy").await;
+    assert_eq!(data["title"], format!("Deploying the site {T_DOC}"));
+    assert_eq!(data["project"], "WEB");
+    assert_eq!(data["path"], "runbooks/deploy");
+    assert_eq!(data["version"], 1);
+    for k in ["updated_by", "updated_at"] {
+        assert!(!data[k].as_str().unwrap().is_empty(), "{k}: {data}");
+    }
+    let html = data["html"].as_str().unwrap();
+    assert!(html.contains("<code>make deploy</code>"), "{html}");
+    assert!(html.contains("&lt;script&gt;"), "{html}");
+    assert!(!html.contains("<script"), "{html}");
+}
+
+#[tokio::test]
+async fn doc_and_about_json_answer_404_for_missing_and_hidden() {
+    let w = world(&["SECRET"]).await;
+    for path in [
+        "/d/WEB/no/such/doc",
+        "/d.json/WEB/no/such/doc",
+        "/d/SECRET/plans",
+        "/d.json/SECRET/plans",
+        "/d.json/secret/plans",
+        "/d.json/NOPE/plans",
+        "/p/SECRET/about.json",
+        "/p/secret/about.json",
+        "/p/NOPE/about.json",
+    ] {
+        let (status, body) = get_with(&w.base, path, None).await;
+        assert_eq!(status, 404, "{path}: {body}");
+        assert!(!body.contains("hidden-"), "{path}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn doc_and_about_refuse_a_disallowed_host_and_writes() {
+    let w = world(&["SECRET"]).await;
+    for path in [
+        "/p/WEB/about",
+        "/p/WEB/about.json",
+        "/d/WEB/runbooks/deploy",
+        "/d.json/WEB/runbooks/deploy",
+    ] {
+        let (status, body) = get_with(&w.base, path, Some("evil.example")).await;
+        assert_eq!(status, 403, "{path}");
+        assert!(!body.contains("Deploying"), "{path}: {body}");
+        let resp = reqwest::Client::new()
+            .post(format!("{}{path}", w.base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 405, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn doc_and_about_json_carry_the_script_csp() {
+    let w = world(&["SECRET"]).await;
+    for path in [
+        "/p/WEB/about.json",
+        "/d.json/WEB/runbooks/deploy",
+        "/p/WEB/about",
+        "/d/WEB/runbooks/deploy",
+    ] {
+        let resp = reqwest::get(format!("{}{path}", w.base)).await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200, "{path}");
+        assert_eq!(
+            resp.headers().get("content-security-policy").unwrap(),
+            WANT_CSP,
+            "{path}"
+        );
+    }
 }
 
 /// The JSON a Svelte page's shell carries in its
@@ -600,22 +737,6 @@ async fn task_page_renders_markdown_and_escapes_raw_html() {
     for bad in ["<script", "<img", "<iframe", "javascript:", "<b>fails"] {
         assert!(!body.contains(bad), "{bad} present: {body}");
     }
-}
-
-#[tokio::test]
-async fn doc_page_renders_markdown() {
-    let w = world(&["SECRET"]).await;
-    let body = page(&w, "/d/WEB/runbooks/deploy").await;
-    for want in [
-        "Deploying the site",
-        "<code>make deploy</code>",
-        "&lt;script&gt;",
-    ] {
-        assert!(body.contains(want), "{want} missing: {body}");
-    }
-    assert!(!body.contains("<script"), "{body}");
-    let (status, _) = get_with(&w.base, "/d/WEB/no/such/doc", None).await;
-    assert_eq!(status, 404);
 }
 
 /// The activity items of a page or endpoint's data, in order.
@@ -908,7 +1029,6 @@ async fn titles_and_names_render_escaped() {
     for (path, wants) in [
         ("/t/WEB-1", vec![T_TASK]),
         ("/p/WEB", vec![T_TASK, T_PROPOSED, T_WORKSTREAM, T_DOC]),
-        ("/d/WEB/runbooks/deploy", vec![T_DOC]),
     ] {
         let body = page(&w, path).await;
         for want in wants {
@@ -918,6 +1038,22 @@ async fn titles_and_names_render_escaped() {
             );
         }
         assert!(!body.contains("<u>"), "{path}: raw HTML: {body}");
+    }
+}
+
+/// The doc page is a Svelte page: its title reaches the shell and
+/// `/d.json/...` escaped, and Svelte renders it as text.
+#[tokio::test]
+async fn a_doc_title_with_html_reaches_the_doc_escaped() {
+    let w = world(&["SECRET"]).await;
+    let body = page(&w, "/d/WEB/runbooks/deploy").await;
+    let (_, json) = get_with(&w.base, "/d.json/WEB/runbooks/deploy", None).await;
+    for text in [&body, &json] {
+        assert!(
+            text.contains("\\u003cu\\u003et-doc\\u003c/u\\u003e"),
+            "{text}"
+        );
+        assert!(!text.contains("<u>"), "raw HTML: {text}");
     }
 }
 

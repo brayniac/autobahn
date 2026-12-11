@@ -24,9 +24,9 @@ export default defineConfig(
   },
   {
     rules: {
-      // Only server-sanitized markdown may go through {@html}; no page uses
-      // it yet. A later page that needs it disables this per line with the
-      // reason.
+      // Only server-sanitized markdown may go through {@html}: About.svelte
+      // and Doc.svelte, each disabled on its own line. Any other use disables
+      // it per line with the reason.
       "svelte/no-at-html-tags": "error",
     },
   },

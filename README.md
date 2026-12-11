@@ -514,11 +514,13 @@ as Host). Limit access with the listen address or a firewall.
 | `/activity?hours=N` | The catch-up feed for the last N hours (default 24, at most 720), the newest 1000 events; a window with more than 20,000 events is shown only up to the 20,000th, and the page says so |
 | `/usage?days=N` | Notional spend over the last N days (default 30; 7, 90 and 365 linked) by project, by kind (worker attempts, reviews, lead sessions, unattributed lead), by model and worker, per day, and the top tasks |
 
-`/inbox.json`, `/activity.json?hours=N`, `/usage.json?days=N`,
-`/heatmaps.json` and `/p/KEY/usage.json?days=N` serve the same data as JSON,
-under the same Host check. The inbox and the activity feed are drawn by
-JavaScript in the browser, so they need JavaScript enabled. `/inbox` and
-`/activity` are served by the Svelte app in `web/`; the other pages are askama
+`/inbox.json`, `/activity.json?hours=N`, `/p/KEY/about.json`,
+`/d.json/KEY/path`, `/usage.json?days=N`, `/heatmaps.json` and
+`/p/KEY/usage.json?days=N` serve the same data as JSON, under the same Host
+check. The inbox, the activity feed, the project summary and the docs are
+drawn by JavaScript in the browser, so they need JavaScript enabled. `/inbox`,
+`/activity`, `/p/KEY/about` and `/d/KEY/path` are served by the Svelte app in
+`web/`; the other pages are askama
 templates in `crates/autobahn-server/templates/web/` (see "Web UI development"
 below). Costs are notional (the agent's figure at list prices).
 Lead-session usage counts only from server 0.1.20 on, and only sessions that

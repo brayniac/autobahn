@@ -50,6 +50,8 @@ export default defineConfig({
         theme: THEME,
         inbox: "inbox.html",
         activity: "activity.html",
+        about: "about.html",
+        doc: "doc.html",
       },
     },
   },

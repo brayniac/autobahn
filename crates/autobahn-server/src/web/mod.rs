@@ -167,8 +167,11 @@ pub fn router(hosts: Arc<Vec<String>>, exclude: Vec<String>) -> Router<Service> 
         .route("/activity.json", get(activity_json))
         .route("/p/{key}", get(project))
         .route("/p/{key}/about", get(about))
+        .route("/p/{key}/about.json", get(about_json))
         .route("/t/{reference}", get(task))
         .route("/d/{project}/{*path}", get(doc))
+        // Not `/d/.../path.json`: a doc path may end in `.json`.
+        .route("/d.json/{project}/{*path}", get(doc_json))
         .layer(Extension(Arc::new(Ui { exclude })))
         .layer(middleware::from_fn(move |req: Request, next: Next| {
             let hosts = hosts.clone();
@@ -881,33 +884,36 @@ async fn project(
 
 // ---- Project about page -------------------------------------------------
 
-#[derive(Template)]
-#[template(path = "web/about.html")]
-struct AboutPage {
-    title: String,
-    project: Project,
-    /// The summary as HTML, or `None` when it is empty.
-    summary_html: Option<String>,
+/// The project's summary, on its own page and rendered as markdown.
+async fn about_data(svc: &Service, ui: &Ui, key: &str) -> Result<app::AboutData, Error> {
+    let v = viewer();
+    let hidden = Hidden::load(svc, &v, ui).await?;
+    let p = hidden.project(svc, &v, key).await?;
+    let summary = p.summary.trim();
+    Ok(app::AboutData {
+        summary_html: (!summary.is_empty()).then(|| markdown::render(summary)),
+        key: p.key,
+        name: p.name,
+    })
 }
 
-/// The project's summary, on its own page and rendered as markdown.
 async fn about(
     State(svc): State<Service>,
     Extension(ui): Extension<Arc<Ui>>,
     Path(key): Path<String>,
 ) -> Page {
-    let v = viewer();
-    let hidden = Hidden::load(&svc, &v, &ui).await?;
-    let p = hidden.project(&svc, &v, &key).await?;
-    let summary = p.summary.trim();
-    Ok(Html(
-        AboutPage {
-            title: format!("About {} · {}", p.key, p.name),
-            summary_html: (!summary.is_empty()).then(|| markdown::render(summary)),
-            project: p,
-        }
-        .render()?,
-    ))
+    Ok(app::shell(
+        "about.html",
+        &about_data(&svc, &ui, &key).await?,
+    )?)
+}
+
+async fn about_json(
+    State(svc): State<Service>,
+    Extension(ui): Extension<Arc<Ui>>,
+    Path(key): Path<String>,
+) -> Result<Response, WebError> {
+    Ok(usage::json_response(&about_data(&svc, &ui, &key).await?))
 }
 
 // ---- Inbox ----------------------------------------------------------------
@@ -1160,16 +1166,29 @@ async fn task(
 
 // ---- Doc page -------------------------------------------------------------
 
-#[derive(Template)]
-#[template(path = "web/doc.html")]
-struct DocPage {
-    title: String,
-    project: String,
-    path: String,
-    version: i64,
-    updated_by: String,
-    updated_at: String,
-    body_html: String,
+async fn doc_data(
+    svc: &Service,
+    ui: &Ui,
+    project: &str,
+    path: &str,
+) -> Result<app::DocData, Error> {
+    let v = viewer();
+    let hidden = Hidden::load(svc, &v, ui).await?;
+    let p = hidden.project(svc, &v, project).await?;
+    let scope = DocScope {
+        customer: None,
+        project: Some(p.key.clone()),
+    };
+    let d = svc.read_doc(&v, &scope, path, None).await?;
+    Ok(app::DocData {
+        title: d.summary.title.clone(),
+        project: p.key,
+        path: d.summary.path,
+        version: d.summary.version,
+        updated_by: d.summary.updated_by,
+        updated_at: ts::fmt(d.summary.updated_at),
+        html: markdown::render(&d.body),
+    })
 }
 
 async fn doc(
@@ -1177,25 +1196,19 @@ async fn doc(
     Extension(ui): Extension<Arc<Ui>>,
     Path((project, path)): Path<(String, String)>,
 ) -> Page {
-    let v = viewer();
-    let hidden = Hidden::load(&svc, &v, &ui).await?;
-    let p = hidden.project(&svc, &v, &project).await?;
-    let scope = DocScope {
-        customer: None,
-        project: Some(p.key.clone()),
-    };
-    let d = svc.read_doc(&v, &scope, &path, None).await?;
-    Ok(Html(
-        DocPage {
-            title: d.summary.title.clone(),
-            project: p.key,
-            path: d.summary.path,
-            version: d.summary.version,
-            updated_by: d.summary.updated_by,
-            updated_at: ts::fmt(d.summary.updated_at),
-            body_html: markdown::render(&d.body),
-        }
-        .render()?,
+    Ok(app::shell(
+        "doc.html",
+        &doc_data(&svc, &ui, &project, &path).await?,
+    )?)
+}
+
+async fn doc_json(
+    State(svc): State<Service>,
+    Extension(ui): Extension<Arc<Ui>>,
+    Path((project, path)): Path<(String, String)>,
+) -> Result<Response, WebError> {
+    Ok(usage::json_response(
+        &doc_data(&svc, &ui, &project, &path).await?,
     ))
 }
 

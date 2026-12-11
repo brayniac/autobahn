@@ -52,6 +52,12 @@ and a `v<digit>` tag builds the server's Debian package.
   events or read only up to the 20,000th, and what hidden projects show are
   unchanged; the page now needs JavaScript. Its data is also served as JSON
   at `/activity.json?hours=N`, under the same Host check.
+- autobahn-server: `/p/KEY/about` and `/d/KEY/path` are drawn by the Svelte
+  app too (AB-167). The URLs, the markdown rendering (done by the server,
+  with raw HTML escaped and unsafe link schemes removed), the 404 for a
+  hidden or missing project or doc, and the styling are unchanged; the
+  pages now need JavaScript. Their data is also served as JSON at
+  `/p/KEY/about.json` and `/d.json/KEY/path`, under the same Host check.
 
 ## 0.1.21 - 2026-12-10
 
