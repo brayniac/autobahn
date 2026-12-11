@@ -150,6 +150,8 @@ fn reviewer_agent() -> Option<AgentInfo> {
 
 fn accept() -> NewReview {
     NewReview {
+        usage_window: None,
+        usage_omitted: None,
         verdict: Verdict::Accept,
         findings: vec![],
         claims: vec![ClaimCheck {
@@ -168,6 +170,8 @@ fn accept() -> NewReview {
 
 fn reject(finding: &str) -> NewReview {
     NewReview {
+        usage_window: None,
+        usage_omitted: None,
         verdict: Verdict::Reject,
         findings: vec![finding.into()],
         claims: vec![],

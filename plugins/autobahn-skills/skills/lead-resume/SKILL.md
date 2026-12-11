@@ -30,7 +30,7 @@ before acting on it.
 | `whoami` | autobahn | your own actor, to tell your leases from others' |
 | `list_attempts` | autobahn | attempt ids, base commits and existing reviews for a task's worker runs |
 | `pickup` | autobahn-client | check out a worker's commit to review it |
-| `review_attempt` | autobahn | record the verdict on a worker's run |
+| `review_attempt` | autobahn-client | record the verdict on a worker's run, with the reviewer subagent's usage (`reviewer_agent_id`) |
 | `complete` | autobahn-client | finish a task after review and merge, and delete its merged branches |
 | `complete_task` | autobahn | finish a task with no git repository |
 | `checkpoint` | autobahn-client | send a task back with a handoff listing the findings |
@@ -47,8 +47,10 @@ lease, not the text you sent.
 ## 1. Find the doc
 
 First call `record_lead_usage` with the project key. It records this
-session's token usage so far as a project-level row, and from then on the
-client records it again every 30 minutes without blocking a turn. The
+session's token usage so far as a project-level row, with that of its
+subagents (reviewers, watchers, searches) other than what a review has
+already recorded, and from then on the client records it again every 30
+minutes without blocking a turn. The
 session id defaults to the one Claude Code gave the client; pass
 `session_id` only if the call says it is missing. If the call fails, say
 so and carry on; lead-suspend records it again. At the start of a session
@@ -128,8 +130,8 @@ review:
   Review it per the `delegate` skill, section 2: `pickup`, read the diff
   from the job's `base_commit`, check every claim in the worker's handoff,
   run the acceptance commands, run the review procedure in the doc's "How
-  the lead works here", and record `review_attempt` with the job's attempt
-  id. Use the doc's "Check in review" notes. Then merge per "How the lead
+  the lead works here", and record the client's `review_attempt` with the job's attempt
+  id and the reviewer subagent's agent id as `reviewer_agent_id`. Use the doc's "Check in review" notes. Then merge per "How the lead
   works here" and `complete`, or `checkpoint` with `release` and a
   handoff whose Left to do lists each finding.
   The review includes the worker's Open questions, sorted as the

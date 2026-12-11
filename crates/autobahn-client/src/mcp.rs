@@ -33,7 +33,7 @@ Every tool is safe to interrupt: if this client is reconnected or stopped during
 
 The handoff body is markdown with these sections: Goal, Done, Decisions (and why), Ruled out, Left to do, Open questions, How to verify. Write it for a reader with none of your context, who may be a different agent on a different machine. Pass your model and session id on both calls; with Codex, the request metadata's values take precedence over the arguments.
 
-To hand a task to a headless worker, call list_workers to see which are configured and allowed to run headless (and what each is good at), then dispatch. It returns a job id once the job is queued or its worker has started; a failure to start before then is returned as an error; the worker runs in its own git worktree on this machine, in a supervisor process that outlives this client. Use wait_job to wait for it (up to 10 minutes per call) or job_status to check. When the job finishes, the task is in review if the worker succeeded (blocked if it was an experiment task whose worker parked it on SystemsLab experiments; `autobahn-client resume` dispatches it again when they finish); otherwise it is back in the state it was dispatched from (review or blocked), else ready, with a handoff saying what happened; review the work, record the review with the server's review_attempt (the job's attempt id, the verdict, and each handoff claim checked), then complete the task or send it back.
+To hand a task to a headless worker, call list_workers to see which are configured and allowed to run headless (and what each is good at), then dispatch. It returns a job id once the job is queued or its worker has started; a failure to start before then is returned as an error; the worker runs in its own git worktree on this machine, in a supervisor process that outlives this client. Use wait_job to wait for it (up to 10 minutes per call) or job_status to check. When the job finishes, the task is in review if the worker succeeded (blocked if it was an experiment task whose worker parked it on SystemsLab experiments; `autobahn-client resume` dispatches it again when they finish); otherwise it is back in the state it was dispatched from (review or blocked), else ready, with a handoff saying what happened; review the work, record the review with this server's review_attempt (the job's attempt id, the verdict, each handoff claim checked, and reviewer_agent_id, the Claude Code subagent that reviewed, so the review gets its usage), then complete the task or send it back. Use the autobahn server's review_attempt only for a reviewer that is not a Claude Code subagent on this machine, passing its usage.
 
 If you are a headless worker started by dispatch, the job's supervisor holds the task's lease and records your handoff. Do not call pickup, checkpoint, complete or dispatch, or the server's claim_task, write_handoff, release_task or complete_task.";
 
@@ -43,7 +43,7 @@ If you are a headless worker started by dispatch, the job's supervisor holds the
 /// `server/discover` result) and no server notification asks it to read
 /// them again, so `list_workers` returns the current list and
 /// `dispatch_policy` (docs/design.md, "Config reload").
-const DISPATCH_GUIDANCE: &str = "When to dispatch: a task that is small, says what to change, and whose acceptance criteria name a test command that must pass is a candidate for dispatch to a headless worker, unless the user asked you to do it in this session. Before dispatching, call list_workers: it returns the workers configured on this machine, which of them dispatch will accept, what each is good at, and the user's dispatch_policy (free text on how to choose one). Read it on each use; client.toml can change while this session runs. Review the result with review_attempt before completing the task (complete for a task in a git repository, else complete_task).";
+const DISPATCH_GUIDANCE: &str = "When to dispatch: a task that is small, says what to change, and whose acceptance criteria name a test command that must pass is a candidate for dispatch to a headless worker, unless the user asked you to do it in this session. Before dispatching, call list_workers: it returns the workers configured on this machine, which of them dispatch will accept, what each is good at, and the user's dispatch_policy (free text on how to choose one). Read it on each use; client.toml can change while this session runs. Review the result before completing the task (complete for a task in a git repository, else complete_task), and record the review with this server's review_attempt with reviewer_agent_id; use the autobahn server's review_attempt only for a reviewer that is not a Claude Code subagent.";
 
 #[derive(Clone)]
 pub struct Mcp {
@@ -449,18 +449,13 @@ impl Mcp {
     }
 
     #[tool(
-        description = "The token usage of a Claude Code subagent on this machine (a reviewer started with the Agent tool), read from its transcript under the Claude Code profile (CLAUDE_CONFIG_DIR, else ~/.claude). Pass the returned usage unchanged as review_attempt's usage. cost_usd is notional, from list prices, and absent for a model whose price is not known."
+        description = "The cumulative token usage of a Claude Code subagent on this machine (an agent started with the Agent tool), read from its whole transcript under the Claude Code profile (CLAUDE_CONFIG_DIR, else ~/.claude). To record a review, call this server's review_attempt with reviewer_agent_id instead: it counts only the agent's messages since its last recorded review, where this tool counts every round again. cost_usd is notional, from list prices, and absent for a model whose price is not known."
     )]
     async fn subagent_usage(
         &self,
         Parameters(p): Parameters<SubagentUsageParams>,
     ) -> Result<Json<crate::review_usage::SubagentUsage>, String> {
-        let get = |k: &str| std::env::var(k).ok();
-        let profile = crate::jobfiles::profile_dir(
-            get("CLAUDE_CONFIG_DIR").as_deref(),
-            get("HOME").as_deref(),
-        )
-        .ok_or("neither CLAUDE_CONFIG_DIR nor HOME is set")?;
+        let profile = claude_profile()?;
         out(tokio::task::spawn_blocking(move || {
             crate::review_usage::subagent_usage(
                 std::path::Path::new(&profile),
@@ -474,7 +469,21 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Record this lead session's token usage for a project: reads the session's Claude Code transcript under the profile (CLAUDE_CONFIG_DIR, else ~/.claude) after the last message already recorded, and sends counts only, one window per UTC day and model, as a project-level row. Calling it again sends only newer messages, so it never counts a message twice. After the first call, this server records the session again every 30 minutes in the background until it exits, for the project of the latest call. The result's note says when there is no new message; if the session has been active since the latest message it names, session_id is stale (after /clear), so pass the current one. Call it at the start of a lead session and at lead-suspend. cost_usd is notional, from list prices."
+        description = "Record a review of a worker's attempt (the server's review_attempt) with the reviewer's token usage. Pass reviewer_agent_id, the Claude Code subagent that reviewed (the agent id in the Agent tool's result): the usage recorded is that agent's messages since its last recorded review, read from its transcript under CLAUDE_CONFIG_DIR (else ~/.claude), so a re-review by the same agent through SendMessage counts only the new round. A reviewer that is not a subagent on this machine: pass usage. A review with no reviewer usage to record (the lead reviewed in its own turns): pass no_usage_reason. One of the three is required. The other arguments are the server's review_attempt's: verdict, findings, claims (every Done and Decisions claim in the worker's handoff, checked), agent with model, and so on. Returns the server's acknowledgement, the usage and the transcript window recorded."
+    )]
+    async fn review_attempt(
+        &self,
+        Parameters(p): Parameters<crate::review_usage::ReviewArgs>,
+    ) -> Result<Json<crate::review_usage::ReviewRecorded>, String> {
+        let profile = claude_profile()?;
+        out(self
+            .client()
+            .review_attempt(std::path::Path::new(&profile), p)
+            .await)
+    }
+
+    #[tool(
+        description = "Record this lead session's token usage for a project: reads the session's Claude Code transcript under the profile (CLAUDE_CONFIG_DIR, else ~/.claude) after the last message already recorded, and the transcripts of its subagents (<session>/subagents/agent-*.jsonl: reviewers, watchers, searches), each after its own mark, and sends counts only, one window per UTC day and model, as project-level rows. A subagent's messages already counted on one of its reviews are not counted again, and a review recorded later takes back the agent's windows it covers. Calling it again sends only newer messages, so it never counts a message twice. After the first call, this server records the session again every 30 minutes in the background until it exits, for the project of the latest call. The result's note says when there is no new message; if the session has been active since the latest message it names, session_id is stale (after /clear), so pass the current one. Call it at the start of a lead session and at lead-suspend. cost_usd is notional, from list prices."
     )]
     async fn record_lead_usage(
         &self,
@@ -487,11 +496,7 @@ impl Mcp {
             ));
         }
         let get = |k: &str| std::env::var(k).ok();
-        let profile = crate::jobfiles::profile_dir(
-            get("CLAUDE_CONFIG_DIR").as_deref(),
-            get("HOME").as_deref(),
-        )
-        .ok_or("neither CLAUDE_CONFIG_DIR nor HOME is set")?;
+        let profile = claude_profile()?;
         let session = p
             .session_id
             .filter(|s| !s.is_empty())
@@ -535,6 +540,13 @@ impl Mcp {
                 r
             }))
     }
+}
+
+/// The Claude Code profile directory: CLAUDE_CONFIG_DIR, else ~/.claude.
+fn claude_profile() -> Result<String, String> {
+    let get = |k: &str| std::env::var(k).ok();
+    crate::jobfiles::profile_dir(get("CLAUDE_CONFIG_DIR").as_deref(), get("HOME").as_deref())
+        .ok_or_else(|| "neither CLAUDE_CONFIG_DIR nor HOME is set".to_string())
 }
 
 #[tool_handler(router = self.tool_router)]

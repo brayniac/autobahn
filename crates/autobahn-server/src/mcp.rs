@@ -330,6 +330,9 @@ pub struct LeadMarkArgs {
     pub project: String,
     /// The lead session's Claude Code session id.
     pub session_id: String,
+    /// One of the session's subagents, for the mark of its transcript;
+    /// omit for the session's own.
+    pub agent_id: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -843,7 +846,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Record your review of a worker's attempt at a task, before completing the task or sending it back. verdict: accept if it meets the acceptance criteria, else reject with findings. claims: check every Done and Decisions claim in the worker's handoff against the diff and the tests, one entry each, with supported true or false and the evidence. corrected_handoff: optionally, the handoff rewritten so every claim in it is true; set corrected_by if another model wrote it. You cannot review your own attempt. Returns the review id, attempt, verdict and the number of findings and claims, not their text."
+        description = "Record your review of a worker's attempt at a task, before completing the task or sending it back. verdict: accept if it meets the acceptance criteria, else reject with findings. claims: check every Done and Decisions claim in the worker's handoff against the diff and the tests, one entry each, with supported true or false and the evidence. corrected_handoff: optionally, the handoff rewritten so every claim in it is true; set corrected_by if another model wrote it. usage: the reviewer's token usage; from a Claude Code session, call autobahn-client's review_attempt with reviewer_agent_id instead, which reads it from the reviewer subagent's transcript and counts only what is new since that agent's last review. You cannot review your own attempt. Returns the review id, attempt, verdict and the number of findings and claims, not their text."
     )]
     async fn review_attempt(
         &self,
@@ -910,7 +913,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Where a lead session's recorded usage ends: the time (Unix ms) of the last message in its recorded windows, or none. autobahn-client's record_lead_usage calls this; a lead calls the client's tool, not this one."
+        description = "Where a lead session's recorded usage ends, for its own transcript or, with agent_id, one subagent's: the time (Unix ms) of the last message in its recorded windows, or none; for a subagent also review_mark, the last message counted on one of its reviews. autobahn-client's record_lead_usage calls this; a lead calls the client's tool, not this one."
     )]
     async fn lead_usage_mark(
         &self,
@@ -920,12 +923,12 @@ impl Mcp {
         let a = actor(&parts)?;
         out(self
             .svc
-            .lead_usage_mark(&a, &p.project, &p.session_id)
+            .lead_usage_mark(&a, &p.project, &p.session_id, p.agent_id.as_deref())
             .await)
     }
 
     #[tool(
-        description = "Store a lead session's usage windows (one UTC day and one model each, counts only) for a project. Windows ending at or before the session's mark were recorded before and are skipped; a window straddling the mark is refused. autobahn-client's record_lead_usage reads the transcript and calls this; a lead calls the client's tool, not this one."
+        description = "Store a lead session's usage windows (one UTC day and one model each, counts only) for a project, read from its own transcript or, with agent_id, one subagent's. Windows ending at or before the transcript's mark were recorded before and are skipped; a window straddling the mark is refused. autobahn-client's record_lead_usage reads the transcript and calls this; a lead calls the client's tool, not this one."
     )]
     async fn record_lead_usage(
         &self,

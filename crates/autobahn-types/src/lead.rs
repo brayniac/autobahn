@@ -10,11 +10,15 @@
 //! so a session that ran for days is split by message time and a usage read
 //! per day needs no further splitting.
 //!
-//! Only the main thread is counted: lines with `isSidechain: true` (older
-//! Claude Code wrote subagent turns into the session file) are skipped, and
-//! subagent transcripts are not read. A reviewer subagent's usage is recorded
-//! with its review (`review_attempt`'s `usage`), so counting it here would
-//! count it twice. Only counts are kept; no message text.
+//! In the session file only the main thread is counted: lines with
+//! `isSidechain: true` (older Claude Code wrote subagent turns into the
+//! session file) are skipped. Claude Code 2.1.x writes each subagent's turns
+//! to `<session id>/subagents/agent-<agent id>.jsonl` instead, every line
+//! with `isSidechain: true`; [`LeadWindows::subagent`] reads those. A
+//! subagent's transcript is its own stream with its own mark (AB-181): a
+//! review recorded with the agent's usage takes the messages after the
+//! agent's previous review, and lead usage takes the rest. Only counts are
+//! kept; no message text.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -27,6 +31,12 @@ use crate::usage::{MAX_COUNT, Usage};
 
 /// Milliseconds in a day.
 pub const DAY_MS: i64 = 86_400_000;
+
+/// The end of the server's refusal of a lead window that starts at or before
+/// its stream's mark and ends after it, for the session's own transcript and
+/// for a subagent's. autobahn-client matches on it to read the transcript
+/// again from the new mark.
+pub const MARK_STRADDLE: &str = "read only messages after the mark";
 
 /// One window of a lead session: the messages of one UTC day and one model
 /// after the mark.
@@ -67,6 +77,9 @@ pub struct LeadWindows {
     /// The time of the latest main-thread assistant message with a model
     /// call behind it, whether or not it is after the mark.
     last: Option<i64>,
+    /// Count `isSidechain: true` lines: set for a subagent's own transcript,
+    /// where every line has it.
+    sidechain: bool,
 }
 
 impl LeadWindows {
@@ -78,6 +91,16 @@ impl LeadWindows {
             kept: HashMap::new(),
             skipped: HashSet::new(),
             last: None,
+            sidechain: false,
+        }
+    }
+
+    /// As [`LeadWindows::new`], for a subagent's transcript
+    /// (`subagents/agent-<id>.jsonl`), whose lines are all sidechain lines.
+    pub fn subagent(after: Option<i64>) -> Self {
+        Self {
+            sidechain: true,
+            ..Self::new(after)
         }
     }
 
@@ -89,7 +112,7 @@ impl LeadWindows {
         let Ok(v) = serde_json::from_str::<Value>(line) else {
             return;
         };
-        if v["type"] != "assistant" || v["isSidechain"] == true {
+        if v["type"] != "assistant" || (v["isSidechain"] == true && !self.sidechain) {
             return;
         }
         let m = &v["message"];
@@ -204,23 +227,52 @@ impl LeadWindows {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct NewLeadUsage {
     pub session_id: String,
+    /// The session's subagent whose transcript (`<session
+    /// id>/subagents/agent-<agent id>.jsonl`) the windows were read from;
+    /// absent for the session's own transcript.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
     pub windows: Vec<LeadWindow>,
 }
 
-/// Where a lead session's recorded usage ends.
+/// Where a lead session's recorded usage ends, for its own transcript or
+/// one subagent's.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct LeadMark {
     pub session_id: String,
-    /// Unix ms of the last message in the session's recorded windows, in
-    /// any project; absent if none is recorded. Only messages after it are
-    /// recorded again.
+    /// The subagent the mark is for; absent for the session's own
+    /// transcript.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    /// Unix ms of the last message in the transcript's recorded windows, as
+    /// lead usage in any project or, for a subagent, on a review; absent if
+    /// none is recorded. Only messages after it are recorded as lead usage.
     pub mark: Option<i64>,
+    /// For a subagent: Unix ms of the last message counted on one of its
+    /// reviews; absent if none. A review takes the messages after it, and
+    /// lead windows of the agent after it are removed when it is recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_mark: Option<i64>,
+}
+
+/// The part of a subagent's transcript a review's usage was read from: its
+/// messages from `started_at` to `ended_at` (Unix ms of the first and last),
+/// all after the agent's previous review.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ReviewUsageWindow {
+    /// The Claude Code session that started the agent.
+    pub session_id: String,
+    pub agent_id: String,
+    pub started_at: i64,
+    pub ended_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RecordedLeadUsage {
     pub project: String,
     pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
     /// Windows stored.
     pub recorded: usize,
     /// Windows that end at or before the session's mark, so were recorded
@@ -228,6 +280,32 @@ pub struct RecordedLeadUsage {
     pub skipped: usize,
     /// The session's mark after this call.
     pub mark: Option<i64>,
+}
+
+/// The windows' usage summed into one, and the time of their first and
+/// last message; `None` for no windows. `cost_usd` is absent if any
+/// window's is.
+pub fn sum_windows(windows: &[LeadWindow]) -> Option<(Usage, i64, i64)> {
+    let first = windows.first()?;
+    let mut u = Usage {
+        cost_usd: Some(0.0),
+        ..Default::default()
+    };
+    let add = |a: &mut Option<i64>, b: Option<i64>| {
+        *a = Some(a.unwrap_or(0).saturating_add(b.unwrap_or(0)).min(MAX_COUNT));
+    };
+    let (mut start, mut end) = (first.started_at, first.ended_at);
+    for w in windows {
+        add(&mut u.input_tokens, w.usage.input_tokens);
+        add(&mut u.output_tokens, w.usage.output_tokens);
+        add(&mut u.cache_read_tokens, w.usage.cache_read_tokens);
+        add(&mut u.cache_write_tokens, w.usage.cache_write_tokens);
+        add(&mut u.turns, w.usage.turns);
+        u.cost_usd = u.cost_usd.zip(w.usage.cost_usd).map(|(a, b)| a + b);
+        start = start.min(w.started_at);
+        end = end.max(w.ended_at);
+    }
+    Some((u, start, end))
 }
 
 /// An RFC 3339 timestamp as Unix milliseconds.
@@ -322,6 +400,25 @@ mod tests {
         assert_eq!(sonnet9.model.as_deref(), Some("claude-sonnet-5-5"));
         assert_eq!(sonnet9.usage.cache_read_tokens, Some(100));
         assert!(sonnet9.usage.cost_usd.unwrap() > 0.0);
+    }
+
+    #[test]
+    fn a_subagent_transcript_counts_its_sidechain_lines() {
+        // s1 is the only sidechain message in transcript().
+        let mut sub = LeadWindows::subagent(None);
+        let mut main = LeadWindows::new(None);
+        for line in transcript().lines() {
+            sub.feed(line);
+            main.feed(line);
+        }
+        let turns = |w: Vec<LeadWindow>| w.iter().map(|w| w.usage.turns.unwrap()).sum::<i64>();
+        assert_eq!(turns(sub.finish()) - turns(main.finish()), 1);
+        let (u, start, end) = sum_windows(&lead_windows(&transcript(), None)).unwrap();
+        assert_eq!(u.turns, Some(3));
+        assert_eq!(u.input_tokens, Some(7));
+        assert_eq!(start, parse_ms("2026-12-08T23:59:00Z").unwrap());
+        assert_eq!(end, parse_ms("2026-12-09T11:00:00Z").unwrap());
+        assert!(sum_windows(&[]).is_none());
     }
 
     #[test]

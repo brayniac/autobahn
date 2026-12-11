@@ -28,8 +28,8 @@ follow the instructions in your prompt.
 | `checkpoint` | autobahn-client | commit, push and record a handoff; with `release`, stop working on the task |
 | `update_task` | autobahn | edit a task's body or acceptance criteria |
 | `list_attempts` | autobahn | a task's worker runs and their reviews |
-| `review_attempt` | autobahn | record your verdict on a worker's run, claim by claim |
-| `subagent_usage` | autobahn-client | a reviewer subagent's token usage, to pass to `review_attempt` |
+| `review_attempt` | autobahn-client | record your verdict on a worker's run, claim by claim, with the reviewer subagent's usage since its last review |
+| `subagent_usage` | autobahn-client | a subagent's cumulative token usage; not for recording a review |
 | `complete` | autobahn-client | finish a task whose work is in a git repository, then delete its merged `task/<ref>` branches |
 | `complete_task` | autobahn | finish a task with no git repository |
 
@@ -147,8 +147,10 @@ Do not complete a task on the worker's word.
    leave it ready or in backlog with the label. Do not leave an owner
    question only in a handoff: nobody asks the owner about it until someone
    does.
-5. Record the review with `review_attempt`, before step 6. It is the
-   label that decides whether the run becomes training data, so be exact:
+5. Record the review with autobahn-client's `review_attempt`, before
+   step 6. It takes the server's `review_attempt` arguments and records
+   the reviewer's usage with them. It is the label that decides whether
+   the run becomes training data, so be exact:
    - `verdict`: `accept` if the work meets the acceptance criteria, else
      `reject` with one `findings` entry per problem.
    - `claims`: every Done and Decisions claim in the worker's handoff, one
@@ -171,9 +173,23 @@ Do not complete a task on the worker's word.
      it prints no hash, the file is missing, uncommitted or modified:
      omit both. Omit both too when the brief is not a fixed file. Do not
      send empty strings.
-   - `usage`: if a Claude Code subagent (the Agent tool) did the review,
-     call `subagent_usage` with the agent id from its result and pass the
-     returned `usage` unchanged. Omit it otherwise; do not type numbers.
+   - `reviewer_agent_id`: the agent id of the Claude Code subagent (the
+     Agent tool) that did the review, from the Agent tool's result. The
+     client reads the agent's usage since its last recorded review from
+     its transcript, so a re-review by the same agent through
+     `SendMessage` records only the new round. Use the same agent id for
+     every round it reviews. Do not pass `subagent_usage`'s result as
+     `usage`: it is the agent's whole transcript and counts earlier rounds
+     again.
+   - `no_usage_reason`, only when no subagent did the review (you
+     reviewed in your own turns): one line saying so. A review with
+     neither `reviewer_agent_id`, `usage` nor `no_usage_reason` is
+     refused. `usage` is for a reviewer that is not a Claude Code
+     subagent on this machine and reports its own; do not type numbers.
+   - A re-review after your own fixes, or a pre-merge review with no
+     attempt (a release PR, a pin bump), has no `review_attempt`. Its
+     subagent's usage is counted as this session's lead usage by
+     `record_lead_usage`, so nothing more is needed.
    - `attempt`: the job's `attempt` id, from `wait_job` or `job_status`.
      If the job has none and its warning says the attempt was kept, it is
      uploaded when the client next starts and then appears in

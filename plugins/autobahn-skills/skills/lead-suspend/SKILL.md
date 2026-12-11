@@ -98,8 +98,9 @@ From the moment the person asks to suspend:
    worker's handoff you doubt, the acceptance criteria that are hard to
    verify, a file another job also touches.
 7. Reviews in progress: the PR, the head commit the review ran on, each
-   finding and whether it is answered, and whether `review_attempt` has
-   been recorded.
+   finding and whether it is answered, whether `review_attempt` has
+   been recorded, and the reviewer subagent's agent id, so the next lead
+   passes it as `reviewer_agent_id` if it records the review.
 8. Decisions made in the session and not yet filed as tasks or written
    anywhere else. File nothing new now; list them.
 9. The next dispatches, in order, each with the worker the dispatch policy
@@ -188,7 +189,9 @@ tokens or anything the project's rules keep out of the tracker in the doc.
 
 Call `record_lead_usage` with the project key, after the doc is written so
 the usage includes writing it. It sends this session's token usage since
-the last recording (counts only, no message text) as a project-level row;
+the last recording (counts only, no message text) as a project-level row,
+with that of its subagents (reviewers, watchers, searches) except what a
+review recorded with `reviewer_agent_id` already counts;
 calling it twice does not count anything twice. If it fails, give the
 error in step 5 and do not retry it in a loop. It can be recorded later
 from this machine by calling `record_lead_usage` with this session's id as

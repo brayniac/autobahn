@@ -126,6 +126,8 @@ fn review(verdict: Verdict, usage: Option<Usage>) -> NewReview {
         vec![]
     };
     NewReview {
+        usage_window: None,
+        usage_omitted: None,
         verdict,
         findings,
         claims: vec![ClaimCheck {

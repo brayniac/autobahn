@@ -655,6 +655,33 @@ impl Service {
             .clone()
             .and_then(|u| u.bounded())
             .unwrap_or_default();
+        if let Some(o) = &r.usage_omitted {
+            check_size("usage_omitted", o, MAX_TEXT_BYTES)?;
+        }
+        if let Some(w) = &r.usage_window {
+            // A usage_window deletes the agent's lead windows, which a held
+            // actor cannot record (record_lead_usage), so it cannot remove
+            // them either.
+            if actor.is_held() {
+                return Err(Error::Forbidden(format!(
+                    "{} is held and cannot pass usage_window: it removes lead usage, which \
+                     needs a trusted actor; pass usage without usage_window",
+                    actor.display
+                )));
+            }
+            super::accounting::check_stream_ids(&w.session_id, Some(&w.agent_id))?;
+            if r.usage.is_none() {
+                return Err(Error::Invalid(
+                    "usage_window is set but usage is not".into(),
+                ));
+            }
+            if w.started_at <= 0 || w.ended_at < w.started_at {
+                return Err(Error::Invalid(format!(
+                    "usage_window needs 0 < started_at <= ended_at: {} {}",
+                    w.started_at, w.ended_at
+                )));
+            }
+        }
 
         let mut tx = self.write_tx().await?;
         // The caller names the attempt. The client records an attempt after
@@ -678,6 +705,58 @@ impl Service {
             ));
         }
         let id = new_id();
+        // A subagent's review window takes the agent's messages after its
+        // previous review. Lead windows of the agent inside it were read by
+        // record_lead_usage before the review was recorded; they are
+        // removed, so each message counts once, on the review.
+        let mut lead_removed = 0;
+        if let Some(w) = &r.usage_window {
+            let (_, prev) =
+                super::accounting::stream_mark(&mut tx, actor, &w.session_id, Some(&w.agent_id))
+                    .await?;
+            if let Some(m) = prev
+                && w.started_at <= m
+            {
+                return Err(Error::Invalid(format!(
+                    "usage_window ({}..{}) overlaps agent {}'s last review, which counted \
+                     messages up to {m}; read only messages after the review mark",
+                    w.started_at, w.ended_at, w.agent_id
+                )));
+            }
+            let after = prev.unwrap_or(i64::MIN);
+            let straddles: Option<i64> = sqlx::query_scalar(
+                "SELECT ended_at FROM lead_usage WHERE session_id = ? AND agent_id = ? \
+                 AND started_at > ? AND started_at <= ? AND ended_at > ? LIMIT 1",
+            )
+            .bind(&w.session_id)
+            .bind(&w.agent_id)
+            .bind(after)
+            .bind(w.ended_at)
+            .bind(w.ended_at)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some(end) = straddles {
+                return Err(Error::Invalid(format!(
+                    "agent {}'s lead usage was recorded up to {end}, after usage_window's end \
+                     {}; read the transcript again",
+                    w.agent_id, w.ended_at
+                )));
+            }
+            // Not filtered by project, as the marks are not: the agent's
+            // messages are counted once across projects, so lead windows
+            // the timer recorded for another project move to the review's.
+            lead_removed = sqlx::query(
+                "DELETE FROM lead_usage WHERE session_id = ? AND agent_id = ? \
+                 AND started_at > ? AND ended_at <= ?",
+            )
+            .bind(&w.session_id)
+            .bind(&w.agent_id)
+            .bind(after)
+            .bind(w.ended_at)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        }
         // The corrected handoff is the reviewer's own unless it says otherwise.
         let corrected_by = match (&r.corrected_handoff, &r.corrected_by) {
             (None, _) => None,
@@ -688,8 +767,9 @@ impl Service {
             "INSERT INTO reviews (id, attempt_id, actor_id, agent, model, verdict, findings, claims, \
              corrected_handoff, corrected_by_agent, corrected_by_model, prompt_template, \
              prompt_template_version, created_at, input_tokens, output_tokens, \
-             cache_read_tokens, cache_write_tokens, turns, api_ms, cost_usd) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             cache_read_tokens, cache_write_tokens, turns, api_ms, cost_usd, usage_session_id, \
+             usage_agent_id, usage_started_at, usage_ended_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(&attempt_id)
@@ -712,6 +792,10 @@ impl Service {
         .bind(usage.turns)
         .bind(usage.api_ms)
         .bind(usage.cost_usd)
+        .bind(r.usage_window.as_ref().map(|w| w.session_id.as_str()))
+        .bind(r.usage_window.as_ref().map(|w| w.agent_id.as_str()))
+        .bind(r.usage_window.as_ref().map(|w| w.started_at))
+        .bind(r.usage_window.as_ref().map(|w| w.ended_at))
         .execute(&mut *tx)
         .await?;
         let unsupported = r.claims.iter().filter(|c| !c.supported).count();
@@ -728,6 +812,9 @@ impl Service {
                 "claims": r.claims.len(),
                 "unsupported_claims": unsupported,
                 "usage_recorded": usage != Usage::default(),
+                "usage_agent_id": r.usage_window.as_ref().map(|w| w.agent_id.as_str()),
+                "usage_omitted": r.usage_omitted,
+                "lead_windows_removed": lead_removed,
             }),
         )
         .await?;

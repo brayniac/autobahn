@@ -745,6 +745,8 @@ impl Sim {
                     (id.clone(), *by != a)
                 };
                 let review = NewReview {
+                    usage_window: None,
+                    usage_omitted: None,
                     verdict: Verdict::Accept,
                     findings: vec![],
                     claims: vec![],

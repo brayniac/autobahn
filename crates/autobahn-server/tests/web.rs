@@ -198,6 +198,8 @@ async fn world(ui_exclude: &[&str]) -> World {
         "WEB-1",
         &attempt.id,
         &NewReview {
+            usage_window: None,
+            usage_omitted: None,
             verdict: Verdict::Reject,
             findings: vec!["the form still <b>fails</b> on empty input".into()],
             agent: Some(AgentInfo {
@@ -3140,6 +3142,8 @@ async fn the_period_leaves_out_older_records() {
             "WEB-1",
             &attempt_id,
             &NewReview {
+                usage_window: None,
+                usage_omitted: None,
                 verdict: Verdict::Accept,
                 findings: vec![],
                 claims: vec![],

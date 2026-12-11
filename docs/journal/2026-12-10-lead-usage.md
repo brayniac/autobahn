@@ -180,6 +180,9 @@ first version. AB-158 also needs a usage read per day per project.
 - Counting subagent transcripts: double-counts reviews. Reopen if reviews
   stop recording their own usage, or with a way to tell review subagents
   from others (their `agent-<id>.meta.json` `description`, for example).
+  Reopened by AB-181 ([2026-12-11-review-usage.md](2026-12-11-review-usage.md)):
+  reviews mostly did not record their usage, and subagent transcripts are
+  now read with a mark per agent that a review's window also moves.
 
 ## Limits
 

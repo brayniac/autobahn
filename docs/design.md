@@ -4943,14 +4943,52 @@ Code subagent did the review, autobahn-client's `subagent_usage` tool reads
 its transcript and returns the `usage` to pass on. Claude Code 2.1 writes a
 subagent's transcript to
 `<profile>/projects/<project dir>/<session id>/subagents/agent-<agent id>.jsonl`
-(`subagent_usage` searches every project directory), with `agent-<agent id>.meta.json` (`description`, `model`, `toolUseId`)
-beside it; the Agent tool's result names the agent id, and the profile is
+(`subagent_usage` searches every project directory), with
+`agent-<agent id>.meta.json` (`description`, `model`, `toolUseId`) beside it;
+the Agent tool's result names the agent id, and the profile is
 `CLAUDE_CONFIG_DIR`, else `~/.claude`. A transcript's `assistant` lines carry
 each message's final usage, so `subagent_usage` sums distinct message ids
 and its output count is exact. The transcript has no cost; `subagent_usage`
 computes a notional one from list prices for the models whose price was
 fitted (`claude-opus-5-5`, $4 per million input tokens; `claude-sonnet-5-5`,
 $2), and leaves it out for others.
+
+`subagent_usage` returns the agent's whole transcript. One reviewer agent
+often reviews several rounds (re-reviews go to the same agent through
+`SendMessage`), so passing its result on every round counts earlier rounds
+again. On 2026-12-11, 2 of 27 reviews had usage: leads skipped the optional
+`usage`. autobahn-client therefore has a `review_attempt` of its own
+(AB-181). It takes the server tool's arguments plus `reviewer_agent_id`,
+`reviewer_session_id`, `usage` and `no_usage_reason`, and refuses a call
+with none of `reviewer_agent_id`, `usage` or `no_usage_reason`, so a review
+recorded without usage says why. With `reviewer_agent_id` the client finds
+the agent's transcript, takes the session id from its path, asks the server
+for the agent's `review_mark` (`lead_usage_mark` with `agent_id`), reads the
+messages after it, and sends their summed usage with `usage_window`: the
+session id, the agent id and the times of the first and last message
+counted. It refuses when there is no message after the mark; the error
+says to check `list_attempts` first, because after a call whose response
+was lost the review is already recorded and its window moved the mark. The
+client also refuses a mark without `agent_id`: a server older than 0016
+ignores `agent_id` and returns the session's own mark. The reason
+given with `no_usage_reason` is kept in the review's `attempt_reviewed`
+event as `usage_omitted`.
+
+The server stores the window in `reviews.usage_session_id`,
+`usage_agent_id`, `usage_started_at` and `usage_ended_at` (migration 0016).
+An agent's `review_mark` is the latest `usage_ended_at` of its reviews, so
+the next review counts only later messages. The server refuses a window
+that starts at or before the review mark, and a window while one of the
+agent's lead windows after the review mark ends after the window's end; in
+either case the client reads the transcript again, once. It deletes the
+agent's lead windows after the review mark that end within the window, in
+the same transaction as the review, and counts them in the event's
+`lead_windows_removed`. A message is therefore counted once, and a message
+a review covers is counted on the review: if `record_lead_usage` recorded it
+first, the review deletes that lead window. The delete is not filtered by
+project, as the marks are not, so a lead window the timer recorded for
+another project moves to the review's project. A held actor cannot pass
+`usage_window`, as it cannot record lead usage.
 
 #### Lead-session usage
 
@@ -4972,10 +5010,9 @@ session's windows, in any project), reads the transcript a line at a time,
 and keeps the main-thread `assistant` messages whose first line's
 `timestamp` is after the mark (`autobahn_types::lead`). A message is a
 distinct `message.id`; lines with `isSidechain: true` and messages whose
-model starts with `<` (`<synthetic>`) are skipped, and subagent transcripts
-are not read, because a reviewer subagent's usage is stored with its review.
-The windows go to the server's `record_lead_usage` in one call (at most 732;
-later days wait for the next call). The cost is notional, from the list
+model starts with `<` (`<synthetic>`) are skipped. The windows go to the
+server's `record_lead_usage` in one call (at most 732; later days wait for
+the next call). The cost is notional, from the list
 prices `subagent_usage` uses, and absent for other models. Reading a 38 MB
 transcript of 1,139 messages over three days took 25 ms in a release build.
 
@@ -5010,6 +5047,28 @@ skill calls the tool at the start of a lead session and the lead-suspend
 skill at the end, so a session's usage is in the tracker within 30 minutes
 and up to date at suspend. A worker's process (`AUTOBAHN_WORKER` set)
 refuses the tool: a worker's usage is recorded with its attempt.
+
+The same call records the session's subagents (AB-181): every
+`<session id>/subagents/agent-<agent id>.jsonl` beside the session's file,
+read the same way except that its lines, all `isSidechain: true`, are
+counted. Each is a stream of its own, stored with `lead_usage.agent_id` set
+(NULL for the session's own transcript; migration 0016 adds the column and
+puts it in the unique index). A subagent's mark is the later of its latest
+lead window and its latest review window, so a message a review counted is
+not counted again as lead usage. A review recorded after the agent's
+windows were recorded as lead usage deletes the windows it covers (see
+Review usage). This counts watcher and search agents, and reviewers of
+reviews that have no attempt (a re-review after the lead's own fixes, the
+pre-merge review of a release PR), which no review records. A subagent that
+fails to record is reported in the result's `subagent_errors` and does not
+stop the others; against a server older than migration 0016, whose
+`lead_usage_mark` returns no `agent_id`, every subagent fails this way with
+an error saying to upgrade the server first. A subagent's recording that
+races another is read again once, as the session's is: the server's refusal
+of a straddling window ends with `autobahn_types::lead::MARK_STRADDLE` for
+both kinds of stream, and the client matches on it. Subagent windows are
+attributed to tasks by the same lease-interval rule as the session's own
+windows.
 
 A window is attributed to a task only when exactly one of the project's
 tasks has a lease interval overlapping it. A lease interval runs from a

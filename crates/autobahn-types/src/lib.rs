@@ -399,6 +399,17 @@ pub struct NewReview {
     /// subscription use.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<usage::Usage>,
+    /// The part of a Claude Code subagent's transcript `usage` was read
+    /// from. autobahn-client's `review_attempt` sets it with `usage`; it is
+    /// not for a caller to fill in. The server keeps the window, so the
+    /// agent's next review counts only messages after it, and removes the
+    /// lead-usage rows of that agent inside it, so no message counts twice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_window: Option<lead::ReviewUsageWindow>,
+    /// Why the review is recorded without usage, when it was. Kept in the
+    /// review's event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_omitted: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
