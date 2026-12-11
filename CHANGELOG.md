@@ -37,6 +37,10 @@ and a `v<digit>` tag builds the server's Debian package.
   review", since the lead answers it while reviewing the attempt (AB-175). An
   open question on a task in any other state still reads "Needs you". The
   `attention` tool output is unchanged.
+- autobahn-server: the same holds for an open question on a task that is in
+  progress after being claimed from review, which is how the lead or a worker
+  holds a task in review (AB-176). A task claimed from ready or backlog still
+  reads "Needs you".
 - autobahn-server: `/usage` is drawn by the Svelte app too (AB-168). The URL,
   `?days=` (1 to 365, anything else means 30), the figures (costs
   round to the same cents), the notes, the tab title and `/usage.json` are
