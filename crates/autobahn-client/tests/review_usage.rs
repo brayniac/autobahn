@@ -264,10 +264,10 @@ async fn a_second_review_by_the_same_agent_gets_only_the_usage_after_the_first()
 }
 
 /// record_lead_usage reads the session's subagent transcripts. A watcher
-/// agent is counted as lead usage. A reviewer's windows are counted until a
-/// review takes them: then they count on the review and not as lead usage,
-/// whichever was recorded first, and later messages of the same agent count
-/// as lead usage again.
+/// agent is counted as lead usage. A reviewer's messages a review covers
+/// count on the review, not as lead usage: if record_lead_usage recorded them
+/// first, the review deletes those lead windows. Later messages of the same
+/// agent count as lead usage again.
 #[tokio::test]
 async fn lead_usage_counts_subagents_except_windows_recorded_on_a_review() {
     let w = world().await;

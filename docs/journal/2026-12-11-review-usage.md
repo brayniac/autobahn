@@ -5,7 +5,7 @@ updated: 2026-12-11
 task: AB-181
 branch: task/ab-181
 prs: []
-commits: [e44804c, 199d820, 111f3f6, 568cc9f]
+commits: [e44804c, 199d820, 111f3f6, 568cc9f, d91d499, 276f661]
 ---
 # Review usage that is hard to omit, and subagents in lead usage
 
@@ -58,6 +58,18 @@ in one project (task AB-181's body). Four causes, from the task:
   `review_mark`.
 - Skills (autobahn-skills 0.4.11), docs/design.md ("Review usage",
   "Lead-session usage"), CHANGELOG.
+- After review (276f661): the client's MCP instructions
+  (`crates/autobahn-client/src/mcp.rs`, `DISPATCH_GUIDANCE`) and the
+  unreviewed-jobs notice (`crates/autobahn-client/src/notices.rs`) point at
+  the client's `review_attempt` with `reviewer_agent_id`, and name the
+  server tool only for a reviewer that is not a Claude Code subagent. The
+  server's straddle refusal for both stream kinds ends with
+  `autobahn_types::lead::MARK_STRADDLE`, which `lead_usage.rs` matches; it
+  matched only "overlaps session" before, so a subagent's race was never
+  retried. The client refuses a subagent mark without `agent_id` (a server
+  older than 0016) in both `record_lead_usage` (as a `subagent_errors`
+  entry) and `review_attempt`. The server refuses `usage_window` from a held
+  actor.
 
 ## Decisions
 
@@ -93,6 +105,18 @@ in one project (task AB-181's body). Four causes, from the task:
 - A review whose agent has no message after its review mark is refused by
   the client, not recorded with zero usage: it means the wrong agent id, or
   a review already recorded.
+- The `review_attempt` DELETE of an agent's lead windows is not filtered
+  by project, on purpose. The marks are per (session, agent) across
+  projects, so a message is counted once across projects; filtering the
+  delete by project would leave a lead window the timer recorded under
+  another project alongside the review that covers the same messages,
+  counting them twice. The usage moves to the review's project, which is
+  the project of the task reviewed. Reopen if lead usage must stay in the
+  project it was first recorded for; that needs a per-project mark.
+- A held actor cannot pass `usage_window`: it removes lead usage, and a
+  held actor cannot record lead usage (`refuse_held_project_write` in
+  `record_lead_usage`). A held actor can still record a review without the
+  window.
 - Back-fill (item 3): by lead usage, not by adding usage to existing
   reviews. A past review records no agent id, so matching a transcript to a
   review would rest on the agent's `description` in `agent-*.meta.json`
@@ -129,7 +153,10 @@ in one project (task AB-181's body). Four causes, from the task:
 - If a `review_attempt` call's response is lost and the tracker client
   resends it, the resend is refused as overlapping the agent's last review,
   the client reads again, finds no new message and returns an error, though
-  the review was recorded. `list_attempts` shows it.
+  the review was recorded. The error says to check `list_attempts` for a
+  review already recorded and to use `no_usage_reason` only if there is
+  none; following `no_usage_reason` first would record a second review of
+  the same attempt.
 - A subagent of a subagent: I don't know where Claude Code writes its
   transcript. Only files directly in `<session>/subagents/` are read.
 - Each recording makes two server calls per subagent with new messages
@@ -160,3 +187,15 @@ in one project (task AB-181's body). Four causes, from the task:
   - No refusal of a lead window ending after the review window, no refusal
     of a window overlapping the previous review, and the session's own mark
     counting agent rows each fail the server test.
+- After review, new tests, each mutation applied alone and reverted (on
+  276f661):
+  - `a_subagent_recording_that_races_another_reads_again_from_the_new_mark`
+    (`crates/autobahn-client/tests/lead_usage.rs`): `STRADDLE` set back to
+    "overlaps session" fails it.
+  - `a_server_without_subagent_marks_is_refused_per_subagent` (same file;
+    emulates a pre-0016 server by removing `agent_id` from the
+    `lead_usage_mark` request): removing the `refuse_old_server` call in
+    `record_from_mark` fails it.
+  - `a_held_actor_cannot_pass_a_usage_window`
+    (`crates/autobahn-server/tests/lead_usage.rs`): `if false &&` on the
+    held check in `review_attempt` fails it.

@@ -13,11 +13,10 @@ and a `v<digit>` tag builds the server's Debian package.
   and adds four nullable `usage_*` columns and an index to `reviews`. It
   changes no existing row.
 - Upgrade the server before the client. Against an older server the new
-  client's `record_lead_usage` gets the session's own mark for every
-  subagent, so it can record a subagent's messages as the session's own or
-  fail with "overlaps session", and its `review_attempt` records the usage
-  without the window, so the agent's next review counts the same messages
-  again. An older client works against the new server.
+  client's `record_lead_usage` records the session's own transcript and
+  reports each subagent in `subagent_errors` with an error saying to
+  upgrade the server, and its `review_attempt` with `reviewer_agent_id` is
+  refused the same way. An older client works against the new server.
 - Reinstall autobahn-client and the autobahn-skills plugin (0.4.11).
 
 ### Added
@@ -40,7 +39,7 @@ and a `v<digit>` tag builds the server's Debian package.
   covers. The result lists the subagents recorded in `subagents` and
   failures in `subagent_errors`.
 - autobahn-server: `review_attempt` accepts `usage_window` (set by the
-  client's tool) and `usage_omitted`; `lead_usage_mark` and
+  client's tool; refused for a held actor) and `usage_omitted`; `lead_usage_mark` and
   `record_lead_usage` accept `agent_id`, and `lead_usage_mark` returns
   `review_mark` for a subagent.
 
