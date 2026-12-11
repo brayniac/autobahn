@@ -405,9 +405,9 @@ const NEEDS_YOU_KINDS: [&str; 2] = ["open_questions", "proposed"];
 const WITH_LEAD_KINDS: [&str; 4] = ["review", REVIEW_QUESTION, "failed_attempt", "lease_expired"];
 
 /// The overview's own kind for an `open_questions` item whose task is in
-/// review, or in progress after being claimed from review. The lead answers
-/// it while reviewing the attempt, so it counts
-/// toward "With lead". The attention service does not produce this kind.
+/// review, or in progress after being claimed from review. The lead holds
+/// such a task, so the question counts toward "With lead". The attention
+/// service does not produce this kind.
 const REVIEW_QUESTION: &str = "open_question_in_review";
 
 /// What the reason of a badge calls each attention kind: the phrase for a
@@ -552,7 +552,7 @@ async fn overview_data(
     let period = usage::Period::ending(svc.clock().now(), days);
     // Attention items by kind, per project. Needs you and With lead count
     // these; the other badge rules use the task counts from `project_brief`.
-    // The badge adds no query.
+    // The badge adds one query, claimed_from_review below.
     let mut attention: HashMap<String, HashMap<String, usize>> = HashMap::new();
     let mut attention_total: HashMap<String, usize> = HashMap::new();
     let items = svc.attention(&v, None).await?;

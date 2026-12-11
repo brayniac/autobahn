@@ -5640,14 +5640,15 @@ in this order:
 1. The project's own status is not active (`paused` or `done`): grey, the
    status as the word ("paused").
 2. Needs you (red): at least one attention item of a kind the owner has
-   to decide — `open_questions` (the latest handoff of a task that is not in
-   review has open questions) or `proposed` (tasks waiting for
-   `accept_task`). `blocked` is not one of them; it is a later rule.
-3. With lead (indigo): at least one attention item of kind `review`, an
-   `open_questions` item on a task that is itself in review or in progress
-   after being claimed from review (`in_progress_from = 'review'`),
-   `failed_attempt` or `lease_expired`, and none of the kinds above. The lead session or an
-   agent handles these, so the owner has nothing to do. The reason names the
+   to decide — `open_questions` (the latest handoff of a task that is neither
+   in review nor in progress after a claim from review has open questions)
+   or `proposed` (tasks waiting for `accept_task`). `blocked` is not one of
+   them; it is a later rule.
+3. With lead (indigo): no kind above, and at least one item of kind
+   `review`, `failed_attempt` or `lease_expired`, or an `open_questions`
+   item on a task in review or in progress after a claim from review
+   (`in_progress_from = 'review'`). The lead session or an agent handles
+   these, so the owner has nothing to do. The reason names the
    question as "open question in review"; the order is review, open question
    in review, failed attempt, expired lease. The attention service and the
    MCP `attention` tool list the question as `open_questions`; only the
@@ -5658,10 +5659,11 @@ in this order:
 6. Ready (blue): at least one ready task with nobody on it.
 7. Quiet (grey): none of the above.
 
-Needs you and With lead count the attention list the page already reads;
-the other rules use the task counts from `project_brief`. The badge adds no
-query. The overview's last activity is relative ("just now" under a minute,
-then "N min ago", "N h ago", "N d ago", "N mo ago", and "never" for a project
+Needs you and With lead count the attention list the page already reads,
+plus the refs from `Service::claimed_from_review` (one query); the other
+rules use the task counts from `project_brief`. The overview's last
+activity is relative ("just now" under a minute, then "N min ago",
+"N h ago", "N d ago", "N mo ago", and "never" for a project
 with no events), computed against the server's clock at render time; the
 cell's `title` carries the exact UTC timestamp. `rel_age` is the one place
 that decides those words.
