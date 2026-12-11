@@ -334,9 +334,10 @@ impl OutsideGroups {
 /// The process groups holding a descendant of a member of group `pgid`,
 /// other than `pgid` itself, found by following parent pids down from its
 /// members. Never includes group 0 or 1, this process's group, or the group
-/// of any of this process's ancestors (the client and the lead that
-/// started it), so signalling the result cannot reach the supervisor or
-/// its lead.
+/// of any of this process's ancestors, so signalling the result cannot
+/// reach the caller. The supervisor, the caller in practice, runs in a
+/// session of its own, so the client's and the lead's groups are out of
+/// reach anyway.
 pub fn outside_groups(pgid: i32) -> io::Result<OutsideGroups> {
     Ok(outside_groups_in(
         &all_processes()?,
@@ -897,8 +898,8 @@ mod tests {
         assert_eq!(pids, vec![110, 111, 121]);
     }
 
-    /// A descendant in the caller's group or an ancestor's group (the lead
-    /// started the client, which started the worker) is never returned.
+    /// A descendant in the caller's group (40), its parent's group (20) or
+    /// group 1 is never returned.
     #[test]
     fn outside_groups_never_returns_the_callers_or_its_ancestors_groups() {
         let all = [

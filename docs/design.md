@@ -3601,16 +3601,15 @@ Ruled out:
 
 A process that a tool call left running in its own group, as a direct
 child of the worker, keeps counting as progress, and that worker runs to
-its cap. This was kept on review in AB-104: a rule that stops counting a
-child after the idle timeout with no CPU time and no output would also stop
-counting a legitimate wait (`gh run watch`, a `sleep` loop polling a remote
-run) that uses next to no CPU, and the cap bounds the cost. A
-`claude-stream-json` worker with a background task running is not finished
-at its result (below) either way. So does a child that one of the worker's MCP servers starts in
-a group of its own, since the MCP servers are members of the worker's
-group. A daemon that forked twice is reparented to a process outside the
-worker's group (init, or a subreaper such as `systemd --user`) and does
-not count.
+its cap. So does a child that one of the worker's MCP servers starts in a
+group of its own, since the MCP servers are members of the worker's group.
+A daemon that forked twice is reparented to a process outside the worker's
+group (init, or a subreaper such as `systemd --user`) and does not count.
+The rule was kept on review in AB-104: a rule that stops counting a child
+after the idle timeout with no CPU time and no output would also stop
+counting a wait the worker prompt asks for (`gh run watch`, a `sleep` loop
+polling a remote run), which uses next to no CPU, and the cap bounds the
+cost.
 
 `extend_job`. The MCP tool takes a job id and a number of minutes
 (1-1440). It writes `extend.<ms>-<pid>-<random>` in the control directory,
@@ -3651,7 +3650,9 @@ a tool call that ignores SIGTERM is then killed at once. A group is
 signalled again only while one of the members recorded for it is still in
 it, so a group id that emptied and was reused is left alone. Never
 signalled: groups 0 and 1, the supervisor's own group, and the group of any
-of the supervisor's ancestors (the client and the lead). The same groups
+of the supervisor's ancestors. The supervisor runs in a session of its own
+(it forks and calls `setsid`), so no descendant of the worker can be in the
+client's or the lead's group; the exclusion is a second guard. The same groups
 get SIGKILL whenever `kill_group` kills the worker's group: on `cancel_job`,
 on a signal to the supervisor, and after the worker exits (descendants of
 the group's remaining members only, since the worker's own children were

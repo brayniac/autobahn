@@ -60,7 +60,7 @@ and could keep running after the job ended.
   process could become leader of a group with that id within the grace
   period.
 - The supervisor's group and its ancestors' groups are excluded. The
-  supervisor calls `setsid` (supervisor.rs, `run_job_main`), so no
+  supervisor forks and calls `setsid` (supervisor.rs), so no
   descendant of the worker can join the lead's group; the exclusion is a
   second guard and costs one walk up the parent chain.
 - Kept: a live child of the worker in another group counts as progress for
@@ -97,6 +97,20 @@ no chance to forward anything.
   3. No read of the groups before the SIGTERM: the deadline test and the
      ignores-SIGTERM test fail ("survived the deadline"); cancel passes, as
      expected, since `kill_group` reads them before its SIGKILL.
+  4. No read of the groups in `kill_group_with`: the cancel test fails
+     ("survived cancel_job"); the other two pass, since `term_then_kill`
+     read the groups before the SIGTERM.
+- Re-checked by a second worker on the same day: mutations 1-3 re-run with
+  the results above, mutation 4 added, and the four tool-call tests run
+  with `sh` resolving to `/bin/dash` (a `sh -> /bin/dash` symlink first in
+  `PATH`, which dispatch passes to the worker): pass. Not run on Linux
+  locally; the pi rack-ci target is the first Linux run.
+- The Claude Code check above was repeated by the second worker with the
+  same result (tool call pgid = its pid, marker written, both gone 5 s
+  after SIGTERM to `claude`). From inside a dispatched Claude Code worker,
+  `ps` showed its Bash tool shell in a group of its own, a child of
+  `claude`, which leads the worker's group, under a supervisor whose
+  parent is pid 1.
 
 ## Left to do
 
