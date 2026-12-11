@@ -292,8 +292,7 @@ sanitized the string.
 | Page | What it needs |
 |---|---|
 | `/activity` | Done in AB-166 ([entry](2026-12-10-web-ui-activity.md)): `ActivityData`, `/activity.json`. |
-| `/p/KEY/about` | `AboutData` with `summary_html` from `markdown::render`; the first `{@html}`, with the per-line eslint exception. |
-| `/d/KEY/path` | Doc page: `DocData` with server-rendered `html`. |
+| `/p/KEY/about`, `/d/KEY/path` | Done in AB-167 ([entry](2026-12-10-web-ui-markdown-pages.md)): `AboutData`, `DocData`, `/p/KEY/about.json`, `/d.json/KEY/path`; the only two `{@html}` lines. |
 | `/usage` | Port with the usage JSON already served by `/usage.json`; Chart.js as an npm dependency (4.6.3 exact) and the per-day chart as a component; delete `CHART_JS_PATH` and the checksum test once no askama page loads it. |
 | `/` | Overview: the status badge rules stay in Rust (`status_badge`, `rel_age`), the JSON carries label, class and reason; `Heatmap.svelte` replaces `static/charts.js`'s heatmap code. |
 | `/p/KEY` | Board, workstream legend and `?ws=` filter, usage section, activity, docs. The largest page; `workstream_colors` stays in Rust and the JSON carries the palette index. |

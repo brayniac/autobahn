@@ -69,3 +69,21 @@ data: string,
  * Set when the event is a handoff.
  */
 handoff_title: string | null, left_to_do: string | null, };
+
+export type AboutData = { key: string, name: string, 
+/**
+ * The summary through `markdown::render` (raw HTML escaped, unsafe link
+ * schemes removed), or `None` when the summary is empty. The page puts
+ * it in the DOM with `{@html}`.
+ */
+summary_html: string | null, };
+
+export type DocData = { title: string, project: string, path: string, version: number, updated_by: string, 
+/**
+ * Update time, formatted by `ts::fmt` (UTC).
+ */
+updated_at: string, 
+/**
+ * The body through `markdown::render`, as for `AboutData::summary_html`.
+ */
+html: string, };

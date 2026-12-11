@@ -161,6 +161,33 @@ pub(super) struct ActivityItem {
     pub left_to_do: Option<String>,
 }
 
+/// `/p/KEY/about` and `/p/KEY/about.json`: a project's summary.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct AboutData {
+    pub key: String,
+    pub name: String,
+    /// The summary through `markdown::render` (raw HTML escaped, unsafe link
+    /// schemes removed), or `None` when the summary is empty. The page puts
+    /// it in the DOM with `{@html}`.
+    pub summary_html: Option<String>,
+}
+
+/// `/d/KEY/path` and `/d.json/KEY/path`: one project doc.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct DocData {
+    pub title: String,
+    pub project: String,
+    pub path: String,
+    pub version: i64,
+    pub updated_by: String,
+    /// Update time, formatted by `ts::fmt` (UTC).
+    pub updated_at: String,
+    /// The body through `markdown::render`, as for `AboutData::summary_html`.
+    pub html: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -175,6 +202,8 @@ mod tests {
             InboxItem::decl(&cfg),
             ActivityData::decl(&cfg),
             ActivityItem::decl(&cfg),
+            AboutData::decl(&cfg),
+            DocData::decl(&cfg),
         ];
         let mut out = String::from(
             "// Generated from crates/autobahn-server/src/web/app.rs by ts-rs. Do not edit.\n\

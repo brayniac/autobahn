@@ -1,6 +1,0 @@
-{% extends "web/base.html" %}
-{% block content %}
-<h1>{{ title }}</h1>
-<p class="muted"><a href="/p/{{ project|urlencode }}">{{ project }}</a> · {{ path }} · version {{ version }} · {{ updated_by }}, {{ updated_at }}</p>
-<div class="md">{{ body_html|safe }}</div>
-{% endblock %}

@@ -12,6 +12,8 @@ describe("built shells", () => {
   it("include the ported pages", () => {
     expect(shells).toContain("inbox.html");
     expect(shells).toContain("activity.html");
+    expect(shells).toContain("about.html");
+    expect(shells).toContain("doc.html");
   });
 
   for (const shell of shells) {

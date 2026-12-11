@@ -3,6 +3,24 @@
 Changes to autobahn-server and autobahn-client. Both are versioned together,
 and a `v<digit>` tag builds the server's Debian package.
 
+## Unreleased
+
+### Upgrading
+
+- A proxy in front of the server must forward `/assets/`; otherwise
+  `/p/KEY/about` and `/d/KEY/path`, now drawn by scripts from `/assets/`, are
+  blank, as `/inbox` and `/activity` already are (0.1.22).
+
+### Changed
+
+- autobahn-server: `/p/KEY/about` and `/d/KEY/path` are drawn by the Svelte
+  app too (AB-167). The URLs, the markdown rendering (done by the server,
+  with raw HTML escaped and unsafe link schemes removed), the 404 for a
+  hidden or missing project or doc, the tab title and the styling are
+  unchanged; the pages now need JavaScript. Their data is also served as
+  JSON at `/p/KEY/about.json` and `/d.json/KEY/path`, under the same Host
+  check.
+
 ## 0.1.22 - 2026-12-10
 
 ### Upgrading from 0.1.21
