@@ -2833,18 +2833,31 @@ fn suspended_ms(wall_start: u64, wall_now: u64, timer_elapsed: Duration) -> u64 
 /// The wait goes on after the worker process exits while other members of
 /// its group are still running, so an agent started by a wrapper that dies
 /// on SIGTERM still gets the grace period to write its handoff.
+///
+/// The groups of the worker's descendants in other groups (running tool
+/// calls, [`procs::outside_groups`]) get SIGTERM with the worker and SIGKILL
+/// with its group (AB-104). They are found before the SIGTERM and again
+/// each second while the worker's group is alive, because a descendant is
+/// reparented once its parent exits and can no longer be traced. The grace
+/// period ends when the worker's group is empty, whether or not those
+/// groups are.
 async fn term_then_kill(
     pgid: Option<u32>,
     child: &mut tokio::process::Child,
     grace: Duration,
     mut cancel_requested: impl FnMut() -> bool,
 ) -> Grace {
+    let mut outside = procs::OutsideGroups::default();
     if let Some(pid) = pgid {
+        if let Ok(o) = procs::outside_groups(pid as i32) {
+            outside = o;
+        }
         // SAFETY: killpg has no memory-safety preconditions; a stale pid
         // fails with ESRCH, which is ignored.
         unsafe {
             libc::killpg(pid as libc::pid_t, libc::SIGTERM);
         }
+        outside.signal(libc::SIGTERM);
     }
     let end = tokio::time::sleep(grace);
     tokio::pin!(end);
@@ -2870,11 +2883,28 @@ async fn term_then_kill(
                 if cancel_requested() {
                     break Grace::Canceled;
                 }
+                // A tool call started since the SIGTERM.
+                if let Some(g) = pgid
+                    && let Ok(now) = procs::outside_groups(g as i32)
+                {
+                    let new = procs::OutsideGroups {
+                        pgids: now
+                            .pgids
+                            .iter()
+                            .copied()
+                            .filter(|p| outside.pgids.binary_search(p).is_err())
+                            .collect(),
+                        pids: now.pids.clone(),
+                    };
+                    new.signal(libc::SIGTERM);
+                    outside.merge(now);
+                }
             }
         }
     };
-    // The rest of the group, and the worker if it ignored SIGTERM.
-    dispatch::kill_group(pgid, child).await;
+    // The rest of the group, the worker if it ignored SIGTERM, and the
+    // descendants' groups.
+    dispatch::kill_group_with(pgid, child, outside).await;
     how
 }
 

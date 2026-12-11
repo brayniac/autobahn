@@ -4342,6 +4342,115 @@ async fn a_running_tool_call_keeps_a_quiet_worker_alive() {
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
 }
 
+/// Wait up to 10 s for `path` to exist, and return its trimmed contents.
+async fn read_when_written(path: &Path) -> String {
+    for _ in 0..200 {
+        if let Ok(s) = std::fs::read_to_string(path)
+            && !s.trim().is_empty()
+        {
+            return s.trim().to_string();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("{} was not written", path.display());
+}
+
+/// Wait up to 10 s for process `pid` to be gone (or a zombie).
+async fn gone(pid: &str) -> bool {
+    for _ in 0..200 {
+        if !alive(pid) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    false
+}
+
+/// A worker running a tool call in a process group of its own, as Claude
+/// Code and pi run their bash tools: perl moves the child to its own group
+/// (dash turns `set -m` off without a terminal). The child writes its pid
+/// to `trajectory/tool.pid`, and on SIGTERM writes `trajectory/tool.term`
+/// and exits; the worker waits for it.
+fn worker_with_a_tool_call(s: &Setup) -> PathBuf {
+    script(
+        s,
+        "tool.sh",
+        r#"perl -e 'setpgrp(0, 0); my $d = shift; $SIG{TERM} = sub { open(my $f, ">", "$d/tool.term"); print $f "term\n"; close $f; exit 0 }; open(my $f, ">", "$d/tool.pid.tmp"); print $f "$$\n"; close $f; rename("$d/tool.pid.tmp", "$d/tool.pid"); sleep 300' "$AUTOBAHN_JOB_DIR/trajectory" &
+wait $!"#,
+    )
+}
+
+/// A tool call running in a group of its own when the worker reaches its
+/// cap gets SIGTERM with the worker, and is gone after the job ends
+/// (AB-104). Before AB-104 only the worker's group was signalled and the
+/// tool call kept running.
+#[tokio::test]
+async fn a_tool_call_in_its_own_group_is_stopped_at_the_deadline() {
+    let s = setup().await;
+    let w = worker_with_a_tool_call(&s);
+    let d = deadline_dispatcher(&s, &w, |h| {
+        h.timeout_ms = Some(3000);
+        h.term_grace_ms = Some(5000);
+    });
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let traj = job.log.parent().unwrap().join("trajectory");
+    let pid = read_when_written(&traj.join("tool.pid")).await;
+    assert!(alive(&pid));
+    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    assert_eq!(job.end.as_deref(), Some("timed_out"), "{:?}", job.error);
+    assert!(gone(&pid).await, "tool call {pid} survived the deadline");
+    assert!(
+        traj.join("tool.term").exists(),
+        "the tool call did not get SIGTERM"
+    );
+}
+
+/// A tool call in a group of its own that ignores SIGTERM is killed by
+/// `cancel_job` (AB-104).
+#[tokio::test]
+async fn a_tool_call_in_its_own_group_is_killed_by_cancel() {
+    let s = setup().await;
+    let w = script(
+        &s,
+        "deaf-tool.sh",
+        r#"perl -e 'setpgrp(0, 0); $SIG{TERM} = "IGNORE"; my $d = shift; open(my $f, ">", "$d/tool.pid.tmp"); print $f "$$\n"; close $f; rename("$d/tool.pid.tmp", "$d/tool.pid"); sleep 300' "$AUTOBAHN_JOB_DIR/trajectory" &
+wait $!"#,
+    );
+    let d = deadline_dispatcher(&s, &w, |h| {
+        h.timeout_ms = Some(60_000);
+    });
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let traj = job.log.parent().unwrap().join("trajectory");
+    let pid = read_when_written(&traj.join("tool.pid")).await;
+    assert!(alive(&pid));
+    let job = d.cancel(&job.id).await.unwrap();
+    assert_eq!(job.end.as_deref(), Some("canceled"), "{:?}", job.error);
+    assert!(gone(&pid).await, "tool call {pid} survived cancel_job");
+}
+
+/// A tool call in a group of its own that ignores SIGTERM is killed with
+/// the worker's group at the end of the grace period (AB-104).
+#[tokio::test]
+async fn a_tool_call_that_ignores_sigterm_is_killed_after_the_grace() {
+    let s = setup().await;
+    let w = script(
+        &s,
+        "deaf-tool.sh",
+        r#"perl -e 'setpgrp(0, 0); $SIG{TERM} = "IGNORE"; my $d = shift; open(my $f, ">", "$d/tool.pid.tmp"); print $f "$$\n"; close $f; rename("$d/tool.pid.tmp", "$d/tool.pid"); sleep 300' "$AUTOBAHN_JOB_DIR/trajectory" &
+wait $!"#,
+    );
+    let d = deadline_dispatcher(&s, &w, |h| {
+        h.timeout_ms = Some(3000);
+        h.term_grace_ms = Some(1000);
+    });
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let traj = job.log.parent().unwrap().join("trajectory");
+    let pid = read_when_written(&traj.join("tool.pid")).await;
+    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    assert_eq!(job.end.as_deref(), Some("timed_out"), "{:?}", job.error);
+    assert!(gone(&pid).await, "tool call {pid} survived the deadline");
+}
+
 #[path = "../../../test-support/hygiene.rs"]
 mod hygiene;
 

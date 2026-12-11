@@ -289,6 +289,122 @@ pub fn child_outside_group(pgid: i32) -> io::Result<bool> {
         .any(|(_, ppid, g)| *g != pgid && members.contains(ppid)))
 }
 
+/// The process groups, other than a worker's own, that hold its
+/// descendants: a Claude Code Bash tool call or a pi bash tool runs in a
+/// group of its own (docs/design.md, "Worker deadlines"). Found by
+/// [`outside_groups`] while the worker runs, because a descendant whose
+/// parent exits is reparented and can no longer be traced to the worker.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OutsideGroups {
+    /// The groups, in ascending order.
+    pub pgids: Vec<i32>,
+    /// Every live member of those groups when they were found. A group is
+    /// signalled again only while one of these is still in it, so a group
+    /// id that emptied and was reused by an unrelated group is left alone.
+    pub pids: std::collections::HashSet<i32>,
+}
+
+impl OutsideGroups {
+    /// Add the groups and members of `other`.
+    pub fn merge(&mut self, other: OutsideGroups) {
+        self.pids.extend(other.pids);
+        self.pgids.extend(other.pgids);
+        self.pgids.sort_unstable();
+        self.pgids.dedup();
+    }
+
+    /// Send `sig` to each group that still has a member recorded in
+    /// [`OutsideGroups::pids`]. Returns the groups signalled.
+    pub fn signal(&self, sig: libc::c_int) -> Vec<i32> {
+        let mut sent = Vec::new();
+        for &g in &self.pgids {
+            let current = group_members(g).unwrap_or_default();
+            if current.iter().any(|p| self.pids.contains(p)) {
+                // SAFETY: killpg has no memory-safety preconditions.
+                unsafe {
+                    libc::killpg(g, sig);
+                }
+                sent.push(g);
+            }
+        }
+        sent
+    }
+
+    /// Whether a group still has a live (not zombie) member recorded in
+    /// [`OutsideGroups::pids`].
+    pub fn any_alive(&self) -> bool {
+        if self.pgids.is_empty() {
+            return false;
+        }
+        let Ok(all) = all_processes() else {
+            return false;
+        };
+        all.iter()
+            .any(|(p, _, g)| self.pids.contains(p) && self.pgids.binary_search(g).is_ok())
+    }
+}
+
+/// The process groups holding a descendant of a member of group `pgid`,
+/// other than `pgid` itself, found by following parent pids down from its
+/// members. Never includes group 0 or 1, this process's group, or the group
+/// of any of this process's ancestors (the client and the lead that
+/// started it), so signalling the result cannot reach the supervisor or
+/// its lead.
+pub fn outside_groups(pgid: i32) -> io::Result<OutsideGroups> {
+    Ok(outside_groups_in(&all_processes()?, pgid, std::process::id() as i32))
+}
+
+/// [`outside_groups`] over the process table `all`, as (pid, parent pid,
+/// group), for a caller whose pid is `me`.
+fn outside_groups_in(all: &[(i32, i32, i32)], pgid: i32, me: i32) -> OutsideGroups {
+    use std::collections::{HashMap, HashSet};
+    let mut children: HashMap<i32, Vec<(i32, i32)>> = HashMap::new();
+    let mut parent: HashMap<i32, (i32, i32)> = HashMap::new();
+    for &(p, pp, g) in all {
+        children.entry(pp).or_default().push((p, g));
+        parent.insert(p, (pp, g));
+    }
+    // This process's group and its ancestors' groups.
+    let mut protected: HashSet<i32> = [0, 1, pgid].into_iter().collect();
+    // SAFETY: getpgrp has no memory-safety preconditions.
+    protected.insert(unsafe { libc::getpgrp() });
+    let mut at = me;
+    let mut seen = HashSet::new();
+    while let Some(&(pp, g)) = parent.get(&at) {
+        protected.insert(g);
+        if pp <= 1 || !seen.insert(pp) {
+            break;
+        }
+        at = pp;
+    }
+    // Every descendant of a member of `pgid`.
+    let mut stack: Vec<i32> = all
+        .iter()
+        .filter(|(_, _, g)| *g == pgid)
+        .map(|(p, _, _)| *p)
+        .collect();
+    let mut visited: HashSet<i32> = stack.iter().copied().collect();
+    let mut groups = HashSet::new();
+    while let Some(p) = stack.pop() {
+        for &(c, g) in children.get(&p).map(Vec::as_slice).unwrap_or(&[]) {
+            if visited.insert(c) {
+                if !protected.contains(&g) {
+                    groups.insert(g);
+                }
+                stack.push(c);
+            }
+        }
+    }
+    let mut pgids: Vec<i32> = groups.into_iter().collect();
+    pgids.sort_unstable();
+    let pids = all
+        .iter()
+        .filter(|(_, _, g)| pgids.binary_search(g).is_ok())
+        .map(|(p, _, _)| *p)
+        .collect();
+    OutsideGroups { pgids, pids }
+}
+
 /// The environment a process started with, as whole `NAME=value` entries.
 pub fn environment(pid: i32) -> ProcRead<Vec<Vec<u8>>> {
     #[cfg(target_os = "macos")]
@@ -764,6 +880,47 @@ pub fn random_hex() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A worker group 100 (worker 100, MCP server 101), a tool call 110 in
+    /// group 110 under the worker, its grandchild 111 that moved to group
+    /// 120 with an orphaned member 121 (parent init), an unrelated group
+    /// 200, and the caller 50 in group 40 whose parent 30 is in group 20.
+    /// The caller's own group is `getpgrp()`, so the test's real group is
+    /// never used as a pid here.
+    #[test]
+    fn outside_groups_follows_descendants_and_skips_the_callers_groups() {
+        let all = [
+            (30, 1, 20),
+            (50, 30, 40),
+            (100, 50, 100),
+            (101, 100, 100),
+            (110, 100, 110),
+            (111, 110, 120),
+            (121, 1, 120),
+            (200, 1, 200),
+        ];
+        let o = outside_groups_in(&all, 100, 50);
+        assert_eq!(o.pgids, vec![110, 120]);
+        let mut pids: Vec<i32> = o.pids.into_iter().collect();
+        pids.sort_unstable();
+        assert_eq!(pids, vec![110, 111, 121]);
+    }
+
+    /// A descendant in the caller's group or an ancestor's group (the lead
+    /// started the client, which started the worker) is never returned.
+    #[test]
+    fn outside_groups_never_returns_the_callers_or_its_ancestors_groups() {
+        let all = [
+            (30, 1, 20),
+            (50, 30, 40),
+            (100, 50, 100),
+            (110, 100, 40),
+            (111, 100, 20),
+            (112, 100, 1),
+        ];
+        let o = outside_groups_in(&all, 100, 50);
+        assert!(o.pgids.is_empty(), "{o:?}");
+    }
 
     #[test]
     fn procargs2_parses_the_environment_after_argv() {
