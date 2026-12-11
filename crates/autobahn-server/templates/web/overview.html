@@ -5,6 +5,7 @@
 {% if rows.is_empty() %}
 <p class="muted">No projects.</p>
 {% else %}
+<div class="scroll-x">
 <table>
 <tr><th>Project</th><th>Status</th><th class="n">Backlog</th><th class="n">Ready</th><th class="n">In progress</th><th class="n">Review</th><th class="n">Blocked</th><th class="n">Proposed</th><th class="n">Attention</th><th>Last activity</th><th class="n">Spend {{ period.days }} d (USD)</th></tr>
 {% for r in rows %}
@@ -23,6 +24,7 @@
 </tr>
 {% endfor %}
 </table>
+</div>
 <p class="period muted">Spend period: {% for p in periods %}{% if p.current %}<strong>{{ p.days }} days</strong>{% else %}<a href="{{ p.href }}">{{ p.days }} days</a>{% endif %}{% endfor %} {{ period.from }} to {{ period.to }} (UTC). Breakdown on <a href="/usage?days={{ period.days }}">Usage</a>.</p>
 {% endif %}
 

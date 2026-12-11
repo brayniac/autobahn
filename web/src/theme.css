@@ -457,19 +457,20 @@ section {
   }
 }
 
-/* Below 1100px every table scrolls sideways inside its own box instead of
-   widening the page (the overview's eleven columns need about 820px).
-   Data tables are read across a row and compared down a column, which
-   stacked rows would lose. Above it a table is a table, full width. */
+/* Every table sits in a .scroll-x box. A table wider than the box (the
+   overview's eleven columns need about 820px) scrolls sideways inside it
+   instead of widening the page, and a narrower table still fills the box
+   because tables stay display: table at every width. Data tables are read
+   across a row and compared down a column, which stacked rows would lose. */
+.scroll-x {
+  overflow-x: auto;
+  max-width: 100%;
+}
+
+/* Event data breaks anywhere, so without a floor its column would shrink
+   to a character's width and the rows would grow very tall; with it, the
+   table grows wider and scrolls inside its .scroll-x box. */
 @media (max-width: 1100px) {
-  table {
-    display: block;
-    max-width: 100%;
-    overflow-x: auto;
-  }
-  /* Event data breaks anywhere, so without a floor its column would
-     shrink to a character's width and the rows would grow very tall; with
-     it, the table grows wider and scrolls. */
   table pre.data,
   table code.data {
     display: block;

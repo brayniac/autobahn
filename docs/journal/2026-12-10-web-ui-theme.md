@@ -86,8 +86,12 @@ The theme is its own file. A port task that rebases onto this change and
 adds `import "./app.css"` to a new entry still builds (app.css exists), and
 its shell gets the theme link from the plugin with no change of its own.
 A port task that edits base.html's old inline rules conflicts; the
-resolution is to drop the inline rules. Tables need no wrapper markup
-(decision 4), so a ported table is responsive without changes.
+resolution is to drop the inline rules. A table in a ported page needs
+the wrapper `<div class="scroll-x">` around it (decision 4); a port task
+that adds a table without it gets a table that widens the page at phone
+widths. The vitest case "tables in the Svelte pages" fails for a `.svelte`
+table without the wrapper, and `every_table_sits_in_a_scroll_box` fails for
+a server-rendered one.
 
 ### 3. Dark palettes
 
@@ -117,14 +121,15 @@ the AB-162 comment states.
 - Board: `repeat(auto-fit, minmax(180px, 1fr))`. With five columns and
   room for five it lays out as the old fixed five; narrower, it wraps; at
   a phone width it is one column.
-- Tables: below 1100 px every table is `display: block; overflow-x: auto`,
-  so it scrolls inside its own box. Chosen for every table (overview,
-  board's workstream legend, `/usage`, `/activity`, the task page's
-  attempts, usage and history tables): each is read across a row and
-  compared down a column, which stacked rows lose. The bound is 1100 px,
-  not the 760 px phone breakpoint, because the overview's eleven columns
-  overflowed the page at 800 px (measured, 807/800). Above 1100 px a table
-  is a normal full-width table, as before.
+- Tables: every table sits in `<div class="scroll-x">`
+  (`overflow-x: auto; max-width: 100%`); the table itself stays
+  `display: table; width: 100%` at every width. A table wider than the
+  page (the overview's eleven columns need about 820 px) scrolls inside the
+  box; a narrower one fills it. Chosen for every table (overview, board's
+  workstream legend, `/usage`, `/activity`, the task page's attempts, usage
+  and history tables): each is read across a row and compared down a
+  column, which stacked rows lose. There are 13 tables in the askama
+  templates and one each in `Inbox.svelte` and `Activity.svelte`.
 - Event data cells (`pre.data`, `code.data`) break anywhere, so inside a
   scrolling table they have a 20em floor; without it their column shrank
   to one character and each activity row was hundreds of pixels tall
@@ -136,15 +141,15 @@ the AB-162 comment states.
   `min-height` and `min-width` of 44 px. A workstream label link keeps its
   drawn size and gets an invisible `::after` hit area of at least 44 px.
 
-Ruled out: wrapping each table in a scroll container element. It is
-better for assistive technology (decision 4's open risk below) but needs a
-markup change in every askama template that the port tasks are deleting,
-and in each new Svelte page.
-
-Open risk, not measured: some browsers have dropped table semantics for
-screen readers when a table's `display` is changed. Reopen and move to a
-wrapper element in the Svelte components if a screen reader reads the
-narrow tables as plain text.
+Ruled out: `table { display: block; max-width: 100%; overflow-x: auto }`
+below 1100 px (the first version, 57b074c). The browser sizes a
+`display: block` table to its content, so a table narrower than the page
+stopped filling it between 761 and 1100 px (the `/p/WEB` workstreams table
+and the `/t/WEB-1` key/value and usage tables), and some browsers drop
+table semantics for screen readers when `display` changes. Reopen only if
+the wrapper markup becomes a maintenance cost the checks do not cover.
+Cost accepted: every table needs the wrapper in the template or component,
+including in the port tasks AB-167 to AB-171.
 
 ### 5. CSP
 
@@ -272,6 +277,10 @@ Mutations, each applied, run and restored:
 | `color: #abc` added to `app.css` | theme.test `web/src/app.css` |
 | A hex string added to `charts.js` | theme.test `crates/autobahn-server/static/charts.js` |
 | `style=` on a heading in `usage.html` | theme.test `usage.html has no inline style` |
+| `color: var(--muted)` added to the `th` rule (muted on sunken, about 2.6:1) | theme.test "every colour/background pair in its rules is in PAIRS" |
+| `color: rgb(200 0 0)` added to `Inbox.svelte` | theme.test "no colour literal outside theme.css" |
+| The `.scroll-x` wrapper removed from `Inbox.svelte` | theme.test "tables in the Svelte pages" |
+| The `.scroll-x` wrapper removed from `project.html` | `every_table_sits_in_a_scroll_box` |
 | The theme `<link>` removed from `base.html` | `every_page_links_the_theme_stylesheet` |
 | `themeLink()` removed from the Vite plugins, rebuilt | dist.test "links the theme stylesheet first" for both shells; `every_page_links_the_theme_stylesheet` |
 
@@ -292,6 +301,14 @@ rendered in every run; none failed.
   have a dark background, surfaces, tables, board, badges, workstream chips,
   heatmaps and charts; the header wraps at 375 px; the board is one column;
   tables and heatmaps scroll inside their boxes.
+- Round 2 (wrapper): `/p/WEB`, `/t/WEB-1`, `/`, `/usage`, `/inbox`,
+  `/activity` in light and dark at 1024 and 375 px (24 renders, Chrome over
+  the DevTools protocol, script not committed). At 1024 px every table is
+  as wide as its `.scroll-x` box (977 of 977 px; `/inbox` 992 of 992), in
+  both schemes. At 375 px the document has no horizontal scroll
+  (`scrollWidth - clientWidth` is 0 in all 24) and wider tables are wider
+  than their 344 px box (for example 801 px for the overview), so they
+  scroll inside it. `/t/WEB-1` at 1024 px dark was checked by eye.
 - Measured on each page at 360, 375, 600, 800, 1024 and 1280 px in both
   schemes (108 renders): `scrollWidth` equals `clientWidth` of the
   document in all of them, so no page scrolls sideways; at 375 and 360 px

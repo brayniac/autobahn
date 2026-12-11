@@ -12,12 +12,14 @@
 <h2>By project</h2>
 <div class="chart"><canvas data-chart="projects" aria-label="Notional cost by project and kind"></canvas></div>
 {% if report.projects.is_empty() %}<p class="muted">No projects.</p>{% else %}
+<div class="scroll-x">
 <table>
 <tr><th>Project</th><th class="n">Worker attempts</th><th class="n">Reviews</th><th class="n">Lead sessions</th><th class="n">Unattributed lead</th><th class="n">Tokens</th><th class="n">Total (USD)</th></tr>
 {% for p in report.projects %}
 <tr><td><a href="/p/{{ p.key|urlencode }}">{{ p.key }}</a> {{ p.name }}</td><td class="n">{{ p.kinds.attempts.cost() }}</td><td class="n">{{ p.kinds.reviews.cost() }}</td><td class="n">{{ p.kinds.lead.cost() }}</td><td class="n">{{ p.kinds.lead_unattributed.cost() }}</td><td class="n">{{ p.kinds.total.tokens }}</td><td class="n">{{ p.kinds.total.cost() }}</td></tr>
 {% endfor %}
 </table>
+</div>
 <p class="muted">Costs in USD, notional. Unattributed lead is part of lead sessions.</p>
 {% endif %}
 </section>

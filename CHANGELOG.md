@@ -20,7 +20,9 @@ and a `v<digit>` tag builds the server's Debian package.
   a colour is at least 4.5:1 in both modes. On a narrow screen the header
   wraps, the board's columns stack, tables and heatmaps scroll sideways
   inside their own box, and links in lists are at least 44 px tall. Light
-  mode on a wide screen looks as before. Every page now links one theme
+  mode on a wide screen looks as before except for two visible changes: a
+  keyboard focus outline on links and controls (`:focus-visible`), and the
+  header wrapping onto a second line when it no longer fits. Every page now links one theme
   stylesheet from `/assets/` in place of the inline styles.
 
 ### Changed

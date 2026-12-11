@@ -5552,7 +5552,7 @@ The app:
   pair is at least 4.5:1 in both sets).
 - Layout down to a 360 px wide screen: the header wraps; the board's five
   columns wrap to fewer per row and stack to one (`auto-fit`, 180 px
-  minimum); below 1100 px every table scrolls sideways inside its own box;
+  minimum); every table sits in a `<div class="scroll-x">` box (`overflow-x: auto`) and scrolls sideways inside it when wider than the page, while a narrower table still fills the width (the first version made tables `display: block` below 1100 px, which shrank narrow tables to their content; the journal has the reason);
   a heatmap keeps its drawn size and scrolls inside its box; below 760 px,
   or on a coarse pointer, header links, links in table cells, card
   references and period links are at least 44 px tall and wide, and a

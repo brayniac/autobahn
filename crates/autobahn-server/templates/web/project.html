@@ -33,12 +33,14 @@
 <section>
 <h2>Workstreams</h2>
 {% if workstreams.is_empty() %}<p class="muted">None.</p>{% else %}
+<div class="scroll-x">
 <table>
 <tr><th>Workstream</th><th>State</th><th>Goal</th><th class="n">Open</th><th class="n">Done</th></tr>
 {% for w in workstreams %}
 <tr><td><a class="tag ws{{ w.color }}" href="/p/{{ project.key|urlencode }}?ws={{ w.slug|urlencode }}" title="{{ w.goal }}">{{ w.name }}</a> <span class="muted">{{ w.slug }}</span></td><td>{{ w.state }}</td><td>{{ w.goal }}</td><td class="n">{{ w.open_tasks }}</td><td class="n">{{ w.done_tasks }}</td></tr>
 {% endfor %}
 </table>
+</div>
 {% endif %}
 </section>
 
@@ -61,6 +63,7 @@
 <section>
 <h2>Recent activity</h2>
 {% if events.is_empty() %}<p class="muted">None.</p>{% else %}
+<div class="scroll-x">
 <table>
 <tr><th>When</th><th>Who</th><th>Event</th><th>About</th><th>Data</th></tr>
 {% for e in events %}
@@ -69,18 +72,21 @@
 <td><code class="data">{{ e.data }}</code></td></tr>
 {% endfor %}
 </table>
+</div>
 {% endif %}
 </section>
 
 <section>
 <h2>Docs</h2>
 {% if docs.is_empty() %}<p class="muted">None.</p>{% else %}
+<div class="scroll-x">
 <table>
 <tr><th>Path</th><th>Title</th><th class="n">Version</th><th>Updated by</th></tr>
 {% for d in docs %}
 <tr><td><a href="/d/{{ project.key|urlencode }}/{{ d.path|urlencode }}">{{ d.path }}</a></td><td>{{ d.title }}</td><td class="n">{{ d.version }}</td><td>{{ d.updated_by }}</td></tr>
 {% endfor %}
 </table>
+</div>
 {% endif %}
 </section>
 {% endblock %}

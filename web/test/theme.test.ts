@@ -161,6 +161,42 @@ describe("theme.css", () => {
     });
   }
 
+  // Derives the text/background pair of every `color: var(--x)` rule and
+  // checks it is one of PAIRS. The background is the rule's own
+  // `background`, else the one the selector sits on (CONTEXT), else the
+  // page background.
+  it("every colour/background pair in its rules is in PAIRS", () => {
+    const CONTEXT: [RegExp, string][] = [
+      [/\bheader\b/, "--header-bg"],
+      [/\.col\b/, "--column-bg"],
+      [/\.md pre\b/, "--code-bg"],
+      [/\bth\b/, "--surface-sunken"],
+      [/\b(td|table|\.card|\.md|\.heatmap|\.chart)\b/, "--surface"],
+    ];
+    const known = new Set(PAIRS.map(([f, b]) => `${f} ${b}`));
+    const rules = css
+      .slice(css.indexOf("/* ---- 2."))
+      .replace(/\/\*[\s\S]*?\*\//g, "");
+    const seen: string[] = [];
+    for (const m of rules.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+      const fg = m[2].match(/(?:^|[;\s])color:\s*var\((--[\w-]+)\)/)?.[1];
+      if (!fg) continue;
+      const own = m[2].match(/background:\s*var\((--[\w-]+)\)/)?.[1];
+      // The chip text is set once; each .wsN rule sets its own background,
+      // and PAIRS holds --ws-text on every --wsN.
+      if (fg === "--ws-text") continue;
+      for (const sel of m[1].split(",").map((x) => x.trim())) {
+        const bg = own ?? CONTEXT.find(([re]) => re.test(sel))?.[1] ?? "--bg";
+        seen.push(`${sel}: ${fg} on ${bg}`);
+        expect(
+          known.has(`${fg} ${bg}`),
+          `${sel}: ${fg} on ${bg} is not in PAIRS`,
+        ).toBe(true);
+      }
+    }
+    expect(seen.length).toBeGreaterThan(8);
+  });
+
   it("uses variables, not hex colours, in its rules", () => {
     const rules = css.slice(css.indexOf("/* ---- 2."));
     expect(rules).not.toMatch(/#[0-9a-f]{3,8}\b/i);
@@ -175,9 +211,176 @@ function files(dir: string, ext: RegExp): string[] {
   });
 }
 
+// A colour literal: hex, a colour function, or a CSS named colour.
+// transparent, currentColor and inherit are allowed.
+const NAMED = [
+  "aliceblue",
+  "antiquewhite",
+  "aqua",
+  "aquamarine",
+  "azure",
+  "beige",
+  "bisque",
+  "black",
+  "blanchedalmond",
+  "blue",
+  "blueviolet",
+  "brown",
+  "burlywood",
+  "cadetblue",
+  "chartreuse",
+  "chocolate",
+  "coral",
+  "cornflowerblue",
+  "cornsilk",
+  "crimson",
+  "cyan",
+  "darkblue",
+  "darkcyan",
+  "darkgoldenrod",
+  "darkgray",
+  "darkgrey",
+  "darkgreen",
+  "darkkhaki",
+  "darkmagenta",
+  "darkolivegreen",
+  "darkorange",
+  "darkorchid",
+  "darkred",
+  "darksalmon",
+  "darkseagreen",
+  "darkslateblue",
+  "darkslategray",
+  "darkslategrey",
+  "darkturquoise",
+  "darkviolet",
+  "deeppink",
+  "deepskyblue",
+  "dimgray",
+  "dimgrey",
+  "dodgerblue",
+  "firebrick",
+  "floralwhite",
+  "forestgreen",
+  "fuchsia",
+  "gainsboro",
+  "ghostwhite",
+  "gold",
+  "goldenrod",
+  "gray",
+  "grey",
+  "green",
+  "greenyellow",
+  "honeydew",
+  "hotpink",
+  "indianred",
+  "indigo",
+  "ivory",
+  "khaki",
+  "lavender",
+  "lavenderblush",
+  "lawngreen",
+  "lemonchiffon",
+  "lightblue",
+  "lightcoral",
+  "lightcyan",
+  "lightgoldenrodyellow",
+  "lightgray",
+  "lightgrey",
+  "lightgreen",
+  "lightpink",
+  "lightsalmon",
+  "lightseagreen",
+  "lightskyblue",
+  "lightslategray",
+  "lightslategrey",
+  "lightsteelblue",
+  "lightyellow",
+  "lime",
+  "limegreen",
+  "linen",
+  "magenta",
+  "maroon",
+  "mediumaquamarine",
+  "mediumblue",
+  "mediumorchid",
+  "mediumpurple",
+  "mediumseagreen",
+  "mediumslateblue",
+  "mediumspringgreen",
+  "mediumturquoise",
+  "mediumvioletred",
+  "midnightblue",
+  "mintcream",
+  "mistyrose",
+  "moccasin",
+  "navajowhite",
+  "navy",
+  "oldlace",
+  "olive",
+  "olivedrab",
+  "orange",
+  "orangered",
+  "orchid",
+  "palegoldenrod",
+  "palegreen",
+  "paleturquoise",
+  "palevioletred",
+  "papayawhip",
+  "peachpuff",
+  "peru",
+  "pink",
+  "plum",
+  "powderblue",
+  "purple",
+  "rebeccapurple",
+  "red",
+  "rosybrown",
+  "royalblue",
+  "saddlebrown",
+  "salmon",
+  "sandybrown",
+  "seagreen",
+  "seashell",
+  "sienna",
+  "silver",
+  "skyblue",
+  "slateblue",
+  "slategray",
+  "slategrey",
+  "snow",
+  "springgreen",
+  "steelblue",
+  "tan",
+  "teal",
+  "thistle",
+  "tomato",
+  "turquoise",
+  "violet",
+  "wheat",
+  "white",
+  "whitesmoke",
+  "yellow",
+  "yellowgreen",
+];
 const HEX = /#[0-9a-f]{3}(?:[0-9a-f]{3})?(?:[0-9a-f]{2})?\b/i;
+const FUNC = /\b(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)\(/i;
+/** The first colour literal in `text`, or undefined. Named colours count
+ * only as the value of a colour property in CSS (`color: red`) or as a
+ * quoted string in a script (`"red"`), to avoid matching prose. */
+function colourLiteral(text: string, file: string): string | undefined {
+  const named = NAMED.join("|");
+  const re =
+    file.endsWith(".js") || file.endsWith(".ts")
+      ? new RegExp(`["'\`](?:${named})["'\`]`, "i")
+      : new RegExp(
+          `(?:color|background(?:-color)?|fill|stroke|border(?:-[a-z]+)?|outline(?:-color)?)\\s*:\\s*[^;{}]*\\b(?:${named})\\b`,
+          "i",
+        );
+  return (text.match(HEX) ?? text.match(FUNC) ?? text.match(re))?.[0];
+}
 
-describe("no hex colour outside theme.css", () => {
+describe("no colour literal outside theme.css", () => {
   const sources = [
     ...files(join(WEB, "src"), /\.(css|svelte|ts)$/).filter(
       (p) => p !== THEME && !p.includes("/types/"),
@@ -187,8 +390,8 @@ describe("no hex colour outside theme.css", () => {
   for (const p of sources) {
     it(relative(ROOT, p), () => {
       const text = readFileSync(p, "utf8");
-      const hit = text.match(HEX);
-      expect(hit?.[0], `${relative(ROOT, p)} has ${hit?.[0]}`).toBeUndefined();
+      const hit = colourLiteral(text, p);
+      expect(hit, `${relative(ROOT, p)} has ${hit}`).toBeUndefined();
     });
   }
 
@@ -197,6 +400,18 @@ describe("no hex colour outside theme.css", () => {
       const text = readFileSync(p, "utf8");
       expect(text).not.toMatch(/<style\b/);
       expect(text).not.toMatch(/\sstyle=/);
+    });
+  }
+});
+
+describe("tables in the Svelte pages", () => {
+  for (const p of files(join(WEB, "src"), /\.svelte$/)) {
+    it(`${relative(ROOT, p)}: every <table> sits in a .scroll-x box`, () => {
+      const text = readFileSync(p, "utf8");
+      for (const m of text.matchAll(/<table\b/g)) {
+        const before = text.slice(0, m.index).trimEnd();
+        expect(before.endsWith('<div class="scroll-x">'), `${p}`).toBe(true);
+      }
     });
   }
 });

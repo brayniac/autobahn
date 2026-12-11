@@ -2754,6 +2754,31 @@ async fn every_page_links_the_theme_stylesheet() {
     }
 }
 
+/// AB-172: every `<table>` on a server-rendered page sits directly in a
+/// `.scroll-x` box, so a wide table scrolls inside it and a narrow one still
+/// fills the width. (The Svelte pages build their tables in the browser;
+/// web/test/theme.test.ts checks their sources.)
+#[tokio::test]
+async fn every_table_sits_in_a_scroll_box() {
+    let w = usage_world().await;
+    let mut paths: Vec<&str> = PAGES.iter().chain(USAGE_PAGES.iter()).copied().collect();
+    paths.sort();
+    paths.dedup();
+    let mut tables = 0;
+    for path in paths {
+        let body = page(&w, path).await;
+        for (at, _) in body.match_indices("<table") {
+            tables += 1;
+            assert!(
+                body[..at].trim_end().ends_with("<div class=\"scroll-x\">"),
+                "{path}: a <table> outside .scroll-x: {}",
+                &body[at.saturating_sub(80)..at]
+            );
+        }
+    }
+    assert!(tables >= 5, "only {tables} tables found");
+}
+
 /// Not a check: serves the test worlds for screenshots of the theme in a
 /// browser (AB-172). Run with
 /// `cargo test -p autobahn-server --test web serve_for_screenshots -- --ignored --nocapture`;
