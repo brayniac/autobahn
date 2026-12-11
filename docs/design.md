@@ -5648,7 +5648,7 @@ in this order:
    agent handles these, so the owner has nothing to do. The reason names the
    question as "open question in review"; the order is review, open question
    in review, failed attempt, expired lease. The attention service and the
-   MCP `attention` tool still list the question as `open_questions`; only the
+   MCP `attention` tool list the question as `open_questions`; only the
    overview reclassifies it.
 4. Moving (green): at least one task in progress.
 5. Waiting (amber): at least one blocked task and nothing above.
