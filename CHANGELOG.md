@@ -53,13 +53,14 @@ and a `v<digit>` tag builds the server's Debian package.
   unchanged; the pages now need JavaScript. Their data is also served as
   JSON at `/p/KEY/about.json` and `/d.json/KEY/path`, under the same Host
   check.
-- autobahn-client: stopping a dispatched job (deadline, `max_minutes` cap,
-  `cancel_job`, a signal to the supervisor) now also signals the worker's
+- autobahn-client: stopping a dispatched job now also signals the worker's
   descendants in other process groups, such as a running Claude Code Bash
-  tool call or pi bash tool: SIGTERM with the worker and SIGKILL at the end
-  of the grace period. Before, they kept running after the job ended
-  (AB-104). Recovery after a lost supervisor still kills only the worker's
-  group.
+  tool call or pi bash tool (AB-104). At a deadline or the `max_minutes` cap
+  they get SIGTERM with the worker, then SIGKILL when the grace period ends
+  or the worker's group has exited. On `cancel_job` or a signal to the
+  supervisor they get SIGKILL with the worker's group. Before, they could
+  keep running after the job ended. Recovery after a lost supervisor still
+  kills only the worker's group.
 
 ## 0.1.22 - 2026-12-10
 
