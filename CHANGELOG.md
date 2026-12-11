@@ -15,15 +15,19 @@ and a `v<digit>` tag builds the server's Debian package.
 ### Changed
 
 - autobahn-server: the project page `/p/KEY` is drawn by the Svelte app too
-  (AB-170), the last page that loaded the vendored Chart.js. The URL, `?ws=`
-  (a slug, `-` for tasks with no workstream, an unknown slug giving an empty
-  board with a note), `?days=`, the board and its counts, the workstream
-  legend and colours, the usage section (which covers the whole project and
-  ignores `?ws=`), recent activity, the docs list, the "N open tasks are not
-  shown" line on a truncated board, the tab title and `/p/KEY/usage.json` are
-  unchanged; the page now needs JavaScript. The cost heatmap rounds a half
-  cent to even, as the usage tables do ($0.125 shows as $0.12; it showed
-  $0.13). The usage tables on `/p/KEY` and `/usage` are one component.
+  (AB-170), the last page that loaded the vendored Chart.js. The page now
+  needs JavaScript. Unchanged:
+  - the URL and `?days=`;
+  - `?ws=` (a slug, `-` for tasks with no workstream, an unknown slug giving
+    an empty board with a note);
+  - the board and its counts, and the workstream legend and colours;
+  - the "N open tasks are not shown" line on a truncated board;
+  - the usage section, which covers the whole project and ignores `?ws=`;
+  - recent activity, the docs list and the tab title;
+  - `/p/KEY/usage.json`.
+
+  The cost heatmap rounds a half cent to even, as the usage tables do
+  ($0.125 shows as $0.12; it showed $0.13).
 - autobahn-server: the overview `/` is drawn by the Svelte app too (AB-169).
   The URL, `?days=` (the spend column's period), the rows and their order,
   the badges and the reasons in their `title`, the counts, the relative last

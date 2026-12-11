@@ -21,8 +21,9 @@
     {/if}
   </h1>
   <p class="muted">
-    {data.customer} · {data.status}{#if data.repo !== null}
-      · {data.repo}{/if}
+    {[data.customer, data.status, data.repo]
+      .filter((x) => x !== null)
+      .join(" · ")}
   </p>
 
   <section>

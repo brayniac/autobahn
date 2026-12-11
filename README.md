@@ -518,9 +518,8 @@ as Host). Limit access with the listen address or a firewall.
 `/p/KEY/about.json`, `/d.json/KEY/path`, `/usage.json?days=N`,
 `/heatmaps.json` and
 `/p/KEY/usage.json?days=N` serve the same data as JSON, under the same Host
-check. The overview, the inbox, the activity feed, usage, the project summary
-and the docs are drawn by JavaScript in the browser, so they need JavaScript
-enabled. `/`, `/inbox`, `/activity`, `/usage`, `/p/KEY`, `/p/KEY/about` and
+check. Every page except the task page is drawn by JavaScript in the browser,
+so it needs JavaScript enabled. `/`, `/inbox`, `/activity`, `/usage`, `/p/KEY`, `/p/KEY/about` and
 `/d/KEY/path` are served by the Svelte app in `web/`; the task page is an
 askama template in `crates/autobahn-server/templates/web/` (see "Web UI
 development" below). Costs are notional (the agent's figure at list prices).

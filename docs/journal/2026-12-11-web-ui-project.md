@@ -21,8 +21,8 @@ recent activity and the docs list keep their behaviour.
 - `src/web/mod.rs`: `project` builds `app::ProjectData` and fills the
   `project.html` shell. `workstream_colors` is unchanged and still decides the
   palette index, which the JSON carries on each card's `ws` and each legend row
-  (`color`, 0 to 9). The `ProjectPage`, `Card`, `Column`, `WsRow` templates are
-  gone; `app::WsTag` is shared with the still-askama task page.
+  (`color`, 0 to 9). The `ProjectPage` template is gone, as are the `Card`,
+  `Column` and `WsRow` structs; `app::WsTag` is shared with the still-askama task page.
 - `src/web/app.rs`: `ProjectData`, `BoardColumn`, `BoardCard`, `WsTag`, `WsRow`,
   `EventRow`, `DocRef`, `DocRow`; `PeriodLink` (usage.rs) gains ts-rs. `api.ts`
   regenerated.
@@ -45,8 +45,9 @@ recent activity and the docs list keep their behaviour.
 - `period_links` come from the server, as before, so the rule "keep a known
   `?ws=`" stays in one place. Alternative: compute them in the page; rejected
   because the page would need the known-slug check too.
-- No `/p/KEY.json` endpoint: the route would clash with `/p/{key}` and nothing
-  asked for it. Tests read the data block. Reopen if a consumer needs it.
+- No `/p/KEY.json` endpoint: it was not asked for, and `/p/KEY/usage.json` covers
+  the usage data. A `/p.json/KEY` route, like `/d.json/KEY/path`, would not
+  clash. Tests read the data block. Reopen if a consumer needs it.
 - `'unsafe-inline'` stays in `style-src` because the task page is still askama.
 
 ## Comparison with the old page

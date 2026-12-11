@@ -35,10 +35,10 @@ use crate::service::{CatchUpEvent, CatchUpQuery, DocScope, Service, TaskFilter};
 /// their own, hence `style-src 'self'`. No page has an inline `<style>`
 /// since AB-172; `'unsafe-inline'` stays until the last askama page is
 /// ported (docs/journal/2026-12-10-web-ui-theme.md). Scripts come only
-/// from this server (the app's `/assets/`); no inline script, no fetch, no images, frames or
-/// forms. A Svelte page's data is a `<script type="application/json">`
-/// data block, which the browser does not run, so `script-src` does not
-/// apply to it.
+/// from this server (the app's `/assets/`); no inline script, no fetch,
+/// no images, frames or forms. A Svelte page's data is a
+/// `<script type="application/json">` data block, which the browser does
+/// not run, so `script-src` does not apply to it.
 pub const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
     base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 

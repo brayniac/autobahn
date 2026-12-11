@@ -226,6 +226,16 @@ describe("Project page", () => {
     );
   });
 
+  it("reads customer, status and repo with separators when a repo is set", () => {
+    const { container } = render(Project, { data: DATA });
+    expect(
+      container
+        .querySelector("p.muted")!
+        .textContent!.replace(/\s+/g, " ")
+        .trim(),
+    ).toBe("acme · active · https://example.com/web");
+  });
+
   it("links the legend, the activity and the docs", () => {
     const { container } = render(Project, { data: DATA });
     const legend = container.querySelectorAll("section")[1];

@@ -5,9 +5,10 @@
 //! Each ported page is one HTML shell built by Vite from `web/<page>.html`.
 //! Its handler builds the page's data, then [`shell`] puts that data, as
 //! JSON in a `<script type="application/json" id="autobahn-data">` element,
-//! where the shell has its `<!--autobahn:data-->` comment. The same function
-//! serves the page's `.json` endpoint, so the page and the endpoint cannot
-//! differ. The page's status code is the handler's: a hidden or missing
+//! where the shell has its `<!--autobahn:data-->` comment. Where a page has a
+//! `.json` endpoint, the same function serves it, so the page and the
+//! endpoint cannot differ. `/p/KEY` has none; its `usage` and `heatmaps`
+//! match `/p/KEY/usage.json`. The page's status code is the handler's: a hidden or missing
 //! project answers 404 before any shell is served.
 //!
 //! The JSON shapes are the Rust structs here. `web/src/lib/types/api.ts` is
