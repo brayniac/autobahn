@@ -9,6 +9,7 @@
 {% if let Some(w) = ws %}<a class="tag ws{{ w.color }}" href="/p/{{ task.project|urlencode }}?ws={{ w.slug|urlencode }}">{{ w.name }}</a>{% endif %}
 {% for l in task.labels %}<span class="tag">{{ l }}</span>{% endfor %}
 </p>
+<div class="scroll-x">
 <table>
 <tr><th>Created by</th><td>{{ task.created_by }}{% if held_creator %} <span class="tag held">held</span>{% endif %}, {{ created }}</td></tr>
 <tr><th>Updated</th><td>{{ updated }}</td></tr>
@@ -16,6 +17,7 @@
 {% if let Some(a) = task.assignee %}<tr><th>Assignee</th><td>{{ a }}</td></tr>{% endif %}
 {% if let Some(l) = task.lease_holder %}<tr><th>Lease</th><td>{{ l }}{% if let Some(e) = lease_expires %} until {{ e }}{% endif %}</td></tr>{% endif %}
 </table>
+</div>
 
 <section>
 <h2>Body</h2>
@@ -40,6 +42,7 @@
 <section id="attempts">
 <h2>Attempts</h2>
 {% if attempts.is_empty() %}<p class="muted">None.</p>{% else %}
+<div class="scroll-x">
 <table>
 <tr><th>Recorded</th><th>Attempt</th><th>Worker</th><th>Agent</th><th>Outcome</th><th>Duration</th><th class="n">Tokens</th><th class="n">Cost (USD)</th><th>Reviews</th></tr>
 {% for a in attempts %}
@@ -50,32 +53,39 @@
 <td>{% for r in a.reviews %}<div><strong>{{ r.verdict }}</strong> by {{ r.reviewer }}, {{ r.created_at }}{% if !r.findings.is_empty() %}<ul>{% for f in r.findings %}<li>{{ f }}</li>{% endfor %}</ul>{% endif %}</div>{% endfor %}</td></tr>
 {% endfor %}
 </table>
+</div>
 {% endif %}
 </section>
 
 <section>
 <h2>Usage</h2>
+<div class="scroll-x">
 <table>
 <tr><th>Rounds</th><td>{{ usage.rounds }}</td></tr>
 <tr><th>Accepted</th><td>{{ usage.accepted }}</td></tr>
 </table>
+</div>
+<div class="scroll-x">
 <table>
 <tr><th></th><th>Records</th><th>Input tokens</th><th>Output tokens</th><th>Cache read / write tokens</th><th>Turns / model calls</th><th>Cost (USD)</th></tr>
 {% for r in usage_rows %}
 <tr><th>{{ r.label }}</th><td>{{ r.totals.records }}</td><td>{{ r.totals.input_tokens }}</td><td>{{ r.totals.output_tokens }}</td><td>{{ r.totals.cache_read_tokens }} / {{ r.totals.cache_write_tokens }}</td><td>{{ r.totals.turns }}</td><td>{{ r.cost }}</td></tr>
 {% endfor %}
 </table>
+</div>
 <p><a href="#attempts">Usage per attempt</a> is in the Attempts table. The project's spend is on <a href="/p/{{ task.project|urlencode }}">its page</a> and on <a href="/usage">Usage</a>.</p>
 <p class="muted">Turns / model calls: an attempt's or review's agent turns; for a lead window, the lead session's model calls in it (one per assistant message). Lead (attributed): lead-session windows during which this task held the only lease in its project. {{ usage.note }}</p>
 </section>
 
 <section>
 <h2>History</h2>
+<div class="scroll-x">
 <table>
 <tr><th>When</th><th>Who</th><th>Event</th><th>Data</th></tr>
 {% for e in history %}
 <tr><td>{{ e.at }}</td><td>{{ e.actor }}</td><td>{{ e.kind }}</td><td><code class="data">{{ e.data }}</code></td></tr>
 {% endfor %}
 </table>
+</div>
 </section>
 {% endblock %}

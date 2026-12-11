@@ -11,6 +11,20 @@ and a `v<digit>` tag builds the server's Debian package.
   own CSP, allow `style-src 'self'`; otherwise `/inbox` and `/activity` are
   blank or unstyled.
 
+### Added
+
+- autobahn-server: the web UI has a dark mode that follows the system
+  setting (`prefers-color-scheme`), and a layout that works down to a
+  360 px wide phone (AB-172). In dark mode the status badges, workstream
+  labels, heatmaps and charts keep their hue families, and every text over
+  a colour is at least 4.5:1 in both modes. On a narrow screen the header
+  wraps, the board's columns stack, tables and heatmaps scroll sideways
+  inside their own box, and links in lists are at least 44 px tall. Light
+  mode on a wide screen looks as before except for two visible changes: a
+  keyboard focus outline on links and controls (`:focus-visible`), and the
+  header wrapping onto a second line when it no longer fits. Every page now
+  links one theme stylesheet from `/assets/` in place of the inline styles.
+
 ### Changed
 
 - autobahn-server: `/inbox` is drawn in the browser by a Svelte app built

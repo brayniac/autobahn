@@ -2693,3 +2693,142 @@ async fn an_attempt_with_tokens_and_no_cost_shows_unknown_not_zero() {
         "{body}"
     );
 }
+
+/// AB-172: every page, askama and Svelte alike, links the one theme
+/// stylesheet and has no inline `<style>`; the stylesheet is served from
+/// `/assets/` with immutable caching and holds the light set and the
+/// `prefers-color-scheme: dark` set.
+#[tokio::test]
+async fn every_page_links_the_theme_stylesheet() {
+    let w = usage_world().await;
+    let theme = autobahn_server::web::THEME_CSS_PATH;
+    assert!(
+        theme.starts_with("/assets/theme-") && theme.ends_with(".css"),
+        "{theme}"
+    );
+    let link = format!("<link rel=\"stylesheet\" href=\"{theme}\">");
+    let mut paths: Vec<&str> = PAGES.iter().chain(USAGE_PAGES.iter()).copied().collect();
+    paths.sort();
+    paths.dedup();
+    for path in paths {
+        let body = page(&w, path).await;
+        assert_eq!(
+            body.matches(&link).count(),
+            1,
+            "{path} links {theme} once: {body}"
+        );
+        assert!(!body.contains("<style"), "{path} has an inline <style>");
+    }
+    // The error page is a template too.
+    let (status, body) = get_with(&w.base, "/p/NOPE", None).await;
+    assert_eq!(status, 404);
+    assert!(body.contains(&link), "the 404 page: {body}");
+
+    let (status, headers, body) = fetch(&w, theme).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        headers.get("content-type").unwrap(),
+        "text/css; charset=utf-8"
+    );
+    assert_eq!(
+        headers.get("cache-control").unwrap(),
+        "public, max-age=31536000, immutable"
+    );
+    let css = String::from_utf8(body).unwrap();
+    assert!(css.contains("color-scheme:light dark"), "{css}");
+    // The build minifies, so the media query has no space after the colon.
+    let (light, dark) = css
+        .split_once("@media (prefers-color-scheme:dark)")
+        .expect("a prefers-color-scheme: dark set");
+    for var in [
+        "--bg:",
+        "--text:",
+        "--badge-ready-bg:",
+        "--ws0:",
+        "--heat-4:",
+        "--chart-lead:",
+    ] {
+        assert!(light.contains(var), "light set lacks {var}");
+        let dark_root = &dark[..dark.find('}').unwrap()];
+        assert!(dark_root.contains(var), "dark set lacks {var}");
+    }
+}
+
+/// AB-172: every `<table>` on a server-rendered page sits directly in a
+/// `.scroll-x` box, so a wide table scrolls inside it and a narrow one still
+/// fills the width. (The Svelte pages build their tables in the browser;
+/// web/test/theme.test.ts checks their sources.)
+#[tokio::test]
+async fn every_table_sits_in_a_scroll_box() {
+    let w = usage_world().await;
+    let mut paths: Vec<&str> = PAGES.iter().chain(USAGE_PAGES.iter()).copied().collect();
+    paths.sort();
+    paths.dedup();
+    let mut tables = 0;
+    for path in paths {
+        let body = page(&w, path).await;
+        for (at, _) in body.match_indices("<table") {
+            tables += 1;
+            assert!(
+                body[..at].trim_end().ends_with("<div class=\"scroll-x\">"),
+                "{path}: a <table> outside .scroll-x: {}",
+                &body[at.saturating_sub(80)..at]
+            );
+        }
+    }
+    assert!(tables >= 5, "only {tables} tables found");
+}
+
+/// Not a check: serves the test worlds for screenshots of the theme in a
+/// browser (AB-172). Run with
+/// `cargo test -p autobahn-server --test web serve_for_screenshots -- --ignored --nocapture`;
+/// it prints two base URLs (the usage world with ten workstreams on WEB,
+/// and the badge world for the overview's badges) and serves them for
+/// `AB_SCREENSHOT_SECS` seconds (default 600).
+#[tokio::test]
+#[ignore]
+async fn serve_for_screenshots() {
+    let w = usage_world().await;
+    let alice = w.svc.authenticate(&w.token).await.unwrap();
+    for i in 0..9 {
+        let slug = format!("stream-{i}");
+        w.svc
+            .create_workstream(
+                &alice,
+                autobahn_server::service::NewWorkstream {
+                    project: "WEB".into(),
+                    slug: slug.clone(),
+                    name: format!("Stream {i}"),
+                    goal: format!("goal {i}"),
+                    done_condition: None,
+                    state: None,
+                },
+            )
+            .await
+            .unwrap();
+        task(
+            &w.svc,
+            &alice,
+            NewTask {
+                project: "WEB".into(),
+                title: format!("Task in stream {i}"),
+                priority: Some(i % 4),
+                state: Some(
+                    [TaskState::Ready, TaskState::Backlog, TaskState::Blocked][(i % 3) as usize],
+                ),
+                labels: vec!["ui".into()],
+                workstream: Some(slug),
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+    let b = badge_world(&[]).await;
+    println!("usage world: {}", w.base);
+    println!("badge world: {}", b.base);
+    let secs = std::env::var("AB_SCREENSHOT_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(600);
+    tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+}

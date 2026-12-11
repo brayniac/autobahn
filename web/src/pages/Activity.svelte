@@ -27,46 +27,48 @@
   {#if data.items.length === 0}
     <p class="muted">No activity.</p>
   {:else}
-    <table>
-      <thead>
-        <tr>
-          <th>When</th><th>Who</th><th>Event</th><th>Project</th><th>
-            Task
-          </th><th>Detail</th>
-        </tr>
-      </thead>
-      <tbody>
-        {#each data.items as e, n (n)}
+    <div class="scroll-x">
+      <table>
+        <thead>
           <tr>
-            <td>{e.at}</td>
-            <td>{e.actor}</td>
-            <td>{e.kind}</td>
-            <td>
-              {#if e.project !== null}
-                <a href={projectHref(e.project)}>{e.project}</a>
-              {/if}
-            </td>
-            <td>
-              {#if e.task !== null}
-                <a href={taskHref(e.task)}>{e.task}</a>
-                {#if e.task_title !== null}
-                  {e.task_title}
-                {/if}
-              {/if}
-            </td>
-            <td>
-              {#if e.handoff_title !== null}
-                <div>{e.handoff_title}</div>
-                {#if e.left_to_do !== null}
-                  <pre class="data">Left to do: {e.left_to_do}</pre>
-                {/if}
-              {:else}
-                <code class="data">{e.data}</code>
-              {/if}
-            </td>
+            <th>When</th><th>Who</th><th>Event</th><th>Project</th><th>
+              Task
+            </th><th>Detail</th>
           </tr>
-        {/each}
-      </tbody>
-    </table>
+        </thead>
+        <tbody>
+          {#each data.items as e, n (n)}
+            <tr>
+              <td>{e.at}</td>
+              <td>{e.actor}</td>
+              <td>{e.kind}</td>
+              <td>
+                {#if e.project !== null}
+                  <a href={projectHref(e.project)}>{e.project}</a>
+                {/if}
+              </td>
+              <td>
+                {#if e.task !== null}
+                  <a href={taskHref(e.task)}>{e.task}</a>
+                  {#if e.task_title !== null}
+                    {e.task_title}
+                  {/if}
+                {/if}
+              </td>
+              <td>
+                {#if e.handoff_title !== null}
+                  <div>{e.handoff_title}</div>
+                  {#if e.left_to_do !== null}
+                    <pre class="data">Left to do: {e.left_to_do}</pre>
+                  {/if}
+                {:else}
+                  <code class="data">{e.data}</code>
+                {/if}
+              </td>
+            </tr>
+          {/each}
+        </tbody>
+      </table>
+    </div>
   {/if}
 </Layout>

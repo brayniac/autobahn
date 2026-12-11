@@ -32,16 +32,20 @@ use crate::model::{
 use crate::service::accounting::TaskUsage;
 use crate::service::{CatchUpEvent, CatchUpQuery, DocScope, Service, TaskFilter};
 
-/// The Content-Security-Policy on every page. Server-rendered pages use one
-/// inline `<style>`; the Svelte pages link a stylesheet under `/assets/`,
-/// hence `style-src 'self'`. Scripts come only from this server (the
-/// vendored Chart.js, `static/charts.js` and the app's `/assets/`); no
-/// inline script, no fetch, no images, frames or forms. A Svelte page's
-/// data is a `<script type="application/json">` data block, which the
-/// browser does not run, so `script-src` does not apply to it.
+/// The Content-Security-Policy on every page. Every page links the theme
+/// stylesheet under `/assets/` ([`THEME_CSS_PATH`]), and the Svelte pages
+/// their own, hence `style-src 'self'`. No page has an inline `<style>`
+/// since AB-172; `'unsafe-inline'` stays until the last askama page is
+/// ported (docs/journal/2026-12-10-web-ui-theme.md). Scripts come only
+/// from this server (the vendored Chart.js, `static/charts.js` and the
+/// app's `/assets/`); no inline script, no fetch, no images, frames or
+/// forms. A Svelte page's data is a `<script type="application/json">`
+/// data block, which the browser does not run, so `script-src` does not
+/// apply to it.
 pub const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
     base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
+pub use app::THEME_CSS_PATH;
 pub use usage::{CHART_JS_PATH, CHARTS_JS_PATH};
 
 /// Body excerpt length on the inbox, in characters.
@@ -70,7 +74,7 @@ const BOARD_STATES: [(&str, &str); 5] = [
 ];
 
 /// The fixed workstream palette: ten colours, the CSS classes `.ws0` to
-/// `.ws9` in base.html.
+/// `.ws9` and the variables `--ws0` to `--ws9` in web/src/theme.css.
 const WS_PALETTE: usize = 10;
 
 /// Palette index per workstream slug for one project. Workstreams are sorted

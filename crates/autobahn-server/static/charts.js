@@ -8,15 +8,17 @@
 // Every label reaches the page as text: the heatmaps are built with
 // createElementNS and textContent, and Chart.js draws labels, legends and
 // tooltips on a canvas. Nothing here assigns innerHTML.
+//
+// Colours come from the theme stylesheet's variables (web/src/theme.css,
+// AB-172): a heatmap square has the class l0 to l4 and the theme fills it;
+// the charts read --chart-* when they are drawn, and are drawn again with
+// the new values when prefers-color-scheme changes.
 (function () {
   "use strict";
 
   var DAY = 86400000;
-  // Heatmap ramp, empty first. Not a status-badge or workstream colour.
-  var RAMP = ["#e4e6ea", "#67a9cf", "#3690c0", "#02818a", "#014636"];
-  // One colour per kind of spend.
-  var KIND = { attempts: "#0072b2", reviews: "#d55e00", lead: "#6a3d9a" };
-  var TOKENS_LINE = "#1d1d1f";
+  // Heatmap levels, empty first: the classes l0..l4, filled by the theme.
+  var LEVELS = 5;
   var SVGNS = "http://www.w3.org/2000/svg";
   var MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
@@ -94,17 +96,17 @@
       var v = byDay[s] ? metric(byDay[s]) : 0;
       var r = svg("rect", {
         x: left + col * step, y: top + row * step, width: cell, height: cell,
-        rx: 2, fill: RAMP[level(v, max)]
+        rx: 2, "class": "l" + level(v, max)
       });
       r.appendChild(svg("title", {}, s + ": " + describe.fmt(v)));
       root.appendChild(r);
     }
     var ly = top + 7 * step + 6;
     root.appendChild(svg("text", { x: left, y: ly + cell - 1 }, "Less"));
-    RAMP.forEach(function (c, i) {
-      root.appendChild(svg("rect", { x: left + 26 + i * step, y: ly, width: cell, height: cell, rx: 2, fill: c }));
-    });
-    root.appendChild(svg("text", { x: left + 30 + RAMP.length * step, y: ly + cell - 1 }, "More"));
+    for (var i = 0; i < LEVELS; i++) {
+      root.appendChild(svg("rect", { x: left + 26 + i * step, y: ly, width: cell, height: cell, rx: 2, "class": "l" + i }));
+    }
+    root.appendChild(svg("text", { x: left + 30 + LEVELS * step, y: ly + cell - 1 }, "More"));
     var box = el("div");
     box.appendChild(root);
     box.appendChild(el("div", describe.title + ": " + describe.fmt(total) + " in total, " +
@@ -158,20 +160,61 @@
     show("cost");
   }
 
+  // The theme's chart colours, read now, so a redraw after the colour
+  // scheme changes picks up the other set.
+  function palette() {
+    var css = getComputedStyle(document.documentElement);
+    var v = function (name) { return css.getPropertyValue(name).trim(); };
+    return {
+      attempts: v("--chart-attempts"),
+      reviews: v("--chart-reviews"),
+      lead: v("--chart-lead"),
+      tokens: v("--chart-tokens"),
+      text: v("--chart-text"),
+      grid: v("--chart-grid")
+    };
+  }
+
+  // Each chart is kept with a function from a palette to its Chart.js
+  // config; on a colour scheme change every chart is destroyed and built
+  // again from that function. Axis text and grid lines take the theme's
+  // colours through Chart.defaults.
+  var charts = [];
+
+  function build(entry) {
+    var p = palette();
+    Chart.defaults.color = p.text;
+    Chart.defaults.borderColor = p.grid;
+    return new Chart(entry.canvas, entry.config(p));
+  }
+
+  function draw(canvas, config) {
+    var entry = { canvas: canvas, config: config, chart: null };
+    entry.chart = build(entry);
+    charts.push(entry);
+  }
+
+  function redraw() {
+    charts.forEach(function (e) {
+      e.chart.destroy();
+      e.chart = build(e);
+    });
+  }
+
   function usageCharts(root) {
     if (typeof Chart === "undefined") return;
     var r = JSON.parse(root.getAttribute("data-usage"));
     var base = { animation: false, maintainAspectRatio: false, responsive: true };
     var projects = root.querySelector("canvas[data-chart=projects]");
     if (projects && r.projects.length) {
-      new Chart(projects, {
+      draw(projects, function (colours) { return {
         type: "bar",
         data: {
           labels: r.projects.map(function (p) { return p.key; }),
           datasets: [
-            { label: "Worker attempts", data: r.projects.map(function (p) { return p.attempts.cost_usd; }), backgroundColor: KIND.attempts },
-            { label: "Reviews", data: r.projects.map(function (p) { return p.reviews.cost_usd; }), backgroundColor: KIND.reviews },
-            { label: "Lead sessions", data: r.projects.map(function (p) { return p.lead.cost_usd; }), backgroundColor: KIND.lead }
+            { label: "Worker attempts", data: r.projects.map(function (p) { return p.attempts.cost_usd; }), backgroundColor: colours.attempts },
+            { label: "Reviews", data: r.projects.map(function (p) { return p.reviews.cost_usd; }), backgroundColor: colours.reviews },
+            { label: "Lead sessions", data: r.projects.map(function (p) { return p.lead.cost_usd; }), backgroundColor: colours.lead }
           ]
         },
         options: Object.assign({}, base, {
@@ -181,7 +224,7 @@
             y: { stacked: true }
           }
         })
-      });
+      }; });
     }
     var daily = root.querySelector("canvas[data-chart=daily]");
     if (daily) {
@@ -189,14 +232,14 @@
       r.daily.forEach(function (d) { byDay[d.day] = d; });
       var days = dayRange(r.from, r.to);
       var pick = function (f) { return days.map(function (s) { return byDay[s] ? byDay[s][f] : 0; }); };
-      new Chart(daily, {
+      draw(daily, function (colours) { return {
         data: {
           labels: days,
           datasets: [
-            { type: "bar", label: "Worker attempts", data: pick("attempts_cost_usd"), backgroundColor: KIND.attempts, stack: "cost", yAxisID: "cost" },
-            { type: "bar", label: "Reviews", data: pick("reviews_cost_usd"), backgroundColor: KIND.reviews, stack: "cost", yAxisID: "cost" },
-            { type: "bar", label: "Lead sessions", data: pick("lead_cost_usd"), backgroundColor: KIND.lead, stack: "cost", yAxisID: "cost" },
-            { type: "line", label: "Total tokens", data: pick("tokens"), borderColor: TOKENS_LINE, backgroundColor: TOKENS_LINE, pointRadius: 0, borderWidth: 1.5, yAxisID: "tokens" }
+            { type: "bar", label: "Worker attempts", data: pick("attempts_cost_usd"), backgroundColor: colours.attempts, stack: "cost", yAxisID: "cost" },
+            { type: "bar", label: "Reviews", data: pick("reviews_cost_usd"), backgroundColor: colours.reviews, stack: "cost", yAxisID: "cost" },
+            { type: "bar", label: "Lead sessions", data: pick("lead_cost_usd"), backgroundColor: colours.lead, stack: "cost", yAxisID: "cost" },
+            { type: "line", label: "Total tokens", data: pick("tokens"), borderColor: colours.tokens, backgroundColor: colours.tokens, pointRadius: 0, borderWidth: 1.5, yAxisID: "tokens" }
           ]
         },
         options: Object.assign({}, base, {
@@ -206,13 +249,17 @@
             tokens: { type: "linear", position: "right", beginAtZero: true, grid: { drawOnChartArea: false }, title: { display: true, text: "Tokens" } }
           }
         })
-      });
+      }; });
     }
   }
 
   function start() {
     Array.prototype.forEach.call(document.querySelectorAll("[data-heatmaps]"), heatmaps);
     Array.prototype.forEach.call(document.querySelectorAll("[data-usage]"), usageCharts);
+    if (charts.length && window.matchMedia) {
+      var dark = window.matchMedia("(prefers-color-scheme: dark)");
+      if (dark.addEventListener) dark.addEventListener("change", redraw);
+    }
   }
 
   if (document.readyState === "loading") {
