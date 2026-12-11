@@ -367,31 +367,39 @@ pub fn rel_age(now_ms: i64, at_ms: i64) -> String {
     format!("{span} {unit} ago")
 }
 
-/// The attention kinds that make a project read "Needs you", in the order
-/// the badge's reason lists them: what the owner has to decide. `blocked` is
-/// not one of them: a blocked task waits on something outside the project,
-/// so it reads as "Waiting".
-const NEEDS_YOU_KINDS: [&str; 2] = ["open_questions", "proposed"];
+/// The task label the lead puts on a task whose question only the owner can
+/// answer. An open task carrying it makes its project read "Needs you".
+pub const NEEDS_OWNER_LABEL: &str = "needs-owner";
 
-/// The attention kinds that make a project read "With lead": work queued for
-/// the lead session or an agent, with nothing for the owner to decide.
-const WITH_LEAD_KINDS: [&str; 4] = ["review", REVIEW_QUESTION, "failed_attempt", "lease_expired"];
+/// The kinds that make a project read "Needs you", in the order the badge's
+/// reason lists them: what the owner has to decide. `blocked` is not one of
+/// them: a blocked task waits on something outside the project, so it reads
+/// as "Waiting".
+const NEEDS_YOU_KINDS: [&str; 2] = [OWNER_DECISION, "proposed"];
 
-/// The overview's own kind for an `open_questions` item whose task is in
-/// review, or in progress after being claimed from review. The lead holds
-/// such a task, so the question counts toward "With lead". The attention
-/// service does not produce this kind.
-const REVIEW_QUESTION: &str = "open_question_in_review";
+/// The kinds that make a project read "With lead": work queued for the lead
+/// session or an agent, with nothing for the owner to decide. An
+/// `open_questions` item counts here unless its task carries
+/// [`NEEDS_OWNER_LABEL`]: most open questions are for the next worker or the
+/// lead, and the lead labels the ones that are the owner's.
+const WITH_LEAD_KINDS: [&str; 4] = [
+    "review",
+    "failed_attempt",
+    "open_questions",
+    "lease_expired",
+];
 
-/// What the reason of a badge calls each attention kind: the phrase for a
-/// count of 1, then the phrase for any other count.
+/// The overview's own kind for an open task carrying [`NEEDS_OWNER_LABEL`].
+/// It replaces the task's `open_questions` item, if it has one, so the
+/// question is counted once. The attention service does not produce this
+/// kind.
+const OWNER_DECISION: &str = "owner_decision";
+
+/// What the reason of a badge calls each kind: the phrase for a count of 1,
+/// then the phrase for any other count.
 const KIND_PHRASES: [(&str, &str, &str); 7] = [
+    (OWNER_DECISION, "owner decision", "owner decisions"),
     ("review", "in review", "in review"),
-    (
-        REVIEW_QUESTION,
-        "open question in review",
-        "open questions in review",
-    ),
     ("failed_attempt", "failed attempt", "failed attempts"),
     ("open_questions", "open question", "open questions"),
     ("lease_expired", "expired lease", "expired leases"),
@@ -402,8 +410,8 @@ const KIND_PHRASES: [(&str, &str, &str); 7] = [
 /// Which badge a project gets, as the first rule that matches:
 ///
 /// 1. the project's own status, when it is not active;
-/// 2. "Needs you", when it has attention items of a kind the owner decides
-///    (see [`NEEDS_YOU_KINDS`]);
+/// 2. "Needs you", when it has a proposed task or an open task labelled
+///    [`NEEDS_OWNER_LABEL`] (see [`NEEDS_YOU_KINDS`]);
 /// 3. "With lead", when it has attention items of a kind the lead session
 ///    handles (see [`WITH_LEAD_KINDS`]);
 /// 4. "Moving", when a task is in progress;
@@ -523,46 +531,34 @@ async fn overview_data(
     let v = viewer();
     let hidden = Hidden::load(svc, &v, ui).await?;
     let period = usage::Period::ending(svc.clock().now(), days);
-    // Attention items by kind, per project. Needs you and With lead count
-    // these; the other badge rules use the task counts from `project_brief`.
-    // The badge adds one query, claimed_from_review below.
+    // Attention items by kind, per project, plus one `owner_decision` per
+    // open task labelled needs-owner. Needs you and With lead count these;
+    // the other badge rules use the task counts from `project_brief`. The
+    // badge adds one query, open_tasks_labelled below.
     let mut attention: HashMap<String, HashMap<String, usize>> = HashMap::new();
     let mut attention_total: HashMap<String, usize> = HashMap::new();
-    let items = svc.attention(&v, None).await?;
-    // Every task in state `review` has a `review` item, so the tasks with
-    // that item are the tasks in review.
-    let in_review: std::collections::HashSet<(&str, &str)> = items
-        .iter()
-        .filter(|i| i.kind == "review")
-        .map(|i| (i.project.as_str(), i.task.as_str()))
-        .collect();
-    // A task claimed from review is in progress and has no `review` item,
-    // but its open question stays with the lead. One query for the page.
-    let from_review: std::collections::HashSet<String> =
-        svc.claimed_from_review(&v).await?.into_iter().collect();
-    let reclassified: Vec<bool> = items
-        .iter()
-        .map(|i| {
-            i.kind == "open_questions"
-                && (in_review.contains(&(i.project.as_str(), i.task.as_str()))
-                    || from_review.contains(&i.task))
-        })
-        .collect();
-    for (mut item, in_rev) in items.into_iter().zip(reclassified) {
-        if in_rev {
-            item.kind = REVIEW_QUESTION.to_string();
-        }
-        let project = item.project.clone();
+    let mut count = |project: String, kind: String| {
         if hidden.has(&project) {
-            continue;
+            return;
         }
-        let total = attention_total.entry(project.clone()).or_default();
-        *total += 1;
+        *attention_total.entry(project.clone()).or_default() += 1;
         *attention
             .entry(project)
             .or_default()
-            .entry(item.kind)
+            .entry(kind)
             .or_default() += 1;
+    };
+    let owner: Vec<(String, String)> = svc.open_tasks_labelled(&v, NEEDS_OWNER_LABEL).await?;
+    let labelled: HashSet<&str> = owner.iter().map(|(_, t)| t.as_str()).collect();
+    for item in svc.attention(&v, None).await? {
+        // A labelled task's question is counted as its owner decision.
+        if item.kind == "open_questions" && labelled.contains(item.task.as_str()) {
+            continue;
+        }
+        count(item.project, item.kind);
+    }
+    for (project, _) in &owner {
+        count(project.clone(), OWNER_DECISION.to_string());
     }
     let now = svc.clock().now();
     let mut rows = Vec::new();
