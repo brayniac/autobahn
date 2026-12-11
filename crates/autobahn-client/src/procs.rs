@@ -329,19 +329,6 @@ impl OutsideGroups {
         }
         sent
     }
-
-    /// Whether a group still has a live (not zombie) member recorded in
-    /// [`OutsideGroups::pids`].
-    pub fn any_alive(&self) -> bool {
-        if self.pgids.is_empty() {
-            return false;
-        }
-        let Ok(all) = all_processes() else {
-            return false;
-        };
-        all.iter()
-            .any(|(p, _, g)| self.pids.contains(p) && self.pgids.binary_search(g).is_ok())
-    }
 }
 
 /// The process groups holding a descendant of a member of group `pgid`,
