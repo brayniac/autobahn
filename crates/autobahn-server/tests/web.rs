@@ -1280,6 +1280,8 @@ fn failed_attempt(task: &str) -> NewAttempt {
 /// - LEASEONLY: one task whose one-minute lease has run out, nothing else;
 /// - PROPONLY: one proposal from a held actor, nothing else;
 /// - QREV: an open question and a task in review;
+/// - RQONLY: an open question on the task that is itself in review;
+/// - RQREADY: the same, plus an open question on a ready task;
 /// - HUSH: excluded from the UI when the caller asks for that.
 async fn badge_world(ui_exclude: &[&str]) -> World {
     let clock = Clock::manual(BADGE_START);
@@ -1308,6 +1310,8 @@ async fn badge_world(ui_exclude: &[&str]) -> World {
         "LEASEONLY",
         "PROPONLY",
         "QREV",
+        "RQONLY",
+        "RQREADY",
     ];
     for key in keys {
         svc.create_project(&alice, "acme", key, key, "", None)
@@ -1367,6 +1371,9 @@ async fn badge_world(ui_exclude: &[&str]) -> World {
         ("LEASEONLY", "lease runs out", Some(TaskState::Ready)),
         ("QREV", "a rejected task", Some(TaskState::Review)),
         ("QREV", "an unanswered handoff", None),
+        ("RQONLY", "back from a worker", Some(TaskState::Review)),
+        ("RQREADY", "back from a worker", Some(TaskState::Review)),
+        ("RQREADY", "a ready task", Some(TaskState::Ready)),
         ("HUSH", "excluded", None),
     ] {
         task(&svc, &alice, new(key, title, state)).await;
@@ -1441,6 +1448,30 @@ async fn badge_world(ui_exclude: &[&str]) -> World {
     )
     .await
     .unwrap();
+
+    // RQONLY-1 and RQREADY-1 are in review, and a worker that claimed them
+    // from review returns them there with a handoff that asks a question.
+    // RQREADY-2 is ready and carries the question, too.
+    for key in ["RQONLY-1", "RQREADY-1", "RQREADY-2"] {
+        let from_review = key != "RQREADY-2";
+        svc.claim_task(&worker, key, None, None).await.unwrap();
+        svc.write_handoff(
+            &worker,
+            key,
+            &NewHandoff {
+                body: "# Goal\n\nFix it.\n\n## Open questions\n\n- which?\n".into(),
+                code: None,
+                agent: None,
+            },
+        )
+        .await
+        .unwrap();
+        if from_review {
+            svc.release_task(&worker, key, Some(TaskState::Review), None, None, false)
+                .await
+                .unwrap();
+        }
+    }
 
     for key in ["TWOQ-1", "TWOQ-2"] {
         svc.claim_task(&worker, key, None, None).await.unwrap();
@@ -1579,6 +1610,15 @@ async fn overview_badges_name_the_rule_behind_them() {
             "1 in review, 1 failed attempt",
         ),
         ("PROPONLY", "Needs you", "needs-you", "1 proposed"),
+        // An open question on the task that is in review is for the lead.
+        (
+            "RQONLY",
+            "With lead",
+            "with-lead",
+            "1 in review, 1 open question in review",
+        ),
+        // The same, plus a question on a ready task: that one is the owner's.
+        ("RQREADY", "Needs you", "needs-you", "1 open question"),
         // Needs you outranks With lead.
         ("QREV", "Needs you", "needs-you", "1 open question"),
         // Moving outranks Waiting.
@@ -1621,6 +1661,8 @@ async fn overview_badges_name_the_rule_behind_them() {
         "QREV",
         "QUIET",
         "READY",
+        "RQONLY",
+        "RQREADY",
         "TWOQ",
         "WAITING",
         "WAITREV",
