@@ -1231,6 +1231,34 @@ const MINUTE: i64 = 60_000;
 const HOUR: i64 = 3_600_000;
 const DAY: i64 = 86_400_000;
 
+/// A failed attempt recorded by worker `pi` on `task`.
+fn failed_attempt(task: &str) -> NewAttempt {
+    NewAttempt {
+        task: task.into(),
+        agent: AgentInfo {
+            agent: "pi".into(),
+            model: None,
+            ..Default::default()
+        },
+        worker: Some("pi-local".into()),
+        outcome: AttemptOutcome::Failed,
+        error: Some("the build broke".into()),
+        base_commit: "93d4dfc".into(),
+        code: None,
+        handoff_id: None,
+        duration_ms: None,
+        prompt: String::new(),
+        prompt_sources: vec![],
+        trajectory: None,
+        trajectory_format: None,
+        diff: None,
+        prompt_template: None,
+        prompt_template_version: None,
+        usage: None,
+        idempotency_key: None,
+    }
+}
+
 /// One project per badge rule, on a manual clock, all in customer acme:
 ///
 /// - NEEDY: one task of each kind that waits on a person, though one task
@@ -1247,6 +1275,10 @@ const DAY: i64 = 86_400_000;
 /// - TWOQ: two tasks whose handoffs each leave an open question;
 /// - PAUSED: a paused project with a task in progress;
 /// - DONE: a done project that still has a task in review;
+/// - FAILONLY: a failed attempt on a released task, nothing else;
+/// - LEASEONLY: one task whose one-minute lease has run out, nothing else;
+/// - PROPONLY: one proposal from a held actor, nothing else;
+/// - QREV: an open question and a task in review;
 /// - HUSH: excluded from the UI when the caller asks for that.
 async fn badge_world(ui_exclude: &[&str]) -> World {
     let clock = Clock::manual(BADGE_START);
@@ -1257,8 +1289,23 @@ async fn badge_world(ui_exclude: &[&str]) -> World {
     svc.create_customer(None, "acme", "Acme").await.unwrap();
     svc.add_member("acme", "alice").await.unwrap();
     let keys = [
-        "NEEDY", "BOTH", "MOVING", "WAITING", "READY", "QUIET", "EMPTY", "PAUSED", "HUSH", "MIXED",
-        "WAITREV", "TWOQ", "DONE",
+        "NEEDY",
+        "BOTH",
+        "MOVING",
+        "WAITING",
+        "READY",
+        "QUIET",
+        "EMPTY",
+        "PAUSED",
+        "HUSH",
+        "MIXED",
+        "WAITREV",
+        "TWOQ",
+        "DONE",
+        "FAILONLY",
+        "LEASEONLY",
+        "PROPONLY",
+        "QREV",
     ];
     for key in keys {
         svc.create_project(&alice, "acme", key, key, "", None)
@@ -1312,6 +1359,10 @@ async fn badge_world(ui_exclude: &[&str]) -> World {
         ("TWOQ", "first", None),
         ("TWOQ", "second", None),
         ("DONE", "a rejected task", Some(TaskState::Review)),
+        ("FAILONLY", "failed once", Some(TaskState::Ready)),
+        ("LEASEONLY", "lease runs out", Some(TaskState::Ready)),
+        ("QREV", "a rejected task", Some(TaskState::Review)),
+        ("QREV", "an unanswered handoff", None),
         ("HUSH", "excluded", None),
     ] {
         task(&svc, &alice, new(key, title, state)).await;
@@ -1321,39 +1372,28 @@ async fn badge_world(ui_exclude: &[&str]) -> World {
     // since. Only an actor that has claimed the task may record one, and a
     // live lease keeps the task off the list, so the claim is a minute long
     // and the clock moves past it before the attempt is recorded.
+    // FAILONLY: a failed attempt, then the holder lets go, so no lease is
+    // live and no claim follows it.
+    svc.claim_task(&worker, "FAILONLY-1", None, None)
+        .await
+        .unwrap();
+    svc.record_attempt(&worker, &failed_attempt("FAILONLY-1"))
+        .await
+        .unwrap();
+    svc.release_task(&worker, "FAILONLY-1", None, None, None, false)
+        .await
+        .unwrap();
+    // LEASEONLY: a one-minute lease the clock passes below.
+    svc.claim_task(&worker, "LEASEONLY-1", Some(1), None)
+        .await
+        .unwrap();
     svc.claim_task(&worker, "NEEDY-2", Some(1), None)
         .await
         .unwrap();
     clock.advance(2 * MINUTE);
-    svc.record_attempt(
-        &worker,
-        &NewAttempt {
-            task: "NEEDY-2".into(),
-            agent: AgentInfo {
-                agent: "pi".into(),
-                model: None,
-                ..Default::default()
-            },
-            worker: Some("pi-local".into()),
-            outcome: AttemptOutcome::Failed,
-            error: Some("the build broke".into()),
-            base_commit: "93d4dfc".into(),
-            code: None,
-            handoff_id: None,
-            duration_ms: None,
-            prompt: String::new(),
-            prompt_sources: vec![],
-            trajectory: None,
-            trajectory_format: None,
-            diff: None,
-            prompt_template: None,
-            prompt_template_version: None,
-            usage: None,
-            idempotency_key: None,
-        },
-    )
-    .await
-    .unwrap();
+    svc.record_attempt(&worker, &failed_attempt("NEEDY-2"))
+        .await
+        .unwrap();
 
     // The open-questions handoff: only its last holder may write one.
     svc.claim_task(&worker, "NEEDY-3", None, None)
@@ -1373,6 +1413,20 @@ async fn badge_world(ui_exclude: &[&str]) -> World {
 
     // A proposal, so the project's proposed item is the held actor's.
     task(&svc, &finder, new("NEEDY", "a suggestion", None)).await;
+    task(&svc, &finder, new("PROPONLY", "a suggestion", None)).await;
+
+    svc.claim_task(&worker, "QREV-2", None, None).await.unwrap();
+    svc.write_handoff(
+        &worker,
+        "QREV-2",
+        &NewHandoff {
+            body: "# Goal\n\nFix it.\n\n## Open questions\n\n- which?\n".into(),
+            code: None,
+            agent: None,
+        },
+    )
+    .await
+    .unwrap();
 
     for key in ["TWOQ-1", "TWOQ-2"] {
         svc.claim_task(&worker, key, None, None).await.unwrap();
@@ -1490,19 +1544,26 @@ async fn overview_badges_name_the_rule_behind_them() {
     assert_no_hidden("/", &body);
 
     let want = [
-        // Every attention kind that waits on a person, in rule order.
+        // Review, a failed attempt and an expired lease sit with the lead;
+        // an open question and a proposal wait on the owner. The reason
+        // counts only the kinds behind the badge shown.
         (
             "NEEDY",
             "Needs you",
             "needs-you",
-            "1 in review, 1 failed attempt, 1 open question, 1 expired lease, 1 proposed",
+            "1 open question, 1 proposed",
         ),
-        // A task in review outranks a task in progress.
-        ("BOTH", "Needs you", "needs-you", "1 in review"),
+        // A task in review reads With lead, and outranks a task in progress.
+        ("BOTH", "With lead", "with-lead", "1 in review"),
+        ("FAILONLY", "With lead", "with-lead", "1 failed attempt"),
+        ("LEASEONLY", "With lead", "with-lead", "1 expired lease"),
+        ("PROPONLY", "Needs you", "needs-you", "1 proposed"),
+        // Needs you outranks With lead.
+        ("QREV", "Needs you", "needs-you", "1 open question"),
         // Moving outranks Waiting.
         ("MIXED", "Moving", "moving", "1 in progress"),
-        // Needs you outranks Waiting.
-        ("WAITREV", "Needs you", "needs-you", "1 in review"),
+        // With lead outranks Waiting.
+        ("WAITREV", "With lead", "with-lead", "1 in review"),
         // A count above 1 reads in the plural.
         ("TWOQ", "Needs you", "needs-you", "2 open questions"),
         // A project with no tasks at all.
@@ -1527,8 +1588,22 @@ async fn overview_badges_name_the_rule_behind_them() {
 
     // Active projects first, then paused and done ones, each group by key.
     let order: Vec<&str> = [
-        "BOTH", "EMPTY", "MIXED", "MOVING", "NEEDY", "QUIET", "READY", "TWOQ", "WAITING",
-        "WAITREV", "DONE", "PAUSED",
+        "BOTH",
+        "EMPTY",
+        "FAILONLY",
+        "LEASEONLY",
+        "MIXED",
+        "MOVING",
+        "NEEDY",
+        "PROPONLY",
+        "QREV",
+        "QUIET",
+        "READY",
+        "TWOQ",
+        "WAITING",
+        "WAITREV",
+        "DONE",
+        "PAUSED",
     ]
     .into();
     let at: Vec<usize> = order

@@ -13,6 +13,13 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ### Changed
 
+- autobahn-server: the overview's "Needs you" badge now means only what the
+  owner decides: a handoff with open questions or a proposed task waiting for
+  `accept_task`. A project whose attention items are a task in review, a
+  failed attempt or an expired lease reads "With lead" (indigo) instead,
+  since the lead session handles those (AB-173). A project with both kinds
+  still reads "Needs you"; the badge's `title` counts the kinds behind the
+  badge shown.
 - autobahn-server: `/usage` is drawn by the Svelte app too (AB-168). The URL,
   `?days=` (1 to 365, anything else means 30), the figures (costs
   round to the same cents), the notes, the tab title and `/usage.json` are

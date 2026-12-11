@@ -394,15 +394,14 @@ pub fn rel_age(now_ms: i64, at_ms: i64) -> String {
 }
 
 /// The attention kinds that make a project read "Needs you", in the order
-/// the badge's reason lists them. `blocked` is not one of them: a blocked
-/// task waits on something outside the project, so it reads as "Waiting".
-const NEEDS_YOU_KINDS: [&str; 5] = [
-    "review",
-    "failed_attempt",
-    "open_questions",
-    "lease_expired",
-    "proposed",
-];
+/// the badge's reason lists them: what the owner has to decide. `blocked` is
+/// not one of them: a blocked task waits on something outside the project,
+/// so it reads as "Waiting".
+const NEEDS_YOU_KINDS: [&str; 2] = ["open_questions", "proposed"];
+
+/// The attention kinds that make a project read "With lead": work queued for
+/// the lead session or an agent, with nothing for the owner to decide.
+const WITH_LEAD_KINDS: [&str; 3] = ["review", "failed_attempt", "lease_expired"];
 
 /// What the reason of a badge calls each attention kind: the phrase for a
 /// count of 1, then the phrase for any other count.
@@ -426,12 +425,14 @@ struct Badge {
 /// Which badge a project gets, as the first rule that matches:
 ///
 /// 1. the project's own status, when it is not active;
-/// 2. "Needs you", when it has attention items of a kind that waits on a
-///    person (see [`NEEDS_YOU_KINDS`]);
-/// 3. "Moving", when a task is in progress;
-/// 4. "Waiting", when a task is blocked;
-/// 5. "Ready", when a task is ready and nobody is on it;
-/// 6. "Quiet".
+/// 2. "Needs you", when it has attention items of a kind the owner decides
+///    (see [`NEEDS_YOU_KINDS`]);
+/// 3. "With lead", when it has attention items of a kind the lead session
+///    handles (see [`WITH_LEAD_KINDS`]);
+/// 4. "Moving", when a task is in progress;
+/// 5. "Waiting", when a task is blocked;
+/// 6. "Ready", when a task is ready and nobody is on it;
+/// 7. "Quiet".
 fn status_badge(
     status: &str,
     attention: &std::collections::HashMap<String, usize>,
@@ -466,6 +467,14 @@ fn status_badge(
             label: "Needs you".into(),
             class: "needs-you",
             reason: needs.join(", "),
+        };
+    }
+    let lead = kinds(&WITH_LEAD_KINDS);
+    if !lead.is_empty() {
+        return Badge {
+            label: "With lead".into(),
+            class: "with-lead",
+            reason: lead.join(", "),
         };
     }
     if n("in_progress") > 0 {
@@ -553,7 +562,7 @@ async fn overview(
     let v = viewer();
     let hidden = Hidden::load(&svc, &v, &ui).await?;
     let period = usage::Period::ending(svc.clock().now(), q.days);
-    // Attention items by kind, per project. Needs you counts these; the other
+    // Attention items by kind, per project. Needs you and With lead count these; the other
     // badge rules use the task counts from `project_brief`. The badge adds no
     // query.
     let mut attention: HashMap<String, HashMap<String, usize>> = HashMap::new();
