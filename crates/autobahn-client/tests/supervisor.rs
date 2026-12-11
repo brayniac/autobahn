@@ -897,6 +897,51 @@ async fn a_recovered_job_keeps_its_dispatchers_profile() {
     assert!(b.is_empty(), "{b:?}");
 }
 
+/// AB-178: a dispatch writes the dispatching Claude Code session and its
+/// messaging socket into the job's dispatcher record (`DispatcherId`), where
+/// `notices` uses them to tell the dispatching session first. An empty value is
+/// dropped, as an unset one is.
+#[tokio::test]
+async fn a_dispatch_records_the_dispatchers_session_and_socket() {
+    let s = setup().await;
+    let mut b = D::new(quick(&s));
+    b.extra_env = vec![
+        ("CLAUDE_CODE_SESSION_ID".into(), "sess-test".into()),
+        (
+            "CLAUDE_CODE_MESSAGING_SOCKET".into(),
+            "/tmp/sock-test".into(),
+        ),
+    ];
+    let d = b.build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let st = state(&s, &job.id);
+    assert_eq!(st["dispatcher"]["session"], json!("sess-test"), "{st}");
+    assert_eq!(st["dispatcher"]["socket"], json!("/tmp/sock-test"), "{st}");
+    wait_done(&d, &job.id, 60).await;
+
+    // The same two variables set to empty: nothing is recorded.
+    let empty = s.tmp.path().join("state-empty");
+    let mut b2 = D::new(quick(&s));
+    b2.extra_env = vec![
+        ("CLAUDE_CODE_SESSION_ID".into(), String::new()),
+        ("CLAUDE_CODE_MESSAGING_SOCKET".into(), String::new()),
+    ];
+    b2.state = Some(empty.clone());
+    let d2 = b2.build(&s);
+    let job2 = d2.dispatch("WEB-2", "pi-local", &s.repo).await.unwrap();
+    let p = empty.join("supervisors").join(&job2.id).join("state.json");
+    let st2: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+    assert_eq!(st2["dispatcher"]["session"], Value::Null, "{st2}");
+    assert_eq!(st2["dispatcher"]["socket"], Value::Null, "{st2}");
+    // The profile, which is not optional, is still there.
+    assert_eq!(
+        st2["dispatcher"]["profile"],
+        profile_a(&s).as_str(),
+        "{st2}"
+    );
+    wait_done(&d2, &job2.id, 60).await;
+}
+
 /// AB-123: a dispatcher whose `CLAUDE_CONFIG_DIR` is a symlink to an existing
 /// profile directory records the target, and `notices --hook claude` run in
 /// the target's profile reports the job, one run through the link does too,
