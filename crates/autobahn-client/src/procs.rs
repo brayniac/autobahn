@@ -298,10 +298,12 @@ pub fn child_outside_group(pgid: i32) -> io::Result<bool> {
 pub struct OutsideGroups {
     /// The groups, in ascending order.
     pub pgids: Vec<i32>,
-    /// Every live member of those groups when they were found. A group is
-    /// signalled again only while one of these is still in it, so a group
-    /// id that emptied and was reused by an unrelated group is left alone.
-    pub pids: std::collections::HashSet<i32>,
+    /// Every live member of those groups when they were found, with its
+    /// start time. A group is signalled again only while one of these is
+    /// still in it with the same start time, so a group id that emptied and
+    /// was reused by an unrelated group is left alone, even when the new
+    /// group's leader has a recorded pid.
+    pub pids: std::collections::HashMap<i32, StartTime>,
 }
 
 impl OutsideGroups {
@@ -314,12 +316,13 @@ impl OutsideGroups {
     }
 
     /// Send `sig` to each group that still has a member recorded in
-    /// [`OutsideGroups::pids`]. Returns the groups signalled.
+    /// [`OutsideGroups::pids`] with the same start time. Returns the groups
+    /// signalled.
     pub fn signal(&self, sig: libc::c_int) -> Vec<i32> {
         let mut sent = Vec::new();
         for &g in &self.pgids {
             let current = group_members(g).unwrap_or_default();
-            if current.iter().any(|p| self.pids.contains(p)) {
+            if self.has_recorded_member(&current, start_time) {
                 // SAFETY: killpg has no memory-safety preconditions.
                 unsafe {
                     libc::killpg(g, sig);
@@ -328,6 +331,20 @@ impl OutsideGroups {
             }
         }
         sent
+    }
+
+    /// Whether one of `current`, a group's members now, was recorded with
+    /// the start time `start` reads for it now.
+    fn has_recorded_member(
+        &self,
+        current: &[i32],
+        start: impl Fn(i32) -> ProcRead<StartTime>,
+    ) -> bool {
+        current.iter().any(|p| {
+            self.pids
+                .get(p)
+                .is_some_and(|t| matches!(start(*p), ProcRead::Found(now) if now == *t))
+        })
     }
 }
 
@@ -343,12 +360,20 @@ pub fn outside_groups(pgid: i32) -> io::Result<OutsideGroups> {
         &all_processes()?,
         pgid,
         std::process::id() as i32,
+        start_time,
     ))
 }
 
 /// [`outside_groups`] over the process table `all`, as (pid, parent pid,
-/// group), for a caller whose pid is `me`.
-fn outside_groups_in(all: &[(i32, i32, i32)], pgid: i32, me: i32) -> OutsideGroups {
+/// group), for a caller whose pid is `me`, reading start times with
+/// `start`. A member whose start time cannot be read (it exited) is not
+/// recorded.
+fn outside_groups_in(
+    all: &[(i32, i32, i32)],
+    pgid: i32,
+    me: i32,
+    start: impl Fn(i32) -> ProcRead<StartTime>,
+) -> OutsideGroups {
     use std::collections::{HashMap, HashSet};
     let mut children: HashMap<i32, Vec<(i32, i32)>> = HashMap::new();
     let mut parent: HashMap<i32, (i32, i32)> = HashMap::new();
@@ -392,7 +417,10 @@ fn outside_groups_in(all: &[(i32, i32, i32)], pgid: i32, me: i32) -> OutsideGrou
     let pids = all
         .iter()
         .filter(|(_, _, g)| pgids.binary_search(g).is_ok())
-        .map(|(p, _, _)| *p)
+        .filter_map(|(p, _, _)| match start(*p) {
+            ProcRead::Found(t) => Some((*p, t)),
+            _ => None,
+        })
         .collect();
     OutsideGroups { pgids, pids }
 }
@@ -891,9 +919,10 @@ mod tests {
             (121, 1, 120),
             (200, 1, 200),
         ];
-        let o = outside_groups_in(&all, 100, 50);
+        let o = outside_groups_in(&all, 100, 50, started_at_pid);
         assert_eq!(o.pgids, vec![110, 120]);
-        let mut pids: Vec<i32> = o.pids.into_iter().collect();
+        assert_eq!(o.pids.get(&111), Some(&at(111)));
+        let mut pids: Vec<i32> = o.pids.into_keys().collect();
         pids.sort_unstable();
         assert_eq!(pids, vec![110, 111, 121]);
     }
@@ -910,8 +939,32 @@ mod tests {
             (111, 100, 20),
             (112, 100, 1),
         ];
-        let o = outside_groups_in(&all, 100, 50);
+        let o = outside_groups_in(&all, 100, 50, started_at_pid);
         assert!(o.pgids.is_empty(), "{o:?}");
+    }
+
+    /// A start time named after `n`.
+    fn at(n: i32) -> StartTime {
+        StartTime::Macos(format!("{n}.0"))
+    }
+
+    fn started_at_pid(pid: i32) -> ProcRead<StartTime> {
+        ProcRead::Found(at(pid))
+    }
+
+    /// Group 110 was recorded with its leader 110 started at time 110. A
+    /// group whose only member now is pid 110 started at another time (the
+    /// pid and group id were reused) is not matched; the same process is.
+    #[test]
+    fn outside_groups_matches_a_member_by_pid_and_start_time() {
+        let o = OutsideGroups {
+            pgids: vec![110],
+            pids: [(110, at(110))].into_iter().collect(),
+        };
+        assert!(o.has_recorded_member(&[110], started_at_pid));
+        assert!(!o.has_recorded_member(&[110], |_| ProcRead::Found(at(999))));
+        assert!(!o.has_recorded_member(&[110], |_| ProcRead::Gone));
+        assert!(!o.has_recorded_member(&[111], started_at_pid));
     }
 
     #[test]

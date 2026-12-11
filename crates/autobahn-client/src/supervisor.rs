@@ -2837,7 +2837,8 @@ fn suspended_ms(wall_start: u64, wall_now: u64, timer_elapsed: Duration) -> u64 
 /// The groups of the worker's descendants in other groups (running tool
 /// calls, [`procs::outside_groups`]) get SIGTERM with the worker and SIGKILL
 /// with its group (AB-104). They are found before the SIGTERM and again
-/// each second while the worker's group is alive, because a descendant is
+/// each second while the worker is unreaped or its group has a live
+/// member, because a descendant is
 /// reparented once its parent exits and can no longer be traced. The grace
 /// period ends when the worker's group is empty, whether or not those
 /// groups are.
@@ -2882,6 +2883,12 @@ async fn term_then_kill(
             _ = poll.tick() => {
                 if cancel_requested() {
                     break Grace::Canceled;
+                }
+                // Once the worker is reaped, the group id is held only by
+                // the group's other members; when it is empty the id can
+                // be reused, so do not walk it.
+                if exited && !group_alive(pgid) {
+                    break Grace::Exited;
                 }
                 // A tool call started since the SIGTERM.
                 if let Some(g) = pgid

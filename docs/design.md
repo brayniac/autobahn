@@ -3598,6 +3598,10 @@ Ruled out:
   that wait would also count an idle `claude` process.
 - Any live child process. Claude Code's MCP servers are children for the
   whole session, so this would never be false.
+- Stop counting such a child after the idle timeout when it uses no CPU and
+  writes no output. It would also stop counting a wait the worker prompt
+  asks for (`gh run watch`, a `sleep` loop polling a remote run), which uses
+  next to no CPU; `max_minutes` bounds the cost.
 
 A process that a tool call left running in its own group, as a direct
 child of the worker, keeps counting as progress, and that worker runs to
@@ -3605,11 +3609,6 @@ its cap. So does a child that one of the worker's MCP servers starts in a
 group of its own, since the MCP servers are members of the worker's group.
 A daemon that forked twice is reparented to a process outside the worker's
 group (init, or a subreaper such as `systemd --user`) and does not count.
-The rule was kept on review in AB-104: a rule that stops counting a child
-after the idle timeout with no CPU time and no output would also stop
-counting a wait the worker prompt asks for (`gh run watch`, a `sleep` loop
-polling a remote run), which uses next to no CPU, and the cap bounds the
-cost.
 
 `extend_job`. The MCP tool takes a job id and a number of minutes
 (1-1440). It writes `extend.<ms>-<pid>-<random>` in the control directory,
@@ -3640,15 +3639,20 @@ The worker's descendants in other process groups, such as a running Claude
 Code or pi tool call, are signalled too (AB-104, journal
 `2026-12-11-stop-tool-calls.md`). `procs::outside_groups` follows parent pids
 down from every member of the worker's group and returns the groups of the
-descendants found, with every live member of those groups at that moment.
-The supervisor reads them before the SIGTERM and again on each 1 s poll of
-the grace period, because a descendant whose parent exits is reparented (to
+descendants found, with every live member of those groups at that moment
+and its start time. The supervisor reads them before the SIGTERM and again
+on each 1 s poll of the grace period while the worker is unreaped or its
+group has a live member, because a descendant whose parent exits is reparented (to
 init or a subreaper) and can no longer be traced to the worker. Each group
 gets SIGTERM with the worker's group, and SIGKILL with it at the end of the
 grace period. The grace period still ends when the worker's group is empty;
 a tool call that ignores SIGTERM is then killed at once. A group is
-signalled again only while one of the members recorded for it is still in
-it, so a group id that emptied and was reused is left alone. Never
+signalled again only while it has a member whose pid was recorded and whose
+start time, read again just before the signal, equals the recorded one. A
+group id that emptied and was reused is left alone, including when the new
+group's leader got a recorded pid. The walk itself is skipped once the
+worker is reaped and its group is empty, since that group id can then be
+reused too. Never
 signalled: groups 0 and 1, the supervisor's own group, and the group of any
 of the supervisor's ancestors. The supervisor runs in a session of its own
 (it forks and calls `setsid`), so no descendant of the worker can be in the

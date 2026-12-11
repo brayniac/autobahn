@@ -24,19 +24,21 @@ and could keep running after the job ended.
 - `crates/autobahn-client/src/procs.rs`: `outside_groups(pgid)` follows
   parent pids down from every member of `pgid` and returns an
   `OutsideGroups`: the groups of the descendants found and every live member
-  of those groups. `OutsideGroups::signal` sends a signal to each group that
-  still has a recorded member. Groups 0 and 1, the caller's group and the
+  of those groups, each with its start time (`procs::start_time`).
+  `OutsideGroups::signal` sends a signal to each group that still has a
+  member with a recorded pid and the same start time. Groups 0 and 1, the caller's group and the
   groups of the caller's ancestors are never returned.
 - `crates/autobahn-client/src/supervisor.rs`, `term_then_kill`: reads the
   groups before the SIGTERM and sends them SIGTERM with the worker's group;
   reads again on each 1 s poll of the grace period and sends any new group
   SIGTERM; passes them to `dispatch::kill_group_with` for the SIGKILL.
 - `crates/autobahn-client/src/dispatch.rs`: `kill_group` reads the groups
-  before the SIGKILL of the worker's group and kills them too;
+  before the SIGKILL of the worker's group, if the worker is unreaped or its
+  group has a live member, and kills them too;
   `kill_group_with` also kills groups found earlier.
-- Tests: `outside_groups_follows_descendants_and_skips_the_callers_groups`
-  and `outside_groups_never_returns_the_callers_or_its_ancestors_groups`
-  (unit, procs.rs); in `tests/dispatch.rs`,
+- Tests: `outside_groups_follows_descendants_and_skips_the_callers_groups`,
+  `outside_groups_never_returns_the_callers_or_its_ancestors_groups` and
+  `outside_groups_matches_a_member_by_pid_and_start_time` (unit, procs.rs); in `tests/dispatch.rs`,
   `a_tool_call_in_its_own_group_is_stopped_at_the_deadline` (the tool call
   gets SIGTERM at the cap and is gone),
   `a_tool_call_that_ignores_sigterm_is_killed_after_the_grace` and
@@ -55,21 +57,36 @@ and could keep running after the job ended.
   moment as the worker; waiting for them would keep a job whose worker has
   exited open for up to 60 s on a tool call that ignores SIGTERM, and
   `error` ("it exited after SIGTERM") describes the worker.
-- A group is signalled at the SIGKILL only while a pid recorded for it is
-  still a member. A group whose members all exited frees its id; a new
-  process could become leader of a group with that id within the grace
-  period.
+- A group is signalled at the SIGKILL only while it has a member with a
+  recorded pid and the same start time as recorded. A group whose members
+  all exited frees its id; a new process could get that pid and lead a new
+  group with that id within the grace period. A check on the pid alone
+  would pass for it, since the recorded pids include the old leader's,
+  which equals the group id. The start time is read again just before
+  `killpg`; a reuse between that read and the signal is not guarded.
+- No walk once the worker is reaped and its group is empty
+  (`term_then_kill`'s poll, `kill_group_with`). The group id can then be
+  reused, and the walk would take the new group's members for the
+  worker's. The groups recorded earlier are still signalled. While the
+  worker is unreaped its pid, and so the group id, cannot be reused; after
+  it is reaped, the id stays the worker's while the group has a member,
+  so a group that empties and is reused between two checks is not
+  guarded.
 - The supervisor's group and its ancestors' groups are excluded. The
   supervisor forks and calls `setsid` (supervisor.rs), so no
   descendant of the worker can join the lead's group; the exclusion is a
   second guard and costs one walk up the parent chain.
 - Kept: a live child of the worker in another group counts as progress for
-  as long as it runs (design.md, "Worker deadlines"). Considered: stop
-  counting it after the idle timeout with no CPU time and no output. That
-  would also stop counting a wait the worker prompt asks for (a tool call
-  waiting on a remote run, `gh run watch`, a `sleep` loop), which uses next
-  to no CPU, and `max_minutes` bounds the cost. Reopen if dispatched jobs
-  are seen running to their cap on a leftover background process.
+  as long as it runs (design.md, "Worker deadlines").
+
+## Ruled out
+
+- Stop counting a live out-of-group child as progress after the idle
+  timeout when it has no CPU time and no output. It would also stop
+  counting a wait the worker prompt asks for (a tool call waiting on a
+  remote run, `gh run watch`, a `sleep` loop), which uses next to no CPU,
+  and `max_minutes` bounds the cost. Reopen if dispatched jobs are seen
+  running to their cap on a leftover background process.
 
 ## Claude Code and SIGTERM
 
@@ -100,6 +117,10 @@ no chance to forward anything.
   4. No read of the groups in `kill_group_with`: the cancel test fails
      ("survived cancel_job"); the other two pass, since `term_then_kill`
      read the groups before the SIGTERM.
+- Start-time mutation: `OutsideGroups::has_recorded_member` matching on
+  the pid alone (start-time comparison dropped) fails
+  `outside_groups_matches_a_member_by_pid_and_start_time` at the assertion
+  for a member with a recorded pid and a different start time.
 - Re-checked by a second worker on the same day: mutations 1-3 re-run with
   the results above, mutation 4 added, and the four tool-call tests run
   with `sh` resolving to `/bin/dash` (a `sh -> /bin/dash` symlink first in
