@@ -33,8 +33,12 @@ const DATA: OverviewData = {
         reason: "1 open question, 1 proposed",
       },
       backlog: 1,
-      proposed: 1,
-      attention: 2,
+      ready: 2,
+      in_progress: 3,
+      review: 4,
+      blocked: 5,
+      proposed: 6,
+      attention: 7,
       last_activity: "2 min ago",
       last_activity_at: "2026-12-10 11:58",
       spend_usd: 0.125,
@@ -82,12 +86,33 @@ describe("Overview", () => {
     expect(done.getAttribute("title")).toBe("the project is done");
   });
 
+  it.each([
+    ["Needs you", "needs-you"],
+    ["With lead", "with-lead"],
+    ["Moving", "moving"],
+    ["Waiting", "waiting"],
+    ["Ready", "ready"],
+    ["Quiet", "quiet"],
+  ])("draws the %s badge with class %s", (label, cls) => {
+    const { container } = render(Overview, {
+      data: {
+        ...DATA,
+        projects: [row({ badge: { label, class: cls, reason: `why ${cls}` } })],
+      },
+    });
+    const badge = container.querySelector(".badge")!;
+    expect(badge.className).toBe(`badge ${cls}`);
+    expect(badge.getAttribute("title")).toBe(`why ${cls}`);
+    expect(badge.textContent?.trim()).toBe(label);
+  });
+
   it("shows counts, last activity with its exact time, and spend", () => {
     const { container } = render(Overview, { data: DATA });
     const cells = [...container.querySelectorAll("tbody tr")[0].children].map(
       (c) => c.textContent?.trim(),
     );
-    expect(cells.slice(2, 9)).toEqual(["1", "0", "0", "0", "0", "1", "2"]);
+    // Distinct counts, so a column showing another column's number fails.
+    expect(cells.slice(2, 9)).toEqual(["1", "2", "3", "4", "5", "6", "7"]);
     expect(cells[9]).toBe("2 min ago");
     // 0.125 rounds to even, as Rust's {:.2} does.
     expect(cells[10]).toBe("0.12");
@@ -114,6 +139,7 @@ describe("Overview", () => {
       data: { ...DATA, period: { ...DATA.period, days: 7 } },
     });
     expect(screen.getByText("Spend 7 d (USD)")).toBeTruthy();
+    expect(screen.getByText(/2026-11-11 to 2026-12-10 \(UTC\)/)).toBeTruthy();
     expect(screen.getByText("7 days").tagName).toBe("STRONG");
     expect(
       screen.getByRole("link", { name: "30 days" }).getAttribute("href"),

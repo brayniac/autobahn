@@ -63,6 +63,13 @@ describe("grid", () => {
     expect(g.cells[4].x).toBe(26 + 12);
     expect(g.cells.every((c) => c.level === 0)).toBe(true);
   });
+
+  it("labels the month of a part week at the start", () => {
+    // 2026-11-30 is a Monday and the next Sunday is in December, so only
+    // the part week at the start can carry the November label.
+    const g = grid("2026-11-30", "2026-12-12", [], () => 0);
+    expect(g.months.map((m) => m.text)).toEqual(["Nov", "Dec"]);
+  });
 });
 
 describe("Heatmap", () => {
@@ -181,19 +188,17 @@ describe("Heatmap", () => {
   });
 
   // The steps are classes the theme fills from variables, so a change of
-  // colour scheme redraws nothing: the squares keep their classes and the
-  // stylesheet's dark set changes the colours. This checks both halves.
-  it("keeps its squares across a colour scheme change", () => {
-    let change: (() => void) | undefined;
-    window.matchMedia = vi.fn().mockImplementation(() => ({
-      matches: false,
-      addEventListener: (_: string, f: () => void) => (change = f),
-      removeEventListener: () => {},
-    }));
+  // colour scheme needs no redraw: the component listens for nothing and
+  // sets no fill of its own. The next test checks the stylesheet half.
+  it("draws with classes only and does not watch the colour scheme", () => {
+    const src = readFileSync(
+      join(import.meta.dirname, "../src/lib/Heatmap.svelte"),
+      "utf8",
+    );
+    expect(src).not.toMatch(/matchMedia/);
     const { container } = render(Heatmap, { data: DATA });
-    const before = container.innerHTML;
-    change?.();
-    expect(container.innerHTML).toBe(before);
+    expect(container.querySelector("[fill]")).toBeNull();
+    expect(container.querySelector("[style*='fill']")).toBeNull();
   });
 
   it("the theme fills each step from its own variable in both schemes", () => {

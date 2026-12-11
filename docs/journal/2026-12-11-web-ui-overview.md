@@ -64,8 +64,8 @@ order stay as they were; `templates/web/overview.html` is removed.
 ## Verification
 
 Old and new pages compared on 2026-12-11 against two seeded databases, each
-at 30 and 7 days: the router tests' `badge_world` (19 projects covering every
-badge rule, one hidden) and `usage_world` (usage, a completion and a hidden
+at 30 and 7 days: the router tests' `badge_world` (20 projects covering every
+badge rule, one of them hidden) and `usage_world` (usage, a completion and a hidden
 project with large figures). A throwaway test dumped the old page's HTML from
 `main` and the new shell, and a throwaway vitest file (deleted afterwards)
 parsed the old HTML in jsdom, ran the old `charts.js` on it, rendered
@@ -82,4 +82,22 @@ the two dumps in `usage_world`, which uses the wall clock; it was masked.
 Mutation: changing a heatmap level (`max + 1` in `grid()`) failed the
 comparison and two `heatmap.test.ts` tests; reverted.
 
-Not checked: the page in a real browser. The compare ran in jsdom.
+The review of this change repeated the comparison in headless Chrome: the
+old and new `serve` against copies of the same seeded databases (the badge
+world, and the usage world with a project whose name holds HTML), `?days=`
+unset, 7, `abc`, `-5` and an overflow. The visible text, every link, badge,
+cell `title` and SVG square matched, apart from the new "Data as JSON" line.
+Screenshots at 1280, 375 and 360 px in light and dark matched the old page,
+and the cost/tokens toggle behaved the same.
+
+Tests added after review, each seen to fail on its mutation:
+
+- distinct counts in `overview.test.ts` (one column showing another's number
+  fails) and the period's from/to text (swapping them fails);
+- one badge per class (`with-lead` drawn as `needs-you` fails);
+- a part week at the start labels its month (dropping `|| t === first` in
+  `grid()` fails);
+- `Heatmap.svelte` neither watches the colour scheme nor sets a fill; this
+  replaces a scheme-change test that could not fail.
+
+Not checked: Firefox and Safari.
