@@ -3,13 +3,21 @@
 Changes to autobahn-server and autobahn-client. Both are versioned together,
 and a `v<digit>` tag builds the server's Debian package.
 
-## Unreleased
+## 0.1.22 - 2026-12-10
 
-### Upgrading
+### Upgrading from 0.1.21
 
+- Server release with no migration. A backup before installing is still
+  advised: the snippet under "Upgrading from 0.1.7" (in 0.1.8 below) works
+  with `autobahn-0.1.7.db` replaced by `autobahn-0.1.21.db`. To roll back,
+  install `autobahn-server=0.1.21-1`; the schema is unchanged, so no
+  restore is needed.
+- The client and the autobahn-skills plugin are unchanged; reinstalling
+  either is not needed.
 - A proxy in front of the server must forward `/assets/` and, if it sets its
-  own CSP, allow `style-src 'self'`; otherwise `/inbox` and `/activity` are
-  blank or unstyled.
+  own CSP, allow `style-src 'self'`. Every page loads its stylesheet from
+  `/assets/`, so without it every page is unstyled, and `/inbox` and
+  `/activity`, which are drawn by scripts from `/assets/`, are blank.
 
 ### Added
 
