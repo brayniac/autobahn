@@ -3601,7 +3601,12 @@ Ruled out:
 
 A process that a tool call left running in its own group, as a direct
 child of the worker, keeps counting as progress, and that worker runs to
-its cap. So does a child that one of the worker's MCP servers starts in
+its cap. This was kept on review in AB-104: a rule that stops counting a
+child after the idle timeout with no CPU time and no output would also stop
+counting a legitimate wait (`gh run watch`, a `sleep` loop polling a remote
+run) that uses next to no CPU, and the cap bounds the cost. A
+`claude-stream-json` worker with a background task running is not finished
+at its result (below) either way. So does a child that one of the worker's MCP servers starts in
 a group of its own, since the MCP servers are members of the worker's
 group. A daemon that forked twice is reparented to a process outside the
 worker's group (init, or a subreaper such as `systemd --user`) and does
@@ -3630,9 +3635,41 @@ group and waits up to 60 s (`TERM_GRACE`) for the group to have no live
 member, then sends SIGKILL to the group. The wait goes on after the worker
 process exits while the rest of its group runs, so an agent under a wrapper
 script that dies on SIGTERM keeps its grace period. A worker that writes its
-handoff file on SIGTERM has it recorded. Neither signal reaches a child in another process group, such as a
-running Claude Code tool call, unless the worker ends it on SIGTERM; such a
-process can outlive the stop (AB-104). The job ends `timed_out`, and `error` says which
+handoff file on SIGTERM has it recorded.
+
+The worker's descendants in other process groups, such as a running Claude
+Code or pi tool call, are signalled too (AB-104, journal
+`2026-12-11-stop-tool-calls.md`). `procs::outside_groups` follows parent pids
+down from every member of the worker's group and returns the groups of the
+descendants found, with every live member of those groups at that moment.
+The supervisor reads them before the SIGTERM and again on each 1 s poll of
+the grace period, because a descendant whose parent exits is reparented (to
+init or a subreaper) and can no longer be traced to the worker. Each group
+gets SIGTERM with the worker's group, and SIGKILL with it at the end of the
+grace period. The grace period still ends when the worker's group is empty;
+a tool call that ignores SIGTERM is then killed at once. A group is
+signalled again only while one of the members recorded for it is still in
+it, so a group id that emptied and was reused is left alone. Never
+signalled: groups 0 and 1, the supervisor's own group, and the group of any
+of the supervisor's ancestors (the client and the lead). The same groups
+get SIGKILL whenever `kill_group` kills the worker's group: on `cancel_job`,
+on a signal to the supervisor, and after the worker exits (descendants of
+the group's remaining members only, since the worker's own children were
+already reparented).
+
+Claude Code 2.1.345 sends SIGTERM to its running Bash tool call when it
+gets SIGTERM itself: `claude -p` running a foreground `perl` command with a
+SIGTERM handler, sent SIGTERM, had the handler write its marker file, and
+both had exited 5 s later (2026-12-11, run by hand, not through dispatch).
+Its Bash tool ran the command in a group of its own, separate from both
+`claude` and the shell that started it.
+
+Not covered: a descendant that left the tree before the stop (a daemon that
+forked twice, reparented outside the worker's group), and recovery after a
+lost supervisor, which kills only members of the worker's group with
+`AUTOBAHN_WORKER=<id>` in their environment (`procs::kill_worker_group`).
+
+The job ends `timed_out`, and `error` says which
 deadline passed: "worker timed out: no progress for <n> s, over its idle
 timeout of <n> s (idle_timeout_minutes); the last progress was <kind>; it
 exited after SIGTERM", or "it reached its cap of <n> s (max_minutes)". What
