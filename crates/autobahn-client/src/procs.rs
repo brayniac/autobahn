@@ -351,7 +351,11 @@ impl OutsideGroups {
 /// started it), so signalling the result cannot reach the supervisor or
 /// its lead.
 pub fn outside_groups(pgid: i32) -> io::Result<OutsideGroups> {
-    Ok(outside_groups_in(&all_processes()?, pgid, std::process::id() as i32))
+    Ok(outside_groups_in(
+        &all_processes()?,
+        pgid,
+        std::process::id() as i32,
+    ))
 }
 
 /// [`outside_groups`] over the process table `all`, as (pid, parent pid,
