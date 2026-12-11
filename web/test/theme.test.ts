@@ -181,7 +181,7 @@ describe("theme.css", () => {
     for (const m of rules.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
       const fg = m[2].match(/(?:^|[;\s])color:\s*var\((--[\w-]+)\)/)?.[1];
       if (!fg) continue;
-      const own = m[2].match(/background:\s*var\((--[\w-]+)\)/)?.[1];
+      const own = m[2].match(/background(?:-color)?:\s*var\((--[\w-]+)\)/)?.[1];
       // The chip text is set once; each .wsN rule sets its own background,
       // and PAIRS holds --ws-text on every --wsN.
       if (fg === "--ws-text") continue;

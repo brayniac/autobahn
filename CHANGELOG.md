@@ -22,8 +22,8 @@ and a `v<digit>` tag builds the server's Debian package.
   inside their own box, and links in lists are at least 44 px tall. Light
   mode on a wide screen looks as before except for two visible changes: a
   keyboard focus outline on links and controls (`:focus-visible`), and the
-  header wrapping onto a second line when it no longer fits. Every page now links one theme
-  stylesheet from `/assets/` in place of the inline styles.
+  header wrapping onto a second line when it no longer fits. Every page now
+  links one theme stylesheet from `/assets/` in place of the inline styles.
 
 ### Changed
 
