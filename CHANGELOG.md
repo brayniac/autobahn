@@ -5,8 +5,28 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ## Unreleased
 
+### Upgrading from 0.1.23
+
+- A proxy in front of the server must forward `/assets/`; otherwise `/p/KEY`,
+  now drawn by scripts from `/assets/`, is blank. Nothing is served from
+  `/static/` any more (see Removed).
+
 ### Changed
 
+- autobahn-server: the project page `/p/KEY` is drawn by the Svelte app too
+  (AB-170), the last page that loaded the vendored Chart.js. The page now
+  needs JavaScript. Unchanged:
+  - the URL and `?days=`;
+  - `?ws=` (a slug, `-` for tasks with no workstream, an unknown slug giving
+    an empty board with a note);
+  - the board and its counts, and the workstream legend and colours;
+  - the "N open tasks are not shown" line on a truncated board;
+  - the usage section, which covers the whole project and ignores `?ws=`;
+  - recent activity, the docs list and the tab title;
+  - `/p/KEY/usage.json`.
+
+  The cost heatmap rounds a half cent to even, as the usage tables do
+  ($0.125 shows as $0.12; it showed $0.13).
 - autobahn-client: stopping a dispatched job now also signals the worker's
   descendants in other process groups, such as a running Claude Code Bash
   tool call or pi bash tool (AB-104). At a deadline or the `max_minutes` cap
@@ -15,6 +35,14 @@ and a `v<digit>` tag builds the server's Debian package.
   supervisor they get SIGKILL with the worker's group. Before, they could
   keep running after the job ended. Recovery after a lost supervisor still
   kills only the worker's group.
+
+### Removed
+
+- autobahn-server: the vendored `chart.js` and `charts.js` and their
+  `/static/chart-4.6.3.umd.min.js` and `/static/charts-<version>.js` routes
+  (AB-170). No page loads them since `/p/KEY` moved to the Svelte app, which
+  bundles Chart.js 4.6.3 from npm. The paths now answer 401 like any unknown
+  path without a token.
 
 ## 0.1.23 - 2026-12-11
 

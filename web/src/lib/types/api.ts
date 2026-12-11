@@ -179,3 +179,87 @@ last_activity_at: string | null,
  * Notional cost over the period.
  */
 spend_usd: number, };
+
+export type PeriodLink = { days: number, href: string, current: boolean, };
+
+export type ProjectData = { key: string, name: string, 
+/**
+ * The customer's slug.
+ */
+customer: string, status: string, repo: string | null, 
+/**
+ * The project has a summary, so the heading links to the about page.
+ */
+has_summary: boolean, 
+/**
+ * The heading above the board when it is filtered: a workstream's name,
+ * "(none)" or an unknown slug. `None` when the board is unfiltered.
+ */
+ws_filter: string | null, 
+/**
+ * Set when `?ws=` names no workstream in the project; the board is empty.
+ */
+ws_note: string | null, 
+/**
+ * Open tasks the board leaves out (the brief returns at most 100).
+ */
+missing: number, columns: Array<BoardColumn>, 
+/**
+ * The workstream legend, in creation order.
+ */
+workstreams: Array<WsRow>, 
+/**
+ * The usage section's report over the whole project.
+ */
+usage: Report, heatmaps: Heatmaps, 
+/**
+ * The offered periods as links that keep a known `?ws=`.
+ */
+period_links: Array<PeriodLink>, events: Array<EventRow>, docs: Array<DocRow>, };
+
+export type BoardColumn = { title: string, 
+/**
+ * Tasks in this state, which may exceed `cards.len()` when the brief's
+ * open-task list is truncated.
+ */
+count: number, cards: Array<BoardCard>, };
+
+export type WsTag = { name: string, slug: string, color: number, };
+
+export type BoardCard = { reference: string, title: string, priority: number, labels: Array<string>, ws: WsTag | null, 
+/**
+ * "assignee: x" or "lease: y".
+ */
+who: string | null, proposed: boolean, 
+/**
+ * The creator, when that actor's intake is held.
+ */
+held_creator: string | null, };
+
+export type WsRow = { name: string, slug: string, goal: string, state: string, open_tasks: number, done_tasks: number, 
+/**
+ * Palette index, as for [`WsTag`].
+ */
+color: number, };
+
+export type EventRow = { 
+/**
+ * Event time, formatted by `ts::fmt` (UTC).
+ */
+at: string, 
+/**
+ * The actor, or `server` when the event has none.
+ */
+actor: string, kind: string, 
+/**
+ * The task's reference, `KEY-N`.
+ */
+task: string | null, doc: DocRef | null, 
+/**
+ * The event's data as JSON text, clipped; empty when it has none.
+ */
+data: string, };
+
+export type DocRef = { project: string, path: string, };
+
+export type DocRow = { path: string, title: string, version: number, updated_by: string, };

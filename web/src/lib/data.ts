@@ -24,3 +24,16 @@ export function taskHref(reference: string): string {
 export function projectHref(key: string): string {
   return `/p/${encodeURIComponent(key)}`;
 }
+
+/** The path of a project doc; the path's `/` separators stay. */
+export function docHref(project: string, path: string): string {
+  return `/d/${encodeURIComponent(project)}/${path
+    .split("/")
+    .map(encodeURIComponent)
+    .join("/")}`;
+}
+
+/** The project page filtered to a workstream (`-` for none). */
+export function wsHref(key: string, slug: string): string {
+  return `${projectHref(key)}?ws=${encodeURIComponent(slug)}`;
+}

@@ -5,9 +5,10 @@
 //! Each ported page is one HTML shell built by Vite from `web/<page>.html`.
 //! Its handler builds the page's data, then [`shell`] puts that data, as
 //! JSON in a `<script type="application/json" id="autobahn-data">` element,
-//! where the shell has its `<!--autobahn:data-->` comment. The same function
-//! serves the page's `.json` endpoint, so the page and the endpoint cannot
-//! differ. The page's status code is the handler's: a hidden or missing
+//! where the shell has its `<!--autobahn:data-->` comment. Where a page has a
+//! `.json` endpoint, the same function serves it, so the page and the
+//! endpoint cannot differ. `/p/KEY` has none; its `usage` and `heatmaps`
+//! match `/p/KEY/usage.json`. The page's status code is the handler's: a hidden or missing
 //! project answers 404 before any shell is served.
 //!
 //! The JSON shapes are the Rust structs here. `web/src/lib/types/api.ts` is
@@ -19,7 +20,7 @@ use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use serde::Serialize;
 
-use super::usage::{Heatmaps, Period, safe_json};
+use super::usage::{Heatmaps, Period, PeriodLink, Report, safe_json};
 
 include!(concat!(env!("OUT_DIR"), "/web_assets.rs"));
 
@@ -241,6 +242,125 @@ pub(super) struct OverviewRow {
     pub spend_usd: f64,
 }
 
+/// `/p/KEY`: one project's board, workstream legend, usage section, recent
+/// activity and docs. `?ws=` narrows the board only; the usage section covers
+/// the whole project.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct ProjectData {
+    pub key: String,
+    pub name: String,
+    /// The customer's slug.
+    pub customer: String,
+    pub status: String,
+    pub repo: Option<String>,
+    /// The project has a summary, so the heading links to the about page.
+    pub has_summary: bool,
+    /// The heading above the board when it is filtered: a workstream's name,
+    /// "(none)" or an unknown slug. `None` when the board is unfiltered.
+    pub ws_filter: Option<String>,
+    /// Set when `?ws=` names no workstream in the project; the board is empty.
+    pub ws_note: Option<String>,
+    /// Open tasks the board leaves out (the brief returns at most 100).
+    pub missing: i64,
+    pub columns: Vec<BoardColumn>,
+    /// The workstream legend, in creation order.
+    pub workstreams: Vec<WsRow>,
+    /// The usage section's report over the whole project.
+    pub usage: Report,
+    pub heatmaps: Heatmaps,
+    /// The offered periods as links that keep a known `?ws=`.
+    pub period_links: Vec<PeriodLink>,
+    pub events: Vec<EventRow>,
+    pub docs: Vec<DocRow>,
+}
+
+/// One column of the board.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct BoardColumn {
+    pub title: &'static str,
+    /// Tasks in this state, which may exceed `cards.len()` when the brief's
+    /// open-task list is truncated.
+    pub count: i64,
+    pub cards: Vec<BoardCard>,
+}
+
+/// A workstream's label: its name, its slug for the `?ws=` link and its
+/// palette index (`workstream_colors` in `web/mod.rs`), the CSS class
+/// `ws<color>`, 0 to 9.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct WsTag {
+    pub name: String,
+    pub slug: String,
+    pub color: usize,
+}
+
+/// One task card on the board.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct BoardCard {
+    pub reference: String,
+    pub title: String,
+    pub priority: i64,
+    pub labels: Vec<String>,
+    pub ws: Option<WsTag>,
+    /// "assignee: x" or "lease: y".
+    pub who: Option<String>,
+    pub proposed: bool,
+    /// The creator, when that actor's intake is held.
+    pub held_creator: Option<String>,
+}
+
+/// One row of the workstream legend.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct WsRow {
+    pub name: String,
+    pub slug: String,
+    pub goal: String,
+    pub state: String,
+    pub open_tasks: i64,
+    pub done_tasks: i64,
+    /// Palette index, as for [`WsTag`].
+    pub color: usize,
+}
+
+/// One line of the project's recent activity.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct EventRow {
+    /// Event time, formatted by `ts::fmt` (UTC).
+    pub at: String,
+    /// The actor, or `server` when the event has none.
+    pub actor: String,
+    pub kind: String,
+    /// The task's reference, `KEY-N`.
+    pub task: Option<String>,
+    pub doc: Option<DocRef>,
+    /// The event's data as JSON text, clipped; empty when it has none.
+    pub data: String,
+}
+
+/// The doc an event is about.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct DocRef {
+    pub project: String,
+    pub path: String,
+}
+
+/// One row of the project's doc list.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct DocRow {
+    pub path: String,
+    pub title: String,
+    pub version: i64,
+    pub updated_by: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -276,6 +396,15 @@ mod tests {
             OverviewData::decl(&cfg),
             OverviewBadge::decl(&cfg),
             OverviewRow::decl(&cfg),
+            PeriodLink::decl(&cfg),
+            ProjectData::decl(&cfg),
+            BoardColumn::decl(&cfg),
+            WsTag::decl(&cfg),
+            BoardCard::decl(&cfg),
+            WsRow::decl(&cfg),
+            EventRow::decl(&cfg),
+            DocRef::decl(&cfg),
+            DocRow::decl(&cfg),
         ];
         let mut out = String::from(
             "// Generated from crates/autobahn-server/src/web/app.rs by ts-rs. Do not edit.\n\

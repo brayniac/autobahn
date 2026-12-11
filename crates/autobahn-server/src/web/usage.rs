@@ -1,13 +1,12 @@
 //! Token spend and daily activity in the web UI (AB-158): the `/usage`
 //! page, the usage section of a project page, the heatmaps on the overview
-//! and project pages, the JSON endpoints beside them, and the vendored
-//! scripts that draw the charts.
+//! and project pages, and the JSON endpoints beside them.
 //!
 //! Every figure comes from the service layer: `usage_in_period` (spend by
 //! kind, by worker and model, and by task over a period), `usage_by_day`
 //! (spend per day) and `activity_by_day` (events and completions per day).
-//! A page embeds the same JSON its endpoint serves in a `data-` attribute,
-//! because the CSP has no `connect-src` and the script cannot fetch.
+//! A page embeds its data in the shell, because the CSP has no `connect-src`
+//! and the script cannot fetch.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -24,16 +23,6 @@ use crate::model::Actor;
 use crate::service::Service;
 use crate::service::accounting::{COST_NOTE, SpendKind, UsageTotals};
 use autobahn_types::lead::DAY_MS;
-
-/// Chart.js, vendored: see `static/README.md` for its source, checksum and
-/// how to update it.
-pub const CHART_JS_PATH: &str = "/static/chart-4.6.3.umd.min.js";
-const CHART_JS: &[u8] = include_bytes!("../../static/chart-4.6.3.umd.min.js");
-/// autobahn's own chart script: the heatmaps, and the Chart.js setup. Its
-/// path carries the server version, so a release that changes the script
-/// changes the URL, and a year of caching is safe.
-pub const CHARTS_JS_PATH: &str = concat!("/static/charts-", env!("CARGO_PKG_VERSION"), ".js");
-const CHARTS_JS: &[u8] = include_bytes!("../../static/charts.js");
 
 /// The period a page covers when the request gives none, the periods it
 /// offers, and the longest it accepts.
@@ -52,26 +41,6 @@ pub(super) const NOT_COVERED: &str = "Not counted: lead sessions before server 0
     sessions that never called record_lead_usage; tokens and cost of attempts and reviews \
     recorded without usage (they count as records only); work done outside autobahn attempts, \
     reviews and lead sessions; projects hidden from the web UI.";
-
-/// A JavaScript response for a vendored script.
-async fn script(body: &'static [u8]) -> Response {
-    (
-        [
-            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
-            (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
-        ],
-        body,
-    )
-        .into_response()
-}
-
-pub(super) async fn chart_js() -> Response {
-    script(CHART_JS).await
-}
-
-pub(super) async fn charts_js() -> Response {
-    script(CHARTS_JS).await
-}
 
 /// `v` as JSON with `<`, `>` and `&` written as `\u003c`, `\u003e` and `\u0026`.
 /// serde_json writes those characters only inside strings, where
@@ -128,6 +97,8 @@ impl Period {
 }
 
 /// One of the period links above a usage table.
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub(super) struct PeriodLink {
     pub days: i64,
     pub href: String,
@@ -189,16 +160,6 @@ impl Spend {
         self.totals.merge(t);
         self.tokens = self.totals.tokens();
     }
-
-    /// The notional cost to the cent.
-    pub fn cost(&self) -> String {
-        format!("{:.2}", self.totals.cost_usd)
-    }
-
-    /// Records with no usage.
-    pub fn without_usage(&self) -> usize {
-        self.totals.records - self.totals.with_usage
-    }
 }
 
 /// Spend by kind. `lead_unattributed` is part of `lead`.
@@ -239,20 +200,6 @@ pub(super) struct ModelRow {
     pub model: Option<String>,
     #[serde(flatten)]
     pub spend: Spend,
-}
-
-impl ModelRow {
-    pub fn kind_label(&self) -> &'static str {
-        kind_label(self.kind)
-    }
-}
-
-fn kind_label(k: SpendKind) -> &'static str {
-    match k {
-        SpendKind::Attempt => "worker attempts",
-        SpendKind::Review => "reviews",
-        SpendKind::Lead => "lead sessions",
-    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -413,40 +360,6 @@ pub(super) async fn report(
         note: COST_NOTE,
         not_covered: NOT_COVERED,
     })
-}
-
-/// One row of the "by kind" table.
-pub(super) struct KindRow {
-    pub label: &'static str,
-    pub spend: Spend,
-}
-
-impl Report {
-    pub fn kind_rows(&self) -> Vec<KindRow> {
-        let k = &self.kinds;
-        vec![
-            KindRow {
-                label: "Worker attempts",
-                spend: k.attempts.clone(),
-            },
-            KindRow {
-                label: "Reviews",
-                spend: k.reviews.clone(),
-            },
-            KindRow {
-                label: "Lead sessions",
-                spend: k.lead.clone(),
-            },
-            KindRow {
-                label: "of which unattributed lead",
-                spend: k.lead_unattributed.clone(),
-            },
-            KindRow {
-                label: "Total",
-                spend: k.total.clone(),
-            },
-        ]
-    }
 }
 
 // ---- Heatmaps -------------------------------------------------------------

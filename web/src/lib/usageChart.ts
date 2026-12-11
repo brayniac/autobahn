@@ -1,7 +1,6 @@
 // The usage charts' data mapping and colours, as functions of a report and a
 // palette so the tests can call them without a canvas. UsageChart.svelte
-// draws them. The mapping is the one static/charts.js (still used by
-// `/p/KEY`) makes, from the same JSON.
+// draws them; /usage and /p/KEY both use them.
 import type { Report } from "./types/api";
 import type { ChartConfiguration } from "chart.js";
 
