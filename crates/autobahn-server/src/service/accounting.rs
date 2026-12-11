@@ -1006,10 +1006,11 @@ impl Service {
                 if w.started_at <= m {
                     return Err(Error::Invalid(format!(
                         "a window ({}..{}) overlaps {}'s recorded usage, \
-                         which ends at {m}; read only messages after the mark",
+                         which ends at {m}; {}",
                         w.started_at,
                         w.ended_at,
-                        stream_name(session, agent)
+                        stream_name(session, agent),
+                        autobahn_types::lead::MARK_STRADDLE
                     )));
                 }
             }

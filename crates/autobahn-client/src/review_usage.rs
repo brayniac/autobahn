@@ -216,6 +216,20 @@ pub struct ReviewRecorded {
 /// another recording moved the agent's marks after the read.
 const REREAD: [&str; 2] = ["read the transcript again", "overlaps agent"];
 
+/// Refuse a subagent mark from a server older than migration 0016 (0.1.24
+/// and earlier): it ignores `agent_id`, so its mark is the session's own and
+/// would be read as the agent's. The mark of a 0016 server names the agent.
+pub(crate) fn refuse_old_server(mark: &LeadMark, agent: &str) -> Result<()> {
+    if mark.agent_id.as_deref() != Some(agent) {
+        bail!(
+            "the server returned no mark for agent {agent}: it is older than the subagent \
+             usage change (migration 0016, AB-181). Upgrade autobahn-server before using \
+             this autobahn-client for subagent usage"
+        );
+    }
+    Ok(())
+}
+
 /// The project key of task reference `task` ("WEB-12" is "WEB").
 fn project_of(task: &str) -> Result<&str> {
     task.rsplit_once('-')
@@ -243,7 +257,8 @@ impl Client {
                 bail!("no_usage_reason is for a review recorded without usage")
             }
             (None, None, None) => bail!(
-                "pass reviewer_agent_id (the reviewer subagent's agent id, from the Agent                  tool's result), or usage, or no_usage_reason saying why the review has none"
+                "pass reviewer_agent_id (the reviewer subagent's agent id, from the Agent \
+                 tool's result), or usage, or no_usage_reason saying why the review has none"
             ),
             _ => {}
         }
@@ -288,6 +303,7 @@ impl Client {
             let mut args = json!({"project": project, "session_id": session});
             args["agent_id"] = json!(agent);
             let mark: LeadMark = self.tracker.call("lead_usage_mark", args).await?;
+            refuse_old_server(&mark, agent)?;
             let since = mark.review_mark;
             let p = path.clone();
             let (windows, _) = tokio::task::spawn_blocking(move || {
@@ -296,7 +312,10 @@ impl Client {
             .await??;
             let Some((usage, started_at, ended_at)) = sum_windows(&windows) else {
                 bail!(
-                    "agent {agent} has no messages after its last recorded review{};                      check reviewer_agent_id, or pass no_usage_reason",
+                    "agent {agent} has no messages after its last recorded review{}. If an \
+                     earlier call for this review lost its response, the review may be \
+                     recorded already: check list_attempts for it first. Otherwise check \
+                     reviewer_agent_id, or pass no_usage_reason if the agent did not review",
                     since.map(|m| format!(" (Unix ms {m})")).unwrap_or_default()
                 );
             };

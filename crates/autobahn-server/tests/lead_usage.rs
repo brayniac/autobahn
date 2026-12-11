@@ -669,6 +669,81 @@ async fn a_review_window_takes_the_agents_lead_windows_and_moves_its_mark() {
     assert!(e.to_string().contains("usage is not"), "{e}");
 }
 
+/// A held actor cannot record lead usage, so it cannot pass a usage_window,
+/// which deletes lead usage. The same review without the window is recorded.
+#[tokio::test]
+async fn a_held_actor_cannot_pass_a_usage_window() {
+    let w = world().await;
+    let t = task(&w, "WEB").await;
+    set(&w, DAY0 + HOUR);
+    let a = attempt(&w, &t, 1).await;
+    set(&w, DAY0 + 10 * HOUR);
+    w.svc
+        .record_lead_usage(
+            &w.alice,
+            "WEB",
+            &NewLeadUsage {
+                session_id: "s1".into(),
+                agent_id: Some("a1".into()),
+                windows: vec![window(DAY0 + 10 * MIN, DAY0 + 20 * MIN, 7)],
+            },
+        )
+        .await
+        .unwrap();
+    let (held, _) = w
+        .svc
+        .create_token_with_intake("alice", Some("finder"), "", true)
+        .await
+        .unwrap();
+    assert!(held.is_held());
+    let review = |usage_window| NewReview {
+        usage_window,
+        usage_omitted: None,
+        verdict: Verdict::Accept,
+        findings: vec![],
+        claims: vec![],
+        corrected_handoff: None,
+        corrected_by: None,
+        agent: Some(AgentInfo {
+            agent: "claude-code".into(),
+            model: Some("claude-opus-5-5".into()),
+            ..Default::default()
+        }),
+        prompt_template: None,
+        prompt_template_version: None,
+        usage: Some(Usage {
+            input_tokens: Some(3),
+            ..Default::default()
+        }),
+    };
+    let e = w
+        .svc
+        .review_attempt(
+            &held,
+            &t,
+            &a,
+            &review(Some(autobahn_types::lead::ReviewUsageWindow {
+                session_id: "s1".into(),
+                agent_id: "a1".into(),
+                started_at: DAY0 + 5 * MIN,
+                ended_at: DAY0 + 30 * MIN,
+            })),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        e.to_string()
+            .contains("is held and cannot pass usage_window"),
+        "{e}"
+    );
+    let p = w.svc.project_usage(&w.alice, "WEB").await.unwrap();
+    assert_eq!(p.lead.totals.input_tokens, 7, "the lead window is kept");
+    w.svc
+        .review_attempt(&held, &t, &a, &review(None))
+        .await
+        .unwrap();
+}
+
 /// usage_by_day puts attempts and reviews on the day they were recorded and
 /// lead windows on the day of their last message, per project.
 #[tokio::test]

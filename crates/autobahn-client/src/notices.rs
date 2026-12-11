@@ -323,8 +323,9 @@ pub fn render(notices: &[Notice]) -> String {
     }
     s.push_str(
         "Handle each as the au:delegate skill describes: check the job with job_status, review \
-         its attempt with review_attempt, then re-dispatch the task, take it over, or release \
-         it.\n",
+         its attempt and record the review with autobahn-client's review_attempt (with \
+         reviewer_agent_id, the reviewer subagent's agent id), then re-dispatch the task, take \
+         it over, or release it.\n",
     );
     s
 }

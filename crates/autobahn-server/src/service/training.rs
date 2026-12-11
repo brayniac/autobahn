@@ -659,6 +659,16 @@ impl Service {
             check_size("usage_omitted", o, MAX_TEXT_BYTES)?;
         }
         if let Some(w) = &r.usage_window {
+            // A usage_window deletes the agent's lead windows, which a held
+            // actor cannot record (record_lead_usage), so it cannot remove
+            // them either.
+            if actor.is_held() {
+                return Err(Error::Forbidden(format!(
+                    "{} is held and cannot pass usage_window: it removes lead usage, which \
+                     needs a trusted actor; pass usage without usage_window",
+                    actor.display
+                )));
+            }
             super::accounting::check_stream_ids(&w.session_id, Some(&w.agent_id))?;
             if r.usage.is_none() {
                 return Err(Error::Invalid(
@@ -732,6 +742,9 @@ impl Service {
                     w.agent_id, w.ended_at
                 )));
             }
+            // Not filtered by project, as the marks are not: the agent's
+            // messages are counted once across projects, so lead windows
+            // the timer recorded for another project move to the review's.
             lead_removed = sqlx::query(
                 "DELETE FROM lead_usage WHERE session_id = ? AND agent_id = ? \
                  AND started_at > ? AND ended_at <= ?",

@@ -222,3 +222,208 @@ async fn a_call_that_races_another_recording_reads_again_from_the_new_mark() {
     assert_eq!(p.lead.totals.input_tokens, 3, "m1 and m2, each once");
     assert_eq!(p.lead.totals.records, 2);
 }
+
+/// A server, alice's lead token, and a profile with session `lead-1`'s
+/// empty transcript, with `layer` in front of the server.
+async fn serve_with(
+    layer: impl FnOnce(axum::Router, autobahn_server::model::Actor, Service) -> axum::Router,
+) -> (
+    Service,
+    autobahn_server::model::Actor,
+    Client,
+    std::path::PathBuf,
+    tempfile::TempDir,
+) {
+    let svc = Service::open("sqlite::memory:").await.unwrap();
+    let alice = svc.create_user("alice", "Alice", false).await.unwrap();
+    svc.create_customer(None, "acme", "Acme").await.unwrap();
+    svc.add_member("acme", "alice").await.unwrap();
+    svc.create_project(&alice, "acme", "WEB", "Website", "", None)
+        .await
+        .unwrap();
+    let (lead, tok) = svc
+        .create_token("alice", Some("claude-code"), "")
+        .await
+        .unwrap();
+    let app = layer(
+        api::router(
+            svc.clone(),
+            api::Config {
+                allowed_hosts: vec![],
+                metrics_exclude_projects: vec![],
+                ui_exclude_projects: vec![],
+            },
+        ),
+        lead,
+        svc.clone(),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let tmp = tempfile::tempdir().unwrap();
+    let client = Client {
+        tracker: Tracker::new(&base, &tok),
+        agent: "claude-code".into(),
+        default_dir: tmp.path().to_path_buf(),
+        machine: None,
+        state_dir: None,
+    };
+    let profile = tmp.path().join("profile");
+    let dir = profile.join("projects/-Users-x-repo");
+    std::fs::create_dir_all(dir.join("lead-1/subagents")).unwrap();
+    std::fs::write(dir.join("lead-1.jsonl"), "").unwrap();
+    (svc, alice, client, profile, tmp)
+}
+
+/// One subagent assistant message, as Claude Code writes it.
+fn sub_msg(id: &str, ts: &str, input: i64) -> String {
+    format!(
+        r#"{{"type":"assistant","isSidechain":true,"timestamp":"{ts}","message":{{"id":"{id}","model":"claude-opus-5-5","content":[{{"type":"text","text":"not sent"}}],"usage":{{"input_tokens":{input},"output_tokens":1}}}}}}"#
+    ) + "\n"
+}
+
+/// The race of the test above, for a subagent's transcript (AB-181): the
+/// server's refusal names the agent, and the client still reads again from
+/// the agent's new mark, once.
+#[tokio::test]
+async fn a_subagent_recording_that_races_another_reads_again_from_the_new_mark() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use autobahn_server::service::accounting::NewLeadUsage;
+    use autobahn_types::lead::LeadWindow;
+    use autobahn_types::usage::Usage;
+    use axum::extract::Request;
+    use axum::middleware::Next;
+
+    let m1 = chrono::DateTime::parse_from_rfc3339("2026-12-10T01:00:00Z")
+        .unwrap()
+        .timestamp_millis();
+    let raced = Arc::new(AtomicBool::new(false));
+    let raced2 = raced.clone();
+    let (svc, alice, client, profile, _tmp) = serve_with(move |app, lead, svc| {
+        app.layer(axum::middleware::from_fn(
+            move |req: Request, next: Next| {
+                let (svc, raced, lead) = (svc.clone(), raced2.clone(), lead.clone());
+                async move {
+                    let (parts, body) = req.into_parts();
+                    let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+                    let text = std::str::from_utf8(&bytes).unwrap_or("");
+                    if text.contains("\"record_lead_usage\"")
+                        && text.contains("\"agent_id\"")
+                        && !raced.swap(true, Ordering::SeqCst)
+                    {
+                        svc.record_lead_usage(
+                            &lead,
+                            "WEB",
+                            &NewLeadUsage {
+                                agent_id: Some("watch".into()),
+                                session_id: "lead-1".into(),
+                                windows: vec![LeadWindow {
+                                    started_at: m1,
+                                    ended_at: m1,
+                                    model: Some("claude-opus-5-5".into()),
+                                    usage: Usage {
+                                        input_tokens: Some(1),
+                                        output_tokens: Some(1),
+                                        turns: Some(1),
+                                        ..Default::default()
+                                    },
+                                }],
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    next.run(Request::from_parts(parts, axum::body::Body::from(bytes)))
+                        .await
+                }
+            },
+        ))
+    })
+    .await;
+    // One window, 01:00 to 02:00, which straddles the raced mark at 01:00.
+    std::fs::write(
+        profile.join("projects/-Users-x-repo/lead-1/subagents/agent-watch.jsonl"),
+        sub_msg("w1", "2026-12-10T01:00:00Z", 1) + &sub_msg("w2", "2026-12-10T02:00:00Z", 2),
+    )
+    .unwrap();
+
+    let r = client
+        .record_lead_usage(&profile, "WEB", "lead-1")
+        .await
+        .unwrap();
+    assert!(raced.load(Ordering::SeqCst));
+    assert!(r.subagent_errors.is_empty(), "{:?}", r.subagent_errors);
+    let s: Vec<_> = r
+        .subagents
+        .iter()
+        .map(|s| (s.agent_id.as_str(), s.since, s.recorded))
+        .collect();
+    assert_eq!(
+        s,
+        [("watch", Some(m1), 1)],
+        "read again from the raced mark"
+    );
+    let p = svc.project_usage(&alice, "WEB").await.unwrap();
+    assert_eq!(p.lead.totals.input_tokens, 3, "w1 and w2, each once");
+    assert_eq!(p.lead.totals.records, 2);
+}
+
+/// A server older than migration 0016 ignores `agent_id` in
+/// lead_usage_mark and returns the session's own mark, without `agent_id`.
+/// The client refuses that subagent, naming the upgrade, rather than store
+/// its windows as the session's. Emulated by removing `agent_id` from the
+/// request, so the server answers as an old one would.
+#[tokio::test]
+async fn a_server_without_subagent_marks_is_refused_per_subagent() {
+    use axum::extract::Request;
+    use axum::middleware::Next;
+    use serde_json::Value;
+
+    let (svc, alice, client, profile, _tmp) = serve_with(|app, _, _| {
+        app.layer(axum::middleware::from_fn(
+            |req: Request, next: Next| async move {
+                let (parts, body) = req.into_parts();
+                let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+                let mut bytes = bytes.to_vec();
+                if let Ok(mut v) = serde_json::from_slice::<Value>(&bytes)
+                    && v["params"]["name"] == "lead_usage_mark"
+                    && let Some(args) = v["params"]["arguments"].as_object_mut()
+                {
+                    args.remove("agent_id");
+                    bytes = serde_json::to_vec(&v).unwrap();
+                }
+                next.run(Request::from_parts(parts, axum::body::Body::from(bytes)))
+                    .await
+            },
+        ))
+    })
+    .await;
+    std::fs::write(
+        profile.join("projects/-Users-x-repo/lead-1.jsonl"),
+        msg("m1", "2026-12-10T01:00:00Z", 5),
+    )
+    .unwrap();
+    std::fs::write(
+        profile.join("projects/-Users-x-repo/lead-1/subagents/agent-watch.jsonl"),
+        sub_msg("w1", "2026-12-10T01:01:00Z", 100),
+    )
+    .unwrap();
+
+    let r = client
+        .record_lead_usage(&profile, "WEB", "lead-1")
+        .await
+        .unwrap();
+    assert_eq!(r.recorded, 1, "the session's own transcript is recorded");
+    assert!(r.subagents.is_empty(), "{:?}", r.subagents);
+    assert_eq!(r.subagent_errors.len(), 1, "{:?}", r.subagent_errors);
+    assert!(
+        r.subagent_errors[0].contains("agent watch")
+            && r.subagent_errors[0].contains("Upgrade autobahn-server"),
+        "{:?}",
+        r.subagent_errors
+    );
+    let p = svc.project_usage(&alice, "WEB").await.unwrap();
+    assert_eq!(p.lead.totals.input_tokens, 5, "no subagent window stored");
+}

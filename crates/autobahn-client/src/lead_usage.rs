@@ -117,8 +117,9 @@ fn window_tokens(u: &autobahn_types::usage::Usage) -> i64 {
     .fold(0i64, i64::saturating_add)
 }
 
-/// The server's refusal of a window that straddles the session's mark.
-const STRADDLE: &str = "overlaps session";
+/// The server's refusal of a window that straddles its stream's mark, the
+/// session's own or a subagent's.
+const STRADDLE: &str = autobahn_types::lead::MARK_STRADDLE;
 
 /// The sessions this process records every [`LEAD_USAGE_INTERVAL`], each
 /// with the project it records for. One timer per session: a later
@@ -378,6 +379,11 @@ impl Client {
             args["agent_id"] = json!(a);
         }
         let mark: LeadMark = self.tracker.call("lead_usage_mark", args).await?;
+        if let Some(a) = agent {
+            // An older server would store the agent's windows as the
+            // session's own.
+            crate::review_usage::refuse_old_server(&mark, a)?;
+        }
         let since = mark.mark;
         let p = path.to_path_buf();
         let sub = agent.is_some();

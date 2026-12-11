@@ -32,6 +32,12 @@ use crate::usage::{MAX_COUNT, Usage};
 /// Milliseconds in a day.
 pub const DAY_MS: i64 = 86_400_000;
 
+/// The end of the server's refusal of a lead window that starts at or before
+/// its stream's mark and ends after it, for the session's own transcript and
+/// for a subagent's. autobahn-client matches on it to read the transcript
+/// again from the new mark.
+pub const MARK_STRADDLE: &str = "read only messages after the mark";
+
 /// One window of a lead session: the messages of one UTC day and one model
 /// after the mark.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
