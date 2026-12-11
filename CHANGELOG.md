@@ -27,6 +27,14 @@ and a `v<digit>` tag builds the server's Debian package.
 
   The cost heatmap rounds a half cent to even, as the usage tables do
   ($0.125 shows as $0.12; it showed $0.13).
+- autobahn-client: stopping a dispatched job now also signals the worker's
+  descendants in other process groups, such as a running Claude Code Bash
+  tool call or pi bash tool (AB-104). At a deadline or the `max_minutes` cap
+  they get SIGTERM with the worker, then SIGKILL when the grace period ends
+  or the worker's group has exited. On `cancel_job` or a signal to the
+  supervisor they get SIGKILL with the worker's group. Before, they could
+  keep running after the job ended. Recovery after a lost supervisor still
+  kills only the worker's group.
 
 ### Removed
 

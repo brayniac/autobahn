@@ -289,6 +289,142 @@ pub fn child_outside_group(pgid: i32) -> io::Result<bool> {
         .any(|(_, ppid, g)| *g != pgid && members.contains(ppid)))
 }
 
+/// The process groups, other than a worker's own, that hold its
+/// descendants: a Claude Code Bash tool call or a pi bash tool runs in a
+/// group of its own (docs/design.md, "Worker deadlines"). Found by
+/// [`outside_groups`] while the worker runs, because a descendant whose
+/// parent exits is reparented and can no longer be traced to the worker.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OutsideGroups {
+    /// The groups, in ascending order.
+    pub pgids: Vec<i32>,
+    /// Every live member of those groups when they were found, with its
+    /// start time. A group is signalled again only while one of these is
+    /// still in it with the same start time, so a group id that emptied and
+    /// was reused by an unrelated group is left alone, even when the new
+    /// group's leader has a recorded pid.
+    pub pids: std::collections::HashMap<i32, StartTime>,
+}
+
+impl OutsideGroups {
+    /// Add the groups and members of `other`.
+    pub fn merge(&mut self, other: OutsideGroups) {
+        self.pids.extend(other.pids);
+        self.pgids.extend(other.pgids);
+        self.pgids.sort_unstable();
+        self.pgids.dedup();
+    }
+
+    /// Send `sig` to each group that still has a member recorded in
+    /// [`OutsideGroups::pids`] with the same start time. Returns the groups
+    /// signalled.
+    pub fn signal(&self, sig: libc::c_int) -> Vec<i32> {
+        let mut sent = Vec::new();
+        for &g in &self.pgids {
+            let current = group_members(g).unwrap_or_default();
+            if self.has_recorded_member(&current, start_time) {
+                // SAFETY: killpg has no memory-safety preconditions.
+                unsafe {
+                    libc::killpg(g, sig);
+                }
+                sent.push(g);
+            }
+        }
+        sent
+    }
+
+    /// Whether one of `current`, a group's members now, was recorded with
+    /// the start time `start` reads for it now.
+    fn has_recorded_member(
+        &self,
+        current: &[i32],
+        start: impl Fn(i32) -> ProcRead<StartTime>,
+    ) -> bool {
+        current.iter().any(|p| {
+            self.pids
+                .get(p)
+                .is_some_and(|t| matches!(start(*p), ProcRead::Found(now) if now == *t))
+        })
+    }
+}
+
+/// The process groups holding a descendant of a member of group `pgid`,
+/// other than `pgid` itself, found by following parent pids down from its
+/// members. Never includes group 0 or 1, this process's group, or the group
+/// of any of this process's ancestors, so signalling the result cannot
+/// reach the caller. The supervisor, the caller in practice, runs in a
+/// session of its own, so the client's and the lead's groups are out of
+/// reach anyway.
+pub fn outside_groups(pgid: i32) -> io::Result<OutsideGroups> {
+    Ok(outside_groups_in(
+        &all_processes()?,
+        pgid,
+        std::process::id() as i32,
+        start_time,
+    ))
+}
+
+/// [`outside_groups`] over the process table `all`, as (pid, parent pid,
+/// group), for a caller whose pid is `me`, reading start times with
+/// `start`. A member whose start time cannot be read (it exited) is not
+/// recorded.
+fn outside_groups_in(
+    all: &[(i32, i32, i32)],
+    pgid: i32,
+    me: i32,
+    start: impl Fn(i32) -> ProcRead<StartTime>,
+) -> OutsideGroups {
+    use std::collections::{HashMap, HashSet};
+    let mut children: HashMap<i32, Vec<(i32, i32)>> = HashMap::new();
+    let mut parent: HashMap<i32, (i32, i32)> = HashMap::new();
+    for &(p, pp, g) in all {
+        children.entry(pp).or_default().push((p, g));
+        parent.insert(p, (pp, g));
+    }
+    // This process's group and its ancestors' groups.
+    let mut protected: HashSet<i32> = [0, 1, pgid].into_iter().collect();
+    // SAFETY: getpgrp has no memory-safety preconditions.
+    protected.insert(unsafe { libc::getpgrp() });
+    let mut at = me;
+    let mut seen = HashSet::new();
+    while let Some(&(pp, g)) = parent.get(&at) {
+        protected.insert(g);
+        if pp <= 1 || !seen.insert(pp) {
+            break;
+        }
+        at = pp;
+    }
+    // Every descendant of a member of `pgid`.
+    let mut stack: Vec<i32> = all
+        .iter()
+        .filter(|(_, _, g)| *g == pgid)
+        .map(|(p, _, _)| *p)
+        .collect();
+    let mut visited: HashSet<i32> = stack.iter().copied().collect();
+    let mut groups = HashSet::new();
+    while let Some(p) = stack.pop() {
+        for &(c, g) in children.get(&p).map(Vec::as_slice).unwrap_or(&[]) {
+            if visited.insert(c) {
+                if !protected.contains(&g) {
+                    groups.insert(g);
+                }
+                stack.push(c);
+            }
+        }
+    }
+    let mut pgids: Vec<i32> = groups.into_iter().collect();
+    pgids.sort_unstable();
+    let pids = all
+        .iter()
+        .filter(|(_, _, g)| pgids.binary_search(g).is_ok())
+        .filter_map(|(p, _, _)| match start(*p) {
+            ProcRead::Found(t) => Some((*p, t)),
+            _ => None,
+        })
+        .collect();
+    OutsideGroups { pgids, pids }
+}
+
 /// The environment a process started with, as whole `NAME=value` entries.
 pub fn environment(pid: i32) -> ProcRead<Vec<Vec<u8>>> {
     #[cfg(target_os = "macos")]
@@ -764,6 +900,72 @@ pub fn random_hex() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A worker group 100 (worker 100, MCP server 101), a tool call 110 in
+    /// group 110 under the worker, its grandchild 111 that moved to group
+    /// 120 with an orphaned member 121 (parent init), an unrelated group
+    /// 200, and the caller 50 in group 40 whose parent 30 is in group 20.
+    /// The caller's own group is `getpgrp()`, so the test's real group is
+    /// never used as a pid here.
+    #[test]
+    fn outside_groups_follows_descendants_and_skips_the_callers_groups() {
+        let all = [
+            (30, 1, 20),
+            (50, 30, 40),
+            (100, 50, 100),
+            (101, 100, 100),
+            (110, 100, 110),
+            (111, 110, 120),
+            (121, 1, 120),
+            (200, 1, 200),
+        ];
+        let o = outside_groups_in(&all, 100, 50, started_at_pid);
+        assert_eq!(o.pgids, vec![110, 120]);
+        assert_eq!(o.pids.get(&111), Some(&at(111)));
+        let mut pids: Vec<i32> = o.pids.into_keys().collect();
+        pids.sort_unstable();
+        assert_eq!(pids, vec![110, 111, 121]);
+    }
+
+    /// A descendant in the caller's group (40), its parent's group (20) or
+    /// group 1 is never returned.
+    #[test]
+    fn outside_groups_never_returns_the_callers_or_its_ancestors_groups() {
+        let all = [
+            (30, 1, 20),
+            (50, 30, 40),
+            (100, 50, 100),
+            (110, 100, 40),
+            (111, 100, 20),
+            (112, 100, 1),
+        ];
+        let o = outside_groups_in(&all, 100, 50, started_at_pid);
+        assert!(o.pgids.is_empty(), "{o:?}");
+    }
+
+    /// A start time named after `n`.
+    fn at(n: i32) -> StartTime {
+        StartTime::Macos(format!("{n}.0"))
+    }
+
+    fn started_at_pid(pid: i32) -> ProcRead<StartTime> {
+        ProcRead::Found(at(pid))
+    }
+
+    /// Group 110 was recorded with its leader 110 started at time 110. A
+    /// group whose only member now is pid 110 started at another time (the
+    /// pid and group id were reused) is not matched; the same process is.
+    #[test]
+    fn outside_groups_matches_a_member_by_pid_and_start_time() {
+        let o = OutsideGroups {
+            pgids: vec![110],
+            pids: [(110, at(110))].into_iter().collect(),
+        };
+        assert!(o.has_recorded_member(&[110], started_at_pid));
+        assert!(!o.has_recorded_member(&[110], |_| ProcRead::Found(at(999))));
+        assert!(!o.has_recorded_member(&[110], |_| ProcRead::Gone));
+        assert!(!o.has_recorded_member(&[111], started_at_pid));
+    }
 
     #[test]
     fn procargs2_parses_the_environment_after_argv() {
