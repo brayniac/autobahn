@@ -42,9 +42,10 @@ and a `v<digit>` tag builds the server's Debian package.
   at `/inbox.json`, under the same Host check. The app's scripts and
   stylesheet are served from `/assets/` with a year of immutable caching,
   and the Content-Security-Policy's `style-src` adds `'self'` for the
-  stylesheet. The header's "read-only" label is lighter, for 7.2:1 contrast
-  against the header (it was 2.8:1). Building the server still needs no
-  Node; changing the UI needs Node 26.15 (README, "Web UI development").
+  stylesheet. The header's "read-only" label on every page is lighter, for
+  7.2:1 contrast against the header (it was 2.8:1). Building the server
+  still needs no Node; changing the UI needs Node 26.15 (README, "Web UI
+  development").
 - autobahn-server: `/activity` is drawn by the Svelte app too (AB-166). The
   URL, `?hours=` handling (default 24, clamped to 1 to 720, a non-integer
   answers 400), the columns, the notices for a window cut to the newest 1000
