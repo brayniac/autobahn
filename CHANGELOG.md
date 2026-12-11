@@ -14,8 +14,10 @@ and a `v<digit>` tag builds the server's Debian package.
 ### Changed
 
 - autobahn-server: `/usage` is drawn by the Svelte app too (AB-168). The URL,
-  `?days=` (1 to 365, anything else means 30), the figures, the notes, the
-  tab title and `/usage.json` are unchanged; the page now needs JavaScript.
+  `?days=` (1 to 365, anything else means 30), the figures (costs
+  round to the same cents), the notes, the tab title and `/usage.json` are
+  unchanged; the page now needs JavaScript, and an empty database no longer
+  draws an empty projects chart.
   Its two charts are drawn by Chart.js 4.6.3 from the app's own bundle, with
   the theme's colours and a redraw when the system colour scheme changes.
 - autobahn-server: `/p/KEY/about` and `/d/KEY/path` are drawn by the Svelte

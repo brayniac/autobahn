@@ -2,6 +2,7 @@
   import Layout from "../lib/Layout.svelte";
   import UsageChart from "../lib/UsageChart.svelte";
   import { projectHref, taskHref } from "../lib/data";
+  import { usd } from "../lib/format";
   import type { Report, Spend } from "../lib/types/api";
 
   let { data }: { data: Report } = $props();
@@ -9,7 +10,7 @@
   // The periods the page offers; the server clamps any ?days= to 1..=365.
   const OFFERED_DAYS = [7, 30, 90, 365];
 
-  const cost = (s: Spend) => s.cost_usd.toFixed(2);
+  const cost = (s: Spend) => usd(s.cost_usd);
   const withoutUsage = (s: Spend) => s.records - s.with_usage;
   const KIND_LABEL = {
     attempt: "worker attempts",

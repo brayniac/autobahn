@@ -45,6 +45,7 @@ export default defineConfig({
     emptyOutDir: true,
     assetsDir: "assets",
     sourcemap: false,
+    license: true,
     rollupOptions: {
       input: {
         theme: THEME,

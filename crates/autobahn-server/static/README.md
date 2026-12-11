@@ -39,5 +39,8 @@ changes too.
 5. Update the file name in `CHART_JS_PATH` and `include_bytes!` in
    `src/web/usage.rs`, the sha256 above (`shasum -a 256 <file>`), the
    integrity line, and the table.
-6. Run `cargo test -p autobahn-server --test web` and look at `/usage`, `/`
+6. Update `chart.js` in `web/package.json` to the same exact version
+   (`npm install --save-exact chart.js@<version>` in `web/`) and rebuild
+   `web-dist` (`npm run build`), which `/usage` bundles.
+7. Run `cargo test -p autobahn-server --test web` and look at `/usage`, `/`
    and a project page in a browser.
