@@ -109,7 +109,9 @@ describe("{@html}", () => {
           "eslint-disable-next-line svelte/no-at-html-tags",
         );
         expect(line.split("{@html").length - 1).toBe(1);
-        const expr = line.slice(line.indexOf("{@html")).match(/^\{@html [^}]*\}/);
+        const expr = line
+          .slice(line.indexOf("{@html"))
+          .match(/^\{@html [^}]*\}/);
         expect(expr?.[0]).toBe(ALLOWED[rel]);
       });
     }

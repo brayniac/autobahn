@@ -11,7 +11,7 @@ and a `v<digit>` tag builds the server's Debian package.
   `/p/KEY/about` and `/d/KEY/path`, now drawn by scripts from `/assets/`, are
   blank, as `/inbox` and `/activity` already are (0.1.22).
 
-### Added
+### Changed
 
 - autobahn-server: `/p/KEY/about` and `/d/KEY/path` are drawn by the Svelte
   app too (AB-167). The URLs, the markdown rendering (done by the server,

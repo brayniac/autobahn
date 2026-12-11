@@ -45,16 +45,15 @@ delete `templates/web/about.html` and `templates/web/doc.html`.
   `markdown_with_script_or_onerror_reaches_the_json_sanitised` checks the
   shell and both JSON endpoints for a doc and a summary containing `<script>`,
   `<img onerror=>` and a `javascript:` link: none survives as markup.
-- The doc JSON route is `/d.json/{project}/{*path}`, not `/d/{project}/{*path}.json`.
-  A doc path may end in `.json`, and a wildcard route cannot tell the
-  suffix from the name. Reopen if doc paths are restricted.
+- The doc JSON route is `/d.json/{project}/{*path}`, not
+  `/d/{project}/{*path}.json`. A doc path may end in `.json`, and a wildcard
+  route cannot tell the suffix from the name. Reopen if doc paths are restricted.
 - The `.md` styles come from `theme.css` unchanged; the component wraps the
   HTML in `<div class="md">`.
 - The tab title matches the old pages: each page sets it from its data
   (`About KEY · Name · autobahn`, `<doc title> · autobahn`) through
   `<svelte:head>`; the shell `<title>` is the fallback before the script
   runs.
-
 - The `{@html}` guard in `web/test/markdown.test.ts` checks the exact
   expression on each allowed line (`{@html data.summary_html}` in
   About.svelte, `{@html data.html}` in Doc.svelte) and that the line holds one
