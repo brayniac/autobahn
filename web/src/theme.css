@@ -51,6 +51,9 @@
   --badge-needs-you-bg: #fdecea;
   --badge-needs-you-text: #8a1c12;
   --badge-needs-you-border: #d9a09a;
+  --badge-with-lead-bg: #ecebfa;
+  --badge-with-lead-text: #3a2f8c;
+  --badge-with-lead-border: #b5b0e3;
   --badge-moving-bg: #e8f5e9;
   --badge-moving-text: #1b5e20;
   --badge-moving-border: #a9d5ae;
@@ -145,6 +148,9 @@
     --badge-needs-you-bg: #3d1a17;
     --badge-needs-you-text: #ffb4a8;
     --badge-needs-you-border: #7a3a33;
+    --badge-with-lead-bg: #1f1c42;
+    --badge-with-lead-text: #bdb8ff;
+    --badge-with-lead-border: #4a4590;
     --badge-moving-bg: #15301a;
     --badge-moving-text: #9be0a3;
     --badge-moving-border: #2f6b3a;
@@ -310,6 +316,11 @@ th.n {
   background: var(--badge-needs-you-bg);
   color: var(--badge-needs-you-text);
   border-color: var(--badge-needs-you-border);
+}
+.badge.with-lead {
+  background: var(--badge-with-lead-bg);
+  color: var(--badge-with-lead-text);
+  border-color: var(--badge-with-lead-border);
 }
 .badge.moving {
   background: var(--badge-moving-bg);

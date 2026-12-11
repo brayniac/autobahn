@@ -194,6 +194,7 @@ Light:
 | P0 tag | --text #1d1d1f | --tag-p0 #f8c4c4 | 10.97 |
 | P1 tag | --text #1d1d1f | --tag-p1 #fbe0b4 | 13.16 |
 | badge Needs you | --badge-needs-you-text #8a1c12 | --badge-needs-you-bg #fdecea | 8.14 |
+| badge With lead (AB-173) | --badge-with-lead-text #3a2f8c | --badge-with-lead-bg #ecebfa | 9.07 |
 | badge Moving | --badge-moving-text #1b5e20 | --badge-moving-bg #e8f5e9 | 7.00 |
 | badge Waiting | --badge-waiting-text #7a4c00 | --badge-waiting-bg #fff4e0 | 6.73 |
 | badge Ready | --badge-ready-text #0b4a8f | --badge-ready-bg #e7f0fb | 7.64 |
@@ -233,6 +234,7 @@ Dark:
 | P0 tag | --text #e6e6e6 | --tag-p0 #5e2626 | 9.45 |
 | P1 tag | --text #e6e6e6 | --tag-p1 #503b16 | 8.51 |
 | badge Needs you | --badge-needs-you-text #ffb4a8 | --badge-needs-you-bg #3d1a17 | 9.09 |
+| badge With lead (AB-173) | --badge-with-lead-text #bdb8ff | --badge-with-lead-bg #1f1c42 | 8.80 |
 | badge Moving | --badge-moving-text #9be0a3 | --badge-moving-bg #15301a | 9.24 |
 | badge Waiting | --badge-waiting-text #f5cf7a | --badge-waiting-bg #352707 | 9.75 |
 | badge Ready | --badge-ready-text #9ccbff | --badge-ready-bg #132b45 | 8.50 |
@@ -340,3 +342,28 @@ entry:
 - `bash scripts/ci-web.sh`: exit 0; eslint, prettier, svelte-check,
   vitest (44 passed) and the build passed, and "web-dist matches the
   source".
+
+## AB-173: the "With lead" badge colour
+
+The overview badge "With lead" (review, failed attempt and expired lease
+items; the lead session handles these, not the owner) has its own token
+pair, `--badge-with-lead-*` in `web/src/theme.css`, in both sets, and a row
+in `PAIRS` in `web/test/theme.test.ts`. Ratios are in the table above: 9.07
+light, 8.80 dark.
+
+Hue: indigo (about 245 degrees). Red, green, amber, blue and grey are the
+other badges; the workstream chips, heatmap and chart series cover yellow,
+orange, pink, cyan, mint, teal, sky blue, vermillion and a purple
+(`--chart-lead` #6a3d9a, `--ws9` lavender). Every hue has some neighbour;
+indigo was chosen because it sits between the ready badge's blue (about
+212 degrees) and the chart purple (about 268 degrees), and the badge always
+shows its word as well as its colour. I did not compute delta E against the
+palette for this token.
+
+Router test mutations (`overview_badges_name_the_rule_behind_them` in
+`crates/autobahn-server/tests/web.rs`), each run against the test and each
+made it fail: `review` moved into the Needs you list; `review`,
+`failed_attempt` or `lease_expired` dropped from the With lead list;
+`proposed` or `open_questions` dropped from the Needs you list; the With
+lead rule placed before the Needs you rule; the With lead rule skipped when a
+task is in progress; the With lead rule skipped when a task is blocked.

@@ -5638,20 +5638,25 @@ in this order:
 
 1. The project's own status is not active (`paused` or `done`): grey, the
    status as the word ("paused").
-2. Needs you (red): at least one attention item of a kind that waits on a
-   person — `review`, `failed_attempt`, `open_questions`, `lease_expired`
-   or `proposed`. `blocked` is not one of them; it is the next rule.
-3. Moving (green): at least one task in progress.
-4. Waiting (amber): at least one blocked task and nothing above.
-5. Ready (blue): at least one ready task with nobody on it.
-6. Quiet (grey): none of the above.
+2. Needs you (red): at least one attention item of a kind the owner has
+   to decide — `open_questions` (the latest handoff has open questions) or
+   `proposed` (tasks waiting for `accept_task`). `blocked` is not one of
+   them; it is a later rule.
+3. With lead (indigo): at least one attention item of kind `review`,
+   `failed_attempt` or `lease_expired`, and none of the kinds above. The
+   lead session or an agent handles these, so the owner has nothing to do.
+4. Moving (green): at least one task in progress.
+5. Waiting (amber): at least one blocked task and nothing above.
+6. Ready (blue): at least one ready task with nobody on it.
+7. Quiet (grey): none of the above.
 
-Needs you counts the attention list the page already reads; the other rules
-use the task counts from `project_brief`. The badge adds no query. The
-overview's last activity is relative ("just now" under a minute, then "N min
-ago", "N h ago", "N d ago", "N mo ago", and "never" for a project with no
-events), computed against the server's clock at render time; the cell's
-`title` carries the exact UTC timestamp. `rel_age` is the one place that decides those words.
+Needs you and With lead count the attention list the page already reads;
+the other rules use the task counts from `project_brief`. The badge adds no
+query. The overview's last activity is relative ("just now" under a minute,
+then "N min ago", "N h ago", "N d ago", "N mo ago", and "never" for a project
+with no events), computed against the server's clock at render time; the
+cell's `title` carries the exact UTC timestamp. `rel_age` is the one place
+that decides those words.
 
 Limits: the board shows the first 100 open tasks (`project_brief`'s limit)
 and says how many it leaves out; per project the overview calls `project_brief`,

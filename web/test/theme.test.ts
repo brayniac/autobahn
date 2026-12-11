@@ -82,6 +82,7 @@ const PAIRS: [string, string, string][] = [
   ["--text", "--tag-p0", "P0 tag"],
   ["--text", "--tag-p1", "P1 tag"],
   ["--badge-needs-you-text", "--badge-needs-you-bg", "badge Needs you"],
+  ["--badge-with-lead-text", "--badge-with-lead-bg", "badge With lead"],
   ["--badge-moving-text", "--badge-moving-bg", "badge Moving"],
   ["--badge-waiting-text", "--badge-waiting-bg", "badge Waiting"],
   ["--badge-ready-text", "--badge-ready-bg", "badge Ready"],
@@ -116,7 +117,14 @@ describe("theme.css", () => {
 
   it("has the meaning colours", () => {
     for (const k of [
-      ...["needs-you", "moving", "waiting", "ready", "quiet"].flatMap((b) =>
+      ...[
+        "needs-you",
+        "with-lead",
+        "moving",
+        "waiting",
+        "ready",
+        "quiet",
+      ].flatMap((b) =>
         ["bg", "text", "border"].map((p) => `--badge-${b}-${p}`),
       ),
       ...Array.from({ length: 10 }, (_, i) => `--ws${i}`),
