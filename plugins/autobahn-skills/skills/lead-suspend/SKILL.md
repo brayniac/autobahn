@@ -108,10 +108,12 @@ From the moment the person asks to suspend:
 10. Questions that are the person's to decide and are still open.
 11. Tasks labelled `needs-owner`: `search_tasks` with
     `label: "needs-owner"` and no `states` (it then returns only open
-    tasks). For each, the question as the
-    owner should read it, with its options and the lead's recommendation,
-    taken from the task body or its latest handoff (`get_task`). The label
-    stays until the owner answers; do not remove it to tidy up.
+    tasks). For each, its state, and the question as the owner should read
+    it, with its options and the lead's recommendation, taken from the task
+    body or its latest handoff (`get_task`). A blocked one is listed too, so
+    it is not lost, but the next lead does not ask about it until it is
+    unblocked. The label stays until the owner answers; do not remove it to
+    tidy up.
 
 ## 3. Write the doc
 
@@ -172,7 +174,7 @@ steps, what must not appear in the repository, inference servers. Carried
 from the previous handoff and corrected.
 
 ## Tasks labelled needs-owner
-| Task | Question | Options | Recommendation |
+| Task | State | Question | Options | Recommendation |
 
 ## Questions for the person
 Each stated in full, with the options. Questions on a task labelled

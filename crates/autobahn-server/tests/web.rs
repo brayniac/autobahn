@@ -1394,7 +1394,7 @@ async fn badge_world(ui_exclude: &[&str]) -> World {
         ..Default::default()
     };
     for (key, title, state) in [
-        // Every kind of attention item NEEDS_YOU_KINDS covers.
+        // One task of each attention kind the overview counts.
         ("NEEDY", "a rejected task", Some(TaskState::Review)),
         ("NEEDY", "a failed attempt", Some(TaskState::Ready)),
         // NEEDY-3, labelled needs-owner below.

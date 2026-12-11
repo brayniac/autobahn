@@ -32,9 +32,10 @@ and a `v<digit>` tag builds the server's Debian package.
   question in a handoff into one the next worker answers, one the lead
   answers, and one only the owner can answer; for the last, the lead labels
   the task `needs-owner`, asks the owner in the session, records the answer
-  and removes the label. `lead-resume` asks the owner about every open task
-  labelled `needs-owner` before dispatching, and `lead-suspend` lists them in
-  the lead handoff under their own heading.
+  and removes the label. `lead-resume` asks the owner about every task
+  labelled `needs-owner` that is not blocked before dispatching, and
+  `lead-suspend` lists every labelled task, with its state, in the lead
+  handoff under its own heading.
 - autobahn-server: the project page `/p/KEY` is drawn by the Svelte app too
   (AB-170), the last page that loaded the vendored Chart.js. The page now
   needs JavaScript. Unchanged:

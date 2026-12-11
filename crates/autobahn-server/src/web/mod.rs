@@ -368,7 +368,8 @@ pub fn rel_age(now_ms: i64, at_ms: i64) -> String {
 }
 
 /// The task label the lead puts on a task whose question only the owner can
-/// answer. An open task carrying it makes its project read "Needs you".
+/// answer. A task carrying it that is not done, canceled or blocked makes its
+/// project read "Needs you".
 pub const NEEDS_OWNER_LABEL: &str = "needs-owner";
 
 /// The kinds that make a project read "Needs you", in the order the badge's
@@ -411,8 +412,9 @@ const KIND_PHRASES: [(&str, &str, &str); 7] = [
 /// Which badge a project gets, as the first rule that matches:
 ///
 /// 1. the project's own status, when it is not active;
-/// 2. "Needs you", when it has a proposed task or an open task labelled
-///    [`NEEDS_OWNER_LABEL`] (see [`NEEDS_YOU_KINDS`]);
+/// 2. "Needs you", when it has a proposed task or a task labelled
+///    [`NEEDS_OWNER_LABEL`] that is not done, canceled or blocked (see
+///    [`NEEDS_YOU_KINDS`]);
 /// 3. "With lead", when it has attention items of a kind the lead session
 ///    handles (see [`WITH_LEAD_KINDS`]);
 /// 4. "Moving", when a task is in progress;
@@ -533,7 +535,7 @@ async fn overview_data(
     let hidden = Hidden::load(svc, &v, ui).await?;
     let period = usage::Period::ending(svc.clock().now(), days);
     // Attention items by kind, per project, plus one `owner_decision` per
-    // open task labelled needs-owner. Needs you and With lead count these;
+    // task labelled needs-owner that is not done, canceled or blocked. Needs you and With lead count these;
     // the other badge rules use the task counts from `project_brief`. The
     // badge adds one query, open_tasks_labelled below.
     let mut attention: HashMap<String, HashMap<String, usize>> = HashMap::new();

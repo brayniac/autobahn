@@ -82,9 +82,11 @@ Before dispatching anything:
    `states` (it then returns only open tasks). The lead labels a task this
    way when its question only the owner can answer. Leave out blocked tasks:
    the owner cannot act on one until it is unblocked, and the overview does
-   not count it. Ask about it when its blocker clears.
+   not count it. It comes back in this search at the first resume after it
+   is unblocked, and is asked about then.
 2. Add each owner question in the doc's "Questions for the person" and
-   "Tasks labelled needs-owner" sections that is not on one of those tasks.
+   "Tasks labelled needs-owner" sections that is not on one of those tasks
+   and whose task is not blocked.
 3. Ask the owner about each one now, stated in full with the options and
    your recommendation (AskUserQuestion in Claude Code). Do not refer them
    to the doc or the task.
@@ -167,9 +169,9 @@ task body with `update_task` before dispatching it. Keep each new job
 watched as in step 4. Items in "Decided, not filed" become tasks when they
 are next to matter.
 
-Step 2 asked the person every owner question. Ask any other question in
-"Questions for the person" when it next matters, stated in full with its
-options. Do not refer them back to the doc. An owner question that comes
+Step 2 asked the person every owner question whose task is not blocked.
+Ask any other question in "Questions for the person" when it next matters,
+stated in full with its options. Do not refer them back to the doc. An owner question that comes
 up during the session is handled as the review in step 4 says: label the
 task `needs-owner` and ask now.
 
