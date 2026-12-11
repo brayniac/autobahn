@@ -5,8 +5,18 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ## Unreleased
 
+## 0.1.24 - 2026-12-11
+
 ### Upgrading from 0.1.23
 
+- Server release with no migration. A backup before installing is still
+  advised: the snippet under "Upgrading from 0.1.7" (in 0.1.8 below) works
+  with `autobahn-0.1.7.db` replaced by `autobahn-0.1.23.db`. To roll back,
+  install `autobahn-server=0.1.23-1`; the schema is unchanged, so no
+  restore is needed.
+- Reinstall autobahn-client (AB-104 changes how a stopped job's processes
+  are signalled) and the autobahn-skills plugin (0.4.10, see below). A
+  session keeps the client it started with until it restarts or reconnects.
 - A proxy in front of the server must forward `/assets/`; otherwise `/p/KEY`,
   now drawn by scripts from `/assets/`, is blank. Nothing is served from
   `/static/` any more (see Removed).
@@ -25,9 +35,9 @@ and a `v<digit>` tag builds the server's Debian package.
   reads "With lead" with the reason "open question"; the AB-175/AB-176
   reason "open question in review" is gone, folded into it. A blocked task
   counts for neither badge, labelled or not, until it is unblocked; it reads
-  "Waiting" as before. The badge's `title`,
-  the attention column and `/overview.json` follow the same rule. The
-  `attention` tool output is unchanged.
+  "Waiting" as before. The badge's `title`, the attention column and
+  `/overview.json` follow the same rule. The `attention` tool output is
+  unchanged.
 - autobahn-skills 0.4.10: `delegate` and `lead-resume` sort each open
   question in a handoff into one the next worker answers, one the lead
   answers, and one only the owner can answer; for the last, the lead labels
