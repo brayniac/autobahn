@@ -401,12 +401,22 @@ const NEEDS_YOU_KINDS: [&str; 2] = ["open_questions", "proposed"];
 
 /// The attention kinds that make a project read "With lead": work queued for
 /// the lead session or an agent, with nothing for the owner to decide.
-const WITH_LEAD_KINDS: [&str; 3] = ["review", "failed_attempt", "lease_expired"];
+const WITH_LEAD_KINDS: [&str; 4] = ["review", REVIEW_QUESTION, "failed_attempt", "lease_expired"];
+
+/// The overview's own kind for an `open_questions` item whose task is in
+/// review. The lead answers it while reviewing the attempt, so it counts
+/// toward "With lead". The attention service does not produce this kind.
+const REVIEW_QUESTION: &str = "open_question_in_review";
 
 /// What the reason of a badge calls each attention kind: the phrase for a
 /// count of 1, then the phrase for any other count.
-const KIND_PHRASES: [(&str, &str, &str); 6] = [
+const KIND_PHRASES: [(&str, &str, &str); 7] = [
     ("review", "in review", "in review"),
+    (
+        REVIEW_QUESTION,
+        "open question in review",
+        "open questions in review",
+    ),
     ("failed_attempt", "failed attempt", "failed attempts"),
     ("open_questions", "open question", "open questions"),
     ("lease_expired", "expired lease", "expired leases"),
@@ -567,7 +577,24 @@ async fn overview(
     // The badge adds no query.
     let mut attention: HashMap<String, HashMap<String, usize>> = HashMap::new();
     let mut attention_total: HashMap<String, usize> = HashMap::new();
-    for item in svc.attention(&v, None).await? {
+    let items = svc.attention(&v, None).await?;
+    // Every task in state `review` has a `review` item, so the tasks with
+    // that item are the tasks in review.
+    let in_review: std::collections::HashSet<(&str, &str)> = items
+        .iter()
+        .filter(|i| i.kind == "review")
+        .map(|i| (i.project.as_str(), i.task.as_str()))
+        .collect();
+    let reclassified: Vec<bool> = items
+        .iter()
+        .map(|i| {
+            i.kind == "open_questions" && in_review.contains(&(i.project.as_str(), i.task.as_str()))
+        })
+        .collect();
+    for (mut item, in_rev) in items.into_iter().zip(reclassified) {
+        if in_rev {
+            item.kind = REVIEW_QUESTION.to_string();
+        }
         let project = item.project.clone();
         if hidden.has(&project) {
             continue;

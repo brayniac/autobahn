@@ -5639,12 +5639,17 @@ in this order:
 1. The project's own status is not active (`paused` or `done`): grey, the
    status as the word ("paused").
 2. Needs you (red): at least one attention item of a kind the owner has
-   to decide — `open_questions` (the latest handoff has open questions) or
-   `proposed` (tasks waiting for `accept_task`). `blocked` is not one of
-   them; it is a later rule.
-3. With lead (indigo): at least one attention item of kind `review`,
-   `failed_attempt` or `lease_expired`, and none of the kinds above. The
-   lead session or an agent handles these, so the owner has nothing to do.
+   to decide — `open_questions` (the latest handoff of a task that is not in
+   review has open questions) or `proposed` (tasks waiting for
+   `accept_task`). `blocked` is not one of them; it is a later rule.
+3. With lead (indigo): at least one attention item of kind `review`, an
+   `open_questions` item on a task that is itself in review, `failed_attempt`
+   or `lease_expired`, and none of the kinds above. The lead session or an
+   agent handles these, so the owner has nothing to do. The reason names the
+   question as "open question in review"; the order is review, open question
+   in review, failed attempt, expired lease. The attention service and the
+   MCP `attention` tool still list the question as `open_questions`; only the
+   overview reclassifies it.
 4. Moving (green): at least one task in progress.
 5. Waiting (amber): at least one blocked task and nothing above.
 6. Ready (blue): at least one ready task with nobody on it.
