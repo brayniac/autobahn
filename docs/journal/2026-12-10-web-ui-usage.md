@@ -52,8 +52,8 @@ title stay as they were; `templates/web/usage.html` is removed.
   rounds to even, where `toFixed(2)` rounds it up (0.125 is 0.12, not 0.13).
 - Chart.js is imported by part and registered by part, so the bundle is only
   partly tree-shaken: `usage-*.js` is 192 KB against 225 KB with
-  `registerables`. The scale and element classes that are not registered
-  stay in the bundle because Chart.js's own modules reference them.
+  `registerables`. Four scale classes that are not registered (logarithmic,
+  radialLinear, time, timeseries) stay in the bundle.
 - `build.license` is on in `web/vite.config.ts`: the minifier strips
   Chart.js's MIT banner, so Vite writes `web-dist/.vite/license.md` instead.
 
@@ -74,6 +74,8 @@ title stay as they were; `templates/web/usage.html` is removed.
 - `web/test/format.test.ts`: the cent rounding.
 - `web/test/theme.test.ts` now also rejects a quoted colour name in a
   `.svelte` script block (mutation: `Chart.defaults.color = "red"` fails).
-  Remaining gaps are tracked in AB-174.
+  AB-174 tracks the remaining gaps in that test: background-only rules,
+  component `<style>` blocks, the `style:` directive, and colour words in
+  markup prose.
 - `web/test/usage.test.ts`: the chart data mapping, colours taken from the
   palette it is given, and the palette read from the CSS variables.

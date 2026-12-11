@@ -66,7 +66,7 @@ afterEach(() => {
 });
 
 describe("UsageChart lifecycle", () => {
-  it("redraws once on a scheme change, with the new colours", () => {
+  it("redraws once on a scheme change, with the new colours", async () => {
     const { unmount } = render(UsageChart, {
       report: REPORT,
       kind: "daily",
@@ -82,6 +82,9 @@ describe("UsageChart lifecycle", () => {
     expect(made).toHaveLength(2);
     expect(JSON.stringify(made[1].config)).toContain("v2-attempts");
     expect(JSON.stringify(made[1].config)).not.toContain("v1-attempts");
+    const { Chart } = await import("chart.js");
+    expect(Chart.defaults.color).toBe("v2-text");
+    expect(Chart.defaults.borderColor).toBe("v2-grid");
 
     unmount();
     expect(made[1].destroy).toHaveBeenCalledTimes(1);

@@ -47,7 +47,7 @@ const REPORT: Report = {
   },
   by_model: [
     { kind: "attempt", worker: "pi", model: null, ...spend(1.25, 1200) },
-    { kind: "lead", worker: null, model: "m", ...spend(0.5, 500) },
+    { kind: "lead", worker: null, model: "m", ...spend(0.125, 500) },
   ],
   top_tasks: [
     { task: "WEB-1", title: "T", project: "WEB", ...spend(1.75, 1700) },
@@ -164,6 +164,9 @@ describe("Usage page", () => {
       screen.getByRole("link", { name: "WEB-1" }).getAttribute("href"),
     ).toBe("/t/WEB-1");
     expect(container.innerHTML).not.toContain("<b>site</b>");
+    // 0.125 is an exact tie: Rust's {:.2} gives 0.12, toFixed(2) 0.13.
+    expect(container.textContent).toContain("0.12");
+    expect(container.textContent).not.toContain("0.13");
     vi.unstubAllGlobals();
   });
 });
