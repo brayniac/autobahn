@@ -141,8 +141,12 @@ Do not complete a task on the worker's word.
    `update_task` with `labels` replaces the whole list, so pass the task's
    existing labels with `needs-owner` added or removed. The label is what
    makes the web overview show the project as "Needs you"; any other open
-   question shows as "With lead". Do not leave an owner question only in a
-   handoff: nobody asks the owner about it until someone does.
+   question shows as "With lead". A blocked task shows as neither, labelled
+   or not, because the owner cannot act on it yet; keep the label on and ask
+   when it is unblocked. A task that waits only on the owner is not blocked:
+   leave it ready or in backlog with the label. Do not leave an owner
+   question only in a handoff: nobody asks the owner about it until someone
+   does.
 5. Record the review with `review_attempt`, before step 6. It is the
    label that decides whether the run becomes training data, so be exact:
    - `verdict`: `accept` if the work meets the acceptance criteria, else

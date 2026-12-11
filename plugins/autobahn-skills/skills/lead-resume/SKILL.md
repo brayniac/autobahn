@@ -79,8 +79,10 @@ If there is none, say so and orient from `project_brief` alone.
 Before dispatching anything:
 
 1. `search_tasks` for the project with `label: "needs-owner"` and no
-   `states` (it then returns only open tasks). The lead labels a task this way when its question only the owner can
-   answer.
+   `states` (it then returns only open tasks). The lead labels a task this
+   way when its question only the owner can answer. Leave out blocked tasks:
+   the owner cannot act on one until it is unblocked, and the overview does
+   not count it. Ask about it when its blocker clears.
 2. Add each owner question in the doc's "Questions for the person" and
    "Tasks labelled needs-owner" sections that is not on one of those tasks.
 3. Ask the owner about each one now, stated in full with the options and

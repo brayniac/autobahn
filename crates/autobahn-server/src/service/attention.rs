@@ -287,11 +287,12 @@ impl Service {
         Ok(qb.build_query_as().fetch_all(&self.pool).await?)
     }
 
-    /// The open tasks (not done or canceled) carrying `label`, across the
-    /// projects the caller can see, as (project key, task reference) pairs.
-    /// The web overview calls it with `needs-owner` to count the owner
-    /// decisions behind its "Needs you" badge. One query; `attention` does
-    /// not use it.
+    /// The tasks carrying `label` that are not done, canceled or blocked,
+    /// across the projects the caller can see, as (project key, task
+    /// reference) pairs. The web overview calls it with `needs-owner` to count
+    /// the owner decisions behind its "Needs you" badge; a blocked task waits
+    /// on something else, so the owner cannot act on it yet. One query;
+    /// `attention` does not use it.
     pub async fn open_tasks_labelled(
         &self,
         actor: &Actor,
@@ -299,7 +300,7 @@ impl Service {
     ) -> Result<Vec<(String, String)>> {
         let sel = "SELECT p.key, p.key || '-' || t.number FROM tasks t \
                    JOIN projects p ON p.id = t.project_id \
-                   WHERE t.state NOT IN ('done', 'canceled') \
+                   WHERE t.state NOT IN ('done', 'canceled', 'blocked') \
                    AND EXISTS (SELECT 1 FROM task_labels l \
                    WHERE l.task_id = t.id AND l.label = ";
         let mut qb = QueryBuilder::<Sqlite>::new(sel);

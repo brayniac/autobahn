@@ -1324,6 +1324,8 @@ fn failed_attempt(task: &str) -> NewAttempt {
 /// - OWNERNOQ: a ready task labelled needs-owner, with no handoff;
 /// - OWNERSHUT: a done and a canceled task labelled needs-owner, each with
 ///   an open question, beside one ready task;
+/// - OWNERBLK: two blocked tasks with an open question each, one of them
+///   labelled needs-owner;
 /// - HUSH: excluded from the UI when the caller asks for that.
 async fn badge_world(ui_exclude: &[&str]) -> World {
     let clock = Clock::manual(BADGE_START);
@@ -1359,6 +1361,7 @@ async fn badge_world(ui_exclude: &[&str]) -> World {
         "OWNERQ",
         "OWNERNOQ",
         "OWNERSHUT",
+        "OWNERBLK",
     ];
     for key in keys {
         svc.create_project(&alice, "acme", key, key, "", None)
@@ -1438,6 +1441,12 @@ async fn badge_world(ui_exclude: &[&str]) -> World {
         ("OWNERSHUT", "answered and done", Some(TaskState::Ready)),
         ("OWNERSHUT", "answered and dropped", Some(TaskState::Ready)),
         ("OWNERSHUT", "ready", Some(TaskState::Ready)),
+        (
+            "OWNERBLK",
+            "waits on a host, for the owner",
+            Some(TaskState::Ready),
+        ),
+        ("OWNERBLK", "waits on an experiment", Some(TaskState::Ready)),
     ] {
         task(&svc, &alice, new(key, title, state)).await;
     }
@@ -1451,6 +1460,7 @@ async fn badge_world(ui_exclude: &[&str]) -> World {
         "OWNERNOQ-1",
         "OWNERSHUT-1",
         "OWNERSHUT-2",
+        "OWNERBLK-1",
     ] {
         svc.update_task(&alice, key, label(&["needs-owner"]))
             .await
@@ -1593,6 +1603,8 @@ async fn badge_world(ui_exclude: &[&str]) -> World {
         "OWNERQ-1",
         "OWNERSHUT-1",
         "OWNERSHUT-2",
+        "OWNERBLK-1",
+        "OWNERBLK-2",
     ] {
         svc.claim_task(&worker, key, None, None).await.unwrap();
         svc.write_handoff(
@@ -1609,9 +1621,12 @@ async fn badge_world(ui_exclude: &[&str]) -> World {
     }
 
     // The two OWNERSHUT tasks are closed with their label still on them.
+    // The OWNERBLK tasks are blocked with their questions and label.
     for (key, to) in [
         ("OWNERSHUT-1", TaskState::Done),
         ("OWNERSHUT-2", TaskState::Canceled),
+        ("OWNERBLK-1", TaskState::Blocked),
+        ("OWNERBLK-2", TaskState::Blocked),
     ] {
         svc.release_task(&worker, key, Some(to), None, None, false)
             .await
@@ -1763,6 +1778,9 @@ async fn overview_badges_name_the_rule_behind_them() {
         ("OWNERNOQ", "Needs you", "needs-you", "1 owner decision"),
         // A labelled task that is done or canceled does not count.
         ("OWNERSHUT", "Ready", "ready", "1 ready"),
+        // A blocked task waits on something else: neither its label nor its
+        // open question counts until it is unblocked.
+        ("OWNERBLK", "Waiting", "waiting", "2 blocked"),
         // Moving outranks Waiting.
         ("MIXED", "Moving", "moving", "1 in progress"),
         // With lead outranks Waiting.
@@ -1799,6 +1817,7 @@ async fn overview_badges_name_the_rule_behind_them() {
         "MIXED",
         "MOVING",
         "NEEDY",
+        "OWNERBLK",
         "OWNERNOQ",
         "OWNERQ",
         "OWNERSHUT",
@@ -1832,6 +1851,7 @@ async fn overview_badges_name_the_rule_behind_them() {
         ("OWNERQ", 1),
         ("OWNERNOQ", 1),
         ("OWNERSHUT", 0),
+        ("OWNERBLK", 2),
         ("NEEDY", 5),
     ] {
         assert_eq!(overview_row(&body, key)["attention"], n, "{key} attention");

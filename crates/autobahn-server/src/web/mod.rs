@@ -380,8 +380,8 @@ const NEEDS_YOU_KINDS: [&str; 2] = [OWNER_DECISION, "proposed"];
 /// The kinds that make a project read "With lead": work queued for the lead
 /// session or an agent, with nothing for the owner to decide. An
 /// `open_questions` item counts here unless its task carries
-/// [`NEEDS_OWNER_LABEL`]: most open questions are for the next worker or the
-/// lead, and the lead labels the ones that are the owner's.
+/// [`NEEDS_OWNER_LABEL`] or is blocked: most open questions are for the next
+/// worker or the lead, and the lead labels the ones that are the owner's.
 const WITH_LEAD_KINDS: [&str; 4] = [
     "review",
     "failed_attempt",
@@ -389,7 +389,8 @@ const WITH_LEAD_KINDS: [&str; 4] = [
     "lease_expired",
 ];
 
-/// The overview's own kind for an open task carrying [`NEEDS_OWNER_LABEL`].
+/// The overview's own kind for a task carrying [`NEEDS_OWNER_LABEL`] that is
+/// not done, canceled or blocked.
 /// It replaces the task's `open_questions` item, if it has one, so the
 /// question is counted once. The attention service does not produce this
 /// kind.
@@ -550,9 +551,20 @@ async fn overview_data(
     };
     let owner: Vec<(String, String)> = svc.open_tasks_labelled(&v, NEEDS_OWNER_LABEL).await?;
     let labelled: HashSet<&str> = owner.iter().map(|(_, t)| t.as_str()).collect();
-    for item in svc.attention(&v, None).await? {
+    let items = svc.attention(&v, None).await?;
+    // A blocked task waits on something else: its open questions count for
+    // neither badge until it is unblocked, and open_tasks_labelled leaves it
+    // out of the owner decisions.
+    let blocked: HashSet<String> = items
+        .iter()
+        .filter(|i| i.kind == "blocked")
+        .map(|i| i.task.clone())
+        .collect();
+    for item in items {
         // A labelled task's question is counted as its owner decision.
-        if item.kind == "open_questions" && labelled.contains(item.task.as_str()) {
+        if item.kind == "open_questions"
+            && (labelled.contains(item.task.as_str()) || blocked.contains(&item.task))
+        {
             continue;
         }
         count(item.project, item.kind);

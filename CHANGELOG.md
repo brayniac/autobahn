@@ -19,11 +19,13 @@ and a `v<digit>` tag builds the server's Debian package.
 ### Changed
 
 - autobahn-server: the overview's "Needs you" badge counts only proposed
-  tasks and open tasks labelled `needs-owner`; its reason reads, for example,
-  "1 owner decision, 1 proposed" (AB-180). An open question in a handoff on
-  a task without the label now reads "With lead" with the reason
-  "open question", whatever the task's state; the AB-175/AB-176 reason
-  "open question in review" is gone, folded into it. The badge's `title`,
+  tasks and tasks labelled `needs-owner` that are not done, canceled or
+  blocked; its reason reads, for example, "1 owner decision, 1 proposed"
+  (AB-180). An open question in a handoff on a task without the label now
+  reads "With lead" with the reason "open question"; the AB-175/AB-176
+  reason "open question in review" is gone, folded into it. A blocked task
+  counts for neither badge, labelled or not, until it is unblocked; it reads
+  "Waiting" as before. The badge's `title`,
   the attention column and `/overview.json` follow the same rule. The
   `attention` tool output is unchanged.
 - autobahn-skills 0.4.10: `delegate` and `lead-resume` sort each open

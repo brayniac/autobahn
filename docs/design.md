@@ -5683,19 +5683,22 @@ in this order:
 1. The project's own status is not active (`paused` or `done`): grey, the
    status as the word ("paused").
 2. Needs you (red): at least one `proposed` attention item (a task waiting
-   for `accept_task`), or at least one open task (not done or canceled)
-   labelled `needs-owner`. The lead puts that label on a task whose question
-   only the owner can answer, and removes it once the owner answers (the
-   `delegate`, `lead-resume` and `lead-suspend` skills). The reason counts
-   them as "N owner decision(s)" and "N proposed", in that order. `blocked`
-   is not one of them; it is a later rule.
+   for `accept_task`), or at least one task labelled `needs-owner` that is
+   not done, canceled or blocked. The lead puts that label on a task whose
+   question only the owner can answer, and removes it once the owner answers
+   (the `delegate`, `lead-resume` and `lead-suspend` skills). A blocked task
+   waits on something else, so the owner cannot act on it yet: it counts
+   once it is unblocked. The reason counts them as "N owner decision(s)" and
+   "N proposed", in that order. `blocked` is not one of them; it is a later
+   rule.
 3. With lead (indigo): no kind above, and at least one item of kind
    `review`, `failed_attempt`, `open_questions` or `lease_expired`, in that
    order in the reason. An `open_questions` item is a handoff's Open
-   questions section on a task without the label, whatever the task's state:
-   most are for the next worker or the lead, and the lead labels the ones
-   that are the owner's. An `open_questions` item on a labelled task is not
-   counted here; the task is counted once, as its owner decision. The
+   questions section on a task that is neither labelled nor blocked: most
+   are for the next worker or the lead, and the lead labels the ones that
+   are the owner's. An `open_questions` item on a labelled task is not
+   counted here; the task is counted once, as its owner decision. One on a
+   blocked task counts for neither badge until the task is unblocked. The
    reason names the item "open question". AB-175 and AB-176 had a separate
    kind, "open question in review", for a question on a task in review or
    claimed from review; it is folded into "open question", since every
@@ -5708,9 +5711,9 @@ in this order:
 7. Quiet (grey): none of the above.
 
 Needs you and With lead count the attention list the page already reads,
-plus the open tasks labelled `needs-owner` from
-`Service::open_tasks_labelled` (one query for the page, not one per
-project); the other rules use the task counts from `project_brief`. The
+plus the tasks labelled `needs-owner` that are not done, canceled or
+blocked, from `Service::open_tasks_labelled` (one query for the page, not one
+per project); the other rules use the task counts from `project_brief`. The
 row's attention column and `/overview.json` count the same items as the
 badge, so a labelled task with an open question counts once. The overview's last
 activity is relative ("just now" under a minute, then "N min ago",
