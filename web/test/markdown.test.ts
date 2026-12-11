@@ -30,6 +30,11 @@ describe("About", () => {
     expect(container.querySelector("a[href='/p/WEB']")).not.toBeNull();
   });
 
+  it("sets the tab title from the data", () => {
+    render(About, { data: ABOUT });
+    expect(document.title).toBe("About WEB · Website <i>x</i> · autobahn");
+  });
+
   it("renders the name as text", () => {
     const { container } = render(About, { data: ABOUT });
     expect(container.querySelector("h1 i")).toBeNull();
@@ -48,6 +53,11 @@ describe("About", () => {
 });
 
 describe("Doc", () => {
+  it("sets the tab title from the data", () => {
+    render(Doc, { data: DOC });
+    expect(document.title).toBe("Deploy <b>it</b> · autobahn");
+  });
+
   it("shows the heading, the facts line and the body", () => {
     const { container } = render(Doc, { data: DOC });
     expect(container.querySelector("h1")?.textContent).toBe("Deploy <b>it</b>");
@@ -79,19 +89,30 @@ describe("{@html}", () => {
     );
   }
 
-  it("appears only in About.svelte and Doc.svelte, each after its exception", () => {
+  // The exact expression allowed on each file's one {@html} line. A line
+  // count is not enough: a second {@html data.title} on the same line would
+  // pass it and be stored XSS.
+  const ALLOWED: Record<string, string> = {
+    "pages/About.svelte": "{@html data.summary_html}",
+    "pages/Doc.svelte": "{@html data.html}",
+  };
+
+  it("appears only in About.svelte and Doc.svelte, once, with the allowed expression, after its exception", () => {
     const found: string[] = [];
     for (const f of files(SRC)) {
+      const rel = f.slice(SRC.length + 1);
       const lines = readFileSync(f, "utf8").split("\n");
       lines.forEach((line, i) => {
-        if (line.includes("{@html")) {
-          found.push(f.slice(SRC.length + 1));
-          expect(lines[i - 1]).toContain(
-            "eslint-disable-next-line svelte/no-at-html-tags",
-          );
-        }
+        if (!line.includes("{@html")) return;
+        found.push(rel);
+        expect(lines[i - 1]).toContain(
+          "eslint-disable-next-line svelte/no-at-html-tags",
+        );
+        expect(line.split("{@html").length - 1).toBe(1);
+        const expr = line.slice(line.indexOf("{@html")).match(/^\{@html [^}]*\}/);
+        expect(expr?.[0]).toBe(ALLOWED[rel]);
       });
     }
-    expect(found.sort()).toEqual(["pages/About.svelte", "pages/Doc.svelte"]);
+    expect(found.sort()).toEqual(Object.keys(ALLOWED));
   });
 });

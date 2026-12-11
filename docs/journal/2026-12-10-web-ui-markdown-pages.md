@@ -50,9 +50,17 @@ delete `templates/web/about.html` and `templates/web/doc.html`.
   suffix from the name. Reopen if doc paths are restricted.
 - The `.md` styles come from `theme.css` unchanged; the component wraps the
   HTML in `<div class="md">`.
-- The shell `<title>` is the static "About · autobahn" or "Doc · autobahn";
-  the previous pages put the project or doc title in it. Setting it from the
-  data in the browser is not done here. Reopen if a tab title matters.
+- The tab title matches the old pages: each page sets it from its data
+  (`About KEY · Name · autobahn`, `<doc title> · autobahn`) through
+  `<svelte:head>`; the shell `<title>` is the fallback before the script
+  runs.
+
+- The `{@html}` guard in `web/test/markdown.test.ts` checks the exact
+  expression on each allowed line (`{@html data.summary_html}` in
+  About.svelte, `{@html data.html}` in Doc.svelte) and that the line holds one
+  `{@html`. Mutation: adding `{@html data.title}` after `{@html data.html}`
+  on the Doc line made that test fail; eslint still passed, since the
+  per-line exception covers the whole line. Reverted.
 
 ## Verification
 

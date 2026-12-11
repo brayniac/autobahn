@@ -6,6 +6,10 @@
   let { data }: { data: AboutData } = $props();
 </script>
 
+<svelte:head>
+  <title>About {data.key} · {data.name} · autobahn</title>
+</svelte:head>
+
 <Layout>
   <h1>{data.key} · {data.name}</h1>
   <p class="muted">

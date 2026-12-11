@@ -520,8 +520,8 @@ as Host). Limit access with the listen address or a firewall.
 check. The inbox, the activity feed, the project summary and the docs are
 drawn by JavaScript in the browser, so they need JavaScript enabled. `/inbox`,
 `/activity`, `/p/KEY/about` and `/d/KEY/path` are served by the Svelte app in
-`web/`; the other pages are askama
-templates in `crates/autobahn-server/templates/web/` (see "Web UI development"
+`web/`; the other pages are askama templates in
+`crates/autobahn-server/templates/web/` (see "Web UI development"
 below). Costs are notional (the agent's figure at list prices).
 Lead-session usage counts only from server 0.1.20 on, and only sessions that
 called `record_lead_usage`. The charts are
