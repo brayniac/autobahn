@@ -514,20 +514,21 @@ as Host). Limit access with the listen address or a firewall.
 | `/activity?hours=N` | The catch-up feed for the last N hours (default 24, at most 720), the newest 1000 events; a window with more than 20,000 events is shown only up to the 20,000th, and the page says so |
 | `/usage?days=N` | Notional spend over the last N days (default 30; 7, 90 and 365 linked) by project, by kind (worker attempts, reviews, lead sessions, unattributed lead), by model and worker, per day, and the top tasks |
 
-`/inbox.json`, `/activity.json?hours=N`, `/p/KEY/about.json`,
-`/d.json/KEY/path`, `/usage.json?days=N`, `/heatmaps.json` and
+`/overview.json?days=N`, `/inbox.json`, `/activity.json?hours=N`,
+`/p/KEY/about.json`, `/d.json/KEY/path`, `/usage.json?days=N`,
+`/heatmaps.json` and
 `/p/KEY/usage.json?days=N` serve the same data as JSON, under the same Host
-check. The inbox, the activity feed, usage, the project summary and the docs
-are drawn by JavaScript in the browser, so they need JavaScript enabled.
-`/inbox`, `/activity`, `/usage`, `/p/KEY/about` and `/d/KEY/path` are served
-by the Svelte app in `web/`; the other pages are askama templates in
+check. The overview, the inbox, the activity feed, usage, the project summary
+and the docs are drawn by JavaScript in the browser, so they need JavaScript
+enabled. `/`, `/inbox`, `/activity`, `/usage`, `/p/KEY/about` and
+`/d/KEY/path` are served by the Svelte app in `web/`; the other pages are askama templates in
 `crates/autobahn-server/templates/web/` (see "Web UI development"
 below). Costs are notional (the agent's figure at list prices).
 Lead-session usage counts only from server 0.1.20 on, and only sessions that
-called `record_lead_usage`. The charts are drawn by Chart.js 4.6.3: `/` and
-`/p/KEY` load the vendored copy served from the binary (see
+called `record_lead_usage`. The charts are drawn by Chart.js 4.6.3: `/p/KEY`
+loads the vendored copy served from the binary (see
 `crates/autobahn-server/static/README.md`), and `/usage` bundles the npm copy
-in `web/`.
+in `web/`. The overview's heatmaps are drawn by `web/src/lib/Heatmap.svelte`.
 
 Nothing can be changed from the UI; accept or decline a proposed task with
 the MCP tools `accept_task` and `update_task`.

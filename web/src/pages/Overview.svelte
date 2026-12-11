@@ -1,0 +1,101 @@
+<script lang="ts">
+  import Layout from "../lib/Layout.svelte";
+  import Heatmap from "../lib/Heatmap.svelte";
+  import { projectHref } from "../lib/data";
+  import { usd } from "../lib/format";
+  import type { OverviewData } from "../lib/types/api";
+
+  let { data }: { data: OverviewData } = $props();
+
+  // The periods the page offers; the server clamps any ?days= to 1..=365.
+  const OFFERED_DAYS = [7, 30, 90, 365];
+</script>
+
+<svelte:head>
+  <title>Projects · autobahn</title>
+</svelte:head>
+
+<Layout>
+  <h1>Projects</h1>
+  {#if data.projects.length === 0}
+    <p class="muted">No projects.</p>
+  {:else}
+    <div class="scroll-x">
+      <table>
+        <thead>
+          <tr>
+            <th>Project</th><th>Status</th><th class="n">Backlog</th><th
+              class="n"
+            >
+              Ready
+            </th><th class="n">In progress</th><th class="n">Review</th><th
+              class="n"
+            >
+              Blocked
+            </th><th class="n">Proposed</th><th class="n">Attention</th><th>
+              Last activity
+            </th><th class="n">Spend {data.period.days} d (USD)</th>
+          </tr>
+        </thead>
+        <tbody>
+          {#each data.projects as r (r.key)}
+            <tr>
+              <td>
+                <a href={projectHref(r.key)} title={r.customer}>{r.key}</a>
+                {r.name}
+              </td>
+              <td>
+                <span class="badge {r.badge.class}" title={r.badge.reason}>
+                  {r.badge.label}
+                </span>
+              </td>
+              <td class="n">{r.backlog}</td>
+              <td class="n">{r.ready}</td>
+              <td class="n">{r.in_progress}</td>
+              <td class="n">{r.review}</td>
+              <td class="n">{r.blocked}</td>
+              <td class="n">{r.proposed}</td>
+              <td class="n">{r.attention}</td>
+              <td title={r.last_activity_at ?? undefined}>
+                {r.last_activity}
+              </td>
+              <td class="n spend">{usd(r.spend_usd)}</td>
+            </tr>
+          {/each}
+        </tbody>
+      </table>
+    </div>
+    <p class="period muted">
+      Spend period:
+      {#each OFFERED_DAYS as d (d)}
+        {#if d === data.period.days}
+          <strong>{d} days</strong>
+        {:else}
+          <a href="/?days={d}">{d} days</a>
+        {/if}
+      {/each}
+      {data.period.from} to {data.period.to} (UTC). Breakdown on
+      <a href="/usage?days={data.period.days}">Usage</a>.
+    </p>
+  {/if}
+
+  <section>
+    <h2>Activity, completions and spend</h2>
+    <Heatmap data={data.heatmaps} />
+    <p class="muted">
+      Each square is one UTC day over the last 365 days. Activity: events
+      recorded about the project, its tasks or its docs. Completed: events that
+      moved a task to done (complete_task, release_task or update_task). Spend:
+      attempts, reviews and lead windows on the day they were recorded (a lead
+      window on the day of its last message).
+    </p>
+    <p class="muted">Across every project listed above. {data.heatmaps.note}</p>
+    <p class="muted">{data.heatmaps.not_covered}</p>
+  </section>
+
+  <p class="muted">
+    Data as JSON: <a href="/overview.json?days={data.period.days}">
+      /overview.json?days={data.period.days}
+    </a>.
+  </p>
+</Layout>

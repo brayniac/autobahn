@@ -453,6 +453,7 @@ impl Report {
 
 /// One day of the heatmaps.
 #[derive(Debug, Clone, Default, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub(super) struct HeatDay {
     pub day: String,
     pub events: i64,
@@ -464,6 +465,7 @@ pub(super) struct HeatDay {
 /// The three heatmaps' data: events, completions and spend per UTC day,
 /// summed over a set of projects. `days` lists only days with something.
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub(super) struct Heatmaps {
     pub from: String,
     pub to: String,

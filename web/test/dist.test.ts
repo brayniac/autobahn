@@ -14,6 +14,7 @@ describe("built shells", () => {
     expect(shells).toContain("activity.html");
     expect(shells).toContain("about.html");
     expect(shells).toContain("doc.html");
+    expect(shells).toContain("overview.html");
   });
 
   for (const shell of shells) {

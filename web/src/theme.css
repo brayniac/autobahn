@@ -84,8 +84,8 @@
   --ws8: #a8d8f0;
   --ws9: #d0c8ee;
 
-  /* Usage heatmaps and charts (AB-158; static/charts.js reads these at
-     draw time). The heatmap ramp runs from empty (--heat-0) to busiest
+  /* Usage heatmaps and charts (AB-158; the charts read the --chart-*
+     ones at draw time). The heatmap ramp runs from empty (--heat-0) to busiest
      (--heat-4). No text is drawn over a data colour. */
   --heat-0: #e4e6ea;
   --heat-1: #67a9cf;

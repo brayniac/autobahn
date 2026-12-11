@@ -8,11 +8,23 @@ and a `v<digit>` tag builds the server's Debian package.
 ### Upgrading
 
 - A proxy in front of the server must forward `/assets/`; otherwise
-  `/usage`, `/p/KEY/about` and `/d/KEY/path`, now drawn by scripts from
+  `/`, `/usage`, `/p/KEY/about` and `/d/KEY/path`, now drawn by scripts from
   `/assets/`, are blank, as `/inbox` and `/activity` already are (0.1.22).
 
 ### Changed
 
+- autobahn-server: the overview `/` is drawn by the Svelte app too (AB-169).
+  The URL, `?days=` (the spend column's period), the rows and their order,
+  the badges and the reasons in their `title`, the counts, the relative last
+  activity and its exact time, the spend, the notes and the tab title are
+  unchanged; the page now needs JavaScript, and adds a link to its JSON. The
+  cost heatmap rounds a half cent to even, as the spend column does ($0.125
+  shows as $0.12; it showed $0.13). The badge and the relative time
+  are still decided by the server. The rows and heatmaps are also served as
+  JSON at `/overview.json`, under the same Host check. The heatmaps are
+  drawn by the app's own bundle, with the same colour steps and the
+  cost/tokens toggle; `/` no longer loads the vendored `chart.js` and
+  `charts.js` (`/p/KEY` still does).
 - autobahn-server: the overview's "Needs you" badge now means only what the
   owner decides: a handoff with open questions or a proposed task waiting for
   `accept_task`. A project whose attention items are a task in review, a

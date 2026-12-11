@@ -19,7 +19,7 @@ use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use serde::Serialize;
 
-use super::usage::safe_json;
+use super::usage::{Heatmaps, Period, safe_json};
 
 include!(concat!(env!("OUT_DIR"), "/web_assets.rs"));
 
@@ -188,12 +188,65 @@ pub(super) struct DocData {
     pub html: String,
 }
 
+/// `/` and `/overview.json`: every project the UI shows, with its status
+/// badge and counts, and the heatmaps over those projects.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct OverviewData {
+    /// The spend column's period, after `?days=` is defaulted and clamped.
+    pub period: Period,
+    /// Active projects first, then paused and done ones, each group by key.
+    pub projects: Vec<OverviewRow>,
+    pub heatmaps: Heatmaps,
+}
+
+/// A project's status badge: the text it shows, its CSS class and the reason
+/// for its `title`. The text is always there, so the badge reads without
+/// colour. `status_badge` in `web/mod.rs` picks it; the page only draws it.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct OverviewBadge {
+    pub label: String,
+    /// The CSS class: `needs-you`, `with-lead`, `moving`, `waiting`, `ready`
+    /// or `quiet`.
+    pub class: &'static str,
+    pub reason: String,
+}
+
+/// One project row of the overview.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct OverviewRow {
+    pub key: String,
+    pub name: String,
+    /// The customer's slug, in the project link's `title`.
+    pub customer: String,
+    pub badge: OverviewBadge,
+    /// The project is paused or done; such rows sort after the active ones.
+    #[serde(skip)]
+    pub inactive: bool,
+    pub backlog: i64,
+    pub ready: i64,
+    pub in_progress: i64,
+    pub review: i64,
+    pub blocked: i64,
+    pub proposed: usize,
+    pub attention: usize,
+    /// `rel_age` of the last event: "just now", "N min ago", ... or "never".
+    pub last_activity: String,
+    /// The last event's time, formatted by `ts::fmt` (UTC); `None` when the
+    /// project has no events.
+    pub last_activity_at: Option<String>,
+    /// Notional cost over the period.
+    pub spend_usd: f64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::service::accounting::{SpendKind, UsageTotals};
     use crate::web::usage::{
-        DaySpend, Kinds, ModelRow, Period, ProjectSpend, Report, Spend, TaskRow,
+        DaySpend, HeatDay, Kinds, ModelRow, Period, ProjectSpend, Report, Spend, TaskRow,
     };
     use ts_rs::TS;
 
@@ -218,6 +271,11 @@ mod tests {
             TaskRow::decl(&cfg),
             DaySpend::decl(&cfg),
             Report::decl(&cfg),
+            HeatDay::decl(&cfg),
+            Heatmaps::decl(&cfg),
+            OverviewData::decl(&cfg),
+            OverviewBadge::decl(&cfg),
+            OverviewRow::decl(&cfg),
         ];
         let mut out = String::from(
             "// Generated from crates/autobahn-server/src/web/app.rs by ts-rs. Do not edit.\n\

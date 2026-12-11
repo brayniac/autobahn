@@ -1,0 +1,1 @@
+function e(e){let t=e*8;if(Number.isInteger(t)&&t%2!=0){let t=Math.trunc(e*100);return((t%2==0?t:t+Math.sign(e))/100).toFixed(2)}return e.toFixed(2)}function t(e){return e.toLocaleString(`en-US`)}export{e as n,t};
