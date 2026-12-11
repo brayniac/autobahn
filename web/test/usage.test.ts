@@ -1,0 +1,169 @@
+import { render, screen } from "@testing-library/svelte";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import Usage from "../src/pages/Usage.svelte";
+import {
+  dailyConfig,
+  dayRange,
+  palette,
+  projectsConfig,
+} from "../src/lib/usageChart";
+import type { Report, Spend } from "../src/lib/types/api";
+
+const spend = (cost: number, tokens: number): Spend => ({
+  records: 2,
+  with_usage: 1,
+  input_tokens: tokens,
+  output_tokens: 0,
+  cache_read_tokens: 0,
+  cache_write_tokens: 0,
+  turns: 1,
+  cost_usd: cost,
+  tokens,
+});
+
+const NONE = spend(0, 0);
+
+const REPORT: Report = {
+  days: 3,
+  from: "2026-12-08",
+  to: "2026-12-10",
+  projects: [
+    {
+      key: "WEB",
+      name: "Web <b>site</b>",
+      attempts: spend(1.25, 1200),
+      reviews: NONE,
+      lead: spend(0.5, 500),
+      lead_unattributed: NONE,
+      total: spend(1.75, 1700),
+    },
+  ],
+  kinds: {
+    attempts: spend(1.25, 1200),
+    reviews: NONE,
+    lead: spend(0.5, 500),
+    lead_unattributed: NONE,
+    total: spend(1.75, 1700),
+  },
+  by_model: [
+    { kind: "attempt", worker: "pi", model: null, ...spend(1.25, 1200) },
+    { kind: "lead", worker: null, model: "m", ...spend(0.5, 500) },
+  ],
+  top_tasks: [
+    { task: "WEB-1", title: "T", project: "WEB", ...spend(1.75, 1700) },
+  ],
+  daily: [
+    {
+      day: "2026-12-10",
+      attempts_cost_usd: 1.25,
+      reviews_cost_usd: 0,
+      lead_cost_usd: 0.5,
+      cost_usd: 1.75,
+      tokens: 1700,
+    },
+  ],
+  note: "Cost is notional.",
+  not_covered: "Not counted: nothing.",
+};
+
+const COLOURS = {
+  attempts: "#a1",
+  reviews: "#b2",
+  lead: "#c3",
+  tokens: "#d4",
+  text: "#e5",
+  grid: "#f6",
+};
+
+afterEach(() => {
+  document.documentElement.removeAttribute("style");
+});
+
+describe("chart data mapping", () => {
+  it("lists every day of the period, zero where there is no usage", () => {
+    expect(dayRange("2026-12-08", "2026-12-10")).toEqual([
+      "2026-12-08",
+      "2026-12-09",
+      "2026-12-10",
+    ]);
+    const c = dailyConfig(REPORT, COLOURS);
+    expect(c.data.labels).toEqual(["2026-12-08", "2026-12-09", "2026-12-10"]);
+    const by = Object.fromEntries(
+      c.data.datasets.map((d) => [d.label, d.data]),
+    );
+    expect(by["Worker attempts"]).toEqual([0, 0, 1.25]);
+    expect(by["Reviews"]).toEqual([0, 0, 0]);
+    expect(by["Lead sessions"]).toEqual([0, 0, 0.5]);
+    expect(by["Total tokens"]).toEqual([0, 0, 1700]);
+  });
+
+  it("stacks the cost bars on one axis and puts tokens on the other", () => {
+    const sets = dailyConfig(REPORT, COLOURS).data.datasets;
+    expect(sets.map((d) => d.type)).toEqual(["bar", "bar", "bar", "line"]);
+    expect(sets.map((d) => (d as { yAxisID: string }).yAxisID)).toEqual([
+      "cost",
+      "cost",
+      "cost",
+      "tokens",
+    ]);
+  });
+
+  it("maps projects to stacked cost by kind", () => {
+    const c = projectsConfig(REPORT, COLOURS);
+    expect(c.data.labels).toEqual(["WEB"]);
+    expect(c.data.datasets.map((d) => d.data)).toEqual([[1.25], [0], [0.5]]);
+  });
+
+  it("takes every colour from the palette it is given", () => {
+    const sets = dailyConfig(REPORT, COLOURS).data
+      .datasets as unknown as Record<string, string>[];
+    expect(sets[0].backgroundColor).toBe("#a1");
+    expect(sets[1].backgroundColor).toBe("#b2");
+    expect(sets[2].backgroundColor).toBe("#c3");
+    expect(sets[3].borderColor).toBe("#d4");
+    const p = projectsConfig(REPORT, COLOURS).data
+      .datasets as unknown as Record<string, string>[];
+    expect(p.map((d) => d.backgroundColor)).toEqual(["#a1", "#b2", "#c3"]);
+  });
+});
+
+describe("palette", () => {
+  it("reads the --chart-* variables when called, so a new scheme shows", () => {
+    const root = document.documentElement;
+    root.style.setProperty("--chart-attempts", " #111 ");
+    root.style.setProperty("--chart-text", "#222");
+    root.style.setProperty("--chart-grid", "#333");
+    expect(palette().attempts).toBe("#111");
+    expect(palette().text).toBe("#222");
+    expect(palette().grid).toBe("#333");
+    root.style.setProperty("--chart-attempts", "#999");
+    expect(palette().attempts).toBe("#999");
+  });
+});
+
+describe("Usage page", () => {
+  it("shows the notes, links the other periods and lists the tables", () => {
+    // jsdom has no canvas or matchMedia; the chart is not under test here.
+    vi.stubGlobal("matchMedia", () => ({
+      addEventListener() {},
+      removeEventListener() {},
+    }));
+    HTMLCanvasElement.prototype.getContext = (() =>
+      null) as unknown as typeof HTMLCanvasElement.prototype.getContext;
+    const { container } = render(Usage, { data: REPORT });
+    expect(screen.getByText("Cost is notional.")).toBeTruthy();
+    expect(screen.getByText("Not counted: nothing.")).toBeTruthy();
+    expect(
+      screen.getByRole("link", { name: "7 days" }).getAttribute("href"),
+    ).toBe("/usage?days=7");
+    expect(screen.queryByRole("link", { name: "3 days" })).toBeNull();
+    expect(container.querySelectorAll(".scroll-x > table").length).toBe(
+      container.querySelectorAll("table").length,
+    );
+    expect(
+      screen.getByRole("link", { name: "WEB-1" }).getAttribute("href"),
+    ).toBe("/t/WEB-1");
+    expect(container.innerHTML).not.toContain("<b>site</b>");
+    vi.unstubAllGlobals();
+  });
+});

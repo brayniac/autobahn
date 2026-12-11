@@ -191,6 +191,10 @@ pub(super) struct DocData {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::service::accounting::{SpendKind, UsageTotals};
+    use crate::web::usage::{
+        DaySpend, Kinds, ModelRow, Period, ProjectSpend, Report, Spend, TaskRow,
+    };
     use ts_rs::TS;
 
     /// The generated TypeScript for every page data type, in the order the
@@ -204,6 +208,16 @@ mod tests {
             ActivityItem::decl(&cfg),
             AboutData::decl(&cfg),
             DocData::decl(&cfg),
+            UsageTotals::decl(&cfg),
+            SpendKind::decl(&cfg),
+            Period::decl(&cfg),
+            Spend::decl(&cfg),
+            Kinds::decl(&cfg),
+            ProjectSpend::decl(&cfg),
+            ModelRow::decl(&cfg),
+            TaskRow::decl(&cfg),
+            DaySpend::decl(&cfg),
+            Report::decl(&cfg),
         ];
         let mut out = String::from(
             "// Generated from crates/autobahn-server/src/web/app.rs by ts-rs. Do not edit.\n\

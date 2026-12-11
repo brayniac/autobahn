@@ -519,7 +519,7 @@ as Host). Limit access with the listen address or a firewall.
 `/p/KEY/usage.json?days=N` serve the same data as JSON, under the same Host
 check. The inbox, the activity feed, the project summary and the docs are
 drawn by JavaScript in the browser, so they need JavaScript enabled. `/inbox`,
-`/activity`, `/p/KEY/about` and `/d/KEY/path` are served by the Svelte app in
+`/activity`, `/usage`, `/p/KEY/about` and `/d/KEY/path` are served by the Svelte app in
 `web/`; the other pages are askama templates in
 `crates/autobahn-server/templates/web/` (see "Web UI development"
 below). Costs are notional (the agent's figure at list prices).

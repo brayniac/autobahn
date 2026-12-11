@@ -52,6 +52,7 @@ export default defineConfig({
         activity: "activity.html",
         about: "about.html",
         doc: "doc.html",
+        usage: "usage.html",
       },
     },
   },

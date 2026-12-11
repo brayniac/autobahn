@@ -12,11 +12,10 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use askama::Template;
 use axum::Extension;
 use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
-use axum::response::{Html, IntoResponse, Response};
+use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 
 use super::{Hidden, Page, Ui, WebError, viewer};
@@ -100,6 +99,7 @@ pub(super) fn json_response<T: Serialize>(v: &T) -> Response {
 
 /// A run of whole UTC days ending today.
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub(super) struct Period {
     pub days: i64,
     /// First and last day, `YYYY-MM-DD`.
@@ -169,6 +169,7 @@ pub(super) struct DaysQuery {
 
 /// Usage totals with their token sum, as the pages and the JSON show them.
 #[derive(Debug, Clone, Default, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub(super) struct Spend {
     #[serde(flatten)]
     pub totals: UsageTotals,
@@ -202,6 +203,7 @@ impl Spend {
 
 /// Spend by kind. `lead_unattributed` is part of `lead`.
 #[derive(Debug, Clone, Default, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub(super) struct Kinds {
     pub attempts: Spend,
     pub reviews: Spend,
@@ -221,6 +223,7 @@ impl Kinds {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub(super) struct ProjectSpend {
     pub key: String,
     pub name: String,
@@ -229,6 +232,7 @@ pub(super) struct ProjectSpend {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub(super) struct ModelRow {
     pub kind: SpendKind,
     pub worker: Option<String>,
@@ -252,6 +256,7 @@ fn kind_label(k: SpendKind) -> &'static str {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub(super) struct TaskRow {
     pub task: String,
     pub title: String,
@@ -262,6 +267,7 @@ pub(super) struct TaskRow {
 
 /// One day's spend, split by kind.
 #[derive(Debug, Clone, Default, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub(super) struct DaySpend {
     pub day: String,
     pub attempts_cost_usd: f64,
@@ -274,6 +280,7 @@ pub(super) struct DaySpend {
 /// The usage figures for a set of projects over a period: the JSON of
 /// `/usage.json` and of the usage part of `/p/KEY/usage.json`.
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub(super) struct Report {
     #[serde(flatten)]
     pub period: Period,
@@ -505,16 +512,7 @@ pub(super) async fn heatmaps(
 
 // ---- /usage ---------------------------------------------------------------
 
-#[derive(Template)]
-#[template(path = "web/usage.html")]
-struct UsagePage {
-    title: String,
-    report: Report,
-    periods: Vec<PeriodLink>,
-    /// `report` as JSON, for the charts.
-    json: String,
-}
-
+/// `/usage`: the report as the Svelte app's data.
 pub(super) async fn usage_page(
     State(svc): State<Service>,
     Extension(ui): Extension<Arc<Ui>>,
@@ -525,15 +523,7 @@ pub(super) async fn usage_page(
     let projects = visible_projects(&svc, &v, &hidden).await?;
     let period = Period::ending(svc.clock().now(), q.days);
     let report = report(&svc, &v, &projects, period, TOP_TASKS_ALL).await?;
-    Ok(Html(
-        UsagePage {
-            title: "Usage".into(),
-            periods: period_links("/usage", "", report.period.days),
-            json: safe_json(&report),
-            report,
-        }
-        .render()?,
-    ))
+    Ok(super::app::shell("usage.html", &report)?)
 }
 
 pub(super) async fn usage_json(

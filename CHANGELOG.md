@@ -8,11 +8,16 @@ and a `v<digit>` tag builds the server's Debian package.
 ### Upgrading
 
 - A proxy in front of the server must forward `/assets/`; otherwise
-  `/p/KEY/about` and `/d/KEY/path`, now drawn by scripts from `/assets/`, are
-  blank, as `/inbox` and `/activity` already are (0.1.22).
+  `/usage`, `/p/KEY/about` and `/d/KEY/path`, now drawn by scripts from
+  `/assets/`, are blank, as `/inbox` and `/activity` already are (0.1.22).
 
 ### Changed
 
+- autobahn-server: `/usage` is drawn by the Svelte app too (AB-168). The URL,
+  `?days=` (1 to 365, anything else means 30), the figures, the notes, the
+  tab title and `/usage.json` are unchanged; the page now needs JavaScript.
+  Its two charts are drawn by Chart.js 4.6.3 from the app's own bundle, with
+  the theme's colours and a redraw when the system colour scheme changes.
 - autobahn-server: `/p/KEY/about` and `/d/KEY/path` are drawn by the Svelte
   app too (AB-167). The URLs, the markdown rendering (done by the server,
   with raw HTML escaped and unsafe link schemes removed), the 404 for a

@@ -87,3 +87,55 @@ updated_at: string,
  * The body through `markdown::render`, as for `AboutData::summary_html`.
  */
 html: string, };
+
+export type UsageTotals = { records: number, with_usage: number, input_tokens: number, output_tokens: number, cache_read_tokens: number, cache_write_tokens: number, turns: number, cost_usd: number, };
+
+export type SpendKind = "attempt" | "review" | "lead";
+
+export type Period = { days: number, 
+/**
+ * First and last day, `YYYY-MM-DD`.
+ */
+from: string, to: string, };
+
+export type Spend = { 
+/**
+ * Input, output, cache read and cache write tokens together.
+ */
+tokens: number, records: number, with_usage: number, input_tokens: number, output_tokens: number, cache_read_tokens: number, cache_write_tokens: number, turns: number, cost_usd: number, };
+
+export type Kinds = { attempts: Spend, reviews: Spend, lead: Spend, lead_unattributed: Spend, total: Spend, };
+
+export type ProjectSpend = { key: string, name: string, attempts: Spend, reviews: Spend, lead: Spend, lead_unattributed: Spend, total: Spend, };
+
+export type ModelRow = { kind: SpendKind, worker: string | null, model: string | null, 
+/**
+ * Input, output, cache read and cache write tokens together.
+ */
+tokens: number, records: number, with_usage: number, input_tokens: number, output_tokens: number, cache_read_tokens: number, cache_write_tokens: number, turns: number, cost_usd: number, };
+
+export type TaskRow = { task: string, title: string, project: string, 
+/**
+ * Input, output, cache read and cache write tokens together.
+ */
+tokens: number, records: number, with_usage: number, input_tokens: number, output_tokens: number, cache_read_tokens: number, cache_write_tokens: number, turns: number, cost_usd: number, };
+
+export type DaySpend = { day: string, attempts_cost_usd: number, reviews_cost_usd: number, lead_cost_usd: number, cost_usd: number, tokens: number, };
+
+export type Report = { 
+/**
+ * Per project, most spend first; on a project page, the one project.
+ */
+projects: Array<ProjectSpend>, 
+/**
+ * Across `projects`.
+ */
+kinds: Kinds, by_model: Array<ModelRow>, top_tasks: Array<TaskRow>, 
+/**
+ * Days with any usage, oldest first.
+ */
+daily: Array<DaySpend>, note: string, not_covered: string, days: number, 
+/**
+ * First and last day, `YYYY-MM-DD`.
+ */
+from: string, to: string, };
