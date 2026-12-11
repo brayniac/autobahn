@@ -45,6 +45,7 @@ export default defineConfig({
     emptyOutDir: true,
     assetsDir: "assets",
     sourcemap: false,
+    license: true,
     rollupOptions: {
       input: {
         theme: THEME,
@@ -52,6 +53,7 @@ export default defineConfig({
         activity: "activity.html",
         about: "about.html",
         doc: "doc.html",
+        usage: "usage.html",
       },
     },
   },

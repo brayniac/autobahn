@@ -68,6 +68,7 @@ pub struct AttemptUsage {
 /// Sums over a set of usage records. A record without usage adds to
 /// `records` only.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, JsonSchema)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub struct UsageTotals {
     pub records: usize,
     pub with_usage: usize,
@@ -238,6 +239,7 @@ pub struct UsageByDay {
 /// What a period's usage is grouped by: who did the work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub enum SpendKind {
     /// A worker attempt.
     Attempt,

@@ -377,7 +377,17 @@ function colourLiteral(text: string, file: string): string | undefined {
           `(?:color|background(?:-color)?|fill|stroke|border(?:-[a-z]+)?|outline(?:-color)?)\\s*:\\s*[^;{}]*\\b(?:${named})\\b`,
           "i",
         );
-  return (text.match(HEX) ?? text.match(FUNC) ?? text.match(re))?.[0];
+  const hit = text.match(HEX) ?? text.match(FUNC) ?? text.match(re);
+  if (hit) return hit[0];
+  if (file.endsWith(".svelte")) {
+    // Colours assigned in a component's script are quoted names.
+    const quoted = new RegExp(`["'\`](?:${named})["'\`]`, "i");
+    for (const m of text.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/g)) {
+      const q = m[1].match(quoted);
+      if (q) return q[0];
+    }
+  }
+  return undefined;
 }
 
 describe("no colour literal outside theme.css", () => {

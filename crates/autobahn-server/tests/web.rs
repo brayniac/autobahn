@@ -2224,45 +2224,61 @@ fn cents(v: &serde_json::Value, want: f64) -> bool {
 }
 
 #[tokio::test]
-async fn usage_page_shows_spend_by_project_model_kind_and_top_tasks() {
+async fn usage_page_carries_the_json_figures_and_the_notes() {
     let w = usage_world().await;
+    // The page's data is /usage.json's, byte for byte once parsed.
+    let u = json_and_shell(&w, "/usage", "/usage.json").await;
+    assert_eq!(u["days"], 30);
+    assert!(cents(&u["kinds"]["total"]["cost_usd"], 4.25), "{u}");
+    // By project: WEB attempts 1.25, lead 0.50; OPS lead 2.50, all of it
+    // unattributed.
+    let by_key = |k: &str| {
+        u["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["key"] == k)
+            .unwrap_or_else(|| panic!("no project {k}: {u}"))
+            .clone()
+    };
+    assert!(cents(&by_key("WEB")["attempts"]["cost_usd"], 1.25), "{u}");
+    assert!(cents(&by_key("WEB")["lead"]["cost_usd"], 0.5), "{u}");
+    assert_eq!(by_key("WEB")["total"]["tokens"], 1700, "{u}");
+    assert!(
+        cents(&by_key("OPS")["lead_unattributed"]["cost_usd"], 2.5),
+        "{u}"
+    );
+    // By model and worker.
+    let models = u["by_model"].as_array().unwrap();
+    assert!(
+        models.iter().any(|m| m["kind"] == "attempt"
+            && m["worker"] == "pi-usage"
+            && m["model"] == "m-usage"),
+        "{u}"
+    );
+    assert!(
+        models
+            .iter()
+            .any(|m| m["kind"] == "lead" && m["worker"].is_null() && m["model"] == "lead-model"),
+        "{u}"
+    );
+    // Top tasks: WEB-1 has the attempt and the attributed lead.
+    assert_eq!(u["top_tasks"][0]["task"], "WEB-1");
+    assert_eq!(u["top_tasks"][0]["tokens"], 1700);
+    // The notes.
+    assert!(u["note"].as_str().unwrap().contains("is notional"));
+    assert!(
+        u["not_covered"]
+            .as_str()
+            .unwrap()
+            .contains("Not counted: lead sessions before server 0.1.20")
+    );
+    // The page is the Svelte shell: its script and the one data element.
     let body = page(&w, "/usage").await;
-    for want in [
-        // By project: WEB attempts 1.25, lead 0.50; OPS lead 2.50, all of
-        // it unattributed.
-        "<a href=\"/p/WEB\">WEB</a> Website</td><td class=\"n\">1.25</td><td class=\"n\">0.00</td><td class=\"n\">0.50</td><td class=\"n\">0.00</td><td class=\"n\">1700</td><td class=\"n\">1.75</td>",
-        "<a href=\"/p/OPS\">OPS</a> Operations</td><td class=\"n\">0.00</td><td class=\"n\">0.00</td><td class=\"n\">2.50</td><td class=\"n\">2.50</td><td class=\"n\">2500</td><td class=\"n\">2.50</td>",
-        // By kind.
-        "<td>Lead sessions</td><td class=\"n\">2</td>",
-        "<td>of which unattributed lead</td>",
-        "<td class=\"n\">4200</td><td class=\"n\">4.25</td></tr>",
-        // By model and worker.
-        "<td>worker attempts</td><td>pi-usage</td><td>m-usage</td>",
-        "<td>lead sessions</td><td><span class=\"muted\">-</span></td><td>lead-model</td>",
-        // Top tasks, linked: WEB-1 has the attempt and the attributed lead.
-        "<a href=\"/t/WEB-1\">WEB-1</a>",
-        "<td class=\"n\">1700</td><td class=\"n\">1.75</td>",
-        // The period and its links.
-        "<strong>30 days</strong>",
-        "href=\"/usage?days=7\"",
-        "href=\"/usage?days=90\"",
-        "href=\"/usage?days=365\"",
-        // The notes.
-        "is notional",
-        "Not counted: lead sessions before server 0.1.20",
-        // The charts' data and scripts.
-        "data-usage=\"",
-        "<script src=\"/static/chart-4.6.3.umd.min.js\" defer></script>",
-        concat!(
-            "<script src=\"/static/charts-",
-            env!("CARGO_PKG_VERSION"),
-            ".js\" defer></script>"
-        ),
-    ] {
-        assert!(body.contains(want), "{want} missing: {body}");
-    }
-    let body = page(&w, "/usage?days=7").await;
-    assert!(body.contains("<strong>7 days</strong>"), "{body}");
+    assert!(body.contains("<script type=\"module\""), "{body}");
+    assert!(body.contains("<title>Usage"), "{body}");
+    let week = json_and_shell(&w, "/usage?days=7", "/usage.json?days=7").await;
+    assert_eq!(week["days"], 7);
 }
 
 #[tokio::test]
@@ -2621,7 +2637,7 @@ async fn html_in_titles_and_names_reaches_the_json_escaped() {
     assert!(
         page(&w, "/usage")
             .await
-            .contains(&escaped("<u>t-project</u>"))
+            .contains("\\u003cu\\u003et-project\\u003c/u\\u003e")
     );
 }
 
@@ -2802,9 +2818,13 @@ async fn a_bad_days_value_never_answers_400() {
     assert_eq!(json(&w, "/usage.json?days=-5").await["days"], 1);
     assert_eq!(json(&w, "/usage.json?days=0").await["days"], 1);
     assert_eq!(json(&w, "/usage.json?days=400").await["days"], 365);
-    let body = page(&w, "/usage?days=-5").await;
+    let data = json_and_shell(&w, "/usage?days=-5", "/usage.json?days=-5").await;
     let t = today(&w);
-    assert!(body.contains(&format!("{t} to {t} (UTC)")), "{body}");
+    assert_eq!(
+        (data["from"].as_str(), data["to"].as_str()),
+        (Some(t.as_str()), Some(t.as_str())),
+        "{data}"
+    );
 }
 
 #[tokio::test]

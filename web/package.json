@@ -36,5 +36,8 @@
   },
   "allowScripts": {
     "fsevents": false
+  },
+  "dependencies": {
+    "chart.js": "4.6.3"
   }
 }
