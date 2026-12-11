@@ -2712,7 +2712,11 @@ async fn every_page_links_the_theme_stylesheet() {
     paths.dedup();
     for path in paths {
         let body = page(&w, path).await;
-        assert_eq!(body.matches(&link).count(), 1, "{path} links {theme} once: {body}");
+        assert_eq!(
+            body.matches(&link).count(),
+            1,
+            "{path} links {theme} once: {body}"
+        );
         assert!(!body.contains("<style"), "{path} has an inline <style>");
     }
     // The error page is a template too.
@@ -2736,9 +2740,70 @@ async fn every_page_links_the_theme_stylesheet() {
     let (light, dark) = css
         .split_once("@media (prefers-color-scheme:dark)")
         .expect("a prefers-color-scheme: dark set");
-    for var in ["--bg:", "--text:", "--badge-ready-bg:", "--ws0:", "--heat-4:", "--chart-lead:"] {
+    for var in [
+        "--bg:",
+        "--text:",
+        "--badge-ready-bg:",
+        "--ws0:",
+        "--heat-4:",
+        "--chart-lead:",
+    ] {
         assert!(light.contains(var), "light set lacks {var}");
         let dark_root = &dark[..dark.find('}').unwrap()];
         assert!(dark_root.contains(var), "dark set lacks {var}");
     }
+}
+
+/// Not a check: serves the test worlds for screenshots of the theme in a
+/// browser (AB-172). Run with
+/// `cargo test -p autobahn-server --test web serve_for_screenshots -- --ignored --nocapture`;
+/// it prints two base URLs (the usage world with ten workstreams on WEB,
+/// and the badge world for the overview's badges) and serves them for
+/// `AB_SCREENSHOT_SECS` seconds (default 600).
+#[tokio::test]
+#[ignore]
+async fn serve_for_screenshots() {
+    let w = usage_world().await;
+    let alice = w.svc.authenticate(&w.token).await.unwrap();
+    for i in 0..9 {
+        let slug = format!("stream-{i}");
+        w.svc
+            .create_workstream(
+                &alice,
+                autobahn_server::service::NewWorkstream {
+                    project: "WEB".into(),
+                    slug: slug.clone(),
+                    name: format!("Stream {i}"),
+                    goal: format!("goal {i}"),
+                    done_condition: None,
+                    state: None,
+                },
+            )
+            .await
+            .unwrap();
+        task(
+            &w.svc,
+            &alice,
+            NewTask {
+                project: "WEB".into(),
+                title: format!("Task in stream {i}"),
+                priority: Some(i % 4),
+                state: Some(
+                    [TaskState::Ready, TaskState::Backlog, TaskState::Blocked][(i % 3) as usize],
+                ),
+                labels: vec!["ui".into()],
+                workstream: Some(slug),
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+    let b = badge_world(&[]).await;
+    println!("usage world: {}", w.base);
+    println!("badge world: {}", b.base);
+    let secs = std::env::var("AB_SCREENSHOT_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(600);
+    tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
 }

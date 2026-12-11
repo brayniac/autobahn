@@ -61,7 +61,12 @@ fn main() {
     code.push_str("];\n");
     let themes: Vec<String> = files
         .iter()
-        .map(|f| f.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/"))
+        .map(|f| {
+            f.strip_prefix(&root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/")
+        })
         .filter(|p| p.starts_with("assets/theme-") && p.ends_with(".css"))
         .collect();
     assert!(

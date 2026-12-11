@@ -6,7 +6,8 @@
 // - no other stylesheet, component, script or template in the UI has a hex
 //   colour, so the meaning colours (badges, workstreams, heatmap, charts)
 //   come only from the theme's variables.
-// THEME_CONTRAST_TABLE=1 prints the measured ratios as a markdown table,
+// `THEME_CONTRAST_TABLE=1 npx vitest run test/theme.test.ts --silent=false`
+// prints the measured ratios as a markdown table,
 // which is how the table in docs/journal/2026-12-10-web-ui-theme.md was made.
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";

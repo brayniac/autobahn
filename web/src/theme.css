@@ -11,8 +11,10 @@
       listed there in both sets.
    2. The shared rules, written against the tokens.
    3. The responsive rules. Custom properties cannot be used in a media
-      query, so the breakpoint is written out here and nowhere else:
-      narrow = max-width 760px (a phone, or a split-screen tablet). */
+      query, so the breakpoints are written out here and nowhere else:
+      narrow = max-width 760px (a phone, or a split-screen tablet): page
+        padding and tap targets (also on any coarse pointer);
+      tables = max-width 1100px: tables scroll inside their own box. */
 
 /* ---- 1. Tokens ------------------------------------------------------- */
 
@@ -90,7 +92,8 @@
   --chart-reviews: #d55e00;
   --chart-lead: #6a3d9a;
   --chart-tokens: #1d1d1f;
-  --chart-text: #4a4a4a;
+  /* Chart.js's own defaults for text and grid, as before AB-172. */
+  --chart-text: #666;
   --chart-grid: rgb(0 0 0 / 10%);
 
   /* Spacing */
@@ -445,21 +448,29 @@ section {
   font-weight: 600;
 }
 
-/* ---- 3. Responsive rules (narrow: max-width 760px) ------------------- */
+/* ---- 3. Responsive rules -------------------------------------------- */
 
 @media (max-width: 760px) {
   main {
     padding: var(--space-5) var(--space-4);
   }
-  /* Every table scrolls sideways inside its own box instead of widening
-     the page. Data tables are read across a row and compared down a
-     column, which stacked rows would lose. */
+}
+
+/* Below 1100px every table scrolls sideways inside its own box instead of
+   widening the page (the overview's eleven columns need about 820px).
+   Data tables are read across a row and compared down a column, which
+   stacked rows would lose. Above it a table is a table, full width. */
+@media (max-width: 1100px) {
   table {
     display: block;
     max-width: 100%;
     overflow-x: auto;
   }
-  /* Links in lists get a tap target of at least --tap-min. */
+}
+
+/* Links in lists get a tap target of at least --tap-min on a narrow screen
+   and on any touch screen. */
+@media (max-width: 760px), (pointer: coarse) {
   header a,
   td a:not(.tag),
   .card a.ref,
