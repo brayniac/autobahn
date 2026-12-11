@@ -10,6 +10,13 @@
 //! A repeated call sends only what is new, and the server skips windows it
 //! already has, so a retried or concurrent call does not count a message
 //! twice.
+//!
+//! The session's subagents (reviewers, watchers, searches) write their own
+//! transcripts, `<session id>/subagents/agent-<agent id>.jsonl` beside the
+//! session's file (AB-181). Each is recorded the same way with its own mark,
+//! which also covers the messages already counted on one of the agent's
+//! reviews (`review_attempt` in [`crate::review_usage`]); a review recorded
+//! later removes the agent's lead windows inside the review's window.
 
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
@@ -57,12 +64,57 @@ pub struct LeadUsageResult {
     /// The time (Unix ms) of the transcript's latest assistant message,
     /// recorded before or not; absent if it has none.
     pub last_message_at: Option<i64>,
+    /// The session's subagent transcripts that had windows to send, each
+    /// recorded after its own mark.
+    pub subagents: Vec<SubagentLeadUsage>,
+    /// Subagent transcripts that could not be recorded, one line each; the
+    /// next call tries them again.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub subagent_errors: Vec<String>,
     /// What was recorded, in a sentence. With no new message it says so and
     /// names the latest message's time: if the session has been active
     /// since then, `session_id` names another session (Claude Code keeps
     /// the id this server started with after `/clear`), so pass the current
     /// one.
     pub note: String,
+}
+
+/// One subagent transcript's part of a [`LeadUsageResult`].
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct SubagentLeadUsage {
+    pub agent_id: String,
+    /// The agent's mark before this call (Unix ms).
+    pub since: Option<i64>,
+    pub recorded: usize,
+    pub skipped: usize,
+    /// Summed input, output, cache-read and cache-write tokens of the
+    /// windows sent.
+    pub tokens: i64,
+    pub more: bool,
+}
+
+/// One transcript's recording.
+struct Recorded {
+    since: Option<i64>,
+    windows: Vec<LeadWindow>,
+    recorded: usize,
+    skipped: usize,
+    mark: Option<i64>,
+    more: bool,
+    last: Option<i64>,
+}
+
+/// Input, output, cache-read and cache-write tokens of `u`, summed.
+fn window_tokens(u: &autobahn_types::usage::Usage) -> i64 {
+    [
+        u.input_tokens,
+        u.output_tokens,
+        u.cache_read_tokens,
+        u.cache_write_tokens,
+    ]
+    .into_iter()
+    .flatten()
+    .fold(0i64, i64::saturating_add)
 }
 
 /// The server's refusal of a window that straddles the session's mark.
@@ -133,9 +185,44 @@ pub fn find_session_transcript(profile: &Path, session_id: &str) -> Result<PathB
     }
 }
 
+/// The subagent transcripts of the session whose transcript is `session`:
+/// `<session file without .jsonl>/subagents/agent-<id>.jsonl`, as (agent
+/// id, path), ordered by agent id. None if the directory does not exist.
+pub fn subagent_transcripts(session: &Path) -> Result<Vec<(String, PathBuf)>> {
+    let dir = session.with_extension("").join("subagents");
+    let rd = match std::fs::read_dir(&dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", dir.display())),
+    };
+    let mut out: Vec<(String, PathBuf)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let id = name.strip_prefix("agent-")?.strip_suffix(".jsonl")?;
+            (valid_id(id) && e.path().is_file()).then(|| (id.to_string(), e.path()))
+        })
+        .collect();
+    out.sort();
+    Ok(out)
+}
+
 /// The windows of the transcript at `path` after `after`, read line by
 /// line, and the time of its latest message.
 pub fn read_windows(path: &Path, after: Option<i64>) -> Result<(Vec<LeadWindow>, Option<i64>)> {
+    read_with(path, LeadWindows::new(after))
+}
+
+/// As [`read_windows`], for a subagent's transcript, whose lines are all
+/// sidechain lines.
+pub fn read_subagent_windows(
+    path: &Path,
+    after: Option<i64>,
+) -> Result<(Vec<LeadWindow>, Option<i64>)> {
+    read_with(path, LeadWindows::subagent(after))
+}
+
+fn read_with(path: &Path, mut w: LeadWindows) -> Result<(Vec<LeadWindow>, Option<i64>)> {
     let len = std::fs::metadata(path)?.len();
     if len > MAX_LEAD_TRANSCRIPT_BYTES {
         bail!(
@@ -144,7 +231,6 @@ pub fn read_windows(path: &Path, after: Option<i64>) -> Result<(Vec<LeadWindow>,
         );
     }
     let f = std::fs::File::open(path).with_context(|| format!("reading {}", path.display()))?;
-    let mut w = LeadWindows::new(after);
     let mut r = std::io::BufReader::new(f);
     let mut buf = Vec::new();
     loop {
@@ -216,13 +302,61 @@ impl Client {
         session_id: &str,
     ) -> Result<LeadUsageResult> {
         let path = find_session_transcript(profile, session_id)?;
+        let main = self.record_stream(&path, project, session_id, None).await?;
+        let mut subagents = Vec::new();
+        let mut subagent_errors = Vec::new();
+        let p = path.clone();
+        let agents = tokio::task::spawn_blocking(move || subagent_transcripts(&p)).await??;
+        for (agent, apath) in agents {
+            match self
+                .record_stream(&apath, project, session_id, Some(&agent))
+                .await
+            {
+                Ok(r) if r.windows.is_empty() => {}
+                Ok(r) => subagents.push(SubagentLeadUsage {
+                    tokens: r.windows.iter().map(|w| window_tokens(&w.usage)).sum(),
+                    agent_id: agent,
+                    since: r.since,
+                    recorded: r.recorded,
+                    skipped: r.skipped,
+                    more: r.more,
+                }),
+                Err(e) => subagent_errors.push(format!("agent {agent}: {e:#}")),
+            }
+        }
+        Ok(LeadUsageResult {
+            project: project.to_string(),
+            session_id: session_id.to_string(),
+            transcript: path.display().to_string(),
+            since: main.since,
+            note: note(main.recorded, main.skipped, main.more, main.last),
+            windows: main.windows,
+            recorded: main.recorded,
+            skipped: main.skipped,
+            mark: main.mark,
+            more: main.more,
+            last_message_at: main.last,
+            subagents,
+            subagent_errors,
+        })
+    }
+
+    /// Record one transcript, the session's own or subagent `agent`'s,
+    /// after its mark.
+    async fn record_stream(
+        &self,
+        path: &Path,
+        project: &str,
+        session_id: &str,
+        agent: Option<&str>,
+    ) -> Result<Recorded> {
         // A recording that commits between this call's mark and its send (the
-        // background timer, or another call) moves the mark, and the server
-        // refuses windows that straddle it. Read again from the new mark,
-        // once.
+        // background timer, another call, or for a subagent a review) moves
+        // the mark, and the server refuses windows that straddle it. Read
+        // again from the new mark, once.
         let mut retried = false;
         loop {
-            let r = self.record_from_mark(&path, project, session_id).await;
+            let r = self.record_from_mark(path, project, session_id, agent).await;
             match r {
                 Err(e) if !retried && format!("{e:#}").contains(STRADDLE) => retried = true,
                 r => return r,
@@ -235,24 +369,31 @@ impl Client {
         path: &Path,
         project: &str,
         session_id: &str,
-    ) -> Result<LeadUsageResult> {
-        let mark: LeadMark = self
-            .tracker
-            .call(
-                "lead_usage_mark",
-                json!({"project": project, "session_id": session_id}),
-            )
-            .await?;
+        agent: Option<&str>,
+    ) -> Result<Recorded> {
+        let mut args = json!({"project": project, "session_id": session_id});
+        if let Some(a) = agent {
+            args["agent_id"] = json!(a);
+        }
+        let mark: LeadMark = self.tracker.call("lead_usage_mark", args).await?;
         let since = mark.mark;
         let p = path.to_path_buf();
-        let (windows, last) =
-            tokio::task::spawn_blocking(move || read_windows(&p, since)).await??;
+        let sub = agent.is_some();
+        let (windows, last) = tokio::task::spawn_blocking(move || {
+            if sub {
+                read_subagent_windows(&p, since)
+            } else {
+                read_windows(&p, since)
+            }
+        })
+        .await??;
         let (windows, more) = first_call(windows);
         let (recorded, skipped, mark) = if windows.is_empty() {
             (0, 0, since)
         } else {
             let usage = NewLeadUsage {
                 session_id: session_id.to_string(),
+                agent_id: agent.map(str::to_string),
                 windows: windows.clone(),
             };
             let mut args = serde_json::to_value(&usage)?;
@@ -260,18 +401,14 @@ impl Client {
             let r: RecordedLeadUsage = self.tracker.call("record_lead_usage", args).await?;
             (r.recorded, r.skipped, r.mark)
         };
-        Ok(LeadUsageResult {
-            project: project.to_string(),
-            session_id: session_id.to_string(),
-            transcript: path.display().to_string(),
+        Ok(Recorded {
             since,
             windows,
             recorded,
             skipped,
             mark,
             more,
-            last_message_at: last,
-            note: note(recorded, skipped, more, last),
+            last,
         })
     }
 }

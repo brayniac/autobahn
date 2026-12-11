@@ -929,24 +929,24 @@ impl Service {
         Ok(out)
     }
 
-    /// Where lead session `session_id`'s recorded usage ends.
+    /// Where lead session `session_id`'s recorded usage ends: its own
+    /// transcript's, or subagent `agent_id`'s.
     pub async fn lead_usage_mark(
         &self,
         actor: &Actor,
         project: &str,
         session_id: &str,
+        agent_id: Option<&str>,
     ) -> Result<LeadMark> {
         self.resolve_project(actor, project).await?;
-        if !valid_session_id(session_id) {
-            return Err(Error::Invalid(format!(
-                "session_id must be 1-{MAX_LEAD_ID} letters, digits, '-' or '_'"
-            )));
-        }
+        check_stream_ids(session_id, agent_id)?;
         let mut conn = self.pool.acquire().await?;
-        let mark = session_mark(&mut conn, actor, session_id).await?;
+        let (mark, review_mark) = stream_mark(&mut conn, actor, session_id, agent_id).await?;
         Ok(LeadMark {
             session_id: session_id.to_string(),
+            agent_id: agent_id.map(str::to_string),
             mark,
+            review_mark,
         })
     }
 
@@ -964,11 +964,8 @@ impl Service {
         let p = self.resolve_project(actor, project).await?;
         super::projects::refuse_held_project_write(actor, "record_lead_usage")?;
         let session = new.session_id.as_str();
-        if !valid_session_id(session) {
-            return Err(Error::Invalid(format!(
-                "session_id must be 1-{MAX_LEAD_ID} letters, digits, '-' or '_'"
-            )));
-        }
+        let agent = new.agent_id.as_deref();
+        check_stream_ids(session, agent)?;
         if new.windows.len() > MAX_LEAD_WINDOWS {
             return Err(Error::Invalid(format!(
                 "at most {MAX_LEAD_WINDOWS} windows per call"
@@ -996,7 +993,7 @@ impl Service {
             }
         }
         let mut tx = self.write_tx().await?;
-        let mark = session_mark(&mut tx, actor, session).await?;
+        let (mark, _) = stream_mark(&mut tx, actor, session, agent).await?;
         let mut recorded = 0;
         let mut skipped = 0;
         let mut new_mark = mark;
@@ -1008,23 +1005,26 @@ impl Service {
                 }
                 if w.started_at <= m {
                     return Err(Error::Invalid(format!(
-                        "a window ({}..{}) overlaps session {session}'s recorded usage, \
+                        "a window ({}..{}) overlaps {}'s recorded usage, \
                          which ends at {m}; read only messages after the mark",
-                        w.started_at, w.ended_at
+                        w.started_at,
+                        w.ended_at,
+                        stream_name(session, agent)
                     )));
                 }
             }
             let u = w.usage.clone().bounded().unwrap_or_default();
             let r = sqlx::query(
-                "INSERT INTO lead_usage (id, project_id, actor_id, session_id, model, started_at, \
-                 ended_at, recorded_at, input_tokens, output_tokens, cache_read_tokens, \
-                 cache_write_tokens, turns, api_ms, cost_usd) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO lead_usage (id, project_id, actor_id, session_id, agent_id, model, \
+                 started_at, ended_at, recorded_at, input_tokens, output_tokens, \
+                 cache_read_tokens, cache_write_tokens, turns, api_ms, cost_usd) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(super::new_id())
             .bind(&p.id)
             .bind(&actor.id)
             .bind(session)
+            .bind(agent)
             .bind(&w.model)
             .bind(w.started_at)
             .bind(w.ended_at)
@@ -1042,7 +1042,8 @@ impl Service {
                 Ok(_) => {}
                 Err(sqlx::Error::Database(e)) if e.is_unique_violation() => {
                     return Err(Error::Invalid(format!(
-                        "two windows of session {session} start at {} with the same model",
+                        "two windows of {} start at {} with the same model",
+                        stream_name(session, agent),
                         w.started_at
                     )));
                 }
@@ -1055,6 +1056,7 @@ impl Service {
         Ok(RecordedLeadUsage {
             project: p.key,
             session_id: session.to_string(),
+            agent_id: agent.map(str::to_string),
             recorded,
             skipped,
             mark: new_mark,
@@ -1095,13 +1097,75 @@ impl Service {
     }
 }
 
-/// The latest `ended_at` of session `session_id`'s windows in any project.
-/// Refused if the session's windows were recorded by another user.
-async fn session_mark(
+/// Refuse ids that could not have come from a transcript's file name.
+pub(super) fn check_stream_ids(session_id: &str, agent_id: Option<&str>) -> Result<()> {
+    if !valid_session_id(session_id) {
+        return Err(Error::Invalid(format!(
+            "session_id must be 1-{MAX_LEAD_ID} letters, digits, '-' or '_'"
+        )));
+    }
+    if agent_id.is_some_and(|a| !valid_session_id(a)) {
+        return Err(Error::Invalid(format!(
+            "agent_id must be 1-{MAX_LEAD_ID} letters, digits, '-' or '_'"
+        )));
+    }
+    Ok(())
+}
+
+fn stream_name(session: &str, agent: Option<&str>) -> String {
+    match agent {
+        None => format!("session {session}"),
+        Some(a) => format!("agent {a} of session {session}"),
+    }
+}
+
+/// Where a transcript's recorded usage ends: the session's own (`agent_id`
+/// `None`) or one subagent's. Returns the mark (the latest `ended_at` of its
+/// lead windows in any project and, for a subagent, of its reviews' usage
+/// windows) and, for a subagent, the review mark (its reviews' latest
+/// `usage_ended_at`). Refused if the session's windows were recorded by
+/// another user.
+pub(super) async fn stream_mark(
     conn: &mut sqlx::SqliteConnection,
     actor: &Actor,
     session_id: &str,
-) -> Result<Option<i64>> {
+    agent_id: Option<&str>,
+) -> Result<(Option<i64>, Option<i64>)> {
+    session_owner(conn, actor, session_id).await?;
+    let Some(agent) = agent_id else {
+        let mark = sqlx::query_scalar(
+            "SELECT MAX(ended_at) FROM lead_usage WHERE session_id = ? AND agent_id IS NULL",
+        )
+        .bind(session_id)
+        .fetch_one(&mut *conn)
+        .await?;
+        return Ok((mark, None));
+    };
+    let lead: Option<i64> = sqlx::query_scalar(
+        "SELECT MAX(ended_at) FROM lead_usage WHERE session_id = ? AND agent_id = ?",
+    )
+    .bind(session_id)
+    .bind(agent)
+    .fetch_one(&mut *conn)
+    .await?;
+    let review: Option<i64> = sqlx::query_scalar(
+        "SELECT MAX(usage_ended_at) FROM reviews WHERE usage_session_id = ? \
+         AND usage_agent_id = ?",
+    )
+    .bind(session_id)
+    .bind(agent)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok((lead.max(review), review))
+}
+
+/// Refuse `actor` if session `session_id`'s lead usage was recorded by
+/// another user.
+async fn session_owner(
+    conn: &mut sqlx::SqliteConnection,
+    actor: &Actor,
+    session_id: &str,
+) -> Result<()> {
     let other: Option<String> = sqlx::query_scalar(
         "SELECT a.user_id FROM lead_usage l JOIN actors a ON a.id = l.actor_id \
          WHERE l.session_id = ? AND a.user_id != ? LIMIT 1",
@@ -1115,12 +1179,7 @@ async fn session_mark(
             "session {session_id}'s lead usage was recorded by another user"
         )));
     }
-    Ok(
-        sqlx::query_scalar("SELECT MAX(ended_at) FROM lead_usage WHERE session_id = ?")
-            .bind(session_id)
-            .fetch_one(&mut *conn)
-            .await?,
-    )
+    Ok(())
 }
 
 /// [`USAGE_COLS`] with each column qualified by `table`.

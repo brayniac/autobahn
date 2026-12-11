@@ -120,12 +120,16 @@ async fn attempt(w: &World, t: &str, trajectory: String, format: &str, model: &s
 }
 
 fn review(verdict: Verdict, usage: Option<Usage>) -> NewReview {
+    usage_window: None,
+    usage_omitted: None,
     let findings = if verdict == Verdict::Reject {
         vec!["wrong".into()]
     } else {
         vec![]
     };
     NewReview {
+        usage_window: None,
+        usage_omitted: None,
         verdict,
         findings,
         claims: vec![ClaimCheck {

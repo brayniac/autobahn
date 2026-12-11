@@ -159,6 +159,7 @@ async fn a_call_that_races_another_recording_reads_again_from_the_new_mark() {
                     &lead,
                     "WEB",
                     &NewLeadUsage {
+                        agent_id: None,
                         session_id: "lead-1".into(),
                         windows: vec![LeadWindow {
                             started_at: m1,

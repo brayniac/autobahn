@@ -1931,6 +1931,8 @@ async fn attempt_is_recorded_and_exported() {
             "WEB-1",
             &id,
             &autobahn_server::model::NewReview {
+                usage_window: None,
+                usage_omitted: None,
                 verdict: autobahn_server::model::Verdict::Accept,
                 findings: vec![],
                 claims: vec![autobahn_server::model::ClaimCheck {

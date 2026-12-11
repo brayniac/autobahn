@@ -104,6 +104,7 @@ async fn record(
             &w.alice,
             project,
             &NewLeadUsage {
+                agent_id: None,
                 session_id: session.into(),
                 windows,
             },
@@ -349,6 +350,7 @@ async fn recording_a_session_twice_does_not_double_count() {
             &w.alice,
             "WEB",
             &NewLeadUsage {
+                agent_id: None,
                 session_id: "s1".into(),
                 windows: vec![window(DAY0 + 4 * MIN, DAY0 + 5 * MIN, 1)],
             },
@@ -495,6 +497,8 @@ async fn review(w: &World, t: &str, attempt: &str, input: i64) {
             t,
             attempt,
             &NewReview {
+                usage_window: None,
+                usage_omitted: None,
                 verdict: Verdict::Accept,
                 findings: vec![],
                 claims: vec![ClaimCheck {
@@ -608,6 +612,7 @@ async fn a_window_in_the_future_is_refused() {
             &w.alice,
             "WEB",
             &NewLeadUsage {
+                agent_id: None,
                 session_id: "s1".into(),
                 windows: vec![window(DAY0 + 10 * HOUR, DAY0 + 11 * HOUR + MIN, 1)],
             },

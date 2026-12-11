@@ -8,14 +8,26 @@
 //! Agent tool's result carries the agent id. The transcript has one
 //! `assistant` line per content block with that message's full `usage`, so
 //! [`autobahn_types::turns::transcript_usage`] sums distinct message ids.
+//!
+//! [`Client::review_attempt`] records a review with its reviewer's usage
+//! (AB-181). One reviewer agent often reviews several rounds, and its
+//! transcript holds them all, so the usage recorded on a review is the
+//! messages after the agent's last recorded review: the server keeps each
+//! review's window (`usage_window`) and returns the latest as the agent's
+//! `review_mark`.
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use schemars::JsonSchema;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
+use autobahn_types::lead::{LeadMark, ReviewUsageWindow, sum_windows};
 use autobahn_types::usage::Usage;
+use autobahn_types::{AgentInfo, ClaimCheck, NewReview, Verdict};
+
+use crate::Client;
 
 /// Largest transcript read, in bytes.
 pub const MAX_TRANSCRIPT_BYTES: u64 = 64 * 1024 * 1024;
@@ -79,13 +91,13 @@ pub fn find_transcripts(
     Ok(found)
 }
 
-/// The usage of agent `agent_id`'s transcript under `profile`. An error if
-/// no transcript or more than one is found, or it has no turns.
-pub fn subagent_usage(
+/// The one transcript of agent `agent_id` under `profile`. An error if none
+/// or more than one is found, or it is over [`MAX_TRANSCRIPT_BYTES`].
+pub fn find_transcript(
     profile: &Path,
     agent_id: &str,
     session_id: Option<&str>,
-) -> Result<SubagentUsage> {
+) -> Result<PathBuf> {
     let found = find_transcripts(profile, agent_id, session_id)?;
     let path = match found.as_slice() {
         [] => bail!(
@@ -106,6 +118,24 @@ pub fn subagent_usage(
             path.display()
         );
     }
+    Ok(path)
+}
+
+/// The session id of a subagent transcript at
+/// `<project dir>/<session id>/subagents/agent-<id>.jsonl`.
+fn session_of(path: &Path) -> Option<String> {
+    let s = path.parent()?.parent()?.file_name()?.to_str()?;
+    valid_id(s).then(|| s.to_string())
+}
+
+/// The cumulative usage of agent `agent_id`'s transcript under `profile`.
+/// An error if no transcript or more than one is found, or it has no turns.
+pub fn subagent_usage(
+    profile: &Path,
+    agent_id: &str,
+    session_id: Option<&str>,
+) -> Result<SubagentUsage> {
+    let path = find_transcript(profile, agent_id, session_id)?;
     let text =
         std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
     let usage = autobahn_types::turns::transcript_usage(&text)
@@ -125,6 +155,184 @@ pub fn subagent_usage(
         description: field("description"),
         transcript: path.display().to_string(),
     })
+}
+
+/// A review for [`Client::review_attempt`]: the server's `review_attempt`
+/// arguments, with the reviewer's usage named by its agent id.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct ReviewArgs {
+    /// Task reference, e.g. "WEB-12".
+    pub task: String,
+    /// Attempt id: the job's `attempt`, or one from list_attempts.
+    pub attempt: String,
+    pub verdict: Verdict,
+    /// Each problem found, one per entry, specific enough to act on.
+    #[serde(default)]
+    pub findings: Vec<String>,
+    /// Each Done and Decisions claim in the worker's handoff, checked.
+    #[serde(default)]
+    pub claims: Vec<ClaimCheck>,
+    /// The worker's handoff rewritten so that every claim in it is true.
+    pub corrected_handoff: Option<String>,
+    /// Who wrote `corrected_handoff`, if not the reviewer.
+    pub corrected_by: Option<AgentInfo>,
+    /// The reviewer's agent and model. Required, with `model` set.
+    pub agent: Option<AgentInfo>,
+    /// A short name for the reviewer's brief, such as "cs:review".
+    pub prompt_template: Option<String>,
+    /// The sha256 of that brief as committed.
+    pub prompt_template_version: Option<String>,
+    /// The Claude Code subagent that did the review (the Agent tool's
+    /// agent id). Its usage since its last recorded review is read from its
+    /// transcript and recorded with the review.
+    pub reviewer_agent_id: Option<String>,
+    /// The session that started that subagent; needed only if two sessions
+    /// have a subagent with that id.
+    pub reviewer_session_id: Option<String>,
+    /// The reviewer's usage, for a reviewer that is not a Claude Code
+    /// subagent on this machine. Not with reviewer_agent_id.
+    pub usage: Option<Usage>,
+    /// Why the review has no usage (the lead reviewed it in its own turns,
+    /// say). Required when neither reviewer_agent_id nor usage is given.
+    pub no_usage_reason: Option<String>,
+}
+
+/// What [`Client::review_attempt`] recorded.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct ReviewRecorded {
+    /// The server's acknowledgement: review id, attempt, verdict, counts.
+    pub review: Value,
+    /// The usage recorded with the review.
+    pub usage: Option<Usage>,
+    /// The part of the subagent's transcript the usage was read from.
+    pub usage_window: Option<ReviewUsageWindow>,
+    /// The agent's review mark before this review (Unix ms): the usage
+    /// covers only messages after it.
+    pub since: Option<i64>,
+    pub transcript: Option<String>,
+}
+
+/// A refusal [`Client::review_attempt`] reads the transcript again for:
+/// another recording moved the agent's marks after the read.
+const REREAD: [&str; 2] = ["read the transcript again", "overlaps agent"];
+
+/// The project key of task reference `task` ("WEB-12" is "WEB").
+fn project_of(task: &str) -> Result<&str> {
+    task.rsplit_once('-')
+        .map(|(p, _)| p)
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| anyhow!("not a task reference: {task:?}"))
+}
+
+impl Client {
+    /// Record a review with the server's `review_attempt`. With
+    /// `reviewer_agent_id`, the review's usage is the agent's messages after
+    /// its last recorded review, read from its transcript under `profile`,
+    /// and the window is sent with it so the next review starts after it.
+    /// Without it, `usage` or `no_usage_reason` must be given.
+    pub async fn review_attempt(&self, profile: &Path, a: ReviewArgs) -> Result<ReviewRecorded> {
+        let agent = a.reviewer_agent_id.as_deref().filter(|s| !s.is_empty());
+        let reason = a
+            .no_usage_reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match (agent, &a.usage, reason) {
+            (Some(_), Some(_), _) => bail!("pass reviewer_agent_id or usage, not both"),
+            (Some(_), _, Some(_)) | (_, Some(_), Some(_)) => {
+                bail!("no_usage_reason is for a review recorded without usage")
+            }
+            (None, None, None) => bail!(
+                "pass reviewer_agent_id (the reviewer subagent's agent id, from the Agent                  tool's result), or usage, or no_usage_reason saying why the review has none"
+            ),
+            _ => {}
+        }
+        let mut review = NewReview {
+            verdict: a.verdict,
+            findings: a.findings,
+            claims: a.claims,
+            corrected_handoff: a.corrected_handoff,
+            corrected_by: a.corrected_by,
+            agent: a.agent,
+            prompt_template: a.prompt_template,
+            prompt_template_version: a.prompt_template_version,
+            usage: a.usage,
+            usage_window: None,
+            usage_omitted: reason.map(str::to_string),
+        };
+        let Some(agent) = agent else {
+            let ack = self.send_review(&a.task, &a.attempt, &review).await?;
+            return Ok(ReviewRecorded {
+                review: ack,
+                usage: review.usage,
+                usage_window: None,
+                since: None,
+                transcript: None,
+            });
+        };
+        let project = project_of(&a.task)?;
+        let (p, ag, s) = (
+            profile.to_path_buf(),
+            agent.to_string(),
+            a.reviewer_session_id.clone(),
+        );
+        let path =
+            tokio::task::spawn_blocking(move || find_transcript(&p, &ag, s.as_deref())).await??;
+        let session = session_of(&path)
+            .with_context(|| format!("no session id in the path {}", path.display()))?;
+        // Another recording of this agent (the lead-usage timer, or a second
+        // review) between the read and the send moves its marks, and the
+        // server refuses the window. Read again, once.
+        let mut retried = false;
+        loop {
+            let mut args = json!({"project": project, "session_id": session});
+            args["agent_id"] = json!(agent);
+            let mark: LeadMark = self.tracker.call("lead_usage_mark", args).await?;
+            let since = mark.review_mark;
+            let p = path.clone();
+            let (windows, _) = tokio::task::spawn_blocking(move || {
+                crate::lead_usage::read_subagent_windows(&p, since)
+            })
+            .await??;
+            let Some((usage, started_at, ended_at)) = sum_windows(&windows) else {
+                bail!(
+                    "agent {agent} has no messages after its last recorded review{};                      check reviewer_agent_id, or pass no_usage_reason",
+                    since
+                        .map(|m| format!(" (Unix ms {m})"))
+                        .unwrap_or_default()
+                );
+            };
+            review.usage = Some(usage);
+            review.usage_window = Some(ReviewUsageWindow {
+                session_id: session.clone(),
+                agent_id: agent.to_string(),
+                started_at,
+                ended_at,
+            });
+            match self.send_review(&a.task, &a.attempt, &review).await {
+                Err(e) if !retried && REREAD.iter().any(|m| format!("{e:#}").contains(m)) => {
+                    retried = true;
+                }
+                Err(e) => return Err(e),
+                Ok(ack) => {
+                    return Ok(ReviewRecorded {
+                        review: ack,
+                        usage: review.usage,
+                        usage_window: review.usage_window,
+                        since,
+                        transcript: Some(path.display().to_string()),
+                    });
+                }
+            }
+        }
+    }
+
+    async fn send_review(&self, task: &str, attempt: &str, r: &NewReview) -> Result<Value> {
+        let mut args = serde_json::to_value(r)?;
+        args["task"] = json!(task);
+        args["attempt"] = json!(attempt);
+        self.tracker.call("review_attempt", args).await
+    }
 }
 
 #[cfg(test)]

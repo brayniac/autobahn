@@ -449,18 +449,13 @@ impl Mcp {
     }
 
     #[tool(
-        description = "The token usage of a Claude Code subagent on this machine (a reviewer started with the Agent tool), read from its transcript under the Claude Code profile (CLAUDE_CONFIG_DIR, else ~/.claude). Pass the returned usage unchanged as review_attempt's usage. cost_usd is notional, from list prices, and absent for a model whose price is not known."
+        description = "The cumulative token usage of a Claude Code subagent on this machine (an agent started with the Agent tool), read from its whole transcript under the Claude Code profile (CLAUDE_CONFIG_DIR, else ~/.claude). To record a review, call this server's review_attempt with reviewer_agent_id instead: it counts only the agent's messages since its last recorded review, where this tool counts every round again. cost_usd is notional, from list prices, and absent for a model whose price is not known."
     )]
     async fn subagent_usage(
         &self,
         Parameters(p): Parameters<SubagentUsageParams>,
     ) -> Result<Json<crate::review_usage::SubagentUsage>, String> {
-        let get = |k: &str| std::env::var(k).ok();
-        let profile = crate::jobfiles::profile_dir(
-            get("CLAUDE_CONFIG_DIR").as_deref(),
-            get("HOME").as_deref(),
-        )
-        .ok_or("neither CLAUDE_CONFIG_DIR nor HOME is set")?;
+        let profile = claude_profile()?;
         out(tokio::task::spawn_blocking(move || {
             crate::review_usage::subagent_usage(
                 std::path::Path::new(&profile),
@@ -474,7 +469,21 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Record this lead session's token usage for a project: reads the session's Claude Code transcript under the profile (CLAUDE_CONFIG_DIR, else ~/.claude) after the last message already recorded, and sends counts only, one window per UTC day and model, as a project-level row. Calling it again sends only newer messages, so it never counts a message twice. After the first call, this server records the session again every 30 minutes in the background until it exits, for the project of the latest call. The result's note says when there is no new message; if the session has been active since the latest message it names, session_id is stale (after /clear), so pass the current one. Call it at the start of a lead session and at lead-suspend. cost_usd is notional, from list prices."
+        description = "Record a review of a worker's attempt (the server's review_attempt) with the reviewer's token usage. Pass reviewer_agent_id, the Claude Code subagent that reviewed (the agent id in the Agent tool's result): the usage recorded is that agent's messages since its last recorded review, read from its transcript under CLAUDE_CONFIG_DIR (else ~/.claude), so a re-review by the same agent through SendMessage counts only the new round. A reviewer that is not a subagent on this machine: pass usage. A review with no reviewer usage to record (the lead reviewed in its own turns): pass no_usage_reason. One of the three is required. The other arguments are the server's review_attempt's: verdict, findings, claims (every Done and Decisions claim in the worker's handoff, checked), agent with model, and so on. Returns the server's acknowledgement, the usage and the transcript window recorded."
+    )]
+    async fn review_attempt(
+        &self,
+        Parameters(p): Parameters<crate::review_usage::ReviewArgs>,
+    ) -> Result<Json<crate::review_usage::ReviewRecorded>, String> {
+        let profile = claude_profile()?;
+        out(self
+            .client()
+            .review_attempt(std::path::Path::new(&profile), p)
+            .await)
+    }
+
+    #[tool(
+        description = "Record this lead session's token usage for a project: reads the session's Claude Code transcript under the profile (CLAUDE_CONFIG_DIR, else ~/.claude) after the last message already recorded, and the transcripts of its subagents (<session>/subagents/agent-*.jsonl: reviewers, watchers, searches), each after its own mark, and sends counts only, one window per UTC day and model, as project-level rows. A subagent's messages already counted on one of its reviews are not counted again, and a review recorded later takes back the agent's windows it covers. Calling it again sends only newer messages, so it never counts a message twice. After the first call, this server records the session again every 30 minutes in the background until it exits, for the project of the latest call. The result's note says when there is no new message; if the session has been active since the latest message it names, session_id is stale (after /clear), so pass the current one. Call it at the start of a lead session and at lead-suspend. cost_usd is notional, from list prices."
     )]
     async fn record_lead_usage(
         &self,
@@ -487,11 +496,7 @@ impl Mcp {
             ));
         }
         let get = |k: &str| std::env::var(k).ok();
-        let profile = crate::jobfiles::profile_dir(
-            get("CLAUDE_CONFIG_DIR").as_deref(),
-            get("HOME").as_deref(),
-        )
-        .ok_or("neither CLAUDE_CONFIG_DIR nor HOME is set")?;
+        let profile = claude_profile()?;
         let session = p
             .session_id
             .filter(|s| !s.is_empty())
@@ -535,6 +540,13 @@ impl Mcp {
                 r
             }))
     }
+}
+
+/// The Claude Code profile directory: CLAUDE_CONFIG_DIR, else ~/.claude.
+fn claude_profile() -> Result<String, String> {
+    let get = |k: &str| std::env::var(k).ok();
+    crate::jobfiles::profile_dir(get("CLAUDE_CONFIG_DIR").as_deref(), get("HOME").as_deref())
+        .ok_or_else(|| "neither CLAUDE_CONFIG_DIR nor HOME is set".to_string())
 }
 
 #[tool_handler(router = self.tool_router)]
