@@ -293,11 +293,11 @@ sanitized the string.
 |---|---|
 | `/activity` | Done in AB-166 ([entry](2026-12-10-web-ui-activity.md)): `ActivityData`, `/activity.json`. |
 | `/p/KEY/about`, `/d/KEY/path` | Done in AB-167 ([entry](2026-12-10-web-ui-markdown-pages.md)): `AboutData`, `DocData`, `/p/KEY/about.json`, `/d.json/KEY/path`; the only two `{@html}` lines. |
-| `/usage` | Done in AB-168 ([entry](2026-12-10-web-ui-usage.md)): `Report` and its parts in `api.ts`, `Usage.svelte`, `UsageChart.svelte` (both charts, tree-shaken Chart.js 4.6.3 from npm). Still to do, with `/p/KEY` (AB-170): delete `CHART_JS_PATH`, `CHARTS_JS_PATH` and the checksum test once no askama page loads them. |
-| `/` | Done in AB-169 ([entry](2026-12-11-web-ui-overview.md)): `OverviewData`, `/overview.json`, `Overview.svelte`, `Heatmap.svelte`. `static/charts.js` is unchanged: `/p/KEY` still uses its heatmap code. |
-| `/p/KEY` | Board, workstream legend and `?ws=` filter, usage section, activity, docs. The largest page; `workstream_colors` stays in Rust and the JSON carries the palette index. |
+| `/usage` | Done in AB-168 ([entry](2026-12-10-web-ui-usage.md)): `Report` and its parts in `api.ts`, `Usage.svelte`, `UsageChart.svelte` (both charts, tree-shaken Chart.js 4.6.3 from npm). `CHART_JS_PATH`, `CHARTS_JS_PATH`, `static/` and the checksum test were deleted with `/p/KEY` (AB-170). |
+| `/` | Done in AB-169 ([entry](2026-12-11-web-ui-overview.md)): `OverviewData`, `/overview.json`, `Overview.svelte`, `Heatmap.svelte`. |
+| `/p/KEY` | Done in AB-170 ([entry](2026-12-11-web-ui-project.md)): `ProjectData`, `Project.svelte`, `UsageTables.svelte` (shared with `/usage`); `workstream_colors` stays in Rust and the JSON carries the palette index; `static/`, `CHART_JS_PATH` and `CHARTS_JS_PATH` deleted. |
 | `/t/KEY-N` | Task page: markdown fields as server HTML, attempts with usage, history. |
-| Last | Delete `templates/web/`, `base.html`, `scripts.html`, `static/`, askama from `Cargo.toml`, and the error template (an `error.html` shell for 403/404/500 or a plain text body); drop `'unsafe-inline'` from `style-src` if nothing needs it. |
+| Last | Delete `templates/web/`, `base.html`, askama from `Cargo.toml`, and the error template (an `error.html` shell for 403/404/500 or a plain text body); drop `'unsafe-inline'` from `style-src` if nothing needs it. |
 
 Infra task (brayniac/infra, not done here): Node 26 in the pi baseline, so
 `scripts/ci-web.sh` finds it instead of downloading; and, for a browser

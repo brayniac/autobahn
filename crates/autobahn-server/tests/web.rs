@@ -329,45 +329,67 @@ async fn overview_lists_visible_projects_with_counts() {
 async fn project_page_shows_board_workstreams_activity_and_docs() {
     let w = world(&["SECRET"]).await;
     let body = page(&w, "/p/WEB").await;
-    for want in [
-        "In progress (1)",
-        "Backlog (1)",
-        "href=\"/t/WEB-1\"",
-        "Fix the login form",
-        "P1",
-        ">bug<",
-        "assignee: alice/pi",
-        "href=\"/t/WEB-2\"",
-        "proposed",
-        "created by alice/finder",
-        "Recent activity",
-        "handoff_written",
-        "href=\"/d/WEB/runbooks/deploy\"",
-        "Deploying the site",
-    ] {
-        assert!(body.contains(want), "{want} missing: {body}");
-    }
+    let data = page_data("/p/WEB", &body);
+    assert_eq!(data["key"], "WEB");
+    assert_eq!(data["name"], "Website");
+    assert_eq!(data["customer"], "acme");
+    assert_eq!(data["status"], "active");
+    assert_eq!(column_count(&data, "In progress"), 1, "{data}");
+    assert_eq!(column_count(&data, "Backlog"), 1, "{data}");
+    let titles: Vec<String> = data["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["title"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        titles,
+        ["Backlog", "Ready", "In progress", "Review", "Blocked"]
+    );
+    let wip = card_ref(&data, "WEB-1");
+    assert_eq!(wip["reference"], "WEB-1");
+    assert_eq!(wip["priority"], 1);
+    assert!(wip["labels"].to_string().contains("bug"), "{wip}");
+    assert_eq!(wip["who"], "assignee: alice/pi");
+    assert_eq!(wip["proposed"], false);
     // The trusted creator of WEB-1 is not marked.
-    assert!(!body.contains("created by alice<"), "{body}");
+    assert!(wip["held_creator"].is_null(), "{wip}");
+    let proposed = card_ref(&data, "WEB-2");
+    assert_eq!(proposed["reference"], "WEB-2");
+    assert_eq!(proposed["proposed"], true);
+    assert_eq!(proposed["held_creator"], "alice/finder");
+    let events = data["events"].as_array().unwrap();
+    assert!(
+        events.iter().any(|e| e["kind"] == "handoff_written"),
+        "{data}"
+    );
+    let docs = data["docs"].as_array().unwrap();
+    assert!(
+        docs.iter().any(|d| d["path"] == "runbooks/deploy"
+            && d["title"] == format!("Deploying the site {T_DOC}")),
+        "{data}"
+    );
     assert_no_hidden("/p/WEB", &body);
+    // The page is the Svelte shell: no server-rendered board.
+    assert!(!body.contains("class=\"board\""), "{body}");
 }
 
 #[tokio::test]
 async fn project_page_links_to_the_about_page_only_when_there_is_a_summary() {
     let w = world(&["SECRET"]).await;
     let body = page(&w, "/p/WEB").await;
-    assert!(
-        body.contains("href=\"/p/WEB/about\""),
-        "About link missing: {body}"
-    );
+    let data = page_data("/p/WEB", &body);
+    assert_eq!(data["has_summary"], true, "{data}");
+    // The summary itself is on /p/WEB/about, not in the project page's data.
     for gone in NOT_ON_THE_PROJECT_PAGE {
         assert!(!body.contains(gone), "{gone} still on /p/WEB: {body}");
     }
+    assert!(!data.to_string().contains("main"), "{data}");
     // SECRET has no summary, so no About link.
     let w = world(&[]).await;
-    let body = page(&w, "/p/SECRET").await;
-    assert!(!body.contains("/about"), "{body}");
-    assert!(body.contains("<h1>SECRET"), "{body}");
+    let data = project_data(&w, "/p/SECRET").await;
+    assert_eq!(data["has_summary"], false, "{data}");
+    assert_eq!(data["key"], "SECRET");
 }
 
 /// A page's JSON from its `.json` endpoint, and the same data from the
@@ -1037,18 +1059,19 @@ async fn pages_take_no_writes_and_the_api_still_needs_a_token() {
 #[tokio::test]
 async fn titles_and_names_render_escaped() {
     let w = world(&["SECRET"]).await;
-    for (path, wants) in [
-        ("/t/WEB-1", vec![T_TASK]),
-        ("/p/WEB", vec![T_TASK, T_PROPOSED, T_WORKSTREAM, T_DOC]),
-    ] {
-        let body = page(&w, path).await;
-        for want in wants {
-            assert!(
-                body.contains(&escaped(want)),
-                "{path}: {want} not escaped: {body}"
-            );
-        }
-        assert!(!body.contains("<u>"), "{path}: raw HTML: {body}");
+    let body = page(&w, "/t/WEB-1").await;
+    assert!(body.contains(&escaped(T_TASK)), "/t/WEB-1: {body}");
+    assert!(!body.contains("<u>"), "/t/WEB-1: raw HTML: {body}");
+    // The project page is a Svelte page: the titles reach its data with `<`
+    // and `>` written as \u003c and \u003e, and Svelte renders them as text.
+    let body = page(&w, "/p/WEB").await;
+    assert!(!body.contains("<u>"), "/p/WEB: raw HTML: {body}");
+    let data = page_data("/p/WEB", &body);
+    let text = data.to_string();
+    for want in [T_TASK, T_PROPOSED, T_WORKSTREAM, T_DOC] {
+        assert!(text.contains(want), "{want} missing: {text}");
+        let esc = want.replace('<', "\\u003c").replace('>', "\\u003e");
+        assert!(body.contains(&esc), "{want} not escaped: {body}");
     }
 }
 
@@ -1775,98 +1798,121 @@ async fn alice_of(w: &World) -> autobahn_server::model::Actor {
     w.svc.authenticate(&w.token).await.unwrap()
 }
 
-/// Whether a board page shows a task with this title among its cards. The
-/// title also appears in the recent-activity feed, so the check is scoped
-/// to the board's cards.
-fn board_has(body: &str, title: &str) -> bool {
-    body.split("<div class=\"card\">")
-        .skip(1)
-        .any(|card| card.contains(&format!("<div>{title}</div>")))
+/// The page data of a project page: the JSON in its shell.
+async fn project_data(w: &World, path: &str) -> serde_json::Value {
+    page_data(path, &page(w, path).await)
+}
+
+/// The board's cards, in column order.
+fn cards(data: &serde_json::Value) -> Vec<&serde_json::Value> {
+    data["columns"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{data}"))
+        .iter()
+        .flat_map(|c| c["cards"].as_array().unwrap())
+        .collect()
+}
+
+/// The board's card with this title, if any. The title also appears in the
+/// recent-activity feed's page text, so only the cards are searched.
+fn card<'a>(data: &'a serde_json::Value, title: &str) -> Option<&'a serde_json::Value> {
+    cards(data).into_iter().find(|c| c["title"] == title)
+}
+
+/// The board's card with this reference; panics when there is none.
+fn card_ref<'a>(data: &'a serde_json::Value, reference: &str) -> &'a serde_json::Value {
+    cards(data)
+        .into_iter()
+        .find(|c| c["reference"] == reference)
+        .unwrap_or_else(|| panic!("no card {reference}: {data}"))
+}
+
+fn board_has(data: &serde_json::Value, title: &str) -> bool {
+    card(data, title).is_some()
+}
+
+/// The count shown in a board column's heading.
+fn column_count(data: &serde_json::Value, title: &str) -> i64 {
+    data["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["title"] == title)
+        .unwrap_or_else(|| panic!("no column {title}: {data}"))["count"]
+        .as_i64()
+        .unwrap()
 }
 
 #[tokio::test]
 async fn board_cards_show_a_workstream_label_and_unassigned_tasks_show_none() {
     let w = world(&["SECRET"]).await;
     let alice = alice_of(&w).await;
-    let no_ws = task(
-        &w.svc,
-        &alice,
-        NewTask {
-            project: "WEB".into(),
-            title: "no-workstream-card".into(),
-            ..Default::default()
-        },
-    )
-    .await;
-    let with_ws = task(
-        &w.svc,
-        &alice,
-        NewTask {
-            project: "WEB".into(),
-            title: "with-workstream-card".into(),
-            workstream: Some("login".into()),
-            ..Default::default()
-        },
-    )
-    .await;
-    assert_ne!(no_ws, with_ws);
-    let body = page(&w, "/p/WEB").await;
-    // The label shows the workstream's name, links to the filtered board and
-    // carries the class derived from the slug.
-    // The fixture's "login" is the project's first workstream, so ws0.
-    let cls = 0;
-    let name = format!("Login {}", escaped(T_WORKSTREAM));
-    assert!(
-        body.contains(&format!(
-            "tag ws{cls}\" href=\"/p/WEB?ws=login\">{name}</a>"
-        )),
-        "{body}"
+    for (title, workstream) in [
+        ("no-workstream-card", None),
+        ("with-workstream-card", Some("login".to_string())),
+    ] {
+        task(
+            &w.svc,
+            &alice,
+            NewTask {
+                project: "WEB".into(),
+                title: title.into(),
+                workstream,
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+    let data = project_data(&w, "/p/WEB").await;
+    // The label carries the workstream's name, its slug (the `?ws=` link)
+    // and its palette index. The fixture's "login" is the project's first
+    // workstream, so 0. The name reaches the JSON as text, not markup.
+    let ws = &card(&data, "with-workstream-card").unwrap()["ws"];
+    assert_eq!(
+        *ws,
+        serde_json::json!({"name": format!("Login {T_WORKSTREAM}"), "slug": "login", "color": 0})
     );
-    // The unassigned task's card shows no workstream label.
-    let cards: Vec<&str> = body.split("<div class=\"card\">").collect();
-    let plain = cards
-        .iter()
-        .copied()
-        .find(|c| c.contains("no-workstream-card"))
-        .unwrap_or_else(|| panic!("{no_ws} card missing: {body}"));
-    assert!(!plain.contains("?ws="), "{no_ws} card: {plain}");
+    // The unassigned task's card has no workstream label.
+    assert!(card(&data, "no-workstream-card").unwrap()["ws"].is_null());
 }
 
 #[tokio::test]
 async fn board_filters_by_workstream_and_notes_an_unknown_slug() {
     let w = world(&["SECRET"]).await;
     let alice = alice_of(&w).await;
-    task(
-        &w.svc,
-        &alice,
-        NewTask {
-            project: "WEB".into(),
-            title: "ws-login-task".into(),
-            workstream: Some("login".into()),
-            ..Default::default()
-        },
-    )
-    .await;
-    task(
-        &w.svc,
-        &alice,
-        NewTask {
-            project: "WEB".into(),
-            title: "ws-none-task".into(),
-            ..Default::default()
-        },
-    )
-    .await;
-    // ?ws=<slug> shows only that workstream's tasks, with a heading that
-    // names the workstream and links back to the unfiltered board.
-    let body = page(&w, "/p/WEB?ws=login").await;
-    assert!(board_has(&body, "ws-login-task"), "{body}");
-    assert!(!board_has(&body, "ws-none-task"), "{body}");
-    let name = format!("Login {}", escaped(T_WORKSTREAM));
+    for (title, workstream) in [
+        ("ws-login-task", Some("login".to_string())),
+        ("ws-none-task", None),
+    ] {
+        task(
+            &w.svc,
+            &alice,
+            NewTask {
+                project: "WEB".into(),
+                title: title.into(),
+                workstream,
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+    // The unfiltered board has no heading or note.
+    let data = project_data(&w, "/p/WEB").await;
     assert!(
-        body.contains(&format!("<a href=\"/p/WEB\">Workstream: {name} ✕</a>")),
-        "{body}"
+        data["ws_filter"].is_null() && data["ws_note"].is_null(),
+        "{data}"
     );
+    assert!(board_has(&data, "ws-login-task") && board_has(&data, "ws-none-task"));
+    // ?ws=<slug> shows only that workstream's tasks, with a heading that
+    // names the workstream.
+    let data = project_data(&w, "/p/WEB?ws=login").await;
+    assert!(board_has(&data, "ws-login-task"), "{data}");
+    assert!(!board_has(&data, "ws-none-task"), "{data}");
+    assert_eq!(data["ws_filter"], format!("Login {T_WORKSTREAM}"));
+    assert!(data["ws_note"].is_null());
+    // The slug is matched case-insensitively and trimmed.
+    let data = project_data(&w, "/p/WEB?ws=%20LOGIN%20").await;
+    assert!(board_has(&data, "ws-login-task"), "{data}");
     // A workstream whose slug is "none" is an ordinary workstream: ?ws=none
     // filters to it, and ?ws=- is the no-workstream filter.
     w.svc
@@ -1894,26 +1940,30 @@ async fn board_filters_by_workstream_and_notes_an_unknown_slug() {
         },
     )
     .await;
-    let body = page(&w, "/p/WEB?ws=none").await;
-    assert!(board_has(&body, "ws-slug-none-task"), "{body}");
-    assert!(!board_has(&body, "ws-none-task"), "{body}");
-    assert!(!board_has(&body, "ws-login-task"), "{body}");
-    assert!(body.contains("Workstream: NoneWs ✕"), "{body}");
+    let data = project_data(&w, "/p/WEB?ws=none").await;
+    assert!(board_has(&data, "ws-slug-none-task"), "{data}");
+    assert!(!board_has(&data, "ws-none-task"), "{data}");
+    assert!(!board_has(&data, "ws-login-task"), "{data}");
+    assert_eq!(data["ws_filter"], "NoneWs");
     // ?ws=- shows only the tasks with no workstream.
-    let body = page(&w, "/p/WEB?ws=-").await;
-    assert!(!board_has(&body, "ws-slug-none-task"), "{body}");
-    assert!(board_has(&body, "ws-none-task"), "{body}");
-    assert!(!board_has(&body, "ws-login-task"), "{body}");
-    assert!(body.contains("Workstream: (none)"), "{body}");
+    let data = project_data(&w, "/p/WEB?ws=-").await;
+    assert!(!board_has(&data, "ws-slug-none-task"), "{data}");
+    assert!(board_has(&data, "ws-none-task"), "{data}");
+    assert!(!board_has(&data, "ws-login-task"), "{data}");
+    assert_eq!(data["ws_filter"], "(none)");
+    assert!(data["ws_note"].is_null());
     // An unknown slug is a 200 with an empty board and a note, not an error.
-    let (status, body) = get_with(&w.base, "/p/WEB?ws=nope", None).await;
-    assert_eq!(status, 200, "{body}");
-    assert!(
-        body.contains("no workstream &#34;nope&#34; in this project"),
-        "{body}"
-    );
-    assert!(!board_has(&body, "ws-login-task"), "{body}");
-    assert!(!board_has(&body, "ws-none-task"), "{body}");
+    let data = project_data(&w, "/p/WEB?ws=nope").await;
+    assert_eq!(data["ws_note"], "no workstream \"nope\" in this project");
+    assert_eq!(data["ws_filter"], "nope");
+    assert!(cards(&data).is_empty(), "{data}");
+    assert_eq!(column_count(&data, "Backlog"), 0);
+    assert_eq!(data["missing"], 0);
+    // The legend and the other sections do not depend on ?ws=.
+    let all = project_data(&w, "/p/WEB").await;
+    for k in ["workstreams", "docs", "events", "key", "name"] {
+        assert_eq!(data[k], all[k], "{k}");
+    }
 }
 
 #[tokio::test]
@@ -1950,46 +2000,41 @@ async fn the_workstream_legend_lists_each_workstream_with_counts() {
         )
         .await;
     }
-    let body = page(&w, "/p/WEB").await;
-    // Each workstream's legend entry is its coloured label, linking to the
-    // filtered board, with the goal on hover. Colours go by creation order:
-    // "login" (fixture) is ws0, "billing" ws1, although "billing" sorts
-    // first by name.
-    assert!(
-        body.contains("tag ws1\" href=\"/p/WEB?ws=billing\" title=\"the invoices\">Billing</a>"),
-        "{body}"
+    let data = project_data(&w, "/p/WEB").await;
+    // Each workstream's legend row has its palette index, goal and counts.
+    // Colours go by creation order: "login" (fixture) is 0, "billing" 1,
+    // although "billing" sorts first by name.
+    let row = |slug: &str| {
+        data["workstreams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["slug"] == slug)
+            .unwrap_or_else(|| panic!("{slug}: {data}"))
+    };
+    let billing = row("billing");
+    assert_eq!(billing["color"], 1);
+    assert_eq!(billing["name"], "Billing");
+    assert_eq!(billing["goal"], "the invoices");
+    // Open 2 (the two ready tasks) and done 1.
+    assert_eq!(
+        (&billing["open_tasks"], &billing["done_tasks"]),
+        (&2.into(), &1.into())
     );
-    assert!(
-        body.contains("tag ws0\" href=\"/p/WEB?ws=login\" title=\"a working login\">Login "),
-        "{body}"
-    );
+    let login = row("login");
+    assert_eq!(login["color"], 0);
+    assert_eq!(login["goal"], "a working login");
     // The card agrees with the legend.
-    let card = body
-        .split("<div class=\"card\">")
-        .find(|c| c.contains("invoice-task"))
-        .unwrap_or_else(|| panic!("card missing: {body}"));
-    assert!(
-        card.contains("tag ws1\" href=\"/p/WEB?ws=billing\""),
-        "{card}"
-    );
-    // Open 2 (the two ready tasks) and done 1, in that order.
-    let row = body
-        .split("<tr>")
-        .find(|r| r.contains(">Billing</a> <span class=\"muted\">billing</span>"))
-        .unwrap_or_else(|| panic!("legend row missing: {body}"));
-    assert!(
-        row.contains("<td class=\"n\">2</td><td class=\"n\">1</td>"),
-        "{row}"
-    );
+    assert_eq!(card(&data, "invoice-task").unwrap()["ws"]["color"], 1);
 }
 
 #[tokio::test]
 async fn workstream_colours_follow_creation_order_and_wrap_after_ten() {
     let w = world(&["SECRET"]).await;
     let alice = alice_of(&w).await;
-    // The fixture's "login" is ws0. Eleven more, each a few ms later: ws1 to
-    // ws9, then ws0 again. Slugs are in reverse alphabetical order, so a
-    // colour by name or by hash order would not match.
+    // The fixture's "login" is 0. Eleven more, each a few ms later: 1 to 9,
+    // then 0 again. Slugs are in reverse alphabetical order, so a colour by
+    // name or by hash order would not match.
     for i in 0..11 {
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         let slug = format!("w{:02}", 20 - i);
@@ -2008,14 +2053,17 @@ async fn workstream_colours_follow_creation_order_and_wrap_after_ten() {
             .await
             .unwrap();
     }
-    let body = page(&w, "/p/WEB").await;
+    let data = project_data(&w, "/p/WEB").await;
     for i in 0..11 {
         let slug = format!("w{:02}", 20 - i);
         let want = (i + 1) % 10;
-        assert!(
-            body.contains(&format!("tag ws{want}\" href=\"/p/WEB?ws={slug}\"")),
-            "{slug} should be ws{want}: {body}"
-        );
+        let row = data["workstreams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["slug"] == slug.as_str())
+            .unwrap();
+        assert_eq!(row["color"], want, "{slug}: {data}");
     }
 }
 
@@ -2049,15 +2097,14 @@ async fn a_filtered_board_counts_its_own_tasks_and_warns_past_the_limit() {
         )
         .await;
     }
-    let body = page(&w, "/p/WEB?ws=login").await;
+    let data = project_data(&w, "/p/WEB").await;
+    assert_eq!(column_count(&data, "Ready"), 4, "{data}");
+    let data = project_data(&w, "/p/WEB?ws=login").await;
     // The ready column counts the workstream's tasks (1), not the project's.
-    assert!(
-        body.contains("<h3>Ready (1)</h3>"),
-        "ready count should be the workstream's: {body}"
-    );
-    assert!(!body.contains("are not shown"), "{body}");
-    let body = page(&w, "/p/WEB?ws=-").await;
-    assert!(!body.contains("are not shown"), "{body}");
+    assert_eq!(column_count(&data, "Ready"), 1, "{data}");
+    assert_eq!(data["missing"], 0, "{data}");
+    let data = project_data(&w, "/p/WEB?ws=-").await;
+    assert_eq!(data["missing"], 0, "{data}");
     // Past the 100 the board lists, the filtered board says how many of the
     // workstream's open tasks it leaves out: 101 in "login", 100 shown.
     for i in 0..100 {
@@ -2073,8 +2120,40 @@ async fn a_filtered_board_counts_its_own_tasks_and_warns_past_the_limit() {
         )
         .await;
     }
-    let body = page(&w, "/p/WEB?ws=login").await;
-    assert!(body.contains(">1 open tasks are not shown"), "{body}");
+    let data = project_data(&w, "/p/WEB?ws=login").await;
+    assert_eq!(data["missing"], 1, "{data}");
+    assert_eq!(cards(&data).len(), 100, "{data}");
+}
+
+#[tokio::test]
+async fn an_unfiltered_board_says_how_many_open_tasks_it_leaves_out() {
+    let w = world(&["SECRET"]).await;
+    let alice = alice_of(&w).await;
+    let data = project_data(&w, "/p/WEB").await;
+    assert_eq!(data["missing"], 0, "{data}");
+    // The fixture has two open tasks; 100 more make 102 and the brief lists
+    // the first 100.
+    for i in 0..100 {
+        task(
+            &w.svc,
+            &alice,
+            NewTask {
+                project: "WEB".into(),
+                title: format!("bulk-open-{i}"),
+                state: Some(TaskState::Ready),
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+    let data = project_data(&w, "/p/WEB").await;
+    assert_eq!(cards(&data).len(), 100, "{data}");
+    assert_eq!(data["missing"], 2, "{data}");
+    // The column headings keep the real counts.
+    assert_eq!(column_count(&data, "Ready"), 100, "{data}");
+    // A filter to one workstream is not truncated.
+    let data = project_data(&w, "/p/WEB?ws=login").await;
+    assert_eq!(data["missing"], 0, "{data}");
 }
 
 #[tokio::test]
@@ -2160,16 +2239,25 @@ async fn a_workstream_name_with_html_renders_escaped() {
         },
     )
     .await;
-    // The fixture's workstream name is "Login <u>t-ws</u>"; on the board and
-    // the task page the label shows the escaped name, never the raw HTML.
-    for path in ["/p/WEB", "/p/WEB?ws=login", &format!("/t/{ref_}")] {
+    // The fixture's workstream name is "Login <u>t-ws</u>". The project page
+    // carries it in its JSON with `<` and `>` escaped, so the shell has no
+    // raw markup; the task page escapes it in HTML.
+    for path in ["/p/WEB", "/p/WEB?ws=login"] {
         let body = page(&w, path).await;
-        assert!(
-            body.contains(&format!("Login {}</a>", escaped(T_WORKSTREAM))),
-            "{path}: {body}"
-        );
         assert!(!body.contains("<u>t-ws"), "{path} shows raw HTML");
+        assert!(body.contains("\\u003cu\\u003et-ws"), "{path}: {body}");
+        let data = page_data(path, &body);
+        assert!(
+            data.to_string().contains(&format!("Login {T_WORKSTREAM}")),
+            "{path}"
+        );
     }
+    let body = page(&w, &format!("/t/{ref_}")).await;
+    assert!(
+        body.contains(&format!("Login {}</a>", escaped(T_WORKSTREAM))),
+        "{body}"
+    );
+    assert!(!body.contains("<u>t-ws"), "task page shows raw HTML");
 }
 
 #[tokio::test]
@@ -2229,9 +2317,6 @@ const USAGE_JSON: [&str; 5] = [
     "/heatmaps.json",
     "/p/WEB/usage.json",
 ];
-
-/// autobahn's chart script: its path carries the server version.
-const CHARTS: &str = concat!("/static/charts-", env!("CARGO_PKG_VERSION"), ".js");
 
 fn usage_of(input: i64, output: i64, cost: f64) -> autobahn_server::usage::Usage {
     autobahn_server::usage::Usage {
@@ -2581,23 +2666,9 @@ async fn a_hidden_project_is_absent_from_usage_pages_json_totals_and_heatmaps() 
     assert!(h.to_string().contains(SECRET_TOKENS), "{h}");
 }
 
-/// The Heatmaps JSON of a page: the overview's data block holds it as
-/// `heatmaps`; the project page (not yet ported) has it in a
-/// `data-heatmaps` attribute.
+/// The Heatmaps JSON of a page: the data block holds it as `heatmaps`.
 fn heatmaps_of(path: &str, body: &str) -> serde_json::Value {
-    if path == "/" {
-        return overview_data(body)["heatmaps"].clone();
-    }
-    let raw = body
-        .split("data-heatmaps=\"")
-        .nth(1)
-        .unwrap_or_else(|| panic!("no data-heatmaps in {body}"))
-        .split('"')
-        .next()
-        .unwrap()
-        .replace("&#34;", "\"")
-        .replace("&#38;", "&");
-    serde_json::from_str(&raw).unwrap()
+    page_data(path, body)["heatmaps"].clone()
 }
 
 #[tokio::test]
@@ -2686,7 +2757,6 @@ async fn usage_pages_and_json_refuse_a_disallowed_host_and_writes() {
         .iter()
         .chain(USAGE_JSON.iter())
         .copied()
-        .chain(["/static/chart-4.6.3.umd.min.js", CHARTS])
         .collect();
     let client = reqwest::Client::new();
     for path in paths {
@@ -2719,7 +2789,6 @@ async fn every_ui_response_carries_the_script_csp() {
         .chain(USAGE_PAGES.iter())
         .chain(USAGE_JSON.iter())
         .copied()
-        .chain(["/static/chart-4.6.3.umd.min.js", CHARTS])
         .collect();
     for path in paths {
         let (status, headers, _) = fetch(&w, path).await;
@@ -2737,52 +2806,17 @@ async fn every_ui_response_carries_the_script_csp() {
     }
 }
 
-/// The sha256 recorded for the vendored Chart.js in static/README.md.
-fn recorded_chart_sha256() -> String {
-    let readme =
-        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/static/README.md")).unwrap();
-    let line = readme
-        .lines()
-        .find(|l| l.contains("chart-4.6.3.umd.min.js sha256:"))
-        .expect("README records the sha256");
-    line.split('`').nth(1).unwrap().to_string()
-}
-
 #[tokio::test]
-async fn the_vendored_scripts_are_served_as_javascript_with_the_recorded_checksum() {
-    use sha2::Digest;
+async fn the_vendored_chart_scripts_are_gone() {
     let w = world(&["SECRET"]).await;
-    let (status, headers, body) = fetch(&w, "/static/chart-4.6.3.umd.min.js").await;
-    assert_eq!(status, 200);
-    assert_eq!(
-        headers.get("content-type").unwrap(),
-        "text/javascript; charset=utf-8"
-    );
-    assert_eq!(
-        hex::encode(sha2::Sha256::digest(&body)),
-        recorded_chart_sha256()
-    );
-    assert!(body.starts_with(b"/*!\n * Chart.js v4.6.3"));
-    assert_eq!(
-        headers.get("cache-control").unwrap(),
-        "public, max-age=31536000, immutable"
-    );
-    let (status, headers, body) = fetch(&w, CHARTS).await;
-    assert_eq!(status, 200);
-    assert_eq!(
-        headers.get("cache-control").unwrap(),
-        "public, max-age=31536000, immutable"
-    );
-    // The unversioned path is gone.
-    assert_eq!(fetch(&w, "/static/charts.js").await.0, 401);
-    assert_eq!(
-        headers.get("content-type").unwrap(),
-        "text/javascript; charset=utf-8"
-    );
-    let text = String::from_utf8(body).unwrap();
-    // Labels go in as text, never as markup.
-    assert!(text.contains("textContent"));
-    assert!(!text.contains(".innerHTML"), "charts.js assigns innerHTML");
+    for path in [
+        "/static/chart-4.6.3.umd.min.js",
+        "/static/charts.js",
+        concat!("/static/charts-", env!("CARGO_PKG_VERSION"), ".js"),
+    ] {
+        // Not a UI route any more: the API's fallback asks for a token.
+        assert_eq!(fetch(&w, path).await.0, 401, "{path}");
+    }
 }
 
 #[tokio::test]
@@ -2856,37 +2890,84 @@ async fn overview_shows_heatmaps_and_a_spend_column() {
 }
 
 #[tokio::test]
-async fn project_page_has_a_usage_section_below_the_board_and_legend() {
+async fn project_page_has_a_usage_section_over_the_whole_project() {
     let w = usage_world().await;
-    let body = page(&w, "/p/WEB").await;
-    let at = |s: &str| {
-        body.find(s)
-            .unwrap_or_else(|| panic!("{s} missing: {body}"))
-    };
-    assert!(at("<h2>Board</h2>") < at("<h2>Workstreams</h2>"));
-    assert!(at("<h2>Workstreams</h2>") < at("<h2>Usage</h2>"));
-    assert!(at("<h2>Usage</h2>") < at("<h2>Recent activity</h2>"));
-    for want in [
-        "<td>worker attempts</td><td>pi-usage</td><td>m-usage</td>",
-        "<a href=\"/t/WEB-1\">WEB-1</a>",
-        "<td>Total</td>",
-        "data-heatmaps=\"",
-        "data-usage=\"",
-        "is notional",
-        "Not counted:",
-        "href=\"/p/WEB?days=7\"",
+    let data = project_data(&w, "/p/WEB").await;
+    // The sections' data: board, legend, usage report, heatmaps, activity.
+    for k in [
+        "columns",
+        "workstreams",
+        "usage",
+        "heatmaps",
+        "events",
+        "docs",
     ] {
-        assert!(body.contains(want), "{want} missing: {body}");
+        assert!(data.get(k).is_some(), "{k} missing: {data}");
     }
-    // OPS's spend is not WEB's.
-    assert!(!body.contains("2.50"), "{body}");
-    // A period link keeps a known workstream filter.
-    let body = page(&w, "/p/WEB?ws=login&days=90").await;
-    assert!(body.contains("<strong>90 days</strong>"), "{body}");
+    let usage = &data["usage"];
+    assert_eq!(usage["days"], 30);
+    assert!(usage["note"].as_str().unwrap().contains("is notional"));
     assert!(
-        body.contains("href=\"/p/WEB?ws=login&#38;days=7\""),
-        "{body}"
+        usage["not_covered"]
+            .as_str()
+            .unwrap()
+            .starts_with("Not counted:")
     );
+    assert_eq!(usage["projects"].as_array().unwrap().len(), 1, "{usage}");
+    assert_eq!(usage["projects"][0]["key"], "WEB");
+    assert!(cents(&usage["kinds"]["total"]["cost_usd"], 1.75), "{usage}");
+    let by_model = usage["by_model"].to_string();
+    assert!(
+        by_model.contains("pi-usage") && by_model.contains("m-usage"),
+        "{usage}"
+    );
+    assert_eq!(usage["top_tasks"][0]["task"], "WEB-1", "{usage}");
+    assert!(!data["heatmaps"]["days"].as_array().unwrap().is_empty());
+    // OPS's spend is not WEB's.
+    assert!(!data.to_string().contains("2.5"), "{data}");
+    // The offered periods, each a link back to this page.
+    let links: Vec<(i64, String, bool)> = data["period_links"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| {
+            (
+                l["days"].as_i64().unwrap(),
+                l["href"].as_str().unwrap().to_string(),
+                l["current"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        links,
+        [
+            (7, "/p/WEB?days=7".to_string(), false),
+            (30, "/p/WEB?days=30".to_string(), true),
+            (90, "/p/WEB?days=90".to_string(), false),
+            (365, "/p/WEB?days=365".to_string(), false),
+        ]
+    );
+    // A period link keeps a known workstream filter, and the usage section
+    // does not narrow to it.
+    let ws = project_data(&w, "/p/WEB?ws=login&days=90").await;
+    assert_eq!(ws["usage"]["days"], 90);
+    let links = ws["period_links"].to_string();
+    assert!(links.contains("/p/WEB?ws=login&days=7"), "{links}");
+    assert!(
+        ws["period_links"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["days"] == 90 && l["current"] == true)
+    );
+    assert_eq!(
+        ws["usage"]["kinds"],
+        project_data(&w, "/p/WEB?days=90").await["usage"]["kinds"]
+    );
+    assert_eq!(ws["heatmaps"], data["heatmaps"]);
+    // An unknown slug is not kept.
+    let bad = project_data(&w, "/p/WEB?ws=nope").await;
+    assert!(bad["period_links"][0]["href"] == "/p/WEB?days=7", "{bad}");
 }
 
 #[tokio::test]

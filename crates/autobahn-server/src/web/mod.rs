@@ -26,9 +26,7 @@ use axum::{Extension, Router};
 use serde::Deserialize;
 
 use crate::error::Error;
-use crate::model::{
-    Actor, Attempt, Event, INTAKE_TRUSTED, Project, Task, Workstream, ts,
-};
+use crate::model::{Actor, Attempt, Event, INTAKE_TRUSTED, Project, Task, Workstream, ts};
 use crate::service::accounting::TaskUsage;
 use crate::service::{CatchUpEvent, CatchUpQuery, DocScope, Service, TaskFilter};
 

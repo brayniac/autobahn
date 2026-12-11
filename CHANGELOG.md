@@ -8,11 +8,22 @@ and a `v<digit>` tag builds the server's Debian package.
 ### Upgrading
 
 - A proxy in front of the server must forward `/assets/`; otherwise
-  `/`, `/usage`, `/p/KEY/about` and `/d/KEY/path`, now drawn by scripts from
-  `/assets/`, are blank, as `/inbox` and `/activity` already are (0.1.22).
+  `/`, `/usage`, `/p/KEY`, `/p/KEY/about` and `/d/KEY/path`, now drawn by
+  scripts from `/assets/`, are blank, as `/inbox` and `/activity` already are
+  (0.1.22). Nothing is served from `/static/` any more (see Removed).
 
 ### Changed
 
+- autobahn-server: the project page `/p/KEY` is drawn by the Svelte app too
+  (AB-170), the last page that loaded the vendored Chart.js. The URL, `?ws=`
+  (a slug, `-` for tasks with no workstream, an unknown slug giving an empty
+  board with a note), `?days=`, the board and its counts, the workstream
+  legend and colours, the usage section (which covers the whole project and
+  ignores `?ws=`), recent activity, the docs list, the "N open tasks are not
+  shown" line on a truncated board, the tab title and `/p/KEY/usage.json` are
+  unchanged; the page now needs JavaScript. The cost heatmap rounds a half
+  cent to even, as the usage tables do ($0.125 shows as $0.12; it showed
+  $0.13). The usage tables on `/p/KEY` and `/usage` are one component.
 - autobahn-server: the overview `/` is drawn by the Svelte app too (AB-169).
   The URL, `?days=` (the spend column's period), the rows and their order,
   the badges and the reasons in their `title`, the counts, the relative last
@@ -24,7 +35,7 @@ and a `v<digit>` tag builds the server's Debian package.
   JSON at `/overview.json`, under the same Host check. The heatmaps are
   drawn by the app's own bundle, with the same colour steps and the
   cost/tokens toggle; `/` no longer loads the vendored `chart.js` and
-  `charts.js` (`/p/KEY` still does).
+  `charts.js`.
 - autobahn-server: the overview's "Needs you" badge now means only what the
   owner decides: a handoff with open questions or a proposed task waiting for
   `accept_task`. A project whose attention items are a task in review, a
@@ -53,6 +64,14 @@ and a `v<digit>` tag builds the server's Debian package.
   unchanged; the pages now need JavaScript. Their data is also served as
   JSON at `/p/KEY/about.json` and `/d.json/KEY/path`, under the same Host
   check.
+
+### Removed
+
+- autobahn-server: the vendored `chart.js` and `charts.js` and their
+  `/static/chart-4.6.3.umd.min.js` and `/static/charts-<version>.js` routes
+  (AB-170). No page loads them since `/p/KEY` moved to the Svelte app, which
+  bundles Chart.js 4.6.3 from npm. The paths now answer 401 like any unknown
+  path without a token.
 
 ## 0.1.22 - 2026-12-10
 

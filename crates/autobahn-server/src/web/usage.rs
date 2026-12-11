@@ -160,7 +160,6 @@ impl Spend {
         self.totals.merge(t);
         self.tokens = self.totals.tokens();
     }
-
 }
 
 /// Spend by kind. `lead_unattributed` is part of `lead`.
@@ -202,7 +201,6 @@ pub(super) struct ModelRow {
     #[serde(flatten)]
     pub spend: Spend,
 }
-
 
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]

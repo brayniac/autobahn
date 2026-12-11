@@ -5510,9 +5510,10 @@ Renaming a project's key is not an MCP tool; see "Renaming a project".
 autobahn-server serves read-only HTML pages (AB-6) so the owner can see
 project status, including tasks other actors proposed, without an agent
 session. The code is `crates/autobahn-server/src/web/`. `/inbox` and
-`/activity` are served by the Svelte app in `web/`; the other pages are askama
-templates in `crates/autobahn-server/templates/web/`. The migration plan and
-the remaining pages are in `docs/journal/2026-12-10-web-ui-svelte.md`.
+`/activity` are served by the Svelte app in `web/`, as are every other page
+except the task page `/t/{REF}`, which is an askama template in
+`crates/autobahn-server/templates/web/`. The migration plan and the remaining
+page are in `docs/journal/2026-12-10-web-ui-svelte.md`.
 
 The app:
 
@@ -5564,7 +5565,7 @@ The app:
 | Route | Page |
 |---|---|
 | `/` | One row per project, active or not: a status badge, tasks in backlog, ready, in progress, review and blocked, proposed tasks, attention items, last activity as a relative time, and notional spend over the period (`?days=`, default 30). Below the table, the three heatmaps across every visible project. Served by the Svelte app (`web/src/pages/Overview.svelte`, heatmaps in `web/src/lib/Heatmap.svelte`); the badge, its reason and the relative last-activity time are decided in Rust (`status_badge`, `rel_age`) and reach the page as data. |
-| `/p/{KEY}` | Board by state (backlog, ready, in_progress, review, blocked) with ref, title, priority, labels, assignee or lease holder, a `proposed` tag, and the creator when that actor is held; workstreams; recent activity; docs. A task with a workstream shows the workstream's name as a coloured label linking to `/p/{KEY}?ws={slug}`; the colour is the workstream's position by creation time (then slug) in a fixed ten-colour palette, the same on the board, legend and task page, so the first ten workstreams of a project never share one. `?ws={slug}` shows only that workstream's tasks, with a heading that links back to the unfiltered board; `?ws=-` shows the tasks with no workstream (`-` cannot be a slug, so `?ws=none` is a workstream whose slug is `none`); a slug that names no workstream in the project gives an empty board with a note, not an error. The filter reuses `search_tasks`; a filtered board counts its own tasks, and for a known workstream warns when the workstream has more open tasks than the 100 shown. The workstreams table is a legend: each workstream's coloured label (goal on hover) with open and done counts, linking to the filtered board. Below the board and the legend, a usage section for the period (`?days=`, default 30; the period links keep a known `?ws=`): spend per day by kind (chart), spend by kind, by model and worker, the top 10 tasks by spend, and the three heatmaps for the project. |
+| `/p/{KEY}` | Board by state (backlog, ready, in_progress, review, blocked) with ref, title, priority, labels, assignee or lease holder, a `proposed` tag, and the creator when that actor is held; workstreams; recent activity; docs. A task with a workstream shows the workstream's name as a coloured label linking to `/p/{KEY}?ws={slug}`; the colour is the workstream's position by creation time (then slug) in a fixed ten-colour palette, the same on the board, legend and task page, so the first ten workstreams of a project never share one. `?ws={slug}` shows only that workstream's tasks, with a heading that links back to the unfiltered board; `?ws=-` shows the tasks with no workstream (`-` cannot be a slug, so `?ws=none` is a workstream whose slug is `none`); a slug that names no workstream in the project gives an empty board with a note, not an error. The filter reuses `search_tasks`; a filtered board counts its own tasks, and for a known workstream warns when the workstream has more open tasks than the 100 shown. The workstreams table is a legend: each workstream's coloured label (goal on hover) with open and done counts, linking to the filtered board. Below the board and the legend, a usage section for the period (`?days=`, default 30; the period links keep a known `?ws=`): spend per day by kind (chart), spend by kind, by model and worker, the top 10 tasks by spend, and the three heatmaps for the project. Served by the Svelte app (`web/src/pages/Project.svelte`); the shell carries `ProjectData` (the board's columns and cards with each workstream's palette index, the legend, the usage `Report`, the heatmaps, the period links, the recent events and the docs). `workstream_colors` stays in Rust. A truncated board says how many open tasks it leaves out (`missing`). |
 | `/p/{KEY}/about` | The project's summary, rendered as markdown, and a link back to `/p/{KEY}`. Linked from the project page only when the summary is not empty. With an empty summary the page says "No summary." Served by the Svelte app (`web/src/pages/About.svelte`); the server renders the markdown and the page inserts it with `{@html}`. |
 | `/inbox` | Proposed tasks, newest first, across projects, with creator and the first 300 characters of the body. Served by the Svelte app (`web/src/pages/Inbox.svelte`). |
 | `/t/{KEY-N}` | Body, acceptance, handoffs (markdown), attempts with review verdicts and findings and each attempt's tokens and notional cost, usage totals with a link to the attempts table, history. A task with a workstream shows the workstream's label next to its state and priority, linking to the filtered board. |
@@ -5676,9 +5677,9 @@ and says how many it leaves out; per project the overview calls `project_brief`,
 
 The usage pages are `/usage`, a usage section on `/p/{KEY}`, heatmaps and a
 spend column on `/`, the JSON endpoints in the table above, and per-attempt
-cost on the task page. The code is `crates/autobahn-server/src/web/usage.rs`,
-with the templates `usage.html`, `usage_tables.html`, `heatmaps.html` and
-`scripts.html`.
+cost on the task page. The code is `crates/autobahn-server/src/web/usage.rs`
+and the Svelte components `web/src/lib/UsageChart.svelte`, `UsageTables.svelte`
+and `Heatmap.svelte`.
 
 Data. Every figure comes from the service layer:
 
@@ -5714,27 +5715,22 @@ counted: lead sessions before server 0.1.20 and ones that never called
 without usage (they count as records only); work outside autobahn attempts,
 reviews and lead sessions; hidden projects.
 
-Charts. The pages load two scripts from the binary (`include_bytes!`):
-`/static/chart-4.6.3.umd.min.js`, Chart.js 4.6.3 vendored byte for byte from
-its npm tarball, and `/static/charts-<server version>.js`, autobahn's own
-script (the version in the path changes the URL on each release); both are
-served with
-`cache-control: public, max-age=31536000, immutable`. Source,
-checksum and the update steps are in
-`crates/autobahn-server/static/README.md`; a test compares the served bytes
-with the recorded sha256. Chart.js draws the bar and line charts on a
-canvas, labels and tooltips included, so a name never becomes markup; it
-has no calendar heatmap, so `charts.js` draws the three heatmaps as SVG built
-with `createElementNS` and `textContent`. The spend heatmap has buttons to
-switch between notional cost and total tokens.
+Charts. Chart.js 4.6.3 is an npm dependency of `web/`, pinned to the exact
+version; `npm ci` checks the tarball's integrity hash from the lockfile. Only
+the bar and line controllers are imported, so the bundler drops the rest.
+Chart.js draws the charts on a canvas, labels and tooltips included, so a name
+never becomes markup. It has no calendar heatmap, so `Heatmap.svelte` draws
+the three heatmaps as SVG, with Svelte's text escaping. The spend heatmap has
+buttons to switch between notional cost and total tokens, and its cost figures
+go through `usd()` (`web/src/lib/format.ts`), which rounds a half cent to even
+as Rust's `{:.2}` does.
 
-The CSP has no `connect-src`, so the script cannot fetch the JSON
-endpoints. Each page embeds the same JSON in a `data-usage` or
-`data-heatmaps` attribute instead, written by the same function as the
-endpoint. That JSON has `<`, `>` and `&` written as `\u003c`, `\u003e` and
-`\u0026` (`safe_json`), and the attribute goes through askama's HTML
-escaping as well. Every figure the charts show is also in a table on the
-page, except the per-day chart and the heatmaps, which need JavaScript.
+The CSP has no `connect-src`, so the app cannot fetch the JSON endpoints.
+Each page's shell embeds its data in a `<script type="application/json">`
+block instead, written by the same function as the endpoint. That JSON has
+`<`, `>` and `&` written as `\u003c`, `\u003e` and `\u0026` (`safe_json`).
+Every figure the charts show is also in a table on the page, except the
+per-day chart and the heatmaps, which need JavaScript.
 
 Colours come from the theme's variables. In the light set the heatmap ramp
 is `#e4e6ea` (empty), `#67a9cf`, `#3690c0`, `#02818a`, `#014636`; the kind
@@ -5744,9 +5740,8 @@ with tokens as a `#1d1d1f` line. The dark set has a ramp from `#2a2e34`
 `#56b4e9`, `#e69f00`, `#b294d9` with a `#e6e6e6` tokens line. None is a
 status-badge or workstream colour. A heatmap square carries the class
 `l0`..`l4` and the theme fills it, so a colour scheme change redraws nothing;
-the charts read `--chart-*` when they draw (`UsageChart.svelte` on `/usage`,
-`static/charts.js` on `/p/KEY`) and are drawn again when
-`prefers-color-scheme` changes.
+the charts read `--chart-*` when they draw (`UsageChart.svelte`) and are
+drawn again when `prefers-color-scheme` changes.
 No text is drawn over a data colour; a heatmap square's value is in its
 `title`.
 
