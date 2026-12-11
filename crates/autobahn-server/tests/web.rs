@@ -299,19 +299,30 @@ const PAGES: [&str; 7] = [
 async fn overview_lists_visible_projects_with_counts() {
     let w = world(&["SECRET"]).await;
     let body = page(&w, "/").await;
-    for want in ["/p/WEB", "Website", "/p/OPS", "Operations", "globex"] {
+    for want in ["WEB", "Website", "OPS", "Operations", "globex"] {
         assert!(body.contains(want), "{want} missing: {body}");
     }
     assert_no_hidden("/", &body);
     // WEB: one backlog (the proposed task), one in progress, one proposed.
-    let row = body.split("<tr>").find(|r| r.contains("/p/WEB")).unwrap();
-    let cells: Vec<&str> = row
-        .split("<td class=\"n\">")
-        .skip(1)
-        .map(|c| c.split('<').next().unwrap())
-        .collect();
-    // backlog, ready, in progress, review, blocked, proposed, attention
-    assert_eq!(cells, ["1", "0", "1", "0", "0", "1", "1"], "{row}");
+    let row = overview_row(&body, "WEB");
+    let counts: Vec<i64> = [
+        "backlog",
+        "ready",
+        "in_progress",
+        "review",
+        "blocked",
+        "proposed",
+        "attention",
+    ]
+    .iter()
+    .map(|f| row[f].as_i64().unwrap_or_else(|| panic!("{f}: {row}")))
+    .collect();
+    assert_eq!(counts, [1, 0, 1, 0, 0, 1, 1], "{row}");
+    // The heatmaps are drawn by the app's own bundle, not the vendored scripts.
+    assert!(!body.contains("/static/"), "{body}");
+    // The page is the Svelte shell, and `/overview.json` is its data.
+    let json = json_and_shell(&w, "/", "/overview.json").await;
+    assert_eq!(json, overview_data(&body));
 }
 
 #[tokio::test]
@@ -951,7 +962,7 @@ async fn an_exclusion_survives_a_project_rename() {
 async fn without_an_exclusion_every_project_shows() {
     let w = world(&[]).await;
     let body = page(&w, "/").await;
-    assert!(body.contains("/p/SECRET"), "{body}");
+    assert_eq!(overview_row(&body, "SECRET")["name"], "Hush", "{body}");
     let body = page(&w, "/inbox").await;
     assert!(body.contains("hidden-proposed-title"), "{body}");
     page(&w, "/t/SECRET-1").await;
@@ -1542,37 +1553,33 @@ async fn badge_world(ui_exclude: &[&str]) -> World {
     }
 }
 
+/// The overview's data, from the page's data block.
+fn overview_data(body: &str) -> serde_json::Value {
+    page_data("/", body)
+}
+
+/// The overview's JSON row for project `key`.
+fn overview_row(body: &str, key: &str) -> serde_json::Value {
+    let data = overview_data(body);
+    data["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["key"] == key)
+        .unwrap_or_else(|| panic!("{key} has no row in the overview: {data}"))
+        .clone()
+}
+
 /// The status badge of the overview row for project `key`: the label, the
 /// class, and the reason in its `title`.
 fn badge_of(body: &str, key: &str) -> (String, String, String) {
-    let row = overview_row(body, key);
-    let cell = row
-        .split("class=\"badge ")
-        .nth(1)
-        .and_then(|c| c.split("</span>").next())
-        .unwrap_or_else(|| panic!("{key} has no badge: {row}"));
-    let class = cell.split('"').next().unwrap().to_string();
-    let reason = cell
-        .split("title=\"")
-        .nth(1)
-        .and_then(|c| c.split('"').next())
-        .unwrap_or_default()
-        .to_string();
-    let label = cell
-        .split('>')
-        .nth(1)
-        .and_then(|c| c.split('<').next())
-        .unwrap_or_default()
-        .to_string();
-    (label, class, reason)
-}
-
-/// The overview's `<tr>` for project `key`.
-fn overview_row(body: &str, key: &str) -> String {
-    body.split("<tr>")
-        .find(|r| r.contains(&format!("/p/{key}")))
-        .unwrap_or_else(|| panic!("{key} has no row in the overview: {body}"))
-        .to_string()
+    let b = overview_row(body, key)["badge"].clone();
+    let get = |f: &str| {
+        b[f].as_str()
+            .unwrap_or_else(|| panic!("{key} badge has no {f}: {b}"))
+            .to_string()
+    };
+    (get("label"), get("class"), get("reason"))
 }
 
 #[tokio::test]
@@ -1580,12 +1587,8 @@ async fn overview_badges_name_the_rule_behind_them() {
     let w = badge_world(&["HUSH"]).await;
     let body = page(&w, "/").await;
 
-    // The customer column is gone; the customer is in the link's title.
-    assert!(!body.contains("<th>Customer</th>"), "{body}");
-    assert!(
-        overview_row(&body, "READY").contains("title=\"acme\""),
-        "{body}"
-    );
+    // The customer is in the project link's title.
+    assert_eq!(overview_row(&body, "READY")["customer"], "acme", "{body}");
     assert_no_hidden("/", &body);
 
     let want = [
@@ -1670,17 +1673,13 @@ async fn overview_badges_name_the_rule_behind_them() {
         "PAUSED",
     ]
     .into();
-    let at: Vec<usize> = order
+    let rows: Vec<String> = overview_data(&body)["projects"]
+        .as_array()
+        .unwrap()
         .iter()
-        .map(|k| {
-            body.find(&format!("href=\"/p/{k}\""))
-                .unwrap_or_else(|| panic!("{k} has no link: {body}"))
-        })
+        .map(|r| r["key"].as_str().unwrap().to_string())
         .collect();
-    assert!(
-        at.windows(2).all(|w| w[0] < w[1]),
-        "row order {at:?}: {body}"
-    );
+    assert_eq!(rows, order, "row order");
 }
 
 #[tokio::test]
@@ -1693,18 +1692,13 @@ async fn overview_last_activity_is_relative_and_carries_the_exact_time() {
     // Everything in the fixture happened at BADGE_START, so at that instant
     // each project with an event reads "just now".
     let body = page(&w, "/").await;
-    assert!(
-        overview_row(&body, "READY").contains(">just now</td>"),
-        "{body}"
-    );
-    assert!(
-        overview_row(&body, "READY").contains(&format!("title=\"{BADGE_START_UTC}\"")),
-        "{body}"
-    );
+    let ready = overview_row(&body, "READY");
+    assert_eq!(ready["last_activity"], "just now", "{body}");
+    assert_eq!(ready["last_activity_at"], BADGE_START_UTC, "{body}");
     // A project whose events are gone says so, and has no timestamp.
     let empty = overview_row(&body, "EMPTY");
-    assert!(empty.contains(">never</td>"), "{body}");
-    assert!(!empty.contains("title=\"20"), "{body}");
+    assert_eq!(empty["last_activity"], "never", "{body}");
+    assert!(empty["last_activity_at"].is_null(), "{body}");
 
     for (age, want) in [
         (MINUTE - 1, "just now"),
@@ -1721,9 +1715,10 @@ async fn overview_last_activity_is_relative_and_carries_the_exact_time() {
     ] {
         w.svc.clock().set(BADGE_START + age);
         let body = page(&w, "/").await;
-        assert!(
-            overview_row(&body, "READY").contains(&format!(">{want}</td>")),
-            "{want}: {body}"
+        assert_eq!(
+            overview_row(&body, "READY")["last_activity"],
+            want,
+            "{body}"
         );
     }
 }
@@ -2182,7 +2177,8 @@ const WANT_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' 
 
 /// The new pages and JSON endpoints.
 const USAGE_PAGES: [&str; 3] = ["/usage", "/", "/p/WEB"];
-const USAGE_JSON: [&str; 4] = [
+const USAGE_JSON: [&str; 5] = [
+    "/overview.json",
     "/usage.json",
     "/usage.json?days=7",
     "/heatmaps.json",
@@ -2540,8 +2536,13 @@ async fn a_hidden_project_is_absent_from_usage_pages_json_totals_and_heatmaps() 
     assert!(h.to_string().contains(SECRET_TOKENS), "{h}");
 }
 
-/// The Heatmaps JSON in a page's `data-heatmaps` attribute.
-fn heatmaps_attr(body: &str) -> serde_json::Value {
+/// The Heatmaps JSON of a page: the overview's data block holds it as
+/// `heatmaps`; the project page (not yet ported) has it in a
+/// `data-heatmaps` attribute.
+fn heatmaps_of(path: &str, body: &str) -> serde_json::Value {
+    if path == "/" {
+        return overview_data(body)["heatmaps"].clone();
+    }
     let raw = body
         .split("data-heatmaps=\"")
         .nth(1)
@@ -2557,7 +2558,7 @@ fn heatmaps_attr(body: &str) -> serde_json::Value {
 #[tokio::test]
 async fn the_overview_heatmaps_leave_out_hidden_projects() {
     let w = usage_world().await;
-    let h = heatmaps_attr(&page(&w, "/").await);
+    let h = heatmaps_of("/", &page(&w, "/").await);
     let d = h["days"]
         .as_array()
         .unwrap()
@@ -2569,7 +2570,7 @@ async fn the_overview_heatmaps_leave_out_hidden_projects() {
     assert_eq!(d["tokens"], 4200, "{h}");
     assert!(!h.to_string().contains(SECRET_TOKENS), "{h}");
     // The project page's own heatmaps are WEB's alone.
-    let p = heatmaps_attr(&page(&w, "/p/WEB").await);
+    let p = heatmaps_of("/p/WEB", &page(&w, "/p/WEB").await);
     let d = p["days"]
         .as_array()
         .unwrap()
@@ -2781,32 +2782,32 @@ async fn html_in_titles_and_names_reaches_the_json_escaped() {
 }
 
 #[tokio::test]
-async fn overview_shows_heatmaps_and_a_spend_column_after_status() {
+async fn overview_shows_heatmaps_and_a_spend_column() {
     let w = usage_world().await;
     let body = page(&w, "/").await;
-    let header = body
-        .split("<tr>")
-        .nth(1)
-        .unwrap()
-        .split("</tr>")
-        .next()
-        .unwrap();
+    let data = overview_data(&body);
+    assert_eq!(data["period"]["days"], 30, "{data}");
     assert!(
-        header.starts_with("<th>Project</th><th>Status</th>"),
-        "{header}"
+        cents(&overview_row(&body, "WEB")["spend_usd"], 1.75),
+        "{data}"
     );
     assert!(
-        header.ends_with("<th class=\"n\">Spend 30 d (USD)</th>"),
-        "{header}"
+        cents(&overview_row(&body, "OPS")["spend_usd"], 2.50),
+        "{data}"
     );
-    assert!(overview_row(&body, "WEB").contains("<td class=\"n spend\">1.75</td>"));
-    assert!(overview_row(&body, "OPS").contains("<td class=\"n spend\">2.50</td>"));
-    assert!(body.contains("data-heatmaps=\""), "{body}");
-    assert!(body.contains("Activity, completions and spend"), "{body}");
-    assert!(body.contains("is notional"), "{body}");
-    assert!(body.contains("Not counted:"), "{body}");
-    let body = page(&w, "/?days=7").await;
-    assert!(body.contains("Spend 7 d (USD)"), "{body}");
+    let heat = &data["heatmaps"];
+    assert!(!heat["days"].as_array().unwrap().is_empty(), "{heat}");
+    assert!(heat["note"].as_str().unwrap().contains("is notional"));
+    assert!(
+        heat["not_covered"]
+            .as_str()
+            .unwrap()
+            .starts_with("Not counted:")
+    );
+    // `/overview.json` is the same data, for the same `?days=`.
+    let same = json_and_shell(&w, "/?days=7", "/overview.json?days=7").await;
+    assert_eq!(same["period"]["days"], 7, "{same}");
+    assert_eq!(json(&w, "/overview.json").await["period"]["days"], 30);
 }
 
 #[tokio::test]
@@ -2932,7 +2933,7 @@ async fn the_period_leaves_out_older_records() {
     assert!(month["by_model"].to_string().contains("m-usage"), "{month}");
     let body = page(&w, "/?days=7").await;
     assert!(
-        overview_row(&body, "OPS").contains("<td class=\"n spend\">0.00</td>"),
+        cents(&overview_row(&body, "OPS")["spend_usd"], 0.0),
         "{body}"
     );
 }

@@ -8,3 +8,8 @@ export function usd(v: number): string {
   }
   return v.toFixed(2);
 }
+
+/** An integer with thousands separators, as the heatmaps show counts. */
+export function num(v: number): string {
+  return v.toLocaleString("en-US");
+}

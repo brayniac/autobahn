@@ -5563,7 +5563,7 @@ The app:
 
 | Route | Page |
 |---|---|
-| `/` | One row per project, active or not: a status badge, tasks in backlog, ready, in progress, review and blocked, proposed tasks, attention items, last activity as a relative time, and notional spend over the period (`?days=`, default 30). Below the table, the three heatmaps across every visible project. |
+| `/` | One row per project, active or not: a status badge, tasks in backlog, ready, in progress, review and blocked, proposed tasks, attention items, last activity as a relative time, and notional spend over the period (`?days=`, default 30). Below the table, the three heatmaps across every visible project. Served by the Svelte app (`web/src/pages/Overview.svelte`, heatmaps in `web/src/lib/Heatmap.svelte`); the badge, its reason and the relative last-activity time are decided in Rust (`status_badge`, `rel_age`) and reach the page as data. |
 | `/p/{KEY}` | Board by state (backlog, ready, in_progress, review, blocked) with ref, title, priority, labels, assignee or lease holder, a `proposed` tag, and the creator when that actor is held; workstreams; recent activity; docs. A task with a workstream shows the workstream's name as a coloured label linking to `/p/{KEY}?ws={slug}`; the colour is the workstream's position by creation time (then slug) in a fixed ten-colour palette, the same on the board, legend and task page, so the first ten workstreams of a project never share one. `?ws={slug}` shows only that workstream's tasks, with a heading that links back to the unfiltered board; `?ws=-` shows the tasks with no workstream (`-` cannot be a slug, so `?ws=none` is a workstream whose slug is `none`); a slug that names no workstream in the project gives an empty board with a note, not an error. The filter reuses `search_tasks`; a filtered board counts its own tasks, and for a known workstream warns when the workstream has more open tasks than the 100 shown. The workstreams table is a legend: each workstream's coloured label (goal on hover) with open and done counts, linking to the filtered board. Below the board and the legend, a usage section for the period (`?days=`, default 30; the period links keep a known `?ws=`): spend per day by kind (chart), spend by kind, by model and worker, the top 10 tasks by spend, and the three heatmaps for the project. |
 | `/p/{KEY}/about` | The project's summary, rendered as markdown, and a link back to `/p/{KEY}`. Linked from the project page only when the summary is not empty. With an empty summary the page says "No summary." Served by the Svelte app (`web/src/pages/About.svelte`); the server renders the markdown and the page inserts it with `{@html}`. |
 | `/inbox` | Proposed tasks, newest first, across projects, with creator and the first 300 characters of the body. Served by the Svelte app (`web/src/pages/Inbox.svelte`). |
@@ -5580,6 +5580,7 @@ JSON endpoints, beside the pages and under the same Host check, no token:
 | `/activity.json?hours=N` | The activity page's data, as embedded in `/activity`: `hours` (after clamping), `dropped_older`, `stopped_at` (the time of the newest event shown when the read stopped early, else null), `events_read_max`, `limit`, and `items`, each with `at`, `actor`, `kind`, `project`, `task`, `task_title`, `data`, `handoff_title` and `left_to_do`. Hidden projects' events are left out. |
 | `/p/{KEY}/about.json` | The about page's data: `key`, `name` and `summary_html` (the summary through `markdown::render`, or null when the summary is empty). A hidden or missing key answers 404. |
 | `/d.json/{KEY}/{path}` | The doc page's data: `title`, `project`, `path`, `version`, `updated_by`, `updated_at` and `html` (the body through `markdown::render`). The prefix is `/d.json/` because a doc path may itself end in `.json`. A hidden project or a missing doc answers 404. |
+| `/overview.json?days=N` | The overview's data, as embedded in `/`: `period` (`days`, `from`, `to`), `projects` (in page order; each with `key`, `name`, `customer`, `badge` with `label`, `class` and `reason`, the task counts, `proposed`, `attention`, `last_activity`, `last_activity_at` or null, and `spend_usd`) and `heatmaps` (as `/heatmaps.json`). Hidden projects are left out of the rows and the heatmap sums. |
 | `/usage.json?days=N` | The `/usage` page's figures. |
 | `/heatmaps.json` | The overview's heatmaps: events, completions, notional cost and tokens per UTC day over the last 365 days, across visible projects. |
 | `/p/{KEY}/usage.json?days=N` | The project page's usage section: `usage` (as `/usage.json`, for the one project, top 10 tasks) and `heatmaps`. A hidden key answers 404, like a missing one. |
@@ -5738,8 +5739,10 @@ with tokens as a `#1d1d1f` line. The dark set has a ramp from `#2a2e34`
 (empty) to `#a0e6e0`, so busier days are brighter, and the series
 `#56b4e9`, `#e69f00`, `#b294d9` with a `#e6e6e6` tokens line. None is a
 status-badge or workstream colour. A heatmap square carries the class
-`l0`..`l4` and the theme fills it; `static/charts.js` reads `--chart-*`
-when it draws and redraws the charts when `prefers-color-scheme` changes.
+`l0`..`l4` and the theme fills it, so a colour scheme change redraws nothing;
+the charts read `--chart-*` when they draw (`UsageChart.svelte` on `/usage`,
+`static/charts.js` on `/p/KEY`) and are drawn again when
+`prefers-color-scheme` changes.
 No text is drawn over a data colour; a heatmap square's value is in its
 `title`.
 

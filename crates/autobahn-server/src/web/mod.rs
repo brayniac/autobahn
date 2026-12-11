@@ -154,6 +154,7 @@ fn viewer() -> Actor {
 pub fn router(hosts: Arc<Vec<String>>, exclude: Vec<String>) -> Router<Service> {
     Router::new()
         .route("/", get(overview))
+        .route("/overview.json", get(overview_json))
         .route("/heatmaps.json", get(usage::heatmaps_json))
         .route("/usage", get(usage::usage_page))
         .route("/usage.json", get(usage::usage_json))
@@ -424,14 +425,6 @@ const KIND_PHRASES: [(&str, &str, &str); 7] = [
     ("blocked", "blocked", "blocked"),
 ];
 
-/// A project's status badge: the text it shows, its CSS class and the reason
-/// for its `title`. It always carries the text, so it reads without colour.
-struct Badge {
-    label: String,
-    class: &'static str,
-    reason: String,
-}
-
 /// Which badge a project gets, as the first rule that matches:
 ///
 /// 1. the project's own status, when it is not active;
@@ -447,7 +440,7 @@ fn status_badge(
     status: &str,
     attention: &std::collections::HashMap<String, usize>,
     counts: &std::collections::BTreeMap<String, i64>,
-) -> Badge {
+) -> app::OverviewBadge {
     let n = |s: &str| counts.get(s).copied().unwrap_or(0);
     let kinds = |ks: &[&str]| -> Vec<String> {
         ks.iter()
@@ -465,7 +458,7 @@ fn status_badge(
             .collect()
     };
     if status != "active" {
-        return Badge {
+        return app::OverviewBadge {
             label: status.to_string(),
             class: "quiet",
             reason: format!("the project is {status}"),
@@ -473,7 +466,7 @@ fn status_badge(
     }
     let needs = kinds(&NEEDS_YOU_KINDS);
     if !needs.is_empty() {
-        return Badge {
+        return app::OverviewBadge {
             label: "Needs you".into(),
             class: "needs-you",
             reason: needs.join(", "),
@@ -481,28 +474,28 @@ fn status_badge(
     }
     let lead = kinds(&WITH_LEAD_KINDS);
     if !lead.is_empty() {
-        return Badge {
+        return app::OverviewBadge {
             label: "With lead".into(),
             class: "with-lead",
             reason: lead.join(", "),
         };
     }
     if n("in_progress") > 0 {
-        return Badge {
+        return app::OverviewBadge {
             label: "Moving".into(),
             class: "moving",
             reason: format!("{} in progress", n("in_progress")),
         };
     }
     if n("blocked") > 0 {
-        return Badge {
+        return app::OverviewBadge {
             label: "Waiting".into(),
             class: "waiting",
             reason: format!("{} blocked", n("blocked")),
         };
     }
     if n("ready") > 0 {
-        return Badge {
+        return app::OverviewBadge {
             label: "Ready".into(),
             class: "ready",
             reason: format!("{} ready", n("ready")),
@@ -519,49 +512,11 @@ fn status_badge(
     } else {
         "no open tasks".to_string()
     };
-    Badge {
+    app::OverviewBadge {
         label: "Quiet".into(),
         class: "quiet",
         reason,
     }
-}
-
-struct ProjectRow {
-    key: String,
-    name: String,
-    /// The customer's slug, in the project link's `title`.
-    customer: String,
-    badge: Badge,
-    /// The project is paused or done; such rows sort after the active ones.
-    inactive: bool,
-    backlog: i64,
-    ready: i64,
-    in_progress: i64,
-    review: i64,
-    blocked: i64,
-    proposed: usize,
-    attention: usize,
-    /// "just now", "N min ago", ... or "never".
-    last_activity: String,
-    /// The exact UTC time of the last event, in the cell's `title`; empty
-    /// when there are no events.
-    last_activity_at: String,
-    /// Notional cost over the overview's period, to the cent.
-    spend: String,
-}
-
-#[derive(Template)]
-#[template(path = "web/overview.html")]
-struct OverviewPage {
-    title: String,
-    rows: Vec<ProjectRow>,
-    /// The period of the spend column.
-    period: usage::Period,
-    periods: Vec<usage::PeriodLink>,
-    /// The heatmaps' data across visible projects, as JSON.
-    heat_json: String,
-    note: &'static str,
-    not_covered: &'static str,
 }
 
 async fn overview(
@@ -569,9 +524,31 @@ async fn overview(
     Extension(ui): Extension<Arc<Ui>>,
     Query(q): Query<usage::DaysQuery>,
 ) -> Page {
+    Ok(app::shell(
+        "overview.html",
+        &overview_data(&svc, &ui, q.days).await?,
+    )?)
+}
+
+/// `/overview.json`: the overview's data, for any `?days=`.
+async fn overview_json(
+    State(svc): State<Service>,
+    Extension(ui): Extension<Arc<Ui>>,
+    Query(q): Query<usage::DaysQuery>,
+) -> Result<Response, WebError> {
+    Ok(usage::json_response(
+        &overview_data(&svc, &ui, q.days).await?,
+    ))
+}
+
+async fn overview_data(
+    svc: &Service,
+    ui: &Ui,
+    days: Option<i64>,
+) -> Result<app::OverviewData, WebError> {
     let v = viewer();
-    let hidden = Hidden::load(&svc, &v, &ui).await?;
-    let period = usage::Period::ending(svc.clock().now(), q.days);
+    let hidden = Hidden::load(svc, &v, ui).await?;
+    let period = usage::Period::ending(svc.clock().now(), days);
     // Attention items by kind, per project. Needs you and With lead count
     // these; the other badge rules use the task counts from `project_brief`.
     // The badge adds no query.
@@ -628,7 +605,7 @@ async fn overview(
         } else {
             (0, 0)
         };
-        rows.push(ProjectRow {
+        rows.push(app::OverviewRow {
             backlog: n("backlog"),
             ready: n("ready"),
             in_progress: n("in_progress"),
@@ -640,12 +617,8 @@ async fn overview(
                 Some(e) => rel_age(now, e.at),
                 None => "never".to_string(),
             },
-            last_activity_at: brief
-                .recent_events
-                .first()
-                .map(|e| ts::fmt(e.at))
-                .unwrap_or_default(),
-            spend: format!("{spend:.2}"),
+            last_activity_at: brief.recent_events.first().map(|e| ts::fmt(e.at)),
+            spend_usd: spend,
             key: p.key,
             name: p.name,
             customer: p.customer,
@@ -655,20 +628,13 @@ async fn overview(
     }
     // Active projects first, then paused and done ones, each group by key.
     rows.sort_by(|a, b| (a.inactive, &a.key).cmp(&(b.inactive, &b.key)));
-    let visible = usage::visible_projects(&svc, &v, &hidden).await?;
-    let heat = usage::heatmaps(&svc, &v, &visible, now).await?;
-    Ok(Html(
-        OverviewPage {
-            title: "Projects".into(),
-            rows,
-            periods: usage::period_links("/", "", period.days),
-            period,
-            heat_json: usage::safe_json(&heat),
-            note: crate::service::accounting::COST_NOTE,
-            not_covered: usage::NOT_COVERED,
-        }
-        .render()?,
-    ))
+    let visible = usage::visible_projects(svc, &v, &hidden).await?;
+    let heatmaps = usage::heatmaps(svc, &v, &visible, now).await?;
+    Ok(app::OverviewData {
+        period,
+        projects: rows,
+        heatmaps,
+    })
 }
 
 // ---- Project page ---------------------------------------------------------

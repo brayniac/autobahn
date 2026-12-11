@@ -10,7 +10,7 @@ from a CDN, and there is no Node toolchain or build step.
 | File | What | Source | Licence |
 |---|---|---|---|
 | `chart-4.6.3.umd.min.js` | Chart.js 4.6.3, the UMD build | `dist/chart.umd.min.js` in the npm tarball <https://registry.npmjs.org/chart.js/-/chart.js-4.6.3.tgz> | MIT, `LICENSE-chart.js.md` (copied from the same tarball) |
-| `charts.js` | autobahn's own script: the calendar heatmaps, and the Chart.js bar and line charts | written for autobahn (AB-158) | the repository's licence |
+| `charts.js` | autobahn's own script, now loaded only by `/p/KEY`: the calendar heatmaps, and the Chart.js bar and line charts | written for autobahn (AB-158) | the repository's licence |
 
 The Chart.js file is byte-identical to the one in the tarball.
 

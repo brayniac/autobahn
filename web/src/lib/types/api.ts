@@ -139,3 +139,43 @@ daily: Array<DaySpend>, note: string, not_covered: string, days: number,
  * First and last day, `YYYY-MM-DD`.
  */
 from: string, to: string, };
+
+export type HeatDay = { day: string, events: number, completed: number, cost_usd: number, tokens: number, };
+
+export type Heatmaps = { from: string, to: string, days: Array<HeatDay>, note: string, not_covered: string, };
+
+export type OverviewData = { 
+/**
+ * The spend column's period, after `?days=` is defaulted and clamped.
+ */
+period: Period, 
+/**
+ * Active projects first, then paused and done ones, each group by key.
+ */
+projects: Array<OverviewRow>, heatmaps: Heatmaps, };
+
+export type OverviewBadge = { label: string, 
+/**
+ * The CSS class: `needs-you`, `with-lead`, `moving`, `waiting`, `ready`
+ * or `quiet`.
+ */
+class: string, reason: string, };
+
+export type OverviewRow = { key: string, name: string, 
+/**
+ * The customer's slug, in the project link's `title`.
+ */
+customer: string, badge: OverviewBadge, backlog: number, ready: number, in_progress: number, review: number, blocked: number, proposed: number, attention: number, 
+/**
+ * `rel_age` of the last event: "just now", "N min ago", ... or "never".
+ */
+last_activity: string, 
+/**
+ * The last event's time, formatted by `ts::fmt` (UTC); `None` when the
+ * project has no events.
+ */
+last_activity_at: string | null, 
+/**
+ * Notional cost over the period.
+ */
+spend_usd: number, };
