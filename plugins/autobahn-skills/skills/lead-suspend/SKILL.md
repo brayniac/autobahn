@@ -23,7 +23,7 @@ is for the lead's view across tasks.
 | `job_status` | autobahn-client | every job in this client's state directory, unfinished or finished in the last 24 hours |
 | `list_attempts` | autobahn | a task's worker runs, their attempt ids and base commits, and their reviews |
 | `project_brief` | autobahn | open tasks by state, recent activity and the doc index |
-| `search_tasks` | autobahn | tasks in `review` or `in_progress`, and `blocked` tasks labelled `experiment` |
+| `search_tasks` | autobahn | tasks in `review` or `in_progress`, `blocked` tasks labelled `experiment`, and open tasks labelled `needs-owner` |
 | `list_handoffs` | autobahn | a parked experiment task's latest handoff, for its park lines |
 | `whoami` | autobahn | your own actor, to tell your leases from workers' |
 | `get_task` | autobahn | a task's state, latest handoff and history |
@@ -106,6 +106,14 @@ From the moment the person asks to suspend:
    gives it and the reason for the order (a task it waits on, files it
    shares with a running job).
 10. Questions that are the person's to decide and are still open.
+11. Tasks labelled `needs-owner`: `search_tasks` with
+    `label: "needs-owner"` and no `states` (it then returns only open
+    tasks). For each, its state, and the question as the owner should read
+    it, with its options and the lead's recommendation, taken from the task
+    body or its latest handoff (`get_task`). A blocked one is listed too, so
+    it is not lost, but the next lead does not ask about it until it is
+    unblocked. The label stays until the owner answers; do not remove it to
+    tidy up.
 
 ## 3. Write the doc
 
@@ -118,7 +126,9 @@ the project, dated today in UTC.
   `base_version: 0`.
 - If an earlier lead handoff exists, read the newest one. Carry forward
   everything in it that is still true and not done: its "How the lead
-  works here" section, its open questions, dispatches not yet made. The
+  works here" section, its open questions (and its "Tasks labelled
+  needs-owner" rows whose task still carries the label), dispatches not
+  yet made. The
   next lead reads only the new doc.
 
 Write it for a lead with none of your context. Use these sections, and
@@ -163,8 +173,12 @@ Project practice: how reviews are run and recorded, merge rules, release
 steps, what must not appear in the repository, inference servers. Carried
 from the previous handoff and corrected.
 
+## Tasks labelled needs-owner
+| Task | State | Question | Options | Recommendation |
+
 ## Questions for the person
-Each stated in full, with the options.
+Each stated in full, with the options. Questions on a task labelled
+needs-owner go in the section above, not here.
 ```
 
 Cite a job id, attempt id, commit or PR for each claim. Do not put secrets,

@@ -124,7 +124,30 @@ Do not complete a task on the worker's word.
 3. Run the commands under How to verify, and the acceptance criteria. For
    a task that submitted SystemsLab experiments, also do "Reviewing the
    attempt" in `references/systemslab.md`.
-4. Record the review with `review_attempt`, before step 5. It is the
+4. Read the Open questions section of the worker's handoff, and of every
+   earlier handoff on the task that the worker did not answer. Sort each
+   question into one of three kinds:
+   - The next worker or an experiment answers it: leave it.
+   - You, the lead, can answer it: answer it in the task body
+     (`update_task`) or in the next dispatch's handoff.
+   - Only the owner can answer it (a product decision, money, hardware,
+     anything outside the repository): add the label `needs-owner` to the
+     task, then ask the owner in the session now. In Claude Code use
+     AskUserQuestion, with the question, the options and your
+     recommendation; elsewhere ask in the same form in chat. When they
+     answer, record the answer in the task body and remove the label. If
+     they defer it, leave the label on.
+
+   `update_task` with `labels` replaces the whole list, so pass the task's
+   existing labels with `needs-owner` added or removed. The label is what
+   makes the web overview show the project as "Needs you"; any other open
+   question shows as "With lead". A blocked task shows as neither, labelled
+   or not, because the owner cannot act on it yet; keep the label on and ask
+   when it is unblocked. A task that waits only on the owner is not blocked:
+   leave it ready or in backlog with the label. Do not leave an owner
+   question only in a handoff: nobody asks the owner about it until someone
+   does.
+5. Record the review with `review_attempt`, before step 6. It is the
    label that decides whether the run becomes training data, so be exact:
    - `verdict`: `accept` if the work meets the acceptance criteria, else
      `reject` with one `findings` entry per problem.
@@ -156,7 +179,7 @@ Do not complete a task on the worker's word.
      uploaded when the client next starts and then appears in
      `list_attempts`; otherwise the run cannot be reviewed. Do not review
      another attempt in its place.
-5. If it passes, open the pull request from the worker's branch `task/<ref>`
+6. If it passes, open the pull request from the worker's branch `task/<ref>`
    itself (not a new branch, so GitHub's delete-on-merge removes it), merge
    it, then call `complete` with a summary that says what you checked. It
    completes the task and deletes the task's merged branches; read

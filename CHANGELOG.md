@@ -10,9 +10,32 @@ and a `v<digit>` tag builds the server's Debian package.
 - A proxy in front of the server must forward `/assets/`; otherwise `/p/KEY`,
   now drawn by scripts from `/assets/`, is blank. Nothing is served from
   `/static/` any more (see Removed).
+- The overview's "Needs you" no longer counts open questions on their own.
+  An owner question already sitting in a handoff shows as "With lead" until
+  someone adds the label `needs-owner` to its task (`update_task`). Reinstall
+  the autobahn-skills plugin (0.4.10) so the lead labels and asks about new
+  ones.
 
 ### Changed
 
+- autobahn-server: the overview's "Needs you" badge counts only proposed
+  tasks and tasks labelled `needs-owner` that are not done, canceled or
+  blocked; its reason reads, for example, "1 owner decision, 1 proposed"
+  (AB-180). An open question in a handoff on a task without the label now
+  reads "With lead" with the reason "open question"; the AB-175/AB-176
+  reason "open question in review" is gone, folded into it. A blocked task
+  counts for neither badge, labelled or not, until it is unblocked; it reads
+  "Waiting" as before. The badge's `title`,
+  the attention column and `/overview.json` follow the same rule. The
+  `attention` tool output is unchanged.
+- autobahn-skills 0.4.10: `delegate` and `lead-resume` sort each open
+  question in a handoff into one the next worker answers, one the lead
+  answers, and one only the owner can answer; for the last, the lead labels
+  the task `needs-owner`, asks the owner in the session, records the answer
+  and removes the label. `lead-resume` asks the owner about every task
+  labelled `needs-owner` that is not blocked before dispatching, and
+  `lead-suspend` lists every labelled task, with its state, in the lead
+  handoff under its own heading.
 - autobahn-server: the project page `/p/KEY` is drawn by the Svelte app too
   (AB-170), the last page that loaded the vendored Chart.js. The page now
   needs JavaScript. Unchanged:

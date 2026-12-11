@@ -287,19 +287,26 @@ impl Service {
         Ok(qb.build_query_as().fetch_all(&self.pool).await?)
     }
 
-    /// References of the tasks in `in_progress` that were claimed from
-    /// review (`in_progress_from = 'review'`), across the projects the caller
-    /// can see. The web overview uses it to tell an open question on a task
-    /// the lead holds from review apart from one on a task claimed from
-    /// ready. One query; `attention` does not use it.
-    pub async fn claimed_from_review(&self, actor: &Actor) -> Result<Vec<String>> {
-        let sel = "SELECT p.key || '-' || t.number FROM tasks t \
+    /// The tasks carrying `label` that are not done, canceled or blocked,
+    /// across the projects the caller can see, as (project key, task
+    /// reference) pairs. The web overview calls it with `needs-owner` to count
+    /// the owner decisions behind its "Needs you" badge; a blocked task waits
+    /// on something else, so the owner cannot act on it yet. One query;
+    /// `attention` does not use it.
+    pub async fn open_tasks_labelled(
+        &self,
+        actor: &Actor,
+        label: &str,
+    ) -> Result<Vec<(String, String)>> {
+        let sel = "SELECT p.key, p.key || '-' || t.number FROM tasks t \
                    JOIN projects p ON p.id = t.project_id \
-                   WHERE t.state = 'in_progress' AND t.in_progress_from = 'review'";
+                   WHERE t.state NOT IN ('done', 'canceled', 'blocked') \
+                   AND EXISTS (SELECT 1 FROM task_labels l \
+                   WHERE l.task_id = t.id AND l.label = ";
         let mut qb = QueryBuilder::<Sqlite>::new(sel);
+        qb.push_bind(label.to_string()).push(")");
         push_visible(&mut qb, actor, "p.customer_id");
-        let rows: Vec<(String,)> = qb.build_query_as().fetch_all(&self.pool).await?;
-        Ok(rows.into_iter().map(|r| r.0).collect())
+        Ok(qb.build_query_as().fetch_all(&self.pool).await?)
     }
 
     /// Everything waiting on a person, across the projects the caller can

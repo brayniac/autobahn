@@ -30,7 +30,7 @@ const DATA: OverviewData = {
       badge: {
         label: "Needs you",
         class: "needs-you",
-        reason: "1 open question, 1 proposed",
+        reason: "1 owner decision, 1 proposed",
       },
       backlog: 1,
       ready: 2,
@@ -78,7 +78,7 @@ describe("Overview", () => {
     expect(a.getAttribute("title")).toBe("acme");
     const badge = rows[0].querySelector(".badge")!;
     expect(badge.className).toBe("badge needs-you");
-    expect(badge.getAttribute("title")).toBe("1 open question, 1 proposed");
+    expect(badge.getAttribute("title")).toBe("1 owner decision, 1 proposed");
     expect(badge.textContent?.trim()).toBe("Needs you");
     const done = rows[1].querySelector(".badge")!;
     expect(done.className).toBe("badge quiet");

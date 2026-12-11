@@ -22,8 +22,9 @@ before acting on it.
 | `list_docs` | autobahn | find the newest lead handoff |
 | `read_doc` | autobahn | read it |
 | `project_brief` | autobahn | open tasks, recent activity |
-| `search_tasks` | autobahn | tasks in `review` or `in_progress` |
+| `search_tasks` | autobahn | tasks in `review` or `in_progress`; open tasks labelled `needs-owner` |
 | `get_task` | autobahn | a task's state, latest handoff and history |
+| `update_task` | autobahn | add or remove the `needs-owner` label; record an owner's answer in a task body |
 | `job_status` | autobahn-client | a job's state, or every job in this client's state directory |
 | `wait_job` | autobahn-client | wait for a job; keep each call under 120 s in Claude Code |
 | `whoami` | autobahn | your own actor, to tell your leases from others' |
@@ -73,7 +74,31 @@ the sections below by content.
 
 If there is none, say so and orient from `project_brief` alone.
 
-## 2. Build the list to check
+## 2. Ask the owner what is waiting on them
+
+Before dispatching anything:
+
+1. `search_tasks` for the project with `label: "needs-owner"` and no
+   `states` (it then returns only open tasks). The lead labels a task this
+   way when its question only the owner can answer. Leave out blocked tasks:
+   the owner cannot act on one until it is unblocked, and the overview does
+   not count it. It comes back in this search at the first resume after it
+   is unblocked, and is asked about then.
+2. Add each owner question in the doc's "Questions for the person" and
+   "Tasks labelled needs-owner" sections that is not on one of those tasks
+   and whose task is not blocked.
+3. Ask the owner about each one now, stated in full with the options and
+   your recommendation (AskUserQuestion in Claude Code). Do not refer them
+   to the doc or the task.
+4. Record each answer on its task (`update_task`: the answer in the body,
+   and `needs-owner` removed from `labels`; the call replaces the whole
+   label list, so pass the others). A question with no task gets its answer
+   written where the work that depends on it will read it: the task it
+   concerns, or a new task.
+5. A question the owner defers keeps its label. Do not dispatch work that
+   depends on a deferred answer.
+
+## 3. Build the list to check
 
 Collect, without duplicates:
 
@@ -87,7 +112,7 @@ Collect, without duplicates:
   project's key (`AB-12` for `AB`, not `ABC-12`). Leave the jobs in the
   doc's "Other projects' jobs on this machine" alone.
 
-## 3. Handle each item
+## 4. Handle each item
 
 First, for each finished job and each task in `review`: `get_task` and
 `list_attempts`. Skip it if the task is `done` or `canceled`, if a later
@@ -107,6 +132,11 @@ review:
   id. Use the doc's "Check in review" notes. Then merge per "How the lead
   works here" and `complete`, or `checkpoint` with `release` and a
   handoff whose Left to do lists each finding.
+  The review includes the worker's Open questions, sorted as the
+  `delegate` skill, section 2, step 4 says: leave a question the next
+  worker or an experiment answers; answer one you can in the task body or
+  the next dispatch; label one only the owner can answer `needs-owner`
+  and ask the owner now, then record the answer and remove the label.
 - **In `review`, attempt already reviewed.** The verdict was recorded
   and not acted on. Do not record another review. Carry it out: for
   accept, merge per "How the lead works here" and `complete`; for
@@ -131,19 +161,21 @@ review:
 - **In `in_progress` and not listed under "Tasks this session holds".**
   Someone else holds it. Leave it.
 
-## 4. Continue the dispatches
+## 5. Continue the dispatches
 
 Take "Next dispatches" in order. For each, check with `get_task` that it is
 still `ready` and that whatever it waits on has merged. Correct a stale
 task body with `update_task` before dispatching it. Keep each new job
-watched as in step 3. Items in "Decided, not filed" become tasks when they
+watched as in step 4. Items in "Decided, not filed" become tasks when they
 are next to matter.
 
-Ask the person each question in "Questions for the person" when it next
-matters, stated in full with its options. Do not refer them back to the
-doc.
+Step 2 asked the person every owner question whose task is not blocked.
+Ask any other question in "Questions for the person" when it next matters,
+stated in full with its options. Do not refer them back to the doc. An owner question that comes
+up during the session is handled as the review in step 4 says: label the
+task `needs-owner` and ask now.
 
-## 5. Tell the person
+## 6. Tell the person
 
 Report what was reviewed, merged, sent back and dispatched, with task
 refs, PR numbers and job ids.

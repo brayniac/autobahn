@@ -1319,6 +1319,13 @@ fn failed_attempt(task: &str) -> NewAttempt {
 ///   claimed (in progress, claimed from ready);
 /// - RQCLAIM: an open question on a task that went to review and was then
 ///   claimed again (in progress, claimed from review);
+/// - QONLY: an open question on a ready task with no label, nothing else;
+/// - OWNERQ: the same, on a task labelled needs-owner;
+/// - OWNERNOQ: a ready task labelled needs-owner, with no handoff;
+/// - OWNERSHUT: a done and a canceled task labelled needs-owner, each with
+///   an open question, beside one ready task;
+/// - OWNERBLK: two blocked tasks with an open question each, one of them
+///   labelled needs-owner;
 /// - HUSH: excluded from the UI when the caller asks for that.
 async fn badge_world(ui_exclude: &[&str]) -> World {
     let clock = Clock::manual(BADGE_START);
@@ -1350,6 +1357,11 @@ async fn badge_world(ui_exclude: &[&str]) -> World {
         "RQONLY",
         "RQREADY",
         "RQCLAIM",
+        "QONLY",
+        "OWNERQ",
+        "OWNERNOQ",
+        "OWNERSHUT",
+        "OWNERBLK",
     ];
     for key in keys {
         svc.create_project(&alice, "acme", key, key, "", None)
@@ -1382,9 +1394,10 @@ async fn badge_world(ui_exclude: &[&str]) -> World {
         ..Default::default()
     };
     for (key, title, state) in [
-        // Every kind of attention item NEEDS_YOU_KINDS covers.
+        // One task of each attention kind the overview counts.
         ("NEEDY", "a rejected task", Some(TaskState::Review)),
         ("NEEDY", "a failed attempt", Some(TaskState::Ready)),
+        // NEEDY-3, labelled needs-owner below.
         ("NEEDY", "an unanswered handoff", None),
         // A task a held actor proposes: the NEEDY badge's proposed item.
         ("NEEDY", "a proposal", None),
@@ -1414,9 +1427,49 @@ async fn badge_world(ui_exclude: &[&str]) -> World {
         ("RQREADY", "back from a worker", Some(TaskState::Review)),
         ("RQREADY", "a ready task", Some(TaskState::Ready)),
         ("HUSH", "excluded", None),
+        (
+            "QONLY",
+            "a question for the next run",
+            Some(TaskState::Ready),
+        ),
+        ("OWNERQ", "a question for the owner", Some(TaskState::Ready)),
+        (
+            "OWNERNOQ",
+            "a decision for the owner",
+            Some(TaskState::Ready),
+        ),
+        ("OWNERSHUT", "answered and done", Some(TaskState::Ready)),
+        ("OWNERSHUT", "answered and dropped", Some(TaskState::Ready)),
+        ("OWNERSHUT", "ready", Some(TaskState::Ready)),
+        (
+            "OWNERBLK",
+            "waits on a host, for the owner",
+            Some(TaskState::Ready),
+        ),
+        ("OWNERBLK", "waits on an experiment", Some(TaskState::Ready)),
     ] {
         task(&svc, &alice, new(key, title, state)).await;
     }
+    let label = |labels: &[&str]| autobahn_server::service::TaskPatch {
+        labels: Some(labels.iter().map(|l| l.to_string()).collect()),
+        ..Default::default()
+    };
+    for key in [
+        "NEEDY-3",
+        "OWNERQ-1",
+        "OWNERNOQ-1",
+        "OWNERSHUT-1",
+        "OWNERSHUT-2",
+        "OWNERBLK-1",
+    ] {
+        svc.update_task(&alice, key, label(&["needs-owner"]))
+            .await
+            .unwrap();
+    }
+    // QONLY-1 carries a label, just not needs-owner.
+    svc.update_task(&alice, "QONLY-1", label(&["experiment"]))
+        .await
+        .unwrap();
 
     // The failed attempt: the newest attempt on an open task, never claimed
     // since. Only an actor that has claimed the task may record one, and a
@@ -1543,7 +1596,16 @@ async fn badge_world(ui_exclude: &[&str]) -> World {
         .await
         .unwrap();
 
-    for key in ["TWOQ-1", "TWOQ-2"] {
+    for key in [
+        "TWOQ-1",
+        "TWOQ-2",
+        "QONLY-1",
+        "OWNERQ-1",
+        "OWNERSHUT-1",
+        "OWNERSHUT-2",
+        "OWNERBLK-1",
+        "OWNERBLK-2",
+    ] {
         svc.claim_task(&worker, key, None, None).await.unwrap();
         svc.write_handoff(
             &worker,
@@ -1556,6 +1618,19 @@ async fn badge_world(ui_exclude: &[&str]) -> World {
         )
         .await
         .unwrap();
+    }
+
+    // The two OWNERSHUT tasks are closed with their label still on them.
+    // The OWNERBLK tasks are blocked with their questions and label.
+    for (key, to) in [
+        ("OWNERSHUT-1", TaskState::Done),
+        ("OWNERSHUT-2", TaskState::Canceled),
+        ("OWNERBLK-1", TaskState::Blocked),
+        ("OWNERBLK-2", TaskState::Blocked),
+    ] {
+        svc.release_task(&worker, key, Some(to), None, None, false)
+            .await
+            .unwrap();
     }
 
     for key in ["BOTH-2", "MOVING-1", "PAUSED-1", "MIXED-1"] {
@@ -1651,20 +1726,23 @@ async fn overview_badges_name_the_rule_behind_them() {
     assert_no_hidden("/", &body);
 
     let want = [
-        // Review, a failed attempt and an expired lease sit with the lead;
-        // an open question and a proposal wait on the owner. The reason
-        // counts only the kinds behind the badge shown.
+        // Review, a failed attempt, an expired lease and an open question on
+        // an unlabelled task sit with the lead; a task labelled needs-owner
+        // and a proposal wait on the owner. NEEDY-3's open question is its
+        // owner decision, counted once. The reason counts only the kinds
+        // behind the badge shown.
         (
             "NEEDY",
             "Needs you",
             "needs-you",
-            "1 open question, 1 proposed",
+            "1 owner decision, 1 proposed",
         ),
         // A task in review reads With lead, and outranks a task in progress.
         ("BOTH", "With lead", "with-lead", "1 in review"),
         ("FAILONLY", "With lead", "with-lead", "1 failed attempt"),
         ("LEASEONLY", "With lead", "with-lead", "1 expired lease"),
-        // Two lead kinds, in the order review, failed attempt, expired lease.
+        // Two lead kinds, in the order review, failed attempt, open question,
+        // expired lease.
         (
             "LEADTWO",
             "With lead",
@@ -1672,31 +1750,43 @@ async fn overview_badges_name_the_rule_behind_them() {
             "1 in review, 1 failed attempt",
         ),
         ("PROPONLY", "Needs you", "needs-you", "1 proposed"),
-        // An open question on the task that is in review is for the lead.
+        // An open question on a task with no needs-owner label is the lead's,
+        // whatever state the task is in.
+        ("QONLY", "With lead", "with-lead", "1 open question"),
         (
             "RQONLY",
             "With lead",
             "with-lead",
-            "1 in review, 1 open question in review",
+            "1 in review, 1 open question",
         ),
-        // Claimed from review: it is in progress with no review item, and its
-        // question stays with the lead.
+        ("RQCLAIM", "With lead", "with-lead", "1 open question"),
         (
-            "RQCLAIM",
+            "RQREADY",
             "With lead",
             "with-lead",
-            "1 open question in review",
+            "1 in review, 2 open questions",
         ),
-        // The same, plus a question on a ready task: that one is the owner's.
-        ("RQREADY", "Needs you", "needs-you", "1 open question"),
-        // Needs you outranks With lead.
-        ("QREV", "Needs you", "needs-you", "1 open question"),
+        (
+            "QREV",
+            "With lead",
+            "with-lead",
+            "1 in review, 1 open question",
+        ),
+        // The same question on a task labelled needs-owner is the owner's.
+        ("OWNERQ", "Needs you", "needs-you", "1 owner decision"),
+        // The label alone is enough; no handoff needs to ask anything.
+        ("OWNERNOQ", "Needs you", "needs-you", "1 owner decision"),
+        // A labelled task that is done or canceled does not count.
+        ("OWNERSHUT", "Ready", "ready", "1 ready"),
+        // A blocked task waits on something else: neither its label nor its
+        // open question counts until it is unblocked.
+        ("OWNERBLK", "Waiting", "waiting", "2 blocked"),
         // Moving outranks Waiting.
         ("MIXED", "Moving", "moving", "1 in progress"),
         // With lead outranks Waiting.
         ("WAITREV", "With lead", "with-lead", "1 in review"),
         // A count above 1 reads in the plural.
-        ("TWOQ", "Needs you", "needs-you", "2 open questions"),
+        ("TWOQ", "With lead", "with-lead", "2 open questions"),
         // A project with no tasks at all.
         ("EMPTY", "Quiet", "quiet", "no open tasks"),
         // A done project shows its status, whatever is still open on it.
@@ -1727,7 +1817,12 @@ async fn overview_badges_name_the_rule_behind_them() {
         "MIXED",
         "MOVING",
         "NEEDY",
+        "OWNERBLK",
+        "OWNERNOQ",
+        "OWNERQ",
+        "OWNERSHUT",
         "PROPONLY",
+        "QONLY",
         "QREV",
         "QUIET",
         "READY",
@@ -1748,6 +1843,32 @@ async fn overview_badges_name_the_rule_behind_them() {
         .map(|r| r["key"].as_str().unwrap().to_string())
         .collect();
     assert_eq!(rows, order, "row order");
+
+    // The attention column counts what the badge counts: OWNERQ-1's open
+    // question and its label are one item, and OWNERSHUT's closed tasks are
+    // none.
+    for (key, n) in [
+        ("OWNERQ", 1),
+        ("OWNERNOQ", 1),
+        ("OWNERSHUT", 0),
+        ("OWNERBLK", 2),
+        ("NEEDY", 5),
+    ] {
+        assert_eq!(overview_row(&body, key)["attention"], n, "{key} attention");
+    }
+
+    // /overview.json carries the same badges.
+    let (_, json) = get_with(&w.base, "/overview.json", Some("autobahn.internal")).await;
+    let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+    for key in ["OWNERQ", "QONLY", "OWNERSHUT"] {
+        let row = json["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["key"] == key)
+            .unwrap();
+        assert_eq!(row["badge"], overview_row(&body, key)["badge"], "{key}");
+    }
 }
 
 #[tokio::test]
