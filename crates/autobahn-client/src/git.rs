@@ -35,6 +35,16 @@ pub fn outlive_caller() {
     OUTLIVE_CALLER.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// What `git config` prints when another process holds `config.lock`.
+/// git does not wait for the lock: two jobs on one repository, one setting
+/// its branch's upstream as it starts while another unsets its own as it
+/// ends, made the first fail (AB-186). A `git config` that does not get the
+/// lock changes nothing, so [`Repo::git`] runs it again, every
+/// [`CONFIG_LOCK_GAP`], for up to [`CONFIG_LOCK_WAIT`].
+const CONFIG_LOCKED: &str = "could not lock config file";
+const CONFIG_LOCK_WAIT: Duration = Duration::from_secs(5);
+const CONFIG_LOCK_GAP: Duration = Duration::from_millis(20);
+
 /// Branches a checkpoint refuses to commit to or push.
 const PROTECTED: &[&str] = &["main", "master"];
 
@@ -135,16 +145,29 @@ impl Repo {
     }
 
     async fn git_input(&self, args: &[&str], input: Option<&str>) -> Result<String> {
-        run(
-            &self.root,
-            args,
-            self.batch_ssh,
-            self.strip_billing_env,
-            self.index_file.as_deref(),
-            self.hooks_path.as_deref(),
-            input,
-        )
-        .await
+        let start = std::time::Instant::now();
+        loop {
+            let r = run(
+                &self.root,
+                args,
+                self.batch_ssh,
+                self.strip_billing_env,
+                self.index_file.as_deref(),
+                self.hooks_path.as_deref(),
+                input,
+            )
+            .await;
+            match &r {
+                Err(e)
+                    if args.first() == Some(&"config")
+                        && format!("{e:#}").contains(CONFIG_LOCKED)
+                        && start.elapsed() < CONFIG_LOCK_WAIT =>
+                {
+                    tokio::time::sleep(CONFIG_LOCK_GAP).await;
+                }
+                _ => return r,
+            }
+        }
     }
 
     async fn git_ok(&self, args: &[&str]) -> bool {
@@ -975,6 +998,41 @@ pub fn normalize_url(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::normalize_url;
+
+    /// A `git config` write waits out another process's `config.lock`
+    /// (AB-186); one that keeps failing for another reason is not retried.
+    #[tokio::test]
+    async fn a_config_write_waits_for_the_config_lock() {
+        let d = tempfile::tempdir().unwrap();
+        let st = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(d.path())
+            .status()
+            .unwrap();
+        assert!(st.success());
+        let repo = super::Repo::open(d.path()).await.unwrap();
+        let lock = d.path().join(".git/config.lock");
+        std::fs::write(&lock, "").unwrap();
+        let l = lock.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            std::fs::remove_file(l).unwrap();
+        });
+        repo.git(&["config", "branch.task/a.merge", "refs/heads/task/a"])
+            .await
+            .unwrap();
+        t.join().unwrap();
+        assert_eq!(
+            repo.git(&["config", "--get", "branch.task/a.merge"])
+                .await
+                .unwrap(),
+            "refs/heads/task/a"
+        );
+        // Another error returns at once.
+        let t0 = std::time::Instant::now();
+        assert!(repo.git(&["config", "no-section"]).await.is_err());
+        assert!(t0.elapsed() < super::CONFIG_LOCK_WAIT);
+    }
 
     #[test]
     fn ssh_and_https_forms_compare_equal() {

@@ -370,17 +370,24 @@ async fn wait_file(p: &Path, secs: u64) {
 /// A job's phase and the end of its supervisor log, for a failure message.
 fn job_report(state: &Path, id: &str) -> String {
     let ctl = state.join("supervisors").join(id);
-    let phase = std::fs::read(ctl.join("state.json"))
+    let st = std::fs::read(ctl.join("state.json"))
         .ok()
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    let phase = st
+        .as_ref()
         .map(|v| v["phase"].to_string())
         .unwrap_or_else(|| "unreadable".into());
+    // A job that ended before its worker started says why here.
+    let error = st
+        .as_ref()
+        .map(|v| v["job"]["error"].to_string())
+        .unwrap_or_default();
     let log = std::fs::read_to_string(ctl.join("supervisor.log")).unwrap_or_default();
     let tail: String = log
         .chars()
         .skip(log.chars().count().saturating_sub(2000))
         .collect();
-    format!("\njob {id}: phase {phase}; supervisor.log ends:\n{tail}")
+    format!("\njob {id}: phase {phase}, error {error}; supervisor.log ends:\n{tail}")
 }
 
 /// Whether `pid` is a running process. A zombie counts as gone: on Linux the
@@ -2430,7 +2437,9 @@ printf '## Goal\nx\n## Done\norphans\n' > "$AUTOBAHN_HANDOFF_PATH"
     // Rule 3 keeps the directory while the outside process is in it, and
     // only for that reason: without it, the same sweep removes it.
     let later = ended_ms(&s, &job.id) + 30 * DAY_MS;
-    let r = sweep_now(&s, &gc_options(later)).await;
+    // Repeated while the supervisor, which wrote `done` before exiting,
+    // still holds its lock.
+    let r = sweep_now_unlocked(&s, &gc_options(later)).await;
     let item = r
         .items
         .iter()
