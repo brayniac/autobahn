@@ -578,6 +578,15 @@ impl Dispatcher {
         self.live.lock().unwrap().clone()
     }
 
+    /// The current client.toml, re-read first; the last good parse if it
+    /// cannot be read now (the warnings are logged).
+    pub fn current_config(&self) -> Arc<Config> {
+        for w in self.refresh() {
+            tracing::warn!("{w}");
+        }
+        self.current()
+    }
+
     /// A worker's entry: the current client.toml's, else the start-up one's,
     /// so a worker added after start and a rotated token are both found.
     /// Re-reads the file first; recovery and resumption run without a

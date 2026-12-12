@@ -5113,3 +5113,126 @@ async fn untracked_cargo_build_dirs_are_build_output() {
     assert!(r.removed().any(|i| i.path == wt), "{}", r.render());
     assert!(!wt.exists());
 }
+
+/// Create an experiment task and park it as a worker would: claimed, then
+/// released to `blocked` with a handoff that has a park line for `id`.
+async fn parked_experiment_task(s: &Setup, title: &str, id: &str) -> String {
+    let t = s
+        .svc
+        .create_task(
+            &s.admin,
+            NewTask {
+                project: "WEB".into(),
+                title: title.into(),
+                body: "## Question\nDoes it?".into(),
+                state: Some(TaskState::Ready),
+                labels: vec!["experiment".into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .reference;
+    let w = worker_tracker(s);
+    let _: Value = w.call("claim_task", json!({ "task": t })).await.unwrap();
+    let _: Value = w
+        .call(
+            "release_task",
+            json!({
+                "task": t,
+                "state": "blocked",
+                "handoff": { "body": format!("## Done\nsubmitted\n\nautobahn-park: systemslab {id}\n") },
+            }),
+        )
+        .await
+        .unwrap();
+    t
+}
+
+/// AB-183: a running MCP client, with no call from anyone, dispatches a
+/// parked experiment task once its experiment finishes, to the worker in
+/// `[resume.projects.WEB]`, and leaves a task whose experiment is still
+/// running blocked until it finishes too.
+#[tokio::test]
+async fn a_running_client_resumes_parked_experiment_tasks_with_the_configured_worker() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = setup().await;
+    let done_id = "01a251f1-1111-7222-8333-444455556666";
+    let running_id = "01a251f1-1111-7222-8333-777788889999";
+    let done = parked_experiment_task(&s, "Finished", done_id).await;
+    let running = parked_experiment_task(&s, "Still running", running_id).await;
+    // A stand-in `systemslab` CLI: the state of experiment <id> is the file
+    // lab/<id>.
+    let lab = s.tmp.path().join("lab");
+    std::fs::create_dir_all(&lab).unwrap();
+    std::fs::write(lab.join(done_id), "success").unwrap();
+    std::fs::write(lab.join(running_id), "running").unwrap();
+    let stub = script(
+        &s,
+        "systemslab",
+        &format!(
+            "[ \"$1\" = api ] || exit 2\nid=${{2##*/}}\n\
+             printf '{{\"id\":\"%s\",\"state\":\"%s\"}}\\n' \"$id\" \"$(cat '{}'/\"$id\")\"",
+            lab.display()
+        ),
+    );
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // `pi-local` (the gated worker) is not the configured one; `writeup` is.
+    let writeup = script(
+        &s,
+        "writeup.sh",
+        "printf '## Done\\nwrote the results\\n' > \"$AUTOBAHN_HANDOFF_PATH\"",
+    );
+    let cfg = client_toml(&s);
+    let mut text = std::fs::read_to_string(&cfg).unwrap();
+    text.push_str(&format!(
+        "\n[workers.writeup]\nagent = \"pi\"\nmodel = \"qwen3-coder\"\nbilling = \"local\"\n\
+         headless = true\ncommand = [\"sh\", {:?}, \"{{prompt}}\"]\ntoken_env = \"WORKER_TOKEN\"\n\
+         \n[resume.projects.WEB]\nworker = \"writeup\"\nrepo = {:?}\nsystemslab = {:?}\n",
+        writeup.display().to_string(),
+        s.repo.display().to_string(),
+        stub.display().to_string(),
+    ));
+    std::fs::write(&cfg, text).unwrap();
+    let mut client =
+        McpProc::start_env_vars(&s, &cfg, &[("AUTOBAHN_TEST_RESUME_EVERY_MS", "200")]).await;
+
+    // The finished one is dispatched and its job runs to review.
+    let t0 = std::time::Instant::now();
+    while task(&s, &done).await["task"]["state"] != "review" || attempts(&s, &done).await.is_empty()
+    {
+        assert!(
+            t0.elapsed() < Duration::from_secs(60),
+            "the running client did not resume {done}: {}",
+            task(&s, &done).await["task"]
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let a = attempts(&s, &done).await;
+    assert_eq!(a.len(), 1);
+    assert_eq!(a[0].worker.as_deref(), Some("writeup"));
+    // Several passes later the running one is still blocked, unleased, and
+    // has no attempt.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let t = task(&s, &running).await;
+    assert_eq!(t["task"]["state"], "blocked", "{t}");
+    assert!(t["task"]["lease_holder"].is_null(), "{t}");
+    assert!(attempts(&s, &running).await.is_empty());
+
+    // It finishes: the next pass dispatches it.
+    std::fs::write(lab.join(running_id), "failure").unwrap();
+    let t0 = std::time::Instant::now();
+    while task(&s, &running).await["task"]["state"] != "review"
+        || attempts(&s, &running).await.is_empty()
+    {
+        assert!(
+            t0.elapsed() < Duration::from_secs(60),
+            "the running client did not resume {running}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(attempts(&s, &running).await.len(), 1);
+    assert_eq!(attempts(&s, &done).await.len(), 1);
+    client.stdin = None;
+    let _ = client.child.wait().await;
+}

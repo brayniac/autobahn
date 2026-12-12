@@ -100,6 +100,75 @@ pub struct Config {
     /// from before it was added.
     #[serde(default)]
     pub maintain: MaintainConfig,
+    /// Resuming parked experiment tasks (`autobahn-client resume` and the
+    /// MCP client's loop; docs/design.md, "Experiments"). A client.toml with
+    /// this table is refused by clients from before it was added.
+    #[serde(default)]
+    pub resume: ResumeConfig,
+}
+
+/// `interval_minutes` in `[resume]` when unset.
+pub const DEFAULT_RESUME_INTERVAL_MINUTES: u64 = 5;
+
+/// The `[resume]` table: which projects' parked experiment tasks a running
+/// MCP client dispatches again once their SystemsLab experiments finish,
+/// and with which worker.
+///
+/// ```toml
+/// [resume]
+/// interval_minutes = 5
+///
+/// [resume.projects.INFRA]
+/// worker = "claude-opus"
+/// repo = "/Users/me/src/infra"
+/// systemslab_url = "http://systemslab"
+/// ```
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResumeConfig {
+    /// Time between two passes of a running MCP client. Default 5; 0 turns
+    /// the client's loop off (`autobahn-client resume` still runs).
+    pub interval_minutes: Option<u64>,
+    /// Per project key. A project not listed here is not resumed by the
+    /// MCP client's loop.
+    #[serde(default)]
+    pub projects: BTreeMap<String, ResumeProject>,
+}
+
+/// One `[resume.projects.<KEY>]` table.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ResumeProject {
+    /// The worker a resumed task is dispatched to. A `[workers]` entry.
+    pub worker: String,
+    /// The repository checkout the job's worktree is made from.
+    pub repo: PathBuf,
+    /// The `systemslab` binary. Default: `systemslab` on PATH.
+    pub systemslab: Option<PathBuf>,
+    /// SystemsLab instance. Default: the CLI's own (`SYSTEMSLAB_URL` in the
+    /// client's environment).
+    pub systemslab_url: Option<String>,
+}
+
+impl ResumeConfig {
+    /// The MCP client's interval between passes; `None` when it is off.
+    pub fn interval(&self) -> Option<Duration> {
+        match self
+            .interval_minutes
+            .unwrap_or(DEFAULT_RESUME_INTERVAL_MINUTES)
+        {
+            0 => None,
+            m => Some(Duration::from_secs(m.saturating_mul(60))),
+        }
+    }
+
+    /// `project`'s table, matching the key without regard to case.
+    pub fn project(&self, project: &str) -> Option<&ResumeProject> {
+        self.projects
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(project))
+            .map(|(_, v)| v)
+    }
 }
 
 /// `interval_minutes` when unset.
@@ -760,6 +829,39 @@ mod tests {
         );
         let cfg: Config = toml::from_str("").unwrap();
         assert_eq!(cfg.dispatch_policy, None);
+    }
+
+    #[test]
+    fn resume_takes_its_worker_per_project() {
+        let cfg: Config = toml::from_str(
+            r#"
+            [resume]
+            interval_minutes = 2
+            [resume.projects.INFRA]
+            worker = "claude-opus"
+            repo = "/src/infra"
+            systemslab_url = "http://systemslab"
+            [resume.projects.ab]
+            worker = "claude"
+            repo = "/src/autobahn"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(cfg.resume.interval(), Some(Duration::from_secs(120)));
+        let infra = cfg.resume.project("infra").unwrap();
+        assert_eq!(infra.worker, "claude-opus");
+        assert_eq!(infra.repo, PathBuf::from("/src/infra"));
+        assert_eq!(infra.systemslab_url.as_deref(), Some("http://systemslab"));
+        assert_eq!(cfg.resume.project("AB").unwrap().worker, "claude");
+        assert!(cfg.resume.project("WEB").is_none());
+        let none: Config = toml::from_str("").unwrap();
+        assert_eq!(none.resume.interval(), Some(Duration::from_secs(300)));
+        assert!(none.resume.projects.is_empty());
+        let off: Config = toml::from_str("[resume]\ninterval_minutes = 0\n").unwrap();
+        assert_eq!(off.resume.interval(), None);
+        // A project with no repo is refused: the worktree would otherwise be
+        // made from whatever repository the lead session started in.
+        assert!(toml::from_str::<Config>("[resume.projects.X]\nworker = \"w\"\n").is_err());
     }
 
     #[test]
