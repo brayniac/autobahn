@@ -5,6 +5,31 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ## Unreleased
 
+### Upgrading
+
+- A client.toml that sets `[gc] uploaded_retention_days` is refused by
+  0.1.25 and older clients (`[gc]` rejects unknown keys). Upgrade every
+  client that reads the file before adding it.
+
+### Changed
+
+- autobahn-client: the job-directory sweep removes a finished job's
+  directory one day after the job ends, instead of fourteen, when its
+  attempt is on the server with the whole trajectory, nothing is pending
+  for it and its handoff does not park the task on experiments (AB-185).
+  While the job's worktree is kept, only `trajectory/`, `worker.log` and
+  `prompt.txt` go. The job's record in `supervisors/<id>/` stays, so
+  `job_status` still answers. `[gc] uploaded_retention_days` sets the
+  delay (default 1; 0 removes at the next sweep). Other jobs keep
+  `job_dir_retention_days`. On one Mac with 1,415 job directories
+  (8.6 GiB), `autobahn-client gc --dry-run` would remove 845 directories
+  and free 4.5 GiB with the defaults.
+- autobahn-client: the sweep and a job's end also remove a cargo target
+  directory that git ignores under a name `[gc] build_dirs` does not list
+  (`target-clippy/`, say), found by the `CACHEDIR.TAG` cargo writes in it.
+  Before, it stayed in a kept worktree until the worktree went, which for
+  a worktree with unpushed work is never (AB-185).
+
 ## 0.1.25 - 2026-12-11
 
 ### Upgrading from 0.1.24

@@ -190,11 +190,17 @@ client's value through. When a job ends, the
 supervisor removes everything in its job directory but the worktree,
 `trajectory/`, `worker.log`, `prompt.txt`, the hook files and attempt
 files, plus each `build_dirs` path in the worktree that git ignores and
-each untracked directory holding cargo's `CACHEDIR.TAG`. Do not keep files
-of your own in a job directory. A sweep at client start and hourly, or
-`autobahn-client gc [--dry-run]` now, removes a finished job's kept worktree
-after `worktree_retention_days` and the whole job directory after
-`job_dir_retention_days`. It never removes a worktree with an uncommitted
+each untracked or git-ignored directory holding cargo's `CACHEDIR.TAG`. Do
+not keep files of your own in a job directory. A sweep at client start and
+hourly, or `autobahn-client gc [--dry-run]` now, removes a finished job's
+kept worktree after `worktree_retention_days` and the whole job directory
+after `job_dir_retention_days`. A job whose attempt is on the server with
+its whole trajectory, with nothing pending and no `autobahn-park:` line in
+its handoff, goes after `uploaded_retention_days` instead; while its
+worktree is kept, only `trajectory/`, `worker.log` and `prompt.txt` go. The
+job's record in `supervisors/<id>/` is never removed, so `job_status` still
+answers for it. `gc --dry-run` prints each path it would remove with its
+size, and the total. It never removes a worktree with an uncommitted
 change or a commit on no remote-tracking ref, and for a job whose spec
 names a remote, `git ls-remote` must also show the commits (a kept
 worktree is reported in `job_status` warnings and in `gc`'s output). A
@@ -203,12 +209,14 @@ It never removes a directory a
 process has its working directory in, or a job that is still running.
 Clients sharing a state directory with different `[gc]` settings each
 sweep it, so the shortest retention wins. Clients from before this table
-refuse a client.toml that has it.
+refuse a client.toml that has it, and clients 0.1.25 and older refuse one
+that sets `uploaded_retention_days`.
 
 ```toml
 [gc]
 worktree_retention_days = 3   # default 3; 0 removes at the next sweep
 job_dir_retention_days = 14   # default 14
+uploaded_retention_days = 1   # default 1; 0 removes at the next sweep
 build_dirs = ["target", "node_modules", ".venv"]   # the default; [] turns it off
 ```
 
