@@ -452,23 +452,44 @@ its handoff, and the task goes to `blocked` instead of `review`. Only a job
 dispatched with that prompt parks, and lines inside a code fence do not
 count.
 
-`autobahn-client resume <PROJECT> --worker <W>` dispatches each parked task
-of the project again once SystemsLab reports every experiment it names as
-finished. It reads states with the `systemslab` CLI on PATH
-(`--systemslab`, `--systemslab-url` to override), needs `AUTOBAHN_TOKEN` and
-the worker's token variable and the worker's `env` variables like
-`maintain` (it exits with status 1 when one is unset), and dispatches from the
-checkout in `--repo` (default: the current directory). `--dry-run` prints
-each parked task and what it waits on. Run it from a timer, as for
-`maintain` above, with `resume <PROJECT> --worker <W>` in place of
-`maintain <PROJECT>`; every 5 minutes is enough for experiments that run
-for tens of minutes. The worker must be one that can run SystemsLab
-commands (not the triage worker).
+A running `autobahn-client` (the MCP server of any session on the machine
+other than a dispatched worker's) dispatches each parked task of the projects listed in client.toml's
+`[resume.projects]` again once SystemsLab reports every experiment it names
+as finished. It checks at start and every `[resume] interval_minutes`
+(default 5; 0 turns it off), with its own token, and re-reads the file
+before each check:
 
-A timer's environment does not carry your shell's `SYSTEMSLAB_URL`. Pass
-`--systemslab-url` in the timer's command or set `SYSTEMSLAB_URL` in the
-unit (`Environment=` for systemd, `EnvironmentVariables` in the launchd
-plist); without it every state is unreadable. A run exits 1 when any
+```toml
+[resume]
+interval_minutes = 5
+
+# The worker must be able to run SystemsLab commands (not the triage worker).
+[resume.projects.INFRA]
+worker = "claude-opus"
+repo = "/Users/me/src/infra"          # the checkout job worktrees are made from
+systemslab_url = "http://systemslab"  # optional: else SYSTEMSLAB_URL in the client's environment
+# systemslab = "/opt/homebrew/bin/systemslab"  # optional: else `systemslab` on PATH
+```
+
+A project not listed is not resumed. The check runs only while a client is
+connected; an experiment that finishes overnight is dispatched when the
+next session starts. What it did is in the client's log (stderr); a task
+that cannot be resumed gets a progress note.
+
+`autobahn-client resume <PROJECT>` runs one check by hand or from a timer,
+for a machine where no session stays open. It takes the worker, repository
+and SystemsLab settings from the project's table (`--worker`, `--repo`,
+`--systemslab`, `--systemslab-url` override them), needs `AUTOBAHN_TOKEN`
+and the worker's token variable and `env` variables like `maintain` (it
+exits with status 1 when one is unset). `--dry-run` prints each parked task
+and what it waits on. For a timer, follow `maintain` above with
+`resume <PROJECT>` in place of `maintain <PROJECT>`; every 5 minutes is
+enough for experiments that run for tens of minutes.
+
+A timer's environment does not carry your shell's `SYSTEMSLAB_URL`. Set
+`systemslab_url` in the project's table, pass `--systemslab-url`, or set
+`SYSTEMSLAB_URL` in the unit (`Environment=` for systemd,
+`EnvironmentVariables` in the launchd plist); without it every state is unreadable. A run exits 1 when any
 experiment's state could not be read, a dispatch failed, or a task's
 handoffs or note could not be read or written; after 3 consecutive
 unreadable runs on one parked handoff the task gets a progress note. To

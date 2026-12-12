@@ -113,6 +113,10 @@ Collect, without duplicates:
   hours, reviewed or not. Its task ref is `<KEY>-<number>` for this
   project's key (`AB-12` for `AB`, not `ABC-12`). Leave the jobs in the
   doc's "Other projects' jobs on this machine" alone.
+- every parked experiment task: `search_tasks` with `states: ["blocked"]`
+  and `label: "experiment"`, and the latest handoff of each
+  (`list_handoffs` with `limit: 1`) that has
+  `autobahn-park: systemslab <id>` lines.
 
 ## 4. Handle each item
 
@@ -160,6 +164,17 @@ review:
   `pickup` it now and continue what the doc lists for it. Otherwise
   handle it by its state once it has left `in_progress`; if it was
   released with a checkpoint, read that handoff.
+- **Parked experiment task.** Check each id in its park lines with the
+  SystemsLab `get_experiment` tool. If any is not in a terminal state
+  (`success`, `failure`, `error`, `cancelled`, `timeout`), leave the task.
+  If every one is, and the task has no job in `job_status`: when the
+  project is in client.toml's `[resume.projects]` this client dispatches it
+  within `[resume] interval_minutes` (5 by default) of starting, so check
+  again after that; when it is not listed, `dispatch` it yourself to the
+  worker the project uses for experiments. `dispatch` refuses a task that
+  already has a job, so this and the client's check cannot both start one.
+  The method review of the parked attempt is due either way (the
+  `experiment` skill, "Reviewing a parked attempt").
 - **In `in_progress` and not listed under "Tasks this session holds".**
   Someone else holds it. Leave it.
 

@@ -17,10 +17,24 @@ and a `v<digit>` tag builds the server's Debian package.
   reports each subagent in `subagent_errors` with an error saying to
   upgrade the server, and its `review_attempt` with `reviewer_agent_id` is
   refused the same way. An older client works against the new server.
-- Reinstall autobahn-client and the autobahn-skills plugin (0.4.11).
+- Reinstall autobahn-client and the autobahn-skills plugin (0.4.12).
+- To have parked experiment tasks resumed, add a `[resume.projects.<KEY>]`
+  table to client.toml for each project (README, "Experiment tasks"). A
+  client.toml with a `[resume]` table is refused by clients before this
+  release.
 
 ### Added
 
+- autobahn-client: a running client dispatches parked experiment tasks
+  again once their SystemsLab experiments finish, for the projects in
+  client.toml's new `[resume.projects]` table, each with its own `worker`
+  and `repo` (AB-183). It checks at start and every `[resume]
+  interval_minutes` (default 5), with the session's own token. Before
+  this, nothing ran `autobahn-client resume` on a lead's machine, so a
+  parked task stayed `blocked` until a lead dispatched it by hand.
+- autobahn-client: `resume`'s `--worker`, `--repo`, `--systemslab` and
+  `--systemslab-url` default to the project's `[resume.projects]` table;
+  `--worker` is no longer required when the table names one.
 - autobahn-client: a `review_attempt` tool (AB-181). It takes the server's
   `review_attempt` arguments plus `reviewer_agent_id`, the Claude Code
   subagent that did the review, and records the review with that agent's
@@ -45,6 +59,11 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ### Changed
 
+- autobahn-skills 0.4.12: `lead-resume` checks parked experiment tasks
+  and dispatches one whose experiments have all finished when its project
+  is not in `[resume.projects]`. `experiment` says how a lead resumes a
+  parked task by hand; `experiment`, `delegate` and `lead-suspend` say
+  that a running client resumes parked tasks.
 - autobahn-skills 0.4.11: `delegate`, `lead-resume` and the `autobahn` tool
   table record reviews with autobahn-client's `review_attempt` and
   `reviewer_agent_id` in place of passing `subagent_usage`'s result, which

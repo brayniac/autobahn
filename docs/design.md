@@ -4639,7 +4639,7 @@ parks:
    parks. Park lines in any other job's handoff are text. Without this gate an
    unlabelled task would stay `blocked` with nothing to resume it, because
    `resume` lists only labelled tasks.
-3. `autobahn-client resume <PROJECT> --worker <W>`, run from a timer, takes
+3. A pass of `experiment::resume` (who runs it: below) takes
    `<state_dir>/experiments/<PROJECT>/lock`, lists the project's `blocked`
    tasks labelled `experiment` with no lease, and reads each one's latest
    handoff. For a handoff with park lines it asks SystemsLab for each
@@ -4650,9 +4650,41 @@ parks:
    400 for a malformed one) also leaves it waiting, but is reported as
    unreadable and makes the run exit 1; after 3 consecutive unreadable
    passes on one parked handoff the task gets one progress note.
-4. Otherwise it dispatches the task to `--worker` through the same
-   `Dispatcher` as the MCP `dispatch` tool. The resumed worker's prompt
-   includes the parked handoff, so it has the ids.
+4. Otherwise it dispatches the task to the project's worker through the
+   same `Dispatcher` as the MCP `dispatch` tool. The resumed worker's
+   prompt includes the parked handoff, so it has the ids.
+
+Who runs a pass (AB-183). A running MCP client that is not a dispatched
+worker's runs one pass for each project in client.toml's
+`[resume.projects]` at start, after the start-up recovery, and then every
+`[resume] interval_minutes` (default 5; 0 turns it off)
+(`experiment::resume_configured_every`, spawned in `main.rs`). Each project
+table names the `worker`, the `repo` checkout the job's worktree is made
+from, and optionally `systemslab` (the CLI binary) and `systemslab_url`. The
+pass uses the client's own token (the one its `dispatch` tool uses for
+`get_task`; the worker claims with its own token from `[workers]`) and the
+client's server URL, and re-reads client.toml before each pass. A project
+whose worker is unknown, not headless, or missing an `env` variable is
+logged and skipped without counting a try. Outcomes go to the client's
+stderr log (`tracing`); the progress notes below go on the task as before.
+The `systemslab` call runs under `block_in_place`, so a slow CLI does not
+stall the client's other tasks; it has no timeout.
+
+`autobahn-client resume <PROJECT>` runs one pass by hand or from a timer,
+for a machine where no client stays connected. `--worker`, `--repo`,
+`--systemslab` and `--systemslab-url` default to the project's
+`[resume.projects]` table; it needs `AUTOBAHN_TOKEN` or `--token`.
+
+The client loop runs only while some session's MCP client is connected.
+An experiment that finishes with no session open is dispatched at the next
+client start, which is also when a lead is there to review the resumed
+attempt. Two passes at once, from two sessions or a session and a timer, do
+not dispatch a task twice: passes on one state directory take the project
+lock and share `resumed.json`; dispatch claims the task before it returns,
+so a later pass sees the lease and skips the task; and dispatch refuses a
+task that has an unfinished job on the machine. Two state directories
+racing on one task reach the server's claim, and the loser's dispatch fails
+and counts a try.
 
 `<state_dir>/experiments/<PROJECT>/resumed.json` keeps, per task, the
 experiment ids a dispatch has started on, the dispatches tried per parked

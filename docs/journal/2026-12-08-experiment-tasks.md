@@ -86,7 +86,11 @@ identity. Neither needed a login.
   running client's background check (as AB-100 does for kept releases),
   because it only runs while some session's stdio client is up, and a
   parked experiment may finish overnight with no session. Reopen if the
-  owner prefers not to run a second timer.
+  owner prefers not to run a second timer. Reversed 2026-12-11 (AB-183):
+  no timer was set up on the lead's machine and the CLI needs a token a
+  lead's shell does not have, so parked tasks waited for a lead; a running
+  client now resumes them
+  ([2026-12-11-experiment-resume-loop.md](2026-12-11-experiment-resume-loop.md)).
 - Readiness: `systemslab api api/v1/experiment/<id>` and its `state` field.
   `experiment show` prints a table for people and has no JSON output in CLI
   170.0.0; the API returns JSON. An unreadable state counts as not finished,

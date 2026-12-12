@@ -1,6 +1,6 @@
 ---
 name: experiment
-description: File, run and review an autobahn experiment task — a question answered by measurement on SystemsLab rather than a change to merge. The lead files it from the template (question, prediction and the result that refutes it, arms, control, noise floor, host class and image, budget, deliverable); the worker checks list_hosts, submits, records the experiment ids, and parks the task with `autobahn-park:` lines instead of waiting; `autobahn-client resume` re-dispatches it when every experiment has finished; the resumed worker writes the results to an `experiments/<ref>-<slug>` doc with measured and inferred claims kept apart; the lead reviews the method with references/method-review.md. Use when filing or working a task labelled `experiment`, when a question would otherwise be answered by running SystemsLab jobs in a lead session, and when reviewing an experiment attempt.
+description: File, run and review an autobahn experiment task — a question answered by measurement on SystemsLab rather than a change to merge. The lead files it from the template (question, prediction and the result that refutes it, arms, control, noise floor, host class and image, budget, deliverable); the worker checks list_hosts, submits, records the experiment ids, and parks the task with `autobahn-park:` lines instead of waiting; a running autobahn-client re-dispatches it when every experiment has finished, for projects in client.toml's `[resume.projects]`; the resumed worker writes the results to an `experiments/<ref>-<slug>` doc with measured and inferred claims kept apart; the lead reviews the method with references/method-review.md. Use when filing or working a task labelled `experiment`, when a question would otherwise be answered by running SystemsLab jobs in a lead session, and when reviewing an experiment attempt.
 ---
 
 # experiment
@@ -124,8 +124,9 @@ Add the label `experiment` (`create_task` `labels: ["experiment"]`).
      `autobahn-park: systemslab <experiment id>`, with the rest of the
      handoff (what was submitted, the spec path, the context id, what is
      left), then end the job. The supervisor moves the task to `blocked`
-     instead of `review`. `autobahn-client resume <PROJECT>` dispatches the
-     task again once every listed experiment is in a terminal state. Do not
+     instead of `review`. A running autobahn-client dispatches the task
+     again, to the worker in client.toml's `[resume.projects.<PROJECT>]`,
+     once every listed experiment is in a terminal state. Do not
      write an `autobahn-park:` line for any other reason: it parks the task.
      Only a job dispatched with the experiment prompt parks, and a line
      inside a ```` ``` ```` or `~~~` fence does not count, so quote one in a
@@ -185,8 +186,18 @@ The resumed attempt gets the full method review, results included.
 
 To stop a parked task from resuming, remove its `experiment` label
 (`update_task`), or record a handoff on it with no `autobahn-park:` lines.
-`autobahn-client resume` lists only `blocked` tasks labelled `experiment`
+The resume check lists only `blocked` tasks labelled `experiment`
 whose latest handoff has park lines.
+
+Resuming is automatic only for a project listed under `[resume.projects]`
+in client.toml on the lead's machine, and only while some session's
+autobahn-client is connected (it checks at start and every 5 minutes). For
+a project that is not listed, the lead resumes by hand: for each parked
+task, read the ids from its latest handoff's park lines, check each with
+the SystemsLab `get_experiment` tool, and `dispatch` the task once every
+one is in a terminal state (`success`, `failure`, `error`, `cancelled`,
+`timeout`). A task that already has a job is refused by `dispatch`, so a
+hand dispatch and the client's check cannot both start one.
 
 ## Completing
 

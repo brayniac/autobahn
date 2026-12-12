@@ -2702,8 +2702,9 @@ async fn release_after_finish(
     };
     // A worker of an experiment job (dispatched with the experiment prompt
     // template) that succeeded and wrote park lines waits on SystemsLab: the
-    // task goes to `blocked`, and `autobahn-client resume` dispatches it
-    // again when the experiments finish (`crate::experiment`). Park lines in
+    // task goes to `blocked`, and a running client (or `autobahn-client
+    // resume`) dispatches it again when the experiments finish
+    // (`crate::experiment`). Park lines in
     // any other job's handoff are text.
     let parked = if succeeded && experiment {
         crate::experiment::parked_experiments(&body)
@@ -2718,7 +2719,8 @@ async fn release_after_finish(
     let park_note = (!parked.is_empty()).then(|| {
         format!(
             "the worker parked the task on SystemsLab experiment(s) {}; it was released to \
-             blocked, and `autobahn-client resume` dispatches it again when they finish",
+             blocked; a running autobahn-client dispatches it again when they finish if \
+             the project is in client.toml's [resume.projects]",
             parked.join(", ")
         )
     });
