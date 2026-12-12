@@ -209,6 +209,26 @@ fn sleeper() {
             .exec();
         panic!("exec sh: {e}");
     }
+    // On Linux, the parent orphans in its subtree are reparented to
+    // (AB-186).
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("AUTOBAHN_TEST_SUBREAPER").is_some() {
+        // SAFETY: `PR_SET_CHILD_SUBREAPER` takes one integer argument.
+        unsafe {
+            libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1_u64);
+        }
+    }
+    // `sh <script>` as a child, then the sleep (AB-186).
+    if let Some(script) = std::env::var_os("AUTOBAHN_TEST_CHILD_SH") {
+        Command::new("sh")
+            .arg(script)
+            .env_remove("AUTOBAHN_TEST_CHILD_SH")
+            .env_remove("AUTOBAHN_TEST_SUBREAPER")
+            .env_remove("AUTOBAHN_TEST_SETSID")
+            .env_remove("AUTOBAHN_TEST_SLEEP")
+            .spawn()
+            .unwrap();
+    }
     if std::env::var_os("AUTOBAHN_TEST_SLEEP").is_some() {
         std::thread::sleep(Duration::from_secs(60));
     }
@@ -2092,104 +2112,190 @@ fn the_worker_group_kill_takes_only_the_jobs_processes() {
     let _ = other.wait();
 }
 
-/// AB-186: the job-end sweep's two rules. A process with the job's marker
-/// is killed wherever its working directory is; a process with a sibling
-/// job's marker (`<id>x`, whose name has this job's id as a prefix) in that
-/// job's directory, and processes with a readable environment and no
-/// marker, are left alone. A process with an empty environment (as macOS
-/// returns for a platform binary such as `/bin/bash`) is killed when its
-/// working directory is in the job directory and it started after the
-/// worker; not when it is in the sibling's directory or started before
-/// the worker. An unkilled process in the job directory is reported.
+/// AB-186: which processes the job-end sweep takes, read without
+/// signalling any (`scan_job_processes`), then a sweep bounded to the job
+/// directory. Nothing here can signal a process outside the test's
+/// temporary directory, even with the rules broken: the scan sends no
+/// signal, and the sweep's `scope` is checked at the signal.
+///
+/// The job's: a process with the job's marker wherever its working
+/// directory is; a process with an empty environment (as macOS returns for
+/// a platform binary such as `/bin/bash`) in the job directory that
+/// started after the worker and was orphaned, or whose parent has the
+/// job's marker. Not the job's: a process with a sibling job's marker
+/// (`<id>x`, whose name has this job's id as a prefix) in that job's
+/// directory; processes with a readable environment and no marker; an
+/// empty environment in the sibling's directory, or started before the
+/// worker, or whose parent has the sibling's marker (a shell another job's
+/// worker started here). Those not the job's in the job directory are
+/// reported.
 #[test]
 fn the_job_end_sweep_takes_only_the_jobs_processes() {
-    use autobahn_client::procs::{ProcRead, start_time, sweep_job_processes};
-    use std::os::unix::process::CommandExt;
+    use autobahn_client::procs::{ProcRead, scan_job_processes, start_time, sweep_job_processes};
     let id = "6b0dd479-186-0-0badcafe";
     let sibling = format!("{id}x");
     let tmp = tempfile::tempdir().unwrap();
-    let jobs = tmp.path().join("jobs");
+    let t = tmp.path();
+    let jobs = t.join("jobs");
     let mine = jobs.join(id).join("worktree");
     let theirs = jobs.join(&sibling).join("worktree");
     std::fs::create_dir_all(&mine).unwrap();
     std::fs::create_dir_all(&theirs).unwrap();
-    // `marker`: Some(value) sets AUTOBAHN_WORKER; `empty` runs `/bin/sleep`
-    // under `env -i`, so its environment is empty.
-    let spawn = |marker: Option<&str>, empty: bool, cwd: &Path| {
-        let mut c = Command::new("/bin/sh");
-        // `/bin/sleep`: the test binary scrubs `AUTOBAHN_*` from its own
-        // environment unless it runs in the test sandbox, which `env -i`
-        // leaves. On macOS its environment cannot be read either.
-        let line = if empty {
-            "exec env -i /bin/sleep 60".to_string()
-        } else {
-            sleeper_exec_sh()
-        };
-        c.arg("-c")
-            .arg(line)
+    let q = |p: &Path| format!("'{}'", p.display());
+    // A sleeper (this binary, whose environment is readable) in `cwd`, in a
+    // session of its own, with `marker` as AUTOBAHN_WORKER and, with
+    // `child`, `sh <child>` as a child.
+    let sleeper = |marker: Option<&str>, cwd: &Path, child: Option<&Path>| {
+        let argv = sleeper_argv();
+        let mut c = Command::new(&argv[0]);
+        c.args(&argv[1..])
             .current_dir(cwd)
             .env_remove("AUTOBAHN_WORKER")
-            .process_group(0);
+            .env("AUTOBAHN_TEST_SLEEP", "1")
+            .env("AUTOBAHN_TEST_SETSID", "1")
+            .env("AUTOBAHN_TEST_SUBREAPER", "1")
+            .env("HYGIENE_SKIP", "1");
         if let Some(m) = marker {
             c.env("AUTOBAHN_WORKER", m);
         }
+        if let Some(s) = child {
+            c.env("AUTOBAHN_TEST_CHILD_SH", s);
+        }
         c.spawn().unwrap()
     };
-    // Started before the worker: empty environment, in this job's worktree.
-    let mut before = spawn(None, true, &mine);
+    // `/bin/sleep` under `env -i`: an empty environment, which on macOS
+    // cannot be read either.
+    let bare = "env -i /bin/sleep 60";
+    // The orphans: `sh` starts them and exits, so they are reparented (to
+    // pid 1 on macOS; on Linux to `reaper`, a subreaper with the job's
+    // marker, so the test's own binary is not their parent). `before` is
+    // started before the worker, the others after it.
+    let orphans = t.join("orphans.sh");
+    std::fs::write(
+        &orphans,
+        format!(
+            "cd {mine}; {bare} & echo $! > {t}/before.pid\n\
+             while [ ! -f {t}/go ]; do sleep 0.02; done\n\
+             cd {mine}; {bare} & echo $! > {t}/bare.pid\n\
+             cd {theirs}; {bare} & echo $! > {t}/bare_sib.pid\n\
+             touch {t}/orphans.done\n",
+            mine = q(&mine),
+            theirs = q(&theirs),
+            t = q(t),
+        ),
+    )
+    .unwrap();
+    let mut reaper = sleeper(Some(id), t, Some(&orphans));
+    let before = read_pid(&t.join("before.pid"));
     std::thread::sleep(Duration::from_millis(50));
     // Marked, elsewhere: the job's. Its start time stands for the worker's.
-    let mut marked = spawn(Some(id), false, tmp.path());
+    let mut marked = sleeper(Some(id), t, None);
     let ProcRead::Found(worker_start) = start_time(marked.id() as i32) else {
         panic!("no start time")
     };
     std::thread::sleep(Duration::from_millis(50));
+    std::fs::write(t.join("go"), "").unwrap();
+    let bare_pid = read_pid(&t.join("bare.pid"));
+    let bare_sib = read_pid(&t.join("bare_sib.pid"));
+    // A child with an empty environment in this job's worktree, whose
+    // parent has the sibling's marker; and one whose parent has the job's.
+    let child_of = |name: &str| {
+        let p = t.join(format!("{name}.sh"));
+        std::fs::write(
+            &p,
+            format!(
+                "cd {mine}; echo $$ > {t}/{name}.pid; exec {bare}\n",
+                mine = q(&mine),
+                t = q(t)
+            ),
+        )
+        .unwrap();
+        p
+    };
+    let mut foreign_parent = sleeper(Some(&sibling), t, Some(&child_of("foreign")));
+    let mut own_parent = sleeper(Some(id), t, Some(&child_of("own")));
+    let foreign = read_pid(&t.join("foreign.pid"));
+    let own = read_pid(&t.join("own.pid"));
     // The sibling job's, in the sibling's worktree.
-    let mut sib = spawn(Some(&sibling), false, &theirs);
+    let mut sib = sleeper(Some(&sibling), &theirs, None);
     // Unmarked with a readable environment, in this job's worktree:
     // someone else's.
-    let mut in_dir = spawn(None, false, &mine);
+    let mut in_dir = sleeper(None, &mine, None);
     // Unmarked, elsewhere.
-    let mut other = spawn(None, false, tmp.path());
-    // Empty environment, after the worker, in this job's worktree: the
-    // job's.
-    let mut bare = spawn(None, true, &mine);
-    // Empty environment, after the worker, in the sibling's worktree.
-    let mut bare_sib = spawn(None, true, &theirs);
-    // Let each `sh` exec, so what is read is the sleeper's.
+    let mut other = sleeper(None, t, None);
+    // Let each `sh` exec and the orphans' parent exit.
+    while !t.join("orphans.done").exists() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
     std::thread::sleep(Duration::from_millis(500));
-    let r = sweep_job_processes(id, &jobs.join(id), Some(&worker_start)).unwrap();
-    let _ = marked.wait();
-    let _ = bare.wait();
-    let mut killed: Vec<i32> = r.killed.iter().map(|l| l.pid).collect();
-    killed.sort_unstable();
-    let mut want = vec![marked.id() as i32, bare.id() as i32];
-    want.sort_unstable();
-    let reported: Vec<i32> = r.in_dir.iter().map(|l| l.pid).collect();
-    let mut want_reported = vec![before.id() as i32, in_dir.id() as i32];
-    want_reported.sort_unstable();
-    let mut rest = [
-        &mut before,
+
+    let scan = scan_job_processes(id, &jobs.join(id), Some(&worker_start));
+    let swept = scan.as_ref().ok().map(|_| {
+        sweep_job_processes(
+            id,
+            &jobs.join(id),
+            Some(&worker_start),
+            Some(&jobs.join(id)),
+        )
+    });
+    let alive_after: Vec<i32> = [
+        before,
+        bare_sib,
+        foreign,
+        in_dir.id() as i32,
+        other.id() as i32,
+    ]
+    .into_iter()
+    .chain([sib.id() as i32])
+    .filter(|p| alive(*p))
+    .collect();
+    for c in [
+        &mut reaper,
+        &mut marked,
+        &mut foreign_parent,
+        &mut own_parent,
         &mut sib,
         &mut in_dir,
         &mut other,
-        &mut bare_sib,
-    ];
-    let survivors: Vec<i32> = rest
-        .iter()
-        .map(|c| c.id() as i32)
-        .filter(|p| alive(*p))
-        .collect();
-    for c in rest.iter_mut() {
+    ] {
         let _ = c.kill();
         let _ = c.wait();
     }
-    assert_eq!(killed, want, "{r:?}");
-    assert!(r.left.is_empty(), "{r:?}");
-    assert_eq!(reported, want_reported, "{r:?}");
-    assert_eq!(
-        survivors.len(),
-        5,
+    for p in [before, bare_pid, bare_sib, foreign, own] {
+        kill(p, libc::SIGKILL);
+    }
+
+    let scan = scan.unwrap();
+    let sorted = |mut v: Vec<i32>| {
+        v.sort_unstable();
+        v
+    };
+    let jobs_pids = sorted(scan.jobs.iter().map(|(p, _)| *p).collect());
+    let want = sorted(vec![
+        reaper.id() as i32,
+        marked.id() as i32,
+        own_parent.id() as i32,
+        bare_pid,
+        own,
+    ]);
+    assert_eq!(jobs_pids, want, "{scan:?}");
+    let reported: Vec<i32> = scan.in_dir.iter().map(|l| l.pid).collect();
+    let want_reported = sorted(vec![before, foreign, in_dir.id() as i32]);
+    assert_eq!(reported, want_reported, "{scan:?}");
+    // The sweep, bounded to the job directory, kills the job's processes
+    // there and leaves those elsewhere.
+    let r = swept.unwrap().unwrap();
+    let killed = sorted(r.killed.iter().map(|l| l.pid).collect());
+    assert_eq!(killed, sorted(vec![bare_pid, own]), "{r:?}");
+    let left = sorted(r.left.iter().map(|l| l.pid).collect());
+    let want_left = sorted(vec![
+        reaper.id() as i32,
+        marked.id() as i32,
+        own_parent.id() as i32,
+    ]);
+    assert_eq!(left, want_left, "{r:?}");
+    assert!(
+        alive_after.len() == 6,
         "a process outside the job was killed: {r:?}"
     );
 }
@@ -2236,7 +2342,11 @@ printf '## Goal\nx\n## Done\norphans\n' > "$AUTOBAHN_HANDOFF_PATH"
 "#
     .replace("TOOL_CALL", &tool_call.display().to_string())
     .replace("SLEEPER", &sleeper_sh());
-    let d = D::new(worker(&script(&s, "orphans.sh", &body))).build(&s);
+    let mut d = D::new(worker(&script(&s, "orphans.sh", &body)));
+    // The sweep signals nothing outside this test's directory, whatever its
+    // rules match.
+    d.hooks.sweep_scope = Some(s.tmp.path().to_path_buf());
+    let d = d.build(&s);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
     let dir = job_dir(&s, &job.id);
     wait_file(&dir.join("started"), 30).await;

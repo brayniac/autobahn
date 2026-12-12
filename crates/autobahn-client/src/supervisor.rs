@@ -119,6 +119,12 @@ pub struct Hooks {
     /// process behind.
     #[serde(default)]
     pub owner_pid: Option<i32>,
+    /// The job-end sweep signals only processes whose working directory is
+    /// in this directory (`procs::sweep_job_processes`'s `scope`). A test
+    /// passes its temporary directory, so that a sweep it runs, or a
+    /// mutated one, cannot reach a process the test did not start.
+    #[serde(default)]
+    pub sweep_scope: Option<PathBuf>,
 }
 
 impl Hooks {
@@ -181,6 +187,10 @@ impl Hooks {
 
     fn owner_pid(&self) -> Option<i32> {
         self.owner_pid.filter(|_| cfg!(debug_assertions))
+    }
+
+    fn sweep_scope(&self) -> Option<PathBuf> {
+        self.sweep_scope.clone().filter(|_| cfg!(debug_assertions))
     }
 }
 
@@ -3034,9 +3044,9 @@ fn sweep_notes(r: std::io::Result<procs::SweepReport>) -> Vec<String> {
     }
     if !r.in_dir.is_empty() {
         notes.push(format!(
-            "processes not marked as this job's (no AUTOBAHN_WORKER entry for it, or an \
-             unreadable environment) have their working directory in the job directory and \
-             were left running: {}",
+            "processes not found to be this job's (docs/design.md, \"Ending a job's \
+             processes\") have their working directory in the job directory and were left \
+             running: {}",
             list_leftovers(&r.in_dir)
         ));
     }
@@ -3050,10 +3060,12 @@ async fn sweep_leftovers(sup: &Sup) {
     let id = sup.id.clone();
     let dir = sup.spec.job_dir.clone();
     let start = sup.st().worker.map(|w| w.start);
-    let r =
-        tokio::task::spawn_blocking(move || procs::sweep_job_processes(&id, &dir, start.as_ref()))
-            .await
-            .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
+    let scope = sup.hooks.sweep_scope();
+    let r = tokio::task::spawn_blocking(move || {
+        procs::sweep_job_processes(&id, &dir, start.as_ref(), scope.as_deref())
+    })
+    .await
+    .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
     let notes = sweep_notes(r);
     if !notes.is_empty() {
         for n in &notes {
