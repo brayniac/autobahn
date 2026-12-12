@@ -155,7 +155,10 @@ tool, and dispatches a task whose experiments are all terminal. The
 - `a_hung_systemslab_times_out_and_frees_the_lock` (experiment.rs): a stub
   CLI that starts `sleep 300` and waits, with a 1 s timeout. The pass returns
   in about 1 s with the experiment unreadable and nothing dispatched, the
-  project lock can be taken at once, and the `sleep` child is gone.
+  project lock can be taken within 5 s, and the `sleep` child is gone. In
+  the parallel lib suite the lock was seen held for up to about 0.7 s after
+  the pass. `lsof` named no holder; I infer, without having confirmed it,
+  that another test's spawn held the descriptor between fork and exec. A pass waits for the lock, so this does not skip a project.
   Mutations: killing only the direct child (`child.kill()` instead of
   `killpg`) failed it ("sleep … outlived the timeout"); a 1000x deadline
   failed it after 300 s on the elapsed-time assert.

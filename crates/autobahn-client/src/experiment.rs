@@ -1114,9 +1114,19 @@ mod tests {
             o => panic!("{o:?}"),
         }
         assert!(b.dispatched.lock().unwrap().is_empty());
-        // The lock is free: a second pass takes it at once.
+        // The lock is free. Not at once: in this test process another
+        // test's spawn can inherit the lock's descriptor between its fork and
+        // its exec, for under a second when the suite runs in parallel. A
+        // hung CLI without the timeout would hold it for 300 s.
         let lock = project_dir(dir.path(), "AB").join("lock");
-        assert!(crate::procs::try_lock(&lock).unwrap().is_some());
+        let t = std::time::Instant::now();
+        while crate::procs::try_lock(&lock).unwrap().is_none() {
+            assert!(
+                t.elapsed() < std::time::Duration::from_secs(5),
+                "the project lock is still held"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         // The stub's `sleep` child was in the killed group.
         let pid: i32 = std::fs::read_to_string(&pidfile)
             .unwrap()
