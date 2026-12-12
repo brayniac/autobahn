@@ -238,6 +238,15 @@ and a `v<digit>` tag builds the server's Debian package.
   directories and the `trajectory/` and `prompt.txt` of 317 more,
   0.88 GiB together; the 3.6 GiB of ignored cargo target directories it
   would also remove are the next entry's.
+- autobahn-client: a job whose done state a caller already received through
+  `wait_job` or `job_status` is not reported by `notices` again (AB-99).
+  The client that returned the failure records `reported_at_ms` in the job's
+  `state.json`, taking the job's `supervisor.lock` — the only writer of that
+  file — and `notices` skips a record that has it, so the Claude Code `Stop`
+  hook and pi's `agent_before_settle` no longer force a continuation for a
+  failure the lead already handled. A job nobody waited on is still reported,
+  once per session. The field is optional: a record from an earlier client
+  parses and is reported as before.
 - autobahn-client: the sweep and a job's end also remove a cargo target
   directory that git ignores under a name `[gc] build_dirs` does not list
   (`target-clippy/`, say), found by the `CACHEDIR.TAG` cargo writes in it.
