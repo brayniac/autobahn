@@ -220,7 +220,7 @@ fn sleeper() {
     }
     // `sh <script>` as a child, then the sleep (AB-186).
     if let Some(script) = std::env::var_os("AUTOBAHN_TEST_CHILD_SH") {
-        Command::new("sh")
+        let mut child = Command::new("sh")
             .arg(script)
             .env_remove("AUTOBAHN_TEST_CHILD_SH")
             .env_remove("AUTOBAHN_TEST_SUBREAPER")
@@ -228,6 +228,7 @@ fn sleeper() {
             .env_remove("AUTOBAHN_TEST_SLEEP")
             .spawn()
             .unwrap();
+        std::thread::spawn(move || child.wait());
     }
     if std::env::var_os("AUTOBAHN_TEST_SLEEP").is_some() {
         std::thread::sleep(Duration::from_secs(60));
