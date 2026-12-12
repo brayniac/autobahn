@@ -3049,9 +3049,11 @@ fn sweep_notes(r: std::io::Result<procs::SweepReport>) -> Vec<String> {
 async fn sweep_leftovers(sup: &Sup) {
     let id = sup.id.clone();
     let dir = sup.spec.job_dir.clone();
-    let r = tokio::task::spawn_blocking(move || procs::sweep_job_processes(&id, &dir))
-        .await
-        .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
+    let start = sup.st().worker.map(|w| w.start);
+    let r =
+        tokio::task::spawn_blocking(move || procs::sweep_job_processes(&id, &dir, start.as_ref()))
+            .await
+            .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
     let notes = sweep_notes(r);
     if !notes.is_empty() {
         for n in &notes {

@@ -191,24 +191,21 @@ fn sleeper_exec_sh() -> String {
 #[test]
 #[ignore]
 fn sleeper() {
-    // A process in a session of its own (AB-186).
+    // A session or a process group of its own (AB-186).
     if std::env::var_os("AUTOBAHN_TEST_SETSID").is_some() {
         // SAFETY: setsid has no memory-safety preconditions.
         unsafe {
             libc::setsid();
         }
     }
-    // `sh <script>` in a process group of its own, as Claude Code runs a
-    // Bash tool call (AB-186).
-    if let Some(script) = std::env::var_os("AUTOBAHN_TEST_GROUP_SH") {
+    // `sh <script>` in place of this process (AB-186).
+    if let Some(script) = std::env::var_os("AUTOBAHN_TEST_EXEC_SH") {
         use std::os::unix::process::CommandExt;
-        // SAFETY: setpgid has no memory-safety preconditions.
-        unsafe {
-            libc::setpgid(0, 0);
-        }
         let e = Command::new("sh")
             .arg(script)
-            .env_remove("AUTOBAHN_TEST_GROUP_SH")
+            .env_remove("AUTOBAHN_TEST_EXEC_SH")
+            .env_remove("AUTOBAHN_TEST_SETSID")
+            .env_remove("AUTOBAHN_TEST_SLEEP")
             .exec();
         panic!("exec sh: {e}");
     }
@@ -2095,15 +2092,18 @@ fn the_worker_group_kill_takes_only_the_jobs_processes() {
     let _ = other.wait();
 }
 
-/// AB-186: the job-end sweep kills a process with the job's marker
-/// wherever its working directory is, and leaves alone a process with a
-/// sibling job's marker (`<id>x`, whose name has this job's id as a
-/// prefix) in that job's directory, and processes without a marker. An
-/// unmarked process in the job directory is reported; one elsewhere, or in
-/// the sibling's directory, is not.
+/// AB-186: the job-end sweep's two rules. A process with the job's marker
+/// is killed wherever its working directory is; a process with a sibling
+/// job's marker (`<id>x`, whose name has this job's id as a prefix) in that
+/// job's directory, and processes with a readable environment and no
+/// marker, are left alone. A process with an empty environment (as macOS
+/// returns for a platform binary such as `/bin/bash`) is killed when its
+/// working directory is in the job directory and it started after the
+/// worker; not when it is in the sibling's directory or started before
+/// the worker. An unkilled process in the job directory is reported.
 #[test]
 fn the_job_end_sweep_takes_only_the_jobs_processes() {
-    use autobahn_client::procs::sweep_job_processes;
+    use autobahn_client::procs::{ProcRead, start_time, sweep_job_processes};
     use std::os::unix::process::CommandExt;
     let id = "6b0dd479-186-0-0badcafe";
     let sibling = format!("{id}x");
@@ -2113,10 +2113,20 @@ fn the_job_end_sweep_takes_only_the_jobs_processes() {
     let theirs = jobs.join(&sibling).join("worktree");
     std::fs::create_dir_all(&mine).unwrap();
     std::fs::create_dir_all(&theirs).unwrap();
-    let spawn = |marker: Option<&str>, cwd: &Path| {
+    // `marker`: Some(value) sets AUTOBAHN_WORKER; `empty` runs `/bin/sleep`
+    // under `env -i`, so its environment is empty.
+    let spawn = |marker: Option<&str>, empty: bool, cwd: &Path| {
         let mut c = Command::new("/bin/sh");
+        // `/bin/sleep`: the test binary scrubs `AUTOBAHN_*` from its own
+        // environment unless it runs in the test sandbox, which `env -i`
+        // leaves. On macOS its environment cannot be read either.
+        let line = if empty {
+            "exec env -i /bin/sleep 60".to_string()
+        } else {
+            sleeper_exec_sh()
+        };
         c.arg("-c")
-            .arg(sleeper_exec_sh())
+            .arg(line)
             .current_dir(cwd)
             .env_remove("AUTOBAHN_WORKER")
             .process_group(0);
@@ -2125,39 +2135,73 @@ fn the_job_end_sweep_takes_only_the_jobs_processes() {
         }
         c.spawn().unwrap()
     };
-    // Marked, elsewhere, in its own group: the job's.
-    let mut marked = spawn(Some(id), tmp.path());
+    // Started before the worker: empty environment, in this job's worktree.
+    let mut before = spawn(None, true, &mine);
+    std::thread::sleep(Duration::from_millis(50));
+    // Marked, elsewhere: the job's. Its start time stands for the worker's.
+    let mut marked = spawn(Some(id), false, tmp.path());
+    let ProcRead::Found(worker_start) = start_time(marked.id() as i32) else {
+        panic!("no start time")
+    };
+    std::thread::sleep(Duration::from_millis(50));
     // The sibling job's, in the sibling's worktree.
-    let mut sib = spawn(Some(&sibling), &theirs);
-    // Unmarked, in this job's worktree: someone else's shell.
-    let mut in_dir = spawn(None, &mine);
+    let mut sib = spawn(Some(&sibling), false, &theirs);
+    // Unmarked with a readable environment, in this job's worktree:
+    // someone else's.
+    let mut in_dir = spawn(None, false, &mine);
     // Unmarked, elsewhere.
-    let mut other = spawn(None, tmp.path());
-    // Let each `sh` exec the sleeper, so the environment and working
-    // directory read are the sleeper's.
+    let mut other = spawn(None, false, tmp.path());
+    // Empty environment, after the worker, in this job's worktree: the
+    // job's.
+    let mut bare = spawn(None, true, &mine);
+    // Empty environment, after the worker, in the sibling's worktree.
+    let mut bare_sib = spawn(None, true, &theirs);
+    // Let each `sh` exec, so what is read is the sleeper's.
     std::thread::sleep(Duration::from_millis(500));
-    let r = sweep_job_processes(id, &jobs.join(id)).unwrap();
+    let r = sweep_job_processes(id, &jobs.join(id), Some(&worker_start)).unwrap();
     let _ = marked.wait();
-    let killed: Vec<i32> = r.killed.iter().map(|l| l.pid).collect();
+    let _ = bare.wait();
+    let mut killed: Vec<i32> = r.killed.iter().map(|l| l.pid).collect();
+    killed.sort_unstable();
+    let mut want = vec![marked.id() as i32, bare.id() as i32];
+    want.sort_unstable();
     let reported: Vec<i32> = r.in_dir.iter().map(|l| l.pid).collect();
-    assert_eq!(killed, vec![marked.id() as i32], "{r:?}");
-    assert!(r.left.is_empty(), "{r:?}");
-    assert_eq!(reported, vec![in_dir.id() as i32], "{r:?}");
-    assert!(gone(marked.id() as i32), "the job's process survived");
-    for c in [&sib, &in_dir, &other] {
-        assert!(alive(c.id() as i32), "{} was killed", c.id());
-    }
-    for c in [&mut sib, &mut in_dir, &mut other] {
+    let mut want_reported = vec![before.id() as i32, in_dir.id() as i32];
+    want_reported.sort_unstable();
+    let mut rest = [
+        &mut before,
+        &mut sib,
+        &mut in_dir,
+        &mut other,
+        &mut bare_sib,
+    ];
+    let survivors: Vec<i32> = rest
+        .iter()
+        .map(|c| c.id() as i32)
+        .filter(|p| alive(*p))
+        .collect();
+    for c in rest.iter_mut() {
         let _ = c.kill();
         let _ = c.wait();
     }
+    assert_eq!(killed, want, "{r:?}");
+    assert!(r.left.is_empty(), "{r:?}");
+    assert_eq!(reported, want_reported, "{r:?}");
+    assert_eq!(
+        survivors.len(),
+        5,
+        "a process outside the job was killed: {r:?}"
+    );
 }
 
-/// AB-186: the tool call a worker runs in its own process group starts a
-/// background process from a shell function, `push_env cmd &`, then kills
-/// `$!`, the subshell, so the command is orphaned mid-job (as brayniac/infra's
-/// `anvil-resident-test` did). The worker also starts a process that moves
-/// to a session of its own and whose parent exits. Neither is in the
+/// AB-186: a tool call the worker runs in a session of its own (as Claude
+/// Code runs one) starts a `/bin/sh` script from a shell function,
+/// `push_env cmd &`, then kills `$!`, the subshell, so the script is
+/// orphaned mid-job (as brayniac/infra's `anvil-resident-test` did). On
+/// macOS its environment cannot be read, so the second rule of
+/// `sweep_job_processes` matches it. The worker also starts a sleeper that
+/// moves to a session of its own and whose parent exits; the marker matches
+/// it. Neither is in the
 /// worker's group or a descendant of it when the worker exits. The job's
 /// end kills both and names them in the job's warnings. A process outside
 /// the job, with its working directory in the job's worktree, survives and
@@ -2165,29 +2209,26 @@ fn the_job_end_sweep_takes_only_the_jobs_processes() {
 #[tokio::test]
 async fn the_job_end_kills_what_the_worker_orphaned() {
     let s = setup().await;
+    // The tool call: as brayniac/infra's `anvil-resident-test`, a shell
+    // function run with `&`, whose subshell is then killed, so the script it
+    // started (`/bin/sh`, a platform binary on macOS) is orphaned.
     let tool_call = script(
         &s,
         "tool-call.sh",
-        &r#"
-export AUTOBAHN_TEST_SLEEP=1 HYGIENE_SKIP=1
+        r#"
+printf 'while :; do sleep "$INTERVAL"; done\n' > token-push
 push_env() { "$@" & echo $! > "$AUTOBAHN_JOB_DIR/orphan.pid"; wait; }
-push_env SLEEPER > /dev/null 2>&1 &
+INTERVAL=0.1; export INTERVAL
+push_env /bin/sh "$PWD/token-push" > /dev/null 2>&1 &
 pid=$!
 while [ ! -s "$AUTOBAHN_JOB_DIR/orphan.pid" ]; do sleep 0.05; done
 kill "$pid"; wait "$pid"
 echo "$$" > "$AUTOBAHN_JOB_DIR/tool-call.pid"
-"#
-        .replace(
-            "SLEEPER",
-            &sleeper_argv()
-                .iter()
-                .map(|a| format!("'{a}'"))
-                .collect::<Vec<_>>()
-                .join(" "),
-        ),
+"#,
     );
+    // Claude Code runs a Bash tool call in a session of its own.
     let body = r#"
-AUTOBAHN_TEST_GROUP_SH='TOOL_CALL' SLEEPER
+AUTOBAHN_TEST_SETSID=1 AUTOBAHN_TEST_EXEC_SH='TOOL_CALL' SLEEPER
 ( AUTOBAHN_TEST_SETSID=1 SLEEPER & echo $! > "$AUTOBAHN_JOB_DIR/session.pid" )
 touch "$AUTOBAHN_JOB_DIR/started"
 while [ ! -f "$AUTOBAHN_JOB_DIR/go" ]; do sleep 0.1; done

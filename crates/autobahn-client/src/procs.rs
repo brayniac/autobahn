@@ -74,6 +74,46 @@ pub fn start_time(pid: i32) -> ProcRead<StartTime> {
 
 struct Info {
     start: StartTime,
+    /// Whether the process has a controlling terminal.
+    tty: bool,
+}
+
+/// Whether `pid` has a controlling terminal.
+pub fn has_tty(pid: i32) -> ProcRead<bool> {
+    match bsd_info(pid) {
+        ProcRead::Found(i) => ProcRead::Found(i.tty),
+        ProcRead::Gone => ProcRead::Gone,
+        ProcRead::Zombie => ProcRead::Zombie,
+        ProcRead::Failed => ProcRead::Failed,
+    }
+}
+
+impl StartTime {
+    /// Whether this start is at or after `other`'s: `None` when the two
+    /// cannot be compared (different OSes or Linux boots, or a value that
+    /// does not parse).
+    pub fn at_or_after(&self, other: &StartTime) -> Option<bool> {
+        match (self, other) {
+            (StartTime::Macos(a), StartTime::Macos(b)) => {
+                let parse = |s: &str| -> Option<(u64, u64)> {
+                    let (sec, usec) = s.split_once('.')?;
+                    Some((sec.parse().ok()?, usec.parse().ok()?))
+                };
+                Some(parse(a)? >= parse(b)?)
+            }
+            (
+                StartTime::Linux {
+                    ticks: a,
+                    boot_id: x,
+                },
+                StartTime::Linux {
+                    ticks: b,
+                    boot_id: y,
+                },
+            ) if x == y => Some(a >= b),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -112,6 +152,8 @@ fn bsd_info(pid: i32) -> ProcRead<Info> {
             "{}.{:06}",
             info.pbi_start_tvsec, info.pbi_start_tvusec
         )),
+        // NODEV, (dev_t)-1, when there is none.
+        tty: info.e_tdev != u32::MAX,
     })
 }
 
@@ -154,8 +196,11 @@ fn bsd_info(pid: i32) -> ProcRead<Info> {
     let Some(boot_id) = current_boot_id() else {
         return ProcRead::Failed;
     };
+    // Field 7, tty_nr: 0 when there is none.
+    let tty = f.get(4).is_some_and(|t| t != "0");
     ProcRead::Found(Info {
         start: StartTime::Linux { ticks, boot_id },
+        tty,
     })
 }
 
@@ -586,23 +631,71 @@ pub struct SweepReport {
     pub in_dir: Vec<Leftover>,
 }
 
-/// End every process carrying job `job_id`'s marker, the whole
-/// environment entry `AUTOBAHN_WORKER=<job_id>`, with SIGKILL, in rounds
-/// until a round finds none (at most [`KILL_ROUNDS`]); then list the
-/// unmarked processes whose working directory is in `job_dir`. The
-/// supervisor sets the marker in the worker's environment and every
-/// process the worker starts inherits it, whatever its process group,
-/// session or parent is by now. This process and its ancestors are never
-/// signalled.
-pub fn sweep_job_processes(job_id: &str, job_dir: &Path) -> io::Result<SweepReport> {
+/// End the processes job `job_id`'s worker left running, with SIGKILL, in
+/// rounds until a round finds none (at most [`KILL_ROUNDS`]); then list the
+/// other processes whose working directory is in `job_dir`. A process is
+/// the job's when either:
+///
+/// - its environment has the whole entry `AUTOBAHN_WORKER=<job_id>`. The
+///   supervisor sets it in the worker's environment, and every process the
+///   worker starts inherits it, whatever its process group, session or
+///   parent is by now; or
+/// - its environment cannot be read or is empty, its working directory or
+///   executable is in `job_dir`, it started at or after `worker_start`, and
+///   it has no controlling terminal. On macOS this user cannot read the
+///   environment of an Apple platform binary (`/bin/bash`, `/bin/sh`), so
+///   the first rule misses a shell script the worker orphaned. A readable
+///   environment without the entry is never the job's.
+///
+/// This process and its ancestors are never signalled. Its children are
+/// not protected: the caller must have none of its own running in
+/// `job_dir`. With no `worker_start`, only the first rule applies.
+pub fn sweep_job_processes(
+    job_id: &str,
+    job_dir: &Path,
+    worker_start: Option<&StartTime>,
+) -> io::Result<SweepReport> {
     let entry = format!("{}={job_id}", crate::dispatch::WORKER_ENV);
-    sweep_matching(job_dir, |env| has_entry(env, &entry))
+    sweep_matching(job_dir, worker_start, |env| has_entry(env, &entry))
+}
+
+/// Whether `pid`, started at `start`, is the job's by
+/// [`sweep_job_processes`]'s rules. `real` is the job directory, resolved;
+/// `cwds` the working directories read this round.
+fn is_jobs(
+    pid: i32,
+    start: &StartTime,
+    worker_start: Option<&StartTime>,
+    real: &Path,
+    cwds: &std::collections::HashMap<i32, std::path::PathBuf>,
+    marked: &impl Fn(&[Vec<u8>]) -> bool,
+) -> ProcRead<bool> {
+    match environment(pid) {
+        ProcRead::Gone => return ProcRead::Gone,
+        ProcRead::Zombie => return ProcRead::Zombie,
+        ProcRead::Found(env) if !env.is_empty() => return ProcRead::Found(marked(&env)),
+        // Unreadable or empty: the second rule.
+        _ => {}
+    }
+    let Some(w) = worker_start else {
+        return ProcRead::Found(false);
+    };
+    let ours = start.at_or_after(w) == Some(true)
+        && has_tty(pid) == ProcRead::Found(false)
+        && (cwds.get(&pid).is_some_and(|c| c.starts_with(real))
+            || exe_path_raw(pid).is_some_and(|e| Path::new(&e).starts_with(real)));
+    ProcRead::Found(ours)
 }
 
 /// [`sweep_job_processes`] with the marker test `marked`.
-fn sweep_matching(job_dir: &Path, marked: impl Fn(&[Vec<u8>]) -> bool) -> io::Result<SweepReport> {
+fn sweep_matching(
+    job_dir: &Path,
+    worker_start: Option<&StartTime>,
+    marked: impl Fn(&[Vec<u8>]) -> bool,
+) -> io::Result<SweepReport> {
     use std::collections::{HashMap, HashSet};
     let me = std::process::id() as i32;
+    let real = job_dir.canonicalize()?;
     let mut report = SweepReport::default();
     let mut signalled: HashSet<i32> = HashSet::new();
     let mut protected: HashSet<i32> = HashSet::new();
@@ -623,12 +716,11 @@ fn sweep_matching(job_dir: &Path, marked: impl Fn(&[Vec<u8>]) -> bool) -> io::Re
             let ProcRead::Found(start) = start_time(pid) else {
                 continue;
             };
-            let ProcRead::Found(env) = environment(pid) else {
-                continue;
-            };
             // The start time is read again so that a pid reused since the
-            // environment was read is not signalled.
-            if !marked(&env) || start_time(pid) != ProcRead::Found(start) {
+            // process was read is not signalled.
+            if is_jobs(pid, &start, worker_start, &real, &cwds, &marked) != ProcRead::Found(true)
+                || start_time(pid) != ProcRead::Found(start)
+            {
                 continue;
             }
             if signalled.insert(pid) {
@@ -652,21 +744,21 @@ fn sweep_matching(job_dir: &Path, marked: impl Fn(&[Vec<u8>]) -> bool) -> io::Re
         .filter(|l| last.contains(&l.pid))
         .cloned()
         .collect();
-    let real = job_dir.canonicalize()?;
     for (pid, cwd) in &cwds {
         if *pid <= 1 || protected.contains(pid) || last.contains(pid) || !cwd.starts_with(&real) {
             continue;
         }
-        match environment(*pid) {
-            ProcRead::Gone | ProcRead::Zombie => {}
-            // A process signalled in an earlier round that is now gone was
-            // skipped above as gone; one with the marker still here is in
-            // `left`, or started after the last round.
-            ProcRead::Found(e) if marked(&e) => {
+        let ProcRead::Found(start) = start_time(*pid) else {
+            continue;
+        };
+        match is_jobs(*pid, &start, worker_start, &real, &cwds, &marked) {
+            // One of the job's that started after the last round.
+            ProcRead::Found(true) => {
                 if !signalled.contains(pid) {
                     report.left.push(Leftover::read(*pid, &cwds));
                 }
             }
+            ProcRead::Gone | ProcRead::Zombie => {}
             _ => report.in_dir.push(Leftover::read(*pid, &cwds)),
         }
     }
