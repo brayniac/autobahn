@@ -73,6 +73,14 @@ and a `v<digit>` tag builds the server's Debian package.
 - autobahn-client: `subagent_usage`'s description says it returns the
   agent's whole transcript and is not for recording a review.
 
+### Fixed
+
+- autobahn-client: `resume` waited without limit on a `systemslab` call
+  that hung, holding the project's lock, so later `resume` runs on that
+  state directory skipped the project until it was killed (0.1.16 to
+  0.1.24). The call is now killed with its process group after 60 seconds
+  and the experiment counts as unreadable for that run (AB-183).
+
 ## 0.1.24 - 2026-12-11
 
 ### Upgrading from 0.1.23

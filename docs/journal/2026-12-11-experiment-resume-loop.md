@@ -109,11 +109,33 @@ tool, and dispatches a task whose experiments are all terminal. The
 
 ## Limits
 
-- The `systemslab` call has no timeout. A hung CLI stops the client's
-  resume loop (not its other tasks) until it returns.
-- Outcomes are logged to the client's stderr, which a lead does not read.
-  A task that is stale, gave up, or unreadable for 3 passes gets a progress
-  note, as before; a successful dispatch shows as a new job and attempt.
+- The `systemslab` call is killed with its process group after
+  `experiment::LAB_TIMEOUT` (60 s) and the experiment counts as unreadable
+  for that pass (8d17a85). Before that commit it had no timeout: the pass
+  holds `<state_dir>/experiments/<PROJECT>/lock` across the call, so a hung
+  CLI stopped every resumer on the state directory (every session's client
+  and the `resume` CLI) from passing over that project until the hung
+  client exited, with nothing logged. A review of f9435e2 found this with a
+  sleeping stub.
+- Outcomes go to the client's stderr. Its default filter is `warn`, so
+  f9435e2's `info` lines for a dispatch and a lock skip did not show;
+  8d17a85 logs them and every failure at `warn`, and leaves `Waiting` at
+  `info`. A lead does not read stderr: a task that is stale, gave up, or
+  unreadable for 3 passes gets a progress note, as before, and a dispatch
+  shows as a new job and attempt.
+- The resuming client is whichever took the project's lock, often another
+  project's session. A job records its dispatcher's session, and `notices`
+  tells that session first and the profile's other sessions after
+  `FALLBACK_DELAY` (30 minutes). 8d17a85 sets `JobOptions::no_session` for a
+  resumed job, so every session of the profile hears at once. A session in
+  another Claude Code profile on the same state directory is still not told.
+  Reopen if leads run in a profile other than the resuming client's.
+- `resumed.json` is per state directory, so the unreadable counter is
+  shared by every client on it: with N sessions connected the unreadable
+  note fires after about 3/N intervals.
+- Considered and not done: a progress note on the task for each resumed
+  dispatch. The job and its attempt already show it; reopen if leads miss
+  resumed jobs.
 
 ## Verification
 
@@ -130,5 +152,20 @@ tool, and dispatches a task whose experiments are all terminal. The
   as terminal in `check` failed it (WEB-9 went to `review`); passing
   `"pi-local"` instead of the project's worker failed it (WEB-8 claimed by
   the gated `pi-local` worker, never reached review).
+- `a_hung_systemslab_times_out_and_frees_the_lock` (experiment.rs): a stub
+  CLI that starts `sleep 300` and waits, with a 1 s timeout. The pass returns
+  in about 1 s with the experiment unreadable and nothing dispatched, the
+  project lock can be taken at once, and the `sleep` child is gone.
+  Mutations: killing only the direct child (`child.kill()` instead of
+  `killpg`) failed it ("sleep … outlived the timeout"); a 1000x deadline
+  failed it after 300 s on the elapsed-time assert.
+- `a_workers_client_does_not_resume_parked_experiment_tasks`
+  (supervisor.rs): a client started with `AUTOBAHN_WORKER` set leaves a
+  parked task whose experiment succeeded blocked with no attempt for 3 s.
+  Removing the `in_worker` return in `main.rs` failed it.
+- `a_dispatch_records_the_dispatchers_session_and_socket` (supervisor.rs)
+  now also dispatches with `no_session` and checks the record has the
+  profile but no session or socket. Ignoring `no_session` in `dispatch.rs`
+  failed it.
 - `resume_takes_its_worker_per_project` (config.rs): per-project worker,
   key case, default and 0 interval, and refusal of a table without `repo`.

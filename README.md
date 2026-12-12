@@ -473,8 +473,12 @@ systemslab_url = "http://systemslab"  # optional: else SYSTEMSLAB_URL in the cli
 
 A project not listed is not resumed. The check runs only while a client is
 connected; an experiment that finishes overnight is dispatched when the
-next session starts. What it did is in the client's log (stderr); a task
-that cannot be resumed gets a progress note.
+next session starts. The client logs each dispatch, each project skipped
+because another check holds its lock, and each failure to its stderr at the
+default level (`warn`); a task still waiting is logged only with
+`RUST_LOG=info`. A task that cannot be resumed gets a progress note. A
+`systemslab` call that takes over 60 seconds is killed and counts as an
+unreadable state for that check.
 
 `autobahn-client resume <PROJECT>` runs one check by hand or from a timer,
 for a machine where no session stays open. It takes the worker, repository
