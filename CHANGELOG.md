@@ -5,14 +5,225 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ## Unreleased
 
-### Upgrading
+### Upgrading from 0.1.25
+
+- Server release with no migration file. Take a backup before installing,
+  with the backup snippet below. It replaces the one under "Upgrading from
+  0.1.7" (in 0.1.8): it keeps the copy in `/srv/autobahn/backups/` in place
+  of `/root`, and refuses to start when that directory or
+  `/var/lib/autobahn` has less free space than twice the database. Later
+  releases can use it with `v=0.1.25` changed to the version being
+  upgraded from.
+- At startup, `serve` compresses every attempt trajectory and diff stored
+  as plain text by 0.1.25 and earlier, in the background, 16 attempts per
+  write transaction (AB-184). The server answers requests throughout, and
+  every read returns the same text from either form. On a copy of the
+  production database (1,419 attempts, 1.6 GB) it took 11.2 s on an Apple
+  M4 Max and turned 1,563 MB of text into 317 MB; the time on the VM was
+  not measured. The log line `compressed stored attempt content` reports
+  when it is done, with the bytes before and after. If it fails, the server
+  logs `compressing stored attempt content failed` with the error, keeps
+  serving, and does not try again until it restarts. Either way, if the
+  server stops before compression finishes, the next start continues.
+  `sudo autobahn-admin attempts-compress` does the same in the foreground
+  and is safe to run with the service running: each row is rewritten only
+  while it is still plain text, so neither run compresses a row twice. Run
+  it after a failure, or to finish without restarting the service.
+- The database file does not shrink until `VACUUM` runs. Once the log line
+  `compressed stored attempt content` has appeared, or
+  `autobahn-admin attempts-compress` has finished, run the following as root. It stops the service for
+  the duration (3.0 s on the copy above, which went from 1,644 MB to
+  397 MB). VACUUM needs free space on `/var/lib/autobahn` and on the
+  temporary directory of about the size of the compressed database each.
+
+  ```sh
+  db=/var/lib/autobahn/autobahn.db
+  left="$(sqlite3 "$db" "SELECT count(*) FROM attempts \
+      WHERE typeof(trajectory) = 'text' OR typeof(diff) = 'text'")"
+  if [ "$left" != 0 ]; then
+    echo "$left attempts not compressed yet; not vacuumed" >&2
+    false
+  else
+    systemctl stop autobahn-server &&
+      runuser -u autobahn -- sqlite3 "$db" "VACUUM" &&
+      systemctl start autobahn-server &&
+      ls -l "$db"
+  fi
+  ```
+
+- After compression, 0.1.25's `training-export` and
+  `training-backfill-usage` exit 1 with `mismatched types; Rust type
+  core::option::Option<alloc::string::String> (as SQL type TEXT) is not
+  compatible with SQL type BLOB`; its other commands work. To roll back,
+  restore the backup with the rollback snippet below. Writes made after
+  the backup are lost.
+- To back up, run the following as root before installing. It needs the
+  `sqlite3` package and works with the service running or stopped. SQLite
+  does not work reliably on a file over NFS, so the snippet never opens one
+  there: `VACUUM INTO` writes a consistent copy to
+  `/var/lib/autobahn/autobahn-upgrade-<version>.db.tmp`, which is checked
+  with `PRAGMA integrity_check` and for a `tasks` table on local disk, then
+  copied to `/srv/autobahn/backups/` under a `.part` name, compared byte for
+  byte with `cmp`, renamed to `autobahn-upgrade-<version>.db`, and the local
+  copy removed. It refuses, with a non-zero exit status and the file system
+  unchanged, when sqlite3 is missing, `/srv/autobahn/backups` is not a
+  directory, the backup, its `.part` file or the local copy exists, the
+  database is missing, or `/var/lib/autobahn` or `/srv/autobahn/backups`
+  has less free space than twice the size of `autobahn.db` and
+  `autobahn.db-wal` together. It prints `backup verified` only when every
+  step succeeds; on any failure it removes what it wrote and prints an
+  error. The backup file has mode 0600 and, on the NFS export, is owned by
+  the `autobahn` user. Do not copy `autobahn.db` alone: recent writes can be
+  in `autobahn.db-wal`.
+
+  ```sh
+  v=0.1.25
+  db=/var/lib/autobahn/autobahn.db
+  dir=/srv/autobahn/backups
+  bak="$dir/autobahn-upgrade-$v.db"
+  tmp="/var/lib/autobahn/autobahn-upgrade-$v.db.tmp"
+  size="$(stat -c %s "$db" 2>/dev/null || echo 0)"
+  wal="$(stat -c %s "$db-wal" 2>/dev/null || echo 0)"
+  need=$(( 2 * (size + wal) ))
+  local_kb="$(df -Pk /var/lib/autobahn 2>/dev/null | awk 'NR == 2 { print $4 }')"
+  nfs_kb="$(df -Pk "$dir" 2>/dev/null | awk 'NR == 2 { print $4 }')"
+  if ! command -v sqlite3 >/dev/null; then
+    echo "install the sqlite3 package first" >&2
+    false
+  elif [ ! -d "$dir" ]; then
+    echo "$dir is not a directory; is /srv/autobahn mounted?" >&2
+    false
+  elif [ -e "$bak" ] || [ -e "$bak.part" ]; then
+    echo "$bak or $bak.part exists; not overwritten" >&2
+    false
+  elif [ -e "$tmp" ]; then
+    echo "$tmp exists, from an earlier run; delete it first" >&2
+    false
+  elif [ ! -f "$db" ]; then
+    echo "no database at $db" >&2
+    false
+  elif [ -z "$local_kb" ] || [ -z "$nfs_kb" ]; then
+    echo "cannot read the free space on /var/lib/autobahn or $dir" >&2
+    false
+  elif [ $(( local_kb * 1024 )) -lt "$need" ]; then
+    echo "/var/lib/autobahn has $(( local_kb * 1024 )) bytes free; need" \
+      "$need, twice the database" >&2
+    false
+  elif [ $(( nfs_kb * 1024 )) -lt "$need" ]; then
+    echo "$dir has $(( nfs_kb * 1024 )) bytes free; need $need," \
+      "twice the database" >&2
+    false
+  elif ! (umask 077; sqlite3 "$db" "VACUUM INTO '$tmp'"); then
+    rm -f "$tmp"
+    echo "VACUUM INTO $tmp failed; removed it" >&2
+    false
+  elif [ "$(sqlite3 "$tmp" "PRAGMA integrity_check" 2>/dev/null)" != ok ] ||
+     ! tasks="$(sqlite3 "$tmp" "SELECT count(*) FROM tasks" 2>/dev/null)" ||
+     [ -z "$tasks" ]; then
+    rm -f "$tmp"
+    echo "$tmp failed verification; removed" >&2
+    false
+  elif (umask 077; cp "$tmp" "$bak.part") && cmp -s "$tmp" "$bak.part" &&
+     mv "$bak.part" "$bak"; then
+    rm -f "$tmp"
+    echo "backup verified at $bak ($tasks tasks)"
+  else
+    rm -f "$tmp" "$bak.part"
+    echo "copying to $dir failed; removed $tmp and $bak.part" >&2
+    false
+  fi
+  ```
+
+- Keep the last 2 upgrade copies and delete older ones. Once the new
+  release is running and you no longer need to roll back past the previous
+  one, run as root:
+
+  ```sh
+  ls -1t /srv/autobahn/backups/autobahn-upgrade-*.db 2>/dev/null |
+    tail -n +3 | while read -r f; do rm -fv -- "$f"; done
+  ```
+
+  It deletes every `autobahn-upgrade-*.db` but the 2 newest by
+  modification time, and nothing else in the directory. The nightly
+  copies, `autobahn-<UTC stamp>.db.zst`, do not match.
+- To roll back, run the following as root. It copies the backup from
+  `/srv/autobahn/backups/` to
+  `/var/lib/autobahn/autobahn-restore-<version>.db.tmp`, compares the two
+  with `cmp`, and checks the local copy with `PRAGMA integrity_check` and
+  for a `tasks` table. Without sqlite3, without a backup, with the local
+  copy already present, with less free space on `/var/lib/autobahn` than
+  twice the backup, or when the copy or a check fails, it removes the local
+  copy, prints an error, leaves the database and service alone and gives a
+  non-zero exit status. Otherwise it stops the service, deletes
+  `autobahn.db-wal` and `autobahn.db-shm`, installs the local copy as the
+  database, removes the local copy, installs the version in `v` and starts
+  the service.
+
+  ```sh
+  v=0.1.25
+  db=/var/lib/autobahn/autobahn.db
+  bak="/srv/autobahn/backups/autobahn-upgrade-$v.db"
+  tmp="/var/lib/autobahn/autobahn-restore-$v.db.tmp"
+  size="$(stat -c %s "$bak" 2>/dev/null || echo 0)"
+  local_kb="$(df -Pk /var/lib/autobahn 2>/dev/null | awk 'NR == 2 { print $4 }')"
+  if ! command -v sqlite3 >/dev/null; then
+    echo "install the sqlite3 package first" >&2
+    false
+  elif [ ! -f "$bak" ]; then
+    echo "no backup at $bak" >&2
+    false
+  elif [ -e "$tmp" ]; then
+    echo "$tmp exists, from an earlier run; delete it first" >&2
+    false
+  elif [ -z "$local_kb" ]; then
+    echo "cannot read the free space on /var/lib/autobahn" >&2
+    false
+  elif [ $(( local_kb * 1024 )) -lt $(( 2 * size )) ]; then
+    echo "/var/lib/autobahn has $(( local_kb * 1024 )) bytes free; need" \
+      "$(( 2 * size )), twice the backup" >&2
+    false
+  elif ! (umask 077; cp "$bak" "$tmp") || ! cmp -s "$bak" "$tmp"; then
+    rm -f "$tmp"
+    echo "copying $bak to $tmp failed; not restored" >&2
+    false
+  elif [ "$(sqlite3 "$tmp" "PRAGMA integrity_check" 2>/dev/null)" != ok ]; then
+    rm -f "$tmp" "$tmp-wal" "$tmp-shm"
+    echo "backup at $bak fails the integrity check; not restored" >&2
+    false
+  elif ! tasks="$(sqlite3 "$tmp" "SELECT count(*) FROM tasks" 2>/dev/null)" ||
+      [ -z "$tasks" ]; then
+    rm -f "$tmp" "$tmp-wal" "$tmp-shm"
+    echo "backup at $bak has no tasks table; not restored" >&2
+    false
+  else
+    rm -f "$tmp-wal" "$tmp-shm"
+    systemctl stop autobahn-server &&
+      rm -f "$db-wal" "$db-shm" &&
+      install -o autobahn -g autobahn -m 0640 "$tmp" "$db" &&
+      rm -f "$tmp" &&
+      apt install --allow-downgrades "autobahn-server=$v-1" &&
+      systemctl start autobahn-server
+  fi
+  ```
 
 - A client.toml that sets `[gc] uploaded_retention_days` is refused by
   0.1.25 and older clients (`[gc]` rejects unknown keys). Upgrade every
   client that reads the file before adding it.
 
+### Added
+
+- autobahn-server: `attempts-compress` compresses attempt trajectories and
+  diffs still stored as plain text, in the foreground, and prints the
+  bytes before and after (AB-184).
+
 ### Changed
 
+- autobahn-server: attempt trajectories and diffs are stored
+  zstd-compressed (level 3) in the database (AB-184). On a copy of the
+  production database this cut the file from 1,644 MB to 397 MB after
+  `VACUUM`. `MAX_TRAJECTORY_BYTES` (16 MiB) and the 2 MiB diff limit still
+  apply to the uncompressed text. Every read, including the training
+  export and `training-backfill-usage`, returns the text as recorded.
 - autobahn-client: the job-directory sweep removes a finished job's
   `trajectory/` and `prompt.txt` one day after the job ends, instead of
   fourteen, when its attempt is on the server with the whole trajectory,
@@ -45,8 +256,8 @@ and a `v<digit>` tag builds the server's Debian package.
   `AUTOBAHN_WORKER=<job id>`, and every process with an empty or unreadable
   environment (on macOS, `/bin/bash` and the other Apple platform binaries)
   that started after the worker, has its working directory or executable in
-  the job directory, has no terminal and does not descend from another job's
-  worker. The job's warnings name each one by pid, executable and working
+  the job directory, has no terminal, and whose nearest ancestor with a
+  readable environment, if it has one, is the job's. The job's warnings name each one by pid, executable and working
   directory, and name any other process left running in the job directory;
   gc still keeps the directory for those (AB-186).
 - autobahn-client: a job that started while another job on the same
@@ -1560,6 +1771,10 @@ and a `v<digit>` tag builds the server's Debian package.
   against that database with `migration 9 was previously applied but is
   missing in the resolved migrations`. Rolling back needs a backup taken
   before the upgrade.
+- From 0.1.26 on, use the backup, pruning and rollback snippets under
+  "Upgrading from 0.1.25" (in the release after 0.1.25, above) in place of
+  the two below. They keep the copies in `/srv/autobahn/backups/` in place
+  of `/root` and check the free space first.
 - To back up, install the `sqlite3` package (autobahn-server does not depend
   on it) and run the following as root before installing 0.1.8. It works with
   the service running or stopped. If a backup already exists, it prints a

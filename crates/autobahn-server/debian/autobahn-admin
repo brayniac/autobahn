@@ -1,8 +1,8 @@
 #!/bin/sh
 # Run any autobahn-server subcommand except serve (for example user-add,
 # token-create, export, training-export, project-training,
-# training-backfill-usage, project-rename and attempt-set-model) against the
-# service's database, as the service user.
+# training-backfill-usage, attempts-compress, project-rename and
+# attempt-set-model) against the service's database, as the service user.
 #
 #   sudo autobahn-admin user-add brian --name "Brian" --admin
 #   sudo autobahn-admin token-create brian --agent claude-code

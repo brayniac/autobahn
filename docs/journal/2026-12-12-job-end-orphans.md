@@ -31,8 +31,9 @@ process outside the job.
   `AUTOBAHN_WORKER=<id>`, or by rule 2: an empty or unreadable environment,
   working directory or executable in the job directory (path comparison),
   started at or after the worker (`StartTime::at_or_after`), no controlling
-  terminal (`has_tty`), and no ancestor whose nearest `AUTOBAHN_WORKER`
-  entry is another job's (`no_other_jobs_ancestor`). `sweep_job_processes`
+  terminal (`has_tty`), and a nearest ancestor with a readable, non-empty
+  environment, if there is one below pid 1, that has the job's entry
+  (`no_other_jobs_ancestor`). `sweep_job_processes`
   kills what each scan finds in rounds and takes a `scope`; with one, a pid
   is signalled only if its working directory, read again at the signal
   (`cwd_of`), is in it. Commits d414da0, 21f194f, cb16300.
@@ -49,13 +50,26 @@ process outside the job.
 - Rule 2 because on macOS `KERN_PROCARGS2` returns no environment for an
   Apple platform binary, and the leaked processes were `/bin/bash`. The
   working directory alone would take a shell the lead opened in the
-  worktree; the start time, terminal and ancestor conditions keep it out,
-  and such a process is reported so rule 3 still keeps the directory.
-- The ancestor condition: a worker that runs a supervisor of its own (this
-  crate's tests do) starts shells whose parent is its `claude`, carrying the
-  outer job's entry. A shell like that in the inner job's directory is not
-  taken by the inner sweep. A process with no ancestor carrying an entry
-  (reparented to pid 1) passes.
+  worktree. Each other condition keeps out one case, and a process kept out
+  is reported so rule 3 still keeps the directory:
+  - the start time, a shell opened before the worker started;
+  - the terminal, an interactive shell in a terminal window;
+  - the ancestor condition, a shell with no terminal opened after the
+    worker by a process outside the job: the Bash tool shell of the lead's
+    Claude Code session (`/bin/bash`, tty `??`, parent `claude`), an
+    editor's shell, or a shell a worker running a supervisor of its own
+    (this crate's tests do) starts in the inner job's directory.
+- The ancestor walk stops at the first ancestor whose environment is
+  readable and not empty, and returns whether it has the job's entry
+  (9839b56). Until then it stopped only at an environment with an
+  `AUTOBAHN_WORKER` entry and returned true at pid 1, so it walked past the
+  lead's `claude` and took the lead's Bash tool shell in the worktree. The
+  review of 4de2835 found and reproduced this with a scan-only test. A
+  process the worker orphaned has pid 1, or a chain of platform binaries
+  up to pid 1, above it, so the walk still finds no readable ancestor and
+  passes it. Reopen if: a process outside the job is taken although its
+  nearest readable ancestor is not the job's, or a worker's orphan is
+  missed because an ancestor dropped the entry (design.md, "Not covered").
 - Tests cannot signal outside their temporary directory. The unit test
   asserts on `scan_job_processes`; the sweeps the tests run have a `scope`
   in the test's temporary directory.
@@ -125,10 +139,25 @@ The interleaved runs also failed
 the finished supervisor still held its lock. It now uses
 `sweep_now_unlocked`, as the other gc tests do.
 
+`git config` now runs with `LC_ALL=C` (002a193), so the match on "could
+not lock config file" does not depend on the locale. Not tested: the git
+on this Mac (Apple Git-157) has no translations to switch to.
+
+## Tests added after review
+
+On 9839b56, macOS, each run once:
+
+| Test | Red under |
+| --- | --- |
+| `the_job_end_scan_skips_a_shell_under_an_unmarked_readable_process` | the old walk (stop only at an `AUTOBAHN_WORKER` entry) |
+| `the_job_end_scan_skips_a_shell_under_an_unmarked_process_under_a_shell` | the old walk |
+| `the_job_end_scan_skips_a_process_with_a_terminal` (pty from `openpty`) | the terminal condition removed |
+
 ## Left to do
 
-- No test covers the terminal condition of rule 2: a test process with a
-  controlling terminal needs a pty.
+- A platform binary someone outside the job starts in the worktree with no
+  terminal after the worker, that is then orphaned to pid 1, is taken
+  (design.md, "Not covered").
 - On Linux an `env -i` orphan reparented to a child subreaper whose
-  environment carries another job's entry is not taken (design.md, "Not
-  covered").
+  environment is readable and has no entry, or another job's, is not taken
+  (design.md, "Not covered").

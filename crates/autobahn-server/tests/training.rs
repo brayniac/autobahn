@@ -1728,3 +1728,166 @@ async fn changing_a_project_setting_records_an_event() {
     assert_eq!(data[0], serde_json::json!({ "from": null, "to": true }));
     assert_eq!(data[1], serde_json::json!({ "from": true, "to": null }));
 }
+
+/// The storage class of an attempt's trajectory and diff: "text" as 0.1.25
+/// and earlier wrote them, "blob" once compressed (AB-184).
+async fn stored_types(w: &World, id: &str) -> (String, String) {
+    sqlx::query_as("SELECT typeof(trajectory), typeof(diff) FROM attempts WHERE id = ?")
+        .bind(id)
+        .fetch_one(w.svc.pool())
+        .await
+        .unwrap()
+}
+
+/// The first four stored bytes of an attempt's trajectory and diff, in hex.
+async fn stored_magic(w: &World, id: &str) -> (String, String) {
+    sqlx::query_as(
+        "SELECT hex(substr(trajectory, 1, 4)), hex(substr(diff, 1, 4)) FROM attempts WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_one(w.svc.pool())
+    .await
+    .unwrap()
+}
+
+/// The zstd frame magic, as `hex()` prints it.
+const ZSTD_MAGIC: &str = "28B52FFD";
+
+/// What `training_attempts` returns for an attempt's trajectory and diff.
+async fn read_back(w: &World, id: &str) -> (Option<String>, Option<String>) {
+    let all = w.svc.training_attempts().await.unwrap();
+    let a = all.into_iter().find(|a| a.id == id).unwrap();
+    (a.trajectory, a.diff)
+}
+
+/// A trajectory and diff written as TEXT (before AB-184) and ones written
+/// compressed (after it) read back byte-identical through
+/// `training_attempts` and the export, in a database holding both forms
+/// and again after `compress_attempt_content` rewrites the TEXT row.
+#[tokio::test]
+async fn text_and_compressed_content_read_back_identical() {
+    let w = world().await;
+    w.svc.set_training_opt_in("acme", true).await.unwrap();
+    let t = task(&w, "One").await;
+    // Non-ASCII, a trailing newline and a quote, so a byte lost or changed
+    // anywhere shows.
+    let (old_answer, old_diff) = ("old ✓ \\\"answer\\\"", "+def f():\n+    return 'héllo'\n");
+    let (new_answer, new_diff) = ("new — answer", "-x\n+ÿ y\n\n");
+    let old = attempt_with(&w, &t, "p1", old_answer, "## Done\n- a", |a| {
+        a.diff = Some(old_diff.into());
+    })
+    .await;
+    let new = attempt_with(&w, &t, "p2", new_answer, "## Done\n- b", |a| {
+        a.diff = Some(new_diff.into());
+    })
+    .await;
+    // Store `old` as 0.1.25 did: a String bound to the TEXT column.
+    sqlx::query("UPDATE attempts SET trajectory = ?, diff = ? WHERE id = ?")
+        .bind(session(old_answer))
+        .bind(old_diff)
+        .bind(&old)
+        .execute(w.svc.pool())
+        .await
+        .unwrap();
+    assert_eq!(stored_types(&w, &old).await, ("text".into(), "text".into()));
+    assert_eq!(stored_types(&w, &new).await, ("blob".into(), "blob".into()));
+    let zstd = (ZSTD_MAGIC.to_string(), ZSTD_MAGIC.to_string());
+    assert_eq!(stored_magic(&w, &new).await, zstd);
+    for id in [&old, &new] {
+        w.svc
+            .review_attempt(&w.reviewer, &t, id, &accept())
+            .await
+            .unwrap();
+    }
+    let expect_old = (Some(session(old_answer)), Some(old_diff.to_string()));
+    let expect_new = (Some(session(new_answer)), Some(new_diff.to_string()));
+
+    // Mixed: one TEXT row, one compressed row.
+    assert_eq!(read_back(&w, &old).await, expect_old);
+    assert_eq!(read_back(&w, &new).await, expect_new);
+    let (mixed_dir, _) = export(&w, &[]).await;
+    let claims = lines(mixed_dir.path(), "claims.jsonl");
+    let diff_of = |id: &str| {
+        claims.iter().find(|c| c["attempt"] == id).unwrap()["diff"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(diff_of(&old), old_diff);
+    assert_eq!(diff_of(&new), new_diff);
+    let sft = lines(mixed_dir.path(), "sft.jsonl");
+    let answer_of = |id: &str| {
+        sft.iter().find(|c| c["id"] == id).unwrap()["messages"][2]["content"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(answer_of(&old), old_answer.replace("\\\"", "\""));
+    assert_eq!(answer_of(&new), new_answer);
+
+    // Compressing rewrites only the TEXT row, and nothing a reader sees.
+    let stats = w.svc.compress_attempt_content().await.unwrap();
+    assert_eq!(stats.rows, 1);
+    assert_eq!(
+        stats.bytes_before,
+        (session(old_answer).len() + old_diff.len()) as u64
+    );
+    assert_eq!(stored_types(&w, &old).await, ("blob".into(), "blob".into()));
+    assert_eq!(stored_magic(&w, &old).await, zstd);
+    assert_eq!(read_back(&w, &old).await, expect_old);
+    assert_eq!(read_back(&w, &new).await, expect_new);
+    let (compressed_dir, _) = export(&w, &[]).await;
+    for f in [
+        "sft.jsonl",
+        "claims.jsonl",
+        "dpo_handoff.jsonl",
+        "dpo_attempts.jsonl",
+    ] {
+        assert_eq!(
+            std::fs::read(mixed_dir.path().join(f)).unwrap(),
+            std::fs::read(compressed_dir.path().join(f)).unwrap(),
+            "{f} differs after compression"
+        );
+    }
+    // A second run finds nothing left to do.
+    assert_eq!(w.svc.compress_attempt_content().await.unwrap().rows, 0);
+}
+
+/// The usage backfill reads a TEXT trajectory and a compressed one alike.
+#[tokio::test]
+async fn backfill_reads_text_and_compressed_trajectories() {
+    let w = world().await;
+    w.svc.set_training_opt_in("acme", true).await.unwrap();
+    let t = task(&w, "One").await;
+    let mut ids = Vec::new();
+    for p in ["p1", "p2"] {
+        ids.push(
+            attempt_with(&w, &t, p, "x", "## Done\n- a", |a| {
+                a.trajectory = Some(pi_usage_session());
+            })
+            .await,
+        );
+    }
+    sqlx::query("UPDATE attempts SET trajectory = ? WHERE id = ?")
+        .bind(pi_usage_session())
+        .bind(&ids[0])
+        .execute(w.svc.pool())
+        .await
+        .unwrap();
+    assert_eq!(stored_types(&w, &ids[0]).await.0, "text");
+    assert_eq!(stored_types(&w, &ids[1]).await.0, "blob");
+    sqlx::query("UPDATE attempts SET input_tokens = NULL, output_tokens = NULL, cache_read_tokens = NULL, cache_write_tokens = NULL, turns = NULL, cost_usd = NULL")
+        .execute(w.svc.pool())
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM attempt_turns")
+        .execute(w.svc.pool())
+        .await
+        .unwrap();
+    assert_eq!(w.svc.backfill_usage().await.unwrap(), (2, 2));
+    for id in &ids {
+        assert_eq!(usage_of(&w, id).await.0, Some(300));
+        let u = w.svc.attempt_usage(&w.alice, id, true).await.unwrap();
+        assert_eq!(u.turns.unwrap().len(), 2);
+    }
+}

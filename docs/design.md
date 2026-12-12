@@ -3857,7 +3857,8 @@ is the job's when either:
    paths after resolving symlinks, so `jobs/abc` does not contain
    `jobs/abcd`); it started at or after the worker; it has no controlling
    terminal; and the nearest of its ancestors below pid 1 whose environment
-   has an `AUTOBAHN_WORKER` entry, if there is one, has this job's.
+   is readable and not empty, if there is one, has this job's entry.
+   Ancestors with an empty or unreadable environment are walked past.
 
 A readable, non-empty environment without the entry is never the job's. The
 supervisor itself and its ancestors are never signalled. The last scan's
@@ -3887,11 +3888,28 @@ cannot read the environment of an Apple platform binary (`KERN_PROCARGS2`
 returns nothing for `/bin/bash`, `/bin/sh`, `/bin/sleep`), and the leaked
 `resident-token-push` processes were `/bin/bash`. The working directory
 alone would also take a shell the lead opened in the worktree to review it,
-which gc's rule 3 is there to protect; the start time, the terminal and the
-ancestor conditions keep such a shell out. The ancestor condition is for a
-worker that runs a supervisor of its own, as a worker running this crate's
-tests does: a shell that worker starts in the inner job's directory has the
-outer worker's `claude` as its parent, whose entry is the outer job's.
+which gc's rule 3 is there to protect. Each of the three other conditions
+keeps out a different case:
+
+- The start time keeps out a process started before the worker, such as a
+  shell the lead opened in the worktree on an earlier attempt.
+- The terminal keeps out an interactive shell in a terminal window.
+- The ancestor condition keeps out a shell with no terminal started after
+  the worker by a process outside the job: the Bash tool shell of the lead's
+  or the user's Claude Code session (`/bin/bash`, no tty, parent `claude`),
+  or one an editor starts. Its nearest readable ancestor (`claude`, the
+  editor) has no `AUTOBAHN_WORKER` entry. It also keeps out a shell started
+  in the inner job's directory by a worker that runs a supervisor of its
+  own, as a worker running this crate's tests does: its nearest readable
+  ancestor is the outer worker's `claude`, whose entry is the outer job's.
+
+The walk stops at the first readable, non-empty environment whatever it
+holds. Before 2026-12-12 it stopped only at an environment with an
+`AUTOBAHN_WORKER` entry and returned true at pid 1, so it walked past the
+lead's `claude` and took the lead's Bash tool shell in the worktree (found
+in review and reproduced by a scan-only test). A process the worker
+orphaned has pid 1 as its parent, or a chain of platform binaries up to
+pid 1, so the walk finds no readable ancestor and rule 2 takes it.
 
 Ruled out: a continuous walk of the worker's descendants while it runs,
 which misses a process started and orphaned between two polls; and
@@ -3910,19 +3928,39 @@ a process outside the test. A worker AB-186 ran was killed on 2026-12-12 by
 process's arguments contain the task text. Do not match processes by
 command line in a cleanup step either.
 
-Not covered: a process that clears its environment or runs as another user
-and then changes its working directory out of the job directory (rule 2
-needs the directory or the executable there; another user's process cannot
-be signalled anyway). On Linux, a process with an empty environment
-orphaned under a child subreaper (`systemd --user`, or this crate's test
-binary) whose environment has another job's entry. Linux returns any same-user
-environment, so this applies only to `env -i`. A process with a controlling
-terminal and an unreadable environment, which rule 2 leaves to the lead. A
+Not covered:
+
+- A platform binary that someone outside the job started in the worktree
+  with no terminal after the worker started, and that was then orphaned to
+  pid 1 (a lead's Bash tool shell that backgrounds a `/bin/bash` script
+  and exits). Nothing left in the process table says whose it was, and
+  rule 2 takes it.
+- A process with an empty or unreadable environment, still running under a
+  process the worker started that has dropped the entry (a test binary that
+  scrubs `AUTOBAHN_*`, or a program run under `env -i FOO=1`). Its nearest
+  readable ancestor has no entry, so rule 2 leaves it; neither rule takes
+  the ancestor either. Once orphaned to pid 1 it is taken.
+- A process that clears its environment or runs as another user and then
+  changes its working directory out of the job directory (rule 2 needs the
+  directory or the executable there; another user's process cannot be
+  signalled anyway).
+- On Linux, a process with an empty environment orphaned under a child
+  subreaper (`systemd --user`, or this crate's test binary) whose
+  environment is readable and has no entry, or another job's. Linux returns
+  any same-user environment, so this applies only to `env -i`.
+- A process with a controlling terminal and an unreadable environment,
+  which rule 2 leaves to the lead. A
 daemon the worker started and other jobs now use (a build cache server,
 say) carries the entry and is killed; the next user starts another.
 
 Tests: `the_job_end_sweep_takes_only_the_jobs_processes` and
-`the_job_end_kills_what_the_worker_orphaned` (rows 62 and 63).
+`the_job_end_kills_what_the_worker_orphaned` (rows 62 and 63);
+`the_job_end_scan_skips_a_shell_under_an_unmarked_readable_process` and
+`the_job_end_scan_skips_a_shell_under_an_unmarked_process_under_a_shell`
+for the ancestor condition, and
+`the_job_end_scan_skips_a_process_with_a_terminal`, whose process has a
+pty from `openpty` as its controlling terminal, for the terminal condition.
+All three assert on `scan_job_processes` only.
 
 #### 8. Tests
 
@@ -5075,6 +5113,38 @@ comparing outcomes across models. Opting out, at either level, stops new
 content being stored and excludes the project from exports, including
 content stored while it was opted in. Content already stored stays in the
 database; there is no delete command.
+
+### Stored form of trajectories and diffs
+
+Since 0.1.26 (AB-184), `attempts.trajectory` and `attempts.diff` are stored as
+zstd frames (level 3) in a BLOB. The columns are still declared TEXT: SQLite
+keeps a BLOB as a BLOB in a TEXT-affinity column, so no schema change was
+needed and a table can hold both forms. `service::content::decode` reads
+either one. A value starting with the zstd magic bytes `28 B5 2F FD` is a
+frame; any other value is the text itself. No UTF-8 string starts with those
+bytes, because `B5` is a continuation byte and cannot follow `28`. Every reader
+of the columns (`training_attempts`, which the export uses, and
+`backfill_usage`) decodes the value, so it gets the text as recorded. The
+`prompt` column stays TEXT; it was 11 MB on the production database.
+
+The limits `MAX_TRAJECTORY_BYTES` (16 MiB) and `MAX_DIFF_BYTES` (2 MiB) apply
+to the text before compression, which is what a reader gets back and what
+the export and the usage parser hold in memory.
+
+New attempts are compressed on a blocking thread before the write
+transaction starts. Rows written as TEXT by 0.1.25 and earlier are rewritten
+by `Service::compress_attempt_content`: `serve` runs it in the background at
+startup, and `autobahn-server attempts-compress` runs it in the foreground.
+It takes 16 rows per write transaction, compresses them outside the lock and
+updates a column only while it is still TEXT, so it can run while the server
+serves and can be interrupted. If the background run fails, `serve` logs
+`compressing stored attempt content failed` and does not try again until it
+restarts; `attempts-compress` finishes the job alongside the running server.
+No sqlx migration is involved, since SQL has no zstd function. On a copy of
+the production database (1,419 attempts) it compressed 1,415 rows, 1,563 MB
+of text into 317 MB, in 11.2 s on an Apple M4 Max (release build, one
+compression thread). The file does not shrink until an operator runs
+`VACUUM`, which took the copy from 1,644 MB to 397 MB in 3.0 s.
 
 ### Usage and metrics
 
