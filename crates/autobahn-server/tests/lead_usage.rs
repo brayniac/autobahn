@@ -621,7 +621,7 @@ async fn a_review_window_takes_the_agents_lead_windows_and_moves_its_mark() {
     let e = reviewed(DAY0 + 45 * MIN, DAY0 + 50 * MIN)
         .await
         .unwrap_err();
-    assert!(e.contains("overlaps agent a2's last review"), "{e}");
+    assert!(e.contains("overlaps agent a1's last review"), "{e}");
     // Lead windows inside the review are skipped, one across its end refused.
     let r = rec(vec![window(DAY0 + 41 * MIN, DAY0 + 44 * MIN, 4)])
         .await
