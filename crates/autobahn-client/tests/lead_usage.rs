@@ -492,3 +492,232 @@ async fn review_attempt_refuses_a_server_without_subagent_marks() {
         "{e}"
     );
 }
+/// AB-179: `CLAUDE_CODE_SESSION_ID` names the session the client started
+/// with, and after `/clear`, a resume or a restart Claude Code writes
+/// another transcript in the same project directory. A call for the default
+/// session records the live one beside it and names the switch.
+#[tokio::test]
+async fn a_default_session_with_nothing_new_records_the_live_one_beside_it() {
+    let (svc, alice, client, profile, _tmp) = serve_with(|app, _, _| app).await;
+    let dir = profile.join("projects/-Users-x-repo");
+    // The session this client started with, empty: the transcript Claude
+    // Code created and never wrote to.
+    std::fs::write(dir.join("lead-1.jsonl"), "").unwrap();
+    std::fs::write(
+        dir.join("lead-2.jsonl"),
+        msg("m1", "2026-12-10T01:00:00Z", 3) + &msg("m2", "2026-12-10T02:00:00Z", 4),
+    )
+    .unwrap();
+
+    let r = client
+        .record_lead_usage_default(&profile, "WEB", "lead-1")
+        .await
+        .unwrap();
+    assert_eq!(r.session_id, "lead-2", "{}", r.note);
+    assert_eq!(r.switched_from.as_deref(), Some("lead-1"));
+    assert!(r.transcript.ends_with("lead-2.jsonl"), "{}", r.transcript);
+    assert_eq!(r.recorded, 1, "one window, both messages on one day");
+    assert!(
+        r.note.contains("lead-1 has no assistant message")
+            && r.note.contains("recorded lead-2 instead"),
+        "{}",
+        r.note
+    );
+
+    let p = svc.project_usage(&alice, "WEB").await.unwrap();
+    assert_eq!(p.lead.totals.input_tokens, 7, "only lead-2's messages");
+}
+
+/// The default session stops growing when `/clear`, a resume or a restart
+/// starts a new one: the first call records the default session, and once it
+/// has nothing new the call beside it takes over. A session id the caller
+/// passed is recorded as named, however old.
+#[tokio::test]
+async fn a_default_session_that_stops_growing_is_followed_by_the_session_beside_it() {
+    let (_svc, _alice, client, profile, _tmp) = serve_with(|app, _, _| app).await;
+    let dir = profile.join("projects/-Users-x-repo");
+    std::fs::write(
+        dir.join("lead-1.jsonl"),
+        msg("old", "2026-12-09T01:00:00Z", 5),
+    )
+    .unwrap();
+
+    let first = client
+        .record_lead_usage_default(&profile, "WEB", "lead-1")
+        .await
+        .unwrap();
+    assert_eq!(first.session_id, "lead-1", "{}", first.note);
+    assert_eq!(first.switched_from, None);
+    assert_eq!(first.recorded, 1);
+
+    // The resumed session writes elsewhere; the default stops growing.
+    std::fs::write(
+        dir.join("lead-2.jsonl"),
+        msg("new", "2026-12-10T01:00:00Z", 6),
+    )
+    .unwrap();
+    let second = client
+        .record_lead_usage_default(&profile, "WEB", "lead-1")
+        .await
+        .unwrap();
+    assert_eq!(second.session_id, "lead-2", "{}", second.note);
+    assert_eq!(second.switched_from.as_deref(), Some("lead-1"));
+    assert!(
+        second
+            .note
+            .starts_with("lead-1 had no message since 2026-12-09T01:00:00Z"),
+        "{}",
+        second.note
+    );
+    assert_eq!(second.recorded, 1);
+
+    // A session id the caller named is recorded as named, however old.
+    let by_name = client
+        .record_lead_usage(&profile, "WEB", "lead-1")
+        .await
+        .unwrap();
+    assert_eq!(by_name.session_id, "lead-1");
+    assert_eq!(by_name.switched_from, None);
+    assert_eq!(by_name.recorded, 0, "already recorded");
+}
+
+/// The default session is the live one: nothing is switched, and a project
+/// directory with no other transcript records what the default holds.
+#[tokio::test]
+async fn a_default_session_that_is_the_live_one_is_recorded_as_given() {
+    let (_svc, _alice, client, profile, _tmp) = serve_with(|app, _, _| app).await;
+    let dir = profile.join("projects/-Users-x-repo");
+    std::fs::write(
+        dir.join("lead-1.jsonl"),
+        msg("m1", "2026-12-10T01:00:00Z", 2),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("lead-2.jsonl"),
+        msg("m2", "2026-12-09T01:00:00Z", 1),
+    )
+    .unwrap();
+
+    let r = client
+        .record_lead_usage_default(&profile, "WEB", "lead-1")
+        .await
+        .unwrap();
+    assert_eq!(r.session_id, "lead-1");
+    assert_eq!(r.switched_from, None);
+    assert_eq!(r.recorded, 1);
+}
+
+/// The MCP tool, as Claude Code runs it: CLAUDE_CODE_SESSION_ID names the
+/// session this process started with, and the live session in the same
+/// project directory is recorded instead (AB-179).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_mcp_tool_records_the_live_session_not_the_one_it_started_with() {
+    let (svc, alice, client, profile, tmp) = serve_with(|app, _, _| app).await;
+    let (_, tok) = svc
+        .create_token("alice", Some("claude-code"), "")
+        .await
+        .unwrap();
+    let dir = profile.join("projects/-Users-x-repo");
+    std::fs::write(dir.join("lead-1.jsonl"), "").unwrap();
+    std::fs::write(
+        dir.join("lead-2.jsonl"),
+        msg("m1", "2026-12-10T01:00:00Z", 3),
+    )
+    .unwrap();
+
+    let results = mcp_stdio_calls(
+        client.tracker.base(),
+        &tok,
+        tmp.path(),
+        &[
+            ("CLAUDE_CONFIG_DIR", profile.to_str().unwrap()),
+            ("CLAUDE_CODE_SESSION_ID", "lead-1"),
+        ],
+        &[("record_lead_usage", serde_json::json!({"project": "WEB"}))],
+    );
+    let r = &results[0];
+    assert_ne!(r["isError"], true, "{r}");
+    assert_eq!(
+        r["structuredContent"]["session_id"],
+        serde_json::json!("lead-2")
+    );
+    assert_eq!(
+        r["structuredContent"]["switched_from"],
+        serde_json::json!("lead-1")
+    );
+    let p = svc.project_usage(&alice, "WEB").await.unwrap();
+    assert_eq!(p.lead.totals.input_tokens, 3);
+}
+
+/// Run the client binary as an MCP server over stdio with `env` set for it,
+/// call each tool in `calls`, and return each response's `result`.
+fn mcp_stdio_calls(
+    base: &str,
+    tok: &str,
+    dir: &std::path::Path,
+    env: &[(&str, &str)],
+    calls: &[(&str, serde_json::Value)],
+) -> Vec<serde_json::Value> {
+    use std::process::Stdio;
+
+    let state = tempfile::tempdir().unwrap();
+    let config = state.path().join("client.toml");
+    std::fs::write(&config, "").unwrap();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_autobahn-client"))
+        .args([
+            "--agent",
+            "claude-code",
+            "--token",
+            tok,
+            "--server",
+            base,
+            "--config",
+            config.to_str().unwrap(),
+            "--state-dir",
+            state.path().join("state").to_str().unwrap(),
+            "--repo",
+            dir.to_str().unwrap(),
+        ])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .envs(env.iter().copied())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut out = Vec::new();
+    {
+        use std::io::{BufRead, Write};
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut send = |v: serde_json::Value| writeln!(stdin, "{v}").unwrap();
+        let mut recv = |id: u64| loop {
+            let mut line = String::new();
+            assert!(stdout.read_line(&mut line).unwrap() > 0, "client exited");
+            let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if v["id"] == id {
+                return v["result"].clone();
+            }
+        };
+        send(
+            serde_json::json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{
+            "protocolVersion":"2025-06-18","capabilities":{},
+            "clientInfo":{"name":"claude-code","version":"0.1.0"}}}),
+        );
+        recv(0);
+        send(serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+        for (i, (tool, args)) in calls.iter().enumerate() {
+            let id = i as u64 + 1;
+            send(
+                serde_json::json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+                "params":{"name":tool,"arguments":args}}),
+            );
+            out.push(recv(id));
+        }
+    }
+    drop(child.stdin.take());
+    let _ = child.kill();
+    let _ = child.wait();
+    out
+}

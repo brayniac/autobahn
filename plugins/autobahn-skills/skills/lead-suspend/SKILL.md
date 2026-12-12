@@ -199,10 +199,12 @@ error in step 5 and do not retry it in a loop. It can be recorded later
 from this machine by calling `record_lead_usage` with this session's id as
 `session_id`; give the id in step 5.
 
-If the result records 0 windows and its note says "no new messages since"
-a time before this session's recent turns, the session id is stale: after
-`/clear` the client keeps the id of the session that started it. Call it
-again with `session_id` set to the current session's id: the file name
+A call with no `session_id` records the session Claude Code is
+writing now, even after `/clear`, a resume or a restart started another
+transcript: the client follows the live transcript beside the stale one and
+the result names the session asked for in `switched_from`. Call it again
+with `session_id` when the note says no other transcript in the project
+directory is live either, so the session id is stale: the file name
 (without `.jsonl`) of the transcript under
 `<profile>/projects/<this directory's entry>/` that contains this call's
 result note (grep the directory for the note's text), where `<profile>` is

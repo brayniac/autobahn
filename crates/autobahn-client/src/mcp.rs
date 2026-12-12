@@ -111,7 +111,9 @@ pub struct RecordLeadUsageParams {
     pub project: String,
     /// The lead's Claude Code session id. Default: this process's
     /// CLAUDE_CODE_SESSION_ID, which Claude Code sets to the session that
-    /// started this server.
+    /// started this server. Pass it to record a session other than the
+    /// default; the default is followed to another transcript in the same
+    /// project directory only when it has no new message (AB-179).
     pub session_id: Option<String>,
 }
 
@@ -483,7 +485,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Record this lead session's token usage for a project: reads the session's Claude Code transcript under the profile (CLAUDE_CONFIG_DIR, else ~/.claude) after the last message already recorded, and the transcripts of its subagents (<session>/subagents/agent-*.jsonl: reviewers, watchers, searches), each after its own mark, and sends counts only, one window per UTC day and model, as project-level rows. A subagent's messages already counted on one of its reviews are not counted again, and a review recorded later takes back the agent's windows it covers. Calling it again sends only newer messages, so it never counts a message twice. After the first call, this server records the session again every 30 minutes in the background until it exits, for the project of the latest call. The result's note says when there is no new message; if the session has been active since the latest message it names, session_id is stale (after /clear), so pass the current one. Call it at the start of a lead session and at lead-suspend. cost_usd is notional, from list prices."
+        description = "Record this lead session's token usage for a project: reads the session's Claude Code transcript under the profile (CLAUDE_CONFIG_DIR, else ~/.claude) after the last message already recorded, and the transcripts of its subagents (<session>/subagents/agent-*.jsonl: reviewers, watchers, searches), each after its own mark, and sends counts only, one window per UTC day and model, as project-level rows. A subagent's messages already counted on one of its reviews are not counted again, and a review recorded later takes back the agent's windows it covers. Calling it again sends only newer messages, so it never counts a message twice. After the first call, this server records the session again every 30 minutes in the background until it exits, for the project of the latest call. With no session_id given, the session recorded is CLAUDE_CODE_SESSION_ID, unless that session has no new message and another transcript in the same project directory is live (after /clear, a resume, a restart), which is then recorded instead and named in the result's switched_from; the background recorder follows the session recorded. Call it at the start of a lead session and at lead-suspend. cost_usd is notional, from list prices."
     )]
     async fn record_lead_usage(
         &self,
@@ -497,18 +499,33 @@ impl Mcp {
         }
         let get = |k: &str| std::env::var(k).ok();
         let profile = claude_profile()?;
-        let session = p
-            .session_id
-            .filter(|s| !s.is_empty())
+        let given = p.session_id.filter(|s| !s.is_empty());
+        let session = given
+            .clone()
             .or_else(|| get("CLAUDE_CODE_SESSION_ID").filter(|s| !s.is_empty()))
             .ok_or("no session_id given and CLAUDE_CODE_SESSION_ID is not set")?;
         let profile = PathBuf::from(profile);
-        let r = self
-            .client()
-            .record_lead_usage(&profile, &p.project, &session)
-            .await;
-        if r.is_ok() {
-            self.start_lead_cadence(profile, p.project, session);
+        // A session id from the environment is the session this process
+        // started with, which stops being the live one after /clear, a
+        // resume or a restart: the client takes the live transcript beside
+        // it when the default has nothing new (AB-179). A session_id the
+        // caller passed is recorded as given.
+        let r = if given.is_some() {
+            self.client()
+                .record_lead_usage(&profile, &p.project, &session)
+                .await
+        } else {
+            self.client()
+                .record_lead_usage_default(&profile, &p.project, &session)
+                .await
+        };
+        if let Ok(r) = &r {
+            // The background recorder follows the session recorded, not the
+            // one the environment named.
+            if r.session_id != session {
+                self.lead_cadence.remove(&session);
+            }
+            self.start_lead_cadence(profile, p.project, r.session_id.clone());
         }
         out(r)
     }

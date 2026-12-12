@@ -17,6 +17,14 @@
 //! which also covers the messages already counted on one of the agent's
 //! reviews (`review_attempt` in [`crate::review_usage`]); a review recorded
 //! later removes the agent's lead windows inside the review's window.
+//!
+//! The session a call records by default is the one this process started
+//! with, which stops being the live one after `/clear`, a resume or a
+//! restart (AB-179). [`Client::record_lead_usage_default`] is for that
+//! default: when the session it names has nothing new and another transcript
+//! in the same project directory is live, it records that one instead and
+//! says so in [`LeadUsageResult::switched_from`]. A session id a caller
+//! passed, and the background recorder, are recorded as named.
 
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
@@ -46,6 +54,9 @@ pub const LEAD_USAGE_INTERVAL: Duration = Duration::from_secs(30 * 60);
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct LeadUsageResult {
     pub project: String,
+    /// The session recorded. Not the one asked for when this call was made
+    /// for a default session and another transcript in the same project
+    /// directory was live: see [`LeadUsageResult::switched_from`].
     pub session_id: String,
     pub transcript: String,
     /// The session's mark before this call (Unix ms); absent for a session
@@ -71,11 +82,17 @@ pub struct LeadUsageResult {
     /// next call tries them again.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub subagent_errors: Vec<String>,
+    /// The session id asked for, when this call recorded another one in the
+    /// same project directory instead (AB-179). A session id from
+    /// `CLAUDE_CODE_SESSION_ID` is the session this process started with;
+    /// after `/clear`, a resume or a restart Claude Code writes another
+    /// transcript, and this call records that one when the default had no
+    /// new message.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub switched_from: Option<String>,
     /// What was recorded, in a sentence. With no new message it says so and
     /// names the latest message's time: if the session has been active
-    /// since then, `session_id` names another session (Claude Code keeps
-    /// the id this server started with after `/clear`), so pass the current
-    /// one.
+    /// since then, `session_id` names another session.
     pub note: String,
 }
 
@@ -143,6 +160,14 @@ impl LeadCadence {
     /// The project the timer for `session` records for.
     pub fn project(&self, session: &str) -> Option<String> {
         self.0.lock().unwrap().get(session).cloned()
+    }
+
+    /// Stop the timer for `session`, which exits at its next interval, and
+    /// return the project it recorded for. Used when a call recorded another
+    /// session in the project directory instead of the default one: the
+    /// background recorder follows the session recorded (AB-179).
+    pub fn remove(&self, session: &str) -> Option<String> {
+        self.0.lock().unwrap().remove(session)
     }
 }
 
@@ -249,6 +274,85 @@ fn read_with(path: &Path, mut w: LeadWindows) -> Result<(Vec<LeadWindow>, Option
     Ok((w.finish(), last))
 }
 
+/// Bytes read from the end of a transcript when looking for the live
+/// session beside a stale default (AB-179). A session's latest message is
+/// in its last lines, so finding out which transcript was written last does
+/// not need a 38 MB file read.
+const TAIL_BYTES: u64 = 256 * 1024;
+
+/// How many of a project directory's transcripts are read to find the live
+/// one beside a stale default: the most recently modified.
+const LIVE_SCAN: usize = 32;
+
+/// The time (Unix ms) of the transcript's latest main-thread assistant
+/// message, read from the end of the file: its last [`TAIL_BYTES`] bytes,
+/// the first line of which may be half-written and is dropped. None when the
+/// file has no assistant message, or cannot be read.
+fn tail_last_message(path: &Path) -> Option<i64> {
+    use std::io::Seek;
+    let len = std::fs::metadata(path).ok()?.len();
+    let mut f = std::fs::File::open(path).ok()?;
+    f.seek(std::io::SeekFrom::Start(len.saturating_sub(TAIL_BYTES)))
+        .ok()?;
+    let mut r = std::io::BufReader::new(f);
+    let mut w = LeadWindows::new(None);
+    let mut buf = Vec::new();
+    // Only a file longer than the tail has a line cut in half by the seek.
+    let mut first = len > TAIL_BYTES;
+    loop {
+        buf.clear();
+        if r.read_until(b'\n', &mut buf).ok()? == 0 {
+            break;
+        }
+        if first {
+            first = false;
+            continue;
+        }
+        if let Ok(line) = std::str::from_utf8(&buf) {
+            w.feed(line.trim_end());
+        }
+    }
+    w.last_message()
+}
+
+/// The session of the transcript beside `stale` that was written last, when
+/// that is later than `stale_at` (the default session's latest message, or
+/// none when it has none): the live session after a `/clear`, a resume or a
+/// restart (AB-179). None when the directory holds no such transcript.
+fn live_beside(stale: &Path, stale_at: Option<i64>) -> Option<(String, PathBuf)> {
+    let dir = stale.parent()?;
+    let stale_id = stale.file_stem()?.to_string_lossy().into_owned();
+    let mut cands = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let id = name.strip_suffix(".jsonl")?;
+            if !valid_id(id) || id == stale_id {
+                return None;
+            }
+            let p = e.path();
+            let mtime = std::fs::metadata(&p).and_then(|m| m.modified()).ok()?;
+            Some((mtime, id.to_string(), p))
+        })
+        .collect::<Vec<_>>();
+    cands.sort_by_key(|(mtime, _, _)| std::cmp::Reverse(*mtime));
+    cands.truncate(LIVE_SCAN);
+    let mut best: Option<(i64, String, PathBuf)> = None;
+    for (_, id, p) in cands {
+        let Some(at) = tail_last_message(&p) else {
+            continue;
+        };
+        if best.as_ref().is_none_or(|(t, _, _)| at > *t) {
+            best = Some((at, id, p));
+        }
+    }
+    match best {
+        Some((at, id, p)) if stale_at.is_none_or(|t| at > t) => Some((id, p)),
+        _ => None,
+    }
+}
+
 /// `ms` as RFC 3339, UTC.
 fn rfc3339(ms: i64) -> String {
     chrono::DateTime::from_timestamp_millis(ms)
@@ -261,9 +365,9 @@ fn note(recorded: usize, skipped: usize, more: bool, last: Option<i64>) -> Strin
     match (recorded + skipped, last) {
         (_, None) => "the transcript has no assistant message yet".into(),
         (0, Some(t)) => format!(
-            "no new messages since {}; if this session has been active since then, \
-             session_id is not the current session (after /clear Claude Code keeps the \
-             id it started this server with): pass session_id",
+            "no new messages since {}; this session is not the one Claude Code is writing \
+             (after /clear, a resume or a restart it writes another), and no other transcript \
+             in its project directory is live either: pass session_id",
             rfc3339(t)
         ),
         (_, Some(t)) => format!(
@@ -302,6 +406,58 @@ impl Client {
         project: &str,
         session_id: &str,
     ) -> Result<LeadUsageResult> {
+        Ok(self.record_one(profile, project, session_id).await?.1)
+    }
+
+    /// As [`Client::record_lead_usage`], for a session id the caller took
+    /// as its default rather than as a choice: `CLAUDE_CODE_SESSION_ID` is
+    /// the session this process started with, and after `/clear`, a resume
+    /// or a restart Claude Code writes another transcript in the same
+    /// project directory (AB-179).
+    ///
+    /// When the default session has nothing new since its mark and another
+    /// transcript in its project directory has a later message, that session
+    /// is recorded instead and named in [`LeadUsageResult::switched_from`],
+    /// with the reason in the note. The default is kept otherwise: a session
+    /// with a new message is the live one, and a call never switches on a
+    /// guess about a session the caller named.
+    pub async fn record_lead_usage_default(
+        &self,
+        profile: &Path,
+        project: &str,
+        session_id: &str,
+    ) -> Result<LeadUsageResult> {
+        let (path, r) = self.record_one(profile, project, session_id).await?;
+        if !r.windows.is_empty() {
+            return Ok(r);
+        }
+        let stale_at = r.last_message_at;
+        let p = path.clone();
+        let Some((id, _)) = tokio::task::spawn_blocking(move || live_beside(&p, stale_at)).await?
+        else {
+            return Ok(r);
+        };
+        let dir = path.parent().map(|d| d.display().to_string());
+        let why = match stale_at {
+            Some(t) => format!("{session_id} had no message since {}", rfc3339(t)),
+            None => format!("{session_id} has no assistant message"),
+        };
+        let mut switched = self.record_one(profile, project, &id).await?.1;
+        switched.switched_from = Some(session_id.to_string());
+        switched.note = format!(
+            "{why}; recorded {id} instead, the transcript written last in {}:{}",
+            dir.unwrap_or_else(|| "the project directory".into()),
+            switched.note
+        );
+        Ok(switched)
+    }
+
+    async fn record_one(
+        &self,
+        profile: &Path,
+        project: &str,
+        session_id: &str,
+    ) -> Result<(PathBuf, LeadUsageResult)> {
         let path = find_session_transcript(profile, session_id)?;
         let main = self.record_stream(&path, project, session_id, None).await?;
         let mut subagents = Vec::new();
@@ -325,21 +481,26 @@ impl Client {
                 Err(e) => subagent_errors.push(format!("agent {agent}: {e:#}")),
             }
         }
-        Ok(LeadUsageResult {
-            project: project.to_string(),
-            session_id: session_id.to_string(),
-            transcript: path.display().to_string(),
-            since: main.since,
-            note: note(main.recorded, main.skipped, main.more, main.last),
-            windows: main.windows,
-            recorded: main.recorded,
-            skipped: main.skipped,
-            mark: main.mark,
-            more: main.more,
-            last_message_at: main.last,
-            subagents,
-            subagent_errors,
-        })
+        let transcript = path.display().to_string();
+        Ok((
+            path,
+            LeadUsageResult {
+                project: project.to_string(),
+                session_id: session_id.to_string(),
+                transcript,
+                switched_from: None,
+                since: main.since,
+                note: note(main.recorded, main.skipped, main.more, main.last),
+                windows: main.windows,
+                recorded: main.recorded,
+                skipped: main.skipped,
+                mark: main.mark,
+                more: main.more,
+                last_message_at: main.last,
+                subagents,
+                subagent_errors,
+            },
+        ))
     }
 
     /// Record one transcript, the session's own or subagent `agent`'s,
@@ -485,5 +646,21 @@ mod tests {
         let (sent, more) = first_call(vec![w(0)]);
         assert!(!more);
         assert_eq!(sent.len(), 1);
+    }
+
+    /// The background recorder follows one session per project: a call that
+    /// recorded another session drops the one the environment named, so its
+    /// timer exits and the new session's timer starts (AB-179).
+    #[test]
+    fn the_background_recorder_follows_the_session_recorded() {
+        let cadence = LeadCadence::default();
+        assert!(cadence.set("default", "web"), "a timer starts");
+        assert!(!cadence.set("default", "web"), "one timer per session");
+        assert_eq!(cadence.project("default").as_deref(), Some("WEB"));
+        assert_eq!(cadence.remove("default").as_deref(), Some("WEB"));
+        assert_eq!(cadence.project("default"), None);
+        assert!(cadence.set("live", "web"), "the live session gets one");
+        assert_eq!(cadence.project("live").as_deref(), Some("WEB"));
+        assert_eq!(cadence.remove("default"), None);
     }
 }
