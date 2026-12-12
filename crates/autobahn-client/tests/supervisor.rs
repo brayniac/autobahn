@@ -5025,9 +5025,10 @@ async fn gc_prunes_an_uploaded_job_after_its_retention() {
 
 /// Rule 7's exclusions: with `uploaded_retention` 0, a job whose upload is
 /// pending, whose attempt was not recorded, whose trajectory was left out
-/// of the attempt, or that parked its task on experiments keeps its job
-/// directory and its trajectory until `job_dir_retention`; then each is
-/// removed. A job with a pending attempt is kept even then.
+/// of the attempt, or that parked its task on experiments (by its handoff,
+/// or by the park warning alone when the handoff could not be read back)
+/// keeps its job directory and its trajectory until `job_dir_retention`;
+/// then each is removed. A job with a pending attempt is kept even then.
 #[tokio::test]
 async fn gc_keeps_an_uploaded_jobs_files_it_cannot_prove_are_on_the_server() {
     let s = setup().await;
@@ -5037,7 +5038,15 @@ async fn gc_keeps_an_uploaded_jobs_files_it_cannot_prove_are_on_the_server() {
     let left_out = builder_job_on(&s, "WEB-3", 0).await;
     let parked = builder_job_on(&s, "WEB-4", 0).await;
     let control = builder_job_on(&s, "WEB-5", 0).await;
-    for j in [&pending, &no_attempt, &left_out, &parked, &control] {
+    let parked_warn = builder_job_on(&s, "WEB-6", 0).await;
+    for j in [
+        &pending,
+        &no_attempt,
+        &left_out,
+        &parked,
+        &control,
+        &parked_warn,
+    ] {
         assert!(j.attempt.is_some(), "{j:?}");
     }
     std::fs::write(ctl(&s, &pending.id).join("attempt.pending.json"), "{}").unwrap();
@@ -5057,11 +5066,28 @@ async fn gc_keeps_an_uploaded_jobs_files_it_cannot_prove_are_on_the_server() {
             "{body}\n\nautobahn-park: systemslab 0193a1b2-0000-7000-8000-000000000001\n"
         ));
     });
-    let latest = [&pending, &no_attempt, &left_out, &parked, &control]
-        .iter()
-        .map(|j| ended_ms(&s, &j.id))
-        .max()
-        .unwrap();
+    edit_state(&s, &parked_warn.id, |v| {
+        v["job"]["handoff"] = Value::Null;
+        v["job"]["warnings"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(format!(
+                "{} 0193a1b2-0000-7000-8000-000000000002; it was released to blocked",
+                autobahn_client::dispatch::PARK_NOTE
+            )))
+    });
+    let latest = [
+        &pending,
+        &no_attempt,
+        &left_out,
+        &parked,
+        &control,
+        &parked_warn,
+    ]
+    .iter()
+    .map(|j| ended_ms(&s, &j.id))
+    .max()
+    .unwrap();
     let r = sweep(&s, &uploaded_options(latest + DAY_MS, 0)).await;
     // The control shows the rule removes an uploaded job at this age.
     assert_eq!(
@@ -5070,7 +5096,7 @@ async fn gc_keeps_an_uploaded_jobs_files_it_cannot_prove_are_on_the_server() {
         "{}",
         r.render()
     );
-    for j in [&pending, &no_attempt, &left_out, &parked] {
+    for j in [&pending, &no_attempt, &left_out, &parked, &parked_warn] {
         let jd = job_dir(&s, &j.id);
         for f in ["trajectory", "worker.log", "prompt.txt"] {
             assert!(
@@ -5087,6 +5113,7 @@ async fn gc_keeps_an_uploaded_jobs_files_it_cannot_prove_are_on_the_server() {
         job_dir(&s, &no_attempt.id),
         job_dir(&s, &left_out.id),
         job_dir(&s, &parked.id),
+        job_dir(&s, &parked_warn.id),
     ];
     want.sort();
     assert_eq!(removed_paths(&r), want, "{}", r.render());
@@ -5100,10 +5127,10 @@ async fn gc_keeps_an_uploaded_jobs_files_it_cannot_prove_are_on_the_server() {
 }
 
 /// Rule 7 with a kept worktree: a failed, uploaded job whose worktree has
-/// an uncommitted file loses `trajectory/`, `worker.log` and `prompt.txt`
-/// after `uploaded_retention`, keeps the worktree and the hook files git in
-/// it uses, and after `worktree_retention` the worktree is kept and
-/// reported in the job's warnings, as before.
+/// an uncommitted file loses `trajectory/` and `prompt.txt` after
+/// `uploaded_retention`, keeps the worktree, `worker.log` and the hook
+/// files git in the worktree uses, and after `worktree_retention` the
+/// worktree is kept and reported in the job's warnings, as before.
 #[tokio::test]
 async fn gc_prunes_an_uploaded_jobs_files_but_keeps_a_worktree_with_changes() {
     let s = setup().await;
@@ -5115,12 +5142,7 @@ async fn gc_prunes_an_uploaded_jobs_files_but_keeps_a_worktree_with_changes() {
     std::fs::write(wt.join("dirty.txt"), "x").unwrap();
     let ended = ended_ms(&s, &j.id);
     let r = sweep(&s, &uploaded_options(ended + 2 * DAY_MS, 1)).await;
-    let mut want = vec![
-        jd.join("prompt.txt"),
-        jd.join("trajectory"),
-        jd.join("worker.log"),
-    ];
-    want.sort();
+    let want = vec![jd.join("prompt.txt"), jd.join("trajectory")];
     assert_eq!(removed_paths(&r), want, "{}", r.render());
     assert!(
         r.removed()
@@ -5128,7 +5150,7 @@ async fn gc_prunes_an_uploaded_jobs_files_but_keeps_a_worktree_with_changes() {
         "{}",
         r.render()
     );
-    for kept in ["worktree", "hooks", "hooks.gitconfig"] {
+    for kept in ["worktree", "worker.log", "hooks", "hooks.gitconfig"] {
         assert!(jd.join(kept).exists(), "{kept} was removed");
     }
     assert!(wt.join("dirty.txt").exists());
@@ -5147,6 +5169,128 @@ async fn gc_prunes_an_uploaded_jobs_files_but_keeps_a_worktree_with_changes() {
         warnings.contains("gc: worktree") && warnings.contains("uncommitted"),
         "{warnings}"
     );
+}
+
+/// Rule 6 against rule 5: an uploaded job whose worktree is gone but whose
+/// branch a partial removal left (still with its record) keeps its job
+/// directory past `uploaded_retention`, so that at `worktree_retention`
+/// rule 5 deletes the branch; the directory goes in the same sweep.
+#[tokio::test]
+async fn gc_keeps_an_uploaded_job_until_its_left_branch_is_checked() {
+    let s = setup().await;
+    ignore_build_dirs(&s);
+    let (_d, j) = builder_job(&s, 3).await;
+    assert!(j.attempt.is_some(), "{j:?}");
+    let jd = job_dir(&s, &j.id);
+    let wt = jd.join("worktree");
+    std::fs::remove_dir_all(&wt).unwrap();
+    // An empty log, so rule 6's shorter retention would apply.
+    std::fs::write(jd.join("worker.log"), "").unwrap();
+    assert!(!git(&s.repo, &["branch", "--list", &j.branch]).is_empty());
+    let ended = ended_ms(&s, &j.id);
+    let r = sweep(&s, &uploaded_options(ended + 2 * DAY_MS, 1)).await;
+    assert!(jd.exists(), "{}", r.render());
+    assert!(
+        r.kept()
+            .any(|i| i.path == jd && i.reason.contains("partial worktree removal")),
+        "{}",
+        r.render()
+    );
+    let r = sweep(&s, &uploaded_options(ended + 4 * DAY_MS, 1)).await;
+    let mut want = vec![wt.clone(), jd.clone()];
+    want.sort();
+    assert_eq!(removed_paths(&r), want, "{}", r.render());
+    assert!(
+        git(&s.repo, &["branch", "--list", &j.branch]).is_empty(),
+        "branch {} is left\n{}",
+        j.branch,
+        r.render()
+    );
+}
+
+/// `worker.log` is not on the server, so an uploaded job whose log is not
+/// empty loses `trajectory/` and `prompt.txt` after `uploaded_retention`
+/// but keeps `worker.log` and its directory until `job_dir_retention`. The
+/// same job with an empty log is the control: its directory goes at
+/// `uploaded_retention`.
+#[tokio::test]
+async fn gc_keeps_an_uploaded_jobs_worker_log_until_job_dir_retention() {
+    let s = setup().await;
+    ignore_build_dirs(&s);
+    let logged = builder_job_on(&s, "WEB-1", 0).await;
+    let control = builder_job_on(&s, "WEB-2", 0).await;
+    let jd = job_dir(&s, &logged.id);
+    std::fs::write(jd.join("worker.log"), "worker output\n").unwrap();
+    std::fs::write(job_dir(&s, &control.id).join("worker.log"), "").unwrap();
+    let latest = ended_ms(&s, &logged.id).max(ended_ms(&s, &control.id));
+    let r = sweep(&s, &uploaded_options(latest + 2 * DAY_MS, 1)).await;
+    let mut want = vec![
+        job_dir(&s, &control.id),
+        jd.join("prompt.txt"),
+        jd.join("trajectory"),
+    ];
+    want.sort();
+    assert_eq!(removed_paths(&r), want, "{}", r.render());
+    assert_eq!(
+        std::fs::read_to_string(jd.join("worker.log")).unwrap(),
+        "worker output\n"
+    );
+    let r = sweep(&s, &uploaded_options(latest + 15 * DAY_MS, 1)).await;
+    assert_eq!(removed_paths(&r), vec![jd.clone()], "{}", r.render());
+}
+
+/// Only the top-level regular files of `trajectory/` are uploaded (only
+/// `stdout.jsonl` for a worker with `trajectory_stdout`), so a job whose
+/// `trajectory/` holds a subdirectory, or another file with
+/// `trajectory_stdout`, does not count as uploaded: its trajectory and
+/// directory stay until `job_dir_retention`. A job with only top-level
+/// files is the control.
+#[tokio::test]
+async fn gc_keeps_a_trajectory_with_files_the_attempt_did_not_upload() {
+    let s = setup().await;
+    ignore_build_dirs(&s);
+    let subdir = builder_job_on(&s, "WEB-1", 0).await;
+    let stdout = builder_job_on(&s, "WEB-2", 0).await;
+    let control = builder_job_on(&s, "WEB-3", 0).await;
+    let t = job_dir(&s, &subdir.id).join("trajectory/sessions");
+    std::fs::create_dir_all(&t).unwrap();
+    std::fs::write(t.join("s.jsonl"), "{}\n").unwrap();
+    // The builder leaves trajectory/cargo-target, which a worker with
+    // trajectory_stdout would not have uploaded.
+    let sp = ctl(&s, &stdout.id).join("spec.json");
+    let mut v: Value = serde_json::from_slice(&std::fs::read(&sp).unwrap()).unwrap();
+    v["worker_config"]["trajectory_stdout"] = json!(true);
+    std::fs::write(&sp, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+    std::fs::write(
+        job_dir(&s, &stdout.id).join("trajectory/stdout.jsonl"),
+        "{}\n",
+    )
+    .unwrap();
+    let latest = [&subdir, &stdout, &control]
+        .iter()
+        .map(|j| ended_ms(&s, &j.id))
+        .max()
+        .unwrap();
+    let r = sweep(&s, &uploaded_options(latest + 2 * DAY_MS, 1)).await;
+    assert_eq!(
+        removed_paths(&r),
+        vec![job_dir(&s, &control.id)],
+        "{}",
+        r.render()
+    );
+    assert!(t.join("s.jsonl").exists());
+    assert!(
+        job_dir(&s, &stdout.id)
+            .join("trajectory/cargo-target")
+            .exists()
+    );
+    for j in [&subdir, &stdout] {
+        assert!(job_dir(&s, &j.id).join("prompt.txt").exists(), "{}", j.task);
+    }
+    let r = sweep(&s, &uploaded_options(latest + 15 * DAY_MS, 1)).await;
+    let mut want = vec![job_dir(&s, &subdir.id), job_dir(&s, &stdout.id)];
+    want.sort();
+    assert_eq!(removed_paths(&r), want, "{}", r.render());
 }
 
 /// Rule 1 against rule 7: a running job and a queued one are left alone

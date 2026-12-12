@@ -18,7 +18,7 @@
 //!    at any depth that holds cargo's `CACHEDIR.TAG`, and each directory
 //!    git reports as ignored that holds cargo's `CACHEDIR.TAG` at its top.
 //!    For an uploaded job (rule 7) past `uploaded_retention_days`,
-//!    [`UPLOADED`] is removed too.
+//!    [`UPLOADED`] (`trajectory/` and `prompt.txt`) is removed too.
 //! 5. A worktree is removed once the job ended `worktree_retention_days`
 //!    ago, if it has no uncommitted change (untracked files included,
 //!    cargo build directories not) and no commit that is on no
@@ -32,13 +32,19 @@
 //!    not checked out in a worktree whose directory exists.
 //! 6. The whole job directory is removed once the job ended
 //!    `job_dir_retention_days` ago, or `uploaded_retention_days` ago for an
-//!    uploaded job (rule 7), if its worktree is gone (or rule 5 found no
-//!    work in it) and no attempt or release is pending for it.
+//!    uploaded job (rule 7) whose `worker.log` is absent or empty, if its
+//!    worktree is gone (or rule 5 found no work in it) and no attempt or
+//!    release is pending for it. The shorter retention waits for
+//!    `worktree_retention_days` while a branch a partial removal left
+//!    still has its record, so rule 5 gets to check it.
 //! 7. A done job counts as uploaded when its `state.json` has the
 //!    attempt's id, no `attempt.pending.json` or `release.pending.json`
 //!    exists for it, no job warning says the trajectory was left out of
-//!    the attempt ([`crate::dispatch::TRAJECTORY_LEFT_OUT`]), and its
-//!    handoff has no `autobahn-park:` line. Its control directory
+//!    the attempt ([`crate::dispatch::TRAJECTORY_LEFT_OUT`]), its
+//!    `trajectory/` holds only what the attempt uploads (top-level regular
+//!    files; only `stdout.jsonl` with `trajectory_stdout`), and the job did
+//!    not park its task (no `autobahn-park:` line in its handoff and no
+//!    [`crate::dispatch::PARK_NOTE`] warning). Its control directory
 //!    (`supervisors/<id>/`) is never removed, so `job_status` still
 //!    answers for it.
 
@@ -56,25 +62,33 @@ use crate::shared_state;
 use crate::supervisor::PENDING_RELEASE_FILE;
 
 /// The entries of a job directory that rule 4 keeps: the worktree, what an
-/// attempt is built from (`trajectory/`, `worker.log`, `prompt.txt`), what
-/// git in the worktree is configured with (`hooks/`, `hooks.gitconfig`),
+/// attempt is built from (`trajectory/`, `prompt.txt`), the worker's log,
+/// what git in the worktree is configured with (`hooks/`, `hooks.gitconfig`),
 /// and attempt files a client from before the control directories wrote
 /// here. Names starting with `attempt.` are kept too, for the temporary
 /// files of an upload in progress.
 pub const KEEP: &[&str] = &[
     "worktree",
     TRAJECTORY_DIR,
-    "worker.log",
+    WORKER_LOG,
     PROMPT_FILE,
     shared_state::HOOKS_DIR,
     "hooks.gitconfig",
 ];
 
 /// The entries of a job directory that rule 4 also removes for an uploaded
-/// job past `uploaded_retention_days`: the server has the attempt built
-/// from them. `hooks/` and `hooks.gitconfig` stay while the worktree does,
-/// since git in the worktree is configured with them.
-pub const UPLOADED: &[&str] = &[TRAJECTORY_DIR, "worker.log", PROMPT_FILE];
+/// job past `uploaded_retention_days`, because the server has them: the
+/// attempt's `prompt` is the text of `prompt.txt`, and its `trajectory` is
+/// the top-level regular files of `trajectory/` (only `stdout.jsonl` for a
+/// worker with `trajectory_stdout`), which rule 7 checks are all there is.
+/// `worker.log` is not here: the server gets at most an 8 KiB tail of it,
+/// and only when the worker wrote no handoff. `hooks/` and
+/// `hooks.gitconfig` stay while the worktree does, since git in the
+/// worktree is configured with them.
+pub const UPLOADED: &[&str] = &[TRAJECTORY_DIR, PROMPT_FILE];
+
+/// The worker's log, which the server does not have (see [`UPLOADED`]).
+pub const WORKER_LOG: &str = "worker.log";
 
 /// How long a job directory with no control directory must be unchanged
 /// before the sweep touches it.
@@ -583,6 +597,9 @@ pub async fn ignored_cache_dirs(worktree: &Path) -> Vec<(PathBuf, String)> {
         if d.is_empty() || !is_cachedir_tag(&repo.root.join(d).join("CACHEDIR.TAG")) {
             continue;
         }
+        // Defensive: `git status --ignored=matching` does not list a
+        // directory holding a tracked file, so this check is not expected
+        // to find one. It stays as a second guard against removing one.
         match repo
             .git(&["--literal-pathspecs", "ls-files", "-z", "--", d])
             .await
@@ -749,14 +766,15 @@ pub async fn clean_scratch(
     let mut targets: Vec<(PathBuf, String)> = scratch_entries(job_dir, uploaded)
         .into_iter()
         .map(|p| {
-            let named = p
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| UPLOADED.contains(&n));
-            let why = if named && uploaded {
-                "uploaded with the job's attempt; the server has it"
-            } else {
-                "worker scratch in the job directory"
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let why = match name {
+                TRAJECTORY_DIR if uploaded => {
+                    "uploaded with the job's attempt; the server has its files in the attempt's trajectory"
+                }
+                PROMPT_FILE if uploaded => {
+                    "uploaded with the job's attempt; the server has it as the attempt's prompt"
+                }
+                _ => "worker scratch in the job directory",
             };
             (p, why.to_string())
         })
@@ -1324,13 +1342,36 @@ async fn sweep_job(layout: &Layout, id: &str, opts: &Options) -> Vec<Item> {
     .into_iter()
     .find(|p| p.exists());
     // Rule 7.
-    let uploaded = pending.is_none() && state.as_ref().is_some_and(is_uploaded);
-    let dir_retention = if uploaded {
+    let stdout_only = spec
+        .as_ref()
+        .is_some_and(|s| s.worker_config.trajectory_stdout);
+    let uploaded = pending.is_none()
+        && state.as_ref().is_some_and(is_uploaded)
+        && trajectory_uploaded(&job_dir, stdout_only);
+    let uploaded_due = uploaded && age >= opts.uploaded_retention;
+    // Rule 6's shorter retention for an uploaded job, unless the job
+    // directory holds what the server does not have: a worker log.
+    let log = has_worker_log(&job_dir);
+    let mut dir_retention = if uploaded && !log {
         opts.uploaded_retention.min(opts.job_dir_retention)
     } else {
         opts.job_dir_retention
     };
-    let uploaded_due = uploaded && age >= opts.uploaded_retention;
+    // A branch a partial removal left is checked by rule 5 only from
+    // `worktree_retention`, and only while the job directory exists; with
+    // the directory gone earlier, the branch and its record would stay with
+    // nothing reporting them.
+    let mut branch_wait = None;
+    if age >= dir_retention
+        && age < opts.worktree_retention
+        && !worktree_present
+        && let Some(sp) = &spec
+        && !sp.branch.is_empty()
+        && partial_branch_left(sp).await
+    {
+        dir_retention = opts.worktree_retention;
+        branch_wait = Some(sp.branch.clone());
+    }
     let dir_due = age >= dir_retention;
     // Rule 6, which takes rules 4 and 5 with it, so the directory is one
     // item in both a dry run and a real one.
@@ -1370,7 +1411,11 @@ async fn sweep_job(layout: &Layout, id: &str, opts: &Options) -> Vec<Item> {
                 reason: format!(
                     "job directory past its retention ({}{}), no pending attempt or release, no unpushed work{}",
                     days_text(dir_retention),
-                    if uploaded { ", attempt uploaded" } else { "" },
+                    if uploaded && !log {
+                        ", attempt uploaded, no worker.log"
+                    } else {
+                        ""
+                    },
                     note.map(|n| format!("; {n}")).unwrap_or_default()
                 ),
             },
@@ -1480,6 +1525,18 @@ async fn sweep_job(layout: &Layout, id: &str, opts: &Options) -> Vec<Item> {
         (None, Some(_), false) if work == Some(Work::None) => clear_kept_warning(&ctl),
         _ => {}
     }
+    if let Some(b) = &branch_wait {
+        items.push(kept(
+            id,
+            &job_dir,
+            format!(
+                "attempt uploaded, but branch {b} is left from a partial worktree removal; \
+                 kept until the worktree retention ({}) so the branch is checked",
+                days_text(opts.worktree_retention)
+            ),
+            opts,
+        ));
+    }
     if dir_due {
         if let Some(p) = &pending {
             items.push(kept(
@@ -1503,9 +1560,50 @@ async fn sweep_job(layout: &Layout, id: &str, opts: &Options) -> Vec<Item> {
     items
 }
 
-/// Rule 7, apart from the pending files: the job's attempt is on the
-/// server with its whole trajectory, and the job did not park its task on
-/// experiments.
+/// Whether the job directory has a worker log the sweep must keep: one that
+/// is not an empty regular file. Anything it cannot read counts as one.
+fn has_worker_log(job_dir: &Path) -> bool {
+    match std::fs::symlink_metadata(job_dir.join(WORKER_LOG)) {
+        Ok(m) => !(m.is_file() && m.len() == 0),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+/// Whether `trajectory/` holds only what an attempt uploads: regular files
+/// at its top level, and with `stdout_only` (a worker with
+/// `trajectory_stdout`) only `stdout.jsonl`. A subdirectory, a symlink or
+/// another file was not uploaded, so the job does not count as uploaded.
+/// A missing `trajectory/` holds nothing to lose.
+fn trajectory_uploaded(job_dir: &Path, stdout_only: bool) -> bool {
+    let rd = match std::fs::read_dir(job_dir.join(TRAJECTORY_DIR)) {
+        Ok(rd) => rd,
+        Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
+    };
+    rd.into_iter().all(|e| {
+        let Ok(e) = e else { return false };
+        let file = std::fs::symlink_metadata(e.path()).is_ok_and(|m| m.file_type().is_file());
+        file && (!stdout_only || e.file_name() == crate::dispatch::TRAJECTORY_STDOUT_FILE)
+    })
+}
+
+/// Whether the job's branch is still in its repository with its
+/// `autobahn-job-branches` record, as a partial worktree removal leaves it
+/// and [`finish_partial_removal`] finishes it. A succeeded job's record is
+/// removed at its end, so its branch does not count.
+async fn partial_branch_left(spec: &jobfiles::Spec) -> bool {
+    let Ok(repo) = Repo::open(&spec.repo_root).await else {
+        return false;
+    };
+    let full = format!("refs/heads/{}", spec.branch);
+    repo.git(&["show-ref", "--verify", "--quiet", &full])
+        .await
+        .is_ok()
+        && shared_state::has_job_branch_record(&repo, &spec.branch).await
+}
+
+/// Rule 7, apart from the pending files and `trajectory/`: the job's
+/// attempt is on the server with its whole trajectory, and the job did not
+/// park its task on experiments.
 fn is_uploaded(st: &jobfiles::State) -> bool {
     let attempt = st.job.attempt.as_deref().is_some_and(|a| !a.is_empty());
     let left_out = st
@@ -1517,7 +1615,14 @@ fn is_uploaded(st: &jobfiles::State) -> bool {
         .job
         .handoff
         .as_ref()
-        .is_some_and(|h| !crate::experiment::parked_experiments(&h.body).is_empty());
+        .is_some_and(|h| !crate::experiment::parked_experiments(&h.body).is_empty())
+        // The handoff is read back from the server after the release, and
+        // is None when that read failed; the park note is written anyway.
+        || st
+            .job
+            .warnings
+            .iter()
+            .any(|w| w.contains(crate::dispatch::PARK_NOTE));
     attempt && !left_out && !parked
 }
 

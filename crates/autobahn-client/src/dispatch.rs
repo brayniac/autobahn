@@ -136,6 +136,10 @@ pub const TRAJECTORY_DIR: &str = "trajectory";
 /// The file in [`TRAJECTORY_DIR`] that holds the worker's stdout when its
 /// config sets `trajectory_stdout`.
 pub const TRAJECTORY_STDOUT_FILE: &str = "stdout.jsonl";
+
+/// The start of the job warning written when the worker parked its task on
+/// SystemsLab experiments.
+pub const PARK_NOTE: &str = "the worker parked the task on SystemsLab experiment(s)";
 /// How every job warning starts that says the trajectory did not go up with
 /// the attempt. `gc` keeps the trajectory of a job with such a warning
 /// until `job_dir_retention_days`, since the server has no copy.
@@ -2735,7 +2739,7 @@ async fn release_after_finish(
     };
     let park_note = (!parked.is_empty()).then(|| {
         format!(
-            "the worker parked the task on SystemsLab experiment(s) {}; it was released to \
+            "{PARK_NOTE} {}; it was released to \
              blocked; a running autobahn-client dispatches it again when they finish if \
              the project is in client.toml's [resume.projects]",
             parked.join(", ")
