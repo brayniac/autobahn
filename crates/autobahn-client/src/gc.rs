@@ -14,8 +14,11 @@
 //!    alone.
 //! 4. Scratch: every entry of the job directory but [`KEEP`] is removed,
 //!    each build directory in the worktree that git ignores (the job spec's
-//!    `build_dirs`, else `[gc] build_dirs`), and each untracked directory
-//!    at any depth that holds cargo's `CACHEDIR.TAG`.
+//!    `build_dirs`, else `[gc] build_dirs`), each untracked directory
+//!    at any depth that holds cargo's `CACHEDIR.TAG`, and each directory
+//!    git reports as ignored that holds cargo's `CACHEDIR.TAG` at its top.
+//!    For an uploaded job (rule 7) past `uploaded_retention_days`,
+//!    [`UPLOADED`] is removed too.
 //! 5. A worktree is removed once the job ended `worktree_retention_days`
 //!    ago, if it has no uncommitted change (untracked files included,
 //!    cargo build directories not) and no commit that is on no
@@ -28,8 +31,16 @@
 //!    removed at its end), points at the commit the job recorded, and is
 //!    not checked out in a worktree whose directory exists.
 //! 6. The whole job directory is removed once the job ended
-//!    `job_dir_retention_days` ago, if its worktree is gone and no attempt
-//!    or release is pending for it.
+//!    `job_dir_retention_days` ago, or `uploaded_retention_days` ago for an
+//!    uploaded job (rule 7), if its worktree is gone (or rule 5 found no
+//!    work in it) and no attempt or release is pending for it.
+//! 7. A done job counts as uploaded when its `state.json` has the
+//!    attempt's id, no `attempt.pending.json` or `release.pending.json`
+//!    exists for it, no job warning says the trajectory was left out of
+//!    the attempt ([`crate::dispatch::TRAJECTORY_LEFT_OUT`]), and its
+//!    handoff has no `autobahn-park:` line. Its control directory
+//!    (`supervisors/<id>/`) is never removed, so `job_status` still
+//!    answers for it.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -59,6 +70,12 @@ pub const KEEP: &[&str] = &[
     "hooks.gitconfig",
 ];
 
+/// The entries of a job directory that rule 4 also removes for an uploaded
+/// job past `uploaded_retention_days`: the server has the attempt built
+/// from them. `hooks/` and `hooks.gitconfig` stay while the worktree does,
+/// since git in the worktree is configured with them.
+pub const UPLOADED: &[&str] = &[TRAJECTORY_DIR, "worker.log", PROMPT_FILE];
+
 /// How long a job directory with no control directory must be unchanged
 /// before the sweep touches it.
 pub const NO_STATE_QUIET: Duration = Duration::from_secs(60 * 60);
@@ -84,6 +101,8 @@ pub struct Options {
     pub now_ms: u64,
     pub worktree_retention: Duration,
     pub job_dir_retention: Duration,
+    /// Rule 6's retention for an uploaded job (rule 7).
+    pub uploaded_retention: Duration,
     pub build_dirs: Vec<String>,
     /// Measure kept worktrees and directories too (the CLI does; the
     /// hourly sweep does not, to avoid walking large trees every hour).
@@ -97,6 +116,7 @@ impl Options {
             now_ms: jobfiles::now_ms(),
             worktree_retention: gc.worktree_retention(),
             job_dir_retention: gc.job_dir_retention(),
+            uploaded_retention: gc.uploaded_retention(),
             build_dirs: gc.build_dirs(),
             measure_kept: false,
         }
@@ -250,14 +270,16 @@ pub fn is_kept_entry(name: &str) -> bool {
     KEEP.contains(&name) || name.starts_with("attempt.")
 }
 
-/// The entries of `job_dir` that rule 4 removes.
-pub fn scratch_entries(job_dir: &Path) -> Vec<PathBuf> {
+/// The entries of `job_dir` that rule 4 removes; with `uploaded`, those in
+/// [`UPLOADED`] too.
+pub fn scratch_entries(job_dir: &Path, uploaded: bool) -> Vec<PathBuf> {
     let Ok(rd) = std::fs::read_dir(job_dir) else {
         return Vec::new();
     };
+    let keep = |name: &str| is_kept_entry(name) && !(uploaded && UPLOADED.contains(&name));
     let mut v: Vec<PathBuf> = rd
         .flatten()
-        .filter(|e| !e.file_name().to_str().is_some_and(is_kept_entry))
+        .filter(|e| !e.file_name().to_str().is_some_and(keep))
         .map(|e| e.path())
         .collect();
     v.sort();
@@ -522,6 +544,56 @@ pub async fn cargo_cache_dirs(worktree: &Path) -> Vec<(PathBuf, String)> {
     }
 }
 
+/// The directories git reports as ignored in `worktree` (`git status
+/// --ignored=matching`) that hold a `CACHEDIR.TAG` with cargo's signature
+/// at their top and no tracked file, as (path, relative name): a cargo
+/// target directory under a name `build_dirs` does not list, such as
+/// `target-clippy/`. Ignored files are not work to rule 5 either. None
+/// when the check fails.
+pub async fn ignored_cache_dirs(worktree: &Path) -> Vec<(PathBuf, String)> {
+    let Ok(repo) = open_worktree(worktree).await else {
+        return Vec::new();
+    };
+    let Ok(out) = repo
+        .git(&[
+            "--no-optional-locks",
+            "status",
+            "--porcelain",
+            "-z",
+            "--ignored=matching",
+            "--untracked-files=normal",
+        ])
+        .await
+    else {
+        return Vec::new();
+    };
+    let mut dirs = Vec::new();
+    let mut tokens = out.split('\0');
+    while let Some(t) = tokens.next() {
+        if t.len() < 4 {
+            continue;
+        }
+        let (xy, path) = (&t[..2], &t[3..]);
+        if xy.starts_with('R') || xy.starts_with('C') {
+            tokens.next();
+        }
+        let Some(d) = path.strip_suffix('/').filter(|_| xy == "!!") else {
+            continue;
+        };
+        if d.is_empty() || !is_cachedir_tag(&repo.root.join(d).join("CACHEDIR.TAG")) {
+            continue;
+        }
+        match repo
+            .git(&["--literal-pathspecs", "ls-files", "-z", "--", d])
+            .await
+        {
+            Ok(tracked) if tracked.is_empty() => dirs.push((worktree.join(d), d.to_string())),
+            _ => {}
+        }
+    }
+    dirs
+}
+
 /// Whether `worktree` holds work that is not on any remote: a change git
 /// status shows (untracked files included, ignored files and untracked
 /// cargo build directories not), or a commit reachable from HEAD and from
@@ -660,20 +732,34 @@ pub async fn check_work(worktree: &Path, spec: Option<&jobfiles::Spec>) -> Work 
 }
 
 /// Rule 4 for one job directory: remove its scratch entries and the build
-/// directories git ignores in its worktree. Returns what was removed (or,
-/// with `dry_run`, would be) and what could not be. With `use_git` false the
-/// worktree is not searched for build output, because that runs git.
+/// directories git ignores in its worktree. With `uploaded`, also the
+/// files the uploaded attempt was built from ([`UPLOADED`]). Returns what
+/// was removed (or, with `dry_run`, would be) and what could not be. With
+/// `use_git` false the worktree is not searched for build output, because
+/// that runs git.
 pub async fn clean_scratch(
     job: &str,
     job_dir: &Path,
     build_dirs: &[String],
     dry_run: bool,
     use_git: bool,
+    uploaded: bool,
 ) -> Vec<Item> {
     let mut items = Vec::new();
-    let mut targets: Vec<(PathBuf, String)> = scratch_entries(job_dir)
+    let mut targets: Vec<(PathBuf, String)> = scratch_entries(job_dir, uploaded)
         .into_iter()
-        .map(|p| (p, "worker scratch in the job directory".to_string()))
+        .map(|p| {
+            let named = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| UPLOADED.contains(&n));
+            let why = if named && uploaded {
+                "uploaded with the job's attempt; the server has it"
+            } else {
+                "worker scratch in the job directory"
+            };
+            (p, why.to_string())
+        })
         .collect();
     let worktree = job_dir.join("worktree");
     if use_git && worktree.is_dir() {
@@ -687,6 +773,17 @@ pub async fn clean_scratch(
             targets.push((
                 p,
                 format!("cargo build output ({rel}, untracked, has CACHEDIR.TAG) in the worktree"),
+            ));
+        }
+        for (p, rel) in ignored_cache_dirs(&worktree).await {
+            if targets.iter().any(|(t, _)| *t == p) {
+                continue;
+            }
+            targets.push((
+                p,
+                format!(
+                    "cargo build output ({rel}, ignored by git, has CACHEDIR.TAG) in the worktree"
+                ),
             ));
         }
     }
@@ -1226,7 +1323,15 @@ async fn sweep_job(layout: &Layout, id: &str, opts: &Options) -> Vec<Item> {
     ]
     .into_iter()
     .find(|p| p.exists());
-    let dir_due = age >= opts.job_dir_retention;
+    // Rule 7.
+    let uploaded = pending.is_none() && state.as_ref().is_some_and(is_uploaded);
+    let dir_retention = if uploaded {
+        opts.uploaded_retention.min(opts.job_dir_retention)
+    } else {
+        opts.job_dir_retention
+    };
+    let uploaded_due = uploaded && age >= opts.uploaded_retention;
+    let dir_due = age >= dir_retention;
     // Rule 6, which takes rules 4 and 5 with it, so the directory is one
     // item in both a dry run and a real one.
     if dir_due && pending.is_none() && (!worktree_present || work == Some(Work::None)) {
@@ -1263,8 +1368,9 @@ async fn sweep_job(layout: &Layout, id: &str, opts: &Options) -> Vec<Item> {
                 action: Action::Removed,
                 bytes: Some(bytes),
                 reason: format!(
-                    "job directory past its retention ({}), no pending attempt or release, no unpushed work{}",
-                    days_text(opts.job_dir_retention),
+                    "job directory past its retention ({}{}), no pending attempt or release, no unpushed work{}",
+                    days_text(dir_retention),
+                    if uploaded { ", attempt uploaded" } else { "" },
                     note.map(|n| format!("; {n}")).unwrap_or_default()
                 ),
             },
@@ -1288,7 +1394,17 @@ async fn sweep_job(layout: &Layout, id: &str, opts: &Options) -> Vec<Item> {
         return items;
     }
     // Rule 4.
-    items.extend(clean_scratch(id, &job_dir, &build_dirs, opts.dry_run, blocked.is_none()).await);
+    items.extend(
+        clean_scratch(
+            id,
+            &job_dir,
+            &build_dirs,
+            opts.dry_run,
+            blocked.is_none(),
+            uploaded_due,
+        )
+        .await,
+    );
     if let (Some(b), None) = (&blocked, &work) {
         // Not past its retention, so rule 5 reports nothing; say why no git ran.
         items.push(kept(
@@ -1385,6 +1501,24 @@ async fn sweep_job(layout: &Layout, id: &str, opts: &Options) -> Vec<Item> {
         }
     }
     items
+}
+
+/// Rule 7, apart from the pending files: the job's attempt is on the
+/// server with its whole trajectory, and the job did not park its task on
+/// experiments.
+fn is_uploaded(st: &jobfiles::State) -> bool {
+    let attempt = st.job.attempt.as_deref().is_some_and(|a| !a.is_empty());
+    let left_out = st
+        .job
+        .warnings
+        .iter()
+        .any(|w| w.contains(crate::dispatch::TRAJECTORY_LEFT_OUT));
+    let parked = st
+        .job
+        .handoff
+        .as_ref()
+        .is_some_and(|h| !crate::experiment::parked_experiments(&h.body).is_empty());
+    attempt && !left_out && !parked
 }
 
 fn days_text(d: Duration) -> String {
