@@ -103,6 +103,28 @@ in this branch kills only pids the test recorded.
 After the runs no process from the tests was left (`ps`, by this job's
 build path).
 
+## A git config race found on the way
+
+`cargo test --workspace` on 20aee31 failed in `max_jobs_queues_a_second_job`
+with "started did not appear". The job's `error` (now printed by
+`job_report`) was `git config branch.task/web-2.merge refs/heads/task/web-2
+failed: error: could not lock config file .git/config: File exists`: two
+jobs on one repository writing `.git/config` at once, one starting while
+another ended, and git does not wait for `config.lock`. Counts of full
+runs of `--test supervisor` on this Mac: branch 4 failures in 23 (all in
+runs that took 46-54 s, against 32-33 s otherwise), main d35f149 0 in 8;
+then interleaved main and branch, 0 in 7 each for this failure. Whether
+the sweep raises the rate is not shown; the race is in code this branch
+did not change (`supervisor::add_job_worktree` and the job-end
+`git config --unset`). Fixed in `Repo::git`: a `git config` that failed on
+the lock is run again every 20 ms for up to 5 s
+(`a_config_write_waits_for_the_config_lock`, red with the retry removed).
+
+The interleaved runs also failed
+`the_job_end_kills_what_the_worker_orphaned` once: its gc check ran while
+the finished supervisor still held its lock. It now uses
+`sweep_now_unlocked`, as the other gc tests do.
+
 ## Left to do
 
 - No test covers the terminal condition of rule 2: a test process with a

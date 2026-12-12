@@ -49,6 +49,11 @@ and a `v<digit>` tag builds the server's Debian package.
   worker. The job's warnings name each one by pid, executable and working
   directory, and name any other process left running in the job directory;
   gc still keeps the directory for those (AB-186).
+- autobahn-client: a job that started while another job on the same
+  repository was ending could fail before its worker ran, with `git config
+  branch.<branch>.merge ... failed: error: could not lock config file
+  .git/config: File exists`, in 0.1.25 and earlier. A `git config` that
+  finds the lock held is now run again for up to 5 s (AB-186).
 
 ## 0.1.25 - 2026-12-11
 
