@@ -208,6 +208,8 @@ impl MaintainConfig {
 pub const DEFAULT_WORKTREE_RETENTION_DAYS: u64 = 3;
 /// `job_dir_retention_days` when unset.
 pub const DEFAULT_JOB_DIR_RETENTION_DAYS: u64 = 14;
+/// `uploaded_retention_days` when unset.
+pub const DEFAULT_UPLOADED_RETENTION_DAYS: u64 = 1;
 /// `build_dirs` when unset.
 pub const DEFAULT_BUILD_DIRS: &[&str] = &["target", "node_modules", ".venv"];
 
@@ -222,6 +224,13 @@ pub struct GcConfig {
     /// Days after a job ends before its whole job directory is removed,
     /// once its worktree is gone and its attempt is uploaded. Default 14.
     pub job_dir_retention_days: Option<u64>,
+    /// Days after a job ends before its job directory is removed, or, while
+    /// its worktree is kept, its `trajectory/`, `worker.log` and
+    /// `prompt.txt`, once its attempt is on the server with the whole
+    /// trajectory, no attempt or release is pending, and its handoff does
+    /// not park the task on experiments. Default 1; 0 removes at the next
+    /// sweep. Jobs that do not qualify wait for `job_dir_retention_days`.
+    pub uploaded_retention_days: Option<u64>,
     /// Paths relative to a job's worktree removed when the job ends, if git
     /// ignores them. Default `["target", "node_modules", ".venv"]`; `[]`
     /// turns it off.
@@ -240,6 +249,13 @@ impl GcConfig {
         days(
             self.job_dir_retention_days
                 .unwrap_or(DEFAULT_JOB_DIR_RETENTION_DAYS),
+        )
+    }
+
+    pub fn uploaded_retention(&self) -> Duration {
+        days(
+            self.uploaded_retention_days
+                .unwrap_or(DEFAULT_UPLOADED_RETENTION_DAYS),
         )
     }
 

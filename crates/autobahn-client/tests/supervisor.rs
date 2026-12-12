@@ -3859,6 +3859,9 @@ fn gc_options(now_ms: u64) -> autobahn_client::gc::Options {
         now_ms,
         worktree_retention: Duration::from_secs(3 * 86_400),
         job_dir_retention: Duration::from_secs(14 * 86_400),
+        // The tests from before rule 7 count on a job directory staying
+        // until `job_dir_retention`; the rule 7 tests set their own.
+        uploaded_retention: Duration::from_secs(14 * 86_400),
         build_dirs: vec!["target".into(), "node_modules".into(), ".venv".into()],
         measure_kept: false,
     }
@@ -4166,6 +4169,21 @@ fn gc_keeps_a_worktree_whose_dot_git_links_to_its_gitdir_and_a_fifo_without_runn
     );
 }
 
+/// Asserts that `r` removed nothing but the files of `jd` an uploaded
+/// attempt was built from (`gc::UPLOADED`, rule 7).
+fn assert_only_uploaded_files_removed(r: &autobahn_client::gc::Report, jd: &Path) {
+    for p in removed_paths(r) {
+        assert!(
+            autobahn_client::gc::UPLOADED
+                .iter()
+                .any(|n| p == jd.join(n)),
+            "removed {}: {}",
+            p.display(),
+            r.render()
+        );
+    }
+}
+
 /// A worktree with an uncommitted change, or a commit on no remote, is
 /// kept past every retention, and the job's warnings say so.
 #[tokio::test]
@@ -4195,7 +4213,7 @@ async fn gc_never_removes_a_worktree_with_unpushed_work() {
         }
         let ended = ended_ms(&s, &j.id);
         let r = sweep(&s, &gc_options(ended + 30 * DAY_MS)).await;
-        assert!(removed_paths(&r).is_empty(), "{how}: {}", r.render());
+        assert_only_uploaded_files_removed(&r, &jd);
         assert!(wt.exists(), "{how}");
         assert!(jd.exists(), "{how}");
         // The worktree, or the job directory when the whole-directory rule
@@ -4610,7 +4628,7 @@ async fn gc_checks_the_remote_itself_before_removing_a_worktree() {
     );
     let ended = ended_ms(&s, &j.id);
     let r = sweep(&s, &gc_options(ended + 30 * DAY_MS)).await;
-    assert!(removed_paths(&r).is_empty(), "stale ref: {}", r.render());
+    assert_only_uploaded_files_removed(&r, &job_dir(&s, &j.id));
     assert!(wt.exists());
     let why: Vec<_> = r
         .kept()
@@ -4935,6 +4953,466 @@ async fn gc_keeps_a_recreated_branch_of_a_succeeded_job() {
         !git(&s.repo, &["branch", "--list", &j.branch]).is_empty(),
         "the sweep deleted a branch that is not the job's"
     );
+}
+
+/// [`gc_options`] with rule 7's retention at `uploaded_days`.
+fn uploaded_options(now_ms: u64, uploaded_days: u64) -> autobahn_client::gc::Options {
+    autobahn_client::gc::Options {
+        uploaded_retention: Duration::from_secs(uploaded_days * 86_400),
+        ..gc_options(now_ms)
+    }
+}
+
+/// A job that ran the builder worker on `task` and ended with `exit`.
+async fn builder_job_on(s: &Setup, task: &str, exit: i32) -> autobahn_client::dispatch::Job {
+    let body = BUILDER.replace("EXIT", &exit.to_string());
+    let d = D::new(worker(&script(
+        s,
+        &format!("builder-{task}-{exit}.sh"),
+        &body,
+    )))
+    .build(s);
+    let job = d.dispatch(task, "pi-local", &s.repo).await.unwrap();
+    wait_done(&d, &job.id, 60).await
+}
+
+/// Change a done job's `state.json` with `f`.
+fn edit_state(s: &Setup, id: &str, f: impl FnOnce(&mut Value)) {
+    let mut v = state(s, id);
+    f(&mut v);
+    std::fs::write(
+        ctl(s, id).join("state.json"),
+        serde_json::to_vec_pretty(&v).unwrap(),
+    )
+    .unwrap();
+}
+
+/// Rule 7: a succeeded job whose attempt is on the server loses its whole
+/// job directory once `uploaded_retention` has passed, long before
+/// `job_dir_retention`; its control directory stays, so the job can still
+/// be looked up.
+#[tokio::test]
+async fn gc_prunes_an_uploaded_job_after_its_retention() {
+    let s = setup().await;
+    ignore_build_dirs(&s);
+    let (d, j) = builder_job(&s, 0).await;
+    let jd = job_dir(&s, &j.id);
+    assert!(j.attempt.is_some(), "{j:?}");
+    assert!(
+        !jd.join("worktree").exists(),
+        "a succeeded job's worktree goes at its end"
+    );
+    assert!(jd.join("trajectory").exists());
+    let ended = ended_ms(&s, &j.id);
+    // Within the retention: nothing.
+    let r = sweep(&s, &uploaded_options(ended + DAY_MS / 2, 1)).await;
+    assert!(removed_paths(&r).is_empty(), "{}", r.render());
+    assert!(jd.join("trajectory").exists());
+    // Past it, and well inside job_dir_retention (14 days): the directory.
+    let r = sweep(&s, &uploaded_options(ended + 2 * DAY_MS, 1)).await;
+    assert_eq!(removed_paths(&r), vec![jd.clone()], "{}", r.render());
+    let item = r.removed().next().unwrap();
+    assert!(item.reason.contains("attempt uploaded"), "{}", r.render());
+    assert!(item.bytes.is_some_and(|b| b > 0), "{}", r.render());
+    assert!(!jd.exists());
+    assert!(
+        ctl(&s, &j.id).join("state.json").exists(),
+        "the job record goes"
+    );
+    let looked_up = d.job(&j.id).await.unwrap();
+    assert_eq!(looked_up.attempt, j.attempt);
+}
+
+/// Rule 7's exclusions: with `uploaded_retention` 0, a job whose upload is
+/// pending, whose attempt was not recorded, whose trajectory was left out
+/// of the attempt, or that parked its task on experiments (by its handoff,
+/// or by the park warning alone when the handoff could not be read back)
+/// keeps its job directory and its trajectory until `job_dir_retention`;
+/// then each is removed. A job with a pending attempt is kept even then.
+#[tokio::test]
+async fn gc_keeps_an_uploaded_jobs_files_it_cannot_prove_are_on_the_server() {
+    let s = setup().await;
+    ignore_build_dirs(&s);
+    let pending = builder_job_on(&s, "WEB-1", 0).await;
+    let no_attempt = builder_job_on(&s, "WEB-2", 0).await;
+    let left_out = builder_job_on(&s, "WEB-3", 0).await;
+    let parked = builder_job_on(&s, "WEB-4", 0).await;
+    let control = builder_job_on(&s, "WEB-5", 0).await;
+    let parked_warn = builder_job_on(&s, "WEB-6", 0).await;
+    for j in [
+        &pending,
+        &no_attempt,
+        &left_out,
+        &parked,
+        &control,
+        &parked_warn,
+    ] {
+        assert!(j.attempt.is_some(), "{j:?}");
+    }
+    std::fs::write(ctl(&s, &pending.id).join("attempt.pending.json"), "{}").unwrap();
+    edit_state(&s, &no_attempt.id, |v| v["job"]["attempt"] = Value::Null);
+    edit_state(&s, &left_out.id, |v| {
+        v["job"]["warnings"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(format!(
+                "{}: 99999999 bytes, over 8388608",
+                autobahn_client::dispatch::TRAJECTORY_LEFT_OUT
+            )))
+    });
+    edit_state(&s, &parked.id, |v| {
+        let body = v["job"]["handoff"]["body"].as_str().unwrap().to_string();
+        v["job"]["handoff"]["body"] = json!(format!(
+            "{body}\n\nautobahn-park: systemslab 0193a1b2-0000-7000-8000-000000000001\n"
+        ));
+    });
+    edit_state(&s, &parked_warn.id, |v| {
+        v["job"]["handoff"] = Value::Null;
+        v["job"]["warnings"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(format!(
+                "{} 0193a1b2-0000-7000-8000-000000000002; it was released to blocked",
+                autobahn_client::dispatch::PARK_NOTE
+            )))
+    });
+    let latest = [
+        &pending,
+        &no_attempt,
+        &left_out,
+        &parked,
+        &control,
+        &parked_warn,
+    ]
+    .iter()
+    .map(|j| ended_ms(&s, &j.id))
+    .max()
+    .unwrap();
+    let r = sweep(&s, &uploaded_options(latest + DAY_MS, 0)).await;
+    // The control shows the rule removes an uploaded job at this age.
+    assert_eq!(
+        removed_paths(&r),
+        vec![job_dir(&s, &control.id)],
+        "{}",
+        r.render()
+    );
+    for j in [&pending, &no_attempt, &left_out, &parked, &parked_warn] {
+        let jd = job_dir(&s, &j.id);
+        for f in ["trajectory", "worker.log", "prompt.txt"] {
+            assert!(
+                jd.join(f).exists(),
+                "{}: {f} removed\n{}",
+                j.task,
+                r.render()
+            );
+        }
+    }
+    // Past job_dir_retention: all but the pending one go.
+    let r = sweep(&s, &uploaded_options(latest + 15 * DAY_MS, 0)).await;
+    let mut want = vec![
+        job_dir(&s, &no_attempt.id),
+        job_dir(&s, &left_out.id),
+        job_dir(&s, &parked.id),
+        job_dir(&s, &parked_warn.id),
+    ];
+    want.sort();
+    assert_eq!(removed_paths(&r), want, "{}", r.render());
+    assert!(job_dir(&s, &pending.id).join("trajectory").exists());
+    assert!(
+        r.kept()
+            .any(|i| i.path == job_dir(&s, &pending.id) && i.reason.contains("not uploaded yet")),
+        "{}",
+        r.render()
+    );
+}
+
+/// Rule 7 with a kept worktree: a failed, uploaded job whose worktree has
+/// an uncommitted file loses `trajectory/` and `prompt.txt` after
+/// `uploaded_retention`, keeps the worktree, `worker.log` and the hook
+/// files git in the worktree uses, and after `worktree_retention` the
+/// worktree is kept and reported in the job's warnings, as before.
+#[tokio::test]
+async fn gc_prunes_an_uploaded_jobs_files_but_keeps_a_worktree_with_changes() {
+    let s = setup().await;
+    ignore_build_dirs(&s);
+    let (_d, j) = builder_job(&s, 3).await;
+    assert!(j.attempt.is_some(), "{j:?}");
+    let jd = job_dir(&s, &j.id);
+    let wt = jd.join("worktree");
+    std::fs::write(wt.join("dirty.txt"), "x").unwrap();
+    let ended = ended_ms(&s, &j.id);
+    let r = sweep(&s, &uploaded_options(ended + 2 * DAY_MS, 1)).await;
+    let want = vec![jd.join("prompt.txt"), jd.join("trajectory")];
+    assert_eq!(removed_paths(&r), want, "{}", r.render());
+    assert!(
+        r.removed()
+            .all(|i| i.reason.contains("uploaded with the job's attempt")),
+        "{}",
+        r.render()
+    );
+    for kept in ["worktree", "worker.log", "hooks", "hooks.gitconfig"] {
+        assert!(jd.join(kept).exists(), "{kept} was removed");
+    }
+    assert!(wt.join("dirty.txt").exists());
+    // Past the worktree's retention: kept and reported.
+    let r = sweep(&s, &uploaded_options(ended + 4 * DAY_MS, 1)).await;
+    assert!(removed_paths(&r).is_empty(), "{}", r.render());
+    assert!(wt.join("dirty.txt").exists());
+    assert!(
+        r.kept()
+            .any(|i| i.path == wt && i.reason.contains("1 uncommitted path(s)")),
+        "{}",
+        r.render()
+    );
+    let warnings = state(&s, &j.id)["job"]["warnings"].to_string();
+    assert!(
+        warnings.contains("gc: worktree") && warnings.contains("uncommitted"),
+        "{warnings}"
+    );
+}
+
+/// Rule 6 against rule 5: an uploaded job whose worktree is gone but whose
+/// branch a partial removal left (still with its record) keeps its job
+/// directory past `uploaded_retention`, so that at `worktree_retention`
+/// rule 5 deletes the branch; the directory goes in the same sweep.
+#[tokio::test]
+async fn gc_keeps_an_uploaded_job_until_its_left_branch_is_checked() {
+    let s = setup().await;
+    ignore_build_dirs(&s);
+    let (_d, j) = builder_job(&s, 3).await;
+    assert!(j.attempt.is_some(), "{j:?}");
+    let jd = job_dir(&s, &j.id);
+    let wt = jd.join("worktree");
+    std::fs::remove_dir_all(&wt).unwrap();
+    // An empty log, so rule 6's shorter retention would apply.
+    std::fs::write(jd.join("worker.log"), "").unwrap();
+    assert!(!git(&s.repo, &["branch", "--list", &j.branch]).is_empty());
+    let ended = ended_ms(&s, &j.id);
+    let r = sweep(&s, &uploaded_options(ended + 2 * DAY_MS, 1)).await;
+    assert!(jd.exists(), "{}", r.render());
+    assert!(
+        r.kept()
+            .any(|i| i.path == jd && i.reason.contains("partial worktree removal")),
+        "{}",
+        r.render()
+    );
+    let r = sweep(&s, &uploaded_options(ended + 4 * DAY_MS, 1)).await;
+    let mut want = vec![wt.clone(), jd.clone()];
+    want.sort();
+    assert_eq!(removed_paths(&r), want, "{}", r.render());
+    assert!(
+        git(&s.repo, &["branch", "--list", &j.branch]).is_empty(),
+        "branch {} is left\n{}",
+        j.branch,
+        r.render()
+    );
+}
+
+/// `worker.log` is not on the server, so an uploaded job whose log is not
+/// empty loses `trajectory/` and `prompt.txt` after `uploaded_retention`
+/// but keeps `worker.log` and its directory until `job_dir_retention`. The
+/// same job with an empty log is the control: its directory goes at
+/// `uploaded_retention`.
+#[tokio::test]
+async fn gc_keeps_an_uploaded_jobs_worker_log_until_job_dir_retention() {
+    let s = setup().await;
+    ignore_build_dirs(&s);
+    let logged = builder_job_on(&s, "WEB-1", 0).await;
+    let control = builder_job_on(&s, "WEB-2", 0).await;
+    let jd = job_dir(&s, &logged.id);
+    std::fs::write(jd.join("worker.log"), "worker output\n").unwrap();
+    std::fs::write(job_dir(&s, &control.id).join("worker.log"), "").unwrap();
+    let latest = ended_ms(&s, &logged.id).max(ended_ms(&s, &control.id));
+    let r = sweep(&s, &uploaded_options(latest + 2 * DAY_MS, 1)).await;
+    let mut want = vec![
+        job_dir(&s, &control.id),
+        jd.join("prompt.txt"),
+        jd.join("trajectory"),
+    ];
+    want.sort();
+    assert_eq!(removed_paths(&r), want, "{}", r.render());
+    assert_eq!(
+        std::fs::read_to_string(jd.join("worker.log")).unwrap(),
+        "worker output\n"
+    );
+    let r = sweep(&s, &uploaded_options(latest + 15 * DAY_MS, 1)).await;
+    assert_eq!(removed_paths(&r), vec![jd.clone()], "{}", r.render());
+}
+
+/// Only the top-level regular files of `trajectory/` are uploaded (only
+/// `stdout.jsonl` for a worker with `trajectory_stdout`), so a job whose
+/// `trajectory/` holds a subdirectory, or another file with
+/// `trajectory_stdout`, does not count as uploaded: its trajectory and
+/// directory stay until `job_dir_retention`. A job with only top-level
+/// files is the control.
+#[tokio::test]
+async fn gc_keeps_a_trajectory_with_files_the_attempt_did_not_upload() {
+    let s = setup().await;
+    ignore_build_dirs(&s);
+    let subdir = builder_job_on(&s, "WEB-1", 0).await;
+    let stdout = builder_job_on(&s, "WEB-2", 0).await;
+    let control = builder_job_on(&s, "WEB-3", 0).await;
+    let t = job_dir(&s, &subdir.id).join("trajectory/sessions");
+    std::fs::create_dir_all(&t).unwrap();
+    std::fs::write(t.join("s.jsonl"), "{}\n").unwrap();
+    // The builder leaves trajectory/cargo-target, which a worker with
+    // trajectory_stdout would not have uploaded.
+    let sp = ctl(&s, &stdout.id).join("spec.json");
+    let mut v: Value = serde_json::from_slice(&std::fs::read(&sp).unwrap()).unwrap();
+    v["worker_config"]["trajectory_stdout"] = json!(true);
+    std::fs::write(&sp, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+    std::fs::write(
+        job_dir(&s, &stdout.id).join("trajectory/stdout.jsonl"),
+        "{}\n",
+    )
+    .unwrap();
+    let latest = [&subdir, &stdout, &control]
+        .iter()
+        .map(|j| ended_ms(&s, &j.id))
+        .max()
+        .unwrap();
+    let r = sweep(&s, &uploaded_options(latest + 2 * DAY_MS, 1)).await;
+    assert_eq!(
+        removed_paths(&r),
+        vec![job_dir(&s, &control.id)],
+        "{}",
+        r.render()
+    );
+    assert!(t.join("s.jsonl").exists());
+    assert!(
+        job_dir(&s, &stdout.id)
+            .join("trajectory/cargo-target")
+            .exists()
+    );
+    for j in [&subdir, &stdout] {
+        assert!(job_dir(&s, &j.id).join("prompt.txt").exists(), "{}", j.task);
+    }
+    let r = sweep(&s, &uploaded_options(latest + 15 * DAY_MS, 1)).await;
+    let mut want = vec![job_dir(&s, &subdir.id), job_dir(&s, &stdout.id)];
+    want.sort();
+    assert_eq!(removed_paths(&r), want, "{}", r.render());
+}
+
+/// Rule 1 against rule 7: a running job and a queued one are left alone
+/// with `uploaded_retention` 0.
+#[tokio::test]
+async fn gc_leaves_running_and_queued_jobs_alone_with_no_uploaded_retention() {
+    let s = setup().await;
+    let mut w = gated(&s);
+    w.max_jobs = Some(1);
+    let d = D::new(w).build(&s);
+    let a = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let ajd = job_dir(&s, &a.id);
+    wait_file(&ajd.join("started"), 30).await;
+    let b = d.dispatch("WEB-2", "pi-local", &s.repo).await.unwrap();
+    assert_eq!(b.phase.as_deref(), Some("queued"), "{b:?}");
+    let bjd = job_dir(&s, &b.id);
+    let now = autobahn_client::jobfiles::now_ms();
+    let r = sweep_now(&s, &uploaded_options(now + 30 * DAY_MS, 0)).await;
+    std::fs::write(ajd.join("go"), "").unwrap();
+    assert!(removed_paths(&r).is_empty(), "{}", r.render());
+    assert!(
+        r.kept()
+            .any(|i| i.path == ajd && i.reason.contains("not done (phase running)")),
+        "{}",
+        r.render()
+    );
+    assert!(
+        r.kept()
+            .any(|i| i.path == bjd && i.reason.contains("not done (phase queued)")),
+        "{}",
+        r.render()
+    );
+    wait_file(&bjd.join("started"), 30).await;
+    assert!(bjd.join("prompt.txt").exists());
+    std::fs::write(bjd.join("go"), "").unwrap();
+    wait_done(&d, &b.id, 60).await;
+}
+
+/// `gc --dry-run` lists an uploaded job's directory with its size and the
+/// total, and removes nothing; `gc` then removes the same path.
+#[tokio::test]
+async fn gc_dry_run_lists_uploaded_job_dirs_with_their_size() {
+    let s = setup().await;
+    ignore_build_dirs(&s);
+    let (_d, j) = builder_job(&s, 0).await;
+    let jd = job_dir(&s, &j.id);
+    let cfg = s.tmp.path().join("gc.toml");
+    std::fs::write(&cfg, "[gc]\nuploaded_retention_days = 0\n").unwrap();
+    let before = tree_listing(&s.tmp.path().join("state"));
+    let dry = gc_cli(&s, &cfg, true).await;
+    assert_eq!(before, tree_listing(&s.tmp.path().join("state")), "{dry}");
+    assert_eq!(
+        listed(&dry, "would remove"),
+        vec![jd.display().to_string()],
+        "{dry}"
+    );
+    let line = dry
+        .lines()
+        .find(|l| l.starts_with(&format!("would remove {} (", jd.display())))
+        .unwrap();
+    assert!(
+        line.contains("KiB)") && line.contains("attempt uploaded"),
+        "{line}"
+    );
+    assert!(
+        dry.lines().last().is_some_and(
+            |l| l.starts_with("would remove 1 path(s), ") && l.contains("freed if run")
+        ),
+        "{dry}"
+    );
+    let real = gc_cli(&s, &cfg, false).await;
+    assert_eq!(
+        listed(&real, "removed"),
+        vec![jd.display().to_string()],
+        "{real}"
+    );
+    assert!(!jd.exists());
+}
+
+/// Rule 4: a cargo target directory under a name `build_dirs` does not
+/// list is removed from a kept worktree when git ignores it, and an ignored
+/// directory without cargo's `CACHEDIR.TAG` stays.
+#[tokio::test]
+async fn gc_removes_an_ignored_cargo_target_dir_from_a_kept_worktree() {
+    let s = setup().await;
+    ignore_build_dirs(&s);
+    let (_d, j) = builder_job(&s, 3).await;
+    let wt = job_dir(&s, &j.id).join("worktree");
+    let common = PathBuf::from(git(&wt, &["rev-parse", "--git-common-dir"]).trim());
+    let common = if common.is_absolute() {
+        common
+    } else {
+        wt.join(common)
+    };
+    std::fs::write(
+        common.join("info/exclude"),
+        "target-clippy/\nnotes/\nfake-target/\n",
+    )
+    .unwrap();
+    for d in ["target-clippy/debug", "notes", "fake-target"] {
+        std::fs::create_dir_all(wt.join(d)).unwrap();
+    }
+    std::fs::write(
+        wt.join("target-clippy/CACHEDIR.TAG"),
+        format!("{}\n# cargo\n", autobahn_client::gc::CACHEDIR_SIGNATURE),
+    )
+    .unwrap();
+    std::fs::write(wt.join("target-clippy/debug/obj"), "obj").unwrap();
+    std::fs::write(wt.join("notes/n.txt"), "keep me").unwrap();
+    std::fs::write(wt.join("fake-target/CACHEDIR.TAG"), "Signature: nope\n").unwrap();
+    let ended = ended_ms(&s, &j.id);
+    let r = sweep(&s, &gc_options(ended + DAY_MS)).await;
+    assert_eq!(
+        removed_paths(&r),
+        vec![wt.join("target-clippy")],
+        "{}",
+        r.render()
+    );
+    assert!(!wt.join("target-clippy").exists());
+    assert!(wt.join("notes/n.txt").exists());
+    assert!(wt.join("fake-target/CACHEDIR.TAG").exists());
+    assert!(wt.join("work.txt").exists());
 }
 
 /// The job's end removes scratch on the paths that do not reach the

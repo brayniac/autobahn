@@ -4182,8 +4182,10 @@ Where the AB-48 code differs from the text above, and why.
 ### Job directories
 
 Status: implemented in AB-120 (`gc.rs`, `job_end_cleanup` in
-`supervisor.rs`, `[gc]` in `config.rs`). The reasons for each rule are in
-`docs/journal/2026-12-03-job-dir-gc.md`.
+`supervisor.rs`, `[gc]` in `config.rs`); the uploaded-job retention (rule 7)
+and ignored cargo target directories in AB-185. The reasons for each rule
+are in `docs/journal/2026-12-03-job-dir-gc.md` and
+`docs/journal/2026-12-11-prune-uploaded-jobs.md`.
 
 #### What a job directory holds
 
@@ -4192,9 +4194,9 @@ Status: implemented in AB-120 (`gc.rs`, `job_end_cleanup` in
 | Entry | Written by | Read by | Kept |
 |---|---|---|---|
 | `worktree/` | the supervisor (`git worktree add`) | the worker; `finish`; recovery (handoff file, diff) | removed when the job succeeds; otherwise until the worktree retention, and only without unpushed work |
-| `worker.log` | the worker's stderr (and stdout without `trajectory_stdout`) | the handoff fallback; recovery | with the directory |
-| `prompt.txt` | `dispatch` | people (the prompt is in `spec.json` for the attempt) | with the directory |
-| `trajectory/` | the worker | the attempt, at the job's end or recovery's | with the directory |
+| `worker.log` | the worker's stderr (and stdout without `trajectory_stdout`) | the handoff fallback; recovery | with the directory; the server has at most an 8 KiB tail, only when the worker wrote no handoff, so a non-empty log keeps the directory to the directory retention |
+| `prompt.txt` | `dispatch` | people (the prompt is in `spec.json` for the attempt) | with the directory, or after the uploaded retention (rule 7) |
+| `trajectory/` | the worker | the attempt, at the job's end or recovery's | with the directory, or after the uploaded retention |
 | `hooks/`, `hooks.gitconfig` | `dispatch` (hook isolation) | git in the worktree; `worktree_diff` | with the directory |
 | `attempt.pending.json`, `attempt.rejected.json`, `attempt.*` | clients from before the control directories | `resume_pending_attempts` | with the directory; a pending file blocks the directory's removal |
 | `target/` | cargo, through `CARGO_TARGET_DIR` | the worker | removed at the job's end |
@@ -4225,6 +4227,13 @@ and by the sweep:
   finish or side-branch commit, is left out of the attempt's diff, and
   does not count as an uncommitted change in rule 5. A `CACHEDIR.TAG` with
   any other first line is work.
+- a directory that `git status --ignored=matching` lists as ignored, with
+  that `CACHEDIR.TAG` directly in it and no tracked file: a cargo target
+  directory under a name `build_dirs` does not list, such as
+  `target-clippy/` from `cargo clippy --target-dir target-clippy`. Ignored
+  files are not work to rule 5 either, so this only removes them before
+  the worktree goes. On the owner's Mac on 2026-12-11 three such
+  directories held 3.6 GiB of the 4.9 GiB in kept worktrees.
 
 #### At the job's end
 
@@ -4274,7 +4283,12 @@ shortest retention wins. For each `jobs/<id>/`:
 3. A directory any process has its working directory in is left alone:
    `proc_pidinfo(PROC_PIDVNODEPATHINFO)` on macOS, `/proc/*/cwd` on Linux.
    If the process list cannot be read, the directory is left alone.
-4. Scratch and build output are removed as at the job's end.
+4. Scratch and build output are removed as at the job's end. For an
+   uploaded job (rule 7) that ended `uploaded_retention_days` ago and whose
+   directory rule 6 does not remove (its worktree is kept, or its
+   `worker.log` is not empty), `trajectory/` and `prompt.txt` are removed
+   too. `worker.log` stays, and so do `hooks/` and `hooks.gitconfig` while
+   the worktree does.
 5. Once the job ended `[gc] worktree_retention_days` ago (default 3), its
    worktree is removed if all of these hold:
    - `git status --porcelain --untracked-files=all` lists nothing outside
@@ -4312,16 +4326,61 @@ shortest retention wins. For each `jobs/<id>/`:
    keeps its branch. A branch that moved off the recorded commit is kept
    and reported as `branch moved off the job's commit <short sha>`, by
    `gc` and `gc --dry-run`.
-6. Once the job ended `[gc] job_dir_retention_days` ago (default 14), the
-   whole directory is removed, with its worktree under rule 5's conditions,
-   unless `attempt.pending.json` (in it or in the control directory) or
-   `release.pending.json` is there.
+6. Once the job ended `[gc] job_dir_retention_days` ago (default 14), or
+   `[gc] uploaded_retention_days` ago (default 1) for an uploaded job (rule
+   7) whose `worker.log` is absent or empty, the whole directory is
+   removed, with its worktree under rule 5's conditions, unless
+   `attempt.pending.json` (in it or in the control directory) or
+   `release.pending.json` is there. A worktree that rule 5 has not yet
+   checked (the job is younger than the worktree retention) or that holds
+   work keeps the directory. So does a job branch a partial removal left
+   (the branch exists in the repository with its `autobahn-job-branches`
+   record) while the job is younger than the worktree retention: rule 5
+   checks that branch only from then, and only while the directory
+   exists, so removing the directory first would leave the branch and its
+   record with nothing reporting them. The sweep reports such a directory
+   as kept.
+7. A done job is uploaded when all of these hold:
+   - `state.json` has the attempt's id (`job.attempt`);
+   - neither `attempt.pending.json` nor `release.pending.json` exists for it;
+   - no job warning contains `the trajectory was left out of the attempt`
+     (`dispatch::TRAJECTORY_LEFT_OUT`, the prefix of every such warning):
+     the server then has the usage but not the trajectory, and the local
+     copy is the only one;
+   - `trajectory/` holds only what the attempt uploads: regular files at its
+     top level (`list_trajectory_files`), and for a worker with
+     `trajectory_stdout` only `stdout.jsonl`. A subdirectory, a symlink or
+     another file was not uploaded;
+   - the job did not park its task: its handoff has no `autobahn-park:`
+     line (`experiment::parked_experiments`), and no job warning contains
+     `dispatch::PARK_NOTE` (the handoff is read back from the server after
+     the release and is unset when that read failed; the park warning is
+     written either way). A parked job waits for `job_dir_retention_days`;
+     the experiment resume loop reads the task's handoff from the server,
+     not the job directory, so this is caution, not a dependency.
+
+   The server has the attempt's `prompt` (the text of `prompt.txt`) and
+   its `trajectory` (the files above, with the worktree and job directory
+   paths replaced by placeholders), so `trajectory/` and `prompt.txt` are
+   removed after a day rather than two weeks. It does not have
+   `worker.log`: the attempt's handoff ends with an 8 KiB tail of it only
+   when the worker wrote no handoff (`handoff_body`). A directory with no
+   control directory has no record of its upload and keeps rule 6's
+   `job_dir_retention_days`.
 
 A job's end time is `ended_at_ms` in `state.json`, set when the phase becomes
 `done`; for a job from an older client, `updated_at_ms`; for a directory
 with no control directory, the time in rule 2. The sweep writes `state.json`
 only to add or clear its warning, and keeps `ended_at_ms`. Control
-directories are not removed.
+directories are not removed, so `job_status` answers for a job whose
+directory is gone; its `log` and `worktree` paths then name files that no
+longer exist.
+
+A worktree with an uncommitted change or a commit on no remote is never
+removed and is not archived first: the sweep keeps it and reports it in
+`gc`'s output and the job's `gc: worktree` warning. AB-185 considered
+recording `git status` and a diff in the job record and deleting the
+worktree; the reasons it was not done are in its journal entry.
 
 The first sweep after upgrading removes, from every finished job: scratch,
 build output in kept worktrees, worktrees of jobs that ended over three days
