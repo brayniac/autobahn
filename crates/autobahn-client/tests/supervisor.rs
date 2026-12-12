@@ -5173,14 +5173,12 @@ async fn gc_leaves_running_and_queued_jobs_alone_with_no_uploaded_retention() {
         "{}",
         r.render()
     );
-    if bjd.exists() {
-        assert!(
-            r.kept()
-                .any(|i| i.path == bjd && i.reason.contains("not done (phase queued)")),
-            "{}",
-            r.render()
-        );
-    }
+    assert!(
+        r.kept()
+            .any(|i| i.path == bjd && i.reason.contains("not done (phase queued)")),
+        "{}",
+        r.render()
+    );
     wait_file(&bjd.join("started"), 30).await;
     assert!(bjd.join("prompt.txt").exists());
     std::fs::write(bjd.join("go"), "").unwrap();
