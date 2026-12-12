@@ -41,12 +41,16 @@ Measured with `du -sk` and a script over `supervisors/*/state.json`, 2026-12-11:
 
 - `gc.rs` rule 7: a done job counts as uploaded when `state.json` has
   `job.attempt`, no `attempt.pending.json` or `release.pending.json` exists,
-  no warning contains `dispatch::TRAJECTORY_LEFT_OUT`, and its handoff has
-  no park line (`experiment::parked_experiments`). Rule 6 removes an
-  uploaded job's directory after `[gc] uploaded_retention_days` (default 1)
-  instead of `job_dir_retention_days`. While the worktree is kept, rule 4
-  removes `gc::UPLOADED` (`trajectory/`, `worker.log`, `prompt.txt`) and
-  leaves `hooks/` and `hooks.gitconfig`, which git in the worktree uses.
+  no warning contains `dispatch::TRAJECTORY_LEFT_OUT`, `trajectory/` holds
+  only top-level regular files (only `stdout.jsonl` with
+  `trajectory_stdout`), and the job did not park its task (no park line in
+  the handoff, no `dispatch::PARK_NOTE` warning). After `[gc]
+  uploaded_retention_days` (default 1), rule 4 removes `gc::UPLOADED`
+  (`trajectory/`, `prompt.txt`), and rule 6 removes the whole directory if
+  `worker.log` is absent or empty and the worktree is gone. `worker.log`,
+  `hooks/` and `hooks.gitconfig` otherwise stay to `job_dir_retention_days`.
+  While a job branch a partial removal left still has its record, rule 6
+  waits for `worktree_retention_days` so rule 5 checks the branch.
 - `gc::ignored_cache_dirs`: directories `git status --porcelain
   --ignored=matching --untracked-files=normal` lists as `!!`, with cargo's
   `CACHEDIR.TAG` directly inside and no tracked file. Removed at a job's end
@@ -67,13 +71,42 @@ Measured with `du -sk` and a script over `supervisors/*/state.json`, 2026-12-11:
   `uploaded_retention_days`.
 - When a job is prunable: the job record shows the attempt uploaded and
   nothing pending, not the task's state on the server. The sweep and
-  `gc --dry-run` run without a server connection, and the local files are
-  redundant once the server has the attempt whatever the task's state. A
+  `gc --dry-run` run without a server connection, and the server has the
+  attempt's `prompt` and `trajectory` whatever the task's state. A
   task still in review loses nothing the review reads: the attempt, its
   diff and the handoff are on the server, and the worktree follows its own
   rule 5.
-- One day, not zero: a lead looking at a failed job soon after it ends can
-  still read `worker.log` locally. 0 is allowed in the config.
+- One day, not zero: a lead looking at a job soon after it ends can still
+  read its local trajectory. 0 is allowed in the config.
+- `worker.log` is not on the server. The attempt's handoff ends with an
+  8 KiB tail of it only when the worker wrote no handoff (`handoff_body` in
+  `dispatch.rs`), and for a worker without `trajectory_stdout` it is the
+  whole stdout. The lead decided it keeps `job_dir_retention_days` (14).
+  Of the two ways to do that, an uploaded job's whole directory goes at
+  `uploaded_retention_days` only when `worker.log` is absent or empty;
+  otherwise `trajectory/` and `prompt.txt` go then and the directory at
+  14 days. The other way, removing everything but `worker.log` at one day,
+  was not taken: it leaves a third state of job directory (only a log) for
+  every other rule to handle, for little space. On the owner's Mac on
+  2026-12-11, 391 of 1,416 job directories had a non-empty `worker.log`,
+  1.5 MiB of logs in all, and `hooks/` in all 1,416 took 62 MiB (`du`), so
+  the directories kept by this choice hold a few tens of MiB.
+- `trajectory/` beyond what the attempt uploads (`list_trajectory_files`
+  takes top-level regular files; with `trajectory_stdout`, `stdout.jsonl`
+  only): the job does not count as uploaded, rather than removing only
+  the uploaded files. No job directory on the owner's Mac had such a
+  trajectory on 2026-12-11 (no non-file entry in any `trajectory/`, and no
+  `trajectory/` with `stdout.jsonl` and another file), so the simpler rule
+  costs nothing measured. Reopen if workers start writing subdirectories
+  there.
+- Rule 6 against rule 5: the review of 883fb11 found that an uploaded job
+  whose worktree was gone but whose branch a partial removal left lost its
+  directory at day 1, before rule 5 (from day 3) checked the branch; after
+  that nothing reported the branch or its record. Rule 6 now waits for
+  `worktree_retention_days` in that case only (the branch exists with its
+  `autobahn-job-branches` record), and the sweep reports the directory as
+  kept. A succeeded job's record is removed at its end, so its directory
+  still goes at day 1.
 - Trajectory left out of the attempt (too large, not UTF-8, unreadable):
   the server has the usage but not the trajectory, so the job keeps the
   14-day retention. The check is on the warning text, so the text is a
@@ -122,8 +155,12 @@ Measured with `du -sk` and a script over `supervisors/*/state.json`, 2026-12-11:
 - Tests in `crates/autobahn-client/tests/supervisor.rs`:
   `gc_prunes_an_uploaded_job_after_its_retention`,
   `gc_keeps_an_uploaded_jobs_files_it_cannot_prove_are_on_the_server`
-  (pending attempt, no attempt id, trajectory left out, parked, and a
-  control that is removed at the same age),
+  (pending attempt, no attempt id, trajectory left out, parked by the
+  handoff, parked by the warning only, and a control that is removed at
+  the same age),
+  `gc_keeps_an_uploaded_job_until_its_left_branch_is_checked`,
+  `gc_keeps_an_uploaded_jobs_worker_log_until_job_dir_retention`,
+  `gc_keeps_a_trajectory_with_files_the_attempt_did_not_upload`,
   `gc_prunes_an_uploaded_jobs_files_but_keeps_a_worktree_with_changes`,
   `gc_leaves_running_and_queued_jobs_alone_with_no_uploaded_retention`,
   `gc_dry_run_lists_uploaded_job_dirs_with_their_size`,
@@ -137,19 +174,42 @@ Measured with `du -sk` and a script over `supervisors/*/state.json`, 2026-12-11:
   removed; rule 1 skipping queued jobs only; rule 6 removing a directory
   whose worktree holds work; ignored cache directories not collected; the
   `CACHEDIR.TAG` check dropped for ignored directories; a dry run removing
-  the job directory.
+  the job directory. After the review fixes, each turned red: the
+  left-branch wait disabled (`..._left_branch_is_checked`); `worker.log`
+  back in `UPLOADED` (`..._worker_log_until_job_dir_retention` and
+  `..._keeps_a_worktree_with_changes`); the empty-log condition dropped
+  from rule 6 (`..._worker_log_...`); `trajectory_uploaded` always true,
+  and its `trajectory_stdout` condition dropped
+  (`..._files_the_attempt_did_not_upload`); the `PARK_NOTE` warning
+  ignored (`..._cannot_prove_are_on_the_server`).
 - `autobahn-client gc --dry-run` built from this branch, against
   `~/.local/state/autobahn` with the owner's client.toml (no `[gc]` table,
-  so the defaults), 2026-12-11: would remove 926 paths, 4.5 GiB. 845 whole
-  job directories (0.87 GiB), the uploaded files of 78 jobs whose worktree
-  is kept (0.03 GiB), and 3 ignored cargo target directories (3.6 GiB).
-  It kept 41 paths: 26 worktrees with work (24 with commits on no remote, 2
-  with uncommitted files), 5 branches that moved off the job's commit, 4
-  job directories whose worktree rule 5 has not checked yet, 2 directories
-  in use by a process, and 4 running jobs. Nothing was deleted.
+  so the defaults), 2026-12-11, at 883fb11: would remove 926 paths,
+  4.5 GiB. 845 whole job directories (0.87 GiB), the uploaded files of 78
+  jobs whose worktree is kept (0.03 GiB), and 3 ignored cargo target
+  directories (3.6 GiB). It kept 41 paths: 26 worktrees with work (24 with
+  commits on no remote, 2 with uncommitted files), 5 branches that moved
+  off the job's commit, 4 job directories whose worktree rule 5 has not
+  checked yet, 2 directories in use by a process, and 4 running jobs.
+  Nothing was deleted.
+- The same dry run after the review fixes, 2026-12-11, 1,416 job
+  directories: would remove 1,191 paths, 4.5 GiB. 554 whole job
+  directories (0.435 GiB), `trajectory/` of 317 jobs (0.442 GiB) and their
+  `prompt.txt` (3 MiB), and the 3 ignored cargo target directories
+  (3.609 GiB). The space from job files is about the same as at 883fb11
+  (0.88 GiB against 0.90 GiB); about 290 directories now stay for their
+  `worker.log`. It kept 36 paths: 26 worktrees with work (9 with commits
+  on no remote as `git ls-remote` reads it, 3.30 GiB; 17 with uncommitted
+  paths and commits on no remote, 0.50 GiB), 5
+  branches that moved off the job's commit, 2 job directories whose
+  worktree rule 5 has not checked yet, and 3 running jobs. None was kept
+  for a left branch. Nothing was deleted.
 
 ## Left to do
 
 - The 362 directories with no control directory go by rule 6 alone.
 - Two done job directories were kept as "in use" by about 40 processes
-  each, many of them listed for both. Not investigated.
+  each at 883fb11. The review of 883fb11 found these match `lsof -d cwd`:
+  worker `bash` loops left running after their jobs finished. The lead is
+  filing that as a separate task; the sweep's in-use check is correct to
+  keep them. They were not in use in the later dry run.

@@ -1688,8 +1688,9 @@ pub fn main(args: &[String]) -> i32 {
     /// Remove finished jobs' build output, worker scratch, kept worktrees
     /// past `[gc] worktree_retention_days` and job directories past
     /// `[gc] job_dir_retention_days`, or past `[gc]
-    /// uploaded_retention_days` for a job whose attempt is on the server,
-    /// from the state directory, and print what was removed and kept, with
+    /// uploaded_retention_days` for a job whose attempt is on the server
+    /// (its trajectory and prompt; its directory too if its worker.log is
+    /// empty), from the state directory, and print what was removed and kept, with
     /// sizes (docs/design.md, "Job directories").
     /// Never removes a worktree with an uncommitted change or a commit on
     /// no remote, a directory a process has its working directory in, or a

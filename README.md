@@ -195,9 +195,10 @@ not keep files of your own in a job directory. A sweep at client start and
 hourly, or `autobahn-client gc [--dry-run]` now, removes a finished job's
 kept worktree after `worktree_retention_days` and the whole job directory
 after `job_dir_retention_days`. A job whose attempt is on the server with
-its whole trajectory, with nothing pending and no `autobahn-park:` line in
-its handoff, goes after `uploaded_retention_days` instead; while its
-worktree is kept, only `trajectory/`, `worker.log` and `prompt.txt` go. The
+its whole trajectory, with nothing pending and not parked on experiments,
+loses `trajectory/` and `prompt.txt` after `uploaded_retention_days`, and
+its whole directory then too if its `worker.log` is empty and its worktree
+is gone (the server does not have `worker.log`). The
 job's record in `supervisors/<id>/` is never removed, so `job_status` still
 answers for it. `gc --dry-run` prints each path it would remove with its
 size, and the total. It never removes a worktree with an uncommitted
