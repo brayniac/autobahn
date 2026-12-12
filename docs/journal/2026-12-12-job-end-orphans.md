@@ -92,8 +92,8 @@ in this branch kills only pids the test recorded.
 
 | Mutation | `the_job_end_sweep_takes_only_the_jobs_processes` | `the_job_end_kills_what_the_worker_orphaned` |
 | --- | --- | --- |
-| Rule 2 off | fails | fails (`push_env` orphan survives) |
-| Rule 1 off | fails | fails (session sleeper survives) |
+| Rule 2 off | fails | fails (one orphan survives; by the rules, the `/bin/sh` one) |
+| Rule 1 off | fails | fails (one orphan survives; by the rules, the session sleeper) |
 | No start-time check | fails | passes |
 | No ancestor check | fails | passes |
 | Entry matched as a prefix | fails | passes |
