@@ -66,6 +66,9 @@ pub fn is_compressed(stored: &[u8]) -> bool {
     stored.starts_with(&MAGIC)
 }
 
+/// rowid, id, and the trajectory and diff when they are still TEXT.
+type TextRow = (i64, String, Option<Vec<u8>>, Option<Vec<u8>>);
+
 /// What one run of [`Service::compress_attempt_content`] did.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct CompressStats {
@@ -93,7 +96,7 @@ impl Service {
         loop {
             // typeof() reads the type from the record header, so the scan
             // does not load the text of rows already compressed.
-            let batch: Vec<(i64, String, Option<Vec<u8>>, Option<Vec<u8>>)> = sqlx::query_as(
+            let batch: Vec<TextRow> = sqlx::query_as(
                 "SELECT rowid, id, \
                  CASE WHEN typeof(trajectory) = 'text' THEN trajectory END, \
                  CASE WHEN typeof(diff) = 'text' THEN diff END \
@@ -179,15 +182,13 @@ mod tests {
     }
 
     /// No UTF-8 text starts with the frame magic, so a TEXT value is never
-    /// taken for a compressed one.
+    /// taken for a compressed one: after `(`, the next byte starts a
+    /// character, and B5 never does.
     #[test]
     fn text_never_looks_compressed() {
-        assert!(std::str::from_utf8(&MAGIC).is_err());
-        for c in ['(', 'x'] {
-            for d in ['\u{b5}', 'µ', '/'] {
-                let s = format!("{c}{d}/\u{fd}");
-                assert!(!is_compressed(s.as_bytes()), "{s:?}");
-            }
+        for d in (0..=char::MAX as u32).filter_map(char::from_u32) {
+            let s = format!("({d}/\u{fd}");
+            assert!(!is_compressed(s.as_bytes()), "{s:?}");
         }
     }
 }
