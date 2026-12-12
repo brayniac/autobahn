@@ -156,3 +156,38 @@ impl Service {
         Ok(stats)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_reads_text_and_compressed_values() {
+        let text = "{\"a\":\"é ✓\"}\n";
+        assert_eq!(decode(text.as_bytes().to_vec()).unwrap(), text);
+        let stored = encode(text);
+        assert!(is_compressed(&stored));
+        assert_eq!(decode(stored).unwrap(), text);
+        assert_eq!(decode(encode("")).unwrap(), "");
+    }
+
+    #[test]
+    fn a_damaged_frame_is_an_error() {
+        let mut stored = encode(&"x".repeat(1000));
+        stored.truncate(stored.len() - 3);
+        assert!(decode(stored).is_err());
+    }
+
+    /// No UTF-8 text starts with the frame magic, so a TEXT value is never
+    /// taken for a compressed one.
+    #[test]
+    fn text_never_looks_compressed() {
+        assert!(std::str::from_utf8(&MAGIC).is_err());
+        for c in ['(', 'x'] {
+            for d in ['\u{b5}', 'µ', '/'] {
+                let s = format!("{c}{d}/\u{fd}");
+                assert!(!is_compressed(s.as_bytes()), "{s:?}");
+            }
+        }
+    }
+}
