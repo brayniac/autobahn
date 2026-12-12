@@ -5,13 +5,22 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ## Unreleased
 
-### Upgrading
+## 0.1.25 - 2026-12-11
 
-- Server release with migration 0016. Take a backup before installing, as
-  for 0.1.20 (migration 0015). Migration 0016 adds a nullable `agent_id`
-  to `lead_usage`, rebuilds the `lead_usage_window` unique index with it,
-  and adds four nullable `usage_*` columns and an index to `reviews`. It
-  changes no existing row.
+### Upgrading from 0.1.24
+
+- Server release with migration 0016. Take a backup before installing:
+  the snippet under "Upgrading from 0.1.7" (in 0.1.8 below) works unchanged
+  with `autobahn-0.1.7.db` replaced by `autobahn-0.1.24.db` throughout.
+  After the migration, 0.1.24 exits 1 against that database with
+  `migration 16 was previously applied but is missing in the resolved
+  migrations`. To roll back, run the rollback snippet in 0.1.8 with
+  `autobahn-0.1.7.db` replaced by `autobahn-0.1.24.db` and
+  `autobahn-server=0.1.7-1` by `autobahn-server=0.1.24-1`; writes made
+  after the backup are lost.
+- Migration 0016 adds a nullable `agent_id` to `lead_usage`, rebuilds the
+  `lead_usage_window` unique index with it, and adds four nullable
+  `usage_*` columns and an index to `reviews`. It changes no existing row.
 - Upgrade the server before the client. Against an older server the new
   client's `record_lead_usage` records the session's own transcript and
   reports each subagent in `subagent_errors` with an error saying to
