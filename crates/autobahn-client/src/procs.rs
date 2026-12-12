@@ -74,6 +74,46 @@ pub fn start_time(pid: i32) -> ProcRead<StartTime> {
 
 struct Info {
     start: StartTime,
+    /// Whether the process has a controlling terminal.
+    tty: bool,
+}
+
+/// Whether `pid` has a controlling terminal.
+pub fn has_tty(pid: i32) -> ProcRead<bool> {
+    match bsd_info(pid) {
+        ProcRead::Found(i) => ProcRead::Found(i.tty),
+        ProcRead::Gone => ProcRead::Gone,
+        ProcRead::Zombie => ProcRead::Zombie,
+        ProcRead::Failed => ProcRead::Failed,
+    }
+}
+
+impl StartTime {
+    /// Whether this start is at or after `other`'s: `None` when the two
+    /// cannot be compared (different OSes or Linux boots, or a value that
+    /// does not parse).
+    pub fn at_or_after(&self, other: &StartTime) -> Option<bool> {
+        match (self, other) {
+            (StartTime::Macos(a), StartTime::Macos(b)) => {
+                let parse = |s: &str| -> Option<(u64, u64)> {
+                    let (sec, usec) = s.split_once('.')?;
+                    Some((sec.parse().ok()?, usec.parse().ok()?))
+                };
+                Some(parse(a)? >= parse(b)?)
+            }
+            (
+                StartTime::Linux {
+                    ticks: a,
+                    boot_id: x,
+                },
+                StartTime::Linux {
+                    ticks: b,
+                    boot_id: y,
+                },
+            ) if x == y => Some(a >= b),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -112,6 +152,8 @@ fn bsd_info(pid: i32) -> ProcRead<Info> {
             "{}.{:06}",
             info.pbi_start_tvsec, info.pbi_start_tvusec
         )),
+        // NODEV, (dev_t)-1, when there is none.
+        tty: info.e_tdev != u32::MAX,
     })
 }
 
@@ -154,8 +196,11 @@ fn bsd_info(pid: i32) -> ProcRead<Info> {
     let Some(boot_id) = current_boot_id() else {
         return ProcRead::Failed;
     };
+    // Field 7, tty_nr: 0 when there is none.
+    let tty = f.get(4).is_some_and(|t| t != "0");
     ProcRead::Found(Info {
         start: StartTime::Linux { ticks, boot_id },
+        tty,
     })
 }
 
@@ -537,6 +582,324 @@ fn parse_procargs2(buf: &[u8]) -> Vec<Vec<u8>> {
 /// Whether `env` has an entry equal to `entry`, compared whole.
 pub fn has_entry(env: &[Vec<u8>], entry: &str) -> bool {
     env.iter().any(|e| e.as_slice() == entry.as_bytes())
+}
+
+/// A process found by [`sweep_job_processes`]: its pid, executable and
+/// working directory, as far as they could be read. Never its arguments,
+/// which can hold secrets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Leftover {
+    pub pid: i32,
+    pub exe: Option<String>,
+    pub cwd: Option<std::path::PathBuf>,
+}
+
+impl Leftover {
+    fn read(pid: i32, cwds: &std::collections::HashMap<i32, std::path::PathBuf>) -> Self {
+        Leftover {
+            pid,
+            exe: exe_path(pid),
+            cwd: cwds.get(&pid).cloned(),
+        }
+    }
+}
+
+impl std::fmt::Display for Leftover {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "pid {}", self.pid)?;
+        if let Some(e) = &self.exe {
+            write!(f, " {e}")?;
+        }
+        if let Some(c) = &self.cwd {
+            write!(f, " in {}", c.display())?;
+        }
+        Ok(())
+    }
+}
+
+/// What [`sweep_job_processes`] found.
+#[derive(Debug, Default)]
+pub struct SweepReport {
+    /// The job's processes, sent SIGKILL.
+    pub killed: Vec<Leftover>,
+    /// The job's processes still running after the last round, or left
+    /// alone because they were outside the scope the sweep was given.
+    pub left: Vec<Leftover>,
+    /// Processes that are not the job's with their working directory in
+    /// the job directory. Not signalled: one may be someone else's, such
+    /// as a shell opened in the worktree.
+    pub in_dir: Vec<Leftover>,
+}
+
+/// One read of the process table by [`scan_job_processes`]. Reading it
+/// signals nothing.
+#[derive(Debug, Default)]
+pub struct Scan {
+    /// The job's processes, with their start times.
+    pub jobs: Vec<(i32, StartTime)>,
+    /// The other processes with their working directory in the job
+    /// directory, by pid.
+    pub in_dir: Vec<Leftover>,
+    /// The working directories read.
+    cwds: std::collections::HashMap<i32, std::path::PathBuf>,
+}
+
+impl Scan {
+    /// A [`Leftover`] for `pid`, with the working directory read by this
+    /// scan.
+    pub fn leftover(&self, pid: i32) -> Leftover {
+        Leftover::read(pid, &self.cwds)
+    }
+}
+
+/// End the processes job `job_id`'s worker left running, with SIGKILL, in
+/// rounds until a round finds none (at most [`KILL_ROUNDS`]), and report
+/// them and the other processes whose working directory is in `job_dir`.
+/// Which processes are the job's is [`scan_job_processes`]'s rules.
+///
+/// `scope`, when given, is a second bound at the point of the signal: a
+/// process is signalled only if its working directory, read again just
+/// before, is in `scope`. Tests pass their temporary directory, so a sweep
+/// whose rules a mutation has broken cannot signal a process the test did
+/// not start (the worker that runs the tests is itself a job, and its
+/// processes look like a job's). The supervisor passes it only from a
+/// debug build's [`crate::supervisor::Hooks`].
+pub fn sweep_job_processes(
+    job_id: &str,
+    job_dir: &Path,
+    worker_start: Option<&StartTime>,
+    scope: Option<&Path>,
+) -> io::Result<SweepReport> {
+    let scope = match scope {
+        Some(s) => Some(s.canonicalize()?),
+        None => None,
+    };
+    let in_scope = |pid: i32| match &scope {
+        None => true,
+        Some(s) => cwd_of(pid).is_some_and(|c| c.starts_with(s)),
+    };
+    let mut report = SweepReport::default();
+    let mut signalled: std::collections::HashSet<i32> = std::collections::HashSet::new();
+    let mut scan = scan_job_processes(job_id, job_dir, worker_start)?;
+    for _ in 0..KILL_ROUNDS {
+        let mut any = false;
+        for &(pid, ref start) in &scan.jobs {
+            // The start time is read again so that a pid reused since the
+            // scan is not signalled.
+            if !in_scope(pid) || start_time(pid) != ProcRead::Found(start.clone()) {
+                continue;
+            }
+            if signalled.insert(pid) {
+                report.killed.push(scan.leftover(pid));
+            }
+            // SAFETY: kill has no memory-safety preconditions.
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+            any = true;
+        }
+        if !any {
+            break;
+        }
+        std::thread::sleep(KILL_ROUND_GAP);
+        scan = scan_job_processes(job_id, job_dir, worker_start)?;
+    }
+    report.left = scan.jobs.iter().map(|(p, _)| scan.leftover(*p)).collect();
+    report.in_dir = std::mem::take(&mut scan.in_dir);
+    Ok(report)
+}
+
+/// Find job `job_id`'s processes and the other processes whose working
+/// directory is in `job_dir`, without signalling any. A process is the
+/// job's when either:
+///
+/// 1. its environment has the whole entry `AUTOBAHN_WORKER=<job_id>`. The
+///    supervisor sets it in the worker's environment, and every process the
+///    worker starts inherits it, whatever its process group, session or
+///    parent is by now; or
+/// 2. its environment cannot be read or is empty, its working directory or
+///    executable is in `job_dir`, it started at or after `worker_start`, it
+///    has no controlling terminal, and the nearest of its ancestors whose
+///    environment is readable and not empty, if there is one below pid 1,
+///    has the job's entry. On macOS this user cannot read the environment
+///    of an Apple platform binary (`/bin/bash`, `/bin/sh`), so the first
+///    rule misses a shell script the worker orphaned. The ancestor
+///    condition keeps out a shell whose nearest readable ancestor is not the
+///    worker's: a shell the lead's `claude`, an editor or another job's
+///    worker started in this job's directory. It does not keep out a
+///    platform binary someone outside the job started there that was then
+///    orphaned to pid 1; nothing left to read says whose it was.
+///
+/// A readable environment without the entry is never the job's. This
+/// process and its ancestors are never the job's. With no `worker_start`,
+/// only the first rule applies.
+pub fn scan_job_processes(
+    job_id: &str,
+    job_dir: &Path,
+    worker_start: Option<&StartTime>,
+) -> io::Result<Scan> {
+    let entry = format!("{}={job_id}", crate::dispatch::WORKER_ENV);
+    scan_matching(job_dir, worker_start, |env| has_entry(env, &entry))
+}
+
+/// Whether the nearest ancestor of `pid` below pid 1 whose environment is
+/// readable and not empty, if there is one, is marked by `marked`. An
+/// ancestor whose environment cannot be read or is empty (a platform binary
+/// on macOS, a process under `env -i`) is walked past. `parent` is the
+/// process table's pid to parent pid.
+///
+/// The walk stops at the first readable environment whatever it holds: a
+/// readable ancestor without the job's marker (the lead's `claude`, an
+/// editor, a terminal, another job's worker) means the process is not the
+/// worker's. Walking past it to pid 1 would take a shell such a process
+/// opened in the job directory (AB-186).
+fn no_other_jobs_ancestor(
+    pid: i32,
+    parent: &std::collections::HashMap<i32, i32>,
+    marked: &impl Fn(&[Vec<u8>]) -> bool,
+) -> bool {
+    let mut seen = std::collections::HashSet::from([pid]);
+    let mut at = pid;
+    while let Some(&pp) = parent.get(&at) {
+        if pp <= 1 || !seen.insert(pp) {
+            return true;
+        }
+        if let ProcRead::Found(env) = environment(pp)
+            && !env.is_empty()
+        {
+            return marked(&env);
+        }
+        at = pp;
+    }
+    true
+}
+
+/// Whether `pid`, started at `start`, is the job's by
+/// [`scan_job_processes`]'s rules. `real` is the job directory, resolved;
+/// `cwds` the working directories read this round.
+fn is_jobs(
+    pid: i32,
+    start: &StartTime,
+    worker_start: Option<&StartTime>,
+    real: &Path,
+    cwds: &std::collections::HashMap<i32, std::path::PathBuf>,
+    parent: &std::collections::HashMap<i32, i32>,
+    marked: &impl Fn(&[Vec<u8>]) -> bool,
+) -> ProcRead<bool> {
+    match environment(pid) {
+        ProcRead::Gone => return ProcRead::Gone,
+        ProcRead::Zombie => return ProcRead::Zombie,
+        ProcRead::Found(env) if !env.is_empty() => return ProcRead::Found(marked(&env)),
+        // Unreadable or empty: the second rule.
+        _ => {}
+    }
+    let Some(w) = worker_start else {
+        return ProcRead::Found(false);
+    };
+    let ours = start.at_or_after(w) == Some(true)
+        && has_tty(pid) == ProcRead::Found(false)
+        && (cwds.get(&pid).is_some_and(|c| c.starts_with(real))
+            || exe_path_raw(pid).is_some_and(|e| Path::new(&e).starts_with(real)))
+        && no_other_jobs_ancestor(pid, parent, marked);
+    ProcRead::Found(ours)
+}
+
+/// [`scan_job_processes`] with the marker test `marked`.
+fn scan_matching(
+    job_dir: &Path,
+    worker_start: Option<&StartTime>,
+    marked: impl Fn(&[Vec<u8>]) -> bool,
+) -> io::Result<Scan> {
+    use std::collections::HashMap;
+    let me = std::process::id() as i32;
+    let real = job_dir.canonicalize()?;
+    let all = all_processes()?;
+    let protected = ancestors(&all, me);
+    let parent: HashMap<i32, i32> = all.iter().map(|&(p, pp, _)| (p, pp)).collect();
+    let mut scan = Scan {
+        cwds: process_cwds()?.into_iter().collect(),
+        ..Scan::default()
+    };
+    for &(pid, _, _) in &all {
+        if pid <= 1 || protected.contains(&pid) {
+            continue;
+        }
+        let ProcRead::Found(start) = start_time(pid) else {
+            continue;
+        };
+        match is_jobs(
+            pid,
+            &start,
+            worker_start,
+            &real,
+            &scan.cwds,
+            &parent,
+            &marked,
+        ) {
+            ProcRead::Found(true) => scan.jobs.push((pid, start)),
+            ProcRead::Gone | ProcRead::Zombie => {}
+            _ => {
+                if scan.cwds.get(&pid).is_some_and(|c| c.starts_with(&real)) {
+                    let l = scan.leftover(pid);
+                    scan.in_dir.push(l);
+                }
+            }
+        }
+    }
+    scan.in_dir.sort_by_key(|l| l.pid);
+    Ok(scan)
+}
+
+/// `pid`'s working directory, read now.
+fn cwd_of(pid: i32) -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        // SAFETY: as in `process_cwds`.
+        let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
+        let got = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDVNODEPATHINFO,
+                0,
+                (&mut info as *mut libc::proc_vnodepathinfo).cast(),
+                size,
+            )
+        };
+        if got != size {
+            return None;
+        }
+        let bytes: Vec<u8> = info
+            .pvi_cdir
+            .vip_path
+            .iter()
+            .flatten()
+            .map(|c| *c as u8)
+            .take_while(|b| *b != 0)
+            .collect();
+        (!bytes.is_empty()).then(|| std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&bytes)))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+    }
+}
+
+/// `me` and its ancestors in the process table `all`, as (pid, parent
+/// pid, group).
+fn ancestors(all: &[(i32, i32, i32)], me: i32) -> std::collections::HashSet<i32> {
+    let parent: std::collections::HashMap<i32, i32> =
+        all.iter().map(|&(p, pp, _)| (p, pp)).collect();
+    let mut out = std::collections::HashSet::from([me]);
+    let mut at = me;
+    while let Some(&pp) = parent.get(&at) {
+        if pp <= 1 || !out.insert(pp) {
+            break;
+        }
+        at = pp;
+    }
+    out
 }
 
 /// What a group kill did.

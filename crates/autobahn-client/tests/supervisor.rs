@@ -191,6 +191,86 @@ fn sleeper_exec_sh() -> String {
 #[test]
 #[ignore]
 fn sleeper() {
+    // A session or a process group of its own (AB-186).
+    if std::env::var_os("AUTOBAHN_TEST_SETSID").is_some() {
+        // SAFETY: setsid has no memory-safety preconditions.
+        unsafe {
+            libc::setsid();
+        }
+    }
+    // `sh <script>` in place of this process (AB-186).
+    if let Some(script) = std::env::var_os("AUTOBAHN_TEST_EXEC_SH") {
+        use std::os::unix::process::CommandExt;
+        let e = Command::new("sh")
+            .arg(script)
+            .env_remove("AUTOBAHN_TEST_EXEC_SH")
+            .env_remove("AUTOBAHN_TEST_SETSID")
+            .env_remove("AUTOBAHN_TEST_SLEEP")
+            .exec();
+        panic!("exec sh: {e}");
+    }
+    // On Linux, the parent orphans in its subtree are reparented to
+    // (AB-186).
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("AUTOBAHN_TEST_SUBREAPER").is_some() {
+        // SAFETY: `PR_SET_CHILD_SUBREAPER` takes one integer argument.
+        unsafe {
+            libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1_u64);
+        }
+    }
+    // `/bin/sleep 60` as a child with an empty environment, in a session of
+    // its own whose controlling terminal is a new pty, its pid written to
+    // the named file (AB-186).
+    if let Some(pidfile) = std::env::var_os("AUTOBAHN_TEST_PTY_CHILD") {
+        use std::os::unix::process::CommandExt;
+        let (mut master, mut slave) = (0, 0);
+        // SAFETY: openpty writes the two descriptors; the other arguments
+        // may be null.
+        let r = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(r, 0, "openpty: {}", std::io::Error::last_os_error());
+        let mut c = Command::new("/bin/sleep");
+        c.arg("60").env_clear();
+        // SAFETY: setsid and ioctl are async-signal-safe.
+        unsafe {
+            c.pre_exec(move || {
+                if libc::setsid() < 0 || libc::ioctl(slave, libc::TIOCSCTTY as _, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = c.spawn().unwrap();
+        std::fs::write(pidfile, child.id().to_string()).unwrap();
+        // The pty's master stays open while the child runs, so the child
+        // gets no hangup.
+        std::thread::spawn(move || {
+            let _ = child.wait();
+            // SAFETY: closes a descriptor this thread owns.
+            unsafe {
+                libc::close(master);
+            }
+        });
+    }
+    // `sh <script>` as a child, then the sleep (AB-186).
+    if let Some(script) = std::env::var_os("AUTOBAHN_TEST_CHILD_SH") {
+        let mut child = Command::new("sh")
+            .arg(script)
+            .env_remove("AUTOBAHN_TEST_CHILD_SH")
+            .env_remove("AUTOBAHN_TEST_SUBREAPER")
+            .env_remove("AUTOBAHN_TEST_SETSID")
+            .env_remove("AUTOBAHN_TEST_SLEEP")
+            .spawn()
+            .unwrap();
+        std::thread::spawn(move || child.wait());
+    }
     if std::env::var_os("AUTOBAHN_TEST_SLEEP").is_some() {
         std::thread::sleep(Duration::from_secs(60));
     }
@@ -331,17 +411,24 @@ async fn wait_file(p: &Path, secs: u64) {
 /// A job's phase and the end of its supervisor log, for a failure message.
 fn job_report(state: &Path, id: &str) -> String {
     let ctl = state.join("supervisors").join(id);
-    let phase = std::fs::read(ctl.join("state.json"))
+    let st = std::fs::read(ctl.join("state.json"))
         .ok()
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    let phase = st
+        .as_ref()
         .map(|v| v["phase"].to_string())
         .unwrap_or_else(|| "unreadable".into());
+    // A job that ended before its worker started says why here.
+    let error = st
+        .as_ref()
+        .map(|v| v["job"]["error"].to_string())
+        .unwrap_or_default();
     let log = std::fs::read_to_string(ctl.join("supervisor.log")).unwrap_or_default();
     let tail: String = log
         .chars()
         .skip(log.chars().count().saturating_sub(2000))
         .collect();
-    format!("\njob {id}: phase {phase}; supervisor.log ends:\n{tail}")
+    format!("\njob {id}: phase {phase}, error {error}; supervisor.log ends:\n{tail}")
 }
 
 /// Whether `pid` is a running process. A zombie counts as gone: on Linux the
@@ -2072,6 +2159,564 @@ fn the_worker_group_kill_takes_only_the_jobs_processes() {
     let mut other = other;
     let _ = other.kill();
     let _ = other.wait();
+}
+
+/// AB-186: which processes the job-end sweep takes, read without
+/// signalling any (`scan_job_processes`), then a sweep bounded to the job
+/// directory. Nothing here can signal a process outside the test's
+/// temporary directory, even with the rules broken: the scan sends no
+/// signal, and the sweep's `scope` is checked at the signal.
+///
+/// The job's: a process with the job's marker wherever its working
+/// directory is; a process with an empty environment (as macOS returns for
+/// a platform binary such as `/bin/bash`) in the job directory that
+/// started after the worker and was orphaned, or whose parent has the
+/// job's marker. Not the job's: a process with a sibling job's marker
+/// (`<id>x`, whose name has this job's id as a prefix) in that job's
+/// directory; processes with a readable environment and no marker; an
+/// empty environment in the sibling's directory, or started before the
+/// worker, or whose parent has the sibling's marker (a shell another job's
+/// worker started here). Those not the job's in the job directory are
+/// reported.
+#[test]
+fn the_job_end_sweep_takes_only_the_jobs_processes() {
+    use autobahn_client::procs::{ProcRead, scan_job_processes, start_time, sweep_job_processes};
+    let id = "6b0dd479-186-0-0badcafe";
+    let sibling = format!("{id}x");
+    let tmp = tempfile::tempdir().unwrap();
+    let t = tmp.path();
+    let jobs = t.join("jobs");
+    let mine = jobs.join(id).join("worktree");
+    let theirs = jobs.join(&sibling).join("worktree");
+    std::fs::create_dir_all(&mine).unwrap();
+    std::fs::create_dir_all(&theirs).unwrap();
+    let q = |p: &Path| format!("'{}'", p.display());
+    // A sleeper (this binary, whose environment is readable) in `cwd`, in a
+    // session of its own, with `marker` as AUTOBAHN_WORKER and, with
+    // `child`, `sh <child>` as a child.
+    let sleeper = |marker: Option<&str>, cwd: &Path, child: Option<&Path>| {
+        let argv = sleeper_argv();
+        let mut c = Command::new(&argv[0]);
+        c.args(&argv[1..])
+            .current_dir(cwd)
+            .env_remove("AUTOBAHN_WORKER")
+            .env("AUTOBAHN_TEST_SLEEP", "1")
+            .env("AUTOBAHN_TEST_SETSID", "1")
+            .env("AUTOBAHN_TEST_SUBREAPER", "1")
+            .env("HYGIENE_SKIP", "1");
+        if let Some(m) = marker {
+            c.env("AUTOBAHN_WORKER", m);
+        }
+        if let Some(s) = child {
+            c.env("AUTOBAHN_TEST_CHILD_SH", s);
+        }
+        c.spawn().unwrap()
+    };
+    // `/bin/sleep` under `env -i`: an empty environment, which on macOS
+    // cannot be read either.
+    let bare = "env -i /bin/sleep 60";
+    // The orphans: `sh` starts them and exits, so they are reparented (to
+    // pid 1 on macOS; on Linux to `reaper`, a subreaper with the job's
+    // marker, so the test's own binary is not their parent). `before` is
+    // started before the worker, the others after it.
+    let orphans = t.join("orphans.sh");
+    std::fs::write(
+        &orphans,
+        format!(
+            "cd {mine}; {bare} & echo $! > {t}/before.pid\n\
+             while [ ! -f {t}/go ]; do sleep 0.02; done\n\
+             cd {mine}; {bare} & echo $! > {t}/bare.pid\n\
+             cd {theirs}; {bare} & echo $! > {t}/bare_sib.pid\n\
+             touch {t}/orphans.done\n",
+            mine = q(&mine),
+            theirs = q(&theirs),
+            t = q(t),
+        ),
+    )
+    .unwrap();
+    let mut reaper = sleeper(Some(id), t, Some(&orphans));
+    let before = read_pid(&t.join("before.pid"));
+    std::thread::sleep(Duration::from_millis(50));
+    // Marked, elsewhere: the job's. Its start time stands for the worker's.
+    let mut marked = sleeper(Some(id), t, None);
+    let ProcRead::Found(worker_start) = start_time(marked.id() as i32) else {
+        panic!("no start time")
+    };
+    std::thread::sleep(Duration::from_millis(50));
+    std::fs::write(t.join("go"), "").unwrap();
+    let bare_pid = read_pid(&t.join("bare.pid"));
+    let bare_sib = read_pid(&t.join("bare_sib.pid"));
+    // A child with an empty environment in this job's worktree, whose
+    // parent has the sibling's marker; and one whose parent has the job's.
+    let child_of = |name: &str| {
+        let p = t.join(format!("{name}.sh"));
+        std::fs::write(
+            &p,
+            format!(
+                "cd {mine}; echo $$ > {t}/{name}.pid; exec {bare}\n",
+                mine = q(&mine),
+                t = q(t)
+            ),
+        )
+        .unwrap();
+        p
+    };
+    let mut foreign_parent = sleeper(Some(&sibling), t, Some(&child_of("foreign")));
+    let mut own_parent = sleeper(Some(id), t, Some(&child_of("own")));
+    let foreign = read_pid(&t.join("foreign.pid"));
+    let own = read_pid(&t.join("own.pid"));
+    // The sibling job's, in the sibling's worktree.
+    let mut sib = sleeper(Some(&sibling), &theirs, None);
+    // Unmarked with a readable environment, in this job's worktree:
+    // someone else's.
+    let mut in_dir = sleeper(None, &mine, None);
+    // Unmarked, elsewhere.
+    let mut other = sleeper(None, t, None);
+    // Let each `sh` exec and the orphans' parent exit.
+    while !t.join("orphans.done").exists() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+
+    let scan = scan_job_processes(id, &jobs.join(id), Some(&worker_start));
+    let swept = scan.as_ref().ok().map(|_| {
+        sweep_job_processes(
+            id,
+            &jobs.join(id),
+            Some(&worker_start),
+            Some(&jobs.join(id)),
+        )
+    });
+    let alive_after: Vec<i32> = [
+        before,
+        bare_sib,
+        foreign,
+        in_dir.id() as i32,
+        other.id() as i32,
+    ]
+    .into_iter()
+    .chain([sib.id() as i32])
+    .filter(|p| alive(*p))
+    .collect();
+    for c in [
+        &mut reaper,
+        &mut marked,
+        &mut foreign_parent,
+        &mut own_parent,
+        &mut sib,
+        &mut in_dir,
+        &mut other,
+    ] {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    for p in [before, bare_pid, bare_sib, foreign, own] {
+        kill(p, libc::SIGKILL);
+    }
+
+    let scan = scan.unwrap();
+    let sorted = |mut v: Vec<i32>| {
+        v.sort_unstable();
+        v
+    };
+    let jobs_pids = sorted(scan.jobs.iter().map(|(p, _)| *p).collect());
+    let want = sorted(vec![
+        reaper.id() as i32,
+        marked.id() as i32,
+        own_parent.id() as i32,
+        bare_pid,
+        own,
+    ]);
+    assert_eq!(jobs_pids, want, "{scan:?}");
+    let reported: Vec<i32> = scan.in_dir.iter().map(|l| l.pid).collect();
+    let want_reported = sorted(vec![before, foreign, in_dir.id() as i32]);
+    assert_eq!(reported, want_reported, "{scan:?}");
+    // The sweep, bounded to the job directory, kills the job's processes
+    // there and leaves those elsewhere.
+    let r = swept.unwrap().unwrap();
+    let killed = sorted(r.killed.iter().map(|l| l.pid).collect());
+    assert_eq!(killed, sorted(vec![bare_pid, own]), "{r:?}");
+    let left = sorted(r.left.iter().map(|l| l.pid).collect());
+    let want_left = sorted(vec![
+        reaper.id() as i32,
+        marked.id() as i32,
+        own_parent.id() as i32,
+    ]);
+    assert_eq!(left, want_left, "{r:?}");
+    assert!(
+        alive_after.len() == 6,
+        "a process outside the job was killed: {r:?}"
+    );
+}
+
+/// AB-186: an unmarked `/bin/bash` in the job's worktree, with a
+/// `/bin/sleep` child, whose nearest ancestor with a readable environment
+/// has no `AUTOBAHN_WORKER` entry, is not the job's. That is a shell the
+/// lead's `claude` or an editor opened in the worktree. Both run with an
+/// empty environment (`env -i`; on macOS a platform binary's cannot be read
+/// either), started after the worker and have no terminal, so only the
+/// ancestor condition keeps them out. With `outer_bash`, the readable
+/// ancestor is itself under an unmarked `/bin/bash` with an empty
+/// environment. The readable ancestor is orphaned, so on macOS the walk past
+/// it reaches pid 1 without meeting a marked process (the dispatcher that
+/// runs these tests may be marked). The control, an orphaned `/bin/sleep`
+/// in the worktree whose parent was the job's, is taken. Scan only: nothing
+/// is signalled except by recorded pid.
+fn scan_skips_a_shell_under_an_unmarked_process(outer_bash: bool) {
+    use autobahn_client::procs::{ProcRead, scan_job_processes, start_time};
+    // Each case its own id, so the other's marked processes are not this
+    // one's.
+    let id = if outer_bash {
+        "6b0dd479-186-2-0badcafe"
+    } else {
+        "6b0dd479-186-1-0badcafe"
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let t = tmp.path();
+    let job = t.join("jobs").join(id);
+    let mine = job.join("worktree");
+    std::fs::create_dir_all(&mine).unwrap();
+    let q = |p: &Path| format!("'{}'", p.display());
+    let ProcRead::Found(worker_start) = start_time(std::process::id() as i32) else {
+        panic!("no start time")
+    };
+    // The control: the job's marked sleeper starts `/bin/sleep` in the
+    // worktree and its `sh` exits, so it is orphaned (to pid 1 on macOS, to
+    // the marked sleeper on Linux).
+    let control_sh = t.join("control.sh");
+    std::fs::write(
+        &control_sh,
+        format!(
+            "cd {mine}; env -i /bin/sleep 60 & echo $! > {t}/control.pid\n",
+            mine = q(&mine),
+            t = q(t)
+        ),
+    )
+    .unwrap();
+    let argv = sleeper_argv();
+    let mut reaper = Command::new(&argv[0])
+        .args(&argv[1..])
+        .current_dir(t)
+        .env("AUTOBAHN_WORKER", id)
+        .env("AUTOBAHN_TEST_SLEEP", "1")
+        .env("AUTOBAHN_TEST_SETSID", "1")
+        .env("AUTOBAHN_TEST_SUBREAPER", "1")
+        .env("AUTOBAHN_TEST_CHILD_SH", &control_sh)
+        .env("HYGIENE_SKIP", "1")
+        .spawn()
+        .unwrap();
+    // The shell in the worktree: `/bin/bash` with an empty environment and
+    // a `/bin/sleep` child.
+    let leaf = t.join("leaf.sh");
+    std::fs::write(
+        &leaf,
+        format!(
+            "cd {mine}; echo $$ > {t}/bash.pid\n\
+             exec env -i /bin/bash -c '/bin/sleep 60 & echo $! > \"$1\"; wait' bash {t}/sleep.pid\n",
+            mine = q(&mine),
+            t = q(t)
+        ),
+    )
+    .unwrap();
+    // The readable, unmarked process above it: this binary as a sleeper,
+    // whose child runs `leaf.sh`.
+    let readable = format!(
+        "cd {t}; AUTOBAHN_TEST_CHILD_SH={leaf} {sleeper} & echo $! > {t}/readable.pid\n",
+        t = q(t),
+        leaf = q(&leaf),
+        sleeper = sleeper_sh(),
+    );
+    let launch = t.join("launch.sh");
+    if outer_bash {
+        let outer = t.join("outer.sh");
+        let tmpdir = std::env::var("TMPDIR").unwrap();
+        std::fs::write(
+            &outer,
+            format!(
+                "export TMPDIR={tmpdir}\n{readable}wait\n",
+                tmpdir = q(Path::new(&tmpdir))
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            &launch,
+            format!(
+                "cd {t}; env -i /bin/bash {outer} & echo $! > {t}/outer.pid\n",
+                t = q(t),
+                outer = q(&outer)
+            ),
+        )
+        .unwrap();
+    } else {
+        std::fs::write(&launch, readable).unwrap();
+    }
+    // `sh launch.sh` exits at once, so the readable process (or the outer
+    // `/bin/bash`) is orphaned.
+    assert!(
+        Command::new("/bin/sh")
+            .arg(&launch)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let readable_pid = read_pid(&t.join("readable.pid"));
+    let outer_pid = outer_bash.then(|| read_pid(&t.join("outer.pid")));
+    let bash = read_pid(&t.join("bash.pid"));
+    let sleep = read_pid(&t.join("sleep.pid"));
+    let control = read_pid(&t.join("control.pid"));
+    // Let the `exec`s and the launching shells finish.
+    std::thread::sleep(Duration::from_millis(500));
+
+    let scan = scan_job_processes(id, &job, Some(&worker_start));
+    for p in [sleep, bash, readable_pid, control]
+        .into_iter()
+        .chain(outer_pid)
+    {
+        kill(p, libc::SIGKILL);
+    }
+    let _ = reaper.kill();
+    let _ = reaper.wait();
+
+    let scan = scan.unwrap();
+    let jobs: Vec<i32> = scan.jobs.iter().map(|(p, _)| *p).collect();
+    assert!(
+        jobs.contains(&control),
+        "the control was not taken: {scan:?}"
+    );
+    for p in [bash, sleep, readable_pid].into_iter().chain(outer_pid) {
+        assert!(
+            !jobs.contains(&p),
+            "pid {p} outside the job was taken: {scan:?}"
+        );
+    }
+    let in_dir: Vec<i32> = scan.in_dir.iter().map(|l| l.pid).collect();
+    for p in [bash, sleep] {
+        assert!(
+            in_dir.contains(&p),
+            "pid {p} in the worktree was not reported: {scan:?}"
+        );
+    }
+}
+
+#[test]
+fn the_job_end_scan_skips_a_shell_under_an_unmarked_readable_process() {
+    scan_skips_a_shell_under_an_unmarked_process(false);
+}
+
+#[test]
+fn the_job_end_scan_skips_a_shell_under_an_unmarked_process_under_a_shell() {
+    scan_skips_a_shell_under_an_unmarked_process(true);
+}
+
+/// AB-186: a process with a controlling terminal is not the job's by the
+/// second rule. The job's marked sleeper, in the job's worktree, starts two
+/// `/bin/sleep`s there with an empty environment: one in a session whose
+/// controlling terminal is a pty (an interactive shell's, as far as the scan
+/// can tell), and the control, with none. Both started after the worker and
+/// have a marked parent, so only the terminal tells them apart. Scan only:
+/// nothing is signalled except by recorded pid.
+#[test]
+fn the_job_end_scan_skips_a_process_with_a_terminal() {
+    use autobahn_client::procs::{ProcRead, scan_job_processes, start_time};
+    let id = "6b0dd479-186-3-0badcafe";
+    let tmp = tempfile::tempdir().unwrap();
+    let t = tmp.path();
+    let job = t.join("jobs").join(id);
+    let mine = job.join("worktree");
+    std::fs::create_dir_all(&mine).unwrap();
+    let ProcRead::Found(worker_start) = start_time(std::process::id() as i32) else {
+        panic!("no start time")
+    };
+    let control_sh = t.join("control.sh");
+    std::fs::write(
+        &control_sh,
+        format!(
+            "echo $$ > '{}'; exec env -i /bin/sleep 60\n",
+            t.join("control.pid").display()
+        ),
+    )
+    .unwrap();
+    let argv = sleeper_argv();
+    let mut parent = Command::new(&argv[0])
+        .args(&argv[1..])
+        .current_dir(&mine)
+        .env("AUTOBAHN_WORKER", id)
+        .env("AUTOBAHN_TEST_SLEEP", "1")
+        .env("AUTOBAHN_TEST_PTY_CHILD", t.join("tty.pid"))
+        .env("AUTOBAHN_TEST_CHILD_SH", &control_sh)
+        .env("HYGIENE_SKIP", "1")
+        .spawn()
+        .unwrap();
+    let tty = read_pid(&t.join("tty.pid"));
+    let control = read_pid(&t.join("control.pid"));
+    std::thread::sleep(Duration::from_millis(300));
+
+    let scan = scan_job_processes(id, &job, Some(&worker_start));
+    for p in [tty, control] {
+        kill(p, libc::SIGKILL);
+    }
+    let _ = parent.kill();
+    let _ = parent.wait();
+
+    let scan = scan.unwrap();
+    let jobs: Vec<i32> = scan.jobs.iter().map(|(p, _)| *p).collect();
+    assert!(
+        jobs.contains(&control),
+        "the control was not taken: {scan:?}"
+    );
+    assert!(
+        !jobs.contains(&tty),
+        "the process with a terminal was taken: {scan:?}"
+    );
+    let in_dir: Vec<i32> = scan.in_dir.iter().map(|l| l.pid).collect();
+    assert!(
+        in_dir.contains(&tty),
+        "the process with a terminal was not reported: {scan:?}"
+    );
+}
+
+/// AB-186: a tool call the worker runs in a session of its own (as Claude
+/// Code runs one) starts a `/bin/sh` script from a shell function,
+/// `push_env cmd &`, then kills `$!`, the subshell, so the script is
+/// orphaned mid-job (as brayniac/infra's `anvil-resident-test` did). On
+/// macOS its environment cannot be read, so the second rule of
+/// `sweep_job_processes` matches it. The worker also starts a sleeper that
+/// moves to a session of its own and whose parent exits; the marker matches
+/// it. Neither is in the
+/// worker's group or a descendant of it when the worker exits. The job's
+/// end kills both and names them in the job's warnings. A process outside
+/// the job, with its working directory in the job's worktree, survives and
+/// is named as left running, and gc's rule 3 keeps the job directory for it.
+#[tokio::test]
+async fn the_job_end_kills_what_the_worker_orphaned() {
+    let s = setup().await;
+    // The tool call: as brayniac/infra's `anvil-resident-test`, a shell
+    // function run with `&`, whose subshell is then killed, so the script it
+    // started (`/bin/sh`, a platform binary on macOS) is orphaned.
+    let tool_call = script(
+        &s,
+        "tool-call.sh",
+        r#"
+printf 'while :; do sleep "$INTERVAL"; done\n' > token-push
+push_env() { "$@" & echo $! > "$AUTOBAHN_JOB_DIR/orphan.pid"; wait; }
+INTERVAL=0.1; export INTERVAL
+push_env /bin/sh "$PWD/token-push" > /dev/null 2>&1 &
+pid=$!
+while [ ! -s "$AUTOBAHN_JOB_DIR/orphan.pid" ]; do sleep 0.05; done
+kill "$pid"; wait "$pid"
+echo "$$" > "$AUTOBAHN_JOB_DIR/tool-call.pid"
+"#,
+    );
+    // Claude Code runs a Bash tool call in a session of its own.
+    let body = r#"
+AUTOBAHN_TEST_SETSID=1 AUTOBAHN_TEST_EXEC_SH='TOOL_CALL' SLEEPER
+( AUTOBAHN_TEST_SETSID=1 SLEEPER & echo $! > "$AUTOBAHN_JOB_DIR/session.pid" )
+touch "$AUTOBAHN_JOB_DIR/started"
+while [ ! -f "$AUTOBAHN_JOB_DIR/go" ]; do sleep 0.1; done
+printf '## Goal\nx\n## Done\norphans\n' > "$AUTOBAHN_HANDOFF_PATH"
+"#
+    .replace("TOOL_CALL", &tool_call.display().to_string())
+    .replace("SLEEPER", &sleeper_sh());
+    let mut d = D::new(worker(&script(&s, "orphans.sh", &body)));
+    // The sweep signals nothing outside this test's directory, whatever its
+    // rules match.
+    d.hooks.sweep_scope = Some(s.tmp.path().to_path_buf());
+    let d = d.build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let dir = job_dir(&s, &job.id);
+    wait_file(&dir.join("started"), 30).await;
+    let orphan = read_pid(&dir.join("orphan.pid"));
+    let session = read_pid(&dir.join("session.pid"));
+    let tool_call_pid = read_pid(&dir.join("tool-call.pid"));
+    let worker_pgid = state(&s, &job.id)["worker"]["pid"].as_i64().unwrap() as i32;
+    // Before the job ends: both are alive, outside the worker's group, and
+    // their parents are not in it (the subshell that started the orphan
+    // was killed; the session leader's parent exited).
+    let ps = |pid: i32| -> (i32, i32) {
+        let out = Command::new("ps")
+            .args(["-o", "ppid=,pgid=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        let t = String::from_utf8_lossy(&out.stdout).to_string();
+        let v: Vec<i32> = t.split_whitespace().map(|x| x.parse().unwrap()).collect();
+        assert_eq!(v.len(), 2, "ps for {pid}: {t:?}");
+        (v[0], v[1])
+    };
+    let members = autobahn_client::procs::group_members(worker_pgid).unwrap();
+    for pid in [orphan, session] {
+        assert!(alive(pid), "{pid} is not running");
+        let (ppid, pgid) = ps(pid);
+        assert_ne!(pgid, worker_pgid, "{pid} is in the worker's group");
+        assert!(
+            !members.contains(&ppid),
+            "{pid}'s parent {ppid} is in the worker's group"
+        );
+    }
+    assert_eq!(
+        ps(orphan).1,
+        tool_call_pid,
+        "the orphan is in the tool call's group"
+    );
+    // Someone else's process in the job's worktree, without the marker.
+    let mut outsider = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(sleeper_exec_sh())
+        .current_dir(dir.join("worktree"))
+        .env_remove("AUTOBAHN_WORKER")
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    std::fs::write(dir.join("go"), "").unwrap();
+    let j = wait_done(&d, &job.id, 60).await;
+    let survived: Vec<i32> = [orphan, session]
+        .into_iter()
+        .filter(|p| alive(*p))
+        .collect();
+    for p in &survived {
+        kill(*p, libc::SIGKILL);
+    }
+    assert!(
+        survived.is_empty(),
+        "still running after the job: {survived:?}"
+    );
+    let warned = j.warnings.join("\n");
+    let killed = j
+        .warnings
+        .iter()
+        .find(|w| w.contains("process(es) running outside its process group; killed:"))
+        .unwrap_or_else(|| panic!("no warning names the killed processes: {warned}"));
+    for pid in [orphan, session] {
+        assert!(
+            killed.contains(&format!("pid {pid} ")),
+            "{pid} not named: {killed}"
+        );
+    }
+    assert!(
+        alive(outsider.id() as i32),
+        "the outside process was killed"
+    );
+    let left = j
+        .warnings
+        .iter()
+        .find(|w| w.contains("were left running:"))
+        .unwrap_or_else(|| panic!("no warning names the outside process: {warned}"));
+    assert!(left.contains(&format!("pid {} ", outsider.id())), "{left}");
+    // Rule 3 keeps the directory while the outside process is in it, and
+    // only for that reason: without it, the same sweep removes it.
+    let later = ended_ms(&s, &job.id) + 30 * DAY_MS;
+    // Repeated while the supervisor, which wrote `done` before exiting,
+    // still holds its lock.
+    let r = sweep_now_unlocked(&s, &gc_options(later)).await;
+    let item = r
+        .items
+        .iter()
+        .find(|i| i.job == job.id)
+        .unwrap_or_else(|| panic!("{r:?}"));
+    assert!(item.reason.starts_with("in use"), "{item:?}");
+    let _ = outsider.kill();
+    let _ = outsider.wait();
+    let r = sweep(&s, &gc_options(later)).await;
+    assert!(r.removed().any(|i| i.job == job.id), "{r:?}");
 }
 
 /// Row 39: the owner-group kill takes only marked members of a group that

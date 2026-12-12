@@ -244,6 +244,28 @@ and a `v<digit>` tag builds the server's Debian package.
   Before, it stayed in a kept worktree until the worktree went, which for
   a worktree with unpushed work is never (AB-185).
 
+### Fixed
+
+- autobahn-client: a process a worker started and orphaned mid-job, outside
+  the worker's process group (a script started from a shell function with
+  `&` whose subshell was then killed, or one that called `setsid`), kept
+  running after the job ended, in 0.1.25 and earlier. On one Mac 95 such
+  `bash` processes from three jobs were running, and they kept gc from
+  removing two finished jobs' directories. At each end of a job the
+  supervisor now kills every process whose environment has
+  `AUTOBAHN_WORKER=<job id>`, and every process with an empty or unreadable
+  environment (on macOS, `/bin/bash` and the other Apple platform binaries)
+  that started after the worker, has its working directory or executable in
+  the job directory, has no terminal, and whose nearest ancestor with a
+  readable environment, if it has one, is the job's. The job's warnings name each one by pid, executable and working
+  directory, and name any other process left running in the job directory;
+  gc still keeps the directory for those (AB-186).
+- autobahn-client: a job that started while another job on the same
+  repository was ending could fail before its worker ran, with `git config
+  branch.<branch>.merge ... failed: error: could not lock config file
+  .git/config: File exists`, in 0.1.25 and earlier. A `git config` that
+  finds the lock held is now run again for up to 5 s (AB-186).
+
 ## 0.1.25 - 2026-12-11
 
 ### Upgrading from 0.1.24

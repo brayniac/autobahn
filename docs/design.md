@@ -3669,10 +3669,12 @@ both had exited 5 s later (2026-12-11, run by hand, not through dispatch).
 Its Bash tool ran the command in a group of its own, separate from both
 `claude` and the shell that started it.
 
-Not covered: a descendant that left the tree before the stop (a daemon that
-forked twice, reparented outside the worker's group), and recovery after a
-lost supervisor, which kills only members of the worker's group with
+Not covered by these group signals: a descendant that left the tree before
+the stop (a daemon that forked twice, or a child whose parent was killed,
+reparented outside the worker's group), and recovery after a lost
+supervisor, which kills only members of the worker's group with
 `AUTOBAHN_WORKER=<id>` in their environment (`procs::kill_worker_group`).
+The job-end sweep in "Ending a job's processes" kills both kinds.
 
 The job ends `timed_out`, and `error` says which
 deadline passed: "worker timed out: no progress for <n> s, over its idle
@@ -3824,6 +3826,141 @@ The `ResultWatch` unit tests in `progress.rs` read the three captures.
 A dispatched worker's environment carries `AUTOBAHN_STATE_DIR`, the
 dispatching client's state directory, so the worker's own client finds
 its job for `extend_job` and `job_status`.
+
+#### Ending a job's processes
+
+AB-186. On 2026-12-12 a Mac running INFRA jobs had 95 `bash` processes
+running `host-setup/anvil-resident/resident-token-push` from job worktrees
+under `jobs/`, two of those jobs finished, all with parent pid 1 and each in
+a process group other than its worker's. A test script started each one as
+`push_env <script> &`, where `push_env` is a shell function, so `$!` is the
+subshell, and then killed `$!`: the script's `bash`, the subshell's child,
+was reparented to init mid-job. The kill of the worker's group, and the walk
+of its descendants (Worker deadlines), both run at the stop or after the
+worker exits, by which time such a process is neither in the group nor a
+descendant. The processes kept gc's rule 3 (Job directories) from removing
+the finished jobs' directories.
+
+After the worker's group is killed, the supervisor runs
+`procs::sweep_job_processes` (`supervisor::sweep_leftovers`) at each end of
+a job: at the start of `after_worker`, in the stop path once the group is
+killed, and in recovery once the worker's group is killed. Each round reads
+the process table with `procs::scan_job_processes`, which signals nothing,
+and sends SIGKILL to each process the scan found to be the job's, after
+reading its start time again so a reused pid is not signalled. Rounds are
+100 ms apart and end when a scan finds none (at most 50 rounds). A process
+is the job's when either:
+
+1. its environment has the whole entry `AUTOBAHN_WORKER=<id>`; or
+2. its environment cannot be read or is empty, and all of these hold: its
+   working directory or executable is in the job directory (compared as
+   paths after resolving symlinks, so `jobs/abc` does not contain
+   `jobs/abcd`); it started at or after the worker; it has no controlling
+   terminal; and the nearest of its ancestors below pid 1 whose environment
+   is readable and not empty, if there is one, has this job's entry.
+   Ancestors with an empty or unreadable environment are walked past.
+
+A readable, non-empty environment without the entry is never the job's. The
+supervisor itself and its ancestors are never signalled. The last scan's
+other processes whose working directory is in the job directory are
+reported and left running, so gc's rule 3 still sees them. The job's
+warnings name each process by pid, executable path and working directory,
+never by its arguments:
+
+- "the worker left N process(es) running outside its process group;
+  killed: pid 2043 /bin/bash in .../worktree, ..."
+- "processes the worker started were still running after the job-end kill:
+  ..." when the rounds ran out.
+- "processes not found to be this job's (...) have their working directory
+  in the job directory and were left running: ..." for the rest.
+
+At most ten processes are listed per warning, then "and N more".
+
+Decided: the environment entry first. The supervisor sets
+`AUTOBAHN_WORKER=<id>` after the worker's allowlist (`dispatch.rs`, step 8),
+and every process the worker starts inherits it through `fork` and `exec`,
+whatever its process group, session or parent becomes. The job id is
+unique, and the entry is compared whole, so job `abc`'s sweep does not
+match job `abcd`'s processes.
+
+Decided: rule 2 for the processes rule 1 cannot see. On macOS this user
+cannot read the environment of an Apple platform binary (`KERN_PROCARGS2`
+returns nothing for `/bin/bash`, `/bin/sh`, `/bin/sleep`), and the leaked
+`resident-token-push` processes were `/bin/bash`. The working directory
+alone would also take a shell the lead opened in the worktree to review it,
+which gc's rule 3 is there to protect. Each of the three other conditions
+keeps out a different case:
+
+- The start time keeps out a process started before the worker, such as a
+  shell the lead opened in the worktree on an earlier attempt.
+- The terminal keeps out an interactive shell in a terminal window.
+- The ancestor condition keeps out a shell with no terminal started after
+  the worker by a process outside the job: the Bash tool shell of the lead's
+  or the user's Claude Code session (`/bin/bash`, no tty, parent `claude`),
+  or one an editor starts. Its nearest readable ancestor (`claude`, the
+  editor) has no `AUTOBAHN_WORKER` entry. It also keeps out a shell started
+  in the inner job's directory by a worker that runs a supervisor of its
+  own, as a worker running this crate's tests does: its nearest readable
+  ancestor is the outer worker's `claude`, whose entry is the outer job's.
+
+The walk stops at the first readable, non-empty environment whatever it
+holds. Before 2026-12-12 it stopped only at an environment with an
+`AUTOBAHN_WORKER` entry and returned true at pid 1, so it walked past the
+lead's `claude` and took the lead's Bash tool shell in the worktree (found
+in review and reproduced by a scan-only test). A process the worker
+orphaned has pid 1 as its parent, or a chain of platform binaries up to
+pid 1, so the walk finds no readable ancestor and rule 2 takes it.
+
+Ruled out: a continuous walk of the worker's descendants while it runs,
+which misses a process started and orphaned between two polls; and
+`PR_SET_CHILD_SUBREAPER` or a cgroup, which are Linux-only, while the
+supervisors this was found on run on macOS.
+
+Tests reach this code from inside a real job: the worker running `cargo
+test` has its own job's entry and working directory, and so do the test's
+processes. The unit test asserts on `scan_job_processes`, which sends no
+signal. `sweep_job_processes` takes a `scope`: a process is signalled only
+if its working directory, read again at the signal, is in it. The
+supervisor passes `Hooks::sweep_scope` (debug builds only) and tests set it
+to their temporary directory, so a sweep with its rules broken cannot reach
+a process outside the test. A worker AB-186 ran was killed on 2026-12-12 by
+`ps ... | grep token-push | xargs kill` in its own shell: its `claude`
+process's arguments contain the task text. Do not match processes by
+command line in a cleanup step either.
+
+Not covered:
+
+- A platform binary that someone outside the job started in the worktree
+  with no terminal after the worker started, and that was then orphaned to
+  pid 1 (a lead's Bash tool shell that backgrounds a `/bin/bash` script
+  and exits). Nothing left in the process table says whose it was, and
+  rule 2 takes it.
+- A process with an empty or unreadable environment, still running under a
+  process the worker started that has dropped the entry (a test binary that
+  scrubs `AUTOBAHN_*`, or a program run under `env -i FOO=1`). Its nearest
+  readable ancestor has no entry, so rule 2 leaves it; neither rule takes
+  the ancestor either. Once orphaned to pid 1 it is taken.
+- A process that clears its environment or runs as another user and then
+  changes its working directory out of the job directory (rule 2 needs the
+  directory or the executable there; another user's process cannot be
+  signalled anyway).
+- On Linux, a process with an empty environment orphaned under a child
+  subreaper (`systemd --user`, or this crate's test binary) whose
+  environment is readable and has no entry, or another job's. Linux returns
+  any same-user environment, so this applies only to `env -i`.
+- A process with a controlling terminal and an unreadable environment,
+  which rule 2 leaves to the lead. A
+daemon the worker started and other jobs now use (a build cache server,
+say) carries the entry and is killed; the next user starts another.
+
+Tests: `the_job_end_sweep_takes_only_the_jobs_processes` and
+`the_job_end_kills_what_the_worker_orphaned` (rows 62 and 63);
+`the_job_end_scan_skips_a_shell_under_an_unmarked_readable_process` and
+`the_job_end_scan_skips_a_shell_under_an_unmarked_process_under_a_shell`
+for the ancestor condition, and
+`the_job_end_scan_skips_a_process_with_a_terminal`, whose process has a
+pty from `openpty` as its controlling terminal, for the terminal condition.
+All three assert on `scan_job_processes` only.
 
 #### 8. Tests
 
@@ -4032,6 +4169,8 @@ New tests, each with the mutation that must turn it red and why it does:
 | 59 | A fallback release with no response is retried: as row 58, with `fallback_release_no_response` as well. No event that fails the check follows the job's claim and the holder is the worker's actor, so the lease check passes and the retry releases. The task is `ready` with the fallback handoff, `code.commit` equal to the remote tip; `state.json` has `released = true`. | No retry: a fallback release with no response is treated like a refusal. | Nothing releases the task: it stays `in_progress`, leased by the worker's actor, and no handoff follows the job's claim. |
 | 60 | Recovery keeps the worker's handoff text: as row 43, with the worker's handoff file containing a line the script does not print. Recovery runs from `running`; the task's newest handoff is by the worker's actor and contains the line. | Recovery does not read `HANDOFF_FILE` in step 2. | `finish_input.body` is not recorded in `running`, so the handoff ends with the tail of `worker.log`, which holds only the script's output and not the line. |
 | 61 | Recovery finds a push the dead supervisor made: a worker that writes `a.txt` and its handoff and exits 0, on a task with no handoff (so `base_code` is null); `exit_after = after_push`. Recovery runs from `finishing` with `finish_returned` false; worktree `HEAD` differs from `base_commit`, so it runs the `ls-remote` check, which shows `HEAD`. The lease check passes and recovery releases to `ready`; the task's newest handoff is by the worker's actor and has `code.commit` equal to the remote task branch's tip (`git ls-remote`); `end = supervisor_lost`. | Recovery uses `base_code` there. | `base_code` is null, so the recovery handoff has no `code`. |
+| 62 | The job-end sweep's matching, as a unit test on Linux and macOS, read with `scan_job_processes` (no signal): sleepers (this binary, readable environment) and `env -i /bin/sleep` processes (empty environment). The job's: a sleeper with `AUTOBAHN_WORKER=<id>` outside `jobs/<id>`; an empty-environment orphan in `jobs/<id>/worktree` started after the worker; an empty-environment child of a sleeper with the job's entry there. Reported as in the job directory: an orphan started before the worker; a child of a sleeper with `<id>x`'s entry; a sleeper with no entry. Neither: a sleeper with `<id>x`'s entry in `jobs/<id>x/worktree`, an orphan there, a sleeper with no entry elsewhere. Then `sweep_job_processes` with `scope` `jobs/<id>` kills only the two in `jobs/<id>` and leaves the marked sleepers outside it. | Rule 2 off; rule 1 off; no start-time check; no ancestor check; the entry as a prefix; the working directory as a string prefix. | The job's set or the reported set differs (each run on macOS 2026-12-12, cb16300). |
+| 63 | A worker's orphans are ended at the job's end: the worker runs a script in a process group of its own (a Claude Code Bash tool call) that starts a sleeper through `push_env() { "$@" & ...; wait; }; push_env <sleeper> &` and kills `$!`, and then starts a sleeper that calls `setsid` from a subshell that exits. While the worker waits for `go`, both are alive, neither is in the worker's group, and neither's parent is in it. A process the test starts in the job's worktree without the entry is alive too. After `go` the job ends; both orphans are gone and one warning names both pids; the test's process is alive and named as left running; a gc sweep 30 days later keeps the job directory with "in use", and removes it once that process is killed. The supervisor's `sweep_scope` is the test's temporary directory. | Remove the sweep; rule 1 off; rule 2 off. | Both orphans are still running after the job; the session sleeper is (rule 1 off); the `push_env` orphan, `/bin/sh`, is (rule 2 off, on macOS). |
 
 Not tested: the laptop-sleep behaviour of the timers, which needs a
 suspend; a kill of the MCP process's descendants by the agent harness,
