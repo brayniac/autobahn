@@ -1,0 +1,112 @@
+---
+status: shipped
+opened: 2026-12-12
+updated: 2026-12-12
+task: AB-186
+branch: task/ab-186
+prs: []
+---
+
+# End the processes a worker orphaned outside its process group
+
+## Goal
+
+On 2026-12-12 a Mac had 95 `bash` processes running
+`host-setup/anvil-resident/resident-token-push` from three job worktrees, all
+with parent pid 1 and each in a process group other than its worker's. A test
+script in brayniac/infra started each one with `push_env <script> &`, where
+`push_env` is a shell function, and then killed `$!`, the subshell; the
+script was reparented to init mid-job. The job-end kill of the worker's group
+and the walk of its descendants ([2026-12-11-stop-tool-calls.md](2026-12-11-stop-tool-calls.md))
+both run after that, so neither saw them. They kept gc's rule 3 from
+removing two finished jobs' directories. The goal: at a job's end, end every
+process the worker started, report them in the job's warnings, and touch no
+process outside the job.
+
+## What shipped
+
+- `crates/autobahn-client/src/procs.rs`: `scan_job_processes(job_id,
+  job_dir, worker_start)` reads the process table and signals nothing. A
+  process is the job's by rule 1, the whole environment entry
+  `AUTOBAHN_WORKER=<id>`, or by rule 2: an empty or unreadable environment,
+  working directory or executable in the job directory (path comparison),
+  started at or after the worker (`StartTime::at_or_after`), no controlling
+  terminal (`has_tty`), and no ancestor whose nearest `AUTOBAHN_WORKER`
+  entry is another job's (`no_other_jobs_ancestor`). `sweep_job_processes`
+  kills what each scan finds in rounds and takes a `scope`; with one, a pid
+  is signalled only if its working directory, read again at the signal
+  (`cwd_of`), is in it. Commits d414da0, 21f194f, cb16300.
+- `crates/autobahn-client/src/supervisor.rs`: `sweep_leftovers` runs at the
+  start of `after_worker`, in the stop path after the group kill, and in
+  recovery; its result becomes warnings (`sweep_notes`). The debug-only
+  `Hooks::sweep_scope` is passed as the scope.
+- docs/design.md, "Ending a job's processes", and test rows 62 and 63.
+
+## Decisions
+
+- Rule 1 first: the supervisor sets the entry and every process the worker
+  starts inherits it across `fork`, `exec`, `setsid` and reparenting.
+- Rule 2 because on macOS `KERN_PROCARGS2` returns no environment for an
+  Apple platform binary, and the leaked processes were `/bin/bash`. The
+  working directory alone would take a shell the lead opened in the
+  worktree; the start time, terminal and ancestor conditions keep it out,
+  and such a process is reported so rule 3 still keeps the directory.
+- The ancestor condition: a worker that runs a supervisor of its own (this
+  crate's tests do) starts shells whose parent is its `claude`, carrying the
+  outer job's entry. A shell like that in the inner job's directory is not
+  taken by the inner sweep. A process with no ancestor carrying an entry
+  (reparented to pid 1) passes.
+- Tests cannot signal outside their temporary directory. The unit test
+  asserts on `scan_job_processes`; the sweeps the tests run have a `scope`
+  in the test's temporary directory.
+
+## What killed the first worker
+
+The first worker on this task (job 6b1d04b9-38534-4-b1239b89) exited 143 at
+08:37Z while running mutations. Its trajectory shows the last command ran,
+after mutation A's tests, `ps -axo pid,command | grep -E "...|token-push" |
+grep -v grep | awk '{print $1}' | xargs kill`. A Claude Code worker runs as
+`claude -p ... <prompt>`, and the prompt, which names
+`resident-token-push`, is in its arguments and does not contain "grep", so
+the line sent SIGTERM to the worker itself. The sweep did not do it. Cleanup
+in this branch kills only pids the test recorded.
+
+## Ruled out
+
+- Killing the worker's process group at the end: the processes were each in
+  a group of their own. Reopen if: never; group membership is not inherited
+  across `setpgid` or `setsid`.
+- A continuous walk of descendants while the worker runs: a process started
+  and orphaned between two polls is missed. Reopen if a platform without
+  readable environments must be covered.
+- `PR_SET_CHILD_SUBREAPER` or a cgroup: Linux-only, and the supervisors
+  this was found on run on macOS. Reopen if supervisors run only on Linux.
+- Matching by command line or name: it matches unrelated processes,
+  including the worker itself (above).
+
+## Verification
+
+`cargo test -p autobahn-client --test supervisor -- the_job_end`: 2 passed
+(macOS, cb16300). Mutations, each run once on macOS with the two tests
+(script in the handoff):
+
+| Mutation | `the_job_end_sweep_takes_only_the_jobs_processes` | `the_job_end_kills_what_the_worker_orphaned` |
+| --- | --- | --- |
+| Rule 2 off | fails | fails (`push_env` orphan survives) |
+| Rule 1 off | fails | fails (session sleeper survives) |
+| No start-time check | fails | passes |
+| No ancestor check | fails | passes |
+| Entry matched as a prefix | fails | passes |
+| Working directory as a string prefix | fails | passes |
+| No sweep | passes | fails (both survive) |
+
+After the runs no process from the tests was left (`ps`, by this job's
+build path).
+
+## Left to do
+
+- No test covers the terminal condition of rule 2: a test process with a
+  controlling terminal needs a pty.
+- On Linux an `env -i` orphan reparented to a child subreaper whose
+  environment carries another job's entry is not taken (design.md, "Not
+  covered").
