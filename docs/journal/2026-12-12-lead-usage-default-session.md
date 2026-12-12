@@ -5,7 +5,7 @@ updated: 2026-12-12
 task: AB-179
 branch: task/ab-179
 prs: []
-commits: [653bcfe]
+commits: [653bcfe, 2b1c52e]
 ---
 # The lead-usage default follows the transcript being written
 
@@ -84,6 +84,11 @@ Prior work: [2026-12-10-lead-usage.md](2026-12-10-lead-usage.md) (what
 
 ## Left to do
 
+- The seven `shared_state` and `git` tests in the autobahn-client lib failed
+  on two consecutive full workspace runs while other autobahn jobs ran on
+  the same machine; two later runs passed, and the base commit passes. They
+  are timing-sensitive (FIFO reads, a git config lock under 5 s); if they
+  fail in CI, re-run before blaming this change.
 - A default whose transcript file does not exist at all still fails with
   "no transcript" from `find_session_transcript`; the switch only applies
   once a file exists. Whether that case needs the same treatment is not
