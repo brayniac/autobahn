@@ -1135,7 +1135,18 @@ mod tests {
             .unwrap();
         let gone = (0..100).any(|_| {
             // SAFETY: kill with signal 0 only checks the pid.
-            let alive = unsafe { libc::kill(pid, 0) } == 0;
+            let exists = unsafe { libc::kill(pid, 0) } == 0;
+            // A killed `sleep` is reparented when its `sh` dies, and in a
+            // container whose init does not reap it stays a zombie, which
+            // kill(pid, 0) still finds. A zombie has stopped running.
+            let zombie = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|s| {
+                    s.rsplit_once(')')
+                        .and_then(|(_, rest)| rest.split_whitespace().next().map(|st| st == "Z"))
+                })
+                .unwrap_or(false);
+            let alive = exists && !zombie;
             if alive {
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
