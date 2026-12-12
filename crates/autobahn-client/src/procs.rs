@@ -539,6 +539,157 @@ pub fn has_entry(env: &[Vec<u8>], entry: &str) -> bool {
     env.iter().any(|e| e.as_slice() == entry.as_bytes())
 }
 
+/// A process found by [`sweep_job_processes`]: its pid, executable and
+/// working directory, as far as they could be read. Never its arguments,
+/// which can hold secrets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Leftover {
+    pub pid: i32,
+    pub exe: Option<String>,
+    pub cwd: Option<std::path::PathBuf>,
+}
+
+impl Leftover {
+    fn read(pid: i32, cwds: &std::collections::HashMap<i32, std::path::PathBuf>) -> Self {
+        Leftover {
+            pid,
+            exe: exe_path(pid),
+            cwd: cwds.get(&pid).cloned(),
+        }
+    }
+}
+
+impl std::fmt::Display for Leftover {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "pid {}", self.pid)?;
+        if let Some(e) = &self.exe {
+            write!(f, " {e}")?;
+        }
+        if let Some(c) = &self.cwd {
+            write!(f, " in {}", c.display())?;
+        }
+        Ok(())
+    }
+}
+
+/// What [`sweep_job_processes`] found.
+#[derive(Debug, Default)]
+pub struct SweepReport {
+    /// Processes with the job's marker, sent SIGKILL.
+    pub killed: Vec<Leftover>,
+    /// Processes with the marker still running after the last round.
+    pub left: Vec<Leftover>,
+    /// Processes without the marker, or whose environment could not be
+    /// read, with their working directory in the job directory. Not
+    /// signalled: one may be someone else's, such as a shell opened in the
+    /// worktree.
+    pub in_dir: Vec<Leftover>,
+}
+
+/// End every process carrying job `job_id`'s marker, the whole
+/// environment entry `AUTOBAHN_WORKER=<job_id>`, with SIGKILL, in rounds
+/// until a round finds none (at most [`KILL_ROUNDS`]); then list the
+/// unmarked processes whose working directory is in `job_dir`. The
+/// supervisor sets the marker in the worker's environment and every
+/// process the worker starts inherits it, whatever its process group,
+/// session or parent is by now. This process and its ancestors are never
+/// signalled.
+pub fn sweep_job_processes(job_id: &str, job_dir: &Path) -> io::Result<SweepReport> {
+    let entry = format!("{}={job_id}", crate::dispatch::WORKER_ENV);
+    sweep_matching(job_dir, |env| has_entry(env, &entry))
+}
+
+/// [`sweep_job_processes`] with the marker test `marked`.
+fn sweep_matching(job_dir: &Path, marked: impl Fn(&[Vec<u8>]) -> bool) -> io::Result<SweepReport> {
+    use std::collections::{HashMap, HashSet};
+    let me = std::process::id() as i32;
+    let mut report = SweepReport::default();
+    let mut signalled: HashSet<i32> = HashSet::new();
+    let mut protected: HashSet<i32> = HashSet::new();
+    let mut cwds: HashMap<i32, std::path::PathBuf> = HashMap::new();
+    let mut last: Vec<i32> = Vec::new();
+    for round in 0..KILL_ROUNDS {
+        if round > 0 {
+            std::thread::sleep(KILL_ROUND_GAP);
+        }
+        let all = all_processes()?;
+        protected = ancestors(&all, me);
+        cwds = process_cwds()?.into_iter().collect();
+        last.clear();
+        for &(pid, _, _) in &all {
+            if pid <= 1 || protected.contains(&pid) {
+                continue;
+            }
+            let ProcRead::Found(start) = start_time(pid) else {
+                continue;
+            };
+            let ProcRead::Found(env) = environment(pid) else {
+                continue;
+            };
+            // The start time is read again so that a pid reused since the
+            // environment was read is not signalled.
+            if !marked(&env) || start_time(pid) != ProcRead::Found(start) {
+                continue;
+            }
+            if signalled.insert(pid) {
+                report.killed.push(Leftover::read(pid, &cwds));
+            }
+            // SAFETY: kill has no memory-safety preconditions.
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+            last.push(pid);
+        }
+        if last.is_empty() {
+            break;
+        }
+    }
+    // A round that found something is followed by another, so `last` is
+    // non-empty only when the rounds ran out.
+    report.left = report
+        .killed
+        .iter()
+        .filter(|l| last.contains(&l.pid))
+        .cloned()
+        .collect();
+    let real = job_dir.canonicalize()?;
+    for (pid, cwd) in &cwds {
+        if *pid <= 1 || protected.contains(pid) || last.contains(pid) || !cwd.starts_with(&real) {
+            continue;
+        }
+        match environment(*pid) {
+            ProcRead::Gone | ProcRead::Zombie => {}
+            // A process signalled in an earlier round that is now gone was
+            // skipped above as gone; one with the marker still here is in
+            // `left`, or started after the last round.
+            ProcRead::Found(e) if marked(&e) => {
+                if !signalled.contains(pid) {
+                    report.left.push(Leftover::read(*pid, &cwds));
+                }
+            }
+            _ => report.in_dir.push(Leftover::read(*pid, &cwds)),
+        }
+    }
+    report.in_dir.sort_by_key(|l| l.pid);
+    Ok(report)
+}
+
+/// `me` and its ancestors in the process table `all`, as (pid, parent
+/// pid, group).
+fn ancestors(all: &[(i32, i32, i32)], me: i32) -> std::collections::HashSet<i32> {
+    let parent: std::collections::HashMap<i32, i32> =
+        all.iter().map(|&(p, pp, _)| (p, pp)).collect();
+    let mut out = std::collections::HashSet::from([me]);
+    let mut at = me;
+    while let Some(&pp) = parent.get(&at) {
+        if pp <= 1 || !out.insert(pp) {
+            break;
+        }
+        at = pp;
+    }
+    out
+}
+
 /// What a group kill did.
 #[derive(Debug, Default)]
 pub struct KillReport {

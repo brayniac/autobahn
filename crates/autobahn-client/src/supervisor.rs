@@ -2991,6 +2991,76 @@ fn read_handoff_file(path: &Path) -> (Option<String>, Option<String>) {
     }
 }
 
+/// The most processes one warning of [`sweep_notes`] lists.
+const LEFTOVERS_LISTED: usize = 10;
+
+/// `items` joined with ", ", at most [`LEFTOVERS_LISTED`] of them, then
+/// "and N more".
+fn list_leftovers(items: &[procs::Leftover]) -> String {
+    let mut out: Vec<String> = items
+        .iter()
+        .take(LEFTOVERS_LISTED)
+        .map(ToString::to_string)
+        .collect();
+    if items.len() > LEFTOVERS_LISTED {
+        out.push(format!("and {} more", items.len() - LEFTOVERS_LISTED));
+    }
+    out.join(", ")
+}
+
+/// The warnings for a job-end sweep's result.
+fn sweep_notes(r: std::io::Result<procs::SweepReport>) -> Vec<String> {
+    let r = match r {
+        Ok(r) => r,
+        Err(e) => {
+            return vec![format!(
+                "could not check for processes the worker left running: {e}"
+            )];
+        }
+    };
+    let mut notes = Vec::new();
+    if !r.killed.is_empty() {
+        notes.push(format!(
+            "the worker left {} process(es) running outside its process group; killed: {}",
+            r.killed.len(),
+            list_leftovers(&r.killed)
+        ));
+    }
+    if !r.left.is_empty() {
+        notes.push(format!(
+            "processes the worker started were still running after the job-end kill: {}",
+            list_leftovers(&r.left)
+        ));
+    }
+    if !r.in_dir.is_empty() {
+        notes.push(format!(
+            "processes not marked as this job's (no AUTOBAHN_WORKER entry for it, or an \
+             unreadable environment) have their working directory in the job directory and \
+             were left running: {}",
+            list_leftovers(&r.in_dir)
+        ));
+    }
+    notes
+}
+
+/// End every process the worker started that outlived its process group
+/// (docs/design.md, "Ending a job's processes"), and record what was found
+/// in the job's warnings. A failed write is logged by `save`.
+async fn sweep_leftovers(sup: &Sup) {
+    let id = sup.id.clone();
+    let dir = sup.spec.job_dir.clone();
+    let r = tokio::task::spawn_blocking(move || procs::sweep_job_processes(&id, &dir))
+        .await
+        .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
+    let notes = sweep_notes(r);
+    if !notes.is_empty() {
+        for n in &notes {
+            tracing::warn!("job {}: {n}", sup.id);
+        }
+        let _ = sup.save(|s| s.job.warnings.extend(notes));
+    }
+}
+
 /// The stop path (subsection 3).
 async fn stop(
     sup: &mut Sup,
@@ -3028,6 +3098,7 @@ async fn stop(
             if let Some(c) = gate.child.as_mut() {
                 dispatch::kill_group(gate.pgid, c).await;
             }
+            sweep_leftovers(sup).await;
             let exec_ok = sup.st().worker.as_ref().is_some_and(|w| w.exec_ok);
             if !exec_ok {
                 gate.status.wait().await;
@@ -3298,6 +3369,9 @@ fn now_nanos() -> u128 {
 async fn after_worker(sup: &mut Sup, sig: &Signals, lr: LoopResult, prep: &Prepared) -> Result<()> {
     let _backstop = Backstop::start(sup.hooks.after_worker_limit(), &sup.id, &sup.ctl);
     sup.pause_point("after_loop").await;
+    // The worker's group is dead; what it started elsewhere is ended
+    // before the handoff and the worktree are read.
+    sweep_leftovers(sup).await;
     // 1.
     let duration_ms = lr.duration.as_millis().min(u64::MAX as u128) as u64;
     sup.save(|s| {
@@ -3896,6 +3970,7 @@ async fn recover_main(layout: Layout, id: String, payload: Payload) -> Result<()
                 })?;
             }
         }
+        sweep_leftovers(&sup).await;
         sup.exit_point("after_kill");
         if st
             .finish_input

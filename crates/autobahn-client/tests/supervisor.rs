@@ -191,6 +191,27 @@ fn sleeper_exec_sh() -> String {
 #[test]
 #[ignore]
 fn sleeper() {
+    // A process in a session of its own (AB-186).
+    if std::env::var_os("AUTOBAHN_TEST_SETSID").is_some() {
+        // SAFETY: setsid has no memory-safety preconditions.
+        unsafe {
+            libc::setsid();
+        }
+    }
+    // `sh <script>` in a process group of its own, as Claude Code runs a
+    // Bash tool call (AB-186).
+    if let Some(script) = std::env::var_os("AUTOBAHN_TEST_GROUP_SH") {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: setpgid has no memory-safety preconditions.
+        unsafe {
+            libc::setpgid(0, 0);
+        }
+        let e = Command::new("sh")
+            .arg(script)
+            .env_remove("AUTOBAHN_TEST_GROUP_SH")
+            .exec();
+        panic!("exec sh: {e}");
+    }
     if std::env::var_os("AUTOBAHN_TEST_SLEEP").is_some() {
         std::thread::sleep(Duration::from_secs(60));
     }
@@ -2072,6 +2093,202 @@ fn the_worker_group_kill_takes_only_the_jobs_processes() {
     let mut other = other;
     let _ = other.kill();
     let _ = other.wait();
+}
+
+/// AB-186: the job-end sweep kills a process with the job's marker
+/// wherever its working directory is, and leaves alone a process with a
+/// sibling job's marker (`<id>x`, whose name has this job's id as a
+/// prefix) in that job's directory, and processes without a marker. An
+/// unmarked process in the job directory is reported; one elsewhere, or in
+/// the sibling's directory, is not.
+#[test]
+fn the_job_end_sweep_takes_only_the_jobs_processes() {
+    use autobahn_client::procs::sweep_job_processes;
+    use std::os::unix::process::CommandExt;
+    let id = "6b0dd479-186-0-0badcafe";
+    let sibling = format!("{id}x");
+    let tmp = tempfile::tempdir().unwrap();
+    let jobs = tmp.path().join("jobs");
+    let mine = jobs.join(id).join("worktree");
+    let theirs = jobs.join(&sibling).join("worktree");
+    std::fs::create_dir_all(&mine).unwrap();
+    std::fs::create_dir_all(&theirs).unwrap();
+    let spawn = |marker: Option<&str>, cwd: &Path| {
+        let mut c = Command::new("/bin/sh");
+        c.arg("-c")
+            .arg(sleeper_exec_sh())
+            .current_dir(cwd)
+            .env_remove("AUTOBAHN_WORKER")
+            .process_group(0);
+        if let Some(m) = marker {
+            c.env("AUTOBAHN_WORKER", m);
+        }
+        c.spawn().unwrap()
+    };
+    // Marked, elsewhere, in its own group: the job's.
+    let mut marked = spawn(Some(id), tmp.path());
+    // The sibling job's, in the sibling's worktree.
+    let mut sib = spawn(Some(&sibling), &theirs);
+    // Unmarked, in this job's worktree: someone else's shell.
+    let mut in_dir = spawn(None, &mine);
+    // Unmarked, elsewhere.
+    let mut other = spawn(None, tmp.path());
+    // Let each `sh` exec the sleeper, so the environment and working
+    // directory read are the sleeper's.
+    std::thread::sleep(Duration::from_millis(500));
+    let r = sweep_job_processes(id, &jobs.join(id)).unwrap();
+    let _ = marked.wait();
+    let killed: Vec<i32> = r.killed.iter().map(|l| l.pid).collect();
+    let reported: Vec<i32> = r.in_dir.iter().map(|l| l.pid).collect();
+    assert_eq!(killed, vec![marked.id() as i32], "{r:?}");
+    assert!(r.left.is_empty(), "{r:?}");
+    assert_eq!(reported, vec![in_dir.id() as i32], "{r:?}");
+    assert!(gone(marked.id() as i32), "the job's process survived");
+    for c in [&sib, &in_dir, &other] {
+        assert!(alive(c.id() as i32), "{} was killed", c.id());
+    }
+    for c in [&mut sib, &mut in_dir, &mut other] {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+}
+
+/// AB-186: the tool call a worker runs in its own process group starts a
+/// background process from a shell function, `push_env cmd &`, then kills
+/// `$!`, the subshell, so the command is orphaned mid-job (as brayniac/infra's
+/// `anvil-resident-test` did). The worker also starts a process that moves
+/// to a session of its own and whose parent exits. Neither is in the
+/// worker's group or a descendant of it when the worker exits. The job's
+/// end kills both and names them in the job's warnings. A process outside
+/// the job, with its working directory in the job's worktree, survives and
+/// is named as left running, and gc's rule 3 keeps the job directory for it.
+#[tokio::test]
+async fn the_job_end_kills_what_the_worker_orphaned() {
+    let s = setup().await;
+    let tool_call = script(
+        &s,
+        "tool-call.sh",
+        &r#"
+export AUTOBAHN_TEST_SLEEP=1 HYGIENE_SKIP=1
+push_env() { "$@" & echo $! > "$AUTOBAHN_JOB_DIR/orphan.pid"; wait; }
+push_env SLEEPER > /dev/null 2>&1 &
+pid=$!
+while [ ! -s "$AUTOBAHN_JOB_DIR/orphan.pid" ]; do sleep 0.05; done
+kill "$pid"; wait "$pid"
+echo "$$" > "$AUTOBAHN_JOB_DIR/tool-call.pid"
+"#
+        .replace(
+            "SLEEPER",
+            &sleeper_argv()
+                .iter()
+                .map(|a| format!("'{a}'"))
+                .collect::<Vec<_>>()
+                .join(" "),
+        ),
+    );
+    let body = r#"
+AUTOBAHN_TEST_GROUP_SH='TOOL_CALL' SLEEPER
+( AUTOBAHN_TEST_SETSID=1 SLEEPER & echo $! > "$AUTOBAHN_JOB_DIR/session.pid" )
+touch "$AUTOBAHN_JOB_DIR/started"
+while [ ! -f "$AUTOBAHN_JOB_DIR/go" ]; do sleep 0.1; done
+printf '## Goal\nx\n## Done\norphans\n' > "$AUTOBAHN_HANDOFF_PATH"
+"#
+    .replace("TOOL_CALL", &tool_call.display().to_string())
+    .replace("SLEEPER", &sleeper_sh());
+    let d = D::new(worker(&script(&s, "orphans.sh", &body))).build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let dir = job_dir(&s, &job.id);
+    wait_file(&dir.join("started"), 30).await;
+    let orphan = read_pid(&dir.join("orphan.pid"));
+    let session = read_pid(&dir.join("session.pid"));
+    let tool_call_pid = read_pid(&dir.join("tool-call.pid"));
+    let worker_pgid = state(&s, &job.id)["worker"]["pid"].as_i64().unwrap() as i32;
+    // Before the job ends: both are alive, outside the worker's group, and
+    // their parents are not in it (the subshell that started the orphan
+    // was killed; the session leader's parent exited).
+    let ps = |pid: i32| -> (i32, i32) {
+        let out = Command::new("ps")
+            .args(["-o", "ppid=,pgid=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        let t = String::from_utf8_lossy(&out.stdout).to_string();
+        let v: Vec<i32> = t.split_whitespace().map(|x| x.parse().unwrap()).collect();
+        assert_eq!(v.len(), 2, "ps for {pid}: {t:?}");
+        (v[0], v[1])
+    };
+    let members = autobahn_client::procs::group_members(worker_pgid).unwrap();
+    for pid in [orphan, session] {
+        assert!(alive(pid), "{pid} is not running");
+        let (ppid, pgid) = ps(pid);
+        assert_ne!(pgid, worker_pgid, "{pid} is in the worker's group");
+        assert!(
+            !members.contains(&ppid),
+            "{pid}'s parent {ppid} is in the worker's group"
+        );
+    }
+    assert_eq!(
+        ps(orphan).1,
+        tool_call_pid,
+        "the orphan is in the tool call's group"
+    );
+    // Someone else's process in the job's worktree, without the marker.
+    let mut outsider = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(sleeper_exec_sh())
+        .current_dir(dir.join("worktree"))
+        .env_remove("AUTOBAHN_WORKER")
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    std::fs::write(dir.join("go"), "").unwrap();
+    let j = wait_done(&d, &job.id, 60).await;
+    let survived: Vec<i32> = [orphan, session]
+        .into_iter()
+        .filter(|p| alive(*p))
+        .collect();
+    for p in &survived {
+        kill(*p, libc::SIGKILL);
+    }
+    assert!(
+        survived.is_empty(),
+        "still running after the job: {survived:?}"
+    );
+    let warned = j.warnings.join("\n");
+    let killed = j
+        .warnings
+        .iter()
+        .find(|w| w.contains("process(es) running outside its process group; killed:"))
+        .unwrap_or_else(|| panic!("no warning names the killed processes: {warned}"));
+    for pid in [orphan, session] {
+        assert!(
+            killed.contains(&format!("pid {pid} ")),
+            "{pid} not named: {killed}"
+        );
+    }
+    assert!(
+        alive(outsider.id() as i32),
+        "the outside process was killed"
+    );
+    let left = j
+        .warnings
+        .iter()
+        .find(|w| w.contains("were left running:"))
+        .unwrap_or_else(|| panic!("no warning names the outside process: {warned}"));
+    assert!(left.contains(&format!("pid {} ", outsider.id())), "{left}");
+    // Rule 3 keeps the directory while the outside process is in it, and
+    // only for that reason: without it, the same sweep removes it.
+    let later = ended_ms(&s, &job.id) + 30 * DAY_MS;
+    let r = sweep_now(&s, &gc_options(later)).await;
+    let item = r
+        .items
+        .iter()
+        .find(|i| i.job == job.id)
+        .unwrap_or_else(|| panic!("{r:?}"));
+    assert!(item.reason.starts_with("in use"), "{item:?}");
+    let _ = outsider.kill();
+    let _ = outsider.wait();
+    let r = sweep(&s, &gc_options(later)).await;
+    assert!(r.removed().any(|i| i.job == job.id), "{r:?}");
 }
 
 /// Row 39: the owner-group kill takes only marked members of a group that
