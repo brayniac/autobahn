@@ -4975,6 +4975,38 @@ content being stored and excludes the project from exports, including
 content stored while it was opted in. Content already stored stays in the
 database; there is no delete command.
 
+### Stored form of trajectories and diffs
+
+Since 0.1.26 (AB-184), `attempts.trajectory` and `attempts.diff` are stored as
+zstd frames (level 3) in a BLOB. The columns are still declared TEXT: SQLite
+keeps a BLOB as a BLOB in a TEXT-affinity column, so no schema change was
+needed and a table can hold both forms. `service::content::decode` reads
+either one. A value starting with the zstd magic bytes `28 B5 2F FD` is a
+frame; any other value is the text itself. No UTF-8 string starts with those
+bytes, because `B5` is a continuation byte and cannot follow `28`. Every reader
+of the columns (`training_attempts`, which the export uses, and
+`backfill_usage`) decodes the value, so it gets the text as recorded. The
+`prompt` column stays TEXT; it was 11 MB on the production database.
+
+The limits `MAX_TRAJECTORY_BYTES` (16 MiB) and `MAX_DIFF_BYTES` (2 MiB) apply
+to the text before compression, which is what a reader gets back and what
+the export and the usage parser hold in memory.
+
+New attempts are compressed on a blocking thread before the write
+transaction starts. Rows written as TEXT by 0.1.25 and earlier are rewritten
+by `Service::compress_attempt_content`: `serve` runs it in the background at
+startup, and `autobahn-server attempts-compress` runs it in the foreground.
+It takes 16 rows per write transaction, compresses them outside the lock and
+updates a column only while it is still TEXT, so it can run while the server
+serves and can be interrupted. If the background run fails, `serve` logs
+`compressing stored attempt content failed` and does not try again until it
+restarts; `attempts-compress` finishes the job alongside the running server.
+No sqlx migration is involved, since SQL has no zstd function. On a copy of
+the production database (1,419 attempts) it compressed 1,415 rows, 1,563 MB
+of text into 317 MB, in 11.2 s on an Apple M4 Max (release build, one
+compression thread). The file does not shrink until an operator runs
+`VACUUM`, which took the copy from 1,644 MB to 397 MB in 3.0 s.
+
 ### Usage and metrics
 
 When an attempt is recorded, the server reads usage from its trajectory and
