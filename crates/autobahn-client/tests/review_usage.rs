@@ -39,6 +39,7 @@ struct World {
     alice: Actor,
     worker: Actor,
     client: Client,
+    base: String,
     profile: PathBuf,
     _tmp: tempfile::TempDir,
 }
@@ -97,6 +98,7 @@ async fn world() -> World {
         alice,
         worker,
         client,
+        base,
         profile,
         _tmp: tmp,
     };
@@ -261,6 +263,37 @@ async fn a_second_review_by_the_same_agent_gets_only_the_usage_after_the_first()
     r.no_usage_reason = Some("reviewed in the lead's own turns".into());
     let none = w.client.review_attempt(&w.profile, r).await.unwrap();
     assert!(none.usage.is_none());
+}
+
+/// A held actor cannot pass `usage_window`. The client's tool sends the
+/// reviewer's usage without the window, so the review is recorded.
+#[tokio::test]
+async fn a_held_actor_records_a_review_with_usage_and_no_window() {
+    let w = world().await;
+    let t = task(&w).await;
+    let a1 = attempt(&w, &t).await;
+    append(&w.agent("r1"), &msg("r1", "2026-12-10T01:00:00Z", 10, true));
+    let (_, tok) = w
+        .svc
+        .create_token_with_intake("alice", Some("held-lead"), "", true)
+        .await
+        .unwrap();
+    let base = w.base.clone();
+    let held = Client {
+        tracker: Tracker::new(&base, &tok),
+        agent: "held-lead".into(),
+        default_dir: w.client.default_dir.clone(),
+        machine: None,
+        state_dir: None,
+    };
+    let r = held
+        .review_attempt(&w.profile, review(&t, &a1, Some("r1")))
+        .await
+        .unwrap();
+    assert_eq!(r.usage.unwrap().input_tokens, Some(10));
+    assert!(r.usage_window.is_none());
+    let tu = w.svc.task_usage(&w.alice, &t).await.unwrap();
+    assert_eq!(tu.review_totals.input_tokens, 10);
 }
 
 /// record_lead_usage reads the session's subagent transcripts. A watcher

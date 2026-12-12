@@ -4969,9 +4969,13 @@ session id, the agent id and the times of the first and last message
 counted. It refuses when there is no message after the mark; the error
 says to check `list_attempts` first, because after a call whose response
 was lost the review is already recorded and its window moved the mark. The
-client also refuses a mark without `agent_id`: a server older than 0016
-ignores `agent_id` and returns the session's own mark. The reason
-given with `no_usage_reason` is kept in the review's `attempt_reviewed`
+client also refuses a mark whose `agent_id` is not the requested agent: a
+server older than 0016 ignores `agent_id` and returns the session's own
+mark, which has none. A held actor cannot pass `usage_window`, so when the
+server refuses it for that reason the client sends the usage without the
+window; the review records the usage but does not move the agent's mark,
+and a trusted actor's `record_lead_usage` may count the same messages
+again. The reason given with `no_usage_reason` is kept in the review's `attempt_reviewed`
 event as `usage_omitted`.
 
 The server stores the window in `reviews.usage_session_id`,

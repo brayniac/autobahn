@@ -5,7 +5,7 @@ updated: 2026-12-11
 task: AB-181
 branch: task/ab-181
 prs: []
-commits: [e44804c, 199d820, 111f3f6, 568cc9f, d91d499, 276f661]
+commits: [e44804c, 199d820, 111f3f6, 568cc9f, d91d499, 276f661, d8e2388]
 ---
 # Review usage that is hard to omit, and subagents in lead usage
 
