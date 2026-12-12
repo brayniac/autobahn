@@ -40,9 +40,11 @@ in place of moving them to files, so backup and restore stay as they are.
   `autobahn-server attempts-compress` runs it in the foreground
   (`main.rs`).
 - CHANGELOG, Unreleased: an "Upgrading from 0.1.25" section with backup,
-  prune and rollback snippets writing to `/srv/autobahn/backups/`, a
-  free-space check (twice `autobahn.db` plus `autobahn.db-wal`), a VACUUM
-  snippet, and what 0.1.25 does with compressed rows. design.md, "Stored
+  prune and rollback snippets keeping copies in `/srv/autobahn/backups/`
+  and running SQLite only on local disk, a free-space check on
+  `/var/lib/autobahn` and the NFS directory (twice `autobahn.db` plus
+  `autobahn.db-wal`), a VACUUM snippet, what to do when the background
+  compression fails, and what 0.1.25 does with compressed rows. design.md, "Stored
   form of trajectories and diffs".
 
 ## Measurements
@@ -82,15 +84,37 @@ mismatches.
   is unknown.
 - Level 3. Level 9 saves 7% more on trajectories for three times the CPU;
   level 19 saves 10% for 80 times.
-- Diffs compressed too: 179 MB to 39 MB. Prompts left as TEXT: 11 MB, and
-  `prompt_sha256` and the export read them often.
+- Diffs compressed too: 179 MB to 39 MB. Prompts left as TEXT: at 11 MB
+  they are not worth the change. (`prompt_sha256` is computed from the
+  request, `service/training.rs:440`, and only `training_attempts` reads the
+  stored prompt.)
 - `MAX_TRAJECTORY_BYTES` and `MAX_DIFF_BYTES` limit the uncompressed text,
   which is what a reader gets back and what the export holds in memory.
 - VACUUM is left to the operator (CHANGELOG snippet), with the service
   stopped. Running it from `serve` would hold an exclusive lock for the
   duration and needs free space the server cannot check.
 - Upgrade copies are named `autobahn-upgrade-<version>.db`, so the prune
-  glob cannot match a nightly copy in the same directory.
+  glob cannot match a nightly copy (`autobahn-<UTC stamp>.db.zst`) in the
+  same directory, and the nightly prune (`find -name 'autobahn-*.db.zst'`)
+  cannot match an upgrade copy.
+- The backup and rollback snippets never open a SQLite file on the NFS
+  export. `.backup` of a WAL database writes a WAL-mode file, and opening it
+  creates `-wal` and `-shm` beside it; SQLite in WAL mode does not work over
+  NFS. The backup runs `VACUUM INTO` to a temporary file in
+  `/var/lib/autobahn` (a rollback-journal file, header bytes 18-19 `01 01`),
+  verifies it there, copies it to `/srv/autobahn/backups/` as `.part`,
+  compares it with `cmp`, and renames it. This follows brayniac/infra's
+  nightly `autobahn-backup` (`host-setup/install-autobahn-server`), which
+  also runs `VACUUM INTO` to local disk and renames a `.part` file on NFS.
+  The snippet uses `cp` and a rename on NFS in place of a `mv` across file
+  systems: the export squashes every user to `autobahn`, and I don't know
+  whether GNU `mv` run as root exits non-zero when it cannot set root as
+  the owner there. The rollback copies the backup to local disk, verifies
+  it there, and installs it from there. Free space is checked on both file
+  systems the snippet writes to. Root can write to
+  `/srv/autobahn/backups/`: the export is `all_squash` with anonuid set to
+  the `autobahn` user, so files land owned by `autobahn` (measured by the
+  lead on the VM, 2026-12-12).
 
 ## Ruled out
 
@@ -109,16 +133,29 @@ mismatches.
     integration tests fail at `training_attempts`.
   - The backfill compresses each value without its last byte: the read-back
     after compression in `text_and_compressed_content_read_back_identical`
-    fails (`training.rs:1820`).
-- The CHANGELOG snippets were run under `dash` with a GNU-style `stat` shim
-  against a copy: a verified backup; refusals for an existing file, a
-  missing directory, too little free space and a missing database; prune
-  keeping the 2 newest; rollback refusals and the command sequence with
-  `systemctl`, `apt` and `install` shimmed.
+    fails (`training.rs:1837`).
+  - `record_attempt` stores `s.as_bytes().to_vec()` (the text as a BLOB,
+    not compressed): before the magic-byte assertion the whole suite
+    passed; with it, `text_and_compressed_content_read_back_identical`
+    fails with `("7B227479", "2D780A2B")` against
+    `("28B52FFD", "28B52FFD")`.
+- The CHANGELOG snippets were run under `dash -e` on macOS with a GNU-style
+  `stat` shim and a `df` shim for free space, against a small WAL database
+  whose rows were all still in `-wal`: a verified backup (500 tasks, mode
+  0600, header `01 01`, nothing but the `.db` in the NFS stand-in);
+  refusals for an existing backup, `.part` or temporary file, a missing
+  directory, too little free space on either file system, a missing
+  database and no sqlite3; failures of `VACUUM INTO`, of the integrity
+  check and of `cmp`, each leaving no file behind; prune keeping the 2
+  newest upgrade copies and no nightly copy; rollback refusals (no backup,
+  temporary file exists, low space, `cmp`, integrity, no `tasks` table, no
+  sqlite3) and the command sequence with `systemctl`, `apt` and `install`
+  shimmed. Not run against a real NFS mount.
 
 ## Left to do
 
-- Time the background compression and VACUUM on the VM, and the NFS copy
-  time of `.backup` to `/srv/autobahn/backups/`.
-- Whether root can write to `/srv/autobahn/backups/` over NFS (root squash)
-  is not known.
+- Time the background compression and VACUUM on the VM, and the backup
+  snippet's `VACUUM INTO` plus copy to `/srv/autobahn/backups/`. For
+  comparison, the lead measured `.backup` of the 1.6 GB database straight
+  to the NFS directory at 9.1 s on 2026-12-12; the snippet no longer does
+  that.

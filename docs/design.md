@@ -4939,11 +4939,14 @@ by `Service::compress_attempt_content`: `serve` runs it in the background at
 startup, and `autobahn-server attempts-compress` runs it in the foreground.
 It takes 16 rows per write transaction, compresses them outside the lock and
 updates a column only while it is still TEXT, so it can run while the server
-serves and can be interrupted. No sqlx migration is involved, since SQL has
-no zstd function. On a copy of the production database (1,419 attempts) it
-compressed 1,415 rows, 1,563 MB of text into 317 MB, in 11.2 s on an Apple
-M4 Max (release build, one compression thread). The file does not shrink until an operator runs `VACUUM`,
-which took the copy from 1,644 MB to 397 MB in 3.0 s.
+serves and can be interrupted. If the background run fails, `serve` logs
+`compressing stored attempt content failed` and does not try again until it
+restarts; `attempts-compress` finishes the job alongside the running server.
+No sqlx migration is involved, since SQL has no zstd function. On a copy of
+the production database (1,419 attempts) it compressed 1,415 rows, 1,563 MB
+of text into 317 MB, in 11.2 s on an Apple M4 Max (release build, one
+compression thread). The file does not shrink until an operator runs
+`VACUUM`, which took the copy from 1,644 MB to 397 MB in 3.0 s.
 
 ### Usage and metrics
 
