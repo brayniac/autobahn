@@ -427,3 +427,68 @@ async fn a_server_without_subagent_marks_is_refused_per_subagent() {
     let p = svc.project_usage(&alice, "WEB").await.unwrap();
     assert_eq!(p.lead.totals.input_tokens, 5, "no subagent window stored");
 }
+
+/// `review_attempt` with `reviewer_agent_id` refuses a server that returns
+/// no mark for the agent (older than migration 0016), naming the upgrade.
+/// Emulated as above: `agent_id` is removed from the `lead_usage_mark`
+/// request.
+#[tokio::test]
+async fn review_attempt_refuses_a_server_without_subagent_marks() {
+    use autobahn_client::review_usage::ReviewArgs;
+    use axum::extract::Request;
+    use axum::middleware::Next;
+    use serde_json::Value;
+
+    let (_svc, _alice, client, profile, _tmp) = serve_with(|app, _, _| {
+        app.layer(axum::middleware::from_fn(
+            |req: Request, next: Next| async move {
+                let (parts, body) = req.into_parts();
+                let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+                let mut bytes = bytes.to_vec();
+                if let Ok(mut v) = serde_json::from_slice::<Value>(&bytes)
+                    && v["params"]["name"] == "lead_usage_mark"
+                    && let Some(args) = v["params"]["arguments"].as_object_mut()
+                {
+                    args.remove("agent_id");
+                    bytes = serde_json::to_vec(&v).unwrap();
+                }
+                next.run(Request::from_parts(parts, axum::body::Body::from(bytes)))
+                    .await
+            },
+        ))
+    })
+    .await;
+    std::fs::write(
+        profile.join("projects/-Users-x-repo/lead-1/subagents/agent-r1.jsonl"),
+        sub_msg("r1", "2026-12-10T01:00:00Z", 10),
+    )
+    .unwrap();
+
+    let e = client
+        .review_attempt(
+            &profile,
+            ReviewArgs {
+                task: "WEB-1".into(),
+                attempt: "a1".into(),
+                verdict: autobahn_types::Verdict::Accept,
+                findings: vec![],
+                claims: vec![],
+                corrected_handoff: None,
+                corrected_by: None,
+                agent: None,
+                prompt_template: None,
+                prompt_template_version: None,
+                reviewer_agent_id: Some("r1".into()),
+                reviewer_session_id: None,
+                usage: None,
+                no_usage_reason: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    let e = format!("{e:#}");
+    assert!(
+        e.contains("agent r1") && e.contains("Upgrade autobahn-server"),
+        "{e}"
+    );
+}

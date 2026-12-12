@@ -39,6 +39,7 @@ struct World {
     alice: Actor,
     worker: Actor,
     client: Client,
+    base: String,
     profile: PathBuf,
     _tmp: tempfile::TempDir,
 }
@@ -97,6 +98,7 @@ async fn world() -> World {
         alice,
         worker,
         client,
+        base,
         profile,
         _tmp: tmp,
     };
@@ -261,6 +263,61 @@ async fn a_second_review_by_the_same_agent_gets_only_the_usage_after_the_first()
     r.no_usage_reason = Some("reviewed in the lead's own turns".into());
     let none = w.client.review_attempt(&w.profile, r).await.unwrap();
     assert!(none.usage.is_none());
+}
+
+/// A held actor's review sends `usage_window` as any actor's does, so its
+/// windows move the agent's review mark: a retry with no new messages is
+/// refused, and round two gets only the usage after round one.
+#[tokio::test]
+async fn a_held_actors_reviews_count_each_message_once() {
+    let w = world().await;
+    let t = task(&w).await;
+    let a1 = attempt(&w, &t).await;
+    append(&w.agent("r1"), &msg("r1", "2026-12-10T01:00:00Z", 10, true));
+    let (_, tok) = w
+        .svc
+        .create_token_with_intake("alice", Some("held-lead"), "", true)
+        .await
+        .unwrap();
+    let held = Client {
+        tracker: Tracker::new(&w.base, &tok),
+        agent: "held-lead".into(),
+        default_dir: w.client.default_dir.clone(),
+        machine: None,
+        state_dir: None,
+    };
+    let first = held
+        .review_attempt(&w.profile, review(&t, &a1, Some("r1")))
+        .await
+        .unwrap();
+    assert_eq!(first.usage.unwrap().input_tokens, Some(10));
+    let win = first.usage_window.unwrap();
+
+    // A retry with no new messages is refused, not recorded again.
+    let e = held
+        .review_attempt(&w.profile, review(&t, &a1, Some("r1")))
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{e:#}").contains("no messages after its last recorded review"),
+        "{e:#}"
+    );
+
+    let a2 = attempt(&w, &t).await;
+    append(
+        &w.agent("r1"),
+        &msg("r2", "2026-12-10T02:00:00Z", 400, true),
+    );
+    let second = held
+        .review_attempt(&w.profile, review(&t, &a2, Some("r1")))
+        .await
+        .unwrap();
+    assert_eq!(second.usage.unwrap().input_tokens, Some(400));
+    assert_eq!(second.since, Some(win.ended_at));
+
+    let tu = w.svc.task_usage(&w.alice, &t).await.unwrap();
+    assert_eq!(tu.review_totals.records, 2);
+    assert_eq!(tu.review_totals.input_tokens, 410);
 }
 
 /// record_lead_usage reads the session's subagent transcripts. A watcher

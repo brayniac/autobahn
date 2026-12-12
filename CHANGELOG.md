@@ -16,7 +16,10 @@ and a `v<digit>` tag builds the server's Debian package.
   client's `record_lead_usage` records the session's own transcript and
   reports each subagent in `subagent_errors` with an error saying to
   upgrade the server, and its `review_attempt` with `reviewer_agent_id` is
-  refused the same way. An older client works against the new server.
+  refused the same way. A new client's `review_attempt` with
+  `no_usage_reason` sends `usage_omitted`, which an older server drops
+  without an error, so the reason is not kept. An older client works
+  against the new server.
 - Reinstall autobahn-client and the autobahn-skills plugin (0.4.12).
 - To have parked experiment tasks resumed, add a `[resume.projects.<KEY>]`
   table to client.toml for each project (README, "Experiment tasks"). A
@@ -53,9 +56,10 @@ and a `v<digit>` tag builds the server's Debian package.
   covers. The result lists the subagents recorded in `subagents` and
   failures in `subagent_errors`.
 - autobahn-server: `review_attempt` accepts `usage_window` (set by the
-  client's tool; refused for a held actor) and `usage_omitted`; `lead_usage_mark` and
+  client's tool) and `usage_omitted`; `lead_usage_mark` and
   `record_lead_usage` accept `agent_id`, and `lead_usage_mark` returns
-  `review_mark` for a subagent.
+  `review_mark` for a subagent. A held actor's `usage_window` is refused
+  when it would remove lead usage, which a held actor cannot record.
 
 ### Changed
 

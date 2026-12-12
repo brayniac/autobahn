@@ -5028,10 +5028,11 @@ session id, the agent id and the times of the first and last message
 counted. It refuses when there is no message after the mark; the error
 says to check `list_attempts` first, because after a call whose response
 was lost the review is already recorded and its window moved the mark. The
-client also refuses a mark without `agent_id`: a server older than 0016
-ignores `agent_id` and returns the session's own mark. The reason
-given with `no_usage_reason` is kept in the review's `attempt_reviewed`
-event as `usage_omitted`.
+client also refuses a mark whose `agent_id` is not the requested agent: a
+server older than 0016 ignores `agent_id` and returns the session's own
+mark, which has none. The client sends `usage_window` for a held actor as
+for any other. The reason given with `no_usage_reason` is kept in the
+review's `attempt_reviewed` event as `usage_omitted`.
 
 The server stores the window in `reviews.usage_session_id`,
 `usage_agent_id`, `usage_started_at` and `usage_ended_at` (migration 0016).
@@ -5046,8 +5047,14 @@ the same transaction as the review, and counts them in the event's
 a review covers is counted on the review: if `record_lead_usage` recorded it
 first, the review deletes that lead window. The delete is not filtered by
 project, as the marks are not, so a lead window the timer recorded for
-another project moves to the review's project. A held actor cannot pass
-`usage_window`, as it cannot record lead usage.
+another project moves to the review's project. A held actor cannot record
+lead usage, so it cannot remove any: its review is refused when the window
+would delete lead windows. Skipping the delete for it instead would count
+those messages twice. A held lead's own session has no lead windows, as its
+`record_lead_usage` is refused, so this refuses a held lead's review only
+when a trusted actor recorded the agent's messages. The overlap refusals
+apply to a held actor as to any other, and its window moves the agent's
+review mark.
 
 #### Lead-session usage
 
