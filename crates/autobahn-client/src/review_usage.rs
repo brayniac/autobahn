@@ -216,9 +216,6 @@ pub struct ReviewRecorded {
 /// another recording moved the agent's marks after the read.
 const REREAD: [&str; 2] = ["read the transcript again", "overlaps agent"];
 
-/// The server's refusal of `usage_window` from a held actor.
-const HELD: &str = "is held and cannot pass usage_window";
-
 /// Refuse a subagent mark from a server older than migration 0016 (0.1.24
 /// and earlier): it ignores `agent_id`, so its mark is the session's own and
 /// would be read as the agent's. The mark of a 0016 server names the agent.
@@ -329,19 +326,7 @@ impl Client {
                 started_at,
                 ended_at,
             });
-            let sent = match self.send_review(&a.task, &a.attempt, &review).await {
-                // A held actor cannot pass usage_window (it deletes lead
-                // usage a held actor cannot record). Send the usage without
-                // it: nothing of this agent was recorded as lead usage by
-                // this actor, but a trusted actor's timer may count the
-                // same messages again.
-                Err(e) if review.usage_window.is_some() && format!("{e:#}").contains(HELD) => {
-                    review.usage_window = None;
-                    self.send_review(&a.task, &a.attempt, &review).await
-                }
-                other => other,
-            };
-            match sent {
+            match self.send_review(&a.task, &a.attempt, &review).await {
                 Err(e) if !retried && REREAD.iter().any(|m| format!("{e:#}").contains(m)) => {
                     retried = true;
                 }

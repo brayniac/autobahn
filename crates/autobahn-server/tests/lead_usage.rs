@@ -621,7 +621,7 @@ async fn a_review_window_takes_the_agents_lead_windows_and_moves_its_mark() {
     let e = reviewed(DAY0 + 45 * MIN, DAY0 + 50 * MIN)
         .await
         .unwrap_err();
-    assert!(e.contains("overlaps agent a1's last review"), "{e}");
+    assert!(e.contains("overlaps agent a2's last review"), "{e}");
     // Lead windows inside the review are skipped, one across its end refused.
     let r = rec(vec![window(DAY0 + 41 * MIN, DAY0 + 44 * MIN, 4)])
         .await
@@ -669,10 +669,12 @@ async fn a_review_window_takes_the_agents_lead_windows_and_moves_its_mark() {
     assert!(e.to_string().contains("usage is not"), "{e}");
 }
 
-/// A held actor cannot record lead usage, so it cannot pass a usage_window,
-/// which deletes lead usage. The same review without the window is recorded.
+/// A held actor cannot record lead usage, so its usage_window cannot remove
+/// any: a window covering a lead window of the agent is refused and the lead
+/// window is kept. A window of an agent with no lead windows is recorded and
+/// moves the agent's review mark as a trusted actor's does.
 #[tokio::test]
-async fn a_held_actor_cannot_pass_a_usage_window() {
+async fn a_held_actors_usage_window_cannot_remove_lead_usage() {
     let w = world().await;
     let t = task(&w, "WEB").await;
     set(&w, DAY0 + HOUR);
@@ -716,32 +718,68 @@ async fn a_held_actor_cannot_pass_a_usage_window() {
             ..Default::default()
         }),
     };
+    let win = |agent: &str, started_at, ended_at| {
+        Some(autobahn_types::lead::ReviewUsageWindow {
+            session_id: "s1".into(),
+            agent_id: agent.into(),
+            started_at,
+            ended_at,
+        })
+    };
     let e = w
         .svc
         .review_attempt(
             &held,
             &t,
             &a,
-            &review(Some(autobahn_types::lead::ReviewUsageWindow {
-                session_id: "s1".into(),
-                agent_id: "a1".into(),
-                started_at: DAY0 + 5 * MIN,
-                ended_at: DAY0 + 30 * MIN,
-            })),
+            &review(win("a1", DAY0 + 5 * MIN, DAY0 + 30 * MIN)),
         )
         .await
         .unwrap_err();
     assert!(
         e.to_string()
-            .contains("is held and cannot pass usage_window"),
+            .contains("is held and usage_window would remove 1 lead usage record(s)"),
         "{e}"
     );
     let p = w.svc.project_usage(&w.alice, "WEB").await.unwrap();
     assert_eq!(p.lead.totals.input_tokens, 7, "the lead window is kept");
+    let tu = w.svc.task_usage(&w.alice, &t).await.unwrap();
+    assert_eq!(
+        tu.review_totals.input_tokens, 0,
+        "the review is not recorded"
+    );
+
+    // Agent a2 has no lead windows, so the review removes nothing and is
+    // recorded.
     w.svc
-        .review_attempt(&held, &t, &a, &review(None))
+        .review_attempt(
+            &held,
+            &t,
+            &a,
+            &review(win("a2", DAY0 + 25 * MIN, DAY0 + 40 * MIN)),
+        )
         .await
         .unwrap();
+    let p = w.svc.project_usage(&w.alice, "WEB").await.unwrap();
+    assert_eq!(p.lead.totals.input_tokens, 7);
+    let tu = w.svc.task_usage(&w.alice, &t).await.unwrap();
+    assert_eq!(tu.review_totals.input_tokens, 3);
+    // The window moved the agent's review mark: a window overlapping it is
+    // refused for a held actor too.
+    let e = w
+        .svc
+        .review_attempt(
+            &held,
+            &t,
+            &a,
+            &review(win("a2", DAY0 + 35 * MIN, DAY0 + 50 * MIN)),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        e.to_string().contains("overlaps agent a2's last review"),
+        "{e}"
+    );
 }
 
 /// usage_by_day puts attempts and reviews on the day they were recorded and
