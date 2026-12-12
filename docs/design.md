@@ -5335,10 +5335,17 @@ transcript again from the new mark and sends once more.
 The result gives `last_message_at`, the time of the transcript's latest
 assistant message, recorded or not, and a `note`. With nothing new the note
 says "no new messages since <time>". Claude Code keeps the session id it
-started the MCP server with after `/clear`, so a call without `session_id`
-then reads the old session's transcript; a note naming a time before the
-session's recent turns means the id is stale, and the lead-resume and
-lead-suspend skills say to call again with `session_id`. The lead-resume
+started the MCP server with after `/clear`, a resume and a restart, so a
+call without `session_id` can read a transcript that stopped being written;
+the client then looks for the live one beside it: the session of the
+transcript in the same project directory with the latest message, read from
+the last 256 KiB of at most 32 of them by modification time, and records
+that one when its latest message is later than the default's. The result
+then names the session asked for in `switched_from`, the note says why, and
+the background timer follows the session recorded rather than the one the
+environment named (AB-179). A call with `session_id` is recorded as named,
+and the default is kept when it has a new message: a session the caller
+named is not switched on a guess. The lead-resume
 skill calls the tool at the start of a lead session and the lead-suspend
 skill at the end, so a session's usage is in the tracker within 30 minutes
 and up to date at suspend. A worker's process (`AUTOBAHN_WORKER` set)
