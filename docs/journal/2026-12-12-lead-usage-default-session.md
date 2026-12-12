@@ -5,7 +5,7 @@ updated: 2026-12-12
 task: AB-179
 branch: task/ab-179
 prs: []
-commits: [653bcfe, 2b1c52e]
+commits: [653bcfe, 2b1c52e, eb6bb2c]
 ---
 # The lead-usage default follows the transcript being written
 
