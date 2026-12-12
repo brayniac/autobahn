@@ -136,6 +136,14 @@ pub const TRAJECTORY_DIR: &str = "trajectory";
 /// The file in [`TRAJECTORY_DIR`] that holds the worker's stdout when its
 /// config sets `trajectory_stdout`.
 pub const TRAJECTORY_STDOUT_FILE: &str = "stdout.jsonl";
+
+/// The start of the job warning written when the worker parked its task on
+/// SystemsLab experiments.
+pub const PARK_NOTE: &str = "the worker parked the task on SystemsLab experiment(s)";
+/// How every job warning starts that says the trajectory did not go up with
+/// the attempt. `gc` keeps the trajectory of a job with such a warning
+/// until `job_dir_retention_days`, since the server has no copy.
+pub const TRAJECTORY_LEFT_OUT: &str = "the trajectory was left out of the attempt";
 /// Largest diff uploaded with an attempt.
 const MAX_ATTEMPT_DIFF: usize = 2 * 1024 * 1024;
 /// Largest trajectory uploaded with an attempt.
@@ -2731,7 +2739,7 @@ async fn release_after_finish(
     };
     let park_note = (!parked.is_empty()).then(|| {
         format!(
-            "the worker parked the task on SystemsLab experiment(s) {}; it was released to \
+            "{PARK_NOTE} {}; it was released to \
              blocked; a running autobahn-client dispatches it again when they finish if \
              the project is in client.toml's [resume.projects]",
             parked.join(", ")
@@ -2817,7 +2825,7 @@ pub(crate) fn attach_trajectory(
             .and_then(|t| usage::extract(attempt.trajectory_format.as_deref(), t));
         attempt.trajectory = None;
         notes.push(format!(
-            "the trajectory was left out of the attempt: the request would be {size} bytes, \
+            "{TRAJECTORY_LEFT_OUT}: the request would be {size} bytes, \
              over {MAX_ATTEMPT_BODY}"
         ));
     }
@@ -3002,20 +3010,19 @@ fn read_trajectory_files(
         let remaining = (cap as u64).saturating_sub(read_so_far);
         let bytes = read_regular_limited(f, remaining + 1).ok_or_else(|| {
             format!(
-                "the trajectory was left out of the attempt: {name}: not a regular file, or \
+                "{TRAJECTORY_LEFT_OUT}: {name}: not a regular file, or \
                  unreadable"
             )
         })?;
         if (bytes.len() as u64) > remaining {
             return Err(format!(
-                "the trajectory was left out of the attempt: its files grew after they were \
+                "{TRAJECTORY_LEFT_OUT}: its files grew after they were \
                  listed, over the limit of {cap} bytes (reading {name})"
             ));
         }
         read_so_far += bytes.len() as u64;
-        let text = String::from_utf8(bytes).map_err(|_| {
-            format!("the trajectory was left out of the attempt: {name}: not UTF-8")
-        })?;
+        let text = String::from_utf8(bytes)
+            .map_err(|_| format!("{TRAJECTORY_LEFT_OUT}: {name}: not UTF-8"))?;
         if !out.is_empty() && !out.ends_with('\n') {
             out.push('\n');
         }
@@ -3049,7 +3056,7 @@ fn read_trajectory(
     let total: u64 = files.iter().map(|(_, n)| n).sum();
     if total > MAX_ATTEMPT_TRAJECTORY as u64 {
         return Err(format!(
-            "the trajectory was left out of the attempt: {total} bytes, over \
+            "{TRAJECTORY_LEFT_OUT}: {total} bytes, over \
              {MAX_ATTEMPT_TRAJECTORY}"
         ));
     }
@@ -3076,7 +3083,7 @@ fn read_trajectory(
     }
     if out.len() > MAX_ATTEMPT_TRAJECTORY {
         return Err(format!(
-            "the trajectory was left out of the attempt: {} bytes once joined and with \
+            "{TRAJECTORY_LEFT_OUT}: {} bytes once joined and with \
              paths replaced, over \
              {MAX_ATTEMPT_TRAJECTORY}",
             out.len()

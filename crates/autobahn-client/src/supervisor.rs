@@ -3775,6 +3775,7 @@ async fn job_end_cleanup(sup: &Sup) -> Vec<String> {
         &build_dirs,
         false,
         !sup.git_blocked.load(std::sync::atomic::Ordering::Relaxed),
+        false,
     )
     .await;
     let mut notes: Vec<String> = items
