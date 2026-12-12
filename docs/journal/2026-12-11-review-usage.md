@@ -113,10 +113,19 @@ in one project (task AB-181's body). Four causes, from the task:
   counting them twice. The usage moves to the review's project, which is
   the project of the task reviewed. Reopen if lead usage must stay in the
   project it was first recorded for; that needs a per-project mark.
-- A held actor cannot pass `usage_window`: it removes lead usage, and a
-  held actor cannot record lead usage (`refuse_held_project_write` in
-  `record_lead_usage`). A held actor can still record a review without the
-  window.
+- A held actor passes `usage_window` like any actor, but its review is
+  refused when the window would delete lead windows of the agent (AB-182,
+  `review_attempt` in `crates/autobahn-server/src/service/training.rs`).
+  A held actor cannot record lead usage (`refuse_held_project_write` in
+  `record_lead_usage`), so it cannot remove any. Skipping the DELETE for a
+  held actor instead would count those messages on both the review and
+  the lead windows. A held lead's own session has no lead windows, since
+  its `record_lead_usage` is refused, so the refusal fires only when a
+  trusted actor recorded that session's agent. The first version refused
+  `usage_window` from a held actor outright, so a held lead could not use
+  the client tool with `reviewer_agent_id`. Reopen if held leads hit the
+  refusal in practice; skipping the DELETE and accepting the double count
+  is the alternative.
 - Back-fill (item 3): by lead usage, not by adding usage to existing
   reviews. A past review records no agent id, so matching a transcript to a
   review would rest on the agent's `description` in `agent-*.meta.json`
@@ -133,6 +142,12 @@ in one project (task AB-181's body). Four causes, from the task:
 
 ## Ruled out
 
+- A client fallback that resends a held actor's refused review with
+  `usage` and no `usage_window` (f8671b2, removed in AB-182). A review
+  without a window stores no `usage_ended_at`, so the agent's review mark
+  never moves and every held review counts the transcript from the start:
+  a review of 10 tokens, a retry recording a duplicate 10, then a second
+  round of 410, so 430 tokens over 3 reviews for 410 real tokens.
 - Making `usage` required on the server's `review_attempt`: see Decisions.
 - Keeping the per-agent mark in a client state file: two processes could
   disagree, and the race with lead recording could not be settled in one

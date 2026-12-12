@@ -42,11 +42,10 @@ and a `v<digit>` tag builds the server's Debian package.
   covers. The result lists the subagents recorded in `subagents` and
   failures in `subagent_errors`.
 - autobahn-server: `review_attempt` accepts `usage_window` (set by the
-  client's tool; refused for a held actor) and `usage_omitted`;
-  `lead_usage_mark` and `record_lead_usage` accept `agent_id`, and
-  `lead_usage_mark` returns `review_mark` for a subagent.
-- autobahn-client: `review_attempt` from a held actor sends the reviewer's
-  usage without `usage_window`, which the server refuses for a held actor.
+  client's tool) and `usage_omitted`; `lead_usage_mark` and
+  `record_lead_usage` accept `agent_id`, and `lead_usage_mark` returns
+  `review_mark` for a subagent. A held actor's `usage_window` is refused
+  when it would remove lead usage, which a held actor cannot record.
 
 ### Changed
 
