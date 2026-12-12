@@ -222,6 +222,14 @@ fn notice_for(id: &str, ctl: &Path, st: &State, now_ms: u64) -> Option<Notice> {
         if !reported(end) {
             return None;
         }
+        // AB-99: a client returned this job's done state to a non-worker
+        // caller through `wait_job` or `job_status`; the lead already
+        // received the failure, so it is not reported again. The record is
+        // one per job, so no session of the profile is told: the failure
+        // reached the dispatcher, which is who the notice is for.
+        if st.reported_at_ms.is_some() {
+            return None;
+        }
         // The end time, not the last state write: later writes (a kept
         // release sent on a client start, gc's warnings) move `updated_at_ms`.
         let ended = st.ended_at_ms.unwrap_or(st.updated_at_ms);

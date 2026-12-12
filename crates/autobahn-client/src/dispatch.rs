@@ -1468,7 +1468,9 @@ impl Dispatcher {
     /// `job`, with whether this caller may start a recovery.
     pub async fn job_with(&self, id: &str, find: bool) -> Result<Job> {
         let st = self.observe(id, find && self.may_find()).await?;
-        Ok(self.view(&st))
+        let job = self.view(&st);
+        self.note_delivered(&job).await;
+        Ok(job)
     }
 
     pub async fn jobs(&self) -> Vec<Job> {
@@ -1495,7 +1497,13 @@ impl Dispatcher {
             out.push((t, st));
         }
         out.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.job.id.cmp(&a.1.job.id)));
-        out.iter().map(|(_, s)| self.view(s)).collect()
+        let mut jobs = Vec::with_capacity(out.len());
+        for (_, st) in &out {
+            let job = self.view(st);
+            self.note_delivered(&job).await;
+            jobs.push(job);
+        }
+        jobs
     }
 
     /// Wait up to `timeout` for a job to finish, then return its state.
@@ -1508,9 +1516,23 @@ impl Dispatcher {
         loop {
             let st = self.observe(id, find && self.may_find()).await?;
             if st.phase == Phase::Done || started.elapsed() >= timeout {
-                return Ok(self.view(&st));
+                let job = self.view(&st);
+                self.note_delivered(&job).await;
+                return Ok(job);
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
+    /// Record that a caller received this job's done state through
+    /// `wait_job` or `job_status`, so `notices` does not report it again
+    /// (AB-99). A dispatched worker's own client does not mark: it is not
+    /// the caller the notice is for. Only an end `notices` reports other
+    /// than `succeeded` is marked; the write happens in
+    /// [`jobfiles::mark_reported`], which takes the job's supervisor lock.
+    async fn note_delivered(&self, job: &Job) {
+        if self.may_find() && job.end.as_deref().is_some_and(|e| e != "succeeded") {
+            jobfiles::mark_reported(&self.layout().ctl(&job.id)).await;
         }
     }
 

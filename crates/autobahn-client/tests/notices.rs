@@ -45,6 +45,16 @@ fn timed_out_job_of(state_dir: &Path, id: &str, task: &str, profile: Option<&str
     jobfiles::write_state(&ctl, &mut st, false).unwrap();
 }
 
+/// Record that a client returned the job's done state to its caller through
+/// `wait_job` or `job_status` (AB-99): set `reported_at_ms` on the record.
+fn mark_reported(state_dir: &Path, id: &str) {
+    let layout = Layout::new(state_dir);
+    let ctl = layout.ctl(id);
+    let mut st = jobfiles::read_state(&ctl).unwrap();
+    st.reported_at_ms = Some(jobfiles::now_ms());
+    jobfiles::write_state(&ctl, &mut st, false).unwrap();
+}
+
 /// Run `notices` with `args`, `stdin` on its stdin, and `AUTOBAHN_WORKER`
 /// set to `worker` (unset for `None`). Returns the exit code and stdout.
 fn run(state_dir: &Path, args: &[&str], stdin: &str, worker: Option<&str>) -> (i32, String) {
@@ -144,6 +154,33 @@ fn a_dispatched_worker_gets_no_notices_and_consumes_none() {
     let (code, out) = run(dir, &["--session", "s2"], "", None);
     assert_eq!(code, 0);
     assert!(out.contains("AB-1 job j1"), "{out}");
+}
+
+#[test]
+fn a_failure_already_delivered_through_wait_job_is_not_reported() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    timed_out_job(dir, "j1", "AB-1");
+    timed_out_job(dir, "j2", "AB-2");
+    mark_reported(dir, "j1");
+    let stop = r#"{"session_id":"s1","hook_event_name":"Stop","stop_hook_active":false}"#;
+
+    // The delivered job is not reported; the one nobody waited on blocks.
+    let (code, out) = run(dir, &["--hook", "claude"], stop, None);
+    assert_eq!(code, 0);
+    let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(v["decision"], "block", "{out}");
+    let reason = v["reason"].as_str().unwrap();
+    assert!(reason.contains("AB-2 job j2"), "{reason}");
+    assert!(!reason.contains("j1"), "{reason}");
+    // The block is consumed: the next Stop in that session does not block.
+    let (code, out) = run(dir, &["--hook", "claude"], stop, None);
+    assert_eq!((code, out.as_str()), (0, ""));
+    // The delivered job is never reported, to any session.
+    let (code, out) = run(dir, &["--session", "s2"], "", None);
+    assert_eq!(code, 0);
+    assert!(out.contains("AB-2 job j2"), "{out}");
+    assert!(!out.contains("j1"), "{out}");
 }
 
 #[test]

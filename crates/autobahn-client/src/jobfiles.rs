@@ -222,6 +222,14 @@ pub struct State {
     /// so a recovery keeps it. Absent in records written before AB-123.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatcher: Option<DispatcherId>,
+    /// When a client returned this job's done state to its caller through
+    /// `wait_job` or `job_status`, in ms since the epoch (AB-99). `notices`
+    /// does not report the job's failure again once this is set: the lead
+    /// already received it. Written by the caller while it holds the job's
+    /// `supervisor.lock`; absent until then, so a record from an older
+    /// client parses and is reported as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_at_ms: Option<u64>,
     pub job: Job,
 }
 
@@ -311,6 +319,7 @@ impl State {
             last_progress: None,
             ended_at_ms: None,
             dispatcher: None,
+            reported_at_ms: None,
             job,
         }
     }
@@ -580,6 +589,45 @@ pub fn read_state(ctl: &Path) -> Result<State> {
     let b = std::fs::read(&p).with_context(|| format!("reading {}", p.display()))?;
     serde_json::from_slice(&b)
         .map_err(|e| anyhow::anyhow!("state unreadable: {}: {e}", p.display()))
+}
+
+/// Record that a client returned this job's done state to its caller through
+/// `wait_job` or `job_status` (AB-99), so `notices` does not report the
+/// failure again. Sets [`State::reported_at_ms`] when the record is `done`
+/// with an end other than `succeeded` and is not already marked.
+///
+/// Only the holder of `supervisor.lock` writes `state.json`
+/// (docs/design.md, "Job supervisors"); after `done` the lock is free, so
+/// this takes it and writes while it holds it. It waits up to 5 s for the
+/// lock — the supervisor may still hold it while it makes its last writes —
+/// and gives up silently if the lock stays held: the job is then reported by
+/// `notices`, as before.
+pub async fn mark_reported(ctl: &Path) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match crate::procs::try_lock(&ctl.join(LOCK_FILE)) {
+            Ok(Some(_lock)) => {
+                if let Ok(mut st) = read_state(ctl)
+                    && st.phase == Phase::Done
+                    && st.end.as_ref().is_some_and(|e| *e != End::Succeeded)
+                    && st.reported_at_ms.is_none()
+                {
+                    st.reported_at_ms = Some(now_ms());
+                    if let Err(e) = write_state(ctl, &mut st, false) {
+                        tracing::debug!("marking {} reported: {e:#}", ctl.display());
+                    }
+                }
+                return;
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(_) => return,
+        }
+    }
 }
 
 pub fn write_spec(ctl: &Path, spec: &Spec) -> Result<()> {

@@ -3873,8 +3873,9 @@ async fn a_job_past_its_timeout_is_killed_without_waiting() {
         "{:?}",
         attempts[0].duration_ms
     );
-    // The supervisor recorded the deadline, and `notices` reports the
-    // timeout from the job record alone, once per session (AB-78).
+    // The supervisor recorded the deadline (AB-65). The failure reached the
+    // lead through `wait_job`, so `notices` does not report it again
+    // (AB-99).
     let state_dir = s.tmp.path().join("state");
     let layout = autobahn_client::jobfiles::Layout::new(&state_dir);
     let st = autobahn_client::jobfiles::read_state(&layout.ctl(&job.id)).unwrap();
@@ -3895,10 +3896,38 @@ async fn a_job_past_its_timeout_is_killed_without_waiting() {
         false,
         now,
     );
+    assert!(
+        n.is_empty(),
+        "the job `wait_job` returned was reported again: {n:?}"
+    );
+    // A job nobody waited on is still reported, once per session (AB-78).
+    let other = d.dispatch("WEB-2", "pi-local", &s.repo).await.unwrap();
+    let started = tokio::time::Instant::now();
+    loop {
+        if job_state(&s, &other.id).phase.as_str() == "done" {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "the control job never ended: {:?}",
+            job_state(&s, &other.id)
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let n = autobahn_client::notices::take(
+        &layout,
+        &autobahn_client::notices::Scope::Any,
+        "lead",
+        false,
+        autobahn_client::jobfiles::now_ms(),
+    );
     assert_eq!(n.len(), 1, "{n:?}");
-    assert_eq!(n[0].task, "WEB-1");
+    assert_eq!(n[0].task, "WEB-2");
     assert_eq!(n[0].state, "timed_out");
-    assert_eq!(n[0].attempt.as_deref(), Some(attempts[0].id.as_str()));
+    assert_eq!(
+        n[0].attempt.as_deref(),
+        job_state(&s, &other.id).job.attempt.as_deref()
+    );
     assert!(
         autobahn_client::notices::take(
             &layout,
