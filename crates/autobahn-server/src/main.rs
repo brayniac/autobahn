@@ -232,6 +232,12 @@ enum Cmd {
     /// breakdown recorded yet (every attempt recorded before the breakdown
     /// existed). Run once after upgrading.
     TrainingBackfillUsage,
+    /// Compress every attempt trajectory and diff still stored as plain
+    /// text (recorded before 0.1.26) with zstd, 16 rows per transaction.
+    /// `serve` does the same in the background at startup; this runs it in
+    /// the foreground and prints what it did. The database file does not
+    /// shrink until `VACUUM`.
+    AttemptsCompress,
     /// Change an attempt's model. Sets `attempts.model`, which
     /// `list_attempts`, the training export's model fields and the metrics
     /// labels read. Models named on trajectory turns and the attempt's
@@ -289,6 +295,15 @@ async fn main() -> anyhow::Result<()> {
             metrics_exclude_projects,
             ui_exclude_projects,
         } => {
+            // Attempts recorded before 0.1.26 hold trajectory and diff as
+            // TEXT. Compress them in batches while serving; reads accept
+            // both forms meanwhile.
+            let compressor = svc.clone();
+            tokio::spawn(async move {
+                if let Err(e) = compressor.compress_attempt_content().await {
+                    tracing::error!(error = %e, "compressing stored attempt content failed");
+                }
+            });
             let sweeper = svc.clone();
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(Duration::from_secs(60));
@@ -463,6 +478,18 @@ async fn main() -> anyhow::Result<()> {
             for (why, n) in &c.skipped {
                 println!("  skipped {n}: {why}");
             }
+        }
+        Cmd::AttemptsCompress => {
+            let started = std::time::Instant::now();
+            let s = svc.compress_attempt_content().await?;
+            println!(
+                "{} attempts compressed: {} bytes of text stored in {} bytes, in {:.1} s; \
+                 run VACUUM to shrink the file",
+                s.rows,
+                s.bytes_before,
+                s.bytes_after,
+                started.elapsed().as_secs_f64()
+            );
         }
         Cmd::TrainingBackfillUsage => {
             let (seen, filled) = svc.backfill_usage().await?;

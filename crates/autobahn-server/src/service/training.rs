@@ -15,7 +15,7 @@ use sqlx::{QueryBuilder, Sqlite};
 
 use super::handoffs::{MAX_HANDOFF_BYTES, check_len, validate_agent, validate_code};
 use super::tasks::scope;
-use super::{Service, new_id};
+use super::{Service, content, new_id};
 use crate::error::{Error, Result, after_commit};
 use crate::model::{
     Actor, AgentInfo, Attempt, AttemptOutcome, ClaimCheck, CodeRef, Customer, NewAttempt,
@@ -25,9 +25,10 @@ use crate::usage::Usage;
 
 /// Largest prompt kept, in bytes.
 pub const MAX_PROMPT_BYTES: usize = 256 * 1024;
-/// Largest trajectory kept, in bytes.
+/// Largest trajectory kept, in bytes of text before compression: the size
+/// a reader gets back, not the size stored (see `content`).
 pub const MAX_TRAJECTORY_BYTES: usize = 16 * 1024 * 1024;
-/// Largest diff kept, in bytes.
+/// Largest diff kept, in bytes of text before compression.
 pub const MAX_DIFF_BYTES: usize = 2 * 1024 * 1024;
 /// Largest error message, finding, claim or evidence string, in bytes.
 const MAX_TEXT_BYTES: usize = 4 * 1024;
@@ -304,6 +305,18 @@ impl Service {
             None => (a.usage.clone().and_then(|u| u.bounded()), None),
         };
         let usage = usage.unwrap_or_default();
+        // Stored compressed (see `content`), on a blocking thread before the
+        // write lock is taken: a 16 MiB trajectory takes ~30 ms at level 3.
+        // Compressed even when the project turns out not to be opted in,
+        // which is read inside the transaction.
+        let (trajectory, diff) = tokio::task::spawn_blocking(move || {
+            (
+                trajectory.as_deref().map(content::encode),
+                diff.as_deref().map(content::encode),
+            )
+        })
+        .await
+        .map_err(anyhow::Error::from)?;
 
         let mut tx = self.write_tx().await?;
         // A retry of an upload that already succeeded. The write
@@ -395,7 +408,9 @@ impl Service {
         .bind(&task.project_id)
         .fetch_one(&mut *tx)
         .await?;
-        let keep = |v: Option<String>| if opted_in { v } else { None };
+        fn keep<T>(opted_in: bool, v: Option<T>) -> Option<T> {
+            if opted_in { v } else { None }
+        }
         let id = new_id();
         sqlx::query(
             "INSERT INTO attempts (id, task_id, actor_id, agent, model, machine, worker, outcome, \
@@ -421,13 +436,13 @@ impl Service {
         .bind(code.as_ref().map(|c| c.commit.as_str()))
         .bind(&a.handoff_id)
         .bind(a.duration_ms.map(|d| d.min(i64::MAX as u64) as i64))
-        .bind(keep(prompt))
+        .bind(keep(opted_in, prompt))
         .bind(sha256_hex(&a.prompt))
         .bind(serde_json::to_string(&sources).map_err(anyhow::Error::from)?)
         .bind(serde_json::to_string(&notes).map_err(anyhow::Error::from)?)
-        .bind(keep(trajectory))
-        .bind(keep(a.trajectory_format.clone()))
-        .bind(keep(diff))
+        .bind(keep(opted_in, trajectory))
+        .bind(keep(opted_in, a.trajectory_format.clone()))
+        .bind(keep(opted_in, diff))
         .bind(self.clock.now())
         .bind(&a.idempotency_key)
         .bind(usage.input_tokens)
@@ -493,7 +508,7 @@ impl Service {
         .await?;
         let mut filled = 0;
         for id in &ids {
-            let (format, trajectory): (Option<String>, Option<String>) =
+            let (format, trajectory): (Option<String>, Option<Vec<u8>>) =
                 sqlx::query_as("SELECT trajectory_format, trajectory FROM attempts WHERE id = ?")
                     .bind(id)
                     .fetch_one(&self.pool)
@@ -501,10 +516,12 @@ impl Service {
             let Some(trajectory) = trajectory else {
                 continue;
             };
-            let (u, breakdown) =
-                tokio::task::spawn_blocking(move || read_usage(format.as_deref(), &trajectory))
-                    .await
-                    .map_err(anyhow::Error::from)?;
+            let (u, breakdown) = tokio::task::spawn_blocking(move || {
+                let trajectory = content::decode(trajectory)?;
+                Ok::<_, Error>(read_usage(format.as_deref(), &trajectory))
+            })
+            .await
+            .map_err(anyhow::Error::from)??;
             let Some(u) = u else {
                 continue;
             };
@@ -1003,9 +1020,9 @@ impl Service {
             String,
             String,
             String,
+            Option<Vec<u8>>,
             Option<String>,
-            Option<String>,
-            Option<String>,
+            Option<Vec<u8>>,
             Option<String>,
             String,
             Option<String>,
@@ -1023,11 +1040,11 @@ impl Service {
         .await?;
         let ids: Vec<String> = rows.iter().map(|r| r.0.clone()).collect();
         let mut reviews = self.reviews_of(&ids).await?;
-        Ok(rows
-            .into_iter()
+        // Decompressed here, so a caller gets the text as it was recorded.
+        rows.into_iter()
             .map(|r| {
                 let mine: Vec<Review> = reviews.extract_if(.., |rv| rv.attempt == r.0).collect();
-                TrainingAttempt {
+                Ok(TrainingAttempt {
                     id: r.0,
                     task: r.1,
                     customer: r.2,
@@ -1037,17 +1054,17 @@ impl Service {
                     prompt: r.6,
                     prompt_sha256: r.7,
                     prompt_sources: serde_json::from_str(&r.8).unwrap_or_default(),
-                    trajectory: r.9,
+                    trajectory: content::decode_opt(r.9)?,
                     trajectory_format: r.10,
-                    diff: r.11,
+                    diff: content::decode_opt(r.11)?,
                     handoff: r.12,
                     base_commit: r.13,
                     prompt_template: r.14,
                     prompt_template_version: r.15,
                     reviews: mine,
-                }
+                })
             })
-            .collect())
+            .collect()
     }
 }
 
