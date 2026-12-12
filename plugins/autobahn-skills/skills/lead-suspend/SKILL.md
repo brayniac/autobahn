@@ -77,8 +77,10 @@ From the moment the person asks to suspend:
 4. Parked experiment tasks: `search_tasks` with `states: ["blocked"]` and
    `label: "experiment"`, then the latest handoff of each (`list_handoffs`
    with `limit: 1`). One whose handoff has `autobahn-park: systemslab <id>`
-   lines is waiting on the lab and `autobahn-client resume` dispatches it
-   when the experiments finish. List each with its experiment ids, the
+   lines is waiting on the lab; a running autobahn-client dispatches it
+   when the experiments finish if the project is in client.toml's
+   `[resume.projects]`, and otherwise the next lead does (the `experiment`
+   skill, "Reviewing a parked attempt"). List each with its experiment ids, the
    parked attempt, and whether its method review at park time is recorded.
 5. Tasks this session holds: the tasks this session called `pickup` on.
    Confirm each with `get_task`: keep it if `lease_holder` is your own

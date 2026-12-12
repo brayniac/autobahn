@@ -5,9 +5,12 @@
 //! - A worker parks its task by writing `autobahn-park: systemslab <id>`
 //!   lines in its handoff ([`parked_experiments`]). `dispatch::finish`
 //!   releases a parked task to `blocked` instead of `review`.
-//! - `autobahn-client resume <PROJECT>` ([`resume`], run from a timer)
-//!   dispatches a parked task again once every experiment its latest
-//!   handoff names is in a terminal state.
+//! - [`resume`] dispatches a parked task again once every experiment its
+//!   latest handoff names is in a terminal state. A running MCP client runs
+//!   it for each project in client.toml's `[resume.projects]`
+//!   ([`resume_configured_every`]); `autobahn-client resume <PROJECT>` runs
+//!   one pass by hand or from a timer. Either takes the worker from
+//!   `[resume.projects.<PROJECT>]`.
 //!
 //! One run of [`resume`]:
 //!
@@ -139,10 +142,18 @@ pub fn is_terminal(state: &str) -> bool {
 }
 
 /// Where [`resume`] reads experiment states.
-pub trait Lab {
+/// `Sync`, so a pass can run in a spawned task.
+pub trait Lab: Sync {
     /// The experiment's state (`pending`, `success`, ...).
     fn state(&self, id: &str) -> Result<String>;
 }
+
+/// How long [`SystemslabCli`] waits for one `systemslab api` call before it
+/// kills the CLI's process group and reports the state unreadable. [`resume`]
+/// holds the project's lock across the call, so a hung CLI without this
+/// would stop every resumer on the state directory from passing over the
+/// project.
+pub const LAB_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// [`Lab`] through the `systemslab` CLI:
 /// `systemslab api api/v1/experiment/<id>`, which prints the experiment as
@@ -152,6 +163,8 @@ pub struct SystemslabCli {
     pub program: PathBuf,
     /// `--systemslab-url`; unset: the CLI's own default (`SYSTEMSLAB_URL`).
     pub url: Option<String>,
+    /// How long one call may take, output included. Default [`LAB_TIMEOUT`].
+    pub timeout: std::time::Duration,
 }
 
 impl Default for SystemslabCli {
@@ -159,6 +172,7 @@ impl Default for SystemslabCli {
         SystemslabCli {
             program: PathBuf::from("systemslab"),
             url: None,
+            timeout: LAB_TIMEOUT,
         }
     }
 }
@@ -172,10 +186,8 @@ impl Lab for SystemslabCli {
         if let Some(u) = &self.url {
             cmd.args(["--systemslab-url", u]);
         }
-        let out = cmd
-            .args(["api", &format!("api/v1/experiment/{id}")])
-            .stdin(std::process::Stdio::null())
-            .output()
+        cmd.args(["api", &format!("api/v1/experiment/{id}")]);
+        let out = run_with_timeout(cmd, self.timeout)
             .with_context(|| format!("running {}", self.program.display()))?;
         if !out.status.success() {
             bail!(
@@ -189,6 +201,82 @@ impl Lab for SystemslabCli {
             .as_str()
             .map(String::from)
             .ok_or_else(|| anyhow!("systemslab api api/v1/experiment/{id}: no state"))
+    }
+}
+
+/// Run `cmd` in a process group of its own with stdin closed, and collect
+/// its output. If it has not exited and closed its output within `timeout`,
+/// SIGKILL the group (the command and any children it left in the group),
+/// reap it, and fail.
+fn run_with_timeout(
+    mut cmd: std::process::Command,
+    timeout: std::time::Duration,
+) -> Result<std::process::Output> {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    let deadline = std::time::Instant::now() + timeout;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()?;
+    let pid = child.id();
+    // Readers on threads of their own, so a full pipe cannot stall the
+    // child and a held-open pipe cannot stall this call past the deadline.
+    let (tx, rx) = std::sync::mpsc::channel::<(bool, Vec<u8>)>();
+    for (is_out, mut r) in [
+        (
+            true,
+            Box::new(child.stdout.take().expect("piped")) as Box<dyn Read + Send>,
+        ),
+        (false, Box::new(child.stderr.take().expect("piped"))),
+    ] {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = r.read_to_end(&mut buf);
+            let _ = tx.send((is_out, buf));
+        });
+    }
+    drop(tx);
+    let mut stdout = None;
+    let mut stderr = None;
+    while stdout.is_none() || stderr.is_none() {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        match rx.recv_timeout(left) {
+            Ok((true, b)) => stdout = Some(b),
+            Ok((false, b)) => stderr = Some(b),
+            Err(_) => break,
+        }
+    }
+    let status = loop {
+        if stdout.is_none() || stderr.is_none() {
+            break None;
+        }
+        match child.try_wait()? {
+            Some(s) => break Some(s),
+            None if std::time::Instant::now() >= deadline => break None,
+            None => std::thread::sleep(std::time::Duration::from_millis(20)),
+        }
+    };
+    match status {
+        Some(status) => Ok(std::process::Output {
+            status,
+            stdout: stdout.unwrap_or_default(),
+            stderr: stderr.unwrap_or_default(),
+        }),
+        None => {
+            // SAFETY: killpg has no memory-safety preconditions. The group
+            // id is the child's pid, which is not reused while the child is
+            // unreaped, so the signal cannot reach an unrelated group.
+            unsafe {
+                libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+            }
+            let _ = child.wait();
+            bail!("timed out after {}s; killed", timeout.as_secs_f64())
+        }
     }
 }
 
@@ -528,6 +616,7 @@ impl Backend for Live {
                 &self.repo_dir,
                 crate::dispatch::JobOptions {
                     require_env: true,
+                    no_session: true,
                     ..Default::default()
                 },
             )
@@ -544,6 +633,137 @@ impl Backend for Live {
             .call("log_progress", json!({ "task": task, "note": note }))
             .await?;
         Ok(())
+    }
+}
+
+/// [`Lab`] whose calls, on a multi-thread runtime, tell the runtime the
+/// thread blocks, so a slow `systemslab` CLI does not hold up other tasks
+/// of a running MCP client.
+struct Blocking<'a>(&'a dyn Lab);
+
+impl Lab for Blocking<'_> {
+    fn state(&self, id: &str) -> Result<String> {
+        use tokio::runtime::{Handle, RuntimeFlavor};
+        match Handle::try_current().map(|h| h.runtime_flavor()) {
+            Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(|| self.0.state(id)),
+            _ => self.0.state(id),
+        }
+    }
+}
+
+/// One pass of [`resume`] for each project in the current client.toml's
+/// `[resume.projects]`, as the running MCP client makes it: the project's
+/// worker and repository from its table, the server and the dispatcher of
+/// the client, and `token`, the client's own (the one its `dispatch` tool
+/// acts with). A project whose worker cannot be dispatched (unknown, not
+/// headless, or missing an environment variable it needs) is an `Err` and
+/// counts no try. Returns `(project, result)` per project, in key order.
+pub async fn resume_configured(
+    dispatcher: &Arc<Dispatcher>,
+    token: &str,
+    state_dir: &Path,
+) -> Vec<(String, Result<Option<Vec<Outcome>>>)> {
+    let cfg = dispatcher.current_config();
+    let mut out = Vec::new();
+    for (key, p) in &cfg.resume.projects {
+        let project = key.to_ascii_uppercase();
+        let r = async {
+            cfg.check_dispatch(&p.worker)
+                .with_context(|| format!("[resume.projects.{key}] worker"))?;
+            dispatcher.require_env(&p.worker)?;
+            let lab = SystemslabCli {
+                program: p.systemslab.clone().unwrap_or_else(|| "systemslab".into()),
+                url: p.systemslab_url.clone(),
+                ..Default::default()
+            };
+            let live = Live {
+                tracker: Tracker::new(&dispatcher.server(), token),
+                dispatcher: dispatcher.clone(),
+                worker: p.worker.clone(),
+                repo_dir: p.repo.clone(),
+            };
+            resume(&Blocking(&lab), &live, state_dir, &project).await
+        }
+        .await;
+        out.push((project, r));
+    }
+    out
+}
+
+/// The running MCP client's loop (docs/design.md, "Experiments"): a
+/// [`resume_configured`] pass now, then one every `[resume]
+/// interval_minutes` of the current client.toml (`every` overrides it, for
+/// tests). With the interval 0 no pass runs, and the config is read again
+/// after [`crate::config::DEFAULT_RESUME_INTERVAL_MINUTES`]. Each outcome
+/// is logged. Never returns; run it in a task of its own, never in a
+/// dispatched worker's client.
+pub async fn resume_configured_every(
+    dispatcher: Arc<Dispatcher>,
+    token: String,
+    state_dir: PathBuf,
+    every: Option<std::time::Duration>,
+) {
+    let off = std::time::Duration::from_secs(crate::config::DEFAULT_RESUME_INTERVAL_MINUTES * 60);
+    loop {
+        let interval = every.or_else(|| dispatcher.current_config().resume.interval());
+        if interval.is_some() {
+            for (project, r) in resume_configured(&dispatcher, &token, &state_dir).await {
+                match r {
+                    // The client's default filter is `warn`: a skip, a
+                    // dispatch and every failure show at that level; only
+                    // `Waiting` lines need `RUST_LOG=info`.
+                    Ok(None) => {
+                        tracing::warn!("resume {project}: another run holds its lock; skipped")
+                    }
+                    Ok(Some(outcomes)) => {
+                        for o in &outcomes {
+                            let line = describe(&project, o);
+                            if matches!(o, Outcome::Waiting { .. }) {
+                                tracing::info!("{line}");
+                            } else {
+                                tracing::warn!("{line}");
+                            }
+                        }
+                    }
+                    Err(e) => tracing::warn!("resume {project}: {e:#}"),
+                }
+            }
+        }
+        tokio::time::sleep(interval.unwrap_or(off)).await;
+    }
+}
+
+/// One line for an outcome of a pass over `project`.
+pub fn describe(project: &str, o: &Outcome) -> String {
+    let p = project;
+    match o {
+        Outcome::Waiting { task, pending } if pending.is_empty() => {
+            format!("resume {p}: {task}: every experiment finished")
+        }
+        Outcome::Waiting { task, pending } => {
+            let w: Vec<String> = pending.iter().map(|(i, s)| format!("{i} ({s})")).collect();
+            format!("resume {p}: {task}: waiting on {}", w.join(", "))
+        }
+        Outcome::Unreadable { task, errors } => {
+            let w: Vec<String> = errors.iter().map(|(i, e)| format!("{i} ({e})")).collect();
+            format!(
+                "resume {p}: {task}: could not read the state of {}",
+                w.join(", ")
+            )
+        }
+        Outcome::Error { task, error } => format!("resume {p}: {task}: {error}"),
+        Outcome::Dispatched { task, job } => {
+            format!("resume {p}: {task}: dispatched as job {job}")
+        }
+        Outcome::NotDispatched { task, error } => {
+            format!("resume {p}: {task}: dispatch failed: {error}")
+        }
+        Outcome::Stale { task } => {
+            format!("resume {p}: {task}: parked on finished experiments again; left for the lead")
+        }
+        Outcome::GaveUp { task } => {
+            format!("resume {p}: {task}: dispatch failed {MAX_TRIES} times; left for the lead")
+        }
     }
 }
 
@@ -567,30 +787,37 @@ pub fn main(args: &[String]) -> i32 {
     /// Dispatch a project's parked experiment tasks again once SystemsLab
     /// reports every experiment they wait on as finished. A parked task is
     /// `blocked`, labelled `experiment`, unleased, and its latest handoff has
-    /// `autobahn-park: systemslab <id>` lines. Meant to run from a timer
-    /// (docs/design.md, "Experiments").
+    /// `autobahn-park: systemslab <id>` lines. A running MCP client already
+    /// does this for the projects in client.toml's `[resume.projects]`; this
+    /// command runs one pass by hand, or from a timer for a machine with no
+    /// client running (docs/design.md, "Experiments").
     #[derive(Parser)]
     #[command(name = "autobahn-client resume")]
     struct Args {
         /// Project key, e.g. AB.
         project: String,
-        /// Worker to dispatch a finished task to.
+        /// Worker to dispatch a finished task to. Default: the project's
+        /// `[resume.projects.<PROJECT>] worker` in client.toml.
         #[arg(long)]
-        worker: String,
+        worker: Option<String>,
         /// Repository checkout the job's worktree is made from. Default: the
-        /// current directory.
+        /// project's `[resume.projects.<PROJECT>] repo`, else the current
+        /// directory.
         #[arg(long)]
         repo: Option<PathBuf>,
         /// Print the parked tasks and their experiments' states; dispatch
         /// nothing and keep no record.
         #[arg(long)]
         dry_run: bool,
-        /// The `systemslab` binary. Default: `systemslab` on PATH.
+        /// The `systemslab` binary. Default: the project's
+        /// `[resume.projects.<PROJECT>] systemslab`, else `systemslab` on
+        /// PATH.
         #[arg(long)]
         systemslab: Option<PathBuf>,
-        /// SystemsLab instance. Default: the CLI's own (SYSTEMSLAB_URL). A
-        /// timer's environment does not carry a shell's SYSTEMSLAB_URL; pass
-        /// this, or set the variable in the unit.
+        /// SystemsLab instance. Default: the project's
+        /// `[resume.projects.<PROJECT>] systemslab_url`, else the CLI's own
+        /// (SYSTEMSLAB_URL). A timer's environment does not carry a shell's
+        /// SYSTEMSLAB_URL.
         #[arg(long)]
         systemslab_url: Option<String>,
         /// autobahn-server base URL. Default: the config file's `server`,
@@ -622,15 +849,30 @@ pub fn main(args: &[String]) -> i32 {
         return 2;
     };
     let p = a.project.to_ascii_uppercase();
-    let lab = SystemslabCli {
-        program: a.systemslab.clone().unwrap_or_else(|| "systemslab".into()),
-        url: a.systemslab_url.clone(),
-    };
     let run = async move {
         let config_path = a.config.or_else(crate::config::Config::default_path);
         let config = match &config_path {
             Some(p) => crate::config::Config::load(p)?,
             None => crate::config::Config::default(),
+        };
+        let table = config.resume.project(&a.project).cloned();
+        let worker = match (a.worker, &table) {
+            (Some(w), _) => w,
+            (None, Some(t)) => t.worker.clone(),
+            (None, None) => bail!(
+                "no --worker, and client.toml has no [resume.projects.{}] worker",
+                a.project.to_ascii_uppercase()
+            ),
+        };
+        let lab = SystemslabCli {
+            program: a
+                .systemslab
+                .or_else(|| table.as_ref().and_then(|t| t.systemslab.clone()))
+                .unwrap_or_else(|| "systemslab".into()),
+            url: a
+                .systemslab_url
+                .or_else(|| table.as_ref().and_then(|t| t.systemslab_url.clone())),
+            ..Default::default()
         };
         let server_pinned = a.server.is_some();
         let server = a
@@ -642,11 +884,11 @@ pub fn main(args: &[String]) -> i32 {
             None => PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?)
                 .join(".local/state/autobahn"),
         };
-        let repo_dir = match a.repo {
+        let repo_dir = match a.repo.or_else(|| table.as_ref().map(|t| t.repo.clone())) {
             Some(d) => d,
             None => std::env::current_dir().context("no current directory")?,
         };
-        config.check_dispatch(&a.worker)?;
+        config.check_dispatch(&worker)?;
         let dispatcher = Dispatcher::with_options(
             config,
             server.clone(),
@@ -662,12 +904,12 @@ pub fn main(args: &[String]) -> i32 {
         // A refusal here, before the lock, touches no task and counts no
         // try; dispatch's own check refuses each task (AB-154).
         if !a.dry_run {
-            dispatcher.require_env(&a.worker)?;
+            dispatcher.require_env(&worker)?;
         }
         let live = Live {
             tracker: Tracker::new(&server, &token),
             dispatcher,
-            worker: a.worker,
+            worker,
             repo_dir,
         };
         if a.dry_run {
@@ -714,44 +956,8 @@ pub fn main(args: &[String]) -> i32 {
             if outcomes.is_empty() {
                 eprintln!("resume {p}: no parked experiment tasks");
             }
-            for o in outcomes {
-                match o {
-                    Outcome::Waiting { task, pending } if pending.is_empty() => {
-                        eprintln!("resume {p}: {task}: every experiment finished")
-                    }
-                    Outcome::Waiting { task, pending } => {
-                        let w: Vec<String> =
-                            pending.iter().map(|(i, s)| format!("{i} ({s})")).collect();
-                        eprintln!("resume {p}: {task}: waiting on {}", w.join(", "))
-                    }
-                    Outcome::Unreadable { task, errors } => {
-                        let w: Vec<String> =
-                            errors.iter().map(|(i, e)| format!("{i} ({e})")).collect();
-                        eprintln!(
-                            "resume {p}: {task}: could not read the state of {}",
-                            w.join(", ")
-                        )
-                    }
-                    Outcome::Error { task, error } => {
-                        eprintln!("resume {p}: {task}: {error}")
-                    }
-                    Outcome::Dispatched { task, job } => {
-                        eprintln!("resume {p}: {task}: dispatched as job {job}")
-                    }
-                    Outcome::NotDispatched { task, error } => {
-                        eprintln!("resume {p}: {task}: dispatch failed: {error}")
-                    }
-                    Outcome::Stale { task } => {
-                        eprintln!(
-                            "resume {p}: {task}: parked on finished experiments again; left for the lead"
-                        )
-                    }
-                    Outcome::GaveUp { task } => {
-                        eprintln!(
-                            "resume {p}: {task}: dispatch failed {MAX_TRIES} times; left for the lead"
-                        )
-                    }
-                }
+            for o in &outcomes {
+                eprintln!("{}", describe(&p, o));
             }
             status
         }
@@ -862,6 +1068,92 @@ mod tests {
                 .map(|(a, b)| (a.to_string(), b.to_string()))
                 .collect(),
         )
+    }
+
+    /// A `systemslab` that never answers: the pass returns once
+    /// [`SystemslabCli::timeout`] passes, with the experiment unreadable, the
+    /// project's lock is free again, and the CLI's child is killed with it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_hung_systemslab_times_out_and_frees_the_lock() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("child.pid");
+        let stub = dir.path().join("systemslab");
+        std::fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\nsleep 300 &\necho $! > {}\nwait\n",
+                pidfile.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let lab = SystemslabCli {
+            program: stub,
+            url: None,
+            timeout: std::time::Duration::from_secs(1),
+        };
+        let b = FakeBackend {
+            parked: vec![parked("h1", &[A])],
+            ..Default::default()
+        };
+        let start = std::time::Instant::now();
+        let out = resume(&Blocking(&lab), &b, dir.path(), "AB")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(20),
+            "{:?}",
+            start.elapsed()
+        );
+        match &out[..] {
+            [Outcome::Unreadable { errors, .. }] => {
+                assert!(errors[0].1.contains("timed out"), "{errors:?}")
+            }
+            o => panic!("{o:?}"),
+        }
+        assert!(b.dispatched.lock().unwrap().is_empty());
+        // The lock is free. Not at once: in this test process another
+        // test's spawn can inherit the lock's descriptor between its fork and
+        // its exec, for under a second when the suite runs in parallel. A
+        // hung CLI without the timeout would hold it for 300 s.
+        let lock = project_dir(dir.path(), "AB").join("lock");
+        let t = std::time::Instant::now();
+        while crate::procs::try_lock(&lock).unwrap().is_none() {
+            assert!(
+                t.elapsed() < std::time::Duration::from_secs(5),
+                "the project lock is still held"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        // The stub's `sleep` child was in the killed group.
+        let pid: i32 = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let gone = (0..100).any(|_| {
+            // SAFETY: kill with signal 0 only checks the pid.
+            let exists = unsafe { libc::kill(pid, 0) } == 0;
+            // A killed `sleep` can stay a zombie for a while (seen once on
+            // rack-ci's Linux VM; which process left it unreaped is not
+            // known), and kill(pid, 0) still finds a zombie. A zombie has
+            // stopped running. A `sleep` the kill missed is in state S.
+            let zombie = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|s| {
+                    s.rsplit_once(')')
+                        .and_then(|(_, rest)| rest.split_whitespace().next().map(|st| st == "Z"))
+                })
+                .unwrap_or(false);
+            let alive = exists && !zombie;
+            if alive {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            !alive
+        });
+        assert!(gone, "sleep {pid} outlived the timeout");
     }
 
     #[tokio::test]

@@ -5337,6 +5337,7 @@ async fn a_parked_experiment_is_resumed_when_its_experiment_finishes() {
     let lab = SystemslabCli {
         program: stub_systemslab(&s, &state_file),
         url: None,
+        ..Default::default()
     };
     let live = Live {
         tracker: autobahn_client::tracker::Tracker::new(&s.base, &s.token),

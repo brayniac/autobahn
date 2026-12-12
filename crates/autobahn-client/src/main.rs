@@ -24,9 +24,10 @@ use autobahn_client::tracker::Tracker;
 /// scratch, and worktrees and job directories past their retention; see
 /// `gc --help`. `autobahn-client maintain <PROJECT>` sweeps a project's
 /// GitHub repositories and dispatches a triage worker when anything is new;
-/// see `maintain --help`. `autobahn-client resume <PROJECT> --worker <W>`
-/// dispatches parked experiment tasks again once their SystemsLab
-/// experiments finish; see `resume --help`.
+/// see `maintain --help`. A running client dispatches parked experiment
+/// tasks of the projects in client.toml's `[resume.projects]` again once
+/// their SystemsLab experiments finish; `autobahn-client resume <PROJECT>`
+/// runs one such pass; see `resume --help`.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
@@ -68,7 +69,7 @@ fn main() -> Result<()> {
         Some("gc") => std::process::exit(autobahn_client::gc::main(&args[2..])),
         // Run from a timer with its own token; see `maintain --help`.
         Some("maintain") => std::process::exit(autobahn_client::maintain::main(&args[2..])),
-        // Run from a timer with its own token; see `resume --help`.
+        // By hand or from a timer, with its own token; see `resume --help`.
         Some("resume") => std::process::exit(autobahn_client::experiment::main(&args[2..])),
         _ => {}
     }
@@ -153,6 +154,17 @@ async fn serve() -> Result<()> {
     {
         release_every = std::time::Duration::from_millis(ms);
     }
+    // A test may shorten how often a running client resumes parked
+    // experiment tasks.
+    let mut experiment_every = None;
+    if cfg!(debug_assertions)
+        && let Some(ms) = std::env::var("AUTOBAHN_TEST_RESUME_EVERY_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+    {
+        experiment_every = Some(std::time::Duration::from_millis(ms));
+    }
+    let experiments = (dispatcher.clone(), cli.token.clone(), state_dir.clone());
     let resumed = dispatcher.clone();
     let checkpoints = (
         state_dir.clone(),
@@ -183,6 +195,15 @@ async fn serve() -> Result<()> {
         // it before the job's lease expires (AB-100).
         let kept = resumed.clone();
         tokio::spawn(async move { kept.resume_kept_releases_every(release_every).await });
+        // Dispatch parked experiment tasks again once their experiments
+        // finish, for the projects in [resume.projects] (AB-183).
+        let (d, token, dir) = experiments;
+        tokio::spawn(autobahn_client::experiment::resume_configured_every(
+            d,
+            token,
+            dir,
+            experiment_every,
+        ));
         // Then bound the job directories' disk use, now and hourly
         // (docs/design.md, "Job directories").
         loop {

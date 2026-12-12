@@ -338,6 +338,13 @@ pub struct JobOptions {
     /// warning. `resume` and `maintain` set it: they run from a shell or a
     /// timer, whose environment often lacks the session's variables (AB-154).
     pub require_env: bool,
+    /// Record the dispatcher's profile but not its session or socket, so
+    /// `notices` tells every session of the profile at once instead of the
+    /// dispatching session first and the rest after
+    /// `notices::FALLBACK_DELAY`. Set by `resume`: the client that runs a
+    /// pass is whichever took the project's lock, often not the project's
+    /// lead (AB-183).
+    pub no_session: bool,
 }
 
 /// How a [`Dispatcher`] is built beyond its config.
@@ -576,6 +583,15 @@ impl Dispatcher {
 
     fn current(&self) -> Arc<Config> {
         self.live.lock().unwrap().clone()
+    }
+
+    /// The current client.toml, re-read first; the last good parse if it
+    /// cannot be read now (the warnings are logged).
+    pub fn current_config(&self) -> Arc<Config> {
+        for w in self.refresh() {
+            tracing::warn!("{w}");
+        }
+        self.current()
     }
 
     /// A worker's entry: the current client.toml's, else the start-up one's,
@@ -944,7 +960,13 @@ impl Dispatcher {
             stopped_after_result: false,
         };
         let mut st = State::new(job, prior_state.clone(), worker_actor.clone());
-        st.dispatcher = self.dispatcher_id();
+        st.dispatcher = self.dispatcher_id().map(|mut d| {
+            if opts.no_session {
+                d.session = None;
+                d.socket = None;
+            }
+            d
+        });
         let ctl_lock = self.create_ctl(&id, &mut st)?;
         let ctl = layout.ctl(&id);
         let abandon = |id: &str| {
@@ -2693,8 +2715,9 @@ async fn release_after_finish(
     };
     // A worker of an experiment job (dispatched with the experiment prompt
     // template) that succeeded and wrote park lines waits on SystemsLab: the
-    // task goes to `blocked`, and `autobahn-client resume` dispatches it
-    // again when the experiments finish (`crate::experiment`). Park lines in
+    // task goes to `blocked`, and a running client (or `autobahn-client
+    // resume`) dispatches it again when the experiments finish
+    // (`crate::experiment`). Park lines in
     // any other job's handoff are text.
     let parked = if succeeded && experiment {
         crate::experiment::parked_experiments(&body)
@@ -2709,7 +2732,8 @@ async fn release_after_finish(
     let park_note = (!parked.is_empty()).then(|| {
         format!(
             "the worker parked the task on SystemsLab experiment(s) {}; it was released to \
-             blocked, and `autobahn-client resume` dispatches it again when they finish",
+             blocked; a running autobahn-client dispatches it again when they finish if \
+             the project is in client.toml's [resume.projects]",
             parked.join(", ")
         )
     });

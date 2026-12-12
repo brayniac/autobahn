@@ -286,6 +286,16 @@ example:
 dispatch_policy = "small tasks whose acceptance criteria name a test go to pi-local; after one rejection, dispatch to claude; mutation-check pi's tests in review"
 ```
 
+The same client dispatches parked experiment tasks again once their
+SystemsLab experiments finish, for the projects listed under
+`[resume.projects]` in client.toml, each with the worker to use and the
+repository checkout to make the job's worktree from (README, "Experiment
+tasks"). It does this while a session's client is connected, so a lead
+needs no token in their shell and no timer. A project that is not listed
+is not resumed; its lead dispatches a parked task by hand once
+`get_experiment` shows every experiment in its handoff's
+`autobahn-park: systemslab <id>` lines finished.
+
 ### Preparing a repository for dispatch
 
 Dispatch sets `CARGO_TARGET_DIR=<job dir>/target` for each worker, so a job's

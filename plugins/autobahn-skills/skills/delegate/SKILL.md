@@ -96,8 +96,9 @@ supply.
 6. A job that succeeded leaves the task in `review` with the worker's
    handoff and pushed commit. The exception is an `experiment` task whose
    worker parked on SystemsLab experiments: it is left in `blocked`, the
-   job's warnings say it parked, and `autobahn-client resume` dispatches it
-   again when the experiments finish (the `experiment` skill, "Reviewing a
+   job's warnings say it parked, and a running autobahn-client dispatches
+   it again when the experiments finish, for a project in client.toml's
+   `[resume.projects]` (the `experiment` skill, "Reviewing a
    parked attempt"). A job that failed, timed out, was canceled
    or lost its supervisor leaves the task in the state it was dispatched
    from if that was `review` or `blocked`, otherwise in `ready`, with a
