@@ -720,12 +720,15 @@ pub fn sweep_job_processes(
 /// 2. its environment cannot be read or is empty, its working directory or
 ///    executable is in `job_dir`, it started at or after `worker_start`, it
 ///    has no controlling terminal, and the nearest of its ancestors whose
-///    environment has an `AUTOBAHN_WORKER` entry, if any, has this job's.
-///    On macOS this user cannot read the environment of an Apple platform
-///    binary (`/bin/bash`, `/bin/sh`), so the first rule misses a shell
-///    script the worker orphaned. The ancestor condition keeps a shell
-///    another job's worker started in this job's directory (a worker that
-///    runs a supervisor of its own, as the tests of this crate do) out.
+///    environment is readable and not empty, if there is one below pid 1,
+///    has the job's entry. On macOS this user cannot read the environment
+///    of an Apple platform binary (`/bin/bash`, `/bin/sh`), so the first
+///    rule misses a shell script the worker orphaned. The ancestor
+///    condition keeps out a shell whose nearest readable ancestor is not the
+///    worker's: a shell the lead's `claude`, an editor or another job's
+///    worker started in this job's directory. It does not keep out a
+///    platform binary someone outside the job started there that was then
+///    orphaned to pid 1; nothing left to read says whose it was.
 ///
 /// A readable environment without the entry is never the job's. This
 /// process and its ancestors are never the job's. With no `worker_start`,
@@ -739,15 +742,17 @@ pub fn scan_job_processes(
     scan_matching(job_dir, worker_start, |env| has_entry(env, &entry))
 }
 
-/// The value of the `AUTOBAHN_WORKER` entry in `env`, if it has one.
-fn worker_entry(env: &[Vec<u8>]) -> Option<&[u8]> {
-    let prefix = format!("{}=", crate::dispatch::WORKER_ENV);
-    env.iter().find_map(|e| e.strip_prefix(prefix.as_bytes()))
-}
-
-/// Whether the nearest ancestor of `pid` below pid 1 whose environment has
-/// an `AUTOBAHN_WORKER` entry, if there is one, is marked by `marked`.
-/// `parent` is the process table's pid to parent pid.
+/// Whether the nearest ancestor of `pid` below pid 1 whose environment is
+/// readable and not empty, if there is one, is marked by `marked`. An
+/// ancestor whose environment cannot be read or is empty (a platform binary
+/// on macOS, a process under `env -i`) is walked past. `parent` is the
+/// process table's pid to parent pid.
+///
+/// The walk stops at the first readable environment whatever it holds: a
+/// readable ancestor without the job's marker (the lead's `claude`, an
+/// editor, a terminal, another job's worker) means the process is not the
+/// worker's. Walking past it to pid 1 would take a shell such a process
+/// opened in the job directory (AB-186).
 fn no_other_jobs_ancestor(
     pid: i32,
     parent: &std::collections::HashMap<i32, i32>,
@@ -760,7 +765,7 @@ fn no_other_jobs_ancestor(
             return true;
         }
         if let ProcRead::Found(env) = environment(pp)
-            && worker_entry(&env).is_some()
+            && !env.is_empty()
         {
             return marked(&env);
         }
