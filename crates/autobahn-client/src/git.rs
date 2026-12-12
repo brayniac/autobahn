@@ -893,6 +893,11 @@ async fn run(
     } else {
         cmd.kill_on_drop(true);
     }
+    if args.first() == Some(&"config") {
+        // `Repo::git_input` matches `git config`'s stderr against
+        // `CONFIG_LOCKED`, which git translates under other locales.
+        cmd.env("LC_ALL", "C");
+    }
     if batch_ssh {
         cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
     }
