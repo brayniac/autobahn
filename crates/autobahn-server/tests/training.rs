@@ -1739,6 +1739,20 @@ async fn stored_types(w: &World, id: &str) -> (String, String) {
         .unwrap()
 }
 
+/// The first four stored bytes of an attempt's trajectory and diff, in hex.
+async fn stored_magic(w: &World, id: &str) -> (String, String) {
+    sqlx::query_as(
+        "SELECT hex(substr(trajectory, 1, 4)), hex(substr(diff, 1, 4)) FROM attempts WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_one(w.svc.pool())
+    .await
+    .unwrap()
+}
+
+/// The zstd frame magic, as `hex()` prints it.
+const ZSTD_MAGIC: &str = "28B52FFD";
+
 /// What `training_attempts` returns for an attempt's trajectory and diff.
 async fn read_back(w: &World, id: &str) -> (Option<String>, Option<String>) {
     let all = w.svc.training_attempts().await.unwrap();
@@ -1777,6 +1791,8 @@ async fn text_and_compressed_content_read_back_identical() {
         .unwrap();
     assert_eq!(stored_types(&w, &old).await, ("text".into(), "text".into()));
     assert_eq!(stored_types(&w, &new).await, ("blob".into(), "blob".into()));
+    let zstd = (ZSTD_MAGIC.to_string(), ZSTD_MAGIC.to_string());
+    assert_eq!(stored_magic(&w, &new).await, zstd);
     for id in [&old, &new] {
         w.svc
             .review_attempt(&w.reviewer, &t, id, &accept())
@@ -1817,6 +1833,7 @@ async fn text_and_compressed_content_read_back_identical() {
         (session(old_answer).len() + old_diff.len()) as u64
     );
     assert_eq!(stored_types(&w, &old).await, ("blob".into(), "blob".into()));
+    assert_eq!(stored_magic(&w, &old).await, zstd);
     assert_eq!(read_back(&w, &old).await, expect_old);
     assert_eq!(read_back(&w, &new).await, expect_new);
     let (compressed_dir, _) = export(&w, &[]).await;
