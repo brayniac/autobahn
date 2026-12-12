@@ -338,6 +338,13 @@ pub struct JobOptions {
     /// warning. `resume` and `maintain` set it: they run from a shell or a
     /// timer, whose environment often lacks the session's variables (AB-154).
     pub require_env: bool,
+    /// Record the dispatcher's profile but not its session or socket, so
+    /// `notices` tells every session of the profile at once instead of the
+    /// dispatching session first and the rest after
+    /// `notices::FALLBACK_DELAY`. Set by `resume`: the client that runs a
+    /// pass is whichever took the project's lock, often not the project's
+    /// lead (AB-183).
+    pub no_session: bool,
 }
 
 /// How a [`Dispatcher`] is built beyond its config.
@@ -953,7 +960,13 @@ impl Dispatcher {
             stopped_after_result: false,
         };
         let mut st = State::new(job, prior_state.clone(), worker_actor.clone());
-        st.dispatcher = self.dispatcher_id();
+        st.dispatcher = self.dispatcher_id().map(|mut d| {
+            if opts.no_session {
+                d.session = None;
+                d.socket = None;
+            }
+            d
+        });
         let ctl_lock = self.create_ctl(&id, &mut st)?;
         let ctl = layout.ctl(&id);
         let abandon = |id: &str| {

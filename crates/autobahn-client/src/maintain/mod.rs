@@ -841,6 +841,7 @@ impl Backend for Live {
                 crate::dispatch::JobOptions {
                     no_push: true,
                     require_env: true,
+                    no_session: false,
                 },
             )
             .await?;
