@@ -5,7 +5,7 @@ updated: 2026-12-12
 task: AB-99
 branch: task/ab-99
 prs: []
-commits: [dd1fd9c]
+commits: [dd1fd9c, d9320f8, ede2e6d]
 ---
 # Do not re-report a failure the lead already received from wait_job or job_status
 
@@ -50,6 +50,13 @@ AB-99").
   (`crates/autobahn-client/tests/dispatch.rs`) now checks both sides through
   a real supervisor: the waited-on job produces no notice for the lead, and a
   second dispatched job nobody waited on is still reported once per session.
+- The two AB-123 profile-filtering tests in
+  `crates/autobahn-client/tests/supervisor.rs` (`a_recovered_job_keeps_its_dispatchers_profile`,
+  `a_job_dispatched_through_a_symlinked_profile_is_reported_to_that_profile`)
+  waited for their job through `Dispatcher::wait`, which under AB-99 marks it
+  reported, so their notice assertions saw nothing. They now wait on the
+  record file itself (new `wait_done_record` helper): the job nobody waited
+  on is still reported, filtered by profile as before.
 
 ## Decisions
 
