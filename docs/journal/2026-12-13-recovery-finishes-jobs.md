@@ -10,7 +10,8 @@ prs: []
 
 Status: open. The design is written in `docs/design.md`, "Stage 2: recovery
 that finishes jobs (AB-52)" (531c7e8, 847b6d1), revised for design review
-round 1 (1e5765e), and waits for re-review and the owner's agreement.
+round 1 (1e5765e) and round 2 (1f3f4c1), and waits for re-review and the
+owner's agreement.
 Nothing is implemented.
 
 ## Goal
@@ -86,6 +87,48 @@ Findings that corrected text or tests only:
   amendment of a carried decision; questions 6 (unreachable server) and 7
   (recovery from `stopping` uses the side branch) added.
 
+## Design review round 2 (1f3f4c1)
+
+The same reviewer found the round-1 fixes hold. Findings that changed the
+design:
+
+- S7 decided `succeeded` from the handoff file, recorded only
+  `worker_end = unknown`, and removed the file; S9 derived `succeeded` from
+  `worker_end`, so a recovery resumed from `finishing` sent a usable
+  handoff to `ready`. S7 now records `finish_input.succeeded`, and S9 uses
+  it when `finish_input.recovered` is true. Row S35.
+- A stage-1 client drops unknown fields when it rewrites `state.json`
+  (`State` has no catch-all field, `jobfiles.rs:145-`), and its finder
+  writes the file in `start_recovery` (`supervisor.rs:574-578`) and then
+  recovers with its own executable. Stage 2 writes `schema = 2`, which
+  stage 1 refuses to recover, cancel or sweep (S11 lists the paths). A
+  stage-2 finder upgrades a schema-1 job and sets `stage1_owned`, which
+  replaces round 1's `stage` field. Rows S36, S37; stage-1 row 35 moves its
+  newer-schema fixture to 3.
+- The `own_release` fallback applies only to `stage1_owned` jobs: for a
+  schema-2 job a release with no note is another session's. The fallback
+  keeps `own_release`'s event filter, which ignores body edits, because the
+  release it finds already put the work on the task branch. Row S38.
+- S2 step 5 (exit at the resume point on server silence) applies only
+  before a push, a release or S3 step 2's calls; a renewal with no response
+  logs a warning and the watch goes on, as stage 1's `Renewer` does
+  (`supervisor.rs:1576-1580`). Row S39.
+- S3 step 2 with no response exits at the resume point; the next
+  recovery's existing test for one of the job's handoffs stops a second
+  side handoff. Row S40.
+- Only the first watch of a job adds an idle period
+  (`watch_started_mono_ms`), so S14 question 5's "at most one more idle
+  period" holds when a recovery dies. Row S41.
+
+Findings that corrected text only:
+
+- S14 questions 3(a) and 7(a) are marked as amending the carried
+  decisions ("writes a handoff that names it"; "a usable handoff sends the
+  task to `review`").
+- S11's "a stage-1 client ignores the new fields" holds for reading only;
+  stage 1's "Stage 2 adds fields within schema 1" sentence now points to
+  S11.
+
 ## Ruled out
 
 - The f6de245 draft's re-claim condition "no `lease_holder`, newest handoff
@@ -99,9 +142,13 @@ Findings that corrected text or tests only:
 - Treating a spent retry budget as a lost lease (847b6d1's S2 step 4): the
   server being down is not evidence that anyone else took the task. Reopen
   if the owner picks option (b) of S14 question 6.
+- Keeping `schema = 1` and adding stage-2 fields within it (round 1): a
+  stage-1 finder rewrites the file without them and recovers the job as
+  stage 1. Reopen if `State` gains a catch-all field that every client
+  version in use preserves.
 
 ## Left to do
 
-- Re-review of 1e5765e.
+- Re-review of 1f3f4c1.
 - Owner answers to the design's S14 questions 1-7.
 - Implement the design with the S13 test table, each mutation checked.
