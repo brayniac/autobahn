@@ -221,6 +221,24 @@ uploaded_retention_days = 1   # default 1; 0 removes at the next sweep
 build_dirs = ["target", "node_modules", ".venv"]   # the default; [] turns it off
 ```
 
+A job pushes to its remote's fetch URL. Dispatch refuses a repository whose
+remote has a push URL (`remote.<r>.pushurl`, `url.<base>.pushInsteadOf`) that
+is not its fetch URL, or whose own config (`.git/config`, `config.worktree`)
+sets `core.sshCommand` or `remote.<r>.receivepack`, because a worker's
+`git config` in an earlier job can leave any of these behind. List a value
+you set on purpose in client.toml's `[push]` table. Push URLs are compared
+after normalising, so `https://github.com/me/repo` and
+`git@github.com:me/repo.git` match and need no entry; the other two are
+compared exactly. Values from your global or system git config are not
+refused. Clients 0.1.25 and older refuse a client.toml that has this table.
+
+```toml
+[push]
+urls = ["git@github.com:me/fork.git"]
+ssh_commands = ["ssh -i ~/.ssh/work_key"]
+receive_packs = []
+```
+
 Stopping a supervisor with SIGTERM, SIGINT or SIGHUP while its worker runs
 stops the worker, commits what the worker left to a side branch named
 `<remote_branch>-<job id>` (for example `task/web-1-<job id>`; trailing

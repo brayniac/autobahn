@@ -1041,6 +1041,28 @@ worktree can resolve a remote differently (`git worktree add` copies
 `config.worktree`, and a relative `include.path` in the copy resolves against
 the new worktree's git directory).
 
+The repository's config outlives a job, and a worker's plain `git config`
+writes to it, so what the push target reads at spawn can be something an
+earlier job's worker left, or one still running wrote (AB-191). The
+supervisor therefore refuses the spawn (`dispatch::check_push_config`, called
+from `supervisor::prepare`) when:
+
+- a push URL differs from the fetch URL after `git::normalize_url`, unless
+  client.toml's `[push] urls` lists it (also normalised): "remote <r> pushes to
+  <url>, which is not its fetch URL <url>";
+- `core.sshCommand` or `remote.<r>.receivepack` comes from the `local` or
+  `worktree` scope (`git config --show-scope`; a file either includes reports
+  the includer's scope), unless `[push] ssh_commands` or `[push]
+  receive_packs` lists the exact value: "the repository's config sets <key>
+  to <value>".
+
+The list is in client.toml because the repository's config is what a worker
+can write. A value from the global or system scope is not refused: a worker
+can write `~/.gitconfig` too, but that file is outside what dispatch tracks
+for the repository. The refusal happens before the worker starts and is
+returned by `dispatch`; the task goes back to the state it was dispatched
+from.
+
 Before each push of a worker's commits, at the end of the job and on the
 SIGTERM stop path, the remote's fetch URL (`git remote get-url`) and its push
 URLs (`git remote get-url --push --all`), credentials removed, are compared
@@ -1051,7 +1073,9 @@ the remote is gone, the refusal is "remote <r> is gone or its URL changed during
 the job; not pushing"; if the list of push URLs differs, it is "remote <r>'s
 push URL changed during the job; not pushing". Either way nothing is pushed and
 the worktree is kept. An `insteadOf` change that points the remote at a
-different repository is refused the same way.
+different repository is refused the same way. The values of `core.sshCommand`
+and `remote.<r>.receivepack` are compared with those read at spawn too: "<key>
+changed during the job; not pushing".
 
 The handoff's `code.repo` is the current fetch URL: a pickup finds its remote by
 fetch URL and fetches from it, and a push succeeds only if the commit reads back
@@ -1060,9 +1084,13 @@ warnings, or its error if the push failed, name both. The stop path's
 side-branch push does not. The comparison guards against an accidental change of
 repository, not a hostile worker: `normalize_url` drops the port, a
 `<helper>::` prefix, and treats a relative path such as `github.com/a/b` as
-that host's repository, and `core.sshCommand` or `remote.<r>.receivepack` can
-redirect a push without changing a URL. A push URL a worker left in the
-repository config is what the next job reads at spawn.
+that host's repository; other config can still redirect a push or run a
+program during it (`core.gitProxy`, `remote.<r>.proxy`, `http.proxy`,
+`remote.<r>.vcs`, credential helpers); and a fetch URL (`remote.<r>.url`, `url.<base>.insteadOf`) a worker
+left in the repository's config is what the next job reads at spawn and
+pushes to. A job whose task has a handoff finds its remote by the handoff's
+`code.repo` (`find_remote`), so it is refused when that URL is gone; a task
+with no handoff uses the default remote whatever its URL.
 
 At most the first 1 KiB of a record file is read; anything that is not a
 regular file is skipped.
