@@ -430,6 +430,8 @@ impl Spec {
                 idle_timeout_minutes: None,
                 result_grace_seconds: None,
                 max_jobs: None,
+                gateway: false,
+                needs_lease: false,
                 notes: None,
                 trajectory_format: None,
                 trajectory_stdout: false,
