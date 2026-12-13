@@ -44,9 +44,11 @@ The owner read "Memory", which is the process's physical footprint
 Real Memory is the resident set.
 
 So the killed process had dirtied about 400 GiB, and over 380 GiB of it was
-compressed or swapped out while about 17 GB stayed resident. That is possible
-only for data that compresses very well, such as zero-filled pages: the Mac's
-memory and swap cannot hold 380 GiB of ordinary data. The task body's
+compressed or swapped out while about 17 GB stayed resident. No
+dynamic_pager or swapfile line appears in the unified log between 06:00 and
+09:32 PST, so the ~380 GiB was not swapped out as ordinary data. It was held
+by the compressor, which needs data that compresses very well, such as
+zero-filled pages. The task body's
 "repeated large allocations" fits this. A slow leak of small objects in a
 long-lived client does not: it would fill pages with ordinary data, and the
 footprint would stay close to the resident size.
@@ -73,7 +75,8 @@ times PST:
 - 09:15:33 (17:15:33Z): the owner tells the lead session "I killed one that
   had like 400+ GiB as Memory with real mem being like 17GB".
 
-So the kill was at about 09:14 PST, between 09:13:56 and 09:14:16, and the
+So the kill was at about 09:14:11 PST, the last Activity Monitor clicks
+(09:14:10.786-09:14:10.907), and the
 pressure that started at 09:06-09:07 ended with it.
 
 What was running at 09:04-09:09, from the job and session transcripts:
@@ -90,10 +93,23 @@ What was running at 09:04-09:09, from the job and session transcripts:
   --workspace` until 09:08:55 and 09:09:09. Their binaries are not named
   autobahn-client.
 
-The pressure lasted five minutes after the last of these test runs ended. No
-autobahn-client test process is known to have been alive after 09:10. So the
-killed process outlived every test run found here, and none of them is named
-as the killed process. The log does not record which PID Activity Monitor
+The pressure lasted five minutes after the last of these test runs ended.
+The unified log records only when a test binary starts (one "Retrieve User by
+ID" line), not how long it lived, so it cannot show a process alive between
+09:10 and 09:14. Two sets of runs were checked for leftovers:
+
+- the `target-ab140` runs, by the review session's process search at
+  09:10:04;
+- job 6b1ecde9's tests, by its supervisor's job-end sweep: detached
+  supervisors its tests started inherit `AUTOBAHN_WORKER`, because
+  `start_detached` does not clear the environment.
+
+Test runs from review sessions' other scratch target directories belong to
+no job, so no sweep covers a process they leaked. Their last launches were
+`t82` at 08:58:49, `ab82r2-target` at 08:46:09, `target190r2` at 08:36:42,
+and `target-r2`, `target-r2m` and `target-main` at about 08:32. Nothing shows
+whether those processes exited. So no test run found here is named as the
+killed process, and those unchecked runs are not ruled out. The log does not record which PID Activity Monitor
 killed: it sends a signal directly, and only launchd-managed services get an
 exit line.
 
@@ -256,7 +272,8 @@ records). On the Mac the largest of those directories was `notices/`, at
   (`autobahn_client-<hash>`) look like the installed client. The footprint
   points at a process that allocated a lot of compressible memory quickly,
   such as a test that allocates without a bound. None of the autobahn-client
-  test runs found in the transcripts was still running after 09:10.
+  test runs that were checked (`target-ab140`, job 6b1ecde9) was still running
+after 09:10; runs from other review scratch directories were not checked.
 - Why the machine was short of memory before 09:07. Several workers were
   running test suites in parallel, at load averages of 150-250 earlier that
   morning.
