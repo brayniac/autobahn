@@ -526,6 +526,27 @@ async fn wait_done(d: &Dispatcher, id: &str, secs: u64) -> autobahn_client::disp
     j
 }
 
+/// Wait until a job's record reads `phase: done`, watching the record file
+/// itself rather than delivering the done state through a `Dispatcher`.
+/// AB-99: a dispatcher that returns a done failure to its caller records that
+/// its profile received it, and `notices` then leaves it out for that
+/// profile. A test that checks what `notices` reports must watch the record
+/// without delivering the failure first.
+async fn wait_done_record(s: &Setup, id: &str, secs: u64) -> Value {
+    let t = std::time::Instant::now();
+    loop {
+        let st = state(s, id);
+        if st["phase"] == json!("done") {
+            return st;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(secs),
+            "job {id} never reached done: {st}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 async fn task(s: &Setup, t: &str) -> Value {
     let d = s.svc.get_task(&s.admin, t).await.unwrap();
     serde_json::to_value(d).unwrap()
@@ -971,8 +992,11 @@ async fn a_recovered_job_keeps_its_dispatchers_profile() {
     assert_eq!(state(&s, &job.id)["dispatcher"]["profile"], want.as_str());
     kill_supervisor(&s, &job.id).await;
     d2.job(&job.id).await.unwrap();
-    let j = wait_done(&d2, &job.id, 60).await;
-    assert_eq!(j.end.as_deref(), Some("supervisor_lost"), "{j:?}");
+    // AB-99: waiting through a dispatcher delivers the failure to its caller
+    // and records that this profile received it, so `notices` leaves it out.
+    // Watch the record itself so the notice assertions below still see it.
+    let rec = wait_done_record(&s, &job.id, 60).await;
+    assert_eq!(rec["end"], json!("supervisor_lost"), "{rec}");
     assert_eq!(state(&s, &job.id)["dispatcher"]["profile"], want.as_str());
     // The recovered job is reported to its profile and to no other.
     let layout = autobahn_client::jobfiles::Layout::new(&s.tmp.path().join("state"));
@@ -982,6 +1006,170 @@ async fn a_recovered_job_keeps_its_dispatchers_profile() {
     assert_eq!(a.len(), 1, "{a:?}");
     let b = autobahn_client::notices::collect(&layout, &scope("/some/other/profile"), now);
     assert!(b.is_empty(), "{b:?}");
+}
+
+/// AB-99: a failure returned through `wait_job` or `job_status` is left out
+/// of the reading profile's notices only. A read by another profile leaves the
+/// dispatcher's notice in place.
+#[tokio::test]
+async fn a_failure_read_by_another_profile_is_still_reported_to_its_dispatcher() {
+    let s = setup().await;
+    let fail = || worker(&script(&s, "fail.sh", "exit 1"));
+    let a = D::new(fail()).build(&s);
+    let mut b = D::new(fail());
+    let profile_b = s.tmp.path().join("profile-b").display().to_string();
+    b.profile = Some(profile_b.clone());
+    let b = b.build(&s);
+    let layout = autobahn_client::jobfiles::Layout::new(&s.tmp.path().join("state"));
+    let told = |p: &str| -> Vec<String> {
+        let scope = autobahn_client::notices::Scope::Profile(p.into());
+        let now = autobahn_client::jobfiles::now_ms();
+        autobahn_client::notices::collect(&layout, &scope, now)
+            .into_iter()
+            .map(|n| n.job)
+            .collect()
+    };
+
+    for (task, path) in [("WEB-1", "wait"), ("WEB-2", "job"), ("WEB-3", "jobs")] {
+        let id = a.dispatch(task, "pi-local", &s.repo).await.unwrap().id;
+        let ended = wait_done_record(&s, &id, 60).await["ended_at_ms"].clone();
+        for (d, reader, still_told) in [(&b, &profile_b, true), (&a, &profile_a(&s), false)] {
+            let end = match path {
+                "wait" => d.wait(&id, Duration::from_secs(5)).await.unwrap().end,
+                "job" => d.job(&id).await.unwrap().end,
+                _ => {
+                    let jobs = d.jobs().await;
+                    jobs.into_iter().find(|j| j.id == id).unwrap().end
+                }
+            };
+            assert_eq!(end.as_deref(), Some("failed"), "{path}");
+            let st = state(&s, &id);
+            assert!(
+                st["reported_profiles"]
+                    .as_array()
+                    .is_some_and(|p| p.contains(&json!(reader))),
+                "{path}: {st}"
+            );
+            assert_eq!(st["ended_at_ms"], ended, "{path}: the mark moved the end");
+            assert_eq!(
+                told(&profile_a(&s)).contains(&id),
+                still_told,
+                "{path}: read by {reader}"
+            );
+        }
+    }
+}
+
+/// Run `notices --hook claude` with a `Stop` input in the profile `profile`,
+/// over the test's state directory, and return what it printed.
+fn stop_hook(s: &Setup, profile: &str, session: &str) -> String {
+    use std::io::Write;
+    let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_autobahn-client"))
+        .args(["notices", "--hook", "claude", "--state-dir"])
+        .arg(s.tmp.path().join("state"))
+        .env_remove("AUTOBAHN_WORKER")
+        .env_remove("AUTOBAHN_SESSION")
+        .env("CLAUDE_CONFIG_DIR", profile)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let input = format!(
+        r#"{{"session_id":"{session}","hook_event_name":"Stop","stop_hook_active":false}}"#
+    );
+    c.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    let out = c.wait_with_output().unwrap();
+    assert!(out.status.success(), "{:?}", out.status);
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// AB-99: the `Stop` hook does not block for a failure `wait_job` returned,
+/// and still blocks once for a job nobody waited on.
+#[tokio::test]
+async fn a_failure_returned_by_wait_does_not_block_stop() {
+    let s = setup().await;
+    let d = D::new(worker(&script(&s, "fail.sh", "exit 1"))).build(&s);
+    let waited = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap().id;
+    let j = wait_done(&d, &waited, 60).await;
+    assert_eq!(j.end.as_deref(), Some("failed"), "{j:?}");
+    assert_eq!(stop_hook(&s, &profile_a(&s), "s1"), "");
+
+    let unread = d.dispatch("WEB-2", "pi-local", &s.repo).await.unwrap().id;
+    wait_done_record(&s, &unread, 60).await;
+    let out = stop_hook(&s, &profile_a(&s), "s1");
+    let v: Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(v["decision"], "block", "{out}");
+    let reason = v["reason"].as_str().unwrap();
+    assert!(reason.contains(&unread), "{reason}");
+    assert!(!reason.contains(&waited), "{reason}");
+    assert_eq!(stop_hook(&s, &profile_a(&s), "s1"), "", "blocked twice");
+}
+
+/// AB-99: a dispatched worker's own client marks nothing, so what it reads is
+/// still reported to the lead of the same profile.
+#[tokio::test]
+async fn a_read_by_a_workers_own_client_does_not_mark_the_failure() {
+    let s = setup().await;
+    let fail = || worker(&script(&s, "fail.sh", "exit 1"));
+    let lead = D::new(fail()).build(&s);
+    let mut w = D::new(fail());
+    w.extra_env = vec![("AUTOBAHN_WORKER".into(), "x".into())];
+    let w = w.build(&s);
+    let id = lead
+        .dispatch("WEB-1", "pi-local", &s.repo)
+        .await
+        .unwrap()
+        .id;
+    wait_done_record(&s, &id, 60).await;
+
+    let j = w.wait(&id, Duration::from_secs(5)).await.unwrap();
+    assert_eq!(j.end.as_deref(), Some("failed"), "{j:?}");
+    assert_eq!(w.job(&id).await.unwrap().end.as_deref(), Some("failed"));
+    assert!(w.jobs().await.iter().any(|j| j.id == id));
+
+    let st = state(&s, &id);
+    assert!(st.get("reported_profiles").is_none(), "{st}");
+    let layout = autobahn_client::jobfiles::Layout::new(&s.tmp.path().join("state"));
+    let scope = autobahn_client::notices::Scope::Profile(profile_a(&s));
+    let now = autobahn_client::jobfiles::now_ms();
+    let told = autobahn_client::notices::collect(&layout, &scope, now);
+    assert!(told.iter().any(|n| n.job == id), "{told:?}");
+}
+
+/// AB-99: the 24-hour window of `notices` and of the job listing runs from
+/// the job's end, so marking an old failure as delivered does not renew it.
+#[tokio::test]
+async fn marking_an_old_failure_does_not_renew_its_window() {
+    let s = setup().await;
+    let fail = || worker(&script(&s, "fail.sh", "exit 1"));
+    let a = D::new(fail()).build(&s);
+    let mut b = D::new(fail());
+    b.profile = Some(s.tmp.path().join("profile-b").display().to_string());
+    let b = b.build(&s);
+    let id = a.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap().id;
+    wait_done_record(&s, &id, 60).await;
+    // Move the end 25 hours back. The supervisor has written `done` and
+    // makes no later write that sets this field.
+    let ctl = ctl(&s, &id);
+    let lock = loop {
+        if let Some(l) =
+            autobahn_client::procs::try_lock_existing(&ctl.join("supervisor.lock")).unwrap()
+        {
+            break l;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let mut st = autobahn_client::jobfiles::read_state(&ctl).unwrap();
+    st.ended_at_ms = Some(autobahn_client::jobfiles::now_ms() - 25 * 3600 * 1000);
+    autobahn_client::jobfiles::write_state(&ctl, &mut st, false).unwrap();
+    drop(lock);
+
+    // A read by another profile writes the mark, which moves `updated_at_ms`.
+    b.job(&id).await.unwrap();
+    assert!(state(&s, &id)["reported_profiles"].is_array());
+
+    assert_eq!(stop_hook(&s, &profile_a(&s), "s1"), "");
+    assert!(!a.jobs().await.iter().any(|j| j.id == id), "still listed");
 }
 
 /// AB-178: a dispatch writes the dispatching Claude Code session and its
@@ -1073,8 +1261,13 @@ async fn a_job_dispatched_through_a_symlinked_profile_is_reported_to_that_profil
         real.display().to_string().as_str()
     );
     kill_supervisor(&s, &job.id).await;
-    let j = wait_done(&d2, &job.id, 60).await;
-    assert_eq!(j.end.as_deref(), Some("supervisor_lost"), "{j:?}");
+    // AB-99: as in `a_recovered_job_keeps_its_dispatchers_profile`, watch
+    // the record rather than delivering the failure through a dispatcher, so
+    // the `notices` runs below still report it. The `job` call starts the
+    // recovery that ends the job.
+    d2.job(&job.id).await.unwrap();
+    let rec = wait_done_record(&s, &job.id, 60).await;
+    assert_eq!(rec["end"], json!("supervisor_lost"), "{rec}");
     let st = s.tmp.path().join("state");
     let hook = |profile: &Path, session: &str| {
         use std::io::Write;

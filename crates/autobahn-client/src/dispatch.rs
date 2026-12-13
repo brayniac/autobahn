@@ -518,19 +518,27 @@ impl Dispatcher {
         Layout::new(&self.state_dir)
     }
 
+    fn env_var(&self, name: &str) -> Option<&str> {
+        self.parent_env
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// This client's Claude Code profile, as [`jobfiles::profile_dir`] names
+    /// it.
+    fn profile(&self) -> Option<String> {
+        jobfiles::profile_dir(self.env_var("CLAUDE_CONFIG_DIR"), self.env_var("HOME"))
+    }
+
     /// The dispatcher identity recorded in a new job (AB-123): this
     /// client's Claude Code profile and its config file. `None` when the
     /// profile cannot be told (`CLAUDE_CONFIG_DIR` and `HOME` both unset);
     /// `notices` then never reports the job without `--any-profile`.
     fn dispatcher_id(&self) -> Option<jobfiles::DispatcherId> {
-        let get = |k: &str| {
-            self.parent_env
-                .iter()
-                .find(|(n, _)| n == k)
-                .map(|(_, v)| v.as_str())
-        };
+        let get = |k: &str| self.env_var(k);
         Some(jobfiles::DispatcherId {
-            profile: jobfiles::profile_dir(get("CLAUDE_CONFIG_DIR"), get("HOME"))?,
+            profile: self.profile()?,
             client_config: self.config_source.as_ref().map(|c| c.path.clone()),
             session: get("CLAUDE_CODE_SESSION_ID")
                 .filter(|v| !v.is_empty())
@@ -1468,7 +1476,9 @@ impl Dispatcher {
     /// `job`, with whether this caller may start a recovery.
     pub async fn job_with(&self, id: &str, find: bool) -> Result<Job> {
         let st = self.observe(id, find && self.may_find()).await?;
-        Ok(self.view(&st))
+        let job = self.view(&st);
+        self.note_delivered(&job).await;
+        Ok(job)
     }
 
     pub async fn jobs(&self) -> Vec<Job> {
@@ -1484,7 +1494,10 @@ impl Dispatcher {
             let Ok(st) = self.observe(&id, find && self.may_find()).await else {
                 continue;
             };
-            if st.phase == Phase::Done && now.saturating_sub(st.updated_at_ms) > 24 * 3600 * 1000 {
+            // The end time: a later state write, such as the mark for a
+            // delivered failure, moves `updated_at_ms`.
+            let ended = st.ended_at_ms.unwrap_or(st.updated_at_ms);
+            if st.phase == Phase::Done && now.saturating_sub(ended) > 24 * 3600 * 1000 {
                 continue;
             }
             let t = id
@@ -1495,7 +1508,13 @@ impl Dispatcher {
             out.push((t, st));
         }
         out.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.job.id.cmp(&a.1.job.id)));
-        out.iter().map(|(_, s)| self.view(s)).collect()
+        let mut jobs = Vec::with_capacity(out.len());
+        for (_, st) in &out {
+            let job = self.view(st);
+            self.note_delivered(&job).await;
+            jobs.push(job);
+        }
+        jobs
     }
 
     /// Wait up to `timeout` for a job to finish, then return its state.
@@ -1508,9 +1527,25 @@ impl Dispatcher {
         loop {
             let st = self.observe(id, find && self.may_find()).await?;
             if st.phase == Phase::Done || started.elapsed() >= timeout {
-                return Ok(self.view(&st));
+                let job = self.view(&st);
+                self.note_delivered(&job).await;
+                return Ok(job);
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
+    /// Record that a caller received this job's done state through
+    /// `wait_job`, `job_status` or `cancel_job`, so `notices` does not report
+    /// it to this client's profile again (AB-99). A dispatched worker's own
+    /// client does not mark: its caller is not the lead. Nor does a client
+    /// whose profile cannot be told. See [`jobfiles::mark_reported`].
+    async fn note_delivered(&self, job: &Job) {
+        if self.may_find()
+            && job.end.as_deref().is_some_and(|e| e != "succeeded")
+            && let Some(profile) = self.profile()
+        {
+            jobfiles::mark_reported(&self.layout().ctl(&job.id), &profile).await;
         }
     }
 
