@@ -307,6 +307,16 @@ pub struct WorkerInfo {
 
 /// Set in a dispatched worker's environment to the job id.
 pub const WORKER_ENV: &str = "AUTOBAHN_WORKER";
+/// Set in a `gateway = true` worker's environment to `[gateway].url`
+/// (docs/inference-gateway.md, A2).
+pub const GATEWAY_URL_ENV: &str = "AUTOBAHN_GATEWAY_URL";
+/// Set in a `gateway = true` worker's environment to the token read from
+/// `[gateway].token_file` when the job starts (docs/inference-gateway.md,
+/// A2).
+pub const GATEWAY_TOKEN_ENV: &str = "AUTOBAHN_GATEWAY_TOKEN";
+/// Set in every dispatched worker's environment to the server's ref for
+/// the task (docs/inference-gateway.md, A3).
+pub const TASK_ENV: &str = "AUTOBAHN_TASK";
 /// Set in a dispatched worker's environment to the dispatching client's
 /// state directory; `autobahn-client` reads it as `--state-dir`.
 pub const STATE_DIR_ENV: &str = "AUTOBAHN_STATE_DIR";
@@ -871,6 +881,15 @@ impl Dispatcher {
             bail!("{m}; {MISSING_ENV_FIX}");
         }
         let token = w.resolve_token(worker, &self.parent_env)?;
+        // A `gateway = true` worker's inference goes to the `[gateway]`
+        // endpoint. Resolve the URL and read the token file here, before
+        // the claim, so a missing or unreadable token file fails the
+        // dispatch with the task unchanged (docs/inference-gateway.md, A2).
+        let gateway_env = if w.gateway {
+            cfg.gateway.resolve(worker)?
+        } else {
+            Vec::new()
+        };
         let tracker = Arc::new(Tracker::new(server, &token));
         let repo = Repo::open(repo_dir).await?;
         let who: Value = tracker.call("whoami", json!({})).await?;
@@ -1150,6 +1169,13 @@ impl Dispatcher {
         // worker starts reads it and refuses pickup, checkpoint and
         // dispatch (see mcp.rs).
         worker_env.push((WORKER_ENV.into(), id.clone()));
+        // The server's ref for the task, after the allowlist: pi's tagging
+        // headers read it (docs/inference-gateway.md, A3).
+        worker_env.push((TASK_ENV.into(), task.to_string()));
+        // After the allowlist, like WORKER_ENV, so the worker's `env` list
+        // and the billing filter cannot drop them (docs/inference-gateway.md,
+        // A2).
+        worker_env.extend(gateway_env);
         let payload = Payload {
             token: Some(token),
             worker_env,
