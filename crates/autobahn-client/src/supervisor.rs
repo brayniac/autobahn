@@ -2243,7 +2243,11 @@ async fn prepare(sup: &Sup, prep: &mut Prepared) -> Result<(File, File)> {
     // and at finish in the job's worktree would then refuse every dispatch.
     let job_repo = Repo::open(&spec.worktree).await?;
     let push_target = job_repo.push_target(&spec.branch).await?;
-    crate::dispatch::check_push_config(&push_target, &spec.push)?;
+    // A `no_push` job pushes nothing, so nothing it reads here can redirect
+    // a push.
+    if !spec.no_push {
+        crate::dispatch::check_push_config(&push_target, &spec.push)?;
+    }
     let base_commit = job_repo.head().await?;
     // Before the snapshot, so this job does not report its own line as a
     // change to `info/exclude`.

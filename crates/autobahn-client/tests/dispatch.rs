@@ -463,6 +463,35 @@ async fn a_no_push_job_pushes_nothing_the_worker_leaves() {
     assert!(job.worktree.join("notes.txt").exists());
 }
 
+/// A `no_push` job is not refused for a push URL that is not its fetch URL:
+/// it pushes nothing, so the spawn check does not apply (AB-191).
+#[tokio::test]
+async fn a_no_push_job_is_not_refused_for_a_push_url() {
+    let s = setup().await;
+    let other = bare(&s, "fork.git");
+    git(
+        &s.repo,
+        &["config", "remote.origin.pushurl", other.to_str().unwrap()],
+    );
+    let good = script(&s, "good.sh", GOOD);
+    let d = dispatcher(&s, vec![("pi-local", worker(&good))]);
+    let job = d
+        .dispatch_opts(
+            "WEB-1",
+            "pi-local",
+            &s.repo,
+            JobOptions {
+                no_push: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    assert_eq!(git(&other, &["branch", "--list"]), "");
+}
+
 /// A canceled `no_push` job pushes nothing either. `cancel` kills the
 /// worker and the job finishes through `dispatch::finish`, so this covers
 /// finish's push guard (without `no_push` it pushes `task/web-2`). The
