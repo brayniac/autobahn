@@ -12,7 +12,8 @@ Status: open. The design is written in `docs/design.md`, "Stage 2: recovery
 that finishes jobs (AB-52)" (531c7e8, 847b6d1), revised for design review
 round 1 (1e5765e) and round 2 (1f3f4c1). Round 3 (attempt 01a270c0) found
 it ready, and the owner agreed it on 2026-12-13, choosing option (a) of
-every S14 question. Implementation is in progress.
+every S14 question. It is implemented on `task/ab-52`, with every S13 row
+as a test; it has not been reviewed or merged.
 
 ## Goal
 
@@ -179,6 +180,21 @@ and later ones on `task/ab-52`.
 - A first mutation script ran `cargo test -- --exact` with partial test
   names; a filter that matched nothing counted as red. Every mutation was
   run again with a script that requires a test to run and fail.
+  The re-run found five mutations that survived (S14, S16, S20, S22,
+  S27). S14, S20 and S22 got assertions on what the mutation changes (the
+  task branch stays put; the scan finishes jobs without a `wait_job`; no
+  attempt is built for a queued job). S16 and S27 got mutations that
+  reach the code the row describes: `is_own_release` returns false, and
+  `side_path` pushes to the task branch. All 40 runnable mutations then
+  turned their test red. S21 is a Linux-only unit test and was not run on
+  this Mac. Its mutation, dropping the `boot_id` comparison in
+  `ExitWatch::open`, cannot turn it red: `StartTime` equality already
+  includes `boot_id`.
+- Manual check from the S13 "Not tested" list: the 0.1.25 binary's
+  `job_status`, on a schema-2 job left in `running` with its supervisor and
+  worker dead, listed the job with the warning "state.json has schema 2,
+  newer than this client's 1 ... not recovered or canceled by this client",
+  and the job's `supervisors/<id>/` directory was unchanged afterwards.
 
 ## Ruled out
 
@@ -200,4 +216,4 @@ and later ones on `task/ab-52`.
 
 ## Left to do
 
-- Implement the design with the S13 test table, each mutation checked.
+- Review of the implementation (`/cs:review`), then the PR.

@@ -4420,7 +4420,8 @@ Where the AB-48 code differs from the text above, and why.
 
 Status: design reviewed in three rounds (attempts 01a270aa, 01a270b7,
 01a270c0) and agreed by the owner on 2026-12-13, who chose option (a) of
-every S14 question; implementation in progress on `task/ab-52`. File and
+every S14 question; implemented on `task/ab-52` with every S13 row as a
+test, not yet reviewed or merged. File and
 line references are to commit 5e4385a; server references are to `crates/autobahn-server/src/service/`
 (`tasks.rs`, `handoffs.rs`), client references to
 `crates/autobahn-client/src/`. Where this subsection and the stage-1 text
