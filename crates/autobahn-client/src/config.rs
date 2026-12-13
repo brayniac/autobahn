@@ -105,6 +105,11 @@ pub struct Config {
     /// this table is refused by clients from before it was added.
     #[serde(default)]
     pub resume: ResumeConfig,
+    /// The inference gateway whose URL and token a `gateway = true` worker
+    /// gets (docs/inference-gateway.md, A2). A client.toml with this table is
+    /// refused by clients from before it was added.
+    #[serde(default)]
+    pub gateway: GatewayConfig,
     /// Where a dispatched job may push other than its remote's fetch URL
     /// (docs/design.md, "Push target"). A client.toml with this table is
     /// refused by clients from before it was added.
@@ -134,6 +139,86 @@ pub struct ReviewConfig {
     pub tiers: bool,
     /// The model of a T1 review. Default: the session's model.
     pub t1_model: Option<String>,
+}
+
+/// `[gateway].lease_wait_s` when unset.
+pub const DEFAULT_LEASE_WAIT_S: u64 = 1800;
+/// `[gateway].lease_ttl_s` when unset.
+pub const DEFAULT_LEASE_TTL_S: u64 = 120;
+
+/// The `[gateway]` table: the inference endpoint whose URL and token a
+/// worker with `gateway = true` gets (docs/inference-gateway.md, A2). A
+/// client.toml with this table is refused by clients from before it was
+/// added.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GatewayConfig {
+    /// The endpoint's base URL, e.g. `http://gateway:8080`. Dispatch sets
+    /// it as `AUTOBAHN_GATEWAY_URL` for a `gateway = true` worker. pi's
+    /// `baseUrl` is this URL plus `/v1`, written literally: pi copies a
+    /// `baseUrl` unchanged.
+    #[serde(default)]
+    pub url: Option<String>,
+    /// A file whose contents are the gateway token. Dispatch reads
+    /// `[gateway].token_file` when the task is dispatched; a queued job keeps
+    /// the value read then. `AUTOBAHN_GATEWAY_TOKEN` is set to the contents
+    /// with trailing whitespace removed; a missing, unreadable or empty file
+    /// fails the dispatch before the claim.
+    #[serde(default)]
+    pub token_file: Option<PathBuf>,
+    /// Seconds to wait for a model's lease (docs/inference-gateway.md, A4).
+    /// Default 1800. `needs_lease`, `lease_wait_s` and `lease_ttl_s` are
+    /// parsed and have no effect yet.
+    #[serde(default)]
+    pub lease_wait_s: Option<u64>,
+    /// Lease lifetime in seconds (docs/inference-gateway.md, A4). Default
+    /// 120. Parsed and has no effect yet.
+    #[serde(default)]
+    pub lease_ttl_s: Option<u64>,
+}
+
+impl GatewayConfig {
+    /// `lease_wait_s`, default 1800.
+    pub fn lease_wait(&self) -> Duration {
+        Duration::from_secs(self.lease_wait_s.unwrap_or(DEFAULT_LEASE_WAIT_S))
+    }
+
+    /// `lease_ttl_s`, default 120.
+    pub fn lease_ttl(&self) -> Duration {
+        Duration::from_secs(self.lease_ttl_s.unwrap_or(DEFAULT_LEASE_TTL_S))
+    }
+
+    /// The environment variables a `gateway = true` worker gets, in the
+    /// order dispatch pushes them after the allowlist:
+    /// `AUTOBAHN_GATEWAY_URL` and `AUTOBAHN_GATEWAY_TOKEN`. A missing,
+    /// unreadable or empty token file is an error naming its path; the
+    /// dispatch fails before it claims the task.
+    pub fn resolve(&self, worker: &str) -> Result<Vec<(String, String)>> {
+        let url = self
+            .url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .with_context(|| {
+                format!("worker {worker} has gateway = true but [gateway] sets no url")
+            })?;
+        let token_file = self.token_file.as_ref().with_context(|| {
+            format!("worker {worker} has gateway = true but [gateway] sets no token_file")
+        })?;
+        let token = std::fs::read_to_string(token_file)
+            .with_context(|| format!("reading the gateway token file {}", token_file.display()))?;
+        let token = token.trim_end_matches(['\n', '\r', ' ', '\t']);
+        if token.is_empty() {
+            bail!(
+                "the gateway token file {} holds no token",
+                token_file.display()
+            );
+        }
+        Ok(vec![
+            ("AUTOBAHN_GATEWAY_URL".to_string(), url.to_string()),
+            ("AUTOBAHN_GATEWAY_TOKEN".to_string(), token.to_string()),
+        ])
+    }
 }
 
 /// The `[push]` table: push configuration a repository may have that
@@ -395,6 +480,22 @@ pub struct WorkerConfig {
     /// before it was added.
     #[serde(default)]
     pub max_jobs: Option<u32>,
+    /// `gateway = true` sets `AUTOBAHN_GATEWAY_URL` and
+    /// `AUTOBAHN_GATEWAY_TOKEN` in the worker's environment, after the
+    /// allowlist; the agent's own configuration sends its requests there
+    /// (docs/inference-gateway.md, A2).
+    /// A client.toml with this key is refused by clients from before it
+    /// was added. Never written to a job's `spec.json`, so a client from
+    /// before this key can still read the spec.
+    #[serde(default, skip_serializing)]
+    pub gateway: bool,
+    /// Marks a worker whose model needs a lease
+    /// (docs/inference-gateway.md, A4). `needs_lease`, `lease_wait_s` and
+    /// `lease_ttl_s` are parsed and have no effect yet. A client.toml with this
+    /// key is refused by clients from before it was added. Never written to
+    /// a job's `spec.json`.
+    #[serde(default, skip_serializing)]
+    pub needs_lease: bool,
     /// What this worker is good and bad at, shown to the dispatching session.
     pub notes: Option<String>,
     /// Format of the session record the agent writes to `{trajectory_dir}`,
@@ -657,6 +758,8 @@ mod tests {
             idle_timeout_minutes: None,
             result_grace_seconds: None,
             max_jobs: None,
+            gateway: false,
+            needs_lease: false,
             notes: None,
             trajectory_format: None,
             trajectory_stdout: false,
@@ -973,5 +1076,50 @@ mod tests {
                 .unwrap(),
             "tok"
         );
+    }
+
+    #[test]
+    fn parses_gateway() {
+        let cfg: Config = toml::from_str(
+            r#"
+            [gateway]
+            url = "http://gateway.test:8080"
+            token_file = "/run/autobahn/gateway-token"
+            [workers.pi-local]
+            agent = "pi"
+            model = "qwen3-coder"
+            billing = "local"
+            headless = true
+            command = ["pi", "-p", "{prompt}"]
+            gateway = true
+            needs_lease = true
+            "#,
+        )
+        .unwrap();
+        assert_eq!(cfg.gateway.url.as_deref(), Some("http://gateway.test:8080"));
+        assert_eq!(
+            cfg.gateway.token_file,
+            Some(PathBuf::from("/run/autobahn/gateway-token"))
+        );
+        // The lease keys default; a worker without `gateway` is unaffected.
+        assert_eq!(cfg.gateway.lease_wait(), Duration::from_secs(1800));
+        assert_eq!(cfg.gateway.lease_ttl(), Duration::from_secs(120));
+        assert!(cfg.workers["pi-local"].gateway);
+        assert!(cfg.workers["pi-local"].needs_lease);
+        // Neither new key is written to a job's spec.json.
+        let w = cfg.workers["pi-local"].clone();
+        let text = toml::to_string(&w).unwrap();
+        assert!(!text.contains("gateway"), "{text}");
+        assert!(!text.contains("needs_lease"), "{text}");
+        // An unknown key in [gateway] is refused, as elsewhere.
+        assert!(
+            toml::from_str::<Config>("[gateway]\nnope = true\n").is_err(),
+            "[gateway] must reject unknown fields"
+        );
+        // An absent [gateway] leaves the defaults in place.
+        let none: Config = toml::from_str("").unwrap();
+        assert_eq!(none.gateway.url, None);
+        assert_eq!(none.gateway.lease_wait(), Duration::from_secs(1800));
+        assert_eq!(none.gateway.lease_ttl(), Duration::from_secs(120));
     }
 }
