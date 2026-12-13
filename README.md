@@ -221,11 +221,14 @@ uploaded_retention_days = 1   # default 1; 0 removes at the next sweep
 build_dirs = ["target", "node_modules", ".venv"]   # the default; [] turns it off
 ```
 
-A job pushes to its remote's fetch URL. Dispatch refuses a repository whose
-remote has a push URL (`remote.<r>.pushurl`, `url.<base>.pushInsteadOf`) that
-is not its fetch URL, or whose own config (`.git/config`, `config.worktree`)
-sets `core.sshCommand` or `remote.<r>.receivepack`, because a worker's
-`git config` in an earlier job can leave any of these behind. List a value
+A job pushes to its remote's fetch URL, or to a URL listed in client.toml's
+`[push]` table. Dispatch refuses a repository where the job's branch would
+push anywhere else: a push URL (`remote.<r>.pushurl`,
+`url.<base>.pushInsteadOf`) that is not the job's remote's fetch URL, a
+`remote.pushDefault` or `branch.<b>.pushRemote` naming a remote whose push
+URL is not that fetch URL, or its own config (`.git/config`,
+`config.worktree`) setting `core.sshCommand` or `remote.<r>.receivepack`.
+A worker's `git config` in an earlier job can leave any of these behind. List a value
 you set on purpose in client.toml's `[push]` table. Push URLs are compared
 after normalising, so `https://github.com/me/repo` and
 `git@github.com:me/repo.git` match and need no entry; the other two are

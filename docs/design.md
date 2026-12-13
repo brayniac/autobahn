@@ -1047,9 +1047,15 @@ earlier job's worker left, or one still running wrote (AB-191). The
 supervisor therefore refuses the spawn (`dispatch::check_push_config`, called
 from `supervisor::prepare`) when:
 
-- a push URL differs from the fetch URL after `git::normalize_url`, unless
-  client.toml's `[push] urls` lists it (also normalised): "remote <r> pushes to
-  <url>, which is not its fetch URL <url>";
+- a push URL of the remote the branch pushes to differs from the fetch URL of
+  the job's own remote after `git::normalize_url`, unless client.toml's
+  `[push] urls` lists it (also normalised): "remote <r> pushes to <url>, which
+  is not remote <r>'s fetch URL <url>". The push URLs are those of the remote
+  `branch.<b>.pushRemote` or `remote.pushDefault` names, when either is set,
+  and the fetch URL is that of the job's remote, so a `remote.pushDefault`
+  naming a fork is refused unless the fork's URL is listed: "the job's branch
+  pushes to remote <fork> (branch.<b>.pushRemote or remote.pushDefault), which
+  pushes to <url>, which is not remote <r>'s fetch URL <url>";
 - `core.sshCommand` or `remote.<r>.receivepack` comes from the `local` or
   `worktree` scope (`git config --show-scope`; a file either includes reports
   the includer's scope), unless `[push] ssh_commands` or `[push]
@@ -1059,9 +1065,10 @@ from `supervisor::prepare`) when:
 The list is in client.toml because the repository's config is what a worker
 can write. A value from the global or system scope is not refused: a worker
 can write `~/.gitconfig` too, but that file is outside what dispatch tracks
-for the repository. The refusal happens before the worker starts and is
-returned by `dispatch`; the task goes back to the state it was dispatched
-from.
+for the repository. The refusal happens before the worker starts. `dispatch`
+returns it, or for a job that waited in its worker's queue, the job ends
+failed with it (`job_status`, `wait_job`). Either way the task goes back to
+the state it was dispatched from.
 
 Before each push of a worker's commits, at the end of the job and on the
 SIGTERM stop path, the remote's fetch URL (`git remote get-url`) and its push

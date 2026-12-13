@@ -29,10 +29,16 @@ changing a URL and were not compared at all.
   spawn.
 - `dispatch::check_push_config` (`crates/autobahn-client/src/dispatch.rs`),
   called from `supervisor::prepare` right after the push target is read,
-  refuses a push URL whose `normalize_url` differs from the fetch URL's, and a
+  refuses a push URL whose `normalize_url` differs from the fetch URL of the
+  job's own remote (`Spec.remote`), and a
   `local` or `worktree` scope `core.sshCommand` or `receivepack`, unless
   client.toml's new `[push]` table (`config::PushConfig`, copied into
   `Spec.push`) lists the value.
+- The push URLs checked are those of the remote the branch pushes to, which
+  `remote.pushDefault` or `branch.<b>.pushRemote` can make another remote.
+  The first version compared that remote's push URLs with its own fetch URL,
+  so a worker's `git remote add fork X; git config remote.pushDefault fork`
+  sent the next job's push to X with no warning (found in review of 6b5f8be).
 - `check_remote_unchanged` also compares the two values with those read at
   spawn before every push.
 - `docs/design.md` (push target section), README (`[push]`), CHANGELOG.
@@ -57,9 +63,18 @@ changing a URL and were not compared at all.
   list it.
 - A `no_push` job (a maintainer sweep's triage) skips the spawn check: it
   pushes nothing (`a_no_push_job_is_not_refused_for_a_push_url`).
-- A job whose state file predates `PushTarget.transport` reads it as unset,
-  so a client upgraded mid-job refuses its push if `core.sshCommand` is set
-  in any scope. `push_urls` had the same property in AB-39.
+- A job state file without `transport` reads it as unset. A supervisor
+  started before the upgrade keeps its own code, so no running job is
+  affected.
+- A `remote.pushDefault` or `branch.<b>.pushRemote` naming another remote is
+  handled by the same `[push] urls` list rather than its own refusal: what
+  matters is the URL the push reaches, and a deliberate fork setup lists the
+  fork's URL once. `remote_push_default_decides_where_the_job_pushes` now
+  lists the fork in `[push] urls`.
+- A refused spawn of a job that waited in its worker's queue is not returned
+  by `dispatch`, which already returned Ok; the job ends failed with the
+  refusal (`job_status`, `wait_job`) and the task goes back to the state it
+  was dispatched from.
 
 ## Ruled out
 
@@ -86,6 +101,15 @@ passes 31 tests, including the new
 `a_worker_set_receivepack_is_refused_before_pushing`,
 `a_worker_set_ssh_command_is_refused_before_pushing` and
 `a_receivepack_in_the_repository_config_needs_client_toml`.
+
+After the review fixes: `a_push_default_naming_another_remote_is_refused_at_spawn`
+fails on 6b5f8be (the fork receives `task/web-2`) and passes now.
+`an_ssh_command_in_the_repository_config_needs_client_toml` fails with the
+`core.sshCommand` refusal removed from `check_push_config`.
+`tests/push_transport.rs` (its own binary, because it sets
+`GIT_CONFIG_GLOBAL`) fails with `ScopedValue::in_repository` returning true
+for every scope, and with `push_transport` keeping the first entry instead of
+the last.
 
 Mutation: with the `check_push_config` call removed from `supervisor::prepare`,
 the first two fail because the second job's `task/web-2` branch is in the
