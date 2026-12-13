@@ -56,6 +56,14 @@ recommendation.
   `force_push();` was T1. Tested by
   `review_tier::tests::unusual_paths_keep_their_changed_lines` and
   `unreadable_lines_fail_closed`.
+- Every diff is read with `--text` and the patch with default context.
+  Review round 2 found two holes in the line-count check: a test file made
+  binary by a `.gitattributes` the change adds (or by a NUL byte) was
+  skipped as binary, so `force_push();` in it gave T1; and a `--unified=0`
+  patch can align hunks differently from `--numstat`, which made 998c81f's
+  CHANGELOG (110 lines by numstat, 108 in the patch) a false T2. Tested by
+  `binary_marked_files_keep_their_changed_lines` and
+  `a_changelog_rewrite_is_read_whole`.
 - `list_attempts` returns at most 100 attempts
   (`crates/autobahn-server/src/service/training.rs`, `LIMIT 100`). A task
   with that many gives T2 rather than paging, since no task has come near

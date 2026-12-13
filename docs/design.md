@@ -5621,7 +5621,10 @@ first:
   included) contains a `full_identifiers` substring (case-sensitive);
 - the changed lines of a text file could not be read from the patch (its
   line count from `--numstat` does not match the lines found for its path),
-  so the identifier rule could not be applied to it;
+  so the identifier rule could not be applied to it. Every diff is read
+  with `--text`, so a file git would treat as binary (a NUL byte, or a
+  `binary` attribute the change adds) has its lines read too, and the
+  patch with default context, as `--numstat` counts with it;
 - a test file is deleted (a rename counts as a delete and an add);
 - `.autobahn/review-tiers.toml` itself changes;
 - an earlier attempt of the task has a `reject` review (`list_attempts`),

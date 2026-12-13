@@ -485,9 +485,9 @@ fn unquote(q: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// The changed lines of each file in `git diff --unified=0 --no-renames
+/// The changed lines of each file in `git diff --no-renames --text
 /// --src-prefix=a/ --dst-prefix=b/` output, keyed by the file's path on the
-/// side that has it.
+/// side that has it. Context lines are skipped.
 pub fn parse_patch(out: &str) -> Vec<(String, Vec<String>)> {
     let mut files: Vec<(String, Vec<String>)> = Vec::new();
     let mut old: Option<String> = None;
@@ -570,8 +570,12 @@ pub async fn review_tier(
 /// raw paths of `--name-status -z` whatever the user's configuration:
 /// `diff.noprefix`, `diff.srcPrefix` and `diff.dstPrefix` are overridden by
 /// the explicit prefixes, and external diff drivers and textconv are off.
+/// `--text` prints the lines of a file git would treat as binary (a NUL
+/// byte, or a `binary` or `-diff` attribute in a `.gitattributes` the
+/// change itself adds), so the identifier rule still reads them.
 const DIFF_OPTS: &[&str] = &[
     "--no-renames",
+    "--text",
     "--no-color",
     "--no-ext-diff",
     "--no-textconv",
@@ -643,7 +647,9 @@ pub async fn review_tier_with(
     };
     let names = parse_name_status(&diff(&["--name-status", "-z"]).await?)?;
     let counts = parse_numstat(&diff(&["--numstat", "-z"]).await?)?;
-    let patch = parse_patch(&diff(&["--unified=0"]).await?);
+    // Default context, as `--numstat` counts with it: `--unified=0` can
+    // align hunks differently and count other lines (998c81f's CHANGELOG).
+    let patch = parse_patch(&diff(&[]).await?);
     let files = join(names, &counts, patch);
     Ok((
         classify(&rules, &files, rejected),
@@ -1368,6 +1374,57 @@ mod tests {
         git(dir, &["add", "-A"]);
         git(dir, &["commit", "-q", "-m", "c"]);
         git(dir, &["rev-parse", "HEAD"])
+    }
+
+    /// A file made binary by a `.gitattributes` the change adds, or by a NUL
+    /// byte, still has its changed lines read: `force_push();` in it is T2.
+    #[tokio::test]
+    async fn binary_marked_files_keep_their_changed_lines() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path();
+        git(d, &["init", "-q", "-b", "main"]);
+        write(d, "README.md", "x\n");
+        let base = commit(d);
+        write(d, "crates/a/tests/.gitattributes", "*.rs binary\n");
+        write(d, "crates/a/tests/a.rs", "fn t() { force_push(); }\n");
+        write(d, "crates/a/tests/b.rs", "// \0\nfn t() { force_push(); }\n");
+        commit(d);
+        let (c, ..) = review_tier(d, &base, "HEAD", &[]).await.unwrap();
+        assert_eq!(c.tier, Tier::T2, "{:?}", c.reasons);
+        for name in ["a.rs", "b.rs"] {
+            let want = format!("a changed line of crates/a/tests/{name} contains \"force_push\"");
+            assert!(c.reasons.contains(&want), "{:?}", c.reasons);
+        }
+    }
+
+    /// The changelog of 998c81f (Version 0.1.9): `--numstat` counts 110
+    /// changed lines, and a `--unified=0` patch aligns the hunks differently
+    /// and finds 108. Read with default context, the counts agree and the
+    /// change is not reported unreadable.
+    #[tokio::test]
+    async fn a_changelog_rewrite_is_read_whole() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path();
+        git(d, &["init", "-q", "-b", "main"]);
+        write(
+            d,
+            "CHANGELOG.md",
+            include_str!("../tests/fixtures/review_tier/changelog-before.md"),
+        );
+        let base = commit(d);
+        write(
+            d,
+            "CHANGELOG.md",
+            include_str!("../tests/fixtures/review_tier/changelog-after.md"),
+        );
+        commit(d);
+        let (c, ..) = review_tier(d, &base, "HEAD", &[]).await.unwrap();
+        assert!(
+            !c.reasons.iter().any(|r| r.contains("could not be read")),
+            "{:?}",
+            c.reasons
+        );
+        assert_eq!(c.tier, Tier::T1, "{:?}", c.reasons);
     }
 
     /// The rules are read at base: a head that removes an entry and uses it
