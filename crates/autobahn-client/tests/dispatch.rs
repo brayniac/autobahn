@@ -1217,135 +1217,141 @@ async fn a_changed_remote_url_is_not_pushed_to() {
     assert_eq!(git(&s.remote, &["branch", "--list", "task/*"]), "");
 }
 
+/// A bare repository beside the test's remote.
+fn bare(s: &Setup, name: &str) -> PathBuf {
+    let path = s.tmp.path().join(name);
+    git(
+        s.tmp.path(),
+        &["init", "--bare", "-q", "-b", "main", path.to_str().unwrap()],
+    );
+    path
+}
+
+/// Dispatch a worker that runs `config` and succeeds, and check that its push
+/// was refused for a changed push URL with nothing reaching `other` or the
+/// remote.
+async fn assert_push_url_change_is_refused(s: &Setup, config: &str, other: &Path) {
+    let w = script(
+        s,
+        "redirect.sh",
+        &format!(
+            "{config}\n\
+             echo x > x.txt\n\
+             printf '## Goal\\nx\\n' > \"$AUTOBAHN_HANDOFF_PATH\""
+        ),
+    );
+    let d = dispatcher(s, vec![("pi-local", worker(&w))]);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(git(other, &["branch", "--list"]), "");
+    assert_eq!(git(&s.remote, &["branch", "--list", "task/*"]), "");
+    assert_eq!(job.state, JobState::Failed, "{:?}", job.error);
+    let err = job.error.clone().unwrap_or_default();
+    assert!(
+        err.contains("remote origin's push URL changed during the job; not pushing"),
+        "{err}"
+    );
+}
+
 /// A worker that gives the remote a `pushurl` does not redirect the push: the
-/// fetch URL is unchanged, so only `git remote get-url --push` shows it
-/// (AB-39).
+/// fetch URL is unchanged (AB-39).
 #[tokio::test]
 async fn a_worker_set_pushurl_is_refused_before_pushing() {
     let s = setup().await;
-    let other = s.tmp.path().join("pushed-to.git");
-    git(
-        s.tmp.path(),
-        &["init", "--bare", "-q", "-b", "main", other.to_str().unwrap()],
-    );
-    let w = script(
-        &s,
-        "pushurl.sh",
-        &format!(
-            "git config remote.origin.pushurl {}\n\
-             echo x > x.txt\n\
-             printf '## Goal\\nx\\n' > \"$AUTOBAHN_HANDOFF_PATH\"",
-            other.display()
-        ),
-    );
-    let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
-    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
-    assert_eq!(job.state, JobState::Failed, "{:?}", job.error);
-    let err = job.error.clone().unwrap_or_default();
-    assert!(
-        err.contains("remote origin's push URL changed during the job; not pushing"),
-        "{err}"
-    );
-    assert_eq!(git(&other, &["branch", "--list"]), "");
-    assert_eq!(git(&s.remote, &["branch", "--list", "task/*"]), "");
+    let other = bare(&s, "pushed-to.git");
+    let config = format!("git config remote.origin.pushurl {}", other.display());
+    assert_push_url_change_is_refused(&s, &config, &other).await;
 }
 
-/// A worker that sets `url.<base>.pushInsteadOf` for the remote's URL does not
-/// redirect the push either: the fetch URL and the remote's URL both still read
-/// as before, and only the push URL differs (AB-39).
+/// Nor does `url.<base>.pushInsteadOf` for the remote's URL (AB-39).
 #[tokio::test]
 async fn a_worker_set_push_instead_of_is_refused_before_pushing() {
     let s = setup().await;
-    let other = s.tmp.path().join("instead-of.git");
-    git(
-        s.tmp.path(),
-        &["init", "--bare", "-q", "-b", "main", other.to_str().unwrap()],
+    let other = bare(&s, "instead-of.git");
+    let config = format!(
+        "git config url.{}.pushInsteadOf {}",
+        other.display(),
+        s.remote.display()
     );
-    let w = script(
-        &s,
-        "instead-of.sh",
-        &format!(
-            "git config url.{}.pushInsteadOf {}\n\
-             echo x > x.txt\n\
-             printf '## Goal\\nx\\n' > \"$AUTOBAHN_HANDOFF_PATH\"",
-            other.display(),
-            s.remote.display()
-        ),
-    );
-    let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
-    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
-    assert_eq!(job.state, JobState::Failed, "{:?}", job.error);
-    let err = job.error.clone().unwrap_or_default();
-    assert!(
-        err.contains("remote origin's push URL changed during the job; not pushing"),
-        "{err}"
-    );
-    assert_eq!(git(&other, &["branch", "--list"]), "");
-    assert_eq!(git(&s.remote, &["branch", "--list", "task/*"]), "");
+    assert_push_url_change_is_refused(&s, &config, &other).await;
 }
 
-/// The push target records both URLs: `git remote get-url --push` may name a
-/// repository the fetch URL does not (AB-39).
+/// A second push URL, added after one naming the remote itself, receives the
+/// push too, so every push URL is compared and not only the first (AB-39).
 #[tokio::test]
-async fn the_push_target_records_the_push_url() {
-    use autobahn_client::git::Repo;
+async fn a_worker_added_second_pushurl_is_refused_before_pushing() {
     let s = setup().await;
-    let fork = s.tmp.path().join("fork.git");
-    git(
-        s.tmp.path(),
-        &["init", "--bare", "-q", "-b", "main", fork.to_str().unwrap()],
+    let other = bare(&s, "second.git");
+    let config = format!(
+        "git config --add remote.origin.pushurl {}\n\
+         git config --add remote.origin.pushurl {}",
+        s.remote.display(),
+        other.display()
     );
-    git(
-        &s.repo,
-        &["config", "remote.origin.pushurl", fork.to_str().unwrap()],
-    );
-    let repo = Repo::open(&s.repo).await.unwrap();
-    let t = repo.push_target("task/ab-1").await.unwrap();
-    assert_eq!(t.url, s.remote.display().to_string());
-    assert_eq!(t.push_url, fork.display().to_string());
-    assert_eq!(repo.push_target("task/ab-1").await.unwrap().push_url, t.push_url);
-    // Without a push URL the two are the same, so nothing is reported.
-    git(&s.repo, &["config", "--unset", "remote.origin.pushurl"]);
-    let t = repo.push_target("task/ab-1").await.unwrap();
-    assert_eq!(t.push_url, t.url);
+    assert_push_url_change_is_refused(&s, &config, &other).await;
 }
 
-/// A repository with `extensions.worktreeConfig` dispatches and pushes: the
-/// main worktree's worktree-specific config is inherited by a job's worktree,
-/// and both of the client's reads of the remote are of the job's worktree, so
-/// nothing is refused for a URL that did not change (AB-39).
+/// A push URL the repository already had is used, and reported in the job's
+/// warnings since the handoff's `code.repo` names the fetch URL (AB-39).
 #[tokio::test]
-async fn a_repository_with_worktree_config_dispatches_and_pushes() {
+async fn a_push_url_set_before_the_job_is_used_and_reported() {
     let s = setup().await;
-    git(&s.repo, &["config", "extensions.worktreeConfig", "true"]);
-    let elsewhere = s.tmp.path().join("elsewhere.git");
-    git(
-        s.tmp.path(),
-        &["init", "--bare", "-q", "-b", "main", elsewhere.to_str().unwrap()],
-    );
-    // Only the main worktree reads this: a linked worktree, including the job's,
-    // does not, and a push default it does not have would make the spawn-time
-    // remote name differ from the finish-time one.
-    git(&s.repo, &["config", "--worktree", "remote.pushDefault", "fork"]);
+    // Another path to the same repository, so reading the branch back through
+    // the fetch URL still finds the commit.
+    let alias = s.tmp.path().join("alias.git");
+    std::os::unix::fs::symlink(&s.remote, &alias).unwrap();
     git(
         &s.repo,
-        &["remote", "add", "fork", elsewhere.to_str().unwrap()],
+        &["config", "remote.origin.pushurl", alias.to_str().unwrap()],
     );
     let good = script(&s, "good.sh", GOOD);
     let d = dispatcher(&s, vec![("pi-local", worker(&good))]);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
     let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
-    let code = job.code.unwrap();
-    // The remote the main worktree's config.worktree prefers, which its
-    // worktrees inherit.
-    assert_eq!(
-        git(&elsewhere, &["rev-parse", "refs/heads/task/web-1"]),
-        code.commit
+    assert_eq!(job.code.unwrap().repo, s.remote.display().to_string());
+    assert!(
+        job.warnings
+            .iter()
+            .any(|w| w.contains("push URL differs") && w.contains(alias.to_str().unwrap())),
+        "{:?}",
+        job.warnings
     );
-    assert_eq!(git(&s.remote, &["branch", "--list", "task/*"]), "");
+}
+
+/// With `extensions.worktreeConfig`, the main worktree and a job's worktree
+/// can resolve a remote differently: `git worktree add` copies
+/// `config.worktree`, and a relative `include.path` in the copy does not find
+/// the file beside the original. The URL read at spawn and the one read
+/// before the push both come from the job's worktree, so the job pushes
+/// (AB-39).
+#[tokio::test]
+async fn a_repository_with_worktree_config_dispatches_and_pushes() {
+    let s = setup().await;
+    git(&s.repo, &["config", "extensions.worktreeConfig", "true"]);
+    git(
+        &s.repo,
+        &["config", "--worktree", "include.path", "main-only.inc"],
+    );
+    let other = bare(&s, "main-only.git");
+    std::fs::write(
+        s.repo.join(".git/main-only.inc"),
+        format!(
+            "[url \"{}\"]\n\tinsteadOf = {}\n",
+            other.display(),
+            s.remote.display()
+        ),
+    )
+    .unwrap();
+    let good = script(&s, "good.sh", GOOD);
+    let d = dispatcher(&s, vec![("pi-local", worker(&good))]);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    assert_eq!(
+        git(&s.remote, &["rev-parse", "refs/heads/task/web-1"]),
+        job.code.unwrap().commit
+    );
 }
 
 /// A worker (or a migration of the repository's remotes) that respells the

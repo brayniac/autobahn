@@ -73,11 +73,11 @@ pub struct Repo {
 pub struct PushTarget {
     pub remote: String,
     pub url: String,
-    /// Where `git push` to `remote` sends the branch: `remote.<remote>.pushurl`
-    /// if the repository sets one, else [`PushTarget::url`]. `git remote
-    /// get-url --push <remote>` prints it; plain `get-url` does not, so a worker
-    /// that sets a push URL is not seen by the fetch URL check alone (AB-39).
-    pub push_url: String,
+    /// Every URL `git push` to `remote` sends the branch to, with credentials
+    /// removed ([`Repo::push_urls`]). Empty in a job state file written before
+    /// this field existed.
+    #[serde(default)]
+    pub push_urls: Vec<String>,
     pub remote_branch: String,
     /// Whether the push should set the upstream (the branch had none).
     pub set_upstream: bool,
@@ -303,11 +303,8 @@ impl Repo {
             .git(&["remote", "get-url", &remote])
             .await
             .with_context(|| format!("no remote named {remote:?}"))?;
-        // The URL `git push` to this remote uses, which follows
-        // `remote.<remote>.pushurl` and `url.<base>.pushInsteadOf` and so may
-        // differ from the fetch URL above.
-        let push_url = self
-            .git(&["remote", "get-url", "--push", &remote])
+        let push_urls = self
+            .push_urls(&remote)
             .await
             .with_context(|| format!("no remote named {remote:?}"))?;
         if PROTECTED.contains(&branch) {
@@ -335,10 +332,23 @@ impl Repo {
         Ok(PushTarget {
             remote,
             url: redact_repo_url(&url),
-            push_url: redact_repo_url(&push_url),
+            push_urls,
             remote_branch,
             set_upstream,
         })
+    }
+
+    /// Every URL `git push <remote>` sends to, with credentials removed.
+    /// These follow `remote.<remote>.pushurl` and `url.<base>.pushInsteadOf`,
+    /// which plain `git remote get-url` does not print, and a remote can have
+    /// several: `--all` lists them, where `--push` alone prints the first.
+    pub async fn push_urls(&self, remote: &str) -> Result<Vec<String>> {
+        Ok(self
+            .git(&["remote", "get-url", "--push", "--all", remote])
+            .await?
+            .lines()
+            .map(redact_repo_url)
+            .collect())
     }
 
     /// Commit everything a checkpoint should include. Returns the new HEAD
