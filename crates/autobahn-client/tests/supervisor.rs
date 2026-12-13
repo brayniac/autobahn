@@ -8,7 +8,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
-use autobahn_client::config::{Billing, Config, WorkerConfig};
+use autobahn_client::config::{Billing, Config, SweepConfig, WorkerConfig};
 use autobahn_client::dispatch::{DispatchHooks, Dispatcher, JobState, Options};
 use autobahn_client::supervisor::Hooks;
 use autobahn_client::tracker::Tracker;
@@ -273,8 +273,27 @@ fn sleeper() {
             .unwrap();
         std::thread::spawn(move || child.wait());
     }
+    // A server (AB-80): a listening socket whose port is written to the
+    // named file. With `AUTOBAHN_TEST_IGNORE_TERM`, SIGTERM does not stop it.
+    let _listener = std::env::var_os("AUTOBAHN_TEST_LISTEN").map(|portfile| {
+        if std::env::var_os("AUTOBAHN_TEST_IGNORE_TERM").is_some() {
+            // SAFETY: setting a signal to be ignored has no preconditions.
+            unsafe {
+                libc::signal(libc::SIGTERM, libc::SIG_IGN);
+            }
+        }
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        std::fs::write(portfile, l.local_addr().unwrap().port().to_string()).unwrap();
+        l
+    });
     if std::env::var_os("AUTOBAHN_TEST_SLEEP").is_some() {
-        std::thread::sleep(Duration::from_secs(60));
+        // Longer than any test waits, for a helper a test expects something
+        // else to end.
+        let secs = match std::env::var_os("AUTOBAHN_TEST_LISTEN") {
+            Some(_) => 300,
+            None => 60,
+        };
+        std::thread::sleep(Duration::from_secs(secs));
     }
 }
 
@@ -305,6 +324,7 @@ struct D {
     /// Added to the parent environment the dispatcher is built with.
     extra_env: Vec<(String, String)>,
     profile: Option<String>,
+    sweep: SweepConfig,
 }
 
 impl D {
@@ -320,11 +340,15 @@ impl D {
             state: None,
             extra_env: Vec::new(),
             profile: None,
+            sweep: SweepConfig::default(),
         }
     }
 
     fn build(self, s: &Setup) -> Arc<Dispatcher> {
-        let mut cfg = Config::default();
+        let mut cfg = Config {
+            sweep: self.sweep,
+            ..Config::default()
+        };
         for (n, w) in self.workers {
             cfg.workers.insert(n, w);
         }
@@ -6658,4 +6682,190 @@ async fn a_workers_client_does_not_resume_parked_experiment_tasks() {
     assert!(attempts(&s, &done).await.is_empty());
     client.stdin = None;
     let _ = client.child.wait().await;
+}
+
+/// A copy of this test binary named `name`, so that it runs as a process of
+/// that executable name (AB-80).
+fn named_helper(s: &Setup, name: &str) -> PathBuf {
+    let dir = s.tmp.path().join("bin");
+    std::fs::create_dir_all(&dir).unwrap();
+    let to = dir.join(name);
+    std::fs::copy(std::env::current_exe().unwrap(), &to).unwrap();
+    to
+}
+
+/// Shell lines that start `helper` as a listening server in a session of its
+/// own, orphaned, and wait for it to listen. Its pid is written to
+/// `<name>.pid` in the job directory and its port to `<name>.port`.
+fn start_server_sh(helper: &Path, name: &str, env: &str) -> String {
+    format!(
+        "( {env} AUTOBAHN_TEST_SETSID=1 AUTOBAHN_TEST_SLEEP=1 HYGIENE_SKIP=1 \
+         AUTOBAHN_TEST_LISTEN=\"$AUTOBAHN_JOB_DIR/{name}.port\" '{helper}' \
+         --exact sleeper --ignored --quiet > /dev/null 2>&1 & \
+         echo $! > \"$AUTOBAHN_JOB_DIR/{name}.pid\" )\n\
+         while [ ! -s \"$AUTOBAHN_JOB_DIR/{name}.port\" ]; do sleep 0.05; done\n",
+        helper = helper.display(),
+    )
+}
+
+/// Shell lines that wait until the process in `<name>.pid` is gone or a
+/// zombie.
+fn wait_gone_sh(name: &str) -> String {
+    format!(
+        "pid=$(cat \"$AUTOBAHN_JOB_DIR/{name}.pid\")\n\
+         while st=$(ps -o stat= -p \"$pid\") && [ \"${{st#Z}}\" = \"$st\" ]; do sleep 0.2; done\n"
+    )
+}
+
+fn warnings_of(j: &autobahn_client::dispatch::Job) -> String {
+    j.warnings.join("\n")
+}
+
+/// AB-80: a process on the `[sweep]` keep list (here by default, `sccache`)
+/// that the worker detached survives the job and is named as kept.
+#[tokio::test]
+async fn the_job_end_keeps_a_process_on_the_keep_list() {
+    let s = setup().await;
+    let helper = named_helper(&s, "sccache");
+    let body = format!(
+        "{}while [ ! -f \"$AUTOBAHN_JOB_DIR/go\" ]; do sleep 0.1; done\n\
+         printf '## Goal\\nx\\n## Done\\ndaemon\\n' > \"$AUTOBAHN_HANDOFF_PATH\"\n",
+        start_server_sh(&helper, "daemon", "")
+    );
+    let mut d = D::new(worker(&script(&s, "daemon.sh", &body)));
+    d.hooks.sweep_scope = Some(s.tmp.path().to_path_buf());
+    let d = d.build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let dir = job_dir(&s, &job.id);
+    // The job's end removes these files.
+    wait_file(&dir.join("daemon.port"), 30).await;
+    let pid = read_pid(&dir.join("daemon.pid"));
+    std::fs::write(dir.join("go"), "").unwrap();
+    let j = wait_done(&d, &job.id, 60).await;
+    let survived = alive(pid);
+    kill(pid, libc::SIGKILL);
+    let warnings = warnings_of(&j);
+    assert!(survived, "the kept daemon was killed: {warnings}");
+    let kept = warnings
+        .lines()
+        .find(|w| w.contains("[sweep] keep list; kept running:"))
+        .unwrap_or_else(|| panic!("no kept warning: {warnings}"));
+    assert!(kept.contains(&format!("pid {pid} ")), "{kept}");
+    assert!(kept.contains("sccache"), "{kept}");
+    assert!(!warnings.contains("killed:"), "{warnings}");
+}
+
+/// AB-80: a `llama-server` the worker started is stopped by the 30 s check
+/// while the job runs, and named with its port in the job's warnings and
+/// supervisor.log. This runs at the real interval.
+#[tokio::test]
+async fn an_engine_is_stopped_while_the_job_runs() {
+    let s = setup().await;
+    let helper = named_helper(&s, "llama-server");
+    let body = format!(
+        "{}{}touch \"$AUTOBAHN_JOB_DIR/gone\"\n\
+         while [ ! -f \"$AUTOBAHN_JOB_DIR/go\" ]; do sleep 0.1; done\n\
+         printf '## Goal\\nx\\n## Done\\nengine\\n' > \"$AUTOBAHN_HANDOFF_PATH\"\n",
+        start_server_sh(&helper, "engine", ""),
+        wait_gone_sh("engine"),
+    );
+    let mut d = D::new(worker(&script(&s, "engine.sh", &body)));
+    d.hooks.sweep_scope = Some(s.tmp.path().to_path_buf());
+    let d = d.build(&s);
+    let started = std::time::Instant::now();
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let dir = job_dir(&s, &job.id);
+    wait_file(&dir.join("engine.port"), 30).await;
+    let pid = read_pid(&dir.join("engine.pid"));
+    let port = read_pid(&dir.join("engine.port"));
+    let t = std::time::Instant::now();
+    while !dir.join("gone").exists() && t.elapsed() < Duration::from_secs(60) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let stopped = dir.join("gone").exists();
+    let after = started.elapsed();
+    let phase = state(&s, &job.id)["phase"].clone();
+    let log = std::fs::read_to_string(ctl(&s, &job.id).join("supervisor.log")).unwrap();
+    std::fs::write(dir.join("go"), "").unwrap();
+    if !stopped {
+        kill(pid, libc::SIGKILL);
+    }
+    let j = wait_done(&d, &job.id, 60).await;
+    assert!(stopped, "the engine was still running after {after:?}");
+    assert_eq!(phase, "running");
+    let warnings = warnings_of(&j);
+    let note = warnings
+        .lines()
+        .find(|w| w.contains("inference engine while it ran"))
+        .unwrap_or_else(|| panic!("no engine warning: {warnings}"));
+    for want in [
+        format!("pid {pid} "),
+        "llama-server".to_string(),
+        format!("listening on port {port}"),
+    ] {
+        assert!(note.contains(&want), "{want:?} not in {note}");
+    }
+    let logged = log
+        .lines()
+        .find(|l| l.contains("inference engine while it ran"))
+        .unwrap_or_else(|| panic!("not logged: {log}"));
+    assert!(
+        logged.contains(&format!("listening on port {port}")),
+        "{logged}"
+    );
+}
+
+/// AB-80: during the job only known engines are stopped. A test server and
+/// an engine name on the keep list keep running; an engine named in
+/// `[sweep] engines` that ignores SIGTERM gets SIGKILL. The check runs
+/// every 200 ms here.
+#[tokio::test]
+async fn only_known_engines_are_stopped_while_the_job_runs() {
+    let s = setup().await;
+    let server = named_helper(&s, "test-server");
+    let kept = named_helper(&s, "ollama");
+    let engine = named_helper(&s, "my-engine");
+    let body = format!(
+        "{}{}{}{}sleep 1\ntouch \"$AUTOBAHN_JOB_DIR/gone\"\n\
+         while [ ! -f \"$AUTOBAHN_JOB_DIR/go\" ]; do sleep 0.1; done\n\
+         printf '## Goal\\nx\\n## Done\\nservers\\n' > \"$AUTOBAHN_HANDOFF_PATH\"\n",
+        start_server_sh(&server, "server", ""),
+        start_server_sh(&kept, "kept", ""),
+        start_server_sh(&engine, "engine", "AUTOBAHN_TEST_IGNORE_TERM=1"),
+        wait_gone_sh("engine"),
+    );
+    let mut d = D::new(worker(&script(&s, "servers.sh", &body)));
+    d.hooks.sweep_scope = Some(s.tmp.path().to_path_buf());
+    d.hooks.engine_every_ms = Some(200);
+    d.sweep = SweepConfig {
+        keep: vec!["ollama".into()],
+        engines: vec!["my-engine".into()],
+    };
+    let d = d.build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let dir = job_dir(&s, &job.id);
+    wait_file(&dir.join("engine.port"), 30).await;
+    let pids = ["server", "kept", "engine"].map(|n| read_pid(&dir.join(format!("{n}.pid"))));
+    let t = std::time::Instant::now();
+    while !dir.join("gone").exists() && t.elapsed() < Duration::from_secs(30) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let stopped = dir.join("gone").exists();
+    let running = pids.map(alive);
+    std::fs::write(dir.join("go"), "").unwrap();
+    let j = wait_done(&d, &job.id, 60).await;
+    for p in pids {
+        kill(p, libc::SIGKILL);
+    }
+    let warnings = warnings_of(&j);
+    assert!(stopped, "the engine was not stopped: {warnings}");
+    assert_eq!(running, [true, true, false], "{warnings}");
+    let note = warnings
+        .lines()
+        .find(|w| w.contains("inference engine while it ran"))
+        .unwrap_or_else(|| panic!("no engine warning: {warnings}"));
+    assert!(note.contains(&format!("pid {} ", pids[2])), "{note}");
+    for p in [pids[0], pids[1]] {
+        assert!(!note.contains(&format!("pid {p} ")), "{note}");
+    }
 }

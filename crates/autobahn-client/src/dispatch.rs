@@ -3964,7 +3964,7 @@ mod tests {
         );
         assert_ne!(
             prompt_template_version(),
-            "c4aeac7cd201fec364c3394d4ab4ef34402a62c885fa262b977e06da153f1fd4"
+            "98814a8a2fad613854c095da4917196c25e0a8665804fe035632df08cae32b77"
         );
     }
 
@@ -3974,7 +3974,7 @@ mod tests {
     fn template_version_is_pinned() {
         assert_eq!(
             prompt_template_version(),
-            "c4aeac7cd201fec364c3394d4ab4ef34402a62c885fa262b977e06da153f1fd4"
+            "98814a8a2fad613854c095da4917196c25e0a8665804fe035632df08cae32b77"
         );
     }
 
