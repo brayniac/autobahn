@@ -650,6 +650,127 @@ async fn a_call_held_by_two_transcripts_switches_to_neither() {
     );
 }
 
+/// A line the caller's transcript wrote after the call's `tool_use` line:
+/// a sibling tool's result written at `ts`, here `size` bytes of one.
+fn sibling_result(ts: &str, size: usize) -> String {
+    let mut s = format!(
+        r#"{{"type":"user","timestamp":"{ts}","message":{{"content":[{{"type":"tool_result","tool_use_id":"toolu_other","content":""#
+    );
+    s.push_str(&"a".repeat(size));
+    s.push_str("\"}]}}\n");
+    s
+}
+
+/// AB-190: a tool result written after the call's `tool_use` line pushes the
+/// line back. Here it is 400 lines of 1 KiB in one transcript and one line of
+/// 1 MiB in another; both are found, so both switch. With the fixed 256 KiB
+/// tail this recorded the default. The lines are timed now, since the search
+/// does not read lines older than its recency window.
+#[tokio::test]
+async fn a_call_more_than_a_tail_back_is_still_found() {
+    let (_svc, _alice, client, profile, _tmp) = serve_with(|app, _, _| app).await;
+    let dir = profile.join("projects/-Users-x-repo");
+
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    // Many small lines after the call: 400 KiB of them.
+    let mut many = tool_use("toolu_many", &now, 1);
+    for _ in 0..400 {
+        many.push_str(&sibling_result(&now, 1024));
+    }
+    assert!(many.len() > 256 * 1024);
+    std::fs::write(dir.join("lead-2.jsonl"), &many).unwrap();
+
+    // One huge line after the call: 1 MiB of it.
+    let mut one = tool_use("toolu_big", &now, 1);
+    one.push_str(&sibling_result(&now, 1024 * 1024));
+    std::fs::write(dir.join("lead-3.jsonl"), &one).unwrap();
+
+    for (id, session) in [("toolu_many", "lead-2"), ("toolu_big", "lead-3")] {
+        let r = client
+            .record_lead_usage_default(&profile, "WEB", "lead-1", Some(id))
+            .await
+            .unwrap();
+        assert_eq!(r.session_id, session, "{id}: {}", r.note);
+        assert_eq!(r.switched_from.as_deref(), Some("lead-1"), "{id}");
+        assert!(r.transcript.ends_with(&format!("{session}.jsonl")), "{id}");
+    }
+}
+
+/// AB-190: a call a Claude Code subagent made holds its `tool_use` in
+/// `<session id>/subagents/agent-<agent id>.jsonl`, not in the session's own
+/// transcript. The parent session is recorded, since it is the one whose
+/// usage the subagent's messages are stored with.
+#[tokio::test]
+async fn a_call_held_by_a_subagent_switches_to_its_parent_session() {
+    let (svc, alice, client, profile, _tmp) = serve_with(|app, _, _| app).await;
+    let dir = profile.join("projects/-Users-x-repo");
+    let sub = dir.join("lead-2").join("subagents");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(
+        dir.join("lead-2.jsonl"),
+        msg("m0", "2026-12-10T00:59:59Z", 1),
+    )
+    .unwrap();
+    std::fs::write(
+        sub.join("agent-a.jsonl"),
+        sub_msg("s1", "2026-12-10T01:00:00Z", 5) + &tool_use("toolu_A", "2026-12-10T01:00:01Z", 5),
+    )
+    .unwrap();
+
+    let r = client
+        .record_lead_usage_default(&profile, "WEB", "lead-1", Some("toolu_A"))
+        .await
+        .unwrap();
+    assert_eq!(r.session_id, "lead-2", "{}", r.note);
+    assert_eq!(r.switched_from.as_deref(), Some("lead-1"));
+    // The note names the file that held the call, and the session recorded is
+    // the parent, whose recording reads the subagent directory too.
+    assert!(r.note.contains("agent-a.jsonl"), "{}", r.note);
+    assert_eq!(
+        r.transcript,
+        profile
+            .join("projects/-Users-x-repo/lead-2.jsonl")
+            .display()
+            .to_string()
+    );
+
+    // The subagent's messages are stored with the parent session, which is
+    // what the call recorded.
+    let p = svc.project_usage(&alice, "WEB").await.unwrap();
+    assert_eq!(p.lead.totals.input_tokens, 11, "{}", r.note);
+}
+
+/// AB-190: a subagent that runs longer than the recency window while its
+/// parent writes nothing is still searched: the session counts as modified
+/// when its newest subagent transcript was.
+#[tokio::test]
+async fn a_subagent_of_a_quiet_parent_is_still_searched() {
+    let (_svc, _alice, client, profile, _tmp) = serve_with(|app, _, _| app).await;
+    let dir = profile.join("projects/-Users-x-repo");
+    let sub = dir.join("lead-2").join("subagents");
+    std::fs::create_dir_all(&sub).unwrap();
+    let parent = dir.join("lead-2.jsonl");
+    std::fs::write(&parent, msg("m0", "2026-12-10T00:59:59Z", 1)).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&parent)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+        .unwrap();
+    std::fs::write(
+        sub.join("agent-a.jsonl"),
+        tool_use("toolu_A", "2026-12-10T01:00:01Z", 5),
+    )
+    .unwrap();
+
+    let r = client
+        .record_lead_usage_default(&profile, "WEB", "lead-1", Some("toolu_A"))
+        .await
+        .unwrap();
+    assert_eq!(r.session_id, "lead-2", "{}", r.note);
+    assert_eq!(r.switched_from.as_deref(), Some("lead-1"));
+}
+
 /// The default is the caller: recorded as given, nothing switched. A
 /// default whose transcript is gone does not stop the caller's being
 /// recorded.
