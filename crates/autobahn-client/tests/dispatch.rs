@@ -4145,8 +4145,9 @@ fn job_report(s: &Setup, job: &autobahn_client::dispatch::Job) -> String {
         lines[lines.len().saturating_sub(20)..].join("\n")
     };
     format!(
-        "{job:#?}\n{:?}\nnow_ms {}\n--- supervisor.log\n{}\n--- worker.log\n{}",
-        job_state(s, &job.id),
+        "{job:#?}\n{}\nnow_ms {}\n--- supervisor.log\n{}\n--- worker.log\n{}",
+        autobahn_client::jobfiles::read_state(&layout.ctl(&job.id))
+            .map_or_else(|e| e.to_string(), |st| format!("{st:?}")),
         autobahn_client::jobfiles::now_ms(),
         tail(layout.ctl(&job.id).join("supervisor.log")),
         tail(layout.job_dir(&job.id).join("worker.log")),
