@@ -1093,11 +1093,41 @@ repository, not a hostile worker: `normalize_url` drops the port, a
 `<helper>::` prefix, and treats a relative path such as `github.com/a/b` as
 that host's repository; other config can still redirect a push or run a
 program during it (`core.gitProxy`, `remote.<r>.proxy`, `http.proxy`,
-`remote.<r>.vcs`, credential helpers); and a fetch URL (`remote.<r>.url`, `url.<base>.insteadOf`) a worker
-left in the repository's config is what the next job reads at spawn and
-pushes to. A job whose task has a handoff finds its remote by the handoff's
-`code.repo` (`find_remote`), so it is refused when that URL is gone; a task
-with no handoff uses the default remote whatever its URL.
+`remote.<r>.vcs`, credential helpers).
+
+A fetch URL (`remote.<r>.url`, or a `url.<base>.insteadOf` that rewrites it) a
+worker left in the repository's config is what the next job's remote reads,
+so the remote is chosen by URL where dispatch has one (AB-192):
+
+- A task with a handoff uses the remote whose fetch URL is the handoff's
+  `code.repo` (`find_remote`), and the dispatch is refused when none is.
+- A task with no handoff, whose project records a repository URL (the
+  project's `repo`, as `pickup` and `complete` use it), uses the remote whose
+  fetch URL is that URL: "the task's project records repository <url>, and
+  dispatch pushes a task with no handoff only to a remote that fetches from
+  it". The remote need not be the branch's upstream. This refuses a task
+  whose work is in a repository other than its project's (an AB task in
+  brayniac/infra, dispatched into an infra checkout).
+- The `dispatch` tool's optional `repo_url` replaces the project's repository
+  URL for a task with no handoff, for that case: the remote must fetch from
+  `repo_url`, else "the dispatch's repo_url is <url>, and dispatch pushes a
+  task with no handoff only to a remote that fetches from it". It is an
+  argument of the lead's dispatch call, so a worker cannot set it through the
+  repository's config or client.toml. For a task with a handoff, a `repo_url`
+  that differs from `code.repo` (after `normalize_url`) is refused: "repo_url
+  <url> differs from the repository of the task's latest handoff".
+- A task with no handoff in a project with no repository URL, and a `no_push`
+  job (a maintainer sweep's triage, which runs in `maintain`'s `--repo`
+  directory or working directory and pushes nothing), use the default remote
+  whatever its URL.
+
+`git remote get-url` applies `insteadOf`, so the comparison sees the URL git
+would fetch from. URLs are compared after `git::normalize_url`. The spec
+records the URL as `remote_url`, and `supervisor::prepare` compares the
+remote's fetch URL with it again at spawn, before `check_push_config`, so a
+job that waited in its worker's queue while another worker changed the
+remote is refused: "remote <r> fetches from <url>, not from <url>, the
+repository dispatch chose it for; not starting the job".
 
 At most the first 1 KiB of a record file is read; anything that is not a
 regular file is skipped.
@@ -2341,7 +2371,10 @@ version, the rendered command, the repository root, base, branch names,
 retry delays (`dispatch.rs:206-207`, which tests set short). `base_code` is
 the `CodeRef` the job started from, `claim.latest_handoff.code`
 (`dispatch.rs:477`), or null when the latest handoff had none or there was
-no handoff ("A handoff without the job's commit", below). The
+no handoff ("A handoff without the job's commit", below). `remote_url`
+is the URL the job's remote must fetch from at spawn: `base_code.repo`, else
+the dispatch's `repo_url`, else the project's repository URL, else absent and
+not checked (AB-192). The
 supervisor's stdin carries what must not be on disk: the token and the
 worker's environment (already filtered by `worker_env`, with
 `isolation.env()`, `AUTOBAHN_HANDOFF_PATH`, `AUTOBAHN_JOB_DIR`,
@@ -5414,13 +5447,20 @@ tool-use id in the request's `_meta["claudecode/toolUseId"]`, and the
 caller's transcript already holds an assistant `tool_use` block with that
 id when the call arrives (captured with Claude Code 2.1.346 in
 `crates/autobahn-client/tests/fixtures/claude-code-mcp-tool-call.json`).
-The client reads the last 256 KiB of the session transcripts under
-`<profile>/projects/*/` modified in the last 10 minutes (at most 64, newest
-first) and keeps those holding that block. When exactly one does and it is
-not the default's, the call records the default's new messages, then that
-session's; the result names the session recorded in `session_id`, the
-default in `switched_from` and what was recorded of it in
-`default_session`, and the background timer moves from the default to the
+The client searches the sessions under `<profile>/projects/*/` whose
+transcript or a subagent's transcript was modified in the last 10 minutes
+(at most 64, newest first) for the block, reading only those transcripts
+modified in that window. It reads each from the end, 256 KiB at a time,
+and stops at 16 MiB, at the start of the file, or after a chunk whose
+earliest line is timed before the window, whichever comes first. A call
+a subagent made holds its block in
+`<session>/subagents/agent-<agent>.jsonl`, which is searched too, and is
+attributed to the parent session, since that session's recording reads
+its whole subagent directory. When exactly one session holds the block
+and it is not the default's, the call records the default's new messages,
+then that session's; the result names the session recorded in
+`session_id`, the default in `switched_from` and what was recorded of it
+in `default_session`, and the background timer moves from the default to the
 session recorded. With no tool-use id in the request, or no transcript or
 several holding it, the call records the default and the note says which
 case it was. A transcript is never taken for being newer: two Claude Code

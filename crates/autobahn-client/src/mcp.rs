@@ -15,7 +15,7 @@ use autobahn_types::{Detail, TaskState};
 
 use crate::brief::JobView;
 
-use crate::dispatch::{Dispatcher, Job, WorkerList};
+use crate::dispatch::{Dispatcher, Job, JobOptions, WorkerList};
 use crate::{
     CheckpointArgs, CheckpointResult, Client, CompleteArgs, CompleteResult, PickupArgs,
     PickupResult,
@@ -94,6 +94,14 @@ pub struct DispatchParams {
     /// Repository directory to make the worktree from. Default: the
     /// directory the server started in.
     pub repo_path: Option<PathBuf>,
+    /// URL of the repository the task's work is in, when it is not the
+    /// project's `repo` (an AB task whose work is in brayniac/infra). Only
+    /// for a task with no handoff: dispatch pushes such a task only to a
+    /// remote of repo_path that fetches from this URL, else from the
+    /// project's `repo`, and refuses when no remote does. A task with a
+    /// handoff pushes to the handoff's repository, and dispatch refuses a
+    /// repo_url that differs from it.
+    pub repo_url: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -392,7 +400,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Start a headless worker on a task. The worker claims the task under its own identity and runs in a new git worktree, supervised by a process that outlives this client; returns a job id once the job is queued or its worker has started. If dispatch returns while the job is queued (a worker with max_jobs passes through the queue, and dispatch can return there even with a slot free), a later failure to start it is reported by wait_job and job_status; otherwise a failure to start is a dispatch error. Refused if the worker is interactive-only or would bill per token."
+        description = "Start a headless worker on a task. The worker claims the task under its own identity and runs in a new git worktree, supervised by a process that outlives this client; returns a job id once the job is queued or its worker has started. If dispatch returns while the job is queued (a worker with max_jobs passes through the queue, and dispatch can return there even with a slot free), a later failure to start it is reported by wait_job and job_status; otherwise a failure to start is a dispatch error. Refused if the worker is interactive-only or would bill per token. A task with no handoff pushes to the remote of repo_path whose fetch URL is the project's repository URL; dispatch refuses it when no remote fetches from that URL, so a remote URL or insteadOf rule an earlier worker left in the repository does not receive the push. For a task whose work is in another repository, pass repo_url with that repository's URL."
     )]
     async fn dispatch(
         &self,
@@ -402,7 +410,18 @@ impl Mcp {
         let dir = p
             .repo_path
             .unwrap_or_else(|| self.client().default_dir.clone());
-        out(self.dispatcher.dispatch(&p.task, &p.worker, &dir).await)
+        out(self
+            .dispatcher
+            .dispatch_opts(
+                &p.task,
+                &p.worker,
+                &dir,
+                JobOptions {
+                    repo_url: p.repo_url.filter(|u| !u.trim().is_empty()),
+                    ..Default::default()
+                },
+            )
+            .await)
     }
 
     #[tool(
@@ -511,33 +530,10 @@ impl Mcp {
                  a worker's usage is recorded with its attempt"
             ));
         }
-        let get = |k: &str| std::env::var(k).ok();
-        let profile = claude_profile()?;
-        let given = p.session_id.filter(|s| !s.is_empty());
-        let session = given
-            .clone()
-            .or_else(|| get("CLAUDE_CODE_SESSION_ID").filter(|s| !s.is_empty()))
-            .ok_or("no session_id given and CLAUDE_CODE_SESSION_ID is not set")?;
-        let profile = PathBuf::from(profile);
-        // A session id from the environment is the session this process
-        // started with, which stops being the one Claude Code writes after
-        // /clear: the client records the transcript holding this call's
-        // tool-use id when that is another session's (AB-179). A session_id
-        // the caller passed is recorded as given.
-        let r = if given.is_some() {
-            self.client()
-                .record_lead_usage(&profile, &p.project, &session)
-                .await
-        } else {
-            let tool_use = claude_tool_use_id(&meta);
-            self.client()
-                .record_lead_usage_default(&profile, &p.project, &session, tool_use.as_deref())
-                .await
-        };
-        if let Ok(r) = &r {
-            self.start_lead_cadence(profile, p.project, &session, r.session_id.clone());
-        }
-        out(r)
+        let profile = PathBuf::from(claude_profile()?);
+        let env_session = std::env::var("CLAUDE_CODE_SESSION_ID").ok();
+        self.record_lead_usage_with(profile, env_session, &meta, p)
+            .await
     }
 
     #[tool(
@@ -566,6 +562,44 @@ impl Mcp {
                 }
                 r
             }))
+    }
+}
+
+impl Mcp {
+    /// [`Mcp::record_lead_usage`] with the profile directory and
+    /// `CLAUDE_CODE_SESSION_ID` passed in, so a test sets neither in the
+    /// process environment.
+    async fn record_lead_usage_with(
+        &self,
+        profile: PathBuf,
+        env_session: Option<String>,
+        meta: &serde_json::Map<String, serde_json::Value>,
+        p: RecordLeadUsageParams,
+    ) -> Result<Json<crate::lead_usage::LeadUsageResult>, String> {
+        let given = p.session_id.filter(|s| !s.is_empty());
+        let session = given
+            .clone()
+            .or_else(|| env_session.filter(|s| !s.is_empty()))
+            .ok_or("no session_id given and CLAUDE_CODE_SESSION_ID is not set")?;
+        // A session id from the environment is the session this process
+        // started with, which stops being the one Claude Code writes after
+        // /clear: the client records the transcript holding this call's
+        // tool-use id when that is another session's (AB-179). A session_id
+        // the caller passed is recorded as given.
+        let r = if given.is_some() {
+            self.client()
+                .record_lead_usage(&profile, &p.project, &session)
+                .await
+        } else {
+            let tool_use = claude_tool_use_id(meta);
+            self.client()
+                .record_lead_usage_default(&profile, &p.project, &session, tool_use.as_deref())
+                .await
+        };
+        if let Ok(r) = &r {
+            self.start_lead_cadence(profile, p.project, &session, r.session_id.clone());
+        }
+        out(r)
     }
 }
 
@@ -646,6 +680,8 @@ mod tests {
             idle_timeout_minutes: None,
             result_grace_seconds: None,
             max_jobs: None,
+            gateway: false,
+            needs_lease: false,
             notes: notes.map(String::from),
             trajectory_format: None,
             trajectory_stdout: false,
@@ -807,6 +843,127 @@ mod tests {
             .err()
             .expect("refused");
         assert!(e.contains("started by dispatch (job job-1)"), "{e}");
+    }
+
+    /// One Claude Code assistant line: a tool call with `usage`, as the
+    /// client's own tests read them back.
+    fn claude_tool_use_line(id: &str, ts: &str) -> String {
+        let mut s = format!(
+            r#"{{"type":"assistant","timestamp":"{ts}","message":{{"id":"msg-1","model":"claude-opus-5-5","content":[{{"type":"tool_use","id":"{id}","name":"mcp__autobahn-client__record_lead_usage","input":{{"project":"WEB"}}}}],"usage":{{"input_tokens":1,"output_tokens":2,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}}"#
+        );
+        s.push_str("}\n");
+        s
+    }
+
+    /// AB-190: the handler wires the background timer to the session the
+    /// call *recorded*, not the one the environment named. A call whose
+    /// `_meta` tool-use id is another session's switches away from the
+    /// default and stops the default's timer, so nothing is left recording
+    /// the session after /clear; the new session gets its own timer. A
+    /// handler that called [`crate::lead_usage::LeadCadence::set`] instead
+    /// of `follow` keeps the default's timer and this test is red.
+    #[tokio::test]
+    async fn a_call_that_switches_moves_the_timer_off_the_default() {
+        // A live server, so the recording behind each call lands.
+        let svc = autobahn_server::service::Service::open("sqlite::memory:")
+            .await
+            .unwrap();
+        let alice = svc.create_user("alice", "Alice", false).await.unwrap();
+        svc.create_customer(None, "acme", "Acme").await.unwrap();
+        svc.add_member("acme", "alice").await.unwrap();
+        svc.create_project(&alice, "acme", "WEB", "Website", "", None)
+            .await
+            .unwrap();
+        let (_lead, tok) = svc
+            .create_token("alice", Some("claude-code"), "")
+            .await
+            .unwrap();
+        let app = autobahn_server::api::router(
+            svc.clone(),
+            autobahn_server::api::Config {
+                allowed_hosts: vec![],
+                metrics_exclude_projects: vec![],
+                ui_exclude_projects: vec![],
+            },
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        // The profile the handler reads, with the two sessions' transcripts.
+        let profile = tempfile::tempdir().unwrap();
+        let dir = profile.path().join("projects/-Users-x-repo");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("lead-1.jsonl"),
+            claude_tool_use_line("toolu_default", "2026-12-10T01:00:00Z"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("lead-2.jsonl"),
+            claude_tool_use_line("toolu_other", "2026-12-10T01:00:01Z"),
+        )
+        .unwrap();
+
+        let client = crate::Client {
+            tracker: crate::tracker::Tracker::new(&base, &tok),
+            agent: "claude-code".into(),
+            default_dir: profile.path().to_path_buf(),
+            machine: None,
+            state_dir: None,
+        };
+        // The dispatcher's server is what the client calls.
+        let dispatcher = Dispatcher::new(Config::default(), base, "/tmp/x".into(), vec![], None);
+        let mcp = super::Mcp::new(client, dispatcher, None);
+        // The profile and the session this process started with are passed
+        // in, as the tool handler reads them from the environment.
+        let call = |tool_use_id: &str| {
+            let (mcp, meta) = (&mcp, meta_of(tool_use_id));
+            let profile = profile.path().to_path_buf();
+            async move {
+                mcp.record_lead_usage_with(
+                    profile,
+                    Some("lead-1".into()),
+                    &meta,
+                    super::RecordLeadUsageParams {
+                        project: "WEB".into(),
+                        session_id: None,
+                    },
+                )
+                .await
+            }
+        };
+
+        // The first call is held by the default: it records the default, and
+        // its timer follows the default (generation 1).
+        let r = call("toolu_default").await.unwrap();
+        assert_eq!(r.0.session_id, "lead-1", "{}", r.0.note);
+        assert_eq!(r.0.switched_from, None);
+        assert_eq!(
+            mcp.lead_cadence.project("lead-1", 1).as_deref(),
+            Some("WEB")
+        );
+
+        // The second is held by another session: the default's timer stops.
+        let r = call("toolu_other").await.unwrap();
+        assert_eq!(r.0.session_id, "lead-2", "{}", r.0.note);
+        assert_eq!(r.0.switched_from.as_deref(), Some("lead-1"));
+        assert_eq!(
+            mcp.lead_cadence.project("lead-1", 1),
+            None,
+            "the default's timer stopped after the switch"
+        );
+        assert_eq!(
+            mcp.lead_cadence.project("lead-2", 2).as_deref(),
+            Some("WEB")
+        );
+    }
+
+    /// A request `_meta` holding Claude Code's tool-use id, as it arrives.
+    fn meta_of(tool_use_id: &str) -> rmcp::model::RequestMetaObject {
+        serde_json::from_value(serde_json::json!({"claudecode/toolUseId": tool_use_id})).unwrap()
     }
 
     #[test]

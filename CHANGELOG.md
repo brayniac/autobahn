@@ -224,9 +224,36 @@ and a `v<digit>` tag builds the server's Debian package.
   `receive_packs`). An https fetch URL with an ssh push URL for the same
   repository is not refused. 0.1.25 and older clients refuse a client.toml
   that has `[push]` (AB-191).
+- autobahn-client: when a task's project records a repository URL
+  (`update_project` `repo`), dispatch of a task with no handoff now uses the
+  remote that fetches from that URL, and refuses the dispatch when no remote
+  does. A checkout whose only matching remote is not the branch's upstream
+  now pushes to the matching remote, not the upstream. A project with no
+  repository URL is dispatched as before. This refuses a task with no
+  handoff whose work is in another repository than its project's (an AB task
+  in brayniac/infra, dispatched into an infra checkout); dispatch it with the
+  new `repo_url` argument set to that repository's URL (AB-192).
+- A client.toml with `[gateway]`, or a worker with `gateway` or
+  `needs_lease`, is refused by 0.1.25 and older clients. Upgrade every
+  client that reads the file before adding them (AB-81).
 
 ### Added
 
+- autobahn-client: the MCP `dispatch` tool takes an optional `repo_url`, the
+  URL of the repository a task with no handoff works in. It replaces the
+  project's repository URL as the URL the job's remote must fetch from, is
+  recorded in the job's spec.json as `remote_url`, and is checked again at
+  spawn. A task with a handoff is refused when `repo_url` differs from the
+  handoff's repository (AB-192).
+- autobahn-client: a `[gateway]` table in client.toml (`url`, `token_file`,
+  `lease_wait_s`, `lease_ttl_s`) and the per-worker keys `gateway` and
+  `needs_lease` (AB-81). A `gateway = true` worker gets
+  `AUTOBAHN_GATEWAY_URL` and `AUTOBAHN_GATEWAY_TOKEN` in its environment,
+  and every dispatched worker gets `AUTOBAHN_TASK`, the task's ref.
+  `needs_lease`, `lease_wait_s` and `lease_ttl_s` have no effect yet.
+  0.1.25 and older clients refuse a client.toml with `[gateway]`, `gateway`
+  or `needs_lease`, so upgrade every client that reads the file before
+  adding them.
 - Recorded attempts carry `job_id`, the dispatch job id, and
   `served_models`, the distinct `responseModel` values of a pi trajectory
   as the endpoint returned them (at most 16, each at most 256 bytes).
@@ -308,6 +335,13 @@ and a `v<digit>` tag builds the server's Debian package.
   it (for a job queued behind a busy worker, the job ends failed with the
   refusal), and a change to `core.sshCommand` or `receivepack` during a job is
   refused before pushing, as a push URL change is (AB-191).
+- autobahn-client: a `git remote set-url` or `url.<base>.insteadOf` that one
+  job's worker left in the repository's config made the next dispatch of a
+  task with no handoff push `task/<ref>` to the repository it named, in
+  0.1.25 and earlier. For a project with a recorded repository URL, such a
+  dispatch is now refused ("the task's project records repository <url>"),
+  and a job that waited in its worker's queue is refused at spawn when its
+  remote no longer fetches from the URL dispatch chose it by (AB-192).
 - autobahn-client: with `extensions.worktreeConfig`, a job was refused with
   "remote <r> is gone or its URL changed during the job" when the repository's
   main worktree and the job's worktree resolved the remote differently, for
@@ -347,7 +381,8 @@ and a `v<digit>` tag builds the server's Debian package.
   with the old one in `switched_from`. The background recording moves to
   the current session. With no tool-use id, or no single transcript holding
   it, the call records the old session as before and its note says so. A
-  call with `session_id` records that session.
+  call with `session_id` records that session. A call made by a Claude Code
+  subagent records the subagent's parent session (AB-190).
 - autobahn-client: a dispatched job could be stopped as idle while its worker
   was printing, in 0.1.10 to 0.1.25, when a progress check's `git rev-parse`
   was slow: the 10 s check timed out before it had read the worker's log, and

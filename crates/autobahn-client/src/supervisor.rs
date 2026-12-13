@@ -2263,6 +2263,20 @@ async fn prepare(sup: &Sup, prep: &mut Prepared) -> Result<(File, File)> {
             .git(&["remote", "get-url", &spec.remote])
             .await
             .with_context(|| format!("no remote named {:?}", spec.remote))?;
+        // The remote still fetches from the URL dispatch resolved it by: a
+        // worker running while this job waited in its queue can have
+        // changed it since (AB-192).
+        if let Some(want) = &spec.remote_url
+            && crate::git::normalize_url(&url) != crate::git::normalize_url(want)
+        {
+            bail!(
+                "remote {} fetches from {}, not from {want}, the repository dispatch chose it \
+                 for; not starting the job (an earlier job's worker can leave a `git remote \
+                 set-url` or `url.<base>.insteadOf` in the repository's config)",
+                spec.remote,
+                autobahn_types::redact_repo_url(&url),
+            );
+        }
         crate::dispatch::check_push_config(
             &push_target,
             &spec.remote,
