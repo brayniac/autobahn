@@ -15,7 +15,7 @@ use autobahn_types::{Detail, TaskState};
 
 use crate::brief::JobView;
 
-use crate::dispatch::{Dispatcher, Job, WorkerList};
+use crate::dispatch::{Dispatcher, Job, JobOptions, WorkerList};
 use crate::{
     CheckpointArgs, CheckpointResult, Client, CompleteArgs, CompleteResult, PickupArgs,
     PickupResult,
@@ -94,6 +94,14 @@ pub struct DispatchParams {
     /// Repository directory to make the worktree from. Default: the
     /// directory the server started in.
     pub repo_path: Option<PathBuf>,
+    /// URL of the repository the task's work is in, when it is not the
+    /// project's `repo` (an AB task whose work is in brayniac/infra). Only
+    /// for a task with no handoff: dispatch pushes such a task only to a
+    /// remote of repo_path that fetches from this URL, else from the
+    /// project's `repo`, and refuses when no remote does. A task with a
+    /// handoff pushes to the handoff's repository, and dispatch refuses a
+    /// repo_url that differs from it.
+    pub repo_url: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -392,7 +400,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Start a headless worker on a task. The worker claims the task under its own identity and runs in a new git worktree, supervised by a process that outlives this client; returns a job id once the job is queued or its worker has started. If dispatch returns while the job is queued (a worker with max_jobs passes through the queue, and dispatch can return there even with a slot free), a later failure to start it is reported by wait_job and job_status; otherwise a failure to start is a dispatch error. Refused if the worker is interactive-only or would bill per token."
+        description = "Start a headless worker on a task. The worker claims the task under its own identity and runs in a new git worktree, supervised by a process that outlives this client; returns a job id once the job is queued or its worker has started. If dispatch returns while the job is queued (a worker with max_jobs passes through the queue, and dispatch can return there even with a slot free), a later failure to start it is reported by wait_job and job_status; otherwise a failure to start is a dispatch error. Refused if the worker is interactive-only or would bill per token. A task with no handoff pushes to the remote of repo_path whose fetch URL is the project's repository URL; dispatch refuses it when no remote fetches from that URL, so a remote URL or insteadOf rule an earlier worker left in the repository does not receive the push. For a task whose work is in another repository, pass repo_url with that repository's URL."
     )]
     async fn dispatch(
         &self,
@@ -402,7 +410,18 @@ impl Mcp {
         let dir = p
             .repo_path
             .unwrap_or_else(|| self.client().default_dir.clone());
-        out(self.dispatcher.dispatch(&p.task, &p.worker, &dir).await)
+        out(self
+            .dispatcher
+            .dispatch_opts(
+                &p.task,
+                &p.worker,
+                &dir,
+                JobOptions {
+                    repo_url: p.repo_url.filter(|u| !u.trim().is_empty()),
+                    ..Default::default()
+                },
+            )
+            .await)
     }
 
     #[tool(
@@ -661,6 +680,8 @@ mod tests {
             idle_timeout_minutes: None,
             result_grace_seconds: None,
             max_jobs: None,
+            gateway: false,
+            needs_lease: false,
             notes: notes.map(String::from),
             trajectory_format: None,
             trajectory_stdout: false,
