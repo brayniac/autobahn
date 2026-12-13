@@ -10,9 +10,9 @@ prs: []
 
 Status: open. The design is written in `docs/design.md`, "Stage 2: recovery
 that finishes jobs (AB-52)" (531c7e8, 847b6d1), revised for design review
-round 1 (1e5765e) and round 2 (1f3f4c1), and waits for re-review and the
-owner's agreement.
-Nothing is implemented.
+round 1 (1e5765e) and round 2 (1f3f4c1). Round 3 (attempt 01a270c0) found
+it ready, and the owner agreed it on 2026-12-13, choosing option (a) of
+every S14 question. Implementation is in progress.
 
 ## Goal
 
@@ -129,6 +129,26 @@ Findings that corrected text only:
   stage 1's "Stage 2 adds fields within schema 1" sentence now points to
   S11.
 
+## Owner's agreement and design review round 3
+
+Round 3 (attempt 01a270c0) found the design ready with three points, fixed
+in the design before implementation:
+
+- The recovery process itself upgrades a schema-1 state file to 2 and sets
+  `stage1_owned` (S11). A stage-1 MCP process started before an upgrade
+  writes schema 1 and starts recovery with `current_exe()`, which then
+  points at the stage-2 binary, so an upgrade only in the finder misses it.
+- S3 step 2's third test (another session of the worker's actor) also
+  counts any release that is not the job's own, and any handoff by
+  `worker_actor` not tagged with the job's `session_id`, after `C0`. Row
+  S38 also checks that the newest handoff is `H`.
+- Row S41's margins widened to idle 10 s, SIGKILL at 5 s, check at about
+  13 s; a 2 s margin flakes on a loaded machine
+  (`2026-12-13-chatty-worker-idle-flake.md`).
+
+The owner chose option (a) of every S14 question on 2026-12-13; the design
+records each.
+
 ## Ruled out
 
 - The f6de245 draft's re-claim condition "no `lease_holder`, newest handoff
@@ -149,6 +169,4 @@ Findings that corrected text only:
 
 ## Left to do
 
-- Re-review of 1f3f4c1.
-- Owner answers to the design's S14 questions 1-7.
 - Implement the design with the S13 test table, each mutation checked.
