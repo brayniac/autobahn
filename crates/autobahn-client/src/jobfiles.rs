@@ -224,11 +224,11 @@ pub struct State {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatcher: Option<DispatcherId>,
     /// The Claude Code profiles whose clients returned this job's done state
-    /// to their callers through `wait_job` or `job_status` (AB-99), each as
+    /// to their callers through `wait_job`, `job_status` or `cancel_job` (AB-99), each as
     /// [`profile_dir`] names it. `notices` does not report the job's end to a
     /// profile listed here. Written by the reading client while it holds the
     /// job's `supervisor.lock`; a record from an older client has none and is
-    /// reported as before.
+    /// reported to its dispatcher's profile.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub reported_profiles: BTreeSet<String>,
     pub job: Job,
@@ -593,7 +593,7 @@ pub fn read_state(ctl: &Path) -> Result<State> {
 }
 
 /// Record that a client of `profile` returned this job's done state to its
-/// caller through `wait_job` or `job_status` (AB-99), so `notices` does not
+/// caller through `wait_job`, `job_status` or `cancel_job` (AB-99), so `notices` does not
 /// report the failure to that profile again. Adds `profile` to
 /// [`State::reported_profiles`] when the record is `done` with an end other
 /// than `succeeded` and does not list it.

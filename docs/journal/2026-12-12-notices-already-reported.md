@@ -42,7 +42,9 @@ AB-99").
   holds the reader's profile, so `--any-profile` applies the same rule.
 - The 24-hour window of `notices` (`notice_for`) and of the job listing
   (`Dispatcher::jobs_with`) runs from `ended_at_ms`, else `updated_at_ms`, so a
-  mark, which moves `updated_at_ms`, does not renew it.
+  mark, which moves `updated_at_ms`, does not renew it. A kept release
+  completed more than 24 h after the job ended no longer brings the job back
+  into `notices` or the `job_status` listing.
 - Tests: `a_failure_marked_reported_for_this_profile_is_not_reported`
   (`crates/autobahn-client/tests/notices.rs`, the real binary as a Claude Code
   `Stop` hook, with the mark written by hand),
