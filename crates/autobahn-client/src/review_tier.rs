@@ -1387,7 +1387,11 @@ mod tests {
         let base = commit(d);
         write(d, "crates/a/tests/.gitattributes", "*.rs binary\n");
         write(d, "crates/a/tests/a.rs", "fn t() { force_push(); }\n");
-        write(d, "crates/a/tests/b.rs", "// \0\nfn t() { force_push(); }\n");
+        write(
+            d,
+            "crates/a/tests/b.rs",
+            "// \0\nfn t() { force_push(); }\n",
+        );
         commit(d);
         let (c, ..) = review_tier(d, &base, "HEAD", &[]).await.unwrap();
         assert_eq!(c.tier, Tier::T2, "{:?}", c.reasons);
