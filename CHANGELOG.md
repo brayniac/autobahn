@@ -238,6 +238,17 @@ and a `v<digit>` tag builds the server's Debian package.
   directories and the `trajectory/` and `prompt.txt` of 317 more,
   0.88 GiB together; the 3.6 GiB of ignored cargo target directories it
   would also remove are the next entry's.
+- autobahn-client: `notices` no longer reports a failed job to a Claude Code
+  profile that already received it through `wait_job`, `job_status` or
+  `cancel_job` (AB-99), so the Claude Code `Stop` hook and pi's
+  `agent_before_settle` no longer force a continuation for it. The client that
+  returns the job adds its profile to `reported_profiles` in the job's
+  `state.json`. A read by another profile does not suppress the dispatching
+  profile's notice. A failure no client of a profile has returned is reported
+  to it. `notices` and the job listing now count their 24 hours from the job's
+  end instead of from the last write of `state.json`. Library callers:
+  `State` gains `reported_profiles`, and `notices::Scope::Any` now holds the
+  reading profile (`Scope::Any(None)` leaves nothing out).
 - autobahn-client: the sweep and a job's end also remove a cargo target
   directory that git ignores under a name `[gc] build_dirs` does not list
   (`target-clippy/`, say), found by the `CACHEDIR.TAG` cargo writes in it.
@@ -246,6 +257,21 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ### Fixed
 
+- autobahn-client: a dispatched job pushed wherever `remote.<r>.pushurl` or
+  `url.<base>.pushInsteadOf` pointed at the end of the job, including a value
+  its worker had set, in 0.1.25 and earlier. Every push URL is now compared with
+  the ones read when the job started, also before the side-branch push of a
+  stopped job, and a change is not pushed. A push URL that already differs from
+  the fetch URL is named in the job's warnings, or in its error if the push
+  failed (AB-39).
+- autobahn-client: with `extensions.worktreeConfig`, a job was refused with
+  "remote <r> is gone or its URL changed during the job" when the repository's
+  main worktree and the job's worktree resolved the remote differently, for
+  example through a relative `include.path`. The URL is now read in the job's
+  worktree both times (AB-39).
+- autobahn-client: a worker that replaced the `autobahn-job-branches` directory
+  with a symlink could get a job record removed or read through it. Records are
+  now opened, renamed and removed relative to one open directory (AB-39).
 - autobahn-client: a process a worker started and orphaned mid-job, outside
   the worker's process group (a script started from a shell function with
   `&` whose subshell was then killed, or one that called `setsid`), kept
@@ -265,6 +291,19 @@ and a `v<digit>` tag builds the server's Debian package.
   branch.<branch>.merge ... failed: error: could not lock config file
   .git/config: File exists`, in 0.1.25 and earlier. A `git config` that
   finds the lock held is now run again for up to 5 s (AB-186).
+- autobahn-client: after `/clear`, `record_lead_usage` without
+  `session_id` found nothing new since the last recording, and its
+  30-minute background recording kept reading the session from before the
+  `/clear`, in 0.1.25 and earlier (AB-179). The client took the session id
+  from `CLAUDE_CODE_SESSION_ID`, the session its process started with,
+  while Claude Code writes a new transcript after `/clear`. A call without
+  `session_id` now records the session whose transcript holds the call,
+  found by the tool-use id Claude Code sends with it: the old session's
+  new messages first, then the current session's, which the result names,
+  with the old one in `switched_from`. The background recording moves to
+  the current session. With no tool-use id, or no single transcript holding
+  it, the call records the old session as before and its note says so. A
+  call with `session_id` records that session.
 
 ## 0.1.25 - 2026-12-11
 

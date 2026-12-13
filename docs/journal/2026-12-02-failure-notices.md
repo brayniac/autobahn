@@ -1,7 +1,7 @@
 ---
 status: shipped
 opened: 2026-12-02
-updated: 2026-12-03
+updated: 2026-12-12
 task: AB-78
 branch: task/ab-78
 prs: [27]
@@ -279,7 +279,8 @@ A fresh reviewer read 48e1021. Findings and what was done:
   drift write is retried on the next tick; wording.
 - Deferred to AB-99: a lead that got a failure from `wait_job` is told
   again by the `Stop` hook, which costs one forced continuation. Nothing
-  records that `wait_job` returned the job.
+  records that `wait_job` returned the job. Landed 2026-12-12: see
+  2026-12-12-notices-already-reported.md.
 
 ## Left to do
 

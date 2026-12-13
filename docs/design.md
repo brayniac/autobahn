@@ -1035,19 +1035,34 @@ config and before the worker starts: git's normal precedence
 (`branch.<b>.pushRemote`, `remote.pushDefault`, `branch.<b>.remote`, then
 `origin`), and a merge of `main` or `master` is pushed to a branch named after
 the job's local branch. At the end of the job the client pushes there, not to
-what the branch's config says by then. Before pushing, the remote's URL (`git
-remote get-url`, credentials removed) is compared with the one read at spawn
-after `git::normalize_url`, so `https://host/a/b`, `git@host:a/b` and
-`ssh://git@host/a/b` match. If the normalized URLs differ or the remote is gone,
-the job fails with "remote <r> is gone or its URL changed during the job; not
-pushing", keeps its worktree and pushes nothing. An `insteadOf` change that
-points the remote at a different repository is refused the same way. The push
-and the handoff's `code.repo` use the current URL. The comparison guards against
-an accidental change of repository, not a hostile worker: `normalize_url` drops
-the port, a `<helper>::` prefix, and treats a relative path such as
-`github.com/a/b` as that host's repository. `pushurl` and `pushInsteadOf` are
-read when the push runs; a change to them in the repository config is reported
-as "config: changed" and not checked.
+what the branch's config says by then. The push target is read in the job's
+worktree, where the push runs: with `extensions.worktreeConfig` the main
+worktree can resolve a remote differently (`git worktree add` copies
+`config.worktree`, and a relative `include.path` in the copy resolves against
+the new worktree's git directory).
+
+Before each push of a worker's commits, at the end of the job and on the
+SIGTERM stop path, the remote's fetch URL (`git remote get-url`) and its push
+URLs (`git remote get-url --push --all`), credentials removed, are compared
+with those read at spawn after `git::normalize_url`, so `https://host/a/b`,
+`git@host:a/b` and `ssh://git@host/a/b` match. The push URLs follow `pushurl`
+and `pushInsteadOf`, which the fetch URL does not. If the fetch URL differs or
+the remote is gone, the refusal is "remote <r> is gone or its URL changed during
+the job; not pushing"; if the list of push URLs differs, it is "remote <r>'s
+push URL changed during the job; not pushing". Either way nothing is pushed and
+the worktree is kept. An `insteadOf` change that points the remote at a
+different repository is refused the same way.
+
+The handoff's `code.repo` is the current fetch URL: a pickup finds its remote by
+fetch URL and fetches from it, and a push succeeds only if the commit reads back
+through that URL. When a push URL differs from the fetch URL, the job's
+warnings, or its error if the push failed, name both. The stop path's
+side-branch push does not. The comparison guards against an accidental change of
+repository, not a hostile worker: `normalize_url` drops the port, a
+`<helper>::` prefix, and treats a relative path such as `github.com/a/b` as
+that host's repository, and `core.sshCommand` or `remote.<r>.receivepack` can
+redirect a push without changing a URL. A push URL a worker left in the
+repository config is what the next job reads at spawn.
 
 At most the first 1 KiB of a record file is read; anything that is not a
 regular file is skipped.
@@ -2639,6 +2654,18 @@ no `dispatcher`; `--any-profile` skips the check. The check is in
 `collect`, so `release_rejected` notices follow it. The dispatching token's
 actor is not recorded: the client holds only the worker's actor from
 `whoami`, and the lead's token would need another server call.
+
+A client that returns a failed job through `wait_job`, `job_status` or
+`cancel_job` marks the record (AB-99): `Dispatcher::note_delivered` calls
+`jobfiles::mark_reported` with the client's own profile. That takes the job's
+`supervisor.lock`, since only its holder writes `state.json`, waits up to 5 s
+for it, and adds the profile to `reported_profiles` if the record is `done`
+with an end other than `succeeded`. `notices` leaves such an end out only for a
+profile in the list, so a client of one profile reading another's job does not
+silence the dispatcher's notice. The mark is per profile and not per session:
+another session of the same profile is not told either. The field is optional;
+a record without it is reported to its dispatcher's profile. A client from before AB-99 that
+rewrites `state.json` drops the field, and the job is then reported again.
 
 Decided for stage 1: recovery kills a live worker, pushes nothing and
 does not run `finish`. The state it releases into, and whether it writes a
@@ -5334,11 +5361,30 @@ transcript again from the new mark and sends once more.
 
 The result gives `last_message_at`, the time of the transcript's latest
 assistant message, recorded or not, and a `note`. With nothing new the note
-says "no new messages since <time>". Claude Code keeps the session id it
-started the MCP server with after `/clear`, so a call without `session_id`
-then reads the old session's transcript; a note naming a time before the
-session's recent turns means the id is stale, and the lead-resume and
-lead-suspend skills say to call again with `session_id`. The lead-resume
+says "nothing new since the last recording" and names that time.
+
+A call with `session_id` records that session.
+
+A call without `session_id` defaults to `CLAUDE_CODE_SESSION_ID`, the
+session Claude Code started the MCP server with. Claude Code keeps that
+value after `/clear` and writes a new transcript, so the default can name a
+session no longer written to (AB-179). Claude Code sends each tool call's
+tool-use id in the request's `_meta["claudecode/toolUseId"]`, and the
+caller's transcript already holds an assistant `tool_use` block with that
+id when the call arrives (captured with Claude Code 2.1.346 in
+`crates/autobahn-client/tests/fixtures/claude-code-mcp-tool-call.json`).
+The client reads the last 256 KiB of the session transcripts under
+`<profile>/projects/*/` modified in the last 10 minutes (at most 64, newest
+first) and keeps those holding that block. When exactly one does and it is
+not the default's, the call records the default's new messages, then that
+session's; the result names the session recorded in `session_id`, the
+default in `switched_from` and what was recorded of it in
+`default_session`, and the background timer moves from the default to the
+session recorded. With no tool-use id in the request, or no transcript or
+several holding it, the call records the default and the note says which
+case it was. A transcript is never taken for being newer: two Claude Code
+sessions open in one directory are common, and the newer one need not be
+the caller. The lead-resume
 skill calls the tool at the start of a lead session and the lead-suspend
 skill at the end, so a session's usage is in the tracker within 30 minutes
 and up to date at suspend. A worker's process (`AUTOBAHN_WORKER` set)
