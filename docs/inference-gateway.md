@@ -614,7 +614,8 @@ sends SIGKILL with no SIGTERM first, it records each process's executable and
 working directory and not its command line, its results are job warnings and
 not a handoff section, and it also matches some processes whose environment
 cannot be read. AB-80 added the keep list, the in-job engine check, the
-listening ports and the prompt line. `docs/design.md`, "Ending a job's
+listening ports and the prompt line. The prompt line adds "on this machine",
+and the default keep list has no `ssh`. `docs/design.md`, "Ending a job's
 processes", describes the current behaviour.
 
 ### AB-45

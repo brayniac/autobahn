@@ -3431,6 +3431,61 @@ async fn sigterm_while_queued_releases_into_the_prior_state() {
     wait_done(&d, &a.id, 60).await;
 }
 
+/// A job that waits in its worker's queue checks at spawn that its remote
+/// still fetches from the repository dispatch chose it for: a running
+/// worker's `git remote set-url` after the dispatch does not receive the
+/// queued job's push (AB-192).
+#[tokio::test]
+async fn a_queued_job_is_refused_when_its_remote_url_changed_before_spawn() {
+    let s = setup().await;
+    s.svc
+        .update_project(
+            &s.admin,
+            "WEB",
+            None,
+            None,
+            None,
+            Some(s.remote.to_str().unwrap()),
+            None,
+        )
+        .await
+        .unwrap();
+    let other = s.tmp.path().join("other.git");
+    git(
+        s.tmp.path(),
+        &[
+            "init",
+            "-q",
+            "--bare",
+            "-b",
+            "main",
+            other.to_str().unwrap(),
+        ],
+    );
+    let mut w = gated(&s);
+    w.max_jobs = Some(1);
+    let d = D::new(w).build(&s);
+    let a = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    wait_file(&job_dir(&s, &a.id).join("started"), 30).await;
+    let b = d.dispatch("WEB-2", "pi-local", &s.repo).await.unwrap();
+    assert_eq!(b.phase.as_deref(), Some("queued"));
+    git(
+        &s.repo,
+        &["remote", "set-url", "origin", other.to_str().unwrap()],
+    );
+    std::fs::write(job_dir(&s, &a.id).join("go"), "").unwrap();
+    wait_done(&d, &a.id, 60).await;
+    let j = wait_done(&d, &b.id, 60).await;
+    assert_eq!(j.state, JobState::Failed, "{j:?}");
+    let err = j.error.clone().unwrap_or_default();
+    assert!(
+        err.contains("the repository dispatch chose it for"),
+        "{err}"
+    );
+    assert_eq!(git(&other, &["branch", "--list"]), "");
+    assert_eq!(task(&s, "WEB-2").await["task"]["state"], "ready");
+}
+
 /// Row 25: SIGTERM while starting.
 #[tokio::test]
 async fn sigterm_while_starting_runs_the_failed_start_cleanup() {
@@ -6853,10 +6908,11 @@ async fn only_known_engines_are_stopped_while_the_job_runs() {
     let stopped = dir.join("gone").exists();
     let running = pids.map(alive);
     std::fs::write(dir.join("go"), "").unwrap();
-    let j = wait_done(&d, &job.id, 60).await;
+    // Before `wait_done`, which panics on a job that does not end.
     for p in pids {
         kill(p, libc::SIGKILL);
     }
+    let j = wait_done(&d, &job.id, 60).await;
     let warnings = warnings_of(&j);
     assert!(stopped, "the engine was not stopped: {warnings}");
     assert_eq!(running, [true, true, false], "{warnings}");

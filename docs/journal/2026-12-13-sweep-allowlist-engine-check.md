@@ -39,6 +39,14 @@ docs/inference-gateway.md, A6.
   credential daemon in the process group of the command that started it, so a
   group kill still ends it. Reopen if a killed credential cache costs a job
   or a session something.
+- `ssh` is not in the default keep list (owner decision, 2026-12-13). The
+  list first had it, for `ControlPersist` masters. A worker's `ssh -fN -L`
+  tunnel would then be kept indefinitely, and a kept master's `ProxyCommand`
+  child carries the marker and is killed anyway. Reopen if killing
+  `ControlPersist` masters costs other sessions something for users who have
+  not added `ssh` to `[sweep] keep`.
+- The prompt line says "on this machine", because experiment workers get it
+  too and their subject may be an engine on a rack host.
 - The keep list also applies to the in-job check, so a name on it is never
   signalled by either.
 - The command-line match requires `argv[0]`, `-m <module>`, or a script path

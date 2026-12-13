@@ -347,7 +347,7 @@ struct ConfigSource {
 }
 
 /// Options for one job ([`Dispatcher::dispatch_opts`]).
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct JobOptions {
     /// Commit and push nothing the worker leaves (`Spec::no_push`).
     pub no_push: bool,
@@ -363,6 +363,13 @@ pub struct JobOptions {
     /// pass is whichever took the project's lock, often not the project's
     /// lead (AB-183).
     pub no_session: bool,
+    /// The repository URL the job's remote must fetch from, in place of the
+    /// project's `repo`, for a task with no handoff whose work is in another
+    /// repository (an AB task in brayniac/infra). Set by the lead's dispatch
+    /// call; recorded as `Spec::remote_url` and checked at spawn. A task with
+    /// a handoff is refused when it differs from the handoff's `code.repo`
+    /// (AB-192).
+    pub repo_url: Option<String>,
 }
 
 /// How a [`Dispatcher`] is built beyond its config.
@@ -447,6 +454,7 @@ struct Prepared {
     stdin_prompt: bool,
     isolation_env: Vec<(String, String)>,
     base_code: Option<CodeRef>,
+    remote_url: Option<String>,
 }
 
 impl Dispatcher {
@@ -1058,11 +1066,34 @@ impl Dispatcher {
                     .await;
             }
         };
-        // 7.
-        let mut prepared = match self
-            .prepare(&repo, &w, worker, task, &claim, &id, &worktree)
+        // 7. The project's repository URL anchors the remote of a task with
+        // no handoff (AB-192), unless the dispatch names one (`repo_url`). A
+        // `no_push` job (a maintainer sweep's triage) runs in `maintain`'s
+        // `--repo` directory, which need not be a clone of the project's
+        // repository, and pushes nothing, so it is not anchored.
+        let prepared = async {
+            let project_repo = if let Some(url) = &opts.repo_url {
+                Some(url.clone())
+            } else if opts.no_push {
+                None
+            } else {
+                let project = claim.task["project"].as_str().unwrap_or_default();
+                crate::project_repo(&tracker, project).await?
+            };
+            self.prepare(
+                &repo,
+                &w,
+                worker,
+                task,
+                &claim,
+                &id,
+                &worktree,
+                project_repo.as_deref(),
+                opts.repo_url.is_some(),
+            )
             .await
-        {
+        };
+        let mut prepared = match prepared.await {
             Ok(p) => p,
             Err(e) => {
                 release_prior(&e).await;
@@ -1115,6 +1146,7 @@ impl Dispatcher {
             remote: prepared.remote.clone(),
             remote_branch: prepared.remote_branch.clone(),
             base_code: prepared.base_code.clone(),
+            remote_url: prepared.remote_url.clone(),
             warnings: prepared.warnings.clone(),
             prior_state: prior_state.clone(),
             retry_delays_ms: self
@@ -1690,7 +1722,9 @@ impl Dispatcher {
 
     /// The checks and choices `dispatch` makes before the worktree exists:
     /// the base, the branches, the prompt, the handoff-path check, hook
-    /// isolation, and the command.
+    /// isolation, and the command. `project_repo` is the repository URL
+    /// recorded on the task's project, if any, or the dispatch's `repo_url`
+    /// when `from_dispatch`.
     #[allow(clippy::too_many_arguments)]
     async fn prepare(
         &self,
@@ -1701,6 +1735,8 @@ impl Dispatcher {
         claim: &Claim,
         id: &str,
         worktree: &Path,
+        project_repo: Option<&str>,
+        from_dispatch: bool,
     ) -> Result<Prepared> {
         // Start from the latest handoff's commit when it is in this
         // repository, else from HEAD. The handoff's branch, when it names
@@ -1712,8 +1748,25 @@ impl Dispatcher {
         let mut base = "HEAD".to_string();
         let mut remote_branch = format!("task/{}", task.to_ascii_lowercase());
         let remote;
+        // The URL the job's remote must fetch from, checked again at spawn
+        // (`Spec::remote_url`).
+        let mut remote_url = None;
         if let Some(c) = &code {
+            // The handoff's repository decides; a `repo_url` naming another
+            // one is a mistake in the dispatch, not an override.
+            if from_dispatch
+                && let Some(url) = project_repo
+                && normalize_url(url) != normalize_url(&c.repo)
+            {
+                bail!(
+                    "repo_url {url} differs from the repository of the task's latest handoff \
+                     ({}); a task with a handoff pushes to the handoff's repository, so omit \
+                     repo_url or pass that URL",
+                    c.repo
+                );
+            }
             remote = find_remote(repo, &c.repo).await?;
+            remote_url = Some(c.repo.clone());
             let refspec = c
                 .branch
                 .as_deref()
@@ -1727,6 +1780,30 @@ impl Dispatcher {
             if let Some(b) = &c.branch {
                 remote_branch = b.clone();
             }
+        } else if let Some(url) = project_repo {
+            // A task with no handoff pushes to the remote whose fetch URL is
+            // the project's repository URL, not to the default remote: a
+            // worker can leave `git remote set-url` or a
+            // `url.<base>.insteadOf` in the repository's config, and the
+            // default remote would then fetch from and push to wherever it
+            // points (AB-192). `git remote get-url` applies `insteadOf`.
+            remote = find_remote(repo, url).await.with_context(|| {
+                if from_dispatch {
+                    format!(
+                        "the dispatch's repo_url is {url}, and dispatch pushes a task with no \
+                         handoff only to a remote that fetches from it"
+                    )
+                } else {
+                    format!(
+                        "the task's project records repository {url}, and dispatch pushes a \
+                         task with no handoff only to a remote that fetches from it (an earlier \
+                         job's worker can leave a `git remote set-url` or `url.<base>.insteadOf` \
+                         in the repository's config); for a task whose work is in another \
+                         repository, dispatch with repo_url set to that repository's URL"
+                    )
+                }
+            })?;
+            remote_url = Some(url.to_string());
         } else {
             remote = repo.default_remote().await?;
         }
@@ -1837,6 +1914,7 @@ impl Dispatcher {
             stdin_prompt,
             isolation_env: isolation.env().to_vec(),
             base_code: code,
+            remote_url,
         })
     }
 
@@ -3662,9 +3740,9 @@ const TPL_TAIL: &str = "You are in a git worktree on a branch of your own. Commi
      `CARGO_TARGET_DIR` is set to this job's own directory. Keep it, and do not point it \
      or any other build-output directory at another checkout, even if the repository's \
      instructions say to share one; other jobs build there from other commits.\n\n\
-     Do not start an inference server (llama-server, vLLM, ollama, mlx_lm.server or any \
-     other). If the task needs a model, use the gateway at `$AUTOBAHN_GATEWAY_URL` when it \
-     is set.\n";
+     Do not start an inference server on this machine (llama-server, vLLM, ollama, \
+     mlx_lm.server or any other). If the task needs a model, use the gateway at \
+     `$AUTOBAHN_GATEWAY_URL` when it is set.\n";
 
 // Added after the task's text (and handoff) for a task labelled
 // `experiment`, followed by the experiment skill.
@@ -3959,7 +4037,7 @@ mod tests {
     fn prompt_forbids_starting_an_inference_server() {
         let p = render_prompt("WEB-1", &serde_json::json!({"title": "t"}), None);
         assert!(
-            p.contains("Do not start an inference server (llama-server, vLLM, ollama, mlx_lm.server or any other). If the task needs a model, use the gateway at `$AUTOBAHN_GATEWAY_URL` when it is set."),
+            p.contains("Do not start an inference server on this machine (llama-server, vLLM, ollama, mlx_lm.server or any other). If the task needs a model, use the gateway at `$AUTOBAHN_GATEWAY_URL` when it is set."),
             "{p}"
         );
         assert_ne!(
@@ -3974,7 +4052,7 @@ mod tests {
     fn template_version_is_pinned() {
         assert_eq!(
             prompt_template_version(),
-            "98814a8a2fad613854c095da4917196c25e0a8665804fe035632df08cae32b77"
+            "37c9b29ad4b69674ec38512371b0735babd0d7530855123573f1137f9f095906"
         );
     }
 

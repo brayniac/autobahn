@@ -232,19 +232,14 @@ pub struct PushConfig {
 }
 
 /// `[sweep] keep` when unset.
-pub const DEFAULT_SWEEP_KEEP: [&str; 4] = [
-    "sccache",
-    "gpg-agent",
-    "ssh",
-    "git-credential-cache--daemon",
-];
+pub const DEFAULT_SWEEP_KEEP: [&str; 3] = ["sccache", "gpg-agent", "git-credential-cache--daemon"];
 
 /// The `[sweep]` table: executable names (not paths) for the job-end sweep
 /// and the in-job inference-engine check.
 ///
 /// ```toml
 /// [sweep]
-/// keep = ["sccache", "gpg-agent", "ssh", "git-credential-cache--daemon"]
+/// keep = ["sccache", "gpg-agent", "git-credential-cache--daemon"]
 /// engines = ["my-engine"]
 /// ```
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]

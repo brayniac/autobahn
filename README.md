@@ -282,9 +282,13 @@ and executable names in `[sweep] engines`.
 
 ```toml
 [sweep]
-keep = ["sccache", "gpg-agent", "ssh", "git-credential-cache--daemon"]  # the default
+keep = ["sccache", "gpg-agent", "git-credential-cache--daemon"]  # the default
 engines = []   # more executable names to stop as inference engines
 ```
+
+`ssh` is not in the default. If you use ssh `ControlPersist` masters and want
+one a job started to stay up, add `ssh` to `keep`. That also keeps any other
+ssh process the worker leaves, such as an `ssh -fN -L` tunnel.
 
 Clients 0.1.25 and older refuse a client.toml that has this table, so upgrade
 every client that reads the file before adding it.

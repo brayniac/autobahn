@@ -1093,11 +1093,41 @@ repository, not a hostile worker: `normalize_url` drops the port, a
 `<helper>::` prefix, and treats a relative path such as `github.com/a/b` as
 that host's repository; other config can still redirect a push or run a
 program during it (`core.gitProxy`, `remote.<r>.proxy`, `http.proxy`,
-`remote.<r>.vcs`, credential helpers); and a fetch URL (`remote.<r>.url`, `url.<base>.insteadOf`) a worker
-left in the repository's config is what the next job reads at spawn and
-pushes to. A job whose task has a handoff finds its remote by the handoff's
-`code.repo` (`find_remote`), so it is refused when that URL is gone; a task
-with no handoff uses the default remote whatever its URL.
+`remote.<r>.vcs`, credential helpers).
+
+A fetch URL (`remote.<r>.url`, or a `url.<base>.insteadOf` that rewrites it) a
+worker left in the repository's config is what the next job's remote reads,
+so the remote is chosen by URL where dispatch has one (AB-192):
+
+- A task with a handoff uses the remote whose fetch URL is the handoff's
+  `code.repo` (`find_remote`), and the dispatch is refused when none is.
+- A task with no handoff, whose project records a repository URL (the
+  project's `repo`, as `pickup` and `complete` use it), uses the remote whose
+  fetch URL is that URL: "the task's project records repository <url>, and
+  dispatch pushes a task with no handoff only to a remote that fetches from
+  it". The remote need not be the branch's upstream. This refuses a task
+  whose work is in a repository other than its project's (an AB task in
+  brayniac/infra, dispatched into an infra checkout).
+- The `dispatch` tool's optional `repo_url` replaces the project's repository
+  URL for a task with no handoff, for that case: the remote must fetch from
+  `repo_url`, else "the dispatch's repo_url is <url>, and dispatch pushes a
+  task with no handoff only to a remote that fetches from it". It is an
+  argument of the lead's dispatch call, so a worker cannot set it through the
+  repository's config or client.toml. For a task with a handoff, a `repo_url`
+  that differs from `code.repo` (after `normalize_url`) is refused: "repo_url
+  <url> differs from the repository of the task's latest handoff".
+- A task with no handoff in a project with no repository URL, and a `no_push`
+  job (a maintainer sweep's triage, which runs in `maintain`'s `--repo`
+  directory or working directory and pushes nothing), use the default remote
+  whatever its URL.
+
+`git remote get-url` applies `insteadOf`, so the comparison sees the URL git
+would fetch from. URLs are compared after `git::normalize_url`. The spec
+records the URL as `remote_url`, and `supervisor::prepare` compares the
+remote's fetch URL with it again at spawn, before `check_push_config`, so a
+job that waited in its worker's queue while another worker changed the
+remote is refused: "remote <r> fetches from <url>, not from <url>, the
+repository dispatch chose it for; not starting the job".
 
 At most the first 1 KiB of a record file is read; anything that is not a
 regular file is skipped.
@@ -2341,7 +2371,10 @@ version, the rendered command, the repository root, base, branch names,
 retry delays (`dispatch.rs:206-207`, which tests set short). `base_code` is
 the `CodeRef` the job started from, `claim.latest_handoff.code`
 (`dispatch.rs:477`), or null when the latest handoff had none or there was
-no handoff ("A handoff without the job's commit", below). The
+no handoff ("A handoff without the job's commit", below). `remote_url`
+is the URL the job's remote must fetch from at spawn: `base_code.repo`, else
+the dispatch's `repo_url`, else the project's repository URL, else absent and
+not checked (AB-192). The
 supervisor's stdin carries what must not be on disk: the token and the
 worker's environment (already filtered by `worker_env`, with
 `isolation.env()`, `AUTOBAHN_HANDOFF_PATH`, `AUTOBAHN_JOB_DIR`,
@@ -4022,8 +4055,7 @@ Not covered:
 **The keep list** (AB-80). A daemon the worker started and other jobs and
 sessions now use, such as a compiler cache server, carries the entry.
 client.toml's `[sweep] keep` lists executable names the sweep leaves running;
-the default is `sccache`, `gpg-agent`, `ssh` (a `ControlPersist` master
-carries other sessions' connections) and `git-credential-cache--daemon`. A
+the default is `sccache`, `gpg-agent` and `git-credential-cache--daemon`. A
 list set in client.toml replaces the default, and `[]` keeps none. A name is
 compared with the executable's file name, without " (deleted)", which Linux
 appends after the binary is replaced. git runs its builtins as `git
@@ -4032,11 +4064,17 @@ without that the credential cache daemon, `git credential-cache--daemon`,
 would not match. The dispatcher copies `[sweep]` into the job's spec; a spec
 from before AB-80 gets the default.
 
+`ssh` is not in the default. A kept `ssh` would include a worker's `ssh -fN
+-L` tunnel, which would then run indefinitely. A kept `ControlPersist` master
+would also lose its `ProxyCommand` child, which carries the entry under
+another name and is killed. A user with `ControlPersist` masters adds `ssh`
+to `[sweep] keep`.
+
 The list applies to the sweep and to the engine check below. It does not
 apply to the kills of process groups (the worker's group, and on the stop
 path the groups of its running tool calls). A daemon that moves to a process
-group of its own when it starts, as sccache and gpg-agent do (seen on macOS;
-an ssh master was not checked), has left those groups. `git
+group of its own when it starts, as sccache and gpg-agent do (seen on macOS),
+has left those groups. `git
 credential-cache--daemon` stays in the group of the command that started it,
 and is killed when that group is.
 
@@ -4058,6 +4096,13 @@ Only known engines are stopped during the job, because tests start servers.
 The job's warnings and supervisor.log name each engine stopped, with its
 ports. The end-of-job sweep kills any that outlives the worker before its
 SIGKILL.
+
+The check is awaited inside its arm of the worker loop's `select!`
+(`supervisor.rs`), so the loop handles nothing else until the scan returns.
+It took 8-11 ms on a macOS machine with about 980 processes. A read of
+`/proc/<pid>/environ` that hangs on Linux would stall deadline and cancel
+handling for as long as it hangs, as it would stall the job-end sweep. This
+is a known limit and is not handled.
 
 Not found by the engine check: a process started with `env -i` or by launchd,
 an Apple platform binary (its environment cannot be read), an engine that
