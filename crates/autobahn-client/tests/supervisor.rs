@@ -276,6 +276,14 @@ fn sleeper() {
     if std::env::var_os("AUTOBAHN_TEST_SLEEP").is_some() {
         std::thread::sleep(Duration::from_secs(60));
     }
+    // Until the path exists, at most 60 s (S3's re-exec'd worker). Not an
+    // `AUTOBAHN_*` name: under `env -i` the harness strips those.
+    if let Some(p) = std::env::var_os("SLEEPER_WAIT_FOR") {
+        let t = std::time::Instant::now();
+        while !Path::new(&p).exists() && t.elapsed() < Duration::from_secs(60) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
 }
 
 /// The gated worker: `work.txt`, a sleeper child whose pid is in
@@ -1877,6 +1885,13 @@ async fn recovery_kills_the_dead_owners_git_in_flight() {
     assert!(
         wait_gone(sleep_pid, 5).await,
         "the dead owner's sleep survived"
+    );
+    // S19: recovery removed the dead owner's index.lock, so finish's commit
+    // and push went through.
+    let tip = remote_tip(&s, "task/web-1");
+    assert_eq!(
+        git(&s.remote, &["show", &format!("{tip}:quick.txt")]),
+        "quick"
     );
 }
 
@@ -7841,4 +7856,257 @@ async fn a_renewal_with_no_response_does_not_end_the_watch() {
     wait_done(&d2, &job.id, 60).await;
     assert_eq!(task(&s, "WEB-1").await["task"]["state"], "review");
     assert!(branch_on_remote(&s, "task/web-1"));
+}
+
+/// S3: a worker that re-execs keeps its pid and start time, so recovery
+/// still watches it. The exec'd process (this test binary, whose
+/// environment macOS lets a process read) has no `AUTOBAHN_*` variable.
+#[tokio::test]
+async fn recovery_watches_a_worker_that_reexecs() {
+    let s = setup().await;
+    let argv: Vec<String> = sleeper_argv().iter().map(|a| format!("'{a}'")).collect();
+    let body = format!(
+        "echo work > work.txt\n\
+         printf '## Goal\\nx\\n## Done\\nwork\\nUNPRINTED-LINE\\n' > \"$AUTOBAHN_HANDOFF_PATH\"\n\
+         touch \"$AUTOBAHN_JOB_DIR/started\"\n\
+         exec env -i SLEEPER_WAIT_FOR=\"$AUTOBAHN_JOB_DIR/go\" HYGIENE_SKIP=1 {}\n",
+        argv.join(" ")
+    );
+    let w = worker(&script(&s, "reexec.sh", &body));
+    let d = D::new(w.clone()).build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    kill_supervisor(&s, &job.id).await;
+    let wp = worker_pid(&s, &job.id);
+    let d2 = D::new(w).build(&s);
+    d2.job(&job.id).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(alive(wp), "recovery killed the worker");
+    let j = d2.job(&job.id).await.unwrap();
+    assert_ne!(j.phase.as_deref(), Some("done"), "{j:?}");
+    std::fs::write(job_dir(&s, &job.id).join("go"), "").unwrap();
+    wait_done(&d2, &job.id, 60).await;
+    assert_eq!(task(&s, "WEB-1").await["task"]["state"], "review");
+}
+
+/// S31: a stage-1 state file has no monotonic deadlines; recovery uses the
+/// wall-clock ones and says so.
+#[tokio::test]
+async fn a_stage1_running_job_is_watched_by_its_wall_clock_deadlines() {
+    let s = setup().await;
+    let mut b = D::new(gated(&s));
+    b.hooks.timeout_ms = Some(4000);
+    let d = b.build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    kill_supervisor(&s, &job.id).await;
+    let wp = worker_pid(&s, &job.id);
+    let p = ctl(&s, &job.id).join("state.json");
+    let mut st: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+    let o = st.as_object_mut().unwrap();
+    for k in ["deadline_mono_ms", "max_deadline_mono_ms", "stage1_owned"] {
+        o.remove(k);
+    }
+    o.insert("schema".into(), json!(1));
+    o["worker"]
+        .as_object_mut()
+        .unwrap()
+        .remove("spawned_mono_ms");
+    assert!(!o["max_deadline_ms"].is_null(), "{st}");
+    std::fs::write(&p, serde_json::to_vec(&st).unwrap()).unwrap();
+    let d2 = D::new(gated(&s)).build(&s);
+    d2.job(&job.id).await.unwrap();
+    let j = wait_done(&d2, &job.id, 30).await;
+    assert_eq!(j.end.as_deref(), Some("timed_out"), "{j:?}");
+    assert!(wait_gone(wp, 2).await);
+    assert!(
+        j.warnings
+            .iter()
+            .any(|w| w.contains("no monotonic deadlines")),
+        "{j:?}"
+    );
+}
+
+/// S33: a stage-1 owner's release, which has no note, is the job's own for
+/// a `stage1_owned` job: recovery records it and writes nothing.
+#[tokio::test]
+async fn a_stage1_owners_release_is_found_released() {
+    let s = setup().await;
+    let mut b = D::new(quick(&s));
+    b.hooks.exit_after = Some("after_handoff_removed".into());
+    let d = b.build(&s);
+    let id = match d.dispatch("WEB-1", "pi-local", &s.repo).await {
+        Ok(j) => j.id,
+        Err(_) => only_job(&s),
+    };
+    wait_file(&ctl(&s, &id).join("hook-exited-after_handoff_removed"), 30).await;
+    // Dispatch's own wait may have started a recovery; this test needs the
+    // job as the dead supervisor left it.
+    let p = ctl(&s, &id).join("state.json");
+    let st: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+    if st["phase"] != "finishing" {
+        eprintln!(
+            "skipped: dispatch's wait recovered the job first ({})",
+            st["phase"]
+        );
+        return;
+    }
+    let mut st = st;
+    let o = st.as_object_mut().unwrap();
+    o.insert("schema".into(), json!(1));
+    o.remove("stage1_owned");
+    std::fs::write(&p, serde_json::to_vec(&st).unwrap()).unwrap();
+    let head = git(&s.repo, &["rev-parse", "HEAD"]);
+    let _: Value = worker_tracker(&s)
+        .call(
+            "release_task",
+            json!({
+                "task": "WEB-1",
+                "state": "review",
+                "handoff": {
+                    "body": "stage-1 release",
+                    "code": { "repo": s.remote.display().to_string(), "commit": head },
+                },
+            }),
+        )
+        .await
+        .unwrap();
+    let d2 = D::new(quick(&s)).build(&s);
+    d2.job(&id).await.unwrap();
+    let j = wait_done(&d2, &id, 60).await;
+    assert_eq!(state(&s, &id)["released"], true);
+    assert_eq!(
+        j.code.as_ref().map(|c| c.commit.as_str()),
+        Some(head.as_str())
+    );
+    assert!(!branch_on_remote(&s, "task/web-1"));
+    assert!(!branch_on_remote(&s, &format!("task/web-1-{id}")));
+    let t = task(&s, "WEB-1").await;
+    assert_eq!(t["latest_handoff"]["body"], "stage-1 release");
+    let h = t["history"].as_array().unwrap();
+    let i = h
+        .iter()
+        .rposition(|e| e["kind"] == "task_released")
+        .unwrap();
+    assert!(!h[i + 1..].iter().any(|e| e["kind"] == "handoff_written"));
+}
+
+/// S37: a stage-2 finder upgrades a schema-1 job before recovering it.
+#[tokio::test]
+async fn a_schema1_job_is_upgraded_before_recovery() {
+    let s = setup().await;
+    let d = D::new(gated(&s)).build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    kill_supervisor(&s, &job.id).await;
+    let p = ctl(&s, &job.id).join("state.json");
+    let mut st: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+    let o = st.as_object_mut().unwrap();
+    o.insert("schema".into(), json!(1));
+    o.remove("stage1_owned");
+    std::fs::write(&p, serde_json::to_vec(&st).unwrap()).unwrap();
+    let pause = s.tmp.path().join("pause");
+    let mut b = D::new(gated(&s));
+    b.hooks.pause = Some(("before_watch".into(), pause.clone()));
+    let d2 = b.build(&s);
+    d2.job(&job.id).await.unwrap();
+    wait_file(&s.tmp.path().join("pause.paused"), 30).await;
+    let st = state(&s, &job.id);
+    assert_eq!(st["schema"], 2, "{st}");
+    assert_eq!(st["stage1_owned"], true, "{st}");
+    assert_eq!(st["phase"], "recovering", "{st}");
+    std::fs::write(job_dir(&s, &job.id).join("go"), "").unwrap();
+    std::fs::write(&pause, "").unwrap();
+    wait_done(&d2, &job.id, 60).await;
+    assert_eq!(task(&s, "WEB-1").await["task"]["state"], "review");
+}
+
+/// S40: no response at the side-branch handoff. The recovery exits at its
+/// resume point; the next one writes the handoff once.
+#[tokio::test]
+async fn no_response_at_the_side_handoff_is_retried_by_the_next_recovery() {
+    let s = setup().await;
+    let d = D::new(gated(&s)).build(&s);
+    let job = finished_without_owner(&s, &d).await;
+    sweep_leases(&s).await;
+    edit_body(&s).await;
+    let gone = s.tmp.path().join("unreachable");
+    let pause = s.tmp.path().join("pause");
+    let mut b = D::new(gated(&s));
+    b.hooks.pause = Some(("before_side_handoff".into(), pause.clone()));
+    b.hooks.retry_budget_ms = Some(3000);
+    b.hooks.retry_first_delay_ms = Some(50);
+    b.hooks.server_unreachable_while = Some(gone.clone());
+    let d2 = b.build(&s);
+    d2.job(&job.id).await.unwrap();
+    wait_file(&s.tmp.path().join("pause.paused"), 30).await;
+    std::fs::write(&gone, "").unwrap();
+    std::fs::write(&pause, "").unwrap();
+    wait_lock_free(&s, &job.id, 10).await;
+    let st = state(&s, &job.id);
+    assert_eq!(st["phase"], "recovering", "{st}");
+    assert_eq!(st["recovering_from"], "finishing", "{st}");
+    assert_eq!(st["side_branch"]["pushed"], true, "{st}");
+    let side = format!("task/web-1-{}", job.id);
+    assert!(branch_on_remote(&s, &side));
+    let after_edit = |t: &Value| -> Vec<Value> {
+        let h = t["history"].as_array().unwrap();
+        let i = h.iter().rposition(|e| e["kind"] == "task_updated").unwrap();
+        h[i + 1..]
+            .iter()
+            .filter(|e| e["kind"] == "handoff_written")
+            .cloned()
+            .collect()
+    };
+    assert!(after_edit(&task(&s, "WEB-1").await).is_empty());
+    std::fs::remove_file(&gone).unwrap();
+    let d3 = D::new(gated(&s)).build(&s);
+    d3.job(&job.id).await.unwrap();
+    wait_done(&d3, &job.id, 60).await;
+    let t = task(&s, "WEB-1").await;
+    let hs = after_edit(&t);
+    assert_eq!(hs.len(), 1, "{hs:?}");
+    assert_eq!(hs[0]["data"]["agent"]["session_id"], job.id.as_str());
+    assert!(
+        t["latest_handoff"]["body"]
+            .as_str()
+            .unwrap()
+            .contains(&side),
+        "{}",
+        t["latest_handoff"]
+    );
+}
+
+/// S41: only the first watch adds an idle period. A second recovery keeps
+/// the first one's idle deadline.
+#[tokio::test]
+async fn only_the_first_watch_adds_an_idle_period() {
+    let s = setup().await;
+    let build = |s: &Setup| {
+        let mut b = D::new(gated(s));
+        b.hooks.idle_timeout_ms = Some(10_000);
+        b.build(s)
+    };
+    let d = build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    kill_supervisor(&s, &job.id).await;
+    let wp = worker_pid(&s, &job.id);
+    let d2 = build(&s);
+    d2.job(&job.id).await.unwrap();
+    let t0 = std::time::Instant::now();
+    while state(&s, &job.id)["watch_started_mono_ms"].is_null() {
+        assert!(t0.elapsed() < Duration::from_secs(30));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let t0 = std::time::Instant::now();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let rp = owner_pid(&s, &job.id);
+    kill(rp, libc::SIGKILL);
+    assert!(wait_gone(rp, 5).await);
+    let d3 = build(&s);
+    d3.job(&job.id).await.unwrap();
+    let left = Duration::from_secs(13).saturating_sub(t0.elapsed());
+    assert!(
+        wait_gone(wp, left.as_secs().max(1)).await,
+        "the worker is alive 13 s after the first watch began"
+    );
+    let j = wait_done(&d3, &job.id, 60).await;
+    assert_eq!(j.end.as_deref(), Some("timed_out"), "{j:?}");
 }

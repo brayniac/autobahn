@@ -1438,6 +1438,34 @@ pub fn random_hex() -> String {
 mod tests {
     use super::*;
 
+    /// S30: kernel releases are compared by number, not as text.
+    #[test]
+    fn kernel_releases_are_compared_by_number() {
+        assert!(!kernel_has_pidfd("5.2.21"));
+        for r in ["5.3.0", "5.10.0-foo", "6.1.0"] {
+            assert!(kernel_has_pidfd(r), "{r}");
+        }
+    }
+
+    /// S21: a start time recorded in another boot is not this process,
+    /// even with this process's pid and ticks.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_start_time_from_another_boot_has_exited() {
+        let pid = std::process::id() as i32;
+        let ProcRead::Found(StartTime::Linux { ticks, .. }) = start_time(pid) else {
+            panic!("no start time for this process");
+        };
+        let other = StartTime::Linux {
+            ticks,
+            boot_id: "00000000-0000-0000-0000-000000000000".into(),
+        };
+        assert!(matches!(
+            ExitWatch::open(pid, &other).unwrap(),
+            WatchOpen::Exited
+        ));
+    }
+
     /// A worker group 100 (worker 100, MCP server 101), a tool call 110 in
     /// group 110 under the worker, its grandchild 111 that moved to group
     /// 120 with an orphaned member 121 (parent init), an unrelated group
