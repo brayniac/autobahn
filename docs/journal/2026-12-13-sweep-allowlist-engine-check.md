@@ -76,6 +76,11 @@ passed on macOS. Mutations, each run once:
 | No in-job check | `an_engine_is_stopped_while_the_job_runs`, `only_known_engines_are_stopped_while_the_job_runs` |
 | Every listener is an engine | `only_known_engines_are_stopped_while_the_job_runs` |
 
+After the merge of 86bf3d6 and the removal of `ssh` from the default, the
+workspace tests passed on macOS. With the in-job check disabled again,
+`only_known_engines_are_stopped_while_the_job_runs` failed and left no helper
+running (77d1c84).
+
 The Linux socket reading was not run.
 
 ## Left to do
