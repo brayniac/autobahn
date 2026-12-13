@@ -480,49 +480,12 @@ pub fn environment(pid: i32) -> ProcRead<Vec<Vec<u8>>> {
             ProcRead::Zombie => return ProcRead::Zombie,
             ProcRead::Failed => return ProcRead::Failed,
         }
-        let mut mib = [libc::CTL_KERN, libc::KERN_ARGMAX, 0];
-        let mut argmax: libc::c_int = 0;
-        let mut size = std::mem::size_of::<libc::c_int>();
-        // SAFETY: sysctl writes at most `size` bytes to `argmax`.
-        let r = unsafe {
-            libc::sysctl(
-                mib.as_mut_ptr(),
-                2,
-                (&mut argmax as *mut libc::c_int).cast(),
-                &mut size,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        if r != 0 || argmax <= 0 {
-            return ProcRead::Failed;
+        match procargs2(pid) {
+            ProcRead::Found(buf) => ProcRead::Found(parse_procargs2(&buf)),
+            ProcRead::Gone => ProcRead::Gone,
+            ProcRead::Zombie => ProcRead::Zombie,
+            ProcRead::Failed => ProcRead::Failed,
         }
-        let mut buf = vec![0u8; argmax as usize];
-        let mut size = buf.len();
-        mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
-        // SAFETY: sysctl writes at most `size` bytes to `buf`.
-        let r = unsafe {
-            libc::sysctl(
-                mib.as_mut_ptr(),
-                3,
-                buf.as_mut_ptr().cast(),
-                &mut size,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        if r != 0 {
-            return match io::Error::last_os_error().raw_os_error() {
-                Some(libc::ESRCH) => ProcRead::Gone,
-                _ => match bsd_info(pid) {
-                    ProcRead::Gone => ProcRead::Gone,
-                    ProcRead::Zombie => ProcRead::Zombie,
-                    _ => ProcRead::Failed,
-                },
-            };
-        }
-        buf.truncate(size);
-        ProcRead::Found(parse_procargs2(&buf))
     }
     #[cfg(target_os = "linux")]
     {
@@ -550,14 +513,94 @@ pub fn environment(pid: i32) -> ProcRead<Vec<Vec<u8>>> {
     }
 }
 
+/// `pid`'s `KERN_PROCARGS2` buffer.
+#[cfg(target_os = "macos")]
+fn procargs2(pid: i32) -> ProcRead<Vec<u8>> {
+    let mut mib = [libc::CTL_KERN, libc::KERN_ARGMAX, 0];
+    let mut argmax: libc::c_int = 0;
+    let mut size = std::mem::size_of::<libc::c_int>();
+    // SAFETY: sysctl writes at most `size` bytes to `argmax`.
+    let r = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            2,
+            (&mut argmax as *mut libc::c_int).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if r != 0 || argmax <= 0 {
+        return ProcRead::Failed;
+    }
+    let mut buf = vec![0u8; argmax as usize];
+    let mut size = buf.len();
+    mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+    // SAFETY: sysctl writes at most `size` bytes to `buf`.
+    let r = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            buf.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if r != 0 {
+        return match io::Error::last_os_error().raw_os_error() {
+            Some(libc::ESRCH) => ProcRead::Gone,
+            _ => match bsd_info(pid) {
+                ProcRead::Gone => ProcRead::Gone,
+                ProcRead::Zombie => ProcRead::Zombie,
+                _ => ProcRead::Failed,
+            },
+        };
+    }
+    buf.truncate(size);
+    ProcRead::Found(buf)
+}
+
+/// The arguments a process started with, `argv[0]` first. Used to
+/// recognise a program; never written to a log or a warning, since they can
+/// hold secrets.
+fn arguments(pid: i32) -> Option<Vec<Vec<u8>>> {
+    #[cfg(target_os = "macos")]
+    {
+        match procargs2(pid) {
+            ProcRead::Found(buf) => Some(split_procargs2(&buf).0),
+            _ => None,
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut b = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+        if b.last() == Some(&0) {
+            b.pop();
+        }
+        Some(b.split(|c| *c == 0).map(<[u8]>::to_vec).collect())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
 /// The entries after `argv` in a `KERN_PROCARGS2` buffer: `argc` as a C
 /// int, the executable path, NUL padding, `argc` arguments, then the
 /// environment (and, after it, the strings the kernel passes to `dyld`,
 /// which never look like the entries matched here).
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn parse_procargs2(buf: &[u8]) -> Vec<Vec<u8>> {
+    split_procargs2(buf).1
+}
+
+/// A `KERN_PROCARGS2` buffer's arguments and environment entries.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn split_procargs2(buf: &[u8]) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
     if buf.len() < 4 {
-        return Vec::new();
+        return Default::default();
     }
     let argc = i32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]).max(0) as usize;
     let mut rest = &buf[4..];
@@ -568,15 +611,18 @@ fn parse_procargs2(buf: &[u8]) -> Vec<Vec<u8>> {
     let start = rest.iter().position(|c| *c != 0).unwrap_or(rest.len());
     rest = &rest[start..];
     let mut parts = rest.split(|c| *c == 0);
+    let mut args = Vec::new();
     for _ in 0..argc {
-        if parts.next().is_none() {
-            return Vec::new();
+        match parts.next() {
+            Some(a) => args.push(a.to_vec()),
+            None => return Default::default(),
         }
     }
-    parts
+    let env = parts
         .filter(|e| !e.is_empty())
         .map(<[u8]>::to_vec)
-        .collect()
+        .collect();
+    (args, env)
 }
 
 /// Whether `env` has an entry equal to `entry`, compared whole.
@@ -584,14 +630,17 @@ pub fn has_entry(env: &[Vec<u8>], entry: &str) -> bool {
     env.iter().any(|e| e.as_slice() == entry.as_bytes())
 }
 
-/// A process found by [`sweep_job_processes`]: its pid, executable and
-/// working directory, as far as they could be read. Never its arguments,
-/// which can hold secrets.
+/// A process found by [`sweep_job_processes`] or [`find_job_engines`]: its
+/// pid, executable, working directory and listening TCP ports, as far as
+/// they could be read. Never its arguments, which can hold secrets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Leftover {
     pub pid: i32,
     pub exe: Option<String>,
     pub cwd: Option<std::path::PathBuf>,
+    /// The TCP ports it was listening on. Read only for a process that is
+    /// signalled.
+    pub ports: Vec<u16>,
 }
 
 impl Leftover {
@@ -600,6 +649,7 @@ impl Leftover {
             pid,
             exe: exe_path(pid),
             cwd: cwds.get(&pid).cloned(),
+            ports: Vec::new(),
         }
     }
 }
@@ -613,6 +663,11 @@ impl std::fmt::Display for Leftover {
         if let Some(c) = &self.cwd {
             write!(f, " in {}", c.display())?;
         }
+        if !self.ports.is_empty() {
+            let ports: Vec<String> = self.ports.iter().map(ToString::to_string).collect();
+            let s = if ports.len() == 1 { "" } else { "s" };
+            write!(f, " listening on port{s} {}", ports.join(" "))?;
+        }
         Ok(())
     }
 }
@@ -622,6 +677,9 @@ impl std::fmt::Display for Leftover {
 pub struct SweepReport {
     /// The job's processes, sent SIGKILL.
     pub killed: Vec<Leftover>,
+    /// The job's processes left running because their executable name is on
+    /// the `keep` list.
+    pub kept: Vec<Leftover>,
     /// The job's processes still running after the last round, or left
     /// alone because they were outside the scope the sweep was given.
     pub left: Vec<Leftover>,
@@ -655,7 +713,9 @@ impl Scan {
 /// End the processes job `job_id`'s worker left running, with SIGKILL, in
 /// rounds until a round finds none (at most [`KILL_ROUNDS`]), and report
 /// them and the other processes whose working directory is in `job_dir`.
-/// Which processes are the job's is [`scan_job_processes`]'s rules.
+/// Which processes are the job's is [`scan_job_processes`]'s rules. One
+/// whose program name is in `keep` ([`is_named`]) is not signalled, and is
+/// reported in [`SweepReport::kept`].
 ///
 /// `scope`, when given, is a second bound at the point of the signal: a
 /// process is signalled only if its working directory, read again just
@@ -668,33 +728,35 @@ pub fn sweep_job_processes(
     job_id: &str,
     job_dir: &Path,
     worker_start: Option<&StartTime>,
+    keep: &[String],
     scope: Option<&Path>,
 ) -> io::Result<SweepReport> {
-    let scope = match scope {
-        Some(s) => Some(s.canonicalize()?),
-        None => None,
-    };
-    let in_scope = |pid: i32| match &scope {
-        None => true,
-        Some(s) => cwd_of(pid).is_some_and(|c| c.starts_with(s)),
-    };
+    let scope = Scope::new(scope)?;
+    let mut kept: std::collections::HashSet<i32> = std::collections::HashSet::new();
     let mut report = SweepReport::default();
     let mut signalled: std::collections::HashSet<i32> = std::collections::HashSet::new();
     let mut scan = scan_job_processes(job_id, job_dir, worker_start)?;
     for _ in 0..KILL_ROUNDS {
         let mut any = false;
         for &(pid, ref start) in &scan.jobs {
-            // The start time is read again so that a pid reused since the
-            // scan is not signalled.
-            if !in_scope(pid) || start_time(pid) != ProcRead::Found(start.clone()) {
+            if is_named(pid, keep) {
+                if kept.insert(pid) {
+                    report.kept.push(scan.leftover(pid));
+                }
                 continue;
             }
-            if signalled.insert(pid) {
-                report.killed.push(scan.leftover(pid));
+            // Read before the kill, and only once per process.
+            let found = (!signalled.contains(&pid)).then(|| {
+                let mut l = scan.leftover(pid);
+                l.ports = listening_ports(pid);
+                l
+            });
+            if !signal_process(pid, start, libc::SIGKILL, &scope) {
+                continue;
             }
-            // SAFETY: kill has no memory-safety preconditions.
-            unsafe {
-                libc::kill(pid, libc::SIGKILL);
+            if let Some(l) = found {
+                signalled.insert(pid);
+                report.killed.push(l);
             }
             any = true;
         }
@@ -704,9 +766,261 @@ pub fn sweep_job_processes(
         std::thread::sleep(KILL_ROUND_GAP);
         scan = scan_job_processes(job_id, job_dir, worker_start)?;
     }
-    report.left = scan.jobs.iter().map(|(p, _)| scan.leftover(*p)).collect();
+    report.left = scan
+        .jobs
+        .iter()
+        .filter(|(p, _)| !kept.contains(p))
+        .map(|(p, _)| scan.leftover(*p))
+        .collect();
     report.in_dir = std::mem::take(&mut scan.in_dir);
     Ok(report)
+}
+
+/// The bound [`sweep_job_processes`] and [`signal_process`] put on a
+/// signal: with a directory, only a process whose working directory, read at
+/// the signal, is in it.
+pub struct Scope(Option<std::path::PathBuf>);
+
+impl Scope {
+    pub fn new(dir: Option<&Path>) -> io::Result<Self> {
+        Ok(Scope(match dir {
+            Some(d) => Some(d.canonicalize()?),
+            None => None,
+        }))
+    }
+}
+
+/// Send `sig` to `pid` if it is in `scope` and its start time is still
+/// `start`, so that a pid reused since it was found is not signalled.
+/// Returns whether the signal was sent.
+pub fn signal_process(pid: i32, start: &StartTime, sig: libc::c_int, scope: &Scope) -> bool {
+    let in_scope = match &scope.0 {
+        None => true,
+        Some(s) => cwd_of(pid).is_some_and(|c| c.starts_with(s)),
+    };
+    if !in_scope || start_time(pid) != ProcRead::Found(start.clone()) {
+        return false;
+    }
+    // SAFETY: kill has no memory-safety preconditions.
+    unsafe {
+        libc::kill(pid, sig);
+    }
+    true
+}
+
+/// The names `pid` can be listed by: its executable's file name and, for
+/// `git`, `git-<first argument>`, because git runs a builtin such as
+/// `git-credential-cache--daemon` as `git credential-cache--daemon`.
+fn program_names(pid: i32) -> Vec<String> {
+    let Some(exe) = exe_path_raw(pid) else {
+        return Vec::new();
+    };
+    // Linux appends this to the path of a binary that was replaced or
+    // removed, which a rebuild does to a running server.
+    let exe = exe.strip_suffix(" (deleted)").unwrap_or(&exe);
+    let Some(name) = Path::new(exe).file_name().and_then(|n| n.to_str()) else {
+        return Vec::new();
+    };
+    let mut names = vec![name.to_string()];
+    if name == "git"
+        && let Some(sub) = arguments(pid).as_ref().and_then(|a| a.get(1))
+    {
+        names.push(format!("git-{}", String::from_utf8_lossy(sub)));
+    }
+    names
+}
+
+/// Whether one of `pid`'s program names ([`program_names`]) is in `list`.
+pub fn is_named(pid: i32, list: &[String]) -> bool {
+    program_names(pid).iter().any(|n| list.contains(n))
+}
+
+/// Executable names of the inference engines known without configuration.
+pub const ENGINE_NAMES: [&str; 2] = ["llama-server", "ollama"];
+
+/// The engines recognised by their command line, because they run as a
+/// Python interpreter.
+pub const ENGINE_MODULES: [&str; 3] = ["vllm", "mlx_lm.server", "sglang.launch_server"];
+
+/// Whether a command line runs one of [`ENGINE_MODULES`]: as `-m <module>`
+/// (or a submodule of it), as `argv[0]`, or as the script an interpreter
+/// runs (the first argument that is not an option, given as a path). A module
+/// name anywhere else, such as `pip install vllm`, does not count.
+fn runs_engine_module(args: &[Vec<u8>]) -> bool {
+    let args: Vec<_> = args.iter().map(|a| String::from_utf8_lossy(a)).collect();
+    let file_name = |a: &str| a.rsplit('/').next().unwrap_or(a).to_string();
+    let script = args.iter().skip(1).find(|a| !a.starts_with('-'));
+    ENGINE_MODULES.iter().any(|m| {
+        let module = |a: &str| {
+            a.strip_prefix(m)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+        };
+        args.first().is_some_and(|a| file_name(a) == *m)
+            || script.is_some_and(|a| a.contains('/') && file_name(a) == *m)
+            || args.windows(2).any(|w| w[0] == "-m" && module(&w[1]))
+    })
+}
+
+/// A job's inference engine, found by [`find_job_engines`].
+#[derive(Debug, Clone)]
+pub struct Engine {
+    pub process: Leftover,
+    pub start: StartTime,
+}
+
+/// The processes of job `job_id` that are inference engines with a
+/// listening TCP socket. A process is the job's here only when its
+/// environment has the job's entry (rule 1 of [`scan_job_processes`]; the
+/// second rule is for processes left after the worker). It is an engine when
+/// a program name is in [`ENGINE_NAMES`] or `engines`, or its command line
+/// runs one of [`ENGINE_MODULES`]. A name in `keep` is never taken. Signals
+/// nothing.
+pub fn find_job_engines(
+    job_id: &str,
+    job_dir: &Path,
+    engines: &[String],
+    keep: &[String],
+) -> io::Result<Vec<Engine>> {
+    let scan = scan_job_processes(job_id, job_dir, None)?;
+    let mut out = Vec::new();
+    for &(pid, ref start) in &scan.jobs {
+        let ports = listening_ports(pid);
+        if ports.is_empty() {
+            continue;
+        }
+        let names = program_names(pid);
+        if names.iter().any(|n| keep.contains(n)) {
+            continue;
+        }
+        if names
+            .iter()
+            .any(|n| ENGINE_NAMES.contains(&n.as_str()) || engines.contains(n))
+            || arguments(pid).is_some_and(|a| runs_engine_module(&a))
+        {
+            let mut process = scan.leftover(pid);
+            process.ports = ports;
+            out.push(Engine {
+                process,
+                start: start.clone(),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// The TCP ports `pid` is listening on, in ascending order; empty when they
+/// cannot be read.
+pub fn listening_ports(pid: i32) -> Vec<u16> {
+    let mut ports = listening_ports_unsorted(pid);
+    ports.sort_unstable();
+    ports.dedup();
+    ports
+}
+
+#[cfg(target_os = "macos")]
+fn listening_ports_unsorted(pid: i32) -> Vec<u16> {
+    // `struct socket_fdinfo` (<sys/proc_info.h>), which libc does not
+    // declare: its size and the offsets of `psi.soi_kind` and, in
+    // `psi.soi_proto.pri_tcp`, of `tcpsi_ini.insi_lport` and `tcpsi_state`.
+    const PROC_PIDFDSOCKETINFO: libc::c_int = 3;
+    const SIZE: usize = 792;
+    const KIND: usize = 256;
+    const LPORT: usize = 268;
+    const STATE: usize = 344;
+    const SOCKINFO_TCP: i32 = 2;
+    const TSI_S_LISTEN: i32 = 1;
+    let item = std::mem::size_of::<libc::proc_fdinfo>();
+    // SAFETY: a null buffer asks for the size needed.
+    let need =
+        unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
+    if need <= 0 {
+        return Vec::new();
+    }
+    // Room for descriptors opened between the two calls.
+    let room = need as usize / item + 32;
+    let mut fds = vec![
+        libc::proc_fdinfo {
+            proc_fd: 0,
+            proc_fdtype: 0
+        };
+        room
+    ];
+    // SAFETY: the buffer is `room * item` bytes long.
+    let got = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDLISTFDS,
+            0,
+            fds.as_mut_ptr().cast(),
+            (room * item) as libc::c_int,
+        )
+    };
+    if got <= 0 {
+        return Vec::new();
+    }
+    fds.truncate(got as usize / item);
+    let mut ports = Vec::new();
+    for fd in fds {
+        if fd.proc_fdtype != libc::PROX_FDTYPE_SOCKET as u32 {
+            continue;
+        }
+        let mut info = [0u8; SIZE];
+        // SAFETY: the buffer is `SIZE` bytes long.
+        let n = unsafe {
+            libc::proc_pidfdinfo(
+                pid,
+                fd.proc_fd,
+                PROC_PIDFDSOCKETINFO,
+                info.as_mut_ptr().cast(),
+                SIZE as libc::c_int,
+            )
+        };
+        let int =
+            |at: usize| i32::from_ne_bytes([info[at], info[at + 1], info[at + 2], info[at + 3]]);
+        if n as usize == SIZE && int(KIND) == SOCKINFO_TCP && int(STATE) == TSI_S_LISTEN {
+            // The port is in network byte order in the first two bytes.
+            ports.push(u16::from_be_bytes([info[LPORT], info[LPORT + 1]]));
+        }
+    }
+    ports
+}
+
+#[cfg(target_os = "linux")]
+fn listening_ports_unsorted(pid: i32) -> Vec<u16> {
+    let Ok(dir) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return Vec::new();
+    };
+    let sockets: std::collections::HashSet<String> = dir
+        .flatten()
+        .filter_map(|e| std::fs::read_link(e.path()).ok())
+        .filter_map(|l| {
+            let l = l.to_str()?.strip_prefix("socket:[")?.strip_suffix(']')?;
+            Some(l.to_string())
+        })
+        .collect();
+    let mut ports = Vec::new();
+    for table in ["tcp", "tcp6"] {
+        let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/net/{table}")) else {
+            continue;
+        };
+        for line in text.lines().skip(1) {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            // local_address is `<addr>:<port in hex>`; state 0A is LISTEN.
+            if f.get(3) == Some(&"0A")
+                && f.get(9).is_some_and(|i| sockets.contains(*i))
+                && let Some(port) = f.get(1).and_then(|a| a.rsplit(':').next())
+                && let Ok(port) = u16::from_str_radix(port, 16)
+            {
+                ports.push(port);
+            }
+        }
+    }
+    ports
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn listening_ports_unsorted(_pid: i32) -> Vec<u16> {
+    Vec::new()
 }
 
 /// Find job `job_id`'s processes and the other processes whose working
@@ -1536,6 +1850,49 @@ fn exe_path_raw(pid: i32) -> Option<String> {
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn exe_path_raw(_pid: i32) -> Option<String> {
     None
+}
+
+#[cfg(test)]
+mod engine_tests {
+    use super::*;
+
+    #[test]
+    fn engines_are_recognised_by_command_line() {
+        let is = |args: &[&str]| {
+            let args: Vec<Vec<u8>> = args.iter().map(|a| a.as_bytes().to_vec()).collect();
+            runs_engine_module(&args)
+        };
+        for yes in [
+            &["python3", "-m", "vllm.entrypoints.openai.api_server"][..],
+            &["python", "/venv/bin/vllm", "serve", "some/model"],
+            &["vllm", "serve"],
+            &["python", "-u", "-m", "mlx_lm.server", "--port", "1"],
+            &["/opt/py/bin/python", "/opt/py/bin/mlx_lm.server"],
+            &["python", "-m", "sglang.launch_server"],
+        ] {
+            assert!(is(yes), "{yes:?}");
+        }
+        for no in [
+            &["pip", "install", "vllm"][..],
+            &["grep", "-r", "vllm", "."],
+            &["python", "-m", "vllm_tests"],
+            &["python", "-m", "mlx_lm.generate"],
+            &["python", "server.py", "--root", "/src/vllm"],
+            &["cargo", "test", "sglang.launch_server"],
+        ] {
+            assert!(!is(no), "{no:?}");
+        }
+    }
+
+    #[test]
+    fn a_listening_socket_is_reported_with_its_port() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let me = std::process::id() as i32;
+        assert!(listening_ports(me).contains(&port));
+        drop(l);
+        assert!(!listening_ports(me).contains(&port));
+    }
 }
 
 #[cfg(test)]

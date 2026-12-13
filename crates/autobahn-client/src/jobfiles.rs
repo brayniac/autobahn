@@ -13,7 +13,7 @@ use anyhow::{Context, Result};
 use autobahn_types::{CodeRef, TextSource};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::config::{PushConfig, WorkerConfig};
+use crate::config::{PushConfig, SweepConfig, WorkerConfig};
 use crate::dispatch::Job;
 use crate::git::PushTarget;
 use crate::procs::StartTime;
@@ -407,6 +407,10 @@ pub struct Spec {
     /// before AB-191 allows nothing.
     #[serde(default, skip_serializing_if = "is_default_push")]
     pub push: PushConfig,
+    /// client.toml's `[sweep]` when the job was dispatched. A spec from
+    /// before AB-80 gets the default.
+    #[serde(default, skip_serializing_if = "is_default_sweep")]
+    pub sweep: SweepConfig,
     /// The URL `remote` must fetch from when the job spawns: the handoff's
     /// `code.repo`, else the repository URL recorded on the task's project
     /// (AB-192). `None` (a task with neither, a `no_push` job, or a spec
@@ -417,6 +421,10 @@ pub struct Spec {
 
 fn is_default_push(p: &PushConfig) -> bool {
     *p == PushConfig::default()
+}
+
+fn is_default_sweep(s: &SweepConfig) -> bool {
+    *s == SweepConfig::default()
 }
 
 impl Spec {
@@ -480,6 +488,7 @@ impl Spec {
             build_dirs: None,
             no_push: false,
             push: PushConfig::default(),
+            sweep: SweepConfig::default(),
             remote_url: None,
         }
     }

@@ -236,9 +236,28 @@ and a `v<digit>` tag builds the server's Debian package.
 - A client.toml with `[gateway]`, or a worker with `gateway` or
   `needs_lease`, is refused by 0.1.25 and older clients. Upgrade every
   client that reads the file before adding them (AB-81).
+- A client.toml with `[sweep]` is refused by 0.1.25 and older clients.
+  Upgrade every client that reads the file before adding it (AB-80).
+- The job-end sweep now leaves `sccache`, `gpg-agent` and
+  `git-credential-cache--daemon` running by default, without any change to
+  client.toml. `[sweep] keep = []` kills them as before. `ssh` is not in the
+  default; with ssh `ControlPersist` masters, add `ssh` to `[sweep] keep`
+  (AB-80).
 
 ### Added
 
+- autobahn-client: client.toml's `[sweep]` table (AB-80). `keep` lists
+  executable names a job's end leaves running and names in the job's warnings;
+  the default is `sccache`, `gpg-agent` and `git-credential-cache--daemon`. `engines` adds names to the inference
+  engines stopped while a job runs.
+- autobahn-client: every 30 s while a worker runs, the supervisor stops any
+  of its processes that is an inference engine listening on a TCP port
+  (`llama-server`, `ollama`, `vllm`, `mlx_lm.server`, `sglang.launch_server`,
+  or a `[sweep] engines` name), and says so in the job's warnings and
+  supervisor.log. Warnings about killed processes name the TCP ports they were
+  listening on. The worker prompt now tells the worker not to start an
+  inference server on this machine, which changes the prompt template version
+  recorded on attempts (AB-80).
 - autobahn-client: the MCP `dispatch` tool takes an optional `repo_url`, the
   URL of the repository a task with no handoff works in. It replaces the
   project's repository URL as the URL the job's remote must fetch from, is

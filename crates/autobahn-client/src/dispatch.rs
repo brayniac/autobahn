@@ -1157,6 +1157,7 @@ impl Dispatcher {
             build_dirs: Some(self.current().gc.build_dirs()),
             no_push: opts.no_push,
             push: self.current().push.clone(),
+            sweep: self.current().sweep.clone(),
         };
         st.job.branch = prepared.branch.clone();
         st.job.base = prepared.base_desc.clone();
@@ -3738,7 +3739,10 @@ const TPL_TAIL: &str = "You are in a git worktree on a branch of your own. Commi
      follow the autobahn skill's pickup or checkpoint steps.\n\n\
      `CARGO_TARGET_DIR` is set to this job's own directory. Keep it, and do not point it \
      or any other build-output directory at another checkout, even if the repository's \
-     instructions say to share one; other jobs build there from other commits.\n";
+     instructions say to share one; other jobs build there from other commits.\n\n\
+     Do not start an inference server on this machine (llama-server, vLLM, ollama, \
+     mlx_lm.server or any other). If the task needs a model, use the gateway at \
+     `$AUTOBAHN_GATEWAY_URL` when it is set.\n";
 
 // Added after the task's text (and handoff) for a task labelled
 // `experiment`, followed by the experiment skill.
@@ -4027,13 +4031,28 @@ mod tests {
         );
     }
 
+    /// AB-80: the prompt forbids starting an inference server, and the
+    /// template version is not the one from before that line.
+    #[test]
+    fn prompt_forbids_starting_an_inference_server() {
+        let p = render_prompt("WEB-1", &serde_json::json!({"title": "t"}), None);
+        assert!(
+            p.contains("Do not start an inference server on this machine (llama-server, vLLM, ollama, mlx_lm.server or any other). If the task needs a model, use the gateway at `$AUTOBAHN_GATEWAY_URL` when it is set."),
+            "{p}"
+        );
+        assert_ne!(
+            prompt_template_version(),
+            "c4aeac7cd201fec364c3394d4ab4ef34402a62c885fa262b977e06da153f1fd4"
+        );
+    }
+
     /// Pins the version. A change to the template, to `render_prompt` or to
     /// `HANDOFF_FILE` changes the hash; update this value on purpose.
     #[test]
     fn template_version_is_pinned() {
         assert_eq!(
             prompt_template_version(),
-            "c4aeac7cd201fec364c3394d4ab4ef34402a62c885fa262b977e06da153f1fd4"
+            "37c9b29ad4b69674ec38512371b0735babd0d7530855123573f1137f9f095906"
         );
     }
 
