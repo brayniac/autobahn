@@ -94,8 +94,9 @@ pub struct Args {
 /// Which jobs a caller is told about.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Scope {
-    /// Every job.
-    Any,
+    /// Every job. Holds the reading client's own profile, if it can be told:
+    /// a failure that profile already received is left out (AB-99).
+    Any(Option<String>),
     /// Jobs whose recorded dispatcher profile is this one. A record with no
     /// dispatcher (written by a client before AB-123) is not in any profile.
     Profile(String),
@@ -104,9 +105,20 @@ pub enum Scope {
 impl Scope {
     fn admits(&self, st: &State) -> bool {
         match self {
-            Scope::Any => true,
+            Scope::Any(_) => true,
             Scope::Profile(p) => st.dispatcher.as_ref().is_some_and(|d| &d.profile == p),
         }
+    }
+
+    /// Whether the reading profile already received the job's done state
+    /// through `wait_job` or `job_status` (AB-99). A read by any other
+    /// profile does not count.
+    fn received(&self, st: &State) -> bool {
+        let reader = match self {
+            Scope::Any(reader) => reader.as_deref(),
+            Scope::Profile(p) => Some(p.as_str()),
+        };
+        reader.is_some_and(|p| st.reported_profiles.contains(p))
     }
 }
 
@@ -143,7 +155,7 @@ pub fn collect(layout: &Layout, scope: &Scope, now_ms: u64) -> Vec<Notice> {
         if !scope.admits(&st) {
             continue;
         }
-        if let Some(n) = notice_for(&id, &ctl, &st, now_ms) {
+        if let Some(n) = notice_for(&id, &ctl, &st, scope, now_ms) {
             out.push(n);
         }
         if let Some(n) = rejected_release(&id, &ctl, &st, now_ms) {
@@ -204,7 +216,7 @@ fn dispatcher_socket(st: &State) -> Option<String> {
     st.dispatcher.as_ref().and_then(|d| d.socket.clone())
 }
 
-fn notice_for(id: &str, ctl: &Path, st: &State, now_ms: u64) -> Option<Notice> {
+fn notice_for(id: &str, ctl: &Path, st: &State, scope: &Scope, now_ms: u64) -> Option<Notice> {
     let make = |state: &str, error: Option<String>, since_ms: u64| Notice {
         key: format!("{id}:{state}"),
         job: id.to_string(),
@@ -222,12 +234,8 @@ fn notice_for(id: &str, ctl: &Path, st: &State, now_ms: u64) -> Option<Notice> {
         if !reported(end) {
             return None;
         }
-        // AB-99: a client returned this job's done state to a non-worker
-        // caller through `wait_job` or `job_status`; the lead already
-        // received the failure, so it is not reported again. The record is
-        // one per job, so no session of the profile is told: the failure
-        // reached the dispatcher, which is who the notice is for.
-        if st.reported_at_ms.is_some() {
+        // AB-99: the lead of this profile already has the failure.
+        if scope.received(st) {
             return None;
         }
         // The end time, not the last state write: later writes (a kept
@@ -245,7 +253,7 @@ fn notice_for(id: &str, ctl: &Path, st: &State, now_ms: u64) -> Option<Notice> {
         // Read the state again under the lock: the owner may have written
         // `done` and exited after the read above.
         match jobfiles::read_state(ctl) {
-            Ok(now) if now.phase == Phase::Done => return notice_for(id, ctl, &now, now_ms),
+            Ok(now) if now.phase == Phase::Done => return notice_for(id, ctl, &now, scope, now_ms),
             Ok(_) => {}
             // Gone or unreadable now: skip it, as `collect` does.
             Err(_) => return None,
@@ -600,14 +608,16 @@ pub fn main(args: &[String]) -> i32 {
     };
     let layout = Layout::new(&state_dir);
     let now = jobfiles::now_ms();
+    // The profile this process reads as: `--profile`, else its
+    // `CLAUDE_CONFIG_DIR`, else ~/.claude.
+    let given = a.profile.as_ref().map(|p| p.display().to_string());
+    let env = std::env::var("CLAUDE_CONFIG_DIR").ok();
+    let home = std::env::var("HOME").ok();
+    let reader = jobfiles::profile_dir(given.as_deref().or(env.as_deref()), home.as_deref());
     let scope = if a.any_profile {
-        Scope::Any
+        Scope::Any(reader)
     } else {
-        let given = a.profile.as_ref().map(|p| p.display().to_string());
-        let env = std::env::var("CLAUDE_CONFIG_DIR").ok();
-        let home = std::env::var("HOME").ok();
-        let dir = given.as_deref().or(env.as_deref());
-        match jobfiles::profile_dir(dir, home.as_deref()) {
+        match reader {
             Some(p) => Scope::Profile(p),
             // No profile can be told: report nothing rather than everything.
             None => return 0,
@@ -734,7 +744,7 @@ mod tests {
         fn take(&self, session: &str) -> Vec<Notice> {
             take(
                 &self.layout,
-                &Scope::Any,
+                &Scope::Any(None),
                 session,
                 false,
                 jobfiles::now_ms(),
@@ -1006,7 +1016,7 @@ mod tests {
     fn any_profile_and_all_ignore_the_dispatching_session() {
         let fx = Fixture::new();
         fx.put("j", "AB-1", dispatched_by(Some("disp"), END));
-        assert_eq!(take_at(&fx, &Scope::Any, "other", END + 1).len(), 1);
+        assert_eq!(take_at(&fx, &Scope::Any(None), "other", END + 1).len(), 1);
         let scope = Scope::Profile("/p/a".into());
         assert_eq!(take(&fx.layout, &scope, "other", true, END + 1).len(), 1);
     }
@@ -1040,7 +1050,7 @@ mod tests {
         let fx = Fixture::new();
         fx.put("jold", "AB-1", done(End::Failed, "boom", "att"));
         assert!(collect_for(&fx, &Scope::Profile("/p/a".into())).is_empty());
-        assert_eq!(collect_for(&fx, &Scope::Any), ["jold"]);
+        assert_eq!(collect_for(&fx, &Scope::Any(None)), ["jold"]);
     }
 
     #[test]
@@ -1049,7 +1059,7 @@ mod tests {
         fx.put("ja", "AB-1", from_profile("/p/a"));
         fx.put("jb", "AB-2", from_profile("/p/b"));
         fx.put("jold", "AB-3", done(End::Failed, "boom", "att"));
-        assert_eq!(collect_for(&fx, &Scope::Any), ["ja", "jb", "jold"]);
+        assert_eq!(collect_for(&fx, &Scope::Any(None)), ["ja", "jb", "jold"]);
     }
 
     #[test]
@@ -1180,7 +1190,14 @@ mod tests {
         assert_eq!(fx.take("s2").len(), 0);
         // --all ignores the marker and does not consume.
         assert_eq!(
-            take(&fx.layout, &Scope::Any, "s1", true, jobfiles::now_ms()).len(),
+            take(
+                &fx.layout,
+                &Scope::Any(None),
+                "s1",
+                true,
+                jobfiles::now_ms()
+            )
+            .len(),
             1
         );
         // A new failure still reaches s1.

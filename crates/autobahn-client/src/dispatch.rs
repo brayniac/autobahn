@@ -518,19 +518,27 @@ impl Dispatcher {
         Layout::new(&self.state_dir)
     }
 
+    fn env_var(&self, name: &str) -> Option<&str> {
+        self.parent_env
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// This client's Claude Code profile, as [`jobfiles::profile_dir`] names
+    /// it.
+    fn profile(&self) -> Option<String> {
+        jobfiles::profile_dir(self.env_var("CLAUDE_CONFIG_DIR"), self.env_var("HOME"))
+    }
+
     /// The dispatcher identity recorded in a new job (AB-123): this
     /// client's Claude Code profile and its config file. `None` when the
     /// profile cannot be told (`CLAUDE_CONFIG_DIR` and `HOME` both unset);
     /// `notices` then never reports the job without `--any-profile`.
     fn dispatcher_id(&self) -> Option<jobfiles::DispatcherId> {
-        let get = |k: &str| {
-            self.parent_env
-                .iter()
-                .find(|(n, _)| n == k)
-                .map(|(_, v)| v.as_str())
-        };
+        let get = |k: &str| self.env_var(k);
         Some(jobfiles::DispatcherId {
-            profile: jobfiles::profile_dir(get("CLAUDE_CONFIG_DIR"), get("HOME"))?,
+            profile: self.profile()?,
             client_config: self.config_source.as_ref().map(|c| c.path.clone()),
             session: get("CLAUDE_CODE_SESSION_ID")
                 .filter(|v| !v.is_empty())
@@ -1525,14 +1533,16 @@ impl Dispatcher {
     }
 
     /// Record that a caller received this job's done state through
-    /// `wait_job` or `job_status`, so `notices` does not report it again
-    /// (AB-99). A dispatched worker's own client does not mark: it is not
-    /// the caller the notice is for. Only an end `notices` reports other
-    /// than `succeeded` is marked; the write happens in
-    /// [`jobfiles::mark_reported`], which takes the job's supervisor lock.
+    /// `wait_job`, `job_status` or `cancel_job`, so `notices` does not report
+    /// it to this client's profile again (AB-99). A dispatched worker's own
+    /// client does not mark: its caller is not the lead. Nor does a client
+    /// whose profile cannot be told. See [`jobfiles::mark_reported`].
     async fn note_delivered(&self, job: &Job) {
-        if self.may_find() && job.end.as_deref().is_some_and(|e| e != "succeeded") {
-            jobfiles::mark_reported(&self.layout().ctl(&job.id)).await;
+        if self.may_find()
+            && job.end.as_deref().is_some_and(|e| e != "succeeded")
+            && let Some(profile) = self.profile()
+        {
+            jobfiles::mark_reported(&self.layout().ctl(&job.id), &profile).await;
         }
     }
 

@@ -3841,8 +3841,12 @@ async fn a_job_past_its_timeout_is_killed_without_waiting() {
     let slow = script(&s, "slow.sh", "echo started\nexec sleep 300");
     let mut cfg = Config::default();
     cfg.workers.insert("pi-local".into(), worker(&slow));
-    let mut env: Vec<(String, String)> = std::env::vars().collect();
+    let profile = s.tmp.path().join("profile").display().to_string();
+    let mut env: Vec<(String, String)> = std::env::vars()
+        .filter(|(k, _)| k != "AUTOBAHN_WORKER" && k != "CLAUDE_CONFIG_DIR")
+        .collect();
     env.push(("WORKER_TOKEN".into(), s.token.clone()));
+    env.push(("CLAUDE_CONFIG_DIR".into(), profile.clone()));
     // tokio::time::pause in this process would not reach the supervisor, so
     // the supervisor's timeout_ms hook sets the timeout.
     let mut o = opts(None);
@@ -3891,7 +3895,7 @@ async fn a_job_past_its_timeout_is_killed_without_waiting() {
     );
     let n = autobahn_client::notices::take(
         &layout,
-        &autobahn_client::notices::Scope::Any,
+        &autobahn_client::notices::Scope::Any(Some(profile.clone())),
         "lead",
         false,
         now,
@@ -3916,7 +3920,7 @@ async fn a_job_past_its_timeout_is_killed_without_waiting() {
     }
     let n = autobahn_client::notices::take(
         &layout,
-        &autobahn_client::notices::Scope::Any,
+        &autobahn_client::notices::Scope::Any(Some(profile.clone())),
         "lead",
         false,
         autobahn_client::jobfiles::now_ms(),
@@ -3931,7 +3935,7 @@ async fn a_job_past_its_timeout_is_killed_without_waiting() {
     assert!(
         autobahn_client::notices::take(
             &layout,
-            &autobahn_client::notices::Scope::Any,
+            &autobahn_client::notices::Scope::Any(Some(profile.clone())),
             "lead",
             false,
             now
@@ -4059,7 +4063,7 @@ wait"###,
     let overdue = |now: u64| {
         autobahn_client::notices::take(
             &layout,
-            &autobahn_client::notices::Scope::Any,
+            &autobahn_client::notices::Scope::Any(None),
             "lead",
             true,
             now,

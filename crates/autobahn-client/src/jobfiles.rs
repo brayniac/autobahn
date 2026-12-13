@@ -3,6 +3,7 @@
 //! `<state_dir>/supervisors/<id>/` with `state.json`, `spec.json`, `cancel`
 //! and the lock, and the per-state-directory locks in `<state_dir>/locks/`.
 
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -222,14 +223,14 @@ pub struct State {
     /// so a recovery keeps it. Absent in records written before AB-123.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatcher: Option<DispatcherId>,
-    /// When a client returned this job's done state to its caller through
-    /// `wait_job` or `job_status`, in ms since the epoch (AB-99). `notices`
-    /// does not report the job's failure again once this is set: the lead
-    /// already received it. Written by the caller while it holds the job's
-    /// `supervisor.lock`; absent until then, so a record from an older
-    /// client parses and is reported as before.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reported_at_ms: Option<u64>,
+    /// The Claude Code profiles whose clients returned this job's done state
+    /// to their callers through `wait_job` or `job_status` (AB-99), each as
+    /// [`profile_dir`] names it. `notices` does not report the job's end to a
+    /// profile listed here. Written by the reading client while it holds the
+    /// job's `supervisor.lock`; a record from an older client has none and is
+    /// reported as before.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub reported_profiles: BTreeSet<String>,
     pub job: Job,
 }
 
@@ -319,7 +320,7 @@ impl State {
             last_progress: None,
             ended_at_ms: None,
             dispatcher: None,
-            reported_at_ms: None,
+            reported_profiles: BTreeSet::new(),
             job,
         }
     }
@@ -591,41 +592,53 @@ pub fn read_state(ctl: &Path) -> Result<State> {
         .map_err(|e| anyhow::anyhow!("state unreadable: {}: {e}", p.display()))
 }
 
-/// Record that a client returned this job's done state to its caller through
-/// `wait_job` or `job_status` (AB-99), so `notices` does not report the
-/// failure again. Sets [`State::reported_at_ms`] when the record is `done`
-/// with an end other than `succeeded` and is not already marked.
+/// Record that a client of `profile` returned this job's done state to its
+/// caller through `wait_job` or `job_status` (AB-99), so `notices` does not
+/// report the failure to that profile again. Adds `profile` to
+/// [`State::reported_profiles`] when the record is `done` with an end other
+/// than `succeeded` and does not list it.
 ///
 /// Only the holder of `supervisor.lock` writes `state.json`
 /// (docs/design.md, "Job supervisors"); after `done` the lock is free, so
 /// this takes it and writes while it holds it. It waits up to 5 s for the
-/// lock — the supervisor may still hold it while it makes its last writes —
-/// and gives up silently if the lock stays held: the job is then reported by
-/// `notices`, as before.
-pub async fn mark_reported(ctl: &Path) {
+/// lock (the supervisor may still hold it while it makes its last writes)
+/// and gives up if the lock stays held: the job is then reported by
+/// `notices`, as if it had not been read.
+pub async fn mark_reported(ctl: &Path, profile: &str) {
+    let unmarked = |st: &State| {
+        st.phase == Phase::Done
+            && st.end.as_ref().is_some_and(|e| *e != End::Succeeded)
+            && !st.reported_profiles.contains(profile)
+    };
+    // Checked without the lock first, so reading a job that needs no mark
+    // never waits.
+    if !read_state(ctl).is_ok_and(|st| unmarked(&st)) {
+        return;
+    }
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
         match crate::procs::try_lock(&ctl.join(LOCK_FILE)) {
             Ok(Some(_lock)) => {
+                // Read again: another client may have written since.
                 if let Ok(mut st) = read_state(ctl)
-                    && st.phase == Phase::Done
-                    && st.end.as_ref().is_some_and(|e| *e != End::Succeeded)
-                    && st.reported_at_ms.is_none()
+                    && unmarked(&st)
                 {
-                    st.reported_at_ms = Some(now_ms());
+                    st.reported_profiles.insert(profile.to_string());
+                    // `write_state` moves `updated_at_ms`, which `notices`
+                    // takes as the end time of a record without one.
+                    if st.ended_at_ms.is_none() {
+                        st.ended_at_ms = Some(st.updated_at_ms);
+                    }
                     if let Err(e) = write_state(ctl, &mut st, false) {
                         tracing::debug!("marking {} reported: {e:#}", ctl.display());
                     }
                 }
                 return;
             }
-            Ok(None) => {
-                if std::time::Instant::now() >= deadline {
-                    return;
-                }
+            Ok(None) if std::time::Instant::now() < deadline => {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            Err(_) => return,
+            Ok(None) | Err(_) => return,
         }
     }
 }

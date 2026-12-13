@@ -528,10 +528,10 @@ async fn wait_done(d: &Dispatcher, id: &str, secs: u64) -> autobahn_client::disp
 
 /// Wait until a job's record reads `phase: done`, watching the record file
 /// itself rather than delivering the done state through a `Dispatcher`.
-/// AB-99: a dispatcher that returns a done failure to its caller marks the
-/// job reported, and `notices` then stays quiet about it. A test that checks
-/// what `notices` reports must watch the record without delivering the
-/// failure first.
+/// AB-99: a dispatcher that returns a done failure to its caller records that
+/// its profile received it, and `notices` then leaves it out for that
+/// profile. A test that checks what `notices` reports must watch the record
+/// without delivering the failure first.
 async fn wait_done_record(s: &Setup, id: &str, secs: u64) -> Value {
     let t = std::time::Instant::now();
     loop {
@@ -993,7 +993,7 @@ async fn a_recovered_job_keeps_its_dispatchers_profile() {
     kill_supervisor(&s, &job.id).await;
     d2.job(&job.id).await.unwrap();
     // AB-99: waiting through a dispatcher delivers the failure to its caller
-    // and marks the job reported, which `notices` then keeps quiet about.
+    // and records that this profile received it, so `notices` leaves it out.
     // Watch the record itself so the notice assertions below still see it.
     let rec = wait_done_record(&s, &job.id, 60).await;
     assert_eq!(rec["end"], json!("supervisor_lost"), "{rec}");
@@ -1006,6 +1006,58 @@ async fn a_recovered_job_keeps_its_dispatchers_profile() {
     assert_eq!(a.len(), 1, "{a:?}");
     let b = autobahn_client::notices::collect(&layout, &scope("/some/other/profile"), now);
     assert!(b.is_empty(), "{b:?}");
+}
+
+/// AB-99: a failure returned through `wait_job` or `job_status` is left out
+/// of the reading profile's notices only. A read by another profile leaves the
+/// dispatcher's notice in place.
+#[tokio::test]
+async fn a_failure_read_by_another_profile_is_still_reported_to_its_dispatcher() {
+    let s = setup().await;
+    let fail = || worker(&script(&s, "fail.sh", "exit 1"));
+    let a = D::new(fail()).build(&s);
+    let mut b = D::new(fail());
+    let profile_b = s.tmp.path().join("profile-b").display().to_string();
+    b.profile = Some(profile_b.clone());
+    let b = b.build(&s);
+    let layout = autobahn_client::jobfiles::Layout::new(&s.tmp.path().join("state"));
+    let told = |p: &str| -> Vec<String> {
+        let scope = autobahn_client::notices::Scope::Profile(p.into());
+        let now = autobahn_client::jobfiles::now_ms();
+        autobahn_client::notices::collect(&layout, &scope, now)
+            .into_iter()
+            .map(|n| n.job)
+            .collect()
+    };
+
+    for (task, path) in [("WEB-1", "wait"), ("WEB-2", "job"), ("WEB-3", "jobs")] {
+        let id = a.dispatch(task, "pi-local", &s.repo).await.unwrap().id;
+        let ended = wait_done_record(&s, &id, 60).await["ended_at_ms"].clone();
+        for (d, reader, still_told) in [(&b, &profile_b, true), (&a, &profile_a(&s), false)] {
+            let end = match path {
+                "wait" => d.wait(&id, Duration::from_secs(5)).await.unwrap().end,
+                "job" => d.job(&id).await.unwrap().end,
+                _ => {
+                    let jobs = d.jobs().await;
+                    jobs.into_iter().find(|j| j.id == id).unwrap().end
+                }
+            };
+            assert_eq!(end.as_deref(), Some("failed"), "{path}");
+            let st = state(&s, &id);
+            assert!(
+                st["reported_profiles"]
+                    .as_array()
+                    .is_some_and(|p| p.contains(&json!(reader))),
+                "{path}: {st}"
+            );
+            assert_eq!(st["ended_at_ms"], ended, "{path}: the mark moved the end");
+            assert_eq!(
+                told(&profile_a(&s)).contains(&id),
+                still_told,
+                "{path}: read by {reader}"
+            );
+        }
+    }
 }
 
 /// AB-178: a dispatch writes the dispatching Claude Code session and its

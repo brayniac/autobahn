@@ -1,5 +1,5 @@
 ---
-status: open
+status: shipped
 opened: 2026-12-12
 updated: 2026-12-12
 task: AB-99
@@ -9,7 +9,7 @@ commits: [dd1fd9c, d9320f8, ede2e6d]
 ---
 # Do not re-report a failure the lead already received from wait_job or job_status
 
-Status: open.
+Status: shipped.
 
 ## Goal
 
@@ -24,32 +24,32 @@ AB-99").
 ## What landed
 
 - `State` (`crates/autobahn-client/src/jobfiles.rs`) gains
-  `reported_at_ms: Option<u64>` (`#[serde(default,
-  skip_serializing_if = "Option::is_none")]`), so a record from an older
-  client parses and behaves as before.
-- `jobfiles::mark_reported(ctl)`: takes the job's `supervisor.lock` (up to
-  5 s, then gives up silently), re-reads `state.json`, and sets
-  `reported_at_ms` when the phase is `done`, the end is other than
-  `succeeded` and the field is not set yet. Only the lock holder writes
-  `state.json` (docs/design.md, "Job supervisors"); after `done` the lock is
-  free, so the caller takes it, writes and releases. Gives up silently on a
-  lock error or timeout: the job is then reported by `notices`, as before.
+  `reported_profiles: BTreeSet<String>` (serde default, omitted when empty),
+  so a record from an older client parses and behaves as before.
+- `jobfiles::mark_reported(ctl, profile)`: takes the job's `supervisor.lock`
+  (up to 5 s, then gives up), re-reads `state.json`, and adds the profile when
+  the phase is `done` and the end is other than `succeeded`. It reads without
+  the lock first, so a job that needs no mark never waits. It sets
+  `ended_at_ms` if the record has none, because `write_state` moves
+  `updated_at_ms`, which `notices` otherwise takes as the end time.
 - `Dispatcher::note_delivered` (`crates/autobahn-client/src/dispatch.rs`),
-  called by `job_with`, `jobs_with` and `wait_with` — the three paths the MCP
-  tools `job_status` and `wait_job` use — before returning a job whose end is
-  other than `succeeded`, and only when `may_find()` (a dispatched worker's
-  own client does not mark: it is not the caller the notice is for).
-- `notices::notice_for` (`crates/autobahn-client/src/notices.rs`): a `done`
-  record with `reported_at_ms` set is not reported, for any hook event. The
-  record says the failure reached the dispatcher, which is who the notice is
-  for, so the suppression is one per job, not per session.
+  called by `job_with`, `jobs_with` and `wait_with`, which serve `job_status`,
+  `wait_job` and `cancel_job`. A dispatched worker's own client does not mark.
+  The profile is `jobfiles::profile_dir` of the client's `CLAUDE_CONFIG_DIR`
+  and `HOME`, the function `dispatcher.profile` comes from.
+- `notices::notice_for` (`crates/autobahn-client/src/notices.rs`) leaves out a
+  done job's end when the reading profile is in the list. `Scope::Any` now
+  holds the reader's profile, so `--any-profile` applies the same rule.
 - Tests: `a_failure_already_delivered_through_wait_job_is_not_reported`
-  (`crates/autobahn-client/tests/notices.rs`) runs the real binary as a
-  Claude Code hook: the `Stop` hook blocks on a job nobody waited on and not
-  on one marked delivered. `a_job_past_its_timeout_is_killed_without_waiting`
-  (`crates/autobahn-client/tests/dispatch.rs`) now checks both sides through
-  a real supervisor: the waited-on job produces no notice for the lead, and a
-  second dispatched job nobody waited on is still reported once per session.
+  (`crates/autobahn-client/tests/notices.rs`, the real binary as a Claude Code
+  `Stop` hook) and
+  `a_failure_read_by_another_profile_is_still_reported_to_its_dispatcher`
+  (`crates/autobahn-client/tests/supervisor.rs`, two dispatchers with two
+  profiles, through `wait`, `job` and `jobs`). Both failed with the check
+  changed to "any profile received it".
+  `a_job_past_its_timeout_is_killed_without_waiting`
+  (`crates/autobahn-client/tests/dispatch.rs`) checks the waited-on and
+  not-waited-on cases through a real supervisor.
 - The two AB-123 profile-filtering tests in
   `crates/autobahn-client/tests/supervisor.rs` (`a_recovered_job_keeps_its_dispatchers_profile`,
   `a_job_dispatched_through_a_symlinked_profile_is_reported_to_that_profile`)
@@ -60,16 +60,17 @@ AB-99").
 
 ## Decisions
 
-- Option 1 of AB-99: record delivery in the job's own record. The mark is
-  written by the client that returned the done state, through the same
-  lock-guarded write `gc.rs` uses for kept warnings.
+- Option 1 of AB-99: record delivery in the job's own record.
 - Marking lives in `Dispatcher`, not in `mcp.rs`, so every caller of those
-  APIs marks, and the worker-side guard (`may_find()`) is the same one the
-  rest of the lookup uses.
-- Suppression is global per job, not per session: the failure reached the
-  dispatcher, and a second session on another machine would hear about it from
-  its own `wait_job` or not at all. Per-session scoping would need AB-95 (the
-  dispatching session in `Spec`).
+  APIs marks, under the same `may_find()` worker guard as job lookup.
+- The mark is per profile (owner decision 2026-12-13, AB-189). `notices`
+  reports a job only to the profile that dispatched it (AB-123), and a mark
+  with no profile let a client of another profile silence that notice.
+- It is not per session: after one session of the profile reads the failure, no
+  session of that profile is told. Per-session scoping would need the reading
+  session recorded as well.
+- `job_status` without an id marks every failure it lists, because the caller
+  receives each one.
 
 ## Ruled out
 
@@ -77,14 +78,11 @@ AB-99").
   for jobs already returned through `wait_job`: with the record above the job
   is simply not reported, which is simpler and covers pi's
   `agent_before_settle` the same way.
-- AB-95 per-session scoping: not needed for this cost; the record is one per
-  job.
-
-## Left to do
-
-- Merge, and update the index entry's status when it lands.
+- One mark per job (`reported_at_ms`, dd1fd9c): profile-blind, rejected in
+  AB-189. It was not released.
+- AB-95 per-session scoping: not needed for this cost.
 
 ## How to verify
 
-`cargo test --workspace --all-targets --locked` passes. The two tests above
-cover the suppression and the once-only report of a job nobody waited on.
+`cargo test --workspace --all-targets --locked` passes (36 suites on
+2026-12-12).

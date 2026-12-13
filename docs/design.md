@@ -2640,15 +2640,17 @@ no `dispatcher`; `--any-profile` skips the check. The check is in
 actor is not recorded: the client holds only the worker's actor from
 `whoami`, and the lead's token would need another server call.
 
-A client that returns a job's done state through `wait_job` or `job_status`
-marks the record (AB-99): `Dispatcher::note_delivered` calls
-`jobfiles::mark_reported`, which takes the job's `supervisor.lock` — the
-only writer of `state.json` — waits up to 5 s for it, and sets
-`reported_at_ms` if the record is `done` with an end other than `succeeded`
-and is not marked yet. `notices` skips a done record that has the field, so
-a lead is not told again about a failure it already handled through the tool
-that returned it. The field is optional; a record from an earlier client
-parses without it and is reported as before.
+A client that returns a failed job through `wait_job`, `job_status` or
+`cancel_job` marks the record (AB-99): `Dispatcher::note_delivered` calls
+`jobfiles::mark_reported` with the client's own profile. That takes the job's
+`supervisor.lock`, since only its holder writes `state.json`, waits up to 5 s
+for it, and adds the profile to `reported_profiles` if the record is `done`
+with an end other than `succeeded`. `notices` leaves such an end out only for a
+profile in the list, so a client of one profile reading another's job does not
+silence the dispatcher's notice. The mark is per profile and not per session:
+another session of the same profile is not told either. The field is optional;
+a record without it is reported as before. A client from before AB-99 that
+rewrites `state.json` drops the field, and the job is then reported again.
 
 Decided for stage 1: recovery kills a live worker, pushes nothing and
 does not run `finish`. The state it releases into, and whether it writes a

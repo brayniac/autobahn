@@ -415,13 +415,6 @@ notices already printed for a session are listed in
 `<state_dir>/notices/<sha256 of the session id>.seen`. `--all` prints every
 current notice and leaves that file alone.
 
-A job whose done state a caller already received through `wait_job` or
-`job_status` is not reported: the client that returned it records
-`reported_at_ms` in the job's `state.json`, taking the job's
-`supervisor.lock` — the only writer of that file — and `notices` skips a
-record that has it. The failure reached the dispatcher, which is who the
-notice is for; a job nobody waited on is still reported, once per session.
-
 A job is reported only to the Claude Code profile that dispatched it. At
 dispatch the client records `dispatcher.profile` in `state.json`: its
 `CLAUDE_CONFIG_DIR`, canonicalised, or `~/.claude` when that is unset. It also
@@ -435,7 +428,20 @@ hooks and MCP server processes (tests/fixtures/claude-hook-env.txt). Set
 process's working directory, so the MCP server and a hook can record different
 profiles. A record with no `dispatcher` (written by 0.1.10 or earlier) is not
 reported to any profile; read it with `--any-profile`. `--any-profile` reports
-every job in the state directory.
+jobs of every profile in the state directory.
+
+A failure a profile already received is not reported to it again. When
+`job_status`, `wait_job` or `cancel_job` returns a job that ended other than
+`succeeded`, the client adds its own profile to `reported_profiles` in the
+job's `state.json`, holding the job's `supervisor.lock`, and `notices` run in a
+listed profile leaves the job's end out. The profile is named as
+`dispatcher.profile` is. `job_status` without a job id returns every job, so it
+marks every ended failure it lists. A read by another profile does not affect
+the dispatcher's notice. A dispatched worker's own client marks nothing. With
+`--any-profile`, the jobs left out are those the reading profile received.
+A `release_rejected` notice is reported whether or not the job was read. A job
+nobody read is reported as before. If the lock stays held for 5 seconds the job
+is not marked and `notices` reports it.
 
 Within the profile, the dispatching session is told first. A session is the
 dispatching session when its id equals the job's `dispatcher.session`, or when
