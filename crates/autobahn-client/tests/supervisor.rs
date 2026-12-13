@@ -950,36 +950,52 @@ async fn recovery_uses_a_server_changed_after_start() {
     assert_eq!(task(&s, "WEB-1").await["task"]["state"], "ready");
 }
 
-/// Row 9: recovery kills a live worker and releases with a handoff.
+/// S1 (acceptance; stage-1 row 9): recovery lets a live worker finish. The
+/// supervisor is SIGKILLed while the gated worker waits; recovery watches
+/// the worker, and once it exits pushes its work, releases the task to
+/// review with the worker's text and uploads one failed attempt.
 #[tokio::test]
-async fn recovery_kills_a_live_worker_and_releases() {
+async fn recovery_lets_a_live_worker_finish() {
     let s = setup().await;
     let d = D::new(gated(&s)).build(&s);
     let d2 = D::new(gated(&s)).build(&s);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let base_tip = git(&s.remote, &["branch", "--list"]);
     kill_supervisor(&s, &job.id).await;
-    let worker_pid = state(&s, &job.id)["worker"]["pid"].as_i64().unwrap() as i32;
+    let worker_pid = worker_pid(&s, &job.id);
     let child = read_pid(&job_dir(&s, &job.id).join("child.pid"));
     d2.job(&job.id).await.unwrap();
-    assert!(wait_gone(worker_pid, 2).await, "worker survived");
-    assert!(wait_gone(child, 2).await, "worker's child survived");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(alive(worker_pid), "recovery killed the worker");
+    assert!(alive(child), "recovery killed the worker's child");
+    std::fs::write(job_dir(&s, &job.id).join("go"), "").unwrap();
     let j = wait_done(&d2, &job.id, 60).await;
     assert_eq!(j.state, JobState::Failed);
     assert_eq!(j.end.as_deref(), Some("supervisor_lost"), "{j:?}");
+    let err = j.error.clone().unwrap_or_default();
+    assert!(err.contains("phase running"), "{err}");
+    let tip = remote_tip(&s, "task/web-1");
+    assert_eq!(
+        git(&s.remote, &["show", &format!("{tip}:work.txt")]),
+        "work"
+    );
     let t = task(&s, "WEB-1").await;
-    assert_eq!(t["task"]["state"], "ready");
+    assert_eq!(t["task"]["state"], "review");
     let h = &t["latest_handoff"];
     assert_eq!(h["author"], "alice/pi-local");
     let body = h["body"].as_str().unwrap();
-    assert!(body.contains(&job.id), "{body}");
-    assert!(body.contains("phase running"), "{body}");
-    assert!(body.contains(&job.worktree.display().to_string()), "{body}");
-    assert!(body.contains("box"), "{body}");
-    assert!(body.contains("pushed nothing"), "{body}");
-    assert!(job.worktree.exists());
-    assert_eq!(git(&s.remote, &["branch", "--list"]), base_tip);
-    assert!(attempts(&s, "WEB-1").await.is_empty());
+    assert!(
+        body.starts_with(&format!(
+            "The supervisor of job {} died in phase running",
+            job.id
+        )),
+        "{body}"
+    );
+    assert!(body.contains("UNPRINTED-LINE"), "{body}");
+    let a = attempts(&s, "WEB-1").await;
+    assert_eq!(a.len(), 1, "{a:?}");
+    let a = serde_json::to_value(&a[0]).unwrap();
+    assert_eq!(a["outcome"], "failed", "{a}");
+    assert!(a["exit_code"].is_null(), "{a}");
 }
 
 /// AB-123: the dispatcher's profile is written at dispatch and a recovery
@@ -2961,31 +2977,132 @@ fn wait_gone_blocking(pid: i32, secs: u64) -> bool {
     false
 }
 
-/// Row 42: a swept lease still gets a handoff.
+/// A job whose supervisor was SIGKILLed while its gated worker waited, and
+/// whose worker then wrote its handoff and exited, with nobody recovering
+/// it yet.
+async fn finished_without_owner(s: &Setup, d: &Arc<Dispatcher>) -> autobahn_client::dispatch::Job {
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    kill_supervisor(s, &job.id).await;
+    let wp = worker_pid(s, &job.id);
+    std::fs::write(job_dir(s, &job.id).join("go"), "").unwrap();
+    assert!(wait_gone(wp, 10).await, "the worker did not exit");
+    assert!(job.worktree.join(".autobahn-handoff.md").is_file());
+    job
+}
+
+/// Expire every lease and run the server's sweeper.
+async fn sweep_leases(s: &Setup) {
+    expire_leases(s).await;
+    s.svc.sweep_expired_leases().await.unwrap();
+}
+
+/// S10 (acceptance; stage-1 row 42): a late recovery re-claims a swept
+/// lease when nothing else touched the task, and finishes the job.
 #[tokio::test]
-async fn a_swept_lease_still_gets_a_handoff() {
+async fn a_late_recovery_reclaims_a_swept_lease() {
     let s = setup().await;
     let d = D::new(gated(&s)).build(&s);
-    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    kill_supervisor(&s, &job.id).await;
-    expire_leases(&s).await;
-    s.svc.sweep_expired_leases().await.unwrap();
+    let job = finished_without_owner(&s, &d).await;
+    sweep_leases(&s).await;
     let d2 = D::new(gated(&s)).build(&s);
     d2.job(&job.id).await.unwrap();
     let j = wait_done(&d2, &job.id, 60).await;
-    assert_eq!(j.end.as_deref(), Some("supervisor_lost"));
+    assert_eq!(j.end.as_deref(), Some("supervisor_lost"), "{j:?}");
     let t = task(&s, "WEB-1").await;
-    assert_eq!(t["task"]["state"], "ready");
-    assert!(
-        !after_claim(&t, &job.id)
-            .iter()
-            .any(|e| e["kind"] == "task_released")
+    assert_eq!(t["task"]["state"], "review", "{t}");
+    let tip = remote_tip(&s, "task/web-1");
+    assert_eq!(
+        git(&s.remote, &["show", &format!("{tip}:work.txt")]),
+        "work"
     );
+    let after = after_claim(&t, &job.id);
+    let swept = after
+        .iter()
+        .position(|e| e["kind"] == "lease_expired")
+        .expect("the sweep");
+    assert!(
+        after[swept..].iter().any(|e| e["kind"] == "task_claimed"
+            && e["actor"] == "alice/pi-local"
+            && e["data"]["agent"]["session_id"] == job.id.as_str()),
+        "{after:?}"
+    );
+}
+
+/// S11 (acceptance; finding 2): after the sweep another actor edits the
+/// task's body. Recovery pushes to the side branch and writes a handoff
+/// naming it; the task branch is unchanged and the task stays `ready`.
+#[tokio::test]
+async fn a_late_recovery_after_a_body_edit_uses_the_side_branch() {
+    let s = setup().await;
+    let d = D::new(gated(&s)).build(&s);
+    let job = finished_without_owner(&s, &d).await;
+    sweep_leases(&s).await;
+    edit_body(&s).await;
+    let d2 = D::new(gated(&s)).build(&s);
+    d2.job(&job.id).await.unwrap();
+    let j = wait_done(&d2, &job.id, 60).await;
+    assert_side_branch_handoff(&s, &job, &j).await;
+    let t = task(&s, "WEB-1").await;
+    assert_eq!(t["task"]["state"], "ready", "{t}");
+    assert!(t["task"]["lease_holder"].is_null(), "{t}");
+}
+
+/// Another actor (the admin) rewrites WEB-1's body, with no state.
+async fn edit_body(s: &Setup) {
+    s.svc
+        .update_task(
+            &s.admin,
+            "WEB-1",
+            autobahn_server::service::TaskPatch {
+                body: Some("Do it differently.".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+}
+
+/// The side branch `task/web-1-<id>` has the work, the task branch does
+/// not exist on the remote, the newest handoff is the worker actor's and
+/// names the side branch with `code` on it, and the job's error names it.
+async fn assert_side_branch_handoff(
+    s: &Setup,
+    job: &autobahn_client::dispatch::Job,
+    j: &autobahn_client::dispatch::Job,
+) {
+    let side = format!("task/web-1-{}", job.id);
+    let tip = remote_tip(s, &side);
+    assert_eq!(
+        git(&s.remote, &["show", &format!("{tip}:work.txt")]),
+        "work"
+    );
+    assert!(
+        !branch_on_remote(s, "task/web-1"),
+        "the task branch moved: {}",
+        remote_branches(s)
+    );
+    let err = j.error.clone().unwrap_or_default();
+    assert!(err.contains(&side), "{err}");
+    let t = task(s, "WEB-1").await;
     let h = &t["latest_handoff"];
-    assert_eq!(h["author"], "alice/pi-local");
-    let body = h["body"].as_str().unwrap();
-    assert!(body.contains(&job.worktree.display().to_string()), "{body}");
-    assert!(body.contains("expired and was cleared"), "{body}");
+    assert_eq!(h["author"], "alice/pi-local", "{h}");
+    assert!(h["body"].as_str().unwrap().contains(&side), "{h}");
+    assert_eq!(h["code"]["commit"], tip.as_str(), "{h}");
+}
+
+fn branch_on_remote(s: &Setup, branch: &str) -> bool {
+    hygiene::git_command(
+        &s.remote,
+        &[
+            "show-ref",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{branch}"),
+        ],
+    )
+    .status()
+    .unwrap()
+    .success()
 }
 
 /// Row 48: the intermediate exits before reading the byte.
