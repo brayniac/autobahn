@@ -97,8 +97,9 @@ pub struct LeadUsageResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_session: Option<DefaultSessionUsage>,
     /// What was recorded, in a sentence. With no new message it says so and
-    /// names the latest message's time: if the session has been active
-    /// since then, `session_id` names another session.
+    /// names the latest message's time. For a call without a session id it
+    /// also says why the session recorded was chosen when that was not the
+    /// transcript holding the call.
     pub note: String,
 }
 
