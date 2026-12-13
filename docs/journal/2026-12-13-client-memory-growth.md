@@ -273,7 +273,7 @@ records). On the Mac the largest of those directories was `notices/`, at
   points at a process that allocated a lot of compressible memory quickly,
   such as a test that allocates without a bound. None of the autobahn-client
   test runs that were checked (`target-ab140`, job 6b1ecde9) was still running
-after 09:10; runs from other review scratch directories were not checked.
+  after 09:10; runs from other review scratch directories were not checked.
 - Why the machine was short of memory before 09:07. Several workers were
   running test suites in parallel, at load averages of 150-250 earlier that
   morning.
