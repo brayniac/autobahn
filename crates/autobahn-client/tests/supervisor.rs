@@ -508,6 +508,29 @@ async fn kill_supervisor(s: &Setup, id: &str) -> i32 {
     pid
 }
 
+/// SIGKILL a job's supervisor, then let its gated worker finish and wait
+/// for it to exit, so the recovery that follows finds it already exited.
+async fn kill_supervisor_and_finish(s: &Setup, id: &str) -> i32 {
+    let pid = kill_supervisor(s, id).await;
+    let wp = worker_pid(s, id);
+    std::fs::write(job_dir(s, id).join("go"), "").unwrap();
+    assert!(wait_gone(wp, 10).await, "the worker did not exit");
+    pid
+}
+
+/// SIGKILL a job's supervisor and its worker's process group, so the
+/// recovery that follows finds a worker that exited with no handoff file.
+async fn kill_supervisor_and_worker(s: &Setup, id: &str) -> i32 {
+    let pid = kill_supervisor(s, id).await;
+    let wp = worker_pid(s, id);
+    // SAFETY: killpg has no memory-safety preconditions.
+    unsafe {
+        libc::killpg(wp, libc::SIGKILL);
+    }
+    assert!(wait_gone(wp, 10).await, "the worker survived SIGKILL");
+    pid
+}
+
 /// Wait until a job's phase is done. The supervisor writes `done` before
 /// it exits, so its lock can still be held.
 async fn wait_done(d: &Dispatcher, id: &str, secs: u64) -> autobahn_client::dispatch::Job {
@@ -884,19 +907,19 @@ fn rotated_after_start(s: &Setup) -> Arc<Dispatcher> {
 /// worker's token from client.toml as it is now. The start-up config holds a
 /// token the server rejects; the file has been rewritten to use the valid
 /// one. With the start-up token, the release would fail and the task would
-/// stay `in_progress`.
+/// stay `in_progress`. The worker finished, so the task goes to `review`.
 #[tokio::test]
 async fn recovery_uses_a_token_rotated_after_start() {
     let s = setup().await;
     let d = D::new(gated(&s)).build(&s);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    kill_supervisor(&s, &job.id).await;
+    kill_supervisor_and_finish(&s, &job.id).await;
 
     let d2 = rotated_after_start(&s);
 
     d2.job(&job.id).await.unwrap();
     wait_done(&d2, &job.id, 60).await;
-    assert_eq!(task(&s, "WEB-1").await["task"]["state"], "ready");
+    assert_eq!(task(&s, "WEB-1").await["task"]["state"], "review");
 }
 
 /// AB-122: recovery (`find`, reached through `job_status`) sends the
@@ -1008,7 +1031,7 @@ async fn a_recovered_job_keeps_its_dispatchers_profile() {
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
     let want = profile_a(&s);
     assert_eq!(state(&s, &job.id)["dispatcher"]["profile"], want.as_str());
-    kill_supervisor(&s, &job.id).await;
+    kill_supervisor_and_finish(&s, &job.id).await;
     d2.job(&job.id).await.unwrap();
     // AB-99: waiting through a dispatcher delivers the failure to its caller
     // and records that this profile received it, so `notices` leaves it out.
@@ -1278,7 +1301,7 @@ async fn a_job_dispatched_through_a_symlinked_profile_is_reported_to_that_profil
         state(&s, &job.id)["dispatcher"]["profile"],
         real.display().to_string().as_str()
     );
-    kill_supervisor(&s, &job.id).await;
+    kill_supervisor_and_finish(&s, &job.id).await;
     // AB-99: as in `a_recovered_job_keeps_its_dispatchers_profile`, watch
     // the record rather than delivering the failure through a dispatcher, so
     // the `notices` runs below still report it. The `job` call starts the
@@ -1344,7 +1367,7 @@ async fn recovery_releases_into_review_or_blocked_when_dispatched_from_it() {
         let d = D::new(gated(&s)).build(&s);
         let d2 = D::new(gated(&s)).build(&s);
         let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-        kill_supervisor(&s, &job.id).await;
+        kill_supervisor_and_worker(&s, &job.id).await;
         let j = wait_done(&d2, &job.id, 60).await;
         assert_eq!(j.end.as_deref(), Some("supervisor_lost"), "{j:?}");
         let t = task(&s, "WEB-1").await;
@@ -1507,10 +1530,12 @@ async fn recovery_kills_a_dead_workers_leftover_group() {
     assert!(wait_gone(child, 2).await, "the leftover child survived");
     let j = wait_done(&d2, &job.id, 60).await;
     assert_eq!(j.end.as_deref(), Some("supervisor_lost"));
-    assert_eq!(state(&s, &job.id)["kill_reason"], "supervisor_lost");
+    // Stage 2: the worker exited on its own, so recovery kills its leftover
+    // group without a kill reason and finishes the job with its handoff.
+    assert!(state(&s, &job.id)["kill_reason"].is_null());
     let t = task(&s, "WEB-1").await;
+    assert_eq!(t["task"]["state"], "review");
     let body = t["latest_handoff"]["body"].as_str().unwrap();
-    assert!(body.contains("Recovery killed processes"), "{body}");
     // Row 60.
     assert!(body.contains("UNPRINTED-LINE"), "{body}");
 }
@@ -1547,6 +1572,10 @@ async fn a_supervisor_dead_after_the_gate_byte_is_recovered_by_dispatch() {
     assert!(msg.contains(&id), "{msg}");
     let phase = state(&s, &id)["phase"].as_str().unwrap().to_string();
     assert!(phase == "recovering" || phase == "done", "{phase}");
+    // Stage 2: the worker was executed, so recovery watches it until it
+    // exits.
+    wait_file(&job_dir(&s, &id).join("started"), 30).await;
+    std::fs::write(job_dir(&s, &id).join("go"), "").unwrap();
     let j = wait_done(&d, &id, 60).await;
     assert_eq!(j.end.as_deref(), Some("supervisor_lost"));
     let cp = job_dir(&s, &id).join("child.pid");
@@ -1623,7 +1652,7 @@ async fn a_lease_renewed_by_the_same_actor_is_not_released() {
     let s = setup().await;
     let d = D::new(gated(&s)).build(&s);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    kill_supervisor(&s, &job.id).await;
+    kill_supervisor_and_finish(&s, &job.id).await;
     let _: Value = worker_tracker(&s)
         .call("claim_task", json!({ "task": "WEB-1" }))
         .await
@@ -1654,7 +1683,7 @@ async fn a_lease_reclaimed_by_the_same_actor_is_not_released() {
     let s = setup().await;
     let d = D::new(gated(&s)).build(&s);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    kill_supervisor(&s, &job.id).await;
+    kill_supervisor_and_finish(&s, &job.id).await;
     expire_leases(&s).await;
     let _: Value = worker_tracker(&s)
         .call("claim_task", json!({ "task": "WEB-1" }))
@@ -1679,7 +1708,7 @@ async fn a_task_taken_by_another_actor_names_the_release() {
     let s = setup().await;
     let d = D::new(gated(&s)).build(&s);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    kill_supervisor(&s, &job.id).await;
+    kill_supervisor_and_finish(&s, &job.id).await;
     let o = other_tracker(&s);
     let _: Value = o
         .call("release_task", json!({ "task": "WEB-1", "force": true }))
@@ -2270,7 +2299,7 @@ async fn a_workers_own_client_does_not_recover_or_cancel() {
     let s = setup().await;
     let d = D::new(gated(&s)).build(&s);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    kill_supervisor(&s, &job.id).await;
+    kill_supervisor_and_finish(&s, &job.id).await;
     let cfg = client_toml(&s);
     let mut w = McpProc::start_env(&s, &cfg, Some("other-job")).await;
     let st = w.call("job_status", json!({ "job": job.id })).await;
@@ -3128,7 +3157,7 @@ async fn a_job_under_a_former_key_is_found_by_the_task_scan() {
     let s = setup().await;
     let d = D::new(gated(&s)).build(&s);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    kill_supervisor(&s, &job.id).await;
+    kill_supervisor_and_finish(&s, &job.id).await;
     s.svc.rename_project("WEB", "SITE", true).await.unwrap();
     expire_leases(&s).await;
     s.svc.sweep_expired_leases().await.unwrap();
@@ -3145,31 +3174,37 @@ async fn a_job_under_a_former_key_is_found_by_the_task_scan() {
     assert_eq!(j.end.as_deref(), Some("supervisor_lost"), "{j:?}");
 }
 
-/// Row 51: a live supervisor whose lease was swept records the pushed
-/// commit with write_handoff.
+/// Row 51, under stage 2: a live supervisor whose lease was swept re-claims
+/// the task (S4 at its next renewal, or S2 before the push) and finishes
+/// the job as if the lease had never lapsed.
 #[tokio::test]
-async fn a_swept_live_supervisor_records_the_pushed_commit() {
+async fn a_swept_live_supervisor_reclaims_and_finishes() {
     let s = setup().await;
     let d = D::new(gated(&s)).build(&s);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
     wait_file(&job_dir(&s, &job.id).join("started"), 30).await;
-    expire_leases(&s).await;
-    s.svc.sweep_expired_leases().await.unwrap();
+    sweep_leases(&s).await;
     std::fs::write(job_dir(&s, &job.id).join("go"), "").unwrap();
     let j = wait_done(&d, &job.id, 60).await;
-    assert_eq!(j.end.as_deref(), Some("failed"), "{j:?}");
+    assert_eq!(j.end.as_deref(), Some("succeeded"), "{j:?}");
     let t = task(&s, "WEB-1").await;
-    assert_eq!(t["task"]["state"], "ready");
+    assert_eq!(t["task"]["state"], "review");
+    let after = after_claim(&t, &job.id);
+    let swept = after
+        .iter()
+        .position(|e| e["kind"] == "lease_expired")
+        .expect("no lease_expired event");
+    assert!(
+        after[swept..].iter().any(|e| e["kind"] == "task_claimed"),
+        "no re-claim after the sweep: {after:?}"
+    );
     let h = &t["latest_handoff"];
     assert_eq!(h["author"], "alice/pi-local");
     assert_eq!(
         h["code"]["commit"].as_str(),
         Some(remote_tip(&s, "task/web-1").as_str())
     );
-    let body = h["body"].as_str().unwrap();
-    assert!(body.contains("was pushed to"), "{body}");
-    assert!(body.contains("UNPRINTED-LINE"), "{body}");
-    assert_eq!(state(&s, &job.id)["handoff_written"], true);
+    assert!(h["body"].as_str().unwrap().contains("UNPRINTED-LINE"));
 }
 
 /// Row 52: a lost release response does not overwrite the handoff.
@@ -3371,9 +3406,19 @@ async fn recovery_finds_a_push_the_dead_supervisor_made() {
         Err(_) => only_job(&s),
     };
     let j = wait_done(&d, &id, 60).await;
-    assert_eq!(j.end.as_deref(), Some("supervisor_lost"), "{j:?}");
+    // Stage 2: recovery runs `finish` from the recorded `finish_input`, so
+    // the job keeps its real outcome, with a warning (S14 question 2).
+    assert_eq!(j.end.as_deref(), Some("succeeded"), "{j:?}");
+    assert!(
+        j.warnings.iter().any(|w| w.contains("recovery ran finish")),
+        "{j:?}"
+    );
+    assert_eq!(
+        j.code.as_ref().map(|c| c.commit.clone()),
+        Some(remote_tip(&s, "task/web-1"))
+    );
     let t = task(&s, "WEB-1").await;
-    assert_eq!(t["task"]["state"], "ready");
+    assert_eq!(t["task"]["state"], "review");
     assert_eq!(t["latest_handoff"]["author"], "alice/pi-local");
     assert_eq!(
         t["latest_handoff"]["code"]["commit"].as_str(),
@@ -3635,7 +3680,7 @@ async fn a_slot_is_kept_through_recovery() {
     let wp = worker_pid(&s, &a.id);
     let p = s.tmp.path().join("pause");
     let mut b = D::new(w);
-    b.hooks.pause = Some(("before_kill".into(), p.clone()));
+    b.hooks.pause = Some(("before_watch".into(), p.clone()));
     let db = b.build(&s);
     let bj = db.dispatch("WEB-2", "pi-local", &s.repo).await.unwrap();
     wait_file(&s.tmp.path().join("pause.paused"), 30).await;
@@ -3643,6 +3688,10 @@ async fn a_slot_is_kept_through_recovery() {
     assert!(!job_dir(&s, &bj.id).join("started").exists());
     assert!(alive(wp));
     std::fs::write(&p, "").unwrap();
+    // The recovered worker still holds the slot until it exits.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(!job_dir(&s, &bj.id).join("started").exists());
+    std::fs::write(job_dir(&s, &a.id).join("go"), "").unwrap();
     assert!(wait_gone(wp, 10).await);
     wait_file(&job_dir(&s, &bj.id).join("started"), 30).await;
     std::fs::write(job_dir(&s, &bj.id).join("go"), "").unwrap();
@@ -3967,14 +4016,16 @@ async fn a_queued_job_with_an_expired_lease_leaves_the_queue() {
     wait_done(&d, &a.id, 60).await;
 }
 
-/// Row 50: recovery uploads the failed attempt after a refused release.
+/// Row 50, under stage 2: another actor takes the task while the job is in
+/// `finishing`. The lease check before the push (S2) finds it, so the work
+/// goes to the side branch, no handoff is written over the other actor's
+/// claim, and the failed attempt names the side branch's commit.
 #[tokio::test]
-async fn recovery_uploads_the_failed_attempt_after_a_refused_release() {
+async fn a_task_taken_in_finishing_sends_the_work_to_the_side_branch() {
     let s = setup().await;
     let p = s.tmp.path().join("pause");
     let mut b = D::new(quick(&s));
     b.hooks.pause = Some(("in_finishing".into(), p.clone()));
-    b.hooks.exit_after = Some("after_released".into());
     let d = b.build(&s);
     let dd = d.clone();
     let repo = s.repo.clone();
@@ -3993,17 +4044,19 @@ async fn recovery_uploads_the_failed_attempt_after_a_refused_release() {
     std::fs::write(&p, "").unwrap();
     let _ = h.await.unwrap();
     let j = wait_done(&d, &id, 60).await;
-    let tip = remote_tip(&s, "task/web-1");
+    let side = format!("task/web-1-{id}");
+    let tip = remote_tip(&s, &side);
+    assert!(!branch_on_remote(&s, "task/web-1"));
     assert_eq!(j.state, JobState::Failed);
     assert_eq!(j.end.as_deref(), Some("failed"), "{j:?}");
     assert_eq!(
         j.code.as_ref().map(|c| c.commit.as_str()),
         Some(tip.as_str())
     );
+    let err = j.error.as_deref().unwrap_or("");
     assert!(
-        j.error.as_deref().unwrap_or("").contains("leased by"),
-        "{:?}",
-        j.error
+        err.contains("lease was lost") && err.contains(&side),
+        "{err}"
     );
     assert!(j.worktree.exists());
     let t = task(&s, "WEB-1").await;
@@ -4016,12 +4069,12 @@ async fn recovery_uploads_the_failed_attempt_after_a_refused_release() {
     assert!(
         !after[other_claim..]
             .iter()
-            .any(|e| e["kind"] == "handoff_written")
+            .any(|e| e["kind"] == "handoff_written" || e["kind"] == "task_released")
     );
     let a = attempts(&s, "WEB-1").await;
     assert_eq!(a.len(), 1);
     assert_eq!(a[0].outcome, autobahn_server::model::AttemptOutcome::Failed);
-    assert!(a[0].error.as_deref().unwrap_or("").contains("leased by"));
+    assert!(a[0].error.as_deref().unwrap_or("").contains(&side));
     assert_eq!(
         a[0].code.as_ref().map(|c| c.commit.as_str()),
         Some(tip.as_str())
@@ -4047,7 +4100,8 @@ async fn the_workers_text_survives_a_death_after_the_handoff_file_is_removed() {
             .contains("UNPRINTED-LINE")
     );
     let t = task(&s, "WEB-1").await;
-    assert_eq!(t["task"]["state"], "ready");
+    // Stage 2: recovery runs `finish` with the saved body (S14 question 2).
+    assert_eq!(t["task"]["state"], "review");
     assert_eq!(t["latest_handoff"]["author"], "alice/pi-local");
     assert!(
         t["latest_handoff"]["body"]
@@ -4142,44 +4196,50 @@ async fn the_next_job_after_a_stop_starts_from_the_jobs_base() {
     assert_eq!(git(&s.remote, &["rev-parse", &format!("{tip}^")]), c1);
 }
 
-/// Row 57: dying after the fallback handoff.
+/// Row 57, under stage 2: the fallback handoff now goes with the fallback
+/// release, so a supervisor that dies right after that release is found
+/// `Released` by the recovery, which writes no second handoff.
 #[tokio::test]
-async fn a_supervisor_dead_after_the_fallback_handoff_is_not_handed_off_twice() {
+async fn a_supervisor_dead_after_the_fallback_release_is_not_handed_off_twice() {
     let s = setup().await;
-    let mut b = D::new(gated(&s));
-    b.hooks.exit_after = Some("after_fallback_handoff".into());
+    let mut b = D::new(quick(&s));
+    b.hooks.push_error_after_push = true;
+    b.hooks.exit_after = Some("after_release_call".into());
     let d = b.build(&s);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    wait_file(&job_dir(&s, &job.id).join("started"), 30).await;
-    expire_leases(&s).await;
-    s.svc.sweep_expired_leases().await.unwrap();
-    std::fs::write(job_dir(&s, &job.id).join("go"), "").unwrap();
     let j = wait_done(&d, &job.id, 60).await;
     assert_eq!(j.end.as_deref(), Some("failed"), "{j:?}");
     assert!(
         ctl(&s, &job.id)
-            .join("hook-exited-after_fallback_handoff")
+            .join("hook-exited-after_release_call")
             .exists()
     );
     let tip = remote_tip(&s, "task/web-1");
     let t = task(&s, "WEB-1").await;
-    let hs: Vec<Value> = after_claim(&t, &job.id)
-        .into_iter()
-        .filter(|e| e["kind"] == "handoff_written")
-        .collect();
-    assert_eq!(hs.len(), 1, "{hs:?}");
+    assert_eq!(t["task"]["state"], "ready");
+    let after = after_claim(&t, &job.id);
+    assert_eq!(
+        after
+            .iter()
+            .filter(|e| e["kind"] == "handoff_written")
+            .count(),
+        1,
+        "{after:?}"
+    );
+    assert_eq!(
+        after
+            .iter()
+            .filter(|e| e["kind"] == "task_released")
+            .count(),
+        1,
+        "{after:?}"
+    );
     assert_eq!(t["latest_handoff"]["author"], "alice/pi-local");
     assert_eq!(
         t["latest_handoff"]["code"]["commit"].as_str(),
         Some(tip.as_str())
     );
-    let a = attempts(&s, "WEB-1").await;
-    assert_eq!(a.len(), 1);
-    assert_eq!(a[0].outcome, autobahn_server::model::AttemptOutcome::Failed);
-    assert_eq!(
-        a[0].code.as_ref().map(|c| c.commit.as_str()),
-        Some(tip.as_str())
-    );
+    assert_eq!(state(&s, &job.id)["released"], true);
 }
 
 // ---------------------------------------------------------------------------
@@ -4337,6 +4397,8 @@ async fn keep_a_release(
     let mut d = D::new(w);
     d.hooks.retry_first_delay_ms = Some(50);
     d.hooks.retry_budget_ms = Some(500);
+    // Stage 2 keeps no release; this makes the file a stage-1 owner left.
+    d.hooks.stage1_keep_release = true;
     let d = d.build(s);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
     let jd = job_dir(s, &job.id);
@@ -4759,7 +4821,9 @@ sleep 300"###,
     let _ = h.await;
     d2.job(&id).await.unwrap();
     let j = wait_done(&d2, &id, 60).await;
-    assert_eq!(j.end.as_deref(), Some("supervisor_lost"), "{j:?}");
+    // Stage 2: the dead supervisor recorded `finish_input`, so the job keeps
+    // its real outcome (S14 question 2).
+    assert_eq!(j.end.as_deref(), Some("succeeded"), "{j:?}");
     let t = task(&s, "WEB-1").await;
     let body = t["latest_handoff"]["body"].as_str().unwrap();
     assert!(
@@ -4818,10 +4882,13 @@ sleep 300"###,
     let _ = h.await;
     d2.job(&id).await.unwrap();
     let j = wait_done(&d2, &id, 60).await;
-    assert_eq!(j.end.as_deref(), Some("supervisor_lost"), "{j:?}");
-    let err = j.error.as_deref().unwrap_or_default();
+    // Stage 2: recovery runs `finish` from the recorded `finish_input`, so
+    // the job keeps its real outcome; the limit is named in a warning.
+    assert_eq!(j.end.as_deref(), Some("succeeded"), "{j:?}");
     assert!(
-        err.contains("killed by its after-worker limit (2 s)"),
+        j.warnings
+            .iter()
+            .any(|w| w.contains("killed by its after-worker limit (2 s)")),
         "{j:?}"
     );
     let t = task(&s, "WEB-1").await;

@@ -133,6 +133,14 @@ pub struct Hooks {
     /// recovery is treated as getting no response.
     #[serde(default)]
     pub server_unreachable_while: Option<PathBuf>,
+    /// Act as a stage-1 supervisor when the server does not respond around
+    /// `finish`: push without S2's check, and keep a release that gets no
+    /// response in `release.pending.json` instead of exiting at the resume
+    /// point. Stage 2 writes that file for no job, so the tests of
+    /// `complete_pending_release`, which stays for files a stage-1 owner
+    /// left, use this to make one.
+    #[serde(default)]
+    pub stage1_keep_release: bool,
 }
 
 impl Hooks {
@@ -3969,6 +3977,7 @@ async fn finish_job(
                 ended = Some(Ended::Done);
             }
             lease::Secured::Lost(_) => ended = Some(side_path(sup, &target, &a).await?),
+            lease::Secured::NoResponse(_) if sup.hooks.stage1_keep_release => {}
             lease::Secured::NoResponse(e) => return exit_no_response(sup, "the push", &e),
         }
     }
@@ -4023,6 +4032,10 @@ async fn finish_job(
                             if side_path(sup, &target, &a).await? == Ended::Exit {
                                 return Ok(Ended::Exit);
                             }
+                            break Err(None);
+                        }
+                        lease::Secured::NoResponse(e) if sup.hooks.stage1_keep_release => {
+                            keep_release_as_stage1(sup, &a, &p, &e)?;
                             break Err(None);
                         }
                         lease::Secured::NoResponse(e) => {
@@ -4339,6 +4352,53 @@ async fn fallback(
         }
     })?;
     Ok(Ended::Done)
+}
+
+/// The `stage1_keep_release` test hook: what a stage-1 supervisor left when
+/// its release ran out of budget. It writes `release.pending.json` and the
+/// job's error as stage 1 did, and the job goes on to its attempt.
+fn keep_release_as_stage1(sup: &Sup, a: &FinishArgs, p: &dispatch::Pushed, e: &str) -> Result<()> {
+    let st = sup.st();
+    let state = if a.error.is_none() {
+        crate::experiment::success_state(&a.body, sup.is_experiment())
+    } else {
+        lost_state(&st.prior_state)
+    };
+    let fi = st.finish_input.clone().unwrap_or_default();
+    let pending = PendingRelease {
+        server: sup.spec.server.clone(),
+        worker: sup.spec.worker.clone(),
+        task: sup.spec.task.clone(),
+        job: sup.id.clone(),
+        worker_actor: st.worker_actor.clone(),
+        state: state.to_string(),
+        handoff: NewHandoff {
+            body: a.body.clone(),
+            code: Some(p.code.clone()),
+            agent: Some(sup.agent.clone()),
+        },
+        workers_handoff: fi.handoff_is_workers,
+        worker_succeeded: a.error.is_none(),
+    };
+    let path = sup.ctl.join(PENDING_RELEASE_FILE);
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(&pending)?)?;
+    std::fs::rename(&tmp, &path)?;
+    let msg = format!(
+        "{e}; the release into {state} and its handoff are kept in {}, and sent by a \
+         running client, or when a client next starts",
+        path.display()
+    );
+    sup.save(|s| {
+        s.finish_returned = true;
+        s.job.code = Some(p.code.clone());
+        s.job.warnings.extend(p.push_note.clone());
+        s.job.error = Some(match &a.error {
+            Some(prev) => format!("{prev}; then {msg}"),
+            None => msg.clone(),
+        });
+        s.job.exit_code = a.exit_code;
+    })
 }
 
 /// Remove the job's build output and worker scratch (`gc::clean_scratch`)
@@ -5192,6 +5252,24 @@ async fn finishing_args(
                 fi.error.as_deref(),
                 written.1.as_deref(),
             );
+            // The live supervisor puts its stop note before the body when it
+            // saves it; the note was not saved, so recovery writes its own.
+            let mut notes: Vec<String> = Vec::new();
+            if let Some(n) = after_worker_limit_note(&sup.ctl) {
+                notes.push(format!("The supervisor was {n}."));
+            }
+            if sup.st().job.stopped_after_result {
+                notes.push(
+                    "The worker was stopped after its final result event \
+                     (`stopped_after_result`); check the handoff for work it meant to resume."
+                        .into(),
+                );
+            }
+            let b = if notes.is_empty() {
+                b
+            } else {
+                cap(format!("{}\n\n{b}", notes.join(" ")))
+            };
             let is_workers =
                 fi.error.is_none() && written.0.as_deref().is_some_and(|s| !s.trim().is_empty());
             sup.save(|s| {
