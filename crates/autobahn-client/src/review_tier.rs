@@ -1,14 +1,14 @@
 //! `review_tier`: how deep the review of a worker's attempt should be,
 //! decided from the attempt's diff and the task's review history (AB-149).
 //!
-//! The rule is deterministic over the diff from the merge base of `base`
-//! and `head` to `head`:
+//! The rule is deterministic over the diff from `base` to `head`:
 //!
 //! - T2 (full, every `cs:review` mandate) whenever an always-full rule
-//!   matches: a changed path matches a `full_paths` glob, an added or
-//!   removed line of a file that is not a doc contains a `full_identifiers`
-//!   substring, a test file is deleted, the rules file itself changes, or
-//!   an earlier attempt of the task has a `reject` review.
+//!   matches: `head` does not contain `base`, a changed path matches a
+//!   `full_paths` glob, an added or removed line of a file that is not a doc
+//!   contains a `full_identifiers` substring, the changed lines of a text
+//!   file could not be read, a test file is deleted, the rules file itself
+//!   changes, or an earlier attempt of the task has a `reject` review.
 //! - Otherwise T0 (mechanical) when every changed file is a lockfile, a
 //!   manifest whose only changed lines are `version` lines, or
 //!   `CHANGELOG.md`, and at least one is a lockfile or manifest.
@@ -17,8 +17,12 @@
 //! - Otherwise T2.
 //!
 //! The rules are the built-in defaults below plus the repository's
-//! `.autobahn/review-tiers.toml`, read from the merge base, so a change
-//! cannot lower its own tier by editing the file.
+//! `.autobahn/review-tiers.toml`, read at `base`. A change that edits the
+//! file is T2, and its edit does not apply to its own diff. A `base` older
+//! than the rules file reads only the defaults, which can give a lower tier
+//! than the file would (with this repository's `light_docs = false`, a doc
+//! diff is T1 under the defaults); the caller must pass the commit the
+//! attempt started from.
 //!
 //! client.toml's `[review] tiers` decides whether the tier is used:
 //! off (the default), `use_tier` is T2 for every attempt and `tier` is only
@@ -207,6 +211,9 @@ pub struct FileDiff {
     pub change: Option<Change>,
     /// Added and removed lines, without their `+` or `-`.
     pub lines: Vec<String>,
+    /// The file is text and has changed lines, but they were not found in
+    /// the patch: the identifier rule could not be applied to it.
+    pub unreadable: bool,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -298,14 +305,11 @@ fn kind_of(rules: &Rules, f: &FileDiff) -> FileKind {
 }
 
 /// The tier of a diff. `rules` must already include the defaults
-/// ([`Rules::with_defaults`]). `rejected` names the earlier reject reviews
-/// of the task, if any.
+/// ([`Rules::with_defaults`]). `rejected` is the reasons from the task's
+/// review history that make the review full ([`rejections`]), if any.
 pub fn classify(rules: &Rules, files: &[FileDiff], rejected: &[String]) -> Classified {
-    let mut full = Vec::new();
+    let mut full = rejected.to_vec();
     let mut classes = Vec::new();
-    for r in rejected {
-        full.push(format!("the task was rejected before: {r}"));
-    }
     for f in files {
         let change = f.change.unwrap_or(Change::Modified);
         let kind = kind_of(rules, f);
@@ -316,6 +320,9 @@ pub fn classify(rules: &Rules, files: &[FileDiff], rejected: &[String]) -> Class
         });
         if f.path == RULES_FILE {
             full.push(format!("{RULES_FILE} changed"));
+        }
+        if f.unreadable {
+            full.push(format!("changed lines of {} could not be read", f.path));
         }
         if let Some(g) = any_glob(&rules.full_paths, &f.path) {
             full.push(format!("{} matches full_paths {g:?}", f.path));
@@ -412,8 +419,75 @@ pub fn parse_name_status(out: &str) -> Result<Vec<(Change, String)>> {
     Ok(v)
 }
 
-/// The changed lines of each file in `git diff --unified=0 --no-renames`
-/// output, keyed by the file's path on the side that has it.
+/// Parse `git diff --numstat -z --no-renames` output: each path with its
+/// count of added plus removed lines, or `None` for a binary file.
+pub fn parse_numstat(out: &str) -> Result<Vec<(Option<usize>, String)>> {
+    let mut v = Vec::new();
+    for rec in out.split('\0').filter(|s| !s.is_empty()) {
+        let mut it = rec.splitn(3, '\t');
+        let (Some(a), Some(d), Some(path)) = (it.next(), it.next(), it.next()) else {
+            bail!("git diff --numstat: unexpected record {rec:?}");
+        };
+        let n = match (a, d) {
+            ("-", "-") => None,
+            _ => Some(
+                a.parse::<usize>()
+                    .and_then(|a| d.parse::<usize>().map(|d| a + d))
+                    .with_context(|| format!("git diff --numstat: bad counts in {rec:?}"))?,
+            ),
+        };
+        v.push((n, path.to_string()));
+    }
+    Ok(v)
+}
+
+/// A path from a `---` or `+++` line: git appends a tab to a name with a
+/// space in it and C-quotes a name with a special character.
+fn header_path(p: &str) -> String {
+    let p = p.strip_suffix('\t').unwrap_or(p);
+    match p.strip_prefix('"').and_then(|q| q.strip_suffix('"')) {
+        Some(q) => unquote(q),
+        None => p.to_string(),
+    }
+}
+
+/// Undo git's C-style quoting of a path (`quote_c_style` in git's quote.c).
+fn unquote(q: &str) -> String {
+    let b = q.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != b'\\' || i + 1 == b.len() {
+            out.push(b[i]);
+            i += 1;
+            continue;
+        }
+        let c = b[i + 1];
+        i += 2;
+        out.push(match c {
+            b'a' => 0x07,
+            b'b' => 0x08,
+            b'f' => 0x0c,
+            b'n' => b'\n',
+            b'r' => b'\r',
+            b't' => b'\t',
+            b'v' => 0x0b,
+            b'0'..=b'3'
+                if b.len() >= i + 2 && b[i..i + 2].iter().all(|d| (b'0'..=b'7').contains(d)) =>
+            {
+                let v = (c - b'0') * 64 + (b[i] - b'0') * 8 + (b[i + 1] - b'0');
+                i += 2;
+                v
+            }
+            other => other,
+        });
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The changed lines of each file in `git diff --unified=0 --no-renames
+/// --src-prefix=a/ --dst-prefix=b/` output, keyed by the file's path on the
+/// side that has it.
 pub fn parse_patch(out: &str) -> Vec<(String, Vec<String>)> {
     let mut files: Vec<(String, Vec<String>)> = Vec::new();
     let mut old: Option<String> = None;
@@ -426,11 +500,11 @@ pub fn parse_patch(out: &str) -> Vec<(String, Vec<String>)> {
         }
         if !in_hunk {
             if let Some(p) = line.strip_prefix("--- ") {
-                old = p.strip_prefix("a/").map(str::to_string);
+                old = header_path(p).strip_prefix("a/").map(str::to_string);
                 continue;
             }
             if let Some(p) = line.strip_prefix("+++ ") {
-                let path = p
+                let path = header_path(p)
                     .strip_prefix("b/")
                     .map(str::to_string)
                     .or_else(|| old.clone())
@@ -472,16 +546,17 @@ pub struct TierResult {
     pub model: Option<String>,
     pub reasons: Vec<String>,
     pub files: Vec<FileClass>,
-    /// The merge base of base and head: the diff is from it to head.
-    pub merge_base: String,
+    /// The commit `base` resolved to: the diff is from it to head.
+    pub base: String,
     pub head: String,
-    /// Where the repository's rules came from: the rules file at the merge
-    /// base, or the defaults alone.
+    /// Where the repository's rules came from: the rules file at `base`, or
+    /// the defaults alone.
     pub rules: String,
 }
 
-/// Classify the diff `base...head` in the repository at `dir`. `rejected`
-/// lists the task's earlier reject reviews.
+/// Classify the diff `base..head` in the repository at `dir`. `rejected`
+/// lists the task's earlier reject reviews. Returns the classification, the
+/// commits `base` and `head` resolved to, and where the rules came from.
 pub async fn review_tier(
     dir: &Path,
     base: &str,
@@ -491,8 +566,21 @@ pub async fn review_tier(
     review_tier_with(dir, base, head, rejected, None).await
 }
 
-/// [`review_tier`], with `rules` (the rules file's text) in place of the
-/// file at the merge base when given.
+/// Options for every `git diff` here, so that the patch's paths match the
+/// raw paths of `--name-status -z` whatever the user's configuration:
+/// `diff.noprefix`, `diff.srcPrefix` and `diff.dstPrefix` are overridden by
+/// the explicit prefixes, and external diff drivers and textconv are off.
+const DIFF_OPTS: &[&str] = &[
+    "--no-renames",
+    "--no-color",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+];
+
+/// [`review_tier`], with `rules` (the rules file's text and a name for it)
+/// in place of the file at `base` when given.
 pub async fn review_tier_with(
     dir: &Path,
     base: &str,
@@ -506,62 +594,99 @@ pub async fn review_tier_with(
         }
     }
     let repo = Repo::open(dir).await?;
-    let mb = repo
-        .git(&["merge-base", base, head])
+    let resolve = |c: &str| format!("{c}^{{commit}}");
+    let base_sha = repo
+        .git(&["rev-parse", "--verify", &resolve(base)])
         .await
-        .with_context(|| format!("no merge base of {base} and {head}"))?;
+        .with_context(|| format!("base {base} is not a commit"))?;
     let head_sha = repo
-        .git(&["rev-parse", "--verify", &format!("{head}^{{commit}}")])
-        .await?;
+        .git(&["rev-parse", "--verify", &resolve(head)])
+        .await
+        .with_context(|| format!("head {head} is not a commit"))?;
     let at_base = match rules {
         Some((text, name)) => Ok((text.to_string(), name.to_string())),
         None => repo
-            .git(&["show", &format!("{mb}:{RULES_FILE}")])
+            .git(&["show", &format!("{base_sha}:{RULES_FILE}")])
             .await
-            .map(|t| (t, format!("{RULES_FILE} at {mb}"))),
+            .map(|t| (t, format!("{RULES_FILE} at {base_sha}"))),
     };
     let (rules, source) = match at_base {
         Ok((text, name)) => (Rules::parse(&text)?, format!("{name} plus the defaults")),
         Err(_) => (Rules::default(), "the defaults".to_string()),
     };
     let rules = rules.with_defaults();
-    let names = repo
-        .git(&[
-            "diff",
-            "--name-status",
-            "-z",
-            "--no-renames",
-            &format!("{mb}..{head_sha}"),
-        ])
-        .await?;
-    let patch = repo
-        .git(&[
-            "diff",
-            "--unified=0",
-            "--no-renames",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-            &format!("{mb}..{head_sha}"),
-        ])
-        .await?;
-    let mut lines = parse_patch(&patch);
-    let files: Vec<FileDiff> = parse_name_status(&names)?
+    // Both are commits, so a failure here means "not an ancestor".
+    let contains = repo
+        .git(&["merge-base", "--is-ancestor", &base_sha, &head_sha])
+        .await
+        .is_ok();
+    if !contains {
+        let mut reasons = rejected.to_vec();
+        reasons.push(format!("head {head_sha} does not contain base {base_sha}"));
+        let c = Classified {
+            tier: Tier::T2,
+            reasons,
+            files: Vec::new(),
+        };
+        return Ok((c, base_sha, head_sha, source));
+    }
+    let range = format!("{base_sha}..{head_sha}");
+    let diff = |extra: &'static [&'static str]| {
+        let mut args = vec!["-c", "core.quotePath=false", "diff"];
+        args.extend_from_slice(DIFF_OPTS);
+        args.extend_from_slice(extra);
+        args.push(range.as_str());
+        let repo = &repo;
+        async move { repo.git(&args).await }
+    };
+    let names = parse_name_status(&diff(&["--name-status", "-z"]).await?)?;
+    let counts = parse_numstat(&diff(&["--numstat", "-z"]).await?)?;
+    let patch = parse_patch(&diff(&["--unified=0"]).await?);
+    let files = join(names, &counts, patch);
+    Ok((
+        classify(&rules, &files, rejected),
+        base_sha,
+        head_sha,
+        source,
+    ))
+}
+
+/// Pair each changed file from `--name-status` with its changed lines from
+/// the patch. A text file whose line count from `--numstat` does not match
+/// the lines found for it is marked `unreadable`, so a path the patch
+/// parser could not match makes the diff T2 instead of hiding its lines.
+pub fn join(
+    names: Vec<(Change, String)>,
+    counts: &[(Option<usize>, String)],
+    mut lines: Vec<(String, Vec<String>)>,
+) -> Vec<FileDiff> {
+    names
         .into_iter()
         .map(|(change, path)| {
             let l = lines
                 .iter_mut()
                 .find(|(p, _)| *p == path)
-                .map(|(_, l)| std::mem::take(l))
-                .unwrap_or_default();
+                .map(|(_, l)| std::mem::take(l));
+            // A text file with changed lines must have them all in the
+            // patch; a binary file has none to read.
+            let expected = counts
+                .iter()
+                .find(|(_, p)| *p == path)
+                .map(|(n, _)| *n)
+                .unwrap_or(Some(1));
+            let unreadable = match (expected, &l) {
+                (None, _) | (Some(0), None) => false,
+                (Some(n), Some(l)) => l.len() != n,
+                (Some(_), None) => true,
+            };
             FileDiff {
                 path,
                 change: Some(change),
-                lines: l,
+                lines: l.unwrap_or_default(),
+                unreadable,
             }
         })
-        .collect();
-    Ok((classify(&rules, &files, rejected), mb, head_sha, source))
+        .collect()
 }
 
 /// Arguments of the `review_tier` tool.
@@ -602,8 +727,8 @@ impl crate::Client {
             .clone()
             .unwrap_or_else(|| self.default_dir.clone());
         let head = a.head.as_deref().unwrap_or("HEAD");
-        let (c, merge_base, head, rules) = review_tier(&dir, &a.base, head, &rejected).await?;
-        Ok(result(c, cfg, merge_base, head, rules))
+        let (c, base, head, rules) = review_tier(&dir, &a.base, head, &rejected).await?;
+        Ok(result(c, cfg, base, head, rules))
     }
 }
 
@@ -611,7 +736,7 @@ impl crate::Client {
 pub fn result(
     c: Classified,
     cfg: &crate::config::ReviewConfig,
-    merge_base: String,
+    base: String,
     head: String,
     rules: String,
 ) -> TierResult {
@@ -629,7 +754,7 @@ pub fn result(
         model: (run == Tier::T1).then(|| cfg.t1_model.clone()).flatten(),
         reasons: c.reasons,
         files: c.files,
-        merge_base,
+        base,
         head,
         rules,
     }
@@ -640,8 +765,7 @@ pub fn result(
 /// counted, and it ignores client.toml.
 pub fn main(args: &[String]) -> i32 {
     use clap::Parser;
-    /// Print the review tier of the diff from the merge base of BASE and
-    /// HEAD to HEAD, as JSON: tier, reasons and each file's class
+    /// Print the review tier of the diff from BASE to HEAD, as JSON: tier, reasons and each file's class
     /// (docs/design.md, "Review tiers"). It reads no tracker, so an earlier
     /// reject of the task, which makes the review_tier tool return T2, is
     /// not counted.
@@ -656,8 +780,8 @@ pub fn main(args: &[String]) -> i32 {
         /// Repository directory. Default: the current directory.
         #[arg(long)]
         repo: Option<std::path::PathBuf>,
-        /// Read the rules from this file instead of the rules file at the
-        /// merge base: to classify past changes with today's rules.
+        /// Read the rules from this file instead of the rules file at BASE:
+        /// to classify past changes with today's rules.
         #[arg(long)]
         rules: Option<std::path::PathBuf>,
     }
@@ -679,13 +803,12 @@ pub fn main(args: &[String]) -> i32 {
             None => None,
         };
         let given = text.as_ref().map(|(t, n)| (t.as_str(), n.as_str()));
-        let (c, merge_base, head, rules) =
-            review_tier_with(&dir, &a.base, &a.head, &[], given).await?;
+        let (c, base, head, rules) = review_tier_with(&dir, &a.base, &a.head, &[], given).await?;
         anyhow::Ok(serde_json::json!({
             "tier": c.tier,
             "reasons": c.reasons,
             "files": c.files,
-            "merge_base": merge_base,
+            "base": base,
             "head": head,
             "rules": rules,
         }))
@@ -712,15 +835,31 @@ pub fn main(args: &[String]) -> i32 {
     }
 }
 
-/// The task's reject reviews, one line each, from `list_attempts` items.
+/// The most attempts the server's `list_attempts` returns, newest first
+/// (`LIMIT 100` in autobahn-server's `service/training.rs`).
+pub const LIST_ATTEMPTS_LIMIT: usize = 100;
+
+/// The reasons the task's review history makes the review full, one line
+/// each, from `list_attempts` items: each reject review, and, when the list
+/// is as long as `list_attempts` returns, that an older reject cannot be
+/// ruled out.
 pub fn rejections(attempts: &[autobahn_types::Attempt]) -> Vec<String> {
     let mut v = Vec::new();
     for a in attempts {
         for r in &a.reviews {
             if r.verdict == autobahn_types::Verdict::Reject {
-                v.push(format!("attempt {} review {}", a.id, r.id));
+                v.push(format!(
+                    "the task was rejected before: attempt {} review {}",
+                    a.id, r.id
+                ));
             }
         }
+    }
+    if attempts.len() >= LIST_ATTEMPTS_LIMIT {
+        v.push(format!(
+            "the task has at least {LIST_ATTEMPTS_LIMIT} attempts, the most list_attempts \
+             returns, so a reject of an older attempt cannot be ruled out"
+        ));
     }
     v
 }
@@ -734,6 +873,7 @@ mod tests {
             path: path.into(),
             change: Some(change),
             lines: lines.iter().map(|s| s.to_string()).collect(),
+            unreadable: false,
         }
     }
 
@@ -842,7 +982,11 @@ mod tests {
     fn a_resubmission_after_a_rejection_is_t2() {
         let files = [f("docs/a.md", Change::Modified, &["x"])];
         assert_eq!(classify(&defaults(), &files, &[]).tier, Tier::T1);
-        let c = classify(&defaults(), &files, &["attempt a1 review r1".into()]);
+        let c = classify(
+            &defaults(),
+            &files,
+            &["the task was rejected before: attempt a1 review r1".into()],
+        );
         assert_eq!(c.tier, Tier::T2);
         assert!(c.reasons[0].contains("rejected before"));
     }
@@ -897,10 +1041,14 @@ mod tests {
         assert_eq!(c.tier, Tier::T1, "a changelog alone is a doc change");
     }
 
-    /// Every always-full path and identifier, in the defaults and in this
-    /// repository's rules file, makes an otherwise-T1 diff T2, and removing
-    /// that one entry makes it T1 again: no entry is shadowed by another or
-    /// unreachable.
+    /// Every always-full identifier, in the defaults and in this
+    /// repository's rules file, makes an otherwise-T1 test diff T2, and
+    /// removing that entry (and any entry it contains) makes it T1 again.
+    /// Every always-full path entry is named in the reasons of a diff that
+    /// touches a path it matches. Most path entries here name files under
+    /// `src/` or files that are neither docs nor tests, which are T2 without
+    /// the list; [`the_repository_rules_keep_their_required_entries`] checks
+    /// the list itself.
     #[test]
     fn every_always_full_entry_decides_the_tier() {
         let rules = repo_rules();
@@ -941,6 +1089,179 @@ mod tests {
                 c.reasons
             );
         }
+    }
+
+    /// The entries this repository's rules file must keep: removing one of
+    /// them from `.autobahn/review-tiers.toml` turns this test red.
+    #[test]
+    fn the_repository_rules_keep_their_required_entries() {
+        let text = include_str!("../../../.autobahn/review-tiers.toml");
+        let r = Rules::parse(text).unwrap();
+        for p in [
+            "crates/autobahn-client/src/git.rs",
+            "crates/autobahn-client/src/complete.rs",
+            "crates/autobahn-client/src/procs.rs",
+            "crates/autobahn-client/src/gc.rs",
+            "crates/autobahn-server/src/service/auth.rs",
+            "crates/autobahn-server/migrations/**",
+            ".rack-release.sh",
+            ".rack-ci.toml",
+        ] {
+            assert!(r.full_paths.iter().any(|x| x == p), "full_paths lost {p}");
+        }
+        for id in [
+            "push_no_verify",
+            "push_with",
+            "push_side_branch",
+            "push_target",
+            "\"push\"",
+            "\"--delete\"",
+            "\"-D\"",
+            "remove_worktree",
+            "remove_job_worktree",
+            "remove_path",
+            "try_lock",
+            "lock_blocking",
+            "take_task_lock",
+            "task_lock",
+            "slot_lock",
+            "lock_gc",
+            "create_token",
+            "revoke_token",
+            "hash_token",
+            "resolve_token",
+            "authenticate",
+        ] {
+            assert!(
+                r.full_identifiers.iter().any(|x| x == id),
+                "full_identifiers lost {id}"
+            );
+        }
+        assert_eq!(r.light_docs, Some(false));
+    }
+
+    /// Only the rules-file rule can make this diff T2: the rules count
+    /// `.autobahn/**` as docs, light docs are allowed and the changed line
+    /// holds no identifier.
+    #[test]
+    fn the_rules_file_rule_alone_gives_t2() {
+        let rules = Rules {
+            doc_paths: vec![".autobahn/**".into()],
+            ..Rules::default()
+        }
+        .with_defaults();
+        let other = f(".autobahn/other.toml", Change::Modified, &["x = 1"]);
+        assert_eq!(classify(&rules, &[other], &[]).tier, Tier::T1);
+        let c = classify(
+            &rules,
+            &[f(RULES_FILE, Change::Modified, &["light_docs = true"])],
+            &[],
+        );
+        assert_eq!(c.tier, Tier::T2);
+        assert_eq!(c.reasons, vec![format!("{RULES_FILE} changed")]);
+    }
+
+    /// A file whose changed lines could not be read is T2 with that reason,
+    /// and `join` marks a text file the patch has no entry for, or the wrong
+    /// number of lines for, as unreadable.
+    #[test]
+    fn unreadable_lines_fail_closed() {
+        let mut t = f("crates/a/tests/x.rs", Change::Modified, &[]);
+        assert_eq!(classify(&defaults(), &[t.clone()], &[]).tier, Tier::T1);
+        t.unreadable = true;
+        let c = classify(&defaults(), &[t], &[]);
+        assert_eq!(c.tier, Tier::T2);
+        assert_eq!(
+            c.reasons,
+            vec!["changed lines of crates/a/tests/x.rs could not be read".to_string()]
+        );
+
+        let names = || {
+            vec![
+                (Change::Modified, "t/a.rs".to_string()),
+                (Change::Modified, "t/b.rs".to_string()),
+                (Change::Added, "t/c.bin".to_string()),
+                (Change::Added, "t/empty.rs".to_string()),
+            ]
+        };
+        let counts = vec![
+            (Some(2), "t/a.rs".to_string()),
+            (Some(1), "t/b.rs".to_string()),
+            (None, "t/c.bin".to_string()),
+            (Some(0), "t/empty.rs".to_string()),
+        ];
+        let patch = |b: &str| {
+            vec![
+                ("t/a.rs".to_string(), vec!["-x".into(), "+y".into()]),
+                (b.to_string(), vec!["z".into()]),
+            ]
+        };
+        let ok = join(names(), &counts, patch("t/b.rs"));
+        assert!(ok.iter().all(|f| !f.unreadable), "{ok:?}");
+        assert_eq!(ok[1].lines, vec!["z"]);
+        let missing = join(names(), &counts, patch("\"t/b.rs\""));
+        let flags: Vec<bool> = missing.iter().map(|f| f.unreadable).collect();
+        assert_eq!(flags, vec![false, true, false, false]);
+        let mut short = patch("t/b.rs");
+        short[0].1.pop();
+        let flags: Vec<bool> = join(names(), &counts, short)
+            .iter()
+            .map(|f| f.unreadable)
+            .collect();
+        assert_eq!(flags, vec![true, false, false, false]);
+    }
+
+    #[test]
+    fn header_paths_are_unquoted() {
+        assert_eq!(header_path("b/with space.rs\t"), "b/with space.rs");
+        assert_eq!(header_path("\"b/caf\\303\\251.rs\""), "b/café.rs");
+        assert_eq!(header_path("\"b/a\\\"q\\\\t\\tx\""), "b/a\"q\\t\tx");
+        assert_eq!(header_path("b/plain.rs"), "b/plain.rs");
+        let n = parse_numstat("1\t2\ta b.rs\0-\t-\tbin\0").unwrap();
+        assert_eq!(n, vec![(Some(3), "a b.rs".into()), (None, "bin".into())]);
+        assert!(parse_numstat("x\t1\ta\0").is_err());
+    }
+
+    /// Paths with a space or a non-ASCII character, and a repository with
+    /// `diff.noprefix` or other diff prefixes, keep their changed lines: a
+    /// test file adding `force_push();` is T2 for that identifier.
+    #[tokio::test]
+    async fn unusual_paths_keep_their_changed_lines() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path();
+        git(d, &["init", "-q", "-b", "main"]);
+        write(d, "README.md", "x\n");
+        let base = commit(d);
+        for name in ["crates/a/tests/with space.rs", "crates/a/tests/café.rs"] {
+            write(d, name, "fn t() { force_push(); }\n");
+        }
+        commit(d);
+        let check = |c: Classified, why: &str| {
+            assert_eq!(c.tier, Tier::T2, "{why}: {:?}", c.reasons);
+            for name in ["with space.rs", "café.rs"] {
+                let want =
+                    format!("a changed line of crates/a/tests/{name} contains \"force_push\"");
+                assert!(c.reasons.contains(&want), "{why}: {:?}", c.reasons);
+            }
+            assert!(
+                !c.reasons.iter().any(|r| r.contains("could not be read")),
+                "{why}: {:?}",
+                c.reasons
+            );
+        };
+        let (c, ..) = review_tier(d, &base, "HEAD", &[]).await.unwrap();
+        check(c, "plain");
+        git(d, &["config", "diff.noprefix", "true"]);
+        let (c, ..) = review_tier(d, &base, "HEAD", &[]).await.unwrap();
+        check(c, "diff.noprefix");
+        git(d, &["config", "--unset", "diff.noprefix"]);
+        git(d, &["config", "diff.srcPrefix", "x/"]);
+        git(d, &["config", "diff.dstPrefix", "y/"]);
+        let (c, ..) = review_tier(d, &base, "HEAD", &[]).await.unwrap();
+        check(c, "diff.srcPrefix and diff.dstPrefix");
+        git(d, &["config", "core.quotePath", "true"]);
+        let (c, ..) = review_tier(d, &base, "HEAD", &[]).await.unwrap();
+        check(c, "core.quotePath");
     }
 
     /// A path a glob matches: `**` and `*` filled in.
@@ -1047,11 +1368,11 @@ mod tests {
         git(dir, &["rev-parse", "HEAD"])
     }
 
-    /// The rules are read at the merge base: a head that removes an entry
-    /// and uses it in the same change is still T2, and a base whose rules
-    /// lack it gives T1.
+    /// The rules are read at base: a head that removes an entry and uses it
+    /// in the same change is still T2, and a base whose rules lack it gives
+    /// T1.
     #[tokio::test]
-    async fn rules_are_read_at_the_merge_base() {
+    async fn rules_are_read_at_base() {
         let t = tempfile::tempdir().unwrap();
         let d = t.path();
         git(d, &["init", "-q", "-b", "main"]);
@@ -1061,12 +1382,9 @@ mod tests {
         write(d, "crates/a/tests/x.rs", "fn t() { ok(); }\n");
         write(d, "docs/a.md", "text\n");
         let light = commit(d);
-        let (c, mb, head, rules) = review_tier(d, &base, "HEAD", &[]).await.unwrap();
+        let (c, b, head, rules) = review_tier(d, &base, "HEAD", &[]).await.unwrap();
         assert_eq!(c.tier, Tier::T1, "{:?}", c.reasons);
-        assert_eq!(
-            (mb.as_str(), head.as_str()),
-            (base.as_str(), light.as_str())
-        );
+        assert_eq!((b.as_str(), head.as_str()), (base.as_str(), light.as_str()));
         assert!(rules.contains(RULES_FILE), "{rules}");
 
         write(d, RULES_FILE, "\n");
@@ -1085,17 +1403,24 @@ mod tests {
             c.reasons
         );
 
-        // A base on a side branch: the diff is from the merge base, so
-        // main's later src/ change is not counted.
+        // A base that head does not contain: T2 whatever the diff, since a
+        // diff from the merge base could be read with older, looser rules.
         git(d, &["checkout", "-q", "-b", "side", &light]);
         write(d, "docs/b.md", "more\n");
         commit(d);
         git(d, &["checkout", "-q", "main"]);
         write(d, "crates/a/src/lib.rs", "pub fn f() {}\n");
         let main = commit(d);
-        let (c, mb, ..) = review_tier(d, &main, "side", &[]).await.unwrap();
-        assert_eq!(mb, light);
-        assert_eq!(c.tier, Tier::T1, "{:?}", c.reasons);
+        let (c, b, ..) = review_tier(d, &main, "side", &[]).await.unwrap();
+        assert_eq!(b, main);
+        assert_eq!(c.tier, Tier::T2, "{:?}", c.reasons);
+        assert!(
+            c.reasons
+                .iter()
+                .any(|r| r.contains("does not contain base")),
+            "{:?}",
+            c.reasons
+        );
         assert!(review_tier(d, "-x", "HEAD", &[]).await.is_err());
     }
 
@@ -1155,7 +1480,17 @@ mod tests {
             attempt("a3", vec![]),
         ]))
         .unwrap();
-        assert_eq!(rejections(&a), vec!["attempt a1 review r1".to_string()]);
+        assert_eq!(
+            rejections(&a),
+            vec!["the task was rejected before: attempt a1 review r1".to_string()]
+        );
         assert!(rejections(&a[1..]).is_empty());
+        // A full page of accepted attempts: an older reject may be cut off.
+        let full: Vec<autobahn_types::Attempt> =
+            (0..LIST_ATTEMPTS_LIMIT).map(|_| a[1].clone()).collect();
+        let r = rejections(&full);
+        assert_eq!(r.len(), 1, "{r:?}");
+        assert!(r[0].contains("cannot be ruled out"), "{r:?}");
+        assert!(rejections(&full[1..]).is_empty());
     }
 }
