@@ -53,8 +53,9 @@ b3e04a6:
 - The stop path pushed without any URL check.
 - Records were opened without `O_NONBLOCK`, so a FIFO at a record name blocked
   the reader.
-- The common git directory was opened with `O_NOFOLLOW`, which refuses a
-  repository whose git directory is a symlink (from reading the code).
+- The common git directory was opened with `O_NOFOLLOW`. `common_dir` prints
+  the resolved path, so no repository reached that refusal; it was dropped
+  anyway.
 - The `worktreeConfig` test also passes on main: `git worktree add` copies
   `config.worktree` (git 2.54.0).
 

@@ -594,7 +594,8 @@ pub async fn forget_job_branch(repo: &Repo, branch: &str) {
             let _ = dir.unlink(&job_branch_name(branch));
         }
         // The directory stays: removing it races with another process's
-        // `register_job_branch` between its create_dir_all and its write.
+        // `register_job_branch` between its `mkdirat` and its open of the
+        // directory.
         if let Ok(mut s) = JOB_BRANCHES.lock() {
             s.remove(&(common, branch.to_string()));
         }

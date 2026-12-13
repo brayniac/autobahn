@@ -1056,7 +1056,8 @@ different repository is refused the same way.
 The handoff's `code.repo` is the current fetch URL: a pickup finds its remote by
 fetch URL and fetches from it, and a push succeeds only if the commit reads back
 through that URL. When a push URL differs from the fetch URL, the job's
-warnings name both. The comparison guards against an accidental change of
+warnings, or its error if the push failed, name both. The stop path's
+side-branch push does not. The comparison guards against an accidental change of
 repository, not a hostile worker: `normalize_url` drops the port, a
 `<helper>::` prefix, and treats a relative path such as `github.com/a/b` as
 that host's repository, and `core.sshCommand` or `remote.<r>.receivepack` can
