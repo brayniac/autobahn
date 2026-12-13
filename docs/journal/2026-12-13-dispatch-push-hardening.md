@@ -74,4 +74,6 @@ after main's `is_dir` check.
 - `core.sshCommand` and `remote.<r>.receivepack` can redirect a push without
   changing a URL; a change is reported as "config: changed" only.
 - A push URL a worker left in the repository config is what the next job reads
-  at spawn.
+  at spawn. Addressed by AB-191
+  ([2026-12-13-push-config-at-spawn.md](2026-12-13-push-config-at-spawn.md)),
+  which also compares `core.sshCommand` and `receivepack`.

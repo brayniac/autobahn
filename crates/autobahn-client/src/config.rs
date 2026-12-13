@@ -105,6 +105,39 @@ pub struct Config {
     /// this table is refused by clients from before it was added.
     #[serde(default)]
     pub resume: ResumeConfig,
+    /// Where a dispatched job may push other than its remote's fetch URL
+    /// (docs/design.md, "Push target"). A client.toml with this table is
+    /// refused by clients from before it was added.
+    #[serde(default)]
+    pub push: PushConfig,
+}
+
+/// The `[push]` table: push configuration a repository may have that
+/// dispatch otherwise refuses at spawn, because a worker's `git config` in an
+/// earlier job can leave it behind. It lives here and not in the repository's
+/// config, which a worker can write.
+///
+/// ```toml
+/// [push]
+/// urls = ["git@github.com:me/fork.git"]
+/// ssh_commands = ["ssh -i ~/.ssh/work_key"]
+/// receive_packs = []
+/// ```
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PushConfig {
+    /// Push URLs a remote may have that differ from its fetch URL. Compared
+    /// after `git::normalize_url`.
+    #[serde(default)]
+    pub urls: Vec<String>,
+    /// `core.sshCommand` values the repository's own config may set.
+    /// Compared exactly.
+    #[serde(default)]
+    pub ssh_commands: Vec<String>,
+    /// `remote.<r>.receivepack` values the repository's own config may set.
+    /// Compared exactly.
+    #[serde(default)]
+    pub receive_packs: Vec<String>,
 }
 
 /// `interval_minutes` in `[resume]` when unset.
