@@ -18,10 +18,11 @@ load-only flakes: `2026-12-03-flaky-client-tests.md`.
 
 Outcome: not reproduced at normal or utility priority. It does fail at macOS
 background QoS, where the processes are starved of CPU. The AB-140 review
-reproduced a second cause: when the idle timeout (1.5 s in this test) is
-under `CHECK_TIMEOUT` (10 s), one progress check that times out at the
-deadline stops a printing worker as idle. The captured runs cannot rule that
-out for the background-QoS failures. The timing is unchanged. The report
+reproduced a second cause: with the idle timeout (1.5 s here) under
+`CHECK_TIMEOUT` (10 s), a baseline progress check that times out leaves no
+baseline, and the next check reports no progress, so a printing worker is
+stopped as idle. The captured runs cannot rule that out for the
+background-QoS failures. The timing is unchanged. The report
 shows the stop reason, the state and the log tails. It does not show a
 progress check that timed out, because `Probe::check` does not log one.
 
@@ -93,20 +94,21 @@ Mutations, each failing the test:
 
 ## Open: a slow progress check discards output progress
 
-`Probe::check_inner` (`src/progress.rs`) awaits `git rev-parse HEAD` before it
-reads the log's size, and `CHECK_TIMEOUT` (10 s) covers both. A check that
+`Probe::check_inner` (`src/progress.rs`) awaits `git rev-parse --verify HEAD` (on the first call, also `Repo::open`'s
+`rev-parse --show-toplevel`) before it reads the log's size, and `CHECK_TIMEOUT` (10 s) covers both. A check that
 times out returns `None` and logs nothing. Two mechanisms follow:
 
 - At the deadline the supervisor runs one final check. If it times out, the
-  worker is stopped as idle while it is printing. The AB-140 review reproduced
-  this with an 11 s delay injected into the first `head()` call and a worker
-  printing every 300 ms: "no progress for 10 s ... the last progress was
-  started".
+  worker is stopped as idle while it is printing. It needs the deadline to be
+  reached first: a second timed-out check or a supervisor stall longer than
+  the idle timeout.
 - If the first (baseline) check times out, `last` stays `None`, and the next
-  completed check reports no progress.
+  completed check reports no progress. The AB-140 review reproduced this with
+  an 11 s delay injected into the first `head()` call and a worker printing
+  every 300 ms: "no progress for 10 s ... the last progress was started".
 
 In production either needs checks to time out across an idle timeout of a
-minute or more; in this test one slow `git` call is enough. AB-194 fixes it.
+minute or more; in this test one slow `git` call in the baseline check is enough. AB-194 fixes it.
 
 ## Not explained
 
