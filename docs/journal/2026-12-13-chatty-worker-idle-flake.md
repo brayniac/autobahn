@@ -1,10 +1,10 @@
 ---
-status: open
+status: shipped
 opened: 2026-12-13
 updated: 2026-12-13
 task: AB-140
 branch: task/ab-140
-prs: []
+prs: [142, 145]
 ---
 # a_worker_that_keeps_printing_runs_past_its_idle_timeout fails under load
 
@@ -21,10 +21,10 @@ background QoS, where the processes are starved of CPU. The AB-140 review
 reproduced a second cause: with the idle timeout (1.5 s here) under
 `CHECK_TIMEOUT` (10 s), a baseline progress check that times out leaves no
 baseline, and the next check reports no progress, so a printing worker is
-stopped as idle. The captured runs cannot rule that out for the
-background-QoS failures. The timing is unchanged. The report
-shows the stop reason, the state and the log tails. It does not show a
-progress check that timed out, because `Probe::check` does not log one.
+stopped as idle. AB-194 fixed that. The captured runs cannot say whether it
+caused any of the background-QoS failures. The test's timing is unchanged.
+The report shows the stop reason, the state and the log tails, and since
+AB-194 `supervisor.log` records a timed-out progress check.
 
 ## The original failure
 
@@ -76,9 +76,9 @@ were.
   priority the worker's loop, polled every 50 ms, had a longest gap between
   lines of 0.359 s over 81 runs at load 70-95, against the 1.5 s timeout.
   Without a reproduction, a higher limit would only hide the next failure.
-  Reopen if the test fails at normal priority or in CI. The new report shows
-  the stop reason; a timed-out progress check is visible only once AB-194
-  logs it.
+  Open a new entry linking this one if the test fails at normal priority
+  or in CI. The new report shows the stop reason, and `supervisor.log`
+  shows a timed-out progress check.
 - The failure report (`job_report` in `dispatch.rs`) prints the job, all of
   `state.json` and the ends of the supervisor and worker logs, and
   `running_state_where` prints the state when the job has left `running`.
@@ -89,28 +89,40 @@ Mutations, each failing the test:
 
 - The worker sleeps 4 s before one tick: `TimedOut`, "no progress for 1 s ...
   the last progress was output", visible in the new report.
-- `Probe::check_inner` (`src/progress.rs`) ignores the log's size: the job is
-  stopped, and the test fails with "the job left running first".
+- `Probe::check_inner` (now `Probe::check`, `src/progress.rs`) ignores the
+  log's size: the job is stopped, and the test fails with "the job left
+  running first".
 
-## Open: a slow progress check discards output progress
+## A slow progress check discarded output progress (fixed, AB-194)
 
-`Probe::check_inner` (`src/progress.rs`) awaits `git rev-parse --verify
+`Probe::check_inner` (`src/progress.rs`) awaited `git rev-parse --verify
 HEAD` (on the first call, also `Repo::open`'s `rev-parse --show-toplevel`)
-before it reads the log's size, and `CHECK_TIMEOUT` (10 s) covers both. A
-check that times out returns `None` and logs nothing. Two mechanisms follow:
+before it read the log's size, and `CHECK_TIMEOUT` (10 s) covered both. A
+check that timed out returned `None` and logged nothing. Two mechanisms
+followed:
 
-- At the deadline the supervisor runs one final check. If it times out, the
-  worker is stopped as idle while it is printing. It needs the deadline to be
-  reached first: a second timed-out check or a supervisor stall longer than
-  the idle timeout.
-- If the first (baseline) check times out, `last` stays `None`, and the next
-  completed check reports no progress. The AB-140 review reproduced this with
+- At the deadline the supervisor runs one final check. If it timed out, the
+  worker was stopped as idle while it was printing.
+- If the first (baseline) check timed out, `last` stayed `None`, and the next
+  completed check reported no progress. The AB-140 review reproduced this with
   an 11 s delay injected into the first `head()` call and a worker printing
   every 300 ms: "no progress for 10 s ... the last progress was started".
 
-In production either needs checks to time out across an idle timeout of a
-minute or more; in this test one slow `git` call in the baseline check is
-enough. AB-194 fixes it.
+`Probe::check` now reads the files first and gives `head()` its own timeout,
+keeping the last `HEAD` when it expires, and logs either timeout to
+`supervisor.log`. `a_printing_worker_is_not_stopped_when_git_is_slow`
+(`tests/dispatch.rs`) delays every `head()` past a 2 s git timeout, with a
+1.5 s idle timeout. With the previous `check` and the same two test hooks
+ported onto it, the job ended `TimedOut`, "the last progress was started".
+
+Whether this explains the background-QoS failures above is not known. It
+matches the one captured stop "at start" in kind, but that log held only
+`tick 0` after 47 s, so that worker was starved as well, and no captured run
+could show whether a check had timed out. The mid-run stop and the `d.wait`
+and `running_state_where` failures were not re-run at background QoS. The
+entry is closed because the known defect is fixed. Open a new entry linking
+this one if the test fails at normal priority or in CI, or if a failure's
+`supervisor.log` shows a timed-out check.
 
 ## Not explained
 
