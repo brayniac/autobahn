@@ -2020,9 +2020,6 @@ async fn attempts_from_one_template_share_a_template_version() {
     assert_eq!(a.prompt_template_version.as_deref(), Some(version.as_str()));
 }
 
-/// A worker that writes a pi-style session to {trajectory_dir}. The job
-/// records an attempt with its prompt, trajectory and diff (the customer is
-/// opted in), and a review of it makes it exportable.
 /// AB-82: the recorded attempt carries the dispatch job id and the served
 /// model, and the export flags it in `sft.jsonl` and in its DPO pair.
 #[tokio::test]
@@ -2153,6 +2150,9 @@ async fn a_served_model_that_differs_is_recorded_and_flagged() {
     assert_eq!(pair["rejected_model_mismatch"], false);
 }
 
+/// A worker that writes a pi-style session to {trajectory_dir}. The job
+/// records an attempt with its prompt, trajectory and diff (the customer is
+/// opted in), and a review of it makes it exportable.
 #[tokio::test]
 async fn attempt_is_recorded_and_exported() {
     let s = setup().await;

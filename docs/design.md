@@ -5624,7 +5624,10 @@ The `model`, `chosen_model` and `rejected_model` fields can be renamed, for
 a model recorded under a label that has since changed. The mapping file
 holds one `OLD=NEW` per line, with blank lines and `#` comments skipped. It
 is `/etc/autobahn/label-map`, read if it exists, or the file named by
-`--label-map-file` or `AUTOBAHN_LABEL_MAP`, which must exist. `--map-label
+`--label-map-file` or `AUTOBAHN_LABEL_MAP`, which must exist. The file must
+be readable by the autobahn user, since `sudo autobahn-admin` runs the export
+as that user; through `sudo autobahn-admin`, use `--label-map-file`, because
+sudo does not pass the variable. `--map-label
 OLD=NEW` adds an entry and replaces the file's entry for the same OLD.
 Renames are not chained and do not change the database, the exclusion globs
 or the mismatch check. The manifest records the mapping used. The entry for
@@ -5679,8 +5682,8 @@ review; `list_attempts` still returns every review.
 
 `--exclude-model GLOB` drops a record when a matching model wrote any of:
 the worker's trajectory (the configured model, a model named on an
-assistant turn, or a served model), its handoff, the corrected handoff, the claim evidence
-(the reviewer's model), or text in the prompt (the task's authors and the
+assistant turn, or a served model), its handoff, the corrected handoff, the
+claim evidence (the reviewer's model), or text in the prompt (the task's authors and the
 handoff it carries). Once any exclusion is set, an agent whose model was
 not recorded counts as excluded; a person never does. Reviews must name
 the reviewer's model for this reason. Tool output in a trajectory, such as

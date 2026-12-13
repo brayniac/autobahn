@@ -17,6 +17,9 @@ and a `v<digit>` tag builds the server's Debian package.
   `/var/lib/autobahn` has less free space than twice the database. Later
   releases can use it with `v=0.1.25` changed to the version being
   upgraded from.
+- To rename the Qwen label in training exports, create the mapping file
+  readable by the autobahn user:
+  `echo 'local-mac/qwen3.8-27b=gateway/qwen3.8-27b-q8_0' | sudo tee /etc/autobahn/label-map`.
 - At startup, `serve` compresses every attempt trajectory and diff stored
   as plain text by 0.1.25 and earlier, in the background, 16 attempts per
   write transaction (AB-184). The server answers requests throughout, and
@@ -230,6 +233,8 @@ and a `v<digit>` tag builds the server's Debian package.
   (or the file named by `--label-map-file` or `AUTOBAHN_LABEL_MAP`), one
   `OLD=NEW` per line, and from `--map-label OLD=NEW`. For the renamed Qwen
   model the line is `local-mac/qwen3.8-27b=gateway/qwen3.8-27b-q8_0`.
+  Through `sudo autobahn-admin`, use `--label-map-file`; sudo does not
+  pass the variable.
 - autobahn-server: `attempts-compress` compresses attempt trajectories and
   diffs still stored as plain text, in the foreground, and prints the
   bytes before and after (AB-184).
