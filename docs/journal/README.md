@@ -85,6 +85,7 @@ Newest first. Entries dated 2026-11-30 are retrospective, reconstructed on
 
 | Opened | Effort | Status | Result |
 | --- | --- | --- | --- |
+| 2026-12-13 | [A ~17 GB "autobahn-client" process on the owner's Mac](2026-12-13-client-memory-growth.md) | no-go | No 0.1.25 session client or supervisor was the killed process; the 400+ GiB figure is every process's virtual size; client paths flat at about 20 MB RSS over 48,452 calls; likely a test build or another process; `scripts/mcp-rss.py` |
 | 2026-12-13 | [Job id and served models on attempts](2026-12-13-served-models.md) | shipped | `job_id` and `served_models` columns; export flags mismatches; label mapping file |
 | 2026-12-13 | [Refuse push configuration a worker can leave behind, at spawn](2026-12-13-push-config-at-spawn.md) | shipped | A push URL other than the job remote's fetch URL (including through `remote.pushDefault`), or a repository-scope `core.sshCommand` or `receivepack`, is refused at spawn unless client.toml's `[push]` lists it; the two keys are also compared before each push; fetch-URL changes left behind remain open; mutation-checked |
 | 2026-12-13 | [Dispatch compares push URLs and resolves records from an open directory](2026-12-13-dispatch-push-hardening.md) | shipped | Every push URL compared on both push paths; `*at` calls for job records; push target read in the job worktree |
