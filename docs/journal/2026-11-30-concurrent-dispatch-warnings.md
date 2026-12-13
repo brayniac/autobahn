@@ -85,3 +85,5 @@ follow-up task; the task key is not in the PR body:
   directory for a symlink. Impact is limited to a file named `<hex>.tmp`.
 - With `extensions.worktreeConfig` and a remote URL set only for one worktree,
   the URL check may refuse every dispatch. Untested.
+
+Done in AB-39; see 2026-12-13-dispatch-push-hardening.md.
