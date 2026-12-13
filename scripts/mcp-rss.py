@@ -4,7 +4,8 @@
 Starts BINARY as `--agent claude-code` with STATE_DIR and CONFIG, a dummy
 token and an unreachable server (http://127.0.0.1:9), then for SECONDS calls
 job_status (the listing), job_status for JOB, wait_job for JOB with a 1 s
-timeout, and list_workers, in a loop. Samples the server's RSS with `ps` every
+timeout, and list_workers, in a loop. Exits with an error on the first
+error reply, so every counted call succeeded. Samples the server's RSS with `ps` every
 5 s and writes `t_s,rss_kb,calls` rows to OUT_CSV; the server's stderr goes to
 OUT_CSV.stderr. Prints the call count, the first, largest and last RSS, and,
 on macOS, the `footprint` summary taken before the server is stopped.
@@ -80,11 +81,18 @@ t = threading.Thread(target=sampler, daemon=True)
 t.start()
 end = time.time() + secs
 while time.time() < end:
-    call("tools/call", {"name": "job_status", "arguments": {}})
-    call("tools/call", {"name": "job_status", "arguments": {"job": job, "detail": "full"}})
-    call("tools/call", {"name": "wait_job", "arguments": {"job": job, "timeout_seconds": 1}})
-    call("tools/call", {"name": "list_workers", "arguments": {}})
-    calls += 4
+    for name, args in (
+        ("job_status", {}),
+        ("job_status", {"job": job, "detail": "full"}),
+        ("wait_job", {"job": job, "timeout_seconds": 1}),
+        ("list_workers", {}),
+    ):
+        r = call("tools/call", {"name": name, "arguments": args})
+        if r.get("error") or r["result"].get("isError"):
+            stop = True
+            p.kill()
+            raise SystemExit(f"{name} failed: {r}")
+        calls += 1
 stop = True
 t.join()
 fp = ""
