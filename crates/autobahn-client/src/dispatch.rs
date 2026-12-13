@@ -32,8 +32,8 @@ use autobahn_types::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::config::{Billing, Config, WorkerConfig};
-use crate::git::{PushTarget, Repo, normalize_url};
+use crate::config::{Billing, Config, PushConfig, WorkerConfig};
+use crate::git::{PushTarget, Repo, ScopedValue, normalize_url};
 use crate::jobfiles::{self, CANCEL_FILE, LOCK_FILE, Layout, Owner, Phase, Spec, State};
 use crate::procs;
 use crate::shared_state::{self, Isolation};
@@ -1105,6 +1105,7 @@ impl Dispatcher {
                 .collect(),
             build_dirs: Some(self.current().gc.build_dirs()),
             no_push: opts.no_push,
+            push: self.current().push.clone(),
         };
         st.job.branch = prepared.branch.clone();
         st.job.base = prepared.base_desc.clone();
@@ -2319,7 +2320,74 @@ pub(crate) async fn check_remote_unchanged(repo: &Repo, target: &PushTarget) -> 
             target.remote
         );
     }
+    let transport = repo.push_transport(&target.remote).await?;
+    let value = |v: &Option<ScopedValue>| v.as_ref().map(|v| v.value.clone());
+    if value(&transport.ssh_command) != value(&target.transport.ssh_command) {
+        bail!("core.sshCommand changed during the job; not pushing");
+    }
+    if value(&transport.receive_pack) != value(&target.transport.receive_pack) {
+        bail!(
+            "remote.{}.receivepack changed during the job; not pushing",
+            target.remote
+        );
+    }
     Ok(url)
+}
+
+/// Refuse, at spawn, a push target whose push can go somewhere other than
+/// the remote's fetch URL names, unless client.toml's `[push]` lists it: a
+/// push URL that differs from the fetch URL after [`normalize_url`], or a
+/// `core.sshCommand` or `remote.<r>.receivepack` set in the repository's own
+/// config. Each of these is one `git config` away for a worker, and the
+/// repository's config outlives the job, so without this check the next job
+/// would record a value an earlier worker left and push with it (AB-191).
+/// A value from the user's global or system config is not refused.
+pub(crate) fn check_push_config(target: &PushTarget, allow: &PushConfig) -> Result<()> {
+    let fetch = normalize_url(&target.url);
+    let allowed: Vec<String> = allow.urls.iter().map(|u| normalize_url(u)).collect();
+    let stray: Vec<&str> = target
+        .push_urls
+        .iter()
+        .filter(|u| {
+            let n = normalize_url(u);
+            n != fetch && !allowed.contains(&n)
+        })
+        .map(String::as_str)
+        .collect();
+    if !stray.is_empty() {
+        bail!(
+            "remote {} pushes to {}, which is not its fetch URL {}; dispatch pushes there only \
+             if client.toml's [push] urls lists it (an earlier job's worker can leave a \
+             remote.{}.pushurl or url.<base>.pushInsteadOf in the repository's config)",
+            target.remote,
+            stray.join(", "),
+            target.url,
+            target.remote
+        );
+    }
+    let refuse = |v: &Option<ScopedValue>, key: &str, list: &[String], name: &str| -> Result<()> {
+        match v {
+            Some(v) if v.in_repository() && !list.contains(&v.value) => bail!(
+                "the repository's config sets {key} to {:?}; dispatch pushes with it only if \
+                 client.toml's [push] {name} lists it (an earlier job's worker can leave it in \
+                 the repository's config)",
+                v.value
+            ),
+            _ => Ok(()),
+        }
+    };
+    refuse(
+        &target.transport.ssh_command,
+        "core.sshCommand",
+        &allow.ssh_commands,
+        "ssh_commands",
+    )?;
+    refuse(
+        &target.transport.receive_pack,
+        &format!("remote.{}.receivepack", target.remote),
+        &allow.receive_packs,
+        "receive_packs",
+    )
 }
 
 /// Which step of [`finish`] failed, with what it had done by then.
@@ -2668,6 +2736,7 @@ pub(crate) async fn finish(
                 remote: target.remote.clone(),
                 url: target.url.clone(),
                 push_urls: target.push_urls.clone(),
+                transport: target.transport.clone(),
                 remote_branch: backup.clone(),
                 set_upstream: false,
             };
@@ -2698,6 +2767,7 @@ pub(crate) async fn finish(
                         remote: target.remote.clone(),
                         url: target.url.clone(),
                         push_urls: target.push_urls.clone(),
+                        transport: target.transport.clone(),
                         remote_branch: side.to_string(),
                         set_upstream: false,
                     };
@@ -2721,6 +2791,7 @@ pub(crate) async fn finish(
                 remote: target.remote.clone(),
                 url: target.url.clone(),
                 push_urls: target.push_urls.clone(),
+                transport: target.transport.clone(),
                 remote_branch: side.to_string(),
                 set_upstream: false,
             };
