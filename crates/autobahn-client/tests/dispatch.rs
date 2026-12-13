@@ -7,7 +7,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
-use autobahn_client::config::{Billing, Config, PushConfig, WorkerConfig};
+use autobahn_client::config::{Billing, Config, GatewayConfig, PushConfig, WorkerConfig};
 use autobahn_client::dispatch::{Dispatcher, HANDOFF_FILE, JobOptions, JobState, Options};
 use autobahn_server::api;
 use autobahn_server::model::{Actor, TaskState};
@@ -140,6 +140,8 @@ fn worker(script: &Path) -> WorkerConfig {
         idle_timeout_minutes: None,
         result_grace_seconds: None,
         max_jobs: None,
+        gateway: false,
+        needs_lease: false,
         notes: Some("test worker".into()),
         trajectory_format: None,
         trajectory_stdout: false,
@@ -386,12 +388,152 @@ async fn api_worker_gets_its_key_when_allowed() {
     cfg.workers.insert("api".into(), api.clone());
     let mut env: Vec<(String, String)> = std::env::vars().collect();
     env.push(("ANTHROPIC_API_KEY".into(), "sk-ok".into()));
-    let d = Dispatcher::new(cfg, s.base.clone(), s.tmp.path().join("state"), env, None);
+    let d = Dispatcher::with_options(
+        cfg,
+        s.base.clone(),
+        s.tmp.path().join("state"),
+        env,
+        None,
+        opts(None),
+    );
     let we = d.worker_env(&api);
     assert!(
         we.iter()
             .any(|(k, v)| k == "ANTHROPIC_API_KEY" && v == "sk-ok")
     );
+}
+
+/// AB-81: a `gateway = true` worker sees `AUTOBAHN_GATEWAY_URL`,
+/// `AUTOBAHN_GATEWAY_TOKEN` (read from `[gateway].token_file`, trimmed) and
+/// `AUTOBAHN_TASK`; a worker without `gateway` sees neither gateway
+/// variable, and both see `AUTOBAHN_TASK`.
+#[tokio::test]
+async fn a_gateway_worker_sees_the_gateway_env_and_the_task_ref() {
+    let s = setup().await;
+    let good = script(&s, "good.sh", GOOD);
+    let mut gw = worker(&good);
+    gw.gateway = true;
+    let mut plain = worker(&good);
+    plain.gateway = false;
+    let token_file = s.tmp.path().join("gateway-token");
+    std::fs::write(&token_file, "gw-token\n").unwrap();
+    let mut cfg = Config {
+        gateway: GatewayConfig {
+            url: Some("http://gateway.test:8080".into()),
+            token_file: Some(token_file),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    cfg.workers.insert("gw".into(), gw);
+    cfg.workers.insert("plain".into(), plain);
+    let mut env: Vec<(String, String)> = std::env::vars().collect();
+    env.push(("WORKER_TOKEN".into(), s.token.clone()));
+    let d = Dispatcher::with_options(
+        cfg,
+        s.base.clone(),
+        s.tmp.path().join("state"),
+        env,
+        None,
+        opts(None),
+    );
+
+    let job = d.dispatch("WEB-1", "gw", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    let env = std::fs::read_to_string(
+        job.log
+            .parent()
+            .unwrap()
+            .ancestors()
+            .nth(2)
+            .unwrap()
+            .join(format!("env-{}.txt", job.id)),
+    )
+    .unwrap();
+    assert!(
+        env.lines()
+            .any(|l| l == "AUTOBAHN_GATEWAY_URL=http://gateway.test:8080"),
+        "{env}"
+    );
+    assert!(
+        env.lines().any(|l| l == "AUTOBAHN_GATEWAY_TOKEN=gw-token"),
+        "the token file's contents must be trimmed: {env}"
+    );
+    assert!(env.lines().any(|l| l == "AUTOBAHN_TASK=WEB-1"), "{env}");
+    // A token that kept the file's newline would leave an empty line.
+    assert!(!env.lines().any(str::is_empty), "{env}");
+
+    let job = d.dispatch("WEB-2", "plain", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    let env = std::fs::read_to_string(
+        job.log
+            .parent()
+            .unwrap()
+            .ancestors()
+            .nth(2)
+            .unwrap()
+            .join(format!("env-{}.txt", job.id)),
+    )
+    .unwrap();
+    assert!(env.lines().any(|l| l == "AUTOBAHN_TASK=WEB-2"), "{env}");
+    assert!(!env.contains("AUTOBAHN_GATEWAY_URL"), "{env}");
+    assert!(!env.contains("AUTOBAHN_GATEWAY_TOKEN"), "{env}");
+}
+
+/// AB-81: a missing `[gateway].token_file` fails the dispatch before the
+/// claim, with a message naming the path; the task is unchanged, and a
+/// worker without `gateway` is unaffected by the same config.
+#[tokio::test]
+async fn a_gateway_worker_refuses_a_missing_token_file_before_the_claim() {
+    let s = setup().await;
+    let good = script(&s, "good.sh", GOOD);
+    let mut gw = worker(&good);
+    gw.gateway = true;
+    let plain = worker(&good);
+    let token_file = s.tmp.path().join("absent-token");
+    let mut cfg = Config {
+        gateway: GatewayConfig {
+            url: Some("http://gateway.test:8080".into()),
+            token_file: Some(token_file.clone()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    cfg.workers.insert("gw".into(), gw);
+    cfg.workers.insert("plain".into(), plain);
+    let mut env: Vec<(String, String)> = std::env::vars().collect();
+    env.push(("WORKER_TOKEN".into(), s.token.clone()));
+    let d = Dispatcher::with_options(
+        cfg,
+        s.base.clone(),
+        s.tmp.path().join("state"),
+        env,
+        None,
+        opts(None),
+    );
+
+    let err = d.dispatch("WEB-1", "gw", &s.repo).await.unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains(token_file.display().to_string().as_str()),
+        "{msg}"
+    );
+    // The claim never happened: the task is as it was, and no worktree or
+    // branch exists.
+    let t = s.svc.resolve_task(&s.admin, "WEB-1").await.unwrap();
+    assert_eq!(t.state, "ready");
+    assert_eq!(t.lease_holder, None);
+    assert!(!git(&s.repo, &["branch", "--list"]).contains("task/web-1"));
+    // A claim followed by a release would leave the state above unchanged.
+    let t = s.svc.get_task(&s.admin, "WEB-1").await.unwrap();
+    assert!(!t.history.iter().any(|e| e.kind == "task_claimed"));
+
+    // The same config dispatches the worker without `gateway`.
+    let job = d.dispatch("WEB-2", "plain", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
 }
 
 #[tokio::test]

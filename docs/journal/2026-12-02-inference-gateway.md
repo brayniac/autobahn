@@ -1,15 +1,16 @@
 ---
 status: open
 opened: 2026-12-02
-updated: 2026-12-02
+updated: 2026-12-13
 task: AB-34
 branch: task/ab-34-client
 prs: []
 ---
 # Design: inference endpoints, autobahn's client side
 
-Status: open. The design is in `docs/inference-gateway.md` and waits for
-the owner's review. No implementation task is filed.
+Status: open. The design is in `docs/inference-gateway.md`, merged as 7d0924e.
+Task 2 (AB-81) is recorded in
+[2026-12-13-gateway-env](2026-12-13-gateway-env.md).
 
 ## Goal
 
@@ -168,6 +169,5 @@ forwarding llama-server's alone is not enough.
 
 ## Left to do
 
-- Owner review of `docs/inference-gateway.md` and answers to its open
-  questions.
-- File the implementation tasks in its order after the review.
+- The implementation tasks in `docs/inference-gateway.md`, "Proposed
+  implementation tasks".
