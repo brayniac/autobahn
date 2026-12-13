@@ -348,6 +348,11 @@ and a `v<digit>` tag builds the server's Debian package.
   the current session. With no tool-use id, or no single transcript holding
   it, the call records the old session as before and its note says so. A
   call with `session_id` records that session.
+- autobahn-client: a dispatched job could be stopped as idle while its worker
+  was printing, in 0.1.25 and earlier, when a progress check's `git rev-parse`
+  was slow: the 10 s check timed out before it had read the worker's log, and
+  logged nothing. The files are now read first, a git call that times out
+  keeps the last `HEAD`, and `supervisor.log` records each timeout (AB-194).
 
 ## 0.1.25 - 2026-12-11
 

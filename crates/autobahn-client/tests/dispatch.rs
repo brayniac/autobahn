@@ -4786,18 +4786,21 @@ async fn extend_job_moves_the_deadline_up_to_the_cap() {
         h.term_grace_ms = Some(1000);
     });
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    let st = running_state_where(&s, &job.id, |st| st.deadline_ms.is_some()).await;
+    running_state_where(&s, &job.id, |st| st.deadline_ms.is_some()).await;
     assert!(d.extend(&job.id, 0).await.is_err());
     assert!(d.extend(&job.id, 1441).await.is_err());
     // Let the worker sit idle for a while, so an extension recorded as
     // progress would move `last_progress_ms` visibly.
     tokio::time::sleep(Duration::from_millis(1000)).await;
+    // The worker's one line is `output` progress if it was printed after
+    // the baseline check, else the last progress is still the start.
+    let st = job_state(&s, &job.id);
     let before = autobahn_client::jobfiles::now_ms();
     let v = d.extend(&job.id, 1).await.unwrap();
     let after = autobahn_client::jobfiles::now_ms();
     let dl = v.deadline_ms.unwrap();
-    // An extension is not progress: the last progress is still the start.
-    assert_eq!(v.last_progress.as_deref(), Some("started"), "{v:?}");
+    // An extension is not progress: the last progress is unchanged.
+    assert_eq!(v.last_progress, st.last_progress, "{v:?}");
     let (was, now) = (st.last_progress_ms.unwrap(), v.last_progress_ms.unwrap());
     // Rewritten from the timer at each write, so it can round by a ms.
     assert!(was.abs_diff(now) <= 50, "last_progress_ms {was} -> {now}");
