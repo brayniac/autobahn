@@ -94,9 +94,10 @@ Mutations, each failing the test:
 
 ## Open: a slow progress check discards output progress
 
-`Probe::check_inner` (`src/progress.rs`) awaits `git rev-parse --verify HEAD` (on the first call, also `Repo::open`'s
-`rev-parse --show-toplevel`) before it reads the log's size, and `CHECK_TIMEOUT` (10 s) covers both. A check that
-times out returns `None` and logs nothing. Two mechanisms follow:
+`Probe::check_inner` (`src/progress.rs`) awaits `git rev-parse --verify
+HEAD` (on the first call, also `Repo::open`'s `rev-parse --show-toplevel`)
+before it reads the log's size, and `CHECK_TIMEOUT` (10 s) covers both. A
+check that times out returns `None` and logs nothing. Two mechanisms follow:
 
 - At the deadline the supervisor runs one final check. If it times out, the
   worker is stopped as idle while it is printing. It needs the deadline to be
@@ -108,7 +109,8 @@ times out returns `None` and logs nothing. Two mechanisms follow:
   every 300 ms: "no progress for 10 s ... the last progress was started".
 
 In production either needs checks to time out across an idle timeout of a
-minute or more; in this test one slow `git` call in the baseline check is enough. AB-194 fixes it.
+minute or more; in this test one slow `git` call in the baseline check is
+enough. AB-194 fixes it.
 
 ## Not explained
 
