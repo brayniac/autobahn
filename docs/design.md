@@ -5334,18 +5334,30 @@ transcript again from the new mark and sends once more.
 
 The result gives `last_message_at`, the time of the transcript's latest
 assistant message, recorded or not, and a `note`. With nothing new the note
-says "no new messages since <time>". Claude Code keeps the session id it
-started the MCP server with after `/clear`, a resume and a restart, so a
-call without `session_id` can read a transcript that stopped being written;
-the client then looks for the live one beside it: the session of the
-transcript in the same project directory with the latest message, read from
-the last 256 KiB of at most 32 of them by modification time, and records
-that one when its latest message is later than the default's. The result
-then names the session asked for in `switched_from`, the note says why, and
-the background timer follows the session recorded rather than the one the
-environment named (AB-179). A call with `session_id` is recorded as named,
-and the default is kept when it has a new message: a session the caller
-named is not switched on a guess. The lead-resume
+says "nothing new since the last recording" and names that time.
+
+A call with `session_id` records that session.
+
+A call without `session_id` defaults to `CLAUDE_CODE_SESSION_ID`, the
+session Claude Code started the MCP server with. Claude Code keeps that
+value after `/clear` and writes a new transcript, so the default can name a
+session no longer written to (AB-179). Claude Code sends each tool call's
+tool-use id in the request's `_meta["claudecode/toolUseId"]`, and the
+caller's transcript already holds an assistant `tool_use` block with that
+id when the call arrives (captured with Claude Code 2.1.346 in
+`crates/autobahn-client/tests/fixtures/claude-code-mcp-tool-call.json`).
+The client reads the last 256 KiB of the session transcripts under
+`<profile>/projects/*/` modified in the last 10 minutes (at most 64, newest
+first) and keeps those holding that block. When exactly one does and it is
+not the default's, the call records the default's new messages, then that
+session's; the result names the session recorded in `session_id`, the
+default in `switched_from` and what was recorded of it in
+`default_session`, and the background timer moves from the default to the
+session recorded. With no tool-use id in the request, or no transcript or
+several holding it, the call records the default and the note says which
+case it was. A transcript is never taken for being newer: two Claude Code
+sessions open in one directory are common, and the newer one need not be
+the caller. The lead-resume
 skill calls the tool at the start of a lead session and the lead-suspend
 skill at the end, so a session's usage is in the tracker within 30 minutes
 and up to date at suspend. A worker's process (`AUTOBAHN_WORKER` set)

@@ -1,22 +1,22 @@
 ---
 status: shipped
 opened: 2026-12-12
-updated: 2026-12-12
+updated: 2026-12-13
 task: AB-179
 branch: task/ab-179
 prs: []
-commits: [653bcfe, 2b1c52e, eb6bb2c]
+commits: [653bcfe, 2b1c52e, eb6bb2c, 7bae858, 6cf2af6]
 ---
-# The lead-usage default follows the transcript being written
+# The lead-usage default follows the session making the call
 
 ## Goal
 
 `record_lead_usage` (autobahn-client) took its session id from
-`CLAUDE_CODE_SESSION_ID`, the session the client's process started with, so
-after `/clear`, a resume or a restart it recorded nothing: Claude Code
-writes a new transcript and the default one stopped growing. Two leads saw
-this on 2026-12-11. The task also asked that the background recorder follow
-whatever a call records.
+`CLAUDE_CODE_SESSION_ID`, the session the client's process started with.
+After `/clear` Claude Code writes a new transcript, so the default found
+nothing new and the 30-minute background recording kept reading the old
+session. Two leads saw this on 2026-12-11, as reported in AB-179. The task
+also asked that the background recorder follow whatever a call records.
 
 Prior work: [2026-12-10-lead-usage.md](2026-12-10-lead-usage.md) (what
 `record_lead_usage` sends and when), [2026-12-11-review-usage.md](2026-12-11-review-usage.md)
@@ -24,89 +24,103 @@ Prior work: [2026-12-10-lead-usage.md](2026-12-10-lead-usage.md) (what
 
 ## What changed
 
-- `crates/autobahn-client/src/lead_usage.rs` (653bcfe):
-  - `Client::record_lead_usage_default`, for a session id the caller took
-    as its default rather than as a choice. It records the default first
-    and, when that left nothing new (`LeadUsageResult::windows` empty),
-    looks for the live transcript beside it and records that one instead.
-  - `live_beside`: the session of the transcript in the same project
-    directory with the latest assistant message, when that is later than
-    the default's. Candidates are the 32 most recently modified
-    `<id>.jsonl` files with a valid session id (`LIVE_SCAN`).
-  - `tail_last_message`: reads only the last 256 KiB (`TAIL_BYTES`) of a
-    candidate to find its latest main-thread assistant message; the seek can
-    cut the first line in half, so that line is dropped only when the file
-    is longer than the tail.
-  - `LeadUsageResult::switched_from`, the session id asked for when another
-    was recorded. `LeadCadence::remove` drops the timer for it.
-- `crates/autobahn-client/src/mcp.rs` (653bcfe): the `record_lead_usage`
-  handler takes the default path only when the caller passed no
-  `session_id`, and when the result's `session_id` differs from the
-  environment's it removes that entry and starts the cadence for the session
-  recorded, so the background timer follows the live session.
-- Tests: `crates/autobahn-client/tests/lead_usage.rs` (a stale default with
-  a live transcript beside it, a default that stops growing, a default that
-  is the live one, and the MCP tool driven over stdio) and a unit test in
-  `crates/autobahn-client/src/lead_usage.rs` for the cadence hand-over.
+- First attempt (653bcfe): when the default had nothing new, record the
+  transcript in the same project directory with the latest assistant
+  message. A review (2026-12-13, verdict fix first) showed it recording a
+  concurrent session open in the same directory, switching from an empty
+  default to a transcript of any age, and never switching while the
+  default still had a tail. 7bae858 replaces it.
+- Capture (7bae858,
+  `crates/autobahn-client/tests/fixtures/claude-code-mcp-tool-call.json`):
+  Claude Code 2.1.346 sends `_meta: {"claudecode/toolUseId": "toolu_...",
+  "progressToken": N}` with each `tools/call`. A logging stdio MCP server
+  searched the profile's transcripts when the call arrived and found the
+  assistant line holding that `tool_use` block already written (line
+  timestamp 06:25:00.498Z, scan at 06:25:02.886Z).
+- `crates/autobahn-client/src/lead_usage.rs` (7bae858):
+  - `transcripts_holding_tool_use`: the session transcripts under
+    `<profile>/projects/*/*.jsonl` modified in the last 10 minutes (at most
+    64, newest first) whose last 256 KiB hold an assistant `tool_use` block
+    with the call's id.
+  - `Client::record_lead_usage_default(profile, project, default,
+    tool_use_id)`: with exactly one holder that is not the default, it
+    records the default's new messages, then the holder's, and sets
+    `switched_from` and `default_session`. With no id, or none or several
+    holders, it records the default and the note says which case it was.
+  - `note()` no longer claims the session is stale; it says "nothing new
+    since the last recording" and the latest message's time. Only the
+    default path adds why no other session was taken.
+  - `LeadCadence::follow(asked, recorded, project)`: stops `asked`'s timer
+    when the call recorded another session and starts one for the session
+    recorded. Each timer carries a generation, so a session's stopped timer
+    still exits if a later call starts a new timer for that session.
+- `crates/autobahn-client/src/mcp.rs` (7bae858): the handler reads
+  `claude_tool_use_id` from the request's `_meta` and takes the default
+  path only when no `session_id` was passed; the timer decision is
+  `LeadCadence::follow`.
+- Tests (6cf2af6): `crates/autobahn-client/tests/lead_usage.rs` covers a
+  concurrent session with a later message, the default's tail recorded
+  before the switch, an empty default beside an unrelated transcript, a
+  call with no tool-use id, two transcripts holding the id, a missing
+  default transcript, and the MCP tool over stdio with and without
+  `session_id`. Unit tests in `lead_usage.rs` cover `LeadCadence::follow`
+  and matching the fixture's line.
 - Docs: CHANGELOG under Unreleased/Fixed; `docs/design.md` (the lead-usage
-  section); the lead-resume and lead-suspend skills no longer tell the lead
-  to look the session id up by hand in the common case.
+  section); lead-resume step 1 and lead-suspend keep the manual
+  `session_id` step for the cases the note names.
 
 ## Decisions
 
-- **The switch happens for a default only.** A `session_id` a caller passed
-  is recorded as given, and the default is kept when it has a new message.
-  Switching on a session the caller named would move usage between two real
-  sessions on a guess.
-- **"Live" means a later message, not a newer mtime.** The candidate with
-  the latest assistant message wins, and it is taken only when that is later
-  than the default's latest message; mtime only picks which 32 files are
-  read. A transcript that is merely touched does not take the usage.
-- **Reading the tail, not whole files.** A session transcript can be tens of
-  megabytes; the latest message is in the last lines.
-- The background timer follows the session recorded rather than switching on
-  its own, so one session per project is still recorded and no second timer
-  is started for a session nothing wrote to.
+- Ownership is the tool-use id. A transcript is taken only when it holds
+  the `tool_use` block of the call being served, so a concurrent session in
+  the same directory is never recorded, however recent. The review's
+  proposal (tool name, `project` and a timestamp within seconds) was not
+  needed once the capture showed the exact id.
+- Every project directory is searched, filtered by modification time. The
+  id is unique to the call, so another directory's transcript cannot match
+  by accident, and a default whose transcript file does not exist no longer
+  stops the call.
+- The default's new messages are recorded before switching. The first call
+  after `/clear` otherwise leaves them unrecorded, since the background
+  timer leaves the default.
+- A call with `session_id` records that session; the tool-use id is not
+  read.
+- Timers are per session, not per project. A session's timer runs until the
+  process exits or a call without `session_id` switches away from it;
+  timers for other sessions, including ones a call named explicitly and
+  earlier sessions of this process, keep running.
 
 ## Ruled out
 
-- **Take the session id from each MCP request.** Claude Code sends no
-  session id in a tool call (only Codex sends `_meta`), so there is nothing
-  to read: the request carries the tool arguments alone. Reopen if Claude
-  Code ever adds it.
-- **Switch on the most recently modified file.** Two sessions can be open in
-  one project directory, and the stale one is not always the older file; a
-  message timestamp is what the caller asked for ("the transcript written
-  last").
-- **Scan every transcript in the profile.** Only the project directory of
-  the default session is searched: another repository's session is not this
-  project's usage.
+- Choose by the latest message or the newest modification time (653bcfe).
+  Two Claude Code sessions in one project directory are common on the
+  dispatching machine; a reviewer's test recorded the other session.
+  Recency does not identify the caller. Reopen: no condition; the tool-use
+  id replaces it.
+- Read a session id from each MCP request. Claude Code sends none; the
+  capture shows only `claudecode/toolUseId` and `progressToken` in
+  `_meta`. Reopen if Claude Code adds a session id there.
 
 ## Left to do
 
-- The seven `shared_state` and `git` tests in the autobahn-client lib failed
-  on two consecutive full workspace runs while other autobahn jobs ran on
-  the same machine; two later runs passed, and the base commit passes. They
-  are timing-sensitive (FIFO reads, a git config lock under 5 s); if they
-  fail in CI, re-run before blaming this change.
-- A default whose transcript file does not exist at all still fails with
-  "no transcript" from `find_session_transcript`; the switch only applies
-  once a file exists. Whether that case needs the same treatment is not
-  decided here.
-- Nothing on the server side: the rows are project-level, so a switched
-  session's usage lands in the same project either way.
+- A call made by a subagent holds its `tool_use` in
+  `<session>/subagents/agent-*.jsonl`, which is not searched, so it records
+  the default. Leads call this tool themselves.
+- The default's remaining days, when more than one call sends
+  (`default_session.more`), are recorded only by a call that names it.
+- `/clear` is the only case observed. Whether a resume or a restart keeps a
+  stale `CLAUDE_CODE_SESSION_ID` was not checked; the tool-use search
+  covers them if it does.
 
 ## How to verify
 
 ```sh
-CARGO_TARGET_DIR=/path/to/target cargo test -p autobahn-client
-CARGO_TARGET_DIR=/path/to/target cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test -p autobahn-client
+cargo clippy --locked --workspace --all-targets -- -D warnings
 ```
 
-`crates/autobahn-client/tests/lead_usage.rs`:
-`a_default_session_with_nothing_new_records_the_live_one_beside_it`,
-`a_default_session_that_stops_growing_is_followed_by_the_session_beside_it`,
-`a_default_session_that_is_the_live_one_is_recorded_as_given`,
-`the_mcp_tool_records_the_live_session_not_the_one_it_started_with`;
-`crates/autobahn-client/src/lead_usage.rs`:
-`the_background_recorder_follows_the_session_recorded`.
+Mutations that each turn a test red: removing `self.remove(asked)` in
+`LeadCadence::follow`; `if given.is_some()` changed to `if false` in the
+`record_lead_usage` handler; dropping the `holds_tool_use` filter in
+`transcripts_holding_tool_use`; skipping the default's recording before the
+switch.

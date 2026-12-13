@@ -51,16 +51,19 @@ session's token usage so far as a project-level row, with that of its
 subagents (reviewers, watchers, searches) other than what a review has
 already recorded, and from then on the client records it again every 30
 minutes without blocking a turn. The
-session id defaults to the one Claude Code gave the client; pass `session_id`
-only if the call says it is missing. If the call fails, say
+session id defaults to the session making the call; pass `session_id`
+only if the call says it is missing or the note below applies. If the call fails, say
 so and carry on; lead-suspend records it again. At the start of a session
 0 windows is normal when the session has not made a model call yet.
-A call with no `session_id` records the session Claude Code is
-writing now, even after `/clear`, a resume or a restart started another
-transcript: the client follows the live transcript beside the stale one and
-the result names the session asked for in `switched_from`. Call it again
-with `session_id` when the note says no other transcript in the project
-directory is live either, so the session id is stale: the file name
+A call with no `session_id` records the session whose transcript holds
+the call, found by the tool-use id Claude Code sends with it, so it follows
+`/clear`; the result's `session_id` names the session recorded, and
+`switched_from` names the one the client started with when they differ.
+When the note says the call carried no tool-use id, or that no transcript
+or several hold it, the client recorded the session it started with; if
+the note also says nothing new since a time before this session's recent
+turns, that id is stale. Call it again with `session_id` set to the current
+session's id. The id is the file name
 (without `.jsonl`) of the transcript under
 `<profile>/projects/<this directory's entry>/` that contains this call's
 result note (grep the directory for the note's text), where `<profile>` is
