@@ -1024,6 +1024,180 @@ pub fn kill_owner_group(
     )
 }
 
+/// A watch on a process that is not this process's child, for recovery's
+/// watch of a live worker (docs/design.md, "Stage 2", S6): a kqueue with
+/// `EVFILT_PROC`/`NOTE_EXIT` on macOS, a pidfd on Linux.
+pub struct ExitWatch {
+    fd: OwnedFd,
+}
+
+/// What opening an [`ExitWatch`] found.
+pub enum WatchOpen {
+    Watching(ExitWatch),
+    /// The process with that pid and start time has exited.
+    Exited,
+}
+
+impl ExitWatch {
+    /// Watch `pid` if it is the process that started at `start`. The watch
+    /// is registered first, then the start time is read and compared, then
+    /// the watch is polled: an exit already pending means the start time
+    /// read was a reused pid's. On Linux, a `start` from another boot is
+    /// exited without any call.
+    pub fn open(pid: i32, start: &StartTime) -> io::Result<WatchOpen> {
+        if let (Some(then), Some(now)) = (start.boot_id(), current_boot_id())
+            && then != now
+        {
+            return Ok(WatchOpen::Exited);
+        }
+        let w = match Self::register(pid)? {
+            Some(w) => w,
+            None => return Ok(WatchOpen::Exited),
+        };
+        match start_time(pid) {
+            ProcRead::Found(s) if &s == start => {}
+            _ => return Ok(WatchOpen::Exited),
+        }
+        if w.wait(Duration::ZERO)? {
+            return Ok(WatchOpen::Exited);
+        }
+        Ok(WatchOpen::Watching(w))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn register(pid: i32) -> io::Result<Option<Self>> {
+        // SAFETY: kqueue has no preconditions; the descriptor is owned below.
+        let kq = unsafe { libc::kqueue() };
+        if kq < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `kq` is a new descriptor this function owns.
+        let fd = unsafe { OwnedFd::from_raw_fd(kq) };
+        let _ = set_cloexec(kq);
+        let ev = libc::kevent {
+            ident: pid as libc::uintptr_t,
+            filter: libc::EVFILT_PROC,
+            flags: libc::EV_ADD | libc::EV_ENABLE,
+            fflags: libc::NOTE_EXIT,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        // SAFETY: one change, no events out.
+        let r = unsafe { libc::kevent(kq, &ev, 1, std::ptr::null_mut(), 0, std::ptr::null()) };
+        if r < 0 {
+            let e = io::Error::last_os_error();
+            return if e.raw_os_error() == Some(libc::ESRCH) {
+                Ok(None)
+            } else {
+                Err(e)
+            };
+        }
+        Ok(Some(Self { fd }))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn register(pid: i32) -> io::Result<Option<Self>> {
+        // SAFETY: pidfd_open takes a pid and flags and returns a descriptor.
+        let r = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        if r < 0 {
+            let e = io::Error::last_os_error();
+            return if e.raw_os_error() == Some(libc::ESRCH) {
+                Ok(None)
+            } else {
+                Err(e)
+            };
+        }
+        let raw = r as i32;
+        let _ = set_cloexec(raw);
+        // SAFETY: `raw` is a new descriptor this function owns.
+        Ok(Some(Self {
+            fd: unsafe { OwnedFd::from_raw_fd(raw) },
+        }))
+    }
+
+    /// Wait up to `timeout` for the process to exit. Returns whether it has.
+    #[cfg(target_os = "macos")]
+    pub fn wait(&self, timeout: Duration) -> io::Result<bool> {
+        let ts = libc::timespec {
+            tv_sec: timeout.as_secs() as libc::time_t,
+            tv_nsec: timeout.subsec_nanos() as libc::c_long,
+        };
+        // SAFETY: all-zero bytes are a valid kevent.
+        let mut out: libc::kevent = unsafe { std::mem::zeroed() };
+        loop {
+            // SAFETY: no changes, at most one event out.
+            let n =
+                unsafe { libc::kevent(self.fd.as_raw_fd(), std::ptr::null(), 0, &mut out, 1, &ts) };
+            if n < 0 {
+                let e = io::Error::last_os_error();
+                if e.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(e);
+            }
+            return Ok(n > 0);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn wait(&self, timeout: Duration) -> io::Result<bool> {
+        let mut p = libc::pollfd {
+            fd: self.fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        loop {
+            // SAFETY: one pollfd.
+            let n =
+                unsafe { libc::poll(&mut p, 1, timeout.as_millis().min(i32::MAX as u128) as i32) };
+            if n < 0 {
+                let e = io::Error::last_os_error();
+                if e.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(e);
+            }
+            return Ok(n > 0);
+        }
+    }
+}
+
+/// Whether a Linux kernel `release` (`uname -r`) is 5.3 or later, the first
+/// with `pidfd_open` (S11). Major and minor are compared as numbers.
+pub fn kernel_has_pidfd(release: &str) -> bool {
+    let mut it = release
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|p| !p.is_empty())
+        .map(|p| p.parse::<u64>().unwrap_or(0));
+    let major = it.next().unwrap_or(0);
+    let minor = it.next().unwrap_or(0);
+    (major, minor) >= (5, 3)
+}
+
+/// On Linux, refuse a kernel older than 5.3: recovery could not watch the
+/// job's worker. `Ok` elsewhere.
+pub fn check_kernel() -> anyhow::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: all-zero bytes are a valid utsname, which uname fills.
+        let mut u: libc::utsname = unsafe { std::mem::zeroed() };
+        // SAFETY: uname writes one utsname.
+        if unsafe { libc::uname(&mut u) } == 0 {
+            // SAFETY: uname NUL-terminates `release`.
+            let release = unsafe { std::ffi::CStr::from_ptr(u.release.as_ptr()) }
+                .to_string_lossy()
+                .into_owned();
+            if !kernel_has_pidfd(&release) {
+                anyhow::bail!(
+                    "autobahn-client needs Linux 5.3 or later for pidfd_open; this kernel is \
+                     {release}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Set in the environment of a job's supervisor and recovery processes to
 /// the job id.
 pub const SUPERVISOR_ENV: &str = "AUTOBAHN_SUPERVISOR";

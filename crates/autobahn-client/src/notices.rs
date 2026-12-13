@@ -304,6 +304,7 @@ fn reported(end: &End) -> bool {
         | End::StartFailed
         | End::Terminated
         | End::SupervisorLost
+        | End::WorkerUnknown
         | End::Unknown(_) => true,
         End::Succeeded => false,
     }
