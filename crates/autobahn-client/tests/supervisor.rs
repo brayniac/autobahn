@@ -1565,6 +1565,13 @@ async fn recovery_kills_a_dead_workers_leftover_group() {
     // Stage 2: the worker exited on its own, so recovery kills its leftover
     // group without a kill reason and finishes the job with its handoff.
     assert!(state(&s, &job.id)["kill_reason"].is_null());
+    // The leftover kill is named in the job's warnings.
+    let killed = j
+        .warnings
+        .iter()
+        .find(|w| w.contains("recovery killed processes the worker left"))
+        .unwrap_or_else(|| panic!("no leftover-kill warning: {:?}", j.warnings));
+    assert!(killed.contains(&format!("pid {child}")), "{killed}");
     let t = task(&s, "WEB-1").await;
     assert_eq!(t["task"]["state"], "review");
     let body = t["latest_handoff"]["body"].as_str().unwrap();
@@ -4280,6 +4287,13 @@ async fn a_supervisor_dead_after_the_fallback_release_is_not_handed_off_twice() 
         Some(tip.as_str())
     );
     assert_eq!(state(&s, &job.id)["released"], true);
+    let a = attempts(&s, "WEB-1").await;
+    assert_eq!(a.len(), 1, "{a:?}");
+    assert_eq!(a[0].outcome, autobahn_server::model::AttemptOutcome::Failed);
+    assert_eq!(
+        a[0].code.as_ref().map(|c| c.commit.as_str()),
+        Some(tip.as_str())
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -7585,6 +7599,8 @@ async fn sigterm_to_a_watching_recovery_stops_the_job() {
     assert!(wait_gone(child, 4).await, "the worker's child survived");
     let j = wait_done(&d2, &job.id, 60).await;
     assert_eq!(j.end.as_deref(), Some("terminated"), "{j:?}");
+    // The reason is written before the kill (S6), not left empty.
+    assert_eq!(state(&s, &job.id)["kill_reason"], "terminated");
     let t = task(&s, "WEB-1").await;
     assert_eq!(t["task"]["state"], "ready");
     let side = format!("task/web-1-{}", job.id);
@@ -8321,4 +8337,187 @@ async fn only_known_engines_are_stopped_while_the_job_runs() {
     for p in [pids[0], pids[1]] {
         assert!(!note.contains(&format!("pid {p} ")), "{note}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Stage 2, implementation review round 1 (rows S42 to S45).
+
+/// S42: the server gives no response to recovery's whoami for a job whose
+/// supervisor died while its worker ran. Recovery keeps the tracker,
+/// records the worker's result, and exits at `recovering_from = finishing`;
+/// a later recovery pushes and releases once the server is back.
+#[tokio::test]
+async fn no_response_to_whoami_leaves_a_finished_job_for_the_next_recovery() {
+    let s = setup().await;
+    let d = D::new(gated(&s)).build(&s);
+    let job = finished_without_owner(&s, &d).await;
+    let gone = s.tmp.path().join("unreachable");
+    std::fs::write(&gone, "").unwrap();
+    let mut b = D::new(gated(&s));
+    b.hooks.retry_budget_ms = Some(2000);
+    b.hooks.retry_first_delay_ms = Some(50);
+    b.hooks.server_unreachable_while = Some(gone.clone());
+    let d2 = b.build(&s);
+    d2.job(&job.id).await.unwrap();
+    wait_lock_free(&s, &job.id, 30).await;
+    let st = state(&s, &job.id);
+    assert_ne!(st["phase"], "done", "{st}");
+    assert_eq!(st["recovering_from"], "finishing", "{st}");
+    assert!(st["lease_lost"].is_null(), "{st}");
+    assert!(!branch_on_remote(&s, "task/web-1"));
+    assert_eq!(task(&s, "WEB-1").await["task"]["state"], "in_progress");
+    std::fs::remove_file(&gone).unwrap();
+    let d3 = D::new(gated(&s)).build(&s);
+    d3.job(&job.id).await.unwrap();
+    let j = wait_done(&d3, &job.id, 60).await;
+    assert_eq!(j.end.as_deref(), Some("supervisor_lost"), "{j:?}");
+    assert_eq!(task(&s, "WEB-1").await["task"]["state"], "review");
+    let tip = remote_tip(&s, "task/web-1");
+    assert_eq!(
+        git(&s.remote, &["show", &format!("{tip}:work.txt")]),
+        "work"
+    );
+}
+
+/// S43: recovery cannot open an exit watch on a live worker (EMFILE, or
+/// pidfd_open refused by seccomp). It polls the worker's start time and
+/// does not kill it; the worker finishes and the task goes to review.
+#[tokio::test]
+async fn a_failed_exit_watch_polls_the_worker_instead_of_killing_it() {
+    let s = setup().await;
+    let d = D::new(gated(&s)).build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    kill_supervisor(&s, &job.id).await;
+    let wp = worker_pid(&s, &job.id);
+    let mut b = D::new(gated(&s));
+    b.hooks.watch_open_fails = true;
+    let d2 = b.build(&s);
+    d2.job(&job.id).await.unwrap();
+    let t0 = std::time::Instant::now();
+    while state(&s, &job.id)["watch_started_mono_ms"].is_null() {
+        assert!(t0.elapsed() < Duration::from_secs(30));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(alive(wp), "recovery killed a worker it could not watch");
+    let st = state(&s, &job.id);
+    assert!(st["kill_reason"].is_null(), "{st}");
+    std::fs::write(job_dir(&s, &job.id).join("go"), "").unwrap();
+    let j = wait_done(&d2, &job.id, 60).await;
+    assert!(
+        j.warnings
+            .iter()
+            .any(|w| w.contains("could not open an exit watch")),
+        "{:?}",
+        j.warnings
+    );
+    assert_eq!(task(&s, "WEB-1").await["task"]["state"], "review");
+    let tip = remote_tip(&s, "task/web-1");
+    assert_eq!(
+        git(&s.remote, &["show", &format!("{tip}:work.txt")]),
+        "work"
+    );
+}
+
+/// S44: the server gives no response while recovery finishes a stop the dead
+/// supervisor began. Recovery pushes the side branch and exits at
+/// `stopping`; the next recovery releases the task once, with the handoff
+/// naming the side branch, and uploads one attempt.
+#[tokio::test]
+async fn no_response_during_recovery_from_stopping_is_retried() {
+    let s = setup().await;
+    let mut b = D::new(gated(&s));
+    b.hooks.exit_after = Some("after_stopping".into());
+    let d = b.build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    wait_file(&job_dir(&s, &job.id).join("started"), 30).await;
+    kill(owner_pid(&s, &job.id), libc::SIGTERM);
+    wait_file(&ctl(&s, &job.id).join("hook-exited-after_stopping"), 30).await;
+    wait_lock_free(&s, &job.id, 10).await;
+    // The server goes away after recovery's whoami, before the release.
+    let gone = s.tmp.path().join("unreachable");
+    let pause = s.tmp.path().join("pause");
+    let mut b = D::new(gated(&s));
+    b.hooks.pause = Some(("recovery_before_stop_release".into(), pause.clone()));
+    b.hooks.retry_budget_ms = Some(2000);
+    b.hooks.retry_first_delay_ms = Some(50);
+    b.hooks.server_unreachable_while = Some(gone.clone());
+    let d2 = b.build(&s);
+    d2.job(&job.id).await.unwrap();
+    wait_file(&s.tmp.path().join("pause.paused"), 30).await;
+    std::fs::write(&gone, "").unwrap();
+    std::fs::write(&pause, "").unwrap();
+    wait_lock_free(&s, &job.id, 30).await;
+    let st = state(&s, &job.id);
+    assert_ne!(st["phase"], "done", "{st}");
+    assert_eq!(st["recovering_from"], "stopping", "{st}");
+    assert!(st["lease_lost"].is_null(), "{st}");
+    let side = format!("task/web-1-{}", job.id);
+    assert!(branch_on_remote(&s, &side));
+    assert_eq!(task(&s, "WEB-1").await["task"]["state"], "in_progress");
+    std::fs::remove_file(&gone).unwrap();
+    let d3 = D::new(gated(&s)).build(&s);
+    d3.job(&job.id).await.unwrap();
+    let j = wait_done(&d3, &job.id, 60).await;
+    assert_eq!(j.end.as_deref(), Some("supervisor_lost"), "{j:?}");
+    let t = task(&s, "WEB-1").await;
+    assert_eq!(t["task"]["state"], "ready", "{t}");
+    let after = after_claim(&t, &job.id);
+    let released = after
+        .iter()
+        .filter(|e| e["kind"] == "task_released")
+        .count();
+    assert_eq!(released, 1, "{after:?}");
+    assert!(
+        t["latest_handoff"]["body"]
+            .as_str()
+            .unwrap()
+            .contains(&side),
+        "{t}"
+    );
+    assert_eq!(attempts(&s, "WEB-1").await.len(), 1);
+}
+
+/// S45: the server gives no response to a live supervisor's stop path. It
+/// pushes the side branch and exits at `stopping` without writing `done`;
+/// a recovery releases the task once the server is back.
+#[tokio::test]
+async fn no_response_on_the_stop_path_leaves_the_job_in_stopping() {
+    let s = setup().await;
+    let gone = s.tmp.path().join("unreachable");
+    let mut b = D::new(gated(&s));
+    b.hooks.retry_budget_ms = Some(2000);
+    b.hooks.retry_first_delay_ms = Some(50);
+    b.hooks.server_unreachable_while = Some(gone.clone());
+    let d = b.build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    wait_file(&job_dir(&s, &job.id).join("started"), 30).await;
+    std::fs::write(&gone, "").unwrap();
+    kill(owner_pid(&s, &job.id), libc::SIGTERM);
+    wait_lock_free(&s, &job.id, 30).await;
+    let st = state(&s, &job.id);
+    assert_eq!(st["phase"], "stopping", "{st}");
+    assert!(st["lease_lost"].is_null(), "{st}");
+    let side = format!("task/web-1-{}", job.id);
+    assert!(branch_on_remote(&s, &side));
+    assert_eq!(task(&s, "WEB-1").await["task"]["state"], "in_progress");
+    std::fs::remove_file(&gone).unwrap();
+    let d2 = D::new(gated(&s)).build(&s);
+    d2.job(&job.id).await.unwrap();
+    wait_done(&d2, &job.id, 60).await;
+    let t = task(&s, "WEB-1").await;
+    assert_eq!(t["task"]["state"], "ready", "{t}");
+    let after = after_claim(&t, &job.id);
+    let released = after
+        .iter()
+        .filter(|e| e["kind"] == "task_released")
+        .count();
+    assert_eq!(released, 1, "{after:?}");
+    assert!(
+        t["latest_handoff"]["body"]
+            .as_str()
+            .unwrap()
+            .contains(&side),
+        "{t}"
+    );
 }

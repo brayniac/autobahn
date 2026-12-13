@@ -1224,6 +1224,9 @@ pub struct KillReport {
     /// Pids that could not be read, or still matched, when the rounds ran
     /// out.
     pub left: Vec<i32>,
+    /// Each pid sent SIGKILL, once, with its executable path as read just
+    /// before the first signal.
+    pub killed: Vec<(i32, Option<String>)>,
 }
 
 /// The rounds of a group kill, and the wait between them.
@@ -1283,6 +1286,9 @@ pub fn kill_group_matching(
                 warned = true;
             }
             for pid in &found {
+                if !report.killed.iter().any(|(p, _)| p == pid) {
+                    report.killed.push((*pid, exe_path(*pid)));
+                }
                 // SAFETY: kill has no memory-safety preconditions.
                 unsafe {
                     libc::kill(*pid, libc::SIGKILL);

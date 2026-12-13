@@ -152,6 +152,10 @@ pub struct Hooks {
     /// Overrides [`ENGINE_CHECK_EVERY`].
     #[serde(default)]
     pub engine_every_ms: Option<u64>,
+    /// Recovery's `procs::ExitWatch::open` returns an error, as it does on
+    /// EMFILE or a seccomp filter that refuses `pidfd_open`.
+    #[serde(default)]
+    pub watch_open_fails: bool,
 }
 
 impl Hooks {
@@ -225,6 +229,10 @@ impl Hooks {
 
     fn sweep_scope(&self) -> Option<PathBuf> {
         self.sweep_scope.clone().filter(|_| cfg!(debug_assertions))
+    }
+
+    fn watch_open_fails(&self) -> bool {
+        self.watch_open_fails && cfg!(debug_assertions)
     }
 }
 
@@ -661,31 +669,8 @@ pub enum LeaseCheck {
     NoResponse(String),
 }
 
-/// Whether a release by job `job_id` would release the job's own lease.
-pub async fn lease_check(
-    tracker: &Tracker,
-    task: &str,
-    job_id: &str,
-    worker_actor: &str,
-) -> LeaseCheck {
-    lease_check_within(tracker, task, job_id, worker_actor, tracker.policy().budget).await
-}
-
-/// `lease_check` with a retry budget other than the tracker's.
-async fn lease_check_within(
-    tracker: &Tracker,
-    task: &str,
-    job_id: &str,
-    worker_actor: &str,
-    budget: Duration,
-) -> LeaseCheck {
-    lease_check_task(tracker, task, job_id, worker_actor, budget)
-        .await
-        .0
-}
-
-/// `lease_check_within`, with the `get_task` response it read, when there
-/// was one.
+/// Whether a release by job `job_id` would release the job's own lease,
+/// with the `get_task` response it read, when there was one.
 async fn lease_check_task(
     tracker: &Tracker,
     task: &str,
@@ -1346,12 +1331,24 @@ impl Sup {
         note: Option<String>,
         handoff: Option<&NewHandoff>,
     ) -> (bool, String) {
+        let (r, what) = self.release_checked_r(state, note, handoff).await;
+        (r == Rel::Released, what)
+    }
+
+    /// [`Self::release_checked`], telling a release that got no response
+    /// apart from one that was refused or not tried.
+    async fn release_checked_r(
+        &self,
+        state: &str,
+        note: Option<String>,
+        handoff: Option<&NewHandoff>,
+    ) -> (Rel, String) {
         let Some(secure) = self.secure() else {
-            return (false, "no token, so nothing was released".into());
+            return (Rel::No, "no token, so nothing was released".into());
         };
         if let Some(l) = &self.st().lease_lost {
             return (
-                false,
+                Rel::No,
                 format!("released nothing: the lease was lost: {}", l.describe()),
             );
         }
@@ -1363,20 +1360,20 @@ impl Sup {
             lease::Secured::Released { .. } => {
                 let _ = self.save(|s| s.released = true);
                 return (
-                    true,
+                    Rel::Released,
                     "the job's release was already applied (an earlier try's response was lost)"
                         .into(),
                 );
             }
             lease::Secured::Lost(l) => {
                 return (
-                    false,
+                    Rel::No,
                     format!("released nothing: the lease was lost: {}", l.describe()),
                 );
             }
             lease::Secured::NoResponse(e) => {
                 return (
-                    false,
+                    Rel::NoResponse,
                     format!("released nothing: the server did not respond before the release: {e}"),
                 );
             }
@@ -1393,9 +1390,13 @@ impl Sup {
             Ok(_) => {
                 self.exit_point("after_release_call");
                 let _ = self.save(|s| s.released = true);
-                (true, format!("released the task into {state}"))
+                (Rel::Released, format!("released the task into {state}"))
             }
-            Err(e) => (false, format!("the release failed: {e:#}")),
+            Err(e) if is_refusal(&e) => (Rel::No, format!("the release failed: {e:#}")),
+            Err(e) => (
+                Rel::NoResponse,
+                format!("released nothing: the server did not respond to the release: {e:#}"),
+            ),
         }
     }
 
@@ -3406,6 +3407,10 @@ async fn stop(
         .map(|b| format!("no git command was run (no side-branch push, no diff), because {b}"));
     // 3.
     let mut not_released = None;
+    // The server gave no response before the release or the side-branch
+    // handoff: the job is left in `stopping` for the next recovery (S2
+    // step 5), after the side-branch push, which needs no server.
+    let mut no_response: Option<String> = None;
     if !st.released {
         if in_worker {
             let target = prep.push_target.clone();
@@ -3445,21 +3450,21 @@ async fn stop(
                 agent: Some(sup.agent.clone()),
             };
             let (released, what) = sup
-                .release_checked(
+                .release_checked_r(
                     lost_state(&st.prior_state),
                     Some(format!("stopped by {name}")),
                     Some(&h),
                 )
                 .await;
             tracing::info!("job {}: stop path: {what}", sup.id);
-            if released {
-                sup.exit_point("after_stop_released");
-            } else {
-                not_released = Some(what);
+            match released {
+                Rel::Released => sup.exit_point("after_stop_released"),
+                Rel::No => not_released = Some(what),
+                Rel::NoResponse => no_response = Some(what),
             }
         } else {
             let (released, what) = sup
-                .release_checked(
+                .release_checked_r(
                     release_state(&st.prior_state),
                     Some(format!(
                         "job {} was stopped by {name} before its worker started",
@@ -3469,8 +3474,10 @@ async fn stop(
                 )
                 .await;
             tracing::info!("job {}: stop path: {what}", sup.id);
-            if !released {
-                not_released = Some(what);
+            match released {
+                Rel::Released => {}
+                Rel::No => not_released = Some(what),
+                Rel::NoResponse => no_response = Some(what),
             }
         }
     }
@@ -3511,7 +3518,7 @@ async fn stop(
             // S3: with the lease lost, no stop handoff was released; a
             // handoff names the side branch instead.
             let st = sup.st();
-            if !st.released && st.lease_lost.is_some() {
+            if !st.released && st.lease_lost.is_some() && no_response.is_none() {
                 let c = code.as_ref().map(|c| c.commit.clone());
                 let tail = handoff_body(
                     written.0.as_deref(),
@@ -3520,18 +3527,23 @@ async fn stop(
                     None,
                     written.1.as_deref(),
                 );
-                let n = match side_handoff(sup, &target, &side, c.as_deref(), &tail).await {
-                    Ok(n) => n,
-                    Err(e) => {
-                        format!("the server did not respond before the side-branch handoff: {e}")
+                match side_handoff(sup, &target, &side, c.as_deref(), &tail).await {
+                    Ok(n) => {
+                        not_released = Some(match not_released {
+                            Some(w) => format!("{w}; {n}"),
+                            None => n,
+                        })
                     }
+                    Err(e) => no_response = Some(format!("the side-branch handoff: {e}")),
                 };
-                not_released = Some(match not_released {
-                    Some(w) => format!("{w}; {n}"),
-                    None => n,
-                });
             }
         }
+    }
+    if let Some(what) = no_response {
+        exit_no_response(sup, "the stop path finished", &what)?;
+        return Ok(());
+    }
+    if in_worker {
         // 5.
         let mut error = format!("stopped by {name}{from} in phase {phase_before}");
         if let Some(n) = &blocked_note {
@@ -3897,6 +3909,16 @@ enum Ended {
     /// The server gave no response before a push or a release; the job is
     /// left at its resume point for the next recovery (S2 step 5).
     Exit,
+}
+
+/// What [`Sup::release_checked_r`] did.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Rel {
+    Released,
+    /// Not released: no token, the lease was lost, or the server refused.
+    No,
+    /// The server gave no response within the retry budget.
+    NoResponse,
 }
 
 /// Record that the server did not respond before `what`, and leave the job
@@ -4727,6 +4749,9 @@ async fn recover_main(layout: Layout, id: String, payload: Payload) -> Result<()
     }
     // 4. The token.
     let mut no_token = None;
+    // The server gave no response to whoami for a worker that must be
+    // watched: watch it with the tracker kept, then ask again.
+    let mut whoami_again = false;
     if let Some(t) = &sup.tracker {
         match t.call::<Value>("whoami", json!({})).await {
             Ok(v) if v["actor"]["display"].as_str() == Some(st.worker_actor.as_str()) => {}
@@ -4748,7 +4773,13 @@ async fn recover_main(layout: Layout, id: String, payload: Payload) -> Result<()
                 sup.save(|s| s.job.warnings.push(w))?;
                 return Ok(());
             }
-            Err(e) => no_token = Some(format!("whoami failed: {e:#}")),
+            Err(e) => {
+                tracing::warn!(
+                    "job {id}: the server did not respond to whoami; watching the worker first \
+                     ({e:#})"
+                );
+                whoami_again = true;
+            }
         }
     } else {
         no_token = Some("no token for the worker".into());
@@ -4770,6 +4801,12 @@ async fn recover_main(layout: Layout, id: String, payload: Payload) -> Result<()
             match watched {
                 Err(name) => {
                     // A signal while watching: the worker-stage stop path.
+                    // The reason is written before the first kill (S6).
+                    sup.save(|s| {
+                        if s.kill_reason.is_none() {
+                            s.kill_reason = Some("terminated".into());
+                        }
+                    })?;
                     kill_worker(&sup, w, false).await?;
                     let prep = Prepared {
                         push_target: sup.st().push_target.clone(),
@@ -4782,7 +4819,22 @@ async fn recover_main(layout: Layout, id: String, payload: Payload) -> Result<()
             }
             sig.record_only(&sup.state, &sup.ctl);
             // S6 step 3: what is left of the worker's group.
-            kill_worker(&sup, w, false).await?;
+            let killed = kill_worker(&sup, w, false).await?;
+            if !killed.is_empty() {
+                let list: Vec<String> = killed
+                    .iter()
+                    .map(|(p, exe)| match exe {
+                        Some(e) => format!("pid {p} ({e})"),
+                        None => format!("pid {p}"),
+                    })
+                    .collect();
+                let n = format!(
+                    "recovery killed processes the worker left in its group after it exited: {}",
+                    list.join(", ")
+                );
+                tracing::warn!("job {id}: {n}");
+                sup.save(|s| s.job.warnings.push(n))?;
+            }
             sweep_leftovers(&sup).await;
         } else {
             sig.record_only(&sup.state, &sup.ctl);
@@ -4790,6 +4842,33 @@ async fn recover_main(layout: Layout, id: String, payload: Payload) -> Result<()
         record_finish_input(&sup, &lost_phase, dead_pid, observed)?;
         sup.exit_point("after_finish_input");
         from = Phase::Finishing;
+        if whoami_again && let Some(t) = &sup.tracker {
+            match t.call::<Value>("whoami", json!({})).await {
+                Ok(v) if v["actor"]["display"].as_str() == Some(st.worker_actor.as_str()) => {}
+                Ok(v) => {
+                    no_token = Some(format!(
+                        "the token's actor is {}, not {}",
+                        v["actor"]["display"].as_str().unwrap_or("unknown"),
+                        st.worker_actor
+                    ))
+                }
+                Err(e) if is_refusal(&e) => no_token = Some(format!("whoami failed: {e:#}")),
+                // Still no response: the job stays at `recovering_from =
+                // finishing` for the next recovery (S2 step 5).
+                Err(e) => {
+                    let w = format!(
+                        "the server did not respond to whoami; the next recovery retries ({e:#})"
+                    );
+                    tracing::warn!("job {id}: {w}");
+                    sup.save(|s| s.job.warnings.push(w))?;
+                    return Ok(());
+                }
+            }
+            if let Some(r) = &no_token {
+                sup.tracker = None;
+                did.push(format!("recovery ran without the server ({r})"));
+            }
+        }
     }
     let st = sup.st();
     let fr = st.finish_returned;
@@ -4837,13 +4916,17 @@ async fn recover_main(layout: Layout, id: String, payload: Payload) -> Result<()
                 let spec = &sup.spec;
                 let _ = failed_start_cleanup(&spec.repo_root, &spec.worktree, &spec.branch).await;
             }
-            let (_, what) = sup
-                .release_checked(
+            let (r, what) = sup
+                .release_checked_r(
                     release_state(&st.prior_state),
                     Some(format!("the supervisor died in phase {lost_phase}")),
                     None,
                 )
                 .await;
+            if r == Rel::NoResponse {
+                exit_no_response(&sup, "the release", &what)?;
+                return Ok(());
+            }
             did.push(what);
         }
         Phase::Stopping if st.worker.is_none() => {
@@ -4853,19 +4936,25 @@ async fn recover_main(layout: Layout, id: String, payload: Payload) -> Result<()
             let spec = &sup.spec;
             let _ = failed_start_cleanup(&spec.repo_root, &spec.worktree, &spec.branch).await;
             if !st.released {
-                let (_, what) = sup
-                    .release_checked(
+                let (r, what) = sup
+                    .release_checked_r(
                         release_state(&st.prior_state),
                         Some(format!("the supervisor died in phase {lost_phase}")),
                         None,
                     )
                     .await;
+                if r == Rel::NoResponse {
+                    exit_no_response(&sup, "the release", &what)?;
+                    return Ok(());
+                }
                 did.push(what);
             }
         }
         Phase::Stopping => {
             outcome_known = false;
-            recover_stopping(&mut sup, &written, &mut did).await?;
+            if recover_stopping(&mut sup, &written, &mut did).await? == Ended::Exit {
+                return Ok(());
+            }
             if let Some(a) = sup.st().job.attempt.clone() {
                 attempt_id = Some(a);
             }
@@ -5048,13 +5137,18 @@ async fn recover_main(layout: Layout, id: String, payload: Payload) -> Result<()
 /// worker that recovery found running and did not watch. After the watch a
 /// leftover kill records no reason, so the result comes from the handoff
 /// file (S7).
-async fn kill_worker(sup: &Sup, w: &WorkerProc, reason: bool) -> Result<()> {
+/// Returns the processes it sent SIGKILL.
+async fn kill_worker(
+    sup: &Sup,
+    w: &WorkerProc,
+    reason: bool,
+) -> Result<Vec<(i32, Option<String>)>> {
     let skip = matches!(
         (w.start.boot_id(), procs::current_boot_id()),
         (Some(a), Some(b)) if a != b
     );
     if skip {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let state = sup.state.clone();
     let ctl = sup.ctl.clone();
@@ -5081,7 +5175,34 @@ async fn kill_worker(sup: &Sup, w: &WorkerProc, reason: bool) -> Result<()> {
             ))
         })?;
     }
-    Ok(())
+    Ok(r.killed)
+}
+
+/// A task aborted when this is dropped.
+struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.take() {
+            h.abort();
+        }
+    }
+}
+
+/// Whether `w.pid` is still the worker: its start time reads as recorded.
+/// A start time that cannot be read for another reason counts as the
+/// worker, so the watch goes on to the deadline rather than ending early.
+fn same_process(w: &WorkerProc) -> bool {
+    if let (Some(then), Some(now)) = (w.start.boot_id(), procs::current_boot_id())
+        && then != now
+    {
+        return false;
+    }
+    match procs::start_time(w.pid) {
+        procs::ProcRead::Found(s) => s == w.start,
+        procs::ProcRead::Failed => true,
+        procs::ProcRead::Gone | procs::ProcRead::Zombie => false,
+    }
 }
 
 /// The worker's exit as recovery's watch saw it.
@@ -5093,14 +5214,29 @@ struct Observed {
 /// on `cancel`. Returns `None` when the worker had already exited.
 async fn watch_worker(sup: &mut Sup, w: &WorkerProc) -> Result<Option<Observed>> {
     sup.pause_point("before_watch").await;
-    let watch = match procs::ExitWatch::open(w.pid, &w.start) {
-        Ok(procs::WatchOpen::Watching(x)) => Arc::new(x),
+    let opened = if sup.hooks.watch_open_fails() {
+        Err(std::io::Error::from_raw_os_error(libc::EMFILE))
+    } else {
+        procs::ExitWatch::open(w.pid, &w.start)
+    };
+    let watch = match opened {
+        Ok(procs::WatchOpen::Watching(x)) => Some(Arc::new(x)),
         Ok(procs::WatchOpen::Exited) => return Ok(None),
         Err(e) => {
-            let n = format!("recovery could not watch the worker {}: {e}", w.pid);
+            // No exit notification (EMFILE, or EPERM/ENOSYS from pidfd_open
+            // under seccomp): poll the worker's start time every second
+            // instead. The worker is not killed for it.
+            if !same_process(w) {
+                return Ok(None);
+            }
+            let n = format!(
+                "recovery could not open an exit watch on the worker {} ({e}); it polls the \
+                 worker's start time every second instead",
+                w.pid
+            );
             tracing::warn!("job {}: {n}", sup.id);
             sup.save(|s| s.job.warnings.push(n))?;
-            return Ok(None);
+            None
         }
     };
     let st = sup.st();
@@ -5177,14 +5313,27 @@ async fn watch_worker(sup: &mut Sup, w: &WorkerProc) -> Result<Option<Observed>>
     let drift = DEADLINE_DRIFT.min(progress_every / 2).as_millis() as u64;
     let mut last_check = tokio::time::Instant::now();
     let mut last_renew = tokio::time::Instant::now();
-    let mut renewal: Option<tokio::task::JoinHandle<()>> = None;
+    // Aborted when the watch ends, including when a signal drops this
+    // future, so no renewal runs after the stop path's release.
+    let mut renewal = AbortOnDrop(None);
     let note = format!("worker running (recovered by pid {})", std::process::id());
     loop {
-        let wch = watch.clone();
-        let exited = tokio::task::spawn_blocking(move || wch.wait(Duration::from_secs(1)))
-            .await
-            .map_err(|e| anyhow!("watching the worker: {e}"))?
-            .unwrap_or(true);
+        let exited = match &watch {
+            Some(x) => {
+                let wch = x.clone();
+                tokio::task::spawn_blocking(move || wch.wait(Duration::from_secs(1)))
+                    .await
+                    .map_err(|e| anyhow!("watching the worker: {e}"))?
+                    .unwrap_or(true)
+            }
+            None => {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let w = w.clone();
+                !tokio::task::spawn_blocking(move || same_process(&w))
+                    .await
+                    .unwrap_or(true)
+            }
+        };
         if exited {
             break;
         }
@@ -5235,13 +5384,13 @@ async fn watch_worker(sup: &mut Sup, w: &WorkerProc) -> Result<Option<Observed>>
         }
         if tnow.duration_since(last_renew) >= renew_every {
             last_renew = tnow;
-            if renewal.as_ref().is_none_or(|h| h.is_finished())
+            if renewal.0.as_ref().is_none_or(|h| h.is_finished())
                 && sup.st().lease_lost.is_none()
                 && let Some(sec) = sup.secure()
             {
                 let note = note.clone();
                 let id = sup.id.clone();
-                renewal = Some(tokio::spawn(async move {
+                renewal.0 = Some(tokio::spawn(async move {
                     match sec.run(&note, false).await {
                         lease::Secured::NoResponse(e) => tracing::warn!(
                             "job {id}: lease renewal got no response; the watch goes on: {e}"
@@ -5256,9 +5405,7 @@ async fn watch_worker(sup: &mut Sup, w: &WorkerProc) -> Result<Option<Observed>>
             }
         }
     }
-    if let Some(h) = renewal {
-        h.abort();
-    }
+    drop(renewal);
     let duration_ms = w
         .spawned_mono_ms
         .map(|s| jobfiles::mono_ms().saturating_sub(s));
@@ -5431,11 +5578,14 @@ async fn finishing_args(
 /// S9 `stopping` with a worker: the stop was requested, so the group is
 /// killed (step 2). Release with the stop handoff under S2 unless released,
 /// push to the side branch unless pushed, and upload the attempt.
+/// Returns [`Ended::Exit`] when the server gave no response before the
+/// release or the side-branch handoff: the job stays in `stopping` for the
+/// next recovery.
 async fn recover_stopping(
     sup: &mut Sup,
     written: &(Option<String>, Option<String>),
     did: &mut Vec<String>,
-) -> Result<()> {
+) -> Result<Ended> {
     let st = sup.st();
     let target = st.push_target.clone();
     let side = target.as_ref().map(|t| side_branch_name(t, &sup.id));
@@ -5448,6 +5598,8 @@ async fn recover_stopping(
         None,
         written.1.as_deref(),
     );
+    sup.pause_point("recovery_before_stop_release").await;
+    let mut no_response: Option<String> = None;
     if !st.released && sup.tracker.is_some() {
         let h = NewHandoff {
             body: cap(format!(
@@ -5466,14 +5618,18 @@ async fn recover_stopping(
             code: sup.spec.base_code.clone(),
             agent: Some(sup.agent.clone()),
         };
-        let (_, what) = sup
-            .release_checked(
+        let (r, what) = sup
+            .release_checked_r(
                 lost_state(&st.prior_state),
                 Some(format!("stopped by {name}")),
                 Some(&h),
             )
             .await;
-        did.push(what);
+        if r == Rel::NoResponse {
+            no_response = Some(what);
+        } else {
+            did.push(what);
+        }
     }
     let mut code = None;
     let already = st.side_branch.as_ref().is_some_and(|b| b.pushed);
@@ -5524,15 +5680,17 @@ async fn recover_stopping(
     }
     if !sup.st().released
         && sup.st().lease_lost.is_some()
+        && no_response.is_none()
         && let (Some(t), Some(side)) = (&target, &side)
     {
         let commit = code.as_ref().map(|c| c.commit.clone());
         match side_handoff(sup, t, side, commit.as_deref(), &body_tail).await {
             Ok(n) => did.push(n),
-            Err(e) => did.push(format!(
-                "the server did not respond before the side-branch handoff: {e}"
-            )),
+            Err(e) => no_response = Some(format!("the side-branch handoff: {e}")),
         }
+    }
+    if let Some(what) = no_response {
+        return exit_no_response(sup, "recovery from stopping finished", &what);
     }
     if sup.tracker.is_some() {
         let r = if sup.ctl.join(PENDING_ATTEMPT_FILE).is_file() {
@@ -5572,7 +5730,7 @@ async fn recover_stopping(
             Err(e) => did.push(format!("the attempt upload failed: {e:#}")),
         }
     }
-    Ok(())
+    Ok(Ended::Done)
 }
 
 /// "killed by its after-worker limit (4 h)" when the backstop of the job

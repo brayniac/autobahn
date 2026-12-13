@@ -664,7 +664,6 @@ pub fn hex(s: &str) -> String {
     s.bytes().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Milliseconds since the epoch.
 /// The system's monotonic clock in ms: `CLOCK_UPTIME_RAW` on macOS,
 /// `CLOCK_MONOTONIC` on Linux. Neither advances while the machine is
 /// suspended, and both count from boot, so two processes on one boot can
@@ -685,6 +684,7 @@ pub fn mono_ms() -> u64 {
     (ts.tv_sec as u64) * 1000 + (ts.tv_nsec as u64) / 1_000_000
 }
 
+/// Milliseconds since the epoch.
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
