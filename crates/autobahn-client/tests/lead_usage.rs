@@ -650,10 +650,10 @@ async fn a_call_held_by_two_transcripts_switches_to_neither() {
 }
 
 /// A line the caller's transcript wrote after the call's `tool_use` line:
-/// a sibling tool's result, here `size` bytes of one.
-fn sibling_result(size: usize) -> String {
-    let mut s = String::from(
-        r#"{"type":"user","timestamp":"2026-12-10T01:00:02Z","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_other","content":""#,
+/// a sibling tool's result written at `ts`, here `size` bytes of one.
+fn sibling_result(ts: &str, size: usize) -> String {
+    let mut s = format!(
+        r#"{{"type":"user","timestamp":"{ts}","message":{{"content":[{{"type":"tool_result","tool_use_id":"toolu_other","content":""#
     );
     s.push_str(&"a".repeat(size));
     s.push_str("\"}]}}\n");
@@ -663,23 +663,25 @@ fn sibling_result(size: usize) -> String {
 /// AB-190: a tool result written after the call's `tool_use` line pushes the
 /// line back. Here it is 400 lines of 1 KiB in one transcript and one line of
 /// 1 MiB in another; both are found, so both switch. With the fixed 256 KiB
-/// tail this recorded the default.
+/// tail this recorded the default. The lines are timed now, since the search
+/// does not read lines older than its recency window.
 #[tokio::test]
 async fn a_call_more_than_a_tail_back_is_still_found() {
     let (_svc, _alice, client, profile, _tmp) = serve_with(|app, _, _| app).await;
     let dir = profile.join("projects/-Users-x-repo");
 
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     // Many small lines after the call: 400 KiB of them.
-    let mut many = tool_use("toolu_many", "2026-12-10T01:00:01Z", 1);
+    let mut many = tool_use("toolu_many", &now, 1);
     for _ in 0..400 {
-        many.push_str(&sibling_result(1024));
+        many.push_str(&sibling_result(&now, 1024));
     }
     assert!(many.len() > 256 * 1024);
     std::fs::write(dir.join("lead-2.jsonl"), &many).unwrap();
 
     // One huge line after the call: 1 MiB of it.
-    let mut one = tool_use("toolu_big", "2026-12-10T01:00:03Z", 1);
-    one.push_str(&sibling_result(1024 * 1024));
+    let mut one = tool_use("toolu_big", &now, 1);
+    one.push_str(&sibling_result(&now, 1024 * 1024));
     std::fs::write(dir.join("lead-3.jsonl"), &one).unwrap();
 
     for (id, session) in [("toolu_many", "lead-2"), ("toolu_big", "lead-3")] {

@@ -339,12 +339,15 @@ const OWNER_CHUNK: u64 = 256 * 1024;
 /// The most the search reads from one transcript (AB-190). A tool result
 /// written after the call's line (an image read as base64, by a parallel
 /// call) can push the line past the first chunk; reading on to this bound
-/// still finds it. A transcript that does not hold the call is read to this
-/// bound or its start, whichever comes first, on every call.
+/// still finds it. The search of a transcript also stops at the first chunk
+/// whose earliest whole line is older than [`OWNER_MTIME`], so a transcript
+/// that does not hold the call costs one chunk plus what it wrote in that
+/// window, up to this bound.
 const OWNER_SCAN_MAX: u64 = 16 * 1024 * 1024;
 
 /// Only transcripts modified this recently are searched for the call being
-/// served: the caller's was written when the call was made.
+/// served: the caller's was written when the call was made. A transcript's
+/// lines older than this are not read either.
 const OWNER_MTIME: Duration = Duration::from_secs(10 * 60);
 
 /// Most transcripts searched for the call being served, the most recently
@@ -368,20 +371,49 @@ fn line_holds_tool_use(line: &str, tool_use_id: &str) -> bool {
 }
 
 /// Whether the transcript at `path` holds the `tool_use` with id
-/// `tool_use_id`, reading at most [`OWNER_SCAN_MAX`] bytes from its end.
-fn holds_tool_use(path: &Path, tool_use_id: &str) -> bool {
+/// `tool_use_id`, reading at most [`OWNER_SCAN_MAX`] bytes from its end and
+/// no line before the first one timed before `oldest_ms`. Adds the bytes read
+/// to `read`.
+fn holds_tool_use(path: &Path, tool_use_id: &str, oldest_ms: i64, read: &mut u64) -> bool {
     let Ok(mut f) = std::fs::File::open(path) else {
         return false;
     };
     let Ok(len) = f.metadata().map(|m| m.len()) else {
         return false;
     };
-    scan_back(&mut f, len, tool_use_id, OWNER_CHUNK, OWNER_SCAN_MAX).is_ok_and(|(found, _)| found)
+    let scan = Scan {
+        tool_use_id,
+        chunk: OWNER_CHUNK,
+        max: OWNER_SCAN_MAX,
+        oldest_ms,
+    };
+    match scan_back(&mut f, len, &scan) {
+        Ok((found, n)) => {
+            *read += n;
+            found
+        }
+        Err(_) => false,
+    }
+}
+
+/// What [`scan_back`] looks for and how far.
+struct Scan<'a> {
+    tool_use_id: &'a str,
+    /// Bytes read at a time.
+    chunk: u64,
+    /// Bytes read at most.
+    max: u64,
+    /// The search stops after a chunk whose earliest whole line has a
+    /// `timestamp` before this, in ms since the epoch: lines are appended in
+    /// time order, so every line before it is older still.
+    oldest_ms: i64,
 }
 
 /// Search the first `len` bytes of `r` for a line holding the `tool_use` id,
 /// reading `chunk` bytes at a time from offset `len` backwards, `max` bytes
-/// at most. Returns whether a line holds it and how many bytes were read.
+/// at most, and stopping after a chunk whose earliest whole line is older
+/// than `oldest_ms`. Returns whether a line holds it and how many bytes were
+/// read.
 ///
 /// Offsets are taken from the start against the `len` given, so bytes
 /// appended while the search runs (the caller's own transcript grows) are
@@ -392,11 +424,15 @@ fn holds_tool_use(path: &Path, tool_use_id: &str) -> bool {
 fn scan_back<R: std::io::Read + std::io::Seek>(
     r: &mut R,
     len: u64,
-    tool_use_id: &str,
-    chunk: u64,
-    max: u64,
+    scan: &Scan,
 ) -> std::io::Result<(bool, u64)> {
     use std::io::SeekFrom;
+    let Scan {
+        tool_use_id,
+        chunk,
+        max,
+        oldest_ms,
+    } = *scan;
     // The line that starts before `pos` and runs to the first newline after
     // it, in pieces, latest bytes first.
     let mut pieces: Vec<Vec<u8>> = Vec::new();
@@ -423,17 +459,27 @@ fn scan_back<R: std::io::Read + std::io::Seek>(
             continue;
         };
         // The line after this chunk's last newline is now whole.
-        if holds_line(&joined(&c[last_nl + 1..], &pieces), tool_use_id) {
+        let after = joined(&c[last_nl + 1..], &pieces);
+        if holds_line(&after, tool_use_id) {
             return Ok((true, read));
         }
         pieces.clear();
         // The whole lines between this chunk's newlines.
         let mut end = last_nl;
+        let mut earliest = None;
         while let Some(nl) = c[..end].iter().rposition(|b| *b == b'\n') {
             if holds_line(&c[nl + 1..end], tool_use_id) {
                 return Ok((true, read));
             }
+            earliest = Some(nl + 1..end);
             end = nl;
+        }
+        let old = match earliest {
+            Some(range) => line_before(&c[range], oldest_ms),
+            None => line_before(&after, oldest_ms),
+        };
+        if old {
+            return Ok((false, read));
         }
         c.truncate(end);
         pieces.push(c);
@@ -441,6 +487,20 @@ fn scan_back<R: std::io::Read + std::io::Seek>(
     // At the file's start, what is left is the first line, and it is whole.
     let found = pos == 0 && holds_line(&joined(&[], &pieces), tool_use_id);
     Ok((found, read))
+}
+
+/// Whether `line` has a top-level `timestamp` before `oldest_ms`. A line
+/// without one, or not JSON, is not.
+fn line_before(line: &[u8], oldest_ms: i64) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Stamped {
+        timestamp: Option<String>,
+    }
+    serde_json::from_slice::<Stamped>(line)
+        .ok()
+        .and_then(|l| l.timestamp)
+        .and_then(|t| chrono::DateTime::parse_from_rfc3339(&t).ok())
+        .is_some_and(|t| t.timestamp_millis() < oldest_ms)
 }
 
 /// Whether `line`, the file's bytes of one line, holds the `tool_use` id.
@@ -454,9 +514,11 @@ fn holds_line(line: &[u8], tool_use_id: &str) -> bool {
 /// The session transcripts under `profile` (`projects/*/*.jsonl`, and their
 /// subagents') that hold the `tool_use` with id `tool_use_id`, as (session
 /// id, path): the transcript of the session that made the call being served
-/// (AB-179). Only sessions whose transcript or a subagent's was modified in
-/// the last [`OWNER_MTIME`] are read, at most [`OWNER_SCAN`] of them, newest
-/// first. A call a Claude
+/// (AB-179).
+///
+/// Only transcripts modified in the last [`OWNER_MTIME`] are read, of at
+/// most [`OWNER_SCAN`] sessions, the most recently modified first, and only
+/// their lines from that window (see [`OWNER_SCAN_MAX`]). A call a Claude
 /// Code subagent made holds its `tool_use` in
 /// `<session id>/subagents/agent-<agent id>.jsonl`, not in the session's own
 /// transcript, so those are searched too and are reported with the parent
@@ -465,8 +527,29 @@ pub fn transcripts_holding_tool_use(
     profile: &Path,
     tool_use_id: &str,
 ) -> Result<Vec<(String, PathBuf)>> {
+    search_tool_use(profile, tool_use_id, std::time::SystemTime::now()).map(|(found, _)| found)
+}
+
+/// [`transcripts_holding_tool_use`] as of `now`, with the bytes it read.
+fn search_tool_use(
+    profile: &Path,
+    tool_use_id: &str,
+    now: std::time::SystemTime,
+) -> Result<(Vec<(String, PathBuf)>, u64)> {
     let projects = profile.join("projects");
-    let now = std::time::SystemTime::now();
+    let oldest = now
+        .checked_sub(OWNER_MTIME)
+        .unwrap_or(std::time::UNIX_EPOCH);
+    let oldest_ms = oldest
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64);
+    // A modification time in the future counts as recent.
+    let recent = |p: &Path| {
+        p.metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .filter(|t| *t >= oldest)
+    };
     let mut cands = Vec::new();
     let dirs =
         std::fs::read_dir(&projects).with_context(|| format!("reading {}", projects.display()))?;
@@ -482,50 +565,47 @@ pub fn transcripts_holding_tool_use(
             if !valid_id(id) {
                 continue;
             }
-            let Ok(own) = e.metadata().and_then(|m| m.modified()) else {
+            let path = e.path();
+            // A transcript last modified before the window was not written
+            // when the call was made, so it cannot hold it and is not read.
+            // A subagent can run for longer than the window while the parent
+            // session writes nothing, so the session is a candidate when any
+            // of its transcripts is recent (AB-190).
+            let own = recent(&path);
+            let agents: Vec<(std::time::SystemTime, PathBuf)> = subagent_transcripts(&path)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|(_, p)| recent(&p).map(|t| (t, p)))
+                .collect();
+            let Some(mtime) = own.into_iter().chain(agents.iter().map(|(t, _)| *t)).max() else {
                 continue;
             };
-            // A modification time in the future counts as recent.
-            let stale =
-                |t: std::time::SystemTime| now.duration_since(t).is_ok_and(|d| d > OWNER_MTIME);
-            // A subagent can run for longer than OWNER_MTIME while the parent
-            // session writes nothing, so a stale session counts as modified
-            // when its newest subagent transcript was (AB-190).
-            let mtime = if stale(own) {
-                subagent_transcripts(&e.path())
-                    .unwrap_or_default()
-                    .iter()
-                    .filter_map(|(_, p)| p.metadata().and_then(|m| m.modified()).ok())
-                    .fold(own, std::cmp::max)
-            } else {
-                own
-            };
-            if stale(mtime) {
-                continue;
-            }
-            cands.push((mtime, id.to_string(), e.path()));
+            let parent = own.map(|_| path.clone());
+            let agents: Vec<PathBuf> = agents.into_iter().map(|(_, p)| p).collect();
+            cands.push((mtime, id.to_string(), path, parent, agents));
         }
     }
-    cands.sort_by_key(|(mtime, _, _)| std::cmp::Reverse(*mtime));
+    cands.sort_by_key(|c| std::cmp::Reverse(c.0));
     cands.truncate(OWNER_SCAN);
     let mut holding = Vec::new();
-    for (_, id, path) in &cands {
+    let mut read = 0u64;
+    for (_, id, path, parent, agents) in &cands {
         // A session is reported once: its own transcript when it holds the
         // call, else the subagent transcript that holds it, with the parent
         // session's id, since the session's recording reads the whole
         // directory (AB-190).
-        if holds_tool_use(path, tool_use_id) {
+        if parent.is_some() && holds_tool_use(path, tool_use_id, oldest_ms, &mut read) {
             holding.push((id.clone(), path.clone()));
             continue;
         }
-        for (_, agent) in subagent_transcripts(path).unwrap_or_default() {
-            if holds_tool_use(&agent, tool_use_id) {
-                holding.push((id.clone(), agent));
-                break;
-            }
+        if let Some(agent) = agents
+            .iter()
+            .find(|a| holds_tool_use(a, tool_use_id, oldest_ms, &mut read))
+        {
+            holding.push((id.clone(), agent.clone()));
         }
     }
-    Ok(holding)
+    Ok((holding, read))
 }
 
 /// `ms` as RFC 3339, UTC.
@@ -901,6 +981,16 @@ mod tests {
         assert_eq!(c.project("default", again).as_deref(), Some("WEB"));
     }
 
+    /// A search for `toolu_X` that reads lines of any age.
+    fn any_age(chunk: u64, max: u64) -> Scan<'static> {
+        Scan {
+            tool_use_id: "toolu_X",
+            chunk,
+            max,
+            oldest_ms: i64::MIN,
+        }
+    }
+
     fn call_line(id: &str) -> String {
         format!(
             r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"{id}"}}]}}}}"#
@@ -938,7 +1028,7 @@ mod tests {
                 for chunk in 1..=data.len() as u64 + 1 {
                     let mut r = std::io::Cursor::new(&data);
                     let (found, _) =
-                        scan_back(&mut r, data.len() as u64, "toolu_X", chunk, u64::MAX).unwrap();
+                        scan_back(&mut r, data.len() as u64, &any_age(chunk, u64::MAX)).unwrap();
                     assert!(found, "at {at} chunk {chunk} trailing {trailing}");
                 }
             }
@@ -946,7 +1036,7 @@ mod tests {
             for chunk in 1..=none.len() as u64 {
                 let mut r = std::io::Cursor::new(&none);
                 let (found, read) =
-                    scan_back(&mut r, none.len() as u64, "toolu_X", chunk, u64::MAX).unwrap();
+                    scan_back(&mut r, none.len() as u64, &any_age(chunk, u64::MAX)).unwrap();
                 assert!(!found);
                 assert_eq!(read, none.len() as u64, "chunk {chunk}");
             }
@@ -967,11 +1057,11 @@ mod tests {
         // The call's line ends 100_000 bytes from the end.
         let behind = 1000 * filler.len() as u64 + call.len() as u64;
         let mut r = std::io::Cursor::new(&data);
-        let (found, read) = scan_back(&mut r, len, "toolu_X", 4096, behind - 1).unwrap();
+        let (found, read) = scan_back(&mut r, len, &any_age(4096, behind - 1)).unwrap();
         assert!(!found);
         assert_eq!(read, behind - 1);
         let mut r = std::io::Cursor::new(&data);
-        let (found, read) = scan_back(&mut r, len, "toolu_X", 4096, behind).unwrap();
+        let (found, read) = scan_back(&mut r, len, &any_age(4096, behind)).unwrap();
         assert!(found);
         assert!(read <= behind);
     }
@@ -1016,10 +1106,169 @@ mod tests {
             let data = lines(40, at, true);
             let len = data.len() as u64;
             let mut r = Growing { data, pos: 0 };
-            let (found, read) = scan_back(&mut r, len, "toolu_X", 64, u64::MAX).unwrap();
+            let (found, read) = scan_back(&mut r, len, &any_age(64, u64::MAX)).unwrap();
             assert!(found, "at {at}");
             assert!(read <= len);
         }
+    }
+
+    /// A line of `pad` bytes written at `ms`.
+    fn stamped(ms: i64, pad: usize) -> String {
+        format!(
+            r#"{{"type":"user","timestamp":"{}","pad":"{}"}}"#,
+            rfc3339(ms),
+            "p".repeat(pad)
+        ) + "\n"
+    }
+
+    /// The search stops after the first chunk whose earliest line is older
+    /// than the window: a transcript that does not hold the call costs about
+    /// what it wrote in the window plus one chunk, and a call line older than
+    /// the window is not read (AB-190 review round 2).
+    #[test]
+    fn scan_back_stops_at_lines_older_than_the_window() {
+        let oldest_ms = 1_000_000;
+        let mut data = call_line("toolu_X") + "\n";
+        for _ in 0..1000 {
+            data.push_str(&stamped(oldest_ms - 1, 100));
+        }
+        let mut recent = String::new();
+        for _ in 0..100 {
+            recent.push_str(&stamped(oldest_ms, 100));
+        }
+        data.push_str(&recent);
+        let len = data.len() as u64;
+        let scan = Scan {
+            oldest_ms,
+            ..any_age(4096, u64::MAX)
+        };
+        let mut r = std::io::Cursor::new(data.as_bytes());
+        let (found, read) = scan_back(&mut r, len, &scan).unwrap();
+        assert!(!found);
+        assert!(
+            read <= recent.len() as u64 + 4096,
+            "read {read} of {len}, {} recent",
+            recent.len()
+        );
+        // The same file read with no window finds the call at its start.
+        let mut r = std::io::Cursor::new(data.as_bytes());
+        assert_eq!(
+            scan_back(&mut r, len, &any_age(4096, u64::MAX)).unwrap(),
+            (true, len)
+        );
+    }
+
+    /// Write `body` to `path` and set its modification time `age` ago.
+    fn write_aged(path: &Path, body: &str, age: Duration) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - age)
+            .unwrap();
+    }
+
+    /// A transcript last modified before the window was not written when the
+    /// call was made, so it is not read, even when it holds the id: a stale
+    /// subagent beside a recent one, and a stale parent beside a recent
+    /// subagent (AB-190 review round 2: every subagent file was read).
+    #[test]
+    fn transcripts_modified_before_the_window_are_not_read() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("projects/-Users-x-repo");
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let call = call_line("toolu_X") + "\n";
+        let other = stamped(now_ms, 10);
+        let fresh = Duration::ZERO;
+        let stale = OWNER_MTIME + Duration::from_secs(60);
+
+        // Session a: its parent is recent and does not hold the call; a
+        // stale subagent holds it; a recent subagent does not.
+        write_aged(&dir.join("a.jsonl"), &other, fresh);
+        write_aged(&dir.join("a/subagents/agent-old.jsonl"), &call, stale);
+        write_aged(&dir.join("a/subagents/agent-new.jsonl"), &other, fresh);
+        let (found, read) =
+            search_tool_use(t.path(), "toolu_X", std::time::SystemTime::now()).unwrap();
+        assert!(found.is_empty(), "{found:?}");
+        assert_eq!(read, 2 * other.len() as u64, "the two recent files only");
+
+        // Session b: its stale parent holds the call; its recent subagent
+        // does not. Neither the parent nor session a's stale subagent is
+        // read.
+        write_aged(&dir.join("b.jsonl"), &call, stale);
+        write_aged(&dir.join("b/subagents/agent-c.jsonl"), &other, fresh);
+        let (found, read) =
+            search_tool_use(t.path(), "toolu_X", std::time::SystemTime::now()).unwrap();
+        assert!(found.is_empty(), "{found:?}");
+        assert_eq!(read, 3 * other.len() as u64);
+
+        // A recent subagent holding the call is found, under its parent.
+        write_aged(&dir.join("b/subagents/agent-d.jsonl"), &call, fresh);
+        let (found, _) =
+            search_tool_use(t.path(), "toolu_X", std::time::SystemTime::now()).unwrap();
+        assert_eq!(
+            found,
+            vec![("b".to_string(), dir.join("b/subagents/agent-d.jsonl"))]
+        );
+    }
+
+    /// Bytes one search reads on a profile the shape the AB-190 review
+    /// measured at a busy moment: 17 recent sessions with 78.8 MB of
+    /// transcript between them and 145 subagent files of 126.5 MB, of which
+    /// 15 are recent. Each recent file wrote 100 KiB in the window. Prints
+    /// the bytes read and the time for a call no transcript holds. Run with
+    /// `cargo test --release -p autobahn-client measure_search -- --ignored
+    /// --nocapture`.
+    #[test]
+    #[ignore = "a measurement; writes 205 MB"]
+    fn measure_search_on_a_busy_profile() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("projects/-Users-x-repo");
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let old_ms = now_ms - 2 * OWNER_MTIME.as_millis() as i64;
+        // `total` bytes, the last 100 KiB of them written in the window.
+        let body = |total: usize| {
+            let line = stamped(old_ms, 1000);
+            let recent_line = stamped(now_ms, 1000);
+            let mut s = String::with_capacity(total + line.len());
+            while s.len() + 100 * 1024 < total {
+                s.push_str(&line);
+            }
+            while s.len() < total {
+                s.push_str(&recent_line);
+            }
+            s
+        };
+        let parent = body(78_800_000 / 17);
+        let agent = body(126_500_000 / 145);
+        let stale = OWNER_MTIME + Duration::from_secs(60);
+        let mut files = 0u64;
+        for i in 0..17 {
+            write_aged(&dir.join(format!("s{i}.jsonl")), &parent, Duration::ZERO);
+            files += parent.len() as u64;
+            // 145 subagent files over 17 sessions, 15 of them recent.
+            for j in 0..(145 / 17 + usize::from(i < 145 % 17)) {
+                let age = if j == 0 && i < 15 {
+                    Duration::ZERO
+                } else {
+                    stale
+                };
+                write_aged(
+                    &dir.join(format!("s{i}/subagents/agent-{j}.jsonl")),
+                    &agent,
+                    age,
+                );
+                files += agent.len() as u64;
+            }
+        }
+        let start = std::time::Instant::now();
+        let (found, read) =
+            search_tool_use(t.path(), "toolu_none", std::time::SystemTime::now()).unwrap();
+        let took = start.elapsed();
+        assert!(found.is_empty());
+        println!("profile {files} bytes; one search read {read} bytes in {took:?}");
     }
 
     #[test]
