@@ -244,9 +244,28 @@ and a `v<digit>` tag builds the server's Debian package.
   new client, which upgrades its state file to schema 2 first.
 - autobahn-client: on Linux, dispatch refuses a kernel older than 5.3,
   which has no `pidfd_open` for recovery to watch a worker with.
+- A client.toml with `[sweep]` is refused by 0.1.25 and older clients.
+  Upgrade every client that reads the file before adding it (AB-80).
+- The job-end sweep now leaves `sccache`, `gpg-agent` and
+  `git-credential-cache--daemon` running by default, without any change to
+  client.toml. `[sweep] keep = []` kills them as before. `ssh` is not in the
+  default; with ssh `ControlPersist` masters, add `ssh` to `[sweep] keep`
+  (AB-80).
 
 ### Added
 
+- autobahn-client: client.toml's `[sweep]` table (AB-80). `keep` lists
+  executable names a job's end leaves running and names in the job's warnings;
+  the default is `sccache`, `gpg-agent` and `git-credential-cache--daemon`. `engines` adds names to the inference
+  engines stopped while a job runs.
+- autobahn-client: every 30 s while a worker runs, the supervisor stops any
+  of its processes that is an inference engine listening on a TCP port
+  (`llama-server`, `ollama`, `vllm`, `mlx_lm.server`, `sglang.launch_server`,
+  or a `[sweep] engines` name), and says so in the job's warnings and
+  supervisor.log. Warnings about killed processes name the TCP ports they were
+  listening on. The worker prompt now tells the worker not to start an
+  inference server on this machine, which changes the prompt template version
+  recorded on attempts (AB-80).
 - autobahn-client: the MCP `dispatch` tool takes an optional `repo_url`, the
   URL of the repository a task with no handoff works in. It replaces the
   project's repository URL as the URL the job's remote must fetch from, is
@@ -282,6 +301,22 @@ and a `v<digit>` tag builds the server's Debian package.
 - autobahn-client: client.toml's `[push]` table lists the push URLs,
   `core.sshCommand` values and `remote.<r>.receivepack` values a dispatched
   job may push with (AB-191).
+- autobahn-client: `review_tier` (MCP) and `autobahn-client review-tier`
+  classify an attempt's diff as T0 (mechanical), T1 (docs and tests
+  outside `src/`) or T2 (full review), with always-full paths and
+  identifiers from built-in defaults and the repository's
+  `.autobahn/review-tiers.toml` (whose `light_docs = false` makes T1 test
+  files only, as this repository sets it, read at the attempt's base). It
+  gives T2 for a task rejected before, a head that does not contain the
+  base, and a text file whose changed lines it could not read.
+  client.toml's new `[review]` table turns the tiers on (`tiers`, off by
+  default, so every review stays full) and names a T1 reviewer's model
+  (`t1_model`). 0.1.25 and older clients refuse a client.toml that has
+  `[review]`. `review_attempt` takes `tier` and records it as
+  `prompt_template` `cs:review/t1` or `cs:review/t2` (AB-149).
+- autobahn-server: `project_usage` reports `review_templates`, each
+  review `prompt_template` with its reviews, verdicts and usage, and
+  `task_usage`'s review lines carry their template (AB-149).
 - autobahn-server: `attempts-compress` compresses attempt trajectories and
   diffs still stored as plain text, in the foreground, and prints the
   bytes before and after (AB-184).
@@ -424,7 +459,13 @@ and a `v<digit>` tag builds the server's Debian package.
   with the old one in `switched_from`. The background recording moves to
   the current session. With no tool-use id, or no single transcript holding
   it, the call records the old session as before and its note says so. A
-  call with `session_id` records that session.
+  call with `session_id` records that session. A call made by a Claude Code
+  subagent records the subagent's parent session (AB-190).
+- autobahn-client: a dispatched job could be stopped as idle while its worker
+  was printing, in 0.1.10 to 0.1.25, when a progress check's `git rev-parse`
+  was slow: the 10 s check timed out before it had read the worker's log, and
+  logged nothing. The files are now read first, a git call that times out
+  keeps the last `HEAD`, and `supervisor.log` records each timeout (AB-194).
 
 ## 0.1.25 - 2026-12-11
 

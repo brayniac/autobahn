@@ -132,6 +132,9 @@ pub struct ReviewLine {
     pub attempt: String,
     pub model: Option<String>,
     pub verdict: String,
+    /// The reviewer's brief as recorded, such as `cs:review/t1` for a light
+    /// review (AB-149).
+    pub prompt_template: Option<String>,
     pub usage: Option<Usage>,
 }
 
@@ -203,10 +206,26 @@ pub struct WorkerUsage {
     pub cost_per_accepted_task_usd: Option<f64>,
 }
 
+/// A project's reviews with one `prompt_template`: how many, their
+/// verdicts and their usage. Review tiers record `cs:review/t1` and
+/// `cs:review/t2` (AB-149), so this compares cost and outcome by tier.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct TemplateUsage {
+    /// Absent for reviews recorded without one.
+    pub prompt_template: Option<String>,
+    pub reviews: usize,
+    pub accepted: usize,
+    pub rejected: usize,
+    pub totals: UsageTotals,
+}
+
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct ProjectUsage {
     pub project: String,
     pub workers: Vec<WorkerUsage>,
+    /// Every review of the project's attempts, by `prompt_template`,
+    /// ordered by template with reviews that have none first.
+    pub review_templates: Vec<TemplateUsage>,
     /// Lead-session usage, reported for the project as a whole.
     pub lead: LeadTotals,
     pub note: &'static str,
@@ -293,7 +312,7 @@ pub struct PeriodUsage {
     pub note: &'static str,
 }
 
-#[derive(sqlx::FromRow)]
+#[derive(Clone, sqlx::FromRow)]
 struct UsageCols {
     input_tokens: Option<i64>,
     output_tokens: Option<i64>,
@@ -448,6 +467,7 @@ struct ReviewRow {
     attempt_id: String,
     model: Option<String>,
     verdict: String,
+    prompt_template: Option<String>,
     #[sqlx(flatten)]
     usage: UsageCols,
 }
@@ -514,7 +534,7 @@ impl Service {
         .fetch_all(&self.pool)
         .await?;
         let reviews: Vec<ReviewRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT r.id, r.attempt_id, r.model, r.verdict, {} FROM reviews r \
+            "SELECT r.id, r.attempt_id, r.model, r.verdict, r.prompt_template, {} FROM reviews r \
              JOIN attempts a ON a.id = r.attempt_id WHERE a.task_id = ? \
              ORDER BY r.created_at ASC, r.id ASC",
             prefixed("r")
@@ -548,6 +568,7 @@ impl Service {
                     attempt: r.attempt_id,
                     model: r.model,
                     verdict: r.verdict,
+                    prompt_template: r.prompt_template,
                     usage,
                 }
             })
@@ -604,7 +625,7 @@ impl Service {
         .fetch_all(&self.pool)
         .await?;
         let reviews: Vec<ReviewRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT r.id, r.attempt_id, r.model, r.verdict, {} FROM reviews r \
+            "SELECT r.id, r.attempt_id, r.model, r.verdict, r.prompt_template, {} FROM reviews r \
              JOIN attempts a ON a.id = r.attempt_id JOIN tasks t ON t.id = a.task_id \
              WHERE t.project_id = ?",
             prefixed("r")
@@ -612,6 +633,25 @@ impl Service {
         .bind(&p.id)
         .fetch_all(&self.pool)
         .await?;
+        let mut templates: BTreeMap<Option<String>, TemplateUsage> = BTreeMap::new();
+        for r in &reviews {
+            let t = templates
+                .entry(r.prompt_template.clone())
+                .or_insert_with(|| TemplateUsage {
+                    prompt_template: r.prompt_template.clone(),
+                    reviews: 0,
+                    accepted: 0,
+                    rejected: 0,
+                    totals: UsageTotals::default(),
+                });
+            t.reviews += 1;
+            match r.verdict.as_str() {
+                "accept" => t.accepted += 1,
+                "reject" => t.rejected += 1,
+                _ => {}
+            }
+            t.totals.add(r.usage.clone().usage().as_ref());
+        }
         let mut by_attempt: HashMap<String, Vec<ReviewRow>> = HashMap::new();
         for r in reviews {
             by_attempt.entry(r.attempt_id.clone()).or_default().push(r);
@@ -682,6 +722,7 @@ impl Service {
         Ok(ProjectUsage {
             project: p.key,
             workers,
+            review_templates: templates.into_values().collect(),
             lead,
             note: COST_NOTE,
         })

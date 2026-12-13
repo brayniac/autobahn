@@ -3581,6 +3581,7 @@ Every client.toml key:
 | `workers.<name>.token_env` | the variable's name, next call; its value is read from the client's environment, which is fixed when the client starts, so a new value needs a restart |
 | `workers.<name>.env` | the names, next `dispatch`; the values are read from the client's environment at start, so a variable the client did not start with is not passed until a restart |
 | `gc.*` | next sweep (at start and hourly) |
+| `sweep.*` | next `dispatch`; a job already started keeps the spec it started with |
 
 Read once at start, not from client.toml, and so needing a restart: the
 client's own environment (`AUTOBAHN_TOKEN`, the values `token_env` and `env`
@@ -3668,6 +3669,12 @@ progress:
   `pi-session-jsonl` worker.
 - The worktree's `HEAD` (`git rev-parse --verify HEAD`): a new commit.
 - `.autobahn-handoff.md`: its length and modification time.
+
+The files and the process group are read first, then `HEAD`, and each of the
+two parts has its own 10 s timeout (AB-194). A git call that times out or
+fails leaves `HEAD` as last read, so it does not hide the other changes. A
+timeout of either part is written to `supervisor.log`. When the file reads
+time out, the check finds nothing.
 
 It also counts as progress when a member of the worker's process group has a
 live child in another process group. This is the rule for a worker waiting on
@@ -3944,7 +3951,8 @@ a job: at the start of `after_worker`, in the stop path once the group is
 killed, and in recovery once the worker's group is killed. Each round reads
 the process table with `procs::scan_job_processes`, which signals nothing,
 and sends SIGKILL to each process the scan found to be the job's, after
-reading its start time again so a reused pid is not signalled. Rounds are
+reading its start time again so a reused pid is not signalled. A process on
+the `[sweep]` keep list (below) is not signalled. Rounds are
 100 ms apart and end when a scan finds none (at most 50 rounds). A process
 is the job's when either:
 
@@ -3966,12 +3974,16 @@ never by its arguments:
 
 - "the worker left N process(es) running outside its process group;
   killed: pid 2043 /bin/bash in .../worktree, ..."
+- "the worker left N process(es) on the [sweep] keep list; kept running:
+  pid 2050 /opt/homebrew/bin/sccache in ..." (AB-80).
 - "processes the worker started were still running after the job-end kill:
   ..." when the rounds ran out.
 - "processes not found to be this job's (...) have their working directory
   in the job directory and were left running: ..." for the rest.
 
-At most ten processes are listed per warning, then "and N more".
+At most ten processes are listed per warning, then "and N more". A process
+that was signalled and was listening on TCP ports has them in its entry:
+"... listening on port 8080" (AB-80).
 
 Decided: the environment entry first. The supervisor sets
 `AUTOBAHN_WORKER=<id>` after the worker's allowlist (`dispatch.rs`, step 8),
@@ -4046,9 +4058,66 @@ Not covered:
   environment is readable and has no entry, or another job's. Linux returns
   any same-user environment, so this applies only to `env -i`.
 - A process with a controlling terminal and an unreadable environment,
-  which rule 2 leaves to the lead. A
-daemon the worker started and other jobs now use (a build cache server,
-say) carries the entry and is killed; the next user starts another.
+  which rule 2 leaves to the lead.
+
+**The keep list** (AB-80). A daemon the worker started and other jobs and
+sessions now use, such as a compiler cache server, carries the entry.
+client.toml's `[sweep] keep` lists executable names the sweep leaves running;
+the default is `sccache`, `gpg-agent` and `git-credential-cache--daemon`. A
+list set in client.toml replaces the default, and `[]` keeps none. A name is
+compared with the executable's file name, without " (deleted)", which Linux
+appends after the binary is replaced. git runs its builtins as `git
+<builtin>`, so a process of `git` also has the name `git-<first argument>`;
+without that the credential cache daemon, `git credential-cache--daemon`,
+would not match. The dispatcher copies `[sweep]` into the job's spec; a spec
+from before AB-80 gets the default.
+
+`ssh` is not in the default. A kept `ssh` would include a worker's `ssh -fN
+-L` tunnel, which would then run indefinitely. A kept `ControlPersist` master
+would also lose its `ProxyCommand` child, which carries the entry under
+another name and is killed. A user with `ControlPersist` masters adds `ssh`
+to `[sweep] keep`.
+
+The list applies to the sweep and to the engine check below. It does not
+apply to the kills of process groups (the worker's group, and on the stop
+path the groups of its running tool calls). A daemon that moves to a process
+group of its own when it starts, as sccache and gpg-agent do (seen on macOS),
+has left those groups. `git
+credential-cache--daemon` stays in the group of the command that started it,
+and is killed when that group is.
+
+**Inference engines while the worker runs** (AB-80). Every 30 s the
+supervisor runs `procs::find_job_engines` and sends SIGTERM to each engine,
+then SIGKILL 5 s later if it is still running. A process is taken only when
+all of these hold:
+
+- its environment has the job's `AUTOBAHN_WORKER` entry (rule 1 only; rule 2
+  is for what is left after the worker);
+- it has a listening TCP socket;
+- its executable name is `llama-server`, `ollama` or in `[sweep] engines`,
+  or its command line runs `vllm`, `mlx_lm.server` or `sglang.launch_server`:
+  as `argv[0]`, as `-m <module>` or a submodule, or as the script path an
+  interpreter runs;
+- its name is not on the keep list.
+
+Only known engines are stopped during the job, because tests start servers.
+The job's warnings and supervisor.log name each engine stopped, with its
+ports. The end-of-job sweep kills any that outlives the worker before its
+SIGKILL.
+
+The check is awaited inside its arm of the worker loop's `select!`
+(`supervisor.rs`), so the loop handles nothing else until the scan returns.
+It took 8-11 ms on a macOS machine with about 980 processes. A read of
+`/proc/<pid>/environ` that hangs on Linux would stall deadline and cancel
+handling for as long as it hangs, as it would stall the job-end sweep. This
+is a known limit and is not handled.
+
+Not found by the engine check: a process started with `env -i` or by launchd,
+an Apple platform binary (its environment cannot be read), an engine that
+listens only on a Unix socket, one started and gone between two checks, and
+an engine under another name that `[sweep] engines` does not list, including
+`python -m mlx_lm server`. The job-end sweep still ends the last two kinds if
+they are left running and marked.
 
 Tests: `the_job_end_sweep_takes_only_the_jobs_processes` and
 `the_job_end_kills_what_the_worker_orphaned` (rows 62 and 63);
@@ -4058,6 +4127,14 @@ for the ancestor condition, and
 `the_job_end_scan_skips_a_process_with_a_terminal`, whose process has a
 pty from `openpty` as its controlling terminal, for the terminal condition.
 All three assert on `scan_job_processes` only.
+
+For AB-80: `the_job_end_keeps_a_process_on_the_keep_list` (a helper copied to
+the name `sccache`), `an_engine_is_stopped_while_the_job_runs` (a helper
+named `llama-server`, at the real 30 s interval),
+`only_known_engines_are_stopped_while_the_job_runs` (a test server and a kept
+name survive; a configured engine that ignores SIGTERM gets SIGKILL), and
+the unit tests `engines_are_recognised_by_command_line` and
+`a_listening_socket_is_reported_with_its_port`.
 
 #### 8. Tests
 
@@ -6491,13 +6568,20 @@ tool-use id in the request's `_meta["claudecode/toolUseId"]`, and the
 caller's transcript already holds an assistant `tool_use` block with that
 id when the call arrives (captured with Claude Code 2.1.346 in
 `crates/autobahn-client/tests/fixtures/claude-code-mcp-tool-call.json`).
-The client reads the last 256 KiB of the session transcripts under
-`<profile>/projects/*/` modified in the last 10 minutes (at most 64, newest
-first) and keeps those holding that block. When exactly one does and it is
-not the default's, the call records the default's new messages, then that
-session's; the result names the session recorded in `session_id`, the
-default in `switched_from` and what was recorded of it in
-`default_session`, and the background timer moves from the default to the
+The client searches the sessions under `<profile>/projects/*/` whose
+transcript or a subagent's transcript was modified in the last 10 minutes
+(at most 64, newest first) for the block, reading only those transcripts
+modified in that window. It reads each from the end, 256 KiB at a time,
+and stops at 16 MiB, at the start of the file, or after a chunk whose
+earliest line is timed before the window, whichever comes first. A call
+a subagent made holds its block in
+`<session>/subagents/agent-<agent>.jsonl`, which is searched too, and is
+attributed to the parent session, since that session's recording reads
+its whole subagent directory. When exactly one session holds the block
+and it is not the default's, the call records the default's new messages,
+then that session's; the result names the session recorded in
+`session_id`, the default in `switched_from` and what was recorded of it
+in `default_session`, and the background timer moves from the default to the
 session recorded. With no tool-use id in the request, or no transcript or
 several holding it, the call records the default and the note says which
 case it was. A transcript is never taken for being newer: two Claude Code
@@ -6554,7 +6638,11 @@ model and of their reviews divided by the accepted tasks. Its `lead` field
 reports the project's lead-session usage as a whole: every window in
 `totals`, split into `attributed` (windows attributed to one task) and
 `unattributed`, and the number of sessions. Lead usage is not split among
-workers. `task_usage` lists the lead windows attributed to the task in
+workers. Its `review_templates` field groups every review of the
+project's attempts by `prompt_template` (reviews, accepts, rejects and
+usage), which compares review tiers (see "Review tiers");
+`task_usage`'s review lines carry the template too. `task_usage` lists the
+lead windows attributed to the task in
 `lead_windows`, sums them in `lead_totals`, and includes them in `total`.
 
 `usage_by_day` (MCP) and `GET /api/projects/{key}/usage/daily` return a
@@ -6678,6 +6766,82 @@ trailing whitespace, a version that is not 64 lowercase hex characters,
 the sha256 of empty input (what a hash command prints when it read
 nothing), and either field over 256 bytes. Attempts follow the same
 rules.
+
+### Review tiers
+
+autobahn-client's `review_tier` (MCP) decides how deep the review of a
+worker's attempt should be (AB-149). It diffs `base` (the job's
+`base_commit`) to `head` (default HEAD) and returns one of three tiers:
+
+| Tier | Review | When |
+| --- | --- | --- |
+| T0, mechanical | Waived only with the owner's agreement; without it, reviewed at T1. | Every changed file is a lockfile, a manifest (`Cargo.toml`, `package.json`, `pyproject.toml`) whose only changed lines are `version` lines, or `CHANGELOG.md`, and at least one is a lockfile or manifest. |
+| T1, light | The brief in the delegate skill's `references/review-t1.md`: every handoff claim against the diff, a mutation check of every changed or added test, and the merge and gates. | Every changed file is a doc or a test file, and none is under a `src/` directory. |
+| T2, full | Every `cs:review` mandate. | Anything else, and always when an always-full rule matches. |
+
+The always-full rules give T2 whatever the diff's size and are checked
+first:
+
+- `head` does not contain `base` (base is not an ancestor of head);
+- a changed path matches a `full_paths` glob;
+- an added or removed line of a file that is not a doc (test files
+  included) contains a `full_identifiers` substring (case-sensitive);
+- the changed lines of a text file could not be read from the patch (its
+  line count from `--numstat` does not match the lines found for its path),
+  so the identifier rule could not be applied to it. Every diff is read
+  with `--text`, so a file git would treat as binary (a NUL byte, or a
+  `binary` attribute the change adds) has its lines read too, and the
+  patch with default context, as `--numstat` counts with it;
+- a test file is deleted (a rename counts as a delete and an add);
+- `.autobahn/review-tiers.toml` itself changes;
+- an earlier attempt of the task has a `reject` review (`list_attempts`),
+  or `list_attempts` returned its limit of 100 attempts, so a reject of an
+  older attempt cannot be ruled out.
+
+The rules are built-in defaults (in `crates/autobahn-client/src/review_tier.rs`:
+docs are `*.md`, `docs/**` and the like; tests are `**/tests/**`, `*_test.rs`,
+`*.test.ts` and the like; migrations, `*.sql`, force-push, `git push`,
+`remove_dir_all`, `DROP TABLE`, `DELETE FROM` always full) plus the
+repository's `.autobahn/review-tiers.toml`, whose lists (`doc_paths`,
+`test_paths`, `full_paths`, `full_identifiers`) add to the defaults. Its
+`light_docs = false` (default true) makes T1 test files only: any doc in
+the diff, the changelog included, gives T2. This repository sets it,
+because the calibration found T1 missed blocking findings in doc diffs. The file
+is read at `base`, not at `head`: a change that edits it is T2, and the edit
+does not apply to its own diff. A `base` older than the file reads only the
+defaults, which can give a lower tier than the file would (here, a doc diff
+is T1 under the defaults and T2 under the file), so the caller must pass the
+commit the attempt started from. This repository's file names its push, delete, lock and token code
+(`git.rs`, `complete.rs`, `procs.rs`, `gc.rs`, `service/auth.rs`,
+migrations, and the functions in them). A glob with no `/` matches the file
+name anywhere; `**` matches any number of whole path segments.
+
+client.toml's `[review]` table decides whether the tier is used:
+
+```toml
+[review]
+tiers = false        # default: every review is T2, and the tier is only reported
+t1_model = "..."     # model of a T1 reviewer; default the session's model
+```
+
+`review_tier` returns `tier` (the rule's), `use_tier` (`tier` with `tiers`
+on, else T2), the `prompt_template` of the review to run (`cs:review/t1`
+or `cs:review/t2`; T1's for T0), `model` for a T1 review, the reasons, and
+each file's class. autobahn-client's `review_attempt` takes `tier` (T1 or
+T2) and records it as the review's `prompt_template`; `project_usage`
+groups reviews by template in `review_templates`, so cost and verdicts
+compare by tier. Every merge still needs its recorded `/cs:review`; the
+tier decides the depth of the attempt's review, not whether one is
+recorded.
+
+`autobahn-client review-tier BASE [HEAD] [--repo DIR] [--rules FILE]`
+prints the classification offline, without the tracker (so an earlier
+reject is not counted) and without client.toml. `--rules` reads the rules
+from a file instead of the file at `base`, to classify past changes with
+today's rules.
+
+The calibration of the tiers against past reviews, and the recommendation
+on turning them on, is the autobahn doc `decisions/2026-12-13-review-tiers`.
 
 ### Changing an attempt's model
 

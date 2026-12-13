@@ -95,6 +95,14 @@ pub struct Hooks {
     /// Overrides the 10 s progress check interval.
     #[serde(default)]
     pub progress_every_ms: Option<u64>,
+    /// Each progress check's read of the worktree's `HEAD` waits this long
+    /// before it starts. Debug builds only.
+    #[serde(default)]
+    pub head_delay_ms: Option<u64>,
+    /// Overrides the 10 s a progress check waits for `HEAD`. Debug builds
+    /// only.
+    #[serde(default)]
+    pub head_timeout_ms: Option<u64>,
     /// Overrides the 60 s between SIGTERM and SIGKILL at the deadline.
     #[serde(default)]
     pub term_grace_ms: Option<u64>,
@@ -141,6 +149,9 @@ pub struct Hooks {
     /// left, use this to make one.
     #[serde(default)]
     pub stage1_keep_release: bool,
+    /// Overrides [`ENGINE_CHECK_EVERY`].
+    #[serde(default)]
+    pub engine_every_ms: Option<u64>,
 }
 
 impl Hooks {
@@ -205,10 +216,24 @@ impl Hooks {
         self.owner_pid.filter(|_| cfg!(debug_assertions))
     }
 
+    fn engine_every(&self) -> Duration {
+        match self.engine_every_ms {
+            Some(ms) if cfg!(debug_assertions) => Duration::from_millis(ms),
+            _ => ENGINE_CHECK_EVERY,
+        }
+    }
+
     fn sweep_scope(&self) -> Option<PathBuf> {
         self.sweep_scope.clone().filter(|_| cfg!(debug_assertions))
     }
 }
+
+/// How often the supervisor looks for an inference engine among the running
+/// worker's processes.
+pub const ENGINE_CHECK_EVERY: Duration = Duration::from_secs(30);
+
+/// How long an engine has after SIGTERM before SIGKILL.
+const ENGINE_TERM_GRACE: Duration = Duration::from_secs(5);
 
 /// How long a supervisor may take from the end of its worker to the end of
 /// the job (`finishing`, `uploading` and the cleanup) before it kills its own
@@ -2575,6 +2600,12 @@ async fn worker_stage(
         sup.worktree().join(HANDOFF_FILE),
         pgid.map(|p| p as i32),
     );
+    if cfg!(debug_assertions) {
+        probe.slow_head(
+            sup.hooks.head_delay_ms.map(Duration::from_millis),
+            sup.hooks.head_timeout_ms.map(Duration::from_millis),
+        );
+    }
     // Where things stand at the start; changes from here are progress.
     probe.check().await;
     // A claude-stream-json worker has finished at its final result event;
@@ -2607,8 +2638,13 @@ async fn worker_stage(
     let mut poll = tokio::time::interval(Duration::from_secs(1));
     poll.tick().await;
     let mut check = tokio::time::interval(sup.hooks.progress_every());
+    // A check that overran is not followed by one for each tick it missed.
+    check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     check.tick().await;
     let grace = sup.hooks.term_grace();
+    let mut engine_check = tokio::time::interval(sup.hooks.engine_every());
+    engine_check.tick().await;
+    let mut engines = EngineWatch::default();
     // Write the deadline fields again when one moves by more than this:
     // 5 s, or half the check interval when that is shorter (in tests).
     let drift = DEADLINE_DRIFT
@@ -2748,6 +2784,10 @@ async fn worker_stage(
                 }
             }
             _ = renew.tick() => renewer.renew("worker running".into()),
+            _ = engine_check.tick() => engines.check(sup).await,
+            _ = tokio::time::sleep_until(engines.next_kill()), if !engines.terminated.is_empty() => {
+                engines.kill_due(sup);
+            }
         }
     };
     Ok(Next::Go(LoopResult {
@@ -2757,6 +2797,95 @@ async fn worker_stage(
         duration: started.elapsed(),
         stop_note,
     }))
+}
+
+/// The inference engines the running worker started that were sent SIGTERM.
+/// One still running [`ENGINE_TERM_GRACE`] later gets SIGKILL. Nothing waits
+/// for them when the worker ends: the job-end sweep kills what is left.
+#[derive(Default)]
+struct EngineWatch {
+    /// Each engine's pid, start time and SIGKILL time, earliest first.
+    terminated: Vec<(i32, procs::StartTime, tokio::time::Instant)>,
+    /// The engines already sent SIGTERM and named in a warning.
+    reported: Vec<(i32, procs::StartTime)>,
+    /// Whether a failed check was already logged.
+    failed: bool,
+}
+
+impl EngineWatch {
+    /// Send SIGTERM to each new engine of the job's, and name it in the
+    /// job's warnings and the supervisor log.
+    async fn check(&mut self, sup: &Sup) {
+        let id = sup.id.clone();
+        let dir = sup.spec.job_dir.clone();
+        let sweep = sup.spec.sweep.clone();
+        let scope = sup.hooks.sweep_scope();
+        let seen = self.reported.clone();
+        let r = tokio::task::spawn_blocking(move || {
+            let scope = procs::Scope::new(scope.as_deref())?;
+            let mut found = procs::find_job_engines(&id, &dir, &sweep.engines, &sweep.keep)?;
+            found.retain(|e| {
+                !seen.contains(&(e.process.pid, e.start.clone()))
+                    && procs::signal_process(e.process.pid, &e.start, libc::SIGTERM, &scope)
+            });
+            Ok(found)
+        })
+        .await
+        .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
+        let found = match r {
+            Ok(f) => f,
+            Err(e) => {
+                if !std::mem::replace(&mut self.failed, true) {
+                    tracing::warn!("job {}: could not check for inference engines: {e}", sup.id);
+                }
+                return;
+            }
+        };
+        if found.is_empty() {
+            return;
+        }
+        let kill_at = tokio::time::Instant::now() + ENGINE_TERM_GRACE;
+        for e in &found {
+            self.reported.push((e.process.pid, e.start.clone()));
+            self.terminated
+                .push((e.process.pid, e.start.clone(), kill_at));
+        }
+        let processes: Vec<procs::Leftover> = found.into_iter().map(|e| e.process).collect();
+        let note = format!(
+            "the worker started an inference engine while it ran; sent SIGTERM, and SIGKILL \
+             {} s later if still running: {}",
+            ENGINE_TERM_GRACE.as_secs(),
+            list_leftovers(&processes)
+        );
+        tracing::warn!("job {}: {note}", sup.id);
+        let _ = sup.save(|s| s.job.warnings.push(note));
+    }
+
+    /// When the next SIGKILL is due; now when there is none.
+    fn next_kill(&self) -> tokio::time::Instant {
+        self.terminated
+            .first()
+            .map_or_else(tokio::time::Instant::now, |t| t.2)
+    }
+
+    fn kill_due(&mut self, sup: &Sup) {
+        let now = tokio::time::Instant::now();
+        let scope = match procs::Scope::new(sup.hooks.sweep_scope().as_deref()) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!("job {}: could not stop an inference engine: {e}", sup.id);
+                self.terminated.clear();
+                return;
+            }
+        };
+        self.terminated.retain(|(pid, start, at)| {
+            if *at > now {
+                return true;
+            }
+            procs::signal_process(*pid, start, libc::SIGKILL, &scope);
+            false
+        });
+    }
 }
 
 /// Write the deadline fields as of now before the worker is sent SIGTERM.
@@ -3155,6 +3284,13 @@ fn sweep_notes(r: std::io::Result<procs::SweepReport>) -> Vec<String> {
             list_leftovers(&r.killed)
         ));
     }
+    if !r.kept.is_empty() {
+        notes.push(format!(
+            "the worker left {} process(es) on the [sweep] keep list; kept running: {}",
+            r.kept.len(),
+            list_leftovers(&r.kept)
+        ));
+    }
     if !r.left.is_empty() {
         notes.push(format!(
             "processes the worker started were still running after the job-end kill: {}",
@@ -3180,8 +3316,9 @@ async fn sweep_leftovers(sup: &Sup) {
     let dir = sup.spec.job_dir.clone();
     let start = sup.st().worker.map(|w| w.start);
     let scope = sup.hooks.sweep_scope();
+    let keep = sup.spec.sweep.keep.clone();
     let r = tokio::task::spawn_blocking(move || {
-        procs::sweep_job_processes(&id, &dir, start.as_ref(), scope.as_deref())
+        procs::sweep_job_processes(&id, &dir, start.as_ref(), &keep, scope.as_deref())
     })
     .await
     .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));

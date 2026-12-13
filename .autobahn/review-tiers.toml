@@ -1,0 +1,65 @@
+# Review tier rules for this repository (AB-149; docs/design.md, "Review
+# tiers"). autobahn-client's review_tier reads this file at the attempt's
+# base commit, so a change to it takes effect only after it merges, and a
+# change to it always gets a full review. Each list adds to the built-in
+# defaults in crates/autobahn-client/src/review_tier.rs.
+
+# T1 is test files only here: a diff with a doc in it (design docs, journal
+# entries, the changelog) is T2. The AB-149 calibration (autobahn doc
+# decisions/2026-12-13-review-tiers) found a T1 review missed the blocking
+# findings of three doc diffs (AB-46, AB-48, AB-140).
+light_docs = false
+
+# Files whose change always gets a full (T2) review, whatever the diff's size.
+# A file under src/, or one that is neither a doc nor a test, is T2 without
+# this list, and every entry below names such a file today. An entry changes
+# the tier only for a doc or test file outside src/; it also names the file
+# in review_tier's reasons.
+full_paths = [
+    # Push, force-push and branch deletion.
+    "crates/autobahn-client/src/git.rs",
+    "crates/autobahn-client/src/complete.rs",
+    # Lock files, process groups and signals.
+    "crates/autobahn-client/src/procs.rs",
+    # Deletes job directories and worktrees.
+    "crates/autobahn-client/src/gc.rs",
+    # Server tokens and authentication.
+    "crates/autobahn-server/src/service/auth.rs",
+    # Schema migrations.
+    "crates/autobahn-server/migrations/**",
+    # Release and CI scripts that publish.
+    ".rack-release.sh",
+    ".rack-ci.toml",
+]
+
+# Substrings that, on an added or removed line of any file that is not a
+# doc (tests included), always get a full review. Case-sensitive. They name
+# this repository's push, delete, lock and token functions, and git
+# arguments as they appear in Rust (`&["push", ...]`).
+full_identifiers = [
+    # git.rs and supervisor.rs push functions; git arguments.
+    'push_no_verify',
+    'push_with',
+    'push_side_branch',
+    'push_target',
+    '"push"',
+    '"--delete"',
+    '"-D"',
+    # gc.rs, dispatch.rs and supervisor.rs deletion.
+    'remove_worktree',
+    'remove_job_worktree',
+    'remove_path',
+    # procs.rs, dispatch.rs, gc.rs and jobfiles.rs locks.
+    'try_lock',
+    'lock_blocking',
+    'take_task_lock',
+    'task_lock',
+    'slot_lock',
+    'lock_gc',
+    # Server auth and tokens.
+    'create_token',
+    'revoke_token',
+    'hash_token',
+    'resolve_token',
+    'authenticate',
+]

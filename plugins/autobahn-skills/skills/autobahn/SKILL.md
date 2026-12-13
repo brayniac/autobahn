@@ -45,6 +45,7 @@ recorded for a commit that was not pushed.
 | `get_task` | autobahn | a task, its latest handoff and its history |
 | `list_handoffs` | autobahn | earlier handoffs, newest first |
 | `list_attempts` | autobahn | a task's worker runs and their reviews |
+| `review_tier` | autobahn-client | how deep to review a worker's run (T0, T1, T2), from its diff |
 | `review_attempt` | autobahn-client | record your verdict on a worker's run, claim by claim, with the reviewer subagent's usage since its last review |
 | `subagent_usage` | autobahn-client | a subagent's cumulative token usage; not for recording a review |
 | `record_lead_usage` | autobahn-client | record a lead session's token usage for its project; see the `lead-resume` and `lead-suspend` skills |
@@ -57,7 +58,7 @@ recorded for a commit that was not pushed.
 | `write_doc` | autobahn | record something the next person needs beyond this task |
 
 `list_workers`, `dispatch`, `wait_job`, `job_status`, `cancel_job`,
-`extend_job`, `list_attempts`, `review_attempt` and `subagent_usage` are for delegating; see the `delegate`
+`extend_job`, `list_attempts`, `review_tier`, `review_attempt` and `subagent_usage` are for delegating; see the `delegate`
 skill. Record a review with the client's `review_attempt`, not the
 server's: the client's reads the reviewer's usage from its transcript.
 

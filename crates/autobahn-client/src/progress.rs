@@ -15,8 +15,9 @@ pub const PROGRESS_EVERY: Duration = Duration::from_secs(10);
 /// How long a worker has to exit after SIGTERM before its group gets
 /// SIGKILL.
 pub const TERM_GRACE: Duration = Duration::from_secs(60);
-/// The longest one progress check may take; one that takes longer finds
-/// nothing.
+/// The longest each part of a progress check may take: reading the files and
+/// processes, then the git call. File reads that take longer find nothing; a
+/// git call that takes longer leaves `HEAD` as last read.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// What the supervisor saw that counts as progress.
@@ -135,6 +136,9 @@ pub struct Probe {
     pgid: Option<i32>,
     repo: Option<Repo>,
     last: Option<Marks>,
+    head_timeout: Duration,
+    /// Test hook: how long each read of `HEAD` waits before it starts.
+    head_delay: Option<Duration>,
 }
 
 impl Probe {
@@ -153,41 +157,64 @@ impl Probe {
             pgid,
             repo: None,
             last: None,
+            head_timeout: CHECK_TIMEOUT,
+            head_delay: None,
         }
+    }
+
+    /// Test hook: make each read of `HEAD` wait `delay` first, and, when
+    /// `timeout` is given, give up on it after that long.
+    pub fn slow_head(&mut self, delay: Option<Duration>, timeout: Option<Duration>) {
+        self.head_delay = delay;
+        self.head_timeout = timeout.unwrap_or(self.head_timeout);
     }
 
     /// The progress since the last call, if any. The first call records
     /// where things stand and reports a running tool call only.
+    ///
+    /// The files are read before git is asked for `HEAD`, and each has its
+    /// own timeout, so a slow git call does not discard output progress.
+    /// Timeouts are logged, which in the supervisor writes to
+    /// `supervisor.log`.
     pub async fn check(&mut self) -> Option<Kind> {
-        tokio::time::timeout(CHECK_TIMEOUT, self.check_inner())
-            .await
-            .ok()
-            .flatten()
-    }
-
-    async fn check_inner(&mut self) -> Option<Kind> {
-        let head = self.head().await;
         let (log, traj, handoff, pgid) = (
             self.log.clone(),
             self.trajectory_dir.clone(),
             self.handoff.clone(),
             self.pgid,
         );
-        let (marks, tool_call) = tokio::task::spawn_blocking(move || {
+        let files = tokio::task::spawn_blocking(move || {
             let marks = Marks {
                 log: file_mark(&log),
                 trajectory: tree_mark(&traj),
-                head,
+                head: None,
                 handoff: file_mark(&handoff),
             };
             let tool_call =
                 pgid.is_some_and(|g| crate::procs::child_outside_group(g).unwrap_or(false));
             (marks, tool_call)
-        })
-        .await
-        .ok()?;
+        });
+        let (mut marks, tool_call) = match tokio::time::timeout(CHECK_TIMEOUT, files).await {
+            Ok(read) => read.ok()?,
+            Err(_) => {
+                tracing::warn!("progress check timed out after {CHECK_TIMEOUT:?}");
+                return None;
+            }
+        };
+        let head = match tokio::time::timeout(self.head_timeout, self.head()).await {
+            Ok(head) => head,
+            Err(_) => {
+                tracing::warn!(
+                    "progress check: reading HEAD with git timed out after {:?}",
+                    self.head_timeout
+                );
+                None
+            }
+        };
+        marks.head = head.or_else(|| self.last.as_ref().and_then(|l| l.head.clone()));
         let kind = self.last.as_ref().and_then(|l| {
-            if l.head != marks.head {
+            // A first successful read of `HEAD` is not a commit.
+            if l.head.is_some() && l.head != marks.head {
                 Some(Kind::Commit)
             } else if l.handoff != marks.handoff {
                 Some(Kind::Handoff)
@@ -202,6 +229,9 @@ impl Probe {
     }
 
     async fn head(&mut self) -> Option<String> {
+        if let Some(delay) = self.head_delay {
+            tokio::time::sleep(delay).await;
+        }
         if self.repo.is_none() {
             self.repo = Repo::open(&self.worktree).await.ok();
         }
@@ -475,6 +505,62 @@ mod tests {
             .open(p)
             .unwrap();
         f.write_all(s.as_bytes()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_git_timeout_keeps_output_progress_and_the_last_head() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(ok.success(), "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "one"]);
+        let log = tmp.path().join("worker.log");
+        let mut probe = Probe::new(
+            log.clone(),
+            tmp.path().join("trajectory"),
+            repo.clone(),
+            tmp.path().join("handoff"),
+            None,
+        );
+        let slow = |p: &mut Probe| {
+            p.slow_head(
+                Some(Duration::from_secs(60)),
+                Some(Duration::from_millis(10)),
+            )
+        };
+        let quick = |p: &mut Probe| p.slow_head(None, Some(CHECK_TIMEOUT));
+
+        // The baseline has no `HEAD`, but has the files.
+        slow(&mut probe);
+        assert_eq!(probe.check().await, None);
+        append(&log, "a");
+        assert_eq!(probe.check().await, Some(Kind::Output));
+        // The first `HEAD` read is not a commit.
+        quick(&mut probe);
+        assert_eq!(probe.check().await, None);
+        // A timeout keeps that `HEAD`, so neither it nor the next read is
+        // a commit.
+        slow(&mut probe);
+        assert_eq!(probe.check().await, None);
+        quick(&mut probe);
+        assert_eq!(probe.check().await, None);
+        // A commit made while git is slow is seen once it answers.
+        git(&["commit", "-q", "--allow-empty", "-m", "two"]);
+        slow(&mut probe);
+        assert_eq!(probe.check().await, None);
+        quick(&mut probe);
+        assert_eq!(probe.check().await, Some(Kind::Commit));
     }
 
     #[test]
