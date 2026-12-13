@@ -167,6 +167,8 @@ async fn world(ui_exclude: &[&str]) -> World {
         .record_attempt(
             &worker,
             &NewAttempt {
+                job_id: None,
+                served_models: None,
                 task: "WEB-1".into(),
                 agent: AgentInfo {
                     agent: "pi".into(),
@@ -1270,6 +1272,8 @@ const DAY: i64 = 86_400_000;
 /// A failed attempt recorded by worker `pi` on `task`.
 fn failed_attempt(task: &str) -> NewAttempt {
     NewAttempt {
+        job_id: None,
+        served_models: None,
         task: task.into(),
         agent: AgentInfo {
             agent: "pi".into(),
@@ -2462,6 +2466,8 @@ async fn usage_attempt(
         .record_attempt(
             who,
             &NewAttempt {
+                job_id: None,
+                served_models: None,
                 task: task.into(),
                 agent: AgentInfo {
                     agent: "pi".into(),

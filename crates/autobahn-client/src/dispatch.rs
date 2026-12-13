@@ -27,7 +27,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use autobahn_types::{
     AgentInfo, Attempt, CodeRef, Handoff, NewAttempt, NewHandoff, TextSource, redact_repo_url,
-    usage,
+    served, usage,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -2796,6 +2796,11 @@ pub(crate) fn attach_trajectory(
     let job_dir_real = job_dir.canonicalize().ok();
     let dir = job_dir.join(TRAJECTORY_DIR);
     let only = stdout_only.then_some(TRAJECTORY_STDOUT_FILE);
+    // The served models are read from the trajectory files even when the
+    // trajectory itself is left out of the request: they are model ids, not
+    // content, and they are what flags a gateway that served a different
+    // model than the one asked for.
+    attempt.served_models = served_models_of_files(&dir, only, attempt.trajectory_format.as_deref());
     match read_trajectory(
         &dir,
         only,
@@ -2837,8 +2842,35 @@ pub(crate) fn attach_trajectory(
 /// however large the files are. `None` if the format has none or a file is
 /// not a readable regular file with UTF-8 lines.
 fn usage_of_files(dir: &Path, only: Option<&str>, format: Option<&str>) -> Option<usage::Usage> {
-    use std::os::unix::fs::OpenOptionsExt;
     let mut ex = usage::LineExtractor::new(format?)?;
+    feed_trajectory_files(dir, only, &mut |l| ex.feed(l)).and_then(|_| ex.finish())
+}
+
+/// The distinct served models read from the trajectory files, one line at a
+/// time, with the same line-length guard as [`usage_of_files`]. `None` for a
+/// format that does not record response models (only pi does) or when a file
+/// is not a readable regular file.
+fn served_models_of_files(
+    dir: &Path,
+    only: Option<&str>,
+    format: Option<&str>,
+) -> Option<Vec<String>> {
+    if format != Some(autobahn_types::PI_SESSION) {
+        return None;
+    }
+    let mut ex = served::ServedModels::new();
+    feed_trajectory_files(dir, only, &mut |l| ex.feed(l)).map(|_| ex.finish())
+}
+
+/// Feed every trajectory file's lines to `ex`, skipping lines over
+/// `MAX_USAGE_LINE` bytes. `None` when a file is not a readable regular file
+/// or a line is not UTF-8.
+fn feed_trajectory_files(
+    dir: &Path,
+    only: Option<&str>,
+    ex: &mut impl FnMut(&str),
+) -> Option<()> {
+    use std::os::unix::fs::OpenOptionsExt;
     for (path, _) in list_trajectory_files(dir, only) {
         let f = std::fs::OpenOptions::new()
             .read(true)
@@ -2848,9 +2880,9 @@ fn usage_of_files(dir: &Path, only: Option<&str>, format: Option<&str>) -> Optio
         if !f.metadata().ok()?.file_type().is_file() {
             return None;
         }
-        feed_lines(std::io::BufReader::new(f), MAX_USAGE_LINE, |l| ex.feed(l))?;
+        feed_lines(std::io::BufReader::new(f), MAX_USAGE_LINE, |l| ex(l))?;
     }
-    ex.finish()
+    Some(())
 }
 
 /// Pass each line of `r` to `feed`, without its `\n` or `\r\n`, skipping

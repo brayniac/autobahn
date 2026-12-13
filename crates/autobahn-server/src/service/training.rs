@@ -41,7 +41,7 @@ const MAX_CLAIMS: usize = 200;
 const ATTEMPT_SELECT: &str = "SELECT a.id, p.key || '-' || t.number AS task, an.display AS recorded_by, \
     a.agent, a.model, a.machine, a.worker, a.outcome, a.error, a.base_commit, a.repo, a.branch, \
     a.commit_sha, a.handoff_id, a.duration_ms, a.prompt_template, a.prompt_template_version, (a.prompt IS NOT NULL OR a.trajectory IS NOT NULL OR a.diff IS NOT NULL) AS content_stored, \
-    a.content_notes, a.created_at \
+    a.content_notes, a.job_id, a.served_models, a.created_at \
     FROM attempts a JOIN tasks t ON t.id = a.task_id JOIN projects p ON p.id = t.project_id \
     JOIN actor_names an ON an.id = a.actor_id WHERE 1=1";
 
@@ -72,6 +72,8 @@ struct AttemptRow {
     prompt_template_version: Option<String>,
     content_stored: bool,
     content_notes: String,
+    job_id: Option<String>,
+    served_models: Option<String>,
     created_at: i64,
 }
 
@@ -106,6 +108,10 @@ impl AttemptRow {
             prompt_template_version: self.prompt_template_version,
             content_stored: self.content_stored,
             content_notes: serde_json::from_str(&self.content_notes).unwrap_or_default(),
+            job_id: self.job_id,
+            served_models: self
+                .served_models
+                .map(|s| serde_json::from_str(&s).unwrap_or_default()),
             created_at: ts::fmt(self.created_at),
             reviews,
         }
@@ -213,6 +219,9 @@ pub struct TrainingAttempt {
     pub prompt_sha256: String,
     pub prompt_template: Option<String>,
     pub prompt_template_version: Option<String>,
+    /// The distinct `responseModel` values of the attempt's trajectory, as
+    /// bare model ids; None when the client did not record them.
+    pub served_models: Option<Vec<String>>,
     pub prompt_sources: Vec<TextSource>,
     pub base_commit: String,
     pub trajectory: Option<String>,
@@ -241,9 +250,24 @@ impl Service {
             ("trajectory_format", &a.trajectory_format),
             ("handoff_id", &a.handoff_id),
             ("idempotency_key", &a.idempotency_key),
+            ("job_id", &a.job_id),
         ] {
             if let Some(v) = v {
                 check_len(name, v)?;
+            }
+        }
+        // Model ids are metadata, not content: stored for every project, and
+        // rejected (not dropped) when overlong, like `worker` and the other
+        // short fields above.
+        const MAX_SERVED_MODELS: usize = 16;
+        if let Some(m) = &a.served_models {
+            if m.len() > MAX_SERVED_MODELS {
+                return Err(Error::Invalid(format!(
+                    "at most {MAX_SERVED_MODELS} served_models"
+                )));
+            }
+            for s in m {
+                check_len("served_models", s)?;
             }
         }
         validate_template(&a.prompt_template, &a.prompt_template_version)?;
@@ -412,14 +436,21 @@ impl Service {
             if opted_in { v } else { None }
         }
         let id = new_id();
+        let served_models = a
+            .served_models
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(anyhow::Error::from)?;
         sqlx::query(
             "INSERT INTO attempts (id, task_id, actor_id, agent, model, machine, worker, outcome, \
              error, base_commit, repo, branch, commit_sha, handoff_id, duration_ms, prompt, \
              prompt_sha256, prompt_sources, content_notes, trajectory, trajectory_format, diff, \
              created_at, idempotency_key, input_tokens, output_tokens, cache_read_tokens, \
-             cache_write_tokens, turns, api_ms, cost_usd, prompt_template, prompt_template_version) \
+             cache_write_tokens, turns, api_ms, cost_usd, prompt_template, prompt_template_version, \
+             job_id, served_models) \
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
-             ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(&task.id)
@@ -454,6 +485,8 @@ impl Service {
         .bind(usage.cost_usd)
         .bind(&a.prompt_template)
         .bind(&a.prompt_template_version)
+        .bind(&a.job_id)
+        .bind(served_models)
         .execute(&mut *tx)
         .await?;
         // The actor that records an attempt is the token a worker runs
@@ -1009,28 +1042,31 @@ impl Service {
     /// Every attempt with stored content from a project opted in to
     /// training now (its own setting, else its customer's), oldest first.
     pub async fn training_attempts(&self) -> Result<Vec<TrainingAttempt>> {
-        #[allow(clippy::type_complexity)]
-        let rows: Vec<(
-            String,
-            String,
-            String,
-            String,
-            Option<String>,
-            String,
-            String,
-            String,
-            String,
-            Option<Vec<u8>>,
-            Option<String>,
-            Option<Vec<u8>>,
-            Option<String>,
-            String,
-            Option<String>,
-            Option<String>,
-        )> = sqlx::query_as(
-            "SELECT a.id, p.key || '-' || t.number, c.slug, a.agent, a.model, a.outcome, a.prompt, \
-             a.prompt_sha256, a.prompt_sources, a.trajectory, a.trajectory_format, a.diff, h.body, \
-             a.base_commit, a.prompt_template, a.prompt_template_version \
+        #[derive(sqlx::FromRow)]
+        struct TrainingRow {
+            id: String,
+            task: String,
+            customer: String,
+            agent: String,
+            model: Option<String>,
+            outcome: String,
+            prompt: String,
+            prompt_sha256: String,
+            prompt_sources: String,
+            trajectory: Option<Vec<u8>>,
+            trajectory_format: Option<String>,
+            diff: Option<Vec<u8>>,
+            handoff: Option<String>,
+            base_commit: String,
+            prompt_template: Option<String>,
+            prompt_template_version: Option<String>,
+            served_models: Option<String>,
+        }
+        let rows: Vec<TrainingRow> = sqlx::query_as(
+            "SELECT a.id, p.key || '-' || t.number AS task, c.slug AS customer, a.agent, a.model, \
+             a.outcome, a.prompt, \
+             a.prompt_sha256, a.prompt_sources, a.trajectory, a.trajectory_format, a.diff, h.body AS handoff, \
+             a.base_commit, a.prompt_template, a.prompt_template_version, a.served_models \
              FROM attempts a JOIN tasks t ON t.id = a.task_id JOIN projects p ON p.id = t.project_id \
              JOIN customers c ON c.id = p.customer_id LEFT JOIN handoffs h ON h.id = a.handoff_id \
              WHERE COALESCE(p.training, c.training_opt_in) != 0 AND a.prompt IS NOT NULL \
@@ -1038,29 +1074,32 @@ impl Service {
         )
         .fetch_all(&self.pool)
         .await?;
-        let ids: Vec<String> = rows.iter().map(|r| r.0.clone()).collect();
+        let ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
         let mut reviews = self.reviews_of(&ids).await?;
         // Decompressed here, so a caller gets the text as it was recorded.
         rows.into_iter()
             .map(|r| {
-                let mine: Vec<Review> = reviews.extract_if(.., |rv| rv.attempt == r.0).collect();
+                let mine: Vec<Review> = reviews.extract_if(.., |rv| rv.attempt == r.id).collect();
                 Ok(TrainingAttempt {
-                    id: r.0,
-                    task: r.1,
-                    customer: r.2,
-                    agent: r.3,
-                    model: r.4,
-                    outcome: parse_outcome(&r.5),
-                    prompt: r.6,
-                    prompt_sha256: r.7,
-                    prompt_sources: serde_json::from_str(&r.8).unwrap_or_default(),
-                    trajectory: content::decode_opt(r.9)?,
-                    trajectory_format: r.10,
-                    diff: content::decode_opt(r.11)?,
-                    handoff: r.12,
-                    base_commit: r.13,
-                    prompt_template: r.14,
-                    prompt_template_version: r.15,
+                    id: r.id,
+                    task: r.task,
+                    customer: r.customer,
+                    agent: r.agent,
+                    model: r.model,
+                    outcome: parse_outcome(&r.outcome),
+                    prompt: r.prompt,
+                    prompt_sha256: r.prompt_sha256,
+                    prompt_sources: serde_json::from_str(&r.prompt_sources).unwrap_or_default(),
+                    trajectory: content::decode_opt(r.trajectory)?,
+                    trajectory_format: r.trajectory_format,
+                    diff: content::decode_opt(r.diff)?,
+                    handoff: r.handoff,
+                    base_commit: r.base_commit,
+                    prompt_template: r.prompt_template,
+                    prompt_template_version: r.prompt_template_version,
+                    served_models: r
+                        .served_models
+                        .map(|s| serde_json::from_str(&s).unwrap_or_default()),
                     reviews: mine,
                 })
             })

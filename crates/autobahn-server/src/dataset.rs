@@ -28,6 +28,15 @@
 //! never does. Use it for models whose terms do not allow training
 //! on their output. Each record names the model whose review selected it
 //! (`labeled_by`), which this does not filter.
+//!
+//! `map_labels` renames the model labels the export writes (the attempt's
+//! `model` on every record): a label the mapping names is written as its
+//! mapped value, so a model that was renamed between recordings exports
+//! under its current name with no code change. SFT records also carry
+//! `served_models` (the distinct `responseModel` values the trajectory
+//! reported, as bare model ids) and `model_mismatch`, set when any served
+//! model differs from the requested one: the gateway served a model other
+//! than the one asked for (docs/inference-gateway.md, A3).
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -50,6 +59,10 @@ pub struct Options {
     /// Apply the exclusion to prompt text too. Off keeps records whose
     /// prompt (but no completion) contains an excluded model's text.
     pub check_prompts: bool,
+    /// Label renames applied to the exported model labels: a model name
+    /// the mapping names is written as its mapped value, everywhere a
+    /// record names the attempt's model. Empty keeps the stored names.
+    pub map_labels: BTreeMap<String, String>,
 }
 
 #[derive(Default, serde::Serialize)]
@@ -59,6 +72,9 @@ pub struct Counts {
     pub dpo_attempts: usize,
     pub dpo_handoff: usize,
     pub claims: usize,
+    /// SFT records whose `model_mismatch` is set: a served model differed
+    /// from the requested one.
+    pub model_mismatch: usize,
     pub skipped: BTreeMap<String, usize>,
 }
 
@@ -123,11 +139,37 @@ impl Options {
     fn worker_excluded(&self, a: &TrainingAttempt, turn_models: &[String]) -> bool {
         self.excluded(a.model.as_deref()) || turn_models.iter().any(|m| self.excluded(Some(m)))
     }
+
+    /// The attempt's model as the export labels it: the mapping's value for
+    /// it when the mapping names it, the stored name itself otherwise.
+    fn map_model(&self, model: Option<&str>) -> Option<String> {
+        model.map(|m| {
+            self.map_labels
+                .get(m)
+                .cloned()
+                .unwrap_or_else(|| m.to_string())
+        })
+    }
 }
 
 /// The review that decides an attempt's label: its newest.
 fn latest(a: &TrainingAttempt) -> Option<&Review> {
     a.reviews.last()
+}
+
+/// Whether the attempt's trajectory reported a model other than the one it
+/// asked for. The requested model is compared as a bare id (the part after
+/// `<provider>/`), since served models are stored that way. Unknown on
+/// either side — no served models recorded, or no requested model — is not
+/// a mismatch: there is nothing to compare.
+fn mismatched(a: &TrainingAttempt) -> bool {
+    let Some(served) = a.served_models.as_ref().filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let Some(requested) = a.model.as_deref().map(autobahn_types::served::bare_model_id) else {
+        return false;
+    };
+    served.iter().any(|m| m != requested)
 }
 
 /// The reviewer's prompt template, as `{name, version}`.
@@ -714,12 +756,18 @@ pub async fn export(svc: &Service, dir: &Path, opts: &Options) -> Result<Counts>
             } else {
                 match &conv {
                     Ok(c) => {
+                        let mismatch = mismatched(a);
+                        if mismatch {
+                            counts.model_mismatch += 1;
+                        }
                         sft.write(&json!({
                             "id": a.id,
                             "task": a.task,
                             "customer": a.customer,
                             "agent": a.agent,
-                            "model": a.model,
+                            "model": opts.map_model(a.model.as_deref()),
+                            "served_models": a.served_models,
+                            "model_mismatch": mismatch,
                             "labeled_by": labeled_by(review),
                             "prompt_template": worker_template(a),
                             "labeler_prompt_template": labeler_template(review),
@@ -764,7 +812,7 @@ pub async fn export(svc: &Service, dir: &Path, opts: &Options) -> Result<Counts>
                         "id": a.id,
                         "task": a.task,
                         "customer": a.customer,
-                        "model": a.model,
+                        "model": opts.map_model(a.model.as_deref()),
                         "corrected_by": corrector,
                         "labeled_by": labeled_by(review),
                         "prompt_template": worker_template(a),
@@ -791,7 +839,7 @@ pub async fn export(svc: &Service, dir: &Path, opts: &Options) -> Result<Counts>
                         "attempt": a.id,
                         "task": a.task,
                         "customer": a.customer,
-                        "model": a.model,
+                        "model": opts.map_model(a.model.as_deref()),
                         "labeled_by": reviewer,
                         "prompt_template": worker_template(a),
                         "labeler_prompt_template": labeler_template(review),
@@ -850,8 +898,8 @@ pub async fn export(svc: &Service, dir: &Path, opts: &Options) -> Result<Counts>
                     "customer": g.customer,
                     "chosen_attempt": g.id,
                     "rejected_attempt": b.id,
-                    "chosen_model": g.model,
-                    "rejected_model": b.model,
+                    "chosen_model": opts.map_model(g.model.as_deref()),
+                    "rejected_model": opts.map_model(b.model.as_deref()),
                     "labeled_by": [latest(g).map(labeled_by), latest(b).map(labeled_by)],
                     "chosen_prompt_template": worker_template(g),
                     "rejected_prompt_template": worker_template(b),
@@ -879,6 +927,7 @@ pub async fn export(svc: &Service, dir: &Path, opts: &Options) -> Result<Counts>
     let manifest = json!({
         "generated_at": ts::fmt(svc.clock().now()),
         "exclude_models": opts.exclude_models,
+        "map_labels": opts.map_labels,
         "counts": counts,
     });
     std::fs::write(

@@ -1958,6 +1958,7 @@ async fn attempt_is_recorded_and_exported() {
     let opts = autobahn_server::dataset::Options {
         exclude_models: vec![],
         check_prompts: true,
+        map_labels: std::collections::BTreeMap::new(),
     };
     let c = autobahn_server::dataset::export(&s.svc, &out, &opts)
         .await

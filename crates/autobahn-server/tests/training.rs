@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use autobahn_server::dataset::{self, Options};
 use autobahn_server::error::Error;
 use autobahn_server::model::{
@@ -110,6 +112,8 @@ async fn attempt_with(
         .await
         .unwrap();
     let mut a = NewAttempt {
+        job_id: None,
+        served_models: None,
         task: reference.into(),
         agent: AgentInfo {
             agent: "pi".into(),
@@ -205,6 +209,7 @@ async fn export_with(
     let opts = Options {
         exclude_models: exclude.iter().map(|s| s.to_string()).collect(),
         check_prompts,
+        map_labels: BTreeMap::new(),
     };
     let counts = dataset::export(&w.svc, dir.path(), &opts).await.unwrap();
     (dir, counts)
@@ -417,6 +422,8 @@ async fn attempt_validation() {
     let t = task(&w, "One").await;
     w.svc.claim_task(&w.worker, &t, None, None).await.unwrap();
     let mut a = NewAttempt {
+        job_id: None,
+        served_models: None,
         task: t.clone(),
         agent: AgentInfo {
             agent: "pi".into(),
@@ -757,6 +764,8 @@ async fn recording_rules_and_task_editors() {
 /// A failed attempt with no content, for testing what record_attempt refuses.
 fn new_attempt(task: &str) -> NewAttempt {
     NewAttempt {
+        job_id: None,
+        served_models: None,
         task: task.into(),
         agent: AgentInfo {
             agent: "claude-code".into(),

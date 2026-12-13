@@ -464,6 +464,8 @@ async fn attempt(w: &World, t: &str, input: i64) -> String {
         .unwrap();
     let trajectory = pi_turn(input);
     let a = NewAttempt {
+        job_id: None,
+        served_models: None,
         task: t.into(),
         agent: AgentInfo {
             agent: "pi".into(),
