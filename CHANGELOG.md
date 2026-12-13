@@ -218,6 +218,12 @@ and a `v<digit>` tag builds the server's Debian package.
   `receive_packs`). An https fetch URL with an ssh push URL for the same
   repository is not refused. 0.1.25 and older clients refuse a client.toml
   that has `[push]` (AB-191).
+- autobahn-client: when a task's project records a repository URL
+  (`update_project` `repo`), dispatch of a task with no handoff now uses the
+  remote that fetches from that URL, and refuses the dispatch when no remote
+  does. A checkout whose only matching remote is not the branch's upstream
+  now pushes to the matching remote, not the upstream. A project with no
+  repository URL is dispatched as before (AB-192).
 
 ### Added
 
@@ -286,6 +292,13 @@ and a `v<digit>` tag builds the server's Debian package.
   it (for a job queued behind a busy worker, the job ends failed with the
   refusal), and a change to `core.sshCommand` or `receivepack` during a job is
   refused before pushing, as a push URL change is (AB-191).
+- autobahn-client: a `git remote set-url` or `url.<base>.insteadOf` that one
+  job's worker left in the repository's config made the next dispatch of a
+  task with no handoff push `task/<ref>` to the repository it named, in
+  0.1.25 and earlier. For a project with a recorded repository URL, such a
+  dispatch is now refused ("the task's project records repository <url>"),
+  and a job that waited in its worker's queue is refused at spawn when its
+  remote no longer fetches from the URL dispatch chose it by (AB-192).
 - autobahn-client: with `extensions.worktreeConfig`, a job was refused with
   "remote <r> is gone or its URL changed during the job" when the repository's
   main worktree and the job's worktree resolved the remote differently, for

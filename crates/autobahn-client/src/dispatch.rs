@@ -1042,8 +1042,9 @@ impl Dispatcher {
         };
         // 7. The project's repository URL anchors the remote of a task with
         // no handoff (AB-192). A `no_push` job (a maintainer sweep's triage)
-        // runs in a checkout of one of the repositories it sweeps, which need
-        // not be the project's, and pushes nothing, so it is not anchored.
+        // runs in `maintain`'s `--repo` directory, which need not be a clone
+        // of the project's repository, and pushes nothing, so it is not
+        // anchored.
         let prepared = async {
             let project_repo = if opts.no_push {
                 None
