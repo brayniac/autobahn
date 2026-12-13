@@ -1578,6 +1578,247 @@ async fn a_push_instead_of_in_the_repository_config_is_refused_at_spawn() {
     assert_spawn_refused(&s, &d, &other, "is not remote origin's fetch URL").await;
 }
 
+/// Record `url` as the WEB project's repository.
+async fn set_project_repo(s: &Setup, url: &Path) {
+    s.svc
+        .update_project(
+            &s.admin,
+            "WEB",
+            None,
+            None,
+            None,
+            Some(url.to_str().unwrap()),
+            None,
+        )
+        .await
+        .unwrap();
+}
+
+/// A fetch URL an earlier job's worker left with `git remote set-url` does
+/// not receive the next job's push when the project records its repository:
+/// the first job is refused before pushing, and the dispatch of a task with
+/// no handoff finds no remote fetching from the project's repository and is
+/// refused. Before AB-192 it used the default remote, `origin`, and pushed
+/// `task/web-2` to the other repository.
+#[tokio::test]
+async fn a_fetch_url_left_by_an_earlier_job_does_not_receive_the_next_push() {
+    let s = setup().await;
+    set_project_repo(&s, &s.remote).await;
+    let other = bare(&s, "set-url.git");
+    let w = script(
+        &s,
+        "set-url.sh",
+        &format!(
+            "git remote set-url origin {}\n\
+             echo x > x.txt\n\
+             printf '## Goal\\nx\\n' > \"$AUTOBAHN_HANDOFF_PATH\"",
+            other.display()
+        ),
+    );
+    let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Failed, "{:?}", job.error);
+    assert_eq!(git(&other, &["branch", "--list"]), "");
+    assert_eq!(
+        git(&s.repo, &["remote", "get-url", "origin"]),
+        other.display().to_string()
+    );
+    let good = script(&s, "good.sh", GOOD);
+    let d = dispatcher(&s, vec![("pi-local", worker(&good))]);
+    assert_spawn_refused(&s, &d, &other, "the task's project records repository").await;
+}
+
+/// The same for a `url.<base>.insteadOf` that rewrites the remote's URL:
+/// `git remote get-url` applies it, so no remote fetches from the project's
+/// repository (AB-192).
+#[tokio::test]
+async fn an_instead_of_in_the_repository_config_is_refused_at_dispatch() {
+    let s = setup().await;
+    set_project_repo(&s, &s.remote).await;
+    let other = bare(&s, "instead-of.git");
+    git(
+        &s.repo,
+        &[
+            "config",
+            &format!("url.{}.insteadOf", other.display()),
+            s.remote.to_str().unwrap(),
+        ],
+    );
+    let good = script(&s, "good.sh", GOOD);
+    let d = dispatcher(&s, vec![("pi-local", worker(&good))]);
+    assert_spawn_refused(&s, &d, &other, "the task's project records repository").await;
+}
+
+/// With the project's repository recorded and the remote unchanged, a task
+/// with no handoff is dispatched and pushed as before; the remote is the one
+/// that fetches from the project's repository even when it is not the
+/// branch's upstream (AB-192).
+#[tokio::test]
+async fn a_task_with_no_handoff_pushes_to_the_projects_repository() {
+    let s = setup().await;
+    set_project_repo(&s, &s.remote).await;
+    let other = bare(&s, "upstream.git");
+    git(
+        &s.repo,
+        &["remote", "add", "upstream", other.to_str().unwrap()],
+    );
+    git(&s.repo, &["push", "--quiet", "upstream", "main"]);
+    git(&s.repo, &["branch", "--quiet", "-u", "upstream/main"]);
+    let good = script(&s, "good.sh", GOOD);
+    let d = dispatcher(&s, vec![("pi-local", worker(&good))]);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    assert_ne!(git(&s.remote, &["branch", "--list", "task/web-1"]), "");
+    assert_eq!(git(&other, &["branch", "--list", "task/*"]), "");
+}
+
+/// Dispatch WEB-1 with `repo_url` set, as the MCP `dispatch` tool does.
+async fn dispatch_with_repo_url(
+    s: &Setup,
+    d: &Arc<Dispatcher>,
+    url: &Path,
+) -> anyhow::Result<autobahn_client::dispatch::Job> {
+    d.dispatch_opts(
+        "WEB-1",
+        "pi-local",
+        &s.repo,
+        JobOptions {
+            repo_url: Some(url.to_str().unwrap().to_string()),
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+/// A task with no handoff whose work is in a repository other than the
+/// project's `repo` (an AB task in brayniac/infra) is refused without
+/// `repo_url` and runs with it: the dispatch's `repo_url` replaces the
+/// project's URL as the anchor, and spec.json records it as the job's
+/// `remote_url`, which the supervisor checks at spawn (AB-192).
+#[tokio::test]
+async fn repo_url_anchors_a_task_with_no_handoff_in_another_repository() {
+    let s = setup().await;
+    let elsewhere = bare(&s, "project.git");
+    set_project_repo(&s, &elsewhere).await;
+    let good = script(&s, "good.sh", GOOD);
+    let d = dispatcher(&s, vec![("pi-local", worker(&good))]);
+    // Without the argument: no remote fetches from the project's `repo`.
+    assert_spawn_refused(&s, &d, &elsewhere, "repo_url").await;
+
+    let job = dispatch_with_repo_url(&s, &d, &s.remote).await.unwrap();
+    let layout = autobahn_client::jobfiles::Layout::new(&s.tmp.path().join("state"));
+    let spec = autobahn_client::jobfiles::read_spec(&layout.ctl(&job.id)).unwrap();
+    assert_eq!(spec.remote_url.as_deref(), Some(s.remote.to_str().unwrap()));
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    assert_ne!(git(&s.remote, &["branch", "--list", "task/web-1"]), "");
+    assert_eq!(git(&elsewhere, &["branch", "--list"]), "");
+}
+
+/// `repo_url` is an anchor and does not pick the push target from nowhere:
+/// with no remote fetching from it, the dispatch is refused (AB-192).
+#[tokio::test]
+async fn repo_url_that_no_remote_fetches_from_is_refused() {
+    let s = setup().await;
+    let other = bare(&s, "other.git");
+    let good = script(&s, "good.sh", GOOD);
+    let d = dispatcher(&s, vec![("pi-local", worker(&good))]);
+    let err = dispatch_with_repo_url(&s, &d, &other).await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("the dispatch's repo_url is"),
+        "{err:#}"
+    );
+    assert_eq!(git(&other, &["branch", "--list"]), "");
+    assert_eq!(git(&s.remote, &["branch", "--list", "task/*"]), "");
+    let task = s.svc.get_task(&s.admin, "WEB-1").await.unwrap();
+    assert_eq!(task.task.state, "ready");
+}
+
+/// A task with a handoff pushes to the handoff's repository; a `repo_url`
+/// naming another repository is refused, and one naming the same repository
+/// is accepted (AB-192).
+#[tokio::test]
+async fn repo_url_differing_from_the_handoffs_repository_is_refused() {
+    let s = setup().await;
+    let head = git(&s.repo, &["rev-parse", "HEAD"]);
+    let other = bare(&s, "other.git");
+    git(
+        &s.repo,
+        &["remote", "add", "other", other.to_str().unwrap()],
+    );
+    s.svc
+        .claim_task(&s.admin, "WEB-1", None, None)
+        .await
+        .unwrap();
+    s.svc
+        .write_handoff(
+            &s.admin,
+            "WEB-1",
+            &autobahn_types::NewHandoff {
+                body: "x".into(),
+                code: Some(autobahn_types::CodeRef {
+                    repo: s.remote.to_str().unwrap().to_string(),
+                    branch: Some("task/web-1".into()),
+                    commit: head.clone(),
+                }),
+                agent: None,
+            },
+        )
+        .await
+        .unwrap();
+    git(
+        &s.repo,
+        &["push", "--quiet", "origin", "HEAD:refs/heads/task/web-1"],
+    );
+    s.svc
+        .release_task(&s.admin, "WEB-1", None, None, None, false)
+        .await
+        .unwrap();
+    let good = script(&s, "good.sh", GOOD);
+    let d = dispatcher(&s, vec![("pi-local", worker(&good))]);
+    let err = dispatch_with_repo_url(&s, &d, &other).await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("differs from the repository of the task's latest handoff"),
+        "{err:#}"
+    );
+    assert_eq!(git(&other, &["branch", "--list"]), "");
+
+    let job = dispatch_with_repo_url(&s, &d, &s.remote).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    assert_eq!(git(&other, &["branch", "--list"]), "");
+}
+
+/// A `no_push` job (a maintainer sweep's triage) is not anchored to the
+/// project's `repo`: `maintain --repo` need not be a clone of it, and the job
+/// pushes nothing. With a project `repo` that no remote fetches from, the job
+/// runs (AB-192).
+#[tokio::test]
+async fn a_no_push_job_is_not_anchored_to_the_projects_repository() {
+    let s = setup().await;
+    let elsewhere = bare(&s, "project.git");
+    set_project_repo(&s, &elsewhere).await;
+    let good = script(&s, "good.sh", GOOD);
+    let d = dispatcher(&s, vec![("pi-local", worker(&good))]);
+    let job = d
+        .dispatch_opts(
+            "WEB-1",
+            "pi-local",
+            &s.repo,
+            JobOptions {
+                no_push: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    assert_eq!(git(&elsewhere, &["branch", "--list"]), "");
+}
+
 /// A `remote.<r>.receivepack` that logs to `marker` and then runs git's own
 /// `receive-pack`.
 fn logging_receive_pack(s: &Setup, marker: &Path) -> String {
