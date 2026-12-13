@@ -212,6 +212,15 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ### Added
 
+- autobahn-client: a `[gateway]` table in client.toml (`url`, `token_file`,
+  `lease_wait_s`, `lease_ttl_s`) and the per-worker keys `gateway` and
+  `needs_lease` (AB-81). A `gateway = true` worker gets
+  `AUTOBAHN_GATEWAY_URL` and `AUTOBAHN_GATEWAY_TOKEN` in its environment,
+  and every dispatched worker gets `AUTOBAHN_TASK`, the task's ref.
+  `needs_lease`, `lease_wait_s` and `lease_ttl_s` have no effect yet.
+  0.1.25 and older clients refuse a client.toml with `[gateway]`, `gateway`
+  or `needs_lease`, so upgrade every client that reads the file before
+  adding them.
 - autobahn-server: `attempts-compress` compresses attempt trajectories and
   diffs still stored as plain text, in the foreground, and prints the
   bytes before and after (AB-184).

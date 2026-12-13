@@ -461,6 +461,8 @@ async fn a_gateway_worker_sees_the_gateway_env_and_the_task_ref() {
         "the token file's contents must be trimmed: {env}"
     );
     assert!(env.lines().any(|l| l == "AUTOBAHN_TASK=WEB-1"), "{env}");
+    // A token that kept the file's newline would leave an empty line.
+    assert!(!env.lines().any(str::is_empty), "{env}");
 
     let job = d.dispatch("WEB-2", "plain", &s.repo).await.unwrap();
     let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
@@ -524,6 +526,9 @@ async fn a_gateway_worker_refuses_a_missing_token_file_before_the_claim() {
     assert_eq!(t.state, "ready");
     assert_eq!(t.lease_holder, None);
     assert!(!git(&s.repo, &["branch", "--list"]).contains("task/web-1"));
+    // A claim followed by a release would leave the state above unchanged.
+    let t = s.svc.get_task(&s.admin, "WEB-1").await.unwrap();
+    assert!(!t.history.iter().any(|e| e.kind == "task_claimed"));
 
     // The same config dispatches the worker without `gateway`.
     let job = d.dispatch("WEB-2", "plain", &s.repo).await.unwrap();

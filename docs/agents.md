@@ -322,8 +322,8 @@ so mutation-check them in review.
 
 ### pi against the inference gateway
 
-A worker with `gateway = true` in client.toml is pointed at an inference
-gateway endpoint (docs/inference-gateway.md, A2; the `[gateway]` table and
+A worker with `gateway = true` in client.toml gets the URL and token of an
+inference gateway endpoint (docs/inference-gateway.md, A2; the `[gateway]` table and
 the compatibility rule — upgrade every client that reads client.toml before
 it names these keys — are in the README, "Headless workers"). Dispatch
 reads the token file and sets `AUTOBAHN_GATEWAY_URL` and
@@ -351,6 +351,17 @@ the environment in `apiKey` and header values, but copies `baseUrl` unchanged:
 }
 ```
 
+An interactive pi session using this provider needs
+`AUTOBAHN_GATEWAY_TOKEN` exported in the shell that starts pi. Without it pi
+treats the provider as unconfigured: it sends nothing and prints a message
+telling you to use `/login`. Ad-hoc tools read both variables from your
+shell:
+
+```sh
+export AUTOBAHN_GATEWAY_URL=http://gateway.internal:8080
+export AUTOBAHN_GATEWAY_TOKEN="$(cat ~/.config/autobahn/gateway-token)"  # [gateway].token_file
+```
+
 - `baseUrl` is the literal endpoint URL from `[gateway].url` plus `/v1`;
   pi does not interpolate it, so a change to `[gateway].url` has to be made
   here too.
@@ -359,18 +370,11 @@ the environment in `apiKey` and header values, but copies `baseUrl` unchanged:
   not `${...}` templates: pi expands `${NAME}` but not `${NAME:-fallback}`
   (its name check rejects the `:-`, and the whole `${...}` would be sent
   literally), and an unset variable resolves to `undefined`, which fails the
-  request with "Failed to resolve ... header". A command whose shell
-  expands the fallback keeps an interactive pi session — where
-  `AUTOBAHN_WORKER` is unset — working, recording `interactive` as no job.
+  request with "Failed to resolve ... header". A command lets the shell
+  expand the fallback, so a request from an interactive session, where
+  `AUTOBAHN_WORKER` is unset, is recorded as `interactive` (no job).
 - One pi model id has one `contextWindow`, so a model served at two context
   sizes needs two model ids here (A1).
-
-An interactive pi session has neither gateway variable in its environment;
-a person running ad-hoc tools against the endpoint exports them from their
-own shell, e.g.
-`export AUTOBAHN_GATEWAY_URL=http://gateway.internal:8080` and
-`export AUTOBAHN_GATEWAY_TOKEN="$(cat ~/.config/autobahn/gateway-token)"`
-(the path from `[gateway].token_file`).
 
 ### Codex headless
 

@@ -178,21 +178,21 @@ start in order as slots free up. Clients from before `max_jobs` was added
 refuse a client.toml that has it, so upgrade every client that reads the
 file before adding it.
 
-A worker may set `gateway = true` to point its inference at an inference
-gateway endpoint (docs/inference-gateway.md, A2). Dispatch reads
-`[gateway].token_file` when the job starts and sets `AUTOBAHN_GATEWAY_URL`
-and `AUTOBAHN_GATEWAY_TOKEN` in the worker's environment, after the
-allowlist and the way it sets `AUTOBAHN_WORKER`. Every worker also gets
-`AUTOBAHN_TASK` set to the task's ref, gateway workers or not. A missing,
-unreadable or empty token file fails the dispatch before the task is
-claimed, with a message naming the path. `needs_lease = true` marks a
-worker whose dispatch will hold a capacity lease at the endpoint (A4); the
-lease keys are parsed here and used once the lease task lands.
+A worker may set `gateway = true`, which sets `AUTOBAHN_GATEWAY_URL` and
+`AUTOBAHN_GATEWAY_TOKEN` in the worker's environment; the agent's own
+configuration sends its requests there (docs/inference-gateway.md, A2).
+Dispatch reads `[gateway].token_file` when the task is dispatched and uses
+its contents with trailing whitespace removed; a queued job keeps the value
+read then. A missing, unreadable or empty token file fails the dispatch
+before the task is claimed, with a message naming the path. Every worker
+also gets `AUTOBAHN_TASK`, the task's ref, gateway workers or not.
+`needs_lease`, `lease_wait_s` and `lease_ttl_s` are parsed and have no
+effect yet.
 
 ```toml
 [gateway]
 url = "http://gateway.internal:8080"
-token_file = "/Users/brian/.config/autobahn/gateway-token"
+token_file = "/Users/me/.config/autobahn/gateway-token"
 lease_wait_s = 1800   # default 1800
 lease_ttl_s = 120     # default 120
 ```

@@ -311,8 +311,8 @@ pub const WORKER_ENV: &str = "AUTOBAHN_WORKER";
 /// (docs/inference-gateway.md, A2).
 pub const GATEWAY_URL_ENV: &str = "AUTOBAHN_GATEWAY_URL";
 /// Set in a `gateway = true` worker's environment to the token read from
-/// `[gateway].token_file` when the job starts (docs/inference-gateway.md,
-/// A2).
+/// `[gateway].token_file` when the task is dispatched
+/// (docs/inference-gateway.md, A2).
 pub const GATEWAY_TOKEN_ENV: &str = "AUTOBAHN_GATEWAY_TOKEN";
 /// Set in every dispatched worker's environment to the server's ref for
 /// the task (docs/inference-gateway.md, A3).

@@ -349,8 +349,9 @@ fn jsonl_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// The `models.json` provider entry of a run: one model at the stub, with
-/// `headers` merged in when given.
+/// The `models.json` provider entry of a run: one model at the stub. With
+/// `headers` given, the entry is A2's: they are merged in and the api key is
+/// read from `AUTOBAHN_GATEWAY_TOKEN`, which the caller sets.
 fn provider_entry(stub: &Stub, headers: Option<&Value>) -> Value {
     let mut entry = json!({
         "api": "openai-completions",
@@ -360,6 +361,7 @@ fn provider_entry(stub: &Stub, headers: Option<&Value>) -> Value {
     });
     if let Some(h) = headers {
         entry["headers"] = h.clone();
+        entry["apiKey"] = json!("${AUTOBAHN_GATEWAY_TOKEN}");
     }
     entry
 }
@@ -886,8 +888,8 @@ fn recorded_header(req: &RequestLog, name: &str) -> Option<String> {
 /// run whose `models.json` provider sets the tagging headers the way A3
 /// prescribes carries them to the endpoint. With `AUTOBAHN_WORKER` and
 /// `AUTOBAHN_TASK` set — what dispatch sets in a worker's environment — the
-/// headers carry the job id and the task ref; with both unset, an
-/// interactive pi session, the request succeeds and `X-Autobahn-Job` is
+/// headers carry the job id and the task ref; with both unset and the token
+/// exported, an interactive pi session, the request succeeds and `X-Autobahn-Job` is
 /// recorded as `interactive`, the header's command fallback at work. pi
 /// 1.5.0 interpolates `$NAME`/`${NAME}` but not `${NAME:-fallback}` — that
 /// form fails its name regex and is sent literally — so A3 writes the
@@ -914,6 +916,7 @@ async fn a_pi_request_carries_the_tagging_headers() {
         &[
             ("AUTOBAHN_WORKER", Some("job-123")),
             ("AUTOBAHN_TASK", Some("AB-81")),
+            ("AUTOBAHN_GATEWAY_TOKEN", Some("gw-token")),
         ],
     )
     .await;
@@ -929,9 +932,13 @@ async fn a_pi_request_carries_the_tagging_headers() {
         recorded_header(&reqs[0], "x-autobahn-task").as_deref(),
         Some("AB-81")
     );
+    assert_eq!(
+        recorded_header(&reqs[0], "authorization").as_deref(),
+        Some("Bearer gw-token")
+    );
 
-    // An interactive session: neither variable is set, even if this machine
-    // exports them.
+    // An interactive session: neither dispatch variable is set, even if this
+    // machine exports them, and the person's shell exports the token.
     let stub = Stub::start(|_| content(Duration::ZERO, None)).await;
     let run = run_pi_mode_with(
         &pi,
@@ -939,7 +946,11 @@ async fn a_pi_request_carries_the_tagging_headers() {
         json!({}),
         "text",
         Some(&headers),
-        &[("AUTOBAHN_WORKER", None), ("AUTOBAHN_TASK", None)],
+        &[
+            ("AUTOBAHN_WORKER", None),
+            ("AUTOBAHN_TASK", None),
+            ("AUTOBAHN_GATEWAY_TOKEN", Some("shell-token")),
+        ],
     )
     .await;
     report("tagging headers, interactive environment", &stub, &run);
@@ -953,6 +964,10 @@ async fn a_pi_request_carries_the_tagging_headers() {
     assert_eq!(
         recorded_header(&reqs[0], "x-autobahn-task").as_deref(),
         Some("none")
+    );
+    assert_eq!(
+        recorded_header(&reqs[0], "authorization").as_deref(),
+        Some("Bearer shell-token")
     );
 }
 

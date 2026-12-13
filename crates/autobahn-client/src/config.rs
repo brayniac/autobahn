@@ -105,8 +105,8 @@ pub struct Config {
     /// this table is refused by clients from before it was added.
     #[serde(default)]
     pub resume: ResumeConfig,
-    /// The inference gateway that a `gateway = true` worker is pointed at
-    /// (docs/inference-gateway.md, A2). A client.toml with this table is
+    /// The inference gateway whose URL and token a `gateway = true` worker
+    /// gets (docs/inference-gateway.md, A2). A client.toml with this table is
     /// refused by clients from before it was added.
     #[serde(default)]
     pub gateway: GatewayConfig,
@@ -117,8 +117,8 @@ pub const DEFAULT_LEASE_WAIT_S: u64 = 1800;
 /// `[gateway].lease_ttl_s` when unset.
 pub const DEFAULT_LEASE_TTL_S: u64 = 120;
 
-/// The `[gateway]` table: the inference endpoint that a worker with
-/// `gateway = true` is pointed at (docs/inference-gateway.md, A2). A
+/// The `[gateway]` table: the inference endpoint whose URL and token a
+/// worker with `gateway = true` gets (docs/inference-gateway.md, A2). A
 /// client.toml with this table is refused by clients from before it was
 /// added.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -130,20 +130,20 @@ pub struct GatewayConfig {
     /// `baseUrl` unchanged.
     #[serde(default)]
     pub url: Option<String>,
-    /// A file whose contents are the gateway token. Dispatch reads it when
-    /// a job starts and sets its trimmed contents as
-    /// `AUTOBAHN_GATEWAY_TOKEN`; a missing or unreadable file fails the
-    /// dispatch before the claim.
+    /// A file whose contents are the gateway token. Dispatch reads
+    /// `[gateway].token_file` when the task is dispatched; a queued job keeps
+    /// the value read then. `AUTOBAHN_GATEWAY_TOKEN` is set to the contents
+    /// with trailing whitespace removed; a missing, unreadable or empty file
+    /// fails the dispatch before the claim.
     #[serde(default)]
     pub token_file: Option<PathBuf>,
-    /// How long a dispatch waits for a model's lease before giving up,
-    /// in seconds (docs/inference-gateway.md, A4). Default 1800. Parsed
-    /// here; used once the lease task lands.
+    /// Seconds to wait for a model's lease (docs/inference-gateway.md, A4).
+    /// Default 1800. `needs_lease`, `lease_wait_s` and `lease_ttl_s` are
+    /// parsed and have no effect yet.
     #[serde(default)]
     pub lease_wait_s: Option<u64>,
-    /// How long a lease holds the model once taken, in seconds
-    /// (docs/inference-gateway.md, A4). Default 120. Parsed here; used
-    /// once the lease task lands.
+    /// Lease lifetime in seconds (docs/inference-gateway.md, A4). Default
+    /// 120. Parsed and has no effect yet.
     #[serde(default)]
     pub lease_ttl_s: Option<u64>,
 }
@@ -423,17 +423,18 @@ pub struct WorkerConfig {
     /// before it was added.
     #[serde(default)]
     pub max_jobs: Option<u32>,
-    /// Send this worker's inference to the `[gateway]` endpoint: dispatch
-    /// sets `AUTOBAHN_GATEWAY_URL` and `AUTOBAHN_GATEWAY_TOKEN` in its
-    /// environment, after the allowlist (docs/inference-gateway.md, A2).
+    /// `gateway = true` sets `AUTOBAHN_GATEWAY_URL` and
+    /// `AUTOBAHN_GATEWAY_TOKEN` in the worker's environment, after the
+    /// allowlist; the agent's own configuration sends its requests there
+    /// (docs/inference-gateway.md, A2).
     /// A client.toml with this key is refused by clients from before it
     /// was added. Never written to a job's `spec.json`, so a client from
     /// before this key can still read the spec.
     #[serde(default, skip_serializing)]
     pub gateway: bool,
-    /// This worker's model needs a lease before dispatch starts it, and
-    /// the lease task releases it when the job ends (docs/inference-gateway.md,
-    /// A4). Parsed here; used by the lease task. A client.toml with this
+    /// Marks a worker whose model needs a lease
+    /// (docs/inference-gateway.md, A4). `needs_lease`, `lease_wait_s` and
+    /// `lease_ttl_s` are parsed and have no effect yet. A client.toml with this
     /// key is refused by clients from before it was added. Never written to
     /// a job's `spec.json`.
     #[serde(default, skip_serializing)]
