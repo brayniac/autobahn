@@ -178,6 +178,33 @@ start in order as slots free up. Clients from before `max_jobs` was added
 refuse a client.toml that has it, so upgrade every client that reads the
 file before adding it.
 
+A worker may set `gateway = true` to point its inference at an inference
+gateway endpoint (docs/inference-gateway.md, A2). Dispatch reads
+`[gateway].token_file` when the job starts and sets `AUTOBAHN_GATEWAY_URL`
+and `AUTOBAHN_GATEWAY_TOKEN` in the worker's environment, after the
+allowlist and the way it sets `AUTOBAHN_WORKER`. Every worker also gets
+`AUTOBAHN_TASK` set to the task's ref, gateway workers or not. A missing,
+unreadable or empty token file fails the dispatch before the task is
+claimed, with a message naming the path. `needs_lease = true` marks a
+worker whose dispatch will hold a capacity lease at the endpoint (A4); the
+lease keys are parsed here and used once the lease task lands.
+
+```toml
+[gateway]
+url = "http://gateway.internal:8080"
+token_file = "/Users/brian/.config/autobahn/gateway-token"
+lease_wait_s = 1800   # default 1800
+lease_ttl_s = 120     # default 120
+```
+
+Clients from before these keys were added refuse a client.toml that has
+`[gateway]`, `gateway` or `needs_lease`, so upgrade every client that
+reads the file before adding them.
+
+The pi provider that talks to the endpoint — `baseUrl`, the
+`${AUTOBAHN_GATEWAY_TOKEN}` api key and the tagging headers — is described
+in docs/agents.md, "pi against the inference gateway".
+
 Job directories (`<state dir>/jobs/<job id>/`) are bounded. Workers build
 into `CARGO_TARGET_DIR=<job dir>/target`, unless the worker's `env` lists
 `CARGO_TARGET_DIR` to pass the client's value through. A repository whose

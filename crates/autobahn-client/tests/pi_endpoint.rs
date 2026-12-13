@@ -911,15 +911,24 @@ async fn a_pi_request_carries_the_tagging_headers() {
         json!({}),
         "text",
         Some(&headers),
-        &[("AUTOBAHN_WORKER", Some("job-123")), ("AUTOBAHN_TASK", Some("AB-81"))],
+        &[
+            ("AUTOBAHN_WORKER", Some("job-123")),
+            ("AUTOBAHN_TASK", Some("AB-81")),
+        ],
     )
     .await;
     report("tagging headers, worker environment", &stub, &run);
     assert!(run.status.success(), "{}", run.stderr);
     let reqs = stub.requests();
     assert_eq!(reqs.len(), 1, "{reqs:?}");
-    assert_eq!(recorded_header(&reqs[0], "x-autobahn-job").as_deref(), Some("job-123"));
-    assert_eq!(recorded_header(&reqs[0], "x-autobahn-task").as_deref(), Some("AB-81"));
+    assert_eq!(
+        recorded_header(&reqs[0], "x-autobahn-job").as_deref(),
+        Some("job-123")
+    );
+    assert_eq!(
+        recorded_header(&reqs[0], "x-autobahn-task").as_deref(),
+        Some("AB-81")
+    );
 
     // An interactive session: neither variable is set, even if this machine
     // exports them.
@@ -941,7 +950,10 @@ async fn a_pi_request_carries_the_tagging_headers() {
         recorded_header(&reqs[0], "x-autobahn-job").as_deref(),
         Some("interactive")
     );
-    assert_eq!(recorded_header(&reqs[0], "x-autobahn-task").as_deref(), Some("none"));
+    assert_eq!(
+        recorded_header(&reqs[0], "x-autobahn-task").as_deref(),
+        Some("none")
+    );
 }
 
 #[path = "../../../test-support/hygiene.rs"]

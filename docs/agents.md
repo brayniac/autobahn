@@ -320,6 +320,58 @@ Inkling 2 Mini, and the commands for switching to it, are in
 those of both models in replayed pi-local tasks, have passed on unfixed code,
 so mutation-check them in review.
 
+### pi against the inference gateway
+
+A worker with `gateway = true` in client.toml is pointed at an inference
+gateway endpoint (docs/inference-gateway.md, A2; the `[gateway]` table and
+the compatibility rule — upgrade every client that reads client.toml before
+it names these keys — are in the README, "Headless workers"). Dispatch
+reads the token file and sets `AUTOBAHN_GATEWAY_URL` and
+`AUTOBAHN_GATEWAY_TOKEN` in the worker's environment; every worker also
+gets `AUTOBAHN_TASK` set to the task's ref.
+
+For pi, the provider lives in `~/.pi/agent/models.json` (shared between
+worker and interactive sessions). pi interpolates `$NAME`/`${NAME}` from
+the environment in `apiKey` and header values, but copies `baseUrl` unchanged:
+
+```json
+{
+  "providers": {
+    "gateway": {
+      "api": "openai-completions",
+      "baseUrl": "http://gateway.internal:8080/v1",
+      "apiKey": "${AUTOBAHN_GATEWAY_TOKEN}",
+      "headers": {
+        "X-Autobahn-Job": "!printf %s \"${AUTOBAHN_WORKER:-interactive}\"",
+        "X-Autobahn-Task": "!printf %s \"${AUTOBAHN_TASK:-none}\""
+      },
+      "models": [{"id": "qwen3-coder", "contextWindow": 32768, "maxTokens": 8192}]
+    }
+  }
+}
+```
+
+- `baseUrl` is the literal endpoint URL from `[gateway].url` plus `/v1`;
+  pi does not interpolate it, so a change to `[gateway].url` has to be made
+  here too.
+- The tagging headers carry the dispatch job id (`X-Autobahn-Job`) and the
+  task ref (`X-Autobahn-Task`) to the endpoint (A3). They are commands,
+  not `${...}` templates: pi expands `${NAME}` but not `${NAME:-fallback}`
+  (its name check rejects the `:-`, and the whole `${...}` would be sent
+  literally), and an unset variable resolves to `undefined`, which fails the
+  request with "Failed to resolve ... header". A command whose shell
+  expands the fallback keeps an interactive pi session — where
+  `AUTOBAHN_WORKER` is unset — working, recording `interactive` as no job.
+- One pi model id has one `contextWindow`, so a model served at two context
+  sizes needs two model ids here (A1).
+
+An interactive pi session has neither gateway variable in its environment;
+a person running ad-hoc tools against the endpoint exports them from their
+own shell, e.g.
+`export AUTOBAHN_GATEWAY_URL=http://gateway.internal:8080` and
+`export AUTOBAHN_GATEWAY_TOKEN="$(cat ~/.config/autobahn/gateway-token)"`
+(the path from `[gateway].token_file`).
+
 ### Codex headless
 
 `codex exec` (codex-cli 0.173.0), from the root of a clone and with a profile

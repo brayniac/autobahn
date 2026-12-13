@@ -176,9 +176,8 @@ impl GatewayConfig {
         let token_file = self.token_file.as_ref().with_context(|| {
             format!("worker {worker} has gateway = true but [gateway] sets no token_file")
         })?;
-        let token = std::fs::read_to_string(token_file).with_context(|| {
-            format!("reading the gateway token file {}", token_file.display())
-        })?;
+        let token = std::fs::read_to_string(token_file)
+            .with_context(|| format!("reading the gateway token file {}", token_file.display()))?;
         let token = token.trim_end_matches(['\n', '\r', ' ', '\t']);
         if token.is_empty() {
             bail!(

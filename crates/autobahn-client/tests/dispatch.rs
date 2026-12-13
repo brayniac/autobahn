@@ -388,7 +388,14 @@ async fn api_worker_gets_its_key_when_allowed() {
     cfg.workers.insert("api".into(), api.clone());
     let mut env: Vec<(String, String)> = std::env::vars().collect();
     env.push(("ANTHROPIC_API_KEY".into(), "sk-ok".into()));
-    let d = Dispatcher::with_options(cfg, s.base.clone(), s.tmp.path().join("state"), env, None, opts(None));
+    let d = Dispatcher::with_options(
+        cfg,
+        s.base.clone(),
+        s.tmp.path().join("state"),
+        env,
+        None,
+        opts(None),
+    );
     let we = d.worker_env(&api);
     assert!(
         we.iter()
@@ -422,7 +429,14 @@ async fn a_gateway_worker_sees_the_gateway_env_and_the_task_ref() {
     cfg.workers.insert("plain".into(), plain);
     let mut env: Vec<(String, String)> = std::env::vars().collect();
     env.push(("WORKER_TOKEN".into(), s.token.clone()));
-    let d = Dispatcher::with_options(cfg, s.base.clone(), s.tmp.path().join("state"), env, None, opts(None));
+    let d = Dispatcher::with_options(
+        cfg,
+        s.base.clone(),
+        s.tmp.path().join("state"),
+        env,
+        None,
+        opts(None),
+    );
 
     let job = d.dispatch("WEB-1", "gw", &s.repo).await.unwrap();
     let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
@@ -438,7 +452,8 @@ async fn a_gateway_worker_sees_the_gateway_env_and_the_task_ref() {
     )
     .unwrap();
     assert!(
-        env.lines().any(|l| l == "AUTOBAHN_GATEWAY_URL=http://gateway.test:8080"),
+        env.lines()
+            .any(|l| l == "AUTOBAHN_GATEWAY_URL=http://gateway.test:8080"),
         "{env}"
     );
     assert!(
@@ -474,7 +489,7 @@ async fn a_gateway_worker_refuses_a_missing_token_file_before_the_claim() {
     let good = script(&s, "good.sh", GOOD);
     let mut gw = worker(&good);
     gw.gateway = true;
-    let mut plain = worker(&good);
+    let plain = worker(&good);
     let token_file = s.tmp.path().join("absent-token");
     let mut cfg = Config {
         gateway: GatewayConfig {
@@ -488,7 +503,14 @@ async fn a_gateway_worker_refuses_a_missing_token_file_before_the_claim() {
     cfg.workers.insert("plain".into(), plain);
     let mut env: Vec<(String, String)> = std::env::vars().collect();
     env.push(("WORKER_TOKEN".into(), s.token.clone()));
-    let d = Dispatcher::with_options(cfg, s.base.clone(), s.tmp.path().join("state"), env, None, opts(None));
+    let d = Dispatcher::with_options(
+        cfg,
+        s.base.clone(),
+        s.tmp.path().join("state"),
+        env,
+        None,
+        opts(None),
+    );
 
     let err = d.dispatch("WEB-1", "gw", &s.repo).await.unwrap_err();
     let msg = format!("{err:#}");
