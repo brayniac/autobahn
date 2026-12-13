@@ -66,6 +66,9 @@ struct RequestLog {
     client_closed: Option<Duration>,
     /// Whether the script ran to its end.
     finished: bool,
+    /// The request's headers as they arrived, in order; undici sends the
+    /// names lower-cased.
+    headers: Vec<(String, String)>,
 }
 
 struct Stub {
@@ -101,9 +104,9 @@ impl Stub {
     }
 }
 
-/// Read one request's head and body. Returns the request line, or `None` if
-/// the client closed first.
-async fn read_request(sock: &mut TcpStream) -> Option<String> {
+/// Read one request's head and body. Returns the request line and the
+/// request headers, or `None` if the client closed first.
+async fn read_request(sock: &mut TcpStream) -> Option<(String, Vec<(String, String)>)> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
     let head_end = loop {
@@ -132,7 +135,13 @@ async fn read_request(sock: &mut TcpStream) -> Option<String> {
         }
         buf.extend_from_slice(&chunk[..n]);
     }
-    Some(head.lines().next().unwrap_or_default().to_string())
+    let headers = head
+        .lines()
+        .skip(1)
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+        .collect();
+    Some((head.lines().next().unwrap_or_default().to_string(), headers))
 }
 
 fn chunk(delta: Value, finish: Value) -> String {
@@ -152,7 +161,7 @@ async fn serve(
     start: Instant,
     script: &(dyn Fn(usize) -> Script + Send + Sync),
 ) {
-    let Some(line) = read_request(&mut sock).await else {
+    let Some((line, headers)) = read_request(&mut sock).await else {
         return;
     };
     if !line.starts_with("POST ") || !line.contains("/chat/completions") {
@@ -165,6 +174,7 @@ async fn serve(
         let mut log = log.lock().unwrap();
         log.push(RequestLog {
             arrived: start.elapsed(),
+            headers,
             ..Default::default()
         });
         (log.len() - 1, script(log.len() - 1))
@@ -339,17 +349,48 @@ fn jsonl_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// The `models.json` provider entry of a run: one model at the stub. With
+/// `headers` given, the entry is A2's: they are merged in and the api key is
+/// read from `AUTOBAHN_GATEWAY_TOKEN`, which the caller sets.
+fn provider_entry(stub: &Stub, headers: Option<&Value>) -> Value {
+    let mut entry = json!({
+        "api": "openai-completions",
+        "baseUrl": stub.url,
+        "apiKey": "stub",
+        "models": [{"id": MODEL, "contextWindow": 32768, "maxTokens": 1024}],
+    });
+    if let Some(h) = headers {
+        entry["headers"] = h.clone();
+        entry["apiKey"] = json!("${AUTOBAHN_GATEWAY_TOKEN}");
+    }
+    entry
+}
+
 /// Run `pi -p --mode json` once against `stub` with the dispatch worker's
 /// flags (`config.rs`'s example pi command) plus `--offline` (no startup
 /// network calls) and `--no-tools`, and `settings` as the agent directory's
 /// `settings.json`.
 async fn run_pi(pi: &Path, stub: &Stub, settings: Value) -> PiRun {
-    run_pi_mode(pi, stub, settings, "json").await
+    run_pi_mode_with(pi, stub, settings, "json", None, &[]).await
 }
 
 /// As `run_pi`, with `--mode <mode>`; dispatch runs pi in the default
 /// `text` mode, where `events` is empty.
 async fn run_pi_mode(pi: &Path, stub: &Stub, settings: Value, mode: &str) -> PiRun {
+    run_pi_mode_with(pi, stub, settings, mode, None, &[]).await
+}
+
+/// As `run_pi_mode`, with `headers` set on the `models.json` provider
+/// entry and each entry of `extra_env` set (`None` removes) in the pi
+/// process's environment.
+async fn run_pi_mode_with(
+    pi: &Path,
+    stub: &Stub,
+    settings: Value,
+    mode: &str,
+    headers: Option<&Value>,
+    extra_env: &[(&str, Option<&str>)],
+) -> PiRun {
     let dir = tempfile::tempdir().unwrap();
     let agent = dir.path().join("agent");
     let sessions = dir.path().join("sessions");
@@ -362,12 +403,7 @@ async fn run_pi_mode(pi: &Path, stub: &Stub, settings: Value, mode: &str) -> PiR
     }
     let models = json!({
         "providers": {
-            PROVIDER: {
-                "api": "openai-completions",
-                "baseUrl": stub.url,
-                "apiKey": "stub",
-                "models": [{"id": MODEL, "contextWindow": 32768, "maxTokens": 1024}],
-            }
+            PROVIDER: provider_entry(stub, headers),
         }
     });
     std::fs::write(agent.join("models.json"), models.to_string()).unwrap();
@@ -387,6 +423,16 @@ async fn run_pi_mode(pi: &Path, stub: &Stub, settings: Value, mode: &str) -> PiR
     let mut cmd = tokio::process::Command::new(pi);
     for v in PROXY_VARS {
         cmd.env_remove(v);
+    }
+    for (k, v) in extra_env {
+        match v {
+            Some(v) => {
+                cmd.env(k, v);
+            }
+            None => {
+                cmd.env_remove(k);
+            }
+        }
     }
     let out = cmd
         .args([
@@ -827,6 +873,101 @@ async fn an_http_503_is_retried_and_recorded_with_its_status() {
     assert!(
         msgs.iter()
             .all(|m| m["stopReason"] == "error" && m["errorMessage"] == msg)
+    );
+}
+
+/// The value of request header `name` the stub recorded on request `n`.
+fn recorded_header(req: &RequestLog, name: &str) -> Option<String> {
+    req.headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.clone())
+}
+
+/// A3 tagging headers (docs/inference-gateway.md A3; task 2, AB-81): a pi
+/// run whose `models.json` provider sets the tagging headers the way A3
+/// prescribes carries them to the endpoint. With `AUTOBAHN_WORKER` and
+/// `AUTOBAHN_TASK` set — what dispatch sets in a worker's environment — the
+/// headers carry the job id and the task ref; with both unset and the token
+/// exported, an interactive pi session, the request succeeds and `X-Autobahn-Job` is
+/// recorded as `interactive`, the header's command fallback at work. pi
+/// 1.5.0 interpolates `$NAME`/`${NAME}` but not `${NAME:-fallback}` — that
+/// form fails its name regex and is sent literally — so A3 writes the
+/// fallback into a `!command` value, which the shell expands.
+/// Mutation: drop the `:-interactive` fallback from the job header; the
+/// interactive run then fails with pi's header-resolution error and the
+/// test fails.
+#[tokio::test]
+async fn a_pi_request_carries_the_tagging_headers() {
+    let Some(pi) = pi_or_skip() else { return };
+    let headers = json!({
+        "X-Autobahn-Job": "!printf %s \"${AUTOBAHN_WORKER:-interactive}\"",
+        "X-Autobahn-Task": "!printf %s \"${AUTOBAHN_TASK:-none}\"",
+    });
+
+    // A dispatched worker: dispatch sets both variables after the allowlist.
+    let stub = Stub::start(|_| content(Duration::ZERO, None)).await;
+    let run = run_pi_mode_with(
+        &pi,
+        &stub,
+        json!({}),
+        "text",
+        Some(&headers),
+        &[
+            ("AUTOBAHN_WORKER", Some("job-123")),
+            ("AUTOBAHN_TASK", Some("AB-81")),
+            ("AUTOBAHN_GATEWAY_TOKEN", Some("gw-token")),
+        ],
+    )
+    .await;
+    report("tagging headers, worker environment", &stub, &run);
+    assert!(run.status.success(), "{}", run.stderr);
+    let reqs = stub.requests();
+    assert_eq!(reqs.len(), 1, "{reqs:?}");
+    assert_eq!(
+        recorded_header(&reqs[0], "x-autobahn-job").as_deref(),
+        Some("job-123")
+    );
+    assert_eq!(
+        recorded_header(&reqs[0], "x-autobahn-task").as_deref(),
+        Some("AB-81")
+    );
+    assert_eq!(
+        recorded_header(&reqs[0], "authorization").as_deref(),
+        Some("Bearer gw-token")
+    );
+
+    // An interactive session: neither dispatch variable is set, even if this
+    // machine exports them, and the person's shell exports the token.
+    let stub = Stub::start(|_| content(Duration::ZERO, None)).await;
+    let run = run_pi_mode_with(
+        &pi,
+        &stub,
+        json!({}),
+        "text",
+        Some(&headers),
+        &[
+            ("AUTOBAHN_WORKER", None),
+            ("AUTOBAHN_TASK", None),
+            ("AUTOBAHN_GATEWAY_TOKEN", Some("shell-token")),
+        ],
+    )
+    .await;
+    report("tagging headers, interactive environment", &stub, &run);
+    assert!(run.status.success(), "{}", run.stderr);
+    let reqs = stub.requests();
+    assert_eq!(reqs.len(), 1, "{reqs:?}");
+    assert_eq!(
+        recorded_header(&reqs[0], "x-autobahn-job").as_deref(),
+        Some("interactive")
+    );
+    assert_eq!(
+        recorded_header(&reqs[0], "x-autobahn-task").as_deref(),
+        Some("none")
+    );
+    assert_eq!(
+        recorded_header(&reqs[0], "authorization").as_deref(),
+        Some("Bearer shell-token")
     );
 }
 

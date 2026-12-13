@@ -224,9 +224,21 @@ and a `v<digit>` tag builds the server's Debian package.
   `receive_packs`). An https fetch URL with an ssh push URL for the same
   repository is not refused. 0.1.25 and older clients refuse a client.toml
   that has `[push]` (AB-191).
+- A client.toml with `[gateway]`, or a worker with `gateway` or
+  `needs_lease`, is refused by 0.1.25 and older clients. Upgrade every
+  client that reads the file before adding them (AB-81).
 
 ### Added
 
+- autobahn-client: a `[gateway]` table in client.toml (`url`, `token_file`,
+  `lease_wait_s`, `lease_ttl_s`) and the per-worker keys `gateway` and
+  `needs_lease` (AB-81). A `gateway = true` worker gets
+  `AUTOBAHN_GATEWAY_URL` and `AUTOBAHN_GATEWAY_TOKEN` in its environment,
+  and every dispatched worker gets `AUTOBAHN_TASK`, the task's ref.
+  `needs_lease`, `lease_wait_s` and `lease_ttl_s` have no effect yet.
+  0.1.25 and older clients refuse a client.toml with `[gateway]`, `gateway`
+  or `needs_lease`, so upgrade every client that reads the file before
+  adding them.
 - Recorded attempts carry `job_id`, the dispatch job id, and
   `served_models`, the distinct `responseModel` values of a pi trajectory
   as the endpoint returned them (at most 16, each at most 256 bytes).
