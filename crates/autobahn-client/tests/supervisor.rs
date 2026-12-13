@@ -3424,14 +3424,15 @@ async fn to_backlog(s: &Setup, t: &str) {
         .unwrap();
 }
 
-/// Row 10: a finder starts recovery and returns without waiting for it.
+/// S2 (stage-1 row 10): a finder starts recovery and returns without
+/// waiting for it, here paused before its watch.
 #[tokio::test]
 async fn the_finder_does_not_wait_for_recovery() {
     let s = setup().await;
     let d = D::new(gated(&s)).build(&s);
     let p = s.tmp.path().join("pause");
     let mut b = D::new(gated(&s));
-    b.hooks.pause = Some(("before_kill".into(), p.clone()));
+    b.hooks.pause = Some(("before_watch".into(), p.clone()));
     let d2 = b.build(&s);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
     kill_supervisor(&s, &job.id).await;
@@ -3443,30 +3444,53 @@ async fn the_finder_does_not_wait_for_recovery() {
         .expect("job_status waited for the recovery")
         .unwrap();
     assert_eq!(j.phase.as_deref(), Some("recovering"));
-    assert!(alive(wp));
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert!(alive(wp));
     std::fs::write(&p, "").unwrap();
+    std::fs::write(job_dir(&s, &job.id).join("go"), "").unwrap();
     let j = wait_done(&d2, &job.id, 60).await;
     assert_eq!(j.end.as_deref(), Some("supervisor_lost"));
 }
 
-/// Row 11: `kill_reason` is written before the kill.
-#[tokio::test]
-async fn a_recovery_dead_after_its_kill_leaves_the_kill_reason() {
-    let s = setup().await;
-    let d = D::new(gated(&s)).build(&s);
-    let mut b = D::new(gated(&s));
-    b.hooks.exit_after = Some("after_kill".into());
-    let d2 = b.build(&s);
-    let d3 = D::new(gated(&s)).build(&s);
+/// The gated worker under a 4 s cap, its supervisor SIGKILLed after 1 s.
+async fn capped_job_without_owner(s: &Setup) -> autobahn_client::dispatch::Job {
+    let mut b = D::new(gated(s));
+    b.hooks.timeout_ms = Some(4000);
+    let d = b.build(s);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
-    kill_supervisor(&s, &job.id).await;
+    kill_supervisor(s, &job.id).await;
+    job
+}
+
+/// S5: recovery stops a watched worker at the cap the supervisor recorded.
+#[tokio::test]
+async fn recovery_stops_a_watched_worker_at_its_cap() {
+    let s = setup().await;
+    let job = capped_job_without_owner(&s).await;
     let wp = worker_pid(&s, &job.id);
+    let child = read_pid(&job_dir(&s, &job.id).join("child.pid"));
+    let d2 = D::new(gated(&s)).build(&s);
     d2.job(&job.id).await.unwrap();
-    assert!(wait_gone(wp, 5).await);
-    // Wait for the first recovery to die at its hook.
-    wait_file(&ctl(&s, &job.id).join("hook-exited-after_kill"), 10).await;
+    let j = wait_done(&d2, &job.id, 30).await;
+    assert_eq!(j.end.as_deref(), Some("timed_out"), "{j:?}");
+    assert!(wait_gone(wp, 2).await, "the worker survived");
+    assert!(wait_gone(child, 2).await, "the worker's child survived");
+    assert_eq!(state(&s, &job.id)["kill_reason"], "timed_out");
+}
+
+/// S9 (stage-1 row 11): `kill_reason` is written before the first signal,
+/// so a recovery that dies right after it leaves the reason.
+#[tokio::test]
+async fn a_recovery_dead_after_its_first_signal_leaves_the_kill_reason() {
+    let s = setup().await;
+    let job = capped_job_without_owner(&s).await;
+    let wp = worker_pid(&s, &job.id);
+    let mut b = D::new(gated(&s));
+    b.hooks.exit_after = Some("after_first_signal".into());
+    let d2 = b.build(&s);
+    d2.job(&job.id).await.unwrap();
+    wait_file(&ctl(&s, &job.id).join("hook-exited-after_first_signal"), 30).await;
+    assert!(wait_gone(wp, 5).await, "the worker survived its SIGTERM");
     let free = || {
         autobahn_client::procs::try_lock_existing(&ctl(&s, &job.id).join("supervisor.lock"))
             .unwrap()
@@ -3477,15 +3501,11 @@ async fn a_recovery_dead_after_its_kill_leaves_the_kill_reason() {
         assert!(t.elapsed() < Duration::from_secs(10));
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert_eq!(state(&s, &job.id)["kill_reason"], "supervisor_lost");
+    assert_eq!(state(&s, &job.id)["kill_reason"], "timed_out");
+    let d3 = D::new(gated(&s)).build(&s);
     d3.job(&job.id).await.unwrap();
     let j = wait_done(&d3, &job.id, 60).await;
-    assert_eq!(j.end.as_deref(), Some("supervisor_lost"));
-    let body = task(&s, "WEB-1").await["latest_handoff"]["body"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    assert!(body.contains("Recovery killed processes"), "{body}");
+    assert_eq!(j.end.as_deref(), Some("timed_out"), "{j:?}");
 }
 
 /// Row 24: SIGTERM while queued.
