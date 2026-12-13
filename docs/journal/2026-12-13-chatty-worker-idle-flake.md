@@ -4,7 +4,7 @@ opened: 2026-12-13
 updated: 2026-12-13
 task: AB-140
 branch: task/ab-140
-prs: []
+prs: [142]
 ---
 # a_worker_that_keeps_printing_runs_past_its_idle_timeout fails under load
 
@@ -76,8 +76,9 @@ were.
   priority the worker's loop, polled every 50 ms, had a longest gap between
   lines of 0.359 s over 81 runs at load 70-95, against the 1.5 s timeout.
   Without a reproduction, a higher limit would only hide the next failure.
-  Reopen if the test fails at normal priority or in CI. The new report shows
-  the stop reason, and `supervisor.log` shows a timed-out progress check.
+  Open a new entry linking this one if the test fails at normal priority
+  or in CI. The new report shows the stop reason, and `supervisor.log`
+  shows a timed-out progress check.
 - The failure report (`job_report` in `dispatch.rs`) prints the job, all of
   `state.json` and the ends of the supervisor and worker logs, and
   `running_state_where` prints the state when the job has left `running`.
@@ -88,8 +89,9 @@ Mutations, each failing the test:
 
 - The worker sleeps 4 s before one tick: `TimedOut`, "no progress for 1 s ...
   the last progress was output", visible in the new report.
-- `Probe::check_inner` (now `Probe::check`, `src/progress.rs`) ignores the log's size: the job is
-  stopped, and the test fails with "the job left running first".
+- `Probe::check_inner` (now `Probe::check`, `src/progress.rs`) ignores the
+  log's size: the job is stopped, and the test fails with "the job left
+  running first".
 
 ## A slow progress check discarded output progress (fixed, AB-194)
 
@@ -118,9 +120,9 @@ matches the one captured stop "at start" in kind, but that log held only
 `tick 0` after 47 s, so that worker was starved as well, and no captured run
 could show whether a check had timed out. The mid-run stop and the `d.wait`
 and `running_state_where` failures were not re-run at background QoS. The
-entry is closed because the known defect is fixed; reopen if the test fails
-at normal priority or in CI, or if a failure's `supervisor.log` shows a
-timed-out check.
+entry is closed because the known defect is fixed. Open a new entry linking
+this one if the test fails at normal priority or in CI, or if a failure's
+`supervisor.log` shows a timed-out check.
 
 ## Not explained
 
