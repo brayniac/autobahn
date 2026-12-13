@@ -61,8 +61,8 @@ the call, found by the tool-use id Claude Code sends with it, so it follows
 `switched_from` names the one the client started with when they differ.
 When the note says the call carried no tool-use id, or that no transcript
 or several hold it, the client recorded the session it started with; if
-the note also says nothing new since a time before this session's recent
-turns, that id is stale. Call it again with `session_id` set to the current
+the note also says nothing new and its `latest message at` time is before
+this session's recent turns, that id is stale. Call it again with `session_id` set to the current
 session's id. The id is the file name
 (without `.jsonl`) of the transcript under
 `<profile>/projects/<this directory's entry>/` that contains this call's
