@@ -223,10 +223,19 @@ and a `v<digit>` tag builds the server's Debian package.
   remote that fetches from that URL, and refuses the dispatch when no remote
   does. A checkout whose only matching remote is not the branch's upstream
   now pushes to the matching remote, not the upstream. A project with no
-  repository URL is dispatched as before (AB-192).
+  repository URL is dispatched as before. This refuses a task with no
+  handoff whose work is in another repository than its project's (an AB task
+  in brayniac/infra, dispatched into an infra checkout); dispatch it with the
+  new `repo_url` argument set to that repository's URL (AB-192).
 
 ### Added
 
+- autobahn-client: the MCP `dispatch` tool takes an optional `repo_url`, the
+  URL of the repository a task with no handoff works in. It replaces the
+  project's repository URL as the URL the job's remote must fetch from, is
+  recorded in the job's spec.json as `remote_url`, and is checked again at
+  spawn. A task with a handoff is refused when `repo_url` differs from the
+  handoff's repository (AB-192).
 - autobahn-client: client.toml's `[push]` table lists the push URLs,
   `core.sshCommand` values and `remote.<r>.receivepack` values a dispatched
   job may push with (AB-191).

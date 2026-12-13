@@ -5,7 +5,7 @@ updated: 2026-12-13
 task: AB-192
 branch: task/ab-192
 prs: []
-commits: [5c22751, 0fe350f]
+commits: [5c22751, 0fe350f, 6987bf2]
 ---
 # Anchor a dispatched job's remote to the project's repository URL
 
@@ -41,6 +41,11 @@ protected: `find_remote` requires a remote whose fetch URL is the handoff's
   before `check_push_config`, so a job queued behind a busy worker is refused
   if another worker changed the remote in the meantime: "remote <r> fetches
   from <url>, not from <url>, the repository dispatch chose it for".
+- `JobOptions::repo_url` and the MCP `dispatch` tool's optional `repo_url`
+  (`crates/autobahn-client/src/mcp.rs`, 6987bf2): for a task with no
+  handoff, it replaces the project's `repo` as the URL the remote must fetch
+  from and is recorded as `Spec::remote_url`. With a handoff, a `repo_url`
+  that differs from `code.repo` is refused.
 - `docs/design.md` (push target section and the spec field list), CHANGELOG.
 
 ## Decisions
@@ -48,9 +53,23 @@ protected: `find_remote` requires a remote whose fetch URL is the handoff's
 - Anchor: the project's repository URL on the server, the first option in
   the task. `pickup` and `complete` already resolve the remote of a task
   with no handoff from it (`lib.rs`, `Client::pickup` and
-  `Client::cleanup`), so dispatch now agrees with them, and it is outside
-  anything a worker can write. It also covers the first job in a
-  repository.
+  `Client::cleanup`), and it is outside anything a worker can write. It also
+  covers the first job in a repository. Dispatch does not behave exactly as
+  `pickup` does: where no remote fetches from the URL, `pickup` claims the
+  task and reports `checkout_skipped`, and dispatch refuses.
+- Cross-repository tasks (owner decision, 2026-12-13): the anchor refuses a
+  task with no handoff whose work is in another repository than its
+  project's `repo`, such as AB-76 in brayniac/infra dispatched into an infra
+  checkout. The escape hatch is the dispatch argument `repo_url`, set by the
+  lead. It is an argument of the lead's MCP call, not repository or
+  client.toml config, so a worker in the repository cannot set it. It is
+  checked like the project URL: at dispatch by `find_remote` and at spawn
+  through `Spec::remote_url`. No CLI dispatch exists, so the MCP tool is
+  the only place it is added.
+- A task with a handoff given a `repo_url` that differs from `code.repo` is
+  refused rather than ignored: the handoff's repository decides where the
+  work goes, and a differing `repo_url` means the lead expected another
+  repository. A matching `repo_url` is accepted.
 - The refusal is at dispatch, before the worktree exists, for the common
   case, and the same comparison runs at spawn for a queued job. The check at
   spawn also applies to a task with a handoff, whose remote was resolved from
@@ -105,7 +124,21 @@ On macOS with git 2.54.0 and `GIT_CONFIG_*` unset:
   `cargo clippy --workspace --all-targets -- -D warnings` pass, and
   `cargo test --workspace` reports 944 passed, 0 failed.
 
+- `cargo test -p autobahn-client --test dispatch -- repo_url
+  no_push_job_is_not_anchored` passes 4 tests
+  (`repo_url_anchors_a_task_with_no_handoff_in_another_repository`,
+  `repo_url_that_no_remote_fetches_from_is_refused`,
+  `repo_url_differing_from_the_handoffs_repository_is_refused`,
+  `a_no_push_job_is_not_anchored_to_the_projects_repository`). Mutations,
+  each reverted after: `else if false && opts.no_push` fails the `no_push`
+  test; ignoring `opts.repo_url` fails the three `repo_url` tests; disabling
+  the handoff comparison (`if false && from_dispatch`) fails the handoff
+  test.
+
 ## Left to do
 
 - The repository-scope proxy, `vcs` and credential-helper keys above.
 - A project with no `repo` is unprotected against a left-behind fetch URL.
+- Not checked: whether a headless worker can reach a token other than its
+  own held one that can call `update_project` and change the project's
+  `repo`.

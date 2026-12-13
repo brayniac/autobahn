@@ -1105,7 +1105,17 @@ so the remote is chosen by URL where dispatch has one (AB-192):
   project's `repo`, as `pickup` and `complete` use it), uses the remote whose
   fetch URL is that URL: "the task's project records repository <url>, and
   dispatch pushes a task with no handoff only to a remote that fetches from
-  it". The remote need not be the branch's upstream.
+  it". The remote need not be the branch's upstream. This refuses a task
+  whose work is in a repository other than its project's (an AB task in
+  brayniac/infra, dispatched into an infra checkout).
+- The `dispatch` tool's optional `repo_url` replaces the project's repository
+  URL for a task with no handoff, for that case: the remote must fetch from
+  `repo_url`, else "the dispatch's repo_url is <url>, and dispatch pushes a
+  task with no handoff only to a remote that fetches from it". It is an
+  argument of the lead's dispatch call, so a worker cannot set it through the
+  repository's config or client.toml. For a task with a handoff, a `repo_url`
+  that differs from `code.repo` (after `normalize_url`) is refused: "repo_url
+  <url> differs from the repository of the task's latest handoff".
 - A task with no handoff in a project with no repository URL, and a `no_push`
   job (a maintainer sweep's triage, which runs in `maintain`'s `--repo`
   directory or working directory and pushes nothing), use the default remote
@@ -2363,7 +2373,8 @@ the `CodeRef` the job started from, `claim.latest_handoff.code`
 (`dispatch.rs:477`), or null when the latest handoff had none or there was
 no handoff ("A handoff without the job's commit", below). `remote_url`
 is the URL the job's remote must fetch from at spawn: `base_code.repo`, else
-the project's repository URL, else absent and not checked (AB-192). The
+the dispatch's `repo_url`, else the project's repository URL, else absent and
+not checked (AB-192). The
 supervisor's stdin carries what must not be on disk: the token and the
 worker's environment (already filtered by `worker_env`, with
 `isolation.env()`, `AUTOBAHN_HANDOFF_PATH`, `AUTOBAHN_JOB_DIR`,
