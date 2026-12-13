@@ -278,6 +278,16 @@ and a `v<digit>` tag builds the server's Debian package.
   the current session. With no tool-use id, or no single transcript holding
   it, the call records the old session as before and its note says so. A
   call with `session_id` records that session.
+- autobahn-client: a `record_lead_usage` call whose ownership line was
+  written more than 256 KiB before the end of the transcript, in 0.1.25 and
+  earlier. The client read only the last 256 KiB of each candidate
+  transcript, so tool results written after the call's own line pushed it
+  out and the call recorded the old session. It now reads a transcript from
+  the end in windows that grow fourfold each time, up to 64 MiB, and
+  searches the whole file when the line is further back. A call made by a
+  Claude Code subagent, whose `tool_use` block is in
+  `<session>/subagents/agent-*.jsonl`, now records that subagent's parent
+  session instead of the old one (AB-190).
 
 ## 0.1.25 - 2026-12-11
 

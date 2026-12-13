@@ -105,7 +105,9 @@ Prior work: [2026-12-10-lead-usage.md](2026-12-10-lead-usage.md) (what
 
 - A call made by a subagent holds its `tool_use` in
   `<session>/subagents/agent-*.jsonl`, which is not searched, so it records
-  the default. Leads call this tool themselves.
+  the default. Leads call this tool themselves. (Now searched, and
+  attributed to the parent session; see
+  [2026-12-13-lead-usage-ownership-search.md](2026-12-13-lead-usage-ownership-search.md), c08857e.)
 - The default's remaining days, when more than one call sends
   (`default_session.more`), are recorded only by a call that names it.
 - `/clear` is the only case observed. Whether a resume or a restart keeps a

@@ -5346,9 +5346,15 @@ tool-use id in the request's `_meta["claudecode/toolUseId"]`, and the
 caller's transcript already holds an assistant `tool_use` block with that
 id when the call arrives (captured with Claude Code 2.1.346 in
 `crates/autobahn-client/tests/fixtures/claude-code-mcp-tool-call.json`).
-The client reads the last 256 KiB of the session transcripts under
+The client searches the session transcripts under
 `<profile>/projects/*/` modified in the last 10 minutes (at most 64, newest
-first) and keeps those holding that block. When exactly one does and it is
+first) for the block, reading each from the end in windows of 256 KiB that
+grow fourfold each time, to 64 MiB or the start of the file (AB-190: a
+fixed tail missed the line when tool results written after the call pushed
+it past the end of the window). A call a subagent made holds its block in
+`<session>/subagents/agent-<agent>.jsonl`, and that transcript is searched
+too; such a call is attributed to the parent session, since that session's
+recording reads its whole subagent directory (AB-190). When exactly one does and it is
 not the default's, the call records the default's new messages, then that
 session's; the result names the session recorded in `session_id`, the
 default in `switched_from` and what was recorded of it in
