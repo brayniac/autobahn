@@ -2335,15 +2335,23 @@ pub(crate) async fn check_remote_unchanged(repo: &Repo, target: &PushTarget) -> 
 }
 
 /// Refuse, at spawn, a push target whose push can go somewhere other than
-/// the remote's fetch URL names, unless client.toml's `[push]` lists it: a
-/// push URL that differs from the fetch URL after [`normalize_url`], or a
-/// `core.sshCommand` or `remote.<r>.receivepack` set in the repository's own
-/// config. Each of these is one `git config` away for a worker, and the
-/// repository's config outlives the job, so without this check the next job
-/// would record a value an earlier worker left and push with it (AB-191).
-/// A value from the user's global or system config is not refused.
-pub(crate) fn check_push_config(target: &PushTarget, allow: &PushConfig) -> Result<()> {
-    let fetch = normalize_url(&target.url);
+/// the fetch URL of the job's own remote (`remote`, at `url`) names, unless
+/// client.toml's `[push]` lists it: a push URL that differs from that fetch
+/// URL after [`normalize_url`], or a `core.sshCommand` or
+/// `remote.<r>.receivepack` set in the repository's own config. The push URLs
+/// are those of the remote the push goes to, which `branch.<b>.pushRemote` or
+/// `remote.pushDefault` can make a remote other than the job's. Each of these
+/// is one `git config` away for a worker, and the repository's config
+/// outlives the job, so without this check the next job would record a value
+/// an earlier worker left and push with it (AB-191). A value from the user's
+/// global or system config is not refused.
+pub(crate) fn check_push_config(
+    target: &PushTarget,
+    remote: &str,
+    url: &str,
+    allow: &PushConfig,
+) -> Result<()> {
+    let fetch = normalize_url(url);
     let allowed: Vec<String> = allow.urls.iter().map(|u| normalize_url(u)).collect();
     let stray: Vec<&str> = target
         .push_urls
@@ -2355,14 +2363,21 @@ pub(crate) fn check_push_config(target: &PushTarget, allow: &PushConfig) -> Resu
         .map(String::as_str)
         .collect();
     if !stray.is_empty() {
+        let via = if target.remote == remote {
+            format!("remote {remote} pushes to")
+        } else {
+            format!(
+                "the job's branch pushes to remote {} (branch.<b>.pushRemote or \
+                 remote.pushDefault), which pushes to",
+                target.remote
+            )
+        };
         bail!(
-            "remote {} pushes to {}, which is not its fetch URL {}; dispatch pushes there only \
-             if client.toml's [push] urls lists it (an earlier job's worker can leave a \
-             remote.{}.pushurl or url.<base>.pushInsteadOf in the repository's config)",
-            target.remote,
+            "{via} {}, which is not remote {remote}'s fetch URL {url}; dispatch pushes there \
+             only if client.toml's [push] urls lists it (an earlier job's worker can leave a \
+             remote.<r>.pushurl, url.<base>.pushInsteadOf, remote.pushDefault or \
+             branch.<b>.pushRemote in the repository's config)",
             stray.join(", "),
-            target.url,
-            target.remote
         );
     }
     let refuse = |v: &Option<ScopedValue>, key: &str, list: &[String], name: &str| -> Result<()> {

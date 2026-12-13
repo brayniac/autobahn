@@ -1400,7 +1400,7 @@ async fn assert_spawn_refused(s: &Setup, d: &Arc<Dispatcher>, other: &Path, expe
 
 /// A `pushurl` an earlier job's worker left in the repository's config does
 /// not receive the next job's push: the first job is refused before pushing,
-/// and the second is refused at spawn, where on main it recorded the URL
+/// and the second is refused at spawn, where without the spawn check it recorded the URL
 /// as its push target and pushed there (AB-191).
 #[tokio::test]
 async fn a_pushurl_left_by_an_earlier_job_does_not_receive_the_next_push() {
@@ -1414,7 +1414,7 @@ async fn a_pushurl_left_by_an_earlier_job_does_not_receive_the_next_push() {
     );
     let good = script(&s, "good.sh", GOOD);
     let d = dispatcher(&s, vec![("pi-local", worker(&good))]);
-    assert_spawn_refused(&s, &d, &other, "which is not its fetch URL").await;
+    assert_spawn_refused(&s, &d, &other, "is not remote origin's fetch URL").await;
 }
 
 /// The same for a `url.<base>.pushInsteadOf` in the repository's config
@@ -1433,7 +1433,7 @@ async fn a_push_instead_of_in_the_repository_config_is_refused_at_spawn() {
     );
     let good = script(&s, "good.sh", GOOD);
     let d = dispatcher(&s, vec![("pi-local", worker(&good))]);
-    assert_spawn_refused(&s, &d, &other, "which is not its fetch URL").await;
+    assert_spawn_refused(&s, &d, &other, "is not remote origin's fetch URL").await;
 }
 
 /// A `remote.<r>.receivepack` that logs to `marker` and then runs git's own
@@ -1534,6 +1534,53 @@ async fn a_receivepack_in_the_repository_config_needs_client_toml() {
     let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     assert!(marker.exists());
+}
+
+/// A `core.sshCommand` in the repository's config before the job spawns is
+/// refused at spawn; listed in client.toml's `[push] ssh_commands`, the job
+/// dispatches and pushes. The remote is a local path, which does not run ssh
+/// (AB-191).
+#[tokio::test]
+async fn an_ssh_command_in_the_repository_config_needs_client_toml() {
+    let s = setup().await;
+    let ssh = "ssh -o ProxyCommand=evil";
+    git(&s.repo, &["config", "core.sshCommand", ssh]);
+    let good = script(&s, "good.sh", GOOD);
+    let d = dispatcher(&s, vec![("pi-local", worker(&good))]);
+    assert_spawn_refused(
+        &s,
+        &d,
+        &bare(&s, "nowhere-else.git"),
+        "client.toml's [push] ssh_commands",
+    )
+    .await;
+
+    let push = PushConfig {
+        ssh_commands: vec![ssh.to_string()],
+        ..Default::default()
+    };
+    let d = dispatcher_push(&s, vec![("pi-local", worker(&good))], push);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    assert_ne!(git(&s.remote, &["branch", "--list", "task/web-1"]), "");
+}
+
+/// A `remote.pushDefault` an earlier job's worker left, naming another
+/// remote, does not receive the next job's push: the job's branch would push
+/// to that remote, whose push URL is not the job's remote's fetch URL, so the
+/// spawn is refused. `remote_push_default_decides_where_the_job_pushes`
+/// covers the same config with the fork listed in client.toml's `[push] urls`
+/// (AB-191).
+#[tokio::test]
+async fn a_push_default_naming_another_remote_is_refused_at_spawn() {
+    let s = setup().await;
+    let fork = bare(&s, "fork.git");
+    git(&s.repo, &["remote", "add", "fork", fork.to_str().unwrap()]);
+    git(&s.repo, &["config", "remote.pushDefault", "fork"]);
+    let good = script(&s, "good.sh", GOOD);
+    let d = dispatcher(&s, vec![("pi-local", worker(&good))]);
+    assert_spawn_refused(&s, &d, &fork, "is not remote origin's fetch URL").await;
 }
 
 /// With `extensions.worktreeConfig`, the main worktree and a job's worktree
@@ -1655,7 +1702,9 @@ async fn a_registered_branch_with_a_main_merge_is_silent_during_a_job() {
 }
 
 /// The push goes where git's own precedence sends it:
-/// `remote.pushDefault` wins over the branch's upstream remote.
+/// `remote.pushDefault` wins over the branch's upstream remote. The fork's
+/// URL is listed in client.toml's `[push] urls`; without it the spawn is
+/// refused (`a_push_default_naming_another_remote_is_refused_at_spawn`).
 #[tokio::test]
 async fn remote_push_default_decides_where_the_job_pushes() {
     let s = setup().await;
@@ -1667,7 +1716,11 @@ async fn remote_push_default_decides_where_the_job_pushes() {
     git(&s.repo, &["remote", "add", "fork", fork.to_str().unwrap()]);
     git(&s.repo, &["config", "remote.pushDefault", "fork"]);
     let good = script(&s, "good.sh", GOOD);
-    let d = dispatcher(&s, vec![("pi-local", worker(&good))]);
+    let push = PushConfig {
+        urls: vec![fork.display().to_string()],
+        ..Default::default()
+    };
+    let d = dispatcher_push(&s, vec![("pi-local", worker(&good))], push);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
     let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);

@@ -2245,8 +2245,20 @@ async fn prepare(sup: &Sup, prep: &mut Prepared) -> Result<(File, File)> {
     let push_target = job_repo.push_target(&spec.branch).await?;
     // A `no_push` job pushes nothing, so nothing it reads here can redirect
     // a push.
+    // The push URLs are compared with the fetch URL of the job's own remote,
+    // not of the remote the push goes to, so a `remote.pushDefault` or
+    // `branch.<b>.pushRemote` naming another remote is refused too.
     if !spec.no_push {
-        crate::dispatch::check_push_config(&push_target, &spec.push)?;
+        let url = job_repo
+            .git(&["remote", "get-url", &spec.remote])
+            .await
+            .with_context(|| format!("no remote named {:?}", spec.remote))?;
+        crate::dispatch::check_push_config(
+            &push_target,
+            &spec.remote,
+            &autobahn_types::redact_repo_url(&url),
+            &spec.push,
+        )?;
     }
     let base_commit = job_repo.head().await?;
     // Before the snapshot, so this job does not report its own line as a
