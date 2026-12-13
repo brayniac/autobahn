@@ -5,7 +5,7 @@ updated: 2026-12-13
 task: AB-191
 branch: task/ab-191
 prs: []
-commits: [0e41cb5, 7f78eab, 5037d13]
+commits: [0e41cb5, 7f78eab, 5037d13, 3b2a721, 9a87a8f]
 ---
 # Refuse push configuration a worker can leave behind, at spawn
 
