@@ -224,6 +224,9 @@ and a `v<digit>` tag builds the server's Debian package.
   `receive_packs`). An https fetch URL with an ssh push URL for the same
   repository is not refused. 0.1.25 and older clients refuse a client.toml
   that has `[push]` (AB-191).
+- A client.toml with `[gateway]`, or a worker with `gateway` or
+  `needs_lease`, is refused by 0.1.25 and older clients. Upgrade every
+  client that reads the file before adding them (AB-81).
 
 ### Added
 
