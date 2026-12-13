@@ -407,6 +407,12 @@ pub struct Spec {
     /// before AB-191 allows nothing.
     #[serde(default, skip_serializing_if = "is_default_push")]
     pub push: PushConfig,
+    /// The URL `remote` must fetch from when the job spawns: the handoff's
+    /// `code.repo`, else the repository URL recorded on the task's project
+    /// (AB-192). `None` (a task with neither, a `no_push` job, or a spec
+    /// from before AB-192) is not checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_url: Option<String>,
 }
 
 fn is_default_push(p: &PushConfig) -> bool {
@@ -472,6 +478,7 @@ impl Spec {
             build_dirs: None,
             no_push: false,
             push: PushConfig::default(),
+            remote_url: None,
         }
     }
 

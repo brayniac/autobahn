@@ -437,6 +437,7 @@ struct Prepared {
     stdin_prompt: bool,
     isolation_env: Vec<(String, String)>,
     base_code: Option<CodeRef>,
+    remote_url: Option<String>,
 }
 
 impl Dispatcher {
@@ -1039,11 +1040,30 @@ impl Dispatcher {
                     .await;
             }
         };
-        // 7.
-        let mut prepared = match self
-            .prepare(&repo, &w, worker, task, &claim, &id, &worktree)
+        // 7. The project's repository URL anchors the remote of a task with
+        // no handoff (AB-192). A `no_push` job (a maintainer sweep's triage)
+        // runs in a checkout of one of the repositories it sweeps, which need
+        // not be the project's, and pushes nothing, so it is not anchored.
+        let prepared = async {
+            let project_repo = if opts.no_push {
+                None
+            } else {
+                let project = claim.task["project"].as_str().unwrap_or_default();
+                crate::project_repo(&tracker, project).await?
+            };
+            self.prepare(
+                &repo,
+                &w,
+                worker,
+                task,
+                &claim,
+                &id,
+                &worktree,
+                project_repo.as_deref(),
+            )
             .await
-        {
+        };
+        let mut prepared = match prepared.await {
             Ok(p) => p,
             Err(e) => {
                 release_prior(&e).await;
@@ -1096,6 +1116,7 @@ impl Dispatcher {
             remote: prepared.remote.clone(),
             remote_branch: prepared.remote_branch.clone(),
             base_code: prepared.base_code.clone(),
+            remote_url: prepared.remote_url.clone(),
             warnings: prepared.warnings.clone(),
             prior_state: prior_state.clone(),
             retry_delays_ms: self
@@ -1663,7 +1684,8 @@ impl Dispatcher {
 
     /// The checks and choices `dispatch` makes before the worktree exists:
     /// the base, the branches, the prompt, the handoff-path check, hook
-    /// isolation, and the command.
+    /// isolation, and the command. `project_repo` is the repository URL
+    /// recorded on the task's project, if any.
     #[allow(clippy::too_many_arguments)]
     async fn prepare(
         &self,
@@ -1674,6 +1696,7 @@ impl Dispatcher {
         claim: &Claim,
         id: &str,
         worktree: &Path,
+        project_repo: Option<&str>,
     ) -> Result<Prepared> {
         // Start from the latest handoff's commit when it is in this
         // repository, else from HEAD. The handoff's branch, when it names
@@ -1685,8 +1708,12 @@ impl Dispatcher {
         let mut base = "HEAD".to_string();
         let mut remote_branch = format!("task/{}", task.to_ascii_lowercase());
         let remote;
+        // The URL the job's remote must fetch from, checked again at spawn
+        // (`Spec::remote_url`).
+        let mut remote_url = None;
         if let Some(c) = &code {
             remote = find_remote(repo, &c.repo).await?;
+            remote_url = Some(c.repo.clone());
             let refspec = c
                 .branch
                 .as_deref()
@@ -1700,6 +1727,22 @@ impl Dispatcher {
             if let Some(b) = &c.branch {
                 remote_branch = b.clone();
             }
+        } else if let Some(url) = project_repo {
+            // A task with no handoff pushes to the remote whose fetch URL is
+            // the project's repository URL, not to the default remote: a
+            // worker can leave `git remote set-url` or a
+            // `url.<base>.insteadOf` in the repository's config, and the
+            // default remote would then fetch from and push to wherever it
+            // points (AB-192). `git remote get-url` applies `insteadOf`.
+            remote = find_remote(repo, url).await.with_context(|| {
+                format!(
+                    "the task's project records repository {url}, and dispatch pushes a task \
+                     with no handoff only to a remote that fetches from it (an earlier job's \
+                     worker can leave a `git remote set-url` or `url.<base>.insteadOf` in the \
+                     repository's config)"
+                )
+            })?;
+            remote_url = Some(url.to_string());
         } else {
             remote = repo.default_remote().await?;
         }
@@ -1810,6 +1853,7 @@ impl Dispatcher {
             stdin_prompt,
             isolation_env: isolation.env().to_vec(),
             base_code: code,
+            remote_url,
         })
     }
 
