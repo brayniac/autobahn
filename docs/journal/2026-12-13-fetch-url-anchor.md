@@ -100,8 +100,10 @@ On macOS with git 2.54.0 and `GIT_CONFIG_*` unset:
   a_queued_job_is_refused_when` passes. With the spawn comparison disabled
   (`spec.remote_url.as_ref().filter(|_| false)`), the queued job starts and
   the test fails waiting for it to finish.
-- Gates: see the handoff and PR for the `cargo fmt`, `cargo clippy` and
-  `cargo test --workspace` results at the final commit.
+- At 0fe350f (later commits change docs and one comment),
+  `cargo fmt --all -- --check` and
+  `cargo clippy --workspace --all-targets -- -D warnings` pass, and
+  `cargo test --workspace` reports 944 passed, 0 failed.
 
 ## Left to do
 
