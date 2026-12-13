@@ -1784,6 +1784,12 @@ mod tests {
             ExitWatch::open(pid, &other).unwrap(),
             WatchOpen::Exited
         ));
+        // The identity test itself (recovery's `same_process`, the group
+        // kills) compares the whole value, boot id included.
+        let ProcRead::Found(now) = start_time(pid) else {
+            panic!("no start time for this process");
+        };
+        assert_ne!(now, other);
     }
 
     /// A worker group 100 (worker 100, MCP server 101), a tool call 110 in
