@@ -672,6 +672,8 @@ impl Sim {
                     None => t.claimers.contains(&a) && (!handoff || own_handoff.is_some()),
                 };
                 let new = NewAttempt {
+                    job_id: None,
+                    served_models: None,
                     task: t.reference.clone(),
                     agent: AgentInfo {
                         agent: "pi".into(),

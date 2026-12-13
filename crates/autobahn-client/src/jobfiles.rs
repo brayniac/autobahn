@@ -13,7 +13,7 @@ use anyhow::{Context, Result};
 use autobahn_types::{CodeRef, TextSource};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::config::WorkerConfig;
+use crate::config::{PushConfig, WorkerConfig};
 use crate::dispatch::Job;
 use crate::git::PushTarget;
 use crate::procs::StartTime;
@@ -402,6 +402,15 @@ pub struct Spec {
     /// spec without it pushes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_push: bool,
+    /// client.toml's `[push]` when the job was dispatched: what the push
+    /// target may have at spawn (`dispatch::check_push_config`). A spec from
+    /// before AB-191 allows nothing.
+    #[serde(default, skip_serializing_if = "is_default_push")]
+    pub push: PushConfig,
+}
+
+fn is_default_push(p: &PushConfig) -> bool {
+    *p == PushConfig::default()
 }
 
 impl Spec {
@@ -464,6 +473,7 @@ impl Spec {
             retry_delays_ms: Vec::new(),
             build_dirs: None,
             no_push: false,
+            push: PushConfig::default(),
         }
     }
 

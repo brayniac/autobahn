@@ -27,13 +27,13 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use autobahn_types::{
     AgentInfo, Attempt, CodeRef, Handoff, NewAttempt, NewHandoff, TextSource, redact_repo_url,
-    usage,
+    served, usage,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::config::{Billing, Config, WorkerConfig};
-use crate::git::{PushTarget, Repo, normalize_url};
+use crate::config::{Billing, Config, PushConfig, WorkerConfig};
+use crate::git::{PushTarget, Repo, ScopedValue, normalize_url};
 use crate::jobfiles::{self, CANCEL_FILE, LOCK_FILE, Layout, Owner, Phase, Spec, State};
 use crate::procs;
 use crate::shared_state::{self, Isolation};
@@ -1124,6 +1124,7 @@ impl Dispatcher {
                 .collect(),
             build_dirs: Some(self.current().gc.build_dirs()),
             no_push: opts.no_push,
+            push: self.current().push.clone(),
         };
         st.job.branch = prepared.branch.clone();
         st.job.base = prepared.base_desc.clone();
@@ -2345,7 +2346,89 @@ pub(crate) async fn check_remote_unchanged(repo: &Repo, target: &PushTarget) -> 
             target.remote
         );
     }
+    let transport = repo.push_transport(&target.remote).await?;
+    let value = |v: &Option<ScopedValue>| v.as_ref().map(|v| v.value.clone());
+    if value(&transport.ssh_command) != value(&target.transport.ssh_command) {
+        bail!("core.sshCommand changed during the job; not pushing");
+    }
+    if value(&transport.receive_pack) != value(&target.transport.receive_pack) {
+        bail!(
+            "remote.{}.receivepack changed during the job; not pushing",
+            target.remote
+        );
+    }
     Ok(url)
+}
+
+/// Refuse, at spawn, a push target whose push can go somewhere other than
+/// the fetch URL of the job's own remote (`remote`, at `url`) names, unless
+/// client.toml's `[push]` lists it: a push URL that differs from that fetch
+/// URL after [`normalize_url`], or a `core.sshCommand` or
+/// `remote.<r>.receivepack` set in the repository's own config. The push URLs
+/// are those of the remote the push goes to, which `branch.<b>.pushRemote` or
+/// `remote.pushDefault` can make a remote other than the job's. Each of these
+/// is one `git config` away for a worker, and the repository's config
+/// outlives the job, so without this check the next job would record a value
+/// an earlier worker left and push with it (AB-191). A value from the user's
+/// global or system config is not refused.
+pub(crate) fn check_push_config(
+    target: &PushTarget,
+    remote: &str,
+    url: &str,
+    allow: &PushConfig,
+) -> Result<()> {
+    let fetch = normalize_url(url);
+    let allowed: Vec<String> = allow.urls.iter().map(|u| normalize_url(u)).collect();
+    let stray: Vec<&str> = target
+        .push_urls
+        .iter()
+        .filter(|u| {
+            let n = normalize_url(u);
+            n != fetch && !allowed.contains(&n)
+        })
+        .map(String::as_str)
+        .collect();
+    if !stray.is_empty() {
+        let via = if target.remote == remote {
+            format!("remote {remote} pushes to")
+        } else {
+            format!(
+                "the job's branch pushes to remote {} (branch.<b>.pushRemote or \
+                 remote.pushDefault), which pushes to",
+                target.remote
+            )
+        };
+        bail!(
+            "{via} {}, which is not remote {remote}'s fetch URL {url}; dispatch pushes there \
+             only if client.toml's [push] urls lists it (an earlier job's worker can leave a \
+             remote.<r>.pushurl, url.<base>.pushInsteadOf, remote.pushDefault or \
+             branch.<b>.pushRemote in the repository's config)",
+            stray.join(", "),
+        );
+    }
+    let refuse = |v: &Option<ScopedValue>, key: &str, list: &[String], name: &str| -> Result<()> {
+        match v {
+            Some(v) if v.in_repository() && !list.contains(&v.value) => bail!(
+                "the repository's config sets {key} to {:?}; dispatch pushes with it only if \
+                 client.toml's [push] {name} lists it (an earlier job's worker can leave it in \
+                 the repository's config)",
+                v.value
+            ),
+            _ => Ok(()),
+        }
+    };
+    refuse(
+        &target.transport.ssh_command,
+        "core.sshCommand",
+        &allow.ssh_commands,
+        "ssh_commands",
+    )?;
+    refuse(
+        &target.transport.receive_pack,
+        &format!("remote.{}.receivepack", target.remote),
+        &allow.receive_packs,
+        "receive_packs",
+    )
 }
 
 /// Which step of [`finish`] failed, with what it had done by then.
@@ -2694,6 +2777,7 @@ pub(crate) async fn finish(
                 remote: target.remote.clone(),
                 url: target.url.clone(),
                 push_urls: target.push_urls.clone(),
+                transport: target.transport.clone(),
                 remote_branch: backup.clone(),
                 set_upstream: false,
             };
@@ -2724,6 +2808,7 @@ pub(crate) async fn finish(
                         remote: target.remote.clone(),
                         url: target.url.clone(),
                         push_urls: target.push_urls.clone(),
+                        transport: target.transport.clone(),
                         remote_branch: side.to_string(),
                         set_upstream: false,
                     };
@@ -2747,6 +2832,7 @@ pub(crate) async fn finish(
                 remote: target.remote.clone(),
                 url: target.url.clone(),
                 push_urls: target.push_urls.clone(),
+                transport: target.transport.clone(),
                 remote_branch: side.to_string(),
                 set_upstream: false,
             };
@@ -2917,6 +3003,12 @@ pub(crate) fn attach_trajectory(
     let job_dir_real = job_dir.canonicalize().ok();
     let dir = job_dir.join(TRAJECTORY_DIR);
     let only = stdout_only.then_some(TRAJECTORY_STDOUT_FILE);
+    // The served models are read from the trajectory files even when the
+    // trajectory itself is left out of the request: they are model ids, not
+    // content, and they are what flags a gateway that served a different
+    // model than the one asked for.
+    attempt.served_models =
+        served_models_of_files(&dir, only, attempt.trajectory_format.as_deref());
     match read_trajectory(
         &dir,
         only,
@@ -2958,8 +3050,31 @@ pub(crate) fn attach_trajectory(
 /// however large the files are. `None` if the format has none or a file is
 /// not a readable regular file with UTF-8 lines.
 fn usage_of_files(dir: &Path, only: Option<&str>, format: Option<&str>) -> Option<usage::Usage> {
-    use std::os::unix::fs::OpenOptionsExt;
     let mut ex = usage::LineExtractor::new(format?)?;
+    feed_trajectory_files(dir, only, &mut |l| ex.feed(l)).and_then(|_| ex.finish())
+}
+
+/// The distinct served models read from the trajectory files, one line at a
+/// time, with the same line-length guard as [`usage_of_files`]. `None` for a
+/// format that does not record response models (only pi does) or when a file
+/// is not a readable regular file.
+fn served_models_of_files(
+    dir: &Path,
+    only: Option<&str>,
+    format: Option<&str>,
+) -> Option<Vec<String>> {
+    if format != Some(autobahn_types::PI_SESSION) {
+        return None;
+    }
+    let mut ex = served::ServedModels::new();
+    feed_trajectory_files(dir, only, &mut |l| ex.feed(l)).map(|_| ex.finish())
+}
+
+/// Feed every trajectory file's lines to `ex`, skipping lines over
+/// `MAX_USAGE_LINE` bytes. `None` when a file is not a readable regular file
+/// or a line is not UTF-8.
+fn feed_trajectory_files(dir: &Path, only: Option<&str>, ex: &mut impl FnMut(&str)) -> Option<()> {
+    use std::os::unix::fs::OpenOptionsExt;
     for (path, _) in list_trajectory_files(dir, only) {
         let f = std::fs::OpenOptions::new()
             .read(true)
@@ -2969,9 +3084,9 @@ fn usage_of_files(dir: &Path, only: Option<&str>, format: Option<&str>) -> Optio
         if !f.metadata().ok()?.file_type().is_file() {
             return None;
         }
-        feed_lines(std::io::BufReader::new(f), MAX_USAGE_LINE, |l| ex.feed(l))?;
+        feed_lines(std::io::BufReader::new(f), MAX_USAGE_LINE, |l| ex(l))?;
     }
-    ex.finish()
+    Some(())
 }
 
 /// Pass each line of `r` to `feed`, without its `\n` or `\r\n`, skipping
