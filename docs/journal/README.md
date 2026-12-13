@@ -85,6 +85,7 @@ Newest first. Entries dated 2026-11-30 are retrospective, reconstructed on
 
 | Opened | Effort | Status | Result |
 | --- | --- | --- | --- |
+| 2026-12-13 | [Keep shared daemons at job end, and stop inference engines during a job](2026-12-13-sweep-allowlist-engine-check.md) | shipped | `[sweep] keep` for the job-end sweep; a marked known engine with a listening socket is stopped every 30 s; ports in warnings; prompt line; mutation-checked on macOS, Linux socket reading not run |
 | 2026-12-13 | [Gateway config and worker environment](2026-12-13-gateway-env.md) | shipped | `[gateway]`, per-worker `gateway`/`needs_lease`, gateway env vars and `AUTOBAHN_TASK`; pi headers use a `!printf` command |
 | 2026-12-13 | [a_worker_that_keeps_printing_runs_past_its_idle_timeout fails under load](2026-12-13-chatty-worker-idle-flake.md) | open | Not reproduced at normal (141 loaded runs) or utility (33) priority; 14 of 57 at background QoS, from CPU starvation; one background-QoS failure was the worker starved; a timed-out progress check (baseline or at the deadline) was not ruled out (AB-194); timing unchanged, failure report added |
 | 2026-12-13 | [Job id and served models on attempts](2026-12-13-served-models.md) | shipped | `job_id` and `served_models` columns; export flags mismatches; label mapping file |

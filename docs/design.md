@@ -3546,6 +3546,7 @@ Every client.toml key:
 | `workers.<name>.token_env` | the variable's name, next call; its value is read from the client's environment, which is fixed when the client starts, so a new value needs a restart |
 | `workers.<name>.env` | the names, next `dispatch`; the values are read from the client's environment at start, so a variable the client did not start with is not passed until a restart |
 | `gc.*` | next sweep (at start and hourly) |
+| `sweep.*` | next `dispatch`; a job already started keeps the spec it started with |
 
 Read once at start, not from client.toml, and so needing a restart: the
 client's own environment (`AUTOBAHN_TOKEN`, the values `token_env` and `env`
@@ -3909,7 +3910,8 @@ a job: at the start of `after_worker`, in the stop path once the group is
 killed, and in recovery once the worker's group is killed. Each round reads
 the process table with `procs::scan_job_processes`, which signals nothing,
 and sends SIGKILL to each process the scan found to be the job's, after
-reading its start time again so a reused pid is not signalled. Rounds are
+reading its start time again so a reused pid is not signalled. A process on
+the `[sweep]` keep list (below) is not signalled. Rounds are
 100 ms apart and end when a scan finds none (at most 50 rounds). A process
 is the job's when either:
 
@@ -3931,12 +3933,16 @@ never by its arguments:
 
 - "the worker left N process(es) running outside its process group;
   killed: pid 2043 /bin/bash in .../worktree, ..."
+- "the worker left N process(es) on the [sweep] keep list; kept running:
+  pid 2050 /opt/homebrew/bin/sccache in ..." (AB-80).
 - "processes the worker started were still running after the job-end kill:
   ..." when the rounds ran out.
 - "processes not found to be this job's (...) have their working directory
   in the job directory and were left running: ..." for the rest.
 
-At most ten processes are listed per warning, then "and N more".
+At most ten processes are listed per warning, then "and N more". A process
+that was signalled and was listening on TCP ports has them in its entry:
+"... listening on port 8080" (AB-80).
 
 Decided: the environment entry first. The supervisor sets
 `AUTOBAHN_WORKER=<id>` after the worker's allowlist (`dispatch.rs`, step 8),
@@ -4011,9 +4017,54 @@ Not covered:
   environment is readable and has no entry, or another job's. Linux returns
   any same-user environment, so this applies only to `env -i`.
 - A process with a controlling terminal and an unreadable environment,
-  which rule 2 leaves to the lead. A
-daemon the worker started and other jobs now use (a build cache server,
-say) carries the entry and is killed; the next user starts another.
+  which rule 2 leaves to the lead.
+
+**The keep list** (AB-80). A daemon the worker started and other jobs and
+sessions now use, such as a compiler cache server, carries the entry.
+client.toml's `[sweep] keep` lists executable names the sweep leaves running;
+the default is `sccache`, `gpg-agent`, `ssh` (a `ControlPersist` master
+carries other sessions' connections) and `git-credential-cache--daemon`. A
+list set in client.toml replaces the default, and `[]` keeps none. A name is
+compared with the executable's file name, without " (deleted)", which Linux
+appends after the binary is replaced. git runs its builtins as `git
+<builtin>`, so a process of `git` also has the name `git-<first argument>`;
+without that the credential cache daemon, `git credential-cache--daemon`,
+would not match. The dispatcher copies `[sweep]` into the job's spec; a spec
+from before AB-80 gets the default.
+
+The list applies to the sweep and to the engine check below. It does not
+apply to the kills of process groups (the worker's group, and on the stop
+path the groups of its running tool calls). A daemon that moves to a process
+group of its own when it starts, as sccache and gpg-agent do (seen on macOS;
+an ssh master was not checked), has left those groups. `git
+credential-cache--daemon` stays in the group of the command that started it,
+and is killed when that group is.
+
+**Inference engines while the worker runs** (AB-80). Every 30 s the
+supervisor runs `procs::find_job_engines` and sends SIGTERM to each engine,
+then SIGKILL 5 s later if it is still running. A process is taken only when
+all of these hold:
+
+- its environment has the job's `AUTOBAHN_WORKER` entry (rule 1 only; rule 2
+  is for what is left after the worker);
+- it has a listening TCP socket;
+- its executable name is `llama-server`, `ollama` or in `[sweep] engines`,
+  or its command line runs `vllm`, `mlx_lm.server` or `sglang.launch_server`:
+  as `argv[0]`, as `-m <module>` or a submodule, or as the script path an
+  interpreter runs;
+- its name is not on the keep list.
+
+Only known engines are stopped during the job, because tests start servers.
+The job's warnings and supervisor.log name each engine stopped, with its
+ports. The end-of-job sweep kills any that outlives the worker before its
+SIGKILL.
+
+Not found by the engine check: a process started with `env -i` or by launchd,
+an Apple platform binary (its environment cannot be read), an engine that
+listens only on a Unix socket, one started and gone between two checks, and
+an engine under another name that `[sweep] engines` does not list, including
+`python -m mlx_lm server`. The job-end sweep still ends the last two kinds if
+they are left running and marked.
 
 Tests: `the_job_end_sweep_takes_only_the_jobs_processes` and
 `the_job_end_kills_what_the_worker_orphaned` (rows 62 and 63);
@@ -4023,6 +4074,14 @@ for the ancestor condition, and
 `the_job_end_scan_skips_a_process_with_a_terminal`, whose process has a
 pty from `openpty` as its controlling terminal, for the terminal condition.
 All three assert on `scan_job_processes` only.
+
+For AB-80: `the_job_end_keeps_a_process_on_the_keep_list` (a helper copied to
+the name `sccache`), `an_engine_is_stopped_while_the_job_runs` (a helper
+named `llama-server`, at the real 30 s interval),
+`only_known_engines_are_stopped_while_the_job_runs` (a test server and a kept
+name survive; a configured engine that ignores SIGTERM gets SIGKILL), and
+the unit tests `engines_are_recognised_by_command_line` and
+`a_listening_socket_is_reported_with_its_port`.
 
 #### 8. Tests
 

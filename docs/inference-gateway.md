@@ -607,6 +607,16 @@ What evades the sweep:
 An endpoint that starts engines removes `AUTOBAHN_WORKER` from their
 environment (A1 item 9), so this sweep does not kill them.
 
+### As built (AB-80)
+
+AB-186 built the after-job sweep, with differences from the text above: it
+sends SIGKILL with no SIGTERM first, it records each process's executable and
+working directory and not its command line, its results are job warnings and
+not a handoff section, and it also matches some processes whose environment
+cannot be read. AB-80 added the keep list, the in-job engine check, the
+listening ports and the prompt line. `docs/design.md`, "Ending a job's
+processes", describes the current behaviour.
+
 ### AB-45
 
 AB-45 checks for processes and worktrees left by autobahn's own test suite

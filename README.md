@@ -269,6 +269,26 @@ ssh_commands = ["ssh -i ~/.ssh/work_key"]
 receive_packs = []
 ```
 
+When a job ends, the supervisor kills every process the worker started that
+is still running, wherever its process group or session is, and names each in
+the job's warnings (docs/design.md, "Ending a job's processes"). Executable
+names in `[sweep] keep` are left running and named as kept. The default keeps
+shared daemons; a list you set replaces it.
+
+While the worker runs, the supervisor checks every 30 s for an inference
+engine among its processes that is listening on a TCP port, and stops it:
+`llama-server`, `ollama`, `vllm`, `mlx_lm.server`, `sglang.launch_server`,
+and executable names in `[sweep] engines`.
+
+```toml
+[sweep]
+keep = ["sccache", "gpg-agent", "ssh", "git-credential-cache--daemon"]  # the default
+engines = []   # more executable names to stop as inference engines
+```
+
+Clients 0.1.25 and older refuse a client.toml that has this table, so upgrade
+every client that reads the file before adding it.
+
 Stopping a supervisor with SIGTERM, SIGINT or SIGHUP while its worker runs
 stops the worker, commits what the worker left to a side branch named
 `<remote_branch>-<job id>` (for example `task/web-1-<job id>`; trailing
