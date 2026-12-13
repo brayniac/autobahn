@@ -2649,7 +2649,7 @@ with an end other than `succeeded`. `notices` leaves such an end out only for a
 profile in the list, so a client of one profile reading another's job does not
 silence the dispatcher's notice. The mark is per profile and not per session:
 another session of the same profile is not told either. The field is optional;
-a record without it is reported as before. A client from before AB-99 that
+a record without it is reported to its dispatcher's profile. A client from before AB-99 that
 rewrites `state.json` drops the field, and the job is then reported again.
 
 Decided for stage 1: recovery kills a live worker, pushes nothing and

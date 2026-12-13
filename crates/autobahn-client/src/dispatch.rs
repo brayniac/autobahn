@@ -1494,7 +1494,10 @@ impl Dispatcher {
             let Ok(st) = self.observe(&id, find && self.may_find()).await else {
                 continue;
             };
-            if st.phase == Phase::Done && now.saturating_sub(st.updated_at_ms) > 24 * 3600 * 1000 {
+            // The end time: a later state write, such as the mark for a
+            // delivered failure, moves `updated_at_ms`.
+            let ended = st.ended_at_ms.unwrap_or(st.updated_at_ms);
+            if st.phase == Phase::Done && now.saturating_sub(ended) > 24 * 3600 * 1000 {
                 continue;
             }
             let t = id

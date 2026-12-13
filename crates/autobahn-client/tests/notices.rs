@@ -157,7 +157,7 @@ fn a_dispatched_worker_gets_no_notices_and_consumes_none() {
 }
 
 #[test]
-fn a_failure_already_delivered_through_wait_job_is_not_reported() {
+fn a_failure_marked_reported_for_this_profile_is_not_reported() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     timed_out_job(dir, "j1", "AB-1");

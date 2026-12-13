@@ -13,6 +13,9 @@
 //! the keys reported to that session are kept in
 //! `<state_dir>/notices/<sha256 of the session id>.seen`, so each notice
 //! reaches a session once. `--all` ignores and does not update that file.
+//!
+//! A job's end that the reading profile already received through `wait_job`,
+//! `job_status` or `cancel_job` is not a notice, with or without `--all`.
 
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
@@ -68,7 +71,8 @@ pub struct Args {
     #[arg(long, env = "AUTOBAHN_SESSION")]
     pub session: Option<String>,
     /// Print every current notice, ignoring and not updating the session's
-    /// seen-marker.
+    /// seen-marker. A failure this profile already received through
+    /// `wait_job`, `job_status` or `cancel_job` is not a notice.
     #[arg(long)]
     pub all: bool,
     /// Read a Claude Code hook's JSON input on stdin (session id, event)
@@ -86,7 +90,9 @@ pub struct Args {
     /// process, else ~/.claude.
     #[arg(long, conflicts_with = "any_profile")]
     pub profile: Option<PathBuf>,
-    /// Report jobs of every profile, including records with no profile.
+    /// Report jobs of every profile, including records with no profile. A
+    /// failure this profile already received through `wait_job`, `job_status`
+    /// or `cancel_job` is not a notice.
     #[arg(long)]
     pub any_profile: bool,
 }
@@ -241,7 +247,7 @@ fn notice_for(id: &str, ctl: &Path, st: &State, scope: &Scope, now_ms: u64) -> O
         // The end time, not the last state write: later writes (a kept
         // release sent on a client start, gc's warnings) move `updated_at_ms`.
         let ended = st.ended_at_ms.unwrap_or(st.updated_at_ms);
-        if now_ms.saturating_sub(st.updated_at_ms) > WINDOW.as_millis() as u64 {
+        if now_ms.saturating_sub(ended) > WINDOW.as_millis() as u64 {
             return None;
         }
         return Some(make(end.as_str(), st.job.error.clone(), ended));

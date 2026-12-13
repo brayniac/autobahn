@@ -1060,6 +1060,118 @@ async fn a_failure_read_by_another_profile_is_still_reported_to_its_dispatcher()
     }
 }
 
+/// Run `notices --hook claude` with a `Stop` input in the profile `profile`,
+/// over the test's state directory, and return what it printed.
+fn stop_hook(s: &Setup, profile: &str, session: &str) -> String {
+    use std::io::Write;
+    let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_autobahn-client"))
+        .args(["notices", "--hook", "claude", "--state-dir"])
+        .arg(s.tmp.path().join("state"))
+        .env_remove("AUTOBAHN_WORKER")
+        .env_remove("AUTOBAHN_SESSION")
+        .env("CLAUDE_CONFIG_DIR", profile)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let input = format!(
+        r#"{{"session_id":"{session}","hook_event_name":"Stop","stop_hook_active":false}}"#
+    );
+    c.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    let out = c.wait_with_output().unwrap();
+    assert!(out.status.success(), "{:?}", out.status);
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// AB-99: the `Stop` hook does not block for a failure `wait_job` returned,
+/// and still blocks once for a job nobody waited on.
+#[tokio::test]
+async fn a_failure_returned_by_wait_does_not_block_stop() {
+    let s = setup().await;
+    let d = D::new(worker(&script(&s, "fail.sh", "exit 1"))).build(&s);
+    let waited = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap().id;
+    let j = wait_done(&d, &waited, 60).await;
+    assert_eq!(j.end.as_deref(), Some("failed"), "{j:?}");
+    assert_eq!(stop_hook(&s, &profile_a(&s), "s1"), "");
+
+    let unread = d.dispatch("WEB-2", "pi-local", &s.repo).await.unwrap().id;
+    wait_done_record(&s, &unread, 60).await;
+    let out = stop_hook(&s, &profile_a(&s), "s1");
+    let v: Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(v["decision"], "block", "{out}");
+    let reason = v["reason"].as_str().unwrap();
+    assert!(reason.contains(&unread), "{reason}");
+    assert!(!reason.contains(&waited), "{reason}");
+    assert_eq!(stop_hook(&s, &profile_a(&s), "s1"), "", "blocked twice");
+}
+
+/// AB-99: a dispatched worker's own client marks nothing, so what it reads is
+/// still reported to the lead of the same profile.
+#[tokio::test]
+async fn a_read_by_a_workers_own_client_does_not_mark_the_failure() {
+    let s = setup().await;
+    let fail = || worker(&script(&s, "fail.sh", "exit 1"));
+    let lead = D::new(fail()).build(&s);
+    let mut w = D::new(fail());
+    w.extra_env = vec![("AUTOBAHN_WORKER".into(), "x".into())];
+    let w = w.build(&s);
+    let id = lead
+        .dispatch("WEB-1", "pi-local", &s.repo)
+        .await
+        .unwrap()
+        .id;
+    wait_done_record(&s, &id, 60).await;
+
+    let j = w.wait(&id, Duration::from_secs(5)).await.unwrap();
+    assert_eq!(j.end.as_deref(), Some("failed"), "{j:?}");
+    assert_eq!(w.job(&id).await.unwrap().end.as_deref(), Some("failed"));
+    assert!(w.jobs().await.iter().any(|j| j.id == id));
+
+    let st = state(&s, &id);
+    assert!(st.get("reported_profiles").is_none(), "{st}");
+    let layout = autobahn_client::jobfiles::Layout::new(&s.tmp.path().join("state"));
+    let scope = autobahn_client::notices::Scope::Profile(profile_a(&s));
+    let now = autobahn_client::jobfiles::now_ms();
+    let told = autobahn_client::notices::collect(&layout, &scope, now);
+    assert!(told.iter().any(|n| n.job == id), "{told:?}");
+}
+
+/// AB-99: the 24-hour window of `notices` and of the job listing runs from
+/// the job's end, so marking an old failure as delivered does not renew it.
+#[tokio::test]
+async fn marking_an_old_failure_does_not_renew_its_window() {
+    let s = setup().await;
+    let fail = || worker(&script(&s, "fail.sh", "exit 1"));
+    let a = D::new(fail()).build(&s);
+    let mut b = D::new(fail());
+    b.profile = Some(s.tmp.path().join("profile-b").display().to_string());
+    let b = b.build(&s);
+    let id = a.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap().id;
+    wait_done_record(&s, &id, 60).await;
+    // Move the end 25 hours back. The supervisor has written `done` and
+    // makes no later write that sets this field.
+    let ctl = ctl(&s, &id);
+    let lock = loop {
+        if let Some(l) =
+            autobahn_client::procs::try_lock_existing(&ctl.join("supervisor.lock")).unwrap()
+        {
+            break l;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let mut st = autobahn_client::jobfiles::read_state(&ctl).unwrap();
+    st.ended_at_ms = Some(autobahn_client::jobfiles::now_ms() - 25 * 3600 * 1000);
+    autobahn_client::jobfiles::write_state(&ctl, &mut st, false).unwrap();
+    drop(lock);
+
+    // A read by another profile writes the mark, which moves `updated_at_ms`.
+    b.job(&id).await.unwrap();
+    assert!(state(&s, &id)["reported_profiles"].is_array());
+
+    assert_eq!(stop_hook(&s, &profile_a(&s), "s1"), "");
+    assert!(!a.jobs().await.iter().any(|j| j.id == id), "still listed");
+}
+
 /// AB-178: a dispatch writes the dispatching Claude Code session and its
 /// messaging socket into the job's dispatcher record (`DispatcherId`), where
 /// `notices` uses them to tell the dispatching session first. An empty value is

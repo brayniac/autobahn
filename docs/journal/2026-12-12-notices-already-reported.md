@@ -40,13 +40,23 @@ AB-99").
 - `notices::notice_for` (`crates/autobahn-client/src/notices.rs`) leaves out a
   done job's end when the reading profile is in the list. `Scope::Any` now
   holds the reader's profile, so `--any-profile` applies the same rule.
-- Tests: `a_failure_already_delivered_through_wait_job_is_not_reported`
+- The 24-hour window of `notices` (`notice_for`) and of the job listing
+  (`Dispatcher::jobs_with`) runs from `ended_at_ms`, else `updated_at_ms`, so a
+  mark, which moves `updated_at_ms`, does not renew it.
+- Tests: `a_failure_marked_reported_for_this_profile_is_not_reported`
   (`crates/autobahn-client/tests/notices.rs`, the real binary as a Claude Code
-  `Stop` hook) and
+  `Stop` hook, with the mark written by hand),
+  `a_failure_returned_by_wait_does_not_block_stop` (the same hook after
+  `Dispatcher::wait`),
+  `a_read_by_a_workers_own_client_does_not_mark_the_failure`,
+  `marking_an_old_failure_does_not_renew_its_window` and
   `a_failure_read_by_another_profile_is_still_reported_to_its_dispatcher`
   (`crates/autobahn-client/tests/supervisor.rs`, two dispatchers with two
-  profiles, through `wait`, `job` and `jobs`). Both failed with the check
-  changed to "any profile received it".
+  profiles, through `wait`, `job` and `jobs`), all in
+  `crates/autobahn-client/tests/supervisor.rs` unless named otherwise.
+  The per-profile tests fail with the check changed to "any profile received
+  it", the worker test fails without the `may_find()` gate, and the window test
+  fails with the window timed from `updated_at_ms`.
   `a_job_past_its_timeout_is_killed_without_waiting`
   (`crates/autobahn-client/tests/dispatch.rs`) checks the waited-on and
   not-waited-on cases through a real supervisor.
@@ -77,10 +87,17 @@ AB-99").
 - `Stop` adding `hookSpecificOutput.additionalContext` instead of blocking
   for jobs already returned through `wait_job`: with the record above the job
   is simply not reported, which is simpler and covers pi's
-  `agent_before_settle` the same way.
-- One mark per job (`reported_at_ms`, dd1fd9c): profile-blind, rejected in
-  AB-189. It was not released.
-- AB-95 per-session scoping: not needed for this cost.
+  `agent_before_settle` the same way. Reopen if a lead needs to be reminded of
+  a failure it already received.
+- One mark per job (`reported_at_ms`): profile-blind, rejected by the owner in
+  AB-189. It was not released. Reopen if `notices` stops filtering by
+  dispatcher profile.
+- AB-95 per-session scoping: not needed for this cost. Reopen if two sessions
+  of one profile lead different tasks and one must still be told.
+
+## Left to do
+
+Nothing.
 
 ## How to verify
 
