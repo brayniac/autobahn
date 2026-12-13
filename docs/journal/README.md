@@ -85,6 +85,7 @@ Newest first. Entries dated 2026-11-30 are retrospective, reconstructed on
 
 | Opened | Effort | Status | Result |
 | --- | --- | --- | --- |
+| 2026-12-13 | [Recovery finishes a dead supervisor's job (job supervisors, stage 2)](2026-12-13-recovery-finishes-jobs.md) | open | Design written (`docs/design.md`, stage 2 of job supervisors); lease ownership from the task history; waits for the owner's agreement; not implemented |
 | 2026-12-13 | [a_worker_that_keeps_printing_runs_past_its_idle_timeout fails under load](2026-12-13-chatty-worker-idle-flake.md) | open | Not reproduced at normal (141 loaded runs) or utility (33) priority; 14 of 57 at background QoS, from CPU starvation; one background-QoS failure was the worker starved; a timed-out progress check (baseline or at the deadline) was not ruled out (AB-194); timing unchanged, failure report added |
 | 2026-12-13 | [Job id and served models on attempts](2026-12-13-served-models.md) | shipped | `job_id` and `served_models` columns; export flags mismatches; label mapping file |
 | 2026-12-13 | [Refuse push configuration a worker can leave behind, at spawn](2026-12-13-push-config-at-spawn.md) | shipped | A push URL other than the job remote's fetch URL (including through `remote.pushDefault`), or a repository-scope `core.sshCommand` or `receivepack`, is refused at spawn unless client.toml's `[push]` lists it; the two keys are also compared before each push; fetch-URL changes left behind remain open; mutation-checked |
