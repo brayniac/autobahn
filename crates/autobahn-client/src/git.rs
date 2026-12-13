@@ -78,9 +78,42 @@ pub struct PushTarget {
     /// this field existed.
     #[serde(default)]
     pub push_urls: Vec<String>,
+    /// The config that runs the program a push talks to, read at spawn
+    /// ([`Repo::push_transport`]). Empty in a job state file written before
+    /// this field existed.
+    #[serde(default)]
+    pub transport: PushTransport,
     pub remote_branch: String,
     /// Whether the push should set the upstream (the branch had none).
     pub set_upstream: bool,
+}
+
+/// Config that can send a push to another program, or another host, without
+/// changing a push URL: `core.sshCommand`, and `remote.<r>.receivepack`.
+/// Each is the value git uses and the scope it came from (`local`,
+/// `worktree`, `global`, `system` or `command`), or `None` when unset.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PushTransport {
+    #[serde(default)]
+    pub ssh_command: Option<ScopedValue>,
+    #[serde(default)]
+    pub receive_pack: Option<ScopedValue>,
+}
+
+/// A config value and the scope `git config --show-scope` reports for it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ScopedValue {
+    pub scope: String,
+    pub value: String,
+}
+
+impl ScopedValue {
+    /// Whether the value comes from the repository's own config
+    /// (`.git/config`, `config.worktree`, or a file either includes), which
+    /// a worker's plain `git config` writes.
+    pub fn in_repository(&self) -> bool {
+        self.scope == "local" || self.scope == "worktree"
+    }
 }
 
 impl Repo {
@@ -329,10 +362,12 @@ impl Repo {
         if !valid_branch_name(&remote_branch) {
             bail!("upstream branch name {remote_branch:?} is not usable");
         }
+        let transport = self.push_transport(&remote).await?;
         Ok(PushTarget {
             remote,
             url: redact_repo_url(&url),
             push_urls,
+            transport,
             remote_branch,
             set_upstream,
         })
@@ -349,6 +384,36 @@ impl Repo {
             .lines()
             .map(redact_repo_url)
             .collect())
+    }
+
+    /// `core.sshCommand` and `remote.<remote>.receivepack` as git reads them
+    /// here, with their scopes: the last entry for each key in
+    /// `git config --show-scope -z --list`, which is the one git uses.
+    pub async fn push_transport(&self, remote: &str) -> Result<PushTransport> {
+        let listed = self
+            .git(&["config", "--show-scope", "-z", "--list"])
+            .await?;
+        let receive_pack = format!("remote.{remote}.receivepack");
+        let mut t = PushTransport::default();
+        // Each entry is `<scope>\0<key>\n<value>\0`, or `<scope>\0<key>\0`
+        // for a key with no value. git prints the section and variable names
+        // in lower case and the subsection (the remote's name) as written.
+        let mut fields = listed.split('\0');
+        while let (Some(scope), Some(entry)) = (fields.next(), fields.next()) {
+            let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
+            let slot = if key == "core.sshcommand" {
+                &mut t.ssh_command
+            } else if key == receive_pack {
+                &mut t.receive_pack
+            } else {
+                continue;
+            };
+            *slot = Some(ScopedValue {
+                scope: scope.to_string(),
+                value: value.to_string(),
+            });
+        }
+        Ok(t)
     }
 
     /// Commit everything a checkpoint should include. Returns the new HEAD

@@ -221,6 +221,27 @@ uploaded_retention_days = 1   # default 1; 0 removes at the next sweep
 build_dirs = ["target", "node_modules", ".venv"]   # the default; [] turns it off
 ```
 
+A job pushes to its remote's fetch URL, or to a URL listed in client.toml's
+`[push]` table. Dispatch refuses a repository where the job's branch would
+push anywhere else: a push URL (`remote.<r>.pushurl`,
+`url.<base>.pushInsteadOf`) that is not the job's remote's fetch URL, a
+`remote.pushDefault` or `branch.<b>.pushRemote` naming a remote whose push
+URL is not that fetch URL, or its own config (`.git/config`,
+`config.worktree`) setting `core.sshCommand` or `remote.<r>.receivepack`.
+A worker's `git config` in an earlier job can leave any of these behind. List a value
+you set on purpose in client.toml's `[push]` table. Push URLs are compared
+after normalising, so `https://github.com/me/repo` and
+`git@github.com:me/repo.git` match and need no entry; the other two are
+compared exactly. Values from your global or system git config are not
+refused. Clients 0.1.25 and older refuse a client.toml that has this table.
+
+```toml
+[push]
+urls = ["git@github.com:me/fork.git"]
+ssh_commands = ["ssh -i ~/.ssh/work_key"]
+receive_packs = []
+```
+
 Stopping a supervisor with SIGTERM, SIGINT or SIGHUP while its worker runs
 stops the worker, commits what the worker left to a side branch named
 `<remote_branch>-<job id>` (for example `task/web-1-<job id>`; trailing
@@ -523,7 +544,7 @@ handoff with no park lines.
 | `export DIR [--commit]` | Write every doc's current version to `DIR` as markdown and optionally commit it. |
 | `training-opt-in CUSTOMER [--off]` | Opt a customer in to (or out of) training, the default for its projects. Attempt prompts, trajectories and diffs are stored only for projects whose effective setting is in (see `project-training`). |
 | `project-training PROJECT in\|out\|inherit` | Set a project's training setting, overriding its customer's in either direction; `inherit` follows the customer. PROJECT may be a former key. Prints the effective value and where it comes from. `get_project` and `list_projects` show the same as `training` and `training_source`. |
-| `training-export DIR [--exclude-model GLOB]...` | Write reviewed attempts from opted-in projects to `DIR` as JSONL for SFT and DPO. See the design doc. |
+| `training-export DIR [--exclude-model GLOB]... [--label-map-file FILE] [--map-label OLD=NEW]...` | Write reviewed attempts from opted-in projects to `DIR` as JSONL for SFT and DPO. Flags records whose served model differs from the requested one, and renames model labels from `/etc/autobahn/label-map` or FILE. See the design doc. |
 | `training-backfill-usage` | Fill token, turn and timing columns of attempts that have a stored trajectory and no usage yet. `GET /metrics` (no token; see the design doc) serves them as Prometheus text. |
 
 ## Web UI

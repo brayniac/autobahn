@@ -7,13 +7,19 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ### Upgrading from 0.1.25
 
-- Server release with no migration file. Take a backup before installing,
+- This release adds migration 0017: two nullable columns on `attempts`,
+  `job_id` and `served_models`, NULL for existing rows. An older server
+  binary refuses to start on the migrated database, so take a backup
+  before installing,
   with the backup snippet below. It replaces the one under "Upgrading from
   0.1.7" (in 0.1.8): it keeps the copy in `/srv/autobahn/backups/` in place
   of `/root`, and refuses to start when that directory or
   `/var/lib/autobahn` has less free space than twice the database. Later
   releases can use it with `v=0.1.25` changed to the version being
   upgraded from.
+- To rename the Qwen label in training exports, create the mapping file
+  readable by the autobahn user:
+  `echo 'local-mac/qwen3.8-27b=gateway/qwen3.8-27b-q8_0' | sudo tee /etc/autobahn/label-map`.
 - At startup, `serve` compresses every attempt trajectory and diff stored
   as plain text by 0.1.25 and earlier, in the background, 16 attempts per
   write transaction (AB-184). The server answers requests throughout, and
@@ -209,9 +215,38 @@ and a `v<digit>` tag builds the server's Debian package.
 - A client.toml that sets `[gc] uploaded_retention_days` is refused by
   0.1.25 and older clients (`[gc]` rejects unknown keys). Upgrade every
   client that reads the file before adding it.
+- autobahn-client: dispatch now refuses a repository whose remote has a push
+  URL (`remote.<r>.pushurl` or `url.<base>.pushInsteadOf`) that differs from
+  its fetch URL, whose `remote.pushDefault` or `branch.<b>.pushRemote` names
+  a remote that pushes elsewhere (such as a fork), or whose own config sets
+  `core.sshCommand` or `remote.<r>.receivepack`. Before dispatching into such a repository, list
+  the value in client.toml's new `[push]` table (`urls`, `ssh_commands`,
+  `receive_packs`). An https fetch URL with an ssh push URL for the same
+  repository is not refused. 0.1.25 and older clients refuse a client.toml
+  that has `[push]` (AB-191).
 
 ### Added
 
+- Recorded attempts carry `job_id`, the dispatch job id, and
+  `served_models`, the distinct `responseModel` values of a pi trajectory
+  as the endpoint returned them (at most 16, each at most 256 bytes).
+  Attempts recorded by an older client have neither (AB-82).
+- `training-export` writes `served_models` and `model_mismatch` on
+  `sft.jsonl` records, and `chosen_served_models`,
+  `rejected_served_models`, `chosen_model_mismatch` and
+  `rejected_model_mismatch` on `dpo_attempts.jsonl` pairs. A mismatch is a
+  served model other than the requested one without its `<provider>/`
+  prefix. Flagged attempts are exported. `--exclude-model` now also matches
+  served models.
+- `training-export` renames model labels from `/etc/autobahn/label-map`
+  (or the file named by `--label-map-file` or `AUTOBAHN_LABEL_MAP`), one
+  `OLD=NEW` per line, and from `--map-label OLD=NEW`. For the renamed Qwen
+  model the line is `local-mac/qwen3.8-27b=gateway/qwen3.8-27b-q8_0`.
+  Through `sudo autobahn-admin`, use `--label-map-file`; sudo does not
+  pass the variable.
+- autobahn-client: client.toml's `[push]` table lists the push URLs,
+  `core.sshCommand` values and `remote.<r>.receivepack` values a dispatched
+  job may push with (AB-191).
 - autobahn-server: `attempts-compress` compresses attempt trajectories and
   diffs still stored as plain text, in the foreground, and prints the
   bytes before and after (AB-184).
@@ -264,6 +299,15 @@ and a `v<digit>` tag builds the server's Debian package.
   stopped job, and a change is not pushed. A push URL that already differs from
   the fetch URL is named in the job's warnings, or in its error if the push
   failed (AB-39).
+- autobahn-client: a push URL, `pushInsteadOf`, `remote.pushDefault`,
+  `branch.<b>.pushRemote`, `core.sshCommand` or `remote.<r>.receivepack` that
+  one job's worker left in the repository's
+  config was read by the next job at spawn, or by a job spawned while that
+  worker still ran, and that job pushed with it, in 0.1.25 and earlier.
+  Such a value is now refused at spawn unless client.toml's `[push]` lists
+  it (for a job queued behind a busy worker, the job ends failed with the
+  refusal), and a change to `core.sshCommand` or `receivepack` during a job is
+  refused before pushing, as a push URL change is (AB-191).
 - autobahn-client: with `extensions.worktreeConfig`, a job was refused with
   "remote <r> is gone or its URL changed during the job" when the repository's
   main worktree and the job's worktree resolved the remote differently, for

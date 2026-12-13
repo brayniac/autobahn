@@ -28,6 +28,20 @@
 //! never does. Use it for models whose terms do not allow training
 //! on their output. Each record names the model whose review selected it
 //! (`labeled_by`), which this does not filter.
+//!
+//! `map_labels` renames the worker's model label (`model`, `chosen_model`,
+//! `rejected_model`): a label the mapping names is written as its mapped
+//! value, so a renamed model exports under its current name with no code
+//! change (see [`label_map`]). Renames are applied once, not chained, and
+//! only to the output: exclusion globs and the mismatch check use the stored
+//! names.
+//!
+//! SFT records carry `served_models` (the distinct `responseModel` values the
+//! trajectory reported, verbatim) and `model_mismatch`, set when any served
+//! model differs from the requested one (docs/inference-gateway.md, A3). DPO
+//! attempt pairs carry the same per side, as `chosen_served_models`,
+//! `rejected_served_models`, `chosen_model_mismatch` and
+//! `rejected_model_mismatch`. Flagged attempts are kept.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -50,6 +64,10 @@ pub struct Options {
     /// Apply the exclusion to prompt text too. Off keeps records whose
     /// prompt (but no completion) contains an excluded model's text.
     pub check_prompts: bool,
+    /// Label renames applied to the exported model labels: a model name
+    /// the mapping names is written as its mapped value, everywhere a
+    /// record names the attempt's model. Empty keeps the stored names.
+    pub map_labels: BTreeMap<String, String>,
 }
 
 #[derive(Default, serde::Serialize)]
@@ -59,6 +77,9 @@ pub struct Counts {
     pub dpo_attempts: usize,
     pub dpo_handoff: usize,
     pub claims: usize,
+    /// SFT records whose `model_mismatch` is set: a served model differed
+    /// from the requested one.
+    pub model_mismatch: usize,
     pub skipped: BTreeMap<String, usize>,
 }
 
@@ -119,15 +140,102 @@ impl Options {
     }
 
     /// Whether any model that wrote part of the attempt (the configured
-    /// one, or one named on an assistant turn) is excluded.
+    /// one, one named on an assistant turn, or a served one) is excluded.
     fn worker_excluded(&self, a: &TrainingAttempt, turn_models: &[String]) -> bool {
-        self.excluded(a.model.as_deref()) || turn_models.iter().any(|m| self.excluded(Some(m)))
+        self.excluded(a.model.as_deref())
+            || turn_models.iter().any(|m| self.excluded(Some(m)))
+            || a.served_models
+                .iter()
+                .flatten()
+                .any(|m| self.excluded(Some(m)))
     }
+
+    /// The attempt's model as the export labels it: the mapping's value for
+    /// it when the mapping names it, the stored name itself otherwise.
+    fn map_model(&self, model: Option<&str>) -> Option<String> {
+        model.map(|m| {
+            self.map_labels
+                .get(m)
+                .cloned()
+                .unwrap_or_else(|| m.to_string())
+        })
+    }
+}
+
+/// Where `training-export` reads the label mapping when neither
+/// `--label-map-file` nor `AUTOBAHN_LABEL_MAP` names a file. The directory
+/// also holds the server's `server.env`.
+pub const DEFAULT_LABEL_MAP: &str = "/etc/autobahn/label-map";
+
+/// One `OLD=NEW` rename. Only the first `=` separates; both sides are
+/// trimmed and must not be empty.
+fn parse_rename(entry: &str) -> Option<(String, String)> {
+    let (old, new) = entry.split_once('=')?;
+    let (old, new) = (old.trim(), new.trim());
+    (!old.is_empty() && !new.is_empty()).then(|| (old.to_string(), new.to_string()))
+}
+
+/// The label mapping: the entries of the mapping file, then the `--map-label`
+/// values, which replace a file entry for the same label. The file holds one
+/// `OLD=NEW` per line; blank lines and lines starting with `#` are skipped.
+///
+/// `file` is the file the operator named, and it must be readable. With
+/// none named, [`DEFAULT_LABEL_MAP`] is read if it exists. A malformed entry
+/// is an error, so a typo does not pass as no rename.
+pub fn label_map(file: Option<&Path>, flags: &[String]) -> Result<BTreeMap<String, String>> {
+    let path = file.unwrap_or(Path::new(DEFAULT_LABEL_MAP));
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if file.is_none() && e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            return Err(e).with_context(|| format!("reading label map {}", path.display()));
+        }
+    };
+    let mut map = BTreeMap::new();
+    for (n, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (old, new) = parse_rename(line).with_context(|| {
+            format!(
+                "{} line {}: expected OLD=NEW, got {line:?}",
+                path.display(),
+                n + 1
+            )
+        })?;
+        map.insert(old, new);
+    }
+    for v in flags {
+        let (old, new) =
+            parse_rename(v).with_context(|| format!("--map-label expects OLD=NEW, got {v:?}"))?;
+        map.insert(old, new);
+    }
+    Ok(map)
 }
 
 /// The review that decides an attempt's label: its newest.
 fn latest(a: &TrainingAttempt) -> Option<&Review> {
     a.reviews.last()
+}
+
+/// Whether the attempt's trajectory reported a model other than the one it
+/// asked for. The requested model is compared without its `<provider>/`
+/// prefix; served models are stored as the endpoint returned them. Unknown
+/// on either side (no served models recorded, or no requested model) is not
+/// a mismatch: there is nothing to compare.
+fn mismatched(a: &TrainingAttempt) -> bool {
+    let Some(served) = a.served_models.as_ref().filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let Some(requested) = a
+        .model
+        .as_deref()
+        .map(autobahn_types::served::bare_model_id)
+    else {
+        return false;
+    };
+    served.iter().any(|m| m != requested)
 }
 
 /// The reviewer's prompt template, as `{name, version}`.
@@ -273,10 +381,14 @@ pub fn pi_messages(session: &str) -> Result<Conversation> {
             if let Some(r @ ("error" | "aborted" | "length")) = m["stopReason"].as_str() {
                 anyhow::bail!("an assistant turn ended with stopReason {r:?}");
             }
-            if let Some(model) = m["model"].as_str()
-                && !models.iter().any(|x| x == model)
-            {
-                models.push(model.to_string());
+            // `responseModel` is the model that served the turn, when it
+            // is not the one requested.
+            for model in [&m["model"], &m["responseModel"]] {
+                if let Some(model) = model.as_str()
+                    && !models.iter().any(|x| x == model)
+                {
+                    models.push(model.to_string());
+                }
             }
         }
         match m["role"].as_str() {
@@ -714,12 +826,18 @@ pub async fn export(svc: &Service, dir: &Path, opts: &Options) -> Result<Counts>
             } else {
                 match &conv {
                     Ok(c) => {
+                        let mismatch = mismatched(a);
+                        if mismatch {
+                            counts.model_mismatch += 1;
+                        }
                         sft.write(&json!({
                             "id": a.id,
                             "task": a.task,
                             "customer": a.customer,
                             "agent": a.agent,
-                            "model": a.model,
+                            "model": opts.map_model(a.model.as_deref()),
+                            "served_models": a.served_models,
+                            "model_mismatch": mismatch,
                             "labeled_by": labeled_by(review),
                             "prompt_template": worker_template(a),
                             "labeler_prompt_template": labeler_template(review),
@@ -764,7 +882,7 @@ pub async fn export(svc: &Service, dir: &Path, opts: &Options) -> Result<Counts>
                         "id": a.id,
                         "task": a.task,
                         "customer": a.customer,
-                        "model": a.model,
+                        "model": opts.map_model(a.model.as_deref()),
                         "corrected_by": corrector,
                         "labeled_by": labeled_by(review),
                         "prompt_template": worker_template(a),
@@ -791,7 +909,7 @@ pub async fn export(svc: &Service, dir: &Path, opts: &Options) -> Result<Counts>
                         "attempt": a.id,
                         "task": a.task,
                         "customer": a.customer,
-                        "model": a.model,
+                        "model": opts.map_model(a.model.as_deref()),
                         "labeled_by": reviewer,
                         "prompt_template": worker_template(a),
                         "labeler_prompt_template": labeler_template(review),
@@ -850,8 +968,12 @@ pub async fn export(svc: &Service, dir: &Path, opts: &Options) -> Result<Counts>
                     "customer": g.customer,
                     "chosen_attempt": g.id,
                     "rejected_attempt": b.id,
-                    "chosen_model": g.model,
-                    "rejected_model": b.model,
+                    "chosen_model": opts.map_model(g.model.as_deref()),
+                    "rejected_model": opts.map_model(b.model.as_deref()),
+                    "chosen_served_models": g.served_models,
+                    "rejected_served_models": b.served_models,
+                    "chosen_model_mismatch": mismatched(g),
+                    "rejected_model_mismatch": mismatched(b),
                     "labeled_by": [latest(g).map(labeled_by), latest(b).map(labeled_by)],
                     "chosen_prompt_template": worker_template(g),
                     "rejected_prompt_template": worker_template(b),
@@ -879,6 +1001,7 @@ pub async fn export(svc: &Service, dir: &Path, opts: &Options) -> Result<Counts>
     let manifest = json!({
         "generated_at": ts::fmt(svc.clock().now()),
         "exclude_models": opts.exclude_models,
+        "map_labels": opts.map_labels,
         "counts": counts,
     });
     std::fs::write(
@@ -891,6 +1014,26 @@ pub async fn export(svc: &Service, dir: &Path, opts: &Options) -> Result<Counts>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn label_map_reads_the_file_and_the_flags_and_rejects_typos() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("label-map");
+        std::fs::write(&file, "# renames\n\n a = b=c \nkept=as-is\n").unwrap();
+        let m = label_map(Some(&file), &["a=flag".into(), "d=e".into()]).unwrap();
+        let got: Vec<_> = m.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        assert_eq!(got, [("a", "flag"), ("d", "e"), ("kept", "as-is")]);
+        // Only the first '=' separates.
+        assert_eq!(label_map(Some(&file), &[]).unwrap()["a"], "b=c");
+        for bad in ["no-equals", "=empty-old", "empty-new="] {
+            assert!(label_map(Some(&file), &[bad.into()]).is_err(), "{bad}");
+            let other = dir.path().join("bad");
+            std::fs::write(&other, bad).unwrap();
+            assert!(label_map(Some(&other), &[]).is_err(), "{bad}");
+        }
+        // A file that was named has to exist.
+        assert!(label_map(Some(&dir.path().join("missing")), &[]).is_err());
+    }
 
     #[test]
     fn globs() {

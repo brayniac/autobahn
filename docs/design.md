@@ -1041,6 +1041,35 @@ worktree can resolve a remote differently (`git worktree add` copies
 `config.worktree`, and a relative `include.path` in the copy resolves against
 the new worktree's git directory).
 
+The repository's config outlives a job, and a worker's plain `git config`
+writes to it, so what the push target reads at spawn can be something an
+earlier job's worker left, or one still running wrote (AB-191). The
+supervisor therefore refuses the spawn (`dispatch::check_push_config`, called
+from `supervisor::prepare`) when:
+
+- a push URL of the remote the branch pushes to differs from the fetch URL of
+  the job's own remote after `git::normalize_url`, unless client.toml's
+  `[push] urls` lists it (also normalised): "remote <r> pushes to <url>, which
+  is not remote <r>'s fetch URL <url>". The push URLs are those of the remote
+  `branch.<b>.pushRemote` or `remote.pushDefault` names, when either is set,
+  and the fetch URL is that of the job's remote, so a `remote.pushDefault`
+  naming a fork is refused unless the fork's URL is listed: "the job's branch
+  pushes to remote <fork> (branch.<b>.pushRemote or remote.pushDefault), which
+  pushes to <url>, which is not remote <r>'s fetch URL <url>";
+- `core.sshCommand` or `remote.<r>.receivepack` comes from the `local` or
+  `worktree` scope (`git config --show-scope`; a file either includes reports
+  the includer's scope), unless `[push] ssh_commands` or `[push]
+  receive_packs` lists the exact value: "the repository's config sets <key>
+  to <value>".
+
+The list is in client.toml because the repository's config is what a worker
+can write. A value from the global or system scope is not refused: a worker
+can write `~/.gitconfig` too, but that file is outside what dispatch tracks
+for the repository. The refusal happens before the worker starts. `dispatch`
+returns it, or for a job that waited in its worker's queue, the job ends
+failed with it (`job_status`, `wait_job`). Either way the task goes back to
+the state it was dispatched from.
+
 Before each push of a worker's commits, at the end of the job and on the
 SIGTERM stop path, the remote's fetch URL (`git remote get-url`) and its push
 URLs (`git remote get-url --push --all`), credentials removed, are compared
@@ -1051,7 +1080,9 @@ the remote is gone, the refusal is "remote <r> is gone or its URL changed during
 the job; not pushing"; if the list of push URLs differs, it is "remote <r>'s
 push URL changed during the job; not pushing". Either way nothing is pushed and
 the worktree is kept. An `insteadOf` change that points the remote at a
-different repository is refused the same way.
+different repository is refused the same way. The values of `core.sshCommand`
+and `remote.<r>.receivepack` are compared with those read at spawn too: "<key>
+changed during the job; not pushing".
 
 The handoff's `code.repo` is the current fetch URL: a pickup finds its remote by
 fetch URL and fetches from it, and a push succeeds only if the commit reads back
@@ -1060,9 +1091,13 @@ warnings, or its error if the push failed, name both. The stop path's
 side-branch push does not. The comparison guards against an accidental change of
 repository, not a hostile worker: `normalize_url` drops the port, a
 `<helper>::` prefix, and treats a relative path such as `github.com/a/b` as
-that host's repository, and `core.sshCommand` or `remote.<r>.receivepack` can
-redirect a push without changing a URL. A push URL a worker left in the
-repository config is what the next job reads at spawn.
+that host's repository; other config can still redirect a push or run a
+program during it (`core.gitProxy`, `remote.<r>.proxy`, `http.proxy`,
+`remote.<r>.vcs`, credential helpers); and a fetch URL (`remote.<r>.url`, `url.<base>.insteadOf`) a worker
+left in the repository's config is what the next job reads at spawn and
+pushes to. A job whose task has a handoff finds its remote by the handoff's
+`code.repo` (`find_remote`), so it is refused when that URL is gone; a task
+with no handoff uses the default remote whatever its URL.
 
 At most the first 1 KiB of a record file is read; anything that is not a
 regular file is skipped.
@@ -5607,6 +5642,36 @@ effective setting above), labelled by each attempt's newest review:
 `rejected_prompt_template` and `labeler_prompt_templates`. Missing values
 are null.
 
+`sft.jsonl` records carry `served_models`, the distinct `responseModel`
+values of the attempt's trajectory, and `model_mismatch`.
+`dpo_attempts.jsonl` pairs carry the same for each side:
+`chosen_served_models`, `rejected_served_models`, `chosen_model_mismatch`
+and `rejected_model_mismatch`. pi writes `responseModel` only when the API
+named a model other than the one requested, and the client stores the value
+verbatim, at most 16 per attempt and 256 bytes each. A mismatch is any
+served model that differs from the attempt's model without its
+`<provider>/` prefix. `served_models` is null and the flag false when
+nothing was recorded (an older client, or a trajectory that is not pi's).
+Flagged attempts are exported; what to drop is left to the consumer.
+`counts.model_mismatch` in the manifest counts flagged `sft.jsonl` records.
+
+The `model`, `chosen_model` and `rejected_model` fields can be renamed, for
+a model recorded under a label that has since changed. The mapping file
+holds one `OLD=NEW` per line, with blank lines and `#` comments skipped. It
+is `/etc/autobahn/label-map`, read if it exists, or the file named by
+`--label-map-file` or `AUTOBAHN_LABEL_MAP`, which must exist. The file must
+be readable by the autobahn user, since `sudo autobahn-admin` runs the export
+as that user; through `sudo autobahn-admin`, use `--label-map-file`, because
+sudo does not pass the variable. `--map-label
+OLD=NEW` adds an entry and replaces the file's entry for the same OLD.
+Renames are not chained and do not change the database, the exclusion globs
+or the mismatch check. The manifest records the mapping used. The entry for
+the Qwen rename is:
+
+```
+local-mac/qwen3.8-27b=gateway/qwen3.8-27b-q8_0
+```
+
 The manifest's `skipped` field counts records left out, by reason. For
 `sft.jsonl`, each attempt is either written or counted under exactly one
 of these keys:
@@ -5651,9 +5716,9 @@ corrected handoff, including a reviewer's correction of its own earlier
 review; `list_attempts` still returns every review.
 
 `--exclude-model GLOB` drops a record when a matching model wrote any of:
-the worker's trajectory (the configured model, or a model named on an
-assistant turn), its handoff, the corrected handoff, the claim evidence
-(the reviewer's model), or text in the prompt (the task's authors and the
+the worker's trajectory (the configured model, a model named on an
+assistant turn, or a served model), its handoff, the corrected handoff, the
+claim evidence (the reviewer's model), or text in the prompt (the task's authors and the
 handoff it carries). Once any exclusion is set, an agent whose model was
 not recorded counts as excluded; a person never does. Reviews must name
 the reviewer's model for this reason. Tool output in a trajectory, such as
