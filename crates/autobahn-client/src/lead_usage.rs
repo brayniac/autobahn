@@ -331,15 +331,17 @@ fn read_with(path: &Path, mut w: LeadWindows) -> Result<(Vec<LeadWindow>, Option
     Ok((w.finish(), last))
 }
 
-/// The most the first read takes from a transcript looking for the call being
-/// served (AB-179, AB-190): Claude Code writes the call's `tool_use` line
-/// before it sends the call, so the line is among the last ones, unless a big
-/// result written after it pushes it back.
-const OWNER_TAIL: u64 = 256 * 1024;
-/// The most the search reads from one transcript (AB-190). The window doubles
-/// from [`OWNER_TAIL`] until the `tool_use` line is found or the window is
-/// this big, so a long line holding a base64 image does not hide the call.
-const OWNER_SCAN_MAX: u64 = 64 * 1024 * 1024;
+/// How much the search for the call being served reads from a transcript at
+/// a time, from the end backwards (AB-179, AB-190). Claude Code writes the
+/// call's `tool_use` line before it sends the call, so the line is usually in
+/// the first chunk read.
+const OWNER_CHUNK: u64 = 256 * 1024;
+/// The most the search reads from one transcript (AB-190). A tool result
+/// written after the call's line (an image read as base64, by a parallel
+/// call) can push the line past the first chunk; reading on to this bound
+/// still finds it. A transcript that does not hold the call is read to this
+/// bound or its start, whichever comes first, on every call.
+const OWNER_SCAN_MAX: u64 = 16 * 1024 * 1024;
 
 /// Only transcripts modified this recently are searched for the call being
 /// served: the caller's was written when the call was made.
@@ -366,70 +368,79 @@ fn line_holds_tool_use(line: &str, tool_use_id: &str) -> bool {
 }
 
 /// Whether the transcript at `path` holds the `tool_use` with id
-/// `tool_use_id`. The file is read from the end in windows that grow until
-/// the line is found or the window reaches the file's start, capped at
-/// [`OWNER_SCAN_MAX`]: a tool result written after the call's line (an image
-/// read as base64) can be bigger than any fixed tail (AB-190). A line a
-/// window cut in half is left to the next window, so it is still searched.
+/// `tool_use_id`, reading at most [`OWNER_SCAN_MAX`] bytes from its end.
 fn holds_tool_use(path: &Path, tool_use_id: &str) -> bool {
-    use std::io::{Read, Seek, SeekFrom};
-    let Ok(len) = std::fs::metadata(path).map(|m| m.len()) else {
-        return false;
-    };
     let Ok(mut f) = std::fs::File::open(path) else {
         return false;
     };
-
-    // What has been read is the file's last `buf.len()` bytes, so the first
-    // byte read is at `len - buf.len()`.
-    let mut buf: Vec<u8> = Vec::new();
-    let mut window = OWNER_TAIL.min(len);
-    while buf.len() < len as usize {
-        let want = (window.min(len - buf.len() as u64)) as usize;
-        // Seek to `want` bytes before what is read already, read `want`.
-        if f.seek(SeekFrom::End(-(buf.len() as i64 + want as i64)))
-            .is_err()
-        {
-            return false;
-        }
-        let mut more = vec![0u8; want];
-        if f.read_exact(&mut more).is_err() {
-            return false;
-        }
-        let mut grown = Vec::with_capacity(more.len() + buf.len());
-        grown.extend_from_slice(&more);
-        grown.extend_from_slice(&buf);
-        buf = grown;
-        // The first line in the buffer is a whole one only when the buffer
-        // holds the whole file; otherwise the window cut it, and the next
-        // window searches it.
-        if buf_holds_tool_use(&buf, buf.len() < len as usize, tool_use_id) {
-            return true;
-        }
-        window = (window * 4).min(OWNER_SCAN_MAX);
-    }
-    false
+    let Ok(len) = f.metadata().map(|m| m.len()) else {
+        return false;
+    };
+    scan_back(&mut f, len, tool_use_id, OWNER_CHUNK, OWNER_SCAN_MAX).is_ok_and(|(found, _)| found)
 }
 
-/// Whether a complete line of `buf` holds the `tool_use` id. With
-/// `first_partial`, the buffer starts inside a line, so the bytes before the
-/// first newline are not searched.
-fn buf_holds_tool_use(buf: &[u8], first_partial: bool, tool_use_id: &str) -> bool {
-    let mut start = 0usize;
-    let mut first = first_partial;
-    for (i, b) in buf.iter().enumerate() {
-        if *b != b'\n' {
+/// Search the first `len` bytes of `r` for a line holding the `tool_use` id,
+/// reading `chunk` bytes at a time from offset `len` backwards, `max` bytes
+/// at most. Returns whether a line holds it and how many bytes were read.
+///
+/// Offsets are taken from the start against the `len` given, so bytes
+/// appended while the search runs (the caller's own transcript grows) are
+/// not read and do not shift the chunks. Each byte is searched once: a line
+/// cut at a chunk's start is kept in pieces and searched, joined, when the
+/// chunk before it supplies the newline that starts it. The bytes after the
+/// last newline count as a line, since a finished file ends there.
+fn scan_back<R: std::io::Read + std::io::Seek>(
+    r: &mut R,
+    len: u64,
+    tool_use_id: &str,
+    chunk: u64,
+    max: u64,
+) -> std::io::Result<(bool, u64)> {
+    use std::io::SeekFrom;
+    // The line that starts before `pos` and runs to the first newline after
+    // it, in pieces, latest bytes first.
+    let mut pieces: Vec<Vec<u8>> = Vec::new();
+    let joined = |head: &[u8], pieces: &[Vec<u8>]| {
+        let mut line = Vec::with_capacity(head.len() + pieces.iter().map(Vec::len).sum::<usize>());
+        line.extend_from_slice(head);
+        for p in pieces.iter().rev() {
+            line.extend_from_slice(p);
+        }
+        line
+    };
+    let mut pos = len;
+    let mut read = 0u64;
+    while pos > 0 && read < max {
+        let want = chunk.min(pos).min(max - read);
+        let start = pos - want;
+        r.seek(SeekFrom::Start(start))?;
+        let mut c = vec![0u8; want as usize];
+        r.read_exact(&mut c)?;
+        read += want;
+        pos = start;
+        let Some(last_nl) = c.iter().rposition(|b| *b == b'\n') else {
+            pieces.push(c);
             continue;
+        };
+        // The line after this chunk's last newline is now whole.
+        if holds_line(&joined(&c[last_nl + 1..], &pieces), tool_use_id) {
+            return Ok((true, read));
         }
-        if !first && holds_line(&buf[start..i], tool_use_id) {
-            return true;
+        pieces.clear();
+        // The whole lines between this chunk's newlines.
+        let mut end = last_nl;
+        while let Some(nl) = c[..end].iter().rposition(|b| *b == b'\n') {
+            if holds_line(&c[nl + 1..end], tool_use_id) {
+                return Ok((true, read));
+            }
+            end = nl;
         }
-        first = false;
-        start = i + 1;
+        c.truncate(end);
+        pieces.push(c);
     }
-    // The bytes after the last newline are the file's last line, which the end
-    // of the file closes even when nothing wrote a newline after it.
-    start < buf.len() && !first && holds_line(&buf[start..], tool_use_id)
+    // At the file's start, what is left is the first line, and it is whole.
+    let found = pos == 0 && holds_line(&joined(&[], &pieces), tool_use_id);
+    Ok((found, read))
 }
 
 /// Whether `line`, the file's bytes of one line, holds the `tool_use` id.
@@ -443,8 +454,9 @@ fn holds_line(line: &[u8], tool_use_id: &str) -> bool {
 /// The session transcripts under `profile` (`projects/*/*.jsonl`, and their
 /// subagents') that hold the `tool_use` with id `tool_use_id`, as (session
 /// id, path): the transcript of the session that made the call being served
-/// (AB-179). Only transcripts modified in the last [`OWNER_MTIME`] are read,
-/// at most [`OWNER_SCAN`] sessions of them, newest first. A call a Claude
+/// (AB-179). Only sessions whose transcript or a subagent's was modified in
+/// the last [`OWNER_MTIME`] are read, at most [`OWNER_SCAN`] of them, newest
+/// first. A call a Claude
 /// Code subagent made holds its `tool_use` in
 /// `<session id>/subagents/agent-<agent id>.jsonl`, not in the session's own
 /// transcript, so those are searched too and are reported with the parent
@@ -470,11 +482,25 @@ pub fn transcripts_holding_tool_use(
             if !valid_id(id) {
                 continue;
             }
-            let Ok(mtime) = e.metadata().and_then(|m| m.modified()) else {
+            let Ok(own) = e.metadata().and_then(|m| m.modified()) else {
                 continue;
             };
             // A modification time in the future counts as recent.
-            if now.duration_since(mtime).is_ok_and(|d| d > OWNER_MTIME) {
+            let stale =
+                |t: std::time::SystemTime| now.duration_since(t).is_ok_and(|d| d > OWNER_MTIME);
+            // A subagent can run for longer than the window while the parent
+            // session writes nothing, so a stale session counts as modified
+            // when its newest subagent transcript was (AB-190).
+            let mtime = if stale(own) {
+                subagent_transcripts(&e.path())
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|(_, p)| p.metadata().and_then(|m| m.modified()).ok())
+                    .fold(own, std::cmp::max)
+            } else {
+                own
+            };
+            if stale(mtime) {
                 continue;
             }
             cands.push((mtime, id.to_string(), e.path()));
@@ -873,6 +899,127 @@ mod tests {
         assert_ne!(again, g);
         assert_eq!(c.project("default", g), None);
         assert_eq!(c.project("default", again).as_deref(), Some("WEB"));
+    }
+
+    fn call_line(id: &str) -> String {
+        format!(
+            r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"{id}"}}]}}}}"#
+        )
+    }
+
+    /// A transcript of `n` lines with the call at `at`, other lines of
+    /// varying length, newline-terminated or not.
+    fn lines(n: usize, at: usize, trailing_nl: bool) -> Vec<u8> {
+        let mut out = String::new();
+        for i in 0..n {
+            if i == at {
+                out.push_str(&call_line("toolu_X"));
+            } else {
+                out.push_str(&format!(
+                    r#"{{"type":"user","pad":"{}"}}"#,
+                    "p".repeat(i * 7 % 23)
+                ));
+            }
+            if i + 1 < n || trailing_nl {
+                out.push('\n');
+            }
+        }
+        out.into_bytes()
+    }
+
+    /// Every chunk size, every position of the call, with and without a
+    /// final newline: a line cut at a chunk boundary is still found, and a
+    /// file without the call is read whole and not matched.
+    #[test]
+    fn scan_back_finds_a_line_cut_at_any_chunk_boundary() {
+        for trailing in [false, true] {
+            for at in 0..5 {
+                let data = lines(5, at, trailing);
+                for chunk in 1..=data.len() as u64 + 1 {
+                    let mut r = std::io::Cursor::new(&data);
+                    let (found, _) =
+                        scan_back(&mut r, data.len() as u64, "toolu_X", chunk, u64::MAX).unwrap();
+                    assert!(found, "at {at} chunk {chunk} trailing {trailing}");
+                }
+            }
+            let none = lines(5, 99, trailing);
+            for chunk in 1..=none.len() as u64 {
+                let mut r = std::io::Cursor::new(&none);
+                let (found, read) =
+                    scan_back(&mut r, none.len() as u64, "toolu_X", chunk, u64::MAX).unwrap();
+                assert!(!found);
+                assert_eq!(read, none.len() as u64, "chunk {chunk}");
+            }
+        }
+    }
+
+    /// The search reads at most `max` bytes: a call further back than that
+    /// is not found, and one inside it is (AB-190).
+    #[test]
+    fn scan_back_reads_at_most_max_bytes() {
+        let call = call_line("toolu_X") + "\n";
+        let filler = format!("{}\n", "f".repeat(99));
+        let mut data = call.clone().into_bytes();
+        for _ in 0..1000 {
+            data.extend_from_slice(filler.as_bytes());
+        }
+        let len = data.len() as u64;
+        // The call's line ends 100_000 bytes from the end.
+        let behind = 1000 * filler.len() as u64 + call.len() as u64;
+        let mut r = std::io::Cursor::new(&data);
+        let (found, read) = scan_back(&mut r, len, "toolu_X", 4096, behind - 1).unwrap();
+        assert!(!found);
+        assert_eq!(read, behind - 1);
+        let mut r = std::io::Cursor::new(&data);
+        let (found, read) = scan_back(&mut r, len, "toolu_X", 4096, behind).unwrap();
+        assert!(found);
+        assert!(read <= behind);
+    }
+
+    /// A file that grows on every read, as the caller's own transcript does
+    /// while it is searched.
+    struct Growing {
+        data: Vec<u8>,
+        pos: u64,
+    }
+
+    impl std::io::Read for Growing {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            let start = (self.pos as usize).min(self.data.len());
+            let n = out.len().min(self.data.len() - start);
+            out[..n].copy_from_slice(&self.data[start..start + n]);
+            self.pos += n as u64;
+            // Claude Code appends a line after every read.
+            self.data
+                .extend_from_slice(format!("{{\"appended\":\"{}\"}}\n", "z".repeat(37)).as_bytes());
+            Ok(n)
+        }
+    }
+
+    impl std::io::Seek for Growing {
+        fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.pos = match to {
+                std::io::SeekFrom::Start(n) => n,
+                std::io::SeekFrom::End(d) => (self.data.len() as i64 + d) as u64,
+                std::io::SeekFrom::Current(d) => (self.pos as i64 + d) as u64,
+            };
+            Ok(self.pos)
+        }
+    }
+
+    /// Bytes appended while the search runs do not shift the chunks: the
+    /// call's line, several chunks back, is still found (AB-190 review: a
+    /// seek from the file's end missed it).
+    #[test]
+    fn scan_back_ignores_bytes_appended_during_the_search() {
+        for at in 0..40 {
+            let data = lines(40, at, true);
+            let len = data.len() as u64;
+            let mut r = Growing { data, pos: 0 };
+            let (found, read) = scan_back(&mut r, len, "toolu_X", 64, u64::MAX).unwrap();
+            assert!(found, "at {at}");
+            assert!(read <= len);
+        }
     }
 
     #[test]

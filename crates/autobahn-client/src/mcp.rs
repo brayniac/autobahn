@@ -511,33 +511,10 @@ impl Mcp {
                  a worker's usage is recorded with its attempt"
             ));
         }
-        let get = |k: &str| std::env::var(k).ok();
-        let profile = claude_profile()?;
-        let given = p.session_id.filter(|s| !s.is_empty());
-        let session = given
-            .clone()
-            .or_else(|| get("CLAUDE_CODE_SESSION_ID").filter(|s| !s.is_empty()))
-            .ok_or("no session_id given and CLAUDE_CODE_SESSION_ID is not set")?;
-        let profile = PathBuf::from(profile);
-        // A session id from the environment is the session this process
-        // started with, which stops being the one Claude Code writes after
-        // /clear: the client records the transcript holding this call's
-        // tool-use id when that is another session's (AB-179). A session_id
-        // the caller passed is recorded as given.
-        let r = if given.is_some() {
-            self.client()
-                .record_lead_usage(&profile, &p.project, &session)
-                .await
-        } else {
-            let tool_use = claude_tool_use_id(&meta);
-            self.client()
-                .record_lead_usage_default(&profile, &p.project, &session, tool_use.as_deref())
-                .await
-        };
-        if let Ok(r) = &r {
-            self.start_lead_cadence(profile, p.project, &session, r.session_id.clone());
-        }
-        out(r)
+        let profile = PathBuf::from(claude_profile()?);
+        let env_session = std::env::var("CLAUDE_CODE_SESSION_ID").ok();
+        self.record_lead_usage_with(profile, env_session, &meta, p)
+            .await
     }
 
     #[tool(
@@ -566,6 +543,44 @@ impl Mcp {
                 }
                 r
             }))
+    }
+}
+
+impl Mcp {
+    /// [`Mcp::record_lead_usage`] with the profile directory and
+    /// `CLAUDE_CODE_SESSION_ID` passed in, so a test sets neither in the
+    /// process environment.
+    async fn record_lead_usage_with(
+        &self,
+        profile: PathBuf,
+        env_session: Option<String>,
+        meta: &serde_json::Map<String, serde_json::Value>,
+        p: RecordLeadUsageParams,
+    ) -> Result<Json<crate::lead_usage::LeadUsageResult>, String> {
+        let given = p.session_id.filter(|s| !s.is_empty());
+        let session = given
+            .clone()
+            .or_else(|| env_session.filter(|s| !s.is_empty()))
+            .ok_or("no session_id given and CLAUDE_CODE_SESSION_ID is not set")?;
+        // A session id from the environment is the session this process
+        // started with, which stops being the one Claude Code writes after
+        // /clear: the client records the transcript holding this call's
+        // tool-use id when that is another session's (AB-179). A session_id
+        // the caller passed is recorded as given.
+        let r = if given.is_some() {
+            self.client()
+                .record_lead_usage(&profile, &p.project, &session)
+                .await
+        } else {
+            let tool_use = claude_tool_use_id(meta);
+            self.client()
+                .record_lead_usage_default(&profile, &p.project, &session, tool_use.as_deref())
+                .await
+        };
+        if let Ok(r) = &r {
+            self.start_lead_cadence(profile, p.project, &session, r.session_id.clone());
+        }
+        out(r)
     }
 }
 
@@ -871,15 +886,6 @@ mod tests {
         )
         .unwrap();
 
-        // The handler reads the profile and the session this process started
-        // with from the environment. Setting them here rather than in a
-        // subprocess keeps the assertion on the server's own cadence state;
-        // no other test in this crate reads either variable.
-        unsafe {
-            std::env::set_var("CLAUDE_CONFIG_DIR", profile.path());
-            std::env::set_var("CLAUDE_CODE_SESSION_ID", "lead-1");
-        }
-
         let client = crate::Client {
             tracker: crate::tracker::Tracker::new(&base, &tok),
             agent: "claude-code".into(),
@@ -890,19 +896,28 @@ mod tests {
         // The dispatcher's server is what the client calls.
         let dispatcher = Dispatcher::new(Config::default(), base, "/tmp/x".into(), vec![], None);
         let mcp = super::Mcp::new(client, dispatcher, None);
-        let call = |meta: rmcp::model::RequestMetaObject| {
-            mcp.record_lead_usage(
-                meta,
-                rmcp::handler::server::wrapper::Parameters(super::RecordLeadUsageParams {
-                    project: "WEB".into(),
-                    session_id: None,
-                }),
-            )
+        // The profile and the session this process started with are passed
+        // in, as the tool handler reads them from the environment.
+        let call = |tool_use_id: &str| {
+            let (mcp, meta) = (&mcp, meta_of(tool_use_id));
+            let profile = profile.path().to_path_buf();
+            async move {
+                mcp.record_lead_usage_with(
+                    profile,
+                    Some("lead-1".into()),
+                    &meta,
+                    super::RecordLeadUsageParams {
+                        project: "WEB".into(),
+                        session_id: None,
+                    },
+                )
+                .await
+            }
         };
 
         // The first call is held by the default: it records the default, and
         // its timer follows the default (generation 1).
-        let r = call(meta_of("toolu_default")).await.unwrap();
+        let r = call("toolu_default").await.unwrap();
         assert_eq!(r.0.session_id, "lead-1", "{}", r.0.note);
         assert_eq!(r.0.switched_from, None);
         assert_eq!(
@@ -911,23 +926,18 @@ mod tests {
         );
 
         // The second is held by another session: the default's timer stops.
-        let r = call(meta_of("toolu_other")).await.unwrap();
+        let r = call("toolu_other").await.unwrap();
         assert_eq!(r.0.session_id, "lead-2", "{}", r.0.note);
         assert_eq!(r.0.switched_from.as_deref(), Some("lead-1"));
         assert_eq!(
             mcp.lead_cadence.project("lead-1", 1),
             None,
-            "the session after /clear has no timer of its own"
+            "the default's timer stopped after the switch"
         );
         assert_eq!(
             mcp.lead_cadence.project("lead-2", 2).as_deref(),
             Some("WEB")
         );
-
-        unsafe {
-            std::env::remove_var("CLAUDE_CONFIG_DIR");
-            std::env::remove_var("CLAUDE_CODE_SESSION_ID");
-        }
     }
 
     /// A request `_meta` holding Claude Code's tool-use id, as it arrives.

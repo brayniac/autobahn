@@ -737,6 +737,37 @@ async fn a_call_held_by_a_subagent_switches_to_its_parent_session() {
     assert_eq!(p.lead.totals.input_tokens, 11, "{}", r.note);
 }
 
+/// AB-190: a subagent that runs longer than the recency window while its
+/// parent writes nothing is still searched: the session counts as modified
+/// when its newest subagent transcript was.
+#[tokio::test]
+async fn a_subagent_of_a_quiet_parent_is_still_searched() {
+    let (_svc, _alice, client, profile, _tmp) = serve_with(|app, _, _| app).await;
+    let dir = profile.join("projects/-Users-x-repo");
+    let sub = dir.join("lead-2").join("subagents");
+    std::fs::create_dir_all(&sub).unwrap();
+    let parent = dir.join("lead-2.jsonl");
+    std::fs::write(&parent, msg("m0", "2026-12-10T00:59:59Z", 1)).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&parent)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+        .unwrap();
+    std::fs::write(
+        sub.join("agent-a.jsonl"),
+        tool_use("toolu_A", "2026-12-10T01:00:01Z", 5),
+    )
+    .unwrap();
+
+    let r = client
+        .record_lead_usage_default(&profile, "WEB", "lead-1", Some("toolu_A"))
+        .await
+        .unwrap();
+    assert_eq!(r.session_id, "lead-2", "{}", r.note);
+    assert_eq!(r.switched_from.as_deref(), Some("lead-1"));
+}
+
 /// The default is the caller: recorded as given, nothing switched. A
 /// default whose transcript is gone does not stop the caller's being
 /// recorded.
