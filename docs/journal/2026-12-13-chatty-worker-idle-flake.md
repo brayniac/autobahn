@@ -4,7 +4,7 @@ opened: 2026-12-13
 updated: 2026-12-13
 task: AB-140
 branch: task/ab-140
-prs: [142]
+prs: [142, 145]
 ---
 # a_worker_that_keeps_printing_runs_past_its_idle_timeout fails under load
 
