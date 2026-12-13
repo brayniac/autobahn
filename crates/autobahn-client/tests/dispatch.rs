@@ -4591,6 +4591,34 @@ async fn a_worker_that_keeps_printing_runs_past_its_idle_timeout() {
     assert_eq!(job.deadline_ms, None);
 }
 
+/// Every read of `HEAD` times out, after longer than the idle timeout. The
+/// worker keeps printing, so it is not stopped, and each timeout is logged
+/// (AB-194).
+#[tokio::test]
+async fn a_printing_worker_is_not_stopped_when_git_is_slow() {
+    let s = setup().await;
+    let chatty = script(
+        &s,
+        "chatty.sh",
+        "i=0\nwhile [ $i -lt 15 ]; do echo tick $i; i=$((i+1)); sleep 0.3; done",
+    );
+    let d = deadline_dispatcher(&s, &chatty, |h| {
+        h.timeout_ms = Some(60_000);
+        h.idle_timeout_ms = Some(1500);
+        h.head_delay_ms = Some(60_000);
+        h.head_timeout_ms = Some(2000);
+    });
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{}", job_report(&s, &job));
+    let layout = autobahn_client::jobfiles::Layout::new(&s.tmp.path().join("state"));
+    let log = std::fs::read_to_string(layout.ctl(&job.id).join("supervisor.log")).unwrap();
+    assert!(
+        log.contains("reading HEAD with git timed out after 2s"),
+        "{log}"
+    );
+}
+
 /// A worker that goes quiet is stopped once its idle timeout passes:
 /// SIGTERM first, which this worker answers by writing its handoff, and
 /// what it left uncommitted is committed and pushed. While it runs,
