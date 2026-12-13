@@ -5413,7 +5413,8 @@ transcript or a subagent's transcript was modified in the last 10 minutes
 (at most 64, newest first) for the block, reading only those transcripts
 modified in that window. It reads each from the end, 256 KiB at a time,
 and stops at 16 MiB, at the start of the file, or after a chunk whose
-earliest line is timed before the window, whichever comes first. A call a subagent made holds its block in
+earliest line is timed before the window, whichever comes first. A call
+a subagent made holds its block in
 `<session>/subagents/agent-<agent>.jsonl`, which is searched too, and is
 attributed to the parent session, since that session's recording reads
 its whole subagent directory. When exactly one session holds the block

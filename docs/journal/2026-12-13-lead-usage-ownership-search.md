@@ -66,6 +66,7 @@ Tests, each seen red under the mutation it names:
 | `lead_usage::tests::scan_back_reads_at_most_max_bytes` | dropping `read < max` from the loop |
 | `lead_usage::tests::scan_back_finds_a_line_cut_at_any_chunk_boundary` | none run; it covers every chunk size from 1 byte and every position of the call |
 | `lead_usage::tests::scan_back_stops_at_lines_older_than_the_window` (dc8aad3) | ignoring the timestamp stop (`if old && false`) |
+| `lead_usage::tests::scan_back_searches_the_whole_chunk_before_it_stops` (an old call line followed in its chunk by old lines only, mid-file and as the file's first line) | stopping at the chunk's latest old line before the call is searched; stopping before the first line is searched at the file's start. The second was a bug in dc8aad3, fixed by the lead after the third review: the stop returned before the whole first line was checked. |
 | `lead_usage::tests::transcripts_modified_before_the_window_are_not_read` (dc8aad3) | reading subagent files whatever their mtime; reading a parent transcript whose own mtime is stale |
 | `mcp::tests::a_call_that_switches_moves_the_timer_off_the_default` | `follow(asked, &session, &project)` → `set(&session, &project)` in `start_lead_cadence` |
 
@@ -96,9 +97,9 @@ Tests, each seen red under the mutation it names:
   parents and 15 subagents) in 4.7 to 5.3 ms, release build, warm cache,
   three runs on an Apple silicon Mac. With the three bounds removed, the
   same profile read 205,450,260 bytes in 83 ms (three runs). The
-  synthetic lines rarely contain the id, so the times leave out the JSON
-  parsing a real transcript costs; the review measured 0.45 to 0.52 s on
-  real data before this change. A call still reads up to 16 MiB from a
+  synthetic lines rarely contain the id; the second review measured 0.45
+  to 0.52 s on a synthetic profile of the same shape, at load average
+  about 30. A call still reads up to 16 MiB from a
   transcript that wrote that much in the last 10 minutes.
 - **16 MiB, not 64 MiB.** A transcript that does not hold the call is read
   to the cap on every call when it is that large. 16 MiB still covers
@@ -133,6 +134,15 @@ Tests, each seen red under the mutation it names:
   relative to now; the other fixtures fit in one chunk.
 
 ## Left to do
+
+- A call line older than the window followed by more than one chunk
+  (256 KiB) of lines also older than the window is not found; the call
+  records the default with a note. A call that waited over 10 minutes
+  behind a permission prompt while early siblings wrote that much would
+  do it. Main's 256 KiB tail misses the same case. Not observed.
+- The timestamp stop assumes lines are appended in time order. Whether
+  Claude Code ever writes an older timestamp after newer ones is not
+  known; if it does, a search can stop early and record the default.
 
 - The default's remaining days, when more than one call sends
   (`default_session.more`), are recorded only by a call that names it

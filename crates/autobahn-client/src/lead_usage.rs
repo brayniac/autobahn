@@ -478,7 +478,9 @@ fn scan_back<R: std::io::Read + std::io::Seek>(
             Some(range) => line_before(&c[range], oldest_ms),
             None => line_before(&after, oldest_ms),
         };
-        if old {
+        // At the file's start the bytes before the first newline are the
+        // whole first line, searched after the loop.
+        if old && pos > 0 {
             return Ok((false, read));
         }
         c.truncate(end);
@@ -1156,6 +1158,40 @@ mod tests {
             scan_back(&mut r, len, &any_age(4096, u64::MAX)).unwrap(),
             (true, len)
         );
+    }
+
+    /// A chunk whose lines are all older than the window is searched whole
+    /// before the search stops: a call line older than the window, followed
+    /// in the same chunk by older lines only, is still found, both in the
+    /// middle of the file and as its first line.
+    #[test]
+    fn scan_back_searches_the_whole_chunk_before_it_stops() {
+        let oldest_ms = 1_000_000;
+        let chunk = 1024;
+        let call = format!(
+            r#"{{"type":"assistant","timestamp":"{}","message":{{"content":[{{"type":"tool_use","id":"toolu_X"}}]}}}}"#,
+            rfc3339(oldest_ms - 10)
+        ) + "\n";
+        let old = stamped(oldest_ms - 1, 100).repeat(3);
+        let earlier = stamped(oldest_ms - 20, 100).repeat(20);
+        assert!(
+            earlier.len() as u64 > chunk,
+            "the call is not in the first chunk"
+        );
+        assert!(
+            ((call.clone() + &old).len() as u64) < chunk,
+            "the call is in the last chunk"
+        );
+        for data in [earlier + &call + &old, call.clone() + &old] {
+            let len = data.len() as u64;
+            let scan = Scan {
+                oldest_ms,
+                ..any_age(chunk, u64::MAX)
+            };
+            let mut r = std::io::Cursor::new(data.as_bytes());
+            let (found, _) = scan_back(&mut r, len, &scan).unwrap();
+            assert!(found, "{data}");
+        }
     }
 
     /// Write `body` to `path` and set its modification time `age` ago.
