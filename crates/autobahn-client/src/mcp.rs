@@ -809,6 +809,132 @@ mod tests {
         assert!(e.contains("started by dispatch (job job-1)"), "{e}");
     }
 
+    /// One Claude Code assistant line: a tool call with `usage`, as the
+    /// client's own tests read them back.
+    fn claude_tool_use_line(id: &str, ts: &str) -> String {
+        let mut s = format!(
+            r#"{{"type":"assistant","timestamp":"{ts}","message":{{"id":"msg-1","model":"claude-opus-5-5","content":[{{"type":"tool_use","id":"{id}","name":"mcp__autobahn-client__record_lead_usage","input":{{"project":"WEB"}}}}],"usage":{{"input_tokens":1,"output_tokens":2,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}}"#
+        );
+        s.push_str("}\n");
+        s
+    }
+
+    /// AB-190: the handler wires the background timer to the session the
+    /// call *recorded*, not the one the environment named. A call whose
+    /// `_meta` tool-use id is another session's switches away from the
+    /// default and stops the default's timer, so nothing is left recording
+    /// the session after /clear; the new session gets its own timer. A
+    /// handler that called [`crate::lead_usage::LeadCadence::set`] instead
+    /// of `follow` keeps the default's timer and this test is red.
+    #[tokio::test]
+    async fn a_call_that_switches_moves_the_timer_off_the_default() {
+        // A live server, so the recording behind each call lands.
+        let svc = autobahn_server::service::Service::open("sqlite::memory:")
+            .await
+            .unwrap();
+        let alice = svc.create_user("alice", "Alice", false).await.unwrap();
+        svc.create_customer(None, "acme", "Acme").await.unwrap();
+        svc.add_member("acme", "alice").await.unwrap();
+        svc.create_project(&alice, "acme", "WEB", "Website", "", None)
+            .await
+            .unwrap();
+        let (_lead, tok) = svc
+            .create_token("alice", Some("claude-code"), "")
+            .await
+            .unwrap();
+        let app = autobahn_server::api::router(
+            svc.clone(),
+            autobahn_server::api::Config {
+                allowed_hosts: vec![],
+                metrics_exclude_projects: vec![],
+                ui_exclude_projects: vec![],
+            },
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        // The profile the handler reads, with the two sessions' transcripts.
+        let profile = tempfile::tempdir().unwrap();
+        let dir = profile.path().join("projects/-Users-x-repo");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("lead-1.jsonl"),
+            claude_tool_use_line("toolu_default", "2026-12-10T01:00:00Z"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("lead-2.jsonl"),
+            claude_tool_use_line("toolu_other", "2026-12-10T01:00:01Z"),
+        )
+        .unwrap();
+
+        // The handler reads the profile and the session this process started
+        // with from the environment. Setting them here rather than in a
+        // subprocess keeps the assertion on the server's own cadence state;
+        // no other test in this crate reads either variable.
+        unsafe {
+            std::env::set_var("CLAUDE_CONFIG_DIR", profile.path());
+            std::env::set_var("CLAUDE_CODE_SESSION_ID", "lead-1");
+        }
+
+        let client = crate::Client {
+            tracker: crate::tracker::Tracker::new(&base, &tok),
+            agent: "claude-code".into(),
+            default_dir: profile.path().to_path_buf(),
+            machine: None,
+            state_dir: None,
+        };
+        // The dispatcher's server is what the client calls.
+        let dispatcher = Dispatcher::new(Config::default(), base, "/tmp/x".into(), vec![], None);
+        let mcp = super::Mcp::new(client, dispatcher, None);
+        let call = |meta: rmcp::model::RequestMetaObject| {
+            mcp.record_lead_usage(
+                meta,
+                rmcp::handler::server::wrapper::Parameters(super::RecordLeadUsageParams {
+                    project: "WEB".into(),
+                    session_id: None,
+                }),
+            )
+        };
+
+        // The first call is held by the default: it records the default, and
+        // its timer follows the default (generation 1).
+        let r = call(meta_of("toolu_default")).await.unwrap();
+        assert_eq!(r.0.session_id, "lead-1", "{}", r.0.note);
+        assert_eq!(r.0.switched_from, None);
+        assert_eq!(
+            mcp.lead_cadence.project("lead-1", 1).as_deref(),
+            Some("WEB")
+        );
+
+        // The second is held by another session: the default's timer stops.
+        let r = call(meta_of("toolu_other")).await.unwrap();
+        assert_eq!(r.0.session_id, "lead-2", "{}", r.0.note);
+        assert_eq!(r.0.switched_from.as_deref(), Some("lead-1"));
+        assert_eq!(
+            mcp.lead_cadence.project("lead-1", 1),
+            None,
+            "the session after /clear has no timer of its own"
+        );
+        assert_eq!(
+            mcp.lead_cadence.project("lead-2", 2).as_deref(),
+            Some("WEB")
+        );
+
+        unsafe {
+            std::env::remove_var("CLAUDE_CONFIG_DIR");
+            std::env::remove_var("CLAUDE_CODE_SESSION_ID");
+        }
+    }
+
+    /// A request `_meta` holding Claude Code's tool-use id, as it arrives.
+    fn meta_of(tool_use_id: &str) -> rmcp::model::RequestMetaObject {
+        serde_json::from_value(serde_json::json!({"claudecode/toolUseId": tool_use_id})).unwrap()
+    }
+
     #[test]
     fn instructions_keep_a_headless_worker_off_the_lease() {
         assert!(

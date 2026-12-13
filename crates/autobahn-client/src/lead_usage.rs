@@ -331,10 +331,15 @@ fn read_with(path: &Path, mut w: LeadWindows) -> Result<(Vec<LeadWindow>, Option
     Ok((w.finish(), last))
 }
 
-/// Bytes read from the end of a transcript when looking for the tool call
-/// being served (AB-179). Claude Code writes the call's `tool_use` line
-/// before it sends the call, so the line is among the last ones.
-const TAIL_BYTES: u64 = 256 * 1024;
+/// The most the first read takes from a transcript looking for the call being
+/// served (AB-179, AB-190): Claude Code writes the call's `tool_use` line
+/// before it sends the call, so the line is among the last ones, unless a big
+/// result written after it pushes it back.
+const OWNER_TAIL: u64 = 256 * 1024;
+/// The most the search reads from one transcript (AB-190). The window doubles
+/// from [`OWNER_TAIL`] until the `tool_use` line is found or the window is
+/// this big, so a long line holding a base64 image does not hide the call.
+const OWNER_SCAN_MAX: u64 = 64 * 1024 * 1024;
 
 /// Only transcripts modified this recently are searched for the call being
 /// served: the caller's was written when the call was made.
@@ -360,47 +365,90 @@ fn line_holds_tool_use(line: &str, tool_use_id: &str) -> bool {
         })
 }
 
-/// Whether the last [`TAIL_BYTES`] of the transcript at `path` hold the
-/// `tool_use` with id `tool_use_id`. The first line read may be cut by the
-/// seek; it is skipped.
+/// Whether the transcript at `path` holds the `tool_use` with id
+/// `tool_use_id`. The file is read from the end in windows that grow until
+/// the line is found or the window reaches the file's start, capped at
+/// [`OWNER_SCAN_MAX`]: a tool result written after the call's line (an image
+/// read as base64) can be bigger than any fixed tail (AB-190). A line a
+/// window cut in half is left to the next window, so it is still searched.
 fn holds_tool_use(path: &Path, tool_use_id: &str) -> bool {
-    use std::io::Seek;
+    use std::io::{Read, Seek, SeekFrom};
     let Ok(len) = std::fs::metadata(path).map(|m| m.len()) else {
         return false;
     };
     let Ok(mut f) = std::fs::File::open(path) else {
         return false;
     };
-    if f.seek(std::io::SeekFrom::Start(len.saturating_sub(TAIL_BYTES)))
-        .is_err()
-    {
-        return false;
-    }
-    let mut r = std::io::BufReader::new(f);
-    let mut buf = Vec::new();
-    let mut first = len > TAIL_BYTES;
-    loop {
-        buf.clear();
-        match r.read_until(b'\n', &mut buf) {
-            Ok(0) | Err(_) => return false,
-            Ok(_) => {}
-        }
-        if std::mem::take(&mut first) {
-            continue;
-        }
-        if let Ok(line) = std::str::from_utf8(&buf)
-            && line_holds_tool_use(line.trim_end(), tool_use_id)
+
+    // What has been read is the file's last `buf.len()` bytes, so the first
+    // byte read is at `len - buf.len()`.
+    let mut buf: Vec<u8> = Vec::new();
+    let mut window = OWNER_TAIL.min(len);
+    while buf.len() < len as usize {
+        let want = (window.min(len - buf.len() as u64)) as usize;
+        // Seek to `want` bytes before what is read already, read `want`.
+        if f.seek(SeekFrom::End(-(buf.len() as i64 + want as i64)))
+            .is_err()
         {
+            return false;
+        }
+        let mut more = vec![0u8; want];
+        if f.read_exact(&mut more).is_err() {
+            return false;
+        }
+        let mut grown = Vec::with_capacity(more.len() + buf.len());
+        grown.extend_from_slice(&more);
+        grown.extend_from_slice(&buf);
+        buf = grown;
+        // The first line in the buffer is a whole one only when the buffer
+        // holds the whole file; otherwise the window cut it, and the next
+        // window searches it.
+        if buf_holds_tool_use(&buf, buf.len() < len as usize, tool_use_id) {
             return true;
         }
+        window = (window * 4).min(OWNER_SCAN_MAX);
     }
+    false
 }
 
-/// The session transcripts under `profile` (`projects/*/*.jsonl`, not
+/// Whether a complete line of `buf` holds the `tool_use` id. With
+/// `first_partial`, the buffer starts inside a line, so the bytes before the
+/// first newline are not searched.
+fn buf_holds_tool_use(buf: &[u8], first_partial: bool, tool_use_id: &str) -> bool {
+    let mut start = 0usize;
+    let mut first = first_partial;
+    for (i, b) in buf.iter().enumerate() {
+        if *b != b'\n' {
+            continue;
+        }
+        if !first && holds_line(&buf[start..i], tool_use_id) {
+            return true;
+        }
+        first = false;
+        start = i + 1;
+    }
+    // The bytes after the last newline are the file's last line, which the end
+    // of the file closes even when nothing wrote a newline after it.
+    start < buf.len() && !first && holds_line(&buf[start..], tool_use_id)
+}
+
+/// Whether `line`, the file's bytes of one line, holds the `tool_use` id.
+fn holds_line(line: &[u8], tool_use_id: &str) -> bool {
+    let Ok(text) = std::str::from_utf8(line) else {
+        return false;
+    };
+    line_holds_tool_use(text.trim_end(), tool_use_id)
+}
+
+/// The session transcripts under `profile` (`projects/*/*.jsonl`, and their
 /// subagents') that hold the `tool_use` with id `tool_use_id`, as (session
-/// id, path): the transcript of the session that made the call being
-/// served (AB-179). Only transcripts modified in the last [`OWNER_MTIME`]
-/// are read, at most [`OWNER_SCAN`] of them, newest first.
+/// id, path): the transcript of the session that made the call being served
+/// (AB-179). Only transcripts modified in the last [`OWNER_MTIME`] are read,
+/// at most [`OWNER_SCAN`] sessions of them, newest first. A call a Claude
+/// Code subagent made holds its `tool_use` in
+/// `<session id>/subagents/agent-<agent id>.jsonl`, not in the session's own
+/// transcript, so those are searched too and are reported with the parent
+/// session's id (AB-190).
 pub fn transcripts_holding_tool_use(
     profile: &Path,
     tool_use_id: &str,
@@ -434,11 +482,24 @@ pub fn transcripts_holding_tool_use(
     }
     cands.sort_by_key(|(mtime, _, _)| std::cmp::Reverse(*mtime));
     cands.truncate(OWNER_SCAN);
-    Ok(cands
-        .into_iter()
-        .filter(|(_, _, p)| holds_tool_use(p, tool_use_id))
-        .map(|(_, id, p)| (id, p))
-        .collect())
+    let mut holding = Vec::new();
+    for (_, id, path) in &cands {
+        // A session is reported once: its own transcript when it holds the
+        // call, else the subagent transcript that holds it, with the parent
+        // session's id, since the session's recording reads the whole
+        // directory (AB-190).
+        if holds_tool_use(path, tool_use_id) {
+            holding.push((id.clone(), path.clone()));
+            continue;
+        }
+        for (_, agent) in subagent_transcripts(path).unwrap_or_default() {
+            if holds_tool_use(&agent, tool_use_id) {
+                holding.push((id.clone(), agent));
+                break;
+            }
+        }
+    }
+    Ok(holding)
 }
 
 /// `ms` as RFC 3339, UTC.
