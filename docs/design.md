@@ -5628,7 +5628,10 @@ docs are `*.md`, `docs/**` and the like; tests are `**/tests/**`, `*_test.rs`,
 `*.test.ts` and the like; migrations, `*.sql`, force-push, `git push`,
 `remove_dir_all`, `DROP TABLE`, `DELETE FROM` always full) plus the
 repository's `.autobahn/review-tiers.toml`, whose lists (`doc_paths`,
-`test_paths`, `full_paths`, `full_identifiers`) add to the defaults. The file
+`test_paths`, `full_paths`, `full_identifiers`) add to the defaults. Its
+`light_docs = false` (default true) makes T1 test files only: any doc in
+the diff, the changelog included, gives T2. This repository sets it,
+because the calibration found T1 missed blocking findings in doc diffs. The file
 is read from the merge base, not from `head`, so a change cannot lower its
 own tier. This repository's file names its push, delete, lock and token code
 (`git.rs`, `complete.rs`, `procs.rs`, `gc.rs`, `service/auth.rs`,

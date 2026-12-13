@@ -139,6 +139,11 @@ pub struct Rules {
     /// doc, always get a full review. Case-sensitive.
     #[serde(default)]
     pub full_identifiers: Vec<String>,
+    /// Whether a diff with a doc in it can be T1. Default true. False makes
+    /// T1 test files only: a doc, including `CHANGELOG.md`, makes the diff
+    /// T2 (the AB-149 calibration found T1 missed blocking findings in
+    /// design docs, journal entries and a journal's conclusion).
+    pub light_docs: Option<bool>,
 }
 
 impl Rules {
@@ -362,6 +367,11 @@ pub fn classify(rules: &Rules, files: &[FileDiff], rejected: &[String]) -> Class
             t2.push(format!("{} is under src/", c.path));
         } else if !matches!(c.kind, FileKind::Doc | FileKind::Test | FileKind::Changelog) {
             t2.push(format!("{} is neither a doc nor a test", c.path));
+        } else if c.kind != FileKind::Test && rules.light_docs == Some(false) {
+            t2.push(format!(
+                "{} is a doc, and the rules set light_docs = false",
+                c.path
+            ));
         }
     }
     if t2.is_empty() {
@@ -944,8 +954,33 @@ mod tests {
     }
 
     #[test]
+    fn light_docs_false_makes_a_doc_t2() {
+        let mut rules = defaults();
+        let docs = [f("docs/a.md", Change::Modified, &["x"])];
+        let mixed = [
+            f("crates/a/tests/x.rs", Change::Modified, &["assert!(ok);"]),
+            f("CHANGELOG.md", Change::Modified, &["x"]),
+        ];
+        let tests = [f(
+            "crates/a/tests/x.rs",
+            Change::Modified,
+            &["assert!(ok);"],
+        )];
+        assert_eq!(classify(&rules, &docs, &[]).tier, Tier::T1);
+        assert_eq!(classify(&rules, &mixed, &[]).tier, Tier::T1);
+        rules.light_docs = Some(false);
+        let c = classify(&rules, &docs, &[]);
+        assert_eq!(c.tier, Tier::T2);
+        assert!(c.reasons[0].contains("light_docs"), "{:?}", c.reasons);
+        assert_eq!(classify(&rules, &mixed, &[]).tier, Tier::T2);
+        assert_eq!(classify(&rules, &tests, &[]).tier, Tier::T1);
+        assert_eq!(repo_rules().light_docs, Some(false));
+    }
+
+    #[test]
     fn identifiers_in_docs_do_not_count() {
-        let rules = repo_rules();
+        let mut rules = repo_rules();
+        rules.light_docs = None;
         let c = classify(
             &rules,
             &[f(

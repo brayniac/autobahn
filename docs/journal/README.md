@@ -85,6 +85,7 @@ Newest first. Entries dated 2026-11-30 are retrospective, reconstructed on
 
 | Opened | Effort | Status | Result |
 | --- | --- | --- | --- |
+| 2026-12-13 | [Review tiers: choose review depth from the diff](2026-12-13-review-tiers.md) | open | `review_tier` and the `[review]` setting (off); calibration: T1 missed blocking findings in 3 doc diffs, so T1 is test-only here; waiting for the owner's decision |
 | 2026-12-13 | [a_worker_that_keeps_printing_runs_past_its_idle_timeout fails under load](2026-12-13-chatty-worker-idle-flake.md) | open | Not reproduced at normal (141 loaded runs) or utility (33) priority; 14 of 57 at background QoS, from CPU starvation; one background-QoS failure was the worker starved; a timed-out progress check (baseline or at the deadline) was not ruled out (AB-194); timing unchanged, failure report added |
 | 2026-12-13 | [Job id and served models on attempts](2026-12-13-served-models.md) | shipped | `job_id` and `served_models` columns; export flags mismatches; label mapping file |
 | 2026-12-13 | [Refuse push configuration a worker can leave behind, at spawn](2026-12-13-push-config-at-spawn.md) | shipped | A push URL other than the job remote's fetch URL (including through `remote.pushDefault`), or a repository-scope `core.sshCommand` or `receivepack`, is refused at spawn unless client.toml's `[push]` lists it; the two keys are also compared before each push; fetch-URL changes left behind remain open; mutation-checked |

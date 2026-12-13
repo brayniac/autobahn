@@ -251,7 +251,9 @@ and a `v<digit>` tag builds the server's Debian package.
   classify an attempt's diff as T0 (mechanical), T1 (docs and tests
   outside `src/`) or T2 (full review), with always-full paths and
   identifiers from built-in defaults and the repository's
-  `.autobahn/review-tiers.toml`, and T2 for a task rejected before.
+  `.autobahn/review-tiers.toml` (whose `light_docs = false` makes T1 test
+  files only, as this repository sets it), and T2 for a task rejected
+  before.
   client.toml's new `[review]` table turns the tiers on (`tiers`, off by
   default, so every review stays full) and names a T1 reviewer's model
   (`t1_model`). 0.1.25 and older clients refuse a client.toml that has
