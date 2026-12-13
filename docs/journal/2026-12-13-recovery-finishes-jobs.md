@@ -13,7 +13,8 @@ that finishes jobs (AB-52)" (531c7e8, 847b6d1), revised for design review
 round 1 (1e5765e) and round 2 (1f3f4c1). Round 3 (attempt 01a270c0) found
 it ready, and the owner agreed it on 2026-12-13, choosing option (a) of
 every S14 question. It is implemented on `task/ab-52`, with every S13 row
-as a test; it has not been reviewed or merged.
+as a test; implementation review round 1's findings are fixed (S42 to S45
+added); it has not been merged.
 
 ## Goal
 
@@ -195,6 +196,41 @@ and later ones on `task/ab-52`.
   worker dead, listed the job with the warning "state.json has schema 2,
   newer than this client's 1 ... not recovered or canceled by this client",
   and the job's `supervisors/<id>/` directory was unchanged afterwards.
+
+## Implementation review round 1
+
+A fresh review of e42fcdb confirmed most of the design and found ten points;
+the fixes are in 183ebcb and ad9a545, after merging origin/main (caa815c,
+which brings AB-80's `[sweep] keep`; recovery reads `spec.sweep` from
+`spec.json`, so its job-end sweep keeps the listed daemons).
+
+- A `whoami` with no response at recovery start, for a job resumed from
+  `running`, was treated as a missing token, so the job ended `done` with
+  nothing pushed or released (the reviewer's probe test). Recovery now keeps
+  the token, watches the worker, writes `finish_input` and asks again; with
+  no response it exits at `recovering_from = finishing` (S42).
+- An `ExitWatch::open` error (EMFILE, or EPERM/ENOSYS from `pidfd_open`
+  under seccomp) killed a worker whose identity matched. Recovery now polls
+  the worker's start time every 1 s instead (S43, hook `watch_open_fails`).
+- `stop()` and recovery from `stopping` ended the job `done` when the
+  release or the side-branch handoff got no response. `release_checked_r`
+  now tells no response apart from a refusal, and both exit at `stopping`
+  after the side-branch push (S44, S45). Recovery's releases from `queued`,
+  `starting` and `stopping` without a worker follow the same rule.
+- The watch's renewal task is aborted when a signal drops the watch.
+- A signal during the watch writes `kill_reason = terminated` before the
+  kill (asserted in S24).
+- Row 43's leftover kill is named in a job warning again, from
+  `KillReport.killed`; row 57 asserts its single failed attempt again.
+- S21's mutation is now "`StartTime` equality ignores `boot_id`", and the
+  test asserts the inequality directly. It is Linux-only; not run on this
+  Mac. The Linux target builds with `cargo zigbuild` and passes clippy.
+
+Mutations, each with a script that requires exactly one test to run and
+fail: S42 (whoami no response sets `no_token`), S43 (an open error returns
+as if the worker exited), S44 and S45 (a release with no response treated as
+refused), S24 (no `kill_reason` before the kill), row 43 (no leftover-kill
+warning). All six turned their test red.
 
 ## Ruled out
 
