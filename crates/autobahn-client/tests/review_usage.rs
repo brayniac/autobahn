@@ -143,6 +143,8 @@ async fn attempt(w: &World, t: &str) -> String {
         .await
         .unwrap();
     let a = NewAttempt {
+        job_id: None,
+        served_models: None,
         task: t.into(),
         agent: AgentInfo {
             agent: "pi".into(),

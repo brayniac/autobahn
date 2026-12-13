@@ -7,13 +7,19 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ### Upgrading from 0.1.25
 
-- Server release with no migration file. Take a backup before installing,
+- This release adds migration 0017: two nullable columns on `attempts`,
+  `job_id` and `served_models`, NULL for existing rows. An older server
+  binary refuses to start on the migrated database, so take a backup
+  before installing,
   with the backup snippet below. It replaces the one under "Upgrading from
   0.1.7" (in 0.1.8): it keeps the copy in `/srv/autobahn/backups/` in place
   of `/root`, and refuses to start when that directory or
   `/var/lib/autobahn` has less free space than twice the database. Later
   releases can use it with `v=0.1.25` changed to the version being
   upgraded from.
+- To rename the Qwen label in training exports, create the mapping file
+  readable by the autobahn user:
+  `echo 'local-mac/qwen3.8-27b=gateway/qwen3.8-27b-q8_0' | sudo tee /etc/autobahn/label-map`.
 - At startup, `serve` compresses every attempt trajectory and diff stored
   as plain text by 0.1.25 and earlier, in the background, 16 attempts per
   write transaction (AB-184). The server answers requests throughout, and
@@ -236,10 +242,26 @@ and a `v<digit>` tag builds the server's Debian package.
   recorded in the job's spec.json as `remote_url`, and is checked again at
   spawn. A task with a handoff is refused when `repo_url` differs from the
   handoff's repository (AB-192).
+- Recorded attempts carry `job_id`, the dispatch job id, and
+  `served_models`, the distinct `responseModel` values of a pi trajectory
+  as the endpoint returned them (at most 16, each at most 256 bytes).
+  Attempts recorded by an older client have neither (AB-82).
+- `training-export` writes `served_models` and `model_mismatch` on
+  `sft.jsonl` records, and `chosen_served_models`,
+  `rejected_served_models`, `chosen_model_mismatch` and
+  `rejected_model_mismatch` on `dpo_attempts.jsonl` pairs. A mismatch is a
+  served model other than the requested one without its `<provider>/`
+  prefix. Flagged attempts are exported. `--exclude-model` now also matches
+  served models.
+- `training-export` renames model labels from `/etc/autobahn/label-map`
+  (or the file named by `--label-map-file` or `AUTOBAHN_LABEL_MAP`), one
+  `OLD=NEW` per line, and from `--map-label OLD=NEW`. For the renamed Qwen
+  model the line is `local-mac/qwen3.8-27b=gateway/qwen3.8-27b-q8_0`.
+  Through `sudo autobahn-admin`, use `--label-map-file`; sudo does not
+  pass the variable.
 - autobahn-client: client.toml's `[push]` table lists the push URLs,
   `core.sshCommand` values and `remote.<r>.receivepack` values a dispatched
   job may push with (AB-191).
-
 - autobahn-server: `attempts-compress` compresses attempt trajectories and
   diffs still stored as plain text, in the foreground, and prints the
   bytes before and after (AB-184).

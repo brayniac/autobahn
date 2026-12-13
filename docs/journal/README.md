@@ -85,6 +85,7 @@ Newest first. Entries dated 2026-11-30 are retrospective, reconstructed on
 
 | Opened | Effort | Status | Result |
 | --- | --- | --- | --- |
+| 2026-12-13 | [Job id and served models on attempts](2026-12-13-served-models.md) | shipped | `job_id` and `served_models` columns; export flags mismatches; label mapping file |
 | 2026-12-13 | [Refuse push configuration a worker can leave behind, at spawn](2026-12-13-push-config-at-spawn.md) | shipped | A push URL other than the job remote's fetch URL (including through `remote.pushDefault`), or a repository-scope `core.sshCommand` or `receivepack`, is refused at spawn unless client.toml's `[push]` lists it; the two keys are also compared before each push; fetch-URL changes left behind remain open; mutation-checked |
 | 2026-12-13 | [Anchor a dispatched job's remote to the project's repository URL](2026-12-13-fetch-url-anchor.md) | shipped | A task with no handoff pushes to the remote fetching from the project's `repo`, refused when none does; a queued job rechecks at spawn; projects without `repo` and proxy/credential-helper keys remain open; failing-on-main and mutation-checked |
 | 2026-12-13 | [Dispatch compares push URLs and resolves records from an open directory](2026-12-13-dispatch-push-hardening.md) | shipped | Every push URL compared on both push paths; `*at` calls for job records; push target read in the job worktree |
