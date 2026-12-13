@@ -476,6 +476,7 @@ async fn review_attempt_refuses_a_server_without_subagent_marks() {
                 corrected_by: None,
                 agent: None,
                 prompt_template: None,
+                tier: None,
                 prompt_template_version: None,
                 reviewer_agent_id: Some("r1".into()),
                 reviewer_session_id: None,
