@@ -115,6 +115,12 @@ pub struct Config {
     /// refused by clients from before it was added.
     #[serde(default)]
     pub push: PushConfig,
+    /// Which of a job's processes are left running, and which are stopped
+    /// as inference engines while it runs (docs/design.md, "Ending a job's
+    /// processes"). A client.toml with this table is refused by clients from
+    /// before it was added.
+    #[serde(default)]
+    pub sweep: SweepConfig,
 }
 
 /// `[gateway].lease_wait_s` when unset.
@@ -223,6 +229,49 @@ pub struct PushConfig {
     /// Compared exactly.
     #[serde(default)]
     pub receive_packs: Vec<String>,
+}
+
+/// `[sweep] keep` when unset.
+pub const DEFAULT_SWEEP_KEEP: [&str; 4] = [
+    "sccache",
+    "gpg-agent",
+    "ssh",
+    "git-credential-cache--daemon",
+];
+
+/// The `[sweep]` table: executable names (not paths) for the job-end sweep
+/// and the in-job inference-engine check.
+///
+/// ```toml
+/// [sweep]
+/// keep = ["sccache", "gpg-agent", "ssh", "git-credential-cache--daemon"]
+/// engines = ["my-engine"]
+/// ```
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SweepConfig {
+    /// A job's process with one of these names is left running and named in
+    /// the job's warnings. Default [`DEFAULT_SWEEP_KEEP`]; a list set here
+    /// replaces the default, and `[]` keeps none.
+    #[serde(default = "default_sweep_keep")]
+    pub keep: Vec<String>,
+    /// Inference engines in addition to `procs::ENGINE_NAMES` and
+    /// `procs::ENGINE_MODULES`.
+    #[serde(default)]
+    pub engines: Vec<String>,
+}
+
+fn default_sweep_keep() -> Vec<String> {
+    DEFAULT_SWEEP_KEEP.map(String::from).to_vec()
+}
+
+impl Default for SweepConfig {
+    fn default() -> Self {
+        SweepConfig {
+            keep: default_sweep_keep(),
+            engines: Vec::new(),
+        }
+    }
 }
 
 /// `interval_minutes` in `[resume]` when unset.
@@ -1041,6 +1090,19 @@ mod tests {
                 .unwrap(),
             "tok"
         );
+    }
+
+    #[test]
+    fn parses_sweep() {
+        let cfg: Config = toml::from_str("").unwrap();
+        assert_eq!(cfg.sweep.keep, DEFAULT_SWEEP_KEEP);
+        assert!(cfg.sweep.engines.is_empty());
+        let cfg: Config = toml::from_str("[sweep]\nengines = [\"my-engine\"]\n").unwrap();
+        assert_eq!(cfg.sweep.keep, DEFAULT_SWEEP_KEEP);
+        assert_eq!(cfg.sweep.engines, ["my-engine"]);
+        let cfg: Config = toml::from_str("[sweep]\nkeep = []\n").unwrap();
+        assert!(cfg.sweep.keep.is_empty());
+        assert!(toml::from_str::<Config>("[sweep]\nkept = []\n").is_err());
     }
 
     #[test]

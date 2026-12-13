@@ -2479,6 +2479,7 @@ fn the_job_end_sweep_takes_only_the_jobs_processes() {
             id,
             &jobs.join(id),
             Some(&worker_start),
+            &[],
             Some(&jobs.join(id)),
         )
     });
