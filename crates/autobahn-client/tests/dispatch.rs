@@ -4133,26 +4133,20 @@ async fn running_state_where(
     }
 }
 
-/// What a failed wait on job `id` needs to tell an idle stop from a slow
-/// supervisor: the job, `state.json`'s phase and deadline fields, and the
-/// ends of the supervisor's and worker's logs.
+/// What tells an idle stop from a slow supervisor when `job` did not
+/// succeed: the job, all of `state.json` (which holds the stop reason in
+/// `finish_input` while the job is still finishing) and the ends of the
+/// supervisor's and worker's logs.
 fn job_report(s: &Setup, job: &autobahn_client::dispatch::Job) -> String {
     let layout = autobahn_client::jobfiles::Layout::new(&s.tmp.path().join("state"));
-    let st = job_state(s, &job.id);
     let tail = |p: PathBuf| {
         let text = std::fs::read_to_string(p).unwrap_or_else(|e| e.to_string());
         let lines: Vec<&str> = text.lines().collect();
         lines[lines.len().saturating_sub(20)..].join("\n")
     };
     format!(
-        "{job:#?}\nphase {} end {:?} deadline_ms {:?} last_progress_ms {:?} {:?} \
-         updated_at_ms {} now_ms {}\n--- supervisor.log\n{}\n--- worker.log\n{}",
-        st.phase.as_str(),
-        st.end,
-        st.deadline_ms,
-        st.last_progress_ms,
-        st.last_progress,
-        st.updated_at_ms,
+        "{job:#?}\n{:?}\nnow_ms {}\n--- supervisor.log\n{}\n--- worker.log\n{}",
+        job_state(s, &job.id),
         autobahn_client::jobfiles::now_ms(),
         tail(layout.ctl(&job.id).join("supervisor.log")),
         tail(layout.job_dir(&job.id).join("worker.log")),
