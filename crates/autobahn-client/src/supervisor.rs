@@ -2245,6 +2245,23 @@ async fn prepare(sup: &Sup, prep: &mut Prepared) -> Result<(File, File)> {
     // and at finish in the job's worktree would then refuse every dispatch.
     let job_repo = Repo::open(&spec.worktree).await?;
     let push_target = job_repo.push_target(&spec.branch).await?;
+    // A `no_push` job pushes nothing, so nothing it reads here can redirect
+    // a push.
+    // The push URLs are compared with the fetch URL of the job's own remote,
+    // not of the remote the push goes to, so a `remote.pushDefault` or
+    // `branch.<b>.pushRemote` naming another remote is refused too.
+    if !spec.no_push {
+        let url = job_repo
+            .git(&["remote", "get-url", &spec.remote])
+            .await
+            .with_context(|| format!("no remote named {:?}", spec.remote))?;
+        crate::dispatch::check_push_config(
+            &push_target,
+            &spec.remote,
+            &autobahn_types::redact_repo_url(&url),
+            &spec.push,
+        )?;
+    }
     let base_commit = job_repo.head().await?;
     // Before the snapshot, so this job does not report its own line as a
     // change to `info/exclude`.
@@ -3375,6 +3392,7 @@ async fn push_side_branch(
         remote: target.remote.clone(),
         url: target.url.clone(),
         push_urls: target.push_urls.clone(),
+        transport: target.transport.clone(),
         remote_branch: side.to_string(),
         set_upstream: false,
     };
@@ -4593,6 +4611,7 @@ mod tests {
             remote: "origin".into(),
             url: String::new(),
             push_urls: Vec::new(),
+            transport: Default::default(),
             remote_branch: b.into(),
             set_upstream: false,
         };
