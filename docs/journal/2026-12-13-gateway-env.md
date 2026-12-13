@@ -56,7 +56,7 @@ have them. The lease task has to pass what it needs another way.
 
 Each mutation below failed a test:
 
-- removing the `.env` push of the token, of the URL, or of `AUTOBAHN_TASK`;
+- removing the token's or the URL's entry from `GatewayConfig::resolve`, or the `AUTOBAHN_TASK` push in `dispatch_with`;
 - treating every worker as `gateway = true`;
 - dropping the `:-interactive` fallback from the job header;
 - dropping `worker_env.extend(gateway_env)`;
