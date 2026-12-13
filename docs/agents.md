@@ -391,7 +391,7 @@ each of these:
 
 | Reported as | When |
 |---|---|
-| `failed`, `timed_out`, `canceled`, `start_failed`, `terminated`, `supervisor_lost` | the job ended that way in the last 24 hours |
+| `failed`, `timed_out`, `canceled`, `start_failed`, `terminated`, `supervisor_lost` | the job ended that way in the last 24 hours, counted from its end and not from a later write of `state.json` |
 | `overdue` | the job is still `running` more than 2 minutes after `deadline_ms`, when the supervisor will stop the worker. That is the last progress plus `idle_timeout_minutes`, or a later `extend_job` deadline, and never later than the spawn plus `max_minutes`. Progress and time the machine was suspended move it later. A run in the first second after a wake can still see the old value. |
 | `supervisor_gone` | the record is not `done` and no process holds its `supervisor.lock` |
 | `release_rejected` | the job is `done`, and a client start renamed its kept `release.pending.json` to `release.rejected.json` in the last 24 hours (by the file's ctime, which the rename sets): the server refused the release, the task was claimed, released, completed or moved since, or the kept file could not be read, so the worker's handoff did not reach the server |
@@ -413,7 +413,8 @@ dispatched worker is not told about other jobs.
 Each notice is printed once per `--session <id>` (default `default`). The
 notices already printed for a session are listed in
 `<state_dir>/notices/<sha256 of the session id>.seen`. `--all` prints every
-current notice and leaves that file alone.
+current notice and leaves that file alone. A failure the reading profile
+already received (below) is not a notice, with or without `--all`.
 
 A job is reported only to the Claude Code profile that dispatched it. At
 dispatch the client records `dispatcher.profile` in `state.json`: its
@@ -428,7 +429,20 @@ hooks and MCP server processes (tests/fixtures/claude-hook-env.txt). Set
 process's working directory, so the MCP server and a hook can record different
 profiles. A record with no `dispatcher` (written by 0.1.10 or earlier) is not
 reported to any profile; read it with `--any-profile`. `--any-profile` reports
-every job in the state directory.
+jobs of every profile in the state directory.
+
+A failure a profile already received is not reported to it again. When
+`job_status`, `wait_job` or `cancel_job` returns a job that ended other than
+`succeeded`, the client adds its own profile to `reported_profiles` in the
+job's `state.json`, holding the job's `supervisor.lock`, and `notices` run in a
+listed profile leaves the job's end out. The profile is named as
+`dispatcher.profile` is. `job_status` without a job id returns every job, so it
+marks every ended failure it lists. A read by another profile does not affect
+the dispatcher's notice. A dispatched worker's own client marks nothing. With
+`--any-profile`, the jobs left out are those the reading profile received.
+A `release_rejected` notice is reported whether or not the job was read. A
+failure no client of this profile has returned is reported. If the lock stays held for 5 seconds the job
+is not marked and `notices` reports it.
 
 Within the profile, the dispatching session is told first. A session is the
 dispatching session when its id equals the job's `dispatcher.session`, or when
