@@ -4706,8 +4706,9 @@ Recovery's startup steps change as follows:
 
 ##### S6. Watching a live worker
 
-Recovery watches when it resumes from `running`, or from `stopping` never
-(a stop was requested), and only when the worker is alive:
+Recovery watches only when it resumes from `running` and the worker is
+alive. From `stopping` it kills the group instead, since a stop was
+requested (S9). The watch:
 
 1. Identify it. On macOS register `EVFILT_PROC` with `NOTE_EXIT` for
    `worker.pid` in a new kqueue; on Linux call `pidfd_open(worker.pid, 0)`.
@@ -5041,7 +5042,7 @@ New rows:
 | S24 | SIGTERM to a recovery that watches: as S1; SIGTERM the recovery process (pid from `owner`). Within `TERM_GRACE` plus 2 s the worker and `child.pid` are gone; the task is `ready` with a handoff naming the side branch; `end = terminated`. | Recovery installs no handlers. | SIGTERM ends the recovery process by its default action; the worker is alive 2 s later. |
 | S25 | SIGTERM to a recovery outside the watch: as S18 with `pause` at `recovery_before_finish`; SIGTERM the recovery; create the pause path. The task is in `review`; the job has the warning "got SIGTERM ... finished anyway". | Run the stop path on every signal. | The task is `ready` and the work is on the side branch. |
 | S26 | A live supervisor re-claims after a swept lease (S4, if agreed): `renew_every_ms = 1000`; while the gated worker waits, expire and sweep the lease; wait 3 s; create `go`. The history has the job's `task_claimed` before the worker's handoff file's mtime; the task is in `review` with the commit on the task branch. | The renewal ignores the response's holder. | The re-claim happens only at `finish`, after `go`. |
-| S27 | A live supervisor whose task was touched: another actor force-releases and claims while the gated worker waits; create `go`. The worker ran to its end (its handoff text is in `job.error`'s side-branch note or the attempt), the side branch has the commit, the attempt's `code.branch` is the side branch, and the other actor still holds the lease. | Push to the task branch in `finish` when `lease_lost` is set. | The task branch moves. |
+| S27 | A live supervisor whose task was touched: another actor force-releases and claims while the gated worker waits; create `go`. The worker ran to its end (the attempt's handoff body contains the worker's text), the side branch has the commit, the attempt's `code.branch` is the side branch, and the other actor still holds the lease. | Push to the task branch in `finish` when `lease_lost` is set. | The task branch moves. |
 | S28 | No response before the push: `server_unreachable_while` created before `go`, `retry_budget_ms = 3000`. For 2 s the task branch is unchanged; then the work is on the side branch and `release.pending.json` exists. Remove the path and start a client: the pending release classifies the task and releases it. | Push before S2 returns. | The task branch moves within the 2 s. |
 | S29 | The skew margin: as S10 with `clock_offset_ms` of 26 minutes in recovery. The work is on the side branch and `lease_lost.reason` names the clock. | Drop the margin test. | Recovery pushes to the task branch. |
 | S30 | The kernel check (unit test): "5.2.21" is refused; "5.3.0", "5.10.0-foo" and "6.1.0" pass. | Compare the release strings as text. | "5.10.0-foo" sorts below "5.3" and is refused. |
