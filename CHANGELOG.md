@@ -233,6 +233,9 @@ and a `v<digit>` tag builds the server's Debian package.
   handoff whose work is in another repository than its project's (an AB task
   in brayniac/infra, dispatched into an infra checkout); dispatch it with the
   new `repo_url` argument set to that repository's URL (AB-192).
+- A client.toml with `[gateway]`, or a worker with `gateway` or
+  `needs_lease`, is refused by 0.1.25 and older clients. Upgrade every
+  client that reads the file before adding them (AB-81).
 
 ### Added
 
@@ -242,6 +245,15 @@ and a `v<digit>` tag builds the server's Debian package.
   recorded in the job's spec.json as `remote_url`, and is checked again at
   spawn. A task with a handoff is refused when `repo_url` differs from the
   handoff's repository (AB-192).
+- autobahn-client: a `[gateway]` table in client.toml (`url`, `token_file`,
+  `lease_wait_s`, `lease_ttl_s`) and the per-worker keys `gateway` and
+  `needs_lease` (AB-81). A `gateway = true` worker gets
+  `AUTOBAHN_GATEWAY_URL` and `AUTOBAHN_GATEWAY_TOKEN` in its environment,
+  and every dispatched worker gets `AUTOBAHN_TASK`, the task's ref.
+  `needs_lease`, `lease_wait_s` and `lease_ttl_s` have no effect yet.
+  0.1.25 and older clients refuse a client.toml with `[gateway]`, `gateway`
+  or `needs_lease`, so upgrade every client that reads the file before
+  adding them.
 - Recorded attempts carry `job_id`, the dispatch job id, and
   `served_models`, the distinct `responseModel` values of a pi trajectory
   as the endpoint returned them (at most 16, each at most 256 bytes).

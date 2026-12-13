@@ -665,6 +665,8 @@ mod tests {
             idle_timeout_minutes: None,
             result_grace_seconds: None,
             max_jobs: None,
+            gateway: false,
+            needs_lease: false,
             notes: notes.map(String::from),
             trajectory_format: None,
             trajectory_stdout: false,
