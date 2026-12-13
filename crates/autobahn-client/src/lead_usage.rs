@@ -488,7 +488,7 @@ pub fn transcripts_holding_tool_use(
             // A modification time in the future counts as recent.
             let stale =
                 |t: std::time::SystemTime| now.duration_since(t).is_ok_and(|d| d > OWNER_MTIME);
-            // A subagent can run for longer than the window while the parent
+            // A subagent can run for longer than OWNER_MTIME while the parent
             // session writes nothing, so a stale session counts as modified
             // when its newest subagent transcript was (AB-190).
             let mtime = if stale(own) {
