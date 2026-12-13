@@ -477,6 +477,18 @@ pub async fn review_tier(
     head: &str,
     rejected: &[String],
 ) -> Result<(Classified, String, String, String)> {
+    review_tier_with(dir, base, head, rejected, None).await
+}
+
+/// [`review_tier`], with `rules` (the rules file's text) in place of the
+/// file at the merge base when given.
+pub async fn review_tier_with(
+    dir: &Path,
+    base: &str,
+    head: &str,
+    rejected: &[String],
+    rules: Option<(&str, &str)>,
+) -> Result<(Classified, String, String, String)> {
     for (n, v) in [("base", base), ("head", head)] {
         if v.is_empty() || v.starts_with('-') {
             bail!("{n} must be a commit: {v:?}");
@@ -490,11 +502,15 @@ pub async fn review_tier(
     let head_sha = repo
         .git(&["rev-parse", "--verify", &format!("{head}^{{commit}}")])
         .await?;
-    let (rules, source) = match repo.git(&["show", &format!("{mb}:{RULES_FILE}")]).await {
-        Ok(text) => (
-            Rules::parse(&text)?,
-            format!("{RULES_FILE} at {mb} plus the defaults"),
-        ),
+    let at_base = match rules {
+        Some((text, name)) => Ok((text.to_string(), name.to_string())),
+        None => repo
+            .git(&["show", &format!("{mb}:{RULES_FILE}")])
+            .await
+            .map(|t| (t, format!("{RULES_FILE} at {mb}"))),
+    };
+    let (rules, source) = match at_base {
+        Ok((text, name)) => (Rules::parse(&text)?, format!("{name} plus the defaults")),
         Err(_) => (Rules::default(), "the defaults".to_string()),
     };
     let rules = rules.with_defaults();
@@ -605,6 +621,83 @@ pub fn result(
         merge_base,
         head,
         rules,
+    }
+}
+
+/// `autobahn-client review-tier`: print the tier of `base...head` as JSON.
+/// Offline: it reads no tracker, so an earlier reject of the task is not
+/// counted, and it ignores client.toml.
+pub fn main(args: &[String]) -> i32 {
+    use clap::Parser;
+    /// Print the review tier of the diff from the merge base of BASE and
+    /// HEAD to HEAD, as JSON: tier, reasons and each file's class
+    /// (docs/design.md, "Review tiers"). It reads no tracker, so an earlier
+    /// reject of the task, which makes the review_tier tool return T2, is
+    /// not counted.
+    #[derive(Parser)]
+    #[command(name = "autobahn-client review-tier")]
+    struct Args {
+        /// The commit the change started from.
+        base: String,
+        /// The commit to classify. Default HEAD.
+        #[arg(default_value = "HEAD")]
+        head: String,
+        /// Repository directory. Default: the current directory.
+        #[arg(long)]
+        repo: Option<std::path::PathBuf>,
+        /// Read the rules from this file instead of the rules file at the
+        /// merge base: to classify past changes with today's rules.
+        #[arg(long)]
+        rules: Option<std::path::PathBuf>,
+    }
+    let argv = std::iter::once("review-tier".to_string()).chain(args.iter().cloned());
+    let a = match Args::try_parse_from(argv) {
+        Ok(a) => a,
+        Err(e) => {
+            let _ = e.print();
+            return if e.use_stderr() { 2 } else { 0 };
+        }
+    };
+    let dir = a.repo.unwrap_or_else(|| std::path::PathBuf::from("."));
+    let run = async {
+        let text = match &a.rules {
+            Some(p) => Some((
+                std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?,
+                p.display().to_string(),
+            )),
+            None => None,
+        };
+        let given = text.as_ref().map(|(t, n)| (t.as_str(), n.as_str()));
+        let (c, merge_base, head, rules) =
+            review_tier_with(&dir, &a.base, &a.head, &[], given).await?;
+        anyhow::Ok(serde_json::json!({
+            "tier": c.tier,
+            "reasons": c.reasons,
+            "files": c.files,
+            "merge_base": merge_base,
+            "head": head,
+            "rules": rules,
+        }))
+    };
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("review-tier: {e}");
+            return 1;
+        }
+    };
+    match rt.block_on(run) {
+        Ok(v) => {
+            println!("{v}");
+            0
+        }
+        Err(e) => {
+            eprintln!("review-tier: {e:#}");
+            1
+        }
     }
 }
 

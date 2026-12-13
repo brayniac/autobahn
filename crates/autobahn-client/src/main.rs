@@ -27,7 +27,8 @@ use autobahn_client::tracker::Tracker;
 /// see `maintain --help`. A running client dispatches parked experiment
 /// tasks of the projects in client.toml's `[resume.projects]` again once
 /// their SystemsLab experiments finish; `autobahn-client resume <PROJECT>`
-/// runs one such pass; see `resume --help`.
+/// runs one such pass; see `resume --help`. `autobahn-client review-tier
+/// <BASE> [HEAD]` prints the review tier of a diff; see `review-tier --help`.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
@@ -71,6 +72,8 @@ fn main() -> Result<()> {
         Some("maintain") => std::process::exit(autobahn_client::maintain::main(&args[2..])),
         // By hand or from a timer, with its own token; see `resume --help`.
         Some("resume") => std::process::exit(autobahn_client::experiment::main(&args[2..])),
+        // Offline: classifies a diff without the tracker.
+        Some("review-tier") => std::process::exit(autobahn_client::review_tier::main(&args[2..])),
         _ => {}
     }
     tokio::runtime::Builder::new_multi_thread()
