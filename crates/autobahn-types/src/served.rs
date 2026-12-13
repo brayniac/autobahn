@@ -131,7 +131,10 @@ mod tests {
         // Multi-byte, so the cut has to move back to a character boundary.
         let long = format!("a{}", "é".repeat(200));
         let cut = format!("a{}", "é".repeat(127));
-        assert_eq!(served(&[turn("assistant", &long)]), [cut.clone()]);
+        assert_eq!(
+            served(&[turn("assistant", &long)]),
+            std::slice::from_ref(&cut)
+        );
         assert_eq!(clamp(vec![long]), [cut]);
 
         let ids: Vec<String> = (10..27).map(|i| format!("m{i}")).collect();
