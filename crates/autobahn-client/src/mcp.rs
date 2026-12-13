@@ -517,6 +517,17 @@ impl Mcp {
     }
 
     #[tool(
+        description = "How deep the review of a worker's attempt should be, from its diff and the task's reviews (docs/design.md, \"Review tiers\"). Diffs base (the job's base_commit) to head (default HEAD). T2 (full: every cs:review mandate) when head does not contain base, a changed path matches an always-full glob, a changed line of a file that is not a doc contains an always-full identifier (push, delete, lock, token code), the changed lines of a text file could not be read, a test file is deleted, the repository's .autobahn/review-tiers.toml changes, or an earlier attempt of the task was rejected (or the task has 100 attempts, the most list_attempts returns); else T0 (mechanical: lockfiles, manifest version lines, the changelog; waived only with the owner's agreement, else reviewed at T1); else T1 (light: claims against the diff, a mutation check of every changed test, merge and gates) when only docs and tests outside src/ changed; else T2. The rules are built-in defaults plus .autobahn/review-tiers.toml read at base. use_tier is the tier to review at: tier when client.toml's [review] tiers is on, else T2. Pass prompt_template (or tier) to review_attempt. Returns the tier, use_tier, the reasons and each file's class."
+    )]
+    async fn review_tier(
+        &self,
+        Parameters(p): Parameters<crate::review_tier::TierArgs>,
+    ) -> Result<Json<crate::review_tier::TierResult>, String> {
+        let cfg = self.dispatcher.current_config().review.clone();
+        out(self.client().review_tier(p, &cfg).await)
+    }
+
+    #[tool(
         description = "Record this lead session's token usage for a project: reads the session's Claude Code transcript under the profile (CLAUDE_CONFIG_DIR, else ~/.claude) after the last message already recorded, and the transcripts of its subagents (<session>/subagents/agent-*.jsonl: reviewers, watchers, searches), each after its own mark, and sends counts only, one window per UTC day and model, as project-level rows. A subagent's messages already counted on one of its reviews are not counted again, and a review recorded later takes back the agent's windows it covers. Calling it again sends only newer messages, so it never counts a message twice. After the first call, this server records the session again every 30 minutes in the background until it exits, for the project of the latest call. A session_id given is recorded as given. With none, the session recorded is the one whose transcript holds this call (Claude Code sends the call's tool-use id); when that is not CLAUDE_CODE_SESSION_ID, the session this server started with (after /clear), the default's new messages are recorded first and the result names it in switched_from. With no tool-use id, or no single transcript holding it, the default is recorded and the note says so. The background recorder follows the session recorded. Call it at the start of a lead session and at lead-suspend. cost_usd is notional, from list prices."
     )]
     async fn record_lead_usage(

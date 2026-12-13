@@ -274,6 +274,22 @@ and a `v<digit>` tag builds the server's Debian package.
 - autobahn-client: client.toml's `[push]` table lists the push URLs,
   `core.sshCommand` values and `remote.<r>.receivepack` values a dispatched
   job may push with (AB-191).
+- autobahn-client: `review_tier` (MCP) and `autobahn-client review-tier`
+  classify an attempt's diff as T0 (mechanical), T1 (docs and tests
+  outside `src/`) or T2 (full review), with always-full paths and
+  identifiers from built-in defaults and the repository's
+  `.autobahn/review-tiers.toml` (whose `light_docs = false` makes T1 test
+  files only, as this repository sets it, read at the attempt's base). It
+  gives T2 for a task rejected before, a head that does not contain the
+  base, and a text file whose changed lines it could not read.
+  client.toml's new `[review]` table turns the tiers on (`tiers`, off by
+  default, so every review stays full) and names a T1 reviewer's model
+  (`t1_model`). 0.1.25 and older clients refuse a client.toml that has
+  `[review]`. `review_attempt` takes `tier` and records it as
+  `prompt_template` `cs:review/t1` or `cs:review/t2` (AB-149).
+- autobahn-server: `project_usage` reports `review_templates`, each
+  review `prompt_template` with its reviews, verdicts and usage, and
+  `task_usage`'s review lines carry their template (AB-149).
 - autobahn-server: `attempts-compress` compresses attempt trajectories and
   diffs still stored as plain text, in the foreground, and prints the
   bytes before and after (AB-184).

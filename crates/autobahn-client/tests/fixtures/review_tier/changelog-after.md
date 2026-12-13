@@ -1,0 +1,421 @@
+# Changelog
+
+Changes to autobahn-server and autobahn-client. Both are versioned together,
+and a `v<digit>` tag builds the server's Debian package.
+
+## Unreleased
+
+## 0.1.9 - 2026-12-03
+
+### Upgrading from 0.1.8
+
+- No server migrations. autobahn-server and autobahn-types have no changes
+  since 0.1.8 other than the version, so the package upgrade only restarts
+  the service. Rolling back to 0.1.8 is a plain package downgrade, with no
+  backup or restore: `apt install --allow-downgrades autobahn-server=0.1.8-1`.
+- The notices hooks do nothing until the `autobahn-client` they run is 0.1.9.
+  0.1.8 has no `notices` subcommand: it exits 2 with `error: unexpected
+  argument 'notices' found`, and the Claude Code hooks (autobahn-skills
+  0.4.0) ignore that exit and exit 0 with nothing on stdout. The pi
+  extension treats the nonzero exit as no notices. To get notices, on every
+  machine that runs a lead: install the client from a v0.1.9 checkout
+  (`cargo install --path crates/autobahn-client --locked`); update the
+  Claude Code plugin to 0.4.0 with the `autobahn` marketplace pointing at a
+  v0.1.9 checkout (`claude plugin update autobahn-skills@autobahn`, in each
+  profile), or for pi bring the checkout the package was installed from to
+  v0.1.9 (`pi install /path/to/autobahn` if pi does not have the package
+  yet); then start a new session. The Claude Code hooks run
+  `autobahn-client` from `PATH`; the pi extension runs `$AUTOBAHN_CLIENT` if
+  set, else `autobahn-client` from `PATH`. Both read
+  `~/.local/state/autobahn` unless `AUTOBAHN_STATE_DIR` is set where Claude
+  Code or pi runs; a state directory set only in the `autobahn-client` MCP
+  registration is not seen by the hooks. (#27)
+- client.toml has no new keys, and a 0.1.8 client.toml means the same in
+  0.1.9.
+- A 0.1.9 client keeps a release that could not reach the server in a job's
+  `release.pending.json` (see Changed). A 0.1.8 client does not read that
+  file, so before downgrading a client, start the 0.1.9 client once to send
+  any kept release.
+
+### Changed
+
+- autobahn-client: a server call that gets no response is retried with
+  exponential backoff. 0.1.8 reconnected once and sent any tool call,
+  `claim_task` included, a second time after a lost connection, and failed
+  an MCP tool call at once when the connection was refused. A try that never
+  left the machine (connection refused, connect timeout, DNS failure) is
+  always retried. A try that may have reached the server (a lost
+  connection, a timeout after connecting, a 502, 503 or 504) is retried only
+  for reads, `log_progress`, `write_handoff` and attempt uploads; any other
+  call, `claim_task` and `release_task` among them, fails with `got no
+  response and is not sent again, because the server may have applied it`.
+  A refusal (a tool error, a 4xx or a 500) is not retried, except that an
+  attempt upload is sent up to three more times after a 401, 408, 429 or a
+  5xx other than 502-504, as in 0.1.8. MCP tool calls such as `pickup`,
+  `checkpoint` and `dispatch` retry for 60 s (a try still in progress at 60
+  s can run up to 60 s longer, after any wait for another call's try on the
+  same connection) and then fail with `autobahn at <url> unreachable for <n>
+  s`. A dispatched job's supervisor retries its calls for 15 minutes, and
+  retries a failed lease renewal until 2 minutes before the lease expires,
+  keeping the worker running if it still fails. A job whose release could
+  not reach the server for the whole 15 minutes keeps it in
+  `release.pending.json`, and the next client start completes it. (#26)
+- autobahn-client: `pickup` and `checkpoint` record the model that Codex sends
+  in a tool call's `_meta["x-codex-turn-metadata"].model`, and it takes
+  precedence over a `model` argument. An empty `model` argument is recorded as
+  no model. 0.1.8 recorded the argument as given. Checked by a stdio test with
+  metadata captured from codex-cli 0.173.0, not by a Codex run. An
+  `autobahn-server training-export --exclude-model` glob that matches only
+  the id a Codex model passed as `model` (such as `gpt-6`) does not match the
+  id in the metadata (`gpt-6.1-sol` in the captured run); use a glob such as
+  `gpt-*`. (#28)
+
+### Added
+
+- `autobahn-client notices` prints the jobs dispatched from this machine
+  that ended other than succeeded in the last 24 hours (failed, timed out,
+  canceled, failed to start, terminated, or supervisor lost), jobs still
+  running two minutes past their deadline, jobs whose supervisor is gone
+  without a final state, and jobs whose kept release a later client start
+  could not send (the server refused it, the task was claimed, released,
+  completed or moved since, or the file was unreadable). Each one is printed
+  once per session (the hook's session id, else `--session` or
+  `AUTOBAHN_SESSION`); `--all` prints them all. It needs no token or server,
+  reads `~/.local/state/autobahn` unless `--state-dir` or
+  `AUTOBAHN_STATE_DIR` is set, and always exits 0. `--hook claude` reads a
+  Claude Code hook's input and prints the hook's reply. (#27)
+- The autobahn-skills plugin (0.4.0) runs `notices` from Claude Code's
+  `SessionStart`, `UserPromptSubmit` and `Stop` hooks. A `Stop` with a new
+  notice is blocked once. The pi package adds an extension that runs it
+  before each run, at the end of each run, and every 60 s while the session
+  is idle. See docs/agents.md, "Notices of failed jobs". (#27)
+- A job's `state.json` records `deadline_ms`, when the supervisor will kill
+  the worker for running too long. Time the machine spends suspended moves
+  it later, as it does the timeout. (#27)
+
+## 0.1.8 - 2026-12-02
+
+### Upgrading from 0.1.7
+
+- Installing the package restarts autobahn-server, and that start applies
+  migrations 0009 (a new `in_progress_from` column on `tasks`) and 0010 (a new
+  `training` column on `projects`). Any `autobahn-admin` command run with the
+  0.1.8 binary applies them too. They add columns and change no existing rows.
+  (#13, #15)
+- After those migrations, every 0.1.7 subcommand, `serve` included, exits 1
+  against that database with `migration 9 was previously applied but is
+  missing in the resolved migrations`. Rolling back needs a backup taken
+  before the upgrade.
+- To back up, install the `sqlite3` package (autobahn-server does not depend
+  on it) and run the following as root before installing 0.1.8. It works with
+  the service running or stopped. If a backup already exists, it prints a
+  message and leaves the file alone; move an old backup aside first. Do not
+  copy `autobahn.db` alone: the server does not checkpoint on stop, so recent
+  writes stay in `autobahn.db-wal`, and a copy of `autobahn.db` without it can
+  be missing them all.
+
+  ```sh
+  if [ -e /root/autobahn-0.1.7.db ]; then
+    echo "/root/autobahn-0.1.7.db exists; not overwritten" >&2
+  else
+    sqlite3 /var/lib/autobahn/autobahn.db ".backup /root/autobahn-0.1.7.db"
+  fi
+  ```
+
+- To roll back, run the following as root. Without a backup it does nothing.
+  Otherwise it stops the service, deletes `autobahn.db-wal` and
+  `autobahn.db-shm`, restores the backup, installs 0.1.7 and starts the
+  service. Writes made after the backup are lost.
+
+  ```sh
+  if [ ! -e /root/autobahn-0.1.7.db ]; then
+    echo "no backup at /root/autobahn-0.1.7.db" >&2
+  else
+    systemctl stop autobahn-server &&
+      rm -f /var/lib/autobahn/autobahn.db-wal /var/lib/autobahn/autobahn.db-shm &&
+      install -o autobahn -g autobahn -m 0640 /root/autobahn-0.1.7.db /var/lib/autobahn/autobahn.db &&
+      apt install --allow-downgrades autobahn-server=0.1.7-1 &&
+      systemctl start autobahn-server
+  fi
+  ```
+
+- client.toml gains `max_jobs` for a worker (see Added). A 0.1.7 client
+  refuses a client.toml in which any worker sets it, and exits 1 with a TOML
+  parse error naming the unknown field `max_jobs`. Upgrade every client that
+  reads the file before adding the key. A client.toml without it means what it
+  did in 0.1.7. (#7)
+- A job dispatched by a 0.1.7 client runs inside that client's process, so
+  restarting that client to upgrade it kills or orphans the job; let its jobs
+  finish first. `job_status`, `wait_job` and `cancel_job` in a 0.1.8 client do
+  not list or find a 0.1.7 client's jobs. When a 0.1.8 job gets the branch
+  name `<task branch>-<job id>` (for example `task/web-1-<job id>`) because
+  the plain name was taken, a 0.1.7 client whose own job is running at the
+  time reports that branch's `remote`/`merge` config as a change to the shared
+  repository state, in that job's warnings. (#7)
+- A Codex profile connected by the 0.1.7 `scripts/connect-agent codex` lacks
+  the keys described under Added, so the `codex exec` command in
+  docs/agents.md has its MCP calls refused. Re-run the script, or pass the
+  `-c` overrides docs/agents.md lists. (#16)
+
+### Changed
+
+- `claim_task`, and autobahn-client's `pickup`, move a task in `review` to
+  `in_progress`. 0.1.7 took the lease and left the task in `review`, so
+  `search_tasks`, `project_brief` and `attention` showed it as waiting for a
+  reviewer. If the lease then expires, the task returns to `review` and stays
+  assigned to the claimer; a task claimed from `backlog` or `ready` goes to
+  `ready`, as before. The `lease_expired` event records `to`, the state after
+  the sweep, and `attention` lists a task returned to `review` under `review`,
+  not `lease_expired`. (#13)
+- autobahn-client: each dispatched job runs in its own supervisor process,
+  detached from the client that dispatched it, so it keeps running when that
+  client exits or reconnects. 0.1.7 ran the job inside the client, so a `/mcp`
+  reconnect, the end of the session or a client upgrade killed or orphaned it.
+  A job's state is in `supervisors/<job id>/` under the state directory
+  (`~/.local/state/autobahn` by default). If a supervisor dies while its
+  worker runs, the next client to look at the job kills what is left of the
+  worker. If the job still holds the task's lease, it releases the task with a
+  handoff naming the job, the kept worktree and the machine, into `review` or
+  `blocked` if it was dispatched from that state, else into `ready`. If the
+  lease was already swept, which leaves the task in that same state, it writes
+  the handoff only. If another actor has claimed the task since, or the server
+  cannot be reached, it releases nothing. If the supervisor died before its
+  worker started, the task returns to the state it was dispatched from, with a
+  note and no handoff. If it died after its finish step failed, the task goes
+  to `ready`. On macOS that recovery does not kill Apple platform binaries in
+  the worker's process group (`/bin/sh`, `/usr/bin/git`); their pids are
+  listed in the job's warnings. (#7)
+- autobahn-client: `job_status` without `job` lists every job under the
+  client's state directory that has not finished, plus jobs that finished in
+  the last 24 hours. 0.1.7 listed the jobs of the calling session. `wait_job`
+  and `cancel_job` work on a job dispatched by any client that uses the same
+  state directory. `cancel_job` waits up to 60 s for the job to end, and a
+  headless worker's own client refuses it. (#7)
+- autobahn-client: on Linux a supervisor's process name is `autobahn-job`, so
+  `pkill autobahn-client` leaves jobs running. On macOS, `pkill
+  autobahn-client` stops every job. (#7)
+- autobahn-client: `checkpoint` checks, before committing anything, that the
+  caller holds the task by the server's rules, and refuses with `checkpoint
+  refused, nothing committed: ...` otherwise. It also refuses when `get_task`
+  or `whoami` fails, for example when the server is unreachable. 0.1.7
+  committed and pushed first, then reported the server's refusal or the
+  outage. (#21)
+- autobahn-client: `pickup` of a task whose latest handoff has no commit puts
+  the repository on `task/<ref in lowercase>`: the current branch if it is
+  already that one, else the local branch, else the remote's branch, else a
+  new branch at the remote default branch's fetched tip. A branch with no
+  upstream gets the same-named branch on that remote as its upstream. If
+  tracked files have uncommitted changes, a local branch's name differs from
+  the task branch only in case, no remote matches the project's repository
+  URL, or a git or server step fails (git refusing the switch, an unreachable
+  remote; with no URL recorded, no usable remote), the repository is left
+  where it was: the task is still claimed and `checkout_skipped` says why.
+  0.1.7 left the repository on whatever branch it was on. (#21)
+- autobahn-client: `pickup` and `checkpoint` record the session id that Codex
+  sends in a tool call's `_meta["x-codex-turn-metadata"].session_id`, and it
+  takes precedence over a `session_id` argument. 0.1.7 recorded only the
+  argument. Checked with codex-cli 0.173.0. (#16)
+- `attention` and `catch_up` use one heading rule for handoff bodies: up to
+  three spaces of indent, one or more `#`, then a space, a tab or the end of
+  the line, with closing `#`s stripped. A line of only `#`s is now a heading
+  with no text, so it ends a "Left to do" or "Open questions" section of the
+  same or a deeper level. A `#` line indented by a tab or four or more spaces
+  is no longer a heading when picking `handoff.title`, so it can be the title
+  (trimmed). A `#` preceded by whitespace other than a space or tab (U+00A0,
+  form feed) is no longer a heading. (#19)
+- `token-list`'s `last_used` column can be up to a minute behind: the server
+  writes a token's `last_used_at` at most once a minute. (#20)
+
+### Added
+
+- autobahn-client: `max_jobs` for a worker in client.toml runs at most that
+  many of that worker's jobs at once on the machine (per state directory);
+  further dispatches are claimed and queued, and start in order as slots free
+  up. Unset means unlimited, and 0 counts as 1. `dispatch` can return while
+  such a job is queued, and a later failure to start it is reported by
+  `wait_job` and `job_status`. (#7)
+- autobahn-client: a job in `dispatch`, `job_status`, `wait_job` and
+  `cancel_job` results has `phase` (`dispatching`, `queued`, `starting`,
+  `running`, `finishing`, `stopping`, `uploading`, `recovering`, `done`),
+  `end` once done (`succeeded`, `failed`, `timed_out`, `canceled`,
+  `start_failed`, `terminated`, `supervisor_lost`), and `queue` for a queued
+  job. (#7)
+- autobahn-client: stopping a supervisor with SIGTERM, SIGINT or SIGHUP while
+  its worker runs stops the worker, commits what it left to a side branch
+  `<task branch>-<job id>`, pushes it, and releases the task with a handoff
+  naming that branch. Nothing deletes side branches. (#7)
+- autobahn-client: `pickup`'s result has `task_branch`, saying what it did to
+  put the tree on the task branch. (#21)
+- `autobahn-admin project-training PROJECT in|out|inherit` sets a project's
+  training setting, which overrides its customer's `training-opt-in` in either
+  direction; `inherit` follows the customer again. Attempt content is stored,
+  and `training-export` includes attempts, only for projects whose effective
+  setting is in. With no project setting, behaviour is as in 0.1.7. Opting out
+  does not delete stored content. Project objects (`list_projects`,
+  `project_brief`, `create_project`, `update_project`, `GET /api/projects`,
+  `GET /api/projects/{key}`) gain `training` and `training_source` (`project`
+  or `customer`). Each change records a `training_changed` event. (#15)
+- `scripts/connect-agent codex` writes `default_tools_approval_mode =
+  "approve"` for both MCP servers and `env_vars = ["AUTOBAHN_WORKER"]` for
+  `autobahn-client`. The approval mode applies to every tool on both servers,
+  in interactive Codex sessions too. (#16)
+
+### Fixed
+
+- Requests failed with `database is locked` while another connection held
+  SQLite's write lock for more than 5 s, seen with several agents using the
+  server. 0.1.7 and earlier had a 5 s busy timeout and wrote `last_used_at` on
+  every authenticated request. The busy timeout is now 30 s, and a failed
+  `last_used_at` write is logged and the request served. A statement waiting
+  for the lock keeps its pool connection, so with 8 waiting, other requests,
+  reads included, wait up to 30 s for a connection and then fail; a write that
+  gets one can wait up to 30 s more for the lock. (#20)
+- `catch_up` gave an empty `handoff.title` for a handoff body made only of
+  headings whose first heading was empty (`# ` then `## Goal`); it now gives
+  the first heading with text. 0.1.7 had this bug. (#19)
+- Under Codex, a dispatched worker's `autobahn-client` did not get
+  `AUTOBAHN_WORKER`, so its headless-worker refusals (`pickup`, `checkpoint`,
+  `dispatch`, and in 0.1.8 `cancel_job`) never applied. Profiles connected by
+  0.1.7's `scripts/connect-agent codex` have this; re-run it. (#16)
+
+## 0.1.7 - 2026-12-02
+
+### Upgrading from 0.1.6
+
+- Installing the package restarts autobahn-server, and that start applies
+  migrations 0005 (usage columns on `attempts`), 0006 (prompt template
+  columns on `attempts` and `reviews`), 0007 (a new `catchup_marks` table)
+  and 0008 (a new `project_key_aliases` table). Any `autobahn-admin` command
+  run with the 0.1.7 binary applies them too. They add columns and tables
+  and change no existing rows. (#33, #2, #10, #11)
+- After those migrations, every 0.1.6 subcommand, `serve` included, exits 1
+  against that database with `migration 5 was previously applied but is
+  missing in the resolved migrations`. Rolling back needs a backup taken
+  before the upgrade.
+- To back up, install the `sqlite3` package (autobahn-server does not depend
+  on it) and run the following as root before installing 0.1.7. It works
+  with the service running or stopped. If a backup already exists, it prints
+  a message and leaves the file alone; move an old backup aside first. Do
+  not copy `autobahn.db` alone: the server does not checkpoint on stop, so
+  recent writes stay in `autobahn.db-wal`, and a copy of `autobahn.db`
+  without it can be missing them all.
+
+  ```sh
+  if [ -e /root/autobahn-0.1.6.db ]; then
+    echo "/root/autobahn-0.1.6.db exists; not overwritten" >&2
+  else
+    sqlite3 /var/lib/autobahn/autobahn.db ".backup /root/autobahn-0.1.6.db"
+  fi
+  ```
+
+- To roll back, run the following as root. Without a backup it does
+  nothing. Otherwise it stops the service, deletes `autobahn.db-wal` and
+  `autobahn.db-shm`, restores the backup, installs 0.1.6 and starts the
+  service. Writes made after the backup are lost.
+
+  ```sh
+  if [ ! -e /root/autobahn-0.1.6.db ]; then
+    echo "no backup at /root/autobahn-0.1.6.db" >&2
+  else
+    systemctl stop autobahn-server &&
+      rm -f /var/lib/autobahn/autobahn.db-wal /var/lib/autobahn/autobahn.db-shm &&
+      install -o autobahn -g autobahn -m 0640 /root/autobahn-0.1.6.db /var/lib/autobahn/autobahn.db &&
+      apt install --allow-downgrades autobahn-server=0.1.6-1 &&
+      systemctl start autobahn-server
+  fi
+  ```
+
+- 0.1.7 serves `GET /metrics` without a token on the existing listener (see
+  Added). Its output includes the key of every project that has attempts,
+  worker model and agent names, token counts and cost. Before upgrading a
+  server reachable from other machines, directly or through a proxy, set
+  `AUTOBAHN_METRICS_EXCLUDE_PROJECTS` in `/etc/autobahn/server.env` for
+  projects that must not appear. Entries are project keys (2-10 characters,
+  A-Z then A-Z or 0-9, case-insensitive). An invalid entry makes the server
+  exit at startup after it has applied the migrations, and the package
+  install still succeeds. (#33)
+
+### Removed
+
+- The `recent_activity` MCP tool is removed, and calling it returns an
+  error. `GET /api/activity?customer=&project=&limit=` returns the same events,
+  newest first with progress notes, and `project_brief` includes a project's
+  20 newest. `catch_up` covers a time window but leaves out progress notes
+  and has no customer filter. (#10)
+
+### Changed
+
+- `write_handoff` refuses a task in state `done` or `canceled` with
+  `conflict: <KEY-N> is <state>; a closed task takes no handoff. Reopen it
+  with update_task`. 0.1.6 recorded it if the caller held the lease or was
+  the task's last holder. (#4)
+- `log_progress` from a holder whose lease has expired is refused with
+  `conflict: your lease on <KEY-N> expired; claim_task again` until the
+  lease sweeper clears the lease. The sweeper runs every 60 seconds. 0.1.6
+  extended the expired lease. After the sweep, the call records the note and
+  does not take the lease, as in 0.1.6. (#4)
+- autobahn-client: dispatch refuses a branch name longer than 120 bytes.
+  The branch can come from a handoff's `code.branch`. (#34)
+- autobahn-client: a dispatched job's push remote and branch are fixed when
+  the job starts, and finish refuses to push if that remote's URL has
+  changed since. 0.1.6 chose the push target at finish. (#34)
+- autobahn-client: when another client process's dispatch in the same
+  repository sets or removes its job branch's upstream during a job, the
+  job's warnings list it on a separate informational line instead of as
+  `config: changed`. This needs both processes on 0.1.7, which records job
+  branches in `.git/autobahn-job-branches/`. (#34)
+- autobahn-client: dispatch names the job, the prompt and a new branch with
+  the task's ref as the server returns it, so a task given by a former
+  project key (see `project-rename`) runs under its current ref. 0.1.6 used
+  the ref as typed. A task with a handoff branch continues on that branch,
+  as in 0.1.6. (#11)
+
+### Added
+
+- `GET /metrics`: Prometheus text of attempt outcomes, reviews and usage,
+  labelled by model, agent and project key. It needs no token. It answers a
+  request whose `Host` is an IP address, a loopback name or a host listed in
+  `--allowed-host` / `AUTOBAHN_ALLOWED_HOSTS`, and returns 403 otherwise.
+  With an existing config no project is excluded.
+  `AUTOBAHN_METRICS_EXCLUDE_PROJECTS` and `--metrics-exclude-project` (comma
+  separated; the two lists are combined) leave projects out; an entry that is
+  not a valid project key stops the server from starting. (#33)
+- Usage: the server stores input, output and cache tokens, turns, API time
+  and the agent's reported cost for each attempt, read from
+  `claude-stream-json` and `pi-session-jsonl` trajectories when the attempt
+  is recorded. Only `/metrics` serves them, as totals.
+  `autobahn-admin training-backfill-usage` fills them for earlier attempts
+  whose trajectory was stored (opted-in customers only). (#33)
+- Attempts and reviews record `prompt_template` and `prompt_template_version`.
+  `review_attempt` and the attempt upload accept both; 0.1.6 ignored them.
+  The server refuses a version that is not 64 lowercase hex characters or is
+  the sha256 of empty input, and refuses an empty or whitespace-padded name.
+  autobahn-client 0.1.7's dispatch sends them for every attempt. Training
+  exports include them. Rows recorded before the upgrade, or by a 0.1.6
+  client, have neither. (#2)
+- `attention` MCP tool and `GET /api/attention`: tasks waiting on a person
+  (in review, a failed attempt not followed by a claim, open questions in the
+  latest handoff, an expired lease, blocked), across every visible project or
+  one. (#10)
+- `catch_up` MCP tool and `GET /api/catchup`: events in a window for one,
+  several or all visible projects, and who holds which task now. Without
+  `since` or `after_event`, the window starts after the caller's mark: the
+  last event id returned to that actor, shared by all its sessions. If there
+  is no mark, the window is the last 24 hours. A call over all projects
+  without `since` or `after_event` moves the mark, over MCP or HTTP alike.
+  `after_event` continues a truncated result. (#10)
+- `autobahn-admin project-rename OLD NEW [--force]` changes a project's key,
+  and every task ref with it (`AB-12` becomes `AUTOBAHN-12`). The old key
+  stays an alias: `OLD` and `OLD-N` keep resolving in every MCP tool and API
+  route, and responses use `NEW`. `export` writes the project's docs under
+  the new key, and `training-export` gives earlier attempts their new ref in
+  the `task` field. Old refs in text (task and handoff bodies, docs, attempt
+  prompts and trajectories, commit messages), git branches and external
+  config are not rewritten. `/metrics` labels series with the
+  current key, so a renamed project's series change label; an exclusion by
+  a former key still applies. The rename is refused while a task in the
+  project holds a live lease, unless `--force`. `create_project` and a
+  rename refuse a key that is another project's former key. `catch_up`
+  reports `project_renamed` events. (#11)
+- Licensed under MIT OR Apache-2.0, stated in every crate's manifest and in
+  `LICENSE-MIT` and `LICENSE-APACHE`. (#35)

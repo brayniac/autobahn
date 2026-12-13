@@ -115,6 +115,30 @@ pub struct Config {
     /// refused by clients from before it was added.
     #[serde(default)]
     pub push: PushConfig,
+    /// Review tiers (`review_tier`; docs/design.md, "Review tiers"). A
+    /// client.toml with this table is refused by clients from before it was
+    /// added.
+    #[serde(default)]
+    pub review: ReviewConfig,
+}
+
+/// The `[review]` table: whether `review_tier`'s tier is used, and the
+/// model of a light (T1) review.
+///
+/// ```toml
+/// [review]
+/// tiers = true
+/// t1_model = "..."
+/// ```
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewConfig {
+    /// Review at the tier `review_tier` gives. Off (the default): every
+    /// attempt gets a full (T2) review and the tier is only reported.
+    #[serde(default)]
+    pub tiers: bool,
+    /// The model of a T1 review. Default: the session's model.
+    pub t1_model: Option<String>,
 }
 
 /// `[gateway].lease_wait_s` when unset.
@@ -1014,6 +1038,17 @@ mod tests {
         // A project with no repo is refused: the worktree would otherwise be
         // made from whatever repository the lead session started in.
         assert!(toml::from_str::<Config>("[resume.projects.X]\nworker = \"w\"\n").is_err());
+    }
+
+    #[test]
+    fn review_tiers_are_off_by_default() {
+        let none: Config = toml::from_str("").unwrap();
+        assert_eq!(none.review, ReviewConfig::default());
+        assert!(!none.review.tiers);
+        let on: Config = toml::from_str("[review]\ntiers = true\nt1_model = \"m\"\n").unwrap();
+        assert!(on.review.tiers);
+        assert_eq!(on.review.t1_model.as_deref(), Some("m"));
+        assert!(toml::from_str::<Config>("[review]\ntier = true\n").is_err());
     }
 
     #[test]

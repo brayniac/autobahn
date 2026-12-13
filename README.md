@@ -269,6 +269,20 @@ ssh_commands = ["ssh -i ~/.ssh/work_key"]
 receive_packs = []
 ```
 
+`review_tier` tells a lead how deep to review a worker's attempt: T0
+(mechanical), T1 (light: claims, a mutation check of each changed test,
+merge and gates) or T2 (full), from the attempt's diff, the repository's
+`.autobahn/review-tiers.toml` and the task's earlier rejects
+(docs/design.md, "Review tiers"). Every review stays full until you turn
+the tiers on in client.toml; clients 0.1.25 and older refuse a client.toml
+that has this table.
+
+```toml
+[review]
+tiers = false                    # the default
+t1_model = "..."                 # a T1 reviewer's model; default the session's
+```
+
 Stopping a supervisor with SIGTERM, SIGINT or SIGHUP while its worker runs
 stops the worker, commits what the worker left to a side branch named
 `<remote_branch>-<job id>` (for example `task/web-1-<job id>`; trailing

@@ -28,6 +28,7 @@ follow the instructions in your prompt.
 | `checkpoint` | autobahn-client | commit, push and record a handoff; with `release`, stop working on the task |
 | `update_task` | autobahn | edit a task's body or acceptance criteria |
 | `list_attempts` | autobahn | a task's worker runs and their reviews |
+| `review_tier` | autobahn-client | how deep to review an attempt: T0, T1 or T2 from its diff and the task's reviews |
 | `review_attempt` | autobahn-client | record your verdict on a worker's run, claim by claim, with the reviewer subagent's usage since its last review |
 | `subagent_usage` | autobahn-client | a subagent's cumulative token usage; not for recording a review |
 | `complete` | autobahn-client | finish a task whose work is in a git repository, then delete its merged `task/<ref>` branches |
@@ -117,6 +118,26 @@ supply.
 
 Do not complete a task on the worker's word.
 
+Before reviewing, call autobahn-client's `review_tier` with the task, the
+job's `base` and the worker's commit as `head` (after `pickup`, HEAD). It
+returns `tier` (what the diff's rule gives), `use_tier` (the tier to review
+at), the reasons and the `prompt_template` to record:
+
+- `use_tier` T2, the default: a full review. Every review is T2 until
+  client.toml's `[review] tiers` is on, and the owner decides when it is
+  turned on (`decisions/2026-12-13-review-tiers` in the autobahn docs).
+- `use_tier` T1: a light review. Give a fresh reviewer agent
+  `references/review-t1.md` and nothing more; use the model `review_tier`
+  returns in `model`, else the session's model.
+- `use_tier` T0 (a version bump or a lockfile refresh): ask the owner
+  whether to waive the review. Without their agreement, review at T1.
+
+If `review_tier` fails, review at T2.
+
+Record the review with `tier` set to the tier the review ran at (T1 or
+T2). Whatever the tier, the pull request still needs its recorded
+`/cs:review` before it merges; a T1 review does not replace it.
+
 1. `pickup` the task to check out the worker's commit.
 2. Read the diff from the commit the worker started from: the job's `base`
    (from `wait_job` or `job_status`), or the previous handoff's commit.
@@ -163,8 +184,15 @@ Do not complete a task on the worker's word.
      If another model wrote it, set `corrected_by` to that model.
    - `agent`: your agent and model. The model is required: exports use it
      to leave out a model's claim checks and corrections.
+   - `tier`: the tier the review ran at, from `review_tier` (T1 or T2).
+     It sets `prompt_template` to `cs:review/t1` or `cs:review/t2`, which
+     `project_usage` rolls up as `review_templates`. A reviewer recorded
+     through the server's `review_attempt`, which has no `tier`, passes
+     `prompt_template` `cs:review/t1` or `cs:review/t2` by hand.
    - `prompt_template` and `prompt_template_version`: for
-     reviewer comparison by (model, prompt). If your review brief comes
+     reviewer comparison by (model, prompt). With `tier`, omit
+     `prompt_template` or pass the tier's template; `prompt_template_version`
+     is still the brief's hash. Without `tier`, if your review brief comes
      from a fixed file committed in a git repository, `prompt_template`
      is the skill's name as listed (for example `cs:review`) and
      `prompt_template_version` is the 64-character hash printed by
