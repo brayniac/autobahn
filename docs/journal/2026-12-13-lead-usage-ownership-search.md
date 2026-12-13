@@ -97,9 +97,9 @@ Tests, each seen red under the mutation it names:
   parents and 15 subagents) in 4.7 to 5.3 ms, release build, warm cache,
   three runs on an Apple silicon Mac. With the three bounds removed, the
   same profile read 205,450,260 bytes in 83 ms (three runs). The
-  synthetic lines rarely contain the id; the second review measured 0.45
-  to 0.52 s on a synthetic profile of the same shape, at load average
-  about 30. A call still reads up to 16 MiB from a
+  second review measured 0.45 to 0.52 s on a synthetic profile of the
+  same shape, at load average about 30. A call still reads up to 16 MiB
+  from a
   transcript that wrote that much in the last 10 minutes.
 - **16 MiB, not 64 MiB.** A transcript that does not hold the call is read
   to the cap on every call when it is that large. 16 MiB still covers
@@ -143,7 +143,6 @@ Tests, each seen red under the mutation it names:
 - The timestamp stop assumes lines are appended in time order. Whether
   Claude Code ever writes an older timestamp after newer ones is not
   known; if it does, a search can stop early and record the default.
-
 - The default's remaining days, when more than one call sends
   (`default_session.more`), are recorded only by a call that names it
   (carried over from the AB-179 entry).
