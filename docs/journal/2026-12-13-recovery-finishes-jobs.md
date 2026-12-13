@@ -149,6 +149,37 @@ in the design before implementation:
 The owner chose option (a) of every S14 question on 2026-12-13; the design
 records each.
 
+## Implementation
+
+Commits 747585f (code), then tests 9b1fd17, ffd779b, fc0d315 and ce6eb89
+and later ones on `task/ab-52`.
+
+- S1 and S2 are in `crates/autobahn-client/src/lease.rs` (`classify`,
+  `side_handoff_skip`, `Secure::run`), so `supervisor.rs` calls them before
+  every push and release and from the `Renewer` (S4).
+- `dispatch::finish` now only commits and pushes; the release is
+  `dispatch::release_after_finish`, called by the supervisor after S2.
+  Recovery from `finishing` calls the same `finish_job` as the live
+  supervisor.
+- The watch is `procs::ExitWatch` (kqueue `EVFILT_PROC`/`NOTE_EXIT`, or
+  `pidfd_open` and `poll`), opened before the start time is compared, so a
+  reused pid is seen as exited.
+- Found while implementing, beyond the design:
+  - `extend_job` refused a job in `recovering`, though S6 reads extension
+    requests; it now accepts a job recovering from `running` (row S7 found
+    it).
+  - When recovery builds the handoff body for `finish`, it puts the
+    stopped-after-result and after-worker-limit notes first, as the live
+    supervisor does; the AB-110 and AB-126 tests found it.
+  - Stage-1 rows 50, 51 and 57 change expectation as well as the rows the
+    design listed; the design's S13 paragraph now names them.
+  - Stage 2 writes no `release.pending.json`, so the tests of
+    `complete_pending_release` use a debug-only hook,
+    `stage1_keep_release`, that writes the file a stage-1 owner left.
+- A first mutation script ran `cargo test -- --exact` with partial test
+  names; a filter that matched nothing counted as red. Every mutation was
+  run again with a script that requires a test to run and fail.
+
 ## Ruled out
 
 - The f6de245 draft's re-claim condition "no `lease_holder`, newest handoff

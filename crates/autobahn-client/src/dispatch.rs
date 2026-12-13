@@ -1644,7 +1644,13 @@ impl Dispatcher {
                 st.schema
             );
         }
-        if st.phase != Phase::Running || st.deadline_ms.is_none() {
+        // A recovery that watches a live worker (resumed from `running`)
+        // reads extension requests as the supervisor did (S6).
+        let worker_runs = |st: &State| {
+            st.phase == Phase::Running
+                || (st.phase == Phase::Recovering && st.recovering_from == Some(Phase::Running))
+        };
+        if !worker_runs(&st) || st.deadline_ms.is_none() {
             bail!(
                 "job {id} is {}; only a job whose worker is running has a deadline to extend",
                 st.phase
@@ -1671,7 +1677,7 @@ impl Dispatcher {
         let applied = !req.exists();
         let st = jobfiles::read_state(&ctl)?;
         let mut j = self.view(&st);
-        if !applied && st.phase != Phase::Running {
+        if !applied && !worker_runs(&st) {
             let _ = std::fs::remove_file(&req);
             j.warnings
                 .push("the worker stopped before the supervisor applied the extension".into());

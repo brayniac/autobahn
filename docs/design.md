@@ -5346,7 +5346,17 @@ lease is re-claimed instead of receiving only a handoff), row 54 and row 61
 61's push is not repeated, and the task ends in `review`), and row 35
 (`jobfiles.rs:830-841`; its newer-schema file becomes schema 3, since 2 is
 now this client's own). Rows 12 to 14 keep their expectations, now reached
-through `Touched`. Every other stage-1 row is unchanged.
+through `Touched`. Found while implementing: row 50 (another actor's claim
+in `finishing` is found by S2 before the push, so the work goes to the side
+branch and no release is refused), row 51 (S4 or S2 re-claims the swept
+lease and the job ends `succeeded` in `review`), row 57 (the fallback
+handoff now goes with the fallback release, so there is no separate
+`write_handoff` and no `after_fallback_handoff` point; the row dies at
+`after_release_call` instead), and the AB-110 and AB-126 rows (a recorded
+`finish_input` keeps its outcome, S14 question 2). The kept-release rows
+still test `complete_pending_release`, with a test hook
+(`stage1_keep_release`) that writes the file a stage-1 owner left. Every
+other stage-1 row is unchanged.
 
 Not tested: the refusal itself on a Linux kernel older than 5.3, which
 needs such a kernel; a real reboot, which S20 simulates; the larger
