@@ -280,7 +280,7 @@ that has this table.
 ```toml
 [review]
 tiers = false                    # the default
-t1_model = "claude-sonnet-5-5"   # a T1 reviewer's model; default the session's
+t1_model = "..."                 # a T1 reviewer's model; default the session's
 ```
 
 Stopping a supervisor with SIGTERM, SIGINT or SIGHUP while its worker runs

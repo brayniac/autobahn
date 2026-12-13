@@ -5603,9 +5603,8 @@ rules.
 ### Review tiers
 
 autobahn-client's `review_tier` (MCP) decides how deep the review of a
-worker's attempt should be (AB-149). It diffs `head` (default HEAD)
-against its merge base with `base` (the job's `base_commit`) and returns
-one of three tiers:
+worker's attempt should be (AB-149). It diffs `base` (the job's
+`base_commit`) to `head` (default HEAD) and returns one of three tiers:
 
 | Tier | Review | When |
 | --- | --- | --- |
@@ -5616,12 +5615,18 @@ one of three tiers:
 The always-full rules give T2 whatever the diff's size and are checked
 first:
 
+- `head` does not contain `base` (base is not an ancestor of head);
 - a changed path matches a `full_paths` glob;
 - an added or removed line of a file that is not a doc (test files
   included) contains a `full_identifiers` substring (case-sensitive);
+- the changed lines of a text file could not be read from the patch (its
+  line count from `--numstat` does not match the lines found for its path),
+  so the identifier rule could not be applied to it;
 - a test file is deleted (a rename counts as a delete and an add);
 - `.autobahn/review-tiers.toml` itself changes;
-- an earlier attempt of the task has a `reject` review (`list_attempts`).
+- an earlier attempt of the task has a `reject` review (`list_attempts`),
+  or `list_attempts` returned its limit of 100 attempts, so a reject of an
+  older attempt cannot be ruled out.
 
 The rules are built-in defaults (in `crates/autobahn-client/src/review_tier.rs`:
 docs are `*.md`, `docs/**` and the like; tests are `**/tests/**`, `*_test.rs`,
@@ -5632,8 +5637,11 @@ repository's `.autobahn/review-tiers.toml`, whose lists (`doc_paths`,
 `light_docs = false` (default true) makes T1 test files only: any doc in
 the diff, the changelog included, gives T2. This repository sets it,
 because the calibration found T1 missed blocking findings in doc diffs. The file
-is read from the merge base, not from `head`, so a change cannot lower its
-own tier. This repository's file names its push, delete, lock and token code
+is read at `base`, not at `head`: a change that edits it is T2, and the edit
+does not apply to its own diff. A `base` older than the file reads only the
+defaults, which can give a lower tier than the file would (here, a doc diff
+is T1 under the defaults and T2 under the file), so the caller must pass the
+commit the attempt started from. This repository's file names its push, delete, lock and token code
 (`git.rs`, `complete.rs`, `procs.rs`, `gc.rs`, `service/auth.rs`,
 migrations, and the functions in them). A glob with no `/` matches the file
 name anywhere; `**` matches any number of whole path segments.
@@ -5659,7 +5667,7 @@ recorded.
 `autobahn-client review-tier BASE [HEAD] [--repo DIR] [--rules FILE]`
 prints the classification offline, without the tracker (so an earlier
 reject is not counted) and without client.toml. `--rules` reads the rules
-from a file instead of the merge base, to classify past changes with
+from a file instead of the file at `base`, to classify past changes with
 today's rules.
 
 The calibration of the tiers against past reviews, and the recommendation

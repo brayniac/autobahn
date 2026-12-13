@@ -50,6 +50,5 @@ A doc-only diff has no tests to mutate; say so.
 ## Report
 
 The verdict (`accept` or `reject`), one finding per problem with a file and
-line and the failure it causes, and the claim checks. Do not report on
-anything outside these three steps; a T1 review that finds a problem outside
-them reports it, but is not asked to look for one.
+line and the failure it causes, and the claim checks. Look only at these
+three steps. Report any other problem you come across.

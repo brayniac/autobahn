@@ -632,6 +632,8 @@ pub async fn review_tier_with(
     }
     let range = format!("{base_sha}..{head_sha}");
     let diff = |extra: &'static [&'static str]| {
+        // core.quotePath=false keeps non-ASCII names unquoted; `header_path`
+        // also unquotes, so either alone keeps them readable.
         let mut args = vec!["-c", "core.quotePath=false", "diff"];
         args.extend_from_slice(DIFF_OPTS);
         args.extend_from_slice(extra);

@@ -132,6 +132,8 @@ at), the reasons and the `prompt_template` to record:
 - `use_tier` T0 (a version bump or a lockfile refresh): ask the owner
   whether to waive the review. Without their agreement, review at T1.
 
+If `review_tier` fails, review at T2.
+
 Record the review with `tier` set to the tier the review ran at (T1 or
 T2). Whatever the tier, the pull request still needs its recorded
 `/cs:review` before it merges; a T1 review does not replace it.
@@ -184,9 +186,13 @@ T2). Whatever the tier, the pull request still needs its recorded
      to leave out a model's claim checks and corrections.
    - `tier`: the tier the review ran at, from `review_tier` (T1 or T2).
      It sets `prompt_template` to `cs:review/t1` or `cs:review/t2`, which
-     `project_usage` rolls up as `review_templates`.
+     `project_usage` rolls up as `review_templates`. A reviewer recorded
+     through the server's `review_attempt`, which has no `tier`, passes
+     `prompt_template` `cs:review/t1` or `cs:review/t2` by hand.
    - `prompt_template` and `prompt_template_version`: for
-     reviewer comparison by (model, prompt). If your review brief comes
+     reviewer comparison by (model, prompt). With `tier`, omit
+     `prompt_template` or pass the tier's template; `prompt_template_version`
+     is still the brief's hash. Without `tier`, if your review brief comes
      from a fixed file committed in a git repository, `prompt_template`
      is the skill's name as listed (for example `cs:review`) and
      `prompt_template_version` is the 64-character hash printed by

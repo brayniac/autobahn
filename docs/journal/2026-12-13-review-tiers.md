@@ -40,9 +40,26 @@ recommendation.
 
 ## Decisions
 
-- The rules file is read at the merge base of `base` and `head`, so a
-  change cannot lower its own tier, and a change to it is always T2. Tested
-  by `review_tier::tests::rules_are_read_at_the_merge_base`.
+- The rules file is read at `base`, and a head that does not contain
+  `base` is T2. Review round 1 found the first version, which read the
+  file at the merge base of `base` and `head`, let a head branched before
+  the file existed read only the defaults (`light_docs` true) and get T1
+  for docs. A change that edits the file is T2 and its edit does not apply
+  to its own diff; a `base` older than the file still reads only the
+  defaults, so the caller must pass the attempt's real base. Tested by
+  `review_tier::tests::rules_are_read_at_base`.
+- The diff's changed lines are read with explicit `a/` and `b/` prefixes
+  and `core.quotePath=false`, and the patch parser strips git's trailing tab
+  and unquotes C-quoted names. A text file whose `--numstat` line count does
+  not match the lines found for it gives T2 ("changed lines of X could not
+  be read"). Review round 1 found a test file named with a space adding
+  `force_push();` was T1. Tested by
+  `review_tier::tests::unusual_paths_keep_their_changed_lines` and
+  `unreadable_lines_fail_closed`.
+- `list_attempts` returns at most 100 attempts
+  (`crates/autobahn-server/src/service/training.rs`, `LIMIT 100`). A task
+  with that many gives T2 rather than paging, since no task has come near
+  it. Reopen if `list_attempts` gains paging.
 - Identifiers are case-sensitive substrings, not regexes: no new dependency,
   and the list is names from this repository. They apply to test files as
   well as code, since a test-only diff is the T1 case they can change.

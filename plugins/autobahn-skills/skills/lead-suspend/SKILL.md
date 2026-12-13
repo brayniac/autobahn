@@ -173,9 +173,9 @@ reviews recorded (task and attempt id).
 
 ## How the lead works here
 Project practice: how reviews are run and recorded (`review_tier` on each
-attempt, the review at its `use_tier` with that tier's brief, and the tier
-recorded with `review_attempt`'s `tier`; whether client.toml's `[review]
-tiers` is on), merge rules, release steps, what must not appear in the
+attempt, the review at its `use_tier` with that tier's brief, or at T2 if
+`review_tier` fails, and the tier recorded with `review_attempt`'s `tier`;
+whether client.toml's `[review] tiers` is on), merge rules, release steps, what must not appear in the
 repository, inference servers. Carried from the previous handoff and
 corrected.
 

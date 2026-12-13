@@ -128,7 +128,7 @@ pub struct Config {
 /// ```toml
 /// [review]
 /// tiers = true
-/// t1_model = "claude-sonnet-5-5"
+/// t1_model = "..."
 /// ```
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
