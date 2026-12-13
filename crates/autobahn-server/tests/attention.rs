@@ -96,6 +96,8 @@ fn handoff(body: &str) -> NewHandoff {
 
 fn failed_attempt(task: &str, outcome: AttemptOutcome, error: Option<&str>) -> NewAttempt {
     NewAttempt {
+        job_id: None,
+        served_models: None,
         task: task.into(),
         agent: AgentInfo {
             agent: "pi".into(),

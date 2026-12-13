@@ -30,6 +30,8 @@ async fn serve(exclude: Vec<String>, allowed_hosts: Vec<String>) -> String {
         svc.record_attempt(
             &alice,
             &NewAttempt {
+                job_id: None,
+                served_models: None,
                 task: t,
                 agent: AgentInfo {
                     agent: "pi".into(),

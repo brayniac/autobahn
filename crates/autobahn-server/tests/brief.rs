@@ -187,6 +187,8 @@ async fn review_attempt_returns_the_verdict_and_counts() {
         .record_attempt(
             &w.worker_actor,
             &NewAttempt {
+                job_id: None,
+                served_models: None,
                 task: "WEB-1".into(),
                 agent: AgentInfo {
                     agent: "pi".into(),
@@ -525,6 +527,8 @@ async fn measure_result_sizes() {
         .record_attempt(
             &w.worker_actor,
             &NewAttempt {
+                job_id: None,
+                served_models: None,
                 task: "WEB-1".into(),
                 agent: AgentInfo {
                     agent: "pi".into(),
