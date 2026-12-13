@@ -30,6 +30,7 @@ before acting on it.
 | `whoami` | autobahn | your own actor, to tell your leases from others' |
 | `list_attempts` | autobahn | attempt ids, base commits and existing reviews for a task's worker runs |
 | `pickup` | autobahn-client | check out a worker's commit to review it |
+| `review_tier` | autobahn-client | the review depth (T0, T1, T2) of a worker's run, from its diff |
 | `review_attempt` | autobahn-client | record the verdict on a worker's run, with the reviewer subagent's usage (`reviewer_agent_id`) |
 | `complete` | autobahn-client | finish a task after review and merge, and delete its merged branches |
 | `complete_task` | autobahn | finish a task with no git repository |
@@ -138,9 +139,10 @@ review:
 - **Finished, succeeded, task in `review`, attempt not yet reviewed.**
   Review it per the `delegate` skill, section 2: `pickup`, read the diff
   from the job's `base_commit`, check every claim in the worker's handoff,
-  run the acceptance commands, run the review procedure in the doc's "How
-  the lead works here", and record the client's `review_attempt` with the job's attempt
-  id and the reviewer subagent's agent id as `reviewer_agent_id`. Use the doc's "Check in review" notes. Then merge per "How the lead
+  run the acceptance commands, call `review_tier` and run the review at
+  its `use_tier` per the doc's "How the lead works here", and record the
+  client's `review_attempt` with the job's attempt id, the tier as `tier`,
+  and the reviewer subagent's agent id as `reviewer_agent_id`. Use the doc's "Check in review" notes. Then merge per "How the lead
   works here" and `complete`, or `checkpoint` with `release` and a
   handoff whose Left to do lists each finding.
   The review includes the worker's Open questions, sorted as the
