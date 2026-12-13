@@ -2319,6 +2319,35 @@ pub(crate) fn write_pending(path: &Path, server: &str, attempt: &NewAttempt) -> 
     result
 }
 
+/// Fail unless `target.remote` still fetches from and pushes to the
+/// repositories it did when `target` was read at spawn; returns the current
+/// fetch URL, with credentials removed. Called before every push of a
+/// worker's commits. URLs are compared after [`normalize_url`], so https and
+/// ssh spellings of one repository match. The fetch URL alone does not say
+/// where a push goes (see [`Repo::push_urls`]), so both are compared.
+pub(crate) async fn check_remote_unchanged(repo: &Repo, target: &PushTarget) -> Result<String> {
+    let url = repo
+        .git(&["remote", "get-url", &target.remote])
+        .await
+        .map(|u| redact_repo_url(&u))
+        .ok();
+    let Some(url) = url.filter(|u| normalize_url(u) == normalize_url(&target.url)) else {
+        bail!(
+            "remote {} is gone or its URL changed during the job; not pushing",
+            target.remote
+        );
+    };
+    let normalized = |urls: &[String]| urls.iter().map(|u| normalize_url(u)).collect::<Vec<_>>();
+    let push_urls = repo.push_urls(&target.remote).await.unwrap_or_default();
+    if normalized(&push_urls) != normalized(&target.push_urls) {
+        bail!(
+            "remote {}'s push URL changed during the job; not pushing",
+            target.remote
+        );
+    }
+    Ok(url)
+}
+
 /// Which step of [`finish`] failed, with what it had done by then.
 pub(crate) enum FinishFail {
     /// The commit, the tip check or the remote URL check: nothing pushed.
@@ -2326,7 +2355,10 @@ pub(crate) enum FinishFail {
     /// The push itself; `tip` is the commit it tried to push and `target`
     /// where it tried to push it (the task branch, or the job's side branch
     /// when the tip does not fast-forward the task branch).
-    Push { tip: String, target: PushTarget },
+    Push {
+        tip: String,
+        target: Box<PushTarget>,
+    },
     /// The `release_task` after the push; `code` is what was pushed, and
     /// `push_note` says where it went when that was not a plain push to the
     /// task branch (see [`Finished::push_note`]).
@@ -2611,22 +2643,23 @@ pub(crate) async fn finish(
     // The commit is WIP on a task branch; review and CI gate the merge. The
     // repository's pre-push gate (a cold build in a fresh worktree can pass
     // the git timeout) is not run here.
-    // `target` (remote name and branch) was fixed at spawn. The remote's URL
-    // must still name the same repository: the check compares normalized
-    // URLs, so https and ssh spellings of one repository match. The push goes
-    // to the remote by name, so it uses the current URL, and the handoff's
-    // `code.repo` records the current URL too.
-    let url_now = repo
-        .git(&["remote", "get-url", &target.remote])
+    let url_now = check_remote_unchanged(&repo, &target)
         .await
-        .map(|u| redact_repo_url(&u))
-        .ok();
-    let Some(url_now) = url_now.filter(|u| normalize_url(u) == normalize_url(&target.url)) else {
-        return Err(before(anyhow!(
-            "remote {} is gone or its URL changed during the job; not pushing",
-            target.remote
-        )));
-    };
+        .map_err(before)?;
+    // Set when the push goes somewhere `code.repo` does not name.
+    let push_url_note = target
+        .push_urls
+        .iter()
+        .any(|u| normalize_url(u) != normalize_url(&target.url))
+        .then(|| {
+            format!(
+                "the repository's push URL differs from its fetch URL: {}/{} is pushed to {} \
+                 and the handoff's code.repo names the fetch URL {url_now}",
+                target.remote,
+                target.remote_branch,
+                target.push_urls.join(", ")
+            )
+        });
     let plan = match choose_push(&repo, &target, &tip, base).await {
         Ok(p) => p,
         Err(err) => {
@@ -2635,7 +2668,10 @@ pub(crate) async fn finish(
                     "could not read {}/{} before pushing",
                     target.remote, target.remote_branch
                 )),
-                at: FinishFail::Push { tip, target },
+                at: FinishFail::Push {
+                    tip,
+                    target: Box::new(target),
+                },
             });
         }
     };
@@ -2657,6 +2693,7 @@ pub(crate) async fn finish(
             let backup_target = PushTarget {
                 remote: target.remote.clone(),
                 url: target.url.clone(),
+                push_urls: target.push_urls.clone(),
                 remote_branch: backup.clone(),
                 set_upstream: false,
             };
@@ -2686,6 +2723,7 @@ pub(crate) async fn finish(
                     let side_target = PushTarget {
                         remote: target.remote.clone(),
                         url: target.url.clone(),
+                        push_urls: target.push_urls.clone(),
                         remote_branch: side.to_string(),
                         set_upstream: false,
                     };
@@ -2708,6 +2746,7 @@ pub(crate) async fn finish(
             let side_target = PushTarget {
                 remote: target.remote.clone(),
                 url: target.url.clone(),
+                push_urls: target.push_urls.clone(),
                 remote_branch: side.to_string(),
                 set_upstream: false,
             };
@@ -2725,9 +2764,18 @@ pub(crate) async fn finish(
             Some(t) => err.context(t),
             None => err,
         };
+        // A push URL naming another repository fails the check that reads the
+        // branch back through the fetch URL; say where the push went.
+        let err = match &push_url_note {
+            Some(n) => err.context(n.clone()),
+            None => err,
+        };
         return Err(FinishError {
             err,
-            at: FinishFail::Push { tip, target },
+            at: FinishFail::Push {
+                tip,
+                target: Box::new(target),
+            },
         });
     }
     if cfg!(debug_assertions) && fhooks.push_error_after_push {
@@ -2737,7 +2785,10 @@ pub(crate) async fn finish(
                 target.remote,
                 target.remote_branch
             ),
-            at: FinishFail::Push { tip, target },
+            at: FinishFail::Push {
+                tip,
+                target: Box::new(target),
+            },
         });
     }
     if let Some(f) = fhooks.after_push {
@@ -2747,6 +2798,15 @@ pub(crate) async fn finish(
         repo: url_now,
         branch: Some(target.remote_branch.clone()),
         commit: tip,
+    };
+    // `code.repo` is the fetch URL: a pickup finds its remote by fetch URL
+    // (`Repo::remote_for`) and fetches from it, and the push above succeeded
+    // only if the commit read back through that URL.
+    let push_note = match (push_note, push_url_note) {
+        (Some(n), Some(p)) => Some(format!("{p}\n{n}")),
+        (Some(n), None) => Some(n),
+        (None, Some(p)) => Some(p),
+        (None, None) => None,
     };
     release_after_finish(
         tracker,

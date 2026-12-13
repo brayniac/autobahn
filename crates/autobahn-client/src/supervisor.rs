@@ -2235,8 +2235,15 @@ async fn prepare(sup: &Sup, prep: &mut Prepared) -> Result<(File, File)> {
         &spec.base_rev,
     )
     .await?;
-    let push_target = repo.push_target(&spec.branch).await?;
-    let base_commit = Repo::open(&spec.worktree).await?.head().await?;
+    // Read the push target in the job's worktree, where the push and its URL
+    // check run. With `extensions.worktreeConfig` the two worktrees can
+    // resolve a remote differently: `git worktree add` copies
+    // `config.worktree`, but a relative `include.path` in the copy resolves
+    // against the new worktree's git directory. Reading here in `repo_root`
+    // and at finish in the job's worktree would then refuse every dispatch.
+    let job_repo = Repo::open(&spec.worktree).await?;
+    let push_target = job_repo.push_target(&spec.branch).await?;
+    let base_commit = job_repo.head().await?;
     // Before the snapshot, so this job does not report its own line as a
     // change to `info/exclude`.
     let exclude_warning = shared_state::exclude_handoff_file(&repo)
@@ -3359,9 +3366,13 @@ async fn push_side_branch(
     dispatch::refuse_handoff_in_history(&repo, &target.remote, &sup.st().job.base_commit, &tip)
         .await
         .map_err(|e| (Some(tip.clone()), e))?;
+    dispatch::check_remote_unchanged(&repo, target)
+        .await
+        .map_err(|e| (Some(tip.clone()), e))?;
     let side_target = PushTarget {
         remote: target.remote.clone(),
         url: target.url.clone(),
+        push_urls: target.push_urls.clone(),
         remote_branch: side.to_string(),
         set_upstream: false,
     };
@@ -3579,7 +3590,7 @@ async fn after_worker(sup: &mut Sup, sig: &Signals, lr: LoopResult, prep: &Prepa
             // Where the push went: the task branch, or the side branch when
             // the worker's head did not fast-forward it.
             let target = match &fe.at {
-                FinishFail::Push { target: t, .. } => t.clone(),
+                FinishFail::Push { target: t, .. } => PushTarget::clone(t),
                 FinishFail::Release { code, .. } => PushTarget {
                     remote_branch: code.branch.clone().unwrap_or(target.remote_branch.clone()),
                     ..target
@@ -4579,6 +4590,7 @@ mod tests {
         let t = |b: &str| PushTarget {
             remote: "origin".into(),
             url: String::new(),
+            push_urls: Vec::new(),
             remote_branch: b.into(),
             set_upstream: false,
         };

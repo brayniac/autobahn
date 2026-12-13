@@ -3560,6 +3560,51 @@ async fn the_stop_path_does_not_push_a_committed_handoff_file() {
     assert_eq!(state(&s, &job.id)["side_branch"]["pushed"], false);
 }
 
+/// SIGTERM to the supervisor of a worker that gave the remote a `pushurl`:
+/// the stop path compares the push URL before pushing the side branch
+/// (AB-39).
+#[tokio::test]
+async fn the_stop_path_does_not_push_to_a_worker_set_pushurl() {
+    let s = setup().await;
+    let other = s.tmp.path().join("pushed-to.git");
+    git(
+        s.tmp.path(),
+        &[
+            "init",
+            "--bare",
+            "-q",
+            "-b",
+            "main",
+            other.to_str().unwrap(),
+        ],
+    );
+    let body = gated_script().replace(
+        "touch \"$AUTOBAHN_JOB_DIR/started\"",
+        &format!(
+            "git config remote.origin.pushurl {}\n\
+             echo x > x.txt\n\
+             touch \"$AUTOBAHN_JOB_DIR/started\"",
+            other.display()
+        ),
+    );
+    let d = D::new(worker(&script(&s, "gated-redirect.sh", &body))).build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    wait_file(&job_dir(&s, &job.id).join("started"), 30).await;
+    kill(owner_pid(&s, &job.id), libc::SIGTERM);
+    let j = wait_done(&d, &job.id, 60).await;
+    assert_eq!(j.end.as_deref(), Some("terminated"), "{j:?}");
+    assert_eq!(git(&other, &["branch", "--list"]), "", "pushed");
+    assert!(
+        j.warnings
+            .iter()
+            .any(|w| w.contains("side branch push refused")
+                && w.contains("push URL changed during the job")),
+        "{:?}",
+        j.warnings
+    );
+    assert_eq!(state(&s, &job.id)["side_branch"]["pushed"], false);
+}
+
 /// Row 40: the owner-group kill skips a leader from another boot.
 #[cfg(target_os = "linux")]
 #[test]

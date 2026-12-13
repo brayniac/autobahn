@@ -257,6 +257,21 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ### Fixed
 
+- autobahn-client: a dispatched job pushed wherever `remote.<r>.pushurl` or
+  `url.<base>.pushInsteadOf` pointed at the end of the job, including a value
+  its worker had set, in 0.1.25 and earlier. Every push URL is now compared with
+  the ones read when the job started, also before the side-branch push of a
+  stopped job, and a change is not pushed. A push URL that already differs from
+  the fetch URL is named in the job's warnings, or in its error if the push
+  failed (AB-39).
+- autobahn-client: with `extensions.worktreeConfig`, a job was refused with
+  "remote <r> is gone or its URL changed during the job" when the repository's
+  main worktree and the job's worktree resolved the remote differently, for
+  example through a relative `include.path`. The URL is now read in the job's
+  worktree both times (AB-39).
+- autobahn-client: a worker that replaced the `autobahn-job-branches` directory
+  with a symlink could get a job record removed or read through it. Records are
+  now opened, renamed and removed relative to one open directory (AB-39).
 - autobahn-client: a process a worker started and orphaned mid-job, outside
   the worker's process group (a script started from a shell function with
   `&` whose subshell was then killed, or one that called `setsid`), kept
