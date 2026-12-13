@@ -433,10 +433,11 @@ pub fn parse_patch(out: &str) -> Vec<(String, Vec<String>)> {
             in_hunk = true;
             continue;
         }
-        if in_hunk && let Some((_, lines)) = files.last_mut() {
-            if let Some(l) = line.strip_prefix('+').or_else(|| line.strip_prefix('-')) {
-                lines.push(l.to_string());
-            }
+        if in_hunk
+            && let Some((_, lines)) = files.last_mut()
+            && let Some(l) = line.strip_prefix('+').or_else(|| line.strip_prefix('-'))
+        {
+            lines.push(l.to_string());
         }
     }
     files
