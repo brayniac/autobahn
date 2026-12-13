@@ -5441,13 +5441,20 @@ tool-use id in the request's `_meta["claudecode/toolUseId"]`, and the
 caller's transcript already holds an assistant `tool_use` block with that
 id when the call arrives (captured with Claude Code 2.1.346 in
 `crates/autobahn-client/tests/fixtures/claude-code-mcp-tool-call.json`).
-The client reads the last 256 KiB of the session transcripts under
-`<profile>/projects/*/` modified in the last 10 minutes (at most 64, newest
-first) and keeps those holding that block. When exactly one does and it is
-not the default's, the call records the default's new messages, then that
-session's; the result names the session recorded in `session_id`, the
-default in `switched_from` and what was recorded of it in
-`default_session`, and the background timer moves from the default to the
+The client searches the sessions under `<profile>/projects/*/` whose
+transcript or a subagent's transcript was modified in the last 10 minutes
+(at most 64, newest first) for the block, reading only those transcripts
+modified in that window. It reads each from the end, 256 KiB at a time,
+and stops at 16 MiB, at the start of the file, or after a chunk whose
+earliest line is timed before the window, whichever comes first. A call
+a subagent made holds its block in
+`<session>/subagents/agent-<agent>.jsonl`, which is searched too, and is
+attributed to the parent session, since that session's recording reads
+its whole subagent directory. When exactly one session holds the block
+and it is not the default's, the call records the default's new messages,
+then that session's; the result names the session recorded in
+`session_id`, the default in `switched_from` and what was recorded of it
+in `default_session`, and the background timer moves from the default to the
 session recorded. With no tool-use id in the request, or no transcript or
 several holding it, the call records the default and the note says which
 case it was. A transcript is never taken for being newer: two Claude Code

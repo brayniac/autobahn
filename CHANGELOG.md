@@ -381,7 +381,8 @@ and a `v<digit>` tag builds the server's Debian package.
   with the old one in `switched_from`. The background recording moves to
   the current session. With no tool-use id, or no single transcript holding
   it, the call records the old session as before and its note says so. A
-  call with `session_id` records that session.
+  call with `session_id` records that session. A call made by a Claude Code
+  subagent records the subagent's parent session (AB-190).
 
 ## 0.1.25 - 2026-12-11
 
