@@ -3667,6 +3667,12 @@ progress:
 - The worktree's `HEAD` (`git rev-parse --verify HEAD`): a new commit.
 - `.autobahn-handoff.md`: its length and modification time.
 
+The files and the process group are read first, then `HEAD`, and each of the
+two parts has its own 10 s timeout (AB-194). A git call that times out or
+fails leaves `HEAD` as last read, so it does not hide the other changes. A
+timeout of either part is written to `supervisor.log`. When the file reads
+time out, the check finds nothing.
+
 It also counts as progress when a member of the worker's process group has a
 live child in another process group. This is the rule for a worker waiting on
 a long tool call, which writes no output. Claude Code runs each Bash tool call

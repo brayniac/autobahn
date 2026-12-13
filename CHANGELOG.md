@@ -399,6 +399,11 @@ and a `v<digit>` tag builds the server's Debian package.
   it, the call records the old session as before and its note says so. A
   call with `session_id` records that session. A call made by a Claude Code
   subagent records the subagent's parent session (AB-190).
+- autobahn-client: a dispatched job could be stopped as idle while its worker
+  was printing, in 0.1.10 to 0.1.25, when a progress check's `git rev-parse`
+  was slow: the 10 s check timed out before it had read the worker's log, and
+  logged nothing. The files are now read first, a git call that times out
+  keeps the last `HEAD`, and `supervisor.log` records each timeout (AB-194).
 
 ## 0.1.25 - 2026-12-11
 
