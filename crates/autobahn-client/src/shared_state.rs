@@ -352,8 +352,147 @@ const JOB_BRANCH_DIR: &str = "autobahn-job-branches";
 
 /// File name for `branch`: its bytes in hex, since a branch name contains `/`.
 fn job_branch_file(common: &Path, branch: &str) -> PathBuf {
-    let hex: String = branch.bytes().map(|b| format!("{b:02x}")).collect();
-    common.join(JOB_BRANCH_DIR).join(hex)
+    common.join(JOB_BRANCH_DIR).join(job_branch_name(branch))
+}
+
+/// File name for `branch`: its bytes in hex.
+fn job_branch_name(branch: &str) -> String {
+    branch.bytes().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A directory held open by descriptor, with the operations on the names inside
+/// it that the records need.
+///
+/// A worker can replace `<common>/autobahn-job-branches` with a symlink of its
+/// choosing. Checking that the path is a directory and then opening a path in it
+/// by name leaves a window in which the check and the use disagree; opening the
+/// directory once, with `O_NOFOLLOW | O_DIRECTORY`, and resolving every name
+/// relative to that descriptor closes it: the names are resolved in the directory
+/// that was opened, whatever occupies the path afterwards.
+struct DirFd(libc::c_int);
+
+impl DirFd {
+    /// Open `path` as a directory, without following a symlink.
+    fn open(path: &Path) -> std::io::Result<Self> {
+        Self::open_at(None, path)
+    }
+
+    fn open_at(parent: Option<&Self>, path: &Path) -> std::io::Result<Self> {
+        let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        let base = parent.map(|p| p.0).unwrap_or(libc::AT_FDCWD);
+        let fd = unsafe {
+            libc::openat(
+                base,
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self(fd))
+    }
+
+    fn make_subdir(&self, name: &str) -> std::io::Result<()> {
+        let name = std::ffi::CString::new(name.as_bytes()).unwrap();
+        let rc = unsafe { libc::mkdirat(self.0, name.as_ptr(), 0o777) };
+        if rc < 0 {
+            let e = std::io::Error::last_os_error();
+            // Another process made it first, which is the point of sharing it.
+            if e.raw_os_error() == Some(libc::EEXIST) {
+                return Ok(());
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    fn unlink(&self, name: &str) -> std::io::Result<()> {
+        let name = std::ffi::CString::new(name.as_bytes()).unwrap();
+        let rc = unsafe { libc::unlinkat(self.0, name.as_ptr(), 0) };
+        if rc < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn rename(&self, from: &str, to: &str) -> std::io::Result<()> {
+        let from = std::ffi::CString::new(from.as_bytes()).unwrap();
+        let to = std::ffi::CString::new(to.as_bytes()).unwrap();
+        let rc = unsafe { libc::renameat(self.0, from.as_ptr(), self.0, to.as_ptr()) };
+        if rc < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Open a name in this directory, without following a symlink and without
+    /// blocking on a FIFO. The descriptor is owned by the returned `File`.
+    fn open_file(&self, name: &str, flags: libc::c_int) -> std::io::Result<std::fs::File> {
+        use std::os::fd::FromRawFd;
+        let name = std::ffi::CString::new(name.as_bytes()).unwrap();
+        let fd = unsafe { libc::openat(self.0, name.as_ptr(), flags | libc::O_NOFOLLOW, 0o666) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: ownership of the descriptor passes to the file, which closes it.
+        Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+    }
+
+    /// The names of the entries, in no particular order. A directory that cannot
+    /// be listed has none, as it did not.
+    fn names(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        unsafe {
+            // `fdopendir` takes ownership of the descriptor it is given, so a
+            // copy is handed to it and left for `closedir` to close.
+            let dup = libc::dup(self.0);
+            if dup < 0 {
+                return out;
+            }
+            let dir = libc::fdopendir(dup);
+            if dir.is_null() {
+                libc::close(dup);
+                return out;
+            }
+            loop {
+                let e = libc::readdir(dir);
+                if e.is_null() {
+                    break;
+                }
+                let name = std::ffi::CStr::from_ptr(std::ptr::addr_of!((*e).d_name).cast());
+                if let Ok(name) = name.to_str() {
+                    out.push(name.to_string());
+                }
+            }
+            libc::closedir(dir);
+        }
+        out
+    }
+}
+
+impl Drop for DirFd {
+    fn drop(&mut self) {
+        unsafe {
+            libc::close(self.0);
+        }
+    }
+}
+
+/// Open `<common>/autobahn-job-branches`, creating it if no process has yet.
+/// Without `create`, a directory that is not there is an error rather than one
+/// that is made.
+fn open_job_branch_dir(common: &Path, create: bool) -> Result<DirFd> {
+    let common_fd = DirFd::open(common)
+        .with_context(|| format!("opening {}", common.display()))?;
+    if create {
+        common_fd.make_subdir(JOB_BRANCH_DIR).with_context(|| {
+            format!("creating {}", common.join(JOB_BRANCH_DIR).display())
+        })?;
+    }
+    DirFd::open_at(Some(&common_fd), Path::new(JOB_BRANCH_DIR))
+        .with_context(|| format!("opening {}", common.join(JOB_BRANCH_DIR).display()))
 }
 
 /// Record `branch` as one dispatch creates, with the `remote` and `merge`
@@ -391,7 +530,6 @@ pub async fn job_branch_values(repo: &Repo, branch: &str) -> Option<(String, Str
 /// Write the record file for `branch`; returns the common git directory.
 async fn write_job_record(repo: &Repo, branch: &str, remote: &str, merge: &str) -> Result<PathBuf> {
     let common = common_dir(repo).await?;
-    let path = job_branch_file(&common, branch);
     // The file name is the branch's hex, two characters a byte, and a file
     // name is limited to 255 bytes, so longer branch names are refused
     // (dispatch checks this before it creates the worktree).
@@ -402,26 +540,26 @@ async fn write_job_record(repo: &Repo, branch: &str, remote: &str, merge: &str) 
         );
     }
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let dir = path.parent().context("record has no parent")?;
-    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    // A worker can replace the directory or the temporary file with a link;
-    // neither is followed.
-    let meta =
-        std::fs::symlink_metadata(dir).with_context(|| format!("reading {}", dir.display()))?;
-    if !meta.is_dir() {
-        bail!("{} is not a directory", dir.display());
+    // The record directory, its temporary file and the record are all reached
+    // through the one open descriptor, so a worker cannot swap the directory
+    // for a link between the check and the write, nor aim the temporary file
+    // or the record at another place by putting a link in its way.
+    let dir = open_job_branch_dir(&common, true)?;
+    let name = job_branch_name(branch);
+    let tmp = format!("{name}.tmp");
+    let mut f = dir
+        .open_file(&tmp, libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC)
+        .with_context(|| format!("writing {}", common.join(JOB_BRANCH_DIR).join(&tmp).display()))?;
+    if !f.metadata().map_err(std::io::Error::other)?.is_file() {
+        bail!(
+            "{} is not a regular file; the record was not written",
+            common.join(JOB_BRANCH_DIR).join(&name).display()
+        );
     }
-    let tmp = path.with_extension("tmp");
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&tmp)
-        .and_then(|mut f| f.write_all(format!("{remote}\n{merge}\n").as_bytes()))
-        .with_context(|| format!("writing {}", tmp.display()))?;
-    std::fs::rename(&tmp, &path).with_context(|| format!("renaming to {}", path.display()))?;
+    f.write_all(format!("{remote}\n{merge}\n").as_bytes())
+        .with_context(|| format!("writing {tmp}"))?;
+    dir.rename(&tmp, &name)
+        .with_context(|| format!("renaming to {}", job_branch_file(&common, branch).display()))?;
     Ok(common)
 }
 
@@ -433,7 +571,19 @@ pub const MAX_JOB_BRANCH_LEN: usize = 120;
 /// `repo`'s common git directory.
 pub async fn has_job_branch_record(repo: &Repo, branch: &str) -> bool {
     match common_dir(repo).await {
-        Ok(common) => job_branch_file(&common, branch).exists(),
+        Ok(common) => record_exists(&common, branch),
+        Err(_) => false,
+    }
+}
+
+/// Whether a record for `branch` is there, without following a link that
+/// replaces either the directory or the record.
+fn record_exists(common: &Path, branch: &str) -> bool {
+    match open_job_branch_dir(common, false) {
+        Ok(dir) => dir
+            .open_file(&job_branch_name(branch), libc::O_RDONLY)
+            .ok()
+            .is_some_and(|f| f.metadata().is_ok_and(|m| m.is_file())),
         Err(_) => false,
     }
 }
@@ -442,7 +592,12 @@ pub async fn has_job_branch_record(repo: &Repo, branch: &str) -> bool {
 /// after removing the config dispatch wrote for it.
 pub async fn forget_job_branch(repo: &Repo, branch: &str) {
     if let Ok(common) = common_dir(repo).await {
-        let _ = std::fs::remove_file(job_branch_file(&common, branch));
+        // Removing a name in the opened directory rather than at a path: a
+        // worker cannot aim the removal by putting a link where the record
+        // or the directory belongs.
+        if let Ok(dir) = open_job_branch_dir(&common, false) {
+            let _ = dir.unlink(&job_branch_name(branch));
+        }
         // The directory stays: removing it races with another process's
         // `register_job_branch` between its create_dir_all and its write.
         if let Ok(mut s) = JOB_BRANCHES.lock() {
@@ -455,19 +610,29 @@ pub async fn forget_job_branch(repo: &Repo, branch: &str) {
 /// dispatch wrote.
 fn read_job_branches(common: &Path) -> BTreeMap<String, (String, String)> {
     let mut out = BTreeMap::new();
-    let Ok(rd) = std::fs::read_dir(common.join(JOB_BRANCH_DIR)) else {
+    let Ok(dir) = open_job_branch_dir(common, false) else {
         return out;
     };
-    for e in rd.flatten() {
-        let Some(name) = e.file_name().to_str().and_then(unhex) else {
+    for name in dir.names() {
+        let Some(branch) = unhex(&name) else {
             continue;
         };
-        let Some(body) = read_record(&e.path()) else {
+        let Some(body) = dir.open_file(&name, libc::O_RDONLY).ok().and_then(|f| {
+            use std::io::Read;
+            // A record is a regular file of two short lines; a FIFO a worker
+            // put in its place is opened without blocking and is not read.
+            if !f.metadata().is_ok_and(|m| m.is_file()) {
+                return None;
+            }
+            let mut body = String::new();
+            f.take(MAX_RECORD_BYTES).read_to_string(&mut body).ok()?;
+            Some(body)
+        }) else {
             continue;
         };
         let mut lines = body.lines();
         if let (Some(remote), Some(merge)) = (lines.next(), lines.next()) {
-            out.insert(name, (remote.to_string(), merge.to_string()));
+            out.insert(branch, (remote.to_string(), merge.to_string()));
         }
     }
     out
@@ -475,26 +640,6 @@ fn read_job_branches(common: &Path) -> BTreeMap<String, (String, String)> {
 
 /// Most bytes read from a record file. A record is two short lines.
 const MAX_RECORD_BYTES: u64 = 1024;
-
-/// The text of a record file, if it is a regular file. A worker can put a
-/// FIFO or a symlink where a record belongs; the file is opened without
-/// blocking and without following a link, and the type is checked on the open
-/// handle, so there is no gap between the check and the read.
-fn read_record(path: &Path) -> Option<String> {
-    use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
-    let f = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
-        .open(path)
-        .ok()?;
-    if !f.metadata().ok()?.is_file() {
-        return None;
-    }
-    let mut body = String::new();
-    f.take(MAX_RECORD_BYTES).read_to_string(&mut body).ok()?;
-    Some(body)
-}
 
 /// Why a watched file was not read.
 #[derive(Debug, Clone, PartialEq)]
@@ -1967,6 +2112,13 @@ mod tests {
                 .is_err()
         );
         assert_eq!(elsewhere.read_dir().unwrap().count(), 0);
+        // Nor is a record read from, or removed from, whatever the link
+        // replaces the directory with. The names are resolved relative to the
+        // descriptor opened for the directory, not at the path.
+        assert!(!read_job_branches(&common).contains_key("task/m"));
+        assert!(!has_job_branch_record(&r, "task/m").await);
+        forget_job_branch(&r, "task/l").await;
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
     }
 
     /// A job id suffix is exactly what dispatch generates.
