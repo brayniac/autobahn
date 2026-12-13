@@ -191,6 +191,7 @@ fn review(t: &str, attempt: &str, agent: Option<&str>) -> ReviewArgs {
             ..Default::default()
         }),
         prompt_template: None,
+        tier: None,
         prompt_template_version: None,
         reviewer_agent_id: agent.map(str::to_string),
         reviewer_session_id: None,

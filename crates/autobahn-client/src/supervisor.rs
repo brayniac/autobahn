@@ -94,6 +94,14 @@ pub struct Hooks {
     /// Overrides the 10 s progress check interval.
     #[serde(default)]
     pub progress_every_ms: Option<u64>,
+    /// Each progress check's read of the worktree's `HEAD` waits this long
+    /// before it starts. Debug builds only.
+    #[serde(default)]
+    pub head_delay_ms: Option<u64>,
+    /// Overrides the 10 s a progress check waits for `HEAD`. Debug builds
+    /// only.
+    #[serde(default)]
+    pub head_timeout_ms: Option<u64>,
     /// Overrides the 60 s between SIGTERM and SIGKILL at the deadline.
     #[serde(default)]
     pub term_grace_ms: Option<u64>,
@@ -2255,6 +2263,20 @@ async fn prepare(sup: &Sup, prep: &mut Prepared) -> Result<(File, File)> {
             .git(&["remote", "get-url", &spec.remote])
             .await
             .with_context(|| format!("no remote named {:?}", spec.remote))?;
+        // The remote still fetches from the URL dispatch resolved it by: a
+        // worker running while this job waited in its queue can have
+        // changed it since (AB-192).
+        if let Some(want) = &spec.remote_url
+            && crate::git::normalize_url(&url) != crate::git::normalize_url(want)
+        {
+            bail!(
+                "remote {} fetches from {}, not from {want}, the repository dispatch chose it \
+                 for; not starting the job (an earlier job's worker can leave a `git remote \
+                 set-url` or `url.<base>.insteadOf` in the repository's config)",
+                spec.remote,
+                autobahn_types::redact_repo_url(&url),
+            );
+        }
         crate::dispatch::check_push_config(
             &push_target,
             &spec.remote,
@@ -2493,6 +2515,12 @@ async fn worker_stage(
         sup.worktree().join(HANDOFF_FILE),
         pgid.map(|p| p as i32),
     );
+    if cfg!(debug_assertions) {
+        probe.slow_head(
+            sup.hooks.head_delay_ms.map(Duration::from_millis),
+            sup.hooks.head_timeout_ms.map(Duration::from_millis),
+        );
+    }
     // Where things stand at the start; changes from here are progress.
     probe.check().await;
     // A claude-stream-json worker has finished at its final result event;
@@ -2525,6 +2553,8 @@ async fn worker_stage(
     let mut poll = tokio::time::interval(Duration::from_secs(1));
     poll.tick().await;
     let mut check = tokio::time::interval(sup.hooks.progress_every());
+    // A check that overran is not followed by one for each tick it missed.
+    check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     check.tick().await;
     let grace = sup.hooks.term_grace();
     // Write the deadline fields again when one moves by more than this:

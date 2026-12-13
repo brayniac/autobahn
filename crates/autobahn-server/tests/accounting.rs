@@ -375,3 +375,63 @@ async fn review_usage_is_bounded() {
         (Some(3), None, None)
     );
 }
+
+/// Reviews are rolled up by prompt_template, so review tiers
+/// (`cs:review/t1`, `cs:review/t2`, AB-149) compare by cost and verdict,
+/// and each review line of a task names its template.
+#[tokio::test]
+async fn project_rollup_groups_reviews_by_template() {
+    let w = world().await;
+    let t = task(&w).await;
+    let a1 = attempt(&w, &t, pi_turn(1, 1, 0.0), dataset::PI_SESSION, "m").await;
+    let a2 = attempt(&w, &t, pi_turn(1, 1, 0.0), dataset::PI_SESSION, "m").await;
+    let with = |v, tmpl: Option<&str>, out, cost| NewReview {
+        prompt_template: tmpl.map(str::to_string),
+        ..review(v, Some(review_usage(out, cost)))
+    };
+    for (a, r) in [
+        (&a1, with(Verdict::Reject, Some("cs:review/t2"), 300, 3.0)),
+        (&a2, with(Verdict::Accept, Some("cs:review/t1"), 50, 0.5)),
+        (&a2, with(Verdict::Accept, Some("cs:review/t2"), 200, 2.0)),
+        (&a2, with(Verdict::Accept, None, 10, 0.1)),
+    ] {
+        w.svc.review_attempt(&w.reviewer, &t, a, &r).await.unwrap();
+    }
+    let p = w.svc.project_usage(&w.alice, "WEB").await.unwrap();
+    let got: Vec<_> = p
+        .review_templates
+        .iter()
+        .map(|x| {
+            (
+                x.prompt_template.as_deref(),
+                x.reviews,
+                x.accepted,
+                x.rejected,
+                x.totals.output_tokens,
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            (None, 1, 1, 0, 10),
+            (Some("cs:review/t1"), 1, 1, 0, 50),
+            (Some("cs:review/t2"), 2, 1, 1, 500),
+        ]
+    );
+    let u = w.svc.task_usage(&w.alice, &t).await.unwrap();
+    let tmpl: Vec<_> = u
+        .reviews
+        .iter()
+        .map(|r| r.prompt_template.as_deref())
+        .collect();
+    assert_eq!(
+        tmpl,
+        vec![
+            Some("cs:review/t2"),
+            Some("cs:review/t1"),
+            Some("cs:review/t2"),
+            None
+        ]
+    );
+}

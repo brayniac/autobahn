@@ -307,6 +307,16 @@ pub struct WorkerInfo {
 
 /// Set in a dispatched worker's environment to the job id.
 pub const WORKER_ENV: &str = "AUTOBAHN_WORKER";
+/// Set in a `gateway = true` worker's environment to `[gateway].url`
+/// (docs/inference-gateway.md, A2).
+pub const GATEWAY_URL_ENV: &str = "AUTOBAHN_GATEWAY_URL";
+/// Set in a `gateway = true` worker's environment to the token read from
+/// `[gateway].token_file` when the task is dispatched
+/// (docs/inference-gateway.md, A2).
+pub const GATEWAY_TOKEN_ENV: &str = "AUTOBAHN_GATEWAY_TOKEN";
+/// Set in every dispatched worker's environment to the server's ref for
+/// the task (docs/inference-gateway.md, A3).
+pub const TASK_ENV: &str = "AUTOBAHN_TASK";
 /// Set in a dispatched worker's environment to the dispatching client's
 /// state directory; `autobahn-client` reads it as `--state-dir`.
 pub const STATE_DIR_ENV: &str = "AUTOBAHN_STATE_DIR";
@@ -337,7 +347,7 @@ struct ConfigSource {
 }
 
 /// Options for one job ([`Dispatcher::dispatch_opts`]).
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct JobOptions {
     /// Commit and push nothing the worker leaves (`Spec::no_push`).
     pub no_push: bool,
@@ -353,6 +363,13 @@ pub struct JobOptions {
     /// pass is whichever took the project's lock, often not the project's
     /// lead (AB-183).
     pub no_session: bool,
+    /// The repository URL the job's remote must fetch from, in place of the
+    /// project's `repo`, for a task with no handoff whose work is in another
+    /// repository (an AB task in brayniac/infra). Set by the lead's dispatch
+    /// call; recorded as `Spec::remote_url` and checked at spawn. A task with
+    /// a handoff is refused when it differs from the handoff's `code.repo`
+    /// (AB-192).
+    pub repo_url: Option<String>,
 }
 
 /// How a [`Dispatcher`] is built beyond its config.
@@ -437,6 +454,7 @@ struct Prepared {
     stdin_prompt: bool,
     isolation_env: Vec<(String, String)>,
     base_code: Option<CodeRef>,
+    remote_url: Option<String>,
 }
 
 impl Dispatcher {
@@ -871,6 +889,15 @@ impl Dispatcher {
             bail!("{m}; {MISSING_ENV_FIX}");
         }
         let token = w.resolve_token(worker, &self.parent_env)?;
+        // A `gateway = true` worker's inference goes to the `[gateway]`
+        // endpoint. Resolve the URL and read the token file here, before
+        // the claim, so a missing or unreadable token file fails the
+        // dispatch with the task unchanged (docs/inference-gateway.md, A2).
+        let gateway_env = if w.gateway {
+            cfg.gateway.resolve(worker)?
+        } else {
+            Vec::new()
+        };
         let tracker = Arc::new(Tracker::new(server, &token));
         let repo = Repo::open(repo_dir).await?;
         let who: Value = tracker.call("whoami", json!({})).await?;
@@ -1039,11 +1066,34 @@ impl Dispatcher {
                     .await;
             }
         };
-        // 7.
-        let mut prepared = match self
-            .prepare(&repo, &w, worker, task, &claim, &id, &worktree)
+        // 7. The project's repository URL anchors the remote of a task with
+        // no handoff (AB-192), unless the dispatch names one (`repo_url`). A
+        // `no_push` job (a maintainer sweep's triage) runs in `maintain`'s
+        // `--repo` directory, which need not be a clone of the project's
+        // repository, and pushes nothing, so it is not anchored.
+        let prepared = async {
+            let project_repo = if let Some(url) = &opts.repo_url {
+                Some(url.clone())
+            } else if opts.no_push {
+                None
+            } else {
+                let project = claim.task["project"].as_str().unwrap_or_default();
+                crate::project_repo(&tracker, project).await?
+            };
+            self.prepare(
+                &repo,
+                &w,
+                worker,
+                task,
+                &claim,
+                &id,
+                &worktree,
+                project_repo.as_deref(),
+                opts.repo_url.is_some(),
+            )
             .await
-        {
+        };
+        let mut prepared = match prepared.await {
             Ok(p) => p,
             Err(e) => {
                 release_prior(&e).await;
@@ -1096,6 +1146,7 @@ impl Dispatcher {
             remote: prepared.remote.clone(),
             remote_branch: prepared.remote_branch.clone(),
             base_code: prepared.base_code.clone(),
+            remote_url: prepared.remote_url.clone(),
             warnings: prepared.warnings.clone(),
             prior_state: prior_state.clone(),
             retry_delays_ms: self
@@ -1151,6 +1202,13 @@ impl Dispatcher {
         // worker starts reads it and refuses pickup, checkpoint and
         // dispatch (see mcp.rs).
         worker_env.push((WORKER_ENV.into(), id.clone()));
+        // The server's ref for the task, after the allowlist: pi's tagging
+        // headers read it (docs/inference-gateway.md, A3).
+        worker_env.push((TASK_ENV.into(), task.to_string()));
+        // After the allowlist, like WORKER_ENV, so the worker's `env` list
+        // and the billing filter cannot drop them (docs/inference-gateway.md,
+        // A2).
+        worker_env.extend(gateway_env);
         let payload = Payload {
             token: Some(token),
             worker_env,
@@ -1663,7 +1721,9 @@ impl Dispatcher {
 
     /// The checks and choices `dispatch` makes before the worktree exists:
     /// the base, the branches, the prompt, the handoff-path check, hook
-    /// isolation, and the command.
+    /// isolation, and the command. `project_repo` is the repository URL
+    /// recorded on the task's project, if any, or the dispatch's `repo_url`
+    /// when `from_dispatch`.
     #[allow(clippy::too_many_arguments)]
     async fn prepare(
         &self,
@@ -1674,6 +1734,8 @@ impl Dispatcher {
         claim: &Claim,
         id: &str,
         worktree: &Path,
+        project_repo: Option<&str>,
+        from_dispatch: bool,
     ) -> Result<Prepared> {
         // Start from the latest handoff's commit when it is in this
         // repository, else from HEAD. The handoff's branch, when it names
@@ -1685,8 +1747,25 @@ impl Dispatcher {
         let mut base = "HEAD".to_string();
         let mut remote_branch = format!("task/{}", task.to_ascii_lowercase());
         let remote;
+        // The URL the job's remote must fetch from, checked again at spawn
+        // (`Spec::remote_url`).
+        let mut remote_url = None;
         if let Some(c) = &code {
+            // The handoff's repository decides; a `repo_url` naming another
+            // one is a mistake in the dispatch, not an override.
+            if from_dispatch
+                && let Some(url) = project_repo
+                && normalize_url(url) != normalize_url(&c.repo)
+            {
+                bail!(
+                    "repo_url {url} differs from the repository of the task's latest handoff \
+                     ({}); a task with a handoff pushes to the handoff's repository, so omit \
+                     repo_url or pass that URL",
+                    c.repo
+                );
+            }
             remote = find_remote(repo, &c.repo).await?;
+            remote_url = Some(c.repo.clone());
             let refspec = c
                 .branch
                 .as_deref()
@@ -1700,6 +1779,30 @@ impl Dispatcher {
             if let Some(b) = &c.branch {
                 remote_branch = b.clone();
             }
+        } else if let Some(url) = project_repo {
+            // A task with no handoff pushes to the remote whose fetch URL is
+            // the project's repository URL, not to the default remote: a
+            // worker can leave `git remote set-url` or a
+            // `url.<base>.insteadOf` in the repository's config, and the
+            // default remote would then fetch from and push to wherever it
+            // points (AB-192). `git remote get-url` applies `insteadOf`.
+            remote = find_remote(repo, url).await.with_context(|| {
+                if from_dispatch {
+                    format!(
+                        "the dispatch's repo_url is {url}, and dispatch pushes a task with no \
+                         handoff only to a remote that fetches from it"
+                    )
+                } else {
+                    format!(
+                        "the task's project records repository {url}, and dispatch pushes a \
+                         task with no handoff only to a remote that fetches from it (an earlier \
+                         job's worker can leave a `git remote set-url` or `url.<base>.insteadOf` \
+                         in the repository's config); for a task whose work is in another \
+                         repository, dispatch with repo_url set to that repository's URL"
+                    )
+                }
+            })?;
+            remote_url = Some(url.to_string());
         } else {
             remote = repo.default_remote().await?;
         }
@@ -1810,6 +1913,7 @@ impl Dispatcher {
             stdin_prompt,
             isolation_env: isolation.env().to_vec(),
             base_code: code,
+            remote_url,
         })
     }
 

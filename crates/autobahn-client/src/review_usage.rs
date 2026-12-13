@@ -180,6 +180,11 @@ pub struct ReviewArgs {
     pub agent: Option<AgentInfo>,
     /// A short name for the reviewer's brief, such as "cs:review".
     pub prompt_template: Option<String>,
+    /// The review tier the review ran at (`review_tier`'s `use_tier`, T1
+    /// for a T0 the owner did not waive). Sets `prompt_template` to the
+    /// tier's template, `cs:review/t1` or `cs:review/t2`; with
+    /// `prompt_template` also given, the two must agree.
+    pub tier: Option<crate::review_tier::Tier>,
     /// The sha256 of that brief as committed.
     pub prompt_template_version: Option<String>,
     /// The Claude Code subagent that did the review (the Agent tool's
@@ -230,6 +235,26 @@ pub(crate) fn refuse_old_server(mark: &LeadMark, agent: &str) -> Result<()> {
     Ok(())
 }
 
+/// The `prompt_template` of a review at `tier`, checked against one given.
+fn template_for(
+    tier: Option<crate::review_tier::Tier>,
+    given: Option<String>,
+) -> Result<Option<String>> {
+    use crate::review_tier::Tier;
+    let Some(tier) = tier else { return Ok(given) };
+    if tier == Tier::T0 {
+        bail!(
+            "a T0 attempt has no review unless the owner waives it; a review run without the \
+             waiver is at T1: pass tier T1"
+        );
+    }
+    let t = tier.template();
+    match given {
+        Some(g) if g != t => bail!("prompt_template {g:?} does not match tier {tier:?} ({t})"),
+        _ => Ok(Some(t.to_string())),
+    }
+}
+
 /// The project key of task reference `task` ("WEB-12" is "WEB").
 fn project_of(task: &str) -> Result<&str> {
     task.rsplit_once('-')
@@ -262,6 +287,7 @@ impl Client {
             ),
             _ => {}
         }
+        let prompt_template = template_for(a.tier, a.prompt_template)?;
         let mut review = NewReview {
             verdict: a.verdict,
             findings: a.findings,
@@ -269,7 +295,7 @@ impl Client {
             corrected_handoff: a.corrected_handoff,
             corrected_by: a.corrected_by,
             agent: a.agent,
-            prompt_template: a.prompt_template,
+            prompt_template,
             prompt_template_version: a.prompt_template_version,
             usage: a.usage,
             usage_window: None,
@@ -387,6 +413,30 @@ mod tests {
         assert!(subagent_usage(p.path(), "a7c79c42dddf459cd", Some("s1")).is_ok());
         let e = subagent_usage(p.path(), "a7c79c42dddf459cd", Some("s2")).unwrap_err();
         assert!(format!("{e}").contains("no transcript"), "{e}");
+    }
+
+    #[test]
+    fn the_tier_sets_the_template() {
+        use crate::review_tier::Tier;
+        assert_eq!(template_for(None, None).unwrap(), None);
+        assert_eq!(
+            template_for(None, Some("cs:review".into()))
+                .unwrap()
+                .as_deref(),
+            Some("cs:review")
+        );
+        assert_eq!(
+            template_for(Some(Tier::T1), None).unwrap().as_deref(),
+            Some("cs:review/t1")
+        );
+        assert_eq!(
+            template_for(Some(Tier::T2), Some("cs:review/t2".into()))
+                .unwrap()
+                .as_deref(),
+            Some("cs:review/t2")
+        );
+        assert!(template_for(Some(Tier::T1), Some("cs:review".into())).is_err());
+        assert!(template_for(Some(Tier::T0), None).is_err());
     }
 
     #[test]

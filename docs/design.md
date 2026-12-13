@@ -1093,11 +1093,41 @@ repository, not a hostile worker: `normalize_url` drops the port, a
 `<helper>::` prefix, and treats a relative path such as `github.com/a/b` as
 that host's repository; other config can still redirect a push or run a
 program during it (`core.gitProxy`, `remote.<r>.proxy`, `http.proxy`,
-`remote.<r>.vcs`, credential helpers); and a fetch URL (`remote.<r>.url`, `url.<base>.insteadOf`) a worker
-left in the repository's config is what the next job reads at spawn and
-pushes to. A job whose task has a handoff finds its remote by the handoff's
-`code.repo` (`find_remote`), so it is refused when that URL is gone; a task
-with no handoff uses the default remote whatever its URL.
+`remote.<r>.vcs`, credential helpers).
+
+A fetch URL (`remote.<r>.url`, or a `url.<base>.insteadOf` that rewrites it) a
+worker left in the repository's config is what the next job's remote reads,
+so the remote is chosen by URL where dispatch has one (AB-192):
+
+- A task with a handoff uses the remote whose fetch URL is the handoff's
+  `code.repo` (`find_remote`), and the dispatch is refused when none is.
+- A task with no handoff, whose project records a repository URL (the
+  project's `repo`, as `pickup` and `complete` use it), uses the remote whose
+  fetch URL is that URL: "the task's project records repository <url>, and
+  dispatch pushes a task with no handoff only to a remote that fetches from
+  it". The remote need not be the branch's upstream. This refuses a task
+  whose work is in a repository other than its project's (an AB task in
+  brayniac/infra, dispatched into an infra checkout).
+- The `dispatch` tool's optional `repo_url` replaces the project's repository
+  URL for a task with no handoff, for that case: the remote must fetch from
+  `repo_url`, else "the dispatch's repo_url is <url>, and dispatch pushes a
+  task with no handoff only to a remote that fetches from it". It is an
+  argument of the lead's dispatch call, so a worker cannot set it through the
+  repository's config or client.toml. For a task with a handoff, a `repo_url`
+  that differs from `code.repo` (after `normalize_url`) is refused: "repo_url
+  <url> differs from the repository of the task's latest handoff".
+- A task with no handoff in a project with no repository URL, and a `no_push`
+  job (a maintainer sweep's triage, which runs in `maintain`'s `--repo`
+  directory or working directory and pushes nothing), use the default remote
+  whatever its URL.
+
+`git remote get-url` applies `insteadOf`, so the comparison sees the URL git
+would fetch from. URLs are compared after `git::normalize_url`. The spec
+records the URL as `remote_url`, and `supervisor::prepare` compares the
+remote's fetch URL with it again at spawn, before `check_push_config`, so a
+job that waited in its worker's queue while another worker changed the
+remote is refused: "remote <r> fetches from <url>, not from <url>, the
+repository dispatch chose it for; not starting the job".
 
 At most the first 1 KiB of a record file is read; anything that is not a
 regular file is skipped.
@@ -2341,7 +2371,10 @@ version, the rendered command, the repository root, base, branch names,
 retry delays (`dispatch.rs:206-207`, which tests set short). `base_code` is
 the `CodeRef` the job started from, `claim.latest_handoff.code`
 (`dispatch.rs:477`), or null when the latest handoff had none or there was
-no handoff ("A handoff without the job's commit", below). The
+no handoff ("A handoff without the job's commit", below). `remote_url`
+is the URL the job's remote must fetch from at spawn: `base_code.repo`, else
+the dispatch's `repo_url`, else the project's repository URL, else absent and
+not checked (AB-192). The
 supervisor's stdin carries what must not be on disk: the token and the
 worker's environment (already filtered by `worker_env`, with
 `isolation.env()`, `AUTOBAHN_HANDOFF_PATH`, `AUTOBAHN_JOB_DIR`,
@@ -3633,6 +3666,12 @@ progress:
   `pi-session-jsonl` worker.
 - The worktree's `HEAD` (`git rev-parse --verify HEAD`): a new commit.
 - `.autobahn-handoff.md`: its length and modification time.
+
+The files and the process group are read first, then `HEAD`, and each of the
+two parts has its own 10 s timeout (AB-194). A git call that times out or
+fails leaves `HEAD` as last read, so it does not hide the other changes. A
+timeout of either part is written to `supervisor.log`. When the file reads
+time out, the check finds nothing.
 
 It also counts as progress when a member of the worker's process group has a
 live child in another process group. This is the rule for a worker waiting on
@@ -5408,13 +5447,20 @@ tool-use id in the request's `_meta["claudecode/toolUseId"]`, and the
 caller's transcript already holds an assistant `tool_use` block with that
 id when the call arrives (captured with Claude Code 2.1.346 in
 `crates/autobahn-client/tests/fixtures/claude-code-mcp-tool-call.json`).
-The client reads the last 256 KiB of the session transcripts under
-`<profile>/projects/*/` modified in the last 10 minutes (at most 64, newest
-first) and keeps those holding that block. When exactly one does and it is
-not the default's, the call records the default's new messages, then that
-session's; the result names the session recorded in `session_id`, the
-default in `switched_from` and what was recorded of it in
-`default_session`, and the background timer moves from the default to the
+The client searches the sessions under `<profile>/projects/*/` whose
+transcript or a subagent's transcript was modified in the last 10 minutes
+(at most 64, newest first) for the block, reading only those transcripts
+modified in that window. It reads each from the end, 256 KiB at a time,
+and stops at 16 MiB, at the start of the file, or after a chunk whose
+earliest line is timed before the window, whichever comes first. A call
+a subagent made holds its block in
+`<session>/subagents/agent-<agent>.jsonl`, which is searched too, and is
+attributed to the parent session, since that session's recording reads
+its whole subagent directory. When exactly one session holds the block
+and it is not the default's, the call records the default's new messages,
+then that session's; the result names the session recorded in
+`session_id`, the default in `switched_from` and what was recorded of it
+in `default_session`, and the background timer moves from the default to the
 session recorded. With no tool-use id in the request, or no transcript or
 several holding it, the call records the default and the note says which
 case it was. A transcript is never taken for being newer: two Claude Code
@@ -5471,7 +5517,11 @@ model and of their reviews divided by the accepted tasks. Its `lead` field
 reports the project's lead-session usage as a whole: every window in
 `totals`, split into `attributed` (windows attributed to one task) and
 `unattributed`, and the number of sessions. Lead usage is not split among
-workers. `task_usage` lists the lead windows attributed to the task in
+workers. Its `review_templates` field groups every review of the
+project's attempts by `prompt_template` (reviews, accepts, rejects and
+usage), which compares review tiers (see "Review tiers");
+`task_usage`'s review lines carry the template too. `task_usage` lists the
+lead windows attributed to the task in
 `lead_windows`, sums them in `lead_totals`, and includes them in `total`.
 
 `usage_by_day` (MCP) and `GET /api/projects/{key}/usage/daily` return a
@@ -5595,6 +5645,82 @@ trailing whitespace, a version that is not 64 lowercase hex characters,
 the sha256 of empty input (what a hash command prints when it read
 nothing), and either field over 256 bytes. Attempts follow the same
 rules.
+
+### Review tiers
+
+autobahn-client's `review_tier` (MCP) decides how deep the review of a
+worker's attempt should be (AB-149). It diffs `base` (the job's
+`base_commit`) to `head` (default HEAD) and returns one of three tiers:
+
+| Tier | Review | When |
+| --- | --- | --- |
+| T0, mechanical | Waived only with the owner's agreement; without it, reviewed at T1. | Every changed file is a lockfile, a manifest (`Cargo.toml`, `package.json`, `pyproject.toml`) whose only changed lines are `version` lines, or `CHANGELOG.md`, and at least one is a lockfile or manifest. |
+| T1, light | The brief in the delegate skill's `references/review-t1.md`: every handoff claim against the diff, a mutation check of every changed or added test, and the merge and gates. | Every changed file is a doc or a test file, and none is under a `src/` directory. |
+| T2, full | Every `cs:review` mandate. | Anything else, and always when an always-full rule matches. |
+
+The always-full rules give T2 whatever the diff's size and are checked
+first:
+
+- `head` does not contain `base` (base is not an ancestor of head);
+- a changed path matches a `full_paths` glob;
+- an added or removed line of a file that is not a doc (test files
+  included) contains a `full_identifiers` substring (case-sensitive);
+- the changed lines of a text file could not be read from the patch (its
+  line count from `--numstat` does not match the lines found for its path),
+  so the identifier rule could not be applied to it. Every diff is read
+  with `--text`, so a file git would treat as binary (a NUL byte, or a
+  `binary` attribute the change adds) has its lines read too, and the
+  patch with default context, as `--numstat` counts with it;
+- a test file is deleted (a rename counts as a delete and an add);
+- `.autobahn/review-tiers.toml` itself changes;
+- an earlier attempt of the task has a `reject` review (`list_attempts`),
+  or `list_attempts` returned its limit of 100 attempts, so a reject of an
+  older attempt cannot be ruled out.
+
+The rules are built-in defaults (in `crates/autobahn-client/src/review_tier.rs`:
+docs are `*.md`, `docs/**` and the like; tests are `**/tests/**`, `*_test.rs`,
+`*.test.ts` and the like; migrations, `*.sql`, force-push, `git push`,
+`remove_dir_all`, `DROP TABLE`, `DELETE FROM` always full) plus the
+repository's `.autobahn/review-tiers.toml`, whose lists (`doc_paths`,
+`test_paths`, `full_paths`, `full_identifiers`) add to the defaults. Its
+`light_docs = false` (default true) makes T1 test files only: any doc in
+the diff, the changelog included, gives T2. This repository sets it,
+because the calibration found T1 missed blocking findings in doc diffs. The file
+is read at `base`, not at `head`: a change that edits it is T2, and the edit
+does not apply to its own diff. A `base` older than the file reads only the
+defaults, which can give a lower tier than the file would (here, a doc diff
+is T1 under the defaults and T2 under the file), so the caller must pass the
+commit the attempt started from. This repository's file names its push, delete, lock and token code
+(`git.rs`, `complete.rs`, `procs.rs`, `gc.rs`, `service/auth.rs`,
+migrations, and the functions in them). A glob with no `/` matches the file
+name anywhere; `**` matches any number of whole path segments.
+
+client.toml's `[review]` table decides whether the tier is used:
+
+```toml
+[review]
+tiers = false        # default: every review is T2, and the tier is only reported
+t1_model = "..."     # model of a T1 reviewer; default the session's model
+```
+
+`review_tier` returns `tier` (the rule's), `use_tier` (`tier` with `tiers`
+on, else T2), the `prompt_template` of the review to run (`cs:review/t1`
+or `cs:review/t2`; T1's for T0), `model` for a T1 review, the reasons, and
+each file's class. autobahn-client's `review_attempt` takes `tier` (T1 or
+T2) and records it as the review's `prompt_template`; `project_usage`
+groups reviews by template in `review_templates`, so cost and verdicts
+compare by tier. Every merge still needs its recorded `/cs:review`; the
+tier decides the depth of the attempt's review, not whether one is
+recorded.
+
+`autobahn-client review-tier BASE [HEAD] [--repo DIR] [--rules FILE]`
+prints the classification offline, without the tracker (so an earlier
+reject is not counted) and without client.toml. `--rules` reads the rules
+from a file instead of the file at `base`, to classify past changes with
+today's rules.
+
+The calibration of the tiers against past reviews, and the recommendation
+on turning them on, is the autobahn doc `decisions/2026-12-13-review-tiers`.
 
 ### Changing an attempt's model
 
