@@ -9,8 +9,9 @@ prs: []
 # Recovery finishes a dead supervisor's job (job supervisors, stage 2)
 
 Status: open. The design is written in `docs/design.md`, "Stage 2: recovery
-that finishes jobs (AB-52)", and waits for review and the owner's
-agreement. Nothing is implemented.
+that finishes jobs (AB-52)" (531c7e8, 847b6d1), revised for design review
+round 1 (1e5765e), and waits for re-review and the owner's agreement.
+Nothing is implemented.
 
 ## Goal
 
@@ -35,6 +36,55 @@ watch a live worker, run `finish`, push, release and upload.
 - Recovery's deadlines use `CLOCK_UPTIME_RAW` / `CLOCK_MONOTONIC` values
   recorded in `state.json` (S6), so time asleep does not count, as for the
   live supervisor.
+- An owner whose retry budget runs out before a push or release exits at
+  its resume point and sets no `lease_lost`, so the next recovery retries
+  (S2 step 5). The 847b6d1 draft treated it as a lost lease, which after a
+  reboot with the server down sends every job's work to its side branch.
+  Owner's choice: S14 question 6.
+
+## Design review round 1 (1e5765e)
+
+Findings that changed the design:
+
+- A side handoff could be written twice: it follows a `Touched` event, so
+  the next recovery classified `Touched` again. S3 step 2 now skips it when
+  one of the job's handoffs (tagged with `agent.session_id` = job id) is
+  after the event in `lease_lost`; S8's claim that `OwnHandoff` caught it
+  was false. Row S17 corrected.
+- A stage-1 release has no job note, so it classified as `Touched` and a
+  side handoff was written over the real one. `own_release`
+  (`supervisor.rs:680-701`) stays as the fallback for releases with no
+  note; S11 agrees with S3. Row S33.
+- An unreachable server was both a lost lease and a pending release; now
+  S2 step 5 (above). Row S28 rewritten.
+- A side handoff could extend another session's lease of the same actor
+  (`handoffs.rs:254-264`); S3 step 2 skips it after such a claim. Rows S14
+  and S32.
+- `claim_task` and `release_task` are `UnsentOnly`
+  (`tracker.rs:217-226`); S2 restarts from step 1 instead of retrying them.
+- The `Released` path sets `job.code` from the handoff.
+- S5 step 2 writes `kill_reason = canceled` before killing on a `cancel`
+  file. Row S34.
+- `CONFIG_LOCK_WAIT` is raised from 5 s to 30 s for concurrent recoveries
+  (S10).
+
+Findings that corrected text or tests only:
+
+- Row S16 used `after_released`, which fires after the step-3 save
+  (`supervisor.rs:3812`); it now uses a new `after_release_call`.
+- Row S29's offset was below the 55 minutes a 60-minute claim needs; now
+  56 minutes, and the skew paragraph is corrected.
+- Row S9 uses a new `after_first_signal`; stage 1's `after_kill`
+  (`supervisor.rs:4019`) keeps its meaning.
+- Row S26 compares with the time `go` was created; the handoff file is gone.
+- S12 uses the review's own numbering (review 01a23381) and maps findings
+  3, 4, 9 and 13 to where stage 1 fixed them.
+- S10's claim about `--set-upstream`: no job push sets it (`set_upstream:
+  false` at every `PushTarget`); measured with git 2.54.0 that `git push
+  --set-upstream` and `git branch -D` exit 0 with `.git/config.lock` held.
+- S14 restated with options and recommendations; question 2 marked as an
+  amendment of a carried decision; questions 6 (unreachable server) and 7
+  (recovery from `stopping` uses the side branch) added.
 
 ## Ruled out
 
@@ -46,8 +96,12 @@ watch a live worker, run `finish`, push, release and upload.
 - Inferring a kill reason from an existing `cancel` file or a passed
   deadline (draft open question 3): it labels a worker that exited on its
   own. Reopen if `kill_reason` cannot be written before the signal.
+- Treating a spent retry budget as a lost lease (847b6d1's S2 step 4): the
+  server being down is not evidence that anyone else took the task. Reopen
+  if the owner picks option (b) of S14 question 6.
 
 ## Left to do
 
-- Owner answers to the design's S14 questions 1-5.
+- Re-review of 1e5765e.
+- Owner answers to the design's S14 questions 1-7.
 - Implement the design with the S13 test table, each mutation checked.
