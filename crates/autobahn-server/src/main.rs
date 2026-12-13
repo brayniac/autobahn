@@ -226,6 +226,15 @@ enum Cmd {
         /// completion was. By default they are dropped too.
         #[arg(long)]
         prompts_may_contain_excluded: bool,
+        /// File of model label renames, one `OLD=NEW` per line. Records
+        /// name the attempt's model as NEW where it is stored as OLD.
+        /// Without it /etc/autobahn/label-map is read if it exists.
+        #[arg(long, env = "AUTOBAHN_LABEL_MAP", value_name = "FILE")]
+        label_map_file: Option<PathBuf>,
+        /// One more rename, `OLD=NEW`, repeatable. Replaces the file's
+        /// entry for the same OLD.
+        #[arg(long = "map-label", value_name = "OLD=NEW")]
+        map_labels: Vec<String>,
     },
     /// Recompute token, turn and timing columns and the per-turn breakdown
     /// for attempts that have a stored trajectory and no usage or no
@@ -460,16 +469,23 @@ async fn main() -> anyhow::Result<()> {
             dir,
             exclude_models,
             prompts_may_contain_excluded,
+            label_map_file,
+            map_labels,
         } => {
             let opts = autobahn_server::dataset::Options {
                 exclude_models,
                 check_prompts: !prompts_may_contain_excluded,
+                map_labels: autobahn_server::dataset::label_map(
+                    label_map_file.as_deref(),
+                    &map_labels,
+                )?,
             };
             let c = autobahn_server::dataset::export(&svc, &dir, &opts).await?;
             println!(
-                "{} attempts: {} sft, {} dpo_attempts, {} dpo_handoff, {} claims written to {}",
+                "{} attempts: {} sft, {} model mismatch, {} dpo_attempts, {} dpo_handoff, {} claims written to {}",
                 c.attempts,
                 c.sft,
+                c.model_mismatch,
                 c.dpo_attempts,
                 c.dpo_handoff,
                 c.claims,

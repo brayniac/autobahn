@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod lead;
 pub mod markdown;
+pub mod served;
 pub mod turns;
 pub mod usage;
 
@@ -284,6 +285,20 @@ pub struct NewAttempt {
     /// trajectory it reads usage from that and ignores this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<usage::Usage>,
+    /// The dispatch job id that produced the attempt, as the dispatching
+    /// session named it. None for attempts recorded outside dispatch, and
+    /// for attempts from a client that did not record it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+    /// The distinct `responseModel` values of the attempt's trajectory,
+    /// verbatim as the endpoint returned them, read by the client from the
+    /// trajectory files. Capped by [`served::clamp`]. None when the client
+    /// did not record them: an older client, a format that does not report
+    /// them, or a trajectory file it could not read. An empty list means the
+    /// trajectory reported none, i.e. every response named the requested
+    /// model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub served_models: Option<Vec<String>>,
     /// Chosen by the client once per attempt and sent unchanged on every
     /// retry. A second request from the same actor with the same key returns
     /// the attempt already stored instead of recording another.
@@ -309,6 +324,14 @@ pub struct Attempt {
     pub recorded_by: String,
     pub agent: AgentInfo,
     pub worker: Option<String>,
+    /// The dispatch job id that produced the attempt; None when the client
+    /// that recorded it did not record one.
+    #[serde(default)]
+    pub job_id: Option<String>,
+    /// The distinct `responseModel` values of the attempt's trajectory, as
+    /// the endpoint returned them; None when they were not recorded.
+    #[serde(default)]
+    pub served_models: Option<Vec<String>>,
     pub outcome: AttemptOutcome,
     pub error: Option<String>,
     pub base_commit: String,

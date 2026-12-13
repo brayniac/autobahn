@@ -1406,6 +1406,8 @@ impl Sup {
             trajectory_format: self.spec.worker_config.trajectory_format.clone(),
             diff,
             usage: None,
+            job_id: Some(job.id.clone()),
+            served_models: None,
             idempotency_key: Some(key),
         };
         let notes = dispatch::attach_trajectory(

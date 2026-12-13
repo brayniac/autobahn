@@ -85,6 +85,7 @@ Newest first. Entries dated 2026-11-30 are retrospective, reconstructed on
 
 | Opened | Effort | Status | Result |
 | --- | --- | --- | --- |
+| 2026-12-13 | [Job id and served models on attempts](2026-12-13-served-models.md) | shipped | `job_id` and `served_models` columns; export flags mismatches; label mapping file |
 | 2026-12-13 | [Refuse push configuration a worker can leave behind, at spawn](2026-12-13-push-config-at-spawn.md) | shipped | A push URL other than the job remote's fetch URL (including through `remote.pushDefault`), or a repository-scope `core.sshCommand` or `receivepack`, is refused at spawn unless client.toml's `[push]` lists it; the two keys are also compared before each push; fetch-URL changes left behind remain open; mutation-checked |
 | 2026-12-13 | [Dispatch compares push URLs and resolves records from an open directory](2026-12-13-dispatch-push-hardening.md) | shipped | Every push URL compared on both push paths; `*at` calls for job records; push target read in the job worktree |
 | 2026-12-12 | [The lead-usage default follows the session making the call](2026-12-12-lead-usage-default-session.md) | shipped | A `record_lead_usage` call with no `session_id` records the one transcript holding the call's `tool_use` (Claude Code sends its id in `_meta["claudecode/toolUseId"]`), after the default's own new messages, and the 30-minute timer moves to it; recency was ruled out because it recorded a concurrent session in the same directory |

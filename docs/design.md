@@ -5642,6 +5642,36 @@ effective setting above), labelled by each attempt's newest review:
 `rejected_prompt_template` and `labeler_prompt_templates`. Missing values
 are null.
 
+`sft.jsonl` records carry `served_models`, the distinct `responseModel`
+values of the attempt's trajectory, and `model_mismatch`.
+`dpo_attempts.jsonl` pairs carry the same for each side:
+`chosen_served_models`, `rejected_served_models`, `chosen_model_mismatch`
+and `rejected_model_mismatch`. pi writes `responseModel` only when the API
+named a model other than the one requested, and the client stores the value
+verbatim, at most 16 per attempt and 256 bytes each. A mismatch is any
+served model that differs from the attempt's model without its
+`<provider>/` prefix. `served_models` is null and the flag false when
+nothing was recorded (an older client, or a trajectory that is not pi's).
+Flagged attempts are exported; what to drop is left to the consumer.
+`counts.model_mismatch` in the manifest counts flagged `sft.jsonl` records.
+
+The `model`, `chosen_model` and `rejected_model` fields can be renamed, for
+a model recorded under a label that has since changed. The mapping file
+holds one `OLD=NEW` per line, with blank lines and `#` comments skipped. It
+is `/etc/autobahn/label-map`, read if it exists, or the file named by
+`--label-map-file` or `AUTOBAHN_LABEL_MAP`, which must exist. The file must
+be readable by the autobahn user, since `sudo autobahn-admin` runs the export
+as that user; through `sudo autobahn-admin`, use `--label-map-file`, because
+sudo does not pass the variable. `--map-label
+OLD=NEW` adds an entry and replaces the file's entry for the same OLD.
+Renames are not chained and do not change the database, the exclusion globs
+or the mismatch check. The manifest records the mapping used. The entry for
+the Qwen rename is:
+
+```
+local-mac/qwen3.8-27b=gateway/qwen3.8-27b-q8_0
+```
+
 The manifest's `skipped` field counts records left out, by reason. For
 `sft.jsonl`, each attempt is either written or counted under exactly one
 of these keys:
@@ -5686,9 +5716,9 @@ corrected handoff, including a reviewer's correction of its own earlier
 review; `list_attempts` still returns every review.
 
 `--exclude-model GLOB` drops a record when a matching model wrote any of:
-the worker's trajectory (the configured model, or a model named on an
-assistant turn), its handoff, the corrected handoff, the claim evidence
-(the reviewer's model), or text in the prompt (the task's authors and the
+the worker's trajectory (the configured model, a model named on an
+assistant turn, or a served model), its handoff, the corrected handoff, the
+claim evidence (the reviewer's model), or text in the prompt (the task's authors and the
 handoff it carries). Once any exclusion is set, an agent whose model was
 not recorded counts as excluded; a person never does. Reviews must name
 the reviewer's model for this reason. Tool output in a trajectory, such as

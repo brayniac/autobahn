@@ -2290,6 +2290,136 @@ async fn attempts_from_one_template_share_a_template_version() {
     assert_eq!(a.prompt_template_version.as_deref(), Some(version.as_str()));
 }
 
+/// AB-82: the recorded attempt carries the dispatch job id and the served
+/// model, and the export flags it in `sft.jsonl` and in its DPO pair.
+#[tokio::test]
+async fn a_served_model_that_differs_is_recorded_and_flagged() {
+    const SERVED: &str = "Qwen/Qwen3-Coder-30B-A3B-Instruct";
+    let s = setup().await;
+    s.svc.set_training_opt_in("acme", true).await.unwrap();
+    // As pi writes it: `responseModel` only on the turn another model served.
+    let session = format!(
+        r#"{{"type":"message","id":"1","parentId":null,"message":{{"role":"user","content":"go"}}}}
+{{"type":"message","id":"2","parentId":"1","message":{{"role":"assistant","responseModel":"{SERVED}","content":[{{"type":"text","text":"done"}}]}}}}"#
+    );
+    let body = format!(
+        "printf '%s\\n' '{session}' > \"$2/session.jsonl\"\n\
+         echo feature > feature.txt\n\
+         printf '## Done\\nadded feature.txt\\n' > \"$AUTOBAHN_HANDOFF_PATH\""
+    );
+    let traj = script(&s, "served.sh", &body);
+    let mut w = worker(&traj);
+    w.command.push("{trajectory_dir}".into());
+    w.trajectory_format = Some(autobahn_server::dataset::PI_SESSION.into());
+    let d = dispatcher(&s, vec![("pi-local", w)]);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    let id = job.attempt.clone().expect("attempt recorded");
+    let a = &s.svc.list_attempts(&s.admin, "WEB-1").await.unwrap()[0];
+    assert_eq!(a.job_id.as_deref(), Some(job.id.as_str()));
+    assert_eq!(a.served_models, Some(vec![SERVED.to_string()]));
+
+    // A second attempt at the same input, served by the requested model, to
+    // pair with the first. Recorded directly: a second dispatch would carry
+    // the first one's handoff in its prompt.
+    let first = s.svc.training_attempts().await.unwrap().remove(0);
+    let actor = s.svc.authenticate(&s.token).await.unwrap();
+    let other = s
+        .svc
+        .record_attempt(
+            &actor,
+            &autobahn_server::model::NewAttempt {
+                task: "WEB-1".into(),
+                agent: a.agent.clone(),
+                worker: a.worker.clone(),
+                outcome: a.outcome,
+                error: None,
+                base_commit: first.base_commit.clone(),
+                code: None,
+                handoff_id: None,
+                duration_ms: None,
+                prompt: first.prompt.clone(),
+                prompt_sources: first.prompt_sources.clone(),
+                trajectory: first
+                    .trajectory
+                    .as_ref()
+                    .map(|t| t.replace(&format!(r#""responseModel":"{SERVED}","#), "")),
+                trajectory_format: first.trajectory_format.clone(),
+                diff: None,
+                prompt_template: None,
+                prompt_template_version: None,
+                usage: None,
+                job_id: None,
+                served_models: Some(vec![]),
+                idempotency_key: None,
+            },
+        )
+        .await
+        .unwrap()
+        .id;
+
+    let review = |verdict, findings| autobahn_server::model::NewReview {
+        usage_window: None,
+        usage_omitted: None,
+        verdict,
+        findings,
+        claims: vec![autobahn_server::model::ClaimCheck {
+            claim: "added feature.txt".into(),
+            supported: true,
+            evidence: Some("feature.txt in the diff".into()),
+        }],
+        corrected_handoff: None,
+        corrected_by: None,
+        agent: Some(autobahn_server::model::AgentInfo {
+            agent: "claude-code".into(),
+            model: Some("claude-opus-5-5".into()),
+            ..Default::default()
+        }),
+        prompt_template: None,
+        prompt_template_version: None,
+        usage: None,
+    };
+    use autobahn_server::model::Verdict;
+    for (attempt, r) in [
+        (&id, review(Verdict::Accept, vec![])),
+        (&other, review(Verdict::Reject, vec!["worse".into()])),
+    ] {
+        s.svc
+            .review_attempt(&s.admin, "WEB-1", attempt, &r)
+            .await
+            .unwrap();
+    }
+    let out = s.tmp.path().join("dataset");
+    let opts = autobahn_server::dataset::Options {
+        exclude_models: vec![],
+        check_prompts: true,
+        map_labels: std::collections::BTreeMap::new(),
+    };
+    let c = autobahn_server::dataset::export(&s.svc, &out, &opts)
+        .await
+        .unwrap();
+    assert_eq!(
+        (c.sft, c.dpo_attempts, c.model_mismatch),
+        (1, 1, 1),
+        "{:?}",
+        c.skipped
+    );
+    let read = |name: &str| -> serde_json::Value {
+        serde_json::from_str(std::fs::read_to_string(out.join(name)).unwrap().trim()).unwrap()
+    };
+    let rec = read("sft.jsonl");
+    assert_eq!(rec["model"], "qwen3-coder");
+    assert_eq!(rec["served_models"], serde_json::json!([SERVED]));
+    assert_eq!(rec["model_mismatch"], true);
+    let pair = read("dpo_attempts.jsonl");
+    assert_eq!(pair["chosen_attempt"], id.as_str());
+    assert_eq!(pair["chosen_served_models"], serde_json::json!([SERVED]));
+    assert_eq!(pair["chosen_model_mismatch"], true);
+    assert_eq!(pair["rejected_served_models"], serde_json::json!([]));
+    assert_eq!(pair["rejected_model_mismatch"], false);
+}
+
 /// A worker that writes a pi-style session to {trajectory_dir}. The job
 /// records an attempt with its prompt, trajectory and diff (the customer is
 /// opted in), and a review of it makes it exportable.
@@ -2365,6 +2495,7 @@ async fn attempt_is_recorded_and_exported() {
     let opts = autobahn_server::dataset::Options {
         exclude_models: vec![],
         check_prompts: true,
+        map_labels: std::collections::BTreeMap::new(),
     };
     let c = autobahn_server::dataset::export(&s.svc, &out, &opts)
         .await
