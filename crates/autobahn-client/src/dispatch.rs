@@ -2258,6 +2258,12 @@ pub(crate) fn write_pending(path: &Path, server: &str, attempt: &NewAttempt) -> 
     result
 }
 
+/// Whether a URL read now is the URL read at spawn: both redacted, compared
+/// after [`normalize_url`], and absent counts as changed.
+fn same_url(now: Option<&str>, at_spawn: &str) -> bool {
+    now.is_some_and(|u| normalize_url(u) == normalize_url(at_spawn))
+}
+
 /// Which step of [`finish`] failed, with what it had done by then.
 pub(crate) enum FinishFail {
     /// The commit, the tip check or the remote URL check: nothing pushed.
@@ -2550,22 +2556,41 @@ pub(crate) async fn finish(
     // The commit is WIP on a task branch; review and CI gate the merge. The
     // repository's pre-push gate (a cold build in a fresh worktree can pass
     // the git timeout) is not run here.
-    // `target` (remote name and branch) was fixed at spawn. The remote's URL
-    // must still name the same repository: the check compares normalized
-    // URLs, so https and ssh spellings of one repository match. The push goes
-    // to the remote by name, so it uses the current URL, and the handoff's
-    // `code.repo` records the current URL too.
+    // `target` (remote name, fetch URL and push URL) was fixed at spawn. Both
+    // URLs must still name the repositories they named at spawn: the check
+    // compares normalized URLs, so https and ssh spellings of one repository
+    // match. The fetch URL alone does not say where the push goes: a worker
+    // can set `remote.<r>.pushurl` or `url.<base>.pushInsteadOf`, which
+    // `git remote get-url` does not print and `git remote get-url --push` does
+    // (AB-39). Either changed is refused before anything is pushed.
     let url_now = repo
         .git(&["remote", "get-url", &target.remote])
         .await
         .map(|u| redact_repo_url(&u))
         .ok();
-    let Some(url_now) = url_now.filter(|u| normalize_url(u) == normalize_url(&target.url)) else {
+    let push_url_now = repo
+        .git(&["remote", "get-url", "--push", &target.remote])
+        .await
+        .map(|u| redact_repo_url(&u))
+        .ok();
+    if !same_url(url_now.as_deref(), &target.url) {
         return Err(before(anyhow!(
             "remote {} is gone or its URL changed during the job; not pushing",
             target.remote
         )));
-    };
+    }
+    if !same_url(push_url_now.as_deref(), &target.push_url) {
+        return Err(before(anyhow!(
+            "remote {}'s push URL changed during the job; not pushing",
+            target.remote
+        )));
+    }    let push_url_note = (normalize_url(&target.push_url) != normalize_url(&target.url)).then(|| {
+        format!(
+            "the job pushes to a URL the handoff does not name: {} (the handoff's code.repo \
+             names the fetch URL {})",
+            target.push_url, target.url
+        )
+    });
     let plan = match choose_push(&repo, &target, &tip, base).await {
         Ok(p) => p,
         Err(err) => {
@@ -2596,6 +2621,7 @@ pub(crate) async fn finish(
             let backup_target = PushTarget {
                 remote: target.remote.clone(),
                 url: target.url.clone(),
+                push_url: target.push_url.clone(),
                 remote_branch: backup.clone(),
                 set_upstream: false,
             };
@@ -2625,6 +2651,7 @@ pub(crate) async fn finish(
                     let side_target = PushTarget {
                         remote: target.remote.clone(),
                         url: target.url.clone(),
+                        push_url: target.push_url.clone(),
                         remote_branch: side.to_string(),
                         set_upstream: false,
                     };
@@ -2647,6 +2674,7 @@ pub(crate) async fn finish(
             let side_target = PushTarget {
                 remote: target.remote.clone(),
                 url: target.url.clone(),
+                push_url: target.push_url.clone(),
                 remote_branch: side.to_string(),
                 set_upstream: false,
             };
@@ -2683,9 +2711,18 @@ pub(crate) async fn finish(
         f();
     }
     let code = CodeRef {
-        repo: url_now,
+        repo: url_now.unwrap_or_default(),
         branch: Some(target.remote_branch.clone()),
         commit: tip,
+    };
+    // The handoff's `code.repo` names the fetch URL, because that is what a
+    // pickup looks a remote up by (`Repo::remote_for`). When the repository
+    // sends the push somewhere else, that is said in the job's warnings.
+    let push_note = match (push_note, push_url_note) {
+        (Some(n), Some(p)) => Some(format!("{p}\n{n}")),
+        (Some(n), None) => Some(n),
+        (None, Some(p)) => Some(p),
+        (None, None) => None,
     };
     release_after_finish(
         tracker,

@@ -2235,8 +2235,15 @@ async fn prepare(sup: &Sup, prep: &mut Prepared) -> Result<(File, File)> {
         &spec.base_rev,
     )
     .await?;
-    let push_target = repo.push_target(&spec.branch).await?;
-    let base_commit = Repo::open(&spec.worktree).await?.head().await?;
+    // Read the push target in the job's own worktree, the repository context
+    // the push runs in and the one the worker sees: with
+    // `extensions.worktreeConfig` a remote URL can live in the *main*
+    // worktree's config, which a linked worktree does not read, so reading at
+    // spawn in one context and at finish in the other would compare two
+    // different files and refuse every dispatch (AB-39).
+    let job_repo = Repo::open(&spec.worktree).await?;
+    let push_target = job_repo.push_target(&spec.branch).await?;
+    let base_commit = job_repo.head().await?;
     // Before the snapshot, so this job does not report its own line as a
     // change to `info/exclude`.
     let exclude_warning = shared_state::exclude_handoff_file(&repo)
@@ -3362,6 +3369,7 @@ async fn push_side_branch(
     let side_target = PushTarget {
         remote: target.remote.clone(),
         url: target.url.clone(),
+        push_url: target.push_url.clone(),
         remote_branch: side.to_string(),
         set_upstream: false,
     };
@@ -4579,6 +4587,7 @@ mod tests {
         let t = |b: &str| PushTarget {
             remote: "origin".into(),
             url: String::new(),
+            push_url: String::new(),
             remote_branch: b.into(),
             set_upstream: false,
         };

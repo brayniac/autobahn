@@ -73,6 +73,11 @@ pub struct Repo {
 pub struct PushTarget {
     pub remote: String,
     pub url: String,
+    /// Where `git push` to `remote` sends the branch: `remote.<remote>.pushurl`
+    /// if the repository sets one, else [`PushTarget::url`]. `git remote
+    /// get-url --push <remote>` prints it; plain `get-url` does not, so a worker
+    /// that sets a push URL is not seen by the fetch URL check alone (AB-39).
+    pub push_url: String,
     pub remote_branch: String,
     /// Whether the push should set the upstream (the branch had none).
     pub set_upstream: bool,
@@ -298,6 +303,13 @@ impl Repo {
             .git(&["remote", "get-url", &remote])
             .await
             .with_context(|| format!("no remote named {remote:?}"))?;
+        // The URL `git push` to this remote uses, which follows
+        // `remote.<remote>.pushurl` and `url.<base>.pushInsteadOf` and so may
+        // differ from the fetch URL above.
+        let push_url = self
+            .git(&["remote", "get-url", "--push", &remote])
+            .await
+            .with_context(|| format!("no remote named {remote:?}"))?;
         if PROTECTED.contains(&branch) {
             bail!(
                 "refusing to checkpoint on {branch}; call pickup, which puts the tree on the task branch task/<ref>"
@@ -323,6 +335,7 @@ impl Repo {
         Ok(PushTarget {
             remote,
             url: redact_repo_url(&url),
+            push_url: redact_repo_url(&push_url),
             remote_branch,
             set_upstream,
         })
