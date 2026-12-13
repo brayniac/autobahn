@@ -555,20 +555,25 @@ impl Client {
 
     /// The repository URL recorded on project `key`, if it has one.
     async fn project_repo(&self, key: &str) -> Result<Option<String>> {
-        let list: Value = self
-            .tracker
-            .call("list_projects", json!({ "include_inactive": true }))
-            .await
-            .context("looking up the project's repository")?;
-        Ok(list["items"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|p| p["key"].as_str() == Some(key))
-            .and_then(|p| p["repo"].as_str())
-            .filter(|r| !r.is_empty())
-            .map(String::from))
+        project_repo(&self.tracker, key).await
     }
+}
+
+/// The repository URL recorded on project `key` on `tracker`'s server, if
+/// it has one.
+pub(crate) async fn project_repo(tracker: &Tracker, key: &str) -> Result<Option<String>> {
+    let list: Value = tracker
+        .call("list_projects", json!({ "include_inactive": true }))
+        .await
+        .context("looking up the project's repository")?;
+    Ok(list["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|p| p["key"].as_str() == Some(key))
+        .and_then(|p| p["repo"].as_str())
+        .filter(|r| !r.is_empty())
+        .map(String::from))
 }
 
 #[cfg(test)]
