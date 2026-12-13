@@ -5,7 +5,7 @@ updated: 2026-12-13
 task: AB-191
 branch: task/ab-191
 prs: []
-commits: [0e41cb5]
+commits: [0e41cb5, 7f78eab, 5037d13]
 ---
 # Refuse push configuration a worker can leave behind, at spawn
 
@@ -55,6 +55,11 @@ changing a URL and were not compared at all.
   `.git/config` is covered. Global and system values are the user's account
   setup; refusing them would make every user with a global `core.sshCommand`
   list it.
+- A `no_push` job (a maintainer sweep's triage) skips the spawn check: it
+  pushes nothing (`a_no_push_job_is_not_refused_for_a_push_url`).
+- A job whose state file predates `PushTarget.transport` reads it as unset,
+  so a client upgraded mid-job refuses its push if `core.sshCommand` is set
+  in any scope. `push_urls` had the same property in AB-39.
 
 ## Ruled out
 
@@ -87,7 +92,9 @@ the first two fail because the second job's `task/web-2` branch is in the
 other repository (the behaviour on main); with the transport comparison in
 `check_remote_unchanged` disabled, the two worker-set tests fail.
 
-The full gate results are in the PR.
+At 5037d13, `cargo fmt --all -- --check` and
+`cargo clippy --workspace --all-targets -- -D warnings` pass, and
+`cargo test --workspace` reports 937 passed, 0 failed.
 
 ## Left to do
 
