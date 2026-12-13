@@ -5,7 +5,7 @@ updated: 2026-12-13
 task: AB-179
 branch: task/ab-179
 prs: []
-commits: [653bcfe, 2b1c52e, eb6bb2c, 7bae858, 6cf2af6]
+commits: [653bcfe, 2b1c52e, eb6bb2c, 7bae858, 6cf2af6, ecdbbd6]
 ---
 # The lead-usage default follows the session making the call
 
