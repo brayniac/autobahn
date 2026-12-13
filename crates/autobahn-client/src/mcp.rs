@@ -417,7 +417,7 @@ impl Mcp {
                 &p.worker,
                 &dir,
                 JobOptions {
-                    repo_url: p.repo_url,
+                    repo_url: p.repo_url.filter(|u| !u.trim().is_empty()),
                     ..Default::default()
                 },
             )
