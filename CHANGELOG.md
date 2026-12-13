@@ -276,6 +276,19 @@ and a `v<digit>` tag builds the server's Debian package.
   branch.<branch>.merge ... failed: error: could not lock config file
   .git/config: File exists`, in 0.1.25 and earlier. A `git config` that
   finds the lock held is now run again for up to 5 s (AB-186).
+- autobahn-client: after `/clear`, `record_lead_usage` without
+  `session_id` found nothing new since the last recording, and its
+  30-minute background recording kept reading the session from before the
+  `/clear`, in 0.1.25 and earlier (AB-179). The client took the session id
+  from `CLAUDE_CODE_SESSION_ID`, the session its process started with,
+  while Claude Code writes a new transcript after `/clear`. A call without
+  `session_id` now records the session whose transcript holds the call,
+  found by the tool-use id Claude Code sends with it: the old session's
+  new messages first, then the current session's, which the result names,
+  with the old one in `switched_from`. The background recording moves to
+  the current session. With no tool-use id, or no single transcript holding
+  it, the call records the old session as before and its note says so. A
+  call with `session_id` records that session.
 
 ## 0.1.25 - 2026-12-11
 
