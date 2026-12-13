@@ -134,6 +134,10 @@ On macOS with git 2.54.0 and `GIT_CONFIG_*` unset:
   test; ignoring `opts.repo_url` fails the three `repo_url` tests; disabling
   the handoff comparison (`if false && from_dispatch`) fails the handoff
   test.
+- At 43e042a (6987bf2 and its docs merged with origin/main), `cargo fmt
+  --all -- --check` and `cargo clippy --workspace --all-targets -- -D
+  warnings` pass, and `cargo test --workspace --all-targets` reports 958
+  passed, 0 failed.
 
 ## Left to do
 
