@@ -5,7 +5,7 @@ updated: 2026-12-13
 task: AB-81
 branch: task/ab-81
 prs: []
-commits: [56d3ffe, 511e3b0, fc56ca1]
+commits: [56d3ffe, 511e3b0, fc56ca1, d9a316c]
 ---
 # Gateway config and worker environment
 
