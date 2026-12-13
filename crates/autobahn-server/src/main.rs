@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -227,10 +226,13 @@ enum Cmd {
         /// completion was. By default they are dropped too.
         #[arg(long)]
         prompts_may_contain_excluded: bool,
-        /// Rename the exported model labels: `old=new`, repeatable. The
-        /// export runs on the server, so a model renamed later needs no
-        /// code change: pass its mapping here. The attempt's stored model
-        /// is written as the mapped value in every record's model fields.
+        /// File of model label renames, one `OLD=NEW` per line. Records
+        /// name the attempt's model as NEW where it is stored as OLD.
+        /// Without it /etc/autobahn/label-map is read if it exists.
+        #[arg(long, env = "AUTOBAHN_LABEL_MAP", value_name = "FILE")]
+        label_map_file: Option<PathBuf>,
+        /// One more rename, `OLD=NEW`, repeatable. Replaces the file's
+        /// entry for the same OLD.
         #[arg(long = "map-label", value_name = "OLD=NEW")]
         map_labels: Vec<String>,
     },
@@ -467,12 +469,16 @@ async fn main() -> anyhow::Result<()> {
             dir,
             exclude_models,
             prompts_may_contain_excluded,
+            label_map_file,
             map_labels,
         } => {
             let opts = autobahn_server::dataset::Options {
                 exclude_models,
                 check_prompts: !prompts_may_contain_excluded,
-                map_labels: parse_label_map(&map_labels)?,
+                map_labels: autobahn_server::dataset::label_map(
+                    label_map_file.as_deref(),
+                    &map_labels,
+                )?,
             };
             let c = autobahn_server::dataset::export(&svc, &dir, &opts).await?;
             println!(
@@ -578,25 +584,6 @@ fn ui_exclusion_warning(config: &api::Config) -> Option<&'static str> {
         )
 }
 
-/// The `--map-label old=new` values as a mapping. An entry without `=`, or
-/// with an empty side, is an error: a typo in a rename should not pass
-/// silently as no rename.
-fn parse_label_map(values: &[String]) -> anyhow::Result<BTreeMap<String, String>> {
-    let mut map = BTreeMap::new();
-    for v in values {
-        let (old, new) = match v.split_once('=') {
-            Some(pair) => pair,
-            None => anyhow::bail!("--map-label expects OLD=NEW, got {v:?}"),
-        };
-        anyhow::ensure!(
-            !old.is_empty() && !new.is_empty(),
-            "--map-label expects OLD=NEW, got {v:?}"
-        );
-        map.insert(old.to_string(), new.to_string());
-    }
-    Ok(map)
-}
-
 /// The value of the exclusion variable `name` from `std::env::var`. A value
 /// that is not valid UTF-8 is an error rather than an unset variable, so the
 /// server does not start with the list missing.
@@ -683,25 +670,6 @@ mod tests {
             env_exclude(n, Ok("SECRET".into())).unwrap().as_deref(),
             Some("SECRET")
         );
-    }
-
-    #[test]
-    fn label_map_takes_old_equals_new_and_rejects_typos() {
-        let vals = ["local-mac/qwen3.8-27b=gateway/qwen3.8-27b-q8_0".to_string()];
-        let m = parse_label_map(&vals).unwrap();
-        assert_eq!(
-            m.get("local-mac/qwen3.8-27b").map(String::as_str),
-            Some("gateway/qwen3.8-27b-q8_0")
-        );
-        // A value may itself contain '=', e.g. a URL-like label: only the
-        // first '=' separates.
-        let vals = ["a=b=c".to_string()];
-        let m = parse_label_map(&vals).unwrap();
-        assert_eq!(m.get("a").map(String::as_str), Some("b=c"));
-        for bad in ["no-equals".to_string(), "=empty-old".to_string(), "empty-new=".to_string()] {
-            assert!(parse_label_map(&[bad]).is_err());
-        }
-        assert!(parse_label_map(&[]).unwrap().is_empty());
     }
 
     #[test]

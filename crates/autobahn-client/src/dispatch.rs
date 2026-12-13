@@ -2895,7 +2895,8 @@ pub(crate) fn attach_trajectory(
     // trajectory itself is left out of the request: they are model ids, not
     // content, and they are what flags a gateway that served a different
     // model than the one asked for.
-    attempt.served_models = served_models_of_files(&dir, only, attempt.trajectory_format.as_deref());
+    attempt.served_models =
+        served_models_of_files(&dir, only, attempt.trajectory_format.as_deref());
     match read_trajectory(
         &dir,
         only,
@@ -2960,11 +2961,7 @@ fn served_models_of_files(
 /// Feed every trajectory file's lines to `ex`, skipping lines over
 /// `MAX_USAGE_LINE` bytes. `None` when a file is not a readable regular file
 /// or a line is not UTF-8.
-fn feed_trajectory_files(
-    dir: &Path,
-    only: Option<&str>,
-    ex: &mut impl FnMut(&str),
-) -> Option<()> {
+fn feed_trajectory_files(dir: &Path, only: Option<&str>, ex: &mut impl FnMut(&str)) -> Option<()> {
     use std::os::unix::fs::OpenOptionsExt;
     for (path, _) in list_trajectory_files(dir, only) {
         let f = std::fs::OpenOptions::new()

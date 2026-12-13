@@ -290,12 +290,13 @@ pub struct NewAttempt {
     /// for attempts from a client that did not record it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job_id: Option<String>,
-    /// The distinct `responseModel` values of the attempt's trajectory, as
-    /// bare model ids (the part after `<provider>/`), read by the client
-    /// from the trajectory files. None when the client did not record them:
-    /// an older client, a trajectory it left out, or a format that does not
-    /// report them. An empty list means the trajectory reported none, i.e.
-    /// every response named the requested model.
+    /// The distinct `responseModel` values of the attempt's trajectory,
+    /// verbatim as the endpoint returned them, read by the client from the
+    /// trajectory files. Capped by [`served::clamp`]. None when the client
+    /// did not record them: an older client, a format that does not report
+    /// them, or a trajectory file it could not read. An empty list means the
+    /// trajectory reported none, i.e. every response named the requested
+    /// model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub served_models: Option<Vec<String>>,
     /// Chosen by the client once per attempt and sent unchanged on every
@@ -328,7 +329,7 @@ pub struct Attempt {
     #[serde(default)]
     pub job_id: Option<String>,
     /// The distinct `responseModel` values of the attempt's trajectory, as
-    /// bare model ids; None when they were not recorded.
+    /// the endpoint returned them; None when they were not recorded.
     #[serde(default)]
     pub served_models: Option<Vec<String>>,
     pub outcome: AttemptOutcome,

@@ -220,7 +220,7 @@ pub struct TrainingAttempt {
     pub prompt_template: Option<String>,
     pub prompt_template_version: Option<String>,
     /// The distinct `responseModel` values of the attempt's trajectory, as
-    /// bare model ids; None when the client did not record them.
+    /// the endpoint returned them; None when the client did not record them.
     pub served_models: Option<Vec<String>>,
     pub prompt_sources: Vec<TextSource>,
     pub base_commit: String,
@@ -254,20 +254,6 @@ impl Service {
         ] {
             if let Some(v) = v {
                 check_len(name, v)?;
-            }
-        }
-        // Model ids are metadata, not content: stored for every project, and
-        // rejected (not dropped) when overlong, like `worker` and the other
-        // short fields above.
-        const MAX_SERVED_MODELS: usize = 16;
-        if let Some(m) = &a.served_models {
-            if m.len() > MAX_SERVED_MODELS {
-                return Err(Error::Invalid(format!(
-                    "at most {MAX_SERVED_MODELS} served_models"
-                )));
-            }
-            for s in m {
-                check_len("served_models", s)?;
             }
         }
         validate_template(&a.prompt_template, &a.prompt_template_version)?;
@@ -436,8 +422,13 @@ impl Service {
             if opted_in { v } else { None }
         }
         let id = new_id();
+        // Model ids are metadata, not content: stored for every project.
+        // Capped and truncated rather than rejected: the client treats a 4xx
+        // as permanent and would lose the whole attempt.
         let served_models = a
             .served_models
+            .clone()
+            .map(autobahn_types::served::clamp)
             .as_ref()
             .map(serde_json::to_string)
             .transpose()
@@ -450,7 +441,7 @@ impl Service {
              cache_write_tokens, turns, api_ms, cost_usd, prompt_template, prompt_template_version, \
              job_id, served_models) \
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
-             ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(&task.id)

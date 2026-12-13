@@ -22,7 +22,11 @@ struct World {
 }
 
 async fn world() -> World {
-    let svc = Service::open("sqlite::memory:").await.unwrap();
+    world_at("sqlite::memory:").await
+}
+
+async fn world_at(url: &str) -> World {
+    let svc = Service::open(url).await.unwrap();
     let alice = svc.create_user("alice", "Alice", false).await.unwrap();
     let (worker, _) = svc.create_token("alice", Some("pi"), "").await.unwrap();
     let (reviewer, _) = svc
@@ -1899,4 +1903,162 @@ async fn backfill_reads_text_and_compressed_trajectories() {
         let u = w.svc.attempt_usage(&w.alice, id, true).await.unwrap();
         assert_eq!(u.turns.unwrap().len(), 2);
     }
+}
+
+/// A pi session whose assistant turn was served by `served`, as pi writes
+/// it: the API's model string, with no provider prefix.
+fn served_session(answer: &str, served: &str) -> String {
+    session(answer).replace(
+        r#""role":"assistant","#,
+        &format!(r#""role":"assistant","responseModel":"{served}","#),
+    )
+}
+
+async fn stored_job_and_served(w: &World, id: &str) -> (Option<String>, Option<String>) {
+    sqlx::query_as("SELECT job_id, served_models FROM attempts WHERE id = ?")
+        .bind(id)
+        .fetch_one(w.svc.pool())
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn an_attempt_from_an_older_client_stores_null_and_is_not_flagged() {
+    let w = world().await;
+    w.svc.set_training_opt_in("acme", true).await.unwrap();
+    let t = task(&w, "One").await;
+    // What an older client sends: JSON with neither field.
+    let older = |a: &mut NewAttempt| {
+        let json = serde_json::to_value(&*a).unwrap();
+        let o = json.as_object().unwrap();
+        assert!(!o.contains_key("job_id") && !o.contains_key("served_models"));
+        *a = serde_json::from_value(json).unwrap();
+    };
+    let bad = attempt_with(&w, &t, "p", "wrong", "## Done\n- f", older).await;
+    let good = attempt_with(&w, &t, "p", "right", "## Done\n- f", older).await;
+    w.svc
+        .review_attempt(&w.reviewer, &t, &bad, &reject("wrong answer"))
+        .await
+        .unwrap();
+    w.svc
+        .review_attempt(&w.reviewer, &t, &good, &accept())
+        .await
+        .unwrap();
+    assert_eq!(stored_job_and_served(&w, &good).await, (None, None));
+
+    let (dir, c) = export(&w, &[]).await;
+    assert_eq!(c.model_mismatch, 0);
+    let sft = lines(dir.path(), "sft.jsonl");
+    assert_eq!(sft[0].get("served_models"), Some(&Value::Null));
+    assert_eq!(sft[0]["model_mismatch"], false);
+    let pair = &lines(dir.path(), "dpo_attempts.jsonl")[0];
+    for side in ["chosen", "rejected"] {
+        assert_eq!(
+            pair.get(format!("{side}_served_models")),
+            Some(&Value::Null)
+        );
+        assert_eq!(pair[format!("{side}_model_mismatch")], false);
+    }
+}
+
+#[tokio::test]
+async fn too_many_or_too_long_served_models_are_cut_not_refused() {
+    let w = world().await;
+    let t = task(&w, "One").await;
+    let many: Vec<String> = (10..27).map(|i| format!("m{i}")).collect();
+    let id = attempt_with(&w, &t, "p", "a", "## Done\n- f", |a| {
+        a.served_models = Some(many.clone());
+    })
+    .await;
+    let list = w.svc.list_attempts(&w.reviewer, &t).await.unwrap();
+    let stored = |id: &str| {
+        list.iter()
+            .find(|a| a.id == id)
+            .and_then(|a| a.served_models.clone())
+    };
+    assert_eq!(stored(&id), Some(many[..16].to_vec()));
+
+    let id = attempt_with(&w, &t, "p", "b", "## Done\n- f", |a| {
+        a.served_models = Some(vec!["x".repeat(300)]);
+    })
+    .await;
+    let list = w.svc.list_attempts(&w.reviewer, &t).await.unwrap();
+    let a = list.iter().find(|a| a.id == id).unwrap();
+    assert_eq!(a.served_models, Some(vec!["x".repeat(256)]));
+}
+
+#[tokio::test]
+async fn a_served_model_is_covered_by_the_exclusions() {
+    let w = world().await;
+    w.svc.set_training_opt_in("acme", true).await.unwrap();
+    // Named by the column alone, and by the trajectory alone (an attempt an
+    // older client recorded).
+    let t = task(&w, "One").await;
+    let by_column = attempt_with(&w, &t, "p1", "a", "## Done\n- f", |a| {
+        a.served_models = Some(vec!["claude-haiku".into()]);
+    })
+    .await;
+    let t2 = task(&w, "Two").await;
+    let by_trajectory = attempt_with(&w, &t2, "p2", "b", "## Done\n- f", |a| {
+        a.trajectory = Some(served_session("b", "claude-haiku"));
+    })
+    .await;
+    for (t, id) in [(&t, &by_column), (&t2, &by_trajectory)] {
+        w.svc
+            .review_attempt(&w.reviewer, t, id, &accept())
+            .await
+            .unwrap();
+    }
+    let (_, c) = export(&w, &[]).await;
+    assert_eq!(c.sft, 2);
+    let (_, c) = export(&w, &["claude-haiku"]).await;
+    assert_eq!(c.sft, 0, "{:?}", c.skipped);
+    assert_eq!(c.skipped["sft: worker model excluded"], 2);
+}
+
+/// Through the binary, so the test covers how `training-export` finds the
+/// mapping: the file named by AUTOBAHN_LABEL_MAP, and --map-label over it.
+#[tokio::test]
+async fn export_labels_follow_the_configured_mapping() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("db.sqlite");
+    let w = world_at(&format!("sqlite://{}", db.display())).await;
+    w.svc.set_training_opt_in("acme", true).await.unwrap();
+    let t = task(&w, "One").await;
+    let id = attempt_with(&w, &t, "p", "a", "## Done\n- f", |a| {
+        a.agent.model = Some("local-mac/qwen3.8-27b".into());
+    })
+    .await;
+    w.svc
+        .review_attempt(&w.reviewer, &t, &id, &accept())
+        .await
+        .unwrap();
+
+    let map = tmp.path().join("label-map");
+    let out = tmp.path().join("out");
+    let label = |flags: &[&str]| {
+        let o = std::process::Command::new(env!("CARGO_BIN_EXE_autobahn-server"))
+            .env("AUTOBAHN_LABEL_MAP", &map)
+            .arg("--db")
+            .arg(&db)
+            .arg("training-export")
+            .arg(&out)
+            .args(flags)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        lines(&out, "sft.jsonl")[0]["model"].clone()
+    };
+    std::fs::write(
+        &map,
+        "# renames\n\nlocal-mac/qwen3.8-27b=gateway/qwen3.8-27b-q8_0\n",
+    )
+    .unwrap();
+    assert_eq!(label(&[]), "gateway/qwen3.8-27b-q8_0");
+    std::fs::write(&map, "local-mac/qwen3.8-27b = gateway/renamed-again\n").unwrap();
+    assert_eq!(label(&[]), "gateway/renamed-again");
+    assert_eq!(
+        label(&["--map-label", "local-mac/qwen3.8-27b=from-flag"]),
+        "from-flag"
+    );
 }
