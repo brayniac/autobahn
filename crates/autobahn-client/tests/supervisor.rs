@@ -526,6 +526,27 @@ async fn wait_done(d: &Dispatcher, id: &str, secs: u64) -> autobahn_client::disp
     j
 }
 
+/// Wait until a job's record reads `phase: done`, watching the record file
+/// itself rather than delivering the done state through a `Dispatcher`.
+/// AB-99: a dispatcher that returns a done failure to its caller marks the
+/// job reported, and `notices` then stays quiet about it. A test that checks
+/// what `notices` reports must watch the record without delivering the
+/// failure first.
+async fn wait_done_record(s: &Setup, id: &str, secs: u64) -> Value {
+    let t = std::time::Instant::now();
+    loop {
+        let st = state(s, id);
+        if st["phase"] == json!("done") {
+            return st;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(secs),
+            "job {id} never reached done: {st}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 async fn task(s: &Setup, t: &str) -> Value {
     let d = s.svc.get_task(&s.admin, t).await.unwrap();
     serde_json::to_value(d).unwrap()
@@ -971,8 +992,11 @@ async fn a_recovered_job_keeps_its_dispatchers_profile() {
     assert_eq!(state(&s, &job.id)["dispatcher"]["profile"], want.as_str());
     kill_supervisor(&s, &job.id).await;
     d2.job(&job.id).await.unwrap();
-    let j = wait_done(&d2, &job.id, 60).await;
-    assert_eq!(j.end.as_deref(), Some("supervisor_lost"), "{j:?}");
+    // AB-99: waiting through a dispatcher delivers the failure to its caller
+    // and marks the job reported, which `notices` then keeps quiet about.
+    // Watch the record itself so the notice assertions below still see it.
+    let rec = wait_done_record(&s, &job.id, 60).await;
+    assert_eq!(rec["end"], json!("supervisor_lost"), "{rec}");
     assert_eq!(state(&s, &job.id)["dispatcher"]["profile"], want.as_str());
     // The recovered job is reported to its profile and to no other.
     let layout = autobahn_client::jobfiles::Layout::new(&s.tmp.path().join("state"));
@@ -1073,8 +1097,13 @@ async fn a_job_dispatched_through_a_symlinked_profile_is_reported_to_that_profil
         real.display().to_string().as_str()
     );
     kill_supervisor(&s, &job.id).await;
-    let j = wait_done(&d2, &job.id, 60).await;
-    assert_eq!(j.end.as_deref(), Some("supervisor_lost"), "{j:?}");
+    // AB-99: as in `a_recovered_job_keeps_its_dispatchers_profile`, watch
+    // the record rather than delivering the failure through a dispatcher, so
+    // the `notices` runs below still report it. The `job` call starts the
+    // recovery that ends the job.
+    d2.job(&job.id).await.unwrap();
+    let rec = wait_done_record(&s, &job.id, 60).await;
+    assert_eq!(rec["end"], json!("supervisor_lost"), "{rec}");
     let st = s.tmp.path().join("state");
     let hook = |profile: &Path, session: &str| {
         use std::io::Write;
