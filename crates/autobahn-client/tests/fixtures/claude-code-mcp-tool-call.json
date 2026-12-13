@@ -1,0 +1,6 @@
+{
+  "captured": "2026-12-13 with Claude Code 2.1.346 (claude -p, model sonnet) and a stdio MCP server that logged each request and, on tools/call, searched the profile's transcripts for the call's argument",
+  "tools_call": {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "record_lead_usage", "arguments": {"project": "CAPMARK9931"}, "_meta": {"claudecode/toolUseId": "toolu_01TkmAoVDEnAE3DNgn6DFoKv", "progressToken": 2}}},
+  "server_scan_at": "2026-12-13T06:25:02.886Z",
+  "transcript_line_found_at_scan": {"parentUuid": "e919e2de-4e76-4049-a08a-9ce06f2918da", "isSidechain": false, "type": "assistant", "uuid": "34e8f710-bb55-4f4f-b8cb-724b8a85e9ee", "timestamp": "2026-12-13T06:25:00.498Z", "sessionId": "0f9578c4-bc89-4deb-91f5-b5267df85b08", "version": "2.1.346", "message": {"model": "claude-sonnet-5-5", "id": "msg_011ChyFHm9gwzo2i8JkPFdym", "type": "message", "role": "assistant", "content": [{"type": "tool_use", "id": "toolu_01TkmAoVDEnAE3DNgn6DFoKv", "name": "mcp__cap__record_lead_usage", "input": {"project": "CAPMARK9931"}, "caller": {"type": "direct"}}], "stop_reason": "tool_use"}}
+}

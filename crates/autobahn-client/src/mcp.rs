@@ -109,11 +109,10 @@ pub struct SubagentUsageParams {
 pub struct RecordLeadUsageParams {
     /// Project key the lead session works on, e.g. "WEB".
     pub project: String,
-    /// The lead's Claude Code session id. Default: this process's
-    /// CLAUDE_CODE_SESSION_ID, which Claude Code sets to the session that
-    /// started this server. Pass it to record a session other than the
-    /// default; the default is followed to another transcript in the same
-    /// project directory only when it has no new message (AB-179).
+    /// The lead's Claude Code session id, recorded as given. Default: the
+    /// session whose transcript holds this call (Claude Code sends the
+    /// call's tool-use id), else this process's CLAUDE_CODE_SESSION_ID, the
+    /// session that started this server (AB-179).
     pub session_id: Option<String>,
 }
 
@@ -243,6 +242,18 @@ fn session_id(given: Option<String>, ctx: &RequestContext<RoleServer>) -> Option
     codex_session_id(&ctx.meta).or_else(|| given.filter(|s| !s.is_empty()))
 }
 
+/// The tool-use id Claude Code sends with each tool call, in the request's
+/// `_meta["claudecode/toolUseId"]` (Claude Code 2.1.346, captured in
+/// `tests/fixtures/claude-code-mcp-tool-call.json`). The caller's
+/// transcript holds an assistant `tool_use` block with this id by the time
+/// the call arrives.
+pub fn claude_tool_use_id(meta: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+    meta.get("claudecode/toolUseId")?
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
 /// The model Codex sends with each tool call, in the request's
 /// `_meta["x-codex-turn-metadata"].model` (codex-cli 0.173.0; captured as
 /// `gpt-6.1-sol`). It is read whatever `--agent` says, for the same reason
@@ -281,20 +292,22 @@ impl Mcp {
         }
     }
 
-    /// Record `session` every `LEAD_USAGE_INTERVAL` until this process
-    /// exits, for `project` until a later call names another project. One
-    /// timer per session. Runs in its own task, so no tool call waits on
-    /// it; a failed recording is reported on stderr and tried again at the
-    /// next interval, and the next call sends what it missed.
-    fn start_lead_cadence(&self, profile: PathBuf, project: String, session: String) {
-        if !self.lead_cadence.set(&session, &project) {
+    /// Record `session` every `LEAD_USAGE_INTERVAL`, for the project of
+    /// the latest call that recorded it, until this process exits or a
+    /// call without a session id switches away from `asked` (the session it
+    /// asked for) to another session ([`crate::lead_usage::LeadCadence::follow`]).
+    /// One timer per session. Runs in its own task, so no tool call waits
+    /// on it; a failed recording is reported on stderr and tried again at
+    /// the next interval, and the next call sends what it missed.
+    fn start_lead_cadence(&self, profile: PathBuf, project: String, asked: &str, session: String) {
+        let Some(generation) = self.lead_cadence.follow(asked, &session, &project) else {
             return;
-        }
+        };
         let this = self.clone();
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(crate::lead_usage::LEAD_USAGE_INTERVAL).await;
-                let Some(project) = this.lead_cadence.project(&session) else {
+                let Some(project) = this.lead_cadence.project(&session, generation) else {
                     return;
                 };
                 if let Err(e) = this
@@ -485,10 +498,11 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Record this lead session's token usage for a project: reads the session's Claude Code transcript under the profile (CLAUDE_CONFIG_DIR, else ~/.claude) after the last message already recorded, and the transcripts of its subagents (<session>/subagents/agent-*.jsonl: reviewers, watchers, searches), each after its own mark, and sends counts only, one window per UTC day and model, as project-level rows. A subagent's messages already counted on one of its reviews are not counted again, and a review recorded later takes back the agent's windows it covers. Calling it again sends only newer messages, so it never counts a message twice. After the first call, this server records the session again every 30 minutes in the background until it exits, for the project of the latest call. With no session_id given, the session recorded is CLAUDE_CODE_SESSION_ID, unless that session has no new message and another transcript in the same project directory is live (after /clear, a resume, a restart), which is then recorded instead and named in the result's switched_from; the background recorder follows the session recorded. Call it at the start of a lead session and at lead-suspend. cost_usd is notional, from list prices."
+        description = "Record this lead session's token usage for a project: reads the session's Claude Code transcript under the profile (CLAUDE_CONFIG_DIR, else ~/.claude) after the last message already recorded, and the transcripts of its subagents (<session>/subagents/agent-*.jsonl: reviewers, watchers, searches), each after its own mark, and sends counts only, one window per UTC day and model, as project-level rows. A subagent's messages already counted on one of its reviews are not counted again, and a review recorded later takes back the agent's windows it covers. Calling it again sends only newer messages, so it never counts a message twice. After the first call, this server records the session again every 30 minutes in the background until it exits, for the project of the latest call. A session_id given is recorded as given. With none, the session recorded is the one whose transcript holds this call (Claude Code sends the call's tool-use id); when that is not CLAUDE_CODE_SESSION_ID, the session this server started with (after /clear), the default's new messages are recorded first and the result names it in switched_from. With no tool-use id, or no single transcript holding it, the default is recorded and the note says so. The background recorder follows the session recorded. Call it at the start of a lead session and at lead-suspend. cost_usd is notional, from list prices."
     )]
     async fn record_lead_usage(
         &self,
+        meta: rmcp::model::RequestMetaObject,
         Parameters(p): Parameters<RecordLeadUsageParams>,
     ) -> Result<Json<crate::lead_usage::LeadUsageResult>, String> {
         if let Some(job) = &self.worker_job {
@@ -506,26 +520,22 @@ impl Mcp {
             .ok_or("no session_id given and CLAUDE_CODE_SESSION_ID is not set")?;
         let profile = PathBuf::from(profile);
         // A session id from the environment is the session this process
-        // started with, which stops being the live one after /clear, a
-        // resume or a restart: the client takes the live transcript beside
-        // it when the default has nothing new (AB-179). A session_id the
-        // caller passed is recorded as given.
+        // started with, which stops being the one Claude Code writes after
+        // /clear: the client records the transcript holding this call's
+        // tool-use id when that is another session's (AB-179). A session_id
+        // the caller passed is recorded as given.
         let r = if given.is_some() {
             self.client()
                 .record_lead_usage(&profile, &p.project, &session)
                 .await
         } else {
+            let tool_use = claude_tool_use_id(&meta);
             self.client()
-                .record_lead_usage_default(&profile, &p.project, &session)
+                .record_lead_usage_default(&profile, &p.project, &session, tool_use.as_deref())
                 .await
         };
         if let Ok(r) = &r {
-            // The background recorder follows the session recorded, not the
-            // one the environment named.
-            if r.session_id != session {
-                self.lead_cadence.remove(&session);
-            }
-            self.start_lead_cadence(profile, p.project, r.session_id.clone());
+            self.start_lead_cadence(profile, p.project, &session, r.session_id.clone());
         }
         out(r)
     }
@@ -786,12 +796,13 @@ mod tests {
             Some("job-1".into()),
         );
         let e = mcp
-            .record_lead_usage(rmcp::handler::server::wrapper::Parameters(
-                super::RecordLeadUsageParams {
+            .record_lead_usage(
+                rmcp::model::RequestMetaObject::default(),
+                rmcp::handler::server::wrapper::Parameters(super::RecordLeadUsageParams {
                     project: "WEB".into(),
                     session_id: Some("s1".into()),
-                },
-            ))
+                }),
+            )
             .await
             .err()
             .expect("refused");
