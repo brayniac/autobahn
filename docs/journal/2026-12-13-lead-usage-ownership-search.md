@@ -5,7 +5,7 @@ updated: 2026-12-13
 task: AB-190
 branch: task/ab-190
 prs: []
-commits: [c08857e, 0863ac7]
+commits: [c08857e, 0863ac7, dc8aad3]
 ---
 # The lead-usage ownership search reads further back, follows subagent callers, and the timer moves
 
@@ -43,6 +43,13 @@ subagent transcripts and per-(session, agent) marks),
   under it that does, labelled with the parent session's id. A session
   whose own transcript is older than the 10-minute window still counts as
   recent when one of its subagent transcripts is not (0863ac7).
+- dc8aad3 bounds the bytes read per call. A transcript, parent or
+  subagent, whose own modification time is older than the 10-minute window
+  is not read: the caller's transcript was written when the call was made.
+  `scan_back` stops after a chunk whose earliest whole line has a
+  `timestamp` older than the window, since lines are appended in time
+  order. A transcript that does not hold the call now costs one 256 KiB
+  chunk plus what it wrote in the window, up to 16 MiB.
 - `crates/autobahn-client/src/mcp.rs` (0863ac7): the tool handler reads
   `CLAUDE_CONFIG_DIR` and `CLAUDE_CODE_SESSION_ID` and passes them to
   `record_lead_usage_with`, which the test calls directly, so no test sets
@@ -58,6 +65,8 @@ Tests, each seen red under the mutation it names:
 | `lead_usage::tests::scan_back_ignores_bytes_appended_during_the_search` (a reader that appends a line on every read) | seeking with `SeekFrom::End(-(len - start))` |
 | `lead_usage::tests::scan_back_reads_at_most_max_bytes` | dropping `read < max` from the loop |
 | `lead_usage::tests::scan_back_finds_a_line_cut_at_any_chunk_boundary` | none run; it covers every chunk size from 1 byte and every position of the call |
+| `lead_usage::tests::scan_back_stops_at_lines_older_than_the_window` (dc8aad3) | ignoring the timestamp stop (`if old && false`) |
+| `lead_usage::tests::transcripts_modified_before_the_window_are_not_read` (dc8aad3) | reading subagent files whatever their mtime; reading a parent transcript whose own mtime is stale |
 | `mcp::tests::a_call_that_switches_moves_the_timer_off_the_default` | `follow(asked, &session, &project)` → `set(&session, &project)` in `start_lead_cadence` |
 
 ## Decisions
@@ -71,8 +80,26 @@ Tests, each seen red under the mutation it names:
   512 MiB file. It also reproduced a miss in 118 of 200 runs with a
   concurrent appender, because each window was sought from the file's
   current end. Chunks read at offsets fixed against one length, each byte
-  searched once, remove both problems. The cap bounds the cost per
-  transcript that does not hold the call at 16 MiB.
+  searched once, remove both problems. The cap bounds the bytes read from
+  one transcript at 16 MiB; it does not bound a call, which reads up to 64
+  sessions and all their subagent files.
+- **Stale files and old lines are not read (dc8aad3).** The second review
+  measured a busy profile (17 candidate sessions, 145 subagent files) at
+  205 MB read per call with the per-transcript cap alone, the same as
+  reading every file whole, because every subagent file of a candidate was
+  read whatever its age. A file not modified in the window cannot hold a
+  call made now, and a line older than the window comes before the call's
+  line. `lead_usage::tests::measure_search_on_a_busy_profile` (ignored)
+  builds that shape: 17 sessions of 4.6 MB, 145 subagent files of 0.87 MB,
+  15 of them recent, each recent file with its last 100 KiB timed in the
+  window. A call no transcript holds read 8,388,608 bytes (32 chunks: 17
+  parents and 15 subagents) in 4.7 to 5.3 ms, release build, warm cache,
+  three runs on an Apple silicon Mac. With the three bounds removed, the
+  same profile read 205,450,260 bytes in 83 ms (three runs). The
+  synthetic lines rarely contain the id, so the times leave out the JSON
+  parsing a real transcript costs; the review measured 0.45 to 0.52 s on
+  real data before this change. A call still reads up to 16 MiB from a
+  transcript that wrote that much in the last 10 minutes.
 - **16 MiB, not 64 MiB.** A transcript that does not hold the call is read
   to the cap on every call when it is that large. 16 MiB still covers
   several base64 images written after the call. Reopen if a call is seen
@@ -87,8 +114,9 @@ Tests, each seen red under the mutation it names:
   and subagent transcript both hold the id is reported once, so the
   "several transcripts hold this call" case stays about distinct sessions.
 - **The recency window counts subagent transcripts.** A subagent can run
-  longer than 10 minutes while its parent writes nothing. The subagent
-  directory is listed only for a session whose own transcript is stale.
+  longer than 10 minutes while its parent writes nothing. Each candidate
+  session's subagent directory is listed to read the files' modification
+  times (dc8aad3); only the recent ones are read.
 
 ## Ruled out
 
@@ -97,10 +125,12 @@ Tests, each seen red under the mutation it names:
   of its own.
 - **Read every candidate transcript to its start.** This is what c08857e
   did; see the cost above.
-- **Stop at the first line older than the recency window.** The test
-  fixtures use fixed 2026 timestamps, so every test would need its lines
-  rewritten to the current time; the byte cap bounds the cost without
-  that. Reopen if 16 MiB per stale-but-recent transcript proves too slow.
+- **Lower the per-transcript cap to 4 MiB instead of the timestamp
+  stop.** It would cut the parent reads to at most 17 x 4 MiB on the
+  measured profile, still far above one chunk each, and lose calls whose
+  line sits 4 to 16 MiB back. The timestamp stop needed only
+  `a_call_more_than_a_tail_back_is_still_found` moved to timestamps
+  relative to now; the other fixtures fit in one chunk.
 
 ## Left to do
 
