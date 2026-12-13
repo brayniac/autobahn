@@ -4521,13 +4521,38 @@ async fn running_state_where(
     let started = tokio::time::Instant::now();
     loop {
         let st = job_state(s, id);
-        assert_eq!(st.phase.as_str(), "running", "the job left running first");
+        assert_eq!(
+            st.phase.as_str(),
+            "running",
+            "the job left running first: {st:?}"
+        );
         if pred(&st) {
             return st;
         }
         assert!(started.elapsed() < Duration::from_secs(20), "{st:?}");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+/// What tells an idle stop from a slow supervisor when `job` did not
+/// succeed: the job, all of `state.json` (which holds the stop reason in
+/// `finish_input` while the job is still finishing) and the ends of the
+/// supervisor's and worker's logs.
+fn job_report(s: &Setup, job: &autobahn_client::dispatch::Job) -> String {
+    let layout = autobahn_client::jobfiles::Layout::new(&s.tmp.path().join("state"));
+    let tail = |p: PathBuf| {
+        let text = std::fs::read_to_string(p).unwrap_or_else(|e| e.to_string());
+        let lines: Vec<&str> = text.lines().collect();
+        lines[lines.len().saturating_sub(20)..].join("\n")
+    };
+    format!(
+        "{job:#?}\n{}\nnow_ms {}\n--- supervisor.log\n{}\n--- worker.log\n{}",
+        autobahn_client::jobfiles::read_state(&layout.ctl(&job.id))
+            .map_or_else(|e| e.to_string(), |st| format!("{st:?}")),
+        autobahn_client::jobfiles::now_ms(),
+        tail(layout.ctl(&job.id).join("supervisor.log")),
+        tail(layout.job_dir(&job.id).join("worker.log")),
+    )
 }
 
 /// A worker that prints a line every 300 ms for 4.5 s runs three times as
@@ -4560,7 +4585,7 @@ async fn a_worker_that_keeps_printing_runs_past_its_idle_timeout() {
     assert!(view.last_progress_ms.is_some(), "{view:?}");
     assert_eq!(view.last_progress.as_deref(), Some("output"));
     let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
-    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    assert_eq!(job.state, JobState::Succeeded, "{}", job_report(&s, &job));
     assert_eq!(job.end.as_deref(), Some("succeeded"));
     // A finished job has no deadline.
     assert_eq!(job.deadline_ms, None);
