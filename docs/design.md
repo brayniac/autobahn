@@ -216,8 +216,8 @@ project with `create_task`:
   later turns strong is raised to 2 with `update_task`;
 - created by the tool's own actor, which is trusted (the flags in AB have
   `proposed: false`), in `ready`. The owner decided on 2026-12-14 that new
-  flags go to `backlog`; that is a change in the research tool, not yet
-  made.
+  flags go to `backlog`; the research tool's change for that is not made,
+  and making its actor held supersedes it ("Research-tool changes").
 
 Until this design ships, a lead answers a flag by adding the label
 `relevant` or `not-relevant` and completing the task with one sentence, as
@@ -277,10 +277,11 @@ after that move, with read-only calls only (`project_brief` for AB with
   `task_created` event when filed, a `task_updated` event when the research
   tool raises its priority, and one per lead change (a bulk move of 300 flags
   is 300 `task_updated` events), then `task_updated` and `task_completed`
-  when answered. During and after a research run those events fill the
-  brief's 20 and set the overview's last activity, so a project with no
-  work reads as active. At the time of the second brief call above, AB's 20
-  newest events were all work events. `catch_up`
+  when answered. During and after a research run those events can fill
+  the brief's 20 and set the overview's last activity, so a project with no
+  work reads as active. That is inferred from these event counts, not
+  observed: at the time of the second brief call above, AB's 20 newest
+  events were all work events. `catch_up`
   (`service/attention.rs`) includes `task_created`, `task_updated` and
   `task_completed` (`CATCH_UP_KINDS`), returns 200 events by default and
   pages by event id from the caller's mark, so a run's flag events take
@@ -343,6 +344,7 @@ needs `can_accept`.
 5. No new task state and no separate declined state (option 1 is not
    chosen).
 
+
 ### Criteria
 
 A design meets the problem when, in a project with flags:
@@ -356,19 +358,19 @@ A design meets the problem when, in a project with flags:
   has a flags column;
 - the brief's `recent_events`, the board's activity list, the overview's
   last activity and the web `/activity` page are not filled by events of
-  tasks waiting in the inbox;
+  flags that wait in the inbox or were declined;
 - `attention` and the Inbox page stay usable with hundreds of open flags;
-- a lead answers a flag in one write;
+- answering a flag takes a fixed, small number of calls, stated below;
 - the research tool reads an accept as relevant and a decline as not
   relevant, and keeps reading the flags answered the old way.
 
-Not covered, as before: answering flags; moving flags between projects; the
-100 and 500 limits themselves; how the research tool batches or caps what
-it files; the MCP `catch_up` tool and `GET /api/activity`, which keep every
-event (reopen if a lead reports that `catch_up` after a research run is too
-long to use). The `maintain` read limit is not changed by this design: an
-open flag is a task whether proposed or not, so the read still misses AB's
-oldest done tasks; paging it stays a separate task (implementation task 8).
+Not covered: answering flags; moving flags between projects; the 100 and
+500 limits themselves; how the research tool batches or caps what it files;
+the MCP `catch_up` tool and `GET /api/activity`, which keep every event
+(reopen if a lead reports that `catch_up` after a research run is too long
+to use). The `maintain` read limit is not changed by this design: an open
+flag is a task whether proposed or not, so the read still misses AB's oldest
+done tasks; paging it stays a separate task (implementation task 8).
 
 ### Which proposed tasks are the inbox
 
@@ -388,18 +390,29 @@ the owner's decision 2 and their volume (about 1,190 filed on 2026-12-14):
 - `attention` and the Inbox page list other proposed tasks one by one, and
   flags as counts.
 
-A flag is a proposed task carrying `research-flag`, a constant in the server
-as `NEEDS_OWNER_LABEL` is (`web/mod.rs`). An open proposed task is always in
-`backlog`: `create_task` by a held actor puts it there, a re-proposing edit
-moves it there, `update_task` can set no state on it but `canceled`, and
-`claim_task` refuses it (`service/tasks.rs`). A declined task keeps
-`proposed = 1` in state `canceled`, so "open proposed" below means
-`proposed = 1` and a state other than `done` or `canceled`.
+A flag is a proposed task that carries the label `research-flag` and was
+created by an actor named in a server setting, `[research] flag_actors` in
+the server's configuration (the research tool's actor on each server). The
+label alone is not enough: a held actor may change the labels of its own
+proposed task without re-proposing it (`update_task` in
+`service/tasks.rs`), so the maintainer's triage worker, which is held
+because it reads untrusted GitHub text, could otherwise label a task it
+filed `research-flag` and take it out of `attention` and "Needs you". The
+label name is a constant in the server, as `NEEDS_OWNER_LABEL` is
+(`web/mod.rs`).
+
+An open proposed task is always in `backlog`: `create_task` by a held actor
+puts it there, a re-proposing edit moves it there, `update_task` can set no
+state on it but `canceled`, and `claim_task` refuses it
+(`service/tasks.rs`). A declined task keeps `proposed = 1` in state
+`canceled`, so "open proposed" below means `proposed = 1` and a state other
+than `done` or `canceled`.
 
 Decided here: other proposed tasks keep setting "Needs you". The intake
 gate exists so a trusted person looks at what an agent the owner did not
 start has filed, and none are waiting today. Reopen when another held actor
-files more than a few tasks a day, by giving its label the flag treatment.
+files more than a few tasks a day; its tasks would then need the flags'
+treatment under a label and actor setting of their own.
 
 ### Server and web UI
 
@@ -420,30 +433,33 @@ All in `crates/autobahn-server` and the web UI it serves.
     `search_tasks` with `states: ["backlog"]` and `proposed: false`.
     Declined tasks stay in `counts.canceled`.
   - The brief adds `inbox`: the number of open proposed tasks, how many of
-    them carry `research-flag`, and the `created_at` of the oldest of each.
+    them are flags, and the `created_at` of the oldest of each.
     It is in the full brief and in `ProjectBriefShort` (`brief.rs`), the
     default `detail: "brief"` shape the lead skills read.
   - The brief's own `project.open_tasks` and `list_projects`' `open_tasks`
-    (both `PROJECT_SELECT` in `service/projects.rs`) leave out open
-    proposed tasks too, so every open-task count in the brief agrees. This
-    changes what a public number means (see "Choices that are hard to
-    reverse").
+    (both `PROJECT_SELECT` in `service/projects.rs`), and each
+    workstream's `open_tasks` in `by_workstream` and `list_workstreams`
+    (`service/workstreams.rs`; a held actor may set a task's workstream),
+    leave out open proposed tasks too, so every open-task count in the
+    brief agrees. This changes what public numbers mean (see "Choices that
+    are hard to reverse").
 - Activity: the brief's `recent_activity` call leaves out events whose task
-  is open and proposed when read, in the SQL before `LIMIT`, so the brief
-  still gets 20 events after a research run. Events with no task are kept.
-  The test is a join to `tasks` on its primary key, one lookup per event
-  scanned; the scan runs past every inbox event to reach 20 others, once per
-  project on the overview. The cost is not measured; the implementation
-  needs a test with a few thousand inbox events. The board's activity list
-  and the overview's last activity come from the brief and follow. An
-  accepted flag is no longer proposed, so its `task_accepted` event and its
-  later work show as any task's do; a declined flag is `canceled`, so its
-  decline shows too. A research run's `task_created` events are hidden
-  until each flag is answered, and the decline or accept is then what shows.
-  The `/activity` page applies the same rule in `activity_data` before it
-  keeps the newest 1000 (`ACTIVITY_LIMIT` in `web/mod.rs`), from one query
-  for the open proposed tasks of the projects it reads.
-- `attention`: kind `proposed` leaves out tasks carrying `research-flag`.
+  is proposed when read (`tasks.proposed = 1`, whatever the state), in the
+  SQL before `LIMIT`, so the brief still gets 20 events after a research
+  run. Events with no task are kept. An open flag and a declined one (which
+  keeps the marker in `canceled`) are both proposed, so neither a research
+  run's `task_created` events nor a batch of declines fills the list; an
+  accepted flag is no longer proposed, so its events, the `task_accepted`
+  one included, show as any task's do. The test is a join to `tasks` on its
+  primary key, one lookup per event scanned; the scan runs past every
+  hidden event to reach 20 others, once per project on the overview. The
+  cost is not measured; the implementation needs a test with a few
+  thousand hidden events. The board's activity list and the overview's last
+  activity come from the brief and follow. The `/activity` page applies the
+  same rule in `activity_data` before it keeps the newest 1000
+  (`ACTIVITY_LIMIT` in `web/mod.rs`), from one query for the proposed tasks
+  of the projects it reads.
+- `attention`: kind `proposed` leaves out flags.
   `attention` has no limit (`Service::attention` in
   `service/attention.rs`), and one item per flag would put about 1,190
   items in every call after one research run. The flag counts are in the
@@ -455,8 +471,7 @@ All in `crates/autobahn-server` and the web UI it serves.
   proposed tasks as now, and adds a "Research flags" table with one row per
   project, its count of open flags and the age of the oldest, each linking
   to that project's board. The page reads no brief, so the counts come
-  from one grouped query over open proposed tasks carrying
-  `research-flag`.
+  from one grouped query over open flags.
 - The board (`/p/{KEY}`):
   - the backlog column's cards are read with `proposed: false`, and its
     count is `counts.backlog`, which leaves them out already;
@@ -495,80 +510,76 @@ meaning. An older server ignores `proposed` in `search_tasks`
 (`SearchTasksArgs` has no `deny_unknown_fields`), so a skill that relies on
 the filter needs the new server.
 
-### Accepting and declining a flag in one call
 
-Per flag, after the actor is held and before this change:
+### Answering a flag
+
+Per flag, with the actor held and no server change:
 
 | Answer | Calls | What each does |
 |---|---|---|
-| read | `get_task`, or one `search_tasks` with `detail: "full"` for a batch | the body (abstract) and `updated_at`, which `accept_task` needs |
-| accept (relevant) | 3 | `accept_task` with `updated_at`; `update_task` with the whole label list plus `relevant`; `log_progress` with the sentence |
-| decline (not relevant) | 2 | `update_task` with `state: "canceled"` and the whole label list plus `not-relevant` in one call; `log_progress` with the sentence |
+| read | one `search_tasks` with `detail: "full"` per batch, or `get_task` | the body (abstract) and `updated_at`, which `accept_task` needs |
+| accept (relevant) | 2 | `accept_task` with `updated_at`; `log_progress` with one sentence |
+| decline (not relevant) | 2 | `update_task` with `state: "canceled"` and the whole label list plus `not-relevant`, in one call; `log_progress` with one sentence |
 
-The sentence has nowhere better to go: `complete_task` refuses a proposed
-task, and an accepted flag is not finished, it is new backlog work. The
-research tool reads its reason only from a `task_completed` summary
-(`answer` in its `src/post.rs`), so a `log_progress` note is not read.
+`complete_task` refuses a proposed task, and an accepted flag is not
+finished but new backlog work, so the sentence goes in a progress note.
+`log_progress` needs no lease. An accept needs no `relevant` label: the
+`task_accepted` event records it, and the research tool reads that (change
+2 below). The tool reads the sentence from the newest `progress` event by
+the answering actor after the accept or decline.
 
-Proposed, as one server task:
-
-- `accept_task` gains `labels`, added to the task's labels (not replacing
-  them), and `note`, one sentence recorded in the `task_accepted` event's
-  data.
-- A new tool `decline_task` takes `task`, `updated_at`, `labels` (added)
-  and `note`. It needs `can_accept` and refuses a held actor, as
-  `accept_task` does, sets `canceled`, keeps the proposed marker, and
-  records the `task_updated` event that `update_task`'s decline records
-  today (`declined: true`, the state change, the labels change), plus
-  `note`. It refuses the call if the task changed since `updated_at`, so the
-  lead declines the text it read. `update_task` with `state: "canceled"`
-  keeps working.
-
-A lead then answers N flags in one `search_tasks` call and N writes.
-Decided here: a separate tool rather than a `note` on `update_task`,
-because a decline is the counterpart of `accept_task` and should carry the
-same `updated_at` check; `update_task` has none. Reopen if a second tool
-for declining is judged one too many and the check is not wanted.
-
-The lead skill adds `relevant` on accept and `not-relevant` on decline, so
-every answered flag, including the 19 AB answered the old way, carries one
-of the two labels and one label search lists them.
+Weighed and not chosen: a one-write form, with `labels` and `note` on
+`accept_task` and a new `decline_task(task, updated_at, labels, note)`. It
+saves one call per flag and gives a decline the `updated_at` check that
+`accept_task` has. It adds public tool surface that is hard to remove, and
+the check guards little on a decline: between a lead's read and its
+decline, the only writes the research tool makes are a priority raise.
+Reopen if leads' call counts become the limit on how many flags are
+answered, or a decline of changed text produces a wrong answer.
 
 ### Research-tool changes
 
 Each is a task in the research tool's own project and repository, except
-the admin step.
+the admin step. The research tool runs one token per instance, and each
+instance posts to its own autobahn server (its `docs/design-feedback.md`),
+so steps 1 and 2 apply on each server it posts to.
 
-1. Make its actor held. On the autobahn server host, an autobahn admin (the
-   owner) runs `autobahn-server actor-intake <actor> held`, with `--agent`
-   if its token was created for an agent, where `<actor>` is the handle its
-   token was created with (`token-create`; README, "Intake gate" row).
-   Flags it already filed stay as they are ("Changing an actor's intake"
-   in "Intake gate"). Its token keeps `--worker --no-claim`. Run it only
-   after the server change above is released: before it, each new flag
-   counts toward "Needs you" in every project it reaches, and the Inbox
-   page and `attention` list each one.
+1. Make its actor held. On each autobahn server host it posts to, an
+   autobahn admin (the owner) runs `sudo autobahn-admin actor-intake
+   <actor> held` (README, the admin table and "Intake gate" row), with
+   `--agent` if its token was created for an agent, where `<actor>` is the
+   handle its token was created with, and adds that actor to `[research]
+   flag_actors`. Flags it already filed stay as they are ("Changing an
+   actor's intake" in "Intake gate"). Its token keeps `--worker
+   --no-claim`. Run it only after the server change below is released on
+   that server: before it, each new flag counts toward "Needs you" in every
+   project it reaches, and the Inbox page and `attention` list each one.
 2. Its feedback reading (`answer` and `run_feedback` in its `src/post.rs`):
    - a task with a `task_accepted` event is relevant, with the accepting
-     actor, the event's time and its `note` as source, time and reason;
+     actor and the event's time as source and time;
    - a task that is `canceled` and still `proposed: true` was declined, and
-     is not relevant, with the declining event's actor, time and `note`,
-     whether or not it carries `not-relevant`;
+     is not relevant, with the declining event's actor and time, whether or
+     not it carries `not-relevant`;
    - when both exist (a decline reopened with `accept_task`), the later
      event decides;
+   - the reason is the newest `progress` note by the same actor after that
+     event; with none, the answer is recorded with no reason;
    - a task that is `done` or `canceled` and was never proposed is read as
      today, so the flags answered the old way keep their answers;
    - an open proposed task is open, as today.
-   It must ship before any lead declines a flag: the current reading
-   records a canceled task as no answer and never reads it again
-   (`run_feedback`), so a decline read by the old code is lost for good. An
-   accept read by the old code is not lost: the task is still open, so it
-   is read again after the upgrade.
+   It must be deployed on every instance before any lead declines a flag on
+   that instance's server: the current reading records a canceled task as
+   no answer and never reads it again (`run_feedback`), so a decline read by
+   the old code is lost for good. An accept read by the old code is not
+   lost: the task is still open, so it is read again after the upgrade. A
+   note written after the tool has read the answer is not read; the lead
+   step writes the note immediately after the accept or decline, and the
+   tool reads once a run.
 3. The flag body (`task_body`): replace "How to answer" (add a label,
    complete the task, a canceled task is no answer) with accept for
-   relevant and decline for not relevant, each with one sentence as the
-   note. Flags filed before the change keep the old text; the lead skill's
-   step says to ignore it.
+   relevant and decline for not relevant, each followed by one sentence as
+   a progress note. Flags filed before the change keep the old text; the
+   lead skill's step says to ignore it.
 4. The priority raise (`raise` in its `src/post.rs`) on a held actor's
    behalf. Checked against `update_task` in `service/tasks.rs`: priority is
    not one of the fields whose change by a held actor re-proposes a task
@@ -577,14 +588,14 @@ the admin step.
    flag it succeeds and does not re-propose it; on a declined one it
    succeeds and changes nothing that matters. A write to a proposed task
    moves its `updated_at` into the next second, so a lead who read the flag
-   before a raise is refused by `accept_task` or `decline_task` and reads it
-   again. A raise on a task leased by another actor is refused, as now
-   (the tool passes no `force`, and a held actor cannot). Optional: skip
-   the raise on a `done` or `canceled` task.
-5. The research tool's change that moves new flags to `backlog` becomes
-   unnecessary once its actor is held: a held actor's `create_task` puts the
-   task in `backlog` whatever state it asks for. Close it as superseded
-   when step 1 is done.
+   before a raise is refused by `accept_task` and reads it again. A raise on
+   a task leased by another actor is refused, as now (the tool passes no
+   `force`, and a held actor cannot). Optional: skip the raise on a `done`
+   or `canceled` task.
+5. The research tool's pending change that files new flags in `backlog`
+   instead of `ready` is superseded once its actor is held: a held actor's
+   `create_task` puts the task in `backlog` whatever state it asks for.
+   Close it when step 1 is done.
 
 ### Existing flags
 
@@ -593,131 +604,173 @@ About 1,190 flags are filed as ordinary tasks; AB's 300 open ones are in
 brief call above). Making the actor held does not change them. Three ways
 to handle them; the choice is owner question 1.
 
-- A one-off admin subcommand, `autobahn-server propose-tasks --label
+- A one-off admin subcommand, `autobahn-admin propose-tasks --label
   research-flag [--project KEY] [--dry-run]` (name to be settled in the
-  task), that sets `proposed = 1` and state `backlog` on every task
-  carrying the label that is in `backlog` or `ready` with no live lease,
-  and records a `task_updated` event with `reproposed: true` per task, as a
-  held actor's edit does. Run after step 1 above, so no trusted flag is
-  filed after it. The flags then join the inbox and are answered like new
-  ones. Cost: a subcommand with a test, and one event per flag on one day,
-  which the activity filter above hides; `catch_up` callers page through
-  them. Recommended.
+  task). It selects tasks that carry the label, were created by an actor
+  in `flag_actors`, are in `backlog` or `ready` with no live lease, have
+  `proposed = 0`, have no `task_accepted` event, and carry neither
+  `relevant` nor `not-relevant` (those are answered or half-answered the
+  old way). For each it sets `proposed = 1` and state `backlog`, moves
+  `updated_at` to the next second as a re-proposing edit does ("Intake
+  gate"), and records a `task_updated` event with `reproposed: true`. It
+  runs one transaction per project. A second run, or a run after a partial
+  failure, selects only the tasks not yet done: the first run's tasks are
+  proposed, and accepted ones are excluded by their `task_accepted` event.
+  Run it after step 1 above, so no trusted flag is filed after it. The
+  flags then join the inbox and are answered like new ones. Cost: a
+  subcommand with tests, and one event per flag on one day, which the
+  activity filter above hides; `catch_up` callers page through them.
+  Recommended.
 - Leave them as they are and answer them the old way (label and
   `complete_task`). No server work, but they stay in `backlog` and `ready`,
   so every measured effect above stays until they are answered, and leads
   follow two procedures.
 - The research tool re-proposes them itself, once held, by changing each
-  flag's labels. That needs a label change nobody wants and about 1,190
-  `update_task` calls. Not recommended.
+  flag's labels. That needs a label change with no other use and about
+  1,190 `update_task` calls. Not recommended.
 
 ### Cadence
 
-The owner's decision 3 has two branches; the second is the start, because
-trust in a local model's judgements has to be measured first.
+The owner's decision 3 has two branches. The lead step comes first,
+because trust in a local model's judgements has to be measured, and the
+measurement needs lead answers.
 
-Lead step (until the sweep is trusted). `lead-resume` gains a step after
-the dispatches it makes, run when nothing is in review, no dispatch is
-waiting and no job has finished unreviewed: read the brief's `inbox`; if it
-has open flags, list up to 10 with `search_tasks` (`project`, `label:
-"research-flag"`, `proposed: true`, `detail: "full"`, `limit: 10`), and
-answer each with `accept_task` (`labels: ["relevant"]`, `note`) or
-`decline_task` (`labels: ["not-relevant"]`, `note`). Stop as soon as other
-work arrives. `lead-suspend` carries the inbox count into the lead handoff.
-The step answers in the lead's model, which is also the baseline the
-agreement check compares against.
+Lead step (until a sweep is trusted). `lead-resume` gains a step run when
+nothing is in review, no dispatch is waiting and no job has finished
+unreviewed: read the brief's `inbox`; if it has open flags, list up to 10
+with `search_tasks` (`project`, `label: "research-flag"`, `proposed: true`,
+`detail: "full"`, `limit: 10`), read each, and answer it as in "Answering a
+flag". Stop as soon as other work arrives. `lead-suspend` carries the inbox
+count into the lead handoff. `search_tasks` orders by priority and then by
+newest change, so strong flags come first and, within a priority, the
+newest; while flags arrive faster than leads answer them, the oldest weak
+flags wait indefinitely (no expiry, decision 4). Decided here: accepted,
+because the research tool reads an answer whenever it is given and an old
+flag is not more likely to be relevant than a new one. Reopen if the owner
+wants flags answered oldest first, which needs an order option on
+`search_tasks`.
 
-Sweep (once trusted). A dispatched sweep worker cannot accept or decline:
-its token is held or a worker token, and `accept_task` and declining both
-need a trusted actor with `can_accept` ("Intake gate"). So the sweep needs
-one of the following, which is owner question 3:
+Sweep (once trusted). The `maintain` sweep cannot host it as it is:
 
-- The worker records its verdict without answering: it adds a label
-  (`judged-relevant` or `judged-not-relevant`) and a `log_progress` note to
-  each flag. A held actor may change a proposed task's labels while it is
-  in `backlog` and unleased; the task stays proposed. The lead's step then
-  applies the verdicts, one call per flag with no reading, and can spot-check
-  them. The gate keeps a trusted actor on every accept.
-- The sweep answers through a dedicated triage actor: trusted,
-  `actor-accept ... allow`, `actor-claim ... deny`. Its decisions take
-  effect with no lead in the loop, so a wrong accept puts a task in
-  `backlog` that a later lead cancels, and a wrong decline loses a relevant
-  paper with nothing to catch it but the audit below.
+- `autobahn-client maintain` creates a sweep task only when the GitHub diff
+  is not empty, so a project with no new GitHub items would get no flag
+  pass (`crates/autobahn-client/src/maintain/mod.rs`, its doc comment);
+- the sweep's worker must be `claude-code` with no built-in tools
+  (`triage_worker_problems` in the same file), so a local-model worker is
+  refused;
+- the `maintain` skill text is compiled into the client (`maintain::SKILL`),
+  so a skill change reaches a sweep worker only with a client release.
 
-Measuring agreement before the sweep is trusted (an `experiment` task,
+So a sweep is an AB client task: a flag pass that runs whether or not the
+GitHub diff is empty, under a worker check that admits the local worker.
+That check exists to stop GitHub writes; a flag pass needs only the
+autobahn server, so the same restriction to one MCP server applies, and the
+model need not be `claude-code`.
+
+A dispatched worker cannot accept or decline: its token is held or a worker
+token, and accepting or declining needs a trusted actor with `can_accept`
+("Intake gate"). A dedicated trusted triage actor does not fix that under
+dispatch: dispatch records attempts with the worker's token, and
+`record_attempt` sets `can_accept` false for the recording actor
+(`service/training.rs`), so such an actor loses it after its first run.
+What the sweep does is owner question 3:
+
+- It judges: the worker adds a label (`judged-relevant` or
+  `judged-not-relevant`) and a progress note to each flag. A held actor may
+  change a proposed task's labels while it is in `backlog` and unleased;
+  the task stays proposed, and the edit moves its `updated_at`. The lead
+  step then reads each flag (the batch read after the sweep, so the
+  `updated_at` is current) and applies or overrides the verdict. The intake
+  gate keeps a trusted reader on every accept. The sweep saves the lead the
+  judgement, not the reading.
+- It answers: the flag pass runs outside dispatch, as a client command with
+  its own trusted triage token (`actor-accept ... allow`, `actor-claim ...
+  deny`), so no attempt is recorded. Its accepts put third-party text into
+  claimable backlog with no trusted reader, which is what the intake gate
+  exists to prevent, and a wrong decline is caught only by the audit
+  below. No lead time.
+
+Measuring agreement before a sweep is trusted (an `experiment` task,
 implementation task 7):
 
-- Sample: the first 100 flags leads answer with the step above, across
-  projects and profiles, with their accept or decline as the reference.
-- The local model, through the inference gateway the local workers use,
-  answers the same 100 blind: the flag's title and abstract and the
-  project's brief summary, the same inputs the lead step gives the lead.
-- Control: a second lead session answers 30 of the same flags blind. Its
-  agreement with the first is the ceiling a model can be expected to
-  reach; a model is judged against that, not against 100%.
-- Report the agreement rate, Cohen's kappa (the relevant share is not near
-  50%: 9 of AB's 19 answered flags were relevant), and separately the
-  share of the leads' accepts the model declined, since a wrong decline is
-  the error nothing later catches. On 100 flags a 90% agreement rate has a
-  95% interval of about ±6 points.
-- The bar for trust is the owner's (question 2). Proposed: agreement within
-  5 points of the lead-lead control, and no more than 1 in 10 of the leads'
-  accepts declined by the model.
-- After the sweep starts, the lead step re-answers 10 flags a week blind
-  from the sweep's answers; if agreement falls below the bar, the sweep
-  stops and the lead step resumes.
+- Sample: 150 open flags drawn at random, in the proportions of strong and
+  weak flags in the inbox at the time, across projects. AB's 19 answered
+  flags were all strong, so the share of weak flags that are relevant is
+  not known; the sample keeps growing until it holds at least 30 lead
+  accepts.
+- Inputs and blinding: before any answer, the experiment copies each
+  flag's title, abstract and the project's brief summary into its own file.
+  The model, through the inference gateway the local workers use, answers
+  from that file only, so it sees no state or label. The lead answers the
+  flags through the lead step, inside a lead session; the comparison
+  measures the model on less context than the lead had.
+- Control: a second lead session answers 50 of the 150 from the same file,
+  blind. Its agreement with the first lead is the level a model can be
+  expected to reach.
+- Report, each with a 95% interval: the agreement rate; Cohen's kappa; and
+  the false-decline rate, the share of the lead's accepts the model
+  declined, which is the error nothing later catches.
+- Precision: at 90% agreement, 150 flags give about ±5 points and the
+  50-flag control about ±8; their difference about ±10, so a gap between
+  model and control smaller than about 10 points cannot be resolved. A
+  false-decline rate of 3 in 30 has an interval of about 4 to 26%.
+- The bar is the owner's (question 2). Proposed: model agreement of at
+  least 85% on the 150, no lower than the control's by more than 10 points,
+  and no more than 3 of the first 30 lead accepts declined.
+- After a sweep starts, the lead re-answers 20 of its flags a week blind,
+  pooled over four weeks (80 flags, about ±7 points at 90%); if the pooled
+  agreement falls below the bar, the sweep stops and the lead step
+  resumes.
 
 ### Implementation tasks to file
 
-In order. Tasks 1 to 3 and 6 are AB; 4 is the research tool's project; 5 is
-an admin step for the owner.
+In order. Tasks 1, 2, 6, 7, 8 and 9 are AB; 3 is the research tool's
+project; 4 and 5 are admin steps for the owner.
 
-1. AB server and web UI: the `proposed` filter on `search_tasks` and `GET
-   /api/tasks`; `project_brief`'s `open_tasks`, `counts`, `inbox` (full and
-   `ProjectBriefShort`) and `open_tasks` count, and `list_projects`'; the
-   activity filter for the brief and the `/activity` page; `attention`
-   leaving out flags; the Inbox page's flags table; the board's backlog
-   column, `workstream_state_counts`, Inbox column and `?proposed=` filter;
-   the overview's `research_flags` column; the `web/app.rs` fields,
-   generated types and Svelte pages; tests for each, including that the
-   research tool's two `search_tasks` calls return what they return today.
-   Update this section, "Intake gate", "Web UI", the README and the
+1. AB server and web UI: `[research] flag_actors`; the `proposed` filter on
+   `search_tasks` and `GET /api/tasks`; `project_brief`'s `open_tasks`,
+   `counts`, `inbox` (full and `ProjectBriefShort`) and open-task counts,
+   with `list_projects`' and the workstream counts; the activity filter for
+   the brief and the `/activity` page; `attention` leaving out flags; the
+   Inbox page's flags table; the board's backlog column,
+   `workstream_state_counts`, Inbox column and `?proposed=` filter; the
+   overview's `research_flags` column; the `web/app.rs` fields, generated
+   types and Svelte pages; tests for each, including that the research
+   tool's two `search_tasks` calls return what they return today. Update
+   this section, "Intake gate" (it calls the paper finder held, which it is
+   not yet, and has a stray "it."), "Web UI", the README and the
    `project_brief`, `search_tasks` and `attention` tool descriptions.
-2. AB server: `accept_task`'s `labels` and `note`, and `decline_task`.
-   Can ship in the same release as task 1.
-3. AB server: `propose-tasks`, if owner question 1 chooses it.
-4. Research tool: the feedback reading, the flag body and the optional
+2. AB server: `propose-tasks`, if owner question 1 chooses it.
+3. Research tool: the feedback reading, the flag body and the optional
    raise check (research-tool changes 2 to 4); close its backlog change
-   (5). Needs task 2's server for the `note`.
-5. Admin, the owner: `actor-intake` for the research tool's actor, then
-   `propose-tasks` if chosen.
+   (5).
+4. Admin, the owner, on each server: `actor-intake` and `flag_actors` for
+   the research tool's actor.
+5. Admin, the owner: `propose-tasks`, if chosen.
 6. AB skills: the `lead-resume` step and the count in `lead-suspend`.
-   Needs tasks 1 and 2.
-7. AB experiment: local model against leads on 100 answered flags, with
-   the lead-lead control. After about 100 flags are answered by the lead
-   step.
-8. AB client and server, unchanged from before: paging for `maintain`'s
-   all-tasks read (an additive cursor on `search_tasks`, then the client
-   loop). Independent of the rest.
-9. AB skills, if task 7 meets the bar: the sweep step, in the form owner
-   question 3 chooses.
+7. AB experiment: the agreement measurement above, after the lead step has
+   answered enough flags.
+8. AB client and server, unchanged from the earlier draft: paging for
+   `maintain`'s all-tasks read (an additive cursor on `search_tasks`, then
+   the client loop). Independent of the rest.
+9. AB client, if task 7 meets the bar: the flag pass, in the form owner
+   question 3 chooses, released with the client.
 
-Upgrade order: the server (tasks 1 and 2, then 3) first; then the research
-tool (task 4), which must be running before any lead declines a flag; then
-the admin step (5); then the skills (6), which must not reach leads before
-4 is deployed. Task 8 is independent. Release 1 before 5 so held flags never
-reach "Needs you" or `attention`.
+Upgrade order, per server: task 1 first, so held flags never reach "Needs
+you" or `attention`; then task 3 on every research-tool instance that posts
+to that server, before any lead declines a flag there; then task 4; then 2
+and 5; then 6, which must not reach leads before 3 is deployed. Older skills
+against the new server lose proposed tasks from the brief and do not report
+`inbox`; nothing they send changes meaning. Task 8 is independent.
 
 ### Options weighed before the owner's decision
 
-The options below were written before the owner chose; they are kept as
-background. The owner chose none of them. Options 2 to 5 keep flags as
+The options below were written before the owner chose and are kept as
+background; the owner chose none of them. Options 2 to 5 keep flags as
 ordinary tasks and exclude them by label in some readers; the owner chose
-the proposed-task inbox, which autobahn already has, instead. Option 1, a
-new state, is ruled out by the owner's decision 5. Options 6 and 7 move
-flags to another project. Where an option below says "question N", it means
-the owner questions of the earlier draft, now answered by the decisions
-above.
+the proposed-task inbox, which autobahn already has. Option 1, a new state,
+is ruled out by the owner's decision 5. Options 6 and 7 move flags to
+another project.
 
 #### Option 1: a new task state
 
@@ -901,8 +954,8 @@ Changes, all in `crates/autobahn-server` and the web UI it serves:
   task does; the research tool's actor is trusted, so none are proposed
   today.
 - `counts`, `list_projects`' `open_tasks` and the brief's own
-  `project.open_tasks` (both from `PROJECT_SELECT`) keep counting flags (see
-  "Decided here").
+  `project.open_tasks` (both from `PROJECT_SELECT`) keep counting flags, so
+  `counts` stays equal to what `search_tasks` with `states` returns.
 
 `research-flag` would be a constant in one place in the server, as
 `NEEDS_OWNER_LABEL` is for the badge (`web/mod.rs`).
@@ -1060,20 +1113,22 @@ Options 2, 4 and 5 are not chosen for the same reason. The paging task
 - `proposed` on `search_tasks` and `GET /api/tasks`, `inbox` on
   `project_brief`, and the `research_flags` overview field: public fields.
   Removing one later breaks readers that use it.
-- `counts`, the brief's `project.open_tasks` and `list_projects`'
-  `open_tasks` leaving out open proposed tasks: a change in what existing
+- `counts`, the brief's `project.open_tasks`, `list_projects`' and the
+  workstreams' `open_tasks` leaving out open proposed tasks: a change in what existing
   public numbers mean. A reader that summed `counts` to get every task now
   misses the open proposed ones.
-- `decline_task`, and `labels` and `note` on `accept_task`: public tool
-  surface.
 - `propose-tasks`, if run: it records a re-proposal on about 1,190 tasks.
   It can be undone only by accepting or declining each.
+- A sweep that answers through a trusted triage actor (question 3's second
+  option): its accepts are in backlog and its declines are read by the
+  research tool, and neither is undone by stopping the sweep.
 - Making the research tool's actor held is easy to reverse (`actor-intake
   ... trusted`), but flags filed while it was held stay proposed.
 
 Easy to reverse: the server's own readers leaving proposed tasks out of the
-brief's lists, the board and the activity views, and `attention` leaving out
-flags; no caller passes anything new for them.
+brief's lists, the board and the activity views, `attention` leaving out
+flags, and `flag_actors`, a server setting; no caller passes anything new
+for them.
 
 ### Questions for the owner
 
@@ -1087,26 +1142,28 @@ flags; no caller passes anything new for them.
      crowded until they are answered, and leads follow two procedures.
    - The research tool re-proposes them by editing each flag's labels: no
      AB work, about 1,190 calls and a label change with no other use.
-2. What agreement between a local model and the leads makes the sweep
-   trusted?
-   - Within 5 points of the lead-lead control on 100 flags, and no more
-     than 1 in 10 of the leads' accepts declined by the model
-     (recommended): about 100 lead answers and 30 control answers before
-     the sweep can start.
-   - A fixed agreement rate, for example 90%, with no control: cheaper by
-     the 30 control answers, but a bar the leads themselves may not meet.
-   - No sweep: leads answer every flag. No experiment; lead time per flag
-     stays at one read and one call.
+2. What agreement between a local model and the leads makes a sweep
+   trusted ("Cadence", measuring agreement)?
+   - Model agreement of at least 85% on 150 flags, no lower than the
+     lead-lead control's by more than 10 points, and no more than 3 of the
+     first 30 lead accepts declined (recommended): about 150 lead answers
+     and 50 control answers before a sweep can start, and a gap under about
+     10 points between model and leads goes undetected.
+   - The same with no control: 50 fewer lead answers, but a bar the leads
+     themselves may not meet.
+   - No sweep: leads answer every flag. No experiment and no client work;
+     each flag costs a lead one read and two calls.
 3. Once trusted, does the sweep answer flags or only judge them?
    - It judges: it labels each flag `judged-relevant` or
-     `judged-not-relevant` with a note, and a lead applies the verdicts
-     (recommended): every accept still passes a trusted actor, at one call
-     per flag for the lead with no reading.
-   - It answers through a dedicated trusted triage actor (`can_accept`
-     allowed, `can_claim` denied): no lead time, but a wrong decline is
-     caught only by the weekly audit, and the actor's token can accept any
-     proposed task its user can see.
-
+     `judged-not-relevant` with a note, and a lead reads each flag and
+     applies or overrides the verdict (recommended): every accept still has
+     a trusted reader, and the sweep saves the lead the judgement but not
+     the reading.
+   - It answers, through a client command run outside dispatch with a
+     trusted triage token: no lead time, but third-party text reaches
+     claimable backlog with no trusted reader, a wrong decline is caught
+     only by the weekly audit, and the token can accept any proposed task
+     its user can see.
 ## Task leases
 
 An actor claims a task before working on it. A claim sets

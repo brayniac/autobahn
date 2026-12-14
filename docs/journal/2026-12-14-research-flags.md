@@ -13,16 +13,19 @@ prs: []
 
 A research tool, kept in a separate private repository, files arXiv papers it
 flags as tasks labelled `research-flag`. Its first run on 2026-12-14 filed
-about 1,190 across 14 projects in `ready`. The owner decided that day that
-new flags go to `backlog`. The research tool's change, filed in its own
-project, is not yet made: it still creates flags with `"state": "ready"`
-(`create_task` call in its `src/post.rs`). This entry records whether
-autobahn needs more than that, and the design.
+about 1,190 across 14 projects in `ready`, and they crowded the brief, the
+board and the activity views. This entry records the design for where flags
+wait and how they are answered. The owner's first decision that day, that
+new flags go to `backlog` (a research-tool change not yet made; it still
+creates flags with `"state": "ready"`, `create_task` call in its
+`src/post.rs`), is superseded by the later decision to make the tool's actor
+held, so its flags arrive proposed.
 
 ## Current result
 
 Outcome open: the design is revised for the owner's decisions of
-2026-12-14 and waits for review and the remaining owner questions. No code
+2026-12-14, reviewed once (round 9 below), and waits for the remaining owner
+questions. No code
 changed.
 
 The first draft, reviewed in eight rounds, weighed seven options and
@@ -36,12 +39,14 @@ design:
   the overview's backlog column and the activity views, and into a brief
   `inbox` field, a board Inbox column and an overview `research_flags`
   column; `search_tasks` gains an additive `proposed` filter;
-- leaves flags (proposed tasks labelled `research-flag`) out of `attention`
+- leaves flags (proposed tasks labelled `research-flag` and created by an
+  actor in a server setting, `[research] flag_actors`) out of `attention`
   and so out of the "Needs you" badge, and shows them on the Inbox page as
-  counts per project;
-- adds `labels` and `note` to `accept_task` and a `decline_task` tool, so a
-  flag is answered in one write instead of three (accept) or two
-  (decline);
+  counts per project; activity views hide events of every proposed task,
+  declined ones included;
+- answers a flag in two calls with no server change: `accept_task` or a
+  decline through `update_task`, then a `log_progress` note the research
+  tool reads as the reason;
 - lists the research tool's changes: its actor made held by the owner with
   `actor-intake` after the server release; its feedback reading taking an
   accept as relevant and a decline as not relevant, shipped before any lead
@@ -51,8 +56,12 @@ design:
 - proposes a one-off admin subcommand to mark the open existing flags
   proposed;
 - gives the cadence as a `lead-resume` step first, and a sweep only after
-  an experiment measures a local model's agreement with leads on 100
-  answered flags against a lead-lead control.
+  an experiment measures a local model's agreement with leads on 150
+  flags against a lead-lead control. A sweep is a client change: the
+  `maintain` sweep runs only on a non-empty GitHub diff and admits only a
+  `claude-code` worker (`crates/autobahn-client/src/maintain/mod.rs`), and
+  a dispatched worker cannot accept (`record_attempt` clears `can_accept`,
+  `crates/autobahn-server/src/service/training.rs`).
 
 Measured on the production server on 2026-12-14, with read-only calls; the
 figures are not in the tree:
@@ -101,27 +110,39 @@ Decided in the design, with reopen conditions there:
   claimed or dispatched; only the badge and `attention` treat flags
   differently. Other proposed tasks keep setting "Needs you". Reopen when
   another held actor files more than a few tasks a day.
-- `decline_task` as a tool with the same `updated_at` check as
-  `accept_task`, rather than a `note` on `update_task`.
+- Flags are identified by label and creating actor, not label alone,
+  because a held actor can relabel its own proposed task without
+  re-proposing it.
+- Answer in two calls with no new tool surface; `labels` and `note` on
+  `accept_task` and a `decline_task` tool are not chosen (Ruled out).
+- The lead step answers strong flags first and newest first within a
+  priority; old weak flags may wait indefinitely.
 - `counts` and the open-task counts leave out open proposed tasks (the
   earlier draft kept flags in `counts`; that decision is withdrawn with
   option 3).
 
-## Not chosen
+## Ruled out
 
 - Option 3, the earlier recommendation: the brief, board and overview leave
   waiting flags out by label, with `search_tasks` unchanged. Not chosen by
   the owner, who chose the proposed-task inbox autobahn already has over a
   second exclusion keyed on a label. Its brief count, activity filter,
   overview column and board section carry over, keyed on the proposed
-  marker.
-- Option 2, `search_tasks` excluding flags by default with
-  `include_flags`; option 4, ordering flags last; option 5, a count only:
-  the same label-based approach, not chosen for the same reason.
+  marker. Reopen if proposed tasks stop being a fit for flags (for example
+  if flags must be claimable before triage).
+- Option 2 (`search_tasks` excluding flags by default with
+  `include_flags`), option 4 (ordering flags last) and option 5 (a count
+  only): the same label-based approach, not chosen for the same reason and
+  with the same reopen condition.
 - Options 6 and 7, flags in a separate project per project or one shared
   project: not chosen; the owner kept flags in the project they ask about.
-
-## Ruled out
+  Reopen if flags must be visible to people who cannot see the work
+  project.
+- A one-write answer (`labels` and `note` on `accept_task`, a new
+  `decline_task`): saves one call per flag and adds an `updated_at` check
+  to declines, at the cost of public tool surface. Reopen if call counts
+  limit how many flags leads answer, or a decline of changed text gives a
+  wrong answer.
 
 - A new state (option 1): ruled out by the owner on 2026-12-14, as is a
   separate declined state. The design had also found it needs every change
@@ -208,9 +229,25 @@ option 3's own description, the hard-to-reverse list and this entry still
 saying no parameter, and the two-call interim's limit named only open
 tasks. All answered in b704a86.
 
+Round 9 on 53fda2c, the revision (fresh agent, 2026-12-14, fix first): the
+`maintain` sweep cannot run a local model or run with an empty GitHub diff,
+and its skill ships in the client; a dispatched triage actor loses
+`can_accept` at its first recorded attempt; applying a sweep's verdict
+without reading the flag bypasses the intake gate; the activity filter
+showed declined flags' events; keying flags on the label alone let a held
+actor hide its own proposed task from "Needs you"; `propose-tasks` re-run
+would re-propose accepted flags; the agreement plan was biased to strong
+flags, had a bar inside its noise and no blinding; the lead step starves old
+weak flags; a cheaper two-call answer with no new tool was not weighed; the
+research tool can post to more than one server; workstream counts were
+left out; the admin command is `autobahn-admin`; and wording. All answered
+in the commit after 53fda2c. Its suggestion to move the options to the
+journal is not taken: the task asks to keep the comparison in the design as
+background.
+
 ## Left to do
 
-- Review of the revision with `/cs:review` (design procedure).
+- Check the round-9 fixes (the reviewer, on the fix commit).
 - Owner questions in the design: what happens to the existing flags; the
   agreement bar that makes a sweep trusted; whether a trusted sweep answers
   flags or only judges them.
