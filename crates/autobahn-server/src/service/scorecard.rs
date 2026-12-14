@@ -3,8 +3,9 @@
 //!
 //! The unit is one task for one (worker, model): its attempts on that task in
 //! the order they were recorded. An attempt with no review is left out of
-//! every rate, time and cost, and counted. An attempt's verdict is that of its
-//! latest review.
+//! every rate and time, and counted. An attempt's verdict is that of its
+//! latest review. A failed attempt is counted and is not a rejection. Tokens
+//! and cost sum all attempts, reviewed or not.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -15,27 +16,30 @@ use sqlx::{QueryBuilder, Sqlite};
 use super::Service;
 use super::accounting::{day_string, parse_day};
 use crate::error::Result;
-use crate::model::Actor;
+use crate::model::{Actor, AttemptOutcome};
 use autobahn_types::lead::DAY_MS;
 
 /// A row with fewer tasks than this is marked `small_sample`.
 pub const SCORECARD_MIN_TASKS: usize = 10;
 
-/// The labels that name a task's kind. A task with more than one takes the
-/// first in this order.
+/// The labels that name a task's kind, in the fixed order that decides which
+/// one a task with several of them gets.
 const KIND_LABELS: [&str; 5] = ["design", "experiment", "feature", "bug", "docs"];
 
 /// How the figures are counted, stated with every scorecard.
-pub const SCORECARD_NOTE: &str = "Kind: the task's first of the labels design, experiment, \
-    feature, bug, docs (kind_source label); else its workstream (kind_source workstream); \
-    else other. Labels and workstream are the task's current ones. Attempts with no review are \
-    left out of every rate, time and cost and counted as unreviewed; an attempt's verdict is \
-    its latest review's. First attempt: the first reviewed attempt by that worker and model on \
-    the task. Times are nearest-rank percentiles over reviewed attempts with a duration. Tokens \
-    and cost per accepted task sum every reviewed attempt, accepted or not, and divide by the \
-    tasks ever accepted; review and lead-session usage are not counted. Cost is notional. With \
-    from, a worker and model's task is counted, with all its attempts, when its first attempt \
-    on the task was recorded on or after that day.";
+pub const SCORECARD_NOTE: &str = "Kind: the first, in the order design, experiment, feature, \
+    bug, docs, of the kind labels the task has (kind_source label); else its workstream \
+    (kind_source workstream); else other. Labels and workstream are the task's current ones. \
+    Attempts with no review are left out of the rates and times and counted as unreviewed; an \
+    attempt's verdict is its latest review's. Failed attempts are counted and shown as failed, \
+    reviewed or not, and are not treated as rejections. First attempt: the first reviewed \
+    attempt by that worker and model on the task. Times are nearest-rank percentiles over \
+    reviewed attempts with a duration. Tokens and cost per accepted task sum all attempts by \
+    the worker and model on the row's tasks (reviewed, unreviewed and failed, including tasks \
+    with no reviewed attempt) and divide by the tasks ever accepted; review and lead-session \
+    usage are not counted. Cost is notional. With from, a worker and model's task is counted, \
+    with all its attempts, when its first attempt on the task was recorded on or after that \
+    day.";
 
 /// Where a row's `kind` came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, JsonSchema)]
@@ -65,8 +69,12 @@ pub struct ScorecardRow {
     pub small_sample: bool,
     /// Reviewed attempts.
     pub attempts: usize,
-    /// Attempts left out for having no review.
+    /// Attempts with no review, left out of the rates and times. `attempts +
+    /// unreviewed` is all attempts.
     pub unreviewed: usize,
+    /// Failed attempts, reviewed or not: a subset of all attempts, not a
+    /// count of rejections.
+    pub failed: usize,
     /// Tasks whose first attempt was accepted.
     pub first_accepted: usize,
     /// `first_accepted / tasks`; absent with no task.
@@ -82,14 +90,16 @@ pub struct ScorecardRow {
     pub timed_attempts: usize,
     pub median_ms: Option<i64>,
     pub p90_ms: Option<i64>,
-    /// Reviewed attempts with a token count. With fewer than `attempts`,
-    /// `tokens_per_accepted_task` is an undercount.
+    /// Of all attempts, those with a token count. With fewer than
+    /// `attempts + unreviewed`, `tokens_per_accepted_task` is an undercount.
     pub attempts_with_tokens: usize,
     /// The same for cost.
     pub attempts_with_cost: usize,
-    /// Input, output, cache read and cache write tokens per accepted task.
-    /// Absent with no accepted task or no attempt with a token count.
+    /// Input, output, cache read and cache write tokens of all attempts,
+    /// reviewed or not, per accepted task. Absent with no accepted task or no
+    /// attempt with a token count.
     pub tokens_per_accepted_task: Option<f64>,
+    /// Notional cost of all attempts per accepted task, absent the same way.
     pub cost_per_accepted_task_usd: Option<f64>,
     /// The UTC days, `YYYY-MM-DD`, of the first and last attempt, reviewed or
     /// not.
@@ -104,7 +114,7 @@ pub struct Scorecard {
     pub from: Option<String>,
     /// Ordered by kind source, kind, worker, then model.
     pub rows: Vec<ScorecardRow>,
-    /// Attempts counted and left out, over all rows.
+    /// Attempts with and without a review, over all rows.
     pub reviewed_attempts: usize,
     pub unreviewed_attempts: usize,
     /// Rows with fewer tasks than this have `small_sample` set.
@@ -123,6 +133,7 @@ struct Attempt {
     created_at: i64,
     tokens: Option<i64>,
     cost_usd: Option<f64>,
+    outcome: String,
     workstream: Option<String>,
     /// JSON array of the task's labels.
     labels: String,
@@ -150,6 +161,7 @@ struct Group {
     tasks: usize,
     attempts: usize,
     unreviewed: usize,
+    failed: usize,
     first_accepted: usize,
     ever_accepted: usize,
     /// Sum, over accepted tasks, of the attempts up to the first accepted.
@@ -175,6 +187,15 @@ impl Group {
                     .map_or(a.created_at, |f| f.min(a.created_at)),
             );
             self.last_seen = self.last_seen.max(a.created_at);
+            self.failed += usize::from(a.outcome == AttemptOutcome::Failed.as_str());
+            if let Some(t) = a.tokens {
+                self.tokens = self.tokens.saturating_add(t);
+                self.with_tokens += 1;
+            }
+            if let Some(c) = a.cost_usd {
+                self.cost += c;
+                self.with_cost += 1;
+            }
             let Some(accepted) = *verdict else {
                 self.unreviewed += 1;
                 continue;
@@ -184,14 +205,6 @@ impl Group {
                 accepted_at = Some(reviewed);
             }
             self.durations.extend(a.duration_ms);
-            if let Some(t) = a.tokens {
-                self.tokens = self.tokens.saturating_add(t);
-                self.with_tokens += 1;
-            }
-            if let Some(c) = a.cost_usd {
-                self.cost += c;
-                self.with_cost += 1;
-            }
         }
         if reviewed == 0 {
             return;
@@ -221,6 +234,7 @@ impl Group {
             small_sample: self.tasks < SCORECARD_MIN_TASKS,
             attempts: self.attempts,
             unreviewed: self.unreviewed,
+            failed: self.failed,
             first_accepted: self.first_accepted,
             first_acceptance_rate: per(self.first_accepted as f64, self.tasks),
             ever_accepted: self.ever_accepted,
@@ -281,7 +295,8 @@ impl Service {
              CASE WHEN COALESCE(a.input_tokens, a.output_tokens, a.cache_read_tokens, \
              a.cache_write_tokens) IS NOT NULL THEN COALESCE(a.input_tokens, 0) + \
              COALESCE(a.output_tokens, 0) + COALESCE(a.cache_read_tokens, 0) + \
-             COALESCE(a.cache_write_tokens, 0) END AS tokens, a.cost_usd, w.slug AS workstream, \
+             COALESCE(a.cache_write_tokens, 0) END AS tokens, a.cost_usd, a.outcome, \
+             w.slug AS workstream, \
              (SELECT json_group_array(label) FROM task_labels l WHERE l.task_id = t.id) AS labels \
              FROM attempts a JOIN tasks t ON t.id = a.task_id \
              LEFT JOIN workstreams w ON w.id = t.workstream_id",

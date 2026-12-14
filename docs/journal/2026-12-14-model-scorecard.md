@@ -5,7 +5,7 @@ updated: 2026-12-14
 task: AB-543
 branch: task/ab-543
 prs: []
-commits: [1ee1844, 59af476]
+commits: [296403d, fa3389a, af44284]
 ---
 
 # Model scorecard: acceptance, speed and cost by model and task kind
@@ -34,10 +34,15 @@ not viewed in a browser.
 - `from` selects units by their first attempt and keeps all their attempts.
   Filtering attempts by date would report a retry as a first attempt.
 - Cost and tokens count attempts only. Review usage depends on who reviewed.
-- Attempts with no review are left out of everything except the first and last
-  dates and the unreviewed count, as the task asked. Failed jobs nobody
-  reviewed are among them, which raises the rates of a worker whose jobs often
-  fail.
+- Attempts with no review are left out of the rates and run times, as the task
+  asked, and counted.
+- Failed attempts are counted and shown in a `failed` column, and are not
+  treated as rejections: many are infrastructure failures (cancels, 503s from
+  an engine host, reboots). This raises the rates of a worker whose jobs often
+  fail, which the column shows.
+- Cost and tokens per accepted task sum all attempts on the row's tasks,
+  reviewed, unreviewed and failed. Summing reviewed attempts only, as 296403d
+  did, understates what a task cost.
 - A workstream fallback row is marked `kind_source: workstream`, since a
   workstream slug can equal a label name.
 

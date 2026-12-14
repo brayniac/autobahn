@@ -7,17 +7,23 @@
   const kind = (r: ScorecardRow) =>
     r.kind_source === "workstream" ? `${r.kind} (workstream)` : r.kind;
   // The sample beside a per-accepted-task figure: the accepted tasks, and how
-  // many attempts had the figure when some did not.
-  const sample = (r: ScorecardRow, withFigure: number) =>
-    withFigure < r.attempts
-      ? `n=${r.ever_accepted}, ${withFigure}/${r.attempts} attempts counted`
+  // many of all attempts had the figure when some did not.
+  const sample = (r: ScorecardRow, withFigure: number) => {
+    const all = r.attempts + r.unreviewed;
+    return withFigure < all
+      ? `n=${r.ever_accepted}, ${withFigure}/${all} attempts counted`
       : `n=${r.ever_accepted}`;
+  };
 </script>
 
-<p class="muted">{scorecard.note}</p>
+<details class="muted">
+  <summary>How these figures are counted</summary>
+  <p>{scorecard.note}</p>
+</details>
 <p class="muted">
-  {scorecard.reviewed_attempts} reviewed attempts counted; {scorecard.unreviewed_attempts}
-  unreviewed left out. Rows marked "few" have under {scorecard.min_tasks} tasks.
+  {scorecard.reviewed_attempts} reviewed attempts; {scorecard.unreviewed_attempts}
+  unreviewed, left out of the rates and times. Rows marked "few" have under
+  {scorecard.min_tasks} tasks.
 </p>
 
 {#if scorecard.rows.length === 0}
@@ -39,7 +45,7 @@
             Tokens per accepted task
           </th><th class="n">USD per accepted task</th><th class="n">
             Unreviewed
-          </th><th>First seen</th><th>Last seen</th>
+          </th><th class="n">Failed</th><th>Seen</th>
         </tr>
       </thead>
       <tbody>
@@ -80,8 +86,12 @@
                 : `${usd(r.cost_per_accepted_task_usd)} (${sample(r, r.attempts_with_cost)})`}
             </td>
             <td class="n">{r.unreviewed}</td>
-            <td>{r.first_seen}</td>
-            <td>{r.last_seen}</td>
+            <td class="n">{r.failed}</td>
+            <td>
+              {r.first_seen === r.last_seen
+                ? r.first_seen
+                : `${r.first_seen} to ${r.last_seen}`}
+            </td>
           </tr>
         {/each}
       </tbody>

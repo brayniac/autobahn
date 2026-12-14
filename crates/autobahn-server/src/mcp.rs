@@ -924,7 +924,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Model scorecard: one row per task kind, worker and model, with tasks attempted, first-attempt and ever acceptance, mean attempts until accepted, median and p90 run time, tokens and notional cost per accepted task, and first and last date seen. Attempts with no review are left out and counted. Rows with fewer than 10 tasks have small_sample set. Kind comes from the task's labels, else its workstream (kind_source says which). Read note for the exact definitions."
+        description = "Model scorecard: one row per task kind, worker and model, with tasks attempted, first-attempt and ever acceptance, mean attempts until accepted, median and p90 run time, failed attempts, tokens and notional cost per accepted task (over all attempts), and first and last date seen. Attempts with no review are left out of the rates and times and counted. Rows with fewer than 10 tasks have small_sample set. Kind comes from the task's labels, else its workstream (kind_source says which). Read note for the exact definitions."
     )]
     async fn model_scorecard(
         &self,

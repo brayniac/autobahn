@@ -43,10 +43,12 @@ and a `v<digit>` tag builds the server's Debian package.
 - autobahn-server: a model scorecard (AB-543), as the `model_scorecard` MCP
   tool and a section on the web `/usage` page. One row per worker, model and
   task kind: tasks attempted, first-attempt and ever acceptance, mean attempts
-  until accepted, median and p90 run time, tokens and notional cost per
-  accepted task, and first and last date seen. The kind is the task's
+  until accepted, median and p90 run time, failed attempts, tokens and
+  notional cost per accepted task over all attempts, and first and last date
+  seen. The kind is the task's
   `design`, `experiment`, `feature`, `bug` or `docs` label, else its
-  workstream, else `other`. Attempts with no review are left out and counted.
+  workstream, else `other`. Attempts with no review are left out of the rates
+  and times and counted.
   `/usage.json` has the same figures under `scorecard`.
 
 ### Changed

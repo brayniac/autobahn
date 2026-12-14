@@ -8306,18 +8306,21 @@ UI".
 the model scorecard: one row per task kind, worker and model, over one project
 or every project the caller can see. The web `/usage` page and `/usage.json`
 show the same figures, under `scorecard`, over the visible (not hidden)
-projects and the page's period. There is no JSON API route.
+projects and the page's period. There is no `/api` route.
 
-- Kind: the task's `design`, `experiment`, `feature`, `bug` or `docs` label,
-  the first of these if it has several (`kind_source` `label`); else its
+- Kind: the first, in the order design, experiment, feature, bug, docs, of
+  the kind labels the task has (`kind_source` `label`); else its
   workstream's slug (`workstream`); else `other` (`none`). Labels and
   workstream are read when the report is made, not as they were when the
   attempt ran.
-- An attempt with no review is left out of every rate, time and cost, and
-  counted in `unreviewed`. This includes failed jobs nobody reviewed, so a
-  worker whose jobs often fail can show a higher acceptance rate than its
-  share of jobs that produced accepted work. An attempt's verdict is its
-  latest review's.
+- An attempt with no review is left out of every rate and time, and counted in
+  `unreviewed`. An attempt's verdict is its latest review's, and of two reviews
+  made at the same time the one with the greater id.
+- Failed attempts are counted and shown in `failed`, reviewed or not. They are
+  not treated as rejections, because many are infrastructure failures: a
+  canceled job, a 503 from an engine host, a reboot. A worker whose jobs often
+  fail can therefore show a higher acceptance rate than its share of jobs that
+  produced accepted work.
 - The unit is one task for one worker and model. `tasks` counts the units
   with a reviewed attempt and is the denominator of `first_acceptance_rate`
   (the first reviewed attempt was accepted) and `ever_acceptance_rate` (any
@@ -8326,11 +8329,12 @@ projects and the page's period. There is no JSON API route.
   the time the server recorded them.
 - `median_ms` and `p90_ms` are nearest-rank percentiles of `duration_ms` over
   reviewed attempts that have one.
-- Tokens and cost per accepted task sum every reviewed attempt, accepted or
-  not, and divide by the accepted units. They leave out review and lead-session
+- Tokens and cost per accepted task sum all attempts by the worker and model
+  on the row's tasks (reviewed, unreviewed and failed, including a task with
+  no reviewed attempt) and divide by the accepted units. They leave out review and lead-session
   usage, unlike `project_usage`'s cost per accepted task, so that the reviewer's
   model does not change the worker's figure. `attempts_with_tokens` and
-  `attempts_with_cost` say how many reviewed attempts had the figure; with
+  `attempts_with_cost` say how many of all attempts had the figure; with
   none, or no accepted unit, it is absent rather than 0.
 - `from` keeps a unit, with all its attempts, when its first attempt was
   recorded on or after that day. Filtering single attempts instead would

@@ -157,9 +157,15 @@ small_sample: boolean,
  */
 attempts: number, 
 /**
- * Attempts left out for having no review.
+ * Attempts with no review, left out of the rates and times. `attempts +
+ * unreviewed` is all attempts.
  */
 unreviewed: number, 
+/**
+ * Failed attempts, reviewed or not: a subset of all attempts, not a
+ * count of rejections.
+ */
+failed: number, 
 /**
  * Tasks whose first attempt was accepted.
  */
@@ -186,8 +192,8 @@ mean_attempts_to_accept: number | null,
  */
 timed_attempts: number, median_ms: number | null, p90_ms: number | null, 
 /**
- * Reviewed attempts with a token count. With fewer than `attempts`,
- * `tokens_per_accepted_task` is an undercount.
+ * Of all attempts, those with a token count. With fewer than
+ * `attempts + unreviewed`, `tokens_per_accepted_task` is an undercount.
  */
 attempts_with_tokens: number, 
 /**
@@ -195,10 +201,15 @@ attempts_with_tokens: number,
  */
 attempts_with_cost: number, 
 /**
- * Input, output, cache read and cache write tokens per accepted task.
- * Absent with no accepted task or no attempt with a token count.
+ * Input, output, cache read and cache write tokens of all attempts,
+ * reviewed or not, per accepted task. Absent with no accepted task or no
+ * attempt with a token count.
  */
-tokens_per_accepted_task: number | null, cost_per_accepted_task_usd: number | null, 
+tokens_per_accepted_task: number | null, 
+/**
+ * Notional cost of all attempts per accepted task, absent the same way.
+ */
+cost_per_accepted_task_usd: number | null, 
 /**
  * The UTC days, `YYYY-MM-DD`, of the first and last attempt, reviewed or
  * not.
@@ -215,7 +226,7 @@ from: string | null,
  */
 rows: Array<ScorecardRow>, 
 /**
- * Attempts counted and left out, over all rows.
+ * Attempts with and without a review, over all rows.
  */
 reviewed_attempts: number, unreviewed_attempts: number, 
 /**

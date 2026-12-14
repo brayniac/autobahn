@@ -89,12 +89,19 @@ async fn task(w: &World, project: &str, labels: &[&str], workstream: Option<&str
 struct Run {
     minutes: u64,
     usage: Option<(i64, f64)>,
+    failed: bool,
+}
+
+/// The same run, recorded as a failed attempt.
+fn failed(r: Run) -> Run {
+    Run { failed: true, ..r }
 }
 
 fn run(minutes: u64, tokens: i64, cost: f64) -> Run {
     Run {
         minutes,
         usage: Some((tokens, cost)),
+        failed: false,
     }
 }
 
@@ -116,7 +123,11 @@ async fn attempt(w: &World, task: &str, model: &str, r: Run, verdicts: &[Verdict
                     ..Default::default()
                 },
                 worker: Some("pi".into()),
-                outcome: AttemptOutcome::Succeeded,
+                outcome: if r.failed {
+                    AttemptOutcome::Failed
+                } else {
+                    AttemptOutcome::Succeeded
+                },
                 error: None,
                 base_commit: "93d4dfc".into(),
                 code: None,
@@ -143,28 +154,33 @@ async fn attempt(w: &World, task: &str, model: &str, r: Run, verdicts: &[Verdict
         .unwrap();
     for v in verdicts {
         w.clock.advance(1000);
-        let findings = match v {
-            Verdict::Reject => vec!["wrong".into()],
-            Verdict::Accept => vec![],
-        };
-        w.svc
-            .review_attempt(
-                &w.reviewer,
-                task,
-                &a.id,
-                &NewReview {
-                    findings,
-                    agent: Some(AgentInfo {
-                        agent: "claude-code".into(),
-                        model: Some("claude-opus-5-5".into()),
-                        ..Default::default()
-                    }),
-                    ..serde_json::from_value(serde_json::json!({ "verdict": v.as_str() })).unwrap()
-                },
-            )
-            .await
-            .unwrap();
+        review(w, task, &a.id, *v).await;
     }
+}
+
+/// A review of the attempt, at the clock's current time.
+async fn review(w: &World, task: &str, attempt_id: &str, v: Verdict) {
+    let findings = match v {
+        Verdict::Reject => vec!["wrong".into()],
+        Verdict::Accept => vec![],
+    };
+    w.svc
+        .review_attempt(
+            &w.reviewer,
+            task,
+            attempt_id,
+            &NewReview {
+                findings,
+                agent: Some(AgentInfo {
+                    agent: "claude-code".into(),
+                    model: Some("claude-opus-5-5".into()),
+                    ..Default::default()
+                }),
+                ..serde_json::from_value(serde_json::json!({ "verdict": v.as_str() })).unwrap()
+            },
+        )
+        .await
+        .unwrap();
 }
 
 use Verdict::{Accept, Reject};
@@ -218,9 +234,11 @@ async fn each_column_counts_tasks_by_model_and_kind() {
     assert_eq!(r.timed_attempts, 5);
     assert_eq!(r.median_ms, Some(30 * 60_000));
     assert_eq!(r.p90_ms, Some(50 * 60_000));
-    assert_eq!((r.attempts_with_tokens, r.attempts_with_cost), (5, 5));
-    assert_eq!(r.tokens_per_accepted_task, Some(1500.0 / 2.0));
-    assert_eq!(r.cost_per_accepted_task_usd, Some(15.0 / 2.0));
+    assert_eq!((r.attempts_with_tokens, r.attempts_with_cost), (6, 6));
+    assert_eq!(r.failed, 0);
+    // All six attempts, the unreviewed one included.
+    assert_eq!(r.tokens_per_accepted_task, Some(11499.0 / 2.0));
+    assert_eq!(r.cost_per_accepted_task_usd, Some(114.0 / 2.0));
     assert_eq!(r.first_seen, "2026-12-01");
     assert_eq!(r.last_seen, "2026-12-04");
 }
@@ -261,12 +279,84 @@ async fn each_model_counts_its_own_attempts_on_a_shared_task() {
 async fn the_latest_review_is_the_attempts_verdict() {
     let w = world().await;
     let a = task(&w, "WEB", &["bug"], None).await;
-    attempt(&w, &a, "m1", run(1, 1, 0.1), &[Accept, Reject]).await;
+    attempt(&w, &a, "then-rejected", run(1, 1, 0.1), &[Accept, Reject]).await;
     let b = task(&w, "WEB", &["bug"], None).await;
-    attempt(&w, &b, "m1", run(1, 1, 0.1), &[Reject, Accept]).await;
+    attempt(&w, &b, "then-accepted", run(1, 1, 0.1), &[Reject, Accept]).await;
+    let s = scorecard(&w, None, None).await;
+    assert_eq!(row(&s, "bug", "then-rejected").ever_accepted, 0);
+    assert_eq!(row(&s, "bug", "then-accepted").ever_accepted, 1);
+}
+
+#[tokio::test]
+async fn of_two_reviews_at_the_same_time_the_greater_id_is_the_verdict() {
+    let w = world().await;
+    // In each case the review with the greater id is the one made first, so
+    // neither insertion order nor verdict decides the result.
+    for (model, winner) in [("accept-wins", Accept), ("reject-wins", Reject)] {
+        let t = task(&w, "WEB", &["bug"], None).await;
+        attempt(&w, &t, model, run(1, 1, 0.1), &[]).await;
+        let attempt_id: String = sqlx::query_scalar("SELECT id FROM attempts WHERE model = ?")
+            .bind(model)
+            .fetch_one(w.svc.pool())
+            .await
+            .unwrap();
+        let loser = match winner {
+            Accept => Reject,
+            Reject => Accept,
+        };
+        for (id, verdict) in [("b", winner), ("a", loser)] {
+            review(&w, &t, &attempt_id, verdict).await;
+            sqlx::query("UPDATE reviews SET id = ? WHERE attempt_id = ? AND verdict = ?")
+                .bind(format!("{model}-{id}"))
+                .bind(&attempt_id)
+                .bind(verdict.as_str())
+                .execute(w.svc.pool())
+                .await
+                .unwrap();
+        }
+        let times: i64 = sqlx::query_scalar(
+            "SELECT COUNT(DISTINCT created_at) FROM reviews WHERE attempt_id = ?",
+        )
+        .bind(&attempt_id)
+        .fetch_one(w.svc.pool())
+        .await
+        .unwrap();
+        assert_eq!(times, 1);
+    }
+    let s = scorecard(&w, None, None).await;
+    assert_eq!(row(&s, "bug", "accept-wins").ever_accepted, 1);
+    assert_eq!(row(&s, "bug", "reject-wins").ever_accepted, 0);
+}
+
+#[tokio::test]
+async fn failed_attempts_are_counted_and_their_cost_is_the_tasks() {
+    let w = world().await;
+    let t = task(&w, "WEB", &["bug"], None).await;
+    attempt(&w, &t, "m1", failed(run(1, 10, 1.0)), &[]).await;
+    attempt(&w, &t, "m1", failed(run(2, 20, 2.0)), &[]).await;
+    attempt(&w, &t, "m1", run(3, 30, 3.0), &[Accept]).await;
     let s = scorecard(&w, None, None).await;
     let r = row(&s, "bug", "m1");
-    assert_eq!((r.tasks, r.attempts, r.ever_accepted), (2, 2, 1));
+    assert_eq!((r.failed, r.unreviewed, r.attempts), (2, 2, 1));
+    // Not rejections: the accepted attempt is the first reviewed one.
+    assert_eq!((r.tasks, r.first_accepted), (1, 1));
+    assert_eq!(r.mean_attempts_to_accept, Some(1.0));
+    assert_eq!(r.median_ms, Some(3 * 60_000));
+    assert_eq!(r.tokens_per_accepted_task, Some(60.0));
+    assert_eq!(r.cost_per_accepted_task_usd, Some(6.0));
+
+    // A reviewed failure counts too, and a task with only a failed attempt
+    // adds its cost and no task.
+    let u = task(&w, "WEB", &["bug"], None).await;
+    attempt(&w, &u, "m1", failed(run(4, 40, 4.0)), &[Reject]).await;
+    let v = task(&w, "WEB", &["bug"], None).await;
+    attempt(&w, &v, "m1", failed(run(5, 50, 5.0)), &[]).await;
+    let s = scorecard(&w, None, None).await;
+    let r = row(&s, "bug", "m1");
+    assert_eq!((r.failed, r.unreviewed, r.attempts), (4, 3, 2));
+    assert_eq!((r.tasks, r.ever_accepted), (2, 1));
+    assert_eq!(r.tokens_per_accepted_task, Some(150.0));
+    assert_eq!(r.cost_per_accepted_task_usd, Some(15.0));
 }
 
 #[tokio::test]
@@ -309,6 +399,7 @@ async fn missing_usage_is_counted_and_not_shown_as_zero() {
     let none = Run {
         minutes: 1,
         usage: None,
+        failed: false,
     };
     attempt(&w, &t, "local", none, &[Accept]).await;
     let u = task(&w, "WEB", &["bug"], None).await;
@@ -316,6 +407,7 @@ async fn missing_usage_is_counted_and_not_shown_as_zero() {
     let none = Run {
         minutes: 1,
         usage: None,
+        failed: false,
     };
     attempt(&w, &u, "mixed", none, &[Accept]).await;
     let s = scorecard(&w, None, None).await;

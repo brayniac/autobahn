@@ -37,6 +37,7 @@ const ROW: ScorecardRow = {
   small_sample: false,
   attempts: 14,
   unreviewed: 2,
+  failed: 4,
   first_accepted: 6,
   first_acceptance_rate: 0.5,
   ever_accepted: 9,
@@ -45,7 +46,7 @@ const ROW: ScorecardRow = {
   timed_attempts: 14,
   median_ms: 45_000,
   p90_ms: 960_000,
-  attempts_with_tokens: 14,
+  attempts_with_tokens: 16,
   attempts_with_cost: 3,
   tokens_per_accepted_task: 1234.6,
   cost_per_accepted_task_usd: 0.5,
@@ -248,7 +249,16 @@ describe("Usage page", () => {
     expect(rows[0]).toContain("45 s (n=14)");
     expect(rows[0]).toContain("16 min (n=14)");
     expect(rows[0]).toContain("1,235 (n=9)");
-    expect(rows[0]).toContain("0.50 (n=9, 3/14 attempts counted)");
+    expect(rows[0]).toContain("0.50 (n=9, 3/16 attempts counted)");
+    expect(rows[0]).toContain("2026-12-08 to 2026-12-10");
+    const cells = [...container.querySelectorAll("tbody tr")]
+      .find((tr) => tr.textContent!.trim().startsWith("bug"))!
+      .querySelectorAll("td");
+    // Unreviewed, then Failed, then Seen.
+    expect([...cells].slice(-3, -1).map((td) => td.textContent)).toEqual([
+      "2",
+      "4",
+    ]);
     expect(rows[0]).not.toContain("few");
     expect(rows[1]).toContain("web-ui (workstream)");
     expect(rows[1]).toContain("unknown");
