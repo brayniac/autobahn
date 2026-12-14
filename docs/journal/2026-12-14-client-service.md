@@ -1,10 +1,10 @@
 ---
-status: open
+status: shipped
 opened: 2026-12-14
 updated: 2026-12-14
 task: AB-51
 branch: task/ab-51
-prs: []
+prs: [153]
 ---
 # The client service: start-up work with no MCP session
 
