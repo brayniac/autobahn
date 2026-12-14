@@ -95,17 +95,17 @@ text findings are answered in 328e812: a twin job's span also ends at a
 `abandon_group` tests `lease_actor_id` like the other group calls; `wait_job`
 with `interval_minutes = 0` waits while a job runs.
 
-Who ran the reviews: the lead ran the reviews of 231e7ec and e12d5bb. The
-others were self-reviews: `/cs:review` design rounds that the worker
-session started on its own head, answered in the commit after each.
+Who ran the reviews: the lead ran the reviews of 231e7ec and e12d5bb, as
+the lead's handoffs on AB-518 record (the attempt of e12d5bb is recorded
+as rejected there). The others were self-reviews: `/cs:review` design
+rounds that the worker session started on its own head, answered in the
+commit after each.
 
 The lead's review of e12d5bb returned fix first with five findings,
-answered in the commit after it:
+answered in fa993c7:
 
 - The owner questions had no options. Each now has two or three options,
-  the recommended one first, with the cost of each; the stage 2 trigger is
-  a ratio `r` of stage 1 group span to longest job span, with 1.5 as the
-  recommended threshold.
+  the recommended one first, with the cost of each.
 - Independence covered only git. A worker also reaches other jobs through
   the filesystem (job directories are siblings, `jobfiles.rs:616-617`; the
   worker gets its own as `AUTOBAHN_JOB_DIR`, `dispatch.rs:1182`; no
@@ -127,9 +127,32 @@ answered in the commit after it:
   `cancel_job` transition. `abandon_group` there is applied at once with
   no lease and refused with one; `add_group_jobs` reopens it, as before.
 
-Outcome open: the last review of the head, the lead's review of e12d5bb,
-returned fix first. The answers above wait for a fresh review round and the
-lead's review before the design goes to the owner.
+The worker's self-review of fa993c7 returned fix first with ten findings,
+answered in the commit after it:
+
+- The server route also runs through the Claude Code profile's MCP
+  servers, as the profile's actor (`docs/design.md:1231-1236`), so
+  refusing worker-token reads does not close it. A worker's `cancel_job`
+  on a group is refused, since it would abandon the group with the
+  client's own token.
+- `sibling_refs` matched on routine `get_task` calls, whose history
+  carries every claiming job's id (`tasks.rs:653`). Matches now record
+  their source (`server` or `other`), the reopen condition counts `other`
+  matches among attempts in slot 1 or later, and `null` means the search
+  did not run. Sibling ids come from the state directory's `state.json`
+  files, so an outage at the job's end does not empty the list.
+- The stage 2 trigger was a ratio of stage 1 to stage 2 time; for two jobs
+  it lies between 1 and 2 and measures how equal the spans are. It is now
+  the time stage 2 saves, the shorter span plus one resume interval, which
+  does not depend on whether the twins overlapped.
+- Owner question 3's option 2 leaves `worker.log` and Claude Code's saved
+  session; its cost says so.
+- Stale text: `abandon_group` with a lease set, `get_group`'s fields, the
+  reason for the finished-group refusal, and stage 2's build condition.
+
+Outcome open: the last review of the head, the worker's self-review of
+fa993c7, returned fix first. The answers above wait for a fresh review
+round and the lead's review before the design goes to the owner.
 
 ## Prior work
 

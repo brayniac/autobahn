@@ -83,14 +83,18 @@ returns them. The attempt record is not used: `attempts` has `created_at`
 and `duration_ms` and no start time
 (`crates/autobahn-server/migrations/0003_training.sql`), `duration_ms` is
 the worker run only (`supervisor.rs:3695`), and `created_at` is late for an
-attempt uploaded from `attempt.pending.json`. For each twin pair:
+attempt uploaded from `attempt.pending.json`. For each twin pair, with job
+spans `a` and `b` and `G` the full resume interval (5 minutes by default,
+the most the gap can be):
 
-- the observed span: the later end minus the earlier start;
-- the stage 1 estimate: the sum of the two jobs' spans, plus up to one
-  resume interval.
+- the stage 1 estimate: `a + b + G`;
+- the stage 2 estimate: `max(a, b)`;
+- the time stage 2 saves: the difference, `min(a, b) + G`.
 
-I have not checked whether the twin pairs overlapped in time; the observed
-span shows it.
+None of these depends on when the twins actually ran, which I have not
+checked. For a stage 1 group of `n` jobs the same quantities are the sum
+of its job spans plus `(n - 1) * G`, its longest job span, and their
+difference.
 
 Non-goals:
 
@@ -155,8 +159,9 @@ event (`create_group`, `add_group_jobs`, `select_attempt`) is refused while
 `tasks.lease_actor_id` is set, so a lease that lapsed and has not been
 swept is treated as held. After a sweep, a job that wakes treats any group
 event as a lost lease, as it treats any other event today.
-`abandon_group` on a task whose `lease_actor_id` is set records no event
-until the lease ends (section 2, "Canceling a group"). The slot a job
+`abandon_group` on an `open` group whose task's `lease_actor_id` is set
+records no event until the lease ends, and on a `finished` group it is
+refused while the lease is set (section 2, "Canceling a group"). The slot a job
 fills is recorded in its claim event's data, not in an event of its own.
 
 ### Server records
@@ -177,9 +182,10 @@ fills is recorded in its claim event's data, not in an event of its own.
   `chosen_attempt_id` (nullable), `ranking` (JSON), `reason`,
   `handoff_id` (the selection handoff), `created_at`.
 - `attempts.group_id` (nullable).
-- `attempts.sibling_refs` (JSON list of job ids, null for an attempt
-  outside a group): sent by the client with the attempt (section 3) and
-  kept whether or not the project is opted in to training.
+- `attempts.sibling_refs` (JSON list of `{job, source}`, null when the
+  search did not run, which includes every attempt outside a group): sent
+  by the client with the attempt (section 3) and kept whether or not the
+  project is opted in to training.
 - `handoffs.group_id` (nullable). A handoff with it set is a group handoff.
 
 `claim_task` takes optional `group` and `slot`, which require
@@ -665,7 +671,7 @@ Group state transitions for a cancel, and for a `finished` group:
 | `abandoning` | first claim of a `planned` slot, `add_group_jobs` | refused |
 | `abandoning` | re-claim by the `claimed` slot's own job | accepted |
 | `finished`, no selection, `lease_actor_id` null | `abandon_group` | `abandoned`; `group_abandoned` (no slot is `planned`, so none is dropped) |
-| `finished`, no selection, `lease_actor_id` set | `abandon_group` | refused; the lease is not a job of the group (a `pickup` or a single dispatch, allowed once the group is `finished`) |
+| `finished`, no selection, `lease_actor_id` set | `abandon_group` | refused; the lease may be a `pickup` or a single dispatch (allowed once the group is `finished`), or a group job whose slot ended by its attempt upload while its release has not reached the server, and the event would end that holder's lease check |
 | `finished`, no selection, `lease_actor_id` null, no other `open` or `abandoning` group | `add_group_jobs` | `open` (section 4) |
 | `finished` or `abandoned`, with a selection | `abandon_group`, `add_group_jobs` | refused |
 | `abandoned` | `add_group_jobs` | refused |
@@ -731,9 +737,14 @@ and 5). So a later worker can read an earlier worker's whole transcript,
 not only its code. In stage 2 it can also read a running sibling's
 transcript as it is written.
 
-The server. A worker's token reads the task's handoffs and attempts
-(`list_handoffs`, `list_attempts`), and would read `get_group`, so a later
-worker can read an earlier job's handoff and its branch name.
+The server. A worker's token reads the task's history, handoffs and
+attempts (`get_task`, `list_handoffs`, `list_attempts`; these check only
+the caller's customer visibility, `tasks.rs:141-154`), and would read
+`get_group`, so a later worker can read an earlier job's handoff and its
+branch name. A Claude Code worker also has the MCP servers of the profile
+it runs in, and calls them as the profile's actor, which can be the lead's
+own (`docs/design.md:1231-1236`), so the server cannot tell those reads
+from the lead's.
 
 So in stage 1 the order of the jobs can change their results: the second
 worker can see, and copy or avoid, the first worker's solution. Stage 2
@@ -747,14 +758,21 @@ What was considered to narrow it, and why it is not in stage 1:
 - Per-group job directories with mode 0700. Every worker runs as the same
   user as every other job and as the client, so file permissions do not
   separate them. Separating them needs a user or a container per job,
-  which autobahn does not have; that is a sandbox, not a change to this
-  design.
+  which autobahn does not have. That is a sandbox, outside this design.
 - Removing an ended slot's worktree and `trajectory/` before the resume
-  pass starts the next slot. It closes the filesystem route in stage 1
-  only, leaves the git and server routes, and does nothing in stage 2. For
-  a project not opted in to training the server stores no trajectory
-  (`training.rs:414-467`), so the removed trajectory would be gone before
-  anyone had read it. Owner question 3 offers it as an option.
+  pass starts the next slot. It narrows the filesystem route in stage 1
+  only, leaves the git and server routes, and does nothing in stage 2.
+  Other copies stay: the job's `worker.log`, which gc keeps (`KEEP`,
+  `gc.rs:70-77`), and, for a Claude Code worker, the session Claude Code
+  saves under its profile's `projects/` directory, named from the working
+  directory, which contains the job id; the documented worker command
+  (`config.rs:23`) does not pass `--no-session-persistence`. I have not
+  checked that Claude Code saves the session in `-p` mode. The worktree can
+  be removed only after gc rule 5's check for uncommitted or unpushed work
+  (`gc.rs:22-31`). For a project not opted in to training the server
+  stores no trajectory (`training.rs:414-467`), so the removed trajectory
+  would be gone before anyone had read it. Owner question 3 offers it as
+  an option.
 - Pushing group jobs to a ref outside `refs/heads/` (for example
   `refs/autobahn/groups/<group id>/<job id>`), which the default fetch
   refspec does not cover. It stops only a fetch with the default refspec:
@@ -766,36 +784,50 @@ What was considered to narrow it, and why it is not in stage 1:
   request. I don't know whether every remote the client pushes to accepts
   pushes outside `refs/heads/` and `refs/tags/`.
 - Refusing a worker actor's reads of an open group's handoffs and
-  attempts on the server. It closes the server route only, and a worker
-  actor also reads its own task's earlier handoffs today, so the rule
-  would need a group exception in each read call.
+  attempts on the server. It does not close the server route: a Claude
+  Code worker reads through the profile's actor as well as its worker
+  token (above). It would close it only together with a rule that keeps a
+  worker from the profile's MCP servers.
 
-Detection instead. At the end of a group job, before the attempt upload,
-the supervisor searches the job's trajectory files for the job id of every
-other job of the group that has claimed a slot by then (from the group
-file and `get_group`). A sibling's job id is part of its branch name and
-its job directory's path, so a fetch's output, a listing of
-`<state_dir>/jobs`, a read of its files and a `list_handoffs` result each
-contain it. The group id is not searched: it is in the job's own branch
-name. The attempt records the ids found as `sibling_refs` (a list, empty
-when none), which `get_group` and `groups.jsonl` carry. The search runs in
-the client because the server keeps no trajectory for a project that is
-not opted in. A match means the sibling's name reached the worker's
-transcript, not that the worker used the sibling's work; a read that never
-prints a job id (`git log --all` without decoration, `git show <sha>`) is
-not found. In stage 1 only earlier slots exist at a job's end, which is
-the direction an order effect needs.
+Detection instead. When the supervisor builds a group job's attempt, in
+the shared builder that finish and recovery both call (the
+`attach_trajectory` call at `supervisor.rs:1448`), it searches the job's
+trajectory files for the job id of every other job of the group. It reads
+those ids from the `group` field of every job's `state.json` in the state
+directory, which needs no server and covers every job of the group, since
+groups do not span state directories (non-goals). A sibling's job id is
+part of its branch name and its job directory's path, so a fetch's output,
+a listing of `<state_dir>/jobs`, a read of its files and a `get_task` or
+`list_handoffs` result each contain it. The group id is not searched: it
+is in the job's own branch name.
 
-Reopen condition: if more than one in ten attempts of the first 20 groups
-has a non-empty `sibling_refs`, owner question 3 is asked again with those
-counts.
+The attempt records each match as `{job, source}` in `sibling_refs`.
+`source` is `server` when the id appeared in the result of an autobahn
+MCP tool call, and `other` for any other tool call or text. `server`
+matches are expected: `get_task` returns the task's history by default
+(`mcp.rs:634`), and every `task_claimed` event carries the claiming job's
+id as `agent.session_id` (`tasks.rs:653`), so a worker that orients with
+`get_task` sees every earlier slot's job id. `sibling_refs` is `[]` when
+the search ran and found nothing, and `null` when it did not run (no
+trajectory, or an attempt outside a group). `get_group` and `groups.jsonl`
+carry it. The search runs in the client because the server keeps no
+trajectory for a project that is not opted in. A match means the
+sibling's id reached the worker's transcript, not that the worker used the
+sibling's work; a read that never prints a job id (`git log --all` without
+decoration, `git show <sha>`) is not found. In stage 1 only earlier slots
+exist when a job ends, so an attempt in slot 0 cannot match.
+
+Reopen condition: among the attempts in slot 1 or later of the first 20
+groups, if more than one in ten has an `other` match in `sibling_refs`,
+owner question 3 is asked again with the counts of `other` and `server`
+matches.
 
 What stage 1 gives a consumer besides `sibling_refs`: each attempt in
 `get_group` and in `groups.jsonl` carries its `slot` and `started_at` (the
 slot's `claimed_at`, the time its job claimed it), so a consumer can
 detect order effects and compare first-slot attempts only. A lead can
-alternate the order of `workers` from one group to the next, so that each worker runs
-first in half of the groups.
+alternate the order of `workers` from one group to the next, so that each
+worker runs first in half of the groups.
 
 In stage 1 the jobs of a group do not overlap, so AB-193's warnings do not
 arise between them. In stage 2 they do, and AB-193 lands first.
@@ -1011,8 +1043,9 @@ with a selection, for opted-in projects:
   null and `conversion_skipped` set to the same reason as the manifest's
   `sft:` keys. `--raw-trajectories` adds the stored trajectory text. One
   attempt that fails to convert does not drop the group.
-- `sibling_refs` is section 3's list of other jobs' ids found in the
-  attempt's trajectory.
+- `sibling_refs` is section 3's list of matches (`{job, source}`) of other
+  jobs' ids in the attempt's trajectory, `null` when the search did not
+  run.
 - `tier` is the attempt's index in the ranking, null for a rejected or
   failed attempt.
 - `--exclude-model` and the prompt check apply per attempt: an excluded
@@ -1055,9 +1088,8 @@ compare equal. Implementation task 6 tests this.
 For reading without the admin export, the server's MCP gains
 `list_groups(project?, task?, state?)` and `get_group(group)`, returning the
 group, its slots (with `slot` and `claimed_at`) and jobs, their attempts'
-ids, outcomes, code (repository, branch and commit) and newest verdicts,
-and the
-newest selection, with no prompt, trajectory or diff. `catch_up` gains the
+ids, outcomes, code (repository, branch and commit), `slot`, `started_at`,
+`sibling_refs` and newest verdicts, and the newest selection, with no prompt, trajectory or diff. `catch_up` gains the
 kinds `group_created`, `group_abandoned` and `attempt_selected`. The web
 UI's task page shows the group.
 
@@ -1093,8 +1125,7 @@ Upgrade notes:
 
 ## Stage 2: concurrent jobs
 
-Build this only if the owner decides that stage 1's wall time or its order
-effects (section 3) are a problem for the trial. Stage 2 starts the jobs
+Whether and when to build this is owner questions 1 and 2. Stage 2 starts the jobs
 together, so no job starts with a sibling's finished work already pushed;
 section 3's routes stay open between running siblings and after the first
 one pushes. The wall-time input is the
@@ -1235,9 +1266,15 @@ its acceptance criteria when filed.
    `dispatching`) and on `Secure::claim`'s re-claim, with S2 and S4
    re-claim rows in the tests; the next slot in the resume loop; `wait_job`
    and `job_status` on a group id; `cancel_job` on a `finished` group; the
-   supervisor's `sibling_refs` search before the attempt upload, with a
-   test that a trajectory containing an earlier slot's job id records it
-   and one containing only its own branch name records none. Tests for
+   supervisor's `sibling_refs` search in the shared attempt builder, with
+   sibling ids from the state directory's `state.json` files, and tests
+   that a trajectory containing an earlier slot's job id records it with
+   its source, one containing only its own branch name records `[]`, the
+   search runs for an attempt built by recovery, and an attempt built
+   while the server is unreachable still gets the full list; `cancel_job`
+   on a group id refused in a worker's client (`refuse_in_worker`,
+   `mcp.rs:138-147`), since it abandons the group with the client's own
+   token. Tests for
    each release path (finish, the
    fallback `write_handoff`, the stop path, recovery, a resumed
    `release.pending.json`, an interrupted dispatch) showing the handoff
@@ -1288,18 +1325,18 @@ the one prompt but not the simultaneous start.
 
 ### 2. When to build stage 2
 
-The statistic is a ratio `r` per group: the group's wall time under stage
-1 divided by what stage 2 would take, which is its longest job's span. For
-a twin pair, `r` is the stage 1 estimate divided by the observed span, both
-defined in "Success criterion and non-goals"; the lead can compute it from
-task events now. Twins that ran at the same time with equal spans give `r`
-near 2; twins that ran one after the other give `r` near 1. For a stage 1
-group, `r` is its measured span divided by its longest job's span.
+The statistic is the time stage 2 would save per group, defined in
+"Success criterion and non-goals": for two jobs, the shorter job's span
+plus one resume interval. The lead can compute it for every twin pair from
+task events now, whether or not the twins overlapped. A ratio of stage 1
+to stage 2 time is not used: for two jobs it lies between 1 and 2 and
+measures how equal the two spans are.
 
-1. Build stage 2 when the median `r` over the twin pairs is above 1.5, and
-   check again with the median over the first 20 stage 1 groups
-   (recommended). Cost: the ratio says how much time stage 2 would save,
-   not whether the trial can wait that long.
+1. Build stage 2 when the median saving over the twin pairs is above a
+   limit the owner sets, for example 30 minutes, and check again with the
+   median over the first 20 stage 1 groups (recommended). Cost: the owner
+   picks the limit; the 30 minutes is a placeholder, not derived from
+   anything.
 2. Build stage 2 when the median stage 1 group span exceeds a fixed limit,
    such as the time the trial allows for one round. Cost: the owner picks
    the limit, and it ignores how much stage 2 would save.
@@ -1321,13 +1358,15 @@ exposure.
    Cost: a comparison can favour the later slot, and `sibling_refs` is the
    only measure of it; it misses a read that prints no sibling job id.
 2. Option 1, and remove an ended slot's worktree and `trajectory/` before
-   the resume pass starts the next slot. Cost: closes the filesystem route
-   in stage 1 only, not git or the server, and not in stage 2. The earlier
-   trajectory is deleted before the gc retention, and for a project not
-   opted in to training the server has no copy, so it is lost.
-3. Require per-job isolation (a separate user or container per job, and
-   the server refusing worker reads of an open group) before the trial
-   uses groups. Cost: a sandbox design that does not exist and is not part
+   the resume pass starts the next slot. Cost: it narrows the filesystem
+   route in stage 1 only, not git or the server, and not in stage 2.
+   `worker.log` and a Claude Code worker's saved session stay unless the
+   worker command also gets `--no-session-persistence` (section 3). The
+   earlier trajectory is deleted before the gc retention, and for a project
+   not opted in to training the server has no copy, so it is lost.
+3. Require per-job isolation (a separate user or container per job, with
+   no access to the profile's MCP servers, and the server refusing worker
+   reads of an open group) before the trial uses groups. Cost: a sandbox design that does not exist and is not part
    of this one; the trial keeps twin tasks, with the same exposure, until
    it ships.
 
