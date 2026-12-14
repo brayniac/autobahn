@@ -329,6 +329,14 @@ design goes to the owner.
   trajectories show a worker reading an earlier slot's branch.
 - Group dispatch for experiment tasks: park and resume re-dispatch one job.
   Reopen when a model trial compares experiment workers.
+- Per-group job directories with mode 0700 to hide one slot's files from
+  another: every worker runs as the same user, so permissions do not
+  separate them (`docs/attempt-groups.md` section 3). Reopen if workers run
+  as separate users or in containers.
+- The server refusing a worker actor's reads of an open group's handoffs
+  and attempts: a Claude Code worker also reads through the profile's actor,
+  so it does not close the server route on its own (section 3). Reopen if
+  workers lose access to the profile's MCP servers.
 
 ## Left to do
 

@@ -944,10 +944,14 @@ any entry's `sources`, owner question 3 is asked again with the counts of
 attempts with each source and the lead's records of them. The lead reads
 each matching trajectory when it reviews the attempt and records what it
 found on the group. gc removes an uploaded job's `trajectory/` after
-`uploaded_retention_days` (gc rules 4 and 7, `gc.rs:15-21`, `32-38`) and
-the whole job directory after `job_dir_retention_days` (14 by default,
-`config.rs:396`), and the server keeps no trajectory for a project not
-opted in, so the trajectories may be gone by the 20th group.
+`uploaded_retention_days` (gc rules 4 and 7, `gc.rs:15-21`, `40-49`),
+which is 1 day by default (`config.rs:398`). Every group job uploads an
+attempt, and rule 7 counts a job as uploaded whether or not the server
+stored the content, so for a project not opted in to training (where the
+server keeps no trajectory) a matching trajectory is gone about a day after
+its job ends. The lead therefore reads it when it reviews the attempt,
+within that day, or `uploaded_retention_days` is raised for the trial's
+projects.
 
 What stage 1 gives a consumer besides `sibling_refs`: each attempt in
 `get_group` and in `groups.jsonl` carries its `slot` and `started_at` (the
