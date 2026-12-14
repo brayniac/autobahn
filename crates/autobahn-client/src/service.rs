@@ -36,66 +36,80 @@ pub const DEFAULT_EVERY: Duration = Duration::from_secs(60);
 const DEFAULT_SERVER: &str = "http://127.0.0.1:7400";
 
 /// The variables `service install` writes to the env file when they are
-/// set, besides every worker's `env` names and `token_env`.
+/// set, besides [`crate::dispatch::BASE_ENV`] (what every worker gets),
+/// every worker's `env` names and `token_env`, and `--env` names.
 pub const CAPTURED_ENV: &[&str] = &[
     "AUTOBAHN_TOKEN",
     "AUTOBAHN_URL",
     "AUTOBAHN_CONFIG",
     "AUTOBAHN_STATE_DIR",
     "AUTOBAHN_MACHINE",
-    "HOME",
-    "PATH",
-    "USER",
-    "LOGNAME",
-    "SHELL",
-    "LANG",
-    "TMPDIR",
     "CLAUDE_CONFIG_DIR",
     "SYSTEMSLAB_URL",
-    "RUST_LOG",
 ];
 
-/// One pass of the client's start-up work over `d`'s state directory:
-/// checkpoint records written for `server` and `tracker`'s actor, then a
-/// recovery for every job whose supervisor died, then kept releases, then
-/// pending attempts. With `policy`, releases and uploads are retried under
-/// it; without, under the supervisor's policy, as at an MCP client's start.
-/// Returns one line per thing done; each is also logged at `info`.
+/// Who runs a [`pass`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// An MCP client's start: releases and uploads under the supervisor's
+    /// retry policy, and every dead job recovered.
+    ClientStart,
+    /// The service: releases and uploads under `policy`, and a job whose
+    /// worker token does not resolve left for an MCP client
+    /// ([`Dispatcher::recover_dead_jobs_with_tokens`]).
+    Service(RetryPolicy),
+}
+
+/// What a [`pass`] did.
+#[derive(Debug, Default)]
+pub struct PassReport {
+    /// One line per thing done; each is also logged at `info`.
+    pub done: Vec<String>,
+    /// Jobs not recovered because their worker's token does not resolve
+    /// (service only).
+    pub no_token: Vec<String>,
+}
+
+/// One pass of the client's start-up work over `d`'s state directory: a
+/// recovery for every job whose supervisor died (which needs no server
+/// response to start), then checkpoint records written for `server` and
+/// `tracker`'s actor, then kept releases, then pending attempts.
 pub async fn pass(
     d: &Dispatcher,
     state_dir: &Path,
     server: &str,
     tracker: &Tracker,
-    policy: Option<RetryPolicy>,
-) -> Vec<String> {
-    let mut done = Vec::new();
+    mode: Mode,
+) -> PassReport {
+    let mut r = PassReport::default();
+    match mode {
+        Mode::ClientStart => d.recover_dead_jobs().await,
+        Mode::Service(_) => r.no_token = d.recover_dead_jobs_with_tokens().await,
+    }
     // Record the handoffs of checkpoints a client was stopped between their
     // push and the server call.
     for what in crate::checkpoints::resume(state_dir, server, tracker).await {
         tracing::info!("{what}");
-        done.push(what);
+        r.done.push(what);
     }
-    // Recover jobs whose supervisor died, then complete the releases and
-    // upload the attempts that are pending.
-    d.recover_dead_jobs().await;
-    let releases = match policy {
-        Some(p) => d.resume_pending_releases_with(p).await,
-        None => d.resume_pending_releases().await,
+    let releases = match mode {
+        Mode::Service(p) => d.resume_pending_releases_with(p).await,
+        Mode::ClientStart => d.resume_pending_releases().await,
     };
     for what in releases {
         tracing::info!("completed a pending release: {what}");
-        done.push(format!("completed a pending release: {what}"));
+        r.done.push(format!("completed a pending release: {what}"));
     }
-    let ids = match policy {
-        Some(p) => d.resume_pending_attempts_with(p).await,
-        None => d.resume_pending_attempts().await,
+    let ids = match mode {
+        Mode::Service(p) => d.resume_pending_attempts_with(p).await,
+        Mode::ClientStart => d.resume_pending_attempts().await,
     };
     if !ids.is_empty() {
         let line = format!("recorded {} pending attempt(s): {ids:?}", ids.len());
         tracing::info!("{line}");
-        done.push(line);
+        r.done.push(line);
     }
-    done
+    r
 }
 
 /// Bound the job directories' disk use, now and every
@@ -189,16 +203,19 @@ pub fn render_env_file(vars: &[(String, String)]) -> Result<String> {
 #[derive(clap::Parser)]
 #[command(name = "autobahn-client service")]
 /// Run the client's start-up work on an interval with no MCP session:
-/// complete checkpoint records, recover jobs whose supervisor died, send
-/// kept releases, upload pending attempts, dispatch parked experiment
-/// tasks of `[resume.projects]` again, and sweep job directories. One
-/// service per state directory; a second exits 0. Exits 75 when its binary
-/// changes on disk, for launchd or systemd to start the new one. See
-/// `service install --help` to install it as a launchd agent or systemd
-/// user unit, and docs/design.md, "The client service".
+/// recover jobs whose supervisor died, complete checkpoint records, send
+/// kept releases, upload pending attempts, dispatch parked experiment tasks
+/// of `[resume.projects]` again, and sweep job directories. One service per
+/// state directory; a second exits 0. Exits 75 when its binary or env file
+/// changes on disk, for launchd or systemd to start it again. A config it
+/// cannot use (no token, a client.toml or env file that does not parse) is
+/// logged and waited out, not exited on. See `service install --help` to
+/// install it as a launchd agent or systemd user unit, and docs/design.md,
+/// "The client service".
 struct RunArgs {
     /// `NAME=VALUE` lines set in this process's environment before
-    /// anything else is read; `service install` writes it.
+    /// anything else is read; `service install` writes it. No quoting: the
+    /// value is the rest of the line after the first `=`.
     #[arg(long)]
     env_file: Option<PathBuf>,
     /// Client config. Default: $AUTOBAHN_CONFIG, else
@@ -223,21 +240,100 @@ struct RunArgs {
     /// Seconds between two passes.
     #[arg(long, default_value_t = DEFAULT_EVERY.as_secs())]
     every: u64,
+    /// Run one pass, one `[resume.projects]` pass and one sweep, then exit
+    /// (for a launchd `StartInterval` or a systemd timer).
+    #[arg(long)]
+    once: bool,
+}
+
+/// The files whose change makes the service exit
+/// [`EXIT_BINARY_CHANGED`]: its binary, by the path it was started from (on
+/// Linux `current_exe` names the deleted file once it is replaced), and its
+/// env file.
+struct Watch {
+    files: Vec<(PathBuf, Option<FileId>)>,
+}
+
+impl Watch {
+    fn new(env_file: Option<&Path>) -> Self {
+        let mut files: Vec<PathBuf> = std::env::current_exe().into_iter().collect();
+        files.extend(env_file.map(Path::to_path_buf));
+        Self {
+            files: files
+                .into_iter()
+                .map(|p| {
+                    let id = FileId::read(&p);
+                    (p, id)
+                })
+                .collect(),
+        }
+    }
+
+    /// The first watched file that changed since start, if any.
+    fn changed(&self) -> Option<&Path> {
+        self.files
+            .iter()
+            .find(|(p, id)| FileId::read(p) != *id)
+            .map(|(p, _)| p.as_path())
+    }
+}
+
+/// Identity of a file on disk; a change means it was replaced or
+/// rewritten.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileId {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+}
+
+impl FileId {
+    fn read(p: &Path) -> Option<Self> {
+        let m = std::fs::metadata(p).ok()?;
+        Some(Self {
+            dev: m.dev(),
+            ino: m.ino(),
+            size: m.size(),
+            mtime: m.mtime(),
+            mtime_nsec: m.mtime_nsec(),
+        })
+    }
+}
+
+/// The interval the service waits between passes, and between tries of a
+/// config it cannot use.
+fn interval(every: u64) -> Duration {
+    test_ms("AUTOBAHN_TEST_SERVICE_EVERY_MS").unwrap_or(Duration::from_secs(every.max(1)))
 }
 
 fn run_main(args: &[String]) -> i32 {
     use clap::Parser;
+    let env_file = env_file_arg(args);
     // Before any thread starts: `set_var` is sound only while this process
-    // has one thread.
-    if let Some(path) = env_file_arg(args) {
-        let vars = match std::fs::read_to_string(&path)
-            .with_context(|| format!("reading {}", path.display()))
-            .and_then(|t| parse_env_file(&t).with_context(|| path.display().to_string()))
-        {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!("service: {e:#}");
-                return 2;
+    // has one thread. An env file that cannot be read is waited out here,
+    // on this one thread, until it or the binary changes.
+    if let Some(path) = &env_file {
+        let watch = Watch::new(Some(path));
+        let mut reported = false;
+        let vars = loop {
+            match std::fs::read_to_string(path)
+                .with_context(|| format!("reading {}", path.display()))
+                .and_then(|t| parse_env_file(&t).with_context(|| path.display().to_string()))
+            {
+                Ok(v) => break v,
+                Err(e) => {
+                    if !reported {
+                        eprintln!("service: {e:#}; waiting for it to change");
+                        reported = true;
+                    }
+                    std::thread::sleep(interval(DEFAULT_EVERY.as_secs()));
+                    if let Some(p) = watch.changed() {
+                        eprintln!("service: {} changed; exiting to start again", p.display());
+                        return EXIT_BINARY_CHANGED;
+                    }
+                }
             }
         };
         for (k, v) in vars {
@@ -270,36 +366,13 @@ fn run_main(args: &[String]) -> i32 {
             return 1;
         }
     };
-    match rt.block_on(run(a)) {
+    let watch = Watch::new(env_file.as_deref());
+    match rt.block_on(run(a, watch)) {
         Ok(code) => code,
         Err(e) => {
             eprintln!("service: {e:#}");
             1
         }
-    }
-}
-
-/// Identity of a binary on disk; a change means it was replaced or
-/// rewritten.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ExeId {
-    dev: u64,
-    ino: u64,
-    size: u64,
-    mtime: i64,
-    mtime_nsec: i64,
-}
-
-impl ExeId {
-    fn read(p: &Path) -> Option<Self> {
-        let m = std::fs::metadata(p).ok()?;
-        Some(Self {
-            dev: m.dev(),
-            ino: m.ino(),
-            size: m.size(),
-            mtime: m.mtime(),
-            mtime_nsec: m.mtime_nsec(),
-        })
     }
 }
 
@@ -315,20 +388,94 @@ fn test_ms(var: &str) -> Option<Duration> {
         .map(Duration::from_millis)
 }
 
-async fn run(a: RunArgs) -> Result<i32> {
+/// Above this size the service empties its stderr file at the next pass,
+/// when it is a file opened for appending (launchd's `StandardErrorPath`).
+pub const LOG_LIMIT: u64 = 16 << 20;
+
+/// Empty stderr when it is a regular file opened with `O_APPEND` and over
+/// [`LOG_LIMIT`]. With `O_APPEND` every write goes to the end, so the next
+/// line starts the file again; without it, truncating would leave a hole.
+fn bound_log() {
+    // SAFETY: fstat and fcntl on descriptor 2 write only to `st`.
+    unsafe {
+        let mut st: libc::stat = std::mem::zeroed();
+        if libc::fstat(2, &mut st) != 0 || (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            return;
+        }
+        let flags = libc::fcntl(2, libc::F_GETFL);
+        if flags < 0 || flags & libc::O_APPEND == 0 || (st.st_size as u64) <= LOG_LIMIT {
+            return;
+        }
+        if libc::ftruncate(2, 0) == 0 {
+            tracing::warn!("emptied this log: it was over {} MiB", LOG_LIMIT >> 20);
+        }
+    }
+}
+
+/// Write the time of the last pass to `<state_dir>/service/heartbeat`.
+fn heartbeat(state_dir: &Path) {
+    let dir = state_dir.join("service");
+    let _ = std::fs::create_dir_all(&dir);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or_default();
+    let _ = write_atomic(&dir.join("heartbeat"), format!("{now}\n").as_bytes(), 0o644);
+}
+
+/// Wait `every`; `Some(status)` when a watched file changed meanwhile.
+async fn tick(every: Duration, watch: &Watch) -> Option<i32> {
+    tokio::time::sleep(every).await;
+    let p = watch.changed()?;
+    tracing::warn!(
+        "{} changed on disk; exiting {EXIT_BINARY_CHANGED} for the service manager to start \
+         this service again",
+        p.display()
+    );
+    Some(EXIT_BINARY_CHANGED)
+}
+
+async fn run(a: RunArgs, watch: Watch) -> Result<i32> {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
-    let Some(token) = a.token else {
-        bail!("--token or AUTOBAHN_TOKEN is required");
+    let every = interval(a.every);
+    // A missing token is waited out: only a new env file or binary (a
+    // restart) can bring one.
+    let Some(token) = a.token.filter(|t| !t.is_empty()) else {
+        tracing::error!(
+            "no token: set AUTOBAHN_TOKEN in the env file or pass --token; waiting for the env \
+             file to change"
+        );
+        loop {
+            if let Some(code) = tick(every, &watch).await {
+                return Ok(code);
+            }
+        }
     };
     let config_path = a.config.or_else(Config::default_path);
-    let config = match &config_path {
-        Some(p) => Config::load(p)?,
-        None => Config::default(),
+    // A client.toml that does not parse is tried again every interval.
+    let mut reported = None;
+    let config = loop {
+        match &config_path {
+            None => break Config::default(),
+            Some(p) => match Config::load(p) {
+                Ok(c) => break c,
+                Err(e) => {
+                    let e = format!("{e:#}");
+                    if reported.as_ref() != Some(&e) {
+                        tracing::error!("{e}; trying again every {every:?}");
+                        reported = Some(e);
+                    }
+                    if let Some(code) = tick(every, &watch).await {
+                        return Ok(code);
+                    }
+                }
+            },
+        }
     };
     let server_pinned = a.server.is_some();
     let server = a
@@ -351,10 +498,6 @@ async fn run(a: RunArgs) -> Result<i32> {
         );
         return Ok(0);
     };
-    // The binary as it is now, by the path it was started from: on Linux
-    // `current_exe` names the deleted file once it is replaced.
-    let exe = std::env::current_exe().context("finding this binary")?;
-    let exe_id = ExeId::read(&exe);
     let machine = match a.machine {
         Some(m) => Some(m),
         None => hostname().await,
@@ -372,39 +515,66 @@ async fn run(a: RunArgs) -> Result<i32> {
             ..Default::default()
         },
     );
-    let every = test_ms("AUTOBAHN_TEST_SERVICE_EVERY_MS").unwrap_or(Duration::from_secs(a.every));
     tracing::info!(
         "service on {} for {server}, a pass every {every:?}",
         state_dir.display()
     );
     let policy = d.running_resume_policy();
-    let one_pass = |d: Arc<Dispatcher>, token: String, dir: PathBuf| async move {
+    // Jobs left for want of a token are logged once each.
+    let mut told = std::collections::HashSet::new();
+    let mut one_pass = async |d: &Arc<Dispatcher>| {
+        bound_log();
         let server = d.server();
         let tracker = Tracker::with_policy(&server, &token, policy);
-        pass(&d, &dir, &server, &tracker, Some(policy)).await;
+        let r = pass(d, &state_dir, &server, &tracker, Mode::Service(policy)).await;
+        for id in r.no_token {
+            if told.insert(id.clone()) {
+                tracing::warn!(
+                    "job {id}: its worker's token does not resolve from this service's config \
+                     and env file, so the service does not recover it; an MCP client with the \
+                     token does"
+                );
+            }
+        }
+        heartbeat(&state_dir);
     };
-    one_pass(d.clone(), token.clone(), state_dir.clone()).await;
+    one_pass(&d).await;
+    if a.once {
+        for (project, r) in crate::experiment::resume_configured(&d, &token, &state_dir).await {
+            log_resume(&project, r);
+        }
+        let _ = d.sweep_job_dirs().await;
+        return Ok(0);
+    }
     spawn_loops(&d, &token, &state_dir);
     loop {
-        tokio::time::sleep(every).await;
-        if ExeId::read(&exe) != exe_id {
-            tracing::warn!(
-                "{} changed on disk; exiting {EXIT_BINARY_CHANGED} for the service manager to \
-                 start it again",
-                exe.display()
-            );
-            return Ok(EXIT_BINARY_CHANGED);
+        if let Some(code) = tick(every, &watch).await {
+            return Ok(code);
         }
         for w in d.refresh() {
             tracing::warn!("{w}");
         }
-        one_pass(d.clone(), token.clone(), state_dir.clone()).await;
+        one_pass(&d).await;
+    }
+}
+
+/// Log a `[resume.projects]` pass's result as the loop does.
+fn log_resume(project: &str, r: Result<Option<Vec<crate::experiment::Outcome>>>) {
+    match r {
+        Ok(None) => tracing::warn!("resume {project}: another run holds its lock; skipped"),
+        Ok(Some(outcomes)) => {
+            for o in &outcomes {
+                tracing::warn!("{}", crate::experiment::describe(project, o));
+            }
+        }
+        Err(e) => tracing::warn!("resume {project}: {e:#}"),
     }
 }
 
 /// Spawn the loops the service runs beside its passes: the
-/// `[resume.projects]` passes and the job-directory sweep. A later loop
-/// (the review-panel runner, docs/review-panel.md) goes here.
+/// `[resume.projects]` passes and the job-directory sweep. The MCP client's
+/// third loop, kept releases, is covered by the passes. A later loop (the
+/// review-panel runner, docs/review-panel.md) goes here.
 pub fn spawn_loops(d: &Arc<Dispatcher>, token: &str, state_dir: &Path) {
     tokio::spawn(crate::experiment::resume_configured_every(
         d.clone(),
@@ -476,6 +646,10 @@ struct InstallArgs {
     /// service.
     #[arg(long)]
     force: bool,
+    /// Read the token from the first line of stdin instead of
+    /// AUTOBAHN_TOKEN, so it is not in the shell's history.
+    #[arg(long)]
+    token_stdin: bool,
     /// The service manager. Default: launchd on macOS, systemd elsewhere.
     #[arg(long, value_enum)]
     kind: Option<Kind>,
@@ -554,7 +728,11 @@ fn plan(a: &InstallArgs, env: &[(String, String)], exe: &Path) -> Result<Plan> {
         bail!("{name:?} cannot name a unit; pass --name with letters, digits, '-', '_' or '.'");
     }
     // The variables to capture, in a stable order without repeats.
-    let mut names: Vec<String> = CAPTURED_ENV.iter().map(|s| s.to_string()).collect();
+    let mut names: Vec<String> = crate::dispatch::BASE_ENV
+        .iter()
+        .chain(CAPTURED_ENV)
+        .map(|s| s.to_string())
+        .collect();
     let mut wanted: Vec<String> = Vec::new();
     for w in config.workers.values() {
         wanted.extend(w.env.iter().cloned());
@@ -619,7 +797,9 @@ fn plan(a: &InstallArgs, env: &[(String, String)], exe: &Path) -> Result<Plan> {
             let load = vec![
                 "systemctl --user daemon-reload".to_string(),
                 format!("systemctl --user enable --now {unit}"),
-                "loginctl enable-linger \"$USER\"   # to start at boot, not at login".to_string(),
+                "loginctl enable-linger \"$USER\"   # start at boot, and keep the service and \
+                 the jobs it started running after the last logout"
+                    .to_string(),
             ];
             (path, systemd_unit(&argv), load)
         }
@@ -641,6 +821,11 @@ fn xml_escape(s: &str) -> String {
         .replace('"', "&quot;")
         .replace('\'', "&apos;")
 }
+
+/// The open-file limit the unit gives the service, and so every
+/// supervisor and worker it starts. launchd's default soft limit for an
+/// agent is 256, too few for a build.
+pub const NOFILE: u64 = 65536;
 
 /// A launchd user agent running `argv`, started at load, restarted after an
 /// exit other than 0, leaving the processes it started alone when it stops.
@@ -669,6 +854,13 @@ pub fn launchd_plist(label: &str, argv: &[String], log: &Path) -> String {
   </dict>
   <key>AbandonProcessGroup</key>
   <true/>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+  <key>SoftResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>{NOFILE}</integer>
+  </dict>
   <key>StandardOutPath</key>
   <string>{log}</string>
   <key>StandardErrorPath</key>
@@ -677,6 +869,7 @@ pub fn launchd_plist(label: &str, argv: &[String], log: &Path) -> String {
 </plist>
 "#,
         label = xml_escape(label),
+        NOFILE = NOFILE,
     )
 }
 
@@ -717,10 +910,11 @@ pub fn systemd_unit(argv: &[String]) -> String {
          Restart=on-failure\n\
          RestartSec=10\n\
          KillMode=process\n\
+         LimitNOFILE={NOFILE}\n\
          \n\
          [Install]\n\
          WantedBy=default.target\n",
-        exec.join(" ")
+        exec.join(" "),
     )
 }
 
@@ -744,7 +938,15 @@ fn install_main(args: &[String]) -> i32 {
 }
 
 fn install(a: &InstallArgs) -> Result<()> {
-    let env: Vec<(String, String)> = std::env::vars().collect();
+    let mut env: Vec<(String, String)> = std::env::vars().collect();
+    if a.token_stdin {
+        let mut line = String::new();
+        std::io::stdin()
+            .read_line(&mut line)
+            .context("reading the token from stdin")?;
+        env.retain(|(k, _)| k != "AUTOBAHN_TOKEN");
+        env.push(("AUTOBAHN_TOKEN".into(), line.trim().to_string()));
+    }
     let exe = std::env::current_exe().context("finding this binary")?;
     let p = plan(a, &env, &exe)?;
     let rendered = render_env_file(&p.env)?;
@@ -795,6 +997,11 @@ fn install(a: &InstallArgs) -> Result<()> {
     )?;
     writeln!(out, "wrote {}", p.unit_path.display())?;
     report_missing(&mut out, &p.missing)?;
+    writeln!(
+        out,
+        "jobs the service starts or recovers push with git in the env file's environment, which \
+         has no SSH_AUTH_SOCK; check that a push works there"
+    )?;
     writeln!(out, "load it with:")?;
     for l in &p.load {
         writeln!(out, "  {l}")?;

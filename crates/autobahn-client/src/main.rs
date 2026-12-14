@@ -184,12 +184,19 @@ async fn serve() -> Result<()> {
         if in_worker {
             return;
         }
-        // Complete checkpoint records, recover jobs whose supervisor died,
+        // Recover jobs whose supervisor died, complete checkpoint records,
         // then complete the releases and upload the attempts that are
         // pending (docs/design.md, "The client service": the service runs
         // the same pass on an interval).
         let (dir, server, tracker) = checkpoints;
-        autobahn_client::service::pass(&resumed, &dir, &server, &tracker, None).await;
+        autobahn_client::service::pass(
+            &resumed,
+            &dir,
+            &server,
+            &tracker,
+            autobahn_client::service::Mode::ClientStart,
+        )
+        .await;
         // A job that ends while this client runs can keep its release; send
         // it before the job's lease expires (AB-100).
         let kept = resumed.clone();

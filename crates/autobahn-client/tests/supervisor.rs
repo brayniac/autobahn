@@ -8752,16 +8752,51 @@ impl ServiceProc {
     }
 
     fn start_with(s: &Setup, config: &Path, n: u32, exe: &Path, vars: &[(&str, &str)]) -> Self {
-        let log = s.tmp.path().join(format!("service-{n}.log"));
         let mut cmd = tokio::process::Command::new(exe);
         cmd.arg("service")
-            .args(["--token", &s.token, "--server", &s.base])
+            .args(["--token", &s.token])
+            .env("WORKER_TOKEN", &s.token);
+        Self::spawn(s, config, n, cmd, vars)
+    }
+
+    /// The service as `service install` runs it: the tokens only in an env
+    /// file.
+    fn start_env_file(s: &Setup, config: &Path, n: u32) -> Self {
+        let text = format!(
+            "# the profile's token\nAUTOBAHN_TOKEN={}\nWORKER_TOKEN={}\n",
+            s.token, s.token
+        );
+        Self::start_env_text(s, config, n, &text)
+    }
+
+    /// The service with an env file holding `text`, at
+    /// `<tmp>/service-<n>.env`.
+    fn start_env_text(s: &Setup, config: &Path, n: u32, text: &str) -> Self {
+        let file = s.tmp.path().join(format!("service-{n}.env"));
+        std::fs::write(&file, text).unwrap();
+        let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_autobahn-client"));
+        cmd.arg("service")
+            .arg("--env-file")
+            .arg(&file)
+            .env_remove("AUTOBAHN_TOKEN")
+            .env_remove("WORKER_TOKEN");
+        Self::spawn(s, config, n, cmd, &[])
+    }
+
+    fn spawn(
+        s: &Setup,
+        config: &Path,
+        n: u32,
+        mut cmd: tokio::process::Command,
+        vars: &[(&str, &str)],
+    ) -> Self {
+        let log = s.tmp.path().join(format!("service-{n}.log"));
+        cmd.args(["--server", &s.base])
             .arg("--config")
             .arg(config)
             .arg("--state-dir")
             .arg(s.tmp.path().join("state"))
             .env_remove("AUTOBAHN_WORKER")
-            .env("WORKER_TOKEN", &s.token)
             .env("AUTOBAHN_TEST_SERVICE_EVERY_MS", "200")
             .env("AUTOBAHN_TEST_RESUME_EVERY_MS", "200")
             .envs(vars.iter().copied())
@@ -8825,7 +8860,8 @@ async fn the_service_recovers_a_dead_supervisors_job_with_no_mcp_client() {
     assert_ne!(state(&s, &job.id)["phase"], "done");
     assert!(attempts(&s, "WEB-1").await.is_empty());
 
-    let svc = ServiceProc::start(&s, &cfg, 1);
+    // Started as `service install` starts it: its tokens in an env file.
+    let svc = ServiceProc::start_env_file(&s, &cfg, 1);
     wait_recovered(&s, "WEB-1", &job.id, &svc, 60).await;
     let t = task(&s, "WEB-1").await;
     assert_eq!(t["task"]["state"], "review", "{}", svc.log());
@@ -8975,5 +9011,77 @@ async fn the_service_exits_75_when_its_binary_changes() {
     let new = s.tmp.path().join("bin/autobahn-client.new");
     std::fs::copy(&exe, &new).unwrap();
     std::fs::rename(&new, &exe).unwrap();
+    assert_eq!(svc.exit_within(30).await, Some(75), "{}", svc.log());
+}
+
+/// AB-51: a service whose env file lacks a job's worker token does not
+/// recover the job (a recovery without the token would give up on pushing
+/// and uploading for good); an MCP client that has the token then recovers
+/// it in full.
+#[tokio::test]
+async fn the_service_leaves_a_job_whose_worker_token_it_lacks() {
+    let s = setup().await;
+    let cfg = client_toml(&s);
+    let d = D::new(gated(&s)).build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    kill_supervisor_and_finish(&s, &job.id).await;
+    drop(d);
+    let svc = ServiceProc::start_env_text(&s, &cfg, 1, &format!("AUTOBAHN_TOKEN={}\n", s.token));
+    let t0 = std::time::Instant::now();
+    while !svc.log().contains("does not resolve") {
+        assert!(t0.elapsed() < Duration::from_secs(30), "{}", svc.log());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_ne!(state(&s, &job.id)["phase"], "done", "{}", svc.log());
+    // Logged once, not once per pass.
+    assert_eq!(
+        svc.log().matches("does not resolve").count(),
+        1,
+        "{}",
+        svc.log()
+    );
+    let mut client = McpProc::start(&s, &cfg).await;
+    let t0 = std::time::Instant::now();
+    while state(&s, &job.id)["phase"] != "done" || attempts(&s, "WEB-1").await.is_empty() {
+        assert!(
+            t0.elapsed() < Duration::from_secs(60),
+            "{}",
+            job_report(&s.tmp.path().join("state"), &job.id)
+        );
+        client.call("job_status", json!({ "job": job.id })).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(task(&s, "WEB-1").await["task"]["state"], "review");
+    client.stdin = None;
+    let _ = client.child.wait().await;
+    svc.stop().await;
+}
+
+/// AB-51: a client.toml that does not parse is waited out, not exited on
+/// (an exit would make launchd or systemd restart the service every 10 s);
+/// a change to the env file makes the service exit 75 to start again.
+#[tokio::test]
+async fn a_service_with_a_bad_config_waits_until_its_env_file_changes() {
+    let s = setup().await;
+    let cfg = s.tmp.path().join("bad.toml");
+    std::fs::write(&cfg, "[workers\n").unwrap();
+    let mut svc = ServiceProc::start_env_file(&s, &cfg, 1);
+    let t0 = std::time::Instant::now();
+    while !svc.log().contains("trying again") {
+        assert!(t0.elapsed() < Duration::from_secs(30), "{}", svc.log());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(svc.exit_within(1).await, None, "{}", svc.log());
+    assert_eq!(
+        svc.log().matches("trying again").count(),
+        1,
+        "{}",
+        svc.log()
+    );
+    let env = s.tmp.path().join("service-1.env");
+    let mut text = std::fs::read_to_string(&env).unwrap();
+    text.push_str("EXTRA=1\n");
+    std::fs::write(&env, text).unwrap();
     assert_eq!(svc.exit_within(30).await, Some(75), "{}", svc.log());
 }

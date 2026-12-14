@@ -47,7 +47,7 @@ const MISSING_ENV_FIX: &str = "set them in the environment this command runs in 
 
 /// Environment variables every worker gets, if set in the client process.
 /// Everything else is dropped unless the worker config names it.
-const BASE_ENV: &[&str] = &[
+pub const BASE_ENV: &[&str] = &[
     "PATH",
     "HOME",
     "USER",
@@ -1726,6 +1726,37 @@ impl Dispatcher {
         for id in self.layout().job_ids() {
             let _ = self.observe(&id, true).await;
         }
+    }
+
+    /// [`Self::recover_dead_jobs`] for the service (docs/design.md, "The
+    /// client service"): a job whose worker's token does not resolve from
+    /// this process's config and environment is not recovered here, since a
+    /// recovery without the token gives up on pushing, releasing and
+    /// uploading for good, and an MCP client that has the token would never
+    /// get the job. Returns the ids of the jobs left for that reason.
+    pub async fn recover_dead_jobs_with_tokens(&self) -> Vec<String> {
+        if !self.may_find() {
+            return Vec::new();
+        }
+        let layout = self.layout();
+        let mut left = Vec::new();
+        for id in layout.job_ids() {
+            let Ok(st) = jobfiles::read_state(&layout.ctl(&id)) else {
+                continue;
+            };
+            if st.phase == Phase::Done {
+                continue;
+            }
+            let token = self
+                .worker_config(&st.job.worker)
+                .and_then(|w| w.resolve_token(&st.job.worker, &self.parent_env).ok());
+            if token.is_none() {
+                left.push(id);
+                continue;
+            }
+            let _ = self.observe(&id, true).await;
+        }
+        left
     }
 
     /// The checks and choices `dispatch` makes before the worktree exists:
