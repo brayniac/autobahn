@@ -2665,6 +2665,104 @@ fn the_job_end_sweep_takes_only_the_jobs_processes() {
     );
 }
 
+/// AB-198: a process the job-end sweep finds may already have been sent
+/// its kill and take a moment to exit under load, so the sweep rechecks
+/// for [`LEFT_GRACE`] before it reports one as left running. A marked
+/// process outside the sweep's scope stands for it: the sweep finds it,
+/// signals nothing to it because of the scope, and can only wait and
+/// re-check. One that exits within the grace is not reported; one still
+/// running when the grace ends is.
+#[test]
+fn the_job_end_sweep_waits_for_a_process_it_cannot_signal_to_exit() {
+    use autobahn_client::procs::{
+        LEFT_GRACE, ProcRead, scan_job_processes, start_time, sweep_job_processes,
+    };
+    let id = "6b0dd479-198-0-0badcafe";
+    let tmp = tempfile::tempdir().unwrap();
+    let t = tmp.path();
+    let job = t.join("jobs").join(id);
+    std::fs::create_dir_all(job.join("worktree")).unwrap();
+    let ProcRead::Found(worker_start) = start_time(std::process::id() as i32) else {
+        panic!("no start time")
+    };
+    // A marked sleeper working outside the job: found by its environment,
+    // and never signalled, because the sweep signals nothing outside its
+    // scope. Its end stands for the pending kill taking effect.
+    let mut sleeper = || {
+        let argv = sleeper_argv();
+        Command::new(&argv[0])
+            .args(&argv[1..])
+            .current_dir(t)
+            .env_remove("AUTOBAHN_WORKER")
+            .env("AUTOBAHN_TEST_SLEEP", "1")
+            .env("AUTOBAHN_TEST_SETSID", "1")
+            .env("HYGIENE_SKIP", "1")
+            .env("AUTOBAHN_WORKER", id)
+            .spawn()
+            .unwrap()
+    };
+    // Sweep once, with `c` running and found by the first scan. The sweep
+    // starts only once the scan has found `c`, so its first round sees it
+    // living.
+    let sweep_with = |c: &mut std::process::Child| {
+        let pid = c.id() as i32;
+        let t0 = std::time::Instant::now();
+        loop {
+            let s = scan_job_processes(id, &job, Some(&worker_start)).unwrap();
+            if s.jobs.iter().any(|(p, _)| *p == pid) {
+                break;
+            }
+            assert!(
+                t0.elapsed() < Duration::from_secs(10),
+                "the scan never found {pid}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        sweep_job_processes(id, &job, Some(&worker_start), &[], Some(&job)).unwrap()
+    };
+    // A process that ends while the sweep re-checks is not reported as
+    // left running. It is killed 300 ms after the sweep starts, well
+    // inside the grace; before this was fixed the round that could signal
+    // nothing ended the sweep at once and it was reported.
+    let mut dying = sleeper();
+    let dying_pid = dying.id() as i32;
+    let killer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        kill(dying_pid, libc::SIGKILL);
+    });
+    let t0 = std::time::Instant::now();
+    let r = sweep_with(&mut dying);
+    assert!(r.killed.is_empty(), "the sweep signalled it: {r:?}");
+    assert!(
+        r.left.iter().all(|l| l.pid != dying_pid),
+        "{dying_pid} ended after its kill and was reported as left running: {r:?}"
+    );
+    assert!(
+        t0.elapsed() >= Duration::from_millis(300),
+        "the sweep ended before the sleeper was even killed: {:?}",
+        t0.elapsed()
+    );
+    killer.join().unwrap();
+    let _ = dying.wait();
+    assert!(gone(dying_pid));
+    // A process still running when the re-check ends is reported: the
+    // grace delays the report, it does not drop it.
+    let mut survivor = sleeper();
+    let survivor_pid = survivor.id() as i32;
+    let t0 = std::time::Instant::now();
+    let r = sweep_with(&mut survivor);
+    assert!(
+        r.left.iter().any(|l| l.pid == survivor_pid),
+        "{survivor_pid} survived the sweep and was not reported: {r:?}"
+    );
+    assert!(
+        t0.elapsed() >= LEFT_GRACE,
+        "the sweep reported it without waiting out the grace"
+    );
+    let _ = survivor.kill();
+    let _ = survivor.wait();
+}
+
 /// AB-186: an unmarked `/bin/bash` in the job's worktree, with a
 /// `/bin/sleep` child, whose nearest ancestor with a readable environment
 /// has no `AUTOBAHN_WORKER` entry, is not the job's. That is a shell the

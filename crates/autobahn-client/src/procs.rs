@@ -680,8 +680,10 @@ pub struct SweepReport {
     /// The job's processes left running because their executable name is on
     /// the `keep` list.
     pub kept: Vec<Leftover>,
-    /// The job's processes still running after the last round, or left
-    /// alone because they were outside the scope the sweep was given.
+    /// The job's processes still running when the sweep ended, or left
+    /// alone because they were outside the scope the sweep was given. One
+    /// that was sent a kill and exits within [`LEFT_GRACE`] of the round
+    /// that could signal nothing is not reported: it was not left running.
     pub left: Vec<Leftover>,
     /// Processes that are not the job's with their working directory in
     /// the job directory. Not signalled: one may be someone else's, such
@@ -710,8 +712,20 @@ impl Scan {
     }
 }
 
+/// Before [`sweep_job_processes`] reports a process in [`SweepReport::left`]
+/// it waits this long, re-scanning each round, after a round in which it
+/// could signal nothing while the last scan still listed a process that is
+/// not on the keep list. Such a round does not end the sweep at once: the
+/// scan can list a process that has already been sent its kill, by the kill
+/// of the worker's group or by an earlier round, and has only not finished
+/// exiting yet, which under load can take a moment (AB-140, AB-198), and a
+/// process whose start time or working directory a read could not check
+/// this round is tried again in the next. A process still listed when the
+/// grace ends is still running and is reported.
+pub const LEFT_GRACE: Duration = Duration::from_millis(1_000);
+
 /// End the processes job `job_id`'s worker left running, with SIGKILL, in
-/// rounds until a round finds none (at most [`KILL_ROUNDS`]), and report
+/// rounds until a scan finds none (at most [`KILL_ROUNDS`]), and report
 /// them and the other processes whose working directory is in `job_dir`.
 /// Which processes are the job's is [`scan_job_processes`]'s rules. One
 /// whose program name is in `keep` ([`is_named`]) is not signalled, and is
@@ -736,6 +750,9 @@ pub fn sweep_job_processes(
     let mut report = SweepReport::default();
     let mut signalled: std::collections::HashSet<i32> = std::collections::HashSet::new();
     let mut scan = scan_job_processes(job_id, job_dir, worker_start)?;
+    // Time spent in rounds that signalled nothing since the last round
+    // that signalled something; see [`LEFT_GRACE`].
+    let mut since_signal = Duration::ZERO;
     for _ in 0..KILL_ROUNDS {
         let mut any = false;
         for &(pid, ref start) in &scan.jobs {
@@ -760,8 +777,16 @@ pub fn sweep_job_processes(
             }
             any = true;
         }
-        if !any {
+        if scan.jobs.iter().all(|(p, _)| kept.contains(p)) {
             break;
+        }
+        if any {
+            since_signal = Duration::ZERO;
+        } else {
+            since_signal += KILL_ROUND_GAP;
+            if since_signal >= LEFT_GRACE {
+                break;
+            }
         }
         std::thread::sleep(KILL_ROUND_GAP);
         scan = scan_job_processes(job_id, job_dir, worker_start)?;
