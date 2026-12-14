@@ -75,14 +75,17 @@ questions") can be computed from the server's task events before
 anything is built. A dispatched job's span runs from its `task_claimed`
 event, whose `agent.session_id` is the job id (dispatch claims before
 `prepare` and the queue, `dispatch.rs:1028-1046`; the event is recorded at
-`tasks.rs:645-654`), to the first of these after it: a `task_released` or
-`handoff_written` by the job's actor, a `lease_expired` (the sweeper
-records it with no actor, `tasks.rs:910-917`), a `task_completed`, or a
-`task_claimed` with another session id. A re-claim after the lease lapsed
-records a second `task_claimed` with the same session id; the span starts
-at the first. Dispatch's claims carry the job id as `session_id` from
-f0bd421 (2026-12-02) on; a twin job claimed earlier, or by anything but
-`dispatch`, has no session id and is listed apart.
+`tasks.rs:645-654`), to the first of these after its last claim: a
+`task_released` or `handoff_written` by the job's actor, a
+`lease_expired` (the sweeper records it with no actor,
+`tasks.rs:910-917`), a `task_completed`, or a `task_claimed` with another
+session id. A `lease_expired` followed by a `task_claimed` with the same
+session id does not end the span: from 9504eb3 the supervisor re-claims a
+swept lease with the job id (`lease.rs:392-394`, `476`). Before 9504eb3
+no client re-claimed with the job id, so earlier spans have one claim.
+Dispatch's claims carry the job id as `session_id` from f0bd421
+(2026-12-02) on; a twin job claimed before that has no session id and is
+listed apart.
 `events.at` timestamps every event, and `get_task` with detail `full`
 returns them. The attempt record is not used: `attempts` has `created_at`
 and `duration_ms` and no start time
@@ -129,9 +132,10 @@ Where the inputs come from:
   (`machine` is unset when the hostname cannot be read) is listed apart;
 - `max_jobs`: client.toml as it is now. No record of an earlier
   client.toml exists. When several entries share the pair's agent and
-  model, the smallest of their `max_jobs` is used, so a merged entry can
-  only exclude a pair that could have run at once. A pair whose agent and
-  model match no current entry is listed apart;
+  model, the smallest of their `max_jobs` is used (unset counts as
+  unlimited and 0 as 1, as `config.rs:521-526` says), so a merged entry can
+  only exclude a pair that could have run at once. A same-worker pair
+  whose agent and model match no current entry is listed apart;
 - the engine: no autobahn record names it. `WorkerConfig` has no engine
   field (`config.rs:473-576`), and a `gateway = true` worker sends its
   requests to the inference gateway (`config.rs:527-535`), which picks
@@ -889,9 +893,10 @@ are:
 A bare `git fetch` or `git pull` prints every new remote branch, earlier
 slots' branches included, so a worker that runs one gets `other` without
 reading the sibling's work. The reopen condition counts it, so it can fire
-on routine fetches, and the counts it reports cannot tell fetch output
-from a deliberate read. A firing then needs the lead to read the matching
-trajectories before the question is asked again.
+on routine fetches. `other` alone cannot tell fetch output from a
+deliberate `ls` or a decorated `git log`; a deliberate `git show` of a
+sibling's branch or a `cat` under its job directory also records
+`input`.
 
 For pi-session-jsonl the client reads the tool name of each `toolResult`.
 I have not checked how pi names an MCP tool in its session file: the
@@ -923,13 +928,14 @@ carry it. The search runs in the client because the server keeps no
 trajectory for a project that is not opted in. A match means the
 sibling's id reached the worker's transcript, not that the worker used the
 sibling's work; a read whose input and output both lack a job id (`git
-log --all` without decoration, `git show <sha>`) is not found. In stage 1 only earlier slots
-exist when a job ends, so an attempt in slot 0 cannot match.
+log --all` without decoration, `git show <sha>`) is not found. In stage 1
+only earlier slots exist when a job ends, so an attempt in slot 0 cannot match.
 
 Reopen condition: among the attempts in slot 1 or later of the first 20
 groups, if more than one in ten has `input`, `other` or `unclassified` in
-any entry's `sources`, owner question 3 is asked again with the counts of
-attempts with each source.
+any entry's `sources`, the lead reads the matching trajectories, and owner
+question 3 is asked again with the counts of attempts with each source and
+what the reading found.
 
 What stage 1 gives a consumer besides `sibling_refs`: each attempt in
 `get_group` and in `groups.jsonl` carries its `slot` and `started_at` (the

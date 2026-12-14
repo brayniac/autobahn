@@ -238,8 +238,15 @@ and can fire on a bare `git fetch`; the pair rule uses the smallest
 claim with no model, no machine, no session id (claims before f0bd421) or
 no matching entry. Migration 0017 is commit 9ac41e4.
 
+The worker's self-review of 9948512 returned fix first on one finding,
+answered in the commit after it: a re-claim after a swept lease (from
+9504eb3, `lease.rs:392-394`, `476`) followed a `lease_expired`, which
+ended the span, so the span now ends at the first end event after the
+job's last claim. A firing of the reopen condition is read by the lead
+before question 3 is asked again.
+
 Outcome open: the last review of the head, the worker's self-review of
-6414588, returned fix first. The answers above wait for a fresh review
+9948512, returned fix first. The answers above wait for a fresh review
 round and the lead's review before the design goes to the owner.
 
 ## Prior work
