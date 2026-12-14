@@ -41,6 +41,19 @@ left for the lead; only a release by the lease holder (`mine`,
 running job's slot back to `planned`; a slot left `claimed` with no lease
 and no live job stops the resume pass and is reported by `job_status`; the
 resume pass records every dispatch error in the group file.
+The lead's review of 231e7ec (base 9504eb3) returned fix first with
+twelve findings, answered in the commit after it: a group cancel
+(`cancel_job(<group id>)` and an `abandoning` group state applied when the
+lease ends) closes the race between a job-id cancel and `abandon_group`;
+stage 1 attempts are not independent, since a later job can fetch an
+earlier slot's branch, so attempts carry `slot` and `started_at` and this
+is an owner question; the group file is deleted when `create_group` is
+refused and a retry with other arguments is refused; the group stores the
+repository URL and each job finds its remote by it; the server refuses a
+first slot claim while another slot is `claimed`; abandoned groups with a
+selection are exported; the DPO pass requires `is_good` on the chosen side;
+the `jobfiles::SCHEMA` bump's effect on every job and stage 2's forced
+release are stated.
 
 Outcome open: the design is written and waits for a `/cs:review` and the
 owner's approval.
@@ -93,17 +106,26 @@ owner's approval.
 ## Ruled out
 
 - No task lease while a group runs: every check that keeps a second actor
-  off a task reads `tasks.lease_actor_id`.
+  off a task reads `tasks.lease_actor_id`. Reopen if those checks move to a
+  per-job lease table that a task-level check no longer needs.
 - One task-lock description shared by a concurrent group's supervisors: a
   finder's recovery takes the lock through a new description and marks
-  its lease lost after 60 s.
+  its lease lost after 60 s (`supervisor.rs:618-622`, `4738-4760`). Reopen
+  if recovery stops taking the task lock.
 - Re-rendering the prompt for each job and comparing hashes: `TPL_TAIL`
   changes between client releases, so a group spanning an upgrade could
-  never finish. The rendered text is stored instead.
+  never finish. The rendered text is stored instead. Reopen if the prompt
+  template gets a version that is fixed across client releases.
 - In stage 1, holding the task out of review until the last job ends: each
   job is an ordinary job and moves the task as today; the group's state
   says whether the group is complete, and `complete_task` to `done` is
-  refused while it is `open`.
+  refused while it is `open`. Reopen if leads act on a task in `review`
+  before its group finishes, despite the refusal of `done`.
+- In stage 1, pushing group jobs to a ref outside `refs/heads/` to hide
+  earlier slots' branches from later workers: `git ls-remote` and a fetch
+  by name still reach them, and every reader of `code.branch` assumes a
+  branch (`docs/attempt-groups.md` section 3). Reopen if the first stage 1
+  trajectories show a worker reading an earlier slot's branch.
 - Group dispatch for experiment tasks: park and resume re-dispatch one job.
   Reopen when a model trial compares experiment workers.
 
