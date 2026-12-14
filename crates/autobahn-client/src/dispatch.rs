@@ -3653,6 +3653,11 @@ pub(crate) async fn remove_worktree_parts(
         .await
         .is_ok()
     {
+        // Announced before `branch -D` takes the branch and its config
+        // section away, so a job running elsewhere sees that this removal of
+        // another job's recorded upstreams was a cleanup and not a worker
+        // (shared_state::Announce).
+        shared_state::note_job_branch_upstream_unset(repo, branch).await;
         repo.git(&["branch", "--quiet", "-D", branch]).await?;
     }
     Ok(())
@@ -4112,32 +4117,27 @@ mod tests {
         git(&["init", "-q", "-b", "main"]);
         git(&["remote", "add", "origin", "https://example.invalid/x"]);
         let repo = Repo::open(t.path()).await.unwrap();
+        // The directory's other file is the announcement log, so count only
+        // the record files.
+        let records = || {
+            t.path()
+                .join(".git/autobahn-job-branches")
+                .read_dir()
+                .unwrap()
+                .filter(|e| e.as_ref().unwrap().file_name() != "events")
+                .count()
+        };
         shared_state::register_job_branch(&repo, "task/k", "origin", "refs/heads/task/k")
             .await
             .unwrap();
         git(&["config", "branch.task/k.remote", "origin"]);
-        let rec = t
-            .path()
-            .join(".git/autobahn-job-branches")
-            .read_dir()
-            .unwrap()
-            .count();
+        let rec = records();
         forget_if_no_entries(&repo, "task/k").await;
-        let kept = t
-            .path()
-            .join(".git/autobahn-job-branches")
-            .read_dir()
-            .unwrap()
-            .count();
+        let kept = records();
         assert_eq!((rec, kept), (1, 1), "an entry remains: keep the record");
         git(&["config", "--unset", "branch.task/k.remote"]);
         forget_if_no_entries(&repo, "task/k").await;
-        let gone = t
-            .path()
-            .join(".git/autobahn-job-branches")
-            .read_dir()
-            .unwrap()
-            .count();
+        let gone = records();
         assert_eq!(gone, 0);
         assert!(
             shared_state::job_branch_values(&repo, "task/k")

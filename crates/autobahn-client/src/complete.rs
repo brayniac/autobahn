@@ -295,6 +295,11 @@ pub async fn cleanup(
             None => false,
         };
         if on_remote || in_default(repo, tip, &default_ref).await {
+            // Announced before the delete takes the branch and its config
+            // section away, so a job running elsewhere reads the loss of
+            // another job's recorded upstreams as this cleanup rather than as
+            // a worker's doing (shared_state::Announce).
+            crate::shared_state::note_job_branch_upstream_unset(repo, b).await;
             match repo.git(&["branch", "--quiet", "-D", b]).await {
                 Ok(_) => {
                     // A record of a deleted branch would make a later branch

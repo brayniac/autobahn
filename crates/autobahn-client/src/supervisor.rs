@@ -2240,6 +2240,18 @@ async fn add_job_worktree(
         &format!("refs/heads/{}", remote_branch),
     ])
     .await?;
+    // Announced again now the entries are there. `register_job_branch` wrote
+    // one announcement before the branch existed, which a job whose first
+    // snapshot fell between the two reads as older than its own start; this
+    // one is dated after the config, so it falls inside that job's run
+    // (shared_state::Announce).
+    shared_state::note_job_branch_upstream_set(
+        repo,
+        branch,
+        remote,
+        &format!("refs/heads/{}", remote_branch),
+    )
+    .await;
     Ok(())
 }
 

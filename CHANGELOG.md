@@ -423,6 +423,21 @@ and a `v<digit>` tag builds the server's Debian package.
   was slow: the 10 s check timed out before it had read the worker's log, and
   logged nothing. The files are now read first, a git call that times out
   keeps the last `HEAD`, and `supervisor.log` records each timeout (AB-194).
+- autobahn-client: two jobs dispatched into one repository each reported the
+  other job's branch upstream, `branch.<other branch>.remote` and
+  `.merge`, as a change made during its own job, in 0.1.25 and earlier. A
+  record file says where a job branch's upstream should point, not who wrote
+  it, and a sibling job's own dispatch and cleanup are not a worker's work. A
+  supervisor now announces every write of a job branch's upstream, and every
+  cleanup its removal, by appending a line to
+  `.git/autobahn-job-branches/events`; a job whose first snapshot predates the
+  announcement, which is what a job running alongside another one sees, stays
+  quiet about it. The log is read from its last 64 KiB and rotated at 512 KiB,
+  so a filled log costs a job its exemptions, never a hang. What a worker does
+  is still reported: a value that differs from the record is a change whatever
+  was announced, an upstream no job announced is still listed on the
+  informational line, and an announcement of a branch that was set up before
+  the job began explains nothing written during it (AB-197).
 
 ## 0.1.25 - 2026-12-11
 

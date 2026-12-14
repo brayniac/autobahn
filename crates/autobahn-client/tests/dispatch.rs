@@ -2199,11 +2199,15 @@ async fn a_large_stdin_prompt_does_not_block_dispatch() {
 }
 
 /// The job-branch records dispatch leaves in the repository's git dir.
+/// The record files of other jobs' branches in this repository. The
+/// directory's other file, the announcement log, stays after a job: a job
+/// running elsewhere announces into it at any moment.
 fn job_branch_records(s: &Setup) -> Vec<String> {
     std::fs::read_dir(s.repo.join(".git/autobahn-job-branches"))
         .map(|rd| {
             rd.flatten()
                 .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n != "events")
                 .collect()
         })
         .unwrap_or_default()
@@ -3581,7 +3585,8 @@ async fn a_shared_state_note_is_not_the_workers_handoff() {
 }
 
 /// Two jobs in one repository write and remove `branch.<b>.remote` in the
-/// shared config; neither worker touches config, so neither reports a change.
+/// shared config; neither worker touches config, so neither reports a change
+/// and neither names the other's branch.
 #[tokio::test]
 async fn overlapping_jobs_do_not_report_each_others_branch_config() {
     let s = setup().await;
@@ -3593,7 +3598,7 @@ async fn overlapping_jobs_do_not_report_each_others_branch_config() {
     let d = dispatcher(&s, vec![("pi-local", worker(&slow))]);
     let a = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
     let b = d.dispatch("WEB-2", "pi-local", &s.repo).await.unwrap();
-    for id in [&a.id, &b.id] {
+    for (id, other) in [(&a.id, "task/web-2"), (&b.id, "task/web-1")] {
         let j = d.wait(id, Duration::from_secs(30)).await.unwrap();
         assert_eq!(j.state, JobState::Succeeded, "{:?}", j.error);
         assert!(
@@ -3601,7 +3606,132 @@ async fn overlapping_jobs_do_not_report_each_others_branch_config() {
             "{:?}",
             j.warnings
         );
+        assert!(
+            !j.warnings.iter().any(|w| w.contains(other)),
+            "named {other}: {:?}",
+            j.warnings
+        );
     }
+}
+
+/// One job's whole life, branch setup and cleanup, inside another job's run:
+/// the outer job waits for the inner one's branch to be created and then
+/// deleted, so its run certainly contains both of the other job's config
+/// writes. Neither job reports a config change or names the other's branch.
+#[tokio::test]
+async fn a_jobs_whole_life_inside_another_jobs_run_is_not_reported() {
+    let s = setup().await;
+    let started = s.tmp.path().join("outer-worker-started");
+    let inner = script(
+        &s,
+        "inner.sh",
+        "echo feature > feature.txt\ngit add feature.txt && git commit -q -m x\n\
+         printf '## Goal\\nx\\n' > \"$AUTOBAHN_HANDOFF_PATH\"",
+    );
+    // The outer worker stays alive until the inner job's branch is gone, then
+    // a second longer: job cleanup removes the branch, its config and the
+    // record, and the last announcement is written with the record.
+    let outer = script(
+        &s,
+        "outer.sh",
+        &format!(
+            "touch {}\nwhile git show-ref --verify --quiet refs/heads/task/web-2; do \
+             sleep 0.2; done\nsleep 1\n\
+             printf '## Goal\\nx\\n' > \"$AUTOBAHN_HANDOFF_PATH\"",
+            started.display()
+        ),
+    );
+    let d = dispatcher(
+        &s,
+        vec![("pi-local", worker(&outer)), ("pi-quick", worker(&inner))],
+    );
+    let a = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let t = std::time::Instant::now();
+    while !started.exists() {
+        assert!(
+            t.elapsed() < Duration::from_secs(30),
+            "the job never started"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let b = d.dispatch("WEB-2", "pi-quick", &s.repo).await.unwrap();
+    let b = d.wait(&b.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(b.state, JobState::Succeeded, "{:?}", b.error);
+    assert!(
+        !b.warnings.iter().any(|w| w.contains("task/web-1")),
+        "{:?}",
+        b.warnings
+    );
+    let a = d.wait(&a.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(a.state, JobState::Succeeded, "{:?}", a.error);
+    assert!(
+        !a.warnings.iter().any(|w| w.contains("config")),
+        "{:?}",
+        a.warnings
+    );
+    assert!(
+        !a.warnings.iter().any(|w| w.contains("task/web-2")),
+        "{:?}",
+        a.warnings
+    );
+}
+
+/// A worker that repoints another job's branch at another remote during its
+/// own run is reported: only a job's own supervisor announces an upstream
+/// write, and a value that differs from the record is a change whatever
+/// announced it.
+#[tokio::test]
+async fn a_worker_that_repoints_another_jobs_branch_upstream_is_reported() {
+    let s = setup().await;
+    // A second name for the same URL, so the other job still pushes its work
+    // after the worker repoints its branch, and the change is only in the
+    // config.
+    git(
+        &s.repo,
+        &["remote", "add", "fork", s.remote.to_str().unwrap()],
+    );
+    let started = s.tmp.path().join("other-worker-started");
+    let release = s.tmp.path().join("release");
+    let waiter = script(
+        &s,
+        "waiter.sh",
+        &format!(
+            "touch {}\nwhile [ ! -f {} ]; do sleep 0.2; done\n\
+             printf '## Goal\\nx\\n' > \"$AUTOBAHN_HANDOFF_PATH\"",
+            started.display(),
+            release.display()
+        ),
+    );
+    let rewiring = script(
+        &s,
+        "rewire.sh",
+        "git config branch.task/web-2.remote fork\n\
+         printf '## Goal\\nx\\n' > \"$AUTOBAHN_HANDOFF_PATH\"",
+    );
+    let d = dispatcher(
+        &s,
+        vec![("pi-wait", worker(&waiter)), ("pi-edit", worker(&rewiring))],
+    );
+    let b = d.dispatch("WEB-2", "pi-wait", &s.repo).await.unwrap();
+    let t = std::time::Instant::now();
+    while !started.exists() {
+        assert!(
+            t.elapsed() < Duration::from_secs(30),
+            "the job never started"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let a = d.dispatch("WEB-1", "pi-edit", &s.repo).await.unwrap();
+    let a = d.wait(&a.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(a.state, JobState::Succeeded, "{:?}", a.error);
+    assert!(
+        a.warnings.iter().any(|w| w.contains("config: changed")),
+        "{:?}",
+        a.warnings
+    );
+    std::fs::write(&release, b"").unwrap();
+    let b = d.wait(&b.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(b.state, JobState::Succeeded, "{:?}", b.error);
 }
 
 /// The job's hooks are a copy of the repository's, so its commits still run

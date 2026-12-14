@@ -984,8 +984,33 @@ sweep removes the record with the kept worktree ("Job directories"), and
 `complete` removes the record of each local branch it deletes. A branch deleted
 any other way keeps its record.
 
-A worker can write record files, so a record never makes a change silent.
-Entries are handled by who created the branch:
+A record says where a job branch's upstream should point; it cannot say who
+wrote it, and two jobs in one repository run at once. So each write of a job
+branch's upstream is announced in a second file of the same directory,
+`autobahn-job-branches/events`: one line per write,
+`v1 <set|unset> <unix milliseconds> <branch> <remote> <merge>`, appended with
+`O_APPEND` so writers need not coordinate. `add_job_worktree` announces with the
+record and again after it writes the config, the cleanup that runs `git branch
+-D` announces before it, and `forget_job_branch` announces before it removes the
+record and again after. The two announcements around one write matter: the first
+is there for a snapshot that reads the config before it reads the log, the second
+for one that reads it the other way round, so a job whose snapshots fall inside
+the write certainly sees the announcement.
+The log is read from its last 64 KiB and unlinked once it passes 512 KiB, so a
+worker that fills it cannot make the read slow, and lines over 512 bytes are not
+written. Announcing is best effort: a directory in the log's place, a full disk
+or a rotating unlink that wins a race all cost announcements, and the cost is
+that a job's sibling's write is listed on the informational line instead of
+being silent. Nothing hangs and nothing is followed through a link.
+
+A worker can write record files, so a record never makes a change silent. A
+worker can append to the log too, which is why an announcement exempts a write
+only when it is dated after the job's first snapshot: that is a job that started
+after this one took it, which is another job's own supervisor, and a worker has
+no reason to make one. An announcement of a branch that was set up before this
+job began explains nothing about a write made during it, and a value that
+differs from the record is a change whatever was announced. Entries are handled
+by who created the branch:
 
 - A branch this process created is compared against the values held in this
   process's memory, which a worker cannot change. When they match, the entries
@@ -995,10 +1020,16 @@ Entries are handled by who created the branch:
 - Another process's branch is matched against its record. An entry that appeared
   during the job and matches is not reported as "config: changed". It is listed
   on its own warning line: "Branch upstreams set during the job that match
-  another autobahn job's record (check if you did not expect another dispatch):
-  `<branch> -> <remote> <merge>`". A branch with only one of the two keys is
-  labelled ("remote <r>, merge not set"). If the local branch already existed
-  before the job with no record file, the entry is reported as "config: changed"
+  another autobahn job's record and that no job announced (check if you did not
+  expect another dispatch): `<branch> -> <remote> <merge>`", because a record and
+  its values can be a worker's work. A write that a process announced after this
+  job's first snapshot is not listed at all: that is a sibling job's dispatch,
+  which writes the record and the config in that order and announces around the
+  config. A branch with only one of the two keys is
+  labelled ("remote <r>, merge not set"); half an upstream is not a dispatch's
+  write, so it is listed whatever was announced. If the local branch already
+  existed before the job with no record file, the entry is reported as "config:
+  changed"
   instead, because dispatch writes upstreams only for branches it has just
   created. The supervisor writes the record before `git worktree add -b` creates
   the branch and sets the upstream after it, so another job's snapshot never
@@ -1008,16 +1039,20 @@ Entries are handled by who created the branch:
   the record only if no local branch of that name exists: a branch that does is
   not this job's, and its record may be another job's.
 - A `branch.<b>.remote` or `.merge` key present both before and after with a
-  different value is reported as "config: changed", whatever the records say.
+  different value is reported as "config: changed", whatever the records say and
+  whatever was announced: dispatch never changes an existing value, so no job
+  announces a change of one.
   So is the removal of a key that is not in this process's memory, with one
   exception: if every entry the branch had before was matched only by a record,
   and after the job both keys and the local branch are gone, that matches what
   another job's cleanup does. The record file may remain, because cleanup runs
   `git branch -D`, which removes the branch and its config section, before it
-  removes the record. It is listed on its own line:
+  removes the record. A removal announced after this job's first snapshot is a
+  cleanup and is not reported. One that was not announced is a worker's, which
+  can delete another job's branch, its config and its record; it is listed on its
+  own line:
   "Job-branch upstreams removed during the job that matched another autobahn
-  job's record: `<branch> (<remote> <merge>)`". A worker can forge such a
-  removal, and it then appears on that line. A key or the local branch left
+  job's record: `<branch> (<remote> <merge>)`". A key or the local branch left
   is "config: changed".
   Dispatch never changes an existing value.
 
@@ -1130,7 +1165,9 @@ remote is refused: "remote <r> fetches from <url>, not from <url>, the
 repository dispatch chose it for; not starting the job".
 
 At most the first 1 KiB of a record file is read; anything that is not a
-regular file is skipped.
+regular file is skipped. At most the last 64 KiB of the announcement log
+(`autobahn-job-branches/events`) is read, and a line that does not begin with
+`v1 `, or does not have its six fields, is ignored.
 
 What a worker can still change in shared state, and dispatch does not
 prevent:
@@ -1187,7 +1224,11 @@ prevent:
   config for a branch this process did not create, tied to its merge as
   described above (not `main` or `master`) with a configured remote name. That
   makes the branch's upstream appear in the informational warning line, never
-  silently. Branches this process created are compared against memory, and
+  silently: the record alone is not enough to hide it, and neither is a line
+  appended to `events`, because a write is silent only when it is announced
+  after the reporting job's first snapshot. A worker that fills `events`
+  rotates it away and loses the exemptions it would have given, which is the
+  safe direction. Branches this process created are compared against memory, and
   nothing else is exempted.
 - `refs/replace`. Reported. The client reads the pushed tip with
   `--no-replace-objects`.
@@ -1758,11 +1799,11 @@ File and line references are to `crates/autobahn-client/src` at commit
   uploads every `attempt.pending.json` under `jobs/`, resolving the worker's
   token from its own config (`main.rs:83-94`, `dispatch.rs:1021-1084`).
 - Branch upstreams that dispatch writes for its job branches are judged
-  against `JOB_BRANCHES`, a process-global map (`shared_state.rs:259-264`).
+  against `JOB_BRANCHES`, a process-global map (`shared_state.rs`).
   An entry that matches it is silent; an entry that matches only another
   process's record file is listed in the job's warnings by
-  `record_only_since` (`shared_state.rs:509-517`, `shared_state.rs:665-692`,
-  `shared_state.rs:796`, `dispatch.rs:835-838`).
+  `record_only_since` unless a process announced that write after the job's
+  first snapshot, in which case it is a sibling job's dispatch and is silent.
 
 Behaviour of the platform and of Rust's standard library that the design
 relies on:
@@ -3638,6 +3679,15 @@ clients with other state directories, whose locks this supervisor cannot
 see; and a worker running as the same user can create a control directory
 and hold a `flock` in it, so a live lock does not show that the record is
 genuine. The warning is informational and never blocks a job.
+
+Superseded for the common case by AB-197 (2026-12-14, `docs/journal/
+2026-12-14-job-branch-upstream-announcements.md`): two jobs dispatched into
+one repository did warn about each other, and owners read the line as their
+own worker having been redirected. The lock idea is still not used. Instead
+the writer announces, in `autobahn-job-branches/events`, and a record-only
+entry is silent when the same values were announced after the reporting job's
+first snapshot ("Shared repository state"). The line remains for what no job
+announced, which is what a worker plants.
 
 #### Worker deadlines
 
