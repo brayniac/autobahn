@@ -138,24 +138,6 @@ pub fn main(args: &[String]) -> i32 {
     run_main(args)
 }
 
-/// The value of `--env-file` in `args`, read before clap so that the file's
-/// variables are in the environment when clap reads `env = ...` defaults.
-fn env_file_arg(args: &[String]) -> Option<PathBuf> {
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        if a == "--" {
-            return None;
-        }
-        if a == "--env-file" {
-            return it.next().map(PathBuf::from);
-        }
-        if let Some(v) = a.strip_prefix("--env-file=") {
-            return Some(PathBuf::from(v));
-        }
-    }
-    None
-}
-
 /// Parse an env file: one `NAME=VALUE` per line; blank lines and lines
 /// starting with `#` are skipped. The value is the rest of the line,
 /// unquoted and untrimmed.
@@ -209,12 +191,12 @@ pub fn render_env_file(vars: &[(String, String)]) -> Result<String> {
 /// state directory; a second exits 0. Exits 75 when its binary or env file
 /// changes on disk, for launchd or systemd to start it again. A config it
 /// cannot use (no token, a client.toml or env file that does not parse) is
-/// logged and waited out, not exited on. See `service install --help` to
+/// logged and waited out, not exited on (with `--once`, it exits 1). See `service install --help` to
 /// install it as a launchd agent or systemd user unit, and docs/design.md,
 /// "The client service".
 struct RunArgs {
-    /// `NAME=VALUE` lines set in this process's environment before
-    /// anything else is read; `service install` writes it. No quoting: the
+    /// `NAME=VALUE` lines set in this process's environment before the
+    /// other options are read; `service install` writes it. No quoting: the
     /// value is the rest of the line after the first `=`.
     #[arg(long)]
     env_file: Option<PathBuf>,
@@ -247,9 +229,9 @@ struct RunArgs {
 }
 
 /// The files whose change makes the service exit
-/// [`EXIT_BINARY_CHANGED`]: its binary, by the path it was started from (on
-/// Linux `current_exe` names the deleted file once it is replaced), and its
-/// env file.
+/// [`EXIT_BINARY_CHANGED`]: its binary, by the path `current_exe` gives at
+/// start (on Linux the resolved target, recorded at start because it names
+/// the deleted file once replaced), and its env file.
 struct Watch {
     files: Vec<(PathBuf, Option<FileId>)>,
 }
@@ -310,12 +292,28 @@ fn interval(every: u64) -> Duration {
 
 fn run_main(args: &[String]) -> i32 {
     use clap::Parser;
-    let env_file = env_file_arg(args);
+    let parse = || {
+        let argv = std::iter::once("service".to_string()).chain(args.iter().cloned());
+        RunArgs::try_parse_from(argv)
+    };
+    // Parsed once for `--help`, `--version`, usage errors and the env
+    // file's path, and again after the env file is applied, so that the
+    // `env = ...` defaults see its variables.
+    let a = match parse() {
+        Ok(a) => a,
+        Err(e) => {
+            let _ = e.print();
+            return if e.use_stderr() { 2 } else { 0 };
+        }
+    };
+    // Identified before the env file is read, so a file replaced after the
+    // read is seen as changed.
+    let watch = Watch::new(a.env_file.as_deref());
     // Before any thread starts: `set_var` is sound only while this process
     // has one thread. An env file that cannot be read is waited out here,
-    // on this one thread, until it or the binary changes.
-    if let Some(path) = &env_file {
-        let watch = Watch::new(Some(path));
+    // on this one thread, until it or the binary changes; with `--once` it
+    // is an error.
+    if let Some(path) = &a.env_file {
         let mut reported = false;
         let vars = loop {
             match std::fs::read_to_string(path)
@@ -323,6 +321,10 @@ fn run_main(args: &[String]) -> i32 {
                 .and_then(|t| parse_env_file(&t).with_context(|| path.display().to_string()))
             {
                 Ok(v) => break v,
+                Err(e) if a.once => {
+                    eprintln!("service: {e:#}");
+                    return 1;
+                }
                 Err(e) => {
                     if !reported {
                         eprintln!("service: {e:#}; waiting for it to change");
@@ -341,8 +343,7 @@ fn run_main(args: &[String]) -> i32 {
             unsafe { std::env::set_var(k, v) };
         }
     }
-    let argv = std::iter::once("service".to_string()).chain(args.iter().cloned());
-    let a = match RunArgs::try_parse_from(argv) {
+    let a = match parse() {
         Ok(a) => a,
         Err(e) => {
             let _ = e.print();
@@ -366,7 +367,6 @@ fn run_main(args: &[String]) -> i32 {
             return 1;
         }
     };
-    let watch = Watch::new(env_file.as_deref());
     match rt.block_on(run(a, watch)) {
         Ok(code) => code,
         Err(e) => {
@@ -446,6 +446,9 @@ async fn run(a: RunArgs, watch: Watch) -> Result<i32> {
     // A missing token is waited out: only a new env file or binary (a
     // restart) can bring one.
     let Some(token) = a.token.filter(|t| !t.is_empty()) else {
+        if a.once {
+            bail!("no token: set AUTOBAHN_TOKEN in the env file or pass --token");
+        }
         tracing::error!(
             "no token: set AUTOBAHN_TOKEN in the env file or pass --token; waiting for the env \
              file to change"
@@ -464,6 +467,7 @@ async fn run(a: RunArgs, watch: Watch) -> Result<i32> {
             None => break Config::default(),
             Some(p) => match Config::load(p) {
                 Ok(c) => break c,
+                Err(e) if a.once => return Err(e),
                 Err(e) => {
                     let e = format!("{e:#}");
                     if reported.as_ref() != Some(&e) {
@@ -558,13 +562,19 @@ async fn run(a: RunArgs, watch: Watch) -> Result<i32> {
     }
 }
 
-/// Log a `[resume.projects]` pass's result as the loop does.
+/// Log a `[resume.projects]` pass's result as the loop does: a task still
+/// waiting at `info`, everything else at `warn`.
 fn log_resume(project: &str, r: Result<Option<Vec<crate::experiment::Outcome>>>) {
     match r {
         Ok(None) => tracing::warn!("resume {project}: another run holds its lock; skipped"),
         Ok(Some(outcomes)) => {
             for o in &outcomes {
-                tracing::warn!("{}", crate::experiment::describe(project, o));
+                let line = crate::experiment::describe(project, o);
+                if matches!(o, crate::experiment::Outcome::Waiting { .. }) {
+                    tracing::info!("{line}");
+                } else {
+                    tracing::warn!("{line}");
+                }
             }
         }
         Err(e) => tracing::warn!("resume {project}: {e:#}"),
@@ -673,6 +683,9 @@ pub struct Plan {
     pub missing: Vec<String>,
     pub unit_path: PathBuf,
     pub unit: String,
+    /// The env file's path as the unit writes it, with the text around it:
+    /// how a unit is recognised as this state directory's.
+    pub env_file_arg: String,
     pub load: Vec<String>,
 }
 
@@ -776,6 +789,16 @@ fn plan(a: &InstallArgs, env: &[(String, String)], exe: &Path) -> Result<Plan> {
         argv.push("--every".into());
         argv.push(e.to_string());
     }
+    let env_file_arg = match kind {
+        Kind::Launchd => format!(
+            "<string>{}</string>",
+            xml_escape(&env_file.display().to_string())
+        ),
+        Kind::Systemd => format!(
+            "--env-file {}",
+            systemd_quote(&env_file.display().to_string())
+        ),
+    };
     let (unit_path, unit, load) = match kind {
         Kind::Launchd => {
             let label = format!("autobahn.client.{name}");
@@ -810,6 +833,7 @@ fn plan(a: &InstallArgs, env: &[(String, String)], exe: &Path) -> Result<Plan> {
         missing,
         unit_path,
         unit,
+        env_file_arg,
         load,
     })
 }
@@ -972,7 +996,7 @@ fn install(a: &InstallArgs) -> Result<()> {
         return Ok(());
     }
     if let Ok(existing) = std::fs::read_to_string(&p.unit_path)
-        && !existing.contains(&p.env_file.display().to_string())
+        && !names_whole(&existing, &p.env_file_arg)
         && !a.force
     {
         bail!(
@@ -1007,6 +1031,17 @@ fn install(a: &InstallArgs) -> Result<()> {
         writeln!(out, "  {l}")?;
     }
     Ok(())
+}
+
+/// Whether `text` holds `arg` as a whole: followed by the end, a space, a
+/// newline or `<`, so `/x/env` does not match a unit naming `/x/env2`.
+fn names_whole(text: &str, arg: &str) -> bool {
+    text.match_indices(arg).any(|(i, _)| {
+        text[i + arg.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| matches!(c, ' ' | '\n' | '<'))
+    })
 }
 
 fn report_missing(out: &mut impl std::io::Write, missing: &[String]) -> Result<()> {
@@ -1064,17 +1099,15 @@ mod tests {
     }
 
     #[test]
-    fn env_file_arg_is_found_before_clap() {
-        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(
-            env_file_arg(&a(&["--every", "5", "--env-file", "/e"])),
-            Some(PathBuf::from("/e"))
-        );
-        assert_eq!(
-            env_file_arg(&a(&["--env-file=/f"])),
-            Some(PathBuf::from("/f"))
-        );
-        assert_eq!(env_file_arg(&a(&["--every", "5"])), None);
+    fn a_unit_names_an_env_file_only_as_a_whole_argument() {
+        let unit = "ExecStart=/bin/a service --env-file /x/env --every 5\n";
+        assert!(names_whole(unit, "--env-file /x/env"));
+        assert!(!names_whole(unit, "--env-file /x/en"));
+        assert!(names_whole("a --env-file /x/env\n", "--env-file /x/env"));
+        assert!(names_whole(
+            "<string>/x/env</string>",
+            "<string>/x/env</string>"
+        ));
     }
 
     #[test]

@@ -1741,10 +1741,21 @@ impl Dispatcher {
         let layout = self.layout();
         let mut left = Vec::new();
         for id in layout.job_ids() {
-            let Ok(st) = jobfiles::read_state(&layout.ctl(&id)) else {
+            let ctl = layout.ctl(&id);
+            // Only a job `observe` would recover: its owner dead (the lock
+            // free), not done, in a phase and schema this client knows.
+            // The lock is dropped before `observe` takes it again.
+            match procs::try_lock_existing(&ctl.join(LOCK_FILE)) {
+                Ok(Some(_free)) => {}
+                _ => continue,
+            }
+            let Ok(st) = jobfiles::read_state(&ctl) else {
                 continue;
             };
-            if st.phase == Phase::Done {
+            if st.phase == Phase::Done
+                || matches!(st.phase, Phase::Unknown(_))
+                || st.schema > jobfiles::SCHEMA
+            {
                 continue;
             }
             let token = self
@@ -2022,6 +2033,7 @@ impl Dispatcher {
         self.resume_releases(policy).await
     }
 
+    /// [`Self::resume_pending_releases_with`]'s body.
     async fn resume_releases(&self, policy: RetryPolicy) -> Vec<String> {
         let layout = self.layout();
         let mut todo: Vec<String> = layout

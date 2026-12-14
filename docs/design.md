@@ -5850,8 +5850,9 @@ timer (Ruled out, below).
 A pass (`service::pass`) is the MCP client's start-up work:
 
 1. start a recovery for every job whose supervisor lock is free and whose
-   phase is not `done`. The service leaves a job whose worker's token does
-   not resolve from its config and environment
+   phase is not `done`. The service leaves such a job (lock free, phase
+   not `done` and known, schema not newer) whose worker's token does not
+   resolve from its config and environment
    (`Dispatcher::recover_dead_jobs_with_tokens`) and logs it once: a
    recovery without the token pushes, releases and uploads nothing (S5
    step 4) and ends the job, so an MCP client that has the token would
@@ -5910,7 +5911,10 @@ What the service cannot use is waited out, not exited on: with no token,
 with a client.toml that does not parse, or with an env file that cannot be
 read, it logs the error once and tries again every interval, until the file
 is fixed or the binary or env file changes (which restarts it). An exit
-would make launchd or systemd start it again every 10 s.
+would make launchd or systemd start it again every 10 s. With `--once` it
+exits 1 instead, so a timer's next run can start. The command line is
+parsed before the env file is read, so `--help` and usage errors are
+answered whatever the file holds.
 
 #### Install
 
@@ -6065,8 +6069,9 @@ which the 16 MiB limit bounds.
 
 #### Upgrade
 
-At start the service records the path of its binary (`current_exe`) and of
-its env file, with each file's device, inode, size and modification time.
+At start, before it reads the env file, the service records the path of
+its binary (`current_exe`; on Linux the resolved target) and of its env
+file, with each file's device, inode, size and modification time.
 Before each pass it reads them again from those paths; if any differs, or a
 file is gone, it logs which and exits with status 75. launchd
 (`KeepAlive.SuccessfulExit = false`, restarted after its 10 s throttle) and

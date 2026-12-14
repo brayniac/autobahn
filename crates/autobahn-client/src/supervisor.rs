@@ -4331,9 +4331,6 @@ async fn finish_job(
     Ok(Ended::Done)
 }
 
-/// The end of a job whose `finish_input` recovery wrote (S7): `timed_out`,
-/// `canceled` or `terminated` from `kill_reason`, else `supervisor_lost`. The job is
-/// failed whatever `finish` returned.
 /// The start of the warning a recovery adds when `whoami` gets no response.
 const WHOAMI_WARNING: &str = "the server did not respond to whoami";
 
@@ -4345,6 +4342,9 @@ fn replace_warning(warnings: &mut Vec<String>, prefix: &str, w: String) {
     warnings.push(w);
 }
 
+/// The end of a job whose `finish_input` recovery wrote (S7): `timed_out`,
+/// `canceled` or `terminated` from `kill_reason`, else `supervisor_lost`. The job is
+/// failed whatever `finish` returned.
 fn recovered_end(s: &State) -> End {
     match s.kill_reason.as_deref() {
         Some("timed_out") => End::TimedOut,

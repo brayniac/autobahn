@@ -10,9 +10,10 @@ prs: []
 
 Status: open. Designed in `docs/design.md`, "The client service (AB-51)"
 (87f7266), revised for design review round 1 (990b0a5), implemented on
-`task/ab-51` (9cd5c28, 6477c4b) with every test the section lists passing.
-The revised design has not had a second review, and the owner has not
-answered the questions under "Open questions" below. Not merged.
+`task/ab-51` (9cd5c28, 6477c4b) with every test the section lists passing,
+and fixed for implementation review round 2. The owner has not answered
+the question under "Open questions" below. Not merged; whoever merges sets
+`status: shipped` here and in the index.
 
 ## Goal
 
@@ -95,6 +96,19 @@ linger (7, stated, install prints it), the capture list (8, now
 shell history (9, `--token-stdin`), timing and log volume (10, figures
 corrected, recovery first, stderr emptied past 16 MiB), warning growth
 (11), the env-file format (12, specified), and text fixes (13).
+
+Implementation review round 2 (fresh agent, 9 findings, verdict "fix
+first"), answered in the commit after 0a71c52: `--once` waited forever on
+a missing token or bad config, now exits 1 (1); the command line is parsed
+before the env file, so `--help` and usage errors no longer wait on it (2);
+the token-checking finder looks only at jobs whose lock is free and whose
+phase and schema it knows, so a live job is not reported as left (3);
+misplaced doc comments in supervisor.rs and dispatch.rs (4); the CHANGELOG
+entry's intervals and its claim about duplicate uploads (5); `log_resume`
+logs a waiting task at `info` (7); the watch is taken before the env file
+is read (8); install matches the env file as a whole rendered argument
+(9). Finding 6 (close the entry) waits for the merge and the owner's answer
+below.
 
 ## Verification
 

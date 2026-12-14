@@ -20,14 +20,15 @@ and a `v<digit>` tag builds the server's Debian package.
 ### Added
 
 - autobahn-client: `autobahn-client service` runs recovery of jobs whose
-  supervisor died, kept releases, pending attempt uploads, checkpoint
-  records, the `[resume.projects]` re-dispatch of parked experiment tasks
-  and the job-directory sweep every 60 s with no MCP session open (AB-51).
+  supervisor died, checkpoint records, kept releases and pending attempt
+  uploads every 60 s, and the `[resume.projects]` re-dispatch of parked
+  experiment tasks and the hourly job-directory sweep on their own
+  intervals, with no MCP session open (AB-51).
   Before, that work ran only while some session's client was connected, so
   after a reboot it waited for the next session. One service per state
   directory; MCP clients on the same directory keep doing the same work, and
-  the existing per-job and per-record locks keep two processes from doing
-  any of it twice. `autobahn-client service install` writes the service's
+  the existing locks keep two processes from completing any of it twice
+  (both may send a pending attempt; the server stores one). `autobahn-client service install` writes the service's
   environment to `<state_dir>/service/env` (mode 0600) and a launchd agent
   (`~/Library/LaunchAgents/autobahn.client.<name>.plist`) or systemd user
   unit (`autobahn-client-<name>.service`), and prints the commands that load

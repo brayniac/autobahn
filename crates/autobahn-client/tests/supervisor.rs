@@ -8986,6 +8986,35 @@ async fn a_second_service_and_a_workers_service_exit() {
     );
     let mut worker = ServiceProc::start_with(&s, &cfg, 3, exe, &[("AUTOBAHN_WORKER", "job")]);
     assert_eq!(worker.exit_within(30).await, Some(2), "{}", worker.log());
+    // `--once` with what it cannot use exits 1 rather than waiting, so a
+    // timer's next run can start; `--help` and a flag where the env file's
+    // path belongs are answered by clap, before any env file is read.
+    let run = |args: &[&str], vars: &[(&str, &str)]| {
+        let mut c = std::process::Command::new(exe);
+        c.arg("service")
+            .args(args)
+            .env_remove("AUTOBAHN_WORKER")
+            .env_remove("AUTOBAHN_TOKEN")
+            .envs(vars.iter().copied())
+            .arg("--state-dir")
+            .arg(s.tmp.path().join("state-once"))
+            .arg("--config")
+            .arg(&cfg);
+        c.output().unwrap()
+    };
+    let o = run(&["--once"], &[]);
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("no token"),
+        "{o:?}"
+    );
+    let missing = s.tmp.path().join("missing.env");
+    let o = run(&["--once", "--env-file", missing.to_str().unwrap()], &[]);
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    let o = run(&["--env-file", missing.to_str().unwrap(), "--help"], &[]);
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    let o = run(&["--env-file", "--once"], &[]);
+    assert_eq!(o.status.code(), Some(2), "{o:?}");
     first.stop().await;
 }
 
