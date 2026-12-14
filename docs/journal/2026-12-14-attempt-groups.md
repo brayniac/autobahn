@@ -89,14 +89,47 @@ release or handoff, from `events.at`. `select_attempt` and the replace
 rules also test `lease_actor_id`; `wait_job` on a group returns when the
 group needs the lead; the group lock file's lifetime and a pending
 `request` with other arguments are specified.
-The review of e2ba566 returned nothing blocking. Its four text findings
-are answered in the commit after it: a twin job's span also ends at a
+The worker's self-review of e2ba566 returned nothing blocking. Its four
+text findings are answered in 328e812: a twin job's span also ends at a
 `lease_expired`, a `task_completed` or another session's claim;
 `abandon_group` tests `lease_actor_id` like the other group calls; `wait_job`
 with `interval_minutes = 0` waits while a job runs.
 
-Outcome open: the design review of e2ba566 found nothing blocking; the
-design waits for the owner's approval.
+Who ran the reviews: the lead ran the reviews of 231e7ec and e12d5bb. The
+others were self-reviews: `/cs:review` design rounds that the worker
+session started on its own head, answered in the commit after each.
+
+The lead's review of e12d5bb returned fix first with five findings,
+answered in the commit after it:
+
+- The owner questions had no options. Each now has two or three options,
+  the recommended one first, with the cost of each; the stage 2 trigger is
+  a ratio `r` of stage 1 group span to longest job span, with 1.5 as the
+  recommended threshold.
+- Independence covered only git. A worker also reaches other jobs through
+  the filesystem (job directories are siblings, `jobfiles.rs:616-617`; the
+  worker gets its own as `AUTOBAHN_JOB_DIR`, `dispatch.rs:1182`; no
+  sandbox, `shared_state.rs:9-10`; gc keeps ended jobs' trajectories,
+  `gc.rs:20-38`) and through the server's handoff and attempt reads. The
+  claim that stage 2 removes the cause is dropped. File permissions do not
+  help, because every worker runs as the same user. Detection was added
+  instead: each group attempt records `sibling_refs`, the other jobs' ids
+  found in its trajectory, searched by the client because the server keeps
+  no trajectory for a project not opted in (`training.rs:414-467`).
+- Two claims about worker actors were uncited, and one was wrong: worker
+  actors are not held. `token-create --worker` only sets `can_accept`
+  false (`crates/autobahn-server/src/main.rs:126-131`, `382`), so a worker
+  token can force a release. Stage 2's recovery still does not force the
+  release, now because it cannot see its siblings, and the server refuses
+  that force from a group job's actor.
+- This entry did not say who ran each review (above).
+- A `finished` group with no selection had no `abandon_group` or
+  `cancel_job` transition. `abandon_group` there is applied at once with
+  no lease and refused with one; `add_group_jobs` reopens it, as before.
+
+Outcome open: the last review of the head, the lead's review of e12d5bb,
+returned fix first. The answers above wait for a fresh review round and the
+lead's review before the design goes to the owner.
 
 ## Prior work
 

@@ -68,8 +68,8 @@ Stage 1 runs a group's jobs in sequence. A group's wall time is the sum of
 its jobs' times, each including prepare, queue and finish as well as the
 worker run, plus a gap of up to one resume interval between jobs: the
 resume pass starts the next slot and runs every `interval_minutes`, default
-5 (`config.rs:297`). The input to the owner's decision on stage 2 ("Not
-decided here") can be computed from the server's task events before
+5 (`config.rs:297`). The input to the owner's decision on stage 2 ("Owner
+questions") can be computed from the server's task events before
 anything is built. A dispatched job's span runs from its `task_claimed`
 event, whose `agent.session_id` is the job id (dispatch claims before
 `prepare` and the queue, `dispatch.rs:1028-1046`; the event is recorded at
@@ -107,7 +107,7 @@ Non-goals:
 | Keep twin tasks | Nothing to build | The costs listed above; no same-prompt pairs. |
 | `base` and `handoff` arguments on single dispatch, attempts tagged by a group id, no selection call | Small client and server change | The choice is still kept outside autobahn, and nothing ties the jobs to one prompt or stops a lead from mixing bases in a group. Stage 1 is this plus the group record and `select_attempt`. |
 | Stage 1: sequential jobs under the ordinary lease | Group and slot records, group handoffs, claim and `done` refusals while a group is open, a client group file and a resume-loop pass, `select_attempt`, an export file | Chosen first. Wall time is the sum of the jobs. |
-| Stage 2: concurrent jobs under job leases | New lease kind, every lease-gated call, recovery's lease check, the sweeper | Designed below; built if the owner decides stage 1's wall time or its order effects are a problem ("Not decided here"). |
+| Stage 2: concurrent jobs under job leases | New lease kind, every lease-gated call, recovery's lease check, the sweeper | Designed below; built if the owner decides stage 1's wall time or its order effects are a problem ("Owner questions"). |
 | Replay tasks offline, as `docs/journal/2026-12-02-inkling-vs-qwen-pi-local.md` did on SystemsLab | A replay harness | Gives comparisons without attempts on the live task or their reviews; the trial merges the winner's code. |
 
 The choices that are hard to reverse are the server schema (section 1),
@@ -177,6 +177,9 @@ fills is recorded in its claim event's data, not in an event of its own.
   `chosen_attempt_id` (nullable), `ranking` (JSON), `reason`,
   `handoff_id` (the selection handoff), `created_at`.
 - `attempts.group_id` (nullable).
+- `attempts.sibling_refs` (JSON list of job ids, null for an attempt
+  outside a group): sent by the client with the attempt (section 3) and
+  kept whether or not the project is opted in to training.
 - `handoffs.group_id` (nullable). A handoff with it set is a group handoff.
 
 `claim_task` takes optional `group` and `slot`, which require
@@ -303,8 +306,9 @@ tests that a schema-2 single job recovered by the newer binary keeps
 `stage1_owned` false, and the older client's settling of a group job in
 `dispatching`.
 
-`write_handoff`, `record_attempt` and `release.pending.json`
-(`PendingRelease`) need no new field.
+`write_handoff` and `release.pending.json` (`PendingRelease`) need no new
+field. `record_attempt` gains `sibling_refs` (section 3), which
+`attempt.pending.json` carries with the rest of the attempt.
 
 Slot transitions:
 
@@ -335,7 +339,7 @@ handoffs. `list_handoffs` returns group handoffs with their group id.
 | Call | Caller | Effect |
 |---|---|---|
 | `create_group(task, group, repo, base_commit, handoff_id, prompt_sha256, task_text_sha256, workers)` | a trusted actor with `can_claim` | Refused for a proposed, done or canceled task, an experiment task, a task whose `lease_actor_id` is set (live or lapsed and not yet swept), or a task with another `open` or `abandoning` group. Creates the group and one `planned` slot per worker. Idempotent on `group`: a known group id is answered before any other check, and a repeat with the same arguments returns the group and records no event. The first call records `group_created`. |
-| `abandon_group(group, reason)` | the creator or a trusted actor | With the task's `lease_actor_id` null: `open` to `abandoned`, `planned` slots dropped, `group_abandoned` recorded. With it set (a live lease, or a lapsed one not yet swept): `open` to `abandoning` with the reason stored on the group row and no task event; the server then refuses every first slot claim and `add_group_jobs`, and applies the abandon (state, dropped slots, `group_abandoned`) in every transaction that clears the task's lease (below). A repeat on an `abandoning` group whose task's `lease_actor_id` is null applies it; otherwise idempotent on an `abandoning` or `abandoned` group. |
+| `abandon_group(group, reason)` | the creator or a trusted actor | On a `finished` group with no selection: with `lease_actor_id` null, `finished` to `abandoned` and `group_abandoned` recorded; with it set, refused (no job of the group holds that lease, so there is nothing to wait for, and the event would end the holder's lease check). Refused on a group with a selection. With the task's `lease_actor_id` null: `open` to `abandoned`, `planned` slots dropped, `group_abandoned` recorded. With it set (a live lease, or a lapsed one not yet swept): `open` to `abandoning` with the reason stored on the group row and no task event; the server then refuses every first slot claim and `add_group_jobs`, and applies the abandon (state, dropped slots, `group_abandoned`) in every transaction that clears the task's lease (below). A repeat on an `abandoning` group whose task's `lease_actor_id` is null applies it; otherwise idempotent on an `abandoning` or `abandoned` group. |
 | `add_group_jobs(group, request, workers, replaces?)` | the creator or a trusted actor | Adds `planned` slots (section 4). Refused while the task's `lease_actor_id` is set, once the group has a selection, on an `abandoning` or `abandoned` group, and on a `finished` group while the task has another `open` or `abandoning` group. `request` is an id the client writes to the group file before the call. A known `request` is answered before any other check: a repeat with the same arguments returns the slots it added and records no event, so a call that got no response can be sent again without adding slots twice; a repeat with other arguments is refused. |
 
 At most one group per task is `open` or `abandoning` at a time.
@@ -629,6 +633,15 @@ or at its timeout, whichever is first. The view says which.
    already applied the abandon in the release's transaction, and the group
    is `abandoned`.
 
+On a `finished` group with no selection, `cancel_job(<group id>)` calls
+`abandon_group` and has no job to cancel. With the task's `lease_actor_id`
+null the group becomes `abandoned` and every client removes its group
+file. With it set the refusal is returned and the file is kept; the lead
+repeats the cancel after the lease ends. A lead uses this to close a
+group it will not select from: the group then takes no `add_group_jobs`,
+and `select_attempt` is still allowed on it (section 5). On a group with a
+selection, `cancel_job` is refused; there is nothing left to cancel.
+
 A running job on another machine's state directory is not canceled; the
 returned view names it, and the group stays `abandoning` until that job
 releases or its lease is swept. When a sweep applies the abandon, the
@@ -642,7 +655,7 @@ the server reports the group `abandoned`. A group id the server does not
 know (a group file whose `create_group` never got a response and was never
 repeated) has its file deleted.
 
-Group state transitions for a cancel:
+Group state transitions for a cancel, and for a `finished` group:
 
 | From | Event | To |
 |---|---|---|
@@ -651,6 +664,11 @@ Group state transitions for a cancel:
 | `abandoning` | any transaction that clears the task's lease (section 1), or a repeated `abandon_group` once `lease_actor_id` is null | `abandoned`, even if the last slot ended in the same transaction; `planned` slots dropped; `group_abandoned` in the same transaction |
 | `abandoning` | first claim of a `planned` slot, `add_group_jobs` | refused |
 | `abandoning` | re-claim by the `claimed` slot's own job | accepted |
+| `finished`, no selection, `lease_actor_id` null | `abandon_group` | `abandoned`; `group_abandoned` (no slot is `planned`, so none is dropped) |
+| `finished`, no selection, `lease_actor_id` set | `abandon_group` | refused; the lease is not a job of the group (a `pickup` or a single dispatch, allowed once the group is `finished`) |
+| `finished`, no selection, `lease_actor_id` null, no other `open` or `abandoning` group | `add_group_jobs` | `open` (section 4) |
+| `finished` or `abandoned`, with a selection | `abandon_group`, `add_group_jobs` | refused |
+| `abandoned` | `add_group_jobs` | refused |
 
 The race this closes: with only a job-id cancel and an `abandon_group`
 refused while the task is leased, a lead's `cancel_job(job)` followed by
@@ -686,49 +704,97 @@ its branch; implementation task 3 tests it. The job-branch record's merge is
 (`shared_state.rs:782`, `branch == m`) already matches. `complete`'s local
 deletes already cover `task/<ref>-*`.
 
-### Stage 1 attempts are not independent
+### Attempts are not independent
 
-A later job of a group runs after the earlier jobs have pushed, in the same
-shared repository, so it can read their solutions. After its push, a group
-job's supervisor, in its end-of-job cleanup after the release and the
-attempt upload, detaches its worktree's HEAD if the worktree is kept, and
-deletes the local branch and its remote-tracking ref; git refuses to delete
-a branch checked out in a worktree. That removes the branch from
-`git branch -a` until the next fetch, and no further. A later worker's
-`git fetch` with the default refspec (`+refs/heads/*:refs/remotes/<r>/*`)
-brings every earlier slot's branch back; `git ls-remote` lists them; and a
-kept worktree's HEAD keeps its commits visible to `git log --all` until the
-worktree is removed. So in stage 1 the order of the jobs can change their
-results: the second worker can see, and copy or avoid, the first worker's
-solution.
+A worker can read what another job of its group produced, by three routes.
+None of them is closed in either stage.
 
-Stage 1 does not hide the earlier branches. The option considered was to
-push group jobs to a ref outside `refs/heads/` (for example
-`refs/autobahn/groups/<group id>/<job id>`), which the default fetch
-refspec does not cover. It was not chosen:
+Git. A later job of a group runs after the earlier jobs have pushed, in the
+same shared repository. After its push, a group job's supervisor, in its
+end-of-job cleanup after the release and the attempt upload, detaches its
+worktree's HEAD if the worktree is kept, and deletes the local branch and
+its remote-tracking ref; git refuses to delete a branch checked out in a
+worktree. That removes the branch from `git branch -a` until the next
+fetch, and no further. A later worker's `git fetch` with the default
+refspec (`+refs/heads/*:refs/remotes/<r>/*`) brings every earlier slot's
+branch back; `git ls-remote` lists them; and a kept worktree's HEAD keeps
+its commits visible to `git log --all` until the worktree is removed.
 
-- it stops only a fetch with the default refspec. `git ls-remote`
-  lists every ref, and
-  `git fetch <remote> <ref>` fetches one by name;
-- every reader of an attempt's `code.branch` assumes a branch under
-  `refs/heads/`: `prepare`'s fetch refspec (`dispatch.rs:1778-1781`),
-  `pickup`'s fetch, the job-branch record and `complete`'s deletes. The
+The filesystem. Every job's directory is a sibling under
+`<state_dir>/jobs/<id>` (`jobfiles.rs:616-617`), and the worker is given its
+own as `AUTOBAHN_JOB_DIR` (`dispatch.rs:1182`), so its parent lists every
+other job. The worktree and `trajectory/` are inside the job directory
+(`dispatch.rs:974`, `1880`). The worker runs as the user with no sandbox
+(`shared_state.rs:9-10`), and an ended job's worktree and `trajectory/`
+stay on disk until the gc retention removes them (`gc.rs:20-38`, rules 4
+and 5). So a later worker can read an earlier worker's whole transcript,
+not only its code. In stage 2 it can also read a running sibling's
+transcript as it is written.
+
+The server. A worker's token reads the task's handoffs and attempts
+(`list_handoffs`, `list_attempts`), and would read `get_group`, so a later
+worker can read an earlier job's handoff and its branch name.
+
+So in stage 1 the order of the jobs can change their results: the second
+worker can see, and copy or avoid, the first worker's solution. Stage 2
+starts the jobs together, which removes the git and server routes until the
+first sibling ends and pushes, and opens the live filesystem route. The
+existing twin pairs have the same exposure: their jobs are siblings in one
+state directory and push to one repository.
+
+What was considered to narrow it, and why it is not in stage 1:
+
+- Per-group job directories with mode 0700. Every worker runs as the same
+  user as every other job and as the client, so file permissions do not
+  separate them. Separating them needs a user or a container per job,
+  which autobahn does not have; that is a sandbox, not a change to this
+  design.
+- Removing an ended slot's worktree and `trajectory/` before the resume
+  pass starts the next slot. It closes the filesystem route in stage 1
+  only, leaves the git and server routes, and does nothing in stage 2. For
+  a project not opted in to training the server stores no trajectory
+  (`training.rs:414-467`), so the removed trajectory would be gone before
+  anyone had read it. Owner question 3 offers it as an option.
+- Pushing group jobs to a ref outside `refs/heads/` (for example
+  `refs/autobahn/groups/<group id>/<job id>`), which the default fetch
+  refspec does not cover. It stops only a fetch with the default refspec:
+  `git ls-remote` lists every ref, and `git fetch <remote> <ref>` fetches
+  one by name. Every reader of an attempt's `code.branch` assumes a branch
+  under `refs/heads/`: `prepare`'s fetch refspec (`dispatch.rs:1778-1781`),
+  `pickup`'s fetch, the job-branch record and `complete`'s deletes, so the
   chosen attempt would have to be pushed again as a branch for its pull
-  request, at `select_attempt` or at merge;
-- I don't know whether every remote the client pushes to accepts pushes
-  outside `refs/heads/` and `refs/tags/`. I have not checked GitHub's
-  rules for other namespaces.
+  request. I don't know whether every remote the client pushes to accepts
+  pushes outside `refs/heads/` and `refs/tags/`.
+- Refusing a worker actor's reads of an open group's handoffs and
+  attempts on the server. It closes the server route only, and a worker
+  actor also reads its own task's earlier handoffs today, so the rule
+  would need a group exception in each read call.
 
-Reopen condition: the trajectories of the first stage 1 groups show a
-worker reading an earlier slot's branch. Stage 2 removes the cause, since
-its jobs start together, and is the second reason to build it (see "Not
-decided here").
+Detection instead. At the end of a group job, before the attempt upload,
+the supervisor searches the job's trajectory files for the job id of every
+other job of the group that has claimed a slot by then (from the group
+file and `get_group`). A sibling's job id is part of its branch name and
+its job directory's path, so a fetch's output, a listing of
+`<state_dir>/jobs`, a read of its files and a `list_handoffs` result each
+contain it. The group id is not searched: it is in the job's own branch
+name. The attempt records the ids found as `sibling_refs` (a list, empty
+when none), which `get_group` and `groups.jsonl` carry. The search runs in
+the client because the server keeps no trajectory for a project that is
+not opted in. A match means the sibling's name reached the worker's
+transcript, not that the worker used the sibling's work; a read that never
+prints a job id (`git log --all` without decoration, `git show <sha>`) is
+not found. In stage 1 only earlier slots exist at a job's end, which is
+the direction an order effect needs.
 
-What stage 1 gives a consumer instead: each attempt in `get_group` and in
-`groups.jsonl` carries its `slot` and `started_at` (the slot's
-`claimed_at`, the time its job claimed it), so a consumer can detect order
-effects and compare first-slot attempts only. A lead can alternate the
-order of `workers` from one group to the next, so that each worker runs
+Reopen condition: if more than one in ten attempts of the first 20 groups
+has a non-empty `sibling_refs`, owner question 3 is asked again with those
+counts.
+
+What stage 1 gives a consumer besides `sibling_refs`: each attempt in
+`get_group` and in `groups.jsonl` carries its `slot` and `started_at` (the
+slot's `claimed_at`, the time its job claimed it), so a consumer can
+detect order effects and compare first-slot attempts only. A lead can
+alternate the order of `workers` from one group to the next, so that each worker runs
 first in half of the groups.
 
 In stage 1 the jobs of a group do not overlap, so AB-193's warnings do not
@@ -768,7 +834,7 @@ slots are still planned. The group's state says whether it is complete:
 | `open` | slots planned or running | `create_group`; `add_group_jobs` on a `finished` group |
 | `finished` | every slot `ended`, `canceled` or `replaced` | the server, when the last slot ends |
 | `abandoning` | a job is running; no slot will be started | `abandon_group` while the task's `lease_actor_id` is set (section 2, "Canceling a group") |
-| `abandoned` | no more jobs | `abandon_group` with `lease_actor_id` null; an `abandoning` group's lease ending; the task moving to `canceled` |
+| `abandoned` | no more jobs | `abandon_group` with `lease_actor_id` null, on an `open` group or a `finished` one with no selection; an `abandoning` group's lease ending; the task moving to `canceled` |
 
 While a group is `open`, between jobs the task has no lease, and these are
 refused by the server:
@@ -846,8 +912,13 @@ Rules, checked by the server:
   attempt]]`. Rejected and failed attempts rank below every accepted one
   and are not listed.
 - `reason` is required, at most 4 KiB.
-- The caller has `can_accept` (worker actors do not) and is not an actor
-  of any job in the group.
+- The caller has `can_accept` and is not an actor of any job in the group.
+  `can_accept` is false for an actor created with `token-create --worker`
+  (`crates/autobahn-server/src/main.rs:126-131`, `382`) and for any actor
+  that has recorded an attempt (`training.rs:484-491`), so a worker token
+  that recorded any attempt is refused by the first test. The second test
+  covers a worker token whose actor has not recorded one yet, and any
+  other actor that ran a job of the group.
 
 Effects, in one database transaction:
 
@@ -918,7 +989,7 @@ with a selection, for opted-in projects:
   "attempts": [
     {
       "attempt": "<id>", "job": "<id>", "worker": "pi-local",
-      "slot": 1, "started_at": "<rfc3339>",
+      "slot": 1, "started_at": "<rfc3339>", "sibling_refs": [],
       "agent": "pi", "model": "<model>", "served_models": [], "model_mismatch": false,
       "outcome": "succeeded", "error": null, "replaced_by": null,
       "commit": "<sha>", "branch": "task/ab-518-<group id>-<job id>",
@@ -940,6 +1011,8 @@ with a selection, for opted-in projects:
   null and `conversion_skipped` set to the same reason as the manifest's
   `sft:` keys. `--raw-trajectories` adds the stored trajectory text. One
   attempt that fails to convert does not drop the group.
+- `sibling_refs` is section 3's list of other jobs' ids found in the
+  attempt's trajectory.
 - `tier` is the attempt's index in the ranking, null for a rejected or
   failed attempt.
 - `--exclude-model` and the prompt check apply per attempt: an excluded
@@ -1021,7 +1094,10 @@ Upgrade notes:
 ## Stage 2: concurrent jobs
 
 Build this only if the owner decides that stage 1's wall time or its order
-effects (section 3) are a problem for the trial. The wall-time input is the
+effects (section 3) are a problem for the trial. Stage 2 starts the jobs
+together, so no job starts with a sibling's finished work already pushed;
+section 3's routes stay open between running siblings and after the first
+one pushes. The wall-time input is the
 twin pairs' task events ("Success criterion and non-goals"), and the
 decision can be revisited with stage 1's measured group wall times. Stage
 1's server schema, selection and export are reused; what changes is
@@ -1045,7 +1121,8 @@ that caller, which must not be any of the group's worker actors.
   for every actor including the holder: `claim_task`, `write_handoff`,
   `release_task` without `force`, `complete_task`, `log_progress` without
   `job`, and `update_task` with a state. `release_task` with `force` by a
-  trusted actor ends every running job as `lost`.
+  trusted actor that is not an actor of a job in the group ends every
+  running job as `lost` ("Interrupted dispatch").
 - `log_progress(task, note, job)` by the job's actor renews the job's
   lease and sets the task's `lease_expires_at` to the latest live job
   lease.
@@ -1091,11 +1168,19 @@ Control directories are written before
 `claim_group` was recorded and no job of the group started, the retried
 `dispatch` itself calls `release_task` with `force`, with the lead's
 token, the one that called `claim_group`, then goes on as today. A
-supervisor's recovery process does not make this call: it holds only its
-worker's token, worker actors are held, and a held actor cannot release
-with `force` (`tasks.rs:748-752`). Recovery of such a job marks it not
-started and leaves the group lease to the retried `dispatch`, to the lead,
-or to the sweeper once no job lease is live.
+supervisor's recovery process does not make this call. It holds only its
+worker's token, and that token could make it: a worker actor is created
+with `token-create --worker`, which sets `can_accept` false and leaves the
+actor trusted unless `--held` is also given
+(`crates/autobahn-server/src/main.rs:120-137`, `378-384`), and
+`release_task` refuses `force` only to a held actor (`tasks.rs:748-752`).
+It must not, because a recovery process reads only its own job's state: it
+cannot tell that a sibling started, and a forced release ends every running
+job of the group as `lost` (above). So the server refuses `release_task`
+with `force` on a task with `lease_group_id` set from an actor of any job
+in the group, and the client does not send it from recovery. Recovery of
+such a job marks it not started and leaves the group lease to the retried
+`dispatch`, to the lead, or to the sweeper once no job lease is live.
 
 ### Task state
 
@@ -1108,7 +1193,8 @@ To file in the dispatch workstream, in this order. Each gets its tests in
 its acceptance criteria when filed.
 
 1. Server: groups. Migration with `attempt_groups`, `group_jobs`,
-   `group_selections`, `attempts.group_id` and `handoffs.group_id`;
+   `group_selections`, `attempts.group_id`, `attempts.sibling_refs` and
+   `handoffs.group_id`;
    `create_group` and `add_group_jobs` (with `request` for idempotency),
    each refused while `tasks.lease_actor_id` is set, and at most one `open`
    or `abandoning` group per task; `abandon_group` with the `abandoning`
@@ -1121,7 +1207,8 @@ its acceptance criteria when filed.
    `open`; `job` and `job_outcome` on `release_task` and the slot
    transitions; group handoffs and the group of an attempt derived from the
    job id; the newest-handoff queries skipping group handoffs; the refusals
-   and the cancel rule of section 4; `get_task` showing the group. The
+   and the cancel rule of section 4; `abandon_group` on a `finished` group
+   with no selection (section 2's table); `get_task` showing the group. The
    design text moves into `docs/design.md`.
 2. Server: `select_attempt` with the selection handoff, `attempt_selected`,
    `list_groups`, `get_group`, the `catch_up` kinds.
@@ -1147,7 +1234,11 @@ its acceptance criteria when filed.
    false, and a test of an older client settling a group job in
    `dispatching`) and on `Secure::claim`'s re-claim, with S2 and S4
    re-claim rows in the tests; the next slot in the resume loop; `wait_job`
-   and `job_status` on a group id. Tests for each release path (finish, the
+   and `job_status` on a group id; `cancel_job` on a `finished` group; the
+   supervisor's `sibling_refs` search before the attempt upload, with a
+   test that a trajectory containing an earlier slot's job id records it
+   and one containing only its own branch name records none. Tests for
+   each release path (finish, the
    fallback `write_handoff`, the stop path, recovery, a resumed
    `release.pending.json`, an interrupted dispatch) showing the handoff
    stored as a group handoff, including two samples of one worker actor.
@@ -1157,7 +1248,8 @@ its acceptance criteria when filed.
    Depends on 2 and 3.
 6. Export: `groups.jsonl`, group attempts out of the existing
    `dpo_attempts.jsonl` pass and into the selection pass with `is_good` on
-   the chosen side, `slot`, `started_at` and the group's `state` on each
+   the chosen side, `slot`, `started_at`, `sibling_refs` and the group's
+   `state` on each
    record, abandoned groups with a selection written, manifest counts,
    and a test that two pi attempts from different job directories convert
    to the same system prompt. Depends on 2.
@@ -1167,23 +1259,88 @@ its acceptance criteria when filed.
    skills' handoff fields for groups.
    Depends on 5.
 
-Stage 2 is not filed until the owner decides on it.
+Stage 2 is not filed until the owner decides on it (owner questions 1
+and 2). Option 2 of owner question 3, if chosen, is added to task 3.
 
-## Not decided here
+## Owner questions
 
-- Whether stage 1, which runs a group's jobs in sequence, is acceptable as
-  the first build. AB-518 asks for attempts started together; stage 1 meets
-  the one base and one prompt but not the simultaneous start.
-- Whether to build stage 2, and against what wall-time difference. The
-  input is, per twin pair, the observed span and the stage 1 estimate
-  defined in "Success criterion and non-goals", which the lead can
-  compute from the server's task events before this decision.
-- Whether stage 1's attempts are independent enough for the trial and for
-  preference data. A later job of a group can fetch and read the branches
-  the earlier jobs pushed (section 3, "Stage 1 attempts are not
-  independent"), so run order can affect results. Stage 1 records each
-  attempt's `slot` and `started_at` so a consumer can control for order.
-  If that is not enough, this is a second reason to build stage 2,
-  independent of wall time.
-- Whether `select_attempt` should require every accepted attempt to appear
-  in `ranking`, instead of defaulting the rest to one tier.
+Each question lists its options, recommended first, with what each costs.
+Question 2 is asked only if question 1's answer is stage 1.
+
+### 1. Which stage to build first
+
+AB-518 asks for attempts started together. Stage 1 meets the one base and
+the one prompt but not the simultaneous start.
+
+1. Build stage 1 (recommended). Cost: a group's wall time is the sum of
+   its jobs' spans plus up to one resume interval per job after the first
+   ("Success criterion and non-goals"), and the order effects of section
+   3. It changes no lease, lock or recovery path, and the twin workaround
+   stops once it ships.
+2. Build stage 2 directly. Cost: all of stage 1's server schema, selection
+   and export, plus a second lease kind (`lease_group_id` and per-job
+   leases, with `claim_group`, `end_job`, `reclaim_job` and `log_progress`
+   with `job`); a refusal added to every lease-gated call; the sweeper's
+   job pass; the S1 lease check rewritten over job events, with a group
+   counterpart for every S13 row that involves a release; the lock change;
+   and AB-193 landed first. The trial keeps twin tasks until all of it
+   ships.
+
+### 2. When to build stage 2
+
+The statistic is a ratio `r` per group: the group's wall time under stage
+1 divided by what stage 2 would take, which is its longest job's span. For
+a twin pair, `r` is the stage 1 estimate divided by the observed span, both
+defined in "Success criterion and non-goals"; the lead can compute it from
+task events now. Twins that ran at the same time with equal spans give `r`
+near 2; twins that ran one after the other give `r` near 1. For a stage 1
+group, `r` is its measured span divided by its longest job's span.
+
+1. Build stage 2 when the median `r` over the twin pairs is above 1.5, and
+   check again with the median over the first 20 stage 1 groups
+   (recommended). Cost: the ratio says how much time stage 2 would save,
+   not whether the trial can wait that long.
+2. Build stage 2 when the median stage 1 group span exceeds a fixed limit,
+   such as the time the trial allows for one round. Cost: the owner picks
+   the limit, and it ignores how much stage 2 would save.
+3. No wall-time trigger; build stage 2 only if question 3's answer
+   requires it. Cost: every group takes the sum of its jobs for as long as
+   groups are in use.
+
+### 3. Whether stage 1's attempts are independent enough
+
+A worker can read another job's work through git, the filesystem (an
+earlier job's whole transcript, and in stage 2 a running sibling's) and the
+server (section 3, "Attempts are not independent"). Neither stage closes
+any of the three routes, and the existing twin pairs have the same
+exposure.
+
+1. Accept stage 1 with controls (recommended): `slot` and `started_at` on
+   every attempt, the lead alternating the worker order between groups,
+   and `sibling_refs` on every attempt with section 3's reopen condition.
+   Cost: a comparison can favour the later slot, and `sibling_refs` is the
+   only measure of it; it misses a read that prints no sibling job id.
+2. Option 1, and remove an ended slot's worktree and `trajectory/` before
+   the resume pass starts the next slot. Cost: closes the filesystem route
+   in stage 1 only, not git or the server, and not in stage 2. The earlier
+   trajectory is deleted before the gc retention, and for a project not
+   opted in to training the server has no copy, so it is lost.
+3. Require per-job isolation (a separate user or container per job, and
+   the server refusing worker reads of an open group) before the trial
+   uses groups. Cost: a sandbox design that does not exist and is not part
+   of this one; the trial keeps twin tasks, with the same exposure, until
+   it ships.
+
+### 4. How much ranking `select_attempt` requires
+
+1. Default to `[[chosen], [every other accepted attempt]]`, and require a
+   ranking that lists every accepted attempt when a group has three or
+   more accepted (recommended). Cost: one more refusal path, which a group
+   of two never meets; the lead ranks the larger groups.
+2. Always default. Cost: with three or more accepted attempts, every one
+   but the chosen lands in one tied tier, so no DPO pair forms among them
+   and `groups.jsonl` records no order among them.
+3. Always require a ranking of every accepted attempt. Cost: the lead
+   lists the attempts on every selection, including groups of two, where
+   the default is already a full ranking, and the refusal path applies to
+   every call.
