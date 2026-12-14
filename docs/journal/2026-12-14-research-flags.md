@@ -23,7 +23,7 @@ held, so its flags arrive proposed.
 
 ## Current result
 
-Outcome open: the design is revised for the owner's decisions of
+The design is revised for the owner's decisions of
 2026-12-14, through three self-review rounds (9 to 11 below) and the lead's
 review of 4b46b54 (round 12, fix first, answered in 806c946), and a fresh
 review of b22b304 (round 13, fix first, answered in f3f8e3e); round 14 on

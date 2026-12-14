@@ -547,7 +547,7 @@ Per flag, with the actor held and no server change:
 `complete_task` refuses a proposed task, and an accepted flag is not
 finished but new backlog work, so the sentence goes in a progress note.
 `log_progress` needs no lease. The note is written first: the research tool
-reads an answer as soon as it exists (hourly, `researcher-feedback.timer` in
+reads an answer as soon as it exists (hourly, by its feedback timer, per
 its `docs/design-feedback.md`), and a note written after that read is never
 read (change 2 below). `log_progress` does not move `updated_at`
 (`service/tasks.rs`), so the `updated_at` the lead read still passes
@@ -677,7 +677,7 @@ so steps 1 and 2 apply on each server it posts to.
 About 1,190 flags are filed as ordinary tasks; AB's 300 open ones are in
 `backlog`, and flags filed since are in `ready` (9 in AB at the second
 brief call above). Making the actor held does not change them. Three ways
-to handle them; the choice is owner question 1.
+were weighed; the owner chose the first (decision 6).
 
 - A one-off admin subcommand, `autobahn-admin propose-tasks --label
   research-flag [--project KEY] [--dry-run]` (name to be settled in the
@@ -768,8 +768,8 @@ with `can_accept` ("Intake gate"). A dedicated trusted triage actor does
 not fix that under dispatch: dispatch records attempts with the worker's
 token, and `record_attempt` sets `can_accept` false for the recording
 actor (`service/training.rs`), so such an actor loses it after its first
-run. The client command records no attempt. What the pass does is owner
-question 3:
+run. The client command records no attempt. What the pass does was owner
+question 3; the owner chose the first form (decision 8):
 
 - It judges, with a held token of its own: it writes a progress note, then
   adds a label (`judged-relevant` or `judged-not-relevant`) to each flag. A
@@ -867,7 +867,7 @@ the SystemsLab experiment prompt, `LABEL` in
   50-flag control about ±8; their difference about ±10, so a gap between
   model and control smaller than about 10 points cannot be resolved. A
   false-decline rate of 3 in 30 has an interval of about 4 to 26%.
-- The bar is the owner's (question 2). Proposed: model agreement of at
+- The bar (owner decision 7): model agreement of at
   least 85% on the sample, no lower than the control's by more than 10
   points, and no more than 3 of the first 30 lead accepts declined.
 - Audit, under either form of question 3: after a pass starts, the pass
@@ -902,14 +902,14 @@ project; 4 and 5 are admin steps for the owner.
    this section, "Intake gate" (it calls the paper finder held, which it is
    not yet, and has a stray "it."), "Web UI", the README and the
    `project_brief`, `search_tasks` and `attention` tool descriptions.
-2. AB server: `propose-tasks`, if owner question 1 chooses it.
+2. AB server: `propose-tasks` (decision 6).
 3. Research tool: the feedback reading, the flag body and the optional
    raise check (research-tool changes 2 to 4), with the flag body
    deployed separately and later (upgrade order below); close its
    backlog change (5).
 4. Admin, the owner, on each server: `actor-intake` and `actor-flags` for
    the research tool's actor.
-5. Admin, the owner: `propose-tasks`, if chosen.
+5. Admin, the owner: `propose-tasks`.
 6. AB skills: the `lead-resume` step, with the `agreement-sample` flags
    first and the `proposed: true` check, and the count in `lead-suspend`.
 7. AB task (not labelled `experiment`): the agreement measurement above,
@@ -919,10 +919,9 @@ project; 4 and 5 are admin steps for the owner.
    the client loop). Independent of the rest.
 9. AB client, if task 7 meets the bar: the flag pass as its own client
    command and timer per project that receives flags, calling the inference
-   gateway with no tools and the measured prompt and inputs, in the form
-   owner question 3 chooses, with its weekly audit copies; and the admin
-   step creating its token (held for "judges", trusted with `can_accept`
-   and no claim for "answers"). Released with the client.
+   gateway with no tools and the measured prompt and inputs, as a judging
+   pass (decision 8), with its weekly audit copies; and the admin step
+   creating its held token. Released with the client.
 
 Upgrade order, per server: task 1 first, so held flags never reach "Needs
 you" or `attention`; then task 3's feedback reading (change 2) on every
@@ -1294,10 +1293,10 @@ Options 2, 4 and 5 are not chosen for the same reason. The paging task
   workstreams' `open_tasks` leaving out open proposed tasks: a change in
   what existing public numbers mean. A reader that summed `counts` to get
   every task now misses the open proposed ones.
-- `propose-tasks`, if run: it records a re-proposal on about 1,190 tasks.
+- `propose-tasks`: it records a re-proposal on about 1,190 tasks.
   It can be undone only by accepting or declining each.
 - A sweep that answers through a trusted triage actor (question 3's third
-  option): its accepts are in backlog and its declines are read by the
+  option, not chosen): its accepts are in backlog and its declines are read by the
   research tool, and neither is undone by stopping the sweep.
 - Making the research tool's actor held is easy to reverse (`actor-intake
   ... trusted`), but flags filed while it was held stay proposed.
