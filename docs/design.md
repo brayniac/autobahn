@@ -5948,12 +5948,20 @@ its workers need):
    Install prints a reminder to check that a push works from the service's
    environment.
 3. Writes the unit for the platform, naming the binary by the path install
-   was started with: `argv[0]` when it is absolute, else
-   `std::env::current_exe`. On Linux `current_exe` resolves symlinks, so a
-   unit written from it would name a versioned target (a Homebrew Cellar
-   path, say) and keep running that version after the symlink is pointed at
-   a new one. Run install by its absolute path (or through a shell, which
-   passes the path it found on `PATH`) to name the symlink:
+   was started with, not its resolved target. On Linux `current_exe`
+   resolves symlinks, so a unit written from it would name a versioned
+   target (a Homebrew Cellar path, say) and keep running that version after
+   the symlink is pointed at a new one. A shell passes `argv[0]` as typed,
+   so install resolves it the way the shell did (`resolve_own_path` in
+   `crates/autobahn-client/src/service.rs`):
+   - absolute: `argv[0]`;
+   - a bare name: the first `PATH` entry holding a file of that name with
+     the same device and inode as `current_exe` (following symlinks), by
+     the path found;
+   - relative with a `/`: `argv[0]` joined to the current directory;
+   - otherwise (no match, or the path is not a file): `current_exe`.
+
+   The unit, by platform:
    - macOS: `~/Library/LaunchAgents/autobahn.client.<name>.plist` with
      `ProgramArguments` = the binary, `service`, `--env-file <file>` (and
      `--every` when given); `RunAtLoad` true; `KeepAlive` =
@@ -6088,8 +6096,8 @@ which the 16 MiB limit bounds.
 
 At start, before it reads the env file, the service records the path of
 its binary and of its env file, with each file's device, inode, size and
-modification time. The binary's path is `argv[0]` when it is absolute (as
-launchd and systemd start it, from the unit), else `current_exe`; the
+modification time. The binary's path is found as install finds it (step 3);
+launchd and systemd start it by the absolute path the unit names. The
 identity is read through a symlink, so pointing the unit's symlink at a new
 binary is a change.
 Before each pass it reads them again from those paths; if any differs, or a
@@ -6171,10 +6179,11 @@ the panel actor's token from client.toml's `[panel]`.
 - Reporting an env file that lacks a variable the current client.toml's
   workers need, beyond the per-job log line.
 - Checking at install that a push works from the service's environment.
-- A unit installed from a relative `argv[0]` on Linux names the symlink's
-  resolved target (Install, step 3). Reopen if installs through a
-  versioned package manager are common and people run install by a relative
-  path.
+- A unit installed on Linux names the symlink's resolved target when
+  `argv[0]` cannot be matched to `current_exe`: a bare name whose `PATH`
+  hit is another file (`PATH` changed between the shell's lookup and
+  install's), or a wrapper that sets `argv[0]` to something else (Install,
+  step 3). Reopen if such an install is reported.
 
 #### Tests
 

@@ -148,11 +148,12 @@ pub fn parse_env_file(text: &str) -> Result<Vec<(String, String)>> {
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
+        // Errors name the line number only: the line may hold a token.
         let Some((k, v)) = line.split_once('=') else {
-            bail!("line {}: no '=' in {line:?}", n + 1);
+            bail!("line {}: no '='", n + 1);
         };
         if !valid_env_name(k) {
-            bail!("line {}: {k:?} is not a variable name", n + 1);
+            bail!("line {}: the text before '=' is not a variable name", n + 1);
         }
         out.push((k.to_string(), v.to_string()));
     }
@@ -230,19 +231,66 @@ struct RunArgs {
     once: bool,
 }
 
-/// This binary's path as it was started: `argv[0]` when it is absolute,
-/// else `current_exe`. On Linux `current_exe` resolves symlinks, so a unit
-/// written from it would name a versioned target and miss a symlink later
-/// pointed at a new version; launchd and systemd start the service with
-/// the absolute path the unit names.
+/// This binary's path as it was started, so a unit names the path the
+/// user ran (a symlink a package manager repoints at each upgrade), not
+/// its resolved target: on Linux `current_exe` resolves symlinks. See
+/// [`resolve_own_path`].
 fn own_path() -> Result<PathBuf> {
-    if let Some(a0) = std::env::args_os().next().map(PathBuf::from)
-        && a0.is_absolute()
-        && a0.is_file()
-    {
-        return Ok(a0);
+    let exe = std::env::current_exe().context("finding this binary")?;
+    let Some(a0) = std::env::args_os().next() else {
+        return Ok(exe);
+    };
+    let cwd = std::env::current_dir().ok();
+    Ok(resolve_own_path(
+        Path::new(&a0),
+        std::env::var_os("PATH").as_deref(),
+        cwd.as_deref(),
+        &exe,
+    ))
+}
+
+/// The path `argv0` names, given `PATH`, the current directory and
+/// `current_exe`:
+/// - absolute: `argv0`, when it is a file;
+/// - no `/` (a shell passes the name as typed): the first `PATH` entry
+///   holding a file of that name that is `exe` (same device and inode,
+///   following symlinks), by the path found, not its target;
+/// - relative with a `/`: `argv0` joined to `cwd`, when it is a file;
+/// - otherwise `exe`.
+fn resolve_own_path(
+    argv0: &Path,
+    path_var: Option<&std::ffi::OsStr>,
+    cwd: Option<&Path>,
+    exe: &Path,
+) -> PathBuf {
+    let same_file = |p: &Path| match (std::fs::metadata(p), std::fs::metadata(exe)) {
+        (Ok(a), Ok(b)) => a.is_file() && a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    };
+    if argv0.is_absolute() {
+        if argv0.is_file() {
+            return argv0.to_path_buf();
+        }
+    } else if !argv0.as_os_str().as_encoded_bytes().contains(&b'/') {
+        for dir in std::env::split_paths(path_var.unwrap_or_default()) {
+            // An empty entry is the current directory.
+            let dir = match (dir.is_absolute(), cwd) {
+                (true, _) => dir,
+                (false, Some(c)) => c.join(dir),
+                (false, None) => continue,
+            };
+            let hit = dir.join(argv0);
+            if same_file(&hit) {
+                return hit;
+            }
+        }
+    } else if let Some(c) = cwd {
+        let p = c.join(argv0);
+        if p.is_file() {
+            return p;
+        }
     }
-    std::env::current_exe().context("finding this binary")
+    exe.to_path_buf()
 }
 
 /// The files whose change makes the service exit
@@ -1159,6 +1207,79 @@ fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_env_file_error_does_not_echo_the_line() {
+        for text in [
+            "AUTOBAHN_TOKEN supersecret-value\n",
+            "AUTOBAHN_TOKEN: supersecret-value=x\n",
+        ] {
+            let e = format!("{:#}", parse_env_file(text).unwrap_err());
+            assert!(e.starts_with("line 1:"), "{e}");
+            assert!(!e.contains("supersecret"), "{e}");
+        }
+    }
+
+    /// A temp dir with `real/autobahn-client-1.0` and the symlink
+    /// `bin/autobahn-client` to it, as a package manager installs one, and
+    /// `other/autobahn-client`, a different file of the same name.
+    fn install_tree() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        for d in ["real", "bin", "other"] {
+            std::fs::create_dir(root.join(d)).unwrap();
+        }
+        let real = root.join("real/autobahn-client-1.0");
+        std::fs::write(&real, "binary").unwrap();
+        let link = root.join("bin/autobahn-client");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        std::fs::write(root.join("other/autobahn-client"), "another").unwrap();
+        (t, root, real, link)
+    }
+
+    #[test]
+    fn own_path_of_a_bare_name_is_the_path_hit_that_is_this_binary() {
+        let (_t, root, real, link) = install_tree();
+        let path = std::env::join_paths([root.join("other"), root.join("bin")]).unwrap();
+        let got = resolve_own_path(Path::new("autobahn-client"), Some(&path), None, &real);
+        assert_eq!(got, link);
+        // A relative PATH entry is joined to the current directory.
+        let got = resolve_own_path(
+            Path::new("autobahn-client"),
+            Some(std::ffi::OsStr::new("other:bin")),
+            Some(&root),
+            &real,
+        );
+        assert_eq!(got, link);
+        // No entry is this binary: `current_exe`.
+        let path = std::env::join_paths([root.join("other")]).unwrap();
+        let got = resolve_own_path(Path::new("autobahn-client"), Some(&path), None, &real);
+        assert_eq!(got, real);
+        assert_eq!(
+            resolve_own_path(Path::new("autobahn-client"), None, None, &real),
+            real
+        );
+    }
+
+    #[test]
+    fn own_path_of_a_relative_path_is_joined_to_the_current_directory() {
+        let (_t, root, real, link) = install_tree();
+        let got = resolve_own_path(Path::new("bin/autobahn-client"), None, Some(&root), &real);
+        assert_eq!(got, link);
+        // Not a file there, or no current directory: `current_exe`.
+        let got = resolve_own_path(Path::new("nope/autobahn-client"), None, Some(&root), &real);
+        assert_eq!(got, real);
+        let got = resolve_own_path(Path::new("bin/autobahn-client"), None, None, &real);
+        assert_eq!(got, real);
+    }
+
+    #[test]
+    fn own_path_of_an_absolute_path_is_that_path() {
+        let (_t, root, real, link) = install_tree();
+        assert_eq!(resolve_own_path(&link, None, None, &real), link);
+        let gone = root.join("bin/gone");
+        assert_eq!(resolve_own_path(&gone, None, None, &real), real);
+    }
 
     #[test]
     fn env_file_round_trips() {
