@@ -19,7 +19,10 @@ each under the task's ordinary lease, and needs no change to leases,
 locks or recovery. Stage 2 runs them at the same time under per-job leases.
 Sections 1 to 8 answer the task's questions for stage 1 and say where stage
 2 differs; "Stage 2: concurrent jobs" has the lease design. The
-recommendation is to build stage 1 and decide on stage 2 from its results.
+recommendation is to build stage 1. Whether to build stage 2 is the
+owner's decision, made from the twin pairs' job records ("Success
+criterion and non-goals") and revisited with stage 1's measured group wall
+times.
 
 ## What happens today
 
@@ -61,14 +64,24 @@ The design has worked when a round of the model trial runs with no new
 `groups.jsonl` has the same records only for projects opted in to
 training; for the others the criterion rests on `list_groups`.
 
-Stage 1 runs a group's jobs in sequence, so a group's wall time is the sum
-of its jobs'. The trial's twin pairs ran concurrently, so a pair's wall
-time was about its longer job. Both figures can be computed now from the
-twin jobs' recorded start and end times, without building anything: for
-each pair, the sum and the maximum of the two jobs' durations. The sum is
-what stage 1 would have taken. Those two figures are the input to the
-owner's decision between stage 1 and stage 2 ("Not decided here"), and
-the decision can be made before stage 1 is built.
+Stage 1 runs a group's jobs in sequence. A group's wall time is the sum of
+its jobs' times, each including prepare, queue and finish as well as the
+worker run, plus a gap of up to one resume interval between jobs: the
+resume pass starts the next slot and runs every `interval_minutes`,
+default 5 (`config.rs:297`). The input to the owner's decision on stage 2
+("Not decided here") can be computed from existing records before
+anything is built. For each twin pair:
+
+- the observed span, from the first twin's start to the last twin's end.
+  `attempts` records `created_at` and `duration_ms` and no start time
+  (`crates/autobahn-server/migrations/0003_training.sql`), and `duration_ms` is the worker run only
+  (`supervisor.rs:3695`), so the start is `created_at - duration_ms` and
+  the figure leaves out prepare and queue time;
+- the stage 1 estimate: the sum of the two jobs' `duration_ms`, plus one
+  resume interval, plus each job's prepare and finish time.
+
+I have not checked whether the twin pairs overlapped in time; the observed
+span shows it.
 
 Non-goals:
 
@@ -85,7 +98,7 @@ Non-goals:
 | Keep twin tasks | Nothing to build | The costs listed above; no same-prompt pairs. |
 | `base` and `handoff` arguments on single dispatch, attempts tagged by a group id, no selection call | Small client and server change | The choice is still kept outside autobahn, and nothing ties the jobs to one prompt or stops a lead from mixing bases in a group. Stage 1 is this plus the group record and `select_attempt`. |
 | Stage 1: sequential jobs under the ordinary lease | Group and slot records, group handoffs, claim and `done` refusals while a group is open, a client group file and a resume-loop pass, `select_attempt`, an export file | Chosen first. Wall time is the sum of the jobs. |
-| Stage 2: concurrent jobs under job leases | New lease kind, every lease-gated call, recovery's lease check, the sweeper | Designed below; built only if stage 1's wall time is a problem. |
+| Stage 2: concurrent jobs under job leases | New lease kind, every lease-gated call, recovery's lease check, the sweeper | Designed below; built if the owner decides stage 1's wall time or its order effects are a problem ("Not decided here"). |
 | Replay tasks offline, as `docs/journal/2026-12-02-inkling-vs-qwen-pi-local.md` did on SystemsLab | A replay harness | Gives comparisons without attempts on the live task or their reviews; the trial merges the winner's code. |
 
 The choices that are hard to reverse are the server schema (section 1),
@@ -186,8 +199,8 @@ Matching by job id keeps two samples of one worker actor apart, which
 matching by actor would not (`last_claimant_without_successor`,
 `handoffs.rs:220-236`, matches by actor). A release with no handoff
 carries no session id today (`mcp.rs:378-389`), so `release_task` gains an
-optional `job` (the job id), sent by every client release together with
-`job_outcome`, and the server matches the slot on it. A release with
+optional `job` (the job id), sent on every release by a supervisor or by
+dispatch, and the server matches the slot on it. A release with
 neither field, from a client that omits them, is attributed to the
 session of the releasing holder's newest `task_claimed`. That is the job's
 own claim: a re-claim after expiry records `task_claimed` with the job id
@@ -310,11 +323,19 @@ handoffs. `list_handoffs` returns group handoffs with their group id.
 
 | Call | Caller | Effect |
 |---|---|---|
-| `create_group(task, group, repo, base_commit, handoff_id, prompt_sha256, task_text_sha256, workers)` | a trusted actor with `can_claim` | Refused for a proposed, done or canceled task, an experiment task, a task with a live lease, or a task with another `open` or `abandoning` group. Creates the group and one `planned` slot per worker. Idempotent on `group`: a known group id is answered before any other check, and a repeat with the same arguments returns the group and records no event. The first call records `group_created`. |
+| `create_group(task, group, repo, base_commit, handoff_id, prompt_sha256, task_text_sha256, workers)` | a trusted actor with `can_claim` | Refused for a proposed, done or canceled task, an experiment task, a task whose `lease_actor_id` is set (live or lapsed and not yet swept), or a task with another `open` or `abandoning` group. Creates the group and one `planned` slot per worker. Idempotent on `group`: a known group id is answered before any other check, and a repeat with the same arguments returns the group and records no event. The first call records `group_created`. |
 | `abandon_group(group, reason)` | the creator or a trusted actor | With no live lease on the task: `open` to `abandoned`, `planned` slots dropped, `group_abandoned` recorded. With a live lease: `open` to `abandoning` with the reason stored on the group row and no task event; the server then refuses every first slot claim and `add_group_jobs`, and applies the abandon (state, dropped slots, `group_abandoned`) in every transaction that clears the task's lease (below). A repeat on an `abandoning` group whose task has no live lease applies it; otherwise idempotent on an `abandoning` or `abandoned` group. |
-| `add_group_jobs(group, request, workers, replaces?)` | the creator or a trusted actor | Adds `planned` slots (section 4). Refused while the task has a live lease, once the group has a selection, on an `abandoning` or `abandoned` group, and on a `finished` group while the task has another `open` or `abandoning` group. `request` is an id the client writes to the group file before the call; a repeat with the same `request` returns the slots it added and records no event, so a call that got no response can be sent again without adding slots twice. |
+| `add_group_jobs(group, request, workers, replaces?)` | the creator or a trusted actor | Adds `planned` slots (section 4). Refused while the task's `lease_actor_id` is set, once the group has a selection, on an `abandoning` or `abandoned` group, and on a `finished` group while the task has another `open` or `abandoning` group. `request` is an id the client writes to the group file before the call. A known `request` is answered before any other check: a repeat with the same arguments returns the slots it added and records no event, so a call that got no response can be sent again without adding slots twice; a repeat with other arguments is refused. |
 
 At most one group per task is `open` or `abandoning` at a time.
+
+`create_group`, `add_group_jobs` and a first slot claim test whether
+`tasks.lease_actor_id` is set, not whether the lease is live, so a lapsed
+lease the sweeper has not yet cleared refuses them too. The sweeper runs
+every 60 s (`crates/autobahn-server/src/main.rs:318`), so such a refusal
+lasts at most a minute; the resume pass retries at its next interval, and
+a lead repeats the dispatch. A job's re-claim of its own slot is not a
+first claim and is not affected.
 
 A pending abandon is applied by every transaction that sets
 `tasks.lease_actor_id` to null, so an `abandoning` group never outlives the
@@ -410,9 +431,9 @@ whose group is `finished` does not count. A group with a selection takes no
 more slots, so the client removes its file once the server reports the
 selection; after a selection that chose no attempt, a new
 `dispatch(task, workers)` makes a new group. A `finished` group with no
-selection keeps its file for `add_group_jobs`; while it does, a new group
-on the task is allowed, and `add_group_jobs` on the finished group is then
-refused, so at most one group is `open`. If the
+selection keeps its file for `add_group_jobs`. The server allows a new
+group while the finished one has no selection; `add_group_jobs` on the
+finished group is then refused, so at most one group is `open`. If the
 retry's arguments equal the file's, it repeats
 `create_group` with the same id (idempotent) and goes on from the lowest
 `planned` slot. If they differ, the dispatch is refused with the file's
@@ -522,6 +543,20 @@ supervisor-did-not-start release whose result was discarded
 (`dispatch.rs:1063-1068`, `1390-1395`). A release that got no response and
 was not kept leaves the same state with the job `done`.
 
+Every update of a group file (the resume pass's stop and errors, a
+pending `request`, removal) is a read-modify-write made under a lock file
+of its own, `<state_dir>/groups/<id>.lock`, written to a temporary file
+and renamed, so two clients on one state directory do not overwrite each
+other's fields. It is not the task lock (`take_task_lock`,
+`dispatch.rs:1246`), because a running job's supervisor holds that until
+the job ends, and a cancel or an added slot must not wait for it.
+
+For `add_group_jobs`, the client writes a new `request` id with the call's
+arguments into the group file before the call, reuses it when a retried
+`dispatch(task, group, workers)` has equal arguments, and removes it when
+a response arrives. A later deliberate call with the same arguments
+therefore gets a new id and adds slots.
+
 The pass records every error its dispatch returns in the group file, with
 the job id when there is one, and `job_status` on the group shows the
 newest. A refusal (the task text's hash changed; a worker's environment,
@@ -553,8 +588,10 @@ time, so a queued job delays only its group.
 
 `wait_job` and `job_status` accept a group id and return the group: its
 base, its state, every job's view and the planned slots. `wait_job` on a
-group id returns when a job of the group ends, when the group leaves
-`open`, or at its timeout, whichever is first.
+group id returns at once when the group is not `open`, or when no job of
+the group is running and the resume pass is stopped for the group;
+otherwise it returns when a job that was running at the call ends, or at
+its timeout.
 
 ### Canceling a group
 
@@ -678,8 +715,8 @@ arise between them. In stage 2 they do, and AB-193 lands first.
 What `complete` with state `done` deletes, in addition to what it deletes
 today:
 
-- For every attempt of the task's groups that is not the newest
-  selection's chosen attempt: the remote branch with `git push
+- For every attempt of the task's groups that is not the chosen attempt
+  of the newest selection across the task's groups: the remote branch with `git push
   --force-with-lease=<branch>:<attempt's commit> --delete`, and the job
   worktree when clean. A branch whose tip moved since the attempt was
   recorded is kept and named in a warning.
@@ -961,8 +998,11 @@ Upgrade notes:
 
 ## Stage 2: concurrent jobs
 
-Build this only if stage 1's wall time is a problem for the trial. The
-decision rests on measured group wall times from stage 1. Stage 1's server
+Build this only if the owner decides that stage 1's wall time or its order
+effects (section 3) are a problem for the trial. The wall-time input is the
+twin pairs' job records ("Success criterion and non-goals"), and the
+decision can be revisited with stage 1's measured group wall times. Stage
+1's server
 schema, selection and export are reused; what changes is leasing, locking
 and recovery. Concurrent jobs touch every lease-gated call and the
 recovery design; the rules below are what it needs.
@@ -1055,9 +1095,9 @@ its acceptance criteria when filed.
    sweep, `update_task` with a state, `complete_task`), with
    a test that a first claim of the next slot is refused between a job's
    cancel and its release; `group` and `slot` on `claim_task`, with
-   `claimed_at`, and a first claim refused while another slot of the group
-   is `claimed` or the group is not `open`;
-   `job_outcome` on `release_task` and the slot transitions; group
+   `claimed_at`, and a first claim refused while `lease_actor_id` is set,
+   while another slot of the group is `claimed`, or while the group is not
+   `open`; `job` and `job_outcome` on `release_task` and the slot transitions; group
    handoffs and the group of an attempt derived from the job id; the
    newest-handoff queries skipping group handoffs; the refusals and the
    cancel rule of section 4; `get_task` showing the group. The design text
@@ -1082,7 +1122,8 @@ its acceptance criteria when filed.
    `done` or has no control directory; `group` and `group_slot` in
    `state.json` (schema 3 for group jobs only, `upgrade_schema` limited to
    schema 1, and a test that a schema-2 single job recovered by the newer
-   binary keeps `stage1_owned` false) and on `Secure::claim`'s
+   binary keeps `stage1_owned` false, and a test of an older client
+   settling a group job in `dispatching`) and on `Secure::claim`'s
    re-claim, with S2 and S4 re-claim rows in the tests; the next slot in
    the resume loop; `wait_job` and `job_status` on a group id. Tests for
    each release path (finish, the fallback `write_handoff`, the stop path,
