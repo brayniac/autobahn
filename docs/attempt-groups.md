@@ -77,7 +77,7 @@ Non-goals:
 |---|---|---|
 | Keep twin tasks | Nothing to build | The costs listed above; no same-prompt pairs. |
 | `base` and `handoff` arguments on single dispatch, attempts tagged by a group id, no selection call | Small client and server change | The choice is still kept outside autobahn, and nothing ties the jobs to one prompt or stops a lead from mixing bases in a group. Stage 1 is this plus the group record and `select_attempt`. |
-| Stage 1: sequential jobs under the ordinary lease | A group record, a handoff flag, `select_attempt`, an export file | Chosen first. Wall time is the sum of the jobs. |
+| Stage 1: sequential jobs under the ordinary lease | Group and slot records, group handoffs, claim and `done` refusals while a group is open, a client group file and a resume-loop pass, `select_attempt`, an export file | Chosen first. Wall time is the sum of the jobs. |
 | Stage 2: concurrent jobs under job leases | New lease kind, every lease-gated call, recovery's lease check, the sweeper | Designed below; built only if stage 1's wall time is a problem. |
 | Replay tasks offline, as `docs/journal/2026-12-02-inkling-vs-qwen-pi-local.md` did on SystemsLab | A replay harness | Gives comparisons without attempts on the live task or their reviews; the trial merges the winner's code. |
 
@@ -108,7 +108,10 @@ lead merges the chosen branch; complete deletes the other attempts' branches
 Stage 1 adds no lease. Each job claims the task with its worker's token,
 holds the ordinary task lease, renews it and releases it, as a single job
 does. The recovery design (S1 to S13 of "Stage 2: recovery that finishes
-jobs") applies to each job.
+jobs") applies to each job with one change: a re-claim of a lapsed lease
+(`Secure::claim`, `lease.rs:389-410`, used by S2 and S4) sends the job's
+`group` and `slot`, which the job's `state.json` records, and the server
+accepts it as a re-claim of the job's own slot (below).
 
 That holds only if no new event lands on the task while a job holds its
 lease. The client's lease check reads every task event after the job's
@@ -121,7 +124,9 @@ claim event's data, not in an event of its own.
 
 ### Server records
 
-- `attempt_groups`: `id` (chosen by the client, in the job id's form),
+- `attempt_groups`: `id` (chosen by the client: `g` followed by the job
+  id's form, so `wait_job` and `job_status` can tell a group id from a job
+  id),
   `task_id`, `created_by`, `created_at`, `repo`, `base_commit`,
   `handoff_id` (the handoff the prompt carries, or null), `prompt_sha256`,
   `task_text_sha256` (of the title, body and acceptance criteria at
@@ -135,20 +140,37 @@ claim event's data, not in an event of its own.
 - `attempts.group_id` (nullable).
 - `handoffs.group_id` (nullable). A handoff with it set is a group handoff.
 
-`claim_task` takes optional `group` and `slot`. With them, it is refused
-unless the slot is `planned`, and it sets the slot's `job_id` (the claim's
-`agent.session_id`, the job id today) and state `claimed` in the same
-transaction as the claim, so two clients cannot fill one slot. Without
-them, `claim_task` is refused while the task has an `open` group (section
-4).
+`claim_task` takes optional `group` and `slot`, which require
+`agent.session_id` (the job id). The claim is accepted when the slot is
+`planned`, and sets the slot's `job_id` to the session id and its state to
+`claimed` in the same transaction, so two clients cannot fill one slot. It
+is also accepted when the slot is `claimed` and its `job_id` equals the
+session id: that is the job re-claiming its own lapsed lease. Without
+`group`, `claim_task` is refused while the task has an `open` group
+(section 4).
 
-`release_task` and `write_handoff` from an actor whose newest claim of the
-task carried a group store the handoff with `group_id` and set the slot
-`ended`. The server derives the group from that claim rather than from an
-argument, so a client needs no new field on these calls and
-`release.pending.json` (`supervisor.rs`, `PendingRelease`) needs none.
-`record_attempt` takes the group the same way, from the claim whose
-`agent.session_id` is the attempt's `job_id`.
+The group of a handoff or an attempt comes from the job id, not from an
+argument. A handoff whose `agent.session_id` is the `job_id` of a slot
+(every supervisor handoff sets it, `supervisor.rs:1511`) is stored with
+that slot's group; an attempt is matched the same way by its `job_id`. A
+client therefore sends no new field on `release_task`, `write_handoff` or
+`record_attempt`, and `release.pending.json` (`PendingRelease`) needs none.
+Matching by job id also keeps two samples of one worker actor apart, which
+matching by actor would not (`last_claimant_without_successor`,
+`handoffs.rs:220-236`, matches by actor).
+
+Slot transitions:
+
+| From | Event | To |
+|---|---|---|
+| `planned` | `claim_task(group, slot)` | `claimed`, `job_id` set |
+| `claimed` | `claim_task(group, slot)` with the same session id | `claimed` (re-claim) |
+| `claimed` | a handoff from the job (`release_task` or `write_handoff`) | `ended` |
+| `claimed` | a release with no handoff from a job that uploaded no attempt: recovery of a job in `dispatching`, `queued` or `starting` (`supervisor.rs:4915-4950`), or `release_prior` after a failed `prepare` (`dispatch.rs:1050-1070`) | `planned`, `job_id` cleared |
+| `claimed` | the job's attempt uploaded with no handoff recorded | `ended` |
+| `claimed`, task has no live lease | `add_group_jobs(replaces: <job id>)` | `replaced` (covers a dead supervisor whose lease was swept and never recovered; the sweeper writes no handoff) |
+| `ended` | `add_group_jobs(replaces: <job id>)` | `replaced` |
+| `planned` | `abandon_group` | removed |
 
 A group handoff is never the task's current handoff. Each query that picks
 the newest handoff skips it: `latest_handoff` (`handoffs.rs:310`),
@@ -212,7 +234,8 @@ dispatch(task, group: "<group id>", workers: ["pi-local"], replaces?: "<job id>"
 A retried `dispatch` after an interruption at any step finds the group file
 for the task, repeats `create_group` with the same id (idempotent), and
 goes on from the lowest `planned` slot. An interruption inside step 5 is
-the single-job case and is settled as today ("Interrupted tool calls").
+the single-job case and is settled as today ("Interrupted tool calls"); its
+release carries no handoff, so the slot returns to `planned`.
 
 ### What a group job takes from the group
 
@@ -239,7 +262,7 @@ group or restores the text.
   "task": "AB-518",
   "base": {"repo": "<url>", "commit": "<sha>"},
   "jobs": [
-    {"id": "<job id>", "slot": 0, "worker": "claude", "branch": "task/ab-518-<job id>", "phase": "running"}
+    {"id": "<job id>", "slot": 0, "worker": "claude", "branch": "task/ab-518-<group id>-<job id>", "phase": "running"}
   ],
   "planned": [{"slot": 1, "worker": "pi-local"}]
 }
@@ -249,14 +272,18 @@ group or restores the text.
 
 The client's background loop that resumes parked experiment tasks
 (`experiment.rs`, `resume`) gains a second pass, for every project and not
-only those in `[resume.projects]`. For each group file whose dispatcher id
-is this client's, it dispatches the lowest `planned` slot when all of these
+only those in `[resume.projects]`. For each group file whose `profile` and
+`client_config` match this client's (the session and socket parts of the
+dispatcher id are not compared, so a lead that ends its session leaves the
+group to the next client on the same profile), it dispatches the lowest `planned` slot when all of these
 hold: the group is `open`; the task is not done or canceled; the task has
 no lease; and the previous job of the group is `done` with no
 `release.pending.json` or `attempt.pending.json` left. A group whose task
 is done or canceled, or whose group is abandoned, has its file removed.
 Without a running client, the lead calls `dispatch(task, group)`; any
 client of the same state directory can, because the group file is there.
+With `[resume] interval_minutes = 0` (`config.rs:341-348`) the loop does not
+run, so neither pass runs and the lead dispatches each slot.
 
 When every slot is `ended` or `replaced`, the server sets the group
 `finished`.
@@ -270,29 +297,33 @@ base, its state, every job's view and the planned slots.
 
 ## 3. Branches
 
-Every group job's local and remote branch is `task/<ref>-<job id>`, created
-at the group's base with `git worktree add -b task/<ref>-<job id> <base>`.
-A group job never pushes to `task/<ref>` or to the handoff's branch. Job
-ids are unique, so two jobs of one task never collide, and every push makes
-a new branch, so `choose_push`'s `Replace` and `Side` plans
-(`dispatch.rs:2598-2617`) do not arise. The job-branch record for such a
-branch has merge `refs/heads/task/<ref>-<job id>`, which the record rule
-(`shared_state.rs`, `branch_matches_merge`) already matches.
+Every group job's local and remote branch is `task/<ref>-<group id>-<job
+id>`, created at the group's base with `git worktree add -b <branch>
+<base>`. A group job never pushes to `task/<ref>` or to the handoff's
+branch. Job ids are unique, so two jobs of one task never collide, and
+every push makes a new branch, so `choose_push`'s `Replace` and `Side`
+plans (`dispatch.rs:2598-2617`) do not arise.
 
-The name is also the form of today's side branch, `<remote_branch>-<job
-id>`, which a single job pushes when the remote branch moved. On the remote
-the two are told apart only through the attempt that names the branch.
-`task/<ref>-g<group>-<job id>` would separate them; with job ids of about
-30 bytes it stays well under `MAX_JOB_BRANCH_LEN`, 120 bytes
-(`shared_state.rs:569`), but the record rule would need a third clause. Not
-decided; see the end.
+The group id in the name, which starts with `g`, separates a group job's
+branch from a single job's side branch, `<remote_branch>-<job id>`, which a
+single job pushes when the remote branch moved. With group and job ids of
+about 30 bytes each, the name stays under `MAX_JOB_BRANCH_LEN`, 120 bytes
+(`shared_state.rs:569`), for a ref of up to about 50 bytes; a longer ref
+fails the dispatch as today. The job-branch record's merge is
+`refs/heads/<branch>`, which the record rule's first clause
+(`shared_state.rs:782`, `branch == m`) already matches. `complete`'s local
+deletes already cover `task/<ref>-*`.
 
 A later job can find an earlier job's branch in the shared repository
 (`git branch -a`) and read its solution. After its push, a group job's
-supervisor deletes the local branch and its remote-tracking ref, so the
-branch is not in the repository's refs. A worker can still list the
-remote's branches with `git ls-remote`; stage 1 does not prevent that, and
-a lead that needs independent attempts reads the trajectories.
+supervisor detaches its worktree's HEAD, if the worktree is kept, and
+deletes the local branch and its remote-tracking ref; git refuses to delete
+a branch checked out in a worktree. This removes the branch from the
+repository's refs, but not every route to the code: a kept worktree's HEAD
+keeps its commits visible to `git log --all` until the worktree is removed,
+and a worker can list the remote's branches with `git ls-remote`. Stage 1
+does not prevent either; a lead that needs independent attempts checks the
+trajectories.
 
 In stage 1 the jobs of a group do not overlap, so AB-193's warnings do not
 arise between them. In stage 2 they do, and AB-193 lands first.
@@ -336,7 +367,7 @@ While a group is `open`, between jobs the task has no lease, and these are
 refused by the server:
 
 - `claim_task` without the group's `group` and `slot`, so neither a single
-  `dispatch` nor a `pickup` takes the task out from under the group;
+  `dispatch` nor a `pickup` claims the task between the group's jobs;
 - a move to `done` by any call (`complete_task`, `update_task`,
   `release_task` with `force`).
 
@@ -422,8 +453,19 @@ Effects, in one database transaction:
 - With `chosen` null, the task goes to `ready`.
 - An `attempt_selected` event with the group, chosen, ranking and reason.
 
+### Reviewing the attempts
+
+The lead reviews each attempt without claiming the task: it fetches the
+attempt's branch from `get_group` or `list_attempts` and checks it out in a
+worktree of its own, then records `review_attempt` as today. `pickup` is
+refused while the group is `open`, and after it finishes `pickup` checks
+out the latest non-group handoff, not an attempt, so the delegate skill's
+review step that starts with `pickup` changes for a group (implementation
+task 8). A lead that claims the task anyway must release it before
+`select_attempt`, which is refused on a leased task.
+
 The lead then merges the chosen branch through a pull request from
-`task/<ref>-<job id>`, and completes the task as today.
+`task/<ref>-<group id>-<job id>`, and completes the task as today.
 
 ## 6. Same-worker samples
 
@@ -465,7 +507,7 @@ with a selection, for opted-in projects:
       "attempt": "<id>", "job": "<id>", "worker": "pi-local",
       "agent": "pi", "model": "<model>", "served_models": [], "model_mismatch": false,
       "outcome": "succeeded", "error": null, "replaced_by": null,
-      "commit": "<sha>", "branch": "task/ab-518-<job id>",
+      "commit": "<sha>", "branch": "task/ab-518-<group id>-<job id>",
       "verdict": "accept", "unsupported_claims": 0,
       "chosen": true, "tier": 0, "excluded": false,
       "trajectory_format": "pi-session-jsonl",
@@ -507,7 +549,7 @@ comparisons for a consumer that builds its own pairs.
 Two pi attempts share a system prompt only if the paths in it match. pi's
 system message includes the working directory, and the client replaces the
 job's worktree path with `/workspace` before upload (`WORKDIR_PLACEHOLDER`,
-`dispatch.rs:113`; "Recording an attempt"), so attempts from different job
+`dispatch.rs:113`, applied at `dispatch.rs:3090-3091`), so attempts from different job
 directories compare equal. Implementation task 6 tests this.
 
 For reading without the admin export, the server's MCP gains
@@ -548,9 +590,14 @@ recovery design; the rules below are what it needs.
 
 The task gets `lease_group_id`. Each `group_jobs` row gains `actor_id`,
 `lease_expires_at` (60 minutes, as `LEASE_MINUTES` in `dispatch.rs:80`),
-`handoff_id`, `attempt_id`, and the states `running`, `succeeded`,
-`failed`, `canceled` and `lost`. The task's `lease_actor_id` is the actor
-that called `claim_group`, which must not be any of the group's worker actors.
+`handoff_id` and `attempt_id`. Stage 1's `claimed` state splits into
+`running` and `lost`, and `ended` records its outcome (`succeeded`,
+`failed`, `canceled`).
+
+`claim_group(task, group, jobs: [{job, slot, actor}])`, called by the
+dispatching client with the lead's token, claims every planned slot at once
+and takes the task's lease for the group. The task's `lease_actor_id` is
+that caller, which must not be any of the group's worker actors.
 
 - Every lease-gated call is refused on a task with `lease_group_id` set,
   for every actor including the holder: `claim_task`, `write_handoff`,
@@ -625,8 +672,10 @@ its acceptance criteria when filed.
    `list_groups`, `get_group`, the `catch_up` kinds.
 3. Client: group dispatch. `workers`, `samples`, `base`, `handoff` and
    `group`; the group file; every `prepare` input of section 2 taken from
-   it; branch `task/<ref>-<job id>` from a commit, with the local branch
-   and tracking ref deleted after the push; the next slot in the resume
+   it; branch `task/<ref>-<group id>-<job id>` from a commit, with the
+   worktree detached and the local branch and tracking ref deleted after
+   the push; `group` and `slot` in `state.json` and on `Secure::claim`'s
+   re-claim, with S2 and S4 re-claim rows in the tests; the next slot in the resume
    loop; `wait_job` and `job_status` on a group id. Tests for each release
    path (finish, the fallback `write_handoff`, the stop path, recovery, a
    resumed `release.pending.json`, an interrupted dispatch) showing the
@@ -641,7 +690,8 @@ its acceptance criteria when filed.
    to the same system prompt. Depends on 2.
 7. Web UI: the group on the task page. Depends on 2.
 8. Skills: the `delegate` skill's procedure for a group (dispatch, review
-   each attempt, select) and the lead skills' handoff fields for groups.
+   each attempt from its branch without `pickup`, select) and the lead
+   skills' handoff fields for groups.
    Depends on 5.
 
 Stage 2 is not filed until the owner decides on it.
@@ -653,7 +703,5 @@ Stage 2 is not filed until the owner decides on it.
   the one base and one prompt but not the simultaneous start.
 - Whether to build stage 2, and against what wall-time difference from the
   twin baseline.
-- The branch name: `task/<ref>-<job id>` (shares today's side-branch form)
-  or a form that marks a group job.
 - Whether `select_attempt` should require every accepted attempt to appear
   in `ranking`, instead of defaulting the rest to one tier.

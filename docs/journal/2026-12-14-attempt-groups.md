@@ -27,7 +27,11 @@ upgrade mid-group does not change it; refusals of other claims and of
 `done` while a group is open; `prepare`'s handoff-derived inputs taken from
 the group. Its finding that pi system prompts differ per job directory was
 disputed: the client replaces the worktree path with `/workspace` before
-upload (`dispatch.rs:113`).
+upload (`WORKDIR_PLACEHOLDER`, `dispatch.rs:113`, applied at
+`dispatch.rs:3090-3091`). The third review of 43f7a85 returned fix first:
+a group job could not re-claim a lapsed lease, and a slot whose job ended
+without a handoff had no state. Both are answered with server-side slot
+transitions; the branch name now carries the group id.
 
 Outcome open: the design is written and waits for a `/cs:review` and the
 owner's approval.
@@ -47,8 +51,9 @@ owner's approval.
 ## Decisions (proposed, for the owner)
 
 - Two stages. Stage 1 runs a group's jobs one after another, each under the
-  ordinary task lease, so leases, task locks and recovery (S1-S14) do not
-  change. Stage 2 (concurrent jobs under job leases) is designed in outline
+  ordinary task lease, so leases and task locks do not change, and
+  recovery (S1-S13) changes only in that a re-claim carries the job's group
+  and slot. Stage 2 (concurrent jobs under job leases) is designed in outline
   and built only if stage 1's wall time is a problem. Reason: the design
   review of 224f4bc found that concurrent jobs under a group lease break
   recovery in four ways (a shared task lock blocks a finder's recovery,
@@ -95,6 +100,6 @@ owner's approval.
 
 ## Left to do
 
-- A second `/cs:review` of the revised design, then owner approval,
+- A design review of the head that returns approve, then owner approval,
   including whether to build stage 2.
 - File the eight stage 1 implementation tasks in the doc's last section.

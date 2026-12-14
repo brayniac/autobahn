@@ -809,8 +809,8 @@ Policy, checked before anything is claimed:
 - The task must have no lease, and no job for it may be running in this
   state directory ("Job supervisors", subsection 5).
 
-Dispatching one task to several workers at once, from one base, is designed in
-`docs/attempt-groups.md` and not implemented.
+Dispatching one task to several workers from one base commit with one prompt is
+designed in `docs/attempt-groups.md` and not implemented.
 
 The config may also set a top-level `dispatch_policy` string: free text on how
 to choose a worker, for example `dispatch_policy = "small tasks whose acceptance
