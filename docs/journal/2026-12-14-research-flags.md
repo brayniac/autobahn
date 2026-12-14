@@ -124,8 +124,9 @@ Decided in the design, with reopen conditions there:
   because a held actor can relabel any proposed task it can see without
   re-proposing it (`update_task` has no creator check).
 - An answer is final once the research tool reads it; a re-read of
-  corrected answers is not chosen (cost: one `get_task` per answered flag
-  per hour). Reopen if wrong answers are reported in the tool's records.
+  corrected answers is not chosen (cost: a paged `search_tasks` per
+  project per hour, which needs task 8, then a `get_task` per changed
+  flag). Reopen if wrong answers are reported in the tool's records.
 - The flag pass gives the model no tools, so the one-MCP-server
   restriction is not needed; a dispatched pi worker is not used. It is its
   own client command, not a step of `maintain`'s `sweep()`, which returns
