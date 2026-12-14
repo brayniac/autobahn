@@ -17,7 +17,17 @@ data. Design only in this entry; the implementation tasks are listed in
 `docs/attempt-groups.md`.
 
 The first draft (224f4bc) ran jobs concurrently under a group lease. Its
-design review returned fix first, which led to the two-stage design.
+design review returned fix first, which led to the two-stage design
+(7c80f6e). The second review of 7c80f6e also returned fix first. Its
+findings changed stage 1: group calls refused while the task is leased
+(new task events after a job's claim make the client's lease check report
+the lease lost, `lease.rs` `allowed`); server-side slots filled by the
+claim; a client group file holding the rendered prompt, so a client
+upgrade mid-group does not change it; refusals of other claims and of
+`done` while a group is open; `prepare`'s handoff-derived inputs taken from
+the group. Its finding that pi system prompts differ per job directory was
+disputed: the client replaces the worktree path with `/workspace` before
+upload (`dispatch.rs:113`).
 
 Outcome open: the design is written and waits for a `/cs:review` and the
 owner's approval.
@@ -28,8 +38,8 @@ owner's approval.
   from the client, because each job's handoff goes into the next job's
   prompt. The design removes that cause for jobs in one group.
 - `2026-11-30-concurrent-dispatch-warnings.md` (shipped) and AB-193 (open)
-  cover branch-config warnings between concurrent jobs. Group jobs always
-  run concurrently in one repository, so AB-193 is listed as a dependency.
+  cover branch-config warnings between concurrent jobs. Stage 1's group
+  jobs do not overlap; stage 2's do, so AB-193 is a dependency of stage 2.
 - No `no-go` entry covers multi-worker dispatch. `grep -rli 'twin\|several workers' docs/journal/`
   matches three entries on 2026-12-14, each incidentally ("contextWindow"
   contains "twin"; the memory-growth no-go says "several workers were").
@@ -73,6 +83,9 @@ owner's approval.
 - One task-lock description shared by a concurrent group's supervisors: a
   finder's recovery takes the lock through a new description and marks
   its lease lost after 60 s.
+- Re-rendering the prompt for each job and comparing hashes: `TPL_TAIL`
+  changes between client releases, so a group spanning an upgrade could
+  never finish. The rendered text is stored instead.
 - In stage 1, holding the task out of review until the last job ends: each
   job is an ordinary job and moves the task as today; the group's state
   says whether the group is complete, and `complete_task` to `done` is
