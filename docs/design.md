@@ -300,10 +300,10 @@ Changes:
 - `TaskState` in `crates/autobahn-types/src/lib.rs` gains a variant. Every
   MCP tool's schema that names a state picks it up.
 - A migration. `tasks.state` has a `CHECK` constraint
-  (`crates/autobahn-server/migrations/0001_init.sql`), which SQLite cannot alter, so the migration
-  rebuilds `tasks`: its columns added since (`in_progress_from` in 0009,
-  `workstream_id` in 0011, `proposed` in 0014), the indexes `tasks_state`,
-  `tasks_lease` and `tasks_workstream`, and the triggers
+  (`crates/autobahn-server/migrations/0001_init.sql`), which SQLite cannot
+  alter, so the migration rebuilds `tasks`: its columns added since (`in_progress_from` in
+  0009, `workstream_id` in 0011, `proposed` in 0014), the indexes
+  `tasks_state`, `tasks_lease` and `tasks_workstream`, and the triggers
   `tasks_workstream_project_insert` and `tasks_workstream_project_update`,
   with foreign keys from `events`, `handoffs`, `attempts` and `task_labels`
   pointing at it. None of migrations 0001 to 0017 rebuilds `tasks`.
