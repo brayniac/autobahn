@@ -5810,10 +5810,10 @@ ruled out "a LaunchAgent/systemd installer with a token file", because the
 token needs writing once per machine and keeping rotated, and a resumed
 attempt waits for a lead's review anyway. Its reopen condition was that
 leads need work done on a machine where no session is connected for hours,
-which is the case this service is for. The rotation cost stays: a rotated token must be
-written to the env file again (Install, below). A resumed dispatch from the
-service spends the worker's billing with no lead present; its attempt still
-waits for a lead's review.
+which is the case this service is for. The rotation cost stays: a rotated
+token must be written to the env file again (Install, below). A resumed
+dispatch from the service spends the worker's billing with no lead present;
+its attempt still waits for a lead's review.
 
 #### The command
 
@@ -5881,8 +5881,8 @@ After each pass the service writes the time to
 service that has stopped passing.
 
 The MCP client does its start-up work and runs its loops whether or not a
-service runs. With both, the work is done by whichever process gets each lock first (Coexistence,
-below).
+service runs. With both, the work is done by whichever process gets each
+lock first (Coexistence, below).
 
 #### Configuration, state directory and token
 
@@ -5911,17 +5911,16 @@ so the service acts as the same actor. Checkpoint records are completed only
 for the actor that wrote them, and the resume pass reads tasks with this
 token; the workers claim with their own tokens from `[workers]`.
 
-What the service cannot use is waited out, not exited on. With no token or
-a client.toml that does not parse, it holds `service.lock` (The command,
-step 3), logs the error once and tries again every interval. An env file
-that cannot be read is waited out the same way before the lock is taken,
-because the env file can set `AUTOBAHN_STATE_DIR`, which locates the lock.
-Each wait ends when the file is fixed or the binary or env file changes
-(which restarts it). An exit
-would make launchd or systemd start it again every 10 s. With `--once` it
-exits 1 instead, so a timer's next run can start. The command line is
-parsed before the env file is read, so `--help` and usage errors are
-answered whatever the file holds.
+What the service cannot use is waited out, not exited on. With no token or a
+client.toml that does not parse, it holds `service.lock` (The command, step
+3), logs the error once and tries again every interval. An env file that
+cannot be read is waited out the same way before the lock is taken, because
+the env file can set `AUTOBAHN_STATE_DIR`, which locates the lock. Each wait
+ends when the file is fixed or the binary or env file changes (which
+restarts it). An exit would make launchd or systemd start it again every 10
+s. With `--once` it exits 1 instead, so a timer's next run can start. The
+command line is parsed before the env file is read, so `--help` and usage
+errors are answered whatever the file holds.
 
 #### Install
 
@@ -5971,17 +5970,17 @@ its workers need):
    `systemctl --user enable --now <unit>`, and `loginctl enable-linger`).
    It does not run them, so install changes only files and can be re-run.
 
-`--name` defaults to the state directory's last path component
-(`autobahn` for `~/.local/state/autobahn`). Install refuses to replace an
-existing unit that does not name this state directory's env file, unless
-`--force`. `--print` writes nothing and prints the env file, then the unit.
-In the env file it prints, `<redacted>` replaces the value of
-`AUTOBAHN_TOKEN`, of every worker's `token_env`, and of every variable
-outside `dispatch::BASE_ENV` and the fixed list in step 2. A worker's
-`env` name or an `--env` name outside those lists (an API key, say) is
-redacted; one on them (`CLAUDE_CONFIG_DIR`, `PATH`, `AUTOBAHN_URL`,
-`SYSTEMSLAB_URL`) is shown, so a URL with credentials in it is printed.
-The env file on disk holds every value.
+`--name` defaults to the state directory's last path component (`autobahn`
+for `~/.local/state/autobahn`). Install refuses to replace an existing unit
+that does not name this state directory's env file, unless `--force`.
+`--print` writes nothing and prints the env file, then the unit. In the env
+file it prints, `<redacted>` replaces the value of `AUTOBAHN_TOKEN`, of
+every worker's `token_env`, and of every variable outside
+`dispatch::BASE_ENV` and the fixed list in step 2. A worker's `env` name or
+an `--env` name outside those lists (an API key, say) is redacted; one on
+them (for example `CLAUDE_CONFIG_DIR`, `PATH`, `AUTOBAHN_URL` or
+`SYSTEMSLAB_URL`) is shown, so a URL with credentials in it is printed. The
+env file on disk holds every value.
 
 Supervisors and workers started by the service inherit the unit's
 resources. `ProcessType` unset would give the agent launchd's background

@@ -191,11 +191,10 @@ pub fn render_env_file(vars: &[(String, String)]) -> Result<String> {
 /// state directory: a second waits for the first's `service.lock`, trying
 /// again every interval (with `--once`, it exits 0). Exits 75 when its
 /// binary or env file changes on disk, for launchd or systemd to start it
-/// again. A config it
-/// cannot use (no token, a client.toml or env file that does not parse) is
-/// logged and waited out, not exited on (with `--once`, it exits 1). See
-/// `service install --help` to install it as a launchd agent or systemd
-/// user unit, and docs/design.md, "The client service".
+/// again. A config it cannot use (no token, a client.toml or env file that
+/// does not parse) is logged and waited out, not exited on (with `--once`,
+/// it exits 1). See `service install --help` to install it as a launchd
+/// agent or systemd user unit, and docs/design.md, "The client service".
 struct RunArgs {
     /// `NAME=VALUE` lines set in this process's environment before the
     /// other options are read; `service install` writes it. No quoting: the
@@ -693,10 +692,11 @@ struct InstallArgs {
     #[arg(long = "env", value_name = "NAME")]
     env: Vec<String>,
     /// Print the env file and the unit; write nothing. In the env file,
-    /// AUTOBAHN_TOKEN, every worker's `token_env` and every variable outside
-    /// the base environment and the captured list are redacted; a worker
-    /// `env` or `--env` name on those lists (CLAUDE_CONFIG_DIR, PATH,
-    /// AUTOBAHN_URL, SYSTEMSLAB_URL) is shown.
+    /// AUTOBAHN_TOKEN, every worker's `token_env` and every variable other
+    /// than the standard ones (PATH, HOME, the locale and XDG variables, the
+    /// AUTOBAHN_* settings, CLAUDE_CONFIG_DIR, SYSTEMSLAB_URL) are
+    /// redacted, including a worker `env` or `--env` value; a standard
+    /// variable a worker lists is shown.
     #[arg(long)]
     print: bool,
     /// Replace a unit of the same name that runs another state directory's
