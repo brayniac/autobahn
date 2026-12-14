@@ -3604,12 +3604,22 @@ async fn overlapping_jobs_do_not_report_each_others_branch_config() {
     ];
     for (id, own, other) in cases {
         let j = d.wait(id, Duration::from_secs(30)).await.unwrap();
-        assert_eq!(j.state, JobState::Succeeded, "{} {:?} {:?}", own, j.error, j.warnings);
+        assert_eq!(
+            j.state,
+            JobState::Succeeded,
+            "{} {:?} {:?}",
+            own,
+            j.error,
+            j.warnings
+        );
         for w in &j.warnings {
             assert!(!w.contains("config"), "{w}");
             // The other job's branch, set up or cleaned up while this one ran
             // is that job's own business, not this job's warning.
-            assert!(!w.contains(other), "the job {own} was told about {other}: {w}");
+            assert!(
+                !w.contains(other),
+                "the job {own} was told about {other}: {w}"
+            );
         }
     }
 }

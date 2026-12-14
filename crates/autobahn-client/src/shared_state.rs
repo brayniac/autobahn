@@ -384,7 +384,11 @@ const MAX_JOURNAL_BYTES: u64 = 1 << 16;
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Note {
     /// A process wrote a job branch's two entries for a branch it created.
-    Set { branch: String, remote: String, merge: String },
+    Set {
+        branch: String,
+        remote: String,
+        merge: String,
+    },
     /// A process removed a job branch's entries, as its cleanup does.
     Removed { branch: String },
 }
@@ -396,12 +400,11 @@ impl Note {
     fn line(&self) -> String {
         let hex = |s: &str| s.bytes().map(|b| format!("{b:02x}")).collect::<String>();
         match self {
-            Note::Set { branch, remote, merge } => format!(
-                "set {} {} {}\n",
-                hex(branch),
-                hex(remote),
-                hex(merge)
-            ),
+            Note::Set {
+                branch,
+                remote,
+                merge,
+            } => format!("set {} {} {}\n", hex(branch), hex(remote), hex(merge)),
             Note::Removed { branch } => format!("removed {}\n", hex(branch)),
         }
     }
@@ -419,7 +422,9 @@ impl Note {
                     merge: unhex(merge)?,
                 })
             }
-            "removed" => Some(Note::Removed { branch: unhex(f.next()?)? }),
+            "removed" => Some(Note::Removed {
+                branch: unhex(f.next()?)?,
+            }),
             _ => None,
         }
     }
@@ -441,8 +446,10 @@ fn append_note(common: &Path, note: &Note) {
     let Some(dir) = open_job_branch_dir(common, true).ok() else {
         return;
     };
-    let Ok(mut f) = dir.open_file(JOURNAL_FILE, libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND)
-    else {
+    let Ok(mut f) = dir.open_file(
+        JOURNAL_FILE,
+        libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND,
+    ) else {
         return;
     };
     if !f.metadata().is_ok_and(|m| m.is_file()) {
@@ -743,9 +750,12 @@ pub async fn forget_job_branch(repo: &Repo, branch: &str) {
         // The directory stays: removing it races with another process's
         // `register_job_branch` between its `mkdirat` and its open of the
         // directory.
-        append_note(&common, &Note::Removed {
-            branch: branch.to_string(),
-        });
+        append_note(
+            &common,
+            &Note::Removed {
+                branch: branch.to_string(),
+            },
+        );
         if let Ok(mut s) = JOB_BRANCHES.lock() {
             s.remove(&(common, branch.to_string()));
         }
@@ -1318,9 +1328,9 @@ impl Snapshot {
         let noted = self.noted_since(before);
         let mut by_branch: BTreeMap<&str, (Option<&str>, Option<&str>)> = BTreeMap::new();
         for k in self.new_record_keys(before) {
-            let Some(b) = branch_of_key(k).filter(|b| {
-                !before.existed_unrecorded(b) && !noted.contains(b)
-            }) else {
+            let Some(b) =
+                branch_of_key(k).filter(|b| !before.existed_unrecorded(b) && !noted.contains(b))
+            else {
                 continue;
             };
             let v = self.branch_keys[k].as_str();
@@ -1362,11 +1372,30 @@ impl Snapshot {
 
     /// The branches whose job-branch entries a journal line written between the
     /// two snapshots accounts for: another autobahn process set them up or
-    /// removed them while this job ran. A worker can append to the journal too,
-    /// so this is a way of telling the two apart, not a proof.
+    /// removed them while this job ran. A `set` line accounts for a branch only
+    /// when its values are the ones the config holds now, so a line another
+    /// process wrote for a branch does not account for a value a worker changed
+    /// on it. A worker can append to the journal too, so this is a way of
+    /// telling the two apart, not a proof; it only ever drops a warning.
     fn noted_since<'a>(&'a self, before: &'a Snapshot) -> BTreeSet<&'a str> {
         self.notes
             .difference(&before.notes)
+            .filter(|n| match n {
+                Note::Set {
+                    branch,
+                    remote,
+                    merge,
+                } => {
+                    let value = |suffix: &str| {
+                        self.branch_keys
+                            .get(&format!("branch.{branch}.{suffix}"))
+                            .map(String::as_str)
+                    };
+                    value("remote") == Some(remote.as_str())
+                        && value("merge") == Some(merge.as_str())
+                }
+                Note::Removed { .. } => true,
+            })
             .map(Note::branch)
             .collect()
     }
@@ -1959,9 +1988,12 @@ mod tests {
             .await
             .unwrap();
         let common = common_dir(&r).await.unwrap();
-        append_note(&common, &Note::Removed {
-            branch: "task/y".into(),
-        });
+        append_note(
+            &common,
+            &Note::Removed {
+                branch: "task/y".into(),
+            },
+        );
         let path = common.join(JOB_BRANCH_DIR).join(JOURNAL_FILE);
         std::fs::OpenOptions::new()
             .append(true)
@@ -1983,9 +2015,12 @@ mod tests {
             ]
         );
         for i in 0..4000 {
-            append_note(&common, &Note::Removed {
-                branch: format!("task/{i}"),
-            });
+            append_note(
+                &common,
+                &Note::Removed {
+                    branch: format!("task/{i}"),
+                },
+            );
         }
         assert!(
             std::fs::metadata(&path).unwrap().len() <= MAX_JOURNAL_BYTES,
@@ -2118,7 +2153,10 @@ mod tests {
         let after = Snapshot::take(&r).await.unwrap();
         assert!(after.changes_since(&before).is_empty());
         assert!(
-            !after.removed_since(&before).iter().any(|l| l.contains("task/d"))
+            !after
+                .removed_since(&before)
+                .iter()
+                .any(|l| l.contains("task/d"))
         );
         // d: one key removed, the other kept, with the record and the branch gone.
         plant(t.path(), "task/d", "origin", "refs/heads/task/d");

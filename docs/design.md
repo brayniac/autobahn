@@ -973,7 +973,12 @@ made: the supervisor died before it".
 
 Job-branch entries: dispatch writes `branch.<b>.remote` and `branch.<b>.merge`
 for each job branch. Several client processes can dispatch into one repository
-at once, so one process's job would otherwise report another's entries.
+at once, so one process's job would otherwise report another's entries. Two
+jobs dispatched into one repository overlap in their runs, and each one's finish
+compares the repository's shared state before and after its own worker: without
+something to tell the two apart, every overlap made both jobs report the other's
+branch setup as a change made during its own job, and a warning that is always
+there is a warning that is read as never.
 
 Before writing the config, dispatch writes a record file (remote and merge) for
 the branch in `autobahn-job-branches` in the repository's common git
@@ -984,6 +989,24 @@ sweep removes the record with the kept worktree ("Job directories"), and
 `complete` removes the record of each local branch it deletes. A branch deleted
 any other way keeps its record.
 
+Alongside the record files, every process that sets or removes a job branch's
+entries appends one line to `autobahn-job-branches/journal` in the same
+directory: what it did (`set <hex branch> <hex remote> <hex merge>`, or
+`removed <hex branch>`), every field hex so no value can add a field. The
+journal is append-only, so it holds the other processes' writes of *this* job's
+run, which the record files cannot: a record says what a branch's entries are
+now, and a record removed by a job's cleanup is gone by the time another job's
+finish looks. Each snapshot reads it, and a branch whose entries a line appended
+between the two snapshots accounts for is not reported at all — not as "config:
+changed", not on the informational line, not as a removal. A `set` line accounts
+for a branch only when its values are the ones the config holds by the later
+snapshot, so a line another process wrote for a branch does not account for a
+value a worker changed on it. A journal that cannot be read has no lines, so
+nothing is silenced; it is trimmed to its last half past 64 KiB, so it cannot
+grow without bound. A worker can append to it as well, so this is a way of
+telling the two apart, not a proof, and it only ever drops a warning: an entry
+no line explains is reported exactly as before.
+
 A worker can write record files, so a record never makes a change silent.
 Entries are handled by who created the branch:
 
@@ -991,9 +1014,12 @@ Entries are handled by who created the branch:
   process's memory, which a worker cannot change. When they match, the entries
   are not reported, whatever the branch's name or merge is. Only branches this
   process created are silent; entries matching only a record are listed on the
-  informational line.
+  informational line, unless a journal line appended during the job accounts for
+  them.
 - Another process's branch is matched against its record. An entry that appeared
-  during the job and matches is not reported as "config: changed". It is listed
+  during the job and matches is not reported as "config: changed". When no
+  journal line appended during the job accounts for the branch — a worker wrote
+  the record, or another client's process did not journal it — it is listed
   on its own warning line: "Branch upstreams set during the job that match
   another autobahn job's record (check if you did not expect another dispatch):
   `<branch> -> <remote> <merge>`". A branch with only one of the two keys is
@@ -1014,11 +1040,15 @@ Entries are handled by who created the branch:
   and after the job both keys and the local branch are gone, that matches what
   another job's cleanup does. The record file may remain, because cleanup runs
   `git branch -D`, which removes the branch and its config section, before it
-  removes the record. It is listed on its own line:
+  removes the record. A `removed` journal line appended during the job accounts
+  for it the same way. Otherwise it is listed on its own line:
   "Job-branch upstreams removed during the job that matched another autobahn
   job's record: `<branch> (<remote> <merge>)`". A worker can forge such a
   removal, and it then appears on that line. A key or the local branch left
-  is "config: changed".
+  is "config: changed". A worker that sets *another* job's branch remote to a
+  value that does not match its record is reported as "config: changed",
+  whatever the journal says: the journal accounts for the entries a process
+  wrote for a branch it created, not for a value that contradicts a record.
   Dispatch never changes an existing value.
 
 A record matches only when the recorded merge is `refs/heads/<branch>` or the
@@ -1183,12 +1213,14 @@ prevent:
 - `info/grafts` (git still honours it), `rr-cache` (creating it enables
   rerere for the user's merges), `shallow` and `objects/info/alternates`. Not
   compared.
-- Records in `autobahn-job-branches`: a worker can write a record and the
-  config for a branch this process did not create, tied to its merge as
-  described above (not `main` or `master`) with a configured remote name. That
-  makes the branch's upstream appear in the informational warning line, never
-  silently. Branches this process created are compared against memory, and
-  nothing else is exempted.
+- Records in `autobahn-job-branches`, and the `journal` beside them: a worker
+  can write a record and the config for a branch this process did not create,
+  tied to its merge as described above (not `main` or `master`) with a
+  configured remote name. That makes the branch's upstream appear in the
+  informational warning line, never silently — unless a journal line appended
+  during the job accounts for the branch, which is how another client's own
+  dispatch stops being this job's warning. Branches this process created are
+  compared against memory, and nothing else is exempted.
 - `refs/replace`. Reported. The client reads the pushed tip with
   `--no-replace-objects`.
 - Other branches' refs, tags, stashes, `packed-refs`, `refs/remotes`, and

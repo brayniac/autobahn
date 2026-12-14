@@ -354,6 +354,22 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ### Fixed
 
+- autobahn-client: two jobs dispatched into one repository each reported the
+  other's branch setup as a change made during its own job (AB-193). Each job's
+  finish compares the repository's shared state before and after its worker, so
+  the other job's `branch.<b>.remote` and `.merge`, written by its supervisor's
+  `git worktree add`, and the removal of them by its cleanup, both landed in the
+  first job's warnings ("Branch upstreams set during the job that match another
+  autobahn job's record", "Job-branch upstreams removed during the job that
+  matched another autobahn job's record"). It fired on every overlap, so the
+  lines were read as noise and stopped saying anything about a worker that
+  dispatched or rewired another job's branch. Every process that sets or removes
+  a job branch's entries now appends one line to
+  `<common>/autobahn-job-branches/journal`, and a branch whose entries a line
+  appended during the job accounts for is not reported. A `set` line accounts
+  for a branch only when its values are the ones the config holds at the end of
+  the job, so a worker that sets another job's branch remote is still reported
+  as "config: changed", and an entry no line explains is reported as before.
 - autobahn-client: a dispatched job pushed wherever `remote.<r>.pushurl` or
   `url.<base>.pushInsteadOf` pointed at the end of the job, including a value
   its worker had set, in 0.1.25 and earlier. Every push URL is now compared with
