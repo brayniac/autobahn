@@ -11,8 +11,9 @@ and a `v<digit>` tag builds the server's Debian package.
   or older client lists a schema-2 job with a warning that a newer client
   wrote it, and does not recover or cancel it. Upgrade every client that
   shares a state directory (the MCP servers of every profile, the CLI and
-  the hooks) together. A job a 0.1.26 or older supervisor left is recovered by the
-  new client, which upgrades its state file to schema 2 first.
+  the hooks) together. A job a 0.1.26 or older supervisor left is
+  recovered by the new client, which upgrades its state file to schema 2
+  first.
 - autobahn-client: on Linux, dispatch refuses a kernel older than 5.3,
   which has no `pidfd_open` for recovery to watch a worker with.
 
@@ -53,6 +54,14 @@ and a `v<digit>` tag builds the server's Debian package.
   - A git command that finds `.git/config` locked is retried for up to 30 s,
     up from 5 s, since about a dozen recoveries can end jobs in one
     repository at once after a restart.
+
+### Fixed
+
+- The web UI's project board showed no backlog cards in projects with more
+  than about 100 open tasks, in 0.1.26 and earlier. Its cards came from the
+  first 100 open tasks, ordered by state, so backlog was cut first (AB-521).
+  Each column now shows up to 20 cards and a "+N more" link to
+  `?state=<state>`, which lists up to 500 of that state's tasks.
 
 ## 0.1.26 - 2026-12-13
 

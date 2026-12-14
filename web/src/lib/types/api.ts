@@ -197,13 +197,27 @@ has_summary: boolean,
  */
 ws_filter: string | null, 
 /**
+ * The board without `?ws=`, keeping a known `?state=`.
+ */
+ws_clear_href: string, 
+/**
  * Set when `?ws=` names no workstream in the project; the board is empty.
  */
 ws_note: string | null, 
 /**
- * Open tasks the board leaves out (the brief returns at most 100).
+ * The column `?state=` narrows the board to, by title, or an unknown
+ * value as given. `None` without `?state=`.
  */
-missing: number, columns: Array<BoardColumn>, 
+state_filter: string | null, 
+/**
+ * The board without `?state=`, keeping a known `?ws=`.
+ */
+state_clear_href: string, 
+/**
+ * Set when `?state=` names no column (the board is empty), or has more
+ * tasks than the board lists.
+ */
+state_note: string | null, columns: Array<BoardColumn>, 
 /**
  * The workstream legend, in creation order.
  */
@@ -213,16 +227,31 @@ workstreams: Array<WsRow>,
  */
 usage: Report, heatmaps: Heatmaps, 
 /**
- * The offered periods as links that keep a known `?ws=`.
+ * The offered periods as links that keep a known `?ws=` and `?state=`.
  */
 period_links: Array<PeriodLink>, events: Array<EventRow>, docs: Array<DocRow>, };
 
 export type BoardColumn = { title: string, 
 /**
- * Tasks in this state, which may exceed `cards.len()` when the brief's
- * open-task list is truncated.
+ * Tasks in this state (and in the `?ws=` workstream), which may exceed
+ * `cards.len()`.
  */
-count: number, cards: Array<BoardCard>, };
+count: number, cards: Array<BoardCard>, 
+/**
+ * The link to the tasks the column leaves out. `None` when it shows them
+ * all, and on a `?state=` board.
+ */
+more: MoreLink | null, };
+
+export type MoreLink = { 
+/**
+ * Tasks in the column's state that have no card.
+ */
+count: number, 
+/**
+ * `/p/KEY?state=<state>`, with `ws=` when the board has one.
+ */
+href: string, };
 
 export type WsTag = { name: string, slug: string, color: number, };
 
