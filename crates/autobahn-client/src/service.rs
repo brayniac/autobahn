@@ -250,12 +250,13 @@ fn own_path() -> Result<PathBuf> {
 }
 
 /// The path `argv0` names, given `PATH`, the current directory and
-/// `current_exe`:
-/// - absolute: `argv0`, when it is a file;
+/// `current_exe`, checking that it names a file with `exe`'s device and
+/// inode (following symlinks):
+/// - absolute: `argv0`, when it matches `exe`;
 /// - no `/` (a shell passes the name as typed): the first `PATH` entry
-///   holding a file of that name that is `exe` (same device and inode,
-///   following symlinks), by the path found, not its target;
-/// - relative with a `/`: `argv0` joined to `cwd`, when it is a file;
+///   holding a file of that name that matches `exe`, by the path found, not
+///   its target;
+/// - relative with a `/`: `argv0` joined to `cwd`, when it matches `exe`;
 /// - otherwise `exe`.
 fn resolve_own_path(
     argv0: &Path,
@@ -268,7 +269,7 @@ fn resolve_own_path(
         _ => false,
     };
     if argv0.is_absolute() {
-        if argv0.is_file() {
+        if same_file(argv0) {
             return argv0.to_path_buf();
         }
     } else if !argv0.as_os_str().as_encoded_bytes().contains(&b'/') {
@@ -286,7 +287,7 @@ fn resolve_own_path(
         }
     } else if let Some(c) = cwd {
         let p = c.join(argv0);
-        if p.is_file() {
+        if same_file(&p) {
             return p;
         }
     }
@@ -1266,7 +1267,9 @@ mod tests {
         let (_t, root, real, link) = install_tree();
         let got = resolve_own_path(Path::new("bin/autobahn-client"), None, Some(&root), &real);
         assert_eq!(got, link);
-        // Not a file there, or no current directory: `current_exe`.
+        // A different existing file, not a file there, or no current directory: `current_exe`.
+        let got = resolve_own_path(Path::new("other/autobahn-client"), None, Some(&root), &real);
+        assert_eq!(got, real);
         let got = resolve_own_path(Path::new("nope/autobahn-client"), None, Some(&root), &real);
         assert_eq!(got, real);
         let got = resolve_own_path(Path::new("bin/autobahn-client"), None, None, &real);
@@ -1274,9 +1277,11 @@ mod tests {
     }
 
     #[test]
-    fn own_path_of_an_absolute_path_is_that_path() {
+    fn own_path_of_an_absolute_path_must_be_this_binary() {
         let (_t, root, real, link) = install_tree();
         assert_eq!(resolve_own_path(&link, None, None, &real), link);
+        let other = root.join("other/autobahn-client");
+        assert_eq!(resolve_own_path(&other, None, None, &real), real);
         let gone = root.join("bin/gone");
         assert_eq!(resolve_own_path(&gone, None, None, &real), real);
     }
