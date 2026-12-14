@@ -396,10 +396,11 @@ added with `ALTER TABLE ... ADD COLUMN` (as migration 0014 added those two),
 default off, set by `autobahn-admin actor-flags HANDLE [--agent NAME]
 on|off`, needing no restart. It is on for the research tool's actor on each
 server. The label alone is not enough: a held actor may change the labels of
-its own proposed task without re-proposing it (`update_task` in
-`service/tasks.rs`), so the maintainer's triage worker, which is held
-because it reads untrusted GitHub text, could otherwise label a task it
-filed `research-flag` and take it out of `attention` and "Needs you". The
+any proposed task it can see without re-proposing it (`update_task` in
+`service/tasks.rs` re-proposes only a task that is not proposed, and does
+not check who created it), so the maintainer's triage worker, which is held
+because it reads untrusted GitHub text, could otherwise label any proposed
+task `research-flag` and take it out of `attention` and "Needs you". The
 label name is a constant in the server, as `NEEDS_OWNER_LABEL` is
 (`web/mod.rs`).
 
@@ -470,8 +471,8 @@ All in `crates/autobahn-server` and the web UI it serves.
   `service/attention.rs`), and one item per flag would put about 1,190
   items in every call after one research run. The flag counts are in the
   brief's `inbox` and on the overview. The overview's "Needs you" count is
-  built from `attention` items, so flags leave the badge with no change to
-  `status_badge`.
+  built from `attention` items, so flags leave that badge with no change to
+  its rule.
 - The Inbox page (`inbox_data` in `web/mod.rs`) reads `attention` and
   calls `resolve_task` once per item, so it follows: it lists other
   proposed tasks as now, and adds a "Research flags" table with one row per
@@ -496,7 +497,9 @@ All in `crates/autobahn-server` and the web UI it serves.
   open flags from the brief's `inbox`. The badge's Ready and Quiet rules
   read `counts`, so they ignore the inbox, and a project whose only open
   tasks are flags reads Quiet with the reason "no open tasks, N research
-  flags".
+  flags". `status_badge` (`web/mod.rs`) reads only `attention` and `counts`
+  today, so it gains the open-flag count as an argument for that reason;
+  its rules do not change.
 - The new fields go in `OverviewRow`, the board data and `InboxData` in
   `web/app.rs`, which `ts_rs` generates into `web/src/lib/types/api.ts`,
   rendered by `Overview.svelte`, `Project.svelte` and `Inbox.svelte`.
@@ -524,20 +527,28 @@ Per flag, with the actor held and no server change:
 | Answer | Calls | What each does |
 |---|---|---|
 | read | one `search_tasks` with `detail: "full"` per batch, or `get_task` | the body (abstract) and `updated_at`, which `accept_task` needs |
-| accept (relevant) | 2 | `accept_task` with `updated_at`; `log_progress` with one sentence |
-| decline (not relevant) | 2 | `update_task` with `state: "canceled"` and the whole label list plus `not-relevant`, in one call; `log_progress` with one sentence |
+| accept (relevant) | 2 | `log_progress` with one sentence; then `accept_task` with `updated_at` |
+| decline (not relevant) | 2 | `log_progress` with one sentence; then `update_task` with `state: "canceled"` and the whole label list plus `not-relevant`, in one call |
 
 `complete_task` refuses a proposed task, and an accepted flag is not
 finished but new backlog work, so the sentence goes in a progress note.
-`log_progress` needs no lease. A decline replaces the label list with the
-one the lead read plus `not-relevant`, so a label added after the read is
-dropped. The judging sweep is the only automated writer of labels on a
-flag; a label it writes while a lead step runs can be dropped this way, and
-the lead step then answers that flag without the verdict, which is
-accepted. An accept needs no `relevant` label: the
-`task_accepted` event records it, and the research tool reads that (change
-2 below). The tool reads the sentence from the newest `progress` event by
-the answering actor after the accept or decline.
+`log_progress` needs no lease. The note is written first: the research tool
+reads an answer as soon as it exists (hourly, `researcher-feedback.timer` in
+its `docs/design-feedback.md`), and a note written after that read is never
+read (change 2 below). `log_progress` does not move `updated_at`
+(`service/tasks.rs`), so the `updated_at` the lead read still passes
+`accept_task`'s check. If the accept or decline is then refused, the note
+stands with no answer; the lead reads the flag again and answers it, and the
+note already written counts as the reason. A decline replaces the label list
+with the one the lead read plus `not-relevant`, so a label added after the
+read is dropped. Apart from the measurement's `agreement-sample` label,
+written before any lead reads the sample, the judging pass is the only
+automated writer of labels on a flag; a label it writes while a lead step
+runs can be dropped this way, and the lead step then answers that flag
+without the verdict, which is accepted. An accept needs no `relevant` label:
+the `task_accepted` event records it, and the research tool reads that
+(change 2 below). The tool reads the sentence from the newest `progress`
+event by the answering actor at or before the accept or decline.
 
 Weighed and not chosen: a one-write form, with `labels` and `note` on
 `accept_task` and a new `decline_task(task, updated_at, labels, note)`. It
@@ -566,27 +577,48 @@ so steps 1 and 2 apply on each server it posts to.
    released on that server: before it, each new flag counts toward "Needs
    you" in every project it reaches, and the Inbox page and `attention` list
    each one.
-2. Its feedback reading (`answer` and `run_feedback` in its `src/post.rs`):
-   - a task with a `task_accepted` event is relevant, with the accepting
-     actor and the event's time as source and time;
-   - a task that is `canceled` and still `proposed: true` was declined, and
-     is not relevant, with the declining event's actor and time, whether or
-     not it carries `not-relevant`;
-   - when both exist (a decline reopened with `accept_task`), the later
-     event decides;
-   - the reason is the newest `progress` note by the same actor after that
-     event; with none, the answer is recorded with no reason;
-   - a task that is `done` or `canceled` and was never proposed is read as
-     today, so the flags answered the old way keep their answers;
-   - an open proposed task is open, as today.
+2. Its feedback reading (`answer` and `run_feedback` in its `src/post.rs`).
+   An accept is a `task_accepted` event; a decline is a `task_updated`
+   event with `declined: true` (`update_task` in `service/tasks.rs`).
+   - A task that is open (not `done` or `canceled`) and proposed is
+     waiting, and is not read, as today. This covers an accepted flag that
+     a held actor's label edit has made proposed again.
+   - Otherwise, if the task has an accept or a decline, the newest of them
+     at the time of the read is the answer: an accept is relevant, a
+     decline not relevant, whether or not it carries `not-relevant`. Source
+     and time are that event's actor and time.
+   - The reason is the newest `progress` note by the same actor at or
+     before that event; with none, the answer is recorded with no reason.
+   - A task that is `done` or `canceled` and has neither event is read as
+     today, so the flags answered the old way keep their answers.
+   - An answer once read is final. `run_feedback` reads only tasks with no
+     `feedback` row, so a later change is not seen: a decline reversed by
+     `accept_task` after the read stays not relevant, and an accepted flag
+     canceled later stays relevant. Decided here as accepted: a reversal is
+     a lead correcting its own answer, and re-reading every answered flag
+     each hour would cost one `get_task` per flag ever answered. Cost: the
+     tool's records keep a wrong answer that autobahn shows corrected, and
+     the weekly audit under "Cadence" can measure such errors but not
+     correct them. Reopen if the audit or a lead reports wrong answers in
+     the tool's records; the change then is a re-read of flags whose
+     autobahn `updated_at` is newer than their `feedback` row.
+   Precedence in the two cases where answers and edits cross:
+   - A held actor's label edit (the judging sweep's `judged-*` label, under
+     owner question 3's first option) lands on a flag a lead has just
+     accepted. The edit re-proposes it (`update_task` re-proposes a task
+     that is not proposed, in `backlog`, unleased). If the tool read the
+     accept first, the accept is final; if not, the flag is waiting again,
+     the lead step lists it, and the lead's next accept or decline is the
+     newest answer. Cost: one more lead read of that flag. The sweep reads
+     `proposed` before writing, so only a write inside that gap hits it.
+   - A lead declines a flag and later accepts it (`accept_task` takes a
+     declined task). Before the tool's read the accept is the newest
+     answer; after it, the decline stands, as above.
    It must be deployed on every instance before any lead declines a flag on
    that instance's server: the current reading records a canceled task as
    no answer and never reads it again (`run_feedback`), so a decline read by
    the old code is lost for good. An accept read by the old code is not
-   lost: the task is still open, so it is read again after the upgrade. A
-   note written after the tool has read the answer is not read; the lead
-   step writes the note immediately after the accept or decline, and the
-   tool reads once a run.
+   lost: the task is still open, so it is read again after the upgrade.
 3. The flag body (`task_body`): replace "How to answer" (add a label,
    complete the task, a canceled task is no answer) with accept for
    relevant and decline for not relevant, each followed by one sentence as
@@ -650,17 +682,18 @@ measurement needs lead answers.
 Lead step (until a sweep is trusted). `lead-resume` gains a step run when
 nothing is in review, no dispatch is waiting and no job has finished
 unreviewed: read the brief's `inbox`; if it has open flags, list up to 10
-with `search_tasks` (`project`, `label: "research-flag"`, `proposed: true`,
-`detail: "full"`, `limit: 10`), read each, and answer it as in "Answering a
-flag". Stop as soon as other work arrives. `lead-suspend` carries the inbox
-count into the lead handoff. `search_tasks` orders by priority and then by
-newest change, so strong flags come first and, within a priority, the
-newest; while flags arrive faster than leads answer them, the oldest weak
-flags wait indefinitely (no expiry, decision 4). Decided here: accepted,
-because the research tool reads an answer whenever it is given and an old
-flag is not more likely to be relevant than a new one. Reopen if the owner
-wants flags answered oldest first, which needs an order option on
-`search_tasks`.
+with `search_tasks` (`project`, `label: "agreement-sample"`, `proposed:
+true`, `detail: "full"`, `limit: 10`), then fill the rest of the 10 with the
+same call on `label: "research-flag"`, skipping refs already listed; read
+each, and answer it as in "Answering a flag", note first. Stop as soon as
+other work arrives. `lead-suspend` carries the inbox count into the lead
+handoff. `search_tasks` orders by priority and then by newest change, so
+strong flags come first and, within a priority, the newest; while flags
+arrive faster than leads answer them, the oldest weak flags wait
+indefinitely (no expiry, decision 4). Decided here: accepted, because the
+research tool reads an answer whenever it is given and an old flag is not
+more likely to be relevant than a new one. Reopen if the owner wants flags
+answered oldest first, which needs an order option on `search_tasks`.
 
 Sweep (once trusted). The `maintain` sweep cannot host it as it is:
 
@@ -673,70 +706,127 @@ Sweep (once trusted). The `maintain` sweep cannot host it as it is:
 - the `maintain` skill text is compiled into the client (`maintain::SKILL`),
   so a skill change reaches a sweep worker only with a client release.
 
-So a sweep is an AB client task: a flag pass that runs whether or not the
-GitHub diff is empty, under a worker check that admits the local worker.
-That check exists to stop GitHub writes; a flag pass needs only the
-autobahn server, so the same restriction to one MCP server applies, and the
-model need not be `claude-code`.
+So a sweep is an AB client change: a flag pass in `autobahn-client
+maintain` that runs whether or not the GitHub diff is empty. It is not a
+dispatched agent. The one-MCP-server restriction cannot be enforced on a
+non-`claude-code` worker: `triage_worker_problems` refuses any other agent
+because it cannot check that agent's tool allowlist, and a pi worker run
+on untrusted abstracts would have its shell and file tools. So the flag
+pass gives the model no tools. The client reads the open flags with
+`search_tasks`, sends each flag's inputs (as in the measurement below) to
+the inference gateway the local workers use, with a fixed prompt, parses
+a verdict and a sentence from the reply, and makes the autobahn calls
+itself with its own token. A reply that does not parse leaves the flag
+for the lead step. Because the model has no tools, the worst an abstract
+written to mislead it can do is produce a wrong verdict; and the pass
+sends the model exactly the inputs the measurement used, so the measured
+agreement is the agreement of the pass.
 
-A dispatched worker cannot accept or decline: its token is held or a worker
-token, and accepting or declining needs a trusted actor with `can_accept`
-("Intake gate"). A dedicated trusted triage actor does not fix that under
-dispatch: dispatch records attempts with the worker's token, and
-`record_attempt` sets `can_accept` false for the recording actor
-(`service/training.rs`), so such an actor loses it after its first run.
-What the sweep does is owner question 3:
+A dispatched worker could not accept or decline in any case: its token is
+held or a worker token, and accepting or declining needs a trusted actor
+with `can_accept` ("Intake gate"). A dedicated trusted triage actor does
+not fix that under dispatch: dispatch records attempts with the worker's
+token, and `record_attempt` sets `can_accept` false for the recording
+actor (`service/training.rs`), so such an actor loses it after its first
+run. The client command records no attempt. What the pass does is owner
+question 3:
 
-- It judges: the worker adds a label (`judged-relevant` or
-  `judged-not-relevant`) and a progress note to each flag. A held actor may
-  change a proposed task's labels while it is in `backlog` and unleased;
-  the task stays proposed, and the edit moves its `updated_at`. The lead
-  step then reads each flag (the batch read after the sweep, so the
-  `updated_at` is current) and applies or overrides the verdict. The intake
-  gate keeps a trusted reader on every accept. The sweep saves the lead the
-  judgement, not the reading.
-- It answers: the flag pass runs outside dispatch, as a client command with
-  its own trusted triage token (`actor-accept ... allow`, `actor-claim ...
-  deny`), so no attempt is recorded. Its accepts put third-party text into
-  claimable backlog with no trusted reader, which is what the intake gate
-  exists to prevent, and a wrong decline is caught only by the audit
-  below. No lead time.
+- It judges, with a held token of its own: it writes a progress note,
+  then adds a label (`judged-relevant` or `judged-not-relevant`) to each
+  flag. A held actor may change a proposed task's labels while it is in
+  `backlog` and unleased; the task stays proposed, and the edit moves its
+  `updated_at`. The lead step reads each flag and applies or overrides
+  the verdict, so the intake gate keeps a trusted reader on every accept.
+  The pass saves the lead the judgement, not the reading. Cost: the lead
+  sees the verdict before answering, so its answer is anchored to the
+  model's, and the research tool reads that anchored answer as the
+  ground truth for its own judge. The research tool keeps its own judge's
+  output out of the flag body for this reason (`task_body` in its
+  `src/post.rs`; its `docs/design-feedback.md`, task shape). The weekly
+  audit below is then the only unanchored measure of the model.
+- It judges, hidden: the pass records its verdicts in the client's own
+  state, not on the task, and the lead answers without seeing them. This
+  keeps the lead's answers unanchored and turns every lead answer into a
+  measurement of the model, but saves the lead nothing; it is the
+  measurement run continuously. Listed as a variant, not recommended for
+  that reason.
+- It answers, with a trusted token of its own (`actor-accept ... allow`,
+  `actor-claim ... deny`): no lead time. Its accepts put third-party text
+  into claimable backlog with no trusted reader, which is what the intake
+  gate exists to prevent. The research tool reads the model's answers as
+  the leads' (`feedback.source` records the pass's actor, so they can be
+  told apart and left out), so its feedback stops measuring its judge
+  against a lead. A wrong decline is final once the tool reads it
+  ("Research-tool changes", change 2); the audit measures such errors and
+  corrects none.
 
-Measuring agreement before a sweep is trusted (an `experiment` task,
-implementation task 7):
+Measuring agreement before a sweep is trusted (implementation task 7, an
+ordinary AB task; not labelled `experiment`, which would dispatch it with
+the SystemsLab experiment prompt, `LABEL` in
+`crates/autobahn-client/src/experiment.rs`):
 
-- Sample: 150 open flags drawn at random, in the proportions of strong and
-  weak flags in the inbox at the time, across projects. The experiment task
-  lists their refs, and while it runs the lead step answers those refs
-  first, read with `get_task`, instead of its usual list. AB's 19 answered
-  flags were all strong, so the share of weak flags that are relevant is
-  not known. The sample grows in draws of 50 until it holds 30 lead accepts,
-  up to 300 flags: 150 at a relevant share of 20%, 300 at 10%. If 300 flags
-  hold fewer than 30 accepts, the false-decline rate is reported with its
-  wider interval and the owner decides on it.
-- Inputs and blinding: before any answer, the experiment copies each
-  flag's title, abstract and the project's brief summary into its own file.
-  The model, through the inference gateway the local workers use, answers
-  from that file only, so it sees no state or label. The lead answers the
-  flags through the lead step, inside a lead session, so the comparison
-  measures the model on less context than the lead had.
-- Control: a second lead session answers 50 of the first 150 from the same
-  file, blind. Its agreement with the first lead is the level a model can be
-  expected to reach.
+- Who runs it: a dispatched `claude-code` worker writes a script in the
+  task's branch and runs it in three steps; leads answer between the
+  first and second.
+  1. Draw: pick the sample at random from open flags in projects whose
+     lead ran a lead step in the prior two weeks (a project with no lead
+     answers no flags), in the proportions of strong (priority 2) and
+     weak (priority 3) flags. Copy each flag's title, abstract, priority
+     and the project's brief summary into its own file in the branch, and
+     add the label `agreement-sample` to each flag. The worker's token is
+     not held, so the label does not re-propose anything; a lead decline
+     keeps it, since the decline's label list starts from the one read.
+  2. Model: after the leads have answered, run the model on each file
+     through the inference gateway, with the prompt the flag pass would
+     use.
+  3. Control and report: a second lead session answers 50 of the first
+     150 files blind, and the script computes the figures below from the
+     leads' answers (read with `get_task`), the model's, and the
+     control's.
+- How leads answer the sample first: the `lead-resume` flag step lists
+  flags labelled `agreement-sample` before any others, in every project.
+  The step is written that way from the start (task 6), so no lead needs
+  to be told; with no sample open the list is empty. A lead sees the
+  label, so it knows the flag is measured; that is accepted.
+- Sample size: AB's 19 answered flags were all strong, so the share of
+  weak flags that are relevant is not known. The sample starts at 150 and
+  grows in draws of 50 until it holds 30 lead accepts, up to 300 flags:
+  150 at a relevant share of 20%, 300 at 10%. If 300 flags hold fewer than
+  30 accepts, the false-decline rate is reported with its wider interval
+  and the owner decides on it.
+- Duration: the lead step answers up to 10 flags when a lead has no
+  other work, and I do not know how often leads reach that point. At two
+  such steps a day across the sampled projects (20 answers a day), 150
+  answers take about 8 days and 300 about 15. The task records the rate
+  it sees, and if it is far slower, the owner can ask a lead session to
+  answer the sample as its own work.
+- Inputs and asymmetry: the model sees only its file. The file includes
+  the priority, which is the research tool's own verdict (strong or weak),
+  because the lead sees it on the task and the flag pass would see it
+  too; so both are anchored to it equally. The lead also has its session
+  context, the flag's labels and the task history, which the model does
+  not, so the comparison measures the model on less context than the
+  lead had. The control lead answers from the same files as the model.
 - Report, each with a 95% interval: the agreement rate; Cohen's kappa; and
   the false-decline rate, the share of the lead's accepts the model
-  declined, which is the error nothing later catches.
+  declined, which is the error nothing later corrects.
 - Precision: at 90% agreement, 150 flags give about ±5 points and the
   50-flag control about ±8; their difference about ±10, so a gap between
   model and control smaller than about 10 points cannot be resolved. A
   false-decline rate of 3 in 30 has an interval of about 4 to 26%.
 - The bar is the owner's (question 2). Proposed: model agreement of at
-  least 85% on the sample, no lower than the control's by more than 10 points,
-  and no more than 3 of the first 30 lead accepts declined.
-- After a sweep starts, the lead re-answers 20 of its flags a week blind,
-  pooled over four weeks (80 flags, about ±7 points at 90%); if the pooled
-  agreement falls below the bar, the sweep stops and the lead step
-  resumes.
+  least 85% on the sample, no lower than the control's by more than 10
+  points, and no more than 3 of the first 30 lead accepts declined.
+- Audit, under either form of question 3: after a pass starts, the pass
+  copies 20 flags a week into files as in step 1 before it judges or
+  answers them, and a lead answers those files blind; pooled over four
+  weeks (80 flags, about ±7 points at 90%). If the pooled agreement falls
+  below the bar, the pass stops and the lead step resumes. Under
+  "judges" the audit is the unanchored check on the model; the lead's
+  own reading corrects each wrong verdict before the research tool reads
+  it. Under "answers" the audit is the only check, and it measures wrong
+  answers without correcting them: an answer is final once the research
+  tool reads it, which is within the hour.
 
 ### Implementation tasks to file
 
@@ -764,14 +854,19 @@ project; 4 and 5 are admin steps for the owner.
 4. Admin, the owner, on each server: `actor-intake` and `actor-flags` for
    the research tool's actor.
 5. Admin, the owner: `propose-tasks`, if chosen.
-6. AB skills: the `lead-resume` step and the count in `lead-suspend`.
-7. AB experiment: the agreement measurement above, after the lead step has
-   answered enough flags.
+6. AB skills: the `lead-resume` step, with the `agreement-sample` flags
+   first, and the count in `lead-suspend`.
+7. AB task (not labelled `experiment`): the agreement measurement above,
+   drawn once task 6 has reached leads.
 8. AB client and server, unchanged from the earlier draft: paging for
    `maintain`'s all-tasks read (an additive cursor on `search_tasks`, then
    the client loop). Independent of the rest.
-9. AB client, if task 7 meets the bar: the flag pass, in the form owner
-   question 3 chooses, released with the client.
+9. AB client, if task 7 meets the bar: the flag pass in `autobahn-client
+   maintain`, run on an empty GitHub diff too, calling the inference
+   gateway with no tools and the measured prompt and inputs, in the form
+   owner question 3 chooses, with its weekly audit copies; and the admin
+   step creating its token (held for "judges", trusted with `can_accept`
+   and no claim for "answers"). Released with the client.
 
 Upgrade order, per server: task 1 first, so held flags never reach "Needs
 you" or `attention`; then task 3 on every research-tool instance that posts
@@ -1136,16 +1231,25 @@ Options 2, 4 and 5 are not chosen for the same reason. The paging task
   every task now misses the open proposed ones.
 - `propose-tasks`, if run: it records a re-proposal on about 1,190 tasks.
   It can be undone only by accepting or declining each.
-- A sweep that answers through a trusted triage actor (question 3's second
+- A sweep that answers through a trusted triage actor (question 3's third
   option): its accepts are in backlog and its declines are read by the
   research tool, and neither is undone by stopping the sweep.
 - Making the research tool's actor held is easy to reverse (`actor-intake
   ... trusted`), but flags filed while it was held stay proposed.
+- Turning `files_flags` off for an actor with open flags: they become
+  ordinary proposed tasks, so each one returns to `attention`, the Inbox
+  page's list and "Needs you" (about 1,190 items and every project with
+  flags at once). Safe order: make the actor trusted first (no new flag is
+  proposed), answer or decline every open flag it filed, then turn the
+  setting off. Removing the column later is a migration and needs the
+  same order.
+- Answers are final once the research tool reads them (research-tool
+  change 2): a lead's later correction stays in autobahn only.
 
 Easy to reverse: the server's own readers leaving proposed tasks out of the
-brief's lists, the board and the activity views, `attention` leaving out
-flags, and the `files_flags` setting (a column that can be left unused);
-no caller passes anything new for them.
+brief's lists, the board and the activity views; no caller passes anything
+new for them. `attention` leaving out flags is the reader side of
+`files_flags`, above.
 
 ### Questions for the owner
 
@@ -1177,11 +1281,23 @@ no caller passes anything new for them.
      applies or overrides the verdict (recommended): every accept still has
      a trusted reader, and the sweep saves the lead the judgement but not
      the reading.
-   - It answers, through a client command run outside dispatch with a
-     trusted triage token: no lead time, but third-party text reaches
-     claimable backlog with no trusted reader, a wrong decline is caught
-     only by the weekly audit, and the token can accept any proposed task
-     its user can see.
+     Cost: leads see the verdict before answering, so their answers, which
+     the research tool reads as ground truth for its own judge, are
+     anchored to the model's; the tool keeps its own judge's verdict out
+     of the flag body for this reason. The weekly blind audit is the only
+     unanchored measure of the model.
+   - It judges, hidden: verdicts stay in the client's state and leads
+     answer blind. Answers stay unanchored and each one measures the
+     model, but the pass saves the lead nothing.
+   - It answers, through a client command with a trusted triage token: no
+     lead time, but third-party text reaches claimable backlog with no
+     trusted reader; the research tool's feedback becomes the model's
+     output instead of a lead's (`feedback.source` names the pass's actor,
+     so those rows can be left out of the tool's evaluation); a wrong
+     decline is final once the tool reads it, so the weekly audit measures
+     such errors but corrects none; and the token can accept any proposed
+     task its user can see.
+
 ## Task leases
 
 An actor claims a task before working on it. A claim sets
