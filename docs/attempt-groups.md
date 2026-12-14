@@ -94,16 +94,26 @@ the most the gap can be):
 - the time stage 2 saves: the difference, `min(a, b) + G`.
 
 The saving is an upper bound. It holds only when the two jobs run at once
-at the speed they ran alone: on two workers, each with a free `max_jobs`
-slot, that do not share an inference engine. Two slots of one worker with
-`max_jobs` 1 run one after the other in stage 2 too (section 2,
-`max_jobs`), so such pairs are left out of the median. Two workers on one
-local engine run slower together than their solo spans show. Twin pairs
-whose spans overlapped already include that slowdown in their spans; I
-have not checked which pairs overlapped, and the lead reports those pairs
-separately. For a stage 1 group, measured values replace the estimate:
-the saving is the group's span (first slot claim to last slot end) minus
-its longest job span.
+at the speed they ran alone. Two jobs of one worker run at once only if
+the worker's `max_jobs` is unset or at least 2 ("At most this many jobs of
+this worker run at once on this machine", `config.rs:520-525`), and two
+workers on one local inference engine run slower together than their solo
+spans show.
+
+The pairs that count, for twin pairs and stage 1 groups alike, are those
+whose two jobs ran on workers that could run at once and that do not
+share a local engine, by the client.toml of the time: different workers,
+or one worker whose `max_jobs` was unset or at least 2. Each job's worker
+name is `attempts.worker` (`migrations/0003_training.sql:16`), found with
+`list_attempts` by job id; `max_jobs` and the engine come from
+client.toml, since task events carry only the agent, model, session id and
+machine (`dispatch.rs:1029-1034`). The median is taken over those pairs.
+The pairs left out, and the pairs whose spans overlapped (their spans
+already include any slowdown from running together), are counted and
+listed beside the median, not in it. I have not checked which twin pairs
+overlapped or shared an engine. For a stage 1 group, measured values
+replace the estimate: the saving is the group's span (first slot claim to
+last slot end) minus its longest job span.
 
 Non-goals:
 
@@ -818,22 +828,36 @@ is in the job's own branch name.
 The attempt records each match as `{job, source}` in `sibling_refs`.
 `source` is one of:
 
-- `server`: the id is in the result of a tool call to one of the MCP
-  servers named in client.toml's new `autobahn_mcp_servers` (default
-  `["autobahn", "autobahn-client"]`, the names docs/agents.md
-  registers). In claude-stream-json that is a `tool_use` named
-  `mcp__<server>__<tool>` and its `tool_result`, so the client's own
-  `job_status`, which lists recently finished jobs, counts as `server`;
-- `other`: the id is in the result of any other tool call, including a
-  shell command such as `git fetch`, `ls` or a `curl` to the server's HTTP
-  API;
-- `unclassified`: the id is in text that is not a tool result (a
-  subagent's summary, the model's own text), or in a trajectory format
-  with no rule. pi-session-jsonl has no rule yet: the repository's only pi
-  fixture (`crates/autobahn-types/tests/fixtures/pi-large-tool-result.jsonl`)
-  has no MCP call, so implementation task 3 captures one before writing
-  the parser, and until then pi tool results are classified by tool name
-  only when the name is a built-in (`bash`, `read`, `edit`, `write`).
+- `server`: the id is in the result of a tool call named
+  `mcp__<server>__<tool>`, where `<server>` is in `autobahn_mcp_servers`
+  (default `["autobahn", "autobahn-client"]`, the names docs/agents.md
+  registers and the `mcp__autobahn__<tool>` naming it states at line
+  217). The client's own `job_status`, which lists recently finished
+  jobs, counts as `server`;
+- `other`: the id is in the result of any other tool call: every tool
+  whose name does not match the rule above, in any format, including a
+  shell command (`git fetch`, `ls`, a `curl` to the server's HTTP API), a
+  file read, and an `Agent` or `Task` subagent's result;
+- `unclassified`: the id is in text that is not a tool result (the
+  model's own text), or in a trajectory format the client has no parser
+  for.
+
+For pi-session-jsonl the client reads the tool name of each `toolResult`.
+I have not checked how pi names an MCP tool in its session file: the
+repository's only pi fixture
+(`crates/autobahn-types/tests/fixtures/pi-large-tool-result.jsonl`) has no
+MCP call, and the documented pi command passes `--no-mcp`
+(`config.rs:13`). Implementation task 3 captures a pi session with an MCP
+call, from a command without `--no-mcp`, before writing that rule; until
+then every pi match is `other`.
+
+`autobahn_mcp_servers` is a client.toml key at top level, with an optional
+per-worker override, because a worker can run in a profile of its own
+(`CLAUDE_CONFIG_DIR` in its `env`, `config.rs:490-493`). Like every added
+key, a client.toml with it is refused by older clients, since `Config` is
+`deny_unknown_fields` (`config.rs:81`). When a profile registers the
+servers under other names that are not listed, their calls count as
+`other`, so the error over-reports `other`.
 
 `server` matches are expected: `get_task` returns the task's history by default
 (`mcp.rs:634`), and every `task_claimed` event carries the claiming job's
@@ -849,9 +873,9 @@ decoration, `git show <sha>`) is not found. In stage 1 only earlier slots
 exist when a job ends, so an attempt in slot 0 cannot match.
 
 Reopen condition: among the attempts in slot 1 or later of the first 20
-groups, if more than one in ten has an `other` match in `sibling_refs`,
-owner question 3 is asked again with the counts of `other`, `server` and
-`unclassified` matches.
+groups, if more than one in ten has an `other` or `unclassified` match in
+`sibling_refs`, owner question 3 is asked again with the counts of
+`other`, `server` and `unclassified` matches.
 
 What stage 1 gives a consumer besides `sibling_refs`: each attempt in
 `get_group` and in `groups.jsonl` carries its `slot` and `started_at` (the
@@ -1298,7 +1322,11 @@ its acceptance criteria when filed.
    re-claim rows in the tests; the next slot in the resume loop; `wait_job`
    and `job_status` on a group id; `cancel_job` on a `finished` group; the
    supervisor's `sibling_refs` search in the shared attempt builder, with
-   sibling ids from the state directory's `state.json` files, and tests
+   sibling ids from the state directory's `state.json` files; the
+   `autobahn_mcp_servers` key (top level and per worker), with a test
+   that a name outside the default is classified `server` once listed; a
+   captured pi session with an MCP call as the fixture for pi's rule; and
+   tests
    that a trajectory containing an earlier slot's job id records it with
    its source, one containing only its own branch name records `[]`, the
    search runs for an attempt built by recovery, and an attempt built
@@ -1356,18 +1384,18 @@ the one prompt but not the simultaneous start.
 
 ### 2. When to build stage 2
 
-The statistic is the time stage 2 would save per group, defined in
-"Success criterion and non-goals": for two jobs, at most the shorter job's
-span plus one resume interval, and only for two workers with their own
-`max_jobs` capacity and their own inference engines. The lead can compute
-it for every twin pair from task events now, leaving out same-worker pairs
-and reporting pairs that overlapped separately. A ratio of stage 1 to
+The statistic is the median time stage 2 would save per group, over the
+pairs defined in "Success criterion and non-goals": for two jobs, at most
+the shorter job's span plus one resume interval. The lead can compute it
+for the twin pairs now from task events, `list_attempts` and client.toml,
+and for stage 1 groups once they exist, with the same pair rule. A ratio of stage 1 to
 stage 2 time is not used, because it mostly measures how equal the two
 spans are.
 
 1. Build stage 2 when the median saving over the twin pairs is above a
    limit the owner sets, for example 30 minutes, and check again with the
-   median over the first 20 stage 1 groups (recommended). Cost: the owner
+   median over the first 20 stage 1 groups, both with the pair rule
+   (recommended). Cost: the owner
    picks the limit; the 30 minutes is a placeholder, not derived from
    anything.
 2. Build stage 2 when the median stage 1 group span exceeds a fixed limit,

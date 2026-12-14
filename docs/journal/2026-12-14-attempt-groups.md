@@ -171,8 +171,25 @@ answered in the commit after it:
   `refuse_in_worker` citation, the ratio bound, option 2's `worker.log`
   wording, and this entry's citation of the lead's reviews.
 
+The worker's self-review of a0b499c returned fix first with four findings,
+answered in the commit after it:
+
+- The stage 2 pair set was stated two ways and needed data task events do
+  not carry. It is now defined once: pairs on workers that could run at
+  once (different workers, or one with `max_jobs` unset or at least 2,
+  `config.rs:520-525`) and do not share a local engine, found through
+  `attempts.worker` and client.toml; overlapped and excluded pairs are
+  listed beside the median.
+- `sibling_refs` sources contradicted each other on subagent results and
+  listed only some pi tools. Every tool result not from a listed MCP
+  server is `other`; `unclassified` is text outside tool results or an
+  unparsed format; the reopen condition counts both.
+- `autobahn_mcp_servers` is in implementation task 3, with its placement
+  and its refusal by older clients (`config.rs:81`).
+- The `max_jobs` citation now points at the field's definition.
+
 Outcome open: the last review of the head, the worker's self-review of
-33015ff, returned fix first. The answers above wait for a fresh review
+a0b499c, returned fix first. The answers above wait for a fresh review
 round and the lead's review before the design goes to the owner.
 
 ## Prior work
