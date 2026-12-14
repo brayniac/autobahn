@@ -3953,8 +3953,15 @@ the process table with `procs::scan_job_processes`, which signals nothing,
 and sends SIGKILL to each process the scan found to be the job's, after
 reading its start time again so a reused pid is not signalled. A process on
 the `[sweep]` keep list (below) is not signalled. Rounds are
-100 ms apart and end when a scan finds none (at most 50 rounds). A process
-is the job's when either:
+100 ms apart and end when a scan finds none (at most 50 rounds). A round
+that signals nothing does not end the sweep while the last scan still
+lists a process that is not kept: that process can have been sent its kill
+already, by the group kill or an earlier round, and only not finished
+exiting yet, which under load takes a moment, and a process a read could
+not check this round is tried again next. The sweep re-checks for 1 s (at
+most 10 more rounds) before it reports a listed process as still running
+(AB-198, after a loaded run reported a process that died a moment after
+its kill). A process is the job's when either:
 
 1. its environment has the whole entry `AUTOBAHN_WORKER=<id>`; or
 2. its environment cannot be read or is empty, and all of these hold: its
@@ -3977,7 +3984,8 @@ never by its arguments:
 - "the worker left N process(es) on the [sweep] keep list; kept running:
   pid 2050 /opt/homebrew/bin/sccache in ..." (AB-80).
 - "processes the worker started were still running after the job-end kill:
-  ..." when the rounds ran out.
+  ..." for a process still listed after it was signalled or after the
+  re-check above ran out.
 - "processes not found to be this job's (...) have their working directory
   in the job directory and were left running: ..." for the rest.
 
