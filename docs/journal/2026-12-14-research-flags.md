@@ -28,8 +28,11 @@ Outcome open: the design is revised for the owner's decisions of
 review of 4b46b54 (round 12, fix first, answered in 806c946), and a fresh
 review of b22b304 (round 13, fix first, answered in f3f8e3e); round 14 on
 f65ef68 and round 15 on e8c04df are ready for the owner, their nits
-answered in c1cbeaf and c02a36a. It waits for
-the remaining owner questions. No code changed.
+answered in c1cbeaf and c02a36a. The lead's review of 7da71d4 found
+nothing blocking (one journal nit, fixed in 6b3c35b). The owner answered the
+three remaining questions on 2026-12-14 with the recommended options
+("Decisions"). Outcome open: the implementation tasks are to be filed. No
+code changed.
 
 The first draft, reviewed in eight rounds, weighed seven options and
 recommended option 3, a label-based exclusion from the brief, the board and
@@ -108,6 +111,12 @@ Owner, 2026-12-14:
   `not-relevant`.
 - Open flags have no badge effect, including "Needs you"; the overview
   gets a count column.
+- Existing flags are marked proposed by a one-off `propose-tasks` admin
+  run after the research tool's actor is held (owner question 1).
+- A sweep is trusted at 85% agreement with the leads, no more than 10
+  points below the lead-lead control, and no more than 3 of the first 30
+  lead accepts declined (owner question 2).
+- A trusted sweep judges; leads apply or override (owner question 3).
 - Cadence: a `maintain` sweep if a local worker's judgements can be
   trusted, otherwise a `lead-resume` step when the lead is out of other
   work.
@@ -174,8 +183,10 @@ Decided in the design, with reopen conditions there:
 - A typed column instead of the label: needs a migration and a research-tool
   change, and cannot be cleared by a lead who turns a flag into work. Reopen
   if labels gain per-actor write rules and flags must not be cleared.
-- Leaving existing flags as ordinary tasks is not ruled out; it is owner
-  question 1's second option.
+- Leaving existing flags as ordinary tasks, answered the old way: not
+  chosen by the owner (question 1), because leads would follow two
+  procedures and the views stay crowded until every old flag is answered.
+  Reopen if `propose-tasks` cannot be run.
 
 ## Review findings
 
@@ -331,7 +342,5 @@ was only in the upgrade order, not in the lead step or task 6.
 
 ## Left to do
 
-- Owner questions in the design: what happens to the existing flags; the
-  agreement bar that makes a sweep trusted; whether a trusted sweep answers
-  flags or only judges them.
-- File the implementation tasks listed in the design, in its order.
+- File the implementation tasks listed in the design, in its order; the
+  research tool's task goes in its own project.

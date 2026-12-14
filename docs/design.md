@@ -197,11 +197,12 @@ can call.
 
 ## Research flags
 
-Status: design (AB-523), not implemented. The owner chose on 2026-12-14 to
-use proposed tasks as the inbox for flags ("Owner decisions" below). The
-design for that choice follows the measured problem; the options weighed
-before the decision are kept after it as background, and the questions
-still open are at the end of this section.
+Status: design (AB-523), approved by the owner on 2026-12-14, not
+implemented. The owner chose to use proposed tasks as the inbox for flags
+and answered the remaining questions ("Owner decisions" below). The design
+for that choice follows the measured problem; the options weighed before
+the decision are kept after it as background, and the questions as put to
+the owner are at the end of this section.
 
 ### What a flag is
 
@@ -343,6 +344,19 @@ needs `can_accept`.
 4. Flags do not expire. Each stays open until answered.
 5. No new task state and no separate declined state (option 1 is not
    chosen).
+
+The owner then answered the three questions at the end of this section,
+each with the recommended option:
+
+6. The flags already filed as ordinary tasks are marked proposed by a
+   one-off admin subcommand (`propose-tasks`), run after the research
+   tool's actor is held.
+7. A sweep is trusted when the model agrees with the leads on at least 85%
+   of the sample, is no more than 10 points below the lead-lead control,
+   and declines no more than 3 of the first 30 flags leads accepted.
+8. A trusted sweep judges: it labels each flag `judged-relevant` or
+   `judged-not-relevant` with a note, and a lead applies or overrides the
+   verdict.
 
 ### Criteria
 
@@ -1304,6 +1318,8 @@ new for them. `attention` leaving out flags is the reader side of
 `files_flags`, above.
 
 ### Questions for the owner
+
+Answered on 2026-12-14 (owner decisions 6 to 8); kept as asked.
 
 1. What happens to the about 1,190 flags already filed as ordinary tasks?
    - A one-off admin subcommand marks the open ones proposed, after the
