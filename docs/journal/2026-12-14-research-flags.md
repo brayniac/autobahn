@@ -382,8 +382,8 @@ including the acceptance criterion and the research tool's two
 and the web tests in `web/test/`. Existing tests in `tests/intake.rs` and
 `tests/web.rs` were changed where they read a proposed task in the brief,
 the backlog column or the activity feed. Mutation check: removing the
-`attention` exclusion or the brief's event filter fails three of the nine
-tests.
+`attention` exclusion and the brief's event filter together fails three
+of the nine tests (one run, both mutations at once).
 
 Measured once, debug build, in-memory SQLite: `project_brief` with 3,000
 hidden flag events and 25 work tasks took 16 ms. Not measured on the
