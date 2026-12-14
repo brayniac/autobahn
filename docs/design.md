@@ -650,8 +650,8 @@ one project is added.
 | Board criterion | yes | yes | yes | no | no | as for the brief | as for the brief |
 | Activity criterion | with option 3's filter | with option 3's filter | yes | no | no | as for the brief | as for the brief |
 | Maintain criterion | with a client change | with a client change | with paging | no | no | as for the brief | as for the brief |
-| New public parameter | a state | `include_flags` | none | none | none | none | none |
-| Client change | release fallbacks, `maintain` | `maintain` | none | none | none | none | none |
+| New public parameter | a state | `include_flags` | a paging cursor on `search_tasks`, additive | none | none | none | none |
+| Client change | release fallbacks, `maintain` | `maintain` | `maintain`'s paging loop | none | none | none | none |
 | Research tool change | none if the server sets the state | none | none | none | none | config per profile; filed flags recreated or left | config; filed flags recreated or left |
 | A `search_tasks` caller that does nothing | excluded if it filters by state, or by default if `open_only` is redefined | excluded if it asks for open states only with no `label` | sees flags, as now | sees flags last | sees flags | excluded | excluded |
 
@@ -675,13 +675,20 @@ anything new.
 Option 3, with flags in `backlog` once the research tool's change is made,
 and `maintain`'s read paged as a separate task filed at the same time.
 
-- It meets the brief, board and activity criteria with no migration, no new
-  `search_tasks` parameter, and no change to the research tool or the
-  client.
-- It fails the maintain criterion until the read is paged. That paging is
-  needed anyway (AB has 204 tasks that are not flags, and the limit is
-  500); option 2's `include_flags: false` would fix the read sooner but adds
-  a public parameter and changes every open-state search to do it.
+- It meets the brief, board and activity criteria with no migration and no
+  change to the research tool, and without changing what any existing
+  `search_tasks` call returns.
+- It fails the maintain criterion until the read is paged. Paging adds a
+  cursor parameter to `search_tasks` and a loop in the client's `maintain`.
+  That parameter is additive: calls that do not pass it return what they
+  return today. Option 2 instead changes a default, which changes what
+  existing open-state searches return. Paging is not needed for AB's own
+  work yet (AB has 204 tasks that are not flags, and the limit is 500), so
+  today the flags are the reason for it.
+- Until paging ships, `maintain` can read in two calls, open tasks and then
+  `done` and `canceled`, with a client change only. In AB those are 327 and
+  196 tasks, both under 500. That holds until a project's open tasks,
+  flags included, pass 500.
 - Option 2 also hides flags from ad hoc `search_tasks` calls. No skill
   lists `backlog` or `ready` that way today, so that buys nothing a reader
   needs now.
@@ -730,9 +737,10 @@ Decided here, with a reopen condition:
 
 1. Which option?
    - Option 3, the brief, board and overview leave waiting flags out
-     (recommended): server change only, no new parameter, the research tool
-     and the client unchanged; `maintain` keeps missing old done tasks until
-     its read is paged.
+     (recommended): a server change, plus an additive paging cursor on
+     `search_tasks` and a `maintain` loop in the client (or a two-call read
+     until paging ships). The research tool is unchanged, and no existing
+     `search_tasks` call returns anything different.
    - Option 2, `search_tasks` leaves waiting flags out by default: also
      hides them from ad hoc searches and fixes `maintain` with a client
      change, at the cost of a public `include_flags` parameter and a change
@@ -746,25 +754,38 @@ Decided here, with a reopen condition:
 
    Option 1, a new state, is not offered: it needs every change option 3
    makes plus a `tasks` rebuild and client changes.
-2. Should open flags affect the overview badge? No (recommended): a count
-   column only, so a project with work keeps the badge its work gives it.
-   Or: a project whose oldest open flag is older than some number of days
-   reads "With lead" until the flags are answered.
+2. Should open flags affect the overview badge?
+   - No (recommended): a count column only, so a project with work keeps
+     the badge its work gives it.
+   - Yes: a project whose oldest open flag is more than 7 days old reads
+     "With lead" until those flags are answered. The cost: while leads fall
+     behind on flags, the project reads "With lead" for as long as they stay
+     behind, and a real item waiting on the lead cannot be told apart from
+     flags on the overview.
 3. Should leads answer flags on a cadence?
    - A step in `lead-resume` that reports `research_flags` and asks the lead
-     to answer the oldest N before dispatching (recommended): the research
-     tool's feedback depends on answers, and nothing else prompts them.
+     to answer the oldest 5 before dispatching (recommended): the research
+     tool's feedback depends on answers, and nothing else prompts them. Each
+     flag costs the lead one abstract to read and two calls (`update_task`
+     for the label, `complete_task` for the sentence).
    - The same step in `maintain`'s sweep instead, so answering happens once
-     per sweep rather than once per lead session.
+     per sweep rather than once per lead session. The sweep runs as a
+     headless worker, which may be a local model, so the relevance judgement
+     moves from the lead's model to the sweep's, and the research tool's
+     feedback then measures that model.
    - No cadence: flags are answered when a lead chooses, and the count in
      the brief is the only prompt.
 4. Should unanswered flags expire?
    - No (recommended until a cadence has run for a while): every flag stays
      open until a lead answers it, so the research tool gets every answer a
      lead gives, and open flags grow if leads fall behind.
-   - Yes: flags open longer than N days are canceled, by the research tool
-     or a lead step. The research tool records a canceled flag as no
-     answer, so open flags stay bounded at the cost of those answers.
+   - Yes: flags open longer than 30 days are canceled. The research tool
+     records a canceled flag as no answer, so open flags stay bounded at the
+     cost of those answers. Who cancels:
+     - a step in the lead skills (`maintain`'s sweep), an autobahn-only
+       change;
+     - or the research tool's own run, which is a change in that tool's
+       repository and its own task.
 
 ## Task leases
 

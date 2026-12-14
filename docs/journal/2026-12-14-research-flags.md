@@ -21,7 +21,7 @@ autobahn needs more than that, and the design.
 
 ## Current result
 
-Outcome open: the design is written and reviewed in five rounds, and waits
+Outcome open: the design is written and reviewed in six rounds, and waits
 for the owner's decision. `docs/design.md`, "Research flags", weighs seven
 options: a new state; `search_tasks` leaving waiting flags out by default;
 the brief, board and overview leaving them out with `search_tasks`
@@ -136,7 +136,7 @@ the owner chose; the Goal said the owner moved new flags to backlog; the
 design said the move "did not change" the brief; and minor points (the
 recovery search's `detail`, unsourced figures, `counts` against
 `open_tasks`, the board flags section's `open_only`). All are answered in
-the commit after dc9ad8f; the options are renumbered 1 to 7, and the
+8988b3d; the options are renumbered 1 to 7, and the
 recommendation moved from the default exclusion (now option 2) to option 3.
 The finding said `lead-suspend` uses `mine: true`; its step 5 tells the
 lead not to, but option 2's rule exempts `mine` anyway.
@@ -153,7 +153,7 @@ changes, and left out `ProjectBriefShort`; option 3 had no "what a caller
 can no longer do"; the comparison table stated options 4, 6 and 7 without
 their conditions; the board flags section's filters under `?ws=` and
 `?state=` and its overlap with claimed flags were unstated. All are answered
-in the commit after 8988b3d: the `/activity` page joins the activity
+in 096d84b: the `/activity` page joins the activity
 criterion and option 3, question 1 drops option 1, expiry is question 4,
 and the board section reads `states: ["backlog", "ready"]`.
 
