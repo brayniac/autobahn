@@ -8580,14 +8580,19 @@ async fn no_response_to_the_release_after_a_finish_error_is_retried() {
     };
     wait_file(&ctl(&s, &id).join("hook-exited-after_finish_error"), 60).await;
     wait_lock_free(&s, &id, 10).await;
+    // The server goes away after recovery's whoami, before the release.
     let gone = s.tmp.path().join("unreachable");
-    std::fs::write(&gone, "").unwrap();
+    let pause = s.tmp.path().join("pause");
     let mut b = D::new(w.clone());
+    b.hooks.pause = Some(("recovery_before_finish_release".into(), pause.clone()));
     b.hooks.retry_budget_ms = Some(2000);
     b.hooks.retry_first_delay_ms = Some(50);
     b.hooks.server_unreachable_while = Some(gone.clone());
     let d2 = b.build(&s);
     d2.job(&id).await.unwrap();
+    wait_file(&s.tmp.path().join("pause.paused"), 30).await;
+    std::fs::write(&gone, "").unwrap();
+    std::fs::write(&pause, "").unwrap();
     wait_lock_free(&s, &id, 30).await;
     let st = state(&s, &id);
     assert_ne!(st["phase"], "done", "{st}");
@@ -8662,4 +8667,41 @@ async fn recovery_stops_an_engine_the_watched_worker_starts() {
         .find(|w| w.contains("inference engine while it ran"))
         .unwrap_or_else(|| panic!("no engine warning: {warnings}"));
     assert!(note.contains(&format!("pid {pid} ")), "{note}");
+}
+
+/// S50: the server gives no response to recovery's release of a job whose
+/// dispatch died after its claim (`dispatching`). Recovery exits without
+/// writing `done`; the next recovery releases the task once the server is
+/// back.
+#[tokio::test]
+async fn no_response_to_the_release_from_dispatching_is_retried() {
+    let s = setup().await;
+    let mut first = D::new(gated(&s));
+    first.dhooks.stop_after_claim = true;
+    let d = first.build(&s);
+    d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap_err();
+    let id = only_job(&s);
+    assert_eq!(state(&s, &id)["phase"], "dispatching");
+    let gone = s.tmp.path().join("unreachable");
+    let pause = s.tmp.path().join("pause");
+    let mut b = D::new(gated(&s));
+    b.hooks.pause = Some(("recovery_before_dispatching_release".into(), pause.clone()));
+    b.hooks.retry_budget_ms = Some(2000);
+    b.hooks.retry_first_delay_ms = Some(50);
+    b.hooks.server_unreachable_while = Some(gone.clone());
+    let d2 = b.build(&s);
+    d2.job(&id).await.unwrap();
+    wait_file(&s.tmp.path().join("pause.paused"), 30).await;
+    std::fs::write(&gone, "").unwrap();
+    std::fs::write(&pause, "").unwrap();
+    wait_lock_free(&s, &id, 30).await;
+    let st = state(&s, &id);
+    assert_ne!(st["phase"], "done", "{st}");
+    assert!(st["lease_lost"].is_null(), "{st}");
+    assert_eq!(task(&s, "WEB-1").await["task"]["state"], "in_progress");
+    std::fs::remove_file(&gone).unwrap();
+    let d3 = D::new(gated(&s)).build(&s);
+    d3.job(&id).await.unwrap();
+    wait_done(&d3, &id, 60).await;
+    assert_eq!(task(&s, "WEB-1").await["task"]["state"], "ready");
 }
