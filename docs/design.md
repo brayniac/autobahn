@@ -224,29 +224,34 @@ The tool reads answers by calling `get_task` on each task ref it recorded. A
 task is answered only when `state` is `done` or `canceled`, compared as a
 string; any other state is open. If the ref of a task it created was lost, it
 recovers it with `search_tasks` given `query` (the paper id), `open_only:
-false`, no label or state filter and `limit: 500`. It also calls
-`search_tasks` with only `project` and `limit: 1` to check the project is
-readable.
+false`, `detail: "full"`, no label or state filter and `limit: 500` (`find`
+in its `src/post.rs`). It also calls `search_tasks` with only `project` and
+`limit: 1` to check the project is readable.
 
-### Effect on the brief, the board and maintain
+### Effect on the brief, the board, activity and maintain
 
 On 2026-12-14 the tool's first run filed about 1,190 flags across 14 projects
 in `ready`, 319 in AB. AB's lead answered the 19 strong ones and moved the
 300 weak ones to `backlog`. Measured on the production server on 2026-12-14
-after that move:
+after that move, with read-only calls only (`project_brief` for AB with
+`detail: "full"`; `search_tasks` for AB with `label: "research-flag"`,
+`open_only: false` and `limit: 500`); the figures are not in the tree:
 
 - AB's counts: 316 backlog, 5 ready, 5 in progress, 1 blocked, 181 done, 15
-  canceled, 523 in all. `search_tasks` with `label: "research-flag"` and
-  `open_only: false` returned 300 in backlog (all priority 3) and 19 done (9
-  `relevant`, 10 `not-relevant`). AB has 16 backlog tasks and 204 tasks in
-  all that are not flags.
+  canceled, 523 in all. The label search returned 300 in backlog (all
+  priority 3) and 19 done (9 `relevant`, 10 `not-relevant`). AB has 16
+  backlog tasks and 204 tasks in all that are not flags.
 - `project_brief`'s `open_tasks` is one `search_tasks` call with a limit of
   100, in state order (backlog last among open states), then priority, then
   `updated_at` descending (`Service::project_brief` in
   `service/projects.rs`, `Service::search_tasks` in `service/tasks.rs`). For
   AB it returned 100 tasks: 80 flags and 9 of the 16 backlog tasks that are
   not flags. The other 7 are priority 3 and sort after the flags shown.
-  `by_workstream`'s group with no workstream holds the 80 flags.
+  `by_workstream`'s group with no workstream holds the 80 flags. A second
+  call later the same day (16 ready, 2 in progress) again held 80 flags.
+- `counts` keeps flags while `open_tasks` leaves most of them out of reach:
+  `counts.backlog` reads 316 where the brief lists 9 backlog tasks that are
+  not flags.
 - The board (`/p/{KEY}`) takes up to 20 cards per column from its own
   `search_tasks` call with the same order, so the backlog column shows
   priority 1 and 2 work first, then flags ahead of older priority 3 work. Its
@@ -255,21 +260,46 @@ after that move:
   nothing started", `status_badge` in `web/mod.rs`) count flags.
   `list_projects`' `open_tasks` (`PROJECT_SELECT` in
   `service/projects.rs`) counts them too: 327 for AB.
+- Activity. `Service::recent_activity` (`service/mod.rs`) returns every
+  event of the project, newest first. The brief takes 20 of them
+  (`service/projects.rs`; `detail: "brief"` keeps 5, `BRIEF_EVENTS` in
+  `brief.rs`), the board lists them, and the overview's "last activity" is
+  the first (`web/mod.rs`, the `OverviewRow` it builds). Each flag adds a
+  `task_created` event when filed, a `task_updated` event when the research
+  tool raises its priority, and one per lead change (a bulk move of 300 flags
+  is 300 `task_updated` events), then `task_updated` and `task_completed`
+  when answered. During and after a research run those events fill the
+  brief's 20 and set the overview's last activity, so a project with no
+  work reads as active. At the time of the second brief call above, AB's 20
+  newest events were all work events. `catch_up`
+  (`service/attention.rs`) includes `task_created`, `task_updated` and
+  `task_completed` (`CATCH_UP_KINDS`), returns 200 events by default and
+  pages by event id from the caller's mark, so a run's flag events take
+  pages but do not hide other events.
 - `autobahn-client maintain` links GitHub items to tasks by reading every
   task in the project: one `search_tasks` call with `open_only: false`,
   `detail: "full"` and `limit: 500` (`TASK_LIMIT` and `Live::tasks` in
   `crates/autobahn-client/src/maintain/mod.rs`). Done and canceled tasks
-  sort last, so 23 of AB's are not read, and a GitHub item linked only from
-  one of them is reported as untracked. The limit is older than the flags
-  (its doc comment says a project with more misses links to its oldest done
-  tasks); the flags took AB past it.
+  sort last, so 23 of AB's 523 are not read, and a GitHub item linked only
+  from one of them is reported as untracked. The limit is older than the
+  flags (its doc comment says a project with more misses links to its oldest
+  done tasks); the flags took AB past it.
 
-Moving flags to `backlog` emptied the ready queue of them. It did not change
-the brief, the board's backlog column or the maintain read, which read open
-tasks, or all tasks, with a limit. The AB-523 task body gives the intake as
-about 45 flags a weekday across projects under the old profiles; that
-figure is not measured here. A project's open flags grow by the flags that
-arrive less the ones its lead answers.
+Moving flags to `backlog` emptied the ready queue of them. It did not fix
+the brief: with the flags in `ready`, which sorts before `backlog`, the brief
+held about 89 flags and no backlog tasks (computed from the counts, not
+measured: 100 less the 11 open tasks that are not flags and are not in
+`backlog`); after the move it held 80 flags and 9 of the 16 backlog tasks
+that are not flags. It did not fix the board's backlog column, the activity
+list or the maintain read either. The AB-523 task body gives the intake as
+about 45 flags a weekday across projects under the old profiles; that figure
+is not measured here. A project's open flags grow by the flags that arrive
+less the ones its lead answers.
+
+No skill mentions research flags (`plugins/autobahn-skills/skills`), so
+nothing tells a lead to answer them. The research tool's body for a flag
+says that a canceled task is recorded as no answer (`task_body` in its
+`src/post.rs`).
 
 ### Criteria and non-goals
 
@@ -280,6 +310,8 @@ A design meets the problem when, in a project with flags:
   flags are open;
 - the board's column counts and cards leave out flags waiting in `backlog`
   or `ready`, and the board shows the open flags apart;
+- the brief's `recent_events`, the board's activity list and the overview's
+  last activity are not filled by flag events;
 - `maintain`'s read covers every task that is not a flag while there are 500
   or fewer;
 - the research tool reads every answer and recovers every lost ref, with no
@@ -288,7 +320,13 @@ A design meets the problem when, in a project with flags:
 Not covered: answering flags; moving flags between projects; the 100 and 500
 limits themselves (the maintain read needs paging once a project has 500
 tasks that are not flags, a separate task); how the research tool batches or
-caps what it files.
+caps what it files; `catch_up`, which pages by id from the caller's mark, so
+flag events cost a caller pages but no event is lost (reopen if a lead
+reports that `catch_up` after a research run is too long to use, with a
+filter on its events).
+
+Whether leads answer flags on a cadence, and whether unanswered flags
+expire, is the owner's (question 3 at the end).
 
 ### Option 1: a new task state
 
@@ -326,6 +364,8 @@ Changes:
   `lead-resume`, `lead-suspend`, `maintain`.
 - The research tool creates flags in the new state, or the server puts a
   `research-flag` task there when it is created.
+- Activity is not changed by a state; it needs the same event filter as
+  option 3.
 
 An older client or the research tool:
 
@@ -340,110 +380,213 @@ An older client or the research tool:
   state in `create_task`.
 - `maintain` can leave flags out by listing every other state in `states`.
 
+Lead skills: `lead-resume` and `lead-suspend` read the brief and search
+`review`, `in_progress`, `blocked` and `needs-owner`, so they lose waiting
+flags if `open_only` is redefined, and otherwise see them in the brief in the
+new state.
+
 Parked experiments reuse `blocked` with a label instead of a new state, for
 the same costs (`docs/journal/2026-12-08-experiment-tasks.md`, Decisions).
 
-### Option 2: the server leaves `research-flag` tasks out of open-task reads
+### Option 2: `search_tasks` leaves waiting flags out by default
 
 Flags keep their state, `backlog` (or `ready` until the research tool's
 change is made). `search_tasks` (and `GET /api/tasks`) gains
-`include_flags`:
+`include_flags`. With it unset, the rule depends on the states the call asks
+for, whether through `open_only` or `states`:
 
-- Unset: a call that gives no `label`, and either leaves `open_only` true
-  (the default) or gives `states`, leaves out tasks labelled
-  `research-flag` that are in `backlog` or `ready`. A call with any `label`,
-  or with `open_only: false` and no `states`, returns them, as now.
-- `true` returns them in every case; `false` leaves out every task labelled
-  `research-flag`, in any state.
+- A call that gives no `label`, does not set `mine`, and asks only for open
+  states (the default `open_only`, or `states` with no `done` or
+  `canceled`) leaves out tasks labelled `research-flag` that are in
+  `backlog` or `ready`.
+- Any other call returns them, as now: one with a `label` or `mine: true`,
+  or one that asks for `done` or `canceled` (`open_only: false` with no
+  `states`, or `states` naming either). Asking for all seven states and
+  `open_only: false` therefore return the same tasks.
+- `include_flags: true` returns them in every case; `false` leaves out every
+  task labelled `research-flag`, in any state.
 
 A flag someone has claimed, or sent to review or done, is no longer waiting
 for an answer in a queue, so it shows wherever its state shows. A call with
 a `label` (`needs-owner`, `experiment`, `research-<profile>`) sees flags
 carrying that label, so the lead skills' `needs-owner` search and the
 overview's "Needs you" rule, which reads `open_tasks_labelled` in
-`service/attention.rs`, agree.
+`service/attention.rs`, agree. `mine: true` lists a caller's own tasks, so a
+flag assigned to the caller shows there.
 
 What that does to each existing reader, with no change to the reader:
 
-- `project_brief`'s `open_tasks` and `by_workstream` lose the flags. The
-  brief adds `research_flags`: the open flags' count per state and the
-  `created_at` of the oldest. `counts` keeps counting every task, so its
-  meaning does not change for an existing reader.
-- The board's per-column calls pass `states`, so they lose the flags. Its
-  backlog and ready column counts subtract those states' entries in
-  `research_flags`; under `?ws=`, where the counts come from
-  `workstream_state_counts`, that query leaves out flags in `backlog` or
-  `ready`. A new `?label=` filter lists one label's tasks, and the board shows
-  a "Research flags" section with the open count and up to 20 cards from
-  `label: "research-flag"`, linking to `?label=research-flag`.
-- The overview's ready and backlog columns subtract the open flags in each
-  state (`research_flags`), and a new column gives the open flags. The
-  badge's Ready and Quiet rules count open tasks without flags, and a
-  project whose only open tasks are flags reads "no open tasks, N research
-  flags". A proposed flag (one filed by a held actor) counts toward "Needs
-  you" as any proposed task does; the research tool's actor is trusted, so
-  none are proposed today.
-- A skill or agent that looks for work with `project_brief`, or with
-  `search_tasks` and no `label` (the `autobahn` skill, the MCP server's
-  instructions, `maintain`'s search for an existing task before filing
-  one), no longer sees waiting flags.
+- `project_brief`'s `open_tasks` and `by_workstream` lose the flags, and the
+  brief adds `research_flags` as in option 3.
+- The board and the overview change as in option 3.
+- A skill or agent that looks for work with `search_tasks`, no `label` and
+  open states (the `autobahn` skill's "find a task", the MCP server's
+  instructions, `maintain`'s search for an existing task before filing one)
+  no longer sees waiting flags.
 - The research tool's recovery search (`open_only: false`) and its
-  readability check see what they see now. `get_task` is unchanged.
+  readability check (`limit: 1`, no other filter) keep working: the first
+  sees flags, and the second checks only that the call succeeds (`visible`
+  in its `src/post.rs`), so an empty result is fine. `get_task` is
+  unchanged.
 - `maintain`'s all-tasks read (`open_only: false`) still returns flags. It
   needs `include_flags: false`, a client change.
-
-`research-flag` would be a constant in one place in the server, as
-`NEEDS_OWNER_LABEL` is for the badge (`web/mod.rs`).
+- Activity: needs option 3's event filter as well.
 
 What a caller can no longer do by default: list waiting flags together with
 other open work in one call, or find a waiting flag by text with `query`
 and the default `open_only`. It passes `include_flags: true` or `label:
 "research-flag"`.
-`list_projects`' `open_tasks` keeps counting flags.
 
 Mixed versions:
 
 - `SearchTasksArgs` has no `deny_unknown_fields`, and rmcp deserializes tool
   arguments with `serde_json::from_value`, so an older server ignores
   `include_flags` and behaves as now.
-- An older skill against a newer server loses waiting flags from the brief and
-  from its searches that give no `label`, which is the intent, and does not
-  report `research_flags`. The board still shows the count.
+- An older skill against a newer server loses waiting flags from the brief
+  and from its open-state searches that give no `label`, which is the
+  intent, and does not report `research_flags`.
 - An older client's `maintain` against a newer server reads flags, as now.
 - The `maintain` skill text is compiled into the client
   (`maintain::SKILL`, `include_str!`) and copied into each sweep task, so a
   change to it reaches a sweep worker only with a client release.
 - Order: server first; client and skills after, in any order.
 
-A flag a lead wants worked on: answer it and file a separate task for the
-work, so the research tool gets the answer now. If a lead instead removes
-`research-flag` (by replacing the label list), the task becomes ordinary
-work and appears in the brief, which is correct for that case.
+`include_flags` is a public parameter, and the default changes what every
+open-state search returns; both are hard to reverse.
 
-### Option 3: keep `backlog`, add a count
+### Option 3: leave waiting flags out of the brief, the board and the overview only
 
-`project_brief` adds `research_flags` as in option 2; nothing else changes.
+The server's own readers leave flags out; `search_tasks` and `GET
+/api/tasks` do not change and gain no parameter. The exclusion is a field
+of `TaskFilter` that only the server sets, not an MCP or REST argument.
+
+Changes, all in the server:
+
+- `Service::project_brief`: its `open_tasks` read leaves out tasks labelled
+  `research-flag` in `backlog` or `ready`, so `by_workstream`, which is
+  built from `open_tasks`, loses them too. A flag that is claimed, in
+  review, blocked or done shows as any task does. The brief adds
+  `research_flags`: the open flags' count per state and the `created_at` of
+  the oldest.
+- Activity: the brief's `recent_activity` call leaves out events whose task
+  carries `research-flag` when read. The board's activity list and the
+  overview's last activity come from the brief, so both follow. A flag a
+  lead turns into work by removing the label gets its events back. The
+  REST activity feed (`GET /api/activity`, `api.rs`) and `catch_up` are
+  unchanged and keep every event.
+- The board: the per-column calls set the same field. The backlog and ready
+  column counts subtract those states' entries in `research_flags`; under
+  `?ws=`, where the counts come from `workstream_state_counts`, that query
+  leaves out flags in `backlog` or `ready`. A "Research flags" section shows
+  the open count and up to 20 cards from `search_tasks` with `label:
+  "research-flag"` and `open_only: true` (set explicitly: the board builds
+  its filters from `TaskFilter::default()`, whose `open_only` is false), and
+  links to a new `?label=research-flag` filter.
+- The overview: the ready and backlog columns subtract the open flags in
+  each state, and a new column gives the open flags. The badge's Ready and
+  Quiet rules count open tasks without flags, and a project whose only open
+  tasks are flags reads "no open tasks, N research flags". A proposed flag
+  (one filed by a held actor) counts toward "Needs you" as any proposed
+  task does; the research tool's actor is trusted, so none are proposed
+  today.
+- `counts` and `list_projects`' `open_tasks` keep counting flags (see
+  "Decided here").
+
+`research-flag` would be a constant in one place in the server, as
+`NEEDS_OWNER_LABEL` is for the badge (`web/mod.rs`).
+
+What each other reader sees, with no change to it:
+
+- `search_tasks` returns what it returns today, to every caller. The skills'
+  calls ask for `review`, `in_progress` or `blocked`, or for a label
+  (`needs-owner`, `experiment`, the maintain sweep label), so flags in
+  `backlog` or `ready` do not reach them. The `autobahn` skill's "find a
+  task" and `maintain`'s text search before filing a task can match a flag;
+  a flag is a question about a paper, and neither reads it as work.
+- An agent listing `ready` with `search_tasks` sees flags while the research
+  tool still files in `ready`, and not after its change to `backlog`.
+- The research tool: no change at all, in what it calls or what it reads.
+- `maintain`'s all-tasks read returns flags and keeps missing AB's oldest
+  done tasks, so this option fails that criterion until the read is paged.
+  Paging is needed anyway once a project has 500 tasks that are not flags;
+  with it, `maintain` reads flags too and links them as any task.
+- An older client or skill: the brief it reads has no waiting flags and no
+  flag events, and it does not report `research_flags`. Nothing it sends
+  changes meaning.
+
+Lead skills: `lead-resume` orients with the brief, so it no longer sees
+waiting flags; once they leave the brief, `research_flags` is the only
+signal a lead gets, which is why question 3 asks about a cadence.
+`lead-suspend` searches only states flags do not wait in and the
+`needs-owner` label. `maintain` is as above.
+
+Order: server only. Skills that report `research_flags` follow it, in any
+order with the client.
+
+### Option 4: order flags last within their state
+
+`search_tasks` sorts a task labelled `research-flag` after the tasks of the
+same state that are not, before priority. No parameter and no new field.
+
+- The brief: AB's 16 backlog tasks that are not flags come before its 300
+  backlog flags, so the brief lists every open task that is not a flag
+  while there are 100 or fewer, and fills the rest of its 100 with flags.
+  It reports no flag count unless `research_flags` is added as in option 3.
+- The board: each column shows work before flags, but its counts include
+  flags and the flags are not shown apart.
+- Activity is unchanged.
+- `maintain`: the order is by state first, so done tasks still come after
+  every open flag, and the 23 are still missed.
+- Every `search_tasks` caller sees the new order, including the research
+  tool, which does not depend on order.
+
+It fails the board, activity and maintain criteria.
+
+### Option 5: keep `backlog`, add a count
+
+`project_brief` adds `research_flags` as in option 3; nothing else changes.
 
 This tells a lead how many flags wait. It meets none of the other criteria:
 AB's brief still misses 7 of its 16 backlog tasks that are not flags, the
-board's backlog column still interleaves flags with priority 3 work, and
-`maintain` still misses done tasks. Each of those gets worse as unanswered
-flags accumulate. It is enough only if every lead answers its flags every
-day.
+board's backlog column still interleaves flags with priority 3 work, flag
+events still fill the activity list, and `maintain` still misses done tasks.
+Each of those gets worse as unanswered flags accumulate. It is enough only
+if every lead answers its flags every day.
 
-### Option 4: a separate project for flags
+### Option 6: a separate project per project
 
 The research tool's profile setting names the project a profile's flags go
 to. Pointing it at a second project per project (`ABR` beside `AB`) needs no
-change in autobahn: each work project's brief, board and maintain read lose
-the flags, and the overview shows a row per flag project with its count.
+change in autobahn: each work project's brief, board, activity and maintain
+read lose the flags, and the overview shows a row per flag project with its
+count.
 
 Against it: a flag is a question about the work project, and a lead oriented
 on `AB` does not see `ABR` unless the skills are taught to look; 14 projects
 would gain a sibling; and the question's project, its docs and its
 `search_knowledge` scope are no longer the same. Moving the flags already
 filed means recreating them, which loses the refs the research tool has
-recorded.
+recorded; leaving them in place leaves today's 300 in AB.
+
+### Option 7: one shared project for every project's flags
+
+The same research-tool setting points every profile at one project (`RF`).
+No autobahn change; the work projects lose flags as in option 6, and only
+one project is added.
+
+- A lead finds their project's flags in `RF` with `label:
+  "research-<profile>"`; the count per work project is that search's
+  length, not a field of the work project's brief, and the overview shows
+  one row for all of them.
+- A project belongs to one customer, and visibility is per customer
+  (`push_visible`), so whoever can see `RF` sees every project's flags, and
+  an actor that cannot see `RF`'s customer sees none. Whether the 14
+  projects span customers is not checked here.
+- `RF`'s own brief and board have the problem this section describes, with
+  every row a flag.
+- The question's project, docs and `search_knowledge` scope differ from the
+  work project's, and the filed flags have to be recreated or left in place,
+  as in option 6.
 
 ### Other options considered
 
@@ -451,7 +594,7 @@ recorded.
   as `proposed` was in 0014): no rebuild, and `update_task` cannot clear it
   by replacing labels. It still needs a migration, a `create_task` field the
   research tool must set (a change in its repository, after the server), and
-  the same reader changes as option 2. Resistance to removal is not wanted
+  the same reader changes as option 3. Resistance to removal is not wanted
   here: a lead who removes `research-flag` means the task is now work. The
   intake gate chose a column over a label for the opposite reason
   (`docs/journal/2026-12-09-intake-gate.md`, Ruled out).
@@ -463,55 +606,71 @@ recorded.
 
 ### Comparison
 
-| | 1: state | 2: excluded by default | 3: count | 4: separate project |
-|---|---|---|---|---|
-| Migration | rebuild `tasks` | none | none | none |
-| Brief and board meet the criteria | yes, with the brief and board changes | yes | no | yes |
-| Maintain read meets the criterion | with a client change | with a client change | no | yes |
-| Client change | release fallbacks, `maintain` | `maintain` | none | none |
-| Research tool change | none if the server sets the state | none | none | config per profile, and recreating filed flags |
-| A reader that does nothing | excluded if it filters by state, or by default if `open_only` is redefined | excluded if it lists open tasks with no `label` | sees flags | excluded |
+| | 1: state | 2: `search_tasks` default | 3: server readers | 4: sort | 5: count | 6: project each | 7: shared project |
+|---|---|---|---|---|---|---|---|
+| Migration | rebuild `tasks` | none | none | none | none | none | none |
+| Brief criterion | yes | yes | yes | yes, with the count | no | yes | yes |
+| Board criterion | yes | yes | yes | no | no | yes | yes |
+| Activity criterion | with option 3's filter | with option 3's filter | yes | no | no | yes | yes |
+| Maintain criterion | with a client change | with a client change | with paging | no | no | yes | yes |
+| New public parameter | a state | `include_flags` | none | none | none | none | none |
+| Client change | release fallbacks, `maintain` | `maintain` | none | none | none | none | none |
+| Research tool change | none if the server sets the state | none | none | none | none | config per profile; filed flags recreated or left | config; filed flags recreated or left |
+| A `search_tasks` caller that does nothing | excluded if it filters by state, or by default if `open_only` is redefined | excluded if it asks for open states only with no `label` | sees flags, as now | sees flags last | sees flags | excluded | excluded |
 
 ### Choices that are hard to reverse
 
 - A new `TaskState` variant and the rebuild (option 1): every client and
   stored row learns it.
-- `include_flags` and `research_flags` (option 2): public MCP parameters
-  and fields. Removing them later breaks callers that pass or read them.
-- Recreating flags in another project (option 4): the research tool's
+- `include_flags` and its default (option 2): a public parameter, and a
+  change in what every open-state search returns.
+- `research_flags` (options 2, 3, 4, 5): a public field of `project_brief`.
+  Removing it later breaks readers that use it.
+- Recreating flags in another project (options 6, 7): the research tool's
   recorded refs are lost.
 
-The label being a server constant is easy to reverse.
+The label being a server constant, and the brief, board and overview
+leaving flags out (option 3), are easy to reverse: no caller passes
+anything new.
 
 ### Recommendation
 
-Option 2, with flags in `backlog` once the research tool's change is made,
-and excluded by default.
+Option 3, with flags in `backlog` once the research tool's change is made,
+and `maintain`'s read paged as a separate task filed at the same time.
 
-- It meets every criterion with no migration, and the research tool needs no
-  change.
-- Option 1 needs the same brief, board and overview changes, plus the
+- It meets the brief, board and activity criteria with no migration, no new
+  `search_tasks` parameter, and no change to the research tool or the
+  client.
+- It fails the maintain criterion until the read is paged. That paging is
+  needed anyway (AB has 204 tasks that are not flags, and the limit is
+  500); option 2's `include_flags: false` would fix the read sooner but adds
+  a public parameter and changes every open-state search to do it.
+- Option 2 also hides flags from ad hoc `search_tasks` calls. No skill
+  lists `backlog` or `ready` that way today, so that buys nothing a reader
+  needs now.
+- Option 1 needs option 3's brief, board and activity changes plus the
   rebuild of `tasks` and new arms in the client's release fallbacks.
-- Excluding by default means readers that do nothing lose the flags,
-  including older skills; the readers that must see them (the research
-  tool's recovery, a lead answering flags) already call in a way that
-  includes them.
+- Options 4 and 5 fail the board and activity criteria. Options 6 and 7
+  need no autobahn change, but move flags away from the project they ask
+  about, and option 7 mixes every project's flags in one customer.
 
 Implementation, as tasks to file once the owner has decided:
 
-1. Server: `include_flags` on `search_tasks` and `GET /api/tasks`;
-   `research_flags` on `project_brief`; the board's counts, `?label=` filter
-   and flags section; `workstream_state_counts`; the overview column and the
-   badge's Ready and Quiet rules; tests for each, including the research
-   tool's two `search_tasks` calls. Update this section, "Workstreams and
-   labels", "Web UI" and the `search_tasks` and `project_brief` tool
-   descriptions.
-2. Client: `maintain`'s all-tasks read passes `include_flags: false`.
-   Separately, paging for that read, which this does not replace.
+1. Server: the `TaskFilter` field and its use in `project_brief` and the
+   board; `research_flags` on `project_brief`; the brief's event filter; the
+   board's counts, `?label=` filter and flags section (`open_only: true`);
+   `workstream_state_counts`; the overview column and the badge's Ready and
+   Quiet rules; tests for each, including that the research tool's two
+   `search_tasks` calls return what they return today. Update this section,
+   "Workstreams and labels", "Web UI" and the `project_brief` tool
+   description.
+2. Client and server: paging for `maintain`'s all-tasks read (a cursor or
+   offset on `search_tasks`, then the client loop).
 3. Skills: `lead-resume` and `lead-suspend` report `research_flags` to the
    person and carry the count in the lead handoff; `delegate` refuses to
-   dispatch a `research-flag` task; `maintain` notes that flags are left
-   out. Released with or after the server.
+   dispatch a `research-flag` task. Whatever the owner decides on a cadence
+   (question 3) goes in `lead-resume` or `maintain`. Released with or after
+   the server.
 4. Not required, and a separate decision: `complete_task` taking a
    `labels` list, so one call answers a flag.
 
@@ -519,24 +678,51 @@ Decided here, with a reopen condition:
 
 - The label is a constant, not a per-project or per-server setting. Reopen
   when a second label needs the same treatment.
-- `counts` keeps counting flags. Reopen if a reader is found that uses
+- `counts` keeps counting flags. It is the per-state count that
+  `search_tasks` with `states` returns, and under option 3 that call is
+  unchanged, so the two agree; `research_flags` gives what to subtract, and
+  the board and overview subtract it. Reopen if a reader is found that uses
   `counts.backlog` as the amount of planned work and cannot read
   `research_flags`.
+- `catch_up` and the REST activity feed keep flag events (see "Criteria and
+  non-goals").
 
 ### Questions for the owner
 
-1. Which option? Option 2, excluded by default (recommended): no migration
-   and no research-tool change; a caller that wants flags mixed with work
-   must ask. Option 2 with opt-in exclusion: nothing changes for a caller
-   that does not ask, so every reader of open tasks, older skills included,
-   must be changed to leave flags out. Option 1: flags leave state-filtered
-   lists through a state, at the cost of a `tasks` rebuild and client
-   changes. Option 4: no autobahn change, at the cost of 14 sibling projects
-   and leads that must look at two.
+1. Which option?
+   - Option 3, the brief, board and overview leave waiting flags out
+     (recommended): server change only, no new parameter, the research tool
+     and the client unchanged; `maintain` keeps missing old done tasks until
+     its read is paged.
+   - Option 2, `search_tasks` leaves waiting flags out by default: also
+     hides them from ad hoc searches and fixes `maintain` with a client
+     change, at the cost of a public `include_flags` parameter and a change
+     in what every open-state search returns.
+   - Option 1, a new state: flags leave state-filtered lists through the
+     state, at the cost of a `tasks` rebuild, client changes and a research
+     tool or server change to set it.
+   - Option 5, a count only: the cheapest, and enough only if every lead
+     answers flags daily. Option 4 (sort only) costs about the same and
+     fails the board and activity criteria too.
+   - Option 6 or 7, flags in a separate project (one per project, or one
+     shared): no autobahn change, at the cost of leads looking at a second
+     project, and for option 7 every project's flags in one customer.
 2. Should open flags affect the overview badge? No (recommended): a count
-   column only, so a project with work keeps the badge its work gives it. Or:
-   a project whose oldest open flag is older than some number of days reads
-   "With lead" until the flags are answered.
+   column only, so a project with work keeps the badge its work gives it.
+   Or: a project whose oldest open flag is older than some number of days
+   reads "With lead" until the flags are answered.
+3. Should leads answer flags on a cadence, and should flags expire?
+   - A step in `lead-resume` that reports `research_flags` and asks the lead
+     to answer the oldest N before dispatching (recommended): the research
+     tool's feedback depends on answers, and nothing else prompts them.
+   - The same step in `maintain`'s sweep instead, so answering happens once
+     per sweep rather than once per lead session.
+   - Expiry in addition to either: flags open longer than N days are
+     canceled (by the research tool or a lead step), which the research tool
+     records as no answer, so open flags stay bounded at the cost of losing
+     those answers.
+   - No cadence: flags are answered when a lead chooses, and the count in
+     the brief is the only prompt.
 
 ## Task leases
 

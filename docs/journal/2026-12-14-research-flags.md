@@ -13,55 +13,82 @@ prs: []
 
 A research tool, kept in a separate private repository, files arXiv papers it
 flags as tasks labelled `research-flag`. Its first run on 2026-12-14 filed
-about 1,190 across 14 projects in `ready`. The owner moved new flags to
-`backlog` the same day. This entry records whether autobahn needs more than
-that, and the design.
+about 1,190 across 14 projects in `ready`. The owner decided that day that
+new flags go to `backlog`. The research tool's change, filed in its own
+project, is not yet made: it still creates flags with `"state": "ready"`
+(`create_task` call in its `src/post.rs`). This entry records whether
+autobahn needs more than that, and the design.
 
 ## Current result
 
-Outcome open: the design is written and reviewed in three rounds, and waits
-for the owner's decision. `docs/design.md`, "Research flags", weighs a new
-state, a default exclusion of the label from open-task reads, a count only,
-and a separate project per project, and recommends the default exclusion
-(option 2). No code changed.
+Outcome open: the design is written and reviewed in four rounds, and waits
+for the owner's decision. `docs/design.md`, "Research flags", weighs seven
+options: a new state; `search_tasks` leaving waiting flags out by default;
+the brief, board and overview leaving them out with `search_tasks`
+unchanged; ordering flags last; a count only; a separate project per
+project; and one shared project. It recommends the third (option 3). No code
+changed.
 
-Measured on the production server on 2026-12-14 (the queries are in the
-design section):
+Measured on the production server on 2026-12-14. These figures are not in
+the tree; they come from read-only calls: `project_brief` for AB with
+`detail: "full"`, and `search_tasks` for AB with `label: "research-flag"`,
+`open_only: false` and `limit: 500`.
 
-- AB: 523 tasks, 319 of them flags (300 open in backlog, 19 done).
+- AB: 523 tasks (the sum of `counts`), 319 of them flags (300 open in
+  backlog, 19 done).
 - AB's `project_brief` `open_tasks` (limit 100) held 80 flags and 9 of the
-  16 backlog tasks that are not flags.
+  16 backlog tasks that are not flags; `counts.backlog` read 316. A second
+  `project_brief` call later the same day again held 80 flags, and its 20
+  `recent_events` were all work events.
+- Before the move to backlog the brief held about 89 flags and no backlog
+  tasks; that is computed from the counts, not measured.
 - `autobahn-client maintain` reads every task with `limit: 500`
-  (`TASK_LIMIT` in `crates/autobahn-client/src/maintain/mod.rs`), so 23 of
-  AB's done or canceled tasks are not read. The limit is older than the
-  flags; the flags took AB past it. Paging that read is a separate task.
+  (`TASK_LIMIT` in `crates/autobahn-client/src/maintain/mod.rs`), so 23
+  (523 less 500) of AB's done or canceled tasks are not read. The limit is
+  older than the flags; the flags took AB past it. Paging that read is a
+  separate task.
 
 ## Decisions
 
-- Recommended option 2 with exclusion by default: `search_tasks` leaves
-  `research-flag` tasks in `backlog` or `ready` out of calls that list open
-  tasks and give no `label`, unless asked (`include_flags`), so the brief, the
-  board and older skills lose them with no change, and the research tool's
-  recovery search (`open_only: false`) is unaffected. The first draft
-  (15c9ec1) made exclusion opt-in; review found that its claim "an older skill
-  sees flags as today" was false for the brief, and that every reader would
-  have needed a change.
-- `counts` in `project_brief` keeps counting flags; `research_flags` is
-  added. Reopen if a reader uses `counts.backlog` as planned work and cannot
-  read `research_flags`.
+- Recommended option 3: `project_brief`, the board and the overview leave
+  `research-flag` tasks in `backlog` or `ready` out, and the brief's events
+  leave out events of flag tasks, through a `TaskFilter` field only the
+  server sets. `search_tasks` and `GET /api/tasks` are unchanged. Earlier
+  drafts recommended a default exclusion inside `search_tasks` with an
+  `include_flags` parameter (55afe2c); the fourth review asked for the
+  cheaper form to be weighed, and it meets every criterion except the
+  maintain read, which needs paging regardless.
+- `counts` in `project_brief` keeps counting flags, because it matches
+  what `search_tasks` with `states` returns; `research_flags` is added.
+  Reopen if a reader uses `counts.backlog` as planned work and cannot read
+  `research_flags`.
+- `catch_up` keeps flag events: it pages by id from the caller's mark, so
+  nothing is lost. Reopen if a lead reports it unusable after a research
+  run.
 
-## Ruled out
+## Not recommended, pending the owner
+
+The owner chooses among these in the design's question 1; none is ruled out
+until then.
 
 - A new state (option 1): a migration that rebuilds `tasks` (its state has a
   `CHECK` constraint, `crates/autobahn-server/migrations/0001_init.sql`), new
-  arms in the client's release fallbacks, and the same brief and board
-  changes. Same reasons as `2026-12-08-experiment-tasks.md`. Reopen if the
-  owner wants flags out of every state-filtered list through the state itself,
-  or a second bulk kind of non-dispatchable task appears.
-- A count only (option 3): meets none of the other criteria. Reopen if every
-  lead answers flags daily, so open flags stay few.
-- A separate project per project (option 4): leads must look at two projects
-  and 14 siblings appear. Reopen if the owner prefers no autobahn change.
+  arms in the client's release fallbacks, and the same brief, board and
+  activity changes. Same reasons as `2026-12-08-experiment-tasks.md`.
+- `search_tasks` excluding by default (option 2): adds a public
+  `include_flags` parameter and changes every open-state search; it fixes
+  `maintain` sooner, with a client change.
+- Order flags last (option 4): fails the board, activity and maintain
+  criteria.
+- A count only (option 5): meets none of the other criteria. Enough only if
+  every lead answers flags daily.
+- A separate project per project (option 6): leads must look at two projects
+  and 14 siblings appear.
+- One shared project (option 7): one extra project, but every project's
+  flags sit under one customer and the work project's brief has no count.
+
+## Ruled out
+
 - A typed column instead of the label: needs a migration and a research-tool
   change, and cannot be cleared by a lead who turns a flag into work, which
   is the wanted behaviour here. Reopen if labels gain per-actor write rules
@@ -91,9 +118,25 @@ answered; the board's column counts subtracted claimed flags that the cards
 still show, and one mixed-version bullet stated the old rule. Both fixed,
 with wording fixes.
 
+Round 4 on dc9ad8f (the lead's fresh review, 2026-12-14, fix first): the
+cheaper forms of option 2 were not weighed (exclusion in the brief, board
+and overview only; ordering only; one shared project); flag events fill the
+brief's `recent_events` and the overview's last activity; nothing tells a
+lead to answer flags; the default rule treated `open_only: false` and all
+seven states differently and did not exempt `mine`; the owner question left
+out the count-only option and this entry called options "ruled out" before
+the owner chose; the Goal said the owner moved new flags to backlog; the
+design said the move "did not change" the brief; and minor points (the
+recovery search's `detail`, unsourced figures, `counts` against
+`open_tasks`, the board flags section's `open_only`). All are answered in
+the commit after dc9ad8f; the options are renumbered 1 to 7, and the
+recommendation moved from the default exclusion (now option 2) to option 3.
+The finding said `lead-suspend` uses `mine: true`; its step 5 tells the
+lead not to, but option 2's rule exempts `mine` anyway.
+
 ## Left to do
 
-- Owner decision on the option and on the overview badge (design section,
-  "Questions for the owner").
-- File the implementation tasks listed under "Recommendation", and the
-  separate paging task for `maintain`'s read.
+- Owner decisions on the option, the overview badge, and a cadence or
+  expiry for answering flags (design section, "Questions for the owner").
+- File the implementation tasks listed under "Recommendation", including
+  the paging task for `maintain`'s read.
