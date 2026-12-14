@@ -74,12 +74,21 @@ the `not_started` default covers it; `release_task` gains `job`; a group
 file stores its hashes; the stage 1 versus stage 2 decision can use the
 twin jobs' recorded durations now.
 The review of 74ad586 returned fix first on consistency: the stage 2
-decision is described the same way in every section, with the stage 1
+decision text is aligned across sections (the review of feadcce found one
+section still out of line), with the stage 1
 estimate including the resume interval (default 5 minutes,
 `config.rs:297`) and per-job overhead; `add_group_jobs` answers a known
 `request` first and the client's handling of the id is stated; group-file
 writes take a lock of their own; `create_group`, `add_group_jobs` and a
 first claim all test whether `lease_actor_id` is set.
+The review of feadcce returned fix first on one item: the stage 2
+decision input was stated two ways, and the attempt records cannot give a
+job's full span. The input is now each twin job's span from its
+`task_claimed` event (`agent.session_id` is the job id) to its first
+release or handoff, from `events.at`. `select_attempt` and the replace
+rules also test `lease_actor_id`; `wait_job` on a group returns when the
+group needs the lead; the group lock file's lifetime and a pending
+`request` with other arguments are specified.
 
 Outcome open: the design is written and waits for a `/cs:review` and the
 owner's approval.
@@ -103,8 +112,8 @@ owner's approval.
   recovery (S1-S13) changes only in that a re-claim carries the job's group
   and slot. Stage 2 (concurrent jobs under job leases) is designed in outline
   and built only if the owner decides stage 1's wall time or its order
-  effects are a problem; the wall-time input is the twin pairs' job
-  records. Reason: the design
+  effects are a problem; the wall-time input is the twin pairs' task
+  events. Reason: the design
   review of 224f4bc found that concurrent jobs under a group lease break
   recovery in four ways (a shared task lock blocks a finder's recovery,
   `supervisor.rs:618-622` and `4738-4760`; a swept job lease has no
