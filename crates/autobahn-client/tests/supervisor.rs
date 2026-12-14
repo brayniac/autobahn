@@ -8729,3 +8729,251 @@ async fn no_response_to_the_release_from_dispatching_is_retried() {
     wait_done(&d3, &id, 60).await;
     assert_eq!(task(&s, "WEB-1").await["task"]["state"], "ready");
 }
+
+// ---------------------------------------------------------------------------
+// The client service (docs/design.md, "The client service", AB-51).
+
+/// An `autobahn-client service` process on the test's state directory,
+/// passing every 200 ms. Its stderr goes to `<tmp>/service-<n>.log`.
+struct ServiceProc {
+    child: tokio::process::Child,
+    log: PathBuf,
+}
+
+impl ServiceProc {
+    fn start(s: &Setup, config: &Path, n: u32) -> Self {
+        Self::start_with(
+            s,
+            config,
+            n,
+            env!("CARGO_BIN_EXE_autobahn-client").as_ref(),
+            &[],
+        )
+    }
+
+    fn start_with(s: &Setup, config: &Path, n: u32, exe: &Path, vars: &[(&str, &str)]) -> Self {
+        let log = s.tmp.path().join(format!("service-{n}.log"));
+        let mut cmd = tokio::process::Command::new(exe);
+        cmd.arg("service")
+            .args(["--token", &s.token, "--server", &s.base])
+            .arg("--config")
+            .arg(config)
+            .arg("--state-dir")
+            .arg(s.tmp.path().join("state"))
+            .env_remove("AUTOBAHN_WORKER")
+            .env("WORKER_TOKEN", &s.token)
+            .env("AUTOBAHN_TEST_SERVICE_EVERY_MS", "200")
+            .env("AUTOBAHN_TEST_RESUME_EVERY_MS", "200")
+            .envs(vars.iter().copied())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::fs::File::create(&log).unwrap())
+            .kill_on_drop(true)
+            .process_group(0);
+        Self {
+            child: cmd.spawn().unwrap(),
+            log,
+        }
+    }
+
+    fn log(&self) -> String {
+        std::fs::read_to_string(&self.log).unwrap_or_default()
+    }
+
+    /// The exit status, waiting up to `secs`.
+    async fn exit_within(&mut self, secs: u64) -> Option<i32> {
+        tokio::time::timeout(Duration::from_secs(secs), self.child.wait())
+            .await
+            .ok()
+            .map(|r| r.unwrap().code().unwrap_or(-1))
+    }
+
+    async fn stop(mut self) {
+        let _ = self.child.start_kill();
+        let _ = self.child.wait().await;
+    }
+}
+
+/// Wait until job `id` is done and task `t` has one attempt.
+async fn wait_recovered(s: &Setup, t: &str, id: &str, svc: &ServiceProc, secs: u64) {
+    let t0 = std::time::Instant::now();
+    while state(s, id)["phase"] != "done" || attempts(s, t).await.is_empty() {
+        assert!(
+            t0.elapsed() < Duration::from_secs(secs),
+            "job {id} was not recovered{}\nservice log:\n{}",
+            job_report(&s.tmp.path().join("state"), id),
+            svc.log()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// AB-51: a job whose supervisor was SIGKILLed, with no MCP client
+/// running, is left alone until the service starts; the service recovers
+/// it, pushes the work, releases the task to review and uploads its
+/// attempt.
+#[tokio::test]
+async fn the_service_recovers_a_dead_supervisors_job_with_no_mcp_client() {
+    let s = setup().await;
+    let cfg = client_toml(&s);
+    let d = D::new(gated(&s)).build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    kill_supervisor_and_finish(&s, &job.id).await;
+    drop(d);
+    // Nothing else looks at the state directory: the job stays unfinished.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_ne!(state(&s, &job.id)["phase"], "done");
+    assert!(attempts(&s, "WEB-1").await.is_empty());
+
+    let svc = ServiceProc::start(&s, &cfg, 1);
+    wait_recovered(&s, "WEB-1", &job.id, &svc, 60).await;
+    let t = task(&s, "WEB-1").await;
+    assert_eq!(t["task"]["state"], "review", "{}", svc.log());
+    let body = t["latest_handoff"]["body"].as_str().unwrap();
+    assert!(
+        body.starts_with(&format!("The supervisor of job {} died", job.id)),
+        "{body}"
+    );
+    assert!(body.contains("UNPRINTED-LINE"), "{body}");
+    let tip = remote_tip(&s, "task/web-1");
+    assert_eq!(
+        git(&s.remote, &["show", &format!("{tip}:work.txt")]),
+        "work"
+    );
+    assert_eq!(attempts(&s, "WEB-1").await.len(), 1);
+    svc.stop().await;
+}
+
+/// AB-51: with no MCP client, the service dispatches a parked experiment
+/// task in `[resume.projects]` again once its experiment finishes, and the
+/// job runs to review.
+#[tokio::test]
+async fn the_service_resumes_a_parked_experiment_task_with_no_mcp_client() {
+    let s = setup().await;
+    let id = "01a251f1-1111-7222-8333-444455556666";
+    let parked = parked_experiment_task(&s, "Finished", id).await;
+    let lab = s.tmp.path().join("lab");
+    std::fs::create_dir_all(&lab).unwrap();
+    std::fs::write(lab.join(id), "running").unwrap();
+    let cfg = resume_config(&s, &lab);
+    let svc = ServiceProc::start(&s, &cfg, 1);
+    // Still running: several passes leave it blocked.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let t = task(&s, &parked).await;
+    assert_eq!(t["task"]["state"], "blocked", "{t}");
+    assert!(attempts(&s, &parked).await.is_empty());
+    std::fs::write(lab.join(id), "success").unwrap();
+    let t0 = std::time::Instant::now();
+    while task(&s, &parked).await["task"]["state"] != "review"
+        || attempts(&s, &parked).await.is_empty()
+    {
+        assert!(
+            t0.elapsed() < Duration::from_secs(60),
+            "the service did not resume {parked}: {}\nservice log:\n{}",
+            task(&s, &parked).await["task"],
+            svc.log()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let a = attempts(&s, &parked).await;
+    assert_eq!(a.len(), 1);
+    assert_eq!(a[0].worker.as_deref(), Some("writeup"));
+    svc.stop().await;
+}
+
+/// AB-51: the service and an MCP client started together on one state
+/// directory with a dead supervisor's job recover it once: one release
+/// after the job's claim, and one attempt.
+#[tokio::test]
+async fn the_service_and_an_mcp_client_recover_a_job_once() {
+    let s = setup().await;
+    let cfg = client_toml(&s);
+    let d = D::new(gated(&s)).build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    kill_supervisor_and_finish(&s, &job.id).await;
+    drop(d);
+    let svc = ServiceProc::start(&s, &cfg, 1);
+    let mut client = McpProc::start(&s, &cfg).await;
+    // Both keep looking while the recovery runs: the client on every
+    // `job_status`, the service on every pass.
+    let t0 = std::time::Instant::now();
+    while state(&s, &job.id)["phase"] != "done" || attempts(&s, "WEB-1").await.is_empty() {
+        assert!(
+            t0.elapsed() < Duration::from_secs(60),
+            "job {} was not recovered{}\nservice log:\n{}",
+            job.id,
+            job_report(&s.tmp.path().join("state"), &job.id),
+            svc.log()
+        );
+        client.call("job_status", json!({ "job": job.id })).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // More passes and calls after the end change nothing.
+    for _ in 0..5 {
+        client.call("job_status", json!({ "job": job.id })).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let t = task(&s, "WEB-1").await;
+    assert_eq!(t["task"]["state"], "review");
+    let releases = after_claim(&t, &job.id)
+        .into_iter()
+        .filter(|e| e["kind"] == "task_released")
+        .count();
+    assert_eq!(releases, 1, "{}", t["history"]);
+    assert_eq!(attempts(&s, "WEB-1").await.len(), 1);
+    client.stdin = None;
+    let _ = client.child.wait().await;
+    svc.stop().await;
+}
+
+/// AB-51: a second service on one state directory exits 0, and a service
+/// in a dispatched worker's environment exits 2.
+#[tokio::test]
+async fn a_second_service_and_a_workers_service_exit() {
+    let s = setup().await;
+    let cfg = client_toml(&s);
+    let exe: &Path = env!("CARGO_BIN_EXE_autobahn-client").as_ref();
+    let first = ServiceProc::start(&s, &cfg, 1);
+    let lock = s.tmp.path().join("state/service.lock");
+    let t0 = std::time::Instant::now();
+    while !first.log().contains("a pass every") {
+        assert!(t0.elapsed() < Duration::from_secs(30), "{}", first.log());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(lock.exists());
+    let mut second = ServiceProc::start(&s, &cfg, 2);
+    assert_eq!(second.exit_within(30).await, Some(0), "{}", second.log());
+    assert!(
+        second.log().contains("another service holds"),
+        "{}",
+        second.log()
+    );
+    let mut worker = ServiceProc::start_with(&s, &cfg, 3, exe, &[("AUTOBAHN_WORKER", "job")]);
+    assert_eq!(worker.exit_within(30).await, Some(2), "{}", worker.log());
+    first.stop().await;
+}
+
+/// AB-51: the service exits 75 when its binary changes on disk.
+#[tokio::test]
+async fn the_service_exits_75_when_its_binary_changes() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = setup().await;
+    let cfg = client_toml(&s);
+    let exe = s.tmp.path().join("bin/autobahn-client");
+    std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_autobahn-client"), &exe).unwrap();
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut svc = ServiceProc::start_with(&s, &cfg, 1, &exe, &[]);
+    let t0 = std::time::Instant::now();
+    while !svc.log().contains("a pass every") {
+        assert!(t0.elapsed() < Duration::from_secs(30), "{}", svc.log());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // Several passes with the binary unchanged: still running.
+    assert_eq!(svc.exit_within(1).await, None, "{}", svc.log());
+    // Replaced as `cargo install` replaces it: a new file renamed over it.
+    let new = s.tmp.path().join("bin/autobahn-client.new");
+    std::fs::copy(&exe, &new).unwrap();
+    std::fs::rename(&new, &exe).unwrap();
+    assert_eq!(svc.exit_within(30).await, Some(75), "{}", svc.log());
+}

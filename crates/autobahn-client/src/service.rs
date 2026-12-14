@@ -1,0 +1,878 @@
+//! `autobahn-client service`: the client's start-up work on an interval,
+//! with no MCP session (docs/design.md, "The client service"), and
+//! `autobahn-client service install`, which writes its env file and a
+//! launchd agent or systemd user unit.
+//!
+//! A pass ([`pass`]) completes checkpoint records, starts a recovery for
+//! every job whose supervisor died, sends kept releases and uploads pending
+//! attempts. The service runs one at start and one every `--every`
+//! seconds, and runs the `[resume.projects]` loop and the job-directory
+//! sweep as the MCP client does.
+
+use std::io::Write as _;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+
+use crate::config::Config;
+use crate::dispatch::{Dispatcher, WORKER_ENV};
+use crate::tracker::{RetryPolicy, Tracker};
+
+/// Held by a running service for its whole life, in the state directory.
+pub const SERVICE_LOCK: &str = "service.lock";
+
+/// The service's exit status when its binary changed on disk: launchd
+/// (`KeepAlive.SuccessfulExit = false`) and systemd (`Restart=on-failure`)
+/// start the new binary.
+pub const EXIT_BINARY_CHANGED: i32 = 75;
+
+/// Default time between two passes.
+pub const DEFAULT_EVERY: Duration = Duration::from_secs(60);
+
+/// The default server, as the MCP client's.
+const DEFAULT_SERVER: &str = "http://127.0.0.1:7400";
+
+/// The variables `service install` writes to the env file when they are
+/// set, besides every worker's `env` names and `token_env`.
+pub const CAPTURED_ENV: &[&str] = &[
+    "AUTOBAHN_TOKEN",
+    "AUTOBAHN_URL",
+    "AUTOBAHN_CONFIG",
+    "AUTOBAHN_STATE_DIR",
+    "AUTOBAHN_MACHINE",
+    "HOME",
+    "PATH",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "TMPDIR",
+    "CLAUDE_CONFIG_DIR",
+    "SYSTEMSLAB_URL",
+    "RUST_LOG",
+];
+
+/// One pass of the client's start-up work over `d`'s state directory:
+/// checkpoint records written for `server` and `tracker`'s actor, then a
+/// recovery for every job whose supervisor died, then kept releases, then
+/// pending attempts. With `policy`, releases and uploads are retried under
+/// it; without, under the supervisor's policy, as at an MCP client's start.
+/// Returns one line per thing done; each is also logged at `info`.
+pub async fn pass(
+    d: &Dispatcher,
+    state_dir: &Path,
+    server: &str,
+    tracker: &Tracker,
+    policy: Option<RetryPolicy>,
+) -> Vec<String> {
+    let mut done = Vec::new();
+    // Record the handoffs of checkpoints a client was stopped between their
+    // push and the server call.
+    for what in crate::checkpoints::resume(state_dir, server, tracker).await {
+        tracing::info!("{what}");
+        done.push(what);
+    }
+    // Recover jobs whose supervisor died, then complete the releases and
+    // upload the attempts that are pending.
+    d.recover_dead_jobs().await;
+    let releases = match policy {
+        Some(p) => d.resume_pending_releases_with(p).await,
+        None => d.resume_pending_releases().await,
+    };
+    for what in releases {
+        tracing::info!("completed a pending release: {what}");
+        done.push(format!("completed a pending release: {what}"));
+    }
+    let ids = match policy {
+        Some(p) => d.resume_pending_attempts_with(p).await,
+        None => d.resume_pending_attempts().await,
+    };
+    if !ids.is_empty() {
+        let line = format!("recorded {} pending attempt(s): {ids:?}", ids.len());
+        tracing::info!("{line}");
+        done.push(line);
+    }
+    done
+}
+
+/// Bound the job directories' disk use, now and every
+/// [`crate::gc::SWEEP_EVERY`] (docs/design.md, "Job directories"). Never
+/// returns.
+pub async fn sweep_every(d: Arc<Dispatcher>) {
+    loop {
+        if let Some(r) = d.sweep_job_dirs().await {
+            let removed = r.removed().count();
+            if removed > 0 {
+                tracing::info!(
+                    "gc: removed {removed} path(s), {}",
+                    crate::gc::human(r.freed())
+                );
+            }
+        }
+        tokio::time::sleep(crate::gc::SWEEP_EVERY).await;
+    }
+}
+
+/// `autobahn-client service ...`. Returns the exit status.
+pub fn main(args: &[String]) -> i32 {
+    if args.first().map(String::as_str) == Some("install") {
+        return install_main(&args[1..]);
+    }
+    run_main(args)
+}
+
+/// The value of `--env-file` in `args`, read before clap so that the file's
+/// variables are in the environment when clap reads `env = ...` defaults.
+fn env_file_arg(args: &[String]) -> Option<PathBuf> {
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == "--" {
+            return None;
+        }
+        if a == "--env-file" {
+            return it.next().map(PathBuf::from);
+        }
+        if let Some(v) = a.strip_prefix("--env-file=") {
+            return Some(PathBuf::from(v));
+        }
+    }
+    None
+}
+
+/// Parse an env file: one `NAME=VALUE` per line; blank lines and lines
+/// starting with `#` are skipped. The value is the rest of the line,
+/// unquoted and untrimmed.
+pub fn parse_env_file(text: &str) -> Result<Vec<(String, String)>> {
+    let mut out = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            bail!("line {}: no '=' in {line:?}", n + 1);
+        };
+        if !valid_env_name(k) {
+            bail!("line {}: {k:?} is not a variable name", n + 1);
+        }
+        out.push((k.to_string(), v.to_string()));
+    }
+    Ok(out)
+}
+
+fn valid_env_name(k: &str) -> bool {
+    let mut c = k.chars();
+    c.next()
+        .is_some_and(|f| f.is_ascii_alphabetic() || f == '_')
+        && c.all(|x| x.is_ascii_alphanumeric() || x == '_')
+}
+
+/// Render `vars` as an env file [`parse_env_file`] reads back. A value with
+/// a newline or NUL cannot be written and is an error.
+pub fn render_env_file(vars: &[(String, String)]) -> Result<String> {
+    let mut s = String::from(
+        "# Written by `autobahn-client service install`; read by `autobahn-client service \
+         --env-file`.\n",
+    );
+    for (k, v) in vars {
+        if v.contains('\n') || v.contains('\r') || v.contains('\0') {
+            bail!("{k} has a line break or NUL in its value, which an env file cannot hold");
+        }
+        s.push_str(&format!("{k}={v}\n"));
+    }
+    Ok(s)
+}
+
+#[derive(clap::Parser)]
+#[command(name = "autobahn-client service")]
+/// Run the client's start-up work on an interval with no MCP session:
+/// complete checkpoint records, recover jobs whose supervisor died, send
+/// kept releases, upload pending attempts, dispatch parked experiment
+/// tasks of `[resume.projects]` again, and sweep job directories. One
+/// service per state directory; a second exits 0. Exits 75 when its binary
+/// changes on disk, for launchd or systemd to start the new one. See
+/// `service install --help` to install it as a launchd agent or systemd
+/// user unit, and docs/design.md, "The client service".
+struct RunArgs {
+    /// `NAME=VALUE` lines set in this process's environment before
+    /// anything else is read; `service install` writes it.
+    #[arg(long)]
+    env_file: Option<PathBuf>,
+    /// Client config. Default: $AUTOBAHN_CONFIG, else
+    /// ~/.config/autobahn/client.toml.
+    #[arg(long)]
+    config: Option<PathBuf>,
+    /// The state directory. Default: $AUTOBAHN_STATE_DIR, else
+    /// ~/.local/state/autobahn.
+    #[arg(long, env = "AUTOBAHN_STATE_DIR")]
+    state_dir: Option<PathBuf>,
+    /// autobahn-server base URL. Default: the config file's `server`, else
+    /// http://127.0.0.1:7400.
+    #[arg(long, env = "AUTOBAHN_URL")]
+    server: Option<String>,
+    /// Bearer token: the one the profile's MCP client uses, so checkpoint
+    /// records it wrote are completed.
+    #[arg(long, env = "AUTOBAHN_TOKEN", hide_env_values = true)]
+    token: Option<String>,
+    /// Machine label. Default: $AUTOBAHN_MACHINE, else the hostname.
+    #[arg(long, env = "AUTOBAHN_MACHINE")]
+    machine: Option<String>,
+    /// Seconds between two passes.
+    #[arg(long, default_value_t = DEFAULT_EVERY.as_secs())]
+    every: u64,
+}
+
+fn run_main(args: &[String]) -> i32 {
+    use clap::Parser;
+    // Before any thread starts: `set_var` is sound only while this process
+    // has one thread.
+    if let Some(path) = env_file_arg(args) {
+        let vars = match std::fs::read_to_string(&path)
+            .with_context(|| format!("reading {}", path.display()))
+            .and_then(|t| parse_env_file(&t).with_context(|| path.display().to_string()))
+        {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("service: {e:#}");
+                return 2;
+            }
+        };
+        for (k, v) in vars {
+            // SAFETY: no other thread exists yet (no runtime is built).
+            unsafe { std::env::set_var(k, v) };
+        }
+    }
+    let argv = std::iter::once("service".to_string()).chain(args.iter().cloned());
+    let a = match RunArgs::try_parse_from(argv) {
+        Ok(a) => a,
+        Err(e) => {
+            let _ = e.print();
+            return if e.use_stderr() { 2 } else { 0 };
+        }
+    };
+    if std::env::var(WORKER_ENV).is_ok_and(|v| !v.is_empty()) {
+        eprintln!(
+            "service: refused in a dispatched worker's environment ({WORKER_ENV} is set); a \
+             worker's client leaves other jobs alone"
+        );
+        return 2;
+    }
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("service: building the runtime: {e}");
+            return 1;
+        }
+    };
+    match rt.block_on(run(a)) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("service: {e:#}");
+            1
+        }
+    }
+}
+
+/// Identity of a binary on disk; a change means it was replaced or
+/// rewritten.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExeId {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+}
+
+impl ExeId {
+    fn read(p: &Path) -> Option<Self> {
+        let m = std::fs::metadata(p).ok()?;
+        Some(Self {
+            dev: m.dev(),
+            ino: m.ino(),
+            size: m.size(),
+            mtime: m.mtime(),
+            mtime_nsec: m.mtime_nsec(),
+        })
+    }
+}
+
+/// A test may shorten an interval to milliseconds (debug builds only).
+fn test_ms(var: &str) -> Option<Duration> {
+    if !cfg!(debug_assertions) {
+        return None;
+    }
+    std::env::var(var)
+        .ok()?
+        .parse()
+        .ok()
+        .map(Duration::from_millis)
+}
+
+async fn run(a: RunArgs) -> Result<i32> {
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .init();
+    let Some(token) = a.token else {
+        bail!("--token or AUTOBAHN_TOKEN is required");
+    };
+    let config_path = a.config.or_else(Config::default_path);
+    let config = match &config_path {
+        Some(p) => Config::load(p)?,
+        None => Config::default(),
+    };
+    let server_pinned = a.server.is_some();
+    let server = a
+        .server
+        .or_else(|| config.server.clone())
+        .unwrap_or_else(|| DEFAULT_SERVER.to_string());
+    let state_dir = match a.state_dir {
+        Some(d) => d,
+        None => default_state_dir()?,
+    };
+    std::fs::create_dir_all(&state_dir)
+        .with_context(|| format!("creating {}", state_dir.display()))?;
+    let lock_path = state_dir.join(SERVICE_LOCK);
+    let Some(_lock) = crate::procs::try_lock(&lock_path)
+        .with_context(|| format!("locking {}", lock_path.display()))?
+    else {
+        tracing::warn!(
+            "another service holds {}; this one exits",
+            lock_path.display()
+        );
+        return Ok(0);
+    };
+    // The binary as it is now, by the path it was started from: on Linux
+    // `current_exe` names the deleted file once it is replaced.
+    let exe = std::env::current_exe().context("finding this binary")?;
+    let exe_id = ExeId::read(&exe);
+    let machine = match a.machine {
+        Some(m) => Some(m),
+        None => hostname().await,
+    };
+    crate::git::outlive_caller();
+    let d = Dispatcher::with_options(
+        config,
+        server.clone(),
+        state_dir.clone(),
+        std::env::vars().collect(),
+        machine,
+        crate::dispatch::Options {
+            config_path,
+            server_pinned,
+            ..Default::default()
+        },
+    );
+    let every = test_ms("AUTOBAHN_TEST_SERVICE_EVERY_MS").unwrap_or(Duration::from_secs(a.every));
+    tracing::info!(
+        "service on {} for {server}, a pass every {every:?}",
+        state_dir.display()
+    );
+    let policy = d.running_resume_policy();
+    let one_pass = |d: Arc<Dispatcher>, token: String, dir: PathBuf| async move {
+        let server = d.server();
+        let tracker = Tracker::with_policy(&server, &token, policy);
+        pass(&d, &dir, &server, &tracker, Some(policy)).await;
+    };
+    one_pass(d.clone(), token.clone(), state_dir.clone()).await;
+    spawn_loops(&d, &token, &state_dir);
+    loop {
+        tokio::time::sleep(every).await;
+        if ExeId::read(&exe) != exe_id {
+            tracing::warn!(
+                "{} changed on disk; exiting {EXIT_BINARY_CHANGED} for the service manager to \
+                 start it again",
+                exe.display()
+            );
+            return Ok(EXIT_BINARY_CHANGED);
+        }
+        for w in d.refresh() {
+            tracing::warn!("{w}");
+        }
+        one_pass(d.clone(), token.clone(), state_dir.clone()).await;
+    }
+}
+
+/// Spawn the loops the service runs beside its passes: the
+/// `[resume.projects]` passes and the job-directory sweep. A later loop
+/// (the review-panel runner, docs/review-panel.md) goes here.
+pub fn spawn_loops(d: &Arc<Dispatcher>, token: &str, state_dir: &Path) {
+    tokio::spawn(crate::experiment::resume_configured_every(
+        d.clone(),
+        token.to_string(),
+        state_dir.to_path_buf(),
+        test_ms("AUTOBAHN_TEST_RESUME_EVERY_MS"),
+    ));
+    tokio::spawn(sweep_every(d.clone()));
+}
+
+fn default_state_dir() -> Result<PathBuf> {
+    Ok(
+        PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?)
+            .join(".local/state/autobahn"),
+    )
+}
+
+async fn hostname() -> Option<String> {
+    let out = tokio::process::Command::new("hostname")
+        .output()
+        .await
+        .ok()?;
+    let h = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!h.is_empty()).then_some(h)
+}
+
+// ---------------------------------------------------------------------------
+// install
+
+/// Which service manager a unit is written for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum Kind {
+    Launchd,
+    Systemd,
+}
+
+impl Kind {
+    fn native() -> Self {
+        if cfg!(target_os = "macos") {
+            Kind::Launchd
+        } else {
+            Kind::Systemd
+        }
+    }
+}
+
+#[derive(clap::Parser)]
+#[command(name = "autobahn-client service install")]
+/// Write the service's env file (`<state_dir>/service/env`, mode 0600) and
+/// a launchd agent (macOS) or systemd user unit (Linux) that runs
+/// `autobahn-client service --env-file <it>`. Run it in the environment of
+/// the profile the service serves: its AUTOBAHN_TOKEN, AUTOBAHN_CONFIG,
+/// AUTOBAHN_STATE_DIR and CLAUDE_CONFIG_DIR, and the PATH its workers need.
+/// It loads nothing; it prints the commands that do.
+struct InstallArgs {
+    /// Name of the unit. Default: the state directory's last path component.
+    #[arg(long)]
+    name: Option<String>,
+    /// Seconds between two passes, written into the unit.
+    #[arg(long)]
+    every: Option<u64>,
+    /// Another variable to write to the env file when it is set.
+    #[arg(long = "env", value_name = "NAME")]
+    env: Vec<String>,
+    /// Print the env file (token redacted) and the unit; write nothing.
+    #[arg(long)]
+    print: bool,
+    /// Replace a unit of the same name that runs another state directory's
+    /// service.
+    #[arg(long)]
+    force: bool,
+    /// The service manager. Default: launchd on macOS, systemd elsewhere.
+    #[arg(long, value_enum)]
+    kind: Option<Kind>,
+    /// Client config. Default: $AUTOBAHN_CONFIG, else
+    /// ~/.config/autobahn/client.toml.
+    #[arg(long)]
+    config: Option<PathBuf>,
+    /// The state directory. Default: $AUTOBAHN_STATE_DIR, else
+    /// ~/.local/state/autobahn.
+    #[arg(long, env = "AUTOBAHN_STATE_DIR")]
+    state_dir: Option<PathBuf>,
+}
+
+/// What `install` writes, built from its arguments and the environment.
+#[derive(Debug)]
+pub struct Plan {
+    pub env_file: PathBuf,
+    pub env: Vec<(String, String)>,
+    /// Names a worker lists in `env` or `token_env`, or `--env` named, that
+    /// the environment does not set.
+    pub missing: Vec<String>,
+    pub unit_path: PathBuf,
+    pub unit: String,
+    pub load: Vec<String>,
+}
+
+fn absolute(p: PathBuf) -> Result<PathBuf> {
+    if p.is_absolute() {
+        Ok(p)
+    } else {
+        Ok(std::env::current_dir()?.join(p))
+    }
+}
+
+fn valid_name(n: &str) -> bool {
+    !n.is_empty()
+        && !n.starts_with('.')
+        && n.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// Build the plan for `install` from `env` (the environment) and the
+/// arguments. Reads client.toml; writes nothing.
+fn plan(a: &InstallArgs, env: &[(String, String)], exe: &Path) -> Result<Plan> {
+    let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+    if get("AUTOBAHN_TOKEN").is_none_or(|t| t.is_empty()) {
+        bail!("AUTOBAHN_TOKEN is not set; run install with the profile's token");
+    }
+    let home = PathBuf::from(get("HOME").context("HOME is not set")?);
+    let config_path = match &a.config {
+        Some(p) => absolute(p.clone())?,
+        None => match get("AUTOBAHN_CONFIG") {
+            Some(p) => absolute(PathBuf::from(p))?,
+            None => {
+                let base = get("XDG_CONFIG_HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| home.join(".config"));
+                base.join("autobahn").join("client.toml")
+            }
+        },
+    };
+    let config = Config::load(&config_path)?;
+    let state_dir = absolute(
+        a.state_dir
+            .clone()
+            .unwrap_or_else(|| home.join(".local/state/autobahn")),
+    )?;
+    let name = match &a.name {
+        Some(n) => n.clone(),
+        None => state_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    };
+    if !valid_name(&name) {
+        bail!("{name:?} cannot name a unit; pass --name with letters, digits, '-', '_' or '.'");
+    }
+    // The variables to capture, in a stable order without repeats.
+    let mut names: Vec<String> = CAPTURED_ENV.iter().map(|s| s.to_string()).collect();
+    let mut wanted: Vec<String> = Vec::new();
+    for w in config.workers.values() {
+        wanted.extend(w.env.iter().cloned());
+        wanted.extend(w.token_env.iter().cloned());
+    }
+    wanted.extend(a.env.iter().cloned());
+    for n in &wanted {
+        if !valid_env_name(n) {
+            bail!("{n:?} is not a variable name");
+        }
+    }
+    for n in &wanted {
+        if !names.contains(n) {
+            names.push(n.clone());
+        }
+    }
+    let mut vars = Vec::new();
+    let mut missing = Vec::new();
+    for n in &names {
+        let v = match n.as_str() {
+            "AUTOBAHN_CONFIG" => Some(config_path.display().to_string()),
+            "AUTOBAHN_STATE_DIR" => Some(state_dir.display().to_string()),
+            _ => get(n),
+        };
+        match v {
+            Some(v) => vars.push((n.clone(), v)),
+            None if wanted.contains(n) => missing.push(n.clone()),
+            None => {}
+        }
+    }
+    let env_file = state_dir.join("service").join("env");
+    let log = state_dir.join("service").join("service.log");
+    let kind = a.kind.unwrap_or_else(Kind::native);
+    let mut argv = vec![
+        exe.display().to_string(),
+        "service".to_string(),
+        "--env-file".to_string(),
+        env_file.display().to_string(),
+    ];
+    if let Some(e) = a.every {
+        argv.push("--every".into());
+        argv.push(e.to_string());
+    }
+    let (unit_path, unit, load) = match kind {
+        Kind::Launchd => {
+            let label = format!("autobahn.client.{name}");
+            let path = home
+                .join("Library/LaunchAgents")
+                .join(format!("{label}.plist"));
+            let load = vec![
+                format!("launchctl bootout gui/$(id -u)/{label} 2>/dev/null; true"),
+                format!("launchctl bootstrap gui/$(id -u) {}", path.display()),
+            ];
+            (path, launchd_plist(&label, &argv, &log), load)
+        }
+        Kind::Systemd => {
+            let unit = format!("autobahn-client-{name}.service");
+            let base = get("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".config"));
+            let path = base.join("systemd/user").join(&unit);
+            let load = vec![
+                "systemctl --user daemon-reload".to_string(),
+                format!("systemctl --user enable --now {unit}"),
+                "loginctl enable-linger \"$USER\"   # to start at boot, not at login".to_string(),
+            ];
+            (path, systemd_unit(&argv), load)
+        }
+    };
+    Ok(Plan {
+        env_file,
+        env: vars,
+        missing,
+        unit_path,
+        unit,
+        load,
+    })
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+/// A launchd user agent running `argv`, started at load, restarted after an
+/// exit other than 0, leaving the processes it started alone when it stops.
+pub fn launchd_plist(label: &str, argv: &[String], log: &Path) -> String {
+    let args: String = argv
+        .iter()
+        .map(|a| format!("    <string>{}</string>\n", xml_escape(a)))
+        .collect();
+    let log = xml_escape(&log.display().to_string());
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>{label}</string>
+  <key>ProgramArguments</key>
+  <array>
+{args}  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>AbandonProcessGroup</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>{log}</string>
+  <key>StandardErrorPath</key>
+  <string>{log}</string>
+</dict>
+</plist>
+"#,
+        label = xml_escape(label),
+    )
+}
+
+/// Quote one argument for a systemd `ExecStart=` line.
+fn systemd_quote(a: &str) -> String {
+    if !a.is_empty()
+        && a.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._-=:+,@".contains(c))
+    {
+        return a.to_string();
+    }
+    let mut s = String::from("\"");
+    for c in a.chars() {
+        match c {
+            '"' | '\\' => {
+                s.push('\\');
+                s.push(c);
+            }
+            '%' => s.push_str("%%"),
+            '$' => s.push_str("$$"),
+            _ => s.push(c),
+        }
+    }
+    s.push('"');
+    s
+}
+
+/// A systemd user unit running `argv`, restarted after a failure, whose stop
+/// kills only the service process and leaves the jobs it started.
+pub fn systemd_unit(argv: &[String]) -> String {
+    let exec: Vec<String> = argv.iter().map(|a| systemd_quote(a)).collect();
+    format!(
+        "[Unit]\n\
+         Description=autobahn-client service (recovery, pending uploads and resume)\n\
+         \n\
+         [Service]\n\
+         ExecStart={}\n\
+         Restart=on-failure\n\
+         RestartSec=10\n\
+         KillMode=process\n\
+         \n\
+         [Install]\n\
+         WantedBy=default.target\n",
+        exec.join(" ")
+    )
+}
+
+fn install_main(args: &[String]) -> i32 {
+    use clap::Parser;
+    let argv = std::iter::once("install".to_string()).chain(args.iter().cloned());
+    let a = match InstallArgs::try_parse_from(argv) {
+        Ok(a) => a,
+        Err(e) => {
+            let _ = e.print();
+            return if e.use_stderr() { 2 } else { 0 };
+        }
+    };
+    match install(&a) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("service install: {e:#}");
+            1
+        }
+    }
+}
+
+fn install(a: &InstallArgs) -> Result<()> {
+    let env: Vec<(String, String)> = std::env::vars().collect();
+    let exe = std::env::current_exe().context("finding this binary")?;
+    let p = plan(a, &env, &exe)?;
+    let rendered = render_env_file(&p.env)?;
+    let mut out = std::io::stdout().lock();
+    if a.print {
+        let redacted: Vec<(String, String)> = p
+            .env
+            .iter()
+            .map(|(k, v)| {
+                let v = if k == "AUTOBAHN_TOKEN" {
+                    "<redacted>".to_string()
+                } else {
+                    v.clone()
+                };
+                (k.clone(), v)
+            })
+            .collect();
+        writeln!(out, "# {}", p.env_file.display())?;
+        out.write_all(render_env_file(&redacted)?.as_bytes())?;
+        writeln!(out, "\n# {}", p.unit_path.display())?;
+        out.write_all(p.unit.as_bytes())?;
+        report_missing(&mut out, &p.missing)?;
+        return Ok(());
+    }
+    if let Ok(existing) = std::fs::read_to_string(&p.unit_path)
+        && !existing.contains(&p.env_file.display().to_string())
+        && !a.force
+    {
+        bail!(
+            "{} exists and runs another state directory's service; pass --name for a unit of \
+             its own, or --force to replace it",
+            p.unit_path.display()
+        );
+    }
+    let dir = p.env_file.parent().context("env file has no parent")?;
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    write_atomic(&p.env_file, rendered.as_bytes(), 0o600)?;
+    let unit_dir = p.unit_path.parent().context("unit has no parent")?;
+    std::fs::create_dir_all(unit_dir)
+        .with_context(|| format!("creating {}", unit_dir.display()))?;
+    write_atomic(&p.unit_path, p.unit.as_bytes(), 0o644)?;
+    let names: Vec<&str> = p.env.iter().map(|(k, _)| k.as_str()).collect();
+    writeln!(
+        out,
+        "wrote {} (mode 0600): {}",
+        p.env_file.display(),
+        names.join(", ")
+    )?;
+    writeln!(out, "wrote {}", p.unit_path.display())?;
+    report_missing(&mut out, &p.missing)?;
+    writeln!(out, "load it with:")?;
+    for l in &p.load {
+        writeln!(out, "  {l}")?;
+    }
+    Ok(())
+}
+
+fn report_missing(out: &mut impl std::io::Write, missing: &[String]) -> Result<()> {
+    if !missing.is_empty() {
+        writeln!(
+            out,
+            "not set here, so not written (a worker or --env names them): {}",
+            missing.join(", ")
+        )?;
+    }
+    Ok(())
+}
+
+/// Write `bytes` to a temporary file with `mode` next to `path`, then rename
+/// it into place.
+fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{}.tmp", std::process::id()));
+    let tmp = path.with_file_name(name);
+    let r = (|| -> Result<()> {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(mode)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    r.with_context(|| format!("writing {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn env_file_round_trips() {
+        let vars = vec![
+            ("A".to_string(), "x=y z".to_string()),
+            ("B_2".to_string(), String::new()),
+            ("PATH".to_string(), "/a:/b".to_string()),
+        ];
+        let text = render_env_file(&vars).unwrap();
+        assert_eq!(parse_env_file(&text).unwrap(), vars);
+        assert!(render_env_file(&[("A".into(), "x\ny".into())]).is_err());
+        assert!(parse_env_file("1A=x\n").is_err());
+        assert!(parse_env_file("novalue\n").is_err());
+        assert!(parse_env_file("\n  # c\n").unwrap().is_empty());
+    }
+
+    #[test]
+    fn env_file_arg_is_found_before_clap() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            env_file_arg(&a(&["--every", "5", "--env-file", "/e"])),
+            Some(PathBuf::from("/e"))
+        );
+        assert_eq!(
+            env_file_arg(&a(&["--env-file=/f"])),
+            Some(PathBuf::from("/f"))
+        );
+        assert_eq!(env_file_arg(&a(&["--every", "5"])), None);
+    }
+
+    #[test]
+    fn systemd_arguments_are_quoted() {
+        assert_eq!(systemd_quote("/usr/bin/x"), "/usr/bin/x");
+        assert_eq!(systemd_quote("/a b/$x%"), "\"/a b/$$x%%\"");
+    }
+}
