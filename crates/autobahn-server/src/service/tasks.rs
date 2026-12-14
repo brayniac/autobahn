@@ -1,5 +1,7 @@
 //! Tasks and task leases.
 
+use std::collections::BTreeMap;
+
 use serde_json::json;
 use sqlx::{QueryBuilder, Sqlite, SqliteConnection};
 
@@ -973,5 +975,30 @@ impl Service {
         )
         .push_bind(f.limit.unwrap_or(50).clamp(1, 500));
         Ok(qb.build_query_as().fetch_all(&self.pool).await?)
+    }
+
+    /// Task counts by state for one workstream of a project. An empty
+    /// `workstream` counts the tasks with none, as in [`TaskFilter`].
+    pub async fn workstream_state_counts(
+        &self,
+        actor: &Actor,
+        project: &str,
+        workstream: &str,
+    ) -> Result<BTreeMap<String, i64>> {
+        let p = self.resolve_project(actor, project).await?;
+        let mut qb = QueryBuilder::<Sqlite>::new(
+            "SELECT t.state, COUNT(*) FROM tasks t \
+             LEFT JOIN workstreams w ON w.id = t.workstream_id WHERE t.project_id = ",
+        );
+        qb.push_bind(p.id);
+        if workstream.is_empty() {
+            qb.push(" AND t.workstream_id IS NULL");
+        } else {
+            qb.push(" AND w.slug = ")
+                .push_bind(normalize_slug(workstream)?);
+        }
+        qb.push(" GROUP BY t.state");
+        let counts: Vec<(String, i64)> = qb.build_query_as().fetch_all(&self.pool).await?;
+        Ok(counts.into_iter().collect())
     }
 }

@@ -85,6 +85,7 @@ Newest first. Entries dated 2026-11-30 are retrospective, reconstructed on
 
 | Opened | Effort | Status | Result |
 | --- | --- | --- | --- |
+| 2026-12-14 | [Web UI: the board caps each column, not the project](2026-12-14-board-column-caps.md) | shipped | 20 cards per column with a "+N more" link to `?state=` (500 at most); replaces the 100-task list that cut backlog first; one `search_tasks` call per column |
 | 2026-12-13 | [Keep shared daemons at job end, and stop inference engines during a job](2026-12-13-sweep-allowlist-engine-check.md) | shipped | `[sweep] keep` for the job-end sweep; a marked known engine with a listening socket is stopped every 30 s; ports in warnings; prompt line; mutation-checked on macOS, Linux socket reading not run |
 | 2026-12-13 | [A ~17 GB "autobahn-client" process on the owner's Mac](2026-12-13-client-memory-growth.md) | no-go | Killed at about 09:14 PST; no 0.1.25 session client or supervisor was it; 400+ GiB was the footprint (mostly compressed), which fits a runaway allocation better than a slow leak; tool-call paths flat at about 20 MB RSS, background timers not measured; process not identified; `scripts/mcp-rss.py` |
 | 2026-12-13 | [Review tiers: choose review depth from the diff](2026-12-13-review-tiers.md) | shipped | `review_tier` and the `[review]` setting (off); calibration: T1 missed blocking findings in 3 doc diffs, so T1 is test-only here; owner kept `[review] tiers` off (2026-12-13) |
