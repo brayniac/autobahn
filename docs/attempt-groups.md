@@ -106,34 +106,35 @@ share a local engine: different workers, or one worker whose `max_jobs`
 is unset or at least 2. `max_jobs` counts per state directory
 (`config.rs:522`) and no record names the state directory a job ran from,
 so a pair from two state directories on one machine, each with
-`max_jobs` 1, is excluded although it could run at once. A group of three or more jobs counts when every
-pair of its jobs counts. For a twin pair, `a` and `b` are the first
+`max_jobs` 1, is excluded although it could run at once. A group of three
+or more jobs counts when every pair of its jobs counts. For a twin pair, `a` and `b` are the first
 dispatched job of each task; later dispatches of either task are listed
 apart.
 
 Where the inputs come from:
 
-- the span and the machine: task events (`agent.machine`,
-  `dispatch.rs:1029-1034`);
-- the worker: `attempts.worker` (`migrations/0003_training.sql:16`), from
-  `list_attempts` on each task, matched by `job_id`. `attempts.job_id`
-  was added in migration 0017
+- the span, the machine and the worker: the job's `task_claimed` event,
+  whose `agent` holds `agent`, `model`, `session_id` and `machine`
+  (`dispatch.rs:1029-1034`). Two jobs are on the same worker when their
+  claims have the same `agent` and `model`. The worker's name
+  (`attempts.worker`) is not used: it is reached only through
+  `attempts.job_id`, which migration 0017
   (`crates/autobahn-server/migrations/0017_attempt_job_and_served_models.sql`)
-  and is null for attempts from older
-  clients; the twin attempts sampled on 2026-12-14 all have it null. For
-  those, the match is by `handoff_id`: that handoff's `agent.session_id`
-  is the job id (`supervisor.rs:1511`). A job with no attempt matched
-  either way (one released before its worker ran, or an attempt with
-  neither field) has no worker name and is listed apart;
+  added and which is null on the twin attempts sampled on 2026-12-14, and
+  a handoff's `agent.session_id` holds the job id only from 9504eb3 on
+  (`supervisor.rs:1511`). Two worker entries with the same agent and
+  model count as one worker, which can only exclude a pair that could
+  have run at once;
 - `max_jobs`: client.toml as it is now. No record of an earlier
   client.toml exists;
 - the engine: no autobahn record names it. `WorkerConfig` has no engine
   field (`config.rs:473-576`), and a `gateway = true` worker sends its
   requests to the inference gateway (`config.rs:527-535`), which picks
   it. The lead states which engine each worker used and lists that
-  mapping, with the client.toml used, beside the median. An attempt's
-  `agent.model` and `served_models` name the model and, for pi, the
-  provider, which the lead can check the mapping against.
+  mapping, with the client.toml used, beside the median. The claim's
+  `agent.model` names the model and, for pi, the provider, which the
+  lead can check the mapping against. `served_models` also came with
+  migration 0017 and is null on older attempts.
 
 The median is taken over the pairs that count and did not overlap, with
 the number of pairs it rests on. The pairs left out and the pairs whose
@@ -859,6 +860,11 @@ appears at least once. A worker that reads a sibling's id through
 `get_task` and later fetches the sibling's branch gets both `server` and
 `other`. The sources are:
 
+- `input`: the id is in the input of a tool call that is not to a listed
+  MCP server (below), whatever came before it. `git show
+  origin/task/<ref>-<group>-<job>:src/x.rs` or a `cat` of a path under a
+  sibling's job directory names the id in its input even when its output
+  does not;
 - `server`: the id is in the result of a tool call named
   `mcp__<server>__<tool>`, where `<server>` is in `autobahn_mcp_servers`
   (default `["autobahn", "autobahn-client"]`, the names docs/agents.md
@@ -869,11 +875,15 @@ appears at least once. A worker that reads a sibling's id through
   whose name does not match the rule above, in any format, including a
   shell command (`git fetch`, `ls`, a `curl` to the server's HTTP API), a
   file read, and an `Agent` or `Task` subagent's result;
-- `unclassified`: the id is in text that is not a tool result (the
-  model's own text, or a tool call's input) and no tool result earlier in
-  the trajectory contains it, or it is in a trajectory format the client
-  has no parser for. A restatement of an id the worker already read in a
-  tool result is not `unclassified`.
+- `unclassified`: the id is in the model's own text and no tool result
+  earlier in the trajectory contains it, or it is in a trajectory format
+  the client has no parser for. A restatement of an id the worker already
+  read in a tool result is not `unclassified`.
+
+A bare `git fetch` or `git pull` prints every new remote branch, earlier
+slots' branches included, so a worker that runs one gets `other` without
+reading the sibling's work. The reopen condition counts it, so it can fire
+on routine fetches; a false trigger costs one more owner question.
 
 For pi-session-jsonl the client reads the tool name of each `toolResult`.
 I have not checked how pi names an MCP tool in its session file: the
@@ -904,13 +914,13 @@ trajectory, or an attempt outside a group). `get_group` and `groups.jsonl`
 carry it. The search runs in the client because the server keeps no
 trajectory for a project that is not opted in. A match means the
 sibling's id reached the worker's transcript, not that the worker used the
-sibling's work; a read that never prints a job id (`git log --all` without
-decoration, `git show <sha>`) is not found. In stage 1 only earlier slots
+sibling's work; a read whose input and output both lack a job id (`git
+log --all` without decoration, `git show <sha>`) is not found. In stage 1 only earlier slots
 exist when a job ends, so an attempt in slot 0 cannot match.
 
 Reopen condition: among the attempts in slot 1 or later of the first 20
-groups, if more than one in ten has `other` or `unclassified` in any
-entry's `sources`, owner question 3 is asked again with the counts of
+groups, if more than one in ten has `input`, `other` or `unclassified` in
+any entry's `sources`, owner question 3 is asked again with the counts of
 attempts with each source.
 
 What stage 1 gives a consumer besides `sibling_refs`: each attempt in
@@ -1365,7 +1375,9 @@ its acceptance criteria when filed.
    tests
    that a trajectory containing an earlier slot's job id records it with
    its sources, an id read through `get_task` and then restated by the
-   model records only `server`, one containing only its own branch name records `[]`, the
+   model records only `server`, `get_task` followed by a `git show` of a
+   sibling's branch records `server` and `input`, one containing only its
+   own branch name records `[]`, the
    search runs for an attempt built by recovery, and an attempt built
    while the server is unreachable still gets the full list; a test
    that `cancel_job` with a group id is refused in a worker's client by
@@ -1424,7 +1436,7 @@ the one prompt but not the simultaneous start.
 The statistic is the median time stage 2 would save per group, over the
 pairs defined in "Success criterion and non-goals": for two jobs, at most
 the shorter job's span plus one resume interval. The lead can compute it
-for the twin pairs now from task events, `list_attempts`, client.toml and
+for the twin pairs now from task events, client.toml and
 the lead's statement of each worker's engine, and for stage 1 groups once
 they exist, with the same pair rule. A ratio of stage 1 to stage 2 time is
 not used, because it mostly measures how equal the two spans are.
@@ -1457,7 +1469,8 @@ exposure.
    Cost: a comparison can favour the later slot, and `sibling_refs` is the
    only measure of it. It records that a sibling's id reached the
    transcript and by which route, not whether the worker used the
-   sibling's work, and it misses a read that prints no sibling job id.
+   sibling's work, and it misses a read whose input and output both lack
+   a sibling job id (`git log --all` without decoration, `git show <sha>`).
 2. Option 1, and remove an ended slot's worktree and `trajectory/` before
    the resume pass starts the next slot. Cost: it narrows the filesystem
    route in stage 1 only, not git or the server, and not in stage 2.

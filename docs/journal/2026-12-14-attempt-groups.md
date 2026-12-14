@@ -208,17 +208,29 @@ answered in the commit after it:
 
 - The twin attempts sampled on 2026-12-14 (`list_attempts`) have
   `job_id` null, since migration 0017 added it, so matching jobs to
-  workers by `job_id` alone found none. The match falls back to the
-  attempt's handoff, whose `agent.session_id` is the job id
-  (`supervisor.rs:1511`).
+  workers by `job_id` alone found none. The match fell back to the
+  attempt's handoff (replaced after the next review, below).
 - Sourcing by first appearance hid a later `git fetch` of a sibling
   branch after a `get_task` call, so the reopen condition could not fire
   in the case it measures. Each entry now lists every source the id
   appears in; a restatement of an id already seen in a tool result is not
   `unclassified`.
 
+The worker's self-review of 5db2f79 returned fix first on two findings,
+answered in the commit after it:
+
+- The handoff fallback matched nothing: a handoff's `agent.session_id`
+  holds the job id only from 9504eb3 on (`supervisor.rs:1511`; it was
+  `None` before), so older attempts' handoffs carry none. The pair rule
+  now identifies a job's worker by its `task_claimed` event's `agent`
+  and `model` (`dispatch.rs:1029-1034`), which every dispatched job has.
+- A tool call's input naming a sibling id after a `get_task` call was
+  recorded only as `server`, so a `git show` of a sibling's branch went
+  uncounted. A new source, `input`, records it, and the reopen condition
+  counts it.
+
 Outcome open: the last review of the head, the worker's self-review of
-7a2f7b7, returned fix first. The answers above wait for a fresh review
+5db2f79, returned fix first. The answers above wait for a fresh review
 round and the lead's review before the design goes to the owner.
 
 ## Prior work
