@@ -25,8 +25,9 @@ held, so its flags arrive proposed.
 
 Outcome open: the design is revised for the owner's decisions of
 2026-12-14, through three self-review rounds (9 to 11 below) and the lead's
-review of 4b46b54 (round 12, fix first, answered in 806c946), and waits for
-a fresh review and then the remaining owner questions. No code changed.
+review of 4b46b54 (round 12, fix first, answered in 806c946), and a fresh
+review of b22b304 (round 13, fix first, answered in f3f8e3e), and waits for
+the remaining owner questions. No code changed.
 
 The first draft, reviewed in eight rounds, weighed seven options and
 recommended option 3, a label-based exclusion from the brief, the board and
@@ -66,9 +67,9 @@ design:
   `claude-code` worker (`crates/autobahn-client/src/maintain/mod.rs`), and
   a dispatched worker cannot accept (`record_attempt` clears `can_accept`,
   `crates/autobahn-server/src/service/training.rs`). The flag pass is a
-  client command that calls the inference gateway with no tools, because
-  `triage_worker_problems` cannot check a non-`claude-code` worker's tool
-  allowlist.
+  client command, on its own timer, that calls the inference gateway with
+  no tools, because `triage_worker_problems` cannot check a
+  non-`claude-code` worker's tool allowlist.
 
 Measured on the production server on 2026-12-14, with read-only calls; the
 figures are not in the tree:
@@ -124,7 +125,10 @@ Decided in the design, with reopen conditions there:
   corrected answers is not chosen (cost: one `get_task` per answered flag
   per hour). Reopen if wrong answers are reported in the tool's records.
 - The flag pass gives the model no tools, so the one-MCP-server
-  restriction is not needed; a dispatched pi worker is not used.
+  restriction is not needed; a dispatched pi worker is not used. It is its
+  own client command, not a step of `maintain`'s `sweep()`, which returns
+  early on GitHub and sweep-task state.
+- The measurement's per-flag files stay out of this public repository.
 - The measurement is an ordinary task, not `experiment` (that label
   dispatches the SystemsLab prompt, `crates/autobahn-client/src/experiment.rs`),
   marks its sample with an `agreement-sample` label the lead step lists
@@ -294,6 +298,19 @@ after the answer, so a read could miss it; the audit cannot correct a wrong
 answer; a held actor can relabel any proposed task, not only its own;
 `status_badge` needs the flag count for the Quiet reason; and turning
 `files_flags` off is hard to reverse. All answered in 806c946.
+
+Round 13 on b22b304 (fresh agent, 2026-12-14, fix first; every claim about
+today's code held): the measurement and audit copies would have put other
+projects' keys and summaries in this public repository (now under the job's
+or client's state directory); a flag pass inside `maintain`'s `sweep()`
+would wait on GitHub, because `sweep()` returns early while a sweep task
+runs and fails on a project with no readable repository (now its own
+client command and timer); and shipping the new flag body before the actor
+is held would let a lead cancel a trusted flag, which records no decline
+(the body now ships after task 4). Nits: the sample label's `updated_at`
+effect, a changed verdict's note, the draw rule, recall samples, the
+`files_flags` turn-off order, the re-read cost, terminology and wording.
+All answered in f3f8e3e.
 
 ## Left to do
 
