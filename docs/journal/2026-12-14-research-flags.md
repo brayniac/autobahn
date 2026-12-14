@@ -24,8 +24,9 @@ held, so its flags arrive proposed.
 ## Current result
 
 Outcome open: the design is revised for the owner's decisions of
-2026-12-14, reviewed in three more rounds (9 to 11 below, verdict ready for
-the owner), and waits for the remaining owner questions. No code changed.
+2026-12-14, through three self-review rounds (9 to 11 below) and the lead's
+review of 4b46b54 (round 12, fix first, answered in 806c946), and waits for
+a fresh review and then the remaining owner questions. No code changed.
 
 The first draft, reviewed in eight rounds, weighed seven options and
 recommended option 3, a label-based exclusion from the brief, the board and
@@ -43,9 +44,13 @@ design:
   and so out of the "Needs you" badge, and shows them on the Inbox page as
   counts per project; activity views hide events of every proposed task,
   declined ones included;
-- answers a flag in two calls with no server change: `accept_task` or a
-  decline through `update_task`, then a `log_progress` note the research
-  tool reads as the reason;
+- answers a flag in two calls with no server change: a `log_progress` note,
+  then `accept_task` or a decline through `update_task`; the note comes
+  first because the research tool reads an answer within the hour and
+  `log_progress` does not move `updated_at`;
+- treats an answer as final once the research tool reads it: `run_feedback`
+  reads only tasks with no `feedback` row (its `src/post.rs`), so a later
+  reversal stays in autobahn only;
 - lists the research tool's changes: its actor made held by the owner with
   `actor-intake` after the server release; its feedback reading taking an
   accept as relevant and a decline as not relevant, shipped before any lead
@@ -60,7 +65,10 @@ design:
   `maintain` sweep runs only on a non-empty GitHub diff and admits only a
   `claude-code` worker (`crates/autobahn-client/src/maintain/mod.rs`), and
   a dispatched worker cannot accept (`record_attempt` clears `can_accept`,
-  `crates/autobahn-server/src/service/training.rs`).
+  `crates/autobahn-server/src/service/training.rs`). The flag pass is a
+  client command that calls the inference gateway with no tools, because
+  `triage_worker_problems` cannot check a non-`claude-code` worker's tool
+  allowlist.
 
 Measured on the production server on 2026-12-14, with read-only calls; the
 figures are not in the tree:
@@ -110,8 +118,17 @@ Decided in the design, with reopen conditions there:
   differently. Other proposed tasks keep setting "Needs you". Reopen when
   another held actor files more than a few tasks a day.
 - Flags are identified by label and creating actor, not label alone,
-  because a held actor can relabel its own proposed task without
-  re-proposing it.
+  because a held actor can relabel any proposed task it can see without
+  re-proposing it (`update_task` has no creator check).
+- An answer is final once the research tool reads it; a re-read of
+  corrected answers is not chosen (cost: one `get_task` per answered flag
+  per hour). Reopen if wrong answers are reported in the tool's records.
+- The flag pass gives the model no tools, so the one-MCP-server
+  restriction is not needed; a dispatched pi worker is not used.
+- The measurement is an ordinary task, not `experiment` (that label
+  dispatches the SystemsLab prompt, `crates/autobahn-client/src/experiment.rs`),
+  marks its sample with an `agreement-sample` label the lead step lists
+  first, and gives the model the flag's priority because the lead sees it.
 - Answer in two calls with no new tool surface; `labels` and `note` on
   `accept_task` and a `decline_task` tool are not chosen (Ruled out).
 - The lead step answers strong flags first and newest first within a
@@ -256,11 +273,27 @@ re-proposed accepted task's history leaves the activity views (stated and
 accepted); a decline's label list is read-then-write (stated); wrapping.
 All answered in a92879d.
 
+Rounds 9 to 11 were reviews by agents of this task's worker sessions, not
+the lead's.
+
 Round 11 on 627837f (the same agent): all eight round-10 fixes hold;
 verdict ready for the owner. Nits answered in the next commit: the claim
 that the judging sweep runs before the lead's read was not enforced (now
 stated as an accepted race) and journal wrapping. Option 3's long line is
 older than this revision and left as is.
+
+Round 12 on 4b46b54 (the lead's fresh review, 2026-12-14, fix first; every
+server-side claim held): "the later event decides" was wrong, since the
+research tool reads an answer once; the precedence of a re-proposing label
+edit against an accept was unstated; question 3 lacked the anchoring cost
+of "judges" and the feedback-source cost of "answers"; the one-MCP-server
+restriction cannot be checked on a pi worker; the measurement used the
+`experiment` label, named no runner, no way for other leads to find the
+sample, no duration, and hid that the lead sees the priority; the note came
+after the answer, so a read could miss it; the audit cannot correct a wrong
+answer; a held actor can relabel any proposed task, not only its own;
+`status_badge` needs the flag count for the Quiet reason; and turning
+`files_flags` off is hard to reverse. All answered in 806c946.
 
 ## Left to do
 
