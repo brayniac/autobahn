@@ -5831,8 +5831,13 @@ then client.toml's `server`). It:
 2. Exits 2 in a dispatched worker's environment (`AUTOBAHN_WORKER` set), as
    the MCP client skips its start-up work there.
 3. Takes `<state_dir>/service.lock` (`procs::try_lock`, held for the
-   process's life). If another process holds it, it logs that a service
-   already runs on this state directory and exits 0.
+   process's life), before it checks its token or reads client.toml. If
+   another process holds it, it logs that once and tries again every
+   interval, checking its binary and env file between tries (Upgrade,
+   below); with `--once` it exits 0. It does not exit 0 without `--once`:
+   neither launchd (`KeepAlive.SuccessfulExit = false`) nor systemd
+   (`Restart=on-failure`) restarts a successful exit, so a second service
+   that exited would stay down after the first one stopped.
 4. Runs one pass (below), then spawns two loops: the `[resume.projects]`
    passes (`experiment::resume_configured_every`, every `[resume]
    interval_minutes`) and the hourly job-directory sweep
@@ -5843,8 +5848,8 @@ then client.toml's `server`). It:
    (Upgrade, below), re-reads client.toml (`Dispatcher::refresh`), and runs
    a pass. Passes run one after another; a long pass delays the next.
 
-With `--once` it runs one pass, one `[resume.projects]` pass and one sweep,
-then exits 0. That form is for a launchd `StartInterval` job or a systemd
+With `--once` it runs one pass, one `[resume.projects]` pass (none when
+`[resume] interval_minutes = 0`, as the loop) and one sweep, then exits 0. That form is for a launchd `StartInterval` job or a systemd
 timer (Ruled out, below).
 
 A pass (`service::pass`) is the MCP client's start-up work:
@@ -5907,7 +5912,8 @@ so the service acts as the same actor. Checkpoint records are completed only
 for the actor that wrote them, and the resume pass reads tasks with this
 token; the workers claim with their own tokens from `[workers]`.
 
-What the service cannot use is waited out, not exited on: with no token,
+What the service cannot use is waited out, not exited on, after it holds
+`service.lock` (The command, step 3): with no token,
 with a client.toml that does not parse, or with an env file that cannot be
 read, it logs the error once and tries again every interval, until the file
 is fixed or the binary or env file changes (which restarts it). An exit
@@ -5941,8 +5947,13 @@ its workers need):
    `SSH_AUTH_SOCK` is not written: on macOS its path changes at each boot.
    Install prints a reminder to check that a push works from the service's
    environment.
-3. Writes the unit for the platform, naming the binary by its absolute path
-   (`std::env::current_exe` at install):
+3. Writes the unit for the platform, naming the binary by the path install
+   was started with: `argv[0]` when it is absolute, else
+   `std::env::current_exe`. On Linux `current_exe` resolves symlinks, so a
+   unit written from it would name a versioned target (a Homebrew Cellar
+   path, say) and keep running that version after the symlink is pointed at
+   a new one. Run install by its absolute path (or through a shell, which
+   passes the path it found on `PATH`) to name the symlink:
    - macOS: `~/Library/LaunchAgents/autobahn.client.<name>.plist` with
      `ProgramArguments` = the binary, `service`, `--env-file <file>` (and
      `--every` when given); `RunAtLoad` true; `KeepAlive` =
@@ -5962,8 +5973,13 @@ its workers need):
 `--name` defaults to the state directory's last path component
 (`autobahn` for `~/.local/state/autobahn`). Install refuses to replace an
 existing unit that does not name this state directory's env file, unless
-`--force`. `--print` writes nothing and prints the env file with the token's
-value replaced by `<redacted>`, then the unit.
+`--force`. `--print` writes nothing and prints the env file, then the unit.
+In the env file it prints, `<redacted>` replaces the value of
+`AUTOBAHN_TOKEN`, of every worker's `token_env`, and of every variable
+outside `dispatch::BASE_ENV` and the fixed list in step 2 (so every
+worker's `env` value and every `--env` value, which may hold API keys). The
+values shown are paths, URLs and names. The env file on disk holds every
+value.
 
 Supervisors and workers started by the service inherit the unit's
 resources. `ProcessType` unset would give the agent launchd's background
@@ -6010,7 +6026,7 @@ clients (The command, pass step 1). Each place:
 | `[resume.projects]` pass | `<state_dir>/experiments/<PROJECT>/lock`; `resumed.json`; the claim `dispatch` makes before it returns; `dispatch` refusing a task with an unfinished job. | One pass per project at a time; the other logs a skip. A task is dispatched once. |
 | Job-directory sweep | `gc.lock` per state directory. | The second sweep does nothing. |
 | Worker slots (`max_jobs`) and the queue | `<state_dir>/locks/worker-<hex>-<n>.lock`, held by a supervisor while its job holds the slot; `queue-<hex>.seq` under a `flock` (Job supervisors, subsection 4). | Shared by every dispatcher on the state directory, the service's resumed dispatches included. |
-| The service itself | `service.lock`. | A second service on the same state directory exits 0. |
+| The service itself | `service.lock`, taken before anything else the service waits for. | A second service on the same state directory waits for the lock, trying every interval, and takes over when the first stops. With `--once` it exits 0. |
 
 Not start-up work and untouched: `notices` (run by a hook in a session) and
 `mark_reported`. The service reports nothing to sessions.
@@ -6070,14 +6086,17 @@ which the 16 MiB limit bounds.
 #### Upgrade
 
 At start, before it reads the env file, the service records the path of
-its binary (`current_exe`; on Linux the resolved target) and of its env
-file, with each file's device, inode, size and modification time.
+its binary and of its env file, with each file's device, inode, size and
+modification time. The binary's path is `argv[0]` when it is absolute (as
+launchd and systemd start it, from the unit), else `current_exe`; the
+identity is read through a symlink, so pointing the unit's symlink at a new
+binary is a change.
 Before each pass it reads them again from those paths; if any differs, or a
 file is gone, it logs which and exits with status 75. launchd
 (`KeepAlive.SuccessfulExit = false`, restarted after its 10 s throttle) and
 systemd (`Restart=on-failure`, `RestartSec=10`) start it again, with the
-new binary and env file. The path is recorded at start because on Linux
-`current_exe` names the deleted file after `cargo install` replaces it.
+new binary and env file. The identity is recorded at start, so a file
+renamed over the path (as `cargo install` does) is a change.
 The exit happens between passes; the `[resume.projects]` and sweep loops
 run concurrently and can be stopped in the middle of a step, each of which
 is safe to repeat (Interrupted tool calls), and the next service repeats
@@ -6151,6 +6170,10 @@ the panel actor's token from client.toml's `[panel]`.
 - Reporting an env file that lacks a variable the current client.toml's
   workers need, beyond the per-job log line.
 - Checking at install that a push works from the service's environment.
+- A unit installed from a relative `argv[0]` on Linux names the symlink's
+  resolved target (Install, step 3). Reopen if installs through a
+  versioned package manager are common and people run install by a relative
+  path.
 
 #### Tests
 
@@ -6166,11 +6189,16 @@ In `crates/autobahn-client/tests/supervisor.rs`:
 - A service whose env file lacks the worker's token leaves the job, logs it
   once, and an MCP client then recovers it in full.
 - A client.toml that does not parse is waited out, and a change to the env
-  file exits 75; a changed binary exits 75; a second service exits 0; the
-  service exits 2 in a worker's environment.
+  file exits 75; a changed binary exits 75, and so does a symlink pointed
+  at another binary; a second service without a token waits on the lock,
+  not the token, and takes the lock when the first stops; `--once` with the
+  lock held exits 0; the service exits 2 in a worker's environment.
+- `service --once` with `[resume] interval_minutes = 0` dispatches nothing;
+  without the line, the same run dispatches the parked task.
 
 In `crates/autobahn-client/tests/service_install.rs`: `--print` writes
-nothing and redacts the token; install writes the env file mode 0600 and a
+nothing and redacts the profile's token, a worker's `token_env`, a worker's
+`env` value and an `--env` value; install writes the env file mode 0600 and a
 unit naming it, for both kinds; `--token-stdin`; refusing a unit for
 another state directory without `--force`; refusing without a token.
 

@@ -11,8 +11,8 @@ prs: []
 Status: open. Designed in `docs/design.md`, "The client service (AB-51)"
 (87f7266), revised for design review round 1 (990b0a5), implemented on
 `task/ab-51` (9cd5c28, 6477c4b) with every test the section lists passing,
-and fixed for implementation review round 2. The owner has not answered
-the question under "Open questions" below. Not merged; whoever merges sets
+and fixed for implementation review rounds 2 and 3 (bb6c440). The owner
+chose the long-lived service on 2026-12-14. Not merged; whoever merges sets
 `status: shipped` here and in the index.
 
 ## Goal
@@ -50,7 +50,8 @@ figure.
   loop and the hourly sweep. A pass is the MCP client's start-up work, now
   one function, `service::pass`, which the MCP client also calls
   (`Mode::ClientStart`). Long-lived because the review-panel runner (AB-43)
-  needs one; `--once` exists for a timer.
+  needs one; `--once` exists for a timer. The owner confirmed the
+  long-lived form as the default on 2026-12-14 (AB-51 task body).
 - One service per state directory, because each directory has its own
   client.toml, token and `CLAUDE_CONFIG_DIR`, and every lock is per
   directory.
@@ -107,12 +108,38 @@ misplaced doc comments in supervisor.rs and dispatch.rs (4); the CHANGELOG
 entry's intervals and its claim about duplicate uploads (5); `log_resume`
 logs a waiting task at `info` (7); the watch is taken before the env file
 is read (8); install matches the env file as a whole rendered argument
-(9). Finding 6 (close the entry) waits for the merge and the owner's answer
-below.
+(9). Finding 6 (close the entry) waits for the merge.
+
+Implementation review round 3 (the lead's fresh review of a31688a, verdict
+"fix first"), answered in bb6c440:
+- `service install --print` printed worker `token_env` and `env` values in
+  clear. It now redacts `AUTOBAHN_TOKEN`, every worker's `token_env` and
+  every value outside `BASE_ENV` and the fixed captured list
+  (`service::secret_names`). Test `print_writes_nothing_and_redacts_secrets`,
+  red with only `AUTOBAHN_TOKEN` redacted.
+- `--once` ran the `[resume.projects]` pass when `[resume] interval_minutes
+  = 0`. Test `service_once_leaves_resume_off_when_its_interval_is_0`, red
+  with the guard removed (the check is the jobs directory: a dispatch
+  leaves the task `blocked` until its supervisor claims it, so the first
+  version of the test, which checked the task state, passed with the guard
+  removed).
+- A second service exited 0 on a held `service.lock`, which neither
+  launchd nor systemd restarts, and took the lock after the token and
+  config waits. The lock now comes first and a held lock is retried every
+  interval. Test `a_second_service_waits_and_a_workers_service_exits`, red
+  with the exit-0 branch restored.
+- The module doc listed the pass out of order.
+- On Linux `current_exe` resolves symlinks, so the unit and the binary
+  watch named a versioned target. Both now use `argv[0]` when it is
+  absolute (`service::own_path`). Test
+  `the_service_exits_75_when_its_symlink_is_repointed`. Restoring
+  `current_exe` in the watch did not turn it red on macOS, where
+  `current_exe` returns the path the process was started with; the test
+  was not run on Linux.
 
 ## Verification
 
-`cargo test -p autobahn-client --test supervisor service` runs the seven
+`cargo test -p autobahn-client --test supervisor service` runs the nine
 service tests; `cargo test -p autobahn-client --test service_install` the
 six install tests. Mutations seen red: the pass without
 `recover_dead_jobs` and the service without the resume loop fail the two
@@ -122,9 +149,9 @@ live job reported as left).
 
 ## Left to do
 
-- The owner's answer to the question below. The revised design (990b0a5)
-  was not reviewed again as a design; implementation review round 2 and
-  the re-review of its fixes read it with the code.
+- One fresh review of the head covering the design section, with the
+  design procedure, and the code. The revised design (990b0a5 and later)
+  has so far been read only as part of implementation reviews.
 - `notices` reporting a stopped service (stale `service/heartbeat`) and an
   env file missing a variable the workers need.
 - Loading the units on a real launchd and systemd; a worker's limits under
@@ -132,5 +159,5 @@ live job reported as left).
 
 ## Open questions
 
-- Long-lived service (built) or a timer running `service --once` as the
-  default.
+None. The long-lived vs timer question was answered by the owner on
+2026-12-14: long-lived.

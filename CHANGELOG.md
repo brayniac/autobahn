@@ -34,6 +34,8 @@ and a `v<digit>` tag builds the server's Debian package.
   (`~/Library/LaunchAgents/autobahn.client.<name>.plist`) or systemd user
   unit (`autobahn-client-<name>.service`), and prints the commands that
   load it; run it in the shell environment of the profile the service serves.
+  `service install --print` shows what it would write, with the tokens and
+  every worker `env` value redacted.
   A rotated token needs `service install` again. See docs/design.md, "The
   client service".
 
