@@ -177,7 +177,7 @@ answered in the commit after it:
 - The stage 2 pair set was stated two ways and needed data task events do
   not carry. It is now defined once: pairs on workers that could run at
   once (different workers, or one with `max_jobs` unset or at least 2,
-  `config.rs:520-525`) and do not share a local engine; overlapped and
+  `config.rs:521-526`) and do not share a local engine; overlapped and
   excluded pairs are listed beside the median.
 - `sibling_refs` sources contradicted each other on subagent results and
   listed only some pi tools. Every tool result not from a listed MCP
@@ -196,16 +196,29 @@ commit after it:
   jobs and twin tasks dispatched more than once, and names the source of
   each input.
 - `sibling_refs` records each sibling id once, with the source of its
-  first appearance, so an id first read through `get_task` stays
-  `server` when the model repeats it.
+  first appearance (changed again after the next review, below).
 - The per-worker `autobahn_mcp_servers` override rests on `command`, not
   on `env`, which copies named variables from the client's environment
   (`dispatch.rs:721-727`).
 - pi's rule is written from a captured session in task 3, and the search
   does not ship for pi without it.
 
+The worker's self-review of 7a2f7b7 returned fix first on two findings,
+answered in the commit after it:
+
+- The twin attempts sampled on 2026-12-14 (`list_attempts`) have
+  `job_id` null, since migration 0017 added it, so matching jobs to
+  workers by `job_id` alone found none. The match falls back to the
+  attempt's handoff, whose `agent.session_id` is the job id
+  (`supervisor.rs:1511`).
+- Sourcing by first appearance hid a later `git fetch` of a sibling
+  branch after a `get_task` call, so the reopen condition could not fire
+  in the case it measures. Each entry now lists every source the id
+  appears in; a restatement of an id already seen in a tool result is not
+  `unclassified`.
+
 Outcome open: the last review of the head, the worker's self-review of
-96eb82e, returned fix first. The answers above wait for a fresh review
+7a2f7b7, returned fix first. The answers above wait for a fresh review
 round and the lead's review before the design goes to the owner.
 
 ## Prior work
