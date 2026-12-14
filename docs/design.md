@@ -702,15 +702,16 @@ unreviewed: read the brief's `inbox`; if it has open flags, list up to 10
 with `search_tasks` (`project`, `label: "agreement-sample"`, `proposed:
 true`, `detail: "full"`, `limit: 10`), then fill the rest of the 10 with the
 same call on `label: "research-flag"`, skipping refs already listed; read
-each, and answer it as in "Answering a flag", note first. Stop as soon as
-other work arrives. `lead-suspend` carries the inbox count into the lead
-handoff. `search_tasks` orders by priority and then by newest change, so
-strong flags come first and, within a priority, the newest; while flags
-arrive faster than leads answer them, the oldest weak flags wait
-indefinitely (no expiry, decision 4). Decided here: accepted, because the
-research tool reads an answer whenever it is given and an old flag is not
-more likely to be relevant than a new one. Reopen if the owner wants flags
-answered oldest first, which needs an order option on `search_tasks`.
+each, and answer it as in "Answering a flag", note first, only if the task
+as read shows `proposed: true`. Stop as soon as other work arrives.
+`lead-suspend` carries the inbox count into the lead handoff. `search_tasks`
+orders by priority and then by newest change, so strong flags come first
+and, within a priority, the newest; while flags arrive faster than leads
+answer them, the oldest weak flags wait indefinitely (no expiry, decision
+4). Decided here: accepted, because the research tool reads an answer
+whenever it is given and an old flag is not more likely to be relevant than
+a new one. Reopen if the owner wants flags answered oldest first, which
+needs an order option on `search_tasks`.
 
 Sweep (once trusted). The design implements the owner's "`maintain` sweep"
 as its own client command rather than inside `maintain`, for the reasons
@@ -896,7 +897,7 @@ project; 4 and 5 are admin steps for the owner.
    the research tool's actor.
 5. Admin, the owner: `propose-tasks`, if chosen.
 6. AB skills: the `lead-resume` step, with the `agreement-sample` flags
-   first, and the count in `lead-suspend`.
+   first and the `proposed: true` check, and the count in `lead-suspend`.
 7. AB task (not labelled `experiment`): the agreement measurement above,
    drawn once task 6 has reached leads.
 8. AB client and server, unchanged from the earlier draft: paging for
@@ -920,10 +921,10 @@ meets the bar, and needs task 1's `proposed` filter on every server it
 reads. A skill release reaches every lead on a machine at once, so task 6
 ships only once task 1 is on every server those leads read: an older server
 ignores `proposed`, so the step would list trusted flags, and canceling one
-records no decline. The step also answers a flag only if `get_task` shows
-`proposed: true`. Older skills against the new server lose proposed tasks
-from the brief and do not report `inbox`; nothing they send changes meaning.
-Task 8 is independent.
+records no decline. The step answers a flag only if the task as read shows
+`proposed: true` ("Cadence"). Older skills against the new server lose
+proposed tasks from the brief and do not report `inbox`; nothing they send
+changes meaning. Task 8 is independent.
 
 ### Options weighed before the owner's decision
 
