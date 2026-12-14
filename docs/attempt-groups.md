@@ -148,10 +148,9 @@ claim event's data, not in an event of its own.
 first claim of a slot is refused while the task has a live lease, even the
 caller's own: `claim_task`'s update accepts the holder's renewal
 (`tasks.rs:617-623`), so without this a second sample of the same worker
-actor could claim while the first job runs. It
-is also accepted when the slot is `claimed`, its `job_id` equals the
-session id and the group is `open`: that is the job re-claiming its own
-lapsed lease. Without
+actor could claim while the first job runs. A claim is also accepted
+when the slot is `claimed`, its `job_id` equals the session id and the
+group is `open`: that is the job re-claiming its own lapsed lease. Without
 `group`, `claim_task` is refused while the task has an `open` group
 (section 4).
 
@@ -163,10 +162,22 @@ Matching by job id keeps two samples of one worker actor apart, which
 matching by actor would not (`last_claimant_without_successor`,
 `handoffs.rs:220-236`, matches by actor). A release with no handoff
 carries no session id (`mcp.rs:378-389`); the server attributes it to the
-session of the releasing holder's newest `task_claimed`, which in stage 1
-is the job's own claim, because a kept release is refused once another
-claim has followed (`docs/design.md`, "A release that runs out of
-budget").
+session of the releasing holder's newest `task_claimed`. That is the job's
+own claim: a re-claim after expiry records `task_claimed` with the job id
+(`tasks.rs:640-652`, `lease.rs:392-394`); the supervisor's checked
+releases refuse once another session has claimed (`release_checked_r`,
+`supervisor.rs:1355-1379`); and dispatch's unchecked releases
+(`dispatch.rs:1052-1070`, `1386-1396`) run before dispatch returns, while
+the job's claim is the newest. A handoff-less release is never kept in
+`release.pending.json`, which always carries a handoff.
+
+Only a release by the holder moves a slot. A `release_task` with `force`
+by another actor (recorded with `forced_over`, `tasks.rs:747-784`), an
+`update_task` state change and a lease sweep change no slot: the slot stays
+`claimed` until the job's own handoff or attempt ends it, or the lead
+replaces it once the task has no live lease. Otherwise a lead's forced
+release during a job would send the slot back to `planned`, the job's
+later attempt would match no slot, and the worker would be run again.
 
 `release_task` gains one optional field, `job_outcome`, sent only by the
 paths that release before a worker ran:
@@ -176,13 +187,21 @@ paths that release before a worker ran:
 - `not_started`: a failed start (`supervisor.rs:2410-2425`), a stop before
   the worker started (`supervisor.rs:3466-3476`), a supervisor that did not
   start (`dispatch.rs:1386-1396`), `release_prior` after a failed `prepare`
-  (`dispatch.rs:1050-1070`), and recovery of a job in `dispatching`,
-  `queued` or `starting` (`supervisor.rs:4915-4950`).
+  (`dispatch.rs:1050-1070`), recovery of a job in `dispatching`, `queued`
+  or `starting` (`supervisor.rs:4915-4950`), recovery of a job in
+  `stopping` whose worker never started (`supervisor.rs:4952-4970`), and
+  a cancel written by dispatch itself when the supervisor did not report a
+  start in time (`dispatch.rs:1423-1425`). That cancel writes a cancel file
+  distinguishable from `cancel_job`'s (`dispatch.rs:1624`), so the
+  supervisor sends `not_started` for it and `canceled` only for a lead's
+  cancel.
 
-A release with no handoff and no `job_outcome`, from an older client, is
-taken as `not_started`. None of these paths uploads an attempt.
-`write_handoff`, `record_attempt` and `release.pending.json`
-(`PendingRelease`) need no new field.
+A release by the holder with no handoff and no `job_outcome` is taken as
+`not_started`. Only a newer client makes group jobs, and an older client
+refuses to act on a newer job's state file (`dispatch.rs:1617`), so this
+default applies only to a client that omits the field by mistake. None of
+these paths uploads an attempt. `write_handoff`, `record_attempt` and
+`release.pending.json` (`PendingRelease`) need no new field.
 
 Slot transitions:
 
@@ -191,8 +210,9 @@ Slot transitions:
 | `planned` | `claim_task(group, slot)` | `claimed`, `job_id` set |
 | `claimed`, group `open` | `claim_task(group, slot)` with the same session id | `claimed` (re-claim) |
 | `claimed` | a handoff from the job (`release_task` or `write_handoff`) | `ended` |
-| `claimed` | a release with `job_outcome` `canceled` | `canceled` (not re-run by the resume pass) |
-| `claimed` | a release with `job_outcome` `not_started` | `planned`, `job_id` cleared, `start_failures` incremented |
+| `claimed` | a release by the holder with `job_outcome` `canceled` | `canceled` (not re-run by the resume pass) |
+| `claimed` | a release by the holder with `job_outcome` `not_started` | `planned`, `job_id` cleared, `start_failures` incremented |
+| `claimed` | a forced release by another actor, an `update_task` state change, or a lease sweep | `claimed` (unchanged) |
 | `claimed` | the job's attempt uploaded with no handoff recorded | `ended` |
 | `claimed`, task has no live lease | `add_group_jobs(replaces: <job id>)` | `replaced` (covers a dead supervisor whose lease was swept and never recovered, and a release that got no response and was not kept; the sweeper writes no handoff) |
 | `ended` or `canceled` | `add_group_jobs(replaces: <job id>)` | `replaced` |
@@ -261,7 +281,8 @@ A retried `dispatch` after an interruption at any step finds the group file
 for the task, repeats `create_group` with the same id (idempotent), and
 goes on from the lowest `planned` slot. An interruption inside step 5 is
 the single-job case and is settled as today ("Interrupted tool calls"); its
-release carries no handoff, so the slot returns to `planned`.
+release carries `not_started`, so the slot returns to `planned` with a
+start failure, and the resume pass leaves it for the lead.
 
 ### What a group job takes from the group
 
@@ -312,8 +333,15 @@ base, a missing worker program, a branch name over the limit) is not
 retried every interval. A slot still `claimed` while its job is `done` and
 the task has no lease (a release that got no response and was not kept)
 stops the pass, and `job_status` on the group names it; the lead replaces
-it. A group whose task
-is done or canceled, or whose group is abandoned, has its file removed.
+it.
+
+A dispatch the pass makes can also be refused before any claim: the task
+text's hash changed, or a worker's environment, token, gateway token file
+or `whoami` fails (`dispatch.rs:888-910`). No slot changes, so the pass
+records the error in the group file and stops trying that group;
+`job_status` on the group shows the error, and the lead's next
+`dispatch(task, group)` clears it. A group whose task is done or canceled,
+or whose group is abandoned, has its file removed.
 Without a running client, the lead calls `dispatch(task, group)`; any
 client of the same state directory can, because the group file is there.
 With `[resume] interval_minutes = 0` (`config.rs:341-348`) the loop does not
@@ -483,13 +511,13 @@ Effects, in one database transaction:
   task is `done` or `canceled`.
 - With a chosen attempt, a task handoff inserted directly (not through
   `write_handoff`, whose lease rules do not fit a task nobody holds),
-  authored by the selecting actor: its code is the chosen attempt's `{repo,
-  branch, commit}`, and its body is a first line naming the group, the
-  chosen attempt and the reason, followed by the chosen attempt's handoff
-  body, cut to fit `MAX_HANDOFF_BYTES` (64 KiB, `handoffs.rs:65`) with a
-  line saying so. It is not a group handoff, so it is the task's current handoff, and
-  `pickup` and a later `dispatch` start from the chosen commit with no
-  change to either.
+  authored by the selecting actor: its code is the chosen attempt's
+  `{repo, branch, commit}`, and its body is a first line naming the group,
+  the chosen attempt and the reason, followed by the chosen attempt's
+  handoff body, cut to fit `MAX_HANDOFF_BYTES` (64 KiB, `handoffs.rs:65`)
+  with a line saying so. It is not a group handoff, so it is the task's
+  current handoff, and `pickup` and a later `dispatch` start from the
+  chosen commit with no change to either.
 - With `chosen` null, the task goes to `ready`.
 - An `attempt_selected` event with the group, chosen, ranking and reason.
 
@@ -588,9 +616,10 @@ comparisons for a consumer that builds its own pairs.
 
 Two pi attempts share a system prompt only if the paths in it match. pi's
 system message includes the working directory, and the client replaces the
-job's worktree path with `/workspace` before upload (`WORKDIR_PLACEHOLDER`,
-`dispatch.rs:113`, applied at `dispatch.rs:3090-3091`), so attempts from different job
-directories compare equal. Implementation task 6 tests this.
+job's worktree path with `/workspace` before upload
+(`WORKDIR_PLACEHOLDER`, `dispatch.rs:113`, applied at
+`dispatch.rs:3090-3091`), so attempts from different job directories
+compare equal. Implementation task 6 tests this.
 
 For reading without the admin export, the server's MCP gains
 `list_groups(project?, task?, state?)` and `get_group(group)`, returning the
@@ -715,14 +744,16 @@ its acceptance criteria when filed.
 3. Client: group dispatch. `workers`, `samples`, `base`, `handoff` and
    `group`; the group file; every `prepare` input of section 2 taken from
    it; branch `task/<ref>-<group id>-<job id>` from a commit, with the
-   worktree detached and the local branch and tracking ref deleted after
-   the push; `group` and `slot` in `state.json` and on `Secure::claim`'s
-   re-claim, with S2 and S4 re-claim rows in the tests; the next slot in the resume
-   loop; `wait_job` and `job_status` on a group id. Tests for each release
-   path (finish, the fallback `write_handoff`, the stop path, recovery, a
-   resumed `release.pending.json`, an interrupted dispatch) showing the
-   handoff stored as a group handoff, including two samples of one worker
-   actor. Depends on 1.
+   worktree detached and the local branch and tracking ref deleted in
+   end-of-job cleanup; `job_outcome` on every release made before a worker
+   ran, with dispatch's start-timeout cancel marked apart from
+   `cancel_job`'s; the resume pass's recorded refusal; `group` and `slot` in `state.json` and on `Secure::claim`'s
+   re-claim, with S2 and S4 re-claim rows in the tests; the next slot in
+   the resume loop; `wait_job` and `job_status` on a group id. Tests for
+   each release path (finish, the fallback `write_handoff`, the stop path,
+   recovery, a resumed `release.pending.json`, an interrupted dispatch)
+   showing the handoff stored as a group handoff, including two samples of
+   one worker actor. Depends on 1.
 4. Client: re-run and added slots (`replaces`). Depends on 3.
 5. Client: `select_attempt`, and `complete`'s deletes for group branches.
    Depends on 2 and 3.
