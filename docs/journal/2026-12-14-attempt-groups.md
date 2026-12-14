@@ -63,6 +63,16 @@ clears the lease, `update_task` and `complete_task` included
 first and the client deletes the file only after a refused first call; a
 finished group's file does not block a new group; a group needs a
 repository URL.
+The review of 870fe02 returned fix first: `add_group_jobs` gets a
+`request` id, because a repeat after a lost response would add slots twice
+(`tracker.rs` sends such a call again only if unsent); at most one group
+per task is `open` or `abandoning`; a first slot claim is refused while
+`lease_actor_id` is set even when lapsed (`tasks.rs:620-626` takes over a
+lapsed lease); an older client's `settle_interrupted_dispatch`
+(`dispatch.rs:929-931`) does recover a schema-3 job in `dispatching`, and
+the `not_started` default covers it; `release_task` gains `job`; a group
+file stores its hashes; the stage 1 versus stage 2 decision can use the
+twin jobs' recorded durations now.
 
 Outcome open: the design is written and waits for a `/cs:review` and the
 owner's approval.
@@ -128,7 +138,7 @@ owner's approval.
 - In stage 1, holding the task out of review until the last job ends: each
   job is an ordinary job and moves the task as today; the group's state
   says whether the group is complete, and `complete_task` to `done` is
-  refused while it is `open`. Reopen if leads act on a task in `review`
+  refused while it is `open` or `abandoning`. Reopen if leads act on a task in `review`
   before its group finishes, despite the refusal of `done`.
 - In stage 1, pushing group jobs to a ref outside `refs/heads/` to hide
   earlier slots' branches from later workers: `git ls-remote` and a fetch
