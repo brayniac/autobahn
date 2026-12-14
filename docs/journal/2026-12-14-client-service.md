@@ -11,8 +11,9 @@ prs: []
 Status: open. Designed in `docs/design.md`, "The client service (AB-51)"
 (87f7266), revised for design review round 1 (990b0a5), implemented on
 `task/ab-51` (9cd5c28, 6477c4b) with every test the section lists passing,
-and fixed for implementation review rounds 2 and 3 (bb6c440). The owner
-chose the long-lived service on 2026-12-14. Not merged; whoever merges sets
+and fixed for implementation review rounds 2 and 3 (bb6c440), 4
+(f7a7777) and 5 (eb68782). The owner chose the long-lived service on
+2026-12-14. Not merged; whoever merges sets
 `status: shipped` here and in the index.
 
 ## Goal
@@ -154,6 +155,23 @@ named, paragraphs rewrapped). Its one other finding, no test for the
 env-file wait following `--every`, is deferred: the test interval override
 (`AUTOBAHN_TEST_SERVICE_EVERY_MS`) applies to the old and new code alike,
 so a test could not tell them apart without a wait of a minute or more.
+
+Re-review of 569acfe (round 5, lead's reviewer; verdict "fix first",
+attempt 01a27678): the round-3 fixes held, but two defects remained. First,
+Install step 3 said a shell passes the path it found on `PATH`; bash passes
+the name as typed, so `service install` run from a shell fell back to
+`current_exe`, which on Linux names the symlink's resolved target. Second,
+`parse_env_file` printed a line with no `=` whole, token included, and
+under launchd that error lands in `service.log`. Fixed in eb68782:
+`resolve_own_path` looks a bare `argv[0]` up on `PATH` and takes the first
+hit with `current_exe`'s device and inode, by the path found; it joins a
+relative path with a `/` to the current directory; and env-file errors name
+the line number only. The other error and log sites in `service.rs` print
+variable names, paths or `--print`'s redacted values, not values from the
+env file. Four unit tests cover these, using a temp dir with a symlinked
+binary and a `PATH` that names it, and each goes red when its fix is
+reverted (identity check dropped, `PATH` search skipped, relative join
+skipped, the line echoed again).
 
 ## Verification
 
