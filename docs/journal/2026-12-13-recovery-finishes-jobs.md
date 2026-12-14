@@ -272,6 +272,36 @@ test red. The `succeeded = reason.is_none() && usable` change has no
 mutation that a test can see: with the resume as `stopping`, no path calls
 `record_finish_input` with a reason other than `timed_out` or `canceled`.
 
+## Flaky recovery tests (2026-12-14)
+
+PR #150's rack-ci test run failed
+`sigterm_to_a_recovery_outside_the_watch_is_recorded`: the wait for
+`pause.paused` ran out after 30 s. The same test failed once locally under
+load. Running the supervisor suite at `--test-threads=64` with 8 CPU hogs
+failed 4 of 14 runs. Two other tests from this branch failed the same way:
+`no_response_to_the_release_from_dispatching_is_retried` and
+`no_response_during_recovery_from_stopping_is_retried`. In every failure,
+state.json showed that no recovery had started (`recovering_from` null).
+
+The cause is in the tests. Each called the finder (`Dispatcher::job`)
+once and then waited for the pause. The finder takes `supervisor.lock`
+with a non-blocking `flock` (`Dispatcher::observe`) and starts nothing if
+the lock is held at that moment. The SIGTERM test had a known holder:
+`exit_point` creates `hook-exited-<point>` before it SIGKILLs the
+supervisor, so the test's finder could run while the supervisor was still
+alive. A 500 ms sleep before the kill made that test fail 3 of 3 runs.
+For the other two tests I did not identify the holder. The owner was
+recorded as `dispatch` (the test process itself), so the lock was held
+only for a short time. A client's next `job_status` or `wait` call would
+find the job again, so the product's behaviour is unchanged.
+
+Fix (883cf70, 9160728): `find_until_paused` calls the finder until the
+pause file appears. Seven tests use it. It also prints the job's phase,
+owner, warnings and the end of supervisor.log when the file does not
+appear. With the probe in place, the SIGTERM test passed 3 of 3. Under the
+same load the suite passed 10 of 10 runs (179/179 each), and the SIGTERM
+test alone passed 20 of 20 in a loop with 32 CPU hogs.
+
 ## Ruled out
 
 - The f6de245 draft's re-claim condition "no `lease_holder`, newest handoff
