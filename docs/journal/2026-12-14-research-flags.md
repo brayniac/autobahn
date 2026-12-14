@@ -21,7 +21,7 @@ autobahn needs more than that, and the design.
 
 ## Current result
 
-Outcome open: the design is written and reviewed in six rounds, and waits
+Outcome open: the design is written and reviewed in eight rounds, and waits
 for the owner's decision. `docs/design.md`, "Research flags", weighs seven
 options: a new state; `search_tasks` leaving waiting flags out by default;
 the brief, board and overview leaving them out with `search_tasks`
@@ -164,6 +164,17 @@ introduced: option 1 was listed as pending the owner while question 1 no
 longer offers it (moved to "Ruled out"); the board flags section's count
 had no source under `?ws=` (the section now shows only on the unfiltered
 board); and some lines were not rewrapped.
+
+Round 7 on 632fb78 (the lead's reviewer, checking its round-4 findings):
+all eight answered; three text findings. Option 3 was described as adding
+no parameter though its paging task adds a cursor to `search_tasks`; the
+journal's round count and two citations were wrong; owner questions 2 to 4
+gave no N values and left out costs. All answered in d89d0f2.
+
+Round 8 on d89d0f2 (the same reviewer): all three answered; the fix left
+option 3's own description, the hard-to-reverse list and this entry still
+saying no parameter, and the two-call interim's limit named only open
+tasks. All answered in b704a86.
 
 ## Left to do
 
