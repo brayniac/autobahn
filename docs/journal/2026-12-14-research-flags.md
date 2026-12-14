@@ -56,29 +56,25 @@ the tree; they come from read-only calls: `project_brief` for AB with
 - Recommended option 3: `project_brief`, the board and the overview leave
   `research-flag` tasks in `backlog` or `ready` out, through a `TaskFilter`
   field only the server sets, and the brief's events and the web
-  `/activity` page leave out events of flag tasks. `search_tasks` and `GET /api/tasks` are unchanged. Earlier
-  drafts recommended a default exclusion inside `search_tasks` with an
-  `include_flags` parameter (55afe2c); the fourth review asked for the
-  cheaper form to be weighed, and it meets every criterion except the
-  maintain read, which needs paging regardless.
+  `/activity` page leave out events of flag tasks. `search_tasks` and `GET
+  /api/tasks` are unchanged. Earlier drafts recommended a default
+  exclusion inside `search_tasks` with an `include_flags` parameter
+  (55afe2c); the fourth review asked for the cheaper form to be weighed,
+  and it meets every criterion except the maintain read, which needs
+  paging regardless.
 - `counts` in `project_brief` keeps counting flags, because it matches
   what `search_tasks` with `states` returns; `research_flags` is added.
   Reopen if a reader uses `counts.backlog` as planned work and cannot read
   `research_flags`.
-- The MCP `catch_up` tool keeps flag events: it pages by id from the caller's mark, so
-  nothing is lost. Reopen if a lead reports it unusable after a research
-  run.
+- The MCP `catch_up` tool keeps flag events: it pages by id from the
+  caller's mark, so nothing is lost. Reopen if a lead reports it unusable
+  after a research run.
 
 ## Not recommended, pending the owner
 
 The owner chooses among these in the design's question 1; none is ruled out
 until then.
 
-- A new state (option 1), not offered in owner question 1 because it needs
-  every change option 3 makes and more: a migration that rebuilds `tasks` (its state has a
-  `CHECK` constraint, `crates/autobahn-server/migrations/0001_init.sql`), new
-  arms in the client's release fallbacks, and the same brief, board and
-  activity changes. Same reasons as `2026-12-08-experiment-tasks.md`.
 - `search_tasks` excluding by default (option 2): adds a public
   `include_flags` parameter and changes every open-state search; it fixes
   `maintain` sooner, with a client change.
@@ -93,6 +89,13 @@ until then.
 
 ## Ruled out
 
+- A new state (option 1), not offered in owner question 1: it needs every
+  change option 3 makes plus a migration that rebuilds `tasks` (its state
+  has a `CHECK` constraint,
+  `crates/autobahn-server/migrations/0001_init.sql`) and new arms in the
+  client's release fallbacks. Same reasons as
+  `2026-12-08-experiment-tasks.md`. Reopen if a second kind of task needs to
+  leave state-filtered lists and a label has failed for it.
 - A typed column instead of the label: needs a migration and a research-tool
   change, and cannot be cleared by a lead who turns a flag into work, which
   is the wanted behaviour here. Reopen if labels gain per-actor write rules
@@ -153,6 +156,13 @@ their conditions; the board flags section's filters under `?ws=` and
 in the commit after 8988b3d: the `/activity` page joins the activity
 criterion and option 3, question 1 drops option 1, expiry is question 4,
 and the board section reads `states: ["backlog", "ready"]`.
+
+Round 6 on c7c212c (the round-5 agent checking its findings): all nine
+answered, verdict ready for the owner. It found three problems the fixes
+introduced: option 1 was listed as pending the owner while question 1 no
+longer offers it (moved to "Ruled out"); the board flags section's count
+had no source under `?ws=` (the section now shows only on the unfiltered
+board); and some lines were not rewrapped.
 
 ## Left to do
 

@@ -501,8 +501,9 @@ Changes, all in `crates/autobahn-server` and the web UI it serves:
   `search_tasks` with `label: "research-flag"` and `states: ["backlog",
   "ready"]`, so a claimed flag shows only in its state's column. The states
   are set explicitly: the board builds its filters from
-  `TaskFilter::default()`, whose `open_only` is false. The section follows
-  `?ws=` like the columns, is hidden under `?state=`, and links to a new
+  `TaskFilter::default()`, whose `open_only` is false. The section shows
+  only on the unfiltered board, so its count and cards cover the whole
+  project; it is hidden under `?ws=` and `?state=`. It links to a new
   `?label=research-flag` filter.
 - The web UI: the overview column and the board section are new fields of
   `OverviewRow` and the board data in `web/app.rs`, which `ts_rs` generates
@@ -698,10 +699,10 @@ Implementation, as tasks to file once the owner has decided:
    the board's counts, `?label=` filter and flags section (`states:
    ["backlog", "ready"]`); `workstream_state_counts`; the overview column
    and the badge's Ready and Quiet rules, with the `web/app.rs` fields,
-   generated types and Svelte pages; tests for each, including that the research tool's two
-   `search_tasks` calls return what they return today. Update this section,
-   "Workstreams and labels", "Web UI" and the `project_brief` tool
-   description.
+   generated types and Svelte pages; tests for each, including that the
+   research tool's two `search_tasks` calls return what they return today.
+   Update this section, "Workstreams and labels", "Web UI" and the
+   `project_brief` tool description.
 2. Client and server: paging for `maintain`'s all-tasks read (a cursor or
    offset on `search_tasks`, then the client loop).
 3. Skills: `lead-resume` and `lead-suspend` report `research_flags` to the
