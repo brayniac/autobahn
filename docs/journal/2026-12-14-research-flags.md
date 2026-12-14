@@ -24,7 +24,7 @@ held, so its flags arrive proposed.
 ## Current result
 
 Outcome open: the design is revised for the owner's decisions of
-2026-12-14, reviewed once (round 9 below), and waits for the remaining owner
+2026-12-14, reviewed in two more rounds (9 and 10 below), and waits for the remaining owner
 questions. No code
 changed.
 
@@ -40,7 +40,7 @@ design:
   `inbox` field, a board Inbox column and an overview `research_flags`
   column; `search_tasks` gains an additive `proposed` filter;
 - leaves flags (proposed tasks labelled `research-flag` and created by an
-  actor in a server setting, `[research] flag_actors`) out of `attention`
+  actor whose per-actor `files_flags` setting is on) out of `attention`
   and so out of the "Needs you" badge, and shows them on the Inbox page as
   counts per project; activity views hide events of every proposed task,
   declined ones included;
@@ -143,7 +143,6 @@ Decided in the design, with reopen conditions there:
   to declines, at the cost of public tool surface. Reopen if call counts
   limit how many flags leads answer, or a decline of changed text gives a
   wrong answer.
-
 - A new state (option 1): ruled out by the owner on 2026-12-14, as is a
   separate declined state. The design had also found it needs every change
   option 3 makes plus a migration that rebuilds `tasks` (its state has a
@@ -241,13 +240,25 @@ flags, had a bar inside its noise and no blinding; the lead step starves old
 weak flags; a cheaper two-call answer with no new tool was not weighed; the
 research tool can post to more than one server; workstream counts were
 left out; the admin command is `autobahn-admin`; and wording. All answered
-in the commit after 53fda2c. Its suggestion to move the options to the
+in d184cae. Its suggestion to move the options to the
 journal is not taken: the task asks to keep the comparison in the design as
 background.
 
+Round 10 on d184cae (the same agent checking its findings): all 13
+answered; the suggestion to move the options is accepted as disputed. New
+findings: `[research] flag_actors` named a configuration file the server
+does not have (now a per-actor `files_flags` setting set by
+`autobahn-admin actor-flags`, as `can_claim` is); the experiment's sample
+could not come from the lead step's usual list, and its size was
+open-ended while question 2 quoted a fixed cost (now the lead answers the
+drawn refs, in draws of 50 up to 300); a wrong "below"; the caller and
+mixed-version paragraphs still described the old activity filter; a
+re-proposed accepted task's history leaves the activity views (stated and
+accepted); a decline's label list is read-then-write (stated); wrapping.
+All answered in the commit after d184cae.
+
 ## Left to do
 
-- Check the round-9 fixes (the reviewer, on the fix commit).
 - Owner questions in the design: what happens to the existing flags; the
   agreement bar that makes a sweep trusted; whether a trusted sweep answers
   flags or only judges them.
