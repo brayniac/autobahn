@@ -229,8 +229,17 @@ answered in the commit after it:
   uncounted. A new source, `input`, records it, and the reopen condition
   counts it.
 
+The worker's self-review of 6414588 returned fix first on two text
+findings, answered in the commit after it: owner question 3's option 1
+now says the reopen condition does not count the server route (a read of
+an earlier slot's handoff through `list_handoffs` records only `server`)
+and can fire on a bare `git fetch`; the pair rule uses the smallest
+`max_jobs` among entries sharing an agent and model, and lists apart a
+claim with no model, no machine, no session id (claims before f0bd421) or
+no matching entry. Migration 0017 is commit 9ac41e4.
+
 Outcome open: the last review of the head, the worker's self-review of
-5db2f79, returned fix first. The answers above wait for a fresh review
+6414588, returned fix first. The answers above wait for a fresh review
 round and the lead's review before the design goes to the owner.
 
 ## Prior work

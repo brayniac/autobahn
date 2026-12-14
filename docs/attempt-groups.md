@@ -78,8 +78,11 @@ event, whose `agent.session_id` is the job id (dispatch claims before
 `tasks.rs:645-654`), to the first of these after it: a `task_released` or
 `handoff_written` by the job's actor, a `lease_expired` (the sweeper
 records it with no actor, `tasks.rs:910-917`), a `task_completed`, or a
-`task_claimed` with another session id. A re-claim records a second
-`task_claimed` with the same session id; the span starts at the first.
+`task_claimed` with another session id. A re-claim after the lease lapsed
+records a second `task_claimed` with the same session id; the span starts
+at the first. Dispatch's claims carry the job id as `session_id` from
+f0bd421 (2026-12-02) on; a twin job claimed earlier, or by anything but
+`dispatch`, has no session id and is listed apart.
 `events.at` timestamps every event, and `get_task` with detail `full`
 returns them. The attempt record is not used: `attempts` has `created_at`
 and `duration_ms` and no start time
@@ -122,11 +125,13 @@ Where the inputs come from:
   (`crates/autobahn-server/migrations/0017_attempt_job_and_served_models.sql`)
   added and which is null on the twin attempts sampled on 2026-12-14, and
   a handoff's `agent.session_id` holds the job id only from 9504eb3 on
-  (`supervisor.rs:1511`). Two worker entries with the same agent and
-  model count as one worker, which can only exclude a pair that could
-  have run at once;
+  (`supervisor.rs:1511`). A claim with no `model` or no `machine`
+  (`machine` is unset when the hostname cannot be read) is listed apart;
 - `max_jobs`: client.toml as it is now. No record of an earlier
-  client.toml exists;
+  client.toml exists. When several entries share the pair's agent and
+  model, the smallest of their `max_jobs` is used, so a merged entry can
+  only exclude a pair that could have run at once. A pair whose agent and
+  model match no current entry is listed apart;
 - the engine: no autobahn record names it. `WorkerConfig` has no engine
   field (`config.rs:473-576`), and a `gateway = true` worker sends its
   requests to the inference gateway (`config.rs:527-535`), which picks
@@ -857,8 +862,9 @@ is in the job's own branch name.
 The attempt records one entry `{job, sources}` in `sibling_refs` for each
 sibling id found, where `sources` lists each source in which the id
 appears at least once. A worker that reads a sibling's id through
-`get_task` and later fetches the sibling's branch gets both `server` and
-`other`. The sources are:
+`get_task` and later fetches the sibling's branch gets `server` and
+`other`, and also `input` when the fetch names the branch. The sources
+are:
 
 - `input`: the id is in the input of a tool call that is not to a listed
   MCP server (below), whatever came before it. `git show
@@ -883,7 +889,9 @@ appears at least once. A worker that reads a sibling's id through
 A bare `git fetch` or `git pull` prints every new remote branch, earlier
 slots' branches included, so a worker that runs one gets `other` without
 reading the sibling's work. The reopen condition counts it, so it can fire
-on routine fetches; a false trigger costs one more owner question.
+on routine fetches, and the counts it reports cannot tell fetch output
+from a deliberate read. A firing then needs the lead to read the matching
+trajectories before the question is asked again.
 
 For pi-session-jsonl the client reads the tool name of each `toolResult`.
 I have not checked how pi names an MCP tool in its session file: the
@@ -1469,7 +1477,12 @@ exposure.
    Cost: a comparison can favour the later slot, and `sibling_refs` is the
    only measure of it. It records that a sibling's id reached the
    transcript and by which route, not whether the worker used the
-   sibling's work, and it misses a read whose input and output both lack
+   sibling's work. The reopen condition does not count the server route:
+   a later worker that reads an earlier slot's handoff through
+   `list_handoffs` records only `server`, as one that called `get_task` to
+   orient does. A bare `git fetch` records `other` without any read of
+   the sibling's work, so the condition can fire on routine fetches. It
+   misses a read whose input and output both lack
    a sibling job id (`git log --all` without decoration, `git show <sha>`).
 2. Option 1, and remove an ended slot's worktree and `trajectory/` before
    the resume pass starts the next slot. Cost: it narrows the filesystem
