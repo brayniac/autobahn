@@ -344,6 +344,9 @@ pub struct Tracker {
     policy: RetryPolicy,
     peer: Mutex<Option<Peer>>,
     retries: AtomicU64,
+    /// A test hook (debug builds): while this path exists, every try fails
+    /// as if the request never left this machine.
+    unreachable_while: Option<std::path::PathBuf>,
 }
 
 impl Tracker {
@@ -364,7 +367,21 @@ impl Tracker {
             policy,
             peer: Mutex::new(None),
             retries: AtomicU64::new(0),
+            unreachable_while: None,
         }
+    }
+
+    /// A test hook, honoured in debug builds only: while `path` exists,
+    /// every call is treated as getting no response (`server_unreachable_while`,
+    /// docs/design.md "Stage 2", S13).
+    pub fn with_unreachable_while(mut self, path: Option<std::path::PathBuf>) -> Self {
+        self.unreachable_while = path.filter(|_| cfg!(debug_assertions));
+        self
+    }
+
+    /// Whether the `unreachable_while` hook applies now.
+    fn hook_unreachable(&self) -> bool {
+        self.unreachable_while.as_ref().is_some_and(|p| p.exists())
     }
 
     /// A tracker for another server with this one's token and retry policy.
@@ -406,6 +423,12 @@ impl Tracker {
         params: &CallToolRequestParams,
         timeout: Duration,
     ) -> std::result::Result<CallToolResult, (anyhow::Error, Failure)> {
+        if self.hook_unreachable() {
+            return Err((
+                anyhow!("connection refused (test hook: server unreachable)"),
+                Failure::NotSent,
+            ));
+        }
         let mut guard = self.peer.lock().await;
         if guard.as_ref().is_none_or(|p| p.is_closed()) {
             *guard = None;
@@ -552,6 +575,12 @@ impl Tracker {
             .retrying(&what, repeat_for_path(path), self.policy.budget, |_| {
                 let (client, url) = (&client, &url);
                 async move {
+                    if self.hook_unreachable() {
+                        return Err((
+                            anyhow!("connection refused (test hook: server unreachable)"),
+                            Failure::NotSent,
+                        ));
+                    }
                     let fail = |e: anyhow::Error| {
                         let f = classify(&e);
                         (e, f)

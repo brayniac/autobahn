@@ -27,6 +27,7 @@ pub mod gc;
 pub mod git;
 pub mod jobfiles;
 pub mod lead_usage;
+pub mod lease;
 pub mod maintain;
 pub mod mcp;
 pub mod notices;

@@ -5,6 +5,56 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ## Unreleased
 
+### Upgrading from 0.1.26
+
+- autobahn-client: a job's `state.json` is now schema 2 (AB-52). A 0.1.26
+  or older client lists a schema-2 job with a warning that a newer client
+  wrote it, and does not recover or cancel it. Upgrade every client that
+  shares a state directory (the MCP servers of every profile, the CLI and
+  the hooks) together. A job a 0.1.26 or older supervisor left is
+  recovered by the new client, which upgrades its state file to schema 2
+  first.
+- autobahn-client: on Linux, dispatch refuses a kernel older than 5.3,
+  which has no `pidfd_open` for recovery to watch a worker with.
+
+### Changed
+
+- autobahn-client: recovery of a job whose supervisor died now finishes the
+  job (AB-52). Before, it released the task with a note and uploaded no
+  attempt, so a worker that had finished lost its work; on 2026-12-13 a
+  reboot did that to four jobs. Now:
+  - A worker that is still running is watched until it exits (kqueue
+    `NOTE_EXIT` on macOS, a pidfd on Linux), with the job's cap, idle
+    timeout, `extend_job` and `cancel_job` still in force. It is not
+    killed at recovery's start.
+  - Recovery commits and pushes the worker's output, releases the task to
+    `review` when the worker left a usable handoff (to the state it was
+    dispatched from otherwise), and uploads the attempt. A job whose
+    supervisor had recorded the worker's result keeps that result and can
+    end `succeeded`, with a warning; one whose result recovery had to
+    decide ends `supervisor_lost`.
+  - Before every push and release, the supervisor or recovery reads the
+    task's history. A lease that expired or was swept with nothing else
+    touching the task is claimed again. If another actor, another session
+    of the worker's actor, or an edit to the task touched it, the work goes
+    to `<task branch>-<job id>` and the job records that branch in its
+    error and attempt; a handoff naming it is written when no other
+    session holds the task.
+  - A running supervisor whose lease renewal shows the lease lost claims
+    it again at once, instead of at the push.
+  - When the server does not answer before a push or release within the
+    retry budget, the supervisor exits with the job at that point and the
+    next `job_status`, `wait_job` or client start resumes it. Before, the
+    work went to a side branch and the release was kept in
+    `release.pending.json`; that file is still completed for jobs an older
+    client left.
+  - Every release a job makes carries the note `autobahn job <id>`, and its
+    handoffs carry the job id as `agent.session_id`, so recovery tells the
+    job's own release apart from another session's.
+  - A git command that finds `.git/config` locked is retried for up to 30 s,
+    up from 5 s, since about a dozen recoveries can end jobs in one
+    repository at once after a restart.
+
 ### Fixed
 
 - The web UI's project board showed no backlog cards in projects with more

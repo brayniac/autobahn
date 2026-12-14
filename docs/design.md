@@ -1536,8 +1536,9 @@ section, to either crate, are to commit 3920717, as in "Current
 behaviour", not to the code after AB-48 or AB-50. Stage 1 covers
 detached supervisors, the state files, cancel and the queue; its recovery
 kills what is left of a dead job and releases the task. Stage 2 (AB-52)
-adds recovery that finishes jobs and watches live workers; "Not in stage
-1" at the end of this section lists what it covers. Choices the owner has
+adds recovery that finishes jobs and watches live workers; its design,
+not yet agreed or implemented, is "Stage 2: recovery that finishes jobs
+(AB-52)" at the end of this section. Choices the owner has
 made are marked "Decided". What is still undecided is listed under Open
 questions. AB-65 replaced the worker's fixed timeout with an idle deadline
 and a hard cap; "Worker deadlines" describes it, and supersedes what the
@@ -3480,8 +3481,9 @@ The state file:
   pending attempt.
 
 Bumping `schema` is for a change an old reader would misread, such as a
-change to the meaning of an existing field. Stage 2 adds fields within
-schema 1 where it can.
+change to the meaning of an existing field. Stage 2 bumps it to 2, because
+a stage-1 client that rewrites the file drops the fields stage 2 adds
+("Stage 2: recovery that finishes jobs", S11).
 
 client.toml: `max_jobs` breaks older clients (subsection 4).
 
@@ -4359,7 +4361,8 @@ it (rows 14 and 20 check the reported reason and the branch taken).
 
 #### Not in stage 1 (AB-52)
 
-Stage 2 adds these, and they are not part of this design:
+Stage 2 adds these. Its design is "Stage 2: recovery that finishes jobs
+(AB-52)" at the end of this section; this list is what stage 1 left out:
 
 - Recovery that lets a live worker run: watching it with `EVFILT_PROC` on
   macOS or `pidfd_open` on Linux, the timeout's wall-clock deadline
@@ -4489,6 +4492,1088 @@ Where the AB-48 code differs from the text above, and why.
 - Row 23's mutation has no effect: the side push names a commit id, and
   `git push --set-upstream` sets no upstream for a commit id. The test goes
   red when the side push names `HEAD` with `set_upstream`.
+
+#### Stage 2: recovery that finishes jobs (AB-52)
+
+Status: design reviewed in three rounds (attempts 01a270aa, 01a270b7,
+01a270c0) and agreed by the owner on 2026-12-13, who chose option (a) of
+every S14 question; implemented on `task/ab-52` with every S13 row as a
+test, not yet reviewed or merged. File and
+line references are to commit 5e4385a; server references are to `crates/autobahn-server/src/service/`
+(`tasks.rs`, `handoffs.rs`), client references to
+`crates/autobahn-client/src/`. Where this subsection and the stage-1 text
+above disagree, this subsection is the stage-2 behaviour, and the stage-1
+text stays as the record of what stage 1 does.
+
+Why now. On 2026-12-13 at about 17:32Z the owner's Mac rebooted with about
+12 dispatched jobs running or queued. launchd sent every supervisor SIGTERM
+and then SIGKILL. At the next client start each job was recovered from the
+phase its supervisor left, which stage 1 handles by killing what is left and
+releasing with no push (subsection 2). Jobs whose supervisor had reached
+`finishing` had a worker that had already finished; their work stayed in
+the kept worktrees and the tasks went back to `ready` without it. `job_status`
+shows four such jobs, on two workers (pi-local and pi-flash) and two
+projects.
+
+Decided (owner, 2026-12-01, carried from AB-48):
+
+- Recovery finishes the job: it commits, pushes, releases and uploads the
+  attempt.
+- When a supervisor dies while its worker is alive, recovery watches the
+  worker until it exits or the job times out: kqueue `EVFILT_PROC` with
+  `NOTE_EXIT` on macOS, a pidfd on Linux. Linux older than 5.3 is
+  unsupported.
+- The worker is identified by its pid plus its recorded start time.
+- A late recovery re-claims the task when nothing has touched it.
+  Otherwise it pushes to the side branch and writes a handoff that names
+  it.
+- A recovered worker that left a usable handoff sends the task to
+  `review`. The job and the attempt are recorded as failed, with `end =
+  supervisor_lost`.
+- A live supervisor that sets `lease_lost` lets its worker finish. The
+  work goes to the side branch.
+- The skew margin is 5 minutes, and the wait for the task lock is 60 s.
+
+The changes from stage 1, each in its own part below:
+
+1. Who owns the lease is decided from the task's history, by one
+   classification that replaces the stage-1 lease check (S1).
+2. Every push to the task branch and every release is preceded by a step
+   that renews or re-claims the lease, or finds it lost (S2). A server that
+   does not respond leaves the job for the next recovery instead (S2 step
+   5).
+3. A lost lease sends a worker's output to the side branch with a handoff
+   naming it (S3).
+4. A live supervisor whose lease was swept while the machine slept
+   re-claims it under the same rule (S4; needs the owner's agreement).
+5. Recovery installs signal handlers and records how far it got (S5, S8).
+6. Recovery watches a live worker instead of killing it (S6) and decides
+   the result from the handoff file (S7).
+7. Recovery runs `finish` for a job whose supervisor died in `finishing`
+   before `finish` returned (S9).
+
+S10 walks through a whole-machine restart. S11 lists the state-file
+fields. S12 maps each finding of the f6de245 review to its answer. S13 is
+the test table. S14 lists the questions for the owner.
+
+##### S1. Lease ownership from the history
+
+Two facts about the server make the stage-1 lease check, and the f6de245
+draft's re-claim condition, give wrong answers:
+
+- `lease_holder` is the display name of `lease_actor_id` and ignores
+  `lease_expires_at` (`TASK_SELECT`, `tasks.rs:13-24`). Between the lease
+  expiring and the sweeper running (every 60 s, `crates/autobahn-server/src/main.rs:318-321`;
+  `sweep_expired_leases`, `tasks.rs:866-919`) the task still shows the
+  worker's actor as holder. The draft's re-claim required "no
+  `lease_holder`" and so sent that case to the side branch although the
+  lease was the job's own.
+- `update_task` with an explicit state clears the lease
+  (`tasks.rs:409-417`) and records `task_updated`; edits of the body,
+  title, assignee or labels record `task_updated` without a `state` key
+  (`tasks.rs:465-471`). The stage-1 check counts only the first kind; a
+  re-claim decided by it would follow a person who rewrote the task body.
+
+Definitions, over `get_task`'s `history` (ordered by event `id`,
+`mod.rs:171-177`):
+
+- The job's claim events: `task_claimed` or `lease_renewed` events whose
+  `actor` is `worker_actor` and whose `data.agent.session_id` is the job
+  id. `dispatch` claims with that session id (stage 1, "The worker's actor
+  and the lease check"), and every claim a stage-2 owner makes (S2) uses it
+  too. `C0` is the first of them; `Cn` the newest.
+- Allowed events: the job's claim events; `progress` by `worker_actor` (the
+  job's renewals; `log_progress` after a sweep still records one,
+  `tasks.rs:663-702`); `lease_expired` with no actor (the sweeper,
+  `tasks.rs:908-914`); `attempt_recorded` and `attempt_reviewed` by any
+  actor, which record training data and change neither the task's state,
+  its lease nor its handoffs.
+- The job's own release: a `task_released` by `worker_actor` whose
+  `data.note` starts with `autobahn job <id>`. Stage 2 passes that note on
+  every `release_task` a job makes (`finish`, the fallback release, the
+  stop path, recovery). `release_task` stores `note` in the event
+  (`tasks.rs:777-783`). A release made with a handoff records
+  `handoff_written` with the same `handoff_id` just before it
+  (`release_task` calls `insert_handoff`, `handoffs.rs:173-210`), so that
+  `handoff_written` counts as part of the release.
+- The stage-1 fallback, for a job with `stage1_owned = true` only (S11: a
+  job a stage-1 supervisor owned at some point). A stage-1 owner passes no
+  note, so its release is recognised by the stage-1 test `own_release`
+  (`supervisor.rs:680-701`), with one change: it accepts any state the job
+  could have released into (`review`, `blocked`, `lost_state(prior_state)`
+  and `release_state(prior_state)`), since a recovery does not know which
+  of them the dead stage-1 owner chose. The fallback keeps `own_release`'s
+  own event filter: it looks only at claims, releases, completions,
+  `lease_expired` and `task_updated` with a `state`, so a body edit or
+  another actor's progress note before the release does not stop it from
+  matching. That is the answer a stage-1 recovery would give for the same
+  history, and the release it finds has already put the work on the task
+  branch and in a handoff; classifying it `Touched` instead would push to
+  the side branch and write a side handoff newer than the real one. When
+  the fallback matches, the result is `Released`, whatever S1's positional
+  rule below would give.
+- For a job without `stage1_owned`, every release is made by a stage-2
+  owner and carries the note. A `task_released` by `worker_actor` with no
+  note, or with a note that names another job, is another session's and is
+  not allowed. `own_release` is not consulted: matching it there would
+  classify another session's release as `Released`, and recovery would push
+  nothing and take `job.code` from that session's handoff.
+- The job's handoffs: `handoff_written` events whose
+  `data.agent.session_id` is the job id. Stage 2 sets `agent.session_id` to
+  the job id on every handoff a job writes, with `write_handoff` or as part
+  of a release; stage 1 sends `session_id: None` (`supervisor.rs:1472-1477`).
+  For a job with `stage1_owned`, any `handoff_written` by `worker_actor`
+  counts, as in stage 1's `handoff_since_claim` (`supervisor.rs:1008-1025`).
+
+The classification, run on one `get_task` response:
+
+| Result | Condition |
+|---|---|
+| `NoClaim` | the history has no `C0` |
+| `Own { swept: false }` | every event after `C0` is allowed, and no `lease_expired` follows `Cn` |
+| `Own { swept: true }` | every event after `C0` is allowed, and a `lease_expired` follows `Cn` |
+| `Released { handoff_id }` | the first event after `C0` that is not allowed is the job's own release, or the `handoff_written` that belongs to it |
+| `OwnHandoff` | every event after `C0` that is not allowed is one of the job's handoffs that belongs to no release |
+| `Touched { event }` | anything else; `event` is the first event after `C0` that is not allowed |
+
+`Own { swept: false }` is the case the review's finding 1 described: the
+lease is the job's own whether it is live or has expired and not been
+swept, and `lease_holder` is not consulted. Stage 1's condition 4 (the
+holder is `worker_actor`) is dropped: when every event after `C0` is
+allowed, nobody else has claimed, so the holder is `worker_actor` or null.
+
+`Own { swept: true }` is the stage-1 "only the lease expired" case,
+extended to allow the job's own later claims and renewals. The state the
+sweeper left is determined by the claim: `in_progress` claimed from
+`review` returns to `review`, other `in_progress` to `ready`, and a task
+claimed from `blocked` stays `blocked` because `claim_task` does not move it
+(`tasks.rs:618-626`, `tasks.rs:893-898`). A task in `done` or `canceled`
+got there through an event that is not allowed. So no state condition is
+needed; this answers finding 12.
+
+`Touched` covers every case the review's finding 2 listed: a state change
+by `update_task`, an edit of the body or assignee, a release or claim by
+anyone, the worker's own actor in another session (its claim has another
+session id), and a `progress` note by another actor.
+
+`OwnHandoff` is a `write_handoff` the job made with nothing else after its
+claim: the swept-lease handoff of a stage-1 supervisor whose result it did
+not record before it died. It is treated as `Touched` for pushing and
+releasing, and the owner writes no second handoff. A side-branch handoff
+(S3) always follows an event that is not allowed, so it classifies as
+`Touched`; S3 step 2 has its own test against writing it twice.
+
+Not caught: a client of the worker's own token that claims with the job id
+as its session id. Nothing but this job's owners does that.
+
+The stage-1 lease check's callers move to this classification: `Pass`
+becomes `Own { swept: false }`, `OnlyExpired` becomes `Own { swept: true }`,
+and `Fail` becomes `NoClaim`, `Touched`, `Released` or `OwnHandoff`, which
+are reported with the event's `id`, `kind` and `actor` as stage 1 reports
+them. The note test recognises the job's release whatever its target
+state. `own_release` (`supervisor.rs:680-701`), which recognises it by its
+target state, is kept only for jobs with `stage1_owned`, so that a stage-1
+owner's release classifies as `Released` and not as `Touched` (S11).
+
+##### S2. Securing the lease before a push or a release
+
+Every owner (supervisor, recovery, the SIGTERM path) runs this before each
+push to the task branch and again before each `release_task`:
+
+1. `get_task` with the full history, and classify (S1).
+2. By the result:
+   - `Own { swept: false }`: renew with `log_progress`. If the server
+     refuses it with "your lease on <task> expired; claim_task again"
+     (`tasks.rs:672-680`: expired and not swept), call `claim_task` with
+     `lease_minutes = LEASE_MINUTES` and `agent.session_id` set to the job
+     id.
+   - `Own { swept: true }`: re-claim, with the same `claim_task` call.
+     `claim_task` accepts it because nobody holds a live lease
+     (`tasks.rs:618-626`); it records `task_claimed`, and the task goes
+     back to `in_progress` from `ready` or `review`, or stays `blocked`.
+   - `Released { handoff_id }`: an earlier try of this job's release was
+     applied. Record `released = true`, take `job.handoff` and `job.code`
+     from that handoff (`list_handoffs`, matched by id; `job.code` is null
+     when the handoff has no `code`), and go on to the attempt. Nothing is
+     pushed or released.
+   - `NoClaim`, `Touched` or `OwnHandoff`: set `lease_lost` (S3).
+3. After a renewal or a claim, `get_task` again and classify. The owner may
+   push or release only if the result is `Own { swept: false }`, the last
+   renewal or claim response had `lease_holder` equal to `worker_actor`,
+   and that response's `lease_expires_at` is at least 5 minutes after the
+   client's wall clock (the skew margin). The second `get_task` catches a
+   claim by the worker's own actor in another session that raced this one:
+   if it came first, this owner's `claim_task` recorded `lease_renewed`
+   (same actor, live lease, `tasks.rs:641-651`) after the other session's
+   `task_claimed`; if it came second, it recorded `lease_renewed` after
+   ours. Either way the other session's event has another session id, the
+   result is `Touched`, and the owner pushes to the side branch, releases
+   nothing and writes no handoff (S3 step 2), so the other session keeps
+   its lease unchanged.
+4. A call that gets no response. `get_task` and `log_progress` are
+   repeated within the owner's retry budget ("Retrying server calls"; 15
+   minutes for supervisors). `claim_task` and `release_task` are
+   `UnsentOnly` (`repeat_for_tool`, `tracker.rs:217-226`): they are
+   repeated only when the request was never sent. A sent claim or release
+   with no response is not repeated; S2 starts again from step 1, and the
+   classification says whether it was applied (`Own` after a claim,
+   `Released` after a release). The push or release waits meanwhile.
+5. The retry budget runs out with no response. The owner does not treat
+   this as a lost lease: it sets no `lease_lost`, pushes nothing, releases
+   nothing, adds the warning "the server did not respond before <push |
+   release>; the next recovery retries", and exits with the job at its
+   resume point (`finishing` for a supervisor, `recovering` with its
+   `recovering_from` for a recovery). Its exit frees `supervisor.lock`, so
+   the next finder (`job_status`, `wait_job` or the client's startup scan)
+   starts a recovery that runs S2 again. This replaces, for these two
+   steps, stage 1's side-branch push and `release.pending.json` ("A
+   release that runs out of budget"), which would send every recovered
+   job's work to its side branch when the server comes up more than 15
+   minutes after the machine (S14, question 6). `release.pending.json` and
+   `complete_pending_release` (`supervisor.rs:826`) stay for pending files a
+   stage-1 owner left.
+
+   Step 5 applies only to an S2 run before a push or a `release_task`, and
+   to S3 step 2's calls. It does not apply to the periodic renewals while a
+   worker runs: a live supervisor's `Renewer` (S4) and recovery's watch
+   (S6). A renewal whose retry budget runs out logs a warning, as stage 1's
+   `Renewer` does ("lease renewal failed; the worker keeps running",
+   `supervisor.rs:1576-1580`), and the owner keeps running and tries again
+   at the next `RENEW_EVERY`. The lease may expire and be swept meanwhile;
+   the S2 run before the push then re-claims it (`Own { swept: true }`) or
+   finds it `Touched`. If a renewal exited the watch, a server silent for
+   one retry budget would end every recovery that is watching, and each
+   new recovery would start another idle period (S6), which S14 question 5
+   rules out.
+
+The skew margin. A claim sets the lease to 60 minutes from the server's now
+(`LEASE_MINUTES`, `dispatch.rs:80`; `claim_task` sets `now + minutes`,
+`tasks.rs:617-628`). `log_progress` extends a live lease to the later of its
+expiry and 30 minutes from the server's now (`tasks.rs:682-687`), so after a
+renewal the lease has between 30 and 60 minutes left by the server's clock.
+A response that leaves less than 5 minutes by the client's clock therefore
+means the client's clock is more than 55 minutes ahead of the server's
+after a claim, and more than 25 to 55 minutes ahead after a renewal,
+depending on what the lease had left. The 5 minutes also equals the git
+timeout (`git.rs:18`), so a push that starts with the margin left finishes
+before the lease expires unless the clocks differ by more than that. When
+the margin fails, the owner retries the renewal once and then sets
+`lease_lost` with the reason "the lease expires in <n> s by this machine's
+clock".
+
+What is still not caught: a claim by the worker's own actor in another
+session between the last `get_task` of step 3 and the `release_task`. That
+window is one request, because step 1 runs again after the push. A claim in
+the window would be accepted as a renewal of a live lease, and the job's
+`release_task` would then release that session's lease.
+
+##### S3. A lost lease
+
+`lease_lost` is recorded in `state.json` as `{ "event_id", "kind",
+"actor" }` for a `Touched` result, or `{ "reason" }` otherwise. It is never
+cleared. A server that does not respond does not set it (S2 step 5).
+While it is set, and once `released` is true, no path pushes to the task
+branch, re-claims or calls `release_task`.
+
+On every path where a worker ran (a live supervisor's `finish`, the
+fallback after a failed `finish`, recovery, the stop path):
+
+1. Commit what the worker left and push it to the side branch,
+   `<remote_branch>-<job id>` (`side_branch_name`, `supervisor.rs:3334`),
+   with `set_upstream = false`, as the stop path does (subsection 3, "The
+   side branch"). The commit leaves out the handoff file, as `finish` does.
+   Record `side_branch`.
+2. Write a handoff with `write_handoff` whose body names the side branch,
+   the commit and the job, followed by the body the job would have released
+   with, with `code` set to the side branch's commit. The server accepts it
+   only from the last claimant while nobody holds a live lease
+   (`last_claimant_without_successor`, `handoffs.rs:217-234`). It refuses
+   it when another actor's lease is live, or when someone else made the
+   last `task_claimed`. Then the job's error and a warning name the side
+   branch and the refusal, and no handoff records the work (S14, question
+   3). The step is skipped, and the job's error and a warning name the side
+   branch, in three cases, each decided on a `get_task` made just before
+   the call:
+   - `OwnHandoff`.
+   - The history has one of the job's handoffs (S1) after the event
+     recorded in `lease_lost`, or after `C0` when `lease_lost` records only
+     a reason, that belongs to no release. An earlier owner of this job
+     wrote the side handoff and died before recording `handoff_written`.
+     Without this test the next recovery classifies `Touched` again (the
+     event in `lease_lost` is still the first that is not allowed) and
+     writes a second side handoff.
+   - The history has, after `C0`, an event by `worker_actor` that belongs
+     to another session of the worker's actor: a `task_claimed` or
+     `lease_renewed` whose `data.agent.session_id` is not the job id, any
+     `task_released` that is not the job's own release (S1), or a
+     `handoff_written` whose `data.agent.session_id` is not the job id and
+     that belongs to no release of the job. For a job with
+     `stage1_owned`, a `handoff_written` with no session id is the job's
+     (S1) and does not count here. `write_handoff` would
+     be accepted, because the server checks only the actor: while that
+     session's lease is live it extends it to at least 30 minutes from now
+     (`handoffs.rs:254-264`), and after that session released, it passes
+     `last_claimant_without_successor` (`handoffs.rs:217-234`) and becomes
+     the newest handoff over that session's own.
+
+   A server that does not respond is not a refusal. `get_task` and
+   `write_handoff` are both repeated within the retry budget
+   (`repeat_for_tool`, `tracker.rs:217-226`, lists both as safe to send
+   twice). If the budget runs out on either, the owner applies S2 step 5:
+   it records no error about the handoff, adds the warning "the server did
+   not respond before the side-branch handoff; the next recovery retries",
+   and exits at its resume point. `side_branch` is already recorded, so the
+   next recovery's step 1 pushes a tip the remote has, and its step 2 runs
+   the three tests above again; the second test finds a `write_handoff`
+   that was applied but whose response was lost, so it is not written
+   twice. A `write_handoff` repeated within one budget after a lost
+   response can store a second handoff with the same body and code; stage
+   1 accepts that ("Retrying server calls"), since the newest handoff a
+   reader takes is the same.
+3. Keep the worktree.
+4. Upload the attempt with `outcome = failed`, an error naming the lost
+   lease and the side branch, and `code` set to the side branch's commit,
+   or null if the push failed.
+5. Release nothing.
+
+On paths where no worker ran (a job leaving the queue, a failed start, a
+cancel before the spawn, recovery from `dispatching`, `queued` or
+`starting`) there is no work to push: the job releases nothing, writes no
+handoff, uploads no attempt, and ends as stage 1 ends it ("the lease was
+lost while queued"). This resolves the f6de245 contradiction between its
+"every such path pushes to the side branch" (lines 926-928) and its queue
+rule, which pushed nothing (lines 1664-1666).
+
+A live supervisor that sets `lease_lost` while its worker runs lets the
+worker run to its end or its deadline (owner decision). It stops renewing,
+since a renewal by `worker_actor` would extend another session's lease of
+the same actor, and adds a warning. When the worker's group is dead it
+takes the steps above instead of `finish`'s push and release.
+
+##### S4. A live supervisor after the machine slept
+
+Timers. The supervisor's timers (`RENEW_EVERY`, the idle deadline, the cap,
+`TERM_GRACE`) use tokio's `Instant`, which reads `CLOCK_UPTIME_RAW` on
+macOS and `CLOCK_MONOTONIC` on Linux. Neither advances while the machine is
+suspended (stage 1, "Timeouts"). The lease is on the server's wall clock.
+Recovery's deadlines (S6) use the same two clocks, read directly. The only
+wall-clock comparison a stage-2 owner makes is the skew margin (S2).
+
+So a laptop that sleeps for more than 30 minutes comes back with a worker
+whose deadlines have not moved and a lease the server has swept. On wake,
+the `Renewer`'s next `log_progress` returns the task with no holder
+(`tasks.rs:663-702`; the call records a `progress` note and extends
+nothing). Stage 1 ignores the response's holder.
+
+Decided (owner, 2026-12-13, S14 question 1 (a)): when a renewal's
+response has a holder other than `worker_actor`, or the server refuses the
+renewal as expired, the live supervisor runs S2 at once. If the task is
+`Own { swept: true }` or `Own { swept: false }` it re-claims or renews and
+goes on; if it is `Touched`, it sets `lease_lost` and lets the worker
+finish (S3). The owner's decision for `lease_lost` is unchanged; this only
+lets a supervisor whose lease merely expired keep it, under the same rule
+that lets a late recovery re-claim. Without it, every job on a laptop that
+slept for more than 30 minutes ends on its side branch, as the f6de245
+draft's open question 1 described.
+
+Even without this rule, S2 runs before `finish`'s push, so a supervisor
+whose lease was swept while it slept re-claims at the end. The rule
+adds an earlier re-claim, which narrows the time in which another session
+can take the task without being `Touched` by this job.
+
+##### S5. Recovery's startup
+
+Stage 1's finder is unchanged, with one addition: the first finder of a job
+writes `lost_phase`, the phase the dead owner left. A later finder, which
+finds `phase = recovering`, keeps `lost_phase` and `recovering_from`, as
+stage 1 keeps `recovering_from`. Error texts that name the phase the
+supervisor died in use `lost_phase`. `recovering_from` becomes the point a
+recovery resumes from, which each recovery advances as it goes (S8).
+
+Recovery's startup steps change as follows:
+
+1. Kill the dead owner's leftover processes: unchanged.
+2. Stage 1 kills every matching member of the worker's group here. Stage 2
+   kills here only when recovery resumes from `stopping` (a stop was
+   requested) or a `cancel` file exists. For a `cancel` file, recovery
+   first writes `kill_reason = canceled` (unless `kill_reason` is already
+   set), and only then signals, so the job ends `canceled` and a recovery
+   that dies after the signal leaves the reason (S6). For `running`, the
+   worker is watched (S6); members of its group are killed when the worker
+   has exited. Write `slot = null` only once the worker's group is dead.
+3. The task lock, waited for up to 60 s: unchanged. If it is still held,
+   recovery sets `lease_lost` with the reason "another owner holds the
+   task lock" (S3), since another owner of the task may exist in this
+   state directory.
+4. `whoami`: unchanged. In no-token mode recovery still watches the worker
+   and stops it at its deadline or on `cancel`, and then commits, pushes
+   nothing, releases nothing, uploads nothing and keeps the worktree, as
+   stage 1 decided for the missing token. A `whoami` that gets no response
+   within the retry budget is not a missing token (S2 step 5): resumed from
+   any phase but `running`, recovery exits at its resume point. Resumed
+   from `running`, it keeps the token, watches the worker (S6), writes
+   `finish_input` (S7) and asks again; with still no response it exits at
+   `recovering_from = finishing` (S42).
+5. New: install handlers for SIGTERM, SIGINT and SIGHUP, wrapped as the
+   supervisor wraps them to record the sender. What a signal does depends
+   on what recovery is doing:
+   - while it watches a live worker (S6): the supervisor's worker-stage
+     stop path (subsection 3), with the worker's pid, start time and the
+     group-kill rules of "Killing the group" in place of the `Child`. The
+     job ends `terminated`;
+   - anywhere else: write `stopped_by` and continue, as the supervisor does
+     in `finishing` and `uploading`. Those steps need no worker, and each
+     is bounded by the git timeout and the retry budget; a SIGKILL that
+     follows leaves a resume point (S8) for the next recovery.
+
+   This answers finding 6: the f6de245 draft ran the worker-stage steps on
+   a signal in any phase, including phases with no worker.
+
+##### S6. Watching a live worker
+
+Recovery watches only when it resumes from `running` and the worker is
+alive. From `stopping` it kills the group instead, since a stop was
+requested (S9). The watch:
+
+1. Identify it. On macOS register `EVFILT_PROC` with `NOTE_EXIT` for
+   `worker.pid` in a new kqueue; on Linux call `pidfd_open(worker.pid, 0)`.
+   `ESRCH` from either means the pid has exited. Then read the pid's start
+   time (as stage 1 does) and compare it with `worker.start`; if they
+   differ or the read fails, the pid belongs to another process and the
+   worker has exited. On Linux, a `boot_id` in `worker.start` that differs
+   from the current one means the same without any call. Last, poll the
+   kqueue or pidfd without blocking: an exit already pending means the
+   worker exited and the start time just read was a reused pid's. Pid and
+   start time identify the worker, with no environment test, so a worker
+   that re-execs itself with a new environment is still watched. If the
+   kqueue or pidfd cannot be opened for another reason (`EMFILE`, or
+   `EPERM`/`ENOSYS` from `pidfd_open` under a seccomp filter), recovery
+   does not kill the worker: it records a warning and, in place of the
+   wait in step 2, reads the pid's start time every 1 s; a start time that
+   differs or a pid that is gone means the worker exited (S43). A start
+   time that cannot be read counts as the worker, unless `kill(pid, 0)`
+   fails with `EPERM`: the worker runs as this user, so that pid belongs to
+   another user's process and the worker exited (S49).
+2. Until the worker exits, wait on the kqueue or pidfd with a 1 s timeout.
+   On each wake:
+   - If `cancel` exists: write `kill_reason = canceled`, then stop the
+     group as the supervisor stops it for a cancel. The job ends `canceled`.
+   - If a deadline has passed: write `kill_reason = timed_out`, then stop
+     the group with SIGTERM, `TERM_GRACE` and SIGKILL, as the supervisor
+     does ("Worker deadlines", "The stop"). The job ends `timed_out`.
+   - Apply `extend.*` files and run the progress check every
+     `PROGRESS_EVERY`, as the supervisor does ("Worker deadlines").
+   - Every `RENEW_EVERY`, renew under S2 with the note "worker running
+     (recovered by pid <pid>)". A swept lease that is `Own` is re-claimed
+     here; a `Touched` one sets `lease_lost`, and the worker keeps running.
+     A renewal that gets no response within the retry budget logs a
+     warning and the watch goes on (S2, after step 5); it does not exit.
+   - Every `ENGINE_CHECK_EVERY` (30 s), stop the inference engines the
+     worker started, as the supervisor does ("Inference engines while the
+     worker runs", AB-80) (S48).
+3. When the worker exits, kill what is left of its group with the
+   enumeration of "Killing the group", and write `slot = null`.
+
+`kill_reason` is written before the first signal, so an owner that dies
+after signalling leaves it set. A recovery that finds `kill_reason` set and
+the worker alive resumes the stop. A recovery that finds the worker exited
+takes the reason from `kill_reason` alone.
+
+A recovery that gets a signal while it watches writes `kill_reason =
+terminated` (and `stopped_by`) before it kills the group, then runs the stop
+path, which writes `stopping`. If it dies between the two writes, the job is
+still at `running` with `kill_reason = terminated`. The next recovery
+resumes it as `stopping` (S5's `stopping` branch): the work goes to the side
+branch, the task to `lost_state(prior_state)` with a handoff naming it, and
+the job ends `terminated`. Resumed as `running`, S7 would find the worker
+gone with its handoff file and send the task to `review` (S46). The f6de245 draft also treated
+an existing `cancel` file or a passed deadline as the reason; that labels
+a worker that exited on its own as canceled or timed out and sends a usable
+handoff to `ready` (its open question 3). It is dropped (S14, question 4).
+
+The deadlines. The dead supervisor kept them on tokio's clock, in memory.
+Stage 2 adds monotonic copies to `state.json`, written in the same writes
+as their wall-clock fields: `worker.spawned_mono_ms`, `deadline_mono_ms`
+and `max_deadline_mono_ms`, in milliseconds of `CLOCK_UPTIME_RAW` on macOS
+or `CLOCK_MONOTONIC` on Linux, read with `clock_gettime`. These clocks are
+system-wide and count from boot, so a recovery on the same boot can compare
+them with its own reading. A worker that passed step 1 is on the same boot.
+
+- The cap is `max_deadline_mono_ms`, unchanged by recovery.
+- The idle deadline is the later of `deadline_mono_ms` and recovery's
+  start plus `idle_timeout_minutes`. The dead supervisor's last progress
+  snapshot was in memory, so recovery has no baseline for its first check.
+  Only the first watch of a job adds that period. Before its first wait it
+  writes `watch_started_mono_ms` and the new `deadline_mono_ms` in one
+  write. A recovery that finds `watch_started_mono_ms` already set (an
+  earlier recovery watched and died) uses `deadline_mono_ms` as recorded.
+  A hung worker therefore gets at most one more idle period (20 minutes by
+  default) after its supervisor dies, however many recoveries follow (S14,
+  question 5).
+- A state file from a stage-1 supervisor has no monotonic fields. Recovery
+  then uses `max_deadline_ms` and `deadline_ms` against the wall clock,
+  which counts time asleep, and adds a warning that says so.
+
+`deadline_ms` and `deadline_mono_ms` are written again when the idle
+deadline moves by more than 5 s, as the supervisor writes `deadline_ms`, so
+`notices` and `extend_job` keep working while recovery watches.
+
+`extend_job` writes a wall-clock `until_ms` (subsection "Worker deadlines").
+Recovery converts it as the supervisor does (`supervisor.rs:2705`): the time
+left is `until_ms` minus the wall clock when recovery reads the file, at
+least 0, and the new idle deadline is the later of the current one and
+`now_mono + left`, where `now_mono` is read at the same moment. The wall
+clock is read only for this subtraction, so a clock step between the
+request and the read moves the deadline by the step and nothing else.
+
+##### S7. The result when recovery saw the worker end
+
+Recovery is not the worker's parent and cannot read its exit status. When
+recovery resumes from `running` (and so had no `finish_input` from the
+supervisor), it decides the result from the handoff file, read with the
+supervisor's rules after the group is dead (`read_regular_limited`, at most
+`HANDOFF_FILE_BYTES`, `dispatch.rs:766-797` at 3920717, now
+`read_handoff_file`, `supervisor.rs:3017`). A regular file, within the
+cap, UTF-8 and not blank, is usable.
+
+- No `kill_reason` and a usable handoff file: `finish` runs with
+  `succeeded = true`. The task goes to `review`, or to `blocked` if it is an
+  experiment job whose handoff parks it, as `finish` decides
+  (`dispatch.rs:2911-2920`). The body is a note, "The supervisor of job <id>
+  died in phase <lost_phase>; recovery <watched the worker until it
+  exited | found the worker already exited>, and its exit status is
+  unknown.", followed by the worker's text.
+- Otherwise (no usable handoff file, or any `kill_reason`): `finish`
+  runs with `succeeded = false`, so the task goes to `lost_state(prior_state)`.
+  The body is the same note followed by what `handoff_body` builds from the
+  log tail and the error.
+
+Recovery writes this as `finish_input`, in one write that also sets
+`recovering_from = finishing` (S8): `worker_end` is `timed_out`,
+`canceled` or `terminated` from `kill_reason`, else `unknown` (new); `exit_code` null;
+`duration_ms` from `worker.spawned_mono_ms` to the exit recovery observed,
+or null when it found the worker already gone; `error` "supervisor <pid>
+exited without finishing, in phase <lost_phase>; the worker's exit status is
+unknown"; the body; `handoff_is_workers = false`, because the body starts
+with recovery's note; `recovered = true` (new); and `succeeded` (new), the
+value of the decision above: true for no `kill_reason` and a usable handoff
+file, false for any `kill_reason` or no usable file. Then it removes the handoff file, as "After the
+worker" step 2 does, and runs S9's `finishing` branch with
+`succeeded = finish_input.succeeded`.
+
+`succeeded` is recorded because nothing else in `finish_input` holds the
+decision once the handoff file is gone. `worker_end` is `unknown` for both
+outcomes, and S9 derives a supervisor's `succeeded` from `worker_end`, so
+without the field a recovery that resumes from `finishing` (after a death
+at `after_finish_input`, or after S2 step 5) would send a usable handoff
+to `lost_state(prior_state)`. S13 row S15 tests the resume, and row S35
+the field.
+
+The job ends with `job.state = failed` and `end = supervisor_lost`, or
+`timed_out`, `canceled` or `terminated` from `kill_reason`, whatever
+`finish` returns.
+The attempt has `outcome = failed` and `exit_code = null`. This is the
+owner's decision: the job is failed, and the task is in `review` when the
+worker left a usable handoff.
+
+##### S8. Recovery records how far it got
+
+Finding 5: the f6de245 draft's recovery overwrote `recovering_from` and
+never wrote `finishing` with `finish_input` or `uploading`, so a recovery
+that died after `finish` sent a third owner back to the watch, which redid
+the work and wrote a second handoff naming the side branch over the real
+one.
+
+Stage 2's recovery makes the same writes the supervisor makes at the same
+points, with `phase` staying `recovering` and `recovering_from` set to the
+phase those writes stand for:
+
+| Point | Write |
+|---|---|
+| the watch ends, or the worker is found gone | `finish_input` (S7) with `recovered = true`, `slot = null`, `recovering_from = finishing` |
+| the handoff file is removed | nothing new; `finish_input.body` already holds the text |
+| `finish` returns | the first step-3 write: `finish_returned`, `job.code`, `job.error`, `push_check`, and `released` and `job.handoff` when it succeeded |
+| the fallback release and handoff | the second step-3 write: `released`, `handoff_written` |
+| the attempt is built | `attempt.pending.json`, then `recovering_from = uploading` |
+| the upload ends | `done` |
+
+A recovery started from any of these resumes with the branch for its
+`recovering_from` (S9), so the watch runs at most until `finish_input` is
+written, and `finish` runs at most until `finish_returned` is written. A
+death between `finish`'s release and the step-3 write is caught by S1: the
+next recovery classifies the history as `Released` (its own note) and
+records `released` without a second release or handoff. A death between a
+side-branch `write_handoff` and its write is not caught by the
+classification, which gives `Touched` again; it is caught by S3 step 2's
+test for one of the job's handoffs after the event in `lease_lost`. Both
+are tested (S13, rows S16 and S17).
+
+`finish_input.recovered` tells a later recovery that `finish_input` came
+from recovery, so the result stays `supervisor_lost` (S7) rather than the
+result rule's, and `finish_input.succeeded` carries S7's decision on the
+handoff file, which S7 has removed by then.
+
+##### S9. Recovery by resume point
+
+This replaces the stage-1 list "Then, by `recovering_from`" for a stage-2
+recovery. Every release below passes the job's note (S1) and is preceded
+by S2.
+
+- `dispatching`: as stage 1. `NoClaim` (dispatch died before its claim)
+  does nothing but remove `jobs/<id>/`. `Own` releases into
+  `release_state(prior_state)`. `Released`, `OwnHandoff` and `Touched`
+  release nothing.
+- `queued`, `starting`: as stage 1, under the classification above. No
+  side branch, no attempt (S3, paths where no worker ran).
+- `running`: if the worker is alive, watch it (S6). Then S7, which writes
+  `finish_input` and continues as `finishing`.
+- `stopping`, with `worker` null: the stop came in the queue or start
+  stage, or the gate reported an `exec` error (subsection 3, step 2). As
+  `starting`.
+- `stopping`, with `worker` recorded: a stop was requested, so kill what is
+  left of the worker's group. Read the handoff file. Unless `released` is
+  true, run S2, and with `Own` release into `lost_state(prior_state)` with
+  the stop handoff of subsection 3, step 3, whose `code` is `base_code` and
+  which names the side branch. Then, unless `side_branch.pushed` is true,
+  commit and push to the side branch, whatever S2 found, because a stop
+  handoff already released may name that branch. Upload
+  `attempt.pending.json` if it exists, else build the attempt with the key
+  `<id>-recovered`. The job ends `supervisor_lost`, with `stopped_by` in
+  the error. Stage 1 pushed nothing here, so a SIGTERM followed by SIGKILL
+  lost the work; it still never pushes to the task branch from `stopping`.
+- `finishing` with `finish_returned` false: remove a leftover `index.lock`
+  from the worktree's git directory (`git rev-parse --git-path index.lock`
+  in the worktree; the dead owner's group and the worker's group are dead,
+  so no git process holds it, and a commit with it present fails). If
+  `finish_input.body` is not recorded (the supervisor died in step 1 or 2
+  of "After the worker"), read the handoff file and record the body as step
+  2 does. Run `finish` with that body, the push target, and `succeeded`
+  taken from `finish_input`: `finish_input.succeeded` when
+  `finish_input.recovered` is true (S7 recorded the decision), else
+  `finish_input.worker_end == succeeded`. Run it with S2 before the push and before
+  the release; with `lease_lost`, S3 instead of `finish`'s push and
+  release. A commit that already exists is not made again (`commit_all`
+  returns without committing when nothing changed, `git.rs:471`), and pushing a tip the
+  remote already has succeeds, so a dead supervisor's push is not
+  repeated. Then the step-3 machinery as the supervisor runs it (the
+  `ls-remote` check, the fallback release, `write_handoff`), the diff, the
+  attempt, `uploading` and `done`. If S2 gets no response within the retry
+  budget, recovery exits at this resume point (S2 step 5).
+- `finishing` with `finish_returned` true and `released` false: as stage 1
+  (the fallback release the supervisor did not finish), with S1's
+  classification in place of the lease check. `finish`'s recorded failure
+  is the job's outcome (owner, 2026-12-01, third round), so recovery does
+  not retry the push.
+- `finishing` with `released` true, and `uploading`: as stage 1.
+
+The result of a recovery that ran `finish` from a `finish_input` the dead
+supervisor recorded (`recovered` false): the worker's exit status is known.
+Decided (owner, 2026-12-13, S14 question 2 (a); it amends the carried
+decision `end = supervisor_lost` for this case only): `end` and `job.state` follow the
+result rule from what recovery's `finish` returns, as for any supervisor,
+with a warning that the supervisor died in `finishing` and recovery ran
+`finish`. This follows the owner's 2026-12-01 answer 3 (keep the outcome
+when it is known).
+The attempt then records the real exit code and outcome. With `recovered`
+true the result is S7's.
+
+The worktree and the local job branch are removed when the recovered job
+succeeded and its work is pushed, as stage 1 decided; S7's jobs never
+succeed, so their worktrees are kept.
+
+##### S10. A whole-machine restart
+
+At shutdown, launchd (or systemd) sends SIGTERM to every process, the
+supervisors and workers included, then SIGKILL after a grace period. A
+supervisor in the worker stage starts the stop path; one in `finishing` or
+`uploading` records `stopped_by` and continues; one queued releases. Each
+gets as far as the grace period lets it. After the restart nothing runs
+until a client starts, which can be hours later; the client's startup scan
+then finds every job not `done` with a free lock and starts a recovery for
+each (subsection 2, "Who finds dead jobs").
+
+What each recovery finds:
+
+- No live worker: on Linux the `boot_id` differs; on macOS the pid is free
+  or its start time differs from `worker.start`. Recovery goes straight to
+  S7 from `running` with "found the worker already exited".
+- A lease the server swept long ago. With nothing else on the task, S1
+  gives `Own { swept: true }`, and S2 re-claims. With someone's work on the
+  task since, `Touched`, and the side branch (S3).
+- A worktree that may hold uncommitted changes and a stale `index.lock`,
+  which S9 removes before the commit.
+
+By phase at shutdown:
+
+| Phase left | Stage 1 | Stage 2 |
+|---|---|---|
+| `queued` | released into the prior state | the same |
+| `running` (no handler ran) | released with a recovery handoff, nothing pushed | S7: committed, pushed to the task branch, task to `review` with a usable handoff, else `ready`; `end = supervisor_lost` |
+| `stopping` | released if not yet, nothing pushed | released if not yet, worker output on the side branch, attempt uploaded |
+| `finishing`, `finish_returned` false | released with a recovery handoff, nothing pushed | `finish` runs from `finish_input`: pushed to the task branch and released, to `review` when the worker succeeded |
+| `finishing` later, `uploading` | the recorded outcome kept | the same |
+
+The fourth row is the case of the four jobs named in the AB-52 task body.
+Their supervisors recorded `finish_input`; stage 2 pushes the work and
+sends each task to `review`.
+
+A supervisor in the worker stage that receives the shutdown's SIGTERM
+writes `stopping` and starts the stop path, so after a reboot most running
+jobs are in `stopping`, not `running`. Their work reaches the side branch,
+not the task branch, and the task returns to its prior state with a stop
+handoff naming that branch (S9). Only a supervisor that was SIGKILLed
+before its handler wrote `stopping` leaves `running`. Whether a stop sent by
+the system at shutdown should instead be recovered as `running` is S14,
+question 7.
+
+If the server is not reachable when the client starts, each recovery
+exits after its retry budget at its resume point (S2 step 5), and the next
+finder retries; nothing goes to a side branch for that reason.
+
+Recoveries run concurrently, one process per job, each in its own worktree
+of the shared repository. They take no worker slot (stage 1, subsection 4),
+so a recovery from `running` that finds no worker does not hold up queued
+jobs. What they share in the repository's `.git`:
+
+- Ref updates (commits on the job branches, deleted job branches) take
+  per-ref locks, and the jobs' refs differ.
+- `.git/config`. No job push passes `--set-upstream`: every `PushTarget` a
+  job builds has `set_upstream = false` (`supervisor.rs:3397`, and
+  `dispatch.rs:2756`, `2787`, `2811`), so the `--set-upstream` branch of
+  `push` (`git.rs:596`) is not reached. The config writes recovery makes
+  are `git config` commands, which `Repo::git` repeats on "could not lock
+  config file" for up to `CONFIG_LOCK_WAIT` (`git.rs:38-47`, `git.rs:201`),
+  and `git branch -D` of the job branch, which removes the branch's config
+  section. Measured with git 2.54.0 on macOS, with `.git/config.lock`
+  held: `git branch -D` and `git push --set-upstream` both exit 0, the
+  first leaving the `branch.<name>` section and the second the upstream
+  unset, with an error on stderr. So a config lock never fails a recovery's
+  push or branch deletion; the worst case is a `branch.<name>` section
+  left in `.git/config` for a branch that no longer exists.
+- `CONFIG_LOCK_WAIT` is 5 s, chosen for two jobs (AB-186). Each `git
+  config` holds the lock for one file rewrite. I do not know the longest
+  wait with about 12 recoveries writing at once. Stage 2 raises
+  `CONFIG_LOCK_WAIT` to 30 s; the wait is spent only while another process
+  holds the lock, so the change costs nothing otherwise.
+
+##### S11. State-file fields and compatibility
+
+Code references in S11, and in S13 row 35's note, are to ba31ba1, which
+merged main after 5e4385a; its `dispatch.rs` and `jobfiles.rs` lines differ
+from 5e4385a's, and its `supervisor.rs`, `gc.rs` and `tracker.rs` do not.
+
+Stage 2 writes `schema = 2` (`jobfiles::SCHEMA`, `jobfiles.rs:22`, becomes
+2). New fields, all optional with a default:
+
+| Field | Meaning |
+|---|---|
+| `stage1_owned` | true when a stage-1 supervisor owned the job at some point; written by the stage-2 finder or recovery that upgrades a schema-1 file (below; S1) |
+| `lost_phase` | the phase the first dead owner left (S5) |
+| `lease_lost` | null, or the event or reason that lost the lease (S3) |
+| `finish_input.recovered` | `finish_input` written by recovery (S7) |
+| `finish_input.succeeded` | recovery's decision from the handoff file, when `recovered` is true (S7, S9) |
+| `finish_input.worker_end = "unknown"` | the exit status was not seen (S7) |
+| `worker.spawned_mono_ms`, `deadline_mono_ms`, `max_deadline_mono_ms` | monotonic copies of the deadlines (S6) |
+| `watch_started_mono_ms` | when the first recovery's watch began; its presence stops a later recovery adding another idle period (S6) |
+
+Why the schema changes. A stage-1 client ignores unknown fields when it
+reads, but not when it writes. `State` (`jobfiles.rs:145-`) has no
+catch-all field, and `write_state` serializes the struct
+(`jobfiles.rs:578-596`), so a stage-1 client that rewrites a stage-2 file
+drops every field above. A stage-1 finder writes the state in
+`start_recovery` (`supervisor.rs:574-578`) and then starts recovery with
+its own executable (`current_exe`, `supervisor.rs:306`), which recovers as
+stage 1: it kills the worker that stage 2 would watch and loses
+`lease_lost`, so a later stage-2 recovery could push to the task branch
+after the lease was lost. Stage 1 already refuses a newer schema in every
+path that acts on a job: its finders (`supervisor.rs:2022`,
+`supervisor.rs:2132`, `dispatch.rs:933`, `dispatch.rs:1442`), `cancel`
+(`dispatch.rs:1582`) and the job-directory sweep (`gc.rs:1218-1227`). This
+is the case stage 1's compatibility rule names ("Bumping `schema` is for a
+change an old reader would misread"): a stage-1 recovery of a stage-2 job
+would act on it wrongly. The earlier drafts' "a stage-1 client ignores the
+new fields" holds for reading only.
+
+The stage-1 paths that still rewrite a newer-schema file act only on a job
+in `done`: `mark_reported` (`jobfiles.rs:619-650`) and `resume_release`
+(`dispatch.rs:1929-1934`), which also needs a `release.pending.json` that
+stage 2 writes for no job (S2 step 5). Stage 2 reads none of the new fields
+after `done`; what a reader needs from them is in `job.error` and
+`job.warnings`, which stage 1 keeps.
+
+What a stage-1 client does with a schema-2 job: `job_status` shows it with
+the warning "newer than this client's 1" (`jobfiles.rs:340-345`), and it
+neither recovers, cancels nor sweeps it. A stage-1 supervisor queued for a
+slot held by a dead schema-2 job waits (`SlotTry::Wait`,
+`supervisor.rs:2022-2024`) until a stage-2 client's finder recovers that
+job. MCP processes started before an upgrade keep running the old binary,
+so both clients can share a state directory for a while; this wait is the
+cost of that.
+
+A schema-1 job found by a stage-2 finder. The finder's first write sets
+`schema = 2` and `stage1_owned = true`, under the supervisor lock, before
+it starts recovery. The recovery process makes the same upgrade when it
+reads a schema-1 file under the lock: a stage-1 MCP process started before
+the upgrade writes the state with schema 1 and no `stage1_owned`, and then
+starts recovery with `current_exe()`, which after the upgrade is the
+stage-2 binary. Keeping schema 1 would leave the job open to a stage-1
+finder between two stage-2 recoveries, with the losses above. The schema
+alone cannot say a stage-1 owner existed once it is 2, so `stage1_owned`
+records it, and S1 uses it for two rules: the `own_release` fallback for a
+release with no note, and counting any `handoff_written` by `worker_actor`
+as the job's, since a stage-1 owner's handoffs carry no session id. With
+the fallback, a release that reached the server before the stage-1
+supervisor died classifies as `Released`; recovery records `released`,
+takes `job.handoff` and `job.code` from that release's handoff, and
+pushes, releases and writes nothing (S2 step 2). A stage-2 recovery of a
+stage-1 job uses the wall-clock deadlines (S6). This replaces the separate
+`stage` field of the round-1 revision (1e5765e).
+
+`dispatch` on Linux refuses a kernel older than 5.3 (`uname` release,
+major and minor compared numerically) with "autobahn-client needs Linux
+5.3 or later for pidfd_open; this kernel is <release>". The check is in
+`dispatch`, before the claim, so no job exists that recovery cannot watch.
+
+##### S12. The f6de245 review's findings
+
+The review of the fourth draft is review 01a23381-0e4b-73fe-a2a0-e11fadde963d
+of attempt 01a23377-8ece-75f3-9f52-c61be097753c (`list_attempts AB-48`). It
+lists 13 findings; the numbers below are its own, in its order. Findings
+that stage 1 answered on main cite the code at 5e4385a.
+
+| # | Finding | Answer |
+|---|---|---|
+| 1 | Lease ownership: `lease_holder` shows the job's actor until the sweep, so "nobody holds the lease" sent the job's own lease to the side branch | S1: ownership from the history; `Own { swept: false }` covers an expired, unswept lease; rule 2 of the draft is replaced |
+| 2 | Other people's changes: `update_task` with a state, and body or assignee edits, did not stop a re-claim; a same-actor dispatch could race it | S1: any event outside the allowed set is `Touched`; S2 step 3 re-reads the history after the claim |
+| 3 | `dispatch`'s wait returned only on `queued`, `running` with `exec_ok`, or `done`, so a fast worker that passed through `finishing` or `uploading` timed out the wait and was canceled | Fixed in stage 1: the wait returns the job for every phase except `dispatching`, `starting`, `running` or `stopping` without `exec_ok`, and `recovering` (`dispatch.rs:1346-1359`) |
+| 4 | The slot check matched slot `n` across all workers, so one worker's job starved another worker's queue | Fixed in stage 1: `try_slots` (`supervisor.rs:1990`) skips a state whose `job.worker` differs (`supervisor.rs:2005`, and again under the lock) |
+| 5 | Recovery did not advance its own phase | S8 |
+| 6 | The SIGTERM steps assumed a worker ran | S5 step 5 (recovery's handlers), S9 (`stopping` with `worker` null) |
+| 7 | Contradictions at draft lines 926-928 against 1664-1666, and 1491-1494 | S3 (no side branch where no worker ran); S9's last paragraph and stage 1's result rule (a known outcome is kept; draft 1491-1494 made every recovery `failed`) |
+| 8 | `exec-worker` should write the errno text to stderr; `dispatch`'s error should point at `wait_job` | Fixed in stage 1: `exec_worker_main` writes "exec <program>: <errno text>" (`supervisor.rs:345`), and the finder error says "Use wait_job or job_status with job id <id>" (`dispatch.rs:1293`) |
+| 9 | A `dispatch` timeout could start and then kill a worker: check `cancel` immediately before the start gate | Fixed in stage 1: `cancel_requested` is checked after the `before_gate` pause point and before the gate byte (`supervisor.rs:2348`) |
+| 10 | Test rows that could not fail: draft rows 23, 27, 31 and row 1's stdin variant | Fixed in stage 1's table on main: `after_released` (stage-1 row 20 and its hook), `in_finishing_git` runs the `sleep` in the supervisor's group (row 19), `stop_after_claim` (row 15), and row 2 is the stdin variant with its own mutation. The stage-2 rows in S13 that use hooks name hooks defined in stage 1 or in S13 |
+| 11 | Sleep and timeouts | S4 (live re-claim, proposed) and S6 (monotonic deadlines for recovery; tokio's `Instant` for the supervisor) |
+| 12 | Prior states: re-claim from `review` and `blocked`; a `dispatch` that died before its claim does nothing | S1 (no state condition; the sweeper's result is determined by the claim); S9 `dispatching` with `NoClaim` |
+| 13 | Prose: the draft's status line contradicted its text on what a normal exit kills | Fixed in stage 1: the merged status line and the paragraph after it ("Job supervisors", first two paragraphs) say what the code before AB-48 killed and that stage 1 is implemented |
+
+##### S13. Tests
+
+The stage-1 harness, gated worker and hooks are used as they are
+(subsection 8). New hooks:
+
+- `exit_after` points in a recovery process: `after_finish_input` (after
+  S7's write and the handoff file's removal), `after_released` (already
+  defined for the supervisor; it applies to recovery's step-3 writes too),
+  `after_side_handoff` (after S3's `write_handoff` returns, before the
+  write that records it), `after_stopping` (in the supervisor, after the
+  `stopping` write and before step 2 of the stop path) and
+  `after_stop_released` (in the supervisor, after the stop path's
+  `released` write and before its side-branch push),
+  `after_release_call` (in any owner, immediately after a `release_task`
+  call returns success and before any state write; `after_released` fires
+  only after the step-3 save, `supervisor.rs:3812`, so a recovery that
+  exits there resumes with `released` true and never classifies) and
+  `after_first_signal` (in recovery's watch, immediately after the first
+  signal to the worker's group). Stage 1's `after_kill` fires after the
+  whole group kill and `sweep_leftovers` (`supervisor.rs:4019`) and keeps
+  that meaning; stage-1 rows use it.
+- `pause` points: `before_watch` (in recovery, before S6 step 1; replaces
+  stage 1's `before_kill` in rows that watch), `after_reclaim` (in any
+  owner, after S2's `claim_task` returns and before its second `get_task`),
+  `recovery_before_finish` (in recovery, before `finish`),
+  `before_side_handoff` (in any owner, after S3 step 1's push and before
+  step 2's `get_task`).
+- `clock_offset_ms`: added to the wall clock in S2's skew margin test only.
+- `server_unreachable_while`: a path; while it exists, every tracker call
+  of the supervisor or recovery is treated as getting no response, and a
+  recovery started while it exists treats the server as unreachable too.
+- `retry_budget_ms`: overrides the 15-minute supervisor retry budget.
+- `in_finishing_git` also creates `index.lock` in the worktree's git
+  directory.
+
+To expire a lease, a test sets `lease_expires_at` in the past through
+`Service::pool()` and, for a sweep, calls `sweep_expired_leases`, as stage
+1's rows 13 and 42 do.
+
+New rows:
+
+| # | Test | Mutation | Why it goes red |
+|---|---|---|---|
+| S1 | Recovery lets a live worker finish (acceptance): SIGKILL the supervisor (pid from `owner`) while the gated worker waits; `job_status` from a second `Dispatcher` starts recovery. The worker and `child.pid` are alive 2 s later. Create `go`. `wait_job` reports `failed`, `end = supervisor_lost`, an error naming phase `running`; the task branch on the remote has a commit with `work.txt`; the task is in `review`; its newest handoff is by the worker's actor, starts with the recovery note and contains the worker's text; the server has one attempt for the job, `outcome = failed`, `exit_code` null. | Recovery kills the worker's group instead of watching (stage 1's step 2). | The worker dies before `go`, writes no handoff, and the task is `ready`. |
+| S2 | The finder does not wait: as S1 with `pause` at `before_watch`; `job_status` returns in under 1 s with `phase = recovering`. Create the pause path after 3 s. | The finder watches the worker itself. | `job_status` returns only after the pause path exists. |
+| S3 | A worker that re-execs: as S1, with a worker that runs `exec env -i <test binary> <sleeper args>` (absolute paths; the test binary, because a platform binary's environment cannot be read on macOS, Deviations) before waiting for `go`. The job is not `done` 2 s after recovery starts and finishes after `go`. | Identify the worker by `AUTOBAHN_WORKER` in its environment instead of by pid and start time. | Recovery finds no variable, treats the worker as exited, and finishes before `go`. |
+| S4 | No handoff file: as S1 with a worker that exits without one. The task is `ready`; the handoff starts with the recovery note and has the log tail. | Treat a missing handoff file as usable. | The task goes to `review`. |
+| S5 | Cap while recovery watches: the supervisor has `timeout_ms = 4000`; a worker that never exits; SIGKILL the supervisor after 1 s; recovery stops the group at the recorded `max_deadline_mono_ms`. `end = timed_out`, the worker and `child.pid` are gone, `kill_reason = timed_out`. | Remove the deadline check from the watch. | `wait_job` times out and the worker is alive. |
+| S6 | Idle deadline while recovery watches: `idle_timeout` hook of 2 s in both processes; a worker that prints nothing and never exits. `end = timed_out` within 10 s of recovery's start. | Recovery runs no idle deadline. | The worker is alive after 10 s. |
+| S7 | `extend_job` while recovery watches: as S6, and the test calls `extend_job` for 1 minute right after recovery starts. The worker is alive 10 s later, and `deadline_ms` moved. | Recovery does not read `extend.*` files. | The worker is stopped at the idle deadline. |
+| S8 | Cancel while recovery watches: as S1 before `go`, then `cancel_job` from a third `Dispatcher`. The worker and `child.pid` are gone, `end = canceled`, the task is `ready`. | Recovery does not poll `cancel`. | `cancel_job` times out after 60 s and the worker is alive. |
+| S9 | The kill reason survives a second death: as S5, with the finder's `Dispatcher` set to `exit_after = after_first_signal`; the worker exits on SIGTERM; a third `Dispatcher` without hooks recovers again. `end = timed_out`. | Write `kill_reason` after the signal. | The first recovery dies after the SIGTERM and before the write; the second finds the worker gone and no reason, and ends `supervisor_lost`. |
+| S10 | Late recovery re-claims (acceptance): SIGKILL the supervisor; create `go`; wait until `child.pid` is gone and the handoff file exists; expire and sweep the lease; recover. The task is in `review`; the task branch has the worker's commit; the history has a `task_claimed` by the worker's actor with `session_id` equal to the job id after the `lease_expired`. | Treat `Own { swept: true }` as `Touched`. | Recovery pushes to the side branch and the task stays `ready`. |
+| S11 | Late recovery after a body edit (acceptance, finding 2): as S10, and after the sweep another actor calls `update_task` with a new body and no state. The task branch is unchanged; `<remote_branch>-<job id>` has the work; the newest handoff is by the worker's actor and names that branch, with `code` on it; the task is `ready` with no holder. | Classify with stage 1's conditions (ignore `task_updated` without a state). | Recovery re-claims and pushes to the task branch; the task goes to `review`. |
+| S12 | Late recovery after another actor's claim: SIGKILL the supervisor; create `go`; another actor force-releases and claims. The task branch is unchanged, the side branch has the work, the other actor still holds the lease, `job.error` names the side branch and the refused `write_handoff`. | Push to the task branch when `lease_lost` is set. | The task branch moves to the job's commit. |
+| S13 | An expired lease not yet swept is the job's own (finding 1): SIGKILL the supervisor; create `go`; set `lease_expires_at` in the past without a sweep; recover. The task is in `review` and the task branch has the commit; the history has the job's `task_claimed` after its `log_progress` was refused. | Require `lease_holder` to be null for a re-claim, as f6de245 did. | `lease_holder` is still the worker's actor, so recovery goes to the side branch and the task stays `in_progress` until the sweep. |
+| S14 | A same-actor claim races the re-claim: as S10 with `pause` at `after_reclaim`; while paused, call `claim_task` with the worker's token, another session id and `lease_minutes = 10`; record the `lease_expires_at` it returns; create the pause path. The task is still `in_progress` held by the worker's actor with that `lease_expires_at`; no `task_released` and no `handoff_written` follow that claim; the side branch has the work; `job.error` names the side branch. | Skip S2's second `get_task`. | Recovery releases the other session's lease and the task goes to `review`. |
+| S15 | Recovery advances its phase (finding 5): as S1, with `exit_after = after_finish_input` in the first recovery; a third `Dispatcher` recovers again. The task is in `review` with exactly one handoff by the worker's actor after the job's claim, containing the worker's text; no side branch exists. | Do not write `recovering_from = finishing` with `finish_input`. | The second recovery resumes from `running`, finds the handoff file removed, and sends the task to `ready` with a log-tail handoff. |
+| S16 | Recovery dies after its release: as S1 with `exit_after = after_release_call` in the first recovery. The second recovery resumes from `finishing` with `finish_returned` false, classifies `Released`, and records `released`, `job.handoff` and `job.code` from that release's handoff; the task has one handoff after the claim; no side branch exists; the server has one attempt, whose `code` is the task branch's commit. | Treat the job's own release as `Touched`. | The second recovery pushes to the side branch and its `write_handoff` (no live lease, last claimant) adds a second handoff. |
+| S17 | Recovery dies after a side-branch handoff: as S11 with `exit_after = after_side_handoff`. The second recovery classifies `Touched` (the body edit), writes no second handoff, and its `job.error` names the side branch; the task has exactly one `handoff_written` after the body edit, with `data.agent.session_id` equal to the job id. | Drop S3 step 2's test for one of the job's handoffs after the event in `lease_lost`. | Two handoffs by the worker's actor name the side branch. |
+| S18 | Dying in `finishing` before `finish` (the 2026-12-13 case): a worker that writes `work.txt` and its handoff and exits 0; `exit_after = after_handoff_removed`. Recovery runs `finish`: the task branch has the commit, the task is in `review` with the worker's handoff, and (if S14 question 2 is agreed) `end = succeeded` with a warning. | Recovery from `finishing` with `finish_returned` false releases without `finish`, as stage 1. | No commit on the task branch; the task is `ready`. |
+| S19 | The dead owner's git, with `index.lock`: `exit_after = in_finishing_git`. After recovery the `sleep` is gone and the task branch has the commit. | Skip removing `index.lock`. | `git add` in `commit_all` fails, `finish` fails, and the task is `ready` with no new commit. |
+| S20 | A whole-machine restart, simulated: two tasks, two gated workers; once both wrote their handoff, SIGKILL both supervisors and both workers' groups; expire and sweep both leases; run the client's startup scan in a new `Dispatcher`. Both tasks are in `review` with their commits on their task branches. | The startup scan reports dead jobs without starting recovery. | Both tasks stay `ready`. |
+| S21 | Linux `boot_id` (unit test, Linux only; CI's Linux runner runs it): a recorded `worker.start` with this process's pid and ticks and another `boot_id` is not alive, and is not equal to this process's start time. | `StartTime` equality ignores `boot_id`. | The pid and ticks match, so the start times compare equal and the identity test says alive. |
+| S22 | `stopping` with no worker (finding 6): `max_jobs = 1`, a second job queued; SIGTERM the second supervisor with `exit_after = after_stopping`. Recovery releases the task into its prior state with a note; no side branch ref exists; no attempt for the job. | Recovery from `stopping` runs the worker-stage steps regardless of `worker`. | A commit and side push are tried from a worktree that does not exist, and an attempt is uploaded. |
+| S23 | `stopping` with a worker: SIGTERM the supervisor while the gated worker waits, with `exit_after = after_stop_released`. The task was released with the stop handoff naming the side branch; after recovery that branch has `work.txt`; one attempt. | Recovery from `stopping` pushes nothing (stage 1). | The side branch does not exist. |
+| S24 | SIGTERM to a recovery that watches: as S1; SIGTERM the recovery process (pid from `owner`). Within `TERM_GRACE` plus 2 s the worker and `child.pid` are gone; the task is `ready` with a handoff naming the side branch; `end = terminated`; `kill_reason = terminated`. | Recovery installs no handlers (for `kill_reason`: no reason is written before the kill). | SIGTERM ends the recovery process by its default action; the worker is alive 2 s later. |
+| S25 | SIGTERM to a recovery outside the watch: as S18 with `pause` at `recovery_before_finish`; SIGTERM the recovery; create the pause path. The task is in `review`; the job has the warning "got SIGTERM ... finished anyway". | Run the stop path on every signal. | The task is `ready` and the work is on the side branch. |
+| S26 | A live supervisor re-claims after a swept lease (S4, if agreed): `renew_every_ms = 1000`; while the gated worker waits, expire and sweep the lease; wait 3 s; record the server's clock and create `go`. The history has a `task_claimed` by the job after the `lease_expired`, with `created_at` before the recorded time; the task is in `review` with the commit on the task branch. The handoff file's mtime is not used: `finish` removes the file. | The renewal ignores the response's holder. | The re-claim happens only at `finish`, after `go`. |
+| S27 | A live supervisor whose task was touched: another actor force-releases and claims while the gated worker waits; create `go`. The worker ran to its end (the attempt's handoff body contains the worker's text), the side branch has the commit, the attempt's `code.branch` is the side branch, and the other actor still holds the lease. | Push to the task branch in `finish` when `lease_lost` is set. | The task branch moves. |
+| S28 | No response before the push (S2 step 5): a worker that writes `work.txt` and its handoff and exits 0; `server_unreachable_while` created before `go`, `retry_budget_ms = 3000`. Within 10 s the supervisor has exited: `supervisor.lock` is free, `phase = finishing`, `finish_returned` false, `lease_lost` null; the task branch is unchanged and no side branch exists. Remove the path and call `job_status` from a second `Dispatcher`: the recovery pushes to the task branch and the task is in `review`. | Treat a spent retry budget as a lost lease (the 847b6d1 draft's rule). | The side branch has the work and `lease_lost` is set, and recovery pushes nothing to the task branch. |
+| S29 | The skew margin: as S10 with `clock_offset_ms` of 56 minutes in recovery. The re-claim leaves 60 minutes by the server's clock, so 4 minutes by recovery's. The work is on the side branch and `lease_lost.reason` names the clock. | Drop the margin test. | Recovery pushes to the task branch. |
+| S30 | The kernel check (unit test): "5.2.21" is refused; "5.3.0", "5.10.0-foo" and "6.1.0" pass. | Compare the release strings as text. | "5.10.0-foo" sorts below "5.3" and is refused. |
+| S31 | A stage-1 state file (fixture): recovery of a `running` job with no monotonic fields uses `max_deadline_ms` and adds the wall-clock warning. | Require the monotonic fields. | The fixture fails to recover. |
+| S32 | No side handoff over another session of the same actor: SIGKILL the supervisor; create `go`; wait until `child.pid` is gone; expire and sweep the lease; call `claim_task` with the worker's token, another session id and `lease_minutes = 10`, then `release_task` from that session with a handoff `H`; recover. The newest handoff is `H`; no `handoff_written` follows that release; the side branch has the work; `job.error` names the side branch. | Drop S3 step 2's test for a claim by `worker_actor` in another session. | `write_handoff` passes `last_claimant_without_successor` (the worker's actor made the last claim), and a handoff naming the side branch becomes newer than `H`. |
+| S33 | A stage-1 owner's release (fixture): a schema-1 state file, phase `finishing`, `finish_returned` false; the history has the job's claim and then a `task_released` by the worker's actor into `review` with a handoff and no note. Recovery records `released`, takes `job.code` from that handoff, pushes nothing and writes no handoff. | Drop the `own_release` fallback for releases with no note. | The release classifies as `Touched`; recovery pushes to the side branch and writes a side handoff over the real one. |
+| S34 | A `cancel` file found at recovery's start (S5 step 2): SIGKILL the supervisor while the gated worker waits; write the job's `cancel` file; call `job_status` from a second `Dispatcher`. `end = canceled`, `kill_reason = canceled`, the worker and `child.pid` are gone, the task is `ready`. | Kill at startup without writing `kill_reason`. | The job ends `supervisor_lost`. |
+| S35 | S7's decision survives the handoff file's removal: as S15. After the first recovery exits, `state.json` has `finish_input.recovered = true`, `finish_input.succeeded = true` and `worker_end = unknown`, and the handoff file is gone; after the second recovery the task is in `review`. Control: the same with a worker that writes no handoff file; `finish_input.succeeded = false`, and the task is `ready`. | S9 takes `succeeded` from `worker_end == succeeded` when `recovered` is true. | `worker_end` is `unknown`, so the second recovery sends the task to `ready`. |
+| S36 | Stage 2 writes schema 2: the first `state.json` of a dispatched job, read with `pause` at `before_gate`, has `schema = 2` and no `stage1_owned`. | Leave `jobfiles::SCHEMA` at 1. | `schema` is 1, which a stage-1 finder accepts. |
+| S37 | A stage-2 finder upgrades a schema-1 job (fixture): a schema-1 `state.json` in phase `running` whose worker is a live gated process; call `job_status`, with `pause` at `before_watch`. While paused, `state.json` has `schema = 2`, `stage1_owned = true` and `phase = recovering`. Create `go` and the pause path; the task is in `review`. | The finder keeps the schema it read. | `schema` is 1 while recovery watches, so a stage-1 finder would accept the job. |
+| S38 | A release with no note on a schema-2 job (S1): SIGKILL the supervisor; create `go`; wait until `child.pid` is gone; with the worker's token, call `release_task` into `review` with a handoff `H` and no note (the job's lease is the worker actor's, so the server accepts it); recover. The work is on the side branch, the task branch is unchanged, `job.code` is the side branch's commit, `job.error` names the side branch, and the newest handoff is `H`. | Apply the `own_release` fallback to jobs without `stage1_owned`. | The release classifies `Released`; recovery pushes nothing and records `job.code` from `H`. |
+| S39 | A renewal with no response does not end the watch (S2 step 5, S6): as S1 with `renew_every_ms = 1000` and `retry_budget_ms = 2000` in both processes. Once `watch_started_mono_ms` is in `state.json`, create `server_unreachable_while`; wait 6 s. The recovery process (pid from `owner`) is alive, `phase = recovering`, `recovering_from = running`, and the worker is alive. Remove the path; create `go`. The task is in `review` and the task branch has the commit. | Apply S2 step 5 to renewals. | The recovery exits about 2 s after the path appears, and `supervisor.lock` is free while the worker runs. |
+| S40 | No response at the side-branch handoff (S3 step 2): as S11 with `pause` at `before_side_handoff` and `retry_budget_ms = 3000` in the first recovery. While paused, create `server_unreachable_while`, then the pause path. Within 10 s the recovery has exited with `recovering_from = finishing`, `side_branch` recorded and pushed, and no `handoff_written` after the body edit. Remove `server_unreachable_while` and call `job_status` from a third `Dispatcher`. The task has exactly one `handoff_written` after the body edit; it names the side branch and has `data.agent.session_id` equal to the job id. | Treat a spent retry budget at `write_handoff` as a refusal: record the error and go on to the attempt. | The first recovery finishes the job with no handoff, and the second finds the job `done`; no handoff names the side branch. |
+| S41 | Only the first watch adds an idle period (S6): `idle_timeout` hook of 10 s in all processes; a worker that prints nothing, never exits on its own, and exits on SIGTERM. SIGKILL the supervisor; recover. 5 s after `watch_started_mono_ms` appears, SIGKILL the recovery; call `job_status` from a third `Dispatcher`. `end = timed_out`, and the worker is gone about 13 s after the first `watch_started_mono_ms`. | Every recovery adds a fresh idle period from its own start. | The second recovery's deadline is about 15 s after the first watch began, so the worker is alive at 13 s. |
+| S42 | No response to whoami (S2 step 5) for a job resumed from `running`: a supervisor SIGKILLed while its gated worker waited, then `go`, so the worker writes its handoff and exits. Recover with `server_unreachable_while` present and `retry_budget_ms = 2000`. Once `supervisor.lock` is free, `phase` is not `done`, `recovering_from = finishing`, `lease_lost` is unset, nothing is on the remote and the task is `in_progress`. Remove the path and call `job_status` from a third `Dispatcher`: the task is in `review` and `task/web-1` has `work.txt`. | A whoami with no response is treated as a missing token. | The first recovery ends the job `done` with nothing pushed or released, and the task stays `in_progress`. |
+| S43 | An exit watch that cannot be opened (S6): as S1 with the `watch_open_fails` hook in the recovery. 3 s after `watch_started_mono_ms` appears the worker is alive and `kill_reason` is unset; create `go`. A job warning says the watch could not be opened, the task is in `review` and `task/web-1` has `work.txt`. | On an `ExitWatch::open` error, return as if the worker had exited. | Recovery kills the live worker, and its work is lost. |
+| S44 | No response during recovery from `stopping` (S2 step 5): SIGTERM the supervisor with `exit_after = after_stopping` while the gated worker waits. Recover with `pause` at `recovery_before_stop_release` and `retry_budget_ms = 2000`; while paused, create `server_unreachable_while`, then the pause path. Once `supervisor.lock` is free, `phase` is not `done`, `recovering_from = stopping`, `lease_lost` is unset, the side branch is on the remote and the task is `in_progress`. Remove the path and call `job_status` from a third `Dispatcher`: the task is `ready` with exactly one `task_released` after the job's claim, its latest handoff names the side branch, and there is one attempt. | Treat a release with no response like a refused one: record it and go on to `done`. | The first recovery ends the job `done`; the task stays `in_progress` with no handoff naming the side branch. |
+| S45 | No response on the stop path (S3, S2 step 5): a gated worker; once it started, create `server_unreachable_while` and SIGTERM the supervisor (`retry_budget_ms = 2000`). Once `supervisor.lock` is free, `phase = stopping`, `lease_lost` is unset, the side branch is on the remote and the task is `in_progress`. Remove the path and call `job_status` from a second `Dispatcher`: the task is `ready` with exactly one `task_released` after the job's claim and a latest handoff naming the side branch. | Treat a release with no response like a refused one in `stop`. | The supervisor writes `done`; nothing releases the task. |
+| S46 | A recovery that died after a `terminated` kill (review round 2): as S10 without the sweep (the gated worker wrote its handoff and exited, nobody recovered it), then set `kill_reason = terminated` in `state.json`, leaving `phase` at `running`; recover. The job ends `terminated`; the task is `ready` with a handoff naming `task/web-1-<job id>`; that branch has `work.txt`; `task/web-1` is not on the remote; one attempt. | Resume from `running` whatever `kill_reason` says. | S7 finds the worker gone and its handoff file usable; before this change it set `succeeded = true` (only `timed_out` and `canceled` counted), so the task went to `review`. With `succeeded` false for any reason, it still pushes `task/web-1` and the task is `ready` with no handoff naming the side branch. |
+| S47 | No response to the release after `finish` failed (S2 step 5): a worker that exits 3, with `push_error_after_push` and `exit_after = after_finish_error`, dispatched from `review`. Recover with `pause` at `recovery_before_finish_release`; while paused, create `server_unreachable_while`, then the pause path. Once `supervisor.lock` is free, `phase` is not `done`, `finish_returned = true`, `released = false`, `lease_lost` is unset, the task is `in_progress`. Remove the path and recover again: the job ends `failed` with the warning "recovery released the task into review", and the task is in `review`. | Treat a release with no response like a refused one (`release_checked`). | The first recovery writes `done` with "released nothing"; the task stays `in_progress`. |
+| S48 | An engine started while recovery watches (AB-80): a worker that writes `started`, waits for `start`, then starts a helper named `llama-server` and waits until it is gone. SIGKILL the supervisor; recover with `engine_every_ms = 200`; once `watch_started_mono_ms` is set, create `start`. Within 20 s the helper is gone, and the job's warnings name its pid as an inference engine started while it ran. | Run no engine check in recovery's watch. | The helper runs until the job ends; no warning names it. |
+| S49 | Another user's pid is not the worker (unit test, `procs.rs`): `pid_not_ours` is false for this process and, unless the test runs as root, true for pid 1. `same_process` uses it when the start time cannot be read. | `pid_not_ours` returns false. | The pid 1 assertion fails. The `same_process` branch it feeds is reached only when `proc_pidinfo` fails with `EPERM`, which no test arranges. |
+| S50 | No response to the release from `dispatching` (S2 step 5): `stop_after_claim` leaves a job in `dispatching`. Recover with `pause` at `recovery_before_dispatching_release`; while paused, create `server_unreachable_while`, then the pause path. Once `supervisor.lock` is free, `phase` is not `done`, `lease_lost` is unset, the task is `in_progress`. Remove the path and recover again: the task is `ready`. | Treat a release with no response like a refused one. | The first recovery writes `done` with "released nothing"; the task stays `in_progress`. |
+
+Stage-1 rows whose expectations change: row 4 (`after_gate`: recovery
+watches a worker that was executed instead of killing it), row 9 (becomes
+S1), row 10 (becomes S2), row 11 (becomes S9), row 42 (becomes S10: a swept
+lease is re-claimed instead of receiving only a handoff), row 54 and row 61
+(recovery from `finishing` with `finish_returned` false runs `finish`; row
+61's push is not repeated, and the task ends in `review`), and row 35
+(`jobfiles.rs:830-841`; its newer-schema file becomes schema 3, since 2 is
+now this client's own). Rows 12 to 14 keep their expectations, now reached
+through `Touched`. Found while implementing: row 50 (another actor's claim
+in `finishing` is found by S2 before the push, so the work goes to the side
+branch and no release is refused), row 51 (S4 or S2 re-claims the swept
+lease and the job ends `succeeded` in `review`), row 57 (the fallback
+handoff now goes with the fallback release, so there is no separate
+`write_handoff` and no `after_fallback_handoff` point; the row dies at
+`after_release_call` instead), and the AB-110 and AB-126 rows (a recorded
+`finish_input` keeps its outcome, S14 question 2). The kept-release rows
+still test `complete_pending_release`, with a test hook
+(`stage1_keep_release`) that writes the file a stage-1 owner left. Every
+other stage-1 row is unchanged.
+
+Not tested: the refusal itself on a Linux kernel older than 5.3, which
+needs such a kernel; a real reboot, which S20 simulates; the larger
+`CONFIG_LOCK_WAIT` (S10), a constant whose effect needs about 12 processes
+contending for `.git/config`; and a stage-1 binary acting on a stage-2
+state directory. S36 and S37 test that stage 2 writes schema 2; that stage
+1 refuses a newer schema is stage-1 code on main (S11 cites each path), and
+row 35 tests its parsing and warning. Running a real stage-1 binary in the
+test would need the previous release built in CI. The implementation PR
+checks it once by hand: the last stage-1 release's `job_status` on a
+stage-2 job left in `running` with its supervisor dead shows the warning
+and starts no recovery.
+
+##### S14. Questions for the owner
+
+Each question gives its options, the recommended one first. Decided
+2026-12-13: the owner chose (a) for every question, 1 to 7.
+
+1. S4: a live supervisor whose lease was swept (the laptop slept for more
+   than 30 minutes, or the server was down) and whose task nobody touched.
+   - (a) Recommended; decided 2026-12-13: it re-claims as soon as a renewal shows the lease
+     lost. The cost is a second `task_claimed` event per such job.
+   - (b) It re-claims only before `finish`'s push (S2 still runs there).
+     The task can be claimed by someone else, without the job seeing it as
+     `Touched` until then, for the rest of the worker's run.
+2. S9: the supervisor died in `finishing` after recording `finish_input`
+   (so the worker's exit status is known), and recovery's `finish`
+   succeeds. This would amend the carried decision "the job and the
+   attempt are recorded as failed, with `end = supervisor_lost`" for this
+   case only; a job whose `finish_input` recovery wrote (`recovered` true,
+   S7) keeps that decision.
+   - (a) Recommended; decided 2026-12-13: `end` and `job.state` follow the result rule, so the
+     job can end `succeeded`, with a warning that the supervisor died in
+     `finishing`. This matches the owner's 2026-12-01 answer 3 (keep the
+     outcome when it is known), and the attempt records the real exit code.
+   - (b) Keep `supervisor_lost` and `failed` for every recovered job. A
+     successful run is then recorded as failed in the training data.
+3. S3: when another actor holds a live lease, the server refuses the
+   side-branch handoff (`handoffs.rs:217-234`); when another session of the
+   worker's actor claimed, the job does not try (S3 step 2). This would
+   amend the carried decision "otherwise it pushes to the side branch and
+   writes a handoff that names it": in these two cases recovery pushes to
+   the side branch and writes no handoff. A job whose task nobody else has
+   claimed keeps the decision. (`OwnHandoff`, and an earlier owner's side
+   handoff found by S3 step 2's second test, also write none; there the
+   job's handoff already exists, so the decision holds.)
+   - (a) Recommended; decided 2026-12-13: accept that, and report the side branch in the job's
+     error, the attempt and `notices`. The next worker finds the branch
+     only through those, not through the task's handoffs.
+   - (b) A server change that lets a former holder attach a note to a task
+     without it becoming the newest handoff. That is a separate task.
+4. S6: the kill reason of a worker that recovery finds exited.
+   - (a) Recommended; decided 2026-12-13: from `kill_reason` alone, which every owner writes
+     before its first signal.
+   - (b) Also infer it from an existing `cancel` file or a passed deadline,
+     as the f6de245 draft did. That labels a worker that exited on its own
+     as canceled or timed out, and sends a usable handoff to `ready`.
+5. S6: the idle deadline of a worker recovery starts watching. The dead
+   supervisor's progress baseline was in memory.
+   - (a) Recommended; decided 2026-12-13: the later of the recorded idle deadline and one fresh
+     idle period from recovery's start. A hung worker gets at most one more
+     idle period (20 minutes by default).
+   - (b) The recorded idle deadline only. A worker whose recorded deadline
+     passed while no owner checked its progress is stopped at once,
+     although it may have been making progress.
+6. S2 step 5: the server does not respond before a push or release within
+   the retry budget (15 minutes for a supervisor).
+   - (a) Recommended; decided 2026-12-13: the owner exits at its resume point without setting
+     `lease_lost`, and the next finder retries. After a reboot with the
+     server still down, jobs wait for it, and their work reaches the task
+     branch once it is up. The cost is a recovery per finder call until
+     then, each spending its retry budget.
+   - (b) Stage 1's rule: push to the side branch and keep
+     `release.pending.json`. After a reboot where the server comes up more
+     than 15 minutes after the client, every recovered job's work goes to
+     its side branch.
+   - (c) The owner keeps retrying with backoff until the job's cap. One
+     process per job stays alive meanwhile, and a cap reached first leaves
+     the same choice as (a) or (b).
+7. S9: recovery from `stopping`, where the stop path pushes the worker's
+   output to the side branch and releases the task to its prior state.
+   Stage 1 pushed nothing from `stopping`, so this is new behaviour. At a
+   reboot the system's SIGTERM puts every job in the worker stage in
+   `stopping`, so none of those jobs' work reaches the task branch.
+   Option (a) would amend the carried decision "a recovered worker that
+   left a usable handoff sends the task to `review`": a worker that wrote
+   a usable handoff file before the SIGTERM and was then stopped sends the
+   task to `lost_state(prior_state)`. The stop path cannot tell such a
+   handoff from one the worker wrote in response to the signal, which
+   describes partial work; both are read after the group is dead.
+   - (a) Recommended; decided 2026-12-13: the side branch, as designed. It matches what the
+     stage-1 stop path already does for a supervisor that finishes its stop
+     within the shutdown's grace period, so the outcome of a reboot does not
+     depend on how far each handler got; the stop handoff names the branch,
+     so the next worker can take the work from it. The worker was killed
+     mid-run, so its output is unreviewed partial work.
+   - (b) Treat a stop whose `stopped_by` sender is pid 1 (launchd or
+     systemd) as a crash: the stop path and recovery both proceed as from
+     `running` (S7), and the work goes to the task branch. This needs the
+     same change in the live stop path, so the two agree. I do not know
+     whether the shutdown SIGTERM on macOS comes from pid 1 for the
+     supervisors this client starts; the `stopped_by` fields of the
+     2026-12-13 jobs would show it. For a shutdown stop this keeps the
+     carried decision: a usable handoff sends the task to `review`.
 
 ### Job directories
 

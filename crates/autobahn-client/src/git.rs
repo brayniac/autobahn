@@ -42,7 +42,10 @@ pub fn outlive_caller() {
 /// lock changes nothing, so [`Repo::git`] runs it again, every
 /// [`CONFIG_LOCK_GAP`], for up to [`CONFIG_LOCK_WAIT`].
 const CONFIG_LOCKED: &str = "could not lock config file";
-const CONFIG_LOCK_WAIT: Duration = Duration::from_secs(5);
+/// 30 s: after a machine restart, about a dozen recoveries can end their
+/// jobs at once in one repository (docs/design.md, "Stage 2", S10). The
+/// wait is spent only while another process holds the lock.
+const CONFIG_LOCK_WAIT: Duration = Duration::from_secs(30);
 const CONFIG_LOCK_GAP: Duration = Duration::from_millis(20);
 
 /// Branches a checkpoint refuses to commit to or push.

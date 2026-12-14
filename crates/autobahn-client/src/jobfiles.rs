@@ -19,7 +19,11 @@ use crate::git::PushTarget;
 use crate::procs::StartTime;
 
 /// The newest `state.json` schema this client reads and writes.
-pub const SCHEMA: u32 = 1;
+///
+/// Schema 2 (AB-52, docs/design.md "Stage 2", S11) adds the stage-2 fields
+/// below. A schema-1 client refuses to recover, cancel or sweep a schema-2
+/// job, so it cannot rewrite the file without them.
+pub const SCHEMA: u32 = 2;
 /// The newest `spec.json` version this client reads and writes.
 pub const SPEC_VERSION: u32 = 1;
 
@@ -90,7 +94,8 @@ string_enum!(
 );
 
 string_enum!(
-    /// Why a job ended.
+    /// Why a job ended. `unknown` is only a `finish_input.worker_end`:
+    /// recovery did not see the worker's exit status (S7).
     End {
         Succeeded => "succeeded",
         Failed => "failed",
@@ -99,6 +104,7 @@ string_enum!(
         StartFailed => "start_failed",
         Terminated => "terminated",
         SupervisorLost => "supervisor_lost",
+        WorkerUnknown => "unknown",
     }
 );
 
@@ -118,6 +124,10 @@ pub struct WorkerProc {
     pub start: StartTime,
     #[serde(default)]
     pub exec_ok: bool,
+    /// When the gate was spawned, in ms of the monotonic clock
+    /// ([`mono_ms`]); absent in a file written by a stage-1 supervisor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawned_mono_ms: Option<u64>,
 }
 
 /// What the attempt and `end` need beyond `spec.json` and `job`, recorded
@@ -132,6 +142,42 @@ pub struct FinishInput {
     pub body: Option<String>,
     #[serde(default)]
     pub handoff_is_workers: bool,
+    /// Written by recovery, which did not see the worker's exit status
+    /// (S7): the job's result stays `supervisor_lost`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recovered: bool,
+    /// Recovery's decision from the handoff file, when `recovered` is true:
+    /// whether `finish` runs as for a worker that succeeded (S7, S9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub succeeded: Option<bool>,
+}
+
+/// Why a job lost its task's lease (S3): the first event after the job's
+/// claim that is not allowed, or a reason.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaseLost {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl LeaseLost {
+    pub fn describe(&self) -> String {
+        match (&self.event_id, &self.reason) {
+            (Some(id), _) => format!(
+                "event {id} ({} by {}) follows the job's claim",
+                self.kind.as_deref().unwrap_or("?"),
+                self.actor.as_deref().unwrap_or("the server")
+            ),
+            (None, Some(r)) => r.clone(),
+            (None, None) => "the lease was lost".into(),
+        }
+    }
 }
 
 /// The stop path's push of the worker's output.
@@ -231,6 +277,26 @@ pub struct State {
     /// reported to its dispatcher's profile.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub reported_profiles: BTreeSet<String>,
+    /// A stage-1 supervisor owned the job at some point: written by the
+    /// stage-2 finder or recovery that upgrades a schema-1 file (S11).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stage1_owned: bool,
+    /// The phase the first dead owner left (S5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost_phase: Option<Phase>,
+    /// Set once the job's lease is lost (S3); never cleared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_lost: Option<LeaseLost>,
+    /// `deadline_ms` in ms of the monotonic clock ([`mono_ms`]) (S6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_mono_ms: Option<u64>,
+    /// `max_deadline_ms` in ms of the monotonic clock (S6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_deadline_mono_ms: Option<u64>,
+    /// When the first recovery's watch of the worker began, in ms of the
+    /// monotonic clock. A later recovery adds no idle period (S6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch_started_mono_ms: Option<u64>,
     pub job: Job,
 }
 
@@ -321,8 +387,25 @@ impl State {
             ended_at_ms: None,
             dispatcher: None,
             reported_profiles: BTreeSet::new(),
+            stage1_owned: false,
+            lost_phase: None,
+            lease_lost: None,
+            deadline_mono_ms: None,
+            max_deadline_mono_ms: None,
+            watch_started_mono_ms: None,
             job,
         }
+    }
+
+    /// Upgrade a schema-1 state to schema 2: a stage-1 owner had the job
+    /// (S11). Returns whether it changed anything; the caller writes it.
+    pub fn upgrade_schema(&mut self) -> bool {
+        if self.schema >= SCHEMA {
+            return false;
+        }
+        self.schema = SCHEMA;
+        self.stage1_owned = true;
+        true
     }
 
     /// The `Job` as `job_status` returns it, with the top-level fields it
@@ -581,6 +664,26 @@ pub fn hex(s: &str) -> String {
     s.bytes().map(|b| format!("{b:02x}")).collect()
 }
 
+/// The system's monotonic clock in ms: `CLOCK_UPTIME_RAW` on macOS,
+/// `CLOCK_MONOTONIC` on Linux. Neither advances while the machine is
+/// suspended, and both count from boot, so two processes on one boot can
+/// compare readings (S6). Tokio's `Instant` reads the same clock.
+pub fn mono_ms() -> u64 {
+    #[cfg(target_os = "macos")]
+    let clock = libc::CLOCK_UPTIME_RAW;
+    #[cfg(not(target_os = "macos"))]
+    let clock = libc::CLOCK_MONOTONIC;
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime writes one timespec.
+    unsafe {
+        libc::clock_gettime(clock, &mut ts);
+    }
+    (ts.tv_sec as u64) * 1000 + (ts.tv_nsec as u64) / 1_000_000
+}
+
 /// Milliseconds since the epoch.
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -771,7 +874,7 @@ mod tests {
     use super::*;
 
     const V1_EXTRA: &str = include_str!("../tests/fixtures/state-v1-extra.json");
-    const V2: &str = include_str!("../tests/fixtures/state-v2.json");
+    const V3: &str = include_str!("../tests/fixtures/state-v3.json");
 
     fn tmpdir() -> PathBuf {
         // A per-process counter makes the name unique among this process's
@@ -844,17 +947,17 @@ mod tests {
     }
 
     /// Row 35: a schema-1 file with an extra field and an unknown phase
-    /// parses; a schema-2 file parses and is shown with a warning.
+    /// parses; a schema-3 file parses and is shown with a warning.
     #[test]
     fn state_files_from_other_versions_parse() {
         let s: State = serde_json::from_str(V1_EXTRA).unwrap();
         assert_eq!(s.phase, Phase::Unknown("hibernating".into()));
         assert_eq!(s.phase.as_str(), "hibernating");
-        let s: State = serde_json::from_str(V2).unwrap();
-        assert_eq!(s.schema, 2);
+        let s: State = serde_json::from_str(V3).unwrap();
+        assert_eq!(s.schema, 3);
         let j = s.job_view();
         assert!(
-            j.warnings.iter().any(|w| w.contains("schema 2")),
+            j.warnings.iter().any(|w| w.contains("schema 3")),
             "{:?}",
             j.warnings
         );

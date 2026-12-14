@@ -880,7 +880,9 @@ impl Dispatcher {
         repo_dir: &Path,
         opts: JobOptions,
     ) -> Result<Job> {
-        // 1.
+        // 1. On Linux, a kernel whose workers recovery could not watch
+        // (docs/design.md, "Stage 2", S11).
+        crate::procs::check_kernel()?;
         let w = cfg.check_dispatch(worker)?.clone();
         let missing_env_msg = self.missing_env_message(worker, &w);
         if opts.require_env
@@ -1052,7 +1054,7 @@ impl Dispatcher {
                 "backlog" | "ready" | "review" | "blocked" => prior_state.clone(),
                 _ => "ready".to_string(),
             };
-            let note = format!("dispatch failed: {e:#}");
+            let note = crate::lease::release_note_with(&id, &format!("dispatch failed: {e:#}"));
             let tracker = tracker.clone();
             let task = task.to_string();
             async move {
@@ -1388,7 +1390,7 @@ impl Dispatcher {
                         let _: Result<Value> = tracker
                             .call(
                                 "release_task",
-                                json!({ "task": task, "state": state, "note": format!("dispatch failed: the supervisor did not start ({status})") }),
+                                json!({ "task": task, "state": state, "note": crate::lease::release_note_with(id, &format!("dispatch failed: the supervisor did not start ({status})")) }),
                             )
                             .await;
                         let _ = std::fs::remove_dir_all(layout.job_dir(id));
@@ -1643,7 +1645,13 @@ impl Dispatcher {
                 st.schema
             );
         }
-        if st.phase != Phase::Running || st.deadline_ms.is_none() {
+        // A recovery that watches a live worker (resumed from `running`)
+        // reads extension requests as the supervisor did (S6).
+        let worker_runs = |st: &State| {
+            st.phase == Phase::Running
+                || (st.phase == Phase::Recovering && st.recovering_from == Some(Phase::Running))
+        };
+        if !worker_runs(&st) || st.deadline_ms.is_none() {
             bail!(
                 "job {id} is {}; only a job whose worker is running has a deadline to extend",
                 st.phase
@@ -1670,7 +1678,7 @@ impl Dispatcher {
         let applied = !req.exists();
         let st = jobfiles::read_state(&ctl)?;
         let mut j = self.view(&st);
-        if !applied && st.phase != Phase::Running {
+        if !applied && !worker_runs(&st) {
             let _ = std::fs::remove_file(&req);
             j.warnings
                 .push("the worker stopped before the supervisor applied the extension".into());
@@ -2543,6 +2551,16 @@ pub(crate) struct FinishHooks<'a> {
     pub push_error_after_push: bool,
     /// Called after the push and its check succeed, before the release.
     pub after_push: Option<&'a (dyn Fn() + Sync)>,
+    /// Called right after `release_task` returns success, before anything
+    /// else (`after_release_call`).
+    pub after_release: Option<&'a (dyn Fn() + Sync)>,
+}
+
+/// What [`finish`] pushed, for [`release_after_finish`].
+pub(crate) struct Pushed {
+    pub code: CodeRef,
+    /// See [`Finished::push_note`].
+    pub push_note: Option<String>,
 }
 
 /// What [`finish`] pushed and released.
@@ -2693,12 +2711,8 @@ pub(crate) async fn refuse_handoff_in_history(
     )
 }
 
-/// Commit what the worker left, push it, and release the task with the
-/// handoff: to `review` if the worker succeeded (`blocked` if `experiment`
-/// is set and the worker parked, [`crate::experiment::success_state`]), else
-/// `failed_state` (the
-/// state the job's task was dispatched from, by the supervisor's
-/// `lost_state`).
+/// Commit what the worker left and push it. The supervisor then secures the
+/// lease (docs/design.md, "Stage 2", S2) and calls [`release_after_finish`].
 ///
 /// The push goes to `target` when the tip fast-forwards it, replaces it
 /// (leased on `base`, the commit the job started from) when the remote branch
@@ -2712,18 +2726,12 @@ pub(crate) async fn finish(
     hooks: &Path,
     attribution: Option<&str>,
     task: &str,
-    tracker: &Tracker,
-    agent: &AgentInfo,
-    body: String,
-    succeeded: bool,
-    experiment: bool,
-    failed_state: &str,
     target: PushTarget,
     base: &str,
     side: &str,
     push: bool,
     fhooks: &FinishHooks<'_>,
-) -> std::result::Result<Finished, FinishError> {
+) -> std::result::Result<Pushed, FinishError> {
     let before = |err: anyhow::Error| FinishError {
         err,
         at: FinishFail::BeforePush,
@@ -2764,19 +2772,10 @@ pub(crate) async fn finish(
             branch: None,
             commit: base.to_string(),
         };
-        return release_after_finish(
-            tracker,
-            task,
-            agent,
-            body,
-            succeeded,
-            experiment,
-            failed_state,
+        return Ok(Pushed {
             code,
-            note,
-            fhooks,
-        )
-        .await;
+            push_note: note,
+        });
     }
     let branch = repo.branch().await.map_err(before)?;
     // Whatever is left at the handoff path (a directory the client could
@@ -2973,24 +2972,16 @@ pub(crate) async fn finish(
         (None, Some(p)) => Some(p),
         (None, None) => None,
     };
-    release_after_finish(
-        tracker,
-        task,
-        agent,
-        body,
-        succeeded,
-        experiment,
-        failed_state,
-        code,
-        push_note,
-        fhooks,
-    )
-    .await
+    Ok(Pushed { code, push_note })
 }
 
-/// The end of [`finish`]: release the task with the handoff at `code`.
+/// The end of `finish`: release the task with the handoff at `code`: to
+/// `review` if the worker succeeded (`blocked` if `experiment` is set and the
+/// worker parked, [`crate::experiment::success_state`]), else `failed_state`
+/// (the state the job's task was dispatched from, by the supervisor's
+/// `lost_state`). `note` is the job's release note (S1).
 #[allow(clippy::too_many_arguments)]
-async fn release_after_finish(
+pub(crate) async fn release_after_finish(
     tracker: &Tracker,
     task: &str,
     agent: &AgentInfo,
@@ -3000,6 +2991,7 @@ async fn release_after_finish(
     failed_state: &str,
     code: CodeRef,
     push_note: Option<String>,
+    note: &str,
     fhooks: &FinishHooks<'_>,
 ) -> std::result::Result<Finished, FinishError> {
     let handoff = NewHandoff {
@@ -3034,7 +3026,7 @@ async fn release_after_finish(
     let released: Result<Value> = tracker
         .call(
             "release_task",
-            json!({ "task": task, "state": state, "handoff": handoff }),
+            json!({ "task": task, "state": state, "handoff": handoff, "note": note }),
         )
         .await;
     if let Err(err) = released {
@@ -3042,6 +3034,9 @@ async fn release_after_finish(
             err,
             at: FinishFail::Release { code, push_note },
         });
+    }
+    if let Some(f) = fhooks.after_release {
+        f();
     }
     if cfg!(debug_assertions) && fhooks.release_response_lost {
         return Err(FinishError {
