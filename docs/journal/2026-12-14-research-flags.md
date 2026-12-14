@@ -26,7 +26,8 @@ held, so its flags arrive proposed.
 Outcome open: the design is revised for the owner's decisions of
 2026-12-14, through three self-review rounds (9 to 11 below) and the lead's
 review of 4b46b54 (round 12, fix first, answered in 806c946), and a fresh
-review of b22b304 (round 13, fix first, answered in f3f8e3e), and waits for
+review of b22b304 (round 13, fix first, answered in f3f8e3e); round 14 on
+f65ef68 is ready for the owner, its nits answered in c1cbeaf. It waits for
 the remaining owner questions. No code changed.
 
 The first draft, reviewed in eight rounds, weighed seven options and
@@ -311,6 +312,16 @@ is held would let a lead cancel a trusted flag, which records no decline
 effect, a changed verdict's note, the draw rule, recall samples, the
 `files_flags` turn-off order, the re-read cost, terminology and wording.
 All answered in f3f8e3e.
+
+Round 14 on f65ef68 (the round-13 agent checking its findings): all
+fifteen fixes hold; verdict ready for the owner. Nits answered in c1cbeaf:
+the measurement's files move to the client's state directory, since a job
+directory does not outlive steps 2 and 3; the sample label is written per
+draw; the re-read cost needs paging (task 8) and a `get_task` per changed
+flag; task 6 ships only once task 1 is on every server its leads read, and
+the step answers only flags `get_task` shows proposed; the design says it
+builds the owner's "`maintain` sweep" as its own command; the "judges"
+wording; line wrapping.
 
 ## Left to do
 
