@@ -95,9 +95,12 @@ text findings are answered in 328e812: a twin job's span also ends at a
 `abandon_group` tests `lease_actor_id` like the other group calls; `wait_job`
 with `interval_minutes = 0` waits while a job runs.
 
-Who ran the reviews: the lead ran the reviews of 231e7ec and e12d5bb, as
-the lead's handoffs on AB-518 record (the attempt of e12d5bb is recorded
-as rejected there). The others were self-reviews: `/cs:review` design
+Who ran the reviews: the lead ran the reviews of 231e7ec and e12d5bb.
+They are recorded on AB-518 as attempt reviews by `brian/claude-code`
+with verdict `reject`: review 01a2761c-24a7-73f9-8b85-57e199a01f14 of
+attempt 01a27615-a9f0-7434-ad78-0b2e99faab51 (231e7ec), and review
+01a2765d-5abb-7471-8e86-a346ae9a9f0b of attempt
+01a2763b-001e-7241-9abc-8d4929b40d94 (e12d5bb) (`list_attempts AB-518`). The others were self-reviews: `/cs:review` design
 rounds that the worker session started on its own head, answered in the
 commit after each.
 
@@ -141,17 +144,35 @@ answered in the commit after it:
   matches among attempts in slot 1 or later, and `null` means the search
   did not run. Sibling ids come from the state directory's `state.json`
   files, so an outage at the job's end does not empty the list.
-- The stage 2 trigger was a ratio of stage 1 to stage 2 time; for two jobs
-  it lies between 1 and 2 and measures how equal the spans are. It is now
-  the time stage 2 saves, the shorter span plus one resume interval, which
-  does not depend on whether the twins overlapped.
+- The stage 2 trigger was a ratio of stage 1 to stage 2 time, which
+  mostly measures how equal the spans are. It is now the time stage 2
+  saves, at most the shorter span plus one resume interval.
 - Owner question 3's option 2 leaves `worker.log` and Claude Code's saved
   session; its cost says so.
 - Stale text: `abandon_group` with a lease set, `get_group`'s fields, the
   reason for the finished-group refusal, and stage 2's build condition.
 
+The worker's self-review of 33015ff returned fix first with nine findings,
+answered in the commit after it:
+
+- The stage 2 saving is an upper bound: it holds only for two workers
+  with their own `max_jobs` capacity and their own inference engines.
+  Same-worker pairs are left out of the median, overlapping twin pairs
+  are reported apart, and stage 1 groups use the measured span.
+- `source` had no rule per trajectory format. `server` is now a tool
+  result from an MCP server named in `autobahn_mcp_servers`; text that
+  is not a tool result, and pi MCP calls until a fixture exists, are
+  `unclassified`.
+- The profile route allows writes too (`abandon_group`, `review_attempt`);
+  the client's `cancel_job` refusal already exists
+  (`crates/autobahn-client/src/mcp.rs:292-301`, `470`) and covers only
+  that client.
+- Stale or wrong text: the `abandon_group` row's reason, the
+  `refuse_in_worker` citation, the ratio bound, option 2's `worker.log`
+  wording, and this entry's citation of the lead's reviews.
+
 Outcome open: the last review of the head, the worker's self-review of
-fa993c7, returned fix first. The answers above wait for a fresh review
+33015ff, returned fix first. The answers above wait for a fresh review
 round and the lead's review before the design goes to the owner.
 
 ## Prior work

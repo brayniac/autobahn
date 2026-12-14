@@ -5,7 +5,9 @@ before the implementation tasks at the end are started. Bare file names are
 `dispatch.rs`, `supervisor.rs` and `complete.rs` in
 `crates/autobahn-client/src`, `tasks.rs`, `handoffs.rs`, `training.rs` and
 `attention.rs` in `crates/autobahn-server/src/service`, and `dataset.rs` in
-`crates/autobahn-server/src`. Section names in quotes are sections of
+`crates/autobahn-server/src`, and `mcp.rs` is the server's
+`crates/autobahn-server/src/mcp.rs`; the client's `mcp.rs` is named with
+its full path. Section names in quotes are sections of
 `docs/design.md`. Line numbers are to commit 9504eb3.
 
 An attempt group is several dispatched jobs of one task, each started from
@@ -91,10 +93,17 @@ the most the gap can be):
 - the stage 2 estimate: `max(a, b)`;
 - the time stage 2 saves: the difference, `min(a, b) + G`.
 
-None of these depends on when the twins actually ran, which I have not
-checked. For a stage 1 group of `n` jobs the same quantities are the sum
-of its job spans plus `(n - 1) * G`, its longest job span, and their
-difference.
+The saving is an upper bound. It holds only when the two jobs run at once
+at the speed they ran alone: on two workers, each with a free `max_jobs`
+slot, that do not share an inference engine. Two slots of one worker with
+`max_jobs` 1 run one after the other in stage 2 too (section 2,
+`max_jobs`), so such pairs are left out of the median. Two workers on one
+local engine run slower together than their solo spans show. Twin pairs
+whose spans overlapped already include that slowdown in their spans; I
+have not checked which pairs overlapped, and the lead reports those pairs
+separately. For a stage 1 group, measured values replace the estimate:
+the saving is the group's span (first slot claim to last slot end) minus
+its longest job span.
 
 Non-goals:
 
@@ -345,7 +354,7 @@ handoffs. `list_handoffs` returns group handoffs with their group id.
 | Call | Caller | Effect |
 |---|---|---|
 | `create_group(task, group, repo, base_commit, handoff_id, prompt_sha256, task_text_sha256, workers)` | a trusted actor with `can_claim` | Refused for a proposed, done or canceled task, an experiment task, a task whose `lease_actor_id` is set (live or lapsed and not yet swept), or a task with another `open` or `abandoning` group. Creates the group and one `planned` slot per worker. Idempotent on `group`: a known group id is answered before any other check, and a repeat with the same arguments returns the group and records no event. The first call records `group_created`. |
-| `abandon_group(group, reason)` | the creator or a trusted actor | On a `finished` group with no selection: with `lease_actor_id` null, `finished` to `abandoned` and `group_abandoned` recorded; with it set, refused (no job of the group holds that lease, so there is nothing to wait for, and the event would end the holder's lease check). Refused on a group with a selection. With the task's `lease_actor_id` null: `open` to `abandoned`, `planned` slots dropped, `group_abandoned` recorded. With it set (a live lease, or a lapsed one not yet swept): `open` to `abandoning` with the reason stored on the group row and no task event; the server then refuses every first slot claim and `add_group_jobs`, and applies the abandon (state, dropped slots, `group_abandoned`) in every transaction that clears the task's lease (below). A repeat on an `abandoning` group whose task's `lease_actor_id` is null applies it; otherwise idempotent on an `abandoning` or `abandoned` group. |
+| `abandon_group(group, reason)` | the creator or a trusted actor | On a `finished` group with no selection: with `lease_actor_id` null, `finished` to `abandoned` and `group_abandoned` recorded; with it set, refused: the lease may be a `pickup` or a single dispatch (allowed once the group is `finished`), or a group job whose slot ended by its attempt upload while its release has not reached the server, and the event would end that holder's lease check. Refused on a group with a selection. With the task's `lease_actor_id` null: `open` to `abandoned`, `planned` slots dropped, `group_abandoned` recorded. With it set (a live lease, or a lapsed one not yet swept): `open` to `abandoning` with the reason stored on the group row and no task event; the server then refuses every first slot claim and `add_group_jobs`, and applies the abandon (state, dropped slots, `group_abandoned`) in every transaction that clears the task's lease (below). A repeat on an `abandoning` group whose task's `lease_actor_id` is null applies it; otherwise idempotent on an `abandoning` or `abandoned` group. |
 | `add_group_jobs(group, request, workers, replaces?)` | the creator or a trusted actor | Adds `planned` slots (section 4). Refused while the task's `lease_actor_id` is set, once the group has a selection, on an `abandoning` or `abandoned` group, and on a `finished` group while the task has another `open` or `abandoning` group. `request` is an id the client writes to the group file before the call. A known `request` is answered before any other check: a repeat with the same arguments returns the slots it added and records no event, so a call that got no response can be sent again without adding slots twice; a repeat with other arguments is refused. |
 
 At most one group per task is `open` or `abandoning` at a time.
@@ -744,7 +753,12 @@ the caller's customer visibility, `tasks.rs:141-154`), and would read
 branch name. A Claude Code worker also has the MCP servers of the profile
 it runs in, and calls them as the profile's actor, which can be the lead's
 own (`docs/design.md:1231-1236`), so the server cannot tell those reads
-from the lead's.
+from the lead's. The same route allows writes: a worker running in the
+lead's profile can call the `autobahn` server's `abandon_group` as the
+group's creator, or `review_attempt` on an earlier slot's attempt. The
+worker's own autobahn-client refuses `cancel_job` (section 2,
+implementation task 3), which covers only that client. `select_attempt`
+is refused while a job holds the lease (section 5).
 
 So in stage 1 the order of the jobs can change their results: the second
 worker can see, and copy or avoid, the first worker's solution. Stage 2
@@ -802,9 +816,26 @@ a listing of `<state_dir>/jobs`, a read of its files and a `get_task` or
 is in the job's own branch name.
 
 The attempt records each match as `{job, source}` in `sibling_refs`.
-`source` is `server` when the id appeared in the result of an autobahn
-MCP tool call, and `other` for any other tool call or text. `server`
-matches are expected: `get_task` returns the task's history by default
+`source` is one of:
+
+- `server`: the id is in the result of a tool call to one of the MCP
+  servers named in client.toml's new `autobahn_mcp_servers` (default
+  `["autobahn", "autobahn-client"]`, the names docs/agents.md
+  registers). In claude-stream-json that is a `tool_use` named
+  `mcp__<server>__<tool>` and its `tool_result`, so the client's own
+  `job_status`, which lists recently finished jobs, counts as `server`;
+- `other`: the id is in the result of any other tool call, including a
+  shell command such as `git fetch`, `ls` or a `curl` to the server's HTTP
+  API;
+- `unclassified`: the id is in text that is not a tool result (a
+  subagent's summary, the model's own text), or in a trajectory format
+  with no rule. pi-session-jsonl has no rule yet: the repository's only pi
+  fixture (`crates/autobahn-types/tests/fixtures/pi-large-tool-result.jsonl`)
+  has no MCP call, so implementation task 3 captures one before writing
+  the parser, and until then pi tool results are classified by tool name
+  only when the name is a built-in (`bash`, `read`, `edit`, `write`).
+
+`server` matches are expected: `get_task` returns the task's history by default
 (`mcp.rs:634`), and every `task_claimed` event carries the claiming job's
 id as `agent.session_id` (`tasks.rs:653`), so a worker that orients with
 `get_task` sees every earlier slot's job id. `sibling_refs` is `[]` when
@@ -819,8 +850,8 @@ exist when a job ends, so an attempt in slot 0 cannot match.
 
 Reopen condition: among the attempts in slot 1 or later of the first 20
 groups, if more than one in ten has an `other` match in `sibling_refs`,
-owner question 3 is asked again with the counts of `other` and `server`
-matches.
+owner question 3 is asked again with the counts of `other`, `server` and
+`unclassified` matches.
 
 What stage 1 gives a consumer besides `sibling_refs`: each attempt in
 `get_group` and in `groups.jsonl` carries its `slot` and `started_at` (the
@@ -1271,10 +1302,10 @@ its acceptance criteria when filed.
    that a trajectory containing an earlier slot's job id records it with
    its source, one containing only its own branch name records `[]`, the
    search runs for an attempt built by recovery, and an attempt built
-   while the server is unreachable still gets the full list; `cancel_job`
-   on a group id refused in a worker's client (`refuse_in_worker`,
-   `mcp.rs:138-147`), since it abandons the group with the client's own
-   token. Tests for
+   while the server is unreachable still gets the full list; a test
+   that `cancel_job` with a group id is refused in a worker's client by
+   the existing `refuse_in_worker` check
+   (`crates/autobahn-client/src/mcp.rs:292-301`, called at `470`). Tests for
    each release path (finish, the
    fallback `write_handoff`, the stop path, recovery, a resumed
    `release.pending.json`, an interrupted dispatch) showing the handoff
@@ -1326,11 +1357,13 @@ the one prompt but not the simultaneous start.
 ### 2. When to build stage 2
 
 The statistic is the time stage 2 would save per group, defined in
-"Success criterion and non-goals": for two jobs, the shorter job's span
-plus one resume interval. The lead can compute it for every twin pair from
-task events now, whether or not the twins overlapped. A ratio of stage 1
-to stage 2 time is not used: for two jobs it lies between 1 and 2 and
-measures how equal the two spans are.
+"Success criterion and non-goals": for two jobs, at most the shorter job's
+span plus one resume interval, and only for two workers with their own
+`max_jobs` capacity and their own inference engines. The lead can compute
+it for every twin pair from task events now, leaving out same-worker pairs
+and reporting pairs that overlapped separately. A ratio of stage 1 to
+stage 2 time is not used, because it mostly measures how equal the two
+spans are.
 
 1. Build stage 2 when the median saving over the twin pairs is above a
    limit the owner sets, for example 30 minutes, and check again with the
@@ -1360,14 +1393,15 @@ exposure.
 2. Option 1, and remove an ended slot's worktree and `trajectory/` before
    the resume pass starts the next slot. Cost: it narrows the filesystem
    route in stage 1 only, not git or the server, and not in stage 2.
-   `worker.log` and a Claude Code worker's saved session stay unless the
-   worker command also gets `--no-session-persistence` (section 3). The
+   `worker.log` stays unless the option also removes it, and a Claude
+   Code worker's saved session stays unless the worker command gets
+   `--no-session-persistence` (section 3). The
    earlier trajectory is deleted before the gc retention, and for a project
    not opted in to training the server has no copy, so it is lost.
 3. Require per-job isolation (a separate user or container per job, with
    no access to the profile's MCP servers, and the server refusing worker
-   reads of an open group) before the trial uses groups. Cost: a sandbox design that does not exist and is not part
-   of this one; the trial keeps twin tasks, with the same exposure, until
+   reads and writes of an open group) before the trial uses groups. Cost: a
+   sandbox design that does not exist and is not part of this one; the trial keeps twin tasks, with the same exposure, until
    it ships.
 
 ### 4. How much ranking `select_attempt` requires
