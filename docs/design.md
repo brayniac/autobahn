@@ -5191,8 +5191,8 @@ supervisor in the worker stage starts the stop path; one in `finishing` or
 gets as far as the grace period lets it. After the restart nothing runs
 until a client starts, which can be hours later, or until
 `autobahn-client service` starts at login (The client service, AB-51); the
-startup scan then finds every job not `done` with a free lock and starts a recovery for
-each (subsection 2, "Who finds dead jobs").
+startup scan then finds every job not `done` with a free lock and starts a
+recovery for each (subsection 2, "Who finds dead jobs").
 
 What each recovery finds:
 
@@ -5788,121 +5788,185 @@ ago. On a machine with old jobs the first sweep can free most of `jobs/`.
 ### The client service (AB-51)
 
 Job supervisors outlive the client (stage 1), and recovery finishes a dead
-supervisor's job (stage 2, AB-52). What starts that work is still a running
-MCP client: its start-up task (`main.rs`), its `job_status`, `wait_job` and
-`dispatch` calls, and its loops. After a reboot or crash with no session
-open, nothing recovers a dead job, sends a kept release, uploads a pending
-attempt, completes a checkpoint record or resumes a parked experiment until
-someone opens a session (S10). On 2026-12-13 a reboot left jobs that way
-for hours. `autobahn-client service` runs that work with no session.
+supervisor's job (stage 2, AB-52). What starts that work is a running MCP
+client: its start-up task (`main.rs`), its `job_status`, `wait_job` and
+`dispatch` calls, and its loops. With no session open, after a reboot or
+when a supervisor crashes, nothing:
+
+- recovers a dead job. A worker still running after its supervisor died is
+  not watched: its deadline is not enforced and its lease is not renewed,
+  so the sweeper returns the task to `ready`, where it can be dispatched
+  again while the first worker runs;
+- sends a kept release, so the task's lease lapses instead;
+- uploads a pending attempt, so its usage is missing from the server;
+- completes a checkpoint record;
+- resumes a parked experiment task.
+
+Each waits for the next session, which can be hours away on a machine where
+no lead is working. `autobahn-client service` runs that work with no session.
+
+The 2026-12-11 entry `docs/journal/2026-12-11-experiment-resume-loop.md`
+ruled out "a LaunchAgent/systemd installer with a token file", because the
+token needs writing once per machine and keeping rotated, and a resumed
+attempt waits for a lead's review anyway. Its reopen condition was that
+leads need work done on a machine where no session is connected for hours.
+The owner's rescope of AB-51 on 2026-12-14 asks for this service, which
+meets that condition. The rotation cost stays: a rotated token must be
+written to the env file again (Install, below). A resumed dispatch from the
+service spends the worker's billing with no lead present; its attempt still
+waits for a lead's review.
 
 #### The command
 
 `autobahn-client service [--env-file F] [--config C] [--state-dir D]
-[--server URL] [--token T] [--every SECS]` is not an MCP server: it reads
-nothing on stdin and takes no `--agent`. `--config`, `--state-dir`,
-`--server` and `--token` default as the MCP client's do (`AUTOBAHN_CONFIG`,
-`AUTOBAHN_STATE_DIR`, `AUTOBAHN_URL`, `AUTOBAHN_TOKEN`, then client.toml's
-`server`). It:
+[--server URL] [--token T] [--machine M] [--every SECS] [--once]` is not an
+MCP server: it reads nothing on stdin and takes no `--agent`. `--config`,
+`--state-dir`, `--server` and `--token` default as the MCP client's do
+(`AUTOBAHN_CONFIG`, `AUTOBAHN_STATE_DIR`, `AUTOBAHN_URL`, `AUTOBAHN_TOKEN`,
+then client.toml's `server`). It:
 
-1. Reads `--env-file`, if given, before anything reads the environment
-   (below), and sets each variable in its own environment.
+1. Reads `--env-file`, if given, in `main` before the runtime starts (so
+   `set_var` runs with one thread), and sets each variable in its own
+   environment.
 2. Exits 2 in a dispatched worker's environment (`AUTOBAHN_WORKER` set), as
    the MCP client skips its start-up work there.
 3. Takes `<state_dir>/service.lock` (`procs::try_lock`, held for the
    process's life). If another process holds it, it logs that a service
    already runs on this state directory and exits 0.
-4. Runs one pass (below), then spawns the two loops the MCP client spawns:
-   the `[resume.projects]` passes (`experiment::resume_configured_every`,
-   every `[resume] interval_minutes`) and the hourly job-directory sweep
-   (`Dispatcher::sweep_job_dirs`).
-5. Every `--every` seconds (default 60): re-reads client.toml
-   (`Dispatcher::refresh`), checks its binary (Upgrade, below), and runs a
-   pass. Passes run one after another; a long pass delays the next.
+4. Runs one pass (below), then spawns two loops: the `[resume.projects]`
+   passes (`experiment::resume_configured_every`, every `[resume]
+   interval_minutes`) and the hourly job-directory sweep
+   (`Dispatcher::sweep_job_dirs`). The MCP client's third loop, for kept
+   releases (`resume_kept_releases_every`), is not needed: every pass sends
+   them.
+5. Every `--every` seconds (default 60): checks its binary and env file
+   (Upgrade, below), re-reads client.toml (`Dispatcher::refresh`), and runs
+   a pass. Passes run one after another; a long pass delays the next.
 
-A pass is the MCP client's start-up work, in the same order:
+With `--once` it runs one pass, one `[resume.projects]` pass and one sweep,
+then exits 0. That form is for a launchd `StartInterval` job or a systemd
+timer (Ruled out, below).
 
-1. complete the checkpoint records of the service's server and actor
+A pass (`service::pass`) is the MCP client's start-up work:
+
+1. start a recovery for every job whose supervisor lock is free and whose
+   phase is not `done`. The service leaves a job whose worker's token does
+   not resolve from its config and environment
+   (`Dispatcher::recover_dead_jobs_with_tokens`) and logs it once: a
+   recovery without the token pushes, releases and uploads nothing (S5
+   step 4) and ends the job, so an MCP client that has the token would
+   never get it. An MCP client still recovers every job, as before;
+2. complete the checkpoint records of the service's server and actor
    (`checkpoints::resume`);
-2. start a recovery for every job whose supervisor lock is free and whose
-   phase is not `done` (`Dispatcher::recover_dead_jobs`);
 3. send kept releases (`release.pending.json`);
 4. upload pending attempts (`attempt.pending.json`).
 
-Steps 3 and 4 use a 10 s retry budget per job (`RUNNING_RESUME_BUDGET`, as
-the running client's kept-release loop does), at start as well as later: the
-pass repeats every minute, and at boot the service can start before the
-network is up, where the MCP client's 15-minute supervisor budget per file
-would hold the pass for 15 minutes per pending attempt.
+Recovery comes first because starting it needs no response from the
+server. Steps 2 to 4 are retried under the supervisor's policy with its
+budget cut to 10 s (`RUNNING_RESUME_BUDGET`, as the running client's
+kept-release loop does), at start as well as later: the pass repeats every
+minute, and at boot the service can start before the network is up, where
+the 15-minute supervisor budget would hold the pass for 15 minutes per
+pending file. An MCP client's start runs the same function
+(`Mode::ClientStart`) with its own budgets, unchanged.
 
-The MCP client is unchanged: it still does its start-up work and runs its
-loops. A machine without the service behaves as before. With both, the work
-is done by whichever process gets each lock first (Coexistence, below).
+After each pass the service writes the time to
+`<state_dir>/service/heartbeat`, so a person or a later check can tell a
+service that has stopped passing.
+
+The MCP client otherwise is unchanged: it still does its start-up work and
+runs its loops. A machine without the service behaves as before. With both,
+the work is done by whichever process gets each lock first (Coexistence,
+below).
 
 #### Configuration, state directory and token
 
 The service is configured by the same variables as the MCP client of the
-profile it serves, plus the ones a worker needs. `--env-file` holds them, one
-`NAME=VALUE` per line; blank lines and lines starting with `#` are skipped. A
-variable in the file replaces the inherited one. An env file, rather than the
-unit's own environment settings, because:
+profile it serves, plus the ones a worker needs. `--env-file` holds them.
+Format: one `NAME=VALUE` per line, split at the first `=`; `NAME` is
+`[A-Za-z_][A-Za-z0-9_]*`; the value is the rest of the line with no quoting,
+escaping or trimming; blank lines and lines whose first non-blank character
+is `#` are skipped; any other line without `=` makes the file unreadable. It
+is not a systemd `EnvironmentFile=`, which unquotes. A variable in the file
+replaces the inherited one. An env file, rather than the unit's own
+environment settings, because:
 
-- launchd has no environment-file directive, and a plist in
-  `~/Library/LaunchAgents` is created mode 0644, so a token written into it
-  is readable by other local users. `service install` writes the env file
-  mode 0600.
+- launchd has no environment-file directive, and its `EnvironmentVariables`
+  would put the token in the plist under `~/Library/LaunchAgents`, which
+  other software reads as configuration. The env file is mode 0600 in the
+  state directory.
 - Dispatch and recovery take a worker's variables from the client's
   environment (`Dispatcher::worker_env`, `WorkerConfig::resolve_token`): a
   worker's `env` names (`CLAUDE_CONFIG_DIR` among them) and `token_env`.
-  The service must have them for a resumed dispatch to run, and for a
-  recovery or a kept release to act with the worker's token.
+  The service needs them for a resumed dispatch to run, and for a recovery
+  or a kept release to act with the worker's token.
 
 The token is `AUTOBAHN_TOKEN`: the token of the profile's MCP registration,
 so the service acts as the same actor. Checkpoint records are completed only
 for the actor that wrote them, and the resume pass reads tasks with this
 token; the workers claim with their own tokens from `[workers]`.
 
+What the service cannot use is waited out, not exited on: with no token,
+with a client.toml that does not parse, or with an env file that cannot be
+read, it logs the error once and tries again every interval, until the file
+is fixed or the binary or env file changes (which restarts it). An exit
+would make launchd or systemd start it again every 10 s.
+
 #### Install
 
 `autobahn-client service install [--name N] [--every SECS] [--env NAME]...
-[--print] [--force]`, run in the environment of the profile it serves (a
-shell with that profile's `AUTOBAHN_TOKEN`, `AUTOBAHN_CONFIG`,
-`AUTOBAHN_STATE_DIR` and `CLAUDE_CONFIG_DIR`):
+[--token-stdin] [--print] [--force] [--kind launchd|systemd]`, run in the
+environment of the profile it serves (a shell with that profile's
+`AUTOBAHN_CONFIG`, `AUTOBAHN_STATE_DIR`, `CLAUDE_CONFIG_DIR` and the `PATH`
+its workers need):
 
-1. Loads client.toml and refuses without `AUTOBAHN_TOKEN`.
+1. Loads client.toml and refuses without a token: `AUTOBAHN_TOKEN`, or the
+   first line of stdin with `--token-stdin` (so the token is not in the
+   shell's history).
 2. Writes `<state_dir>/service/env`, mode 0600, with the variables set in
-   its environment out of: `AUTOBAHN_TOKEN`, `AUTOBAHN_URL`,
-   `AUTOBAHN_CONFIG`, `AUTOBAHN_STATE_DIR`, `AUTOBAHN_MACHINE`, `HOME`,
-   `PATH`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `TMPDIR`,
-   `CLAUDE_CONFIG_DIR`, `SYSTEMSLAB_URL`, `RUST_LOG`, every worker's `env`
-   names and `token_env`, and each `--env` name. `AUTOBAHN_CONFIG` and
+   its environment out of: `dispatch::BASE_ENV` (what every worker gets:
+   `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LC_ALL`, `LC_CTYPE`,
+   `TERM`, `TMPDIR` and the `XDG_*_HOME` four), `AUTOBAHN_TOKEN`,
+   `AUTOBAHN_URL`, `AUTOBAHN_CONFIG`, `AUTOBAHN_STATE_DIR`,
+   `AUTOBAHN_MACHINE`, `CLAUDE_CONFIG_DIR`, `SYSTEMSLAB_URL`, every worker's
+   `env` names and `token_env`, and each `--env` name. `AUTOBAHN_CONFIG` and
    `AUTOBAHN_STATE_DIR` are written as the resolved absolute paths even when
-   unset. It prints the names it wrote (no values) and the names a worker
-   lists that are not set. `PATH` matters most on macOS: launchd starts an
-   agent with `/usr/bin:/bin:/usr/sbin:/sbin`, which has no `claude`, `pi`,
-   `git` from Homebrew or `systemslab`.
+   unset. `RUST_LOG` is written only when named with `--env`, since
+   supervisors inherit the service's environment. It prints the names it
+   wrote (no values) and the names a worker lists that are not set.
+   `SSH_AUTH_SOCK` is not written: on macOS its path changes at each boot.
+   Install prints a reminder to check that a push works from the service's
+   environment.
 3. Writes the unit for the platform, naming the binary by its absolute path
    (`std::env::current_exe` at install):
    - macOS: `~/Library/LaunchAgents/autobahn.client.<name>.plist` with
-     `ProgramArguments` = the binary, `service`, `--env-file <file>`
-     (and `--every` when given); `RunAtLoad` true; `KeepAlive` =
-     `{ SuccessfulExit = false }`; `AbandonProcessGroup` true; and
-     `StandardOutPath` and `StandardErrorPath` =
+     `ProgramArguments` = the binary, `service`, `--env-file <file>` (and
+     `--every` when given); `RunAtLoad` true; `KeepAlive` =
+     `{ SuccessfulExit = false }`; `AbandonProcessGroup` true;
+     `ProcessType` `Interactive`; `SoftResourceLimits.NumberOfFiles`
+     65536; and `StandardOutPath` and `StandardErrorPath` =
      `<state_dir>/service/service.log`.
    - Linux: `~/.config/systemd/user/autobahn-client-<name>.service` (or
      under `$XDG_CONFIG_HOME`) with `ExecStart` the same command,
-     `Restart=on-failure`, `RestartSec=10`, `KillMode=process`, and
-     `WantedBy=default.target`.
-4. Prints the commands that load it (`launchctl bootstrap gui/<uid>
-   <plist>`; `systemctl --user daemon-reload` and `systemctl --user enable
-   --now <unit>`, and `loginctl enable-linger` for a start at boot). It does
-   not run them, so install changes only files and can be re-run.
+     `Restart=on-failure`, `RestartSec=10`, `KillMode=process`,
+     `LimitNOFILE=65536`, and `WantedBy=default.target`.
+4. Prints the commands that load it (`launchctl bootout` then `launchctl
+   bootstrap gui/<uid> <plist>`; `systemctl --user daemon-reload`,
+   `systemctl --user enable --now <unit>`, and `loginctl enable-linger`).
+   It does not run them, so install changes only files and can be re-run.
 
 `--name` defaults to the state directory's last path component
 (`autobahn` for `~/.local/state/autobahn`). Install refuses to replace an
-existing unit whose env-file path is another state directory's, unless
+existing unit that does not name this state directory's env file, unless
 `--force`. `--print` writes nothing and prints the env file with the token's
 value replaced by `<redacted>`, then the unit.
+
+Supervisors and workers started by the service inherit the unit's
+resources. `ProcessType` unset would give the agent launchd's background
+limits, which throttle CPU and I/O (`man launchd.plist`), and launchd's
+default soft open-file limit for an agent is 256 (`launchctl limit
+maxfiles`), too few for a build. The MCP client's workers inherit the
+session's limits instead.
 
 `AbandonProcessGroup` and `KillMode=process` keep the service's stop from
 killing what it started. Supervisors and recoveries call `setsid`, so they
@@ -5916,21 +5980,28 @@ LaunchDaemon would run before login, but in the system domain, without the
 user's login keychain; I don't know whether Claude Code's subscription
 credentials on macOS can be read from there, so the design does not use one.
 Linux: when the user's systemd manager starts, at the first login, or at
-boot with `loginctl enable-linger`.
+boot with `loginctl enable-linger`. Without linger the user manager stops
+at the last logout and, I expect (not tested), takes the unit's cgroup with
+it, including the supervisors and workers the service started; jobs
+started from a session survive logout under the default
+`KillUserProcesses=no`. Install prints `loginctl enable-linger` for that
+reason.
 
 #### Coexistence with MCP clients
 
 The service and any number of MCP clients run on one state directory. Every
-piece of start-up work already runs in several processes at once whenever two
-sessions of one profile are open, and each is guarded per job, per record or
-per project. The service adds a third process of the same kind; it adds no
-new kind of concurrent access. Each place:
+piece of start-up work already runs in several processes at once whenever
+two sessions of one profile are open, and each is guarded per job, per
+record or per project. The service adds a third process that takes the same
+locks. It differs from an MCP client in one way, its environment, which is
+the env file: a job whose worker token the service lacks is left to MCP
+clients (The command, pass step 1). Each place:
 
 | Work | Guard | Two processes at once |
 | --- | --- | --- |
 | Checkpoint records (`checkpoints::resume`) | Each record's `.lock`, held by `checkpoint` for its whole call; `resume` skips a record whose lock is held (`try_lock`). | One completes the record. A `checkpoint` in progress holds the lock, so the service never completes a record under it. A retried `checkpoint` after the service completed its record finds the handoff recorded and returns it, as after a client start. |
 | Recovery (`recover_dead_jobs`, `job_status`, `wait_job`, `dispatch`) | `supervisor.lock`, taken with `flock(LOCK_NB)` by the finder and passed to the recovery process, which holds it to the end; then the task lock, waited for up to 60 s. | One recovery per job. A finder that loses the lock starts nothing. |
-| Kept releases (start and `resume_kept_releases_every`) | `supervisor.lock`, held for the release's calls; a held lock is retried for `RESUME_LOCK_WAIT` (1 s), then left. | One sends it. The other skips the job, or finds the file gone. |
+| Kept releases (start, `resume_kept_releases_every`, each pass) | `supervisor.lock`, held for the release's calls; a held lock is retried for `RESUME_LOCK_WAIT` (1 s), then left. | One sends it. The other skips the job, or finds the file gone. |
 | Pending attempts (`resume_pending_attempts`) | `supervisor.lock` only to read that the job is `done`; the upload runs without it. | Both can send one file. The server stores one attempt per idempotency key and returns it to the second send; each removes the file, and a missing file is ignored. `clean_stale_tmp` removes only temporary files older than 600 s; a writer renames its temporary file within one call. |
 | `[resume.projects]` pass | `<state_dir>/experiments/<PROJECT>/lock`; `resumed.json`; the claim `dispatch` makes before it returns; `dispatch` refusing a task with an unfinished job. | One pass per project at a time; the other logs a skip. A task is dispatched once. |
 | Job-directory sweep | `gc.lock` per state directory. | The second sweep does nothing. |
@@ -5940,9 +6011,9 @@ new kind of concurrent access. Each place:
 Not start-up work and untouched: `notices` (run by a hook in a session) and
 `mark_reported`. The service reports nothing to sessions.
 
-A test starts the service and an MCP client on one state directory with a
-dead supervisor's job, and checks that one recovery ran: one attempt and
-one recovery handoff on the task.
+A recovery that gets no response to `whoami` records a warning on the job.
+The service starts one each pass while the server is down, so the warning
+replaces the previous one of its kind instead of adding another.
 
 #### Several profiles
 
@@ -5976,40 +6047,59 @@ nothing new.
 
 Logs go to stderr, filtered by `RUST_LOG`, default `info` for the service
 (the MCP client's default is `warn`, since its stderr goes to the agent's
-log). Each pass that did something logs one line per recovery started,
-release sent and attempt uploaded; a resume pass logs as described in
-"Park and resume". On macOS launchd appends stderr to
-`<state_dir>/service/service.log`, which nothing rotates. With the server
-down, each pass logs one warning per pending file, about 100 bytes, so a
-week of a 60 s pass with ten pending files adds about 10 MB. On Linux the
-journal keeps it.
+log). A pass logs each checkpoint record, release and attempt it
+completes, and each job it leaves for want of a token once; recoveries log
+to their job's `supervisor.log`; a resume pass logs as described in "Park
+and resume". On macOS launchd appends stderr to
+`<state_dir>/service/service.log`. Before each pass the service empties
+that file when it is over 16 MiB (`LOG_LIMIT`), and only when stderr is a
+regular file opened with `O_APPEND`, so the next line starts the file
+again. On Linux the journal keeps the log.
+
+With the server down, each server call of a pass logs a warning per retry
+(`Tracker::retrying`), several per call, and an unreachable host costs at
+least the 30 s first-try timeout (`tracker::try_timeout`) even under the
+10 s budget. A pass with N pending files then takes about N × 30 s and logs
+about 1 KB per file. With ten pending files that is about 14 MB a day,
+which the 16 MiB limit bounds.
 
 #### Upgrade
 
-At start the service records the path of its binary (`current_exe`) and
-the file's device, inode, size and modification time. Before each pass it
-reads them again from that path; if any differs, or the file is gone, it
-logs that its binary changed and exits with status 75. launchd
+At start the service records the path of its binary (`current_exe`) and of
+its env file, with each file's device, inode, size and modification time.
+Before each pass it reads them again from those paths; if any differs, or a
+file is gone, it logs which and exits with status 75. launchd
 (`KeepAlive.SuccessfulExit = false`, restarted after its 10 s throttle) and
-systemd (`Restart=on-failure`, `RestartSec=10`) start the new binary. The
-path is recorded at start because on Linux `current_exe` names the deleted
-file after `cargo install` replaces it. Recoveries and resumed dispatches
-run the client's binary by its path (`supervisor_program`), so a recovery an
-old service started runs the old binary to its end and later ones run the
-new binary, as with an MCP client. A pass interrupted by the exit is
-interrupted between server calls or git commands each of which is safe to
-repeat (Interrupted tool calls); the next service's first pass repeats it.
+systemd (`Restart=on-failure`, `RestartSec=10`) start it again, with the
+new binary and env file. The path is recorded at start because on Linux
+`current_exe` names the deleted file after `cargo install` replaces it.
+The exit happens between passes; the `[resume.projects]` and sweep loops
+run concurrently and can be stopped in the middle of a step, each of which
+is safe to repeat (Interrupted tool calls), and the next service repeats
+it.
+
+Recoveries and resumed dispatches start the supervisor from
+`supervisor::own_program`: on Linux `/proc/self/exe`, the running image; on
+macOS the path. A recovery started by an old service runs the old binary to
+its end. On Linux, later ones from the same old service run the old image
+too, until it exits at the next pass.
+
+A binary replaced in place, or one macOS kills for its code signature
+after the file changes, ends the service without the exit-75 path. launchd
+restarts it, since a kill is not a successful exit; the step it was in is
+repeated by the next pass. If launchd fails to spawn the new binary, the
+service stays down; `service/heartbeat` stops advancing and nothing
+reports it yet (Left out, below).
 
 #### When the server is unreachable
 
-The service does not exit. Each step ends within its budget and leaves its
-file or job for the next pass: a checkpoint record stays; a recovery exits
-at its resume point after its retry budget (S2 step 5), and the next pass
-starts another, one at a time per job by the lock; a kept release or
-pending attempt is tried for 10 s per pass; a resume pass that cannot list
-tasks logs it. The sweep needs no server. So a pass with the server down
-takes about 10 s per pending file, and the work completes within one
-interval of the server coming back.
+The service does not exit. Each step leaves its file or job for the next
+pass: a checkpoint record stays; a recovery exits at its resume point after
+its retry budget (S2 step 5), and a later pass starts another, one at a
+time per job by the lock; a kept release or pending attempt is tried under
+the 10 s budget per pass; a resume pass that cannot list tasks logs it. The
+sweep needs no server. The work completes within one interval of the
+server coming back, plus the time of the pass.
 
 #### Review panels
 
@@ -6019,12 +6109,21 @@ long-lived process per state directory that has the repositories, the
 config and a loop. The runner protocol already lets several runners
 coexist (a conditional take-over on `panels.runner` and
 `panels.heartbeat_at`), so it can run in the service and in MCP clients
-alike. The hook is the list of loops the service spawns at start
-(`service::spawn_loops`): the panel runner would be one more, with the
-panel actor's token from client.toml's `[panel]`.
+alike. The hook is `service::spawn_loops`, which spawns the loops the
+service runs beside its passes: the panel runner would be one more, with
+the panel actor's token from client.toml's `[panel]`.
 
 #### Ruled out
 
+- A launchd `StartInterval` job or systemd timer running one pass and
+  exiting, as the default. It would read the binary and env file afresh
+  each run, removing the exit-75 check and the long-lived log. It is not
+  the default because the panel runner needs a long-lived process (it
+  writes a heartbeat every minute and holds leases across rounds), and
+  `[resume] interval_minutes` and the hourly sweep would need their own
+  timestamps between runs. `--once` exists, so switching is a change to
+  the unit file. Reopen if the long-lived form shows restart or upgrade
+  trouble on macOS.
 - Moving `dispatch`, `wait_job` and `job_status` into the service as an RPC
   target. Supervisors own jobs and the MCP client calls them directly;
   nothing in this design needs a call to go through the service. Reopen if
@@ -6040,18 +6139,38 @@ panel actor's token from client.toml's `[panel]`.
   `launchctl` and `systemctl` and be untestable without them. Reopen if
   people forget the load step.
 
+#### Left out
+
+- Reporting a stopped service: `notices` could warn when a unit is
+  installed and `service/heartbeat` is older than a few intervals.
+- Reporting an env file that lacks a variable the current client.toml's
+  workers need, beyond the per-job log line.
+- Checking at install that a push works from the service's environment.
+
 #### Tests
 
+In `crates/autobahn-client/tests/supervisor.rs`:
+
 - A job whose supervisor was SIGKILLed is recovered by a service started
-  afterwards with no MCP client, and its attempt is uploaded.
+  afterwards with no MCP client and its tokens in an env file, and its
+  attempt is uploaded.
 - A parked experiment task in `[resume.projects]` is dispatched again by the
   service with no MCP client.
 - The service and an MCP client started on one state directory with a dead
-  supervisor's job: one recovery, one attempt.
-- A second service on one state directory exits 0; the service exits 2 in
-  a worker's environment; a changed binary makes it exit 75.
-- `service install --print` writes nothing and redacts the token; install
-  writes the env file mode 0600 and a unit naming it.
+  supervisor's job: one release after the job's claim, one attempt.
+- A service whose env file lacks the worker's token leaves the job, logs it
+  once, and an MCP client then recovers it in full.
+- A client.toml that does not parse is waited out, and a change to the env
+  file exits 75; a changed binary exits 75; a second service exits 0; the
+  service exits 2 in a worker's environment.
+
+In `crates/autobahn-client/tests/service_install.rs`: `--print` writes
+nothing and redacts the token; install writes the env file mode 0600 and a
+unit naming it, for both kinds; `--token-stdin`; refusing a unit for
+another state directory without `--force`; refusing without a token.
+
+Not tested: loading either unit into launchd or systemd, a worker's limits
+under launchd, and linger.
 
 ## Maintainer
 
