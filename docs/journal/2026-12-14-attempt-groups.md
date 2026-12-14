@@ -16,6 +16,9 @@ longer needs a twin task per problem and the attempts become preference
 data. Design only in this entry; the implementation tasks are listed in
 `docs/attempt-groups.md`.
 
+The first draft (224f4bc) ran jobs concurrently under a group lease. Its
+design review returned fix first, which led to the two-stage design.
+
 Outcome open: the design is written and waits for a `/cs:review` and the
 owner's approval.
 
@@ -27,38 +30,58 @@ owner's approval.
 - `2026-11-30-concurrent-dispatch-warnings.md` (shipped) and AB-193 (open)
   cover branch-config warnings between concurrent jobs. Group jobs always
   run concurrently in one repository, so AB-193 is listed as a dependency.
-- No `no-go` entry covers multi-worker dispatch
-  (`grep -rli 'twin\|several workers' docs/journal/` matched none on
-  2026-12-14).
+- No `no-go` entry covers multi-worker dispatch. `grep -rli 'twin\|several workers' docs/journal/`
+  matches three entries on 2026-12-14, each incidentally ("contextWindow"
+  contains "twin"; the memory-growth no-go says "several workers were").
 
 ## Decisions (proposed, for the owner)
 
-- Group lease held by the dispatching actor, with one job lease per job.
-  No task lease while a group runs is ruled out: every check that keeps a
-  second actor off a task reads `tasks.lease_actor_id`
-  (`docs/attempt-groups.md` section 1).
-- Group handoffs are not the task's current handoff until a selection
-  writes one, so the last job to end does not become the next base.
-- Each group job's branch is `task/<ref>-<job id>` from the base commit;
-  no group job pushes to `task/<ref>`. The job-branch record rule already
-  matches that name (`docs/design.md`, "Shared repository state").
-- The task moves to review when the last job ends.
-- `select_attempt` is a separate call from `review_attempt`, with a ranking
-  in tiers; a first tier of more than one is a tie.
+- Two stages. Stage 1 runs a group's jobs one after another, each under the
+  ordinary task lease, so leases, task locks and recovery (S1-S14) do not
+  change. Stage 2 (concurrent jobs under job leases) is designed in outline
+  and built only if stage 1's wall time is a problem. Reason: the design
+  review of 224f4bc found that concurrent jobs under a group lease break
+  recovery in four ways (a shared task lock blocks a finder's recovery,
+  `supervisor.rs:618-622` and `4738-4760`; a swept job lease has no
+  re-claim; S1's history check has no job counterpart; the lead's actor
+  could still write as the holder).
+- Group handoffs are never the task's current handoff, so the next job of
+  the group starts from the group's base with the group's prompt; every
+  newest-handoff query skips them.
+- A `handoff: latest | none` argument, required as `none` when `base`
+  differs from the latest handoff's commit, so the prompt never describes
+  work the worktree lacks.
+- Each group job's branch is `task/<ref>-<job id>` from the base commit; no
+  group job pushes to `task/<ref>`.
+- `select_attempt` is separate from `review_attempt`, ranks accepted
+  attempts in tiers (a first tier of more than one is a tie), and writes
+  the task's current handoff directly. It deletes nothing; `complete`
+  deletes the not-chosen branches, so a later selection can still name any
+  attempt.
+- Group attempts leave the existing `dpo_attempts.jsonl` pass, which would
+  otherwise pair replaced and failed attempts (`dataset.rs:267-269`), and
+  get a pass driven by the selection.
 - No per-job seed or temperature: neither `pi --help` nor `claude --help`
   offers one (checked 2026-12-14). Reopen condition in the doc, section 6.
-- No linking of existing `trial-twin` tasks: twins differ in ref and title,
-  so they share no prompt and cannot form a group or a pair.
+- No linking of existing `trial-twin` tasks: twins differ in ref, title and
+  body, so they share no prompt and cannot form a group or a pair.
 
 ## Ruled out
 
-- No task lease while a group runs (above).
-- Moving the task to review when the first job ends: a reviewer would have
-  to claim a task other jobs still push to.
+- No task lease while a group runs: every check that keeps a second actor
+  off a task reads `tasks.lease_actor_id`.
+- One task-lock description shared by a concurrent group's supervisors: a
+  finder's recovery takes the lock through a new description and marks
+  its lease lost after 60 s.
+- In stage 1, holding the task out of review until the last job ends: each
+  job is an ordinary job and moves the task as today; the group's state
+  says whether the group is complete, and `complete_task` to `done` is
+  refused while it is `open`.
 - Group dispatch for experiment tasks: park and resume re-dispatch one job.
-  Reopen when a trial compares experiment workers.
+  Reopen when a model trial compares experiment workers.
 
 ## Left to do
 
-- `/cs:review` of the design, owner approval.
-- File the eight implementation tasks in the doc's last section.
+- A second `/cs:review` of the revised design, then owner approval,
+  including whether to build stage 2.
+- File the eight stage 1 implementation tasks in the doc's last section.
