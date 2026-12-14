@@ -265,7 +265,7 @@ done on its branch: migration 0018
 `tasks.rs`, `handoffs.rs` and `training.rs`. The design text moved into
 `docs/design.md`, "Attempt groups", with an "As built" subsection for what
 the implementation settled; `docs/attempt-groups.md` is a pointer.
-`crates/autobahn-server/tests/groups.rs` has 22 tests: each refusal of
+`crates/autobahn-server/tests/groups.rs` has 24 tests: each refusal of
 sections 1 and 4, every group-state transition of section 2's table
 (`abandoning` cleared by each of release, forced release, sweep,
 `update_task`, `complete_task` and a repeated `abandon_group`), the first
@@ -276,7 +276,13 @@ and the pending abandon in the sweep and in `complete_task` were each seen
 red with the code removed. Migration 0018 was applied to a copy of a
 current server database (migration 17, 188 tasks): `integrity_check` ok,
 `foreign_key_check` empty, every existing handoff and attempt with a null
-group. Outcome open: implementation tasks 2 to 8.
+group. A review of 1b06923 found that a release with neither `job` nor a
+handoff session id stored the slot holder's handoff without a group, so it
+became the next slot's prompt handoff; 65ff6f3 passes the resolved job id.
+The same commit refuses a job's re-claim of its slot of an abandoned group
+with the group's state, and adds a test that a forced release naming a
+slot's job leaves the slot claimed. Each of the three tests was seen red
+with its code reverted. Outcome open: implementation tasks 2 to 8.
 
 ## Prior work
 

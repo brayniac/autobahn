@@ -7141,9 +7141,10 @@ Where the implementation adds to or settles the design text below:
   `task_claimed`. With `job_outcome` set, it decides the slot's move even
   when the release carries a handoff; without it, a handoff ends the slot
   and a release with none returns it to `planned`.
-- A handoff's group comes from its `agent.session_id`, else the release's
-  `job`, matched against every slot of the task's groups in any state, so
-  a late handoff of a replaced job still counts as a group handoff. A
+- A handoff's group comes from its `agent.session_id`, else, on a release,
+  the release's job as resolved above, matched against every slot of the
+  task's groups in any state, so a late handoff of a replaced job still
+  counts as a group handoff. A
   `write_handoff` from the job (a checkpoint, or the side-path handoff
   after a lost lease) ends a `claimed` slot.
 - `get_task` returns `group`: the task's `open` or `abandoning` group,
