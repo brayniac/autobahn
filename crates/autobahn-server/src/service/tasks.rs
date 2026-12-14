@@ -645,8 +645,7 @@ impl Service {
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| {
                         Error::Invalid(
-                            "a claim with group and slot needs agent.session_id, the job id"
-                                .into(),
+                            "a claim with group and slot needs agent.session_id, the job id".into(),
                         )
                     })?;
                 if !autobahn_types::is_job_id(s) {

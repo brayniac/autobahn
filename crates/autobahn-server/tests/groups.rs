@@ -246,8 +246,14 @@ async fn create_group_makes_planned_slots_and_is_idempotent() {
     assert_eq!(g.state, GroupState::Open);
     assert_eq!(g.task, t);
     assert_eq!(
-        g.slots.iter().map(|s| (s.slot, s.worker.as_str(), s.state)).collect::<Vec<_>>(),
-        [(0, "claude", SlotState::Planned), (1, "pi-local", SlotState::Planned)]
+        g.slots
+            .iter()
+            .map(|s| (s.slot, s.worker.as_str(), s.state))
+            .collect::<Vec<_>>(),
+        [
+            (0, "claude", SlotState::Planned),
+            (1, "pi-local", SlotState::Planned)
+        ]
     );
     assert_eq!(events(&w, &t, "group_created").await, 1);
 
@@ -285,12 +291,16 @@ async fn create_group_refusals() {
     // A task with a lease, live or lapsed and not yet swept.
     w.svc.claim_task(&w.pi, &t, None, None).await.unwrap();
     conflict(
-        w.svc.create_group(&w.lead, &new_group(&t, &gid(1), &["pi"])).await,
+        w.svc
+            .create_group(&w.lead, &new_group(&t, &gid(1), &["pi"]))
+            .await,
         "has a lease",
     );
     w.clock.advance(31 * MINUTE);
     conflict(
-        w.svc.create_group(&w.lead, &new_group(&t, &gid(1), &["pi"])).await,
+        w.svc
+            .create_group(&w.lead, &new_group(&t, &gid(1), &["pi"]))
+            .await,
         "has a lease",
     );
     w.svc.sweep_expired_leases().await.unwrap();
@@ -298,7 +308,9 @@ async fn create_group_refusals() {
 
     // Another open group on the task.
     conflict(
-        w.svc.create_group(&w.lead, &new_group(&t, &gid(2), &["pi"])).await,
+        w.svc
+            .create_group(&w.lead, &new_group(&t, &gid(2), &["pi"]))
+            .await,
         "already has attempt group",
     );
 
@@ -317,7 +329,9 @@ async fn create_group_refusals() {
             .await
             .unwrap();
         conflict(
-            w.svc.create_group(&w.lead, &new_group(&t, &gid(3), &["pi"])).await,
+            w.svc
+                .create_group(&w.lead, &new_group(&t, &gid(3), &["pi"]))
+                .await,
             state.as_str(),
         );
     }
@@ -335,7 +349,11 @@ async fn create_group_refusals() {
         )
         .await
         .unwrap();
-    match w.svc.create_group(&w.lead, &new_group(&t, &gid(4), &["pi"])).await {
+    match w
+        .svc
+        .create_group(&w.lead, &new_group(&t, &gid(4), &["pi"]))
+        .await
+    {
         Err(Error::Invalid(m)) => assert!(m.contains("experiment"), "{m}"),
         other => panic!("an experiment task takes no group: {other:?}"),
     }
@@ -360,12 +378,18 @@ async fn create_group_refusals() {
         .unwrap()
         .reference;
     conflict(
-        w.svc.create_group(&w.lead, &new_group(&t, &gid(5), &["pi"])).await,
+        w.svc
+            .create_group(&w.lead, &new_group(&t, &gid(5), &["pi"]))
+            .await,
         "proposed",
     );
     // A held actor cannot create one.
     let t = task(&w).await;
-    match w.svc.create_group(&held, &new_group(&t, &gid(6), &["pi"])).await {
+    match w
+        .svc
+        .create_group(&held, &new_group(&t, &gid(6), &["pi"]))
+        .await
+    {
         Err(Error::Forbidden(_)) => {}
         other => panic!("a held actor creates no group: {other:?}"),
     }
@@ -380,11 +404,15 @@ async fn a_claim_without_the_group_is_refused_while_it_is_live() {
     create(&w, &t, &gid(1), &["pi", "claude"]).await;
     // pickup and a single dispatch claim without a group.
     conflict(
-        w.svc.claim_task_with_handoff(&w.alice, &t, None, None).await,
+        w.svc
+            .claim_task_with_handoff(&w.alice, &t, None, None)
+            .await,
         "only its jobs claim the task",
     );
     conflict(
-        w.svc.claim_task(&w.pi, &t, None, Some(&agent(&job(9)))).await,
+        w.svc
+            .claim_task(&w.pi, &t, None, Some(&agent(&job(9))))
+            .await,
         "only its jobs claim the task",
     );
     // A group claim needs the job id as session id.
@@ -427,10 +455,16 @@ async fn a_first_claim_is_refused_while_the_task_has_a_lease() {
         states(&w, &t).await.1,
         [SlotState::Ended, SlotState::Planned]
     );
-    conflict(claim(&w, &w.pi, &t, &gid(1), 1, &job(2)).await, "has a lease");
+    conflict(
+        claim(&w, &w.pi, &t, &gid(1), 1, &job(2)).await,
+        "has a lease",
+    );
     // Lapsed and not yet swept: still refused.
     w.clock.advance(31 * MINUTE);
-    conflict(claim(&w, &w.pi, &t, &gid(1), 1, &job(2)).await, "has a lease");
+    conflict(
+        claim(&w, &w.pi, &t, &gid(1), 1, &job(2)).await,
+        "has a lease",
+    );
     w.svc.sweep_expired_leases().await.unwrap();
     claim(&w, &w.pi, &t, &gid(1), 1, &job(2)).await.unwrap();
     let g = group_of(&w, &t).await;
@@ -439,7 +473,12 @@ async fn a_first_claim_is_refused_while_the_task_has_a_lease() {
     assert!(g.slots[1].claimed_at.is_some());
     // The claim event names the group and the slot.
     let d = w.svc.get_task(&w.alice, &t).await.unwrap();
-    let last = d.history.iter().rev().find(|e| e.kind == "task_claimed").unwrap();
+    let last = d
+        .history
+        .iter()
+        .rev()
+        .find(|e| e.kind == "task_claimed")
+        .unwrap();
     assert_eq!(last.data["group"], serde_json::json!(gid(1)));
     assert_eq!(last.data["slot"], serde_json::json!(1));
 }
@@ -454,7 +493,10 @@ async fn a_first_claim_is_refused_while_another_slot_is_claimed() {
     sweep_after_expiry(&w).await;
     assert_eq!(
         states(&w, &t).await,
-        (GroupState::Open, vec![SlotState::Claimed, SlotState::Planned])
+        (
+            GroupState::Open,
+            vec![SlotState::Claimed, SlotState::Planned]
+        )
     );
     conflict(
         claim(&w, &w.claude, &t, &gid(1), 1, &job(2)).await,
@@ -511,14 +553,20 @@ async fn a_claim_of_the_next_slot_is_refused_between_cancel_and_release() {
     assert_eq!(g.abandon_reason.as_deref(), Some("canceled by lead"));
     // Slot 1 (planned) was dropped; slot 0 is canceled.
     assert_eq!(
-        g.slots.iter().map(|s| (s.slot, s.state)).collect::<Vec<_>>(),
+        g.slots
+            .iter()
+            .map(|s| (s.slot, s.state))
+            .collect::<Vec<_>>(),
         [(0, SlotState::Canceled)]
     );
     assert_eq!(events(&w, &t, "group_abandoned").await, 1);
     // group_abandoned follows task_released.
     let d = w.svc.get_task(&w.alice, &t).await.unwrap();
     let kinds: Vec<&str> = d.history.iter().map(|e| e.kind.as_str()).collect();
-    assert_eq!(&kinds[kinds.len() - 2..], ["task_released", "group_abandoned"]);
+    assert_eq!(
+        &kinds[kinds.len() - 2..],
+        ["task_released", "group_abandoned"]
+    );
     conflict(
         claim(&w, &w.claude, &t, &gid(1), 1, &job(2)).await,
         "is abandoned",
@@ -673,7 +721,10 @@ async fn two_samples_of_one_worker_actor_keep_their_own_slots() {
     // Slot 0's late attempt does not touch slot 1.
     let a0 = w
         .svc
-        .record_attempt(&w.pi, &attempt(&t, Some(&job(1)), AttemptOutcome::Succeeded))
+        .record_attempt(
+            &w.pi,
+            &attempt(&t, Some(&job(1)), AttemptOutcome::Succeeded),
+        )
         .await
         .unwrap();
     assert_eq!(a0.group.as_deref(), Some(gid(1).as_str()));
@@ -684,11 +735,17 @@ async fn two_samples_of_one_worker_actor_keep_their_own_slots() {
     release(&w, &w.pi, &t, &job(2), None, true).await.unwrap();
     assert_eq!(
         states(&w, &t).await,
-        (GroupState::Finished, vec![SlotState::Ended, SlotState::Ended])
+        (
+            GroupState::Finished,
+            vec![SlotState::Ended, SlotState::Ended]
+        )
     );
     let hs = w.svc.list_handoffs(&w.alice, &t, 10).await.unwrap();
     assert_eq!(hs.len(), 2);
-    assert!(hs.iter().all(|h| h.group.as_deref() == Some(gid(1).as_str())));
+    assert!(
+        hs.iter()
+            .all(|h| h.group.as_deref() == Some(gid(1).as_str()))
+    );
 }
 
 // ---- group handoffs ---------------------------------------------------------
@@ -718,6 +775,8 @@ async fn newest_handoff_queries_skip_group_handoffs() {
         .unwrap();
     create(&w, &t, &gid(1), &["pi", "claude"]).await;
     claim(&w, &w.pi, &t, &gid(1), 0, &job(1)).await.unwrap();
+    // Later handoffs get later timestamps, so the order does not rest on ids.
+    w.clock.advance(1000);
     w.svc
         .release_task_job(
             &w.pi,
@@ -755,7 +814,29 @@ async fn newest_handoff_queries_skip_group_handoffs() {
         .await
         .unwrap();
     assert_eq!(latest.unwrap().id, h0.id);
-    release(&w, &w.claude, &t, &job(2), None, true).await.unwrap();
+    w.clock.advance(1000);
+    w.svc
+        .release_task_job(
+            &w.claude,
+            &t,
+            Some(TaskState::Review),
+            None,
+            Some(&handoff(&job(2), "## Open questions\nWhich colour?")),
+            false,
+            Some(&job(2)),
+            None,
+        )
+        .await
+        .unwrap();
+    // Attention's open questions come from the task's handoff, not the
+    // group's.
+    let items = w.svc.attention(&w.alice, None).await.unwrap();
+    assert!(
+        !items
+            .iter()
+            .any(|i| i.detail.as_deref().is_some_and(|d| d.contains("colour"))),
+        "a group handoff's open questions reached attention"
+    );
     // pickup's claim once the group is finished.
     assert_eq!(group_of(&w, &t).await.state, GroupState::Finished);
     let (_, latest) = w
@@ -764,19 +845,6 @@ async fn newest_handoff_queries_skip_group_handoffs() {
         .await
         .unwrap();
     assert_eq!(latest.unwrap().id, h0.id);
-    // Attention's open questions come from the task's handoff, not the
-    // group's.
-    let items = w
-        .svc
-        .attention(&w.alice, None)
-        .await
-        .unwrap();
-    assert!(
-        !items
-            .iter()
-            .any(|i| i.detail.as_deref().is_some_and(|d| d.contains("colour"))),
-        "a group handoff's open questions reached attention"
-    );
 }
 
 // ---- section 4 refusals and cancel -----------------------------------------
@@ -873,12 +941,19 @@ async fn abandon_an_open_group_without_a_lease() {
     let w = world().await;
     let t = task(&w).await;
     create(&w, &t, &gid(1), &["pi", "claude"]).await;
-    let g = w.svc.abandon_group(&w.lead, &gid(1), "wrong base").await.unwrap();
+    let g = w
+        .svc
+        .abandon_group(&w.lead, &gid(1), "wrong base")
+        .await
+        .unwrap();
     assert_eq!(g.state, GroupState::Abandoned);
     assert!(g.slots.is_empty(), "planned slots are dropped");
     assert_eq!(events(&w, &t, "group_abandoned").await, 1);
     // Idempotent once abandoned.
-    w.svc.abandon_group(&w.lead, &gid(1), "again").await.unwrap();
+    w.svc
+        .abandon_group(&w.lead, &gid(1), "again")
+        .await
+        .unwrap();
     assert_eq!(events(&w, &t, "group_abandoned").await, 1);
     // add_group_jobs on an abandoned group.
     conflict(
@@ -1024,11 +1099,17 @@ async fn a_finished_group() {
     assert_eq!(added.slots, [1]);
     assert_eq!(added.group.state, GroupState::Open);
     claim(&w, &w.claude, &t, &gid(1), 1, &job(2)).await.unwrap();
-    release(&w, &w.claude, &t, &job(2), None, true).await.unwrap();
+    release(&w, &w.claude, &t, &job(2), None, true)
+        .await
+        .unwrap();
     assert_eq!(group_of(&w, &t).await.state, GroupState::Finished);
 
     // A finished group with no selection is abandoned with no lease.
-    let g = w.svc.abandon_group(&w.lead, &gid(1), "close").await.unwrap();
+    let g = w
+        .svc
+        .abandon_group(&w.lead, &gid(1), "close")
+        .await
+        .unwrap();
     assert_eq!(g.state, GroupState::Abandoned);
     assert_eq!(events(&w, &t, "group_abandoned").await, 1);
 }
@@ -1093,14 +1174,26 @@ async fn add_group_jobs_is_idempotent_on_request() {
     create(&w, &t, &gid(1), &["pi"]).await;
     let a = w
         .svc
-        .add_group_jobs(&w.lead, &gid(1), "r1", &["claude".into(), "pi".into()], None)
+        .add_group_jobs(
+            &w.lead,
+            &gid(1),
+            "r1",
+            &["claude".into(), "pi".into()],
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(a.slots, [1, 2]);
     // A repeat returns the same slots and adds none.
     let b = w
         .svc
-        .add_group_jobs(&w.lead, &gid(1), "r1", &["claude".into(), "pi".into()], None)
+        .add_group_jobs(
+            &w.lead,
+            &gid(1),
+            "r1",
+            &["claude".into(), "pi".into()],
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(b.slots, [1, 2]);
@@ -1116,7 +1209,13 @@ async fn add_group_jobs_is_idempotent_on_request() {
     // The repeat is answered before the lease check.
     claim(&w, &w.pi, &t, &gid(1), 0, &job(1)).await.unwrap();
     w.svc
-        .add_group_jobs(&w.lead, &gid(1), "r1", &["claude".into(), "pi".into()], None)
+        .add_group_jobs(
+            &w.lead,
+            &gid(1),
+            "r1",
+            &["claude".into(), "pi".into()],
+            None,
+        )
         .await
         .unwrap();
     // A new request while the lease is set is refused.
@@ -1176,7 +1275,10 @@ async fn replaces_moves_a_slot_to_replaced() {
     // ended with a succeeded attempt: refused.
     claim(&w, &w.pi, &t, &gid(1), 3, &job(4)).await.unwrap();
     w.svc
-        .record_attempt(&w.pi, &attempt(&t, Some(&job(4)), AttemptOutcome::Succeeded))
+        .record_attempt(
+            &w.pi,
+            &attempt(&t, Some(&job(4)), AttemptOutcome::Succeeded),
+        )
         .await
         .unwrap();
     release(&w, &w.pi, &t, &job(4), None, true).await.unwrap();

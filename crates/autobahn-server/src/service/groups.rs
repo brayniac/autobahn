@@ -16,9 +16,7 @@ use super::handoffs::{check_len, validate_code};
 use super::tasks::{fetch_task, scope};
 use super::{Service, unique_to_conflict};
 use crate::error::{Error, Result};
-use crate::model::{
-    Actor, CodeRef, Group, GroupSlot, GroupState, JobOutcome, SlotState, Task, ts,
-};
+use crate::model::{Actor, CodeRef, Group, GroupSlot, GroupState, JobOutcome, SlotState, Task, ts};
 
 /// Most slots a group may have, counting replaced ones.
 pub const MAX_GROUP_SLOTS: usize = 32;
@@ -124,12 +122,12 @@ pub(crate) async fn live_group(
 }
 
 async fn has_selection(conn: &mut SqliteConnection, group_id: &str) -> Result<bool> {
-    Ok(sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM group_selections WHERE group_id = ?)",
+    Ok(
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM group_selections WHERE group_id = ?)")
+            .bind(group_id)
+            .fetch_one(&mut *conn)
+            .await?,
     )
-    .bind(group_id)
-    .fetch_one(&mut *conn)
-    .await?)
 }
 
 /// The view of a group.
@@ -387,9 +385,7 @@ pub(crate) async fn check_slot_claim(
     let g = group_row(conn, group)
         .await?
         .filter(|g| g.task_id == task.id)
-        .ok_or_else(|| {
-            Error::NotFound(format!("group {group:?} of {}", task.reference))
-        })?;
+        .ok_or_else(|| Error::NotFound(format!("group {group:?} of {}", task.reference)))?;
     let row: Option<(String, Option<String>)> =
         sqlx::query_as("SELECT state, job_id FROM group_jobs WHERE group_id = ? AND slot = ?")
             .bind(group)
@@ -463,9 +459,7 @@ pub(crate) async fn fill_slot(
     .bind(slot)
     .execute(&mut *conn)
     .await
-    .map_err(|e| {
-        unique_to_conflict(e, || format!("job {job} already fills a slot of a group"))
-    })?;
+    .map_err(|e| unique_to_conflict(e, || format!("job {job} already fills a slot of a group")))?;
     Ok(())
 }
 
@@ -479,7 +473,9 @@ fn check_sha256(name: &str, v: &str) -> Result<String> {
 
 fn check_workers(workers: &[String]) -> Result<Vec<String>> {
     if workers.is_empty() {
-        return Err(Error::Invalid("workers must list at least one worker".into()));
+        return Err(Error::Invalid(
+            "workers must list at least one worker".into(),
+        ));
     }
     if workers.len() > MAX_GROUP_SLOTS {
         return Err(Error::Invalid(format!(
@@ -890,7 +886,10 @@ impl Service {
         match (g.state(), leased) {
             (GroupState::Abandoned, _) | (GroupState::Abandoning, true) => {}
             (GroupState::Abandoning, false) => {
-                let stored = g.abandon_reason.clone().unwrap_or_else(|| reason.to_string());
+                let stored = g
+                    .abandon_reason
+                    .clone()
+                    .unwrap_or_else(|| reason.to_string());
                 let by = g.abandoned_by.clone().unwrap_or_else(|| actor.id.clone());
                 abandon_now(self, &mut tx, &task, group, Some(&by), &stored).await?;
             }
