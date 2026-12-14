@@ -54,9 +54,9 @@ the tree; they come from read-only calls: `project_brief` for AB with
 ## Decisions
 
 - Recommended option 3: `project_brief`, the board and the overview leave
-  `research-flag` tasks in `backlog` or `ready` out, and the brief's events
-  and the web `/activity` page leave out events of flag tasks, through a `TaskFilter` field only the
-  server sets. `search_tasks` and `GET /api/tasks` are unchanged. Earlier
+  `research-flag` tasks in `backlog` or `ready` out, through a `TaskFilter`
+  field only the server sets, and the brief's events and the web
+  `/activity` page leave out events of flag tasks. `search_tasks` and `GET /api/tasks` are unchanged. Earlier
   drafts recommended a default exclusion inside `search_tasks` with an
   `include_flags` parameter (55afe2c); the fourth review asked for the
   cheaper form to be weighed, and it meets every criterion except the
