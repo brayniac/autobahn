@@ -1,7 +1,7 @@
 ---
-status: open
+status: shipped
 opened: 2026-12-13
-updated: 2026-12-13
+updated: 2026-12-14
 task: AB-52
 branch: task/ab-52
 prs: []
@@ -292,4 +292,7 @@ mutation that a test can see: with the resume as `stopping`, no path calls
 
 ## Left to do
 
-- Review of the implementation (`/cs:review`), then the PR.
+Nothing for stage 2. Implementation review round 3 (attempt 01a2755c, head
+5d290cb) accepted it: the round-2 findings are closed and rows S46-S50 each
+go red under their mutation. AB-51 (a long-running local runner) is to be
+rescoped against what stage 2 now covers.
