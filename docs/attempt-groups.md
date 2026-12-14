@@ -78,11 +78,18 @@ event, whose `agent.session_id` is the job id (dispatch claims before
 `tasks.rs:645-654`), to the first of these after its last claim: a
 `task_released` or `handoff_written` by the job's actor, a
 `lease_expired` (the sweeper records it with no actor,
-`tasks.rs:910-917`), a `task_completed`, or a `task_claimed` with another
-session id. A `lease_expired` followed by a `task_claimed` with the same
-session id does not end the span: from 9504eb3 the supervisor re-claims a
-swept lease with the job id (`lease.rs:392-394`, `476`). Before 9504eb3
-no client re-claimed with the job id, so earlier spans have one claim.
+`tasks.rs:910-917`), a `task_completed`, or a `task_claimed` or
+`lease_renewed` whose `agent.session_id` is missing or is not the job id
+(a same-actor claim of a live lease records `lease_renewed`,
+`tasks.rs:640-652`). A `lease_expired` followed by a `task_claimed` with
+the same session id does not end the span: from 9504eb3 the supervisor,
+and a recovery finishing a dead supervisor's job, re-claim a swept lease
+with the job id (`lease.rs:392-394`, `476`). Before 9504eb3 no client
+re-claimed with the job id, so earlier spans have one claim. A span that
+contains a `lease_expired`, or ends at one, is listed apart with the time
+from the sweep to the re-claim: in that time the job may not have run
+(a dead supervisor or a sleeping machine), or may have run unrecorded (a
+worker that kept running after the sweep, before 9504eb3).
 Dispatch's claims carry the job id as `session_id` from f0bd421
 (2026-12-02) on; a twin job claimed before that has no session id and is
 listed apart.
@@ -933,9 +940,14 @@ only earlier slots exist when a job ends, so an attempt in slot 0 cannot match.
 
 Reopen condition: among the attempts in slot 1 or later of the first 20
 groups, if more than one in ten has `input`, `other` or `unclassified` in
-any entry's `sources`, the lead reads the matching trajectories, and owner
-question 3 is asked again with the counts of attempts with each source and
-what the reading found.
+any entry's `sources`, owner question 3 is asked again with the counts of
+attempts with each source and the lead's records of them. The lead reads
+each matching trajectory when it reviews the attempt and records what it
+found on the group. gc removes an uploaded job's `trajectory/` after
+`uploaded_retention_days` (gc rules 4 and 7, `gc.rs:15-21`, `32-38`) and
+the whole job directory after `job_dir_retention_days` (14 by default,
+`config.rs:396`), and the server keeps no trajectory for a project not
+opted in, so the trajectories may be gone by the 20th group.
 
 What stage 1 gives a consumer besides `sibling_refs`: each attempt in
 `get_group` and in `groups.jsonl` carries its `slot` and `started_at` (the

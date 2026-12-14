@@ -243,11 +243,19 @@ answered in the commit after it: a re-claim after a swept lease (from
 9504eb3, `lease.rs:392-394`, `476`) followed a `lease_expired`, which
 ended the span, so the span now ends at the first end event after the
 job's last claim. A firing of the reopen condition is read by the lead
-before question 3 is asked again.
+before question 3 is asked again. The rule that lists apart a pair with
+no matching client.toml entry now applies only to same-worker pairs.
 
-Outcome open: the last review of the head, the worker's self-review of
-9948512, returned fix first. The answers above wait for a fresh review
-round and the lead's review before the design goes to the owner.
+The worker's self-review of 80808dc returned nothing blocking. Its three
+recommendations are applied in the commit after it, which no review has
+read: a span containing a `lease_expired` is listed apart; a
+`lease_renewed` with another session id ends a span; the lead records
+what it finds in a matching trajectory at review time, since gc may have
+removed the trajectory by the 20th group.
+
+Outcome open: the last reviewed head is 80808dc (the worker's
+self-review, nothing blocking). The lead reviews the head before the
+design goes to the owner.
 
 ## Prior work
 
