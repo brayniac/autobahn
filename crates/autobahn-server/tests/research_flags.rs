@@ -351,7 +351,7 @@ async fn an_answered_flag_leaves_the_inbox() {
     assert_eq!(b.inbox.oldest_flag, None);
     assert_eq!(b.counts.get("backlog"), Some(&1));
     assert_eq!(b.counts.get("canceled"), Some(&1));
-    assert_eq!(refs(&b.open_tasks), [yes.clone()]);
+    assert_eq!(refs(&b.open_tasks), std::slice::from_ref(&yes));
     let inbox = web_json(&w, "/inbox.json").await;
     assert_eq!(inbox["flags"], json!([]));
     let items = w.svc.attention(&w.lead, Some("RES")).await.unwrap();
@@ -395,7 +395,7 @@ async fn search_tasks_filters_on_proposed() {
             }
         )
         .await,
-        [work.clone()]
+        std::slice::from_ref(&work)
     );
     assert_eq!(
         search(&w, all.clone()).await,
@@ -414,7 +414,7 @@ async fn search_tasks_filters_on_proposed() {
             }
         )
         .await,
-        [open.clone()]
+        std::slice::from_ref(&open)
     );
 
     let get = |q: &'static str| {
@@ -442,7 +442,7 @@ async fn search_tasks_filters_on_proposed() {
         get("&proposed=true").await,
         [open.clone(), declined.clone()]
     );
-    assert_eq!(get("&proposed=false").await, [work.clone()]);
+    assert_eq!(get("&proposed=false").await, std::slice::from_ref(&work));
     assert_eq!(get("").await, [work, open, declined]);
 }
 
@@ -506,7 +506,11 @@ async fn the_research_tools_two_searches_return_what_they_did() {
             "limit": 500,
         });
         let got = ok(&lead, "search_tasks", args.clone()).await;
-        assert_eq!(item_refs(&got), [task.clone()], "{paper}: {got}");
+        assert_eq!(
+            item_refs(&got),
+            std::slice::from_ref(task),
+            "{paper}: {got}"
+        );
         // The same as both halves of the filter together.
         let mut union = item_refs(
             &ok(&lead, "search_tasks", {
@@ -763,7 +767,7 @@ async fn the_board_shows_the_inbox_apart() {
     assert!(inbox["cards"][0]["proposed"].as_bool().unwrap());
     let back = column(&data, "Backlog").unwrap();
     assert_eq!(back["count"], 1);
-    assert_eq!(card_refs(back), [backlog.clone()]);
+    assert_eq!(card_refs(back), std::slice::from_ref(&backlog));
     assert!(data["proposed_filter"].is_null());
 
     let data = page_data(&w, "/p/RES?proposed=true").await;
@@ -791,7 +795,7 @@ async fn the_board_shows_the_inbox_apart() {
         assert!(column(&data, "Inbox").is_none(), "{q}: {data}");
         let back = column(&data, "Backlog").unwrap();
         assert_eq!(back["count"], 1, "{q}: {back}");
-        assert_eq!(card_refs(back), [backlog.clone()], "{q}");
+        assert_eq!(card_refs(back), std::slice::from_ref(&backlog), "{q}");
     }
 }
 
