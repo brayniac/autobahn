@@ -156,7 +156,7 @@ async fn non_members_cannot_see_a_customer() {
     assert!(tasks.is_empty());
     let events = w
         .svc
-        .recent_activity(&w.carol, None, None, 100)
+        .recent_activity(&w.carol, None, None, 100, false)
         .await
         .unwrap();
     assert!(events.iter().all(|e| e.customer == "globex"), "{events:?}");
@@ -1688,7 +1688,7 @@ async fn rename_changes_refs_and_old_refs_keep_resolving() {
     // The rename is recorded.
     let events = w
         .svc
-        .recent_activity(&w.admin, None, Some("SITE"), 100)
+        .recent_activity(&w.admin, None, Some("SITE"), 100, false)
         .await
         .unwrap();
     let e = events
@@ -1779,7 +1779,7 @@ async fn rename_is_refused_during_a_live_lease_unless_forced() {
     assert_eq!(r.leased, ["WEB-1", "WEB-3"]);
     let events = w
         .svc
-        .recent_activity(&w.admin, None, Some("SITE"), 100)
+        .recent_activity(&w.admin, None, Some("SITE"), 100, false)
         .await
         .unwrap();
     let e = events.iter().find(|e| e.kind == "project_renamed").unwrap();

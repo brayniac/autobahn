@@ -138,8 +138,8 @@ async fn a_held_actors_task_is_proposed_in_backlog_and_cannot_be_claimed() {
     assert_eq!(t["state"], "backlog", "{t}");
     assert_eq!(t["proposed"], true, "{t}");
 
-    // The marker shows in get_task, search_tasks (full and brief) and
-    // project_brief.
+    // The marker shows in get_task and search_tasks (full and brief);
+    // project_brief counts the task in its inbox, not with the work.
     let got = ok(&w.lead, "get_task", json!({ "task": "RES-1" })).await;
     assert_eq!(got["task"]["proposed"], true);
     let created = &got["history"][0];
@@ -159,7 +159,9 @@ async fn a_held_actors_task_is_proposed_in_backlog_and_cannot_be_claimed() {
             json!({ "project": "RES", "detail": detail }),
         )
         .await;
-        assert_eq!(b["open_tasks"][0]["proposed"], true, "{detail}: {b}");
+        assert_eq!(b["open_tasks"], json!([]), "{detail}: {b}");
+        assert_eq!(b["inbox"]["tasks"], 1, "{detail}: {b}");
+        assert_eq!(b["inbox"]["flags"], 0, "{detail}: {b}");
     }
 
     // Nobody can claim it, the trusted lead included.
