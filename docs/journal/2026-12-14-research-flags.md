@@ -21,86 +21,118 @@ autobahn needs more than that, and the design.
 
 ## Current result
 
-Outcome open: the design is written and reviewed in eight rounds, and waits
-for the owner's decision. `docs/design.md`, "Research flags", weighs seven
-options: a new state; `search_tasks` leaving waiting flags out by default;
-the brief, board and overview leaving them out with `search_tasks`
-unchanged; ordering flags last; a count only; a separate project per
-project; and one shared project. It recommends the third (option 3). No code
+Outcome open: the design is revised for the owner's decisions of
+2026-12-14 and waits for review and the remaining owner questions. No code
 changed.
 
-Measured on the production server on 2026-12-14. These figures are not in
-the tree; they come from read-only calls: `project_brief` for AB with
-`detail: "full"`, and `search_tasks` for AB with `label: "research-flag"`,
-`open_only: false` and `limit: 500`.
+The first draft, reviewed in eight rounds, weighed seven options and
+recommended option 3, a label-based exclusion from the brief, the board and
+the overview. The owner chose an untriaged inbox instead, built on proposed
+tasks (`docs/design.md`, "Research flags", "Owner decisions"). The revised
+design:
+
+- treats every open proposed task as the inbox: out of `project_brief`'s
+  `open_tasks`, `counts` and open-task counts, the board's backlog column,
+  the overview's backlog column and the activity views, and into a brief
+  `inbox` field, a board Inbox column and an overview `research_flags`
+  column; `search_tasks` gains an additive `proposed` filter;
+- leaves flags (proposed tasks labelled `research-flag`) out of `attention`
+  and so out of the "Needs you" badge, and shows them on the Inbox page as
+  counts per project;
+- adds `labels` and `note` to `accept_task` and a `decline_task` tool, so a
+  flag is answered in one write instead of three (accept) or two
+  (decline);
+- lists the research tool's changes: its actor made held by the owner with
+  `actor-intake` after the server release; its feedback reading taking an
+  accept as relevant and a decline as not relevant, shipped before any lead
+  declines, because the current reading records a canceled task as no answer
+  and never reads it again (`run_feedback` in its `src/post.rs`); its flag
+  body; and its now unnecessary change to file in `backlog`;
+- proposes a one-off admin subcommand to mark the open existing flags
+  proposed;
+- gives the cadence as a `lead-resume` step first, and a sweep only after
+  an experiment measures a local model's agreement with leads on 100
+  answered flags against a lead-lead control.
+
+Measured on the production server on 2026-12-14, with read-only calls; the
+figures are not in the tree:
 
 - AB: 523 tasks (the sum of `counts`), 319 of them flags (300 open in
-  backlog, 19 done).
+  backlog, 19 done), from `project_brief` for AB with `detail: "full"` and
+  `search_tasks` for AB with `label: "research-flag"`, `open_only: false`
+  and `limit: 500`.
 - AB's `project_brief` `open_tasks` (limit 100) held 80 flags and 9 of the
   16 backlog tasks that are not flags; `counts.backlog` read 316. A second
-  `project_brief` call later the same day again held 80 flags, and its 20
-  `recent_events` were all work events. By then 9 of AB's 16 ready tasks
-  were new flags (AB-524 to AB-532), from `search_tasks` with `label:
-  "research-flag"` and `states: ["ready"]`: flags keep arriving in `ready`
-  until the research tool's change is made.
-- Before the move to backlog the brief held about 89 flags and no backlog
-  tasks; that is computed from the counts, not measured.
+  call later the same day again held 80 flags; by then 9 of AB's 16 ready
+  tasks were new flags (AB-524 to AB-532).
+- `attention` over every project returned no item of kind `proposed`
+  (revision, 2026-12-14), so no proposed task is waiting today.
 - `autobahn-client maintain` reads every task with `limit: 500`
-  (`TASK_LIMIT` in `crates/autobahn-client/src/maintain/mod.rs`), so 23
-  (523 less 500) of AB's done or canceled tasks are not read. The limit is
-  older than the flags; the flags took AB past it. Paging that read is a
-  separate task.
+  (`TASK_LIMIT` in `crates/autobahn-client/src/maintain/mod.rs`), so 23 of
+  AB's done or canceled tasks are not read. The owner's choice does not
+  change that; paging stays a separate task.
+
+Read from code, not observed: a held actor's priority change does not
+re-propose a task (only title, body, acceptance and labels do, `update_task`
+in `crates/autobahn-server/src/service/tasks.rs`), so the research tool's
+priority raise keeps working once its actor is held; a declined task keeps
+`proposed = 1` in `canceled`; `complete_task`, `claim_task` and
+`release_task` refuse a proposed task.
 
 ## Decisions
 
-- Recommended option 3: `project_brief`, the board and the overview leave
-  `research-flag` tasks in `backlog` or `ready` out, through a `TaskFilter`
-  field only the server sets, and the brief's events and the web
-  `/activity` page leave out events of flag tasks. `search_tasks` and `GET
-  /api/tasks` keep their defaults; the paging task for `maintain` adds an
-  additive cursor to `search_tasks`. Earlier drafts recommended a default
-  exclusion inside `search_tasks` with an `include_flags` parameter
-  (55afe2c); the fourth review asked for the cheaper form to be weighed,
-  and it meets every criterion except the maintain read, which needs
-  paging; today the flags are the reason for that paging.
-- `counts` in `project_brief` keeps counting flags, because it matches
-  what `search_tasks` with `states` returns; `research_flags` is added.
-  Reopen if a reader uses `counts.backlog` as planned work and cannot read
-  `research_flags`.
-- The MCP `catch_up` tool keeps flag events: it pages by id from the
-  caller's mark, so nothing is lost. Reopen if a lead reports it unusable
-  after a research run.
+Owner, 2026-12-14:
 
-## Not recommended, pending the owner
+- Proposed tasks are the inbox for research flags; the research tool's
+  actor becomes held. Accept means relevant and the flag becomes backlog
+  work; decline means not relevant, recorded as `canceled` plus
+  `not-relevant`.
+- Open flags have no badge effect, including "Needs you"; the overview
+  gets a count column.
+- Cadence: a `maintain` sweep if a local worker's judgements can be
+  trusted, otherwise a `lead-resume` step when the lead is out of other
+  work.
+- No expiry.
+- No new task state and no separate declined state.
 
-The owner chooses among these in the design's question 1; none is ruled out
-until then.
+Decided in the design, with reopen conditions there:
 
-- `search_tasks` excluding by default (option 2): adds a public
-  `include_flags` parameter and changes every open-state search; it fixes
-  `maintain` sooner, with a client change.
-- Order flags last (option 4): fails the board, activity and maintain
-  criteria.
-- A count only (option 5): meets none of the other criteria. Enough only if
-  every lead answers flags daily.
-- A separate project per project (option 6): leads must look at two projects
-  and 14 siblings appear.
-- One shared project (option 7): one extra project, but every project's
-  flags sit under one customer and the work project's brief has no count.
+- The inbox treatment applies to every proposed task, because none can be
+  claimed or dispatched; only the badge and `attention` treat flags
+  differently. Other proposed tasks keep setting "Needs you". Reopen when
+  another held actor files more than a few tasks a day.
+- `decline_task` as a tool with the same `updated_at` check as
+  `accept_task`, rather than a `note` on `update_task`.
+- `counts` and the open-task counts leave out open proposed tasks (the
+  earlier draft kept flags in `counts`; that decision is withdrawn with
+  option 3).
+
+## Not chosen
+
+- Option 3, the earlier recommendation: the brief, board and overview leave
+  waiting flags out by label, with `search_tasks` unchanged. Not chosen by
+  the owner, who chose the proposed-task inbox autobahn already has over a
+  second exclusion keyed on a label. Its brief count, activity filter,
+  overview column and board section carry over, keyed on the proposed
+  marker.
+- Option 2, `search_tasks` excluding flags by default with
+  `include_flags`; option 4, ordering flags last; option 5, a count only:
+  the same label-based approach, not chosen for the same reason.
+- Options 6 and 7, flags in a separate project per project or one shared
+  project: not chosen; the owner kept flags in the project they ask about.
 
 ## Ruled out
 
-- A new state (option 1), not offered in owner question 1: it needs every
-  change option 3 makes plus a migration that rebuilds `tasks` (its state
-  has a `CHECK` constraint,
-  `crates/autobahn-server/migrations/0001_init.sql`) and new arms in the
-  client's release fallbacks. Same reasons as
-  `2026-12-08-experiment-tasks.md`. Reopen if a second kind of task needs to
-  leave state-filtered lists and a label has failed for it.
+- A new state (option 1): ruled out by the owner on 2026-12-14, as is a
+  separate declined state. The design had also found it needs every change
+  option 3 makes plus a migration that rebuilds `tasks` (its state has a
+  `CHECK` constraint, `crates/autobahn-server/migrations/0001_init.sql`).
+  Same reasons as `2026-12-08-experiment-tasks.md`.
 - A typed column instead of the label: needs a migration and a research-tool
-  change, and cannot be cleared by a lead who turns a flag into work, which
-  is the wanted behaviour here. Reopen if labels gain per-actor write rules
-  and flags must not be cleared.
+  change, and cannot be cleared by a lead who turns a flag into work. Reopen
+  if labels gain per-actor write rules and flags must not be cleared.
+- Leaving existing flags as ordinary tasks is not ruled out; it is owner
+  question 1's second option.
 
 ## Review findings
 
@@ -178,7 +210,8 @@ tasks. All answered in b704a86.
 
 ## Left to do
 
-- Owner decisions on the option, the overview badge, a cadence for
-  answering flags, and expiry (design section, "Questions for the owner").
-- File the implementation tasks listed under "Recommendation", including
-  the paging task for `maintain`'s read.
+- Review of the revision with `/cs:review` (design procedure).
+- Owner questions in the design: what happens to the existing flags; the
+  agreement bar that makes a sweep trusted; whether a trusted sweep answers
+  flags or only judges them.
+- File the implementation tasks listed in the design, in its order.
