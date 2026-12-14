@@ -4116,29 +4116,23 @@ mod tests {
             .await
             .unwrap();
         git(&["config", "branch.task/k.remote", "origin"]);
-        let rec = t
-            .path()
-            .join(".git/autobahn-job-branches")
-            .read_dir()
-            .unwrap()
-            .count();
+        // The journal the record directory also holds is not a branch's record.
+        let records = || {
+            t.path()
+                .join(".git/autobahn-job-branches")
+                .read_dir()
+                .unwrap()
+                .flatten()
+                .filter(|e| e.path().file_name() != Some(std::ffi::OsStr::new("journal")))
+                .count()
+        };
+        let rec = records();
         forget_if_no_entries(&repo, "task/k").await;
-        let kept = t
-            .path()
-            .join(".git/autobahn-job-branches")
-            .read_dir()
-            .unwrap()
-            .count();
+        let kept = records();
         assert_eq!((rec, kept), (1, 1), "an entry remains: keep the record");
         git(&["config", "--unset", "branch.task/k.remote"]);
         forget_if_no_entries(&repo, "task/k").await;
-        let gone = t
-            .path()
-            .join(".git/autobahn-job-branches")
-            .read_dir()
-            .unwrap()
-            .count();
-        assert_eq!(gone, 0);
+        assert_eq!(records(), 0);
         assert!(
             shared_state::job_branch_values(&repo, "task/k")
                 .await

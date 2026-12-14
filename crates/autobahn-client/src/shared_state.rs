@@ -364,6 +364,143 @@ fn job_branch_name(branch: &str) -> String {
     branch.bytes().map(|b| format!("{b:02x}")).collect()
 }
 
+/// The name of the journal file in the record directory. It is not hex, so
+/// [`read_job_branches`] skips it.
+const JOURNAL_FILE: &str = "journal";
+
+/// Most bytes of the journal read at once, and the size past which appending
+/// trims it to its last half.
+const MAX_JOURNAL_BYTES: u64 = 1 << 16;
+
+/// One line of the journal: what an autobahn process recorded it did to a job
+/// branch's `branch.<b>.remote` and `.merge` entries.
+///
+/// The record files say what a job branch's entries are; they say nothing about
+/// when a process wrote them, and a record removed by a job's cleanup is gone
+/// by the time another job's finish looks. The journal is append-only, so a
+/// job that was running while another process set up and tore down its branch
+/// can tell its own write from the other's: see [`Snapshot::record_only_since`]
+/// and [`Snapshot::removed_since`].
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Note {
+    /// A process wrote a job branch's two entries for a branch it created.
+    Set { branch: String, remote: String, merge: String },
+    /// A process removed a job branch's entries, as its cleanup does.
+    Removed { branch: String },
+}
+
+impl Note {
+    /// One line, with every field hex so no value can add a field: a branch
+    /// name and a remote name hold no spaces of their own, but a value read
+    /// back is not trusted to keep that.
+    fn line(&self) -> String {
+        let hex = |s: &str| s.bytes().map(|b| format!("{b:02x}")).collect::<String>();
+        match self {
+            Note::Set { branch, remote, merge } => format!(
+                "set {} {} {}\n",
+                hex(branch),
+                hex(remote),
+                hex(merge)
+            ),
+            Note::Removed { branch } => format!("removed {}\n", hex(branch)),
+        }
+    }
+
+    /// A line the journal holds, if it is one of ours. A line this build does
+    /// not know (a future one, or a worker's) is skipped.
+    fn parse(line: &str) -> Option<Note> {
+        let mut f = line.split_whitespace();
+        match f.next()? {
+            "set" => {
+                let (branch, remote, merge) = (f.next()?, f.next()?, f.next()?);
+                Some(Note::Set {
+                    branch: unhex(branch)?,
+                    remote: unhex(remote)?,
+                    merge: unhex(merge)?,
+                })
+            }
+            "removed" => Some(Note::Removed { branch: unhex(f.next()?)? }),
+            _ => None,
+        }
+    }
+
+    /// The branch the note is about.
+    fn branch(&self) -> &str {
+        match self {
+            Note::Set { branch, .. } | Note::Removed { branch } => branch,
+        }
+    }
+}
+
+/// Append one line to `<common>/autobahn-job-branches/journal`. Best effort:
+/// the journal decides only which of another process's entries a job warns
+/// about, so a journal that cannot be written or is not a regular file leaves
+/// the warnings as they were rather than failing the job.
+fn append_note(common: &Path, note: &Note) {
+    use std::io::Write;
+    let Some(dir) = open_job_branch_dir(common, true).ok() else {
+        return;
+    };
+    let Ok(mut f) = dir.open_file(JOURNAL_FILE, libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND)
+    else {
+        return;
+    };
+    if !f.metadata().is_ok_and(|m| m.is_file()) {
+        return;
+    }
+    // One `write` of one short line to a file opened `O_APPEND`: on the local
+    // file systems a git directory lives on, an append of that size is not
+    // interleaved with another process's.
+    if f.write_all(note.line().as_bytes()).is_err() {
+        return;
+    }
+    trim_journal(&dir);
+}
+
+/// The lines of the journal, oldest first, skipping the ones that are not ours.
+/// A journal that cannot be read has none, so nothing is silenced.
+fn read_notes(common: &Path) -> Vec<Note> {
+    let Some(dir) = open_job_branch_dir(common, false).ok() else {
+        return Vec::new();
+    };
+    let Some(body) = read_limited(&dir, JOURNAL_FILE, MAX_JOURNAL_BYTES) else {
+        return Vec::new();
+    };
+    body.lines().filter_map(Note::parse).collect()
+}
+
+/// When the journal is past [`MAX_JOURNAL_BYTES`], rewrite it holding its last
+/// half of the lines, so it cannot grow without bound. A process that appends
+/// between the read and the rename has its line dropped; the worst that costs
+/// is one job warning about another job's branch it need not have.
+fn trim_journal(dir: &DirFd) {
+    use std::io::Write;
+    let Ok(len) = dir
+        .open_file(JOURNAL_FILE, libc::O_RDONLY)
+        .and_then(|f| f.metadata())
+    else {
+        return;
+    };
+    if len.len() <= MAX_JOURNAL_BYTES {
+        return;
+    }
+    let Some(body) = read_limited(dir, JOURNAL_FILE, MAX_JOURNAL_BYTES * 2) else {
+        return;
+    };
+    let keep: Vec<&str> = body.lines().skip(body.lines().count() / 2).collect();
+    let text = if keep.is_empty() {
+        String::new()
+    } else {
+        keep.join("\n") + "\n"
+    };
+    let tmp = format!("{JOURNAL_FILE}.tmp");
+    let Ok(mut f) = dir.open_file(&tmp, libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC) else {
+        return;
+    };
+    let _ = f.write_all(text.as_bytes());
+    let _ = dir.rename(&tmp, JOURNAL_FILE);
+}
+
 /// A directory held open by descriptor, with the operations on the names inside
 /// it that the records need.
 ///
@@ -510,6 +647,16 @@ pub async fn register_job_branch(
     merge: &str,
 ) -> Result<()> {
     let common = write_job_record(repo, branch, remote, merge).await?;
+    // The journal line that tells a job running now this branch's setup is not
+    // its own, and not a worker's.
+    append_note(
+        &common,
+        &Note::Set {
+            branch: branch.to_string(),
+            remote: remote.to_string(),
+            merge: merge.to_string(),
+        },
+    );
     if let Ok(mut s) = JOB_BRANCHES.lock() {
         s.insert(
             (common, branch.to_string()),
@@ -596,6 +743,9 @@ pub async fn forget_job_branch(repo: &Repo, branch: &str) {
         // The directory stays: removing it races with another process's
         // `register_job_branch` between its `mkdirat` and its open of the
         // directory.
+        append_note(&common, &Note::Removed {
+            branch: branch.to_string(),
+        });
         if let Ok(mut s) = JOB_BRANCHES.lock() {
             s.remove(&(common, branch.to_string()));
         }
@@ -630,13 +780,20 @@ const MAX_RECORD_BYTES: u64 = 1024;
 /// The text of the record `name`, if it is a regular file. The type is checked
 /// on the open handle, so there is no gap between the check and the read.
 fn read_record(dir: &DirFd, name: &str) -> Option<String> {
+    read_limited(dir, name, MAX_RECORD_BYTES)
+}
+
+/// The first `cap` bytes of `name` in `dir`, as text, if it is a regular
+/// file. The type is checked on the open handle, so there is no gap between
+/// the check and the read.
+fn read_limited(dir: &DirFd, name: &str, cap: u64) -> Option<String> {
     use std::io::Read;
     let f = dir.open_file(name, libc::O_RDONLY).ok()?;
     if !f.metadata().ok()?.is_file() {
         return None;
     }
     let mut body = String::new();
-    f.take(MAX_RECORD_BYTES).read_to_string(&mut body).ok()?;
+    f.take(cap).read_to_string(&mut body).ok()?;
     Some(body)
 }
 
@@ -966,6 +1123,12 @@ pub struct Snapshot {
     record_files: BTreeSet<String>,
     /// The local branches (`refs/heads/`, without the prefix).
     heads: BTreeSet<String>,
+    /// The lines of the shared journal (`<common>/autobahn-job-branches/
+    /// journal`) that were there when this snapshot was taken. The lines a
+    /// later snapshot gained during a job say what an autobahn process did to
+    /// a job branch's entries while the job ran; see
+    /// [`Snapshot::noted_since`].
+    notes: BTreeSet<Note>,
     /// Warnings for watched files that could not be read: a FIFO or device,
     /// or an unreadable file or directory. These are not stored in `entries`
     /// because their content would block or be misleading. The caller
@@ -1058,6 +1221,7 @@ impl Snapshot {
             .filter_map(|l| l.strip_prefix("refs/heads/"))
             .map(str::to_string)
             .collect();
+        let notes: BTreeSet<Note> = read_notes(&common).into_iter().collect();
         Ok(Self {
             entries,
             config,
@@ -1065,6 +1229,7 @@ impl Snapshot {
             recorded,
             record_files,
             heads,
+            notes,
             warnings,
         })
     }
@@ -1146,10 +1311,16 @@ impl Snapshot {
     /// [`Snapshot::changes_since`] because a record can be written by a
     /// worker; they are not silent either. A branch that existed in `before`
     /// with no record is not here: it is a change.
+    ///
+    /// A branch another autobahn process set up for its own job during the job
+    /// is not here either: the journal line that process appended says so.
     pub fn record_only_since(&self, before: &Snapshot) -> Vec<String> {
+        let noted = self.noted_since(before);
         let mut by_branch: BTreeMap<&str, (Option<&str>, Option<&str>)> = BTreeMap::new();
         for k in self.new_record_keys(before) {
-            let Some(b) = branch_of_key(k).filter(|b| !before.existed_unrecorded(b)) else {
+            let Some(b) = branch_of_key(k).filter(|b| {
+                !before.existed_unrecorded(b) && !noted.contains(b)
+            }) else {
                 continue;
             };
             let v = self.branch_keys[k].as_str();
@@ -1169,11 +1340,14 @@ impl Snapshot {
     /// Branches whose record-only upstream entries were all removed during
     /// the job together with their local branch, as
     /// `<branch> (<remote> <merge>)` with the values they had. This is what
-    /// another process's job cleanup does; a worker can forge it, so it is
-    /// shown rather than dropped.
+    /// another process's job cleanup does. A removal a journal line written
+    /// during the job accounts for is not here: it was another autobahn
+    /// process's own cleanup.
     pub fn removed_since(&self, before: &Snapshot) -> Vec<String> {
+        let noted = self.noted_since(before);
         self.removed_branches(before)
             .into_iter()
+            .filter(|b| !noted.contains(b))
             .map(|b| {
                 let get = |suffix: &str| {
                     before
@@ -1183,6 +1357,17 @@ impl Snapshot {
                 };
                 format!("{b} ({})", pair(get("remote"), get("merge")))
             })
+            .collect()
+    }
+
+    /// The branches whose job-branch entries a journal line written between the
+    /// two snapshots accounts for: another autobahn process set them up or
+    /// removed them while this job ran. A worker can append to the journal too,
+    /// so this is a way of telling the two apart, not a proof.
+    fn noted_since<'a>(&'a self, before: &'a Snapshot) -> BTreeSet<&'a str> {
+        self.notes
+            .difference(&before.notes)
+            .map(Note::branch)
             .collect()
     }
 }
@@ -1762,6 +1947,55 @@ mod tests {
         forget_job_branch(&r, "task/ab-33").await;
     }
 
+    /// The journal is what tells a job running now that another autobahn process
+    /// set up or removed a branch: notes round-trip, a line this build does not
+    /// know is skipped rather than an error, and a journal past the cap keeps its
+    /// last half instead of growing without bound.
+    #[tokio::test]
+    async fn the_journal_round_trips_and_is_trimmed() {
+        use std::io::Write;
+        let (_t, r) = repo().await;
+        register_job_branch(&r, "task/x", "origin", "refs/heads/task/x")
+            .await
+            .unwrap();
+        let common = common_dir(&r).await.unwrap();
+        append_note(&common, &Note::Removed {
+            branch: "task/y".into(),
+        });
+        let path = common.join(JOB_BRANCH_DIR).join(JOURNAL_FILE);
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"set 00\n")
+            .unwrap();
+        assert_eq!(
+            read_notes(&common),
+            vec![
+                Note::Set {
+                    branch: "task/x".into(),
+                    remote: "origin".into(),
+                    merge: "refs/heads/task/x".into(),
+                },
+                Note::Removed {
+                    branch: "task/y".into(),
+                },
+            ]
+        );
+        for i in 0..4000 {
+            append_note(&common, &Note::Removed {
+                branch: format!("task/{i}"),
+            });
+        }
+        assert!(
+            std::fs::metadata(&path).unwrap().len() <= MAX_JOURNAL_BYTES,
+            "the journal grew past the cap"
+        );
+        let notes = read_notes(&common);
+        assert!(notes.len() < 4000, "{} notes survived", notes.len());
+        assert_eq!(notes.last().map(Note::branch), Some("task/3999"));
+    }
+
     /// This process's own branches are silent and get no informational line.
     #[tokio::test]
     async fn this_processs_branch_is_silent() {
@@ -1822,8 +2056,9 @@ mod tests {
     }
 
     /// Another job's entries removed completely (both keys and the local
-    /// branch; the record may remain) go on the informational line; a key or
-    /// the branch left is a change.
+    /// branch) go on the informational line when no autobahn process recorded
+    /// the removal; a removal [`forget_job_branch`] recorded is silent (AB-193);
+    /// a key or the branch left is a change.
     #[tokio::test]
     async fn a_complete_removal_is_informational_and_a_partial_one_is_a_change() {
         let (t, r) = repo().await;
@@ -1844,9 +2079,9 @@ mod tests {
             setup(name);
         }
         let before = Snapshot::take(&r).await.unwrap();
-        // a: everything removed.
+        // a: everything removed, with no journal line for it: a removal no
+        // autobahn process recorded, so it is listed.
         remove_config("task/a");
-        forget_job_branch(&r, "task/a").await;
         git(t.path(), &["branch", "-D", "task/a"]);
         let after = Snapshot::take(&r).await.unwrap();
         assert!(after.changes_since(&before).is_empty());
@@ -1875,17 +2110,15 @@ mod tests {
             .await
             .unwrap();
         plant(t.path(), "task/c", "origin", "refs/heads/task/c");
-        // d: config and branch removed, the record kept: job cleanup's
-        // order (`branch -D`, then the record), so informational.
+        // d: config, branch and record removed, the way job cleanup does it:
+        // the journal line it writes makes the removal silent (AB-193).
         remove_config("task/d");
         git(t.path(), &["branch", "-D", "task/d"]);
+        forget_job_branch(&r, "task/d").await;
         let after = Snapshot::take(&r).await.unwrap();
         assert!(after.changes_since(&before).is_empty());
         assert!(
-            after
-                .removed_since(&before)
-                .iter()
-                .any(|l| l.contains("task/d"))
+            !after.removed_since(&before).iter().any(|l| l.contains("task/d"))
         );
         // d: one key removed, the other kept, with the record and the branch gone.
         plant(t.path(), "task/d", "origin", "refs/heads/task/d");
@@ -1893,7 +2126,7 @@ mod tests {
         forget_job_branch(&r, "task/d").await;
         let after = Snapshot::take(&r).await.unwrap();
         assert_eq!(after.changes_since(&before), vec!["config: changed"]);
-        for name in ["task/b", "task/c"] {
+        for name in ["task/a", "task/b", "task/c"] {
             forget_job_branch(&r, name).await;
         }
     }

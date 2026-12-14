@@ -2198,12 +2198,15 @@ async fn a_large_stdin_prompt_does_not_block_dispatch() {
     assert_eq!(t.state, "ready");
 }
 
-/// The job-branch records dispatch leaves in the repository's git dir.
+/// The job-branch records dispatch leaves in the repository's git dir: one
+/// hex-named file per branch. The journal beside them is not a branch's record;
+/// it says which process wrote which branch's entries (AB-193).
 fn job_branch_records(s: &Setup) -> Vec<String> {
     std::fs::read_dir(s.repo.join(".git/autobahn-job-branches"))
         .map(|rd| {
             rd.flatten()
                 .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n != "journal")
                 .collect()
         })
         .unwrap_or_default()
@@ -3580,8 +3583,10 @@ async fn a_shared_state_note_is_not_the_workers_handoff() {
     assert!(job.warnings.iter().any(|w| w.contains("config: changed")));
 }
 
-/// Two jobs in one repository write and remove `branch.<b>.remote` in the
-/// shared config; neither worker touches config, so neither reports a change.
+/// Two jobs in one repository with overlapping runs. Each writes and removes
+/// `branch.<b>.remote` and `.merge` for its own branch in the shared config
+/// while the other runs; neither job reports the other's branch, whether it was
+/// set up or cleaned up during the job (AB-193).
 #[tokio::test]
 async fn overlapping_jobs_do_not_report_each_others_branch_config() {
     let s = setup().await;
@@ -3593,15 +3598,87 @@ async fn overlapping_jobs_do_not_report_each_others_branch_config() {
     let d = dispatcher(&s, vec![("pi-local", worker(&slow))]);
     let a = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
     let b = d.dispatch("WEB-2", "pi-local", &s.repo).await.unwrap();
-    for id in [&a.id, &b.id] {
+    let cases = [
+        (&a.id, "task/web-1", "task/web-2"),
+        (&b.id, "task/web-2", "task/web-1"),
+    ];
+    for (id, own, other) in cases {
         let j = d.wait(id, Duration::from_secs(30)).await.unwrap();
-        assert_eq!(j.state, JobState::Succeeded, "{:?}", j.error);
-        assert!(
-            !j.warnings.iter().any(|w| w.contains("config")),
-            "{:?}",
-            j.warnings
-        );
+        assert_eq!(j.state, JobState::Succeeded, "{} {:?} {:?}", own, j.error, j.warnings);
+        for w in &j.warnings {
+            assert!(!w.contains("config"), "{w}");
+            // The other job's branch, set up or cleaned up while this one ran
+            // is that job's own business, not this job's warning.
+            assert!(!w.contains(other), "the job {own} was told about {other}: {w}");
+        }
     }
+}
+
+/// A worker that sets another job's branch upstream during its job is still
+/// reported: the value conflicts with that job's record, so it is "config:
+/// changed" in the job whose branch was rewired, whatever the journal says about
+/// the other job's own setup (AB-193).
+///
+/// The order is fixed from here: the victim's worker says so when it starts,
+/// which is after its job took its before-snapshot, and the rewiring job is
+/// dispatched only once that file is there.
+#[tokio::test]
+async fn a_worker_that_rewires_another_jobs_branch_is_reported() {
+    let s = setup().await;
+    let marker = s.tmp.path().join("b-started");
+    let victim = script(
+        &s,
+        "victim.sh",
+        &format!(
+            "touch {}\n\
+             for _ in $(seq 200); do\n\
+               [ \"$(git config --get branch.task/web-2.remote)\" = elsewhere ] && break\n\
+               sleep 0.1\n\
+             done\n\
+             printf '## Goal\\nx\\n' > \"$AUTOBAHN_HANDOFF_PATH\"",
+            marker.display()
+        ),
+    );
+    let rewiring = script(
+        &s,
+        "rewiring.sh",
+        "git config branch.task/web-2.remote elsewhere\n\
+         printf '## Goal\\nx\\n' > \"$AUTOBAHN_HANDOFF_PATH\"",
+    );
+    let d = dispatcher(
+        &s,
+        vec![("victim", worker(&victim)), ("rewiring", worker(&rewiring))],
+    );
+    let b = d.dispatch("WEB-2", "victim", &s.repo).await.unwrap();
+    // Wait for the victim's worker to have started: its job's before-snapshot
+    // then holds the upstream dispatch wrote for its branch.
+    let started = std::time::Instant::now();
+    while !marker.exists() {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the victim's worker never started"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let a = d.dispatch("WEB-1", "rewiring", &s.repo).await.unwrap();
+    let mut warned = Vec::new();
+    for id in [&a.id, &b.id] {
+        let j = d.wait(id, Duration::from_secs(60)).await.unwrap();
+        assert_eq!(j.state, JobState::Succeeded, "{:?}", j.error);
+        warned.extend(j.warnings);
+    }
+    assert!(
+        warned.iter().any(|w| w.contains("config: changed")),
+        "the rewired upstream was not reported: {warned:?}"
+    );
+    // Another job's own branch setup, which the journal accounts for, is not
+    // reported as a change either.
+    assert!(
+        !warned
+            .iter()
+            .any(|w| w.contains("Branch upstreams set during the job")),
+        "{warned:?}"
+    );
 }
 
 /// The job's hooks are a copy of the repository's, so its commits still run
