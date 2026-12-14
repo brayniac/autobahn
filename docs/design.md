@@ -4950,7 +4950,10 @@ requested (S9). The watch:
    `EPERM`/`ENOSYS` from `pidfd_open` under a seccomp filter), recovery
    does not kill the worker: it records a warning and, in place of the
    wait in step 2, reads the pid's start time every 1 s; a start time that
-   differs or a pid that is gone means the worker exited (S43).
+   differs or a pid that is gone means the worker exited (S43). A start
+   time that cannot be read counts as the worker, unless `kill(pid, 0)`
+   fails with `EPERM`: the worker runs as this user, so that pid belongs to
+   another user's process and the worker exited (S49).
 2. Until the worker exits, wait on the kqueue or pidfd with a 1 s timeout.
    On each wake:
    - If `cancel` exists: write `kill_reason = canceled`, then stop the
@@ -4965,13 +4968,25 @@ requested (S9). The watch:
      here; a `Touched` one sets `lease_lost`, and the worker keeps running.
      A renewal that gets no response within the retry budget logs a
      warning and the watch goes on (S2, after step 5); it does not exit.
+   - Every `ENGINE_CHECK_EVERY` (30 s), stop the inference engines the
+     worker started, as the supervisor does ("Inference engines while the
+     worker runs", AB-80) (S48).
 3. When the worker exits, kill what is left of its group with the
    enumeration of "Killing the group", and write `slot = null`.
 
 `kill_reason` is written before the first signal, so an owner that dies
 after signalling leaves it set. A recovery that finds `kill_reason` set and
 the worker alive resumes the stop. A recovery that finds the worker exited
-takes the reason from `kill_reason` alone. The f6de245 draft also treated
+takes the reason from `kill_reason` alone.
+
+A recovery that gets a signal while it watches writes `kill_reason =
+terminated` (and `stopped_by`) before it kills the group, then runs the stop
+path, which writes `stopping`. If it dies between the two writes, the job is
+still at `running` with `kill_reason = terminated`. The next recovery
+resumes it as `stopping` (S5's `stopping` branch): the work goes to the side
+branch, the task to `lost_state(prior_state)` with a handoff naming it, and
+the job ends `terminated`. Resumed as `running`, S7 would find the worker
+gone with its handoff file and send the task to `review` (S46). The f6de245 draft also treated
 an existing `cancel` file or a passed deadline as the reason; that labels
 a worker that exited on its own as canceled or timed out and sends a usable
 handoff to `ready` (its open question 3). It is dropped (S14, question 4).
@@ -5028,21 +5043,21 @@ cap, UTF-8 and not blank, is usable.
   died in phase <lost_phase>; recovery <watched the worker until it
   exited | found the worker already exited>, and its exit status is
   unknown.", followed by the worker's text.
-- Otherwise (no usable handoff file, `timed_out`, or `canceled`): `finish`
+- Otherwise (no usable handoff file, or any `kill_reason`): `finish`
   runs with `succeeded = false`, so the task goes to `lost_state(prior_state)`.
   The body is the same note followed by what `handoff_body` builds from the
   log tail and the error.
 
 Recovery writes this as `finish_input`, in one write that also sets
-`recovering_from = finishing` (S8): `worker_end` is `timed_out` or
-`canceled` from `kill_reason`, else `unknown` (new); `exit_code` null;
+`recovering_from = finishing` (S8): `worker_end` is `timed_out`,
+`canceled` or `terminated` from `kill_reason`, else `unknown` (new); `exit_code` null;
 `duration_ms` from `worker.spawned_mono_ms` to the exit recovery observed,
 or null when it found the worker already gone; `error` "supervisor <pid>
 exited without finishing, in phase <lost_phase>; the worker's exit status is
 unknown"; the body; `handoff_is_workers = false`, because the body starts
 with recovery's note; `recovered = true` (new); and `succeeded` (new), the
 value of the decision above: true for no `kill_reason` and a usable handoff
-file, false otherwise. Then it removes the handoff file, as "After the
+file, false for any `kill_reason` or no usable file. Then it removes the handoff file, as "After the
 worker" step 2 does, and runs S9's `finishing` branch with
 `succeeded = finish_input.succeeded`.
 
@@ -5055,7 +5070,8 @@ to `lost_state(prior_state)`. S13 row S15 tests the resume, and row S35
 the field.
 
 The job ends with `job.state = failed` and `end = supervisor_lost`, or
-`timed_out` or `canceled` from `kill_reason`, whatever `finish` returns.
+`timed_out`, `canceled` or `terminated` from `kill_reason`, whatever
+`finish` returns.
 The attempt has `outcome = failed` and `exit_code = null`. This is the
 owner's decision: the job is failed, and the task is in `review` when the
 worker left a usable handoff.
@@ -5429,6 +5445,11 @@ New rows:
 | S43 | An exit watch that cannot be opened (S6): as S1 with the `watch_open_fails` hook in the recovery. 3 s after `watch_started_mono_ms` appears the worker is alive and `kill_reason` is unset; create `go`. A job warning says the watch could not be opened, the task is in `review` and `task/web-1` has `work.txt`. | On an `ExitWatch::open` error, return as if the worker had exited. | Recovery kills the live worker, and its work is lost. |
 | S44 | No response during recovery from `stopping` (S2 step 5): SIGTERM the supervisor with `exit_after = after_stopping` while the gated worker waits. Recover with `pause` at `recovery_before_stop_release` and `retry_budget_ms = 2000`; while paused, create `server_unreachable_while`, then the pause path. Once `supervisor.lock` is free, `phase` is not `done`, `recovering_from = stopping`, `lease_lost` is unset, the side branch is on the remote and the task is `in_progress`. Remove the path and call `job_status` from a third `Dispatcher`: the task is `ready` with exactly one `task_released` after the job's claim, its latest handoff names the side branch, and there is one attempt. | Treat a release with no response like a refused one: record it and go on to `done`. | The first recovery ends the job `done`; the task stays `in_progress` with no handoff naming the side branch. |
 | S45 | No response on the stop path (S3, S2 step 5): a gated worker; once it started, create `server_unreachable_while` and SIGTERM the supervisor (`retry_budget_ms = 2000`). Once `supervisor.lock` is free, `phase = stopping`, `lease_lost` is unset, the side branch is on the remote and the task is `in_progress`. Remove the path and call `job_status` from a second `Dispatcher`: the task is `ready` with exactly one `task_released` after the job's claim and a latest handoff naming the side branch. | Treat a release with no response like a refused one in `stop`. | The supervisor writes `done`; nothing releases the task. |
+| S46 | A recovery that died after a `terminated` kill (review round 2): as S10 without the sweep (the gated worker wrote its handoff and exited, nobody recovered it), then set `kill_reason = terminated` in `state.json`, leaving `phase` at `running`; recover. The job ends `terminated`; the task is `ready` with a handoff naming `task/web-1-<job id>`; that branch has `work.txt`; `task/web-1` is not on the remote; one attempt. | Resume from `running` whatever `kill_reason` says. | S7 finds the worker gone and its handoff file usable; before this change it set `succeeded = true` (only `timed_out` and `canceled` counted), so the task went to `review`. With `succeeded` false for any reason, it still pushes `task/web-1` and the task is `ready` with no handoff naming the side branch. |
+| S47 | No response to the release after `finish` failed (S2 step 5): a worker that exits 3, with `push_error_after_push` and `exit_after = after_finish_error`, dispatched from `review`. Recover with `pause` at `recovery_before_finish_release`; while paused, create `server_unreachable_while`, then the pause path. Once `supervisor.lock` is free, `phase` is not `done`, `finish_returned = true`, `released = false`, `lease_lost` is unset, the task is `in_progress`. Remove the path and recover again: the job ends `failed` with the warning "recovery released the task into review", and the task is in `review`. | Treat a release with no response like a refused one (`release_checked`). | The first recovery writes `done` with "released nothing"; the task stays `in_progress`. |
+| S48 | An engine started while recovery watches (AB-80): a worker that writes `started`, waits for `start`, then starts a helper named `llama-server` and waits until it is gone. SIGKILL the supervisor; recover with `engine_every_ms = 200`; once `watch_started_mono_ms` is set, create `start`. Within 20 s the helper is gone, and the job's warnings name its pid as an inference engine started while it ran. | Run no engine check in recovery's watch. | The helper runs until the job ends; no warning names it. |
+| S49 | Another user's pid is not the worker (unit test, `procs.rs`): `pid_not_ours` is false for this process and, unless the test runs as root, true for pid 1. `same_process` uses it when the start time cannot be read. | `pid_not_ours` returns false. | The pid 1 assertion fails. The `same_process` branch it feeds is reached only when `proc_pidinfo` fails with `EPERM`, which no test arranges. |
+| S50 | No response to the release from `dispatching` (S2 step 5): `stop_after_claim` leaves a job in `dispatching`. Recover with `pause` at `recovery_before_dispatching_release`; while paused, create `server_unreachable_while`, then the pause path. Once `supervisor.lock` is free, `phase` is not `done`, `lease_lost` is unset, the task is `in_progress`. Remove the path and recover again: the task is `ready`. | Treat a release with no response like a refused one. | The first recovery writes `done` with "released nothing"; the task stays `in_progress`. |
 
 Stage-1 rows whose expectations change: row 4 (`after_gate`: recovery
 watches a worker that was executed instead of killing it), row 9 (becomes

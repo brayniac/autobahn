@@ -13,8 +13,8 @@ that finishes jobs (AB-52)" (531c7e8, 847b6d1), revised for design review
 round 1 (1e5765e) and round 2 (1f3f4c1). Round 3 (attempt 01a270c0) found
 it ready, and the owner agreed it on 2026-12-13, choosing option (a) of
 every S14 question. It is implemented on `task/ab-52`, with every S13 row
-as a test; implementation review round 1's findings are fixed (S42 to S45
-added); it has not been merged.
+as a test; the findings of implementation review rounds 1 and 2 are fixed
+(S42 to S50 added); it has not been merged.
 
 ## Goal
 
@@ -231,6 +231,46 @@ fail: S42 (whoami no response sets `no_token`), S43 (an open error returns
 as if the worker exited), S44 and S45 (a release with no response treated as
 refused), S24 (no `kill_reason` before the kill), row 43 (no leftover-kill
 warning). All six turned their test red.
+
+## Implementation review round 2
+
+Round 2 (attempt 01a271b2) reviewed b655d52 and confirmed the round-1
+fixes. Its findings, fixed in 6803f5d and d645faa:
+
+- Blocking, confirmed by probe: `kill_reason = terminated` was not honoured.
+  A recovery that got a signal while it watched wrote the reason and killed
+  the group, then could die before the stop path wrote `stopping`. The next
+  recovery resumed from `running`, found the worker gone with its handoff
+  file, and `record_finish_input` set `succeeded = true`, so the task went
+  to `review`. Fixed two ways. `recover_main` now resumes `running` with
+  `kill_reason = terminated` as `stopping`, so the side-branch push, the
+  release into `lost_state` and the handoff naming the branch happen as for
+  a stopped worker. `record_finish_input` sets `succeeded` only with no
+  kill reason, and both it and `recovered_end` map `terminated` to
+  `End::Terminated`. A recovery that ends from `stopping` now takes its end
+  from `kill_reason` (`recovered_end`), so this case ends `terminated`;
+  S23 and S44 still end `supervisor_lost`. Row S46.
+- The `Dispatching` arm and the `Finishing` arm with `finish_returned` true
+  called `release_checked`, which reports no response as a refusal, and went
+  on to `done`. Both now use `release_checked_r` and exit at their resume
+  point. Rows S47 and S50, each with a new pause point after whoami
+  (`recovery_before_finish_release`, `recovery_before_dispatching_release`);
+  without the pause, whoami got no response first and the test passed with
+  the mutation in place.
+- `same_process` counted an unreadable start time as the worker. It now
+  treats `kill(pid, 0) == EPERM` as another user's process (`pid_not_ours`
+  in `procs.rs`). Row S49 tests `pid_not_ours` only; the `same_process`
+  branch needs `proc_pidinfo` to fail with `EPERM`, which no test arranges.
+- Recovery's watch now runs the AB-80 engine check every
+  `ENGINE_CHECK_EVERY`, as the supervisor's loop does. Row S48.
+
+Mutations, each run with a script that applies one edit, runs the one
+test, and reverts: S46 (resume from `running` whatever `kill_reason`
+says), S47 and S50 (no response treated as refused), S48 (no engine check
+in the watch), S49 (`pid_not_ours` returns false). All five turned their
+test red. The `succeeded = reason.is_none() && usable` change has no
+mutation that a test can see: with the resume as `stopping`, no path calls
+`record_finish_input` with a reason other than `timed_out` or `canceled`.
 
 ## Ruled out
 
