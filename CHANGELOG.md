@@ -5,10 +5,18 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ## Unreleased
 
+## 0.1.26 - 2026-12-13
+
 ### Upgrading from 0.1.25
 
+- Upgrade the server before the clients. A 0.1.25 server ignores the
+  `job_id` and `served_models` a 0.1.26 client sends with an attempt, so
+  attempts recorded in between have neither, and a 0.1.25 server's
+  `project_usage` has no `review_templates` (AB-82, AB-149). A 0.1.25
+  client works with a 0.1.26 server.
+
 - This release adds migration 0017: two nullable columns on `attempts`,
-  `job_id` and `served_models`, NULL for existing rows. An older server
+  `job_id` and `served_models`, NULL for existing rows (AB-82). An older server
   binary refuses to start on the migrated database, so take a backup
   before installing,
   with the backup snippet below. It replaces the one under "Upgrading from
@@ -19,7 +27,8 @@ and a `v<digit>` tag builds the server's Debian package.
   upgraded from.
 - To rename the Qwen label in training exports, create the mapping file
   readable by the autobahn user:
-  `echo 'local-mac/qwen3.8-27b=gateway/qwen3.8-27b-q8_0' | sudo tee /etc/autobahn/label-map`.
+  `echo 'local-mac/qwen3.8-27b=gateway/qwen3.8-27b-q8_0' | sudo tee /etc/autobahn/label-map`
+  (AB-82).
 - At startup, `serve` compresses every attempt trajectory and diff stored
   as plain text by 0.1.25 and earlier, in the background, 16 attempts per
   write transaction (AB-184). The server answers requests throughout, and
@@ -57,12 +66,11 @@ and a `v<digit>` tag builds the server's Debian package.
   fi
   ```
 
-- After compression, 0.1.25's `training-export` and
-  `training-backfill-usage` exit 1 with `mismatched types; Rust type
-  core::option::Option<alloc::string::String> (as SQL type TEXT) is not
-  compatible with SQL type BLOB`; its other commands work. To roll back,
-  restore the backup with the rollback snippet below. Writes made after
-  the backup are lost.
+- 0.1.25's `autobahn-server`, `serve` and every `autobahn-admin` command
+  included, refuses to open a database with migration 0017 applied
+  ("migration 17 was previously applied but is missing in the resolved
+  migrations"). To roll back, restore the backup with the rollback snippet
+  below. Writes made after the backup are lost (AB-82, AB-184).
 - To back up, run the following as root before installing. It needs the
   `sqlite3` package and works with the service running or stopped. SQLite
   does not work reliably on a file over NFS, so the snippet never opens one
@@ -212,9 +220,19 @@ and a `v<digit>` tag builds the server's Debian package.
   fi
   ```
 
-- A client.toml that sets `[gc] uploaded_retention_days` is refused by
-  0.1.25 and older clients (`[gc]` rejects unknown keys). Upgrade every
-  client that reads the file before adding it.
+- 0.1.25 and older clients refuse a client.toml that has any of the new
+  tables `[gateway]`, `[push]`, `[sweep]` or `[review]`, the worker keys
+  `gateway` or `needs_lease`, or `[gc] uploaded_retention_days`. Upgrade
+  every client that reads the file before adding any of them (AB-81,
+  AB-191, AB-80, AB-149, AB-185).
+- With no client.toml change, the job-directory sweep (gc) now removes an
+  uploaded job's
+  `trajectory/` and `prompt.txt` one day after it ends instead of
+  fourteen (AB-185). Set `[gc] uploaded_retention_days` to keep them
+  longer.
+- Reinstall the autobahn-skills plugin (0.4.13) after autobahn-client:
+  its skills call `review_tier`, which 0.1.25 clients do not have
+  (AB-149).
 - autobahn-client: dispatch now refuses a repository whose remote has a push
   URL (`remote.<r>.pushurl` or `url.<base>.pushInsteadOf`) that differs from
   its fetch URL, whose `remote.pushDefault` or `branch.<b>.pushRemote` names
@@ -222,27 +240,31 @@ and a `v<digit>` tag builds the server's Debian package.
   `core.sshCommand` or `remote.<r>.receivepack`. Before dispatching into such a repository, list
   the value in client.toml's new `[push]` table (`urls`, `ssh_commands`,
   `receive_packs`). An https fetch URL with an ssh push URL for the same
-  repository is not refused. 0.1.25 and older clients refuse a client.toml
-  that has `[push]` (AB-191).
+  repository is not refused (AB-191).
 - autobahn-client: when a task's project records a repository URL
   (`update_project` `repo`), dispatch of a task with no handoff now uses the
   remote that fetches from that URL, and refuses the dispatch when no remote
   does. A checkout whose only matching remote is not the branch's upstream
   now pushes to the matching remote, not the upstream. A project with no
   repository URL is dispatched as before. This refuses a task with no
-  handoff whose work is in another repository than its project's (an AB task
-  in brayniac/infra, dispatched into an infra checkout); dispatch it with the
-  new `repo_url` argument set to that repository's URL (AB-192).
-- A client.toml with `[gateway]`, or a worker with `gateway` or
-  `needs_lease`, is refused by 0.1.25 and older clients. Upgrade every
-  client that reads the file before adding them (AB-81).
-- A client.toml with `[sweep]` is refused by 0.1.25 and older clients.
-  Upgrade every client that reads the file before adding it (AB-80).
-- The job-end sweep now leaves `sccache`, `gpg-agent` and
-  `git-credential-cache--daemon` running by default, without any change to
-  client.toml. `[sweep] keep = []` kills them as before. `ssh` is not in the
-  default; with ssh `ControlPersist` masters, add `ssh` to `[sweep] keep`
-  (AB-80).
+  handoff whose work is in another repository than its project's,
+  dispatched into a checkout of that repository; dispatch it with the new
+  `repo_url` argument set to that repository's URL (AB-192).
+- At the end of every job the supervisor now kills the processes its
+  worker started that are still running, including daemons outside the
+  worker's process group, which 0.1.25 left running (AB-186). A process
+  whose executable name is in `[sweep] keep` is left running and named in
+  the job's warnings; the default is `sccache`, `gpg-agent` and
+  `git-credential-cache--daemon`, and `[sweep] keep = []` kills those too
+  (AB-80). `ssh` is not in the default, so an ssh `ControlPersist` master
+  a job started is killed; add `ssh` to `[sweep] keep` to keep it.
+- While a job runs, the supervisor now stops, every 30 s, an inference
+  engine its worker started that listens on a TCP port, with no
+  client.toml change (AB-80). It cannot be turned off; a worker whose
+  tests need such a server needs its name in `[sweep] keep`. For an engine
+  run as a Python module (vLLM, `mlx_lm.server`, sglang) that name is the
+  interpreter's, which also exempts every Python process from the job-end
+  sweep.
 
 ### Added
 
@@ -257,7 +279,8 @@ and a `v<digit>` tag builds the server's Debian package.
   supervisor.log. Warnings about killed processes name the TCP ports they were
   listening on. The worker prompt now tells the worker not to start an
   inference server on this machine, which changes the prompt template version
-  recorded on attempts (AB-80).
+  recorded on attempts (AB-80). A process whose name is in `[sweep] keep`
+  is not stopped.
 - autobahn-client: the MCP `dispatch` tool takes an optional `repo_url`, the
   URL of the repository a task with no handoff works in. It replaces the
   project's repository URL as the URL the job's remote must fetch from, is
@@ -270,26 +293,28 @@ and a `v<digit>` tag builds the server's Debian package.
   `AUTOBAHN_GATEWAY_URL` and `AUTOBAHN_GATEWAY_TOKEN` in its environment,
   and every dispatched worker gets `AUTOBAHN_TASK`, the task's ref.
   `needs_lease`, `lease_wait_s` and `lease_ttl_s` have no effect yet.
-  0.1.25 and older clients refuse a client.toml with `[gateway]`, `gateway`
-  or `needs_lease`, so upgrade every client that reads the file before
-  adding them.
 - Recorded attempts carry `job_id`, the dispatch job id, and
   `served_models`, the distinct `responseModel` values of a pi trajectory
   as the endpoint returned them (at most 16, each at most 256 bytes).
-  Attempts recorded by an older client have neither (AB-82).
+  Attempts recorded by an older client, or through a 0.1.25 server, have
+  neither (AB-82).
 - `training-export` writes `served_models` and `model_mismatch` on
   `sft.jsonl` records, and `chosen_served_models`,
   `rejected_served_models`, `chosen_model_mismatch` and
   `rejected_model_mismatch` on `dpo_attempts.jsonl` pairs. A mismatch is a
   served model other than the requested one without its `<provider>/`
   prefix. Flagged attempts are exported. `--exclude-model` now also matches
-  served models.
+  served models (AB-82).
 - `training-export` renames model labels from `/etc/autobahn/label-map`
   (or the file named by `--label-map-file` or `AUTOBAHN_LABEL_MAP`), one
   `OLD=NEW` per line, and from `--map-label OLD=NEW`. For the renamed Qwen
   model the line is `local-mac/qwen3.8-27b=gateway/qwen3.8-27b-q8_0`.
   Through `sudo autobahn-admin`, use `--label-map-file`; sudo does not
-  pass the variable.
+  pass the variable. `--exclude-model` and the mismatch check use the
+  stored label, not the renamed one. A file named by `--label-map-file` or
+  `AUTOBAHN_LABEL_MAP` that cannot be read, a default
+  `/etc/autobahn/label-map` that exists but cannot be read, or a malformed
+  line in any map, fails the export (AB-82).
 - autobahn-client: client.toml's `[push]` table lists the push URLs,
   `core.sshCommand` values and `remote.<r>.receivepack` values a dispatched
   job may push with (AB-191).
@@ -303,8 +328,7 @@ and a `v<digit>` tag builds the server's Debian package.
   base, and a text file whose changed lines it could not read.
   client.toml's new `[review]` table turns the tiers on (`tiers`, off by
   default, so every review stays full) and names a T1 reviewer's model
-  (`t1_model`). 0.1.25 and older clients refuse a client.toml that has
-  `[review]`. `review_attempt` takes `tier` and records it as
+  (`t1_model`). `review_attempt` takes `tier` and records it as
   `prompt_template` `cs:review/t1` or `cs:review/t2` (AB-149).
 - autobahn-server: `project_usage` reports `review_templates`, each
   review `prompt_template` with its reviews, verdicts and usage, and
@@ -315,6 +339,12 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ### Changed
 
+- autobahn-skills 0.4.13: `delegate`, `lead-resume` and `lead-suspend`
+  call `review_tier` on each attempt, run the review at its `use_tier`
+  (T1 with the new `delegate/references/review-t1.md` brief) and pass the
+  tier as `review_attempt`'s `tier`; the `autobahn` tool table lists
+  `review_tier` (AB-149). `lead-resume` and `lead-suspend` say that
+  `record_lead_usage` without `session_id` follows `/clear` (AB-179).
 - autobahn-server: attempt trajectories and diffs are stored
   zstd-compressed (level 3) in the database (AB-184). On a copy of the
   production database this cut the file from 1,644 MB to 397 MB after
@@ -334,7 +364,7 @@ and a `v<digit>` tag builds the server's Debian package.
   `autobahn-client gc --dry-run` with the defaults would remove 554 job
   directories and the `trajectory/` and `prompt.txt` of 317 more,
   0.88 GiB together; the 3.6 GiB of ignored cargo target directories it
-  would also remove are the next entry's.
+  would also remove are the `CACHEDIR.TAG` entry's below.
 - autobahn-client: `notices` no longer reports a failed job to a Claude Code
   profile that already received it through `wait_job`, `job_status` or
   `cancel_job` (AB-99), so the Claude Code `Stop` hook and pi's
@@ -396,7 +426,8 @@ and a `v<digit>` tag builds the server's Debian package.
   environment (on macOS, `/bin/bash` and the other Apple platform binaries)
   that started after the worker, has its working directory or executable in
   the job directory, has no terminal, and whose nearest ancestor with a
-  readable environment, if it has one, is the job's. The job's warnings name each one by pid, executable and working
+  readable environment, if it has one, is the job's. A process whose
+  executable name is in `[sweep] keep` is left running (AB-80). The job's warnings name each one by pid, executable and working
   directory, and name any other process left running in the job directory;
   gc still keeps the directory for those (AB-186).
 - autobahn-client: a job that started while another job on the same
