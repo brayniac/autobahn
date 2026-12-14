@@ -442,6 +442,19 @@ async fn wait_file(p: &Path, secs: u64) {
     }
 }
 
+/// Wait for a file outside the job's directory, such as a pause point's
+/// `.paused`, and say where job `id` is if it does not appear.
+async fn wait_job_file(s: &Setup, id: &str, p: &Path, secs: u64) {
+    let t = std::time::Instant::now();
+    while !p.exists() {
+        if t.elapsed() >= Duration::from_secs(secs) {
+            let report = job_report(&s.tmp.path().join("state"), id);
+            panic!("{} did not appear in {secs} s{report}", p.display());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// A job's phase and the end of its supervisor log, for a failure message.
 fn job_report(state: &Path, id: &str) -> String {
     let ctl = state.join("supervisors").join(id);
@@ -7629,8 +7642,25 @@ async fn sigterm_to_a_recovery_outside_the_watch_is_recorded() {
     };
     // Dispatch's own wait may already have started the recovery.
     wait_file(&ctl(&s, &id).join("hook-exited-after_handoff_removed"), 30).await;
-    let _ = d.job(&id).await;
-    wait_file(&s.tmp.path().join("pause.paused"), 30).await;
+    // The hook creates its file before it SIGKILLs the supervisor. A finder
+    // that runs in between finds `supervisor.lock` held, takes the job for
+    // live and starts no recovery, and nothing else starts one before the
+    // wait below ends. Call the finder once the supervisor has died, unless
+    // dispatch's wait has already started the recovery.
+    let paused = s.tmp.path().join("pause.paused");
+    let t = std::time::Instant::now();
+    while !paused.exists()
+        && autobahn_client::procs::try_lock_existing(&ctl(&s, &id).join("supervisor.lock"))
+            .unwrap()
+            .is_none()
+    {
+        assert!(t.elapsed() < Duration::from_secs(30), "the supervisor never died");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    if !paused.exists() {
+        let _ = d.job(&id).await;
+    }
+    wait_job_file(&s, &id, &paused, 30).await;
     kill(owner_pid(&s, &id), libc::SIGTERM);
     tokio::time::sleep(Duration::from_millis(300)).await;
     std::fs::write(&p, "").unwrap();
