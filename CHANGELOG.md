@@ -28,11 +28,12 @@ and a `v<digit>` tag builds the server's Debian package.
   after a reboot it waited for the next session. One service per state
   directory; MCP clients on the same directory keep doing the same work, and
   the existing locks keep two processes from completing any of it twice
-  (both may send a pending attempt; the server stores one). `autobahn-client service install` writes the service's
-  environment to `<state_dir>/service/env` (mode 0600) and a launchd agent
+  (both may send a pending attempt; the server stores one).
+  `autobahn-client service install` writes the service's environment to
+  `<state_dir>/service/env` (mode 0600) and a launchd agent
   (`~/Library/LaunchAgents/autobahn.client.<name>.plist`) or systemd user
-  unit (`autobahn-client-<name>.service`), and prints the commands that load
-  it; run it in the shell environment of the profile the service serves.
+  unit (`autobahn-client-<name>.service`), and prints the commands that
+  load it; run it in the shell environment of the profile the service serves.
   A rotated token needs `service install` again. See docs/design.md, "The
   client service".
 

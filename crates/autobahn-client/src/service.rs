@@ -191,9 +191,9 @@ pub fn render_env_file(vars: &[(String, String)]) -> Result<String> {
 /// state directory; a second exits 0. Exits 75 when its binary or env file
 /// changes on disk, for launchd or systemd to start it again. A config it
 /// cannot use (no token, a client.toml or env file that does not parse) is
-/// logged and waited out, not exited on (with `--once`, it exits 1). See `service install --help` to
-/// install it as a launchd agent or systemd user unit, and docs/design.md,
-/// "The client service".
+/// logged and waited out, not exited on (with `--once`, it exits 1). See
+/// `service install --help` to install it as a launchd agent or systemd
+/// user unit, and docs/design.md, "The client service".
 struct RunArgs {
     /// `NAME=VALUE` lines set in this process's environment before the
     /// other options are read; `service install` writes it. No quoting: the

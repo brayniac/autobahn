@@ -117,11 +117,14 @@ service tests; `cargo test -p autobahn-client --test service_install` the
 six install tests. Mutations seen red: the pass without
 `recover_dead_jobs` and the service without the resume loop fail the two
 acceptance tests; the plain finder in place of the token-checking one
-fails the token test.
+fails the token test; removing the finder's lock check fails it too (a
+live job reported as left).
 
 ## Left to do
 
-- A second design review of 990b0a5 and the owner's answers below.
+- The owner's answer to the question below. The revised design (990b0a5)
+  was not reviewed again as a design; implementation review round 2 and
+  the re-review of its fixes read it with the code.
 - `notices` reporting a stopped service (stale `service/heartbeat`) and an
   env file missing a variable the workers need.
 - Loading the units on a real launchd and systemd; a worker's limits under

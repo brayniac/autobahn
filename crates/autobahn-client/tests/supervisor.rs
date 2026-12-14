@@ -9053,8 +9053,11 @@ async fn the_service_leaves_a_job_whose_worker_token_it_lacks() {
     let cfg = client_toml(&s);
     let d = D::new(gated(&s)).build(&s);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    // A second job whose supervisor is alive: the service neither recovers
+    // it nor reports it as left for want of a token.
+    let live = d.dispatch("WEB-2", "pi-local", &s.repo).await.unwrap();
+    wait_file(&job_dir(&s, &live.id).join("started"), 30).await;
     kill_supervisor_and_finish(&s, &job.id).await;
-    drop(d);
     let svc = ServiceProc::start_env_text(&s, &cfg, 1, &format!("AUTOBAHN_TOKEN={}\n", s.token));
     let t0 = std::time::Instant::now();
     while !svc.log().contains("does not resolve") {
@@ -9063,13 +9066,17 @@ async fn the_service_leaves_a_job_whose_worker_token_it_lacks() {
     }
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_ne!(state(&s, &job.id)["phase"], "done", "{}", svc.log());
-    // Logged once, not once per pass.
+    // Logged once, not once per pass, and only for the dead job.
     assert_eq!(
         svc.log().matches("does not resolve").count(),
         1,
         "{}",
         svc.log()
     );
+    assert!(!svc.log().contains(&live.id), "{}", svc.log());
+    std::fs::write(job_dir(&s, &live.id).join("go"), "").unwrap();
+    wait_done(&d, &live.id, 60).await;
+    drop(d);
     let mut client = McpProc::start(&s, &cfg).await;
     let t0 = std::time::Instant::now();
     while state(&s, &job.id)["phase"] != "done" || attempts(&s, "WEB-1").await.is_empty() {
