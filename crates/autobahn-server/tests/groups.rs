@@ -637,6 +637,38 @@ async fn release_moves_the_holders_slot() {
 }
 
 #[tokio::test]
+async fn a_release_handoff_without_a_job_id_is_a_group_handoff() {
+    let w = world().await;
+    let t = task(&w).await;
+    create(&w, &t, &gid(1), &["pi", "pi"]).await;
+    claim(&w, &w.pi, &t, &gid(1), 0, &job(1)).await.unwrap();
+    // Neither `job` nor a session id: the job is the one of the holder's
+    // newest claim.
+    let mut h = handoff(&job(1), "slot 0's work");
+    h.agent.as_mut().unwrap().session_id = None;
+    w.svc
+        .release_task(&w.pi, &t, Some(TaskState::Review), None, Some(&h), false)
+        .await
+        .unwrap();
+    assert_eq!(group_of(&w, &t).await.slots[0].state, SlotState::Ended);
+    let (_, latest) = w
+        .svc
+        .claim_task_with_handoff_in(
+            &w.pi,
+            &t,
+            None,
+            Some(&agent(&job(2))),
+            Some(&GroupClaim {
+                group: gid(1),
+                slot: 1,
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(latest.is_none(), "{latest:?}");
+}
+
+#[tokio::test]
 async fn only_the_holders_release_moves_a_slot() {
     let w = world().await;
     let t = task(&w).await;
@@ -647,6 +679,23 @@ async fn only_the_holders_release_moves_a_slot() {
     claim(&w, &w.pi, &t, &gid(1), 0, &job(1)).await.unwrap();
     w.svc
         .release_task(&w.alice, &t, None, None, None, true)
+        .await
+        .unwrap();
+    assert_eq!(claimed().await, SlotState::Claimed);
+
+    // A forced release by another actor that names the slot's job.
+    claim(&w, &w.pi, &t, &gid(1), 0, &job(1)).await.unwrap();
+    w.svc
+        .release_task_job(
+            &w.alice,
+            &t,
+            None,
+            None,
+            None,
+            true,
+            Some(&job(1)),
+            Some(JobOutcome::Canceled),
+        )
         .await
         .unwrap();
     assert_eq!(claimed().await, SlotState::Claimed);
@@ -1043,6 +1092,25 @@ async fn a_pending_abandon_is_applied_when_the_lease_clears() {
         assert_eq!(grp.slots.len(), 1, "{how:?}: the planned slot is dropped");
         assert_eq!(events(&w, &t, "group_abandoned").await, 1, "{how:?}");
     }
+}
+
+#[tokio::test]
+async fn a_job_does_not_reclaim_its_slot_of_an_abandoned_group() {
+    let w = world().await;
+    let t = task(&w).await;
+    create(&w, &t, &gid(1), &["pi", "pi"]).await;
+    claim(&w, &w.pi, &t, &gid(1), 0, &job(1)).await.unwrap();
+    w.svc.abandon_group(&w.lead, &gid(1), "stop").await.unwrap();
+    // The sweep applies the abandon and leaves the slot claimed.
+    sweep_after_expiry(&w).await;
+    assert_eq!(
+        states(&w, &t).await,
+        (GroupState::Abandoned, vec![SlotState::Claimed])
+    );
+    conflict(
+        claim(&w, &w.pi, &t, &gid(1), 0, &job(1)).await,
+        "is abandoned; slot 0 is not re-claimed",
+    );
 }
 
 #[tokio::test]

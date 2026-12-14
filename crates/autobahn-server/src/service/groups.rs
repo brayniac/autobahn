@@ -434,6 +434,12 @@ pub(crate) async fn check_slot_claim(
             }
             Ok(SlotClaim::First)
         }
+        // Reached by the slot's own job after a pending abandon was applied
+        // when its lease was cleared.
+        SlotState::Claimed if job.as_deref() == Some(session) => Err(Error::Conflict(format!(
+            "group {group} is {}; slot {slot} is not re-claimed",
+            g.state
+        ))),
         s => Err(Error::Conflict(format!(
             "slot {slot} of group {group} is {} by another job",
             s.as_str()

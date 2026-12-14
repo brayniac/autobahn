@@ -871,7 +871,9 @@ impl Service {
         {
             Some(j) => Some(j),
             None if mine => sqlx::query_scalar(
-                "SELECT json_extract(data, '$.agent.session_id') FROM events                  WHERE task_id = ? AND actor_id = ? AND kind = 'task_claimed'                  ORDER BY id DESC LIMIT 1",
+                "SELECT json_extract(data, '$.agent.session_id') FROM events \
+                 WHERE task_id = ? AND actor_id = ? AND kind = 'task_claimed' \
+                 ORDER BY id DESC LIMIT 1",
             )
             .bind(&id)
             .bind(&actor.id)
@@ -882,7 +884,7 @@ impl Service {
         };
         let handoff_id = match handoff {
             Some(h) => Some(
-                insert_handoff(self, &mut tx, actor, &before, h, job)
+                insert_handoff(self, &mut tx, actor, &before, h, job_id.as_deref())
                     .await?
                     .id,
             ),
