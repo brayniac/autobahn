@@ -57,7 +57,9 @@ line, so twin attempts can never form a same-prompt pair.
 
 The design has worked when a round of the model trial runs with no new
 `trial-twin` task, the choice and its reason are on the task, and
-`groups.jsonl` has one record per problem in the round. Stage 1 runs a
+`list_groups` returns one group with a selection per problem in the round.
+`groups.jsonl` has the same records only for projects opted in to
+training; for the others the criterion rests on `list_groups`. Stage 1 runs a
 group's jobs in sequence, so a group's wall time is the sum of its jobs'.
 Before stage 1 ships, the trial's current twin pairs give the baseline:
 the time from the first twin's dispatch to the last twin's end. The
@@ -110,8 +112,12 @@ holds the ordinary task lease, renews it and releases it, as a single job
 does. The recovery design (S1 to S13 of "Stage 2: recovery that finishes
 jobs") applies to each job with one change: a re-claim of a lapsed lease
 (`Secure::claim`, `lease.rs:389-410`, used by S2 and S4) sends the job's
-`group` and `slot`, which the job's `state.json` records, and the server
-accepts it as a re-claim of the job's own slot (below).
+group id and group slot, which the job's `state.json` records as `group`
+and `group_slot`, and the server accepts it as a re-claim of the job's own
+slot (below). `state.json` already has a `slot` field
+(`jobfiles.rs:207`): the job's `max_jobs` slot, which the queue reads
+(`supervisor.rs:2090`). The group slot gets its own name so the two are
+not confused. In this document "slot" alone means a group slot.
 
 That holds only if no new event lands on the task while a job holds its
 lease. The client's lease check reads every task event after the job's
@@ -177,7 +183,7 @@ own claim: a re-claim after expiry records `task_claimed` with the job id
 (`tasks.rs:640-652`, `lease.rs:392-394`); the supervisor's checked
 releases refuse once another session has claimed (`release_checked_r`,
 `supervisor.rs:1355-1379`); and dispatch's unchecked releases
-(`dispatch.rs:1052-1070`, `1386-1396`) run before dispatch returns, while
+(`dispatch.rs:1052-1070`, `1390-1395`) run before dispatch returns, while
 the job's claim is the newest. A handoff-less release is never kept in
 `release.pending.json`, which always carries a handoff.
 
@@ -203,7 +209,7 @@ paths that release before a worker ran:
 - `not_started`: `failed_start` (`supervisor.rs:2410-2425`) for any other
   end, a signal stop before the worker started (`supervisor.rs:3466-3476`,
   reached from the signal race at `supervisor.rs:1937` and `1958`), a
-  supervisor that did not start (`dispatch.rs:1386-1396`), `release_prior`
+  supervisor that did not start (`dispatch.rs:1390-1395`), `release_prior`
   after a failed `prepare` (`dispatch.rs:1050-1070`), recovery of a job in
   `dispatching`, `queued` or `starting` (`supervisor.rs:4915-4950`),
   recovery of a job in `stopping` whose worker never started
@@ -217,19 +223,36 @@ paths that release before a worker ran:
 
 A release by the holder with no handoff and no `job_outcome` is taken as
 `not_started`. Only a newer client makes group jobs, and an older client
-refuses to act on a job whose `state.json` has a newer schema (the scan at
-`dispatch.rs:943`, recovery at `1477`, cancel at `1617`), so this default
-applies only to a client that omits the field by mistake. None of these
-paths uploads an attempt.
+does not act on a job whose `state.json` has a newer schema (below), so
+this default applies only to a client that omits the field by mistake.
+None of these paths uploads an attempt.
 
-The new `state.json` fields (`group`, `slot`) need a `jobfiles::SCHEMA`
-bump. `SCHEMA` is one constant that every job's `state.json` gets, so after
-the bump every job the newer client writes, single jobs included, has the
-newer schema. An older client sharing the state directory (a lead session
-still running the old binary) then refuses to cancel or recover any of
-them: its unfinished-job scan (`dispatch.rs:943`) and recovery
-(`1477`) skip recovering a dead one, and its cancel (`1617`) refuses. The upgrade notes in section 8 say to
-restart every client of a state directory together.
+The new `state.json` fields (`group`, `group_slot`) need a schema value an
+older client rejects. Today `jobfiles::SCHEMA` (2, `jobfiles.rs:26`) is
+one constant: `State::new` writes it into every job (`jobfiles.rs:360`),
+and `upgrade_schema` (`jobfiles.rs:402-409`), which both recovery entry
+points call (`supervisor.rs:633`, `4649`), raises any older schema to it
+and sets `stage1_owned`. A plain bump to 3 would therefore change single
+jobs too: every new single job would be invisible to an older client, and
+a schema-2 single job recovered by the newer binary would be marked
+`stage1_owned`, which changes its lease classification. The proposed
+change instead:
+
+- `State::new` writes schema 3 only for a job with a group, and 2 for a
+  single job, so single jobs keep today's files;
+- `upgrade_schema` changes only a schema-1 file (to 2, setting
+  `stage1_owned`), and leaves 2 and 3 alone;
+- the client accepts both 2 and 3.
+
+An older client or supervisor sharing the state directory then ignores
+group jobs only. It refuses a dispatch on a task with an unfinished group
+job (`dispatch.rs:943`, "already has a job on this machine"), does not
+recover one (`dispatch.rs:1477`; its queue's recovery,
+`supervisor.rs:2107`, waits; its dead-job finder, `supervisor.rs:2224`,
+skips it), and refuses to cancel or extend one (`dispatch.rs:1617`,
+`1642`); its job-directory sweep keeps it (`gc.rs:1222`). Implementation
+task 3 tests that a schema-2 single job recovered by the newer binary keeps
+`stage1_owned` false.
 `write_handoff`, `record_attempt` and `release.pending.json`
 (`PendingRelease`) need no new field.
 
@@ -238,7 +261,7 @@ Slot transitions:
 | From | Event | To |
 |---|---|---|
 | `planned` | `claim_task(group, slot)` | `claimed`, `job_id` set |
-| `claimed`, group `open` | `claim_task(group, slot)` with the same session id | `claimed` (re-claim) |
+| `claimed`, group `open` or `abandoning` | `claim_task(group, slot)` with the same session id | `claimed` (re-claim; `claimed_at` unchanged; a pending abandon is not applied) |
 | `claimed` | a handoff from the job (`release_task` or `write_handoff`) | `ended` |
 | `claimed` | a release by the holder with `job_outcome` `canceled` | `canceled` (not re-run by the resume pass) |
 | `claimed` | a release by the holder with `job_outcome` `not_started` | `planned`, `job_id` cleared, `start_failures` incremented |
@@ -262,8 +285,25 @@ handoffs. `list_handoffs` returns group handoffs with their group id.
 | Call | Caller | Effect |
 |---|---|---|
 | `create_group(task, group, repo, base_commit, handoff_id, prompt_sha256, task_text_sha256, workers)` | a trusted actor with `can_claim` | Refused for a proposed, done or canceled task, an experiment task, a task with a live lease, or a task with another `open` group. Creates the group and one `planned` slot per worker. Idempotent on `group`: a repeat with the same arguments returns the group. Records `group_created`. |
-| `abandon_group(group, reason)` | the creator or a trusted actor | With no live lease on the task: `open` to `abandoned`, `planned` slots dropped, `group_abandoned` recorded. With a live lease: `open` to `abandoning` with the reason stored on the group row and no task event; the server then refuses every first slot claim and `add_group_jobs`, and applies the abandon (state, dropped slots, `group_abandoned`) in the transaction that ends the lease: the holder's release, a forced release, or the sweeper's expiry, or any group call on the group once the lease has lapsed. Idempotent on an `abandoning` or `abandoned` group. |
-| `add_group_jobs(group, workers, replaces?)` | the creator or a trusted actor | Adds `planned` slots (section 4). Refused while the task has a live lease or once the group has a selection. |
+| `abandon_group(group, reason)` | the creator or a trusted actor | With no live lease on the task: `open` to `abandoned`, `planned` slots dropped, `group_abandoned` recorded. With a live lease: `open` to `abandoning` with the reason stored on the group row and no task event; the server then refuses every first slot claim and `add_group_jobs`, and applies the abandon (state, dropped slots, `group_abandoned`) in every transaction that clears the task's lease (below). A repeat on an `abandoning` group whose task has no live lease applies it; otherwise idempotent on an `abandoning` or `abandoned` group. |
+| `add_group_jobs(group, workers, replaces?)` | the creator or a trusted actor | Adds `planned` slots (section 4). Refused while the task has a live lease, once the group has a selection, and on an `abandoning` or `abandoned` group. |
+
+A pending abandon is applied by every transaction that sets
+`tasks.lease_actor_id` to null, so an `abandoning` group never outlives the
+lease. Today those are `release_task`, with or without `force`
+(`tasks.rs:706-787`); the sweeper's expiry (`tasks.rs:868-919`);
+`update_task` with a state or a re-propose (`tasks.rs:411-423`); and
+`complete_task` (`tasks.rs:840-845`). A lease that lapsed and has not been
+swept yet is applied by the sweep, or by a repeated `abandon_group`. A
+re-claim by the slot's own job does not apply it. An `abandoning` group
+always becomes `abandoned`, even when the release that applies the abandon
+also ends its last slot; it never becomes `finished`.
+
+`create_group`, `abandon_group` and `add_group_jobs` are sent with the
+client's own token (the lead's), as the resume loop's dispatches are
+(`experiment.rs:661-680`), not with the worker's token dispatch uses for
+the claim (`dispatch.rs:893`, `902`). So `created_by` is the lead's
+actor, and "the creator" in the table above never means a worker.
 
 ## 2. Dispatch shape
 
@@ -297,9 +337,14 @@ dispatch(task, group: "<group id>", workers: ["pi-local"], replaces?: "<job id>"
 
 1. Every check that refuses a single dispatch runs for every listed worker
    before anything is written: policy, token, environment, gateway,
-   `whoami`. One refusal refuses the group with the task unchanged.
+   `whoami`, and that the server's tool list has `create_group`. One
+   refusal refuses the group with the task unchanged.
 2. The repository, the base and the handoff are resolved and the prompt is
-   rendered once.
+   rendered once. A group needs a repository URL: when the task has no
+   handoff, the dispatch has no `repo_url` and the project records no
+   repository, a single dispatch uses the default remote with no URL check
+   (`dispatch.rs:1814-1816`), but a group dispatch is refused with "set the
+   project's repository or pass repo_url".
 3. The client writes its group file, `<state_dir>/groups/<id>.json`: the
    group id, the task, the local repository path, the repository URL, the
    base, the handoff id, the dispatch's arguments (`workers`, `samples`,
@@ -307,17 +352,31 @@ dispatch(task, group: "<group id>", workers: ["pi-local"], replaces?: "<job id>"
    name and version, the prompt's authors, and this client's dispatcher
    id. It stores no remote name (below).
 4. `create_group` with the prompt's sha256 and the task text's sha256.
-   When the server refuses it (the task is leased, has another `open`
-   group, is in a refused state, or the server has no `create_group`), the
-   client deletes the group file and returns the refusal; nothing else was
+   When the server refuses this first call (the task is leased, has
+   another `open` group, or is in a refused state), the client deletes the
+   group file it wrote at step 3 and returns the refusal; nothing else was
    written, so the task and the state directory are as before the call.
-   When the call gets no response, the file is kept, because the server
-   may have created the group.
+   A JSON-RPC error response, such as an older server's "tool not found",
+   counts as a refusal here, although `is_refusal` (`tracker.rs:79-81`)
+   is true only for a tool error. When the call gets no response, the
+   file is kept, because the server may have created the group.
+
+`create_group` answers a known group id before any other check: a repeat
+with the same arguments returns the group even while slot 0's job holds
+the lease, and a repeat with other arguments gets a refusal of its own
+("group <id> exists with other arguments"). A client never deletes the
+group file after a repeated `create_group`, only after a refused first
+one, because after a repeat the server may hold the group and the file is
+the only copy of the rendered prompt (the server stores only its hash).
 5. Slot 0 is dispatched as a single job with that base, prompt and
    repository, and claims with `group` and `slot`.
 
-A retried `dispatch` after an interruption at any step finds the group file
-for the task. If the retry's arguments equal the file's, it repeats
+A retried `dispatch` after an interruption at any step finds the task's
+group file whose group the server reports `open` or does not know. A file
+whose group is `finished` does not count: after a selection that chose no
+attempt, a new `dispatch(task, workers)` makes a new group, and the old
+file stays for `add_group_jobs` until the task is done or canceled. If the
+retry's arguments equal the file's, it repeats
 `create_group` with the same id (idempotent) and goes on from the lowest
 `planned` slot. If they differ, the dispatch is refused with the file's
 path and its arguments: the lead repeats the dispatch with those
@@ -419,11 +478,11 @@ retried every interval. A slot still `claimed` while the task has no live
 lease, and whose job is `done` or has no control directory in this state
 directory, stops the pass, and `job_status` on the group names it with its
 `start_failures`; the lead replaces it. The control directory is created
-before the claim (`dispatch.rs:1014`), so a slot claimed with no control
+before the claim (`dispatch.rs:1015`), so a slot claimed with no control
 directory is one whose dispatch abandoned the job after the claim: a claim
 whose response was lost (`dispatch.rs:1042-1045`), or a `release_prior` or
 supervisor-did-not-start release whose result was discarded
-(`dispatch.rs:1063-1068`, `1393-1398`). A release that got no response and
+(`dispatch.rs:1063-1068`, `1390-1395`). A release that got no response and
 was not kept leaves the same state with the job `done`.
 
 The pass records every error its dispatch returns in the group file, with
@@ -472,7 +531,8 @@ returned view names it, and the group stays `abandoning` until that job
 releases or its lease is swept. When a sweep applies the abandon, the
 `group_abandoned` event follows `lease_expired`, so the job's lease check
 (`lease.rs`, `allowed`) reports the lease lost and the job does not
-re-claim; it ends as a job whose lease was lost does today. A canceled job's release carries
+re-claim; it ends as a job whose lease was lost does today. A canceled
+job's release carries
 `job_outcome: canceled` if its worker had not started, else the worker's
 handoff ends the slot as today. Every client removes its group file once
 the server reports the group `abandoned`. A group id the server does not
@@ -485,7 +545,7 @@ Group state transitions for a cancel:
 |---|---|---|
 | `open`, no live lease | `abandon_group` | `abandoned`; `planned` slots dropped; `group_abandoned` |
 | `open`, live lease | `abandon_group` | `abandoning`; no task event |
-| `abandoning` | holder's release, forced release, lease sweep, or a group call after the lease lapsed | `abandoned`; `planned` slots dropped; `group_abandoned` in the same transaction |
+| `abandoning` | any transaction that clears the task's lease (section 1), or `abandon_group` once the lease has lapsed | `abandoned`, even if the last slot ended in the same transaction; `planned` slots dropped; `group_abandoned` in the same transaction |
 | `abandoning` | first claim of a `planned` slot, `add_group_jobs` | refused |
 | `abandoning` | re-claim by the `claimed` slot's own job | accepted |
 
@@ -544,7 +604,8 @@ push group jobs to a ref outside `refs/heads/` (for example
 `refs/autobahn/groups/<group id>/<job id>`), which the default fetch
 refspec does not cover. It was not chosen:
 
-- it stops only the accidental route. `git ls-remote` lists every ref, and
+- it stops only a fetch with the default refspec. `git ls-remote`
+  lists every ref, and
   `git fetch <remote> <ref>` fetches one by name;
 - every reader of an attempt's `code.branch` assumes a branch under
   `refs/heads/`: `prepare`'s fetch refspec (`dispatch.rs:1778-1781`),
@@ -620,7 +681,8 @@ land between the two.
 
 A move to `canceled` by any call abandons the group in the same
 transaction. `get_task` shows the group and its state. These refusals
-apply only to a task with an `open` or `abandoning` group, which no task has today, so a
+apply only to a task with an `open` or `abandoning` group, which no task
+has today, so a
 single `dispatch` of any other task is unchanged. A lead who needs the task
 back abandons the group first.
 
@@ -848,9 +910,10 @@ Upgrade notes:
 
 - Upgrade the server before any client.
 - Restart every client that shares a state directory together, lead
-  sessions included. The `jobfiles::SCHEMA` bump (section 1) applies to
-  every job the newer client writes, single jobs too, and an older client
-  refuses to cancel those jobs and does not recover them.
+  sessions included, and let supervisors started by the older binary
+  finish their jobs. Group jobs are written with schema 3 (section 1); an
+  older client or supervisor does not cancel, extend or recover them.
+  Single jobs keep schema 2 and are unaffected.
 
 ## Stage 2: concurrent jobs
 
@@ -943,7 +1006,8 @@ its acceptance criteria when filed.
    `group_selections`, `attempts.group_id` and `handoffs.group_id`;
    `create_group` and `add_group_jobs`, each refused while the task has a
    live lease; `abandon_group` with the `abandoning` state, applied in the
-   transaction that ends the lease (release, forced release, sweep), with
+   transactions that clear the task's lease (release, forced release,
+   sweep, `update_task` with a state, `complete_task`), with
    a test that a first claim of the next slot is refused between a job's
    cancel and its release; `group` and `slot` on `claim_task`, with
    `claimed_at`, and a first claim refused while another slot of the group
@@ -962,14 +1026,18 @@ its acceptance criteria when filed.
    every `prepare` input of section 2 taken from it, the remote found by
    URL for each job; `cancel_job` on a group id (section 2, "Canceling a
    group"), with a test that no next slot is dispatched by a resume pass
-   that runs between the cancel and the release; branch `task/<ref>-<group id>-<job id>` from a commit, with the
+   that runs between the cancel and the release; branch
+   `task/<ref>-<group id>-<job id>` from a commit, with the
    worktree detached and the local branch and tracking ref deleted in
-   end-of-job cleanup; a `jobfiles::SCHEMA` bump for the new `state.json`
-   fields; `job_outcome` on every release made before a worker
+   end-of-job cleanup;  `job_outcome` on every release made before a worker
    ran, with dispatch's start-timeout cancel marked apart from
-   `cancel_job`'s; the resume pass's recorded errors, its stop on refusals and retry
+   `cancel_job`'s; the resume pass's recorded errors, its stop on
+   refusals and retry
    on other errors, and its stall report for a `claimed` slot whose job is
-   `done` or has no control directory; `group` and `slot` in `state.json` and on `Secure::claim`'s
+   `done` or has no control directory; `group` and `group_slot` in
+   `state.json` (schema 3 for group jobs only, `upgrade_schema` limited to
+   schema 1, and a test that a schema-2 single job recovered by the newer
+   binary keeps `stage1_owned` false) and on `Secure::claim`'s
    re-claim, with S2 and S4 re-claim rows in the tests; the next slot in
    the resume loop; `wait_job` and `job_status` on a group id. Tests for
    each release path (finish, the fallback `write_handoff`, the stop path,

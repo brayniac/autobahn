@@ -53,7 +53,16 @@ repository URL and each job finds its remote by it; the server refuses a
 first slot claim while another slot is `claimed`; abandoned groups with a
 selection are exported; the DPO pass requires `is_good` on the chosen side;
 the `jobfiles::SCHEMA` bump's effect on every job and stage 2's forced
-release are stated.
+release are stated. The review of that commit (f6f0a18) returned fix
+first: a plain `SCHEMA` bump would mark recovered schema-2 single jobs
+`stage1_owned` (`jobfiles.rs:402-409`), so only group jobs get schema 3;
+`state.json` already has a `slot` (`jobfiles.rs:207`), so the group slot
+is `group_slot`; a pending abandon is applied by every transaction that
+clears the lease, `update_task` and `complete_task` included
+(`tasks.rs:411-423`, `840-845`); `create_group` answers a known group id
+first and the client deletes the file only after a refused first call; a
+finished group's file does not block a new group; a group needs a
+repository URL.
 
 Outcome open: the design is written and waits for a `/cs:review` and the
 owner's approval.
