@@ -171,37 +171,46 @@ releases refuse once another session has claimed (`release_checked_r`,
 the job's claim is the newest. A handoff-less release is never kept in
 `release.pending.json`, which always carries a handoff.
 
-Only a release by the holder moves a slot. A `release_task` with `force`
-by another actor (recorded with `forced_over`, `tasks.rs:747-784`), an
-`update_task` state change and a lease sweep change no slot: the slot stays
-`claimed` until the job's own handoff or attempt ends it, or the lead
-replaces it once the task has no live lease. Otherwise a lead's forced
-release during a job would send the slot back to `planned`, the job's
-later attempt would match no slot, and the worker would be run again.
+Only a release by the holder moves a slot. The holder is the actor
+`release_task` already compares with the lease (`mine`, `tasks.rs:740`). A
+`release_task` with `force` by another actor, an `update_task` state
+change and a lease sweep change no slot: the slot stays `claimed` until
+the job's own handoff or attempt ends it, or the lead replaces it once the
+task has no live lease. Otherwise a lead's forced release during a job
+would send the slot back to `planned`, the job's later attempt would match
+no slot, and the worker would be run again. A job whose lease a lead
+forced away detects the loss and writes its side-path handoff with its job
+id (`supervisor.rs:4024`), which ends the slot. `forced_over`
+(`tasks.rs:784`) does not identify a forced release: it is also empty for
+a forced release of a task with no lease.
 
 `release_task` gains one optional field, `job_outcome`, sent only by the
 paths that release before a worker ran:
 
-- `canceled`: cancel while queued (`supervisor.rs:2036-2058`) or before the
-  spawn;
-- `not_started`: a failed start (`supervisor.rs:2410-2425`), a stop before
-  the worker started (`supervisor.rs:3466-3476`), a supervisor that did not
-  start (`dispatch.rs:1386-1396`), `release_prior` after a failed `prepare`
-  (`dispatch.rs:1050-1070`), recovery of a job in `dispatching`, `queued`
-  or `starting` (`supervisor.rs:4915-4950`), recovery of a job in
-  `stopping` whose worker never started (`supervisor.rs:4952-4970`), and
-  a cancel written by dispatch itself when the supervisor did not report a
-  start in time (`dispatch.rs:1423-1425`). That cancel writes a cancel file
-  distinguishable from `cancel_job`'s (`dispatch.rs:1624`), so the
-  supervisor sends `not_started` for it and `canceled` only for a lead's
-  cancel.
+- `canceled`: a cancel by `cancel_job` while queued
+  (`supervisor.rs:2036-2058`) or before the spawn, which ends in
+  `failed_start` with `End::Canceled` (`supervisor.rs:2454-2456`);
+- `not_started`: `failed_start` (`supervisor.rs:2410-2425`) for any other
+  end, a signal stop before the worker started (`supervisor.rs:3466-3476`,
+  reached from the signal race at `supervisor.rs:1937` and `1958`), a
+  supervisor that did not start (`dispatch.rs:1386-1396`), `release_prior`
+  after a failed `prepare` (`dispatch.rs:1050-1070`), recovery of a job in
+  `dispatching`, `queued` or `starting` (`supervisor.rs:4915-4950`),
+  recovery of a job in `stopping` whose worker never started
+  (`supervisor.rs:4952-4970`), and a cancel written by dispatch itself when
+  the supervisor did not report a start in time (`dispatch.rs:1423-1425`).
+  That cancel writes a cancel file distinguishable from `cancel_job`'s
+  (`dispatch.rs:1624`), so the supervisor sends `not_started` for it and
+  `canceled` only for a lead's cancel.
 
 A release by the holder with no handoff and no `job_outcome` is taken as
 `not_started`. Only a newer client makes group jobs, and an older client
-refuses to act on a newer job's state file (`dispatch.rs:1617`), so this
-default applies only to a client that omits the field by mistake. None of
-these paths uploads an attempt. `write_handoff`, `record_attempt` and
-`release.pending.json` (`PendingRelease`) need no new field.
+refuses to act on a job whose `state.json` has a newer schema (the scan at
+`dispatch.rs:943`, recovery at `1477`, cancel at `1617`; group jobs bump
+`jobfiles::SCHEMA`), so this default applies only to a client that omits
+the field by mistake. None of these paths uploads an attempt.
+`write_handoff`, `record_attempt` and `release.pending.json`
+(`PendingRelease`) need no new field.
 
 Slot transitions:
 
@@ -330,18 +339,26 @@ slot is `claimed`; and the previous job of the group is `done` with no
 failed is left for the lead, who dispatches it with `dispatch(task,
 group)` once the cause is fixed, so a failure that repeats (an unreachable
 base, a missing worker program, a branch name over the limit) is not
-retried every interval. A slot still `claimed` while its job is `done` and
-the task has no lease (a release that got no response and was not kept)
-stops the pass, and `job_status` on the group names it; the lead replaces
-it.
+retried every interval. A slot still `claimed` while the task has no live
+lease, and whose job is `done` or has no control directory in this state
+directory, stops the pass, and `job_status` on the group names it with its
+`start_failures`; the lead replaces it. The control directory is created
+before the claim (`dispatch.rs:1014`), so a slot claimed with no control
+directory is one whose dispatch abandoned the job after the claim: a claim
+whose response was lost (`dispatch.rs:1042-1045`), or a `release_prior` or
+supervisor-did-not-start release whose result was discarded
+(`dispatch.rs:1063-1068`, `1393-1398`). A release that got no response and
+was not kept leaves the same state with the job `done`.
 
-A dispatch the pass makes can also be refused before any claim: the task
-text's hash changed, or a worker's environment, token, gateway token file
-or `whoami` fails (`dispatch.rs:888-910`). No slot changes, so the pass
-records the error in the group file and stops trying that group;
-`job_status` on the group shows the error, and the lead's next
-`dispatch(task, group)` clears it. A group whose task is done or canceled,
-or whose group is abandoned, has its file removed.
+The pass records every error its dispatch returns in the group file, with
+the job id when there is one, and `job_status` on the group shows the
+newest. A refusal (the task text's hash changed; a worker's environment,
+token or gateway token file is missing, `dispatch.rs:888-910`; "already
+has a job on this machine", `dispatch.rs:940-956`) also stops the pass for
+that group until the lead's next `dispatch(task, group)`. An error with no
+response from the server, such as a failed `whoami` during an outage, is
+retried at the next interval. A group whose task is done or canceled, or
+whose group is abandoned, has its file removed.
 Without a running client, the lead calls `dispatch(task, group)`; any
 client of the same state directory can, because the group file is there.
 With `[resume] interval_minutes = 0` (`config.rs:341-348`) the loop does not
@@ -745,7 +762,8 @@ its acceptance criteria when filed.
    `group`; the group file; every `prepare` input of section 2 taken from
    it; branch `task/<ref>-<group id>-<job id>` from a commit, with the
    worktree detached and the local branch and tracking ref deleted in
-   end-of-job cleanup; `job_outcome` on every release made before a worker
+   end-of-job cleanup; a `jobfiles::SCHEMA` bump for the new `state.json`
+   fields; `job_outcome` on every release made before a worker
    ran, with dispatch's start-timeout cancel marked apart from
    `cancel_job`'s; the resume pass's recorded refusal; `group` and `slot` in `state.json` and on `Secure::claim`'s
    re-claim, with S2 and S4 re-claim rows in the tests; the next slot in

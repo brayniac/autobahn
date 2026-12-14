@@ -32,6 +32,15 @@ upload (`WORKDIR_PLACEHOLDER`, `dispatch.rs:113`, applied at
 a group job could not re-claim a lapsed lease, and a slot whose job ended
 without a handoff had no state. Both are answered with server-side slot
 transitions; the branch name now carries the group id.
+Reviews 4 (17e7701), 5 (cdbe56d) and 6 (7a22130) each returned fix first
+on narrower points, answered in cdbe56d, 7a22130 and the commit after it:
+releases made before a worker ran carry `job_outcome` (`canceled` or
+`not_started`), so a canceled slot is not re-run and a failed start is
+left for the lead; only a release by the lease holder (`mine`,
+`tasks.rs:740`) moves a slot, so a lead's forced release cannot send a
+running job's slot back to `planned`; a slot left `claimed` with no lease
+and no live job stops the resume pass and is reported by `job_status`; the
+resume pass records every dispatch error in the group file.
 
 Outcome open: the design is written and waits for a `/cs:review` and the
 owner's approval.
