@@ -57,11 +57,12 @@ the tree; they come from read-only calls: `project_brief` for AB with
   `research-flag` tasks in `backlog` or `ready` out, through a `TaskFilter`
   field only the server sets, and the brief's events and the web
   `/activity` page leave out events of flag tasks. `search_tasks` and `GET
-  /api/tasks` are unchanged. Earlier drafts recommended a default
+  /api/tasks` keep their defaults; the paging task for `maintain` adds an
+  additive cursor to `search_tasks`. Earlier drafts recommended a default
   exclusion inside `search_tasks` with an `include_flags` parameter
   (55afe2c); the fourth review asked for the cheaper form to be weighed,
   and it meets every criterion except the maintain read, which needs
-  paging regardless.
+  paging; today the flags are the reason for that paging.
 - `counts` in `project_brief` keeps counting flags, because it matches
   what `search_tasks` with `states` returns; `research_flags` is added.
   Reopen if a reader uses `counts.backlog` as planned work and cannot read

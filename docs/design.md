@@ -466,8 +466,10 @@ open-state search returns; both are hard to reverse.
 ### Option 3: leave waiting flags out of the brief, the board and the overview only
 
 The server's own readers leave flags out; `search_tasks` and `GET
-/api/tasks` do not change and gain no parameter. The exclusion is a field
-of `TaskFilter` that only the server sets, not an MCP or REST argument.
+/api/tasks` keep their defaults and return what they return today. The
+exclusion is a field of `TaskFilter` that only the server sets, not an MCP
+or REST argument. The paging task filed with this option (under
+"Recommendation") adds an additive cursor parameter to `search_tasks`.
 
 Changes, all in `crates/autobahn-server` and the web UI it serves:
 
@@ -663,6 +665,8 @@ one project is added.
   change in what every open-state search returns.
 - `research_flags` (options 2, 3, 4, 5): a public field of `project_brief`.
   Removing it later breaks readers that use it.
+- The paging cursor on `search_tasks` (option 3's paging task): a public
+  parameter. Removing it later breaks callers that pass it.
 - Recreating flags in another project (options 6, 7): the research tool's
   recorded refs are lost.
 
@@ -687,8 +691,8 @@ and `maintain`'s read paged as a separate task filed at the same time.
   today the flags are the reason for it.
 - Until paging ships, `maintain` can read in two calls, open tasks and then
   `done` and `canceled`, with a client change only. In AB those are 327 and
-  196 tasks, both under 500. That holds until a project's open tasks,
-  flags included, pass 500.
+  196 tasks, both under 500. That holds until either read passes 500: a
+  project's open tasks, flags included, or its done and canceled tasks.
 - Option 2 also hides flags from ad hoc `search_tasks` calls. No skill
   lists `backlog` or `ready` that way today, so that buys nothing a reader
   needs now.
