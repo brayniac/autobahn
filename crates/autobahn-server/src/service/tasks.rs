@@ -12,7 +12,7 @@ use super::groups::{
 use super::handoffs::{agent_json, insert_handoff, validate_agent};
 use super::projects::push_key_match;
 use super::workstreams::{normalize_labels, normalize_slug, set_labels};
-use super::{EventScope, Service, fts_query, new_id, push_visible};
+use super::{EventScope, OPEN_PROPOSED, Service, fts_query, new_id, push_visible};
 use crate::error::{Error, Result};
 use crate::model::{Actor, AgentInfo, JobOutcome, NewHandoff, Task, TaskDetail, TaskState, ts};
 
@@ -85,6 +85,9 @@ pub struct TaskFilter {
     pub workstream: Option<String>,
     /// Tasks carrying this label.
     pub label: Option<String>,
+    /// `Some(true)`: only proposed tasks (open or declined); `Some(false)`:
+    /// only tasks that are not proposed; `None`: both.
+    pub proposed: Option<bool>,
     pub limit: Option<i64>,
 }
 
@@ -1107,6 +1110,9 @@ impl Service {
             .push_bind(label.trim().to_lowercase())
             .push(")");
         }
+        if let Some(p) = f.proposed {
+            qb.push(" AND t.proposed = ").push_bind(p);
+        }
         if f.mine {
             qb.push(" AND (t.assignee_actor_id IN (SELECT id FROM actors WHERE user_id = ")
                 .push_bind(actor.user_id.clone())
@@ -1123,7 +1129,8 @@ impl Service {
     }
 
     /// Task counts by state for one workstream of a project. An empty
-    /// `workstream` counts the tasks with none, as in [`TaskFilter`].
+    /// `workstream` counts the tasks with none, as in [`TaskFilter`]. Open
+    /// proposed tasks are left out, as in the brief's `counts`.
     pub async fn workstream_state_counts(
         &self,
         actor: &Actor,
@@ -1142,7 +1149,7 @@ impl Service {
             qb.push(" AND w.slug = ")
                 .push_bind(normalize_slug(workstream)?);
         }
-        qb.push(" GROUP BY t.state");
+        qb.push(" AND NOT ").push(OPEN_PROPOSED).push(" GROUP BY t.state");
         let counts: Vec<(String, i64)> = qb.build_query_as().fetch_all(&self.pool).await?;
         Ok(counts.into_iter().collect())
     }

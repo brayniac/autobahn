@@ -312,3 +312,47 @@ async fn token_create_no_claim_and_actor_claim_through_the_binary() {
 
 #[path = "../../../test-support/hygiene.rs"]
 mod hygiene;
+
+/// actor-flags sets and clears an actor's files_flags setting (research
+/// flags, AB-545); an unknown actor or value is refused.
+#[test]
+fn actor_flags_through_the_binary() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("autobahn.db");
+    stdout(&run(&db, &["user-add", "brian", "--name", "Brian"]));
+    stdout(&run(
+        &db,
+        &[
+            "token-create",
+            "brian",
+            "--agent",
+            "papers",
+            "--held",
+            "--no-claim",
+        ],
+    ));
+    assert_eq!(
+        stdout(&run(
+            &db,
+            &["actor-flags", "brian", "--agent", "papers", "on"]
+        ))
+        .trim(),
+        "brian/papers files research flags"
+    );
+    assert_eq!(
+        stdout(&run(
+            &db,
+            &["actor-flags", "brian", "--agent", "papers", "off"]
+        ))
+        .trim(),
+        "brian/papers does not file research flags"
+    );
+    let missing = run(&db, &["actor-flags", "brian", "--agent", "nobody", "on"]);
+    assert!(!missing.status.success());
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("nobody"),
+        "{}",
+        String::from_utf8_lossy(&missing.stderr)
+    );
+    assert!(!run(&db, &["actor-flags", "brian", "maybe"]).status.success());
+}

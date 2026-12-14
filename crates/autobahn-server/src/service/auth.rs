@@ -403,6 +403,38 @@ impl Service {
         self.actor_by_id(&id).await
     }
 
+    /// Set whether `handle`'s human actor, or its agent actor `agent`, files
+    /// research flags: whether a proposed task it created that carries the
+    /// `research-flag` label counts as a flag, left out of `attention` and
+    /// counted in the brief's inbox. Bootstrap operation; no actor check.
+    /// Returns the actor and the setting as stored.
+    pub async fn set_actor_files_flags(
+        &self,
+        handle: &str,
+        agent: Option<&str>,
+        files_flags: bool,
+    ) -> Result<(Actor, bool)> {
+        let (kind, name) = match agent {
+            Some(a) => ("agent", a),
+            None => ("human", handle),
+        };
+        let (id, stored): (String, bool) = sqlx::query_as(
+            "UPDATE actors SET files_flags = ? WHERE kind = ? AND name = ? \
+             AND user_id = (SELECT id FROM users WHERE handle = ?) RETURNING id, files_flags",
+        )
+        .bind(files_flags)
+        .bind(kind)
+        .bind(name)
+        .bind(handle)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| match agent {
+            Some(a) => Error::NotFound(format!("agent {a:?} of user {handle:?}")),
+            None => Error::NotFound(format!("user {handle:?}")),
+        })?;
+        Ok((self.actor_by_id(&id).await?, stored))
+    }
+
     /// Resolve a bearer token to its actor.
     ///
     /// Also records when the token was last used, at most once per

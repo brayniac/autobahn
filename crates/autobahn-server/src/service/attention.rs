@@ -6,7 +6,7 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use sqlx::{QueryBuilder, Sqlite};
 
-use super::{Service, push_visible};
+use super::{OPEN_FLAG, Service, push_visible};
 use crate::error::Result;
 use crate::model::{Actor, ts};
 use autobahn_types::markdown::{atx_heading, section};
@@ -330,7 +330,9 @@ impl Service {
     ///   "blocked on a decision" state or tag, so every blocked task is listed.
     /// - `proposed`: open tasks created by a held actor and not yet accepted;
     ///   since is the task's creation, and `why` names the creator. A
-    ///   declined (canceled) proposed task is not listed.
+    ///   declined (canceled) proposed task is not listed, nor is a research
+    ///   flag (`OPEN_FLAG`: labelled `research-flag` by an actor with
+    ///   `files_flags` on).
     pub async fn attention(
         &self,
         actor: &Actor,
@@ -452,7 +454,9 @@ impl Service {
             "{TASK_COLS}, t.created_at AS since, cn.display AS extra{TASK_FROM} \
              JOIN actor_names cn ON cn.id = t.created_by"
         );
-        let cond = format!("t.proposed = 1 AND {open}");
+        // Research flags are counted in the brief's inbox and on the Inbox
+        // page, not listed one by one: a research run files hundreds.
+        let cond = format!("t.proposed = 1 AND {open} AND NOT {OPEN_FLAG}");
         for r in self.rows(actor, &projects, &sel, &cond).await? {
             let who = r.extra.clone().unwrap_or_else(|| "a held actor".into());
             items.push(item(

@@ -171,6 +171,9 @@ pub struct SearchTasksArgs {
     pub workstream: Option<String>,
     /// Only tasks carrying this label.
     pub label: Option<String>,
+    /// true: only proposed tasks (waiting for accept_task, or declined);
+    /// false: only tasks that are not proposed. Omitted: both.
+    pub proposed: Option<bool>,
     /// Default 50.
     pub limit: Option<i64>,
     /// `brief` (default): ref, title, state, priority, assignee and a
@@ -573,7 +576,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Orientation for a project in one call: summary, task counts by state, open tasks (ordered by state then priority), the same tasks grouped by workstream, recent events and the doc index. by_workstream lists active workstreams by name (with open and done task counts, even if nothing is open), then done workstreams that still have open tasks, then a group with workstream null for tasks with no workstream; paused_workstreams lists paused ones separately. Each group's tasks are refs into open_tasks. Call this before working on a project. detail brief (default) gives open tasks as ref, title, state, priority, assignee and a 200-character body excerpt and the 5 newest events; full gives whole tasks and the 20 newest events."
+        description = "Orientation for a project in one call: summary, task counts by state, open tasks (ordered by state then priority), the same tasks grouped by workstream, recent events, the inbox and the doc index. Open proposed tasks (waiting for accept_task) are left out of open_tasks, by_workstream, counts and every open-task count, and events of proposed tasks (open or declined) are left out of the recent events; inbox gives the number of open proposed tasks and how many of them are research flags, with the created_at of the oldest of each. List the inbox with search_tasks and proposed true. by_workstream lists active workstreams by name (with open and done task counts, even if nothing is open), then done workstreams that still have open tasks, then a group with workstream null for tasks with no workstream; paused_workstreams lists paused ones separately. Each group's tasks are refs into open_tasks. Call this before working on a project. detail brief (default) gives open tasks as ref, title, state, priority, assignee and a 200-character body excerpt and the 5 newest events; full gives whole tasks and the 20 newest events."
     )]
     async fn project_brief(
         &self,
@@ -643,7 +646,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Find tasks by text, project, customer, state, assignment, workstream or label. Results are ordered in_progress, review, blocked, ready, backlog, then by priority. detail brief (default) returns ref, title, state, priority, assignee and a 200-character body excerpt; full returns whole tasks (body and acceptance); use get_task for one task."
+        description = "Find tasks by text, project, customer, state, assignment, workstream, label or whether they are proposed. proposed true lists proposed tasks (the inbox of tasks waiting for accept_task, and declined ones); false leaves them out; omitted returns both. Results are ordered in_progress, review, blocked, ready, backlog, then by priority. detail brief (default) returns ref, title, state, priority, assignee and a 200-character body excerpt; full returns whole tasks (body and acceptance); use get_task for one task."
     )]
     async fn search_tasks(
         &self,
@@ -661,6 +664,7 @@ impl Mcp {
             mine: p.mine,
             workstream: p.workstream,
             label: p.label,
+            proposed: p.proposed,
             limit: p.limit,
         };
         list(self.svc.search_tasks(&a, &f).await.map(|v| {
@@ -1185,7 +1189,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Everything waiting on a person, across every project you can see (or one project). Each item has kind, project, task, title, why it is waiting and since when (RFC 3339). Order is fixed: kind in the order review (tasks in review), failed_attempt (the task is open, was not claimed after its latest failed attempt was recorded, and no one holds it), open_questions (the latest handoff has a non-empty Open questions section; detail holds it), lease_expired (an in-progress task whose lease ran out), blocked (tasks in state blocked; there is no separate blocked-on-a-decision state), proposed (open tasks created by a held actor, waiting for accept_task or a decline; why names the creator); within a kind, oldest first. A task can appear under several kinds."
+        description = "Everything waiting on a person, across every project you can see (or one project). Each item has kind, project, task, title, why it is waiting and since when (RFC 3339). Order is fixed: kind in the order review (tasks in review), failed_attempt (the task is open, was not claimed after its latest failed attempt was recorded, and no one holds it), open_questions (the latest handoff has a non-empty Open questions section; detail holds it), lease_expired (an in-progress task whose lease ran out), blocked (tasks in state blocked; there is no separate blocked-on-a-decision state), proposed (open tasks created by a held actor, waiting for accept_task or a decline; why names the creator; research flags, proposed tasks labelled research-flag by an actor that files flags, are left out and counted in project_brief's inbox); within a kind, oldest first. A task can appear under several kinds."
     )]
     async fn attention(
         &self,

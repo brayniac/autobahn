@@ -8,7 +8,8 @@ use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::model::{
-    DocSummary, Event, Group, Handoff, HandoffAck, Project, ProjectBrief, Task, TaskDetail,
+    DocSummary, Event, Group, Handoff, HandoffAck, Inbox, Project, ProjectBrief, Task,
+    TaskDetail,
     WorkstreamTasks, ts,
 };
 
@@ -188,6 +189,7 @@ impl TaskView {
 pub struct ProjectBriefShort {
     pub project: Project,
     pub counts: BTreeMap<String, i64>,
+    pub inbox: Inbox,
     pub open_tasks: Vec<TaskBrief>,
     pub by_workstream: Vec<WorkstreamTasks>,
     pub paused_workstreams: Vec<WorkstreamTasks>,
@@ -200,6 +202,7 @@ impl ProjectBriefShort {
         ProjectBriefShort {
             project: b.project,
             counts: b.counts,
+            inbox: b.inbox,
             open_tasks: b.open_tasks.into_iter().map(TaskBrief::from).collect(),
             by_workstream: b.by_workstream,
             paused_workstreams: b.paused_workstreams,

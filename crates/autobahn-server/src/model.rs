@@ -210,12 +210,35 @@ pub struct ProjectRename {
     pub forced: bool,
 }
 
+/// A project's inbox: its open proposed tasks, which wait for accept_task
+/// or a decline and are left out of the brief's other lists and counts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct Inbox {
+    /// Open proposed tasks, research flags included.
+    pub tasks: i64,
+    /// When the oldest of them was created (RFC 3339); null if none.
+    #[serde(serialize_with = "ts::ser_opt")]
+    #[schemars(with = "Option<String>")]
+    pub oldest_task: Option<i64>,
+    /// How many of them are research flags: labelled `research-flag` and
+    /// created by an actor that files flags.
+    pub flags: i64,
+    /// When the oldest flag was created (RFC 3339); null if none.
+    #[serde(serialize_with = "ts::ser_opt")]
+    #[schemars(with = "Option<String>")]
+    pub oldest_flag: Option<i64>,
+}
+
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct ProjectBrief {
     pub project: Project,
-    /// Count of tasks in each state.
+    /// Count of tasks in each state, open proposed tasks left out (they are
+    /// in `inbox`).
     pub counts: std::collections::BTreeMap<String, i64>,
-    /// Open tasks ordered by state then priority.
+    /// The open proposed tasks; list them with search_tasks and
+    /// `proposed: true`.
+    pub inbox: Inbox,
+    /// Open tasks ordered by state then priority, proposed ones left out.
     pub open_tasks: Vec<Task>,
     /// The refs of `open_tasks` grouped by workstream: active workstreams by
     /// name (including ones with no open tasks), then done workstreams that
