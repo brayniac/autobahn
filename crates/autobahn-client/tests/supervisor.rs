@@ -8962,10 +8962,12 @@ async fn the_service_and_an_mcp_client_recover_a_job_once() {
     svc.stop().await;
 }
 
-/// AB-51: a second service on one state directory exits 0, and a service
+/// AB-51: a second service on one state directory waits for the first's
+/// lock and takes over when the first stops (an exit 0 would leave it down:
+/// neither launchd nor systemd restarts a successful exit), and a service
 /// in a dispatched worker's environment exits 2.
 #[tokio::test]
-async fn a_second_service_and_a_workers_service_exit() {
+async fn a_second_service_waits_and_a_workers_service_exits() {
     let s = setup().await;
     let cfg = client_toml(&s);
     let exe: &Path = env!("CARGO_BIN_EXE_autobahn-client").as_ref();
@@ -8977,13 +8979,41 @@ async fn a_second_service_and_a_workers_service_exit() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(lock.exists());
-    let mut second = ServiceProc::start(&s, &cfg, 2);
-    assert_eq!(second.exit_within(30).await, Some(0), "{}", second.log());
-    assert!(
-        second.log().contains("another service holds"),
+    // The second has no token: it waits on the lock, not on the token, and
+    // once it holds the lock it waits for a token.
+    let mut c = tokio::process::Command::new(exe);
+    c.arg("service").env_remove("AUTOBAHN_TOKEN");
+    let mut second = ServiceProc::spawn(&s, &cfg, 2, c, &[]);
+    let t0 = std::time::Instant::now();
+    while !second.log().contains("another service holds") {
+        assert!(t0.elapsed() < Duration::from_secs(30), "{}", second.log());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(second.exit_within(1).await, None, "{}", second.log());
+    assert!(!second.log().contains("a pass every"), "{}", second.log());
+    assert_eq!(
+        second.log().matches("another service holds").count(),
+        1,
         "{}",
         second.log()
     );
+    first.stop().await;
+    let t0 = std::time::Instant::now();
+    while !second.log().contains("no token") {
+        assert!(t0.elapsed() < Duration::from_secs(30), "{}", second.log());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // `--once` while a service holds the lock exits 0.
+    let mut c = tokio::process::Command::new(exe);
+    c.arg("service").arg("--once").args(["--token", &s.token]);
+    let mut once = ServiceProc::spawn(&s, &cfg, 5, c, &[]);
+    assert_eq!(once.exit_within(30).await, Some(0), "{}", once.log());
+    assert!(
+        once.log().contains("another service holds"),
+        "{}",
+        once.log()
+    );
+    second.stop().await;
     let mut worker = ServiceProc::start_with(&s, &cfg, 3, exe, &[("AUTOBAHN_WORKER", "job")]);
     assert_eq!(worker.exit_within(30).await, Some(2), "{}", worker.log());
     // `--once` with what it cannot use exits 1 rather than waiting, so a
@@ -9015,7 +9045,6 @@ async fn a_second_service_and_a_workers_service_exit() {
     assert_eq!(o.status.code(), Some(0), "{o:?}");
     let o = run(&["--env-file", "--once"], &[]);
     assert_eq!(o.status.code(), Some(2), "{o:?}");
-    first.stop().await;
 }
 
 /// AB-51: the service exits 75 when its binary changes on disk.
@@ -9041,6 +9070,91 @@ async fn the_service_exits_75_when_its_binary_changes() {
     std::fs::copy(&exe, &new).unwrap();
     std::fs::rename(&new, &exe).unwrap();
     assert_eq!(svc.exit_within(30).await, Some(75), "{}", svc.log());
+}
+
+/// AB-51: a service started through a symlink watches the binary through
+/// it, so pointing the symlink at a new version makes it exit 75 (on Linux
+/// `current_exe` names the symlink's target, which does not change).
+#[tokio::test]
+async fn the_service_exits_75_when_its_symlink_is_repointed() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = setup().await;
+    let cfg = client_toml(&s);
+    let bin = s.tmp.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    for v in ["v1", "v2"] {
+        let p = bin.join(v);
+        std::fs::copy(env!("CARGO_BIN_EXE_autobahn-client"), &p).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let link = bin.join("autobahn-client");
+    std::os::unix::fs::symlink(bin.join("v1"), &link).unwrap();
+    let mut svc = ServiceProc::start_with(&s, &cfg, 1, &link, &[]);
+    let t0 = std::time::Instant::now();
+    while !svc.log().contains("a pass every") {
+        assert!(t0.elapsed() < Duration::from_secs(30), "{}", svc.log());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(svc.exit_within(1).await, None, "{}", svc.log());
+    let tmp_link = bin.join("autobahn-client.new");
+    std::os::unix::fs::symlink(bin.join("v2"), &tmp_link).unwrap();
+    std::fs::rename(&tmp_link, &link).unwrap();
+    assert_eq!(svc.exit_within(30).await, Some(75), "{}", svc.log());
+}
+
+/// AB-51: `service --once` honours `[resume] interval_minutes = 0`: a
+/// parked task whose experiment finished stays blocked. Without the line,
+/// the same run dispatches it.
+#[tokio::test]
+async fn service_once_leaves_resume_off_when_its_interval_is_0() {
+    let s = setup().await;
+    let id = "01a251f1-1111-7222-8333-444455556666";
+    let parked = parked_experiment_task(&s, "Finished", id).await;
+    let lab = s.tmp.path().join("lab");
+    std::fs::create_dir_all(&lab).unwrap();
+    std::fs::write(lab.join(id), "success").unwrap();
+    let cfg = resume_config(&s, &lab);
+    let on = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(&cfg, format!("{on}\n[resume]\ninterval_minutes = 0\n")).unwrap();
+    let once = |n: u32| {
+        let mut c = tokio::process::Command::new(env!("CARGO_BIN_EXE_autobahn-client"));
+        c.arg("service")
+            .arg("--once")
+            .args(["--token", &s.token])
+            .env("WORKER_TOKEN", &s.token);
+        ServiceProc::spawn(&s, &cfg, n, c, &[])
+    };
+    let mut off = once(1);
+    assert_eq!(off.exit_within(60).await, Some(0), "{}", off.log());
+    // A dispatch would leave a job directory before the supervisor claims
+    // the task, so the jobs directory is the check, then the task.
+    let jobs = |s: &Setup| {
+        std::fs::read_dir(s.tmp.path().join("state/jobs"))
+            .map(|d| d.count())
+            .unwrap_or(0)
+    };
+    assert_eq!(jobs(&s), 0, "{}", off.log());
+    assert!(!off.log().contains("resume WEB"), "{}", off.log());
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let t = task(&s, &parked).await;
+    assert_eq!(t["task"]["state"], "blocked", "{t}\n{}", off.log());
+    assert!(attempts(&s, &parked).await.is_empty());
+    // The control: resume on, the same run dispatches the task.
+    std::fs::write(&cfg, on).unwrap();
+    let mut run = once(2);
+    assert_eq!(run.exit_within(60).await, Some(0), "{}", run.log());
+    let t0 = std::time::Instant::now();
+    while task(&s, &parked).await["task"]["state"] != "review"
+        || attempts(&s, &parked).await.is_empty()
+    {
+        assert!(
+            t0.elapsed() < Duration::from_secs(60),
+            "{}\n{}",
+            task(&s, &parked).await["task"],
+            run.log()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// AB-51: a service whose env file lacks a job's worker token does not

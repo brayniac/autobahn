@@ -3,9 +3,9 @@
 //! `autobahn-client service install`, which writes its env file and a
 //! launchd agent or systemd user unit.
 //!
-//! A pass ([`pass`]) completes checkpoint records, starts a recovery for
-//! every job whose supervisor died, sends kept releases and uploads pending
-//! attempts. The service runs one at start and one every `--every`
+//! A pass ([`pass`]) starts a recovery for every job whose supervisor
+//! died, completes checkpoint records, sends kept releases and uploads
+//! pending attempts. The service runs one at start and one every `--every`
 //! seconds, and runs the `[resume.projects]` loop and the job-directory
 //! sweep as the MCP client does.
 
@@ -188,7 +188,8 @@ pub fn render_env_file(vars: &[(String, String)]) -> Result<String> {
 /// recover jobs whose supervisor died, complete checkpoint records, send
 /// kept releases, upload pending attempts, dispatch parked experiment tasks
 /// of `[resume.projects]` again, and sweep job directories. One service per
-/// state directory; a second exits 0. Exits 75 when its binary or env file
+/// state directory: a second waits for the first's `service.lock`, trying
+/// again every interval (with `--once`, it exits 0). Exits 75 when its binary or env file
 /// changes on disk, for launchd or systemd to start it again. A config it
 /// cannot use (no token, a client.toml or env file that does not parse) is
 /// logged and waited out, not exited on (with `--once`, it exits 1). See
@@ -228,17 +229,32 @@ struct RunArgs {
     once: bool,
 }
 
+/// This binary's path as it was started: `argv[0]` when it is absolute,
+/// else `current_exe`. On Linux `current_exe` resolves symlinks, so a unit
+/// written from it would name a versioned target and miss a symlink later
+/// pointed at a new version; launchd and systemd start the service with
+/// the absolute path the unit names.
+fn own_path() -> Result<PathBuf> {
+    if let Some(a0) = std::env::args_os().next().map(PathBuf::from)
+        && a0.is_absolute()
+        && a0.is_file()
+    {
+        return Ok(a0);
+    }
+    std::env::current_exe().context("finding this binary")
+}
+
 /// The files whose change makes the service exit
-/// [`EXIT_BINARY_CHANGED`]: its binary, by the path `current_exe` gives at
-/// start (on Linux the resolved target, recorded at start because it names
-/// the deleted file once replaced), and its env file.
+/// [`EXIT_BINARY_CHANGED`]: its binary, by the path [`own_path`] gives
+/// (identified through a symlink, so a repointed symlink is a change), and
+/// its env file.
 struct Watch {
     files: Vec<(PathBuf, Option<FileId>)>,
 }
 
 impl Watch {
     fn new(env_file: Option<&Path>) -> Self {
-        let mut files: Vec<PathBuf> = std::env::current_exe().into_iter().collect();
+        let mut files: Vec<PathBuf> = own_path().into_iter().collect();
         files.extend(env_file.map(Path::to_path_buf));
         Self {
             files: files
@@ -443,6 +459,44 @@ async fn run(a: RunArgs, watch: Watch) -> Result<i32> {
         )
         .init();
     let every = interval(a.every);
+    let state_dir = match a.state_dir.clone() {
+        Some(d) => d,
+        None => default_state_dir()?,
+    };
+    std::fs::create_dir_all(&state_dir)
+        .with_context(|| format!("creating {}", state_dir.display()))?;
+    // The lock comes first, so a second service waits here rather than in
+    // a wait for its token or config. A held lock is tried again every
+    // interval: an exit 0 would not be restarted by launchd or systemd, so
+    // the second service would stay down after the first stopped.
+    let lock_path = state_dir.join(SERVICE_LOCK);
+    let mut held_reported = false;
+    let _lock = loop {
+        match crate::procs::try_lock(&lock_path)
+            .with_context(|| format!("locking {}", lock_path.display()))?
+        {
+            Some(l) => break l,
+            None if a.once => {
+                tracing::warn!(
+                    "another service holds {}; its passes do this work",
+                    lock_path.display()
+                );
+                return Ok(0);
+            }
+            None => {
+                if !held_reported {
+                    tracing::warn!(
+                        "another service holds {}; trying again every {every:?}",
+                        lock_path.display()
+                    );
+                    held_reported = true;
+                }
+                if let Some(code) = tick(every, &watch).await {
+                    return Ok(code);
+                }
+            }
+        }
+    };
     // A missing token is waited out: only a new env file or binary (a
     // restart) can bring one.
     let Some(token) = a.token.filter(|t| !t.is_empty()) else {
@@ -486,22 +540,6 @@ async fn run(a: RunArgs, watch: Watch) -> Result<i32> {
         .server
         .or_else(|| config.server.clone())
         .unwrap_or_else(|| DEFAULT_SERVER.to_string());
-    let state_dir = match a.state_dir {
-        Some(d) => d,
-        None => default_state_dir()?,
-    };
-    std::fs::create_dir_all(&state_dir)
-        .with_context(|| format!("creating {}", state_dir.display()))?;
-    let lock_path = state_dir.join(SERVICE_LOCK);
-    let Some(_lock) = crate::procs::try_lock(&lock_path)
-        .with_context(|| format!("locking {}", lock_path.display()))?
-    else {
-        tracing::warn!(
-            "another service holds {}; this one exits",
-            lock_path.display()
-        );
-        return Ok(0);
-    };
     let machine = match a.machine {
         Some(m) => Some(m),
         None => hostname().await,
@@ -544,8 +582,11 @@ async fn run(a: RunArgs, watch: Watch) -> Result<i32> {
     };
     one_pass(&d).await;
     if a.once {
-        for (project, r) in crate::experiment::resume_configured(&d, &token, &state_dir).await {
-            log_resume(&project, r);
+        // `[resume] interval_minutes = 0` turns resume off, as in the loop.
+        if d.current_config().resume.interval().is_some() {
+            for (project, r) in crate::experiment::resume_configured(&d, &token, &state_dir).await {
+                log_resume(&project, r);
+            }
         }
         let _ = d.sweep_job_dirs().await;
         return Ok(0);
@@ -649,7 +690,9 @@ struct InstallArgs {
     /// Another variable to write to the env file when it is set.
     #[arg(long = "env", value_name = "NAME")]
     env: Vec<String>,
-    /// Print the env file (token redacted) and the unit; write nothing.
+    /// Print the env file and the unit; write nothing. The env file's
+    /// secrets are redacted: AUTOBAHN_TOKEN, every worker's `token_env`, and
+    /// every worker `env` and `--env` value.
     #[arg(long)]
     print: bool,
     /// Replace a unit of the same name that runs another state directory's
@@ -681,6 +724,8 @@ pub struct Plan {
     /// Names a worker lists in `env` or `token_env`, or `--env` named, that
     /// the environment does not set.
     pub missing: Vec<String>,
+    /// Names in `env` whose values `--print` redacts: see [`secret_names`].
+    pub secret: Vec<String>,
     pub unit_path: PathBuf,
     pub unit: String,
     /// The env file's path as the unit writes it, with the text around it:
@@ -776,6 +821,7 @@ fn plan(a: &InstallArgs, env: &[(String, String)], exe: &Path) -> Result<Plan> {
             None => {}
         }
     }
+    let secret = secret_names(&vars, &config);
     let env_file = state_dir.join("service").join("env");
     let log = state_dir.join("service").join("service.log");
     let kind = a.kind.unwrap_or_else(Kind::native);
@@ -831,11 +877,38 @@ fn plan(a: &InstallArgs, env: &[(String, String)], exe: &Path) -> Result<Plan> {
         env_file,
         env: vars,
         missing,
+        secret,
         unit_path,
         unit,
         env_file_arg,
         load,
     })
+}
+
+/// The variables whose values `--print` shows: [`crate::dispatch::BASE_ENV`]
+/// and [`CAPTURED_ENV`] except `AUTOBAHN_TOKEN`, which hold paths, URLs and
+/// names.
+fn shown(name: &str) -> bool {
+    name != "AUTOBAHN_TOKEN"
+        && (crate::dispatch::BASE_ENV.contains(&name) || CAPTURED_ENV.contains(&name))
+}
+
+/// The names in `vars` whose values `service install --print` redacts:
+/// `AUTOBAHN_TOKEN`, every worker's `token_env`, and every name not
+/// [`shown`] (a worker's `env` names and `--env` names, which may hold API
+/// keys). The env file itself holds every value.
+fn secret_names(vars: &[(String, String)], config: &Config) -> Vec<String> {
+    vars.iter()
+        .map(|(k, _)| k)
+        .filter(|k| {
+            !shown(k)
+                || config
+                    .workers
+                    .values()
+                    .any(|w| w.token_env.as_ref() == Some(*k))
+        })
+        .cloned()
+        .collect()
 }
 
 fn xml_escape(s: &str) -> String {
@@ -971,7 +1044,7 @@ fn install(a: &InstallArgs) -> Result<()> {
         env.retain(|(k, _)| k != "AUTOBAHN_TOKEN");
         env.push(("AUTOBAHN_TOKEN".into(), line.trim().to_string()));
     }
-    let exe = std::env::current_exe().context("finding this binary")?;
+    let exe = own_path()?;
     let p = plan(a, &env, &exe)?;
     let rendered = render_env_file(&p.env)?;
     let mut out = std::io::stdout().lock();
@@ -980,7 +1053,7 @@ fn install(a: &InstallArgs) -> Result<()> {
             .env
             .iter()
             .map(|(k, v)| {
-                let v = if k == "AUTOBAHN_TOKEN" {
+                let v = if p.secret.contains(k) {
                     "<redacted>".to_string()
                 } else {
                     v.clone()
@@ -988,7 +1061,7 @@ fn install(a: &InstallArgs) -> Result<()> {
                 (k.clone(), v)
             })
             .collect();
-        writeln!(out, "# {}", p.env_file.display())?;
+        writeln!(out, "# {} (secrets redacted)", p.env_file.display())?;
         out.write_all(render_env_file(&redacted)?.as_bytes())?;
         writeln!(out, "\n# {}", p.unit_path.display())?;
         out.write_all(p.unit.as_bytes())?;

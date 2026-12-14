@@ -45,14 +45,41 @@ fn text(o: &Output) -> String {
 }
 
 #[test]
-fn print_writes_nothing_and_redacts_the_token() {
+fn print_writes_nothing_and_redacts_secrets() {
     let tmp = tempfile::tempdir().unwrap();
-    let o = install(tmp.path(), &["--print", "--kind", "systemd"], &[]);
+    let o = install(
+        tmp.path(),
+        &["--print", "--kind", "systemd", "--env", "EXTRA_KEY"],
+        &[("EXTRA_KEY", "extra-secret")],
+    );
     let out = text(&o);
     assert!(o.status.success(), "{out}");
-    assert!(out.contains("AUTOBAHN_TOKEN=<redacted>"), "{out}");
-    assert!(!out.contains("secret-token"), "{out}");
-    assert!(out.contains("W_TOKEN=worker-token"), "{out}");
+    // The profile's token, a worker's token_env, a worker's env value and
+    // an --env value are redacted.
+    for l in [
+        "AUTOBAHN_TOKEN=<redacted>",
+        "W_TOKEN=<redacted>",
+        "W_URL=<redacted>",
+        "EXTRA_KEY=<redacted>",
+    ] {
+        assert!(out.lines().any(|x| x == l), "{l} missing from\n{out}");
+    }
+    for secret in ["secret-token", "worker-token", "http://lab", "extra-secret"] {
+        assert!(!out.contains(secret), "{secret} printed in\n{out}");
+    }
+    // Paths and the base environment are shown.
+    assert!(
+        out.lines()
+            .any(|x| x == "PATH=/opt/tools/bin:/usr/bin:/bin"),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!(
+            "CLAUDE_CONFIG_DIR={}",
+            tmp.path().join(".claude-work").display()
+        )),
+        "{out}"
+    );
     assert!(out.contains("not set here, so not written"), "{out}");
     assert!(out.contains("W_GONE"), "{out}");
     assert!(!tmp.path().join("state").exists());
