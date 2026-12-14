@@ -11,51 +11,76 @@ prs: []
 
 ## Goal
 
-A research tool files arXiv papers it flags as tasks labelled
-`research-flag`. Its first run on 2026-12-14 filed about 1,190 across 14
-projects in `ready` (RESEARCH-399). The owner moved new flags to `backlog`.
-This entry records whether autobahn needs more than that, and the design.
+A research tool, kept in a separate private repository, files arXiv papers it
+flags as tasks labelled `research-flag`. Its first run on 2026-12-14 filed
+about 1,190 across 14 projects in `ready`. The owner moved new flags to
+`backlog` the same day. This entry records whether autobahn needs more than
+that, and the design.
 
 ## Current result
 
-Outcome open: the design is written, waiting for the owner's decision.
-`docs/design.md`, "Research flags", weighs a new state, a label the server
-sets aside, a count only, and a separate project per project, and
-recommends the label (option 2). No code changed.
+Outcome open: the design is written and reviewed once, and waits for the
+owner's decision. `docs/design.md`, "Research flags", weighs a new state, a
+default exclusion of the label from open-task reads, a count only, and a
+separate project per project, and recommends the default exclusion (option
+2). No code changed.
 
-Measured on the production server on 2026-12-14 (recorded in the design
-section with the queries):
+Measured on the production server on 2026-12-14 (the queries are in the
+design section):
 
 - AB: 523 tasks, 319 of them flags (300 open in backlog, 19 done).
 - AB's `project_brief` `open_tasks` (limit 100) held 80 flags and 9 of the
   16 backlog tasks that are not flags.
 - `autobahn-client maintain` reads every task with `limit: 500`
-  (`crates/autobahn-client/src/maintain/mod.rs`), so 23 of AB's done or
-  canceled tasks are not read. This is a bug the flags caused; the design
-  lists its fix as implementation step 2.
+  (`TASK_LIMIT` in `crates/autobahn-client/src/maintain/mod.rs`), so 23 of
+  AB's done or canceled tasks are not read. The limit is older than the
+  flags; the flags took AB past it. Paging that read is a separate task.
 
 ## Decisions
 
-- Recommended option 2: flags stay in `backlog`; `search_tasks` gains an
-  opt-in `exclude_label`; `project_brief`, the board, the overview and the
-  maintain collector leave `research-flag` out. Reason: it fixes every
-  measured problem with no migration, and the research tool needs no change.
+- Recommended option 2 with exclusion by default: `search_tasks` leaves
+  `research-flag` tasks out of calls that list open tasks unless asked
+  (`include_flags`), so the brief, the board and older skills lose them with
+  no change, and the research tool's recovery search (`open_only: false`) is
+  unaffected. The first draft (15c9ec1) made exclusion opt-in; review found
+  that its claim "an older skill sees flags as today" was false for the
+  brief, and that every reader would have needed a change.
+- `counts` in `project_brief` keeps counting flags; `research_flags` is
+  added. Reopen if a reader uses `counts.backlog` as planned work and cannot
+  read `research_flags`.
 
 ## Ruled out
 
-- A new state (option 1): needs a migration that rebuilds `tasks` (its state
-  has a `CHECK` constraint, `migrations/0001_init.sql`), new arms in the
-  client's release fallbacks, and the brief change anyway. Reopen if the
-  owner wants flags out of every state-filtered list without readers opting
-  in, or a second bulk kind of non-dispatchable task appears.
-- A count only (option 3): fixes none of the measured problems. Reopen if
-  every lead answers flags daily, so open flags stay few.
-- A separate project per project (option 4): no autobahn change, but leads
-  must look at two projects and 14 siblings appear. Reopen if the owner
-  prefers no autobahn change.
+- A new state (option 1): a migration that rebuilds `tasks` (its state has a
+  `CHECK` constraint, `migrations/0001_init.sql`), new arms in the client's
+  release fallbacks, and the same brief and board changes. Same reasons as
+  `2026-12-08-experiment-tasks.md`. Reopen if the owner wants flags out of
+  every state-filtered list through the state itself, or a second bulk kind
+  of non-dispatchable task appears.
+- A count only (option 3): meets none of the other criteria. Reopen if every
+  lead answers flags daily, so open flags stay few.
+- A separate project per project (option 4): leads must look at two projects
+  and 14 siblings appear. Reopen if the owner prefers no autobahn change.
+- A typed column instead of the label: needs a migration and a research-tool
+  change, and cannot be cleared by a lead who turns a flag into work, which
+  is the wanted behaviour here. Reopen if labels gain per-actor write rules
+  and flags must not be cleared.
+
+## Review findings
+
+Design review of 15c9ec1 (fresh agent, 2026-12-14): the mixed-version claim
+for older skills was false; exclusion by default and a typed column were not
+weighed; the maintain limit was called a bug the flags caused when it is
+older; readers that still count flags (`list_projects`, the overview backlog
+column, `workstream_state_counts`) were not listed; the board's flags
+section assumed a sort and a `?label=` filter that do not exist; the
+`maintain` skill ships in the client binary; the design named another
+project's task keys and private file paths. All are answered in the
+revision.
 
 ## Left to do
 
 - Owner decision on the option and on the overview badge (design section,
   "Questions for the owner").
-- File the implementation tasks listed under "Recommendation".
+- File the implementation tasks listed under "Recommendation", and the
+  separate paging task for `maintain`'s read.
