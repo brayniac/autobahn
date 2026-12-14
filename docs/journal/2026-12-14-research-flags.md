@@ -255,7 +255,7 @@ drawn refs, in draws of 50 up to 300); a wrong "below"; the caller and
 mixed-version paragraphs still described the old activity filter; a
 re-proposed accepted task's history leaves the activity views (stated and
 accepted); a decline's label list is read-then-write (stated); wrapping.
-All answered in the commit after d184cae.
+All answered in a92879d.
 
 ## Left to do
 
