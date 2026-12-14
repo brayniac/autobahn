@@ -37,7 +37,7 @@ on narrower points, answered in cdbe56d, 7a22130 and the commit after it:
 releases made before a worker ran carry `job_outcome` (`canceled` or
 `not_started`), so a canceled slot is not re-run and a failed start is
 left for the lead; only a release by the lease holder (`mine`,
-`tasks.rs:740`) moves a slot, so a lead's forced release cannot send a
+`tasks.rs:747`) moves a slot, so a lead's forced release cannot send a
 running job's slot back to `planned`; a slot left `claimed` with no lease
 and no live job stops the resume pass and is reported by `job_status`; the
 resume pass records every dispatch error in the group file.

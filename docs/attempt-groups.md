@@ -172,7 +172,7 @@ the job's claim is the newest. A handoff-less release is never kept in
 `release.pending.json`, which always carries a handoff.
 
 Only a release by the holder moves a slot. The holder is the actor
-`release_task` already compares with the lease (`mine`, `tasks.rs:740`). A
+`release_task` already compares with the lease (`mine`, `tasks.rs:747`). A
 `release_task` with `force` by another actor, an `update_task` state
 change and a lease sweep change no slot: the slot stays `claimed` until
 the job's own handoff or attempt ends it, or the lead replaces it once the
@@ -357,7 +357,9 @@ token or gateway token file is missing, `dispatch.rs:888-910`; "already
 has a job on this machine", `dispatch.rs:940-956`) also stops the pass for
 that group until the lead's next `dispatch(task, group)`. An error with no
 response from the server, such as a failed `whoami` during an outage, is
-retried at the next interval. A group whose task is done or canceled, or
+retried at the next interval, as is any other local error, such as "job
+<id> is being recovered" (`dispatch.rs:948`) or a task-lock timeout. A
+group whose task is done or canceled, or
 whose group is abandoned, has its file removed.
 Without a running client, the lead calls `dispatch(task, group)`; any
 client of the same state directory can, because the group file is there.
@@ -765,7 +767,9 @@ its acceptance criteria when filed.
    end-of-job cleanup; a `jobfiles::SCHEMA` bump for the new `state.json`
    fields; `job_outcome` on every release made before a worker
    ran, with dispatch's start-timeout cancel marked apart from
-   `cancel_job`'s; the resume pass's recorded refusal; `group` and `slot` in `state.json` and on `Secure::claim`'s
+   `cancel_job`'s; the resume pass's recorded errors, its stop on refusals and retry
+   on other errors, and its stall report for a `claimed` slot whose job is
+   `done` or has no control directory; `group` and `slot` in `state.json` and on `Secure::claim`'s
    re-claim, with S2 and S4 re-claim rows in the tests; the next slot in
    the resume loop; `wait_job` and `job_status` on a group id. Tests for
    each release path (finish, the fallback `write_handoff`, the stop path,
