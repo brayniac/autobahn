@@ -3978,6 +3978,19 @@ fn new_job_id() -> String {
 mod tests {
     use super::*;
 
+    /// The record names in the shared record directory, leaving out the
+    /// supervisor's `set` and `gone` marks (`shared_state.rs`). A record's name
+    /// is a branch's hex, which holds no dot.
+    fn record_names(repo: &std::path::Path) -> Vec<String> {
+        let Ok(rd) = std::fs::read_dir(repo.join(".git/autobahn-job-branches")) else {
+            return Vec::new();
+        };
+        rd.flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| !n.contains('.'))
+            .collect()
+    }
+
     /// Different tasks render different prompts from one template version.
     #[test]
     fn template_version_ignores_the_task() {
@@ -4116,29 +4129,17 @@ mod tests {
             .await
             .unwrap();
         git(&["config", "branch.task/k.remote", "origin"]);
-        let rec = t
-            .path()
-            .join(".git/autobahn-job-branches")
-            .read_dir()
-            .unwrap()
-            .count();
+        let rec = record_names(t.path());
         forget_if_no_entries(&repo, "task/k").await;
-        let kept = t
-            .path()
-            .join(".git/autobahn-job-branches")
-            .read_dir()
-            .unwrap()
-            .count();
-        assert_eq!((rec, kept), (1, 1), "an entry remains: keep the record");
+        let kept = record_names(t.path());
+        assert_eq!(
+            (rec.len(), kept.len()),
+            (1, 1),
+            "an entry remains: keep the record"
+        );
         git(&["config", "--unset", "branch.task/k.remote"]);
         forget_if_no_entries(&repo, "task/k").await;
-        let gone = t
-            .path()
-            .join(".git/autobahn-job-branches")
-            .read_dir()
-            .unwrap()
-            .count();
-        assert_eq!(gone, 0);
+        assert!(record_names(t.path()).is_empty());
         assert!(
             shared_state::job_branch_values(&repo, "task/k")
                 .await

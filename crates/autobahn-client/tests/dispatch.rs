@@ -2198,12 +2198,15 @@ async fn a_large_stdin_prompt_does_not_block_dispatch() {
     assert_eq!(t.state, "ready");
 }
 
-/// The job-branch records dispatch leaves in the repository's git dir.
+/// The job-branch records dispatch leaves in the repository's git dir. The
+/// supervisor's `set` and `gone` marks are left out: a record's name is a
+/// branch's hex, which holds no dot (`shared_state.rs`).
 fn job_branch_records(s: &Setup) -> Vec<String> {
     std::fs::read_dir(s.repo.join(".git/autobahn-job-branches"))
         .map(|rd| {
             rd.flatten()
                 .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| !n.contains('.'))
                 .collect()
         })
         .unwrap_or_default()
@@ -3580,28 +3583,125 @@ async fn a_shared_state_note_is_not_the_workers_handoff() {
     assert!(job.warnings.iter().any(|w| w.contains("config: changed")));
 }
 
-/// Two jobs in one repository write and remove `branch.<b>.remote` in the
-/// shared config; neither worker touches config, so neither reports a change.
+/// The local branches a job created. The test repository is on `main`, so any
+/// `task/` branch is a job's.
+fn job_branches(s: &Setup) -> Vec<String> {
+    git(&s.repo, &["branch", "--format=%(refname:short)"])
+        .lines()
+        .filter(|l| l.starts_with("task/"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Two jobs in one repository at the same time. Each one's finish sees the
+/// other set up its own branch and, for the job that started first, sees that
+/// branch removed again, and neither report names the other's branch: a
+/// supervisor marks its own writes beside the branch's record, and a mark says
+/// the change was not the worker's.
 #[tokio::test]
-async fn overlapping_jobs_do_not_report_each_others_branch_config() {
+async fn overlapping_jobs_do_not_report_each_others_branch() {
     let s = setup().await;
-    let slow = script(
+    // The second job's worker is the quick one, so that its branch is set up
+    // and removed while the first job's worker still runs.
+    let w = script(
         &s,
-        "slow.sh",
-        "sleep 3\nprintf '## Goal\\nx\\n' > \"$AUTOBAHN_HANDOFF_PATH\"",
+        "overlap.sh",
+        "if [ \"$AUTOBAHN_TASK\" = WEB-2 ]; then sleep 1; else sleep 12; fi\n\
+         printf '## Goal\\nx\\n' > \"$AUTOBAHN_HANDOFF_PATH\"",
     );
-    let d = dispatcher(&s, vec![("pi-local", worker(&slow))]);
+    let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
     let a = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let a_branch = job_branches(&s)
+        .pop()
+        .expect("job A left its branch behind");
     let b = d.dispatch("WEB-2", "pi-local", &s.repo).await.unwrap();
-    for id in [&a.id, &b.id] {
-        let j = d.wait(id, Duration::from_secs(30)).await.unwrap();
+    let branches = job_branches(&s);
+    assert_eq!(branches.len(), 2, "both branches at once: {branches:?}");
+    let b_branch = branches.iter().find(|x| *x != &a_branch).unwrap().clone();
+    for (id, other) in [(&a.id, &b_branch), (&b.id, &a_branch)] {
+        let j = d.wait(id, Duration::from_secs(60)).await.unwrap();
         assert_eq!(j.state, JobState::Succeeded, "{:?}", j.error);
+        for w in &j.warnings {
+            assert!(
+                !w.contains(other),
+                "a report that names {other}, the other job's branch: {w}"
+            );
+        }
         assert!(
             !j.warnings.iter().any(|w| w.contains("config")),
             "{:?}",
             j.warnings
         );
+        assert!(
+            !j.warnings.iter().any(|w| w.contains("upstream")),
+            "{:?}",
+            j.warnings
+        );
     }
+}
+
+/// A worker that changes another job's branch upstream is still reported:
+/// a supervisor's mark says who wrote the branch when it was dispatched, not
+/// who wrote it now. Both halves are checked: an upstream pointed somewhere new
+/// is a change, and one written to match a marked record still goes on the
+/// informational line, because the mark predates the job.
+#[tokio::test]
+async fn a_worker_changing_a_marked_job_branch_is_reported() {
+    let s = setup().await;
+    let repo = autobahn_client::git::Repo::open(&s.repo).await.unwrap();
+    // A branch another dispatch set up: the record and the supervisor's mark,
+    // then the branch and its upstream, as `add_job_worktree` writes them.
+    autobahn_client::shared_state::register_job_branch(
+        &repo,
+        "task/planted",
+        "origin",
+        "refs/heads/task/planted",
+    )
+    .await
+    .unwrap();
+    autobahn_client::shared_state::register_job_branch(
+        &repo,
+        "task/markonly",
+        "origin",
+        "refs/heads/task/markonly",
+    )
+    .await
+    .unwrap();
+    git(&s.repo, &["branch", "task/planted"]);
+    git(&s.repo, &["branch", "task/markonly"]);
+    git(&s.repo, &["config", "branch.task/planted.remote", "origin"]);
+    git(
+        &s.repo,
+        &[
+            "config",
+            "branch.task/planted.merge",
+            "refs/heads/task/planted",
+        ],
+    );
+    let w = script(
+        &s,
+        "other-branch.sh",
+        "git config branch.task/planted.remote upstream\n\
+         git config branch.task/markonly.remote origin\n\
+         git config branch.task/markonly.merge refs/heads/task/markonly\n\
+         printf '## Goal\\nx\\n' > \"$AUTOBAHN_HANDOFF_PATH\"",
+    );
+    let d = dispatcher(&s, vec![("pi-local", worker(&w))]);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    assert!(
+        job.warnings.iter().any(|w| w.contains("config: changed")),
+        "{:?}",
+        job.warnings
+    );
+    assert!(
+        job.warnings
+            .iter()
+            .any(|w| w.contains("Branch upstreams") && w.contains("task/markonly")),
+        "{:?}",
+        job.warnings
+    );
 }
 
 /// The job's hooks are a copy of the repository's, so its commits still run
