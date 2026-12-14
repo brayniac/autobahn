@@ -531,8 +531,10 @@ Per flag, with the actor held and no server change:
 finished but new backlog work, so the sentence goes in a progress note.
 `log_progress` needs no lease. A decline replaces the label list with the
 one the lead read plus `not-relevant`, so a label added after the read is
-dropped; the judging sweep, the only other writer of labels on a flag, runs
-before the lead's batch read. An accept needs no `relevant` label: the
+dropped. The judging sweep is the only automated writer of labels on a
+flag; a label it writes while a lead step runs can be dropped this way, and
+the lead step then answers that flag without the verdict, which is
+accepted. An accept needs no `relevant` label: the
 `task_accepted` event records it, and the research tool reads that (change
 2 below). The tool reads the sentence from the newest `progress` event by
 the answering actor after the accept or decline.

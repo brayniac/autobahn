@@ -24,9 +24,8 @@ held, so its flags arrive proposed.
 ## Current result
 
 Outcome open: the design is revised for the owner's decisions of
-2026-12-14, reviewed in two more rounds (9 and 10 below), and waits for the remaining owner
-questions. No code
-changed.
+2026-12-14, reviewed in three more rounds (9 to 11 below, verdict ready for
+the owner), and waits for the remaining owner questions. No code changed.
 
 The first draft, reviewed in eight rounds, weighed seven options and
 recommended option 3, a label-based exclusion from the brief, the board and
@@ -256,6 +255,12 @@ mixed-version paragraphs still described the old activity filter; a
 re-proposed accepted task's history leaves the activity views (stated and
 accepted); a decline's label list is read-then-write (stated); wrapping.
 All answered in a92879d.
+
+Round 11 on 627837f (the same agent): all eight round-10 fixes hold;
+verdict ready for the owner. Nits answered in the next commit: the claim
+that the judging sweep runs before the lead's read was not enforced (now
+stated as an accepted race) and journal wrapping. Option 3's long line is
+older than this revision and left as is.
 
 ## Left to do
 
