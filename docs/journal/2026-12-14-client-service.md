@@ -148,6 +148,12 @@ the two URLs) is printed (text corrected; a URL with credentials in it is
 printed); history phrasing in the design section; `--once` help and two
 unwrapped lines. It found no functional defect in the code and checked the
 coexistence table, budgets and Tests subsection against the code.
+The fixes went in f7a7777. A fresh re-review of `bc8e719..f7a7777` gave
+"merge", with text fixes applied in 1583ff2 (the variables `--print` shows
+named, paragraphs rewrapped). Its one other finding, no test for the
+env-file wait following `--every`, is deferred: the test interval override
+(`AUTOBAHN_TEST_SERVICE_EVERY_MS`) applies to the old and new code alike,
+so a test could not tell them apart without a wait of a minute or more.
 
 ## Verification
 
@@ -161,7 +167,6 @@ live job reported as left).
 
 ## Left to do
 
-- A review of the round-4 fixes before merge.
 - `notices` reporting a stopped service (stale `service/heartbeat`) and an
   env file missing a variable the workers need.
 - Loading the units on a real launchd and systemd; a worker's limits under
