@@ -137,6 +137,18 @@ Implementation review round 3 (the lead's fresh review of a31688a, verdict
   `current_exe` returns the path the process was started with; the test
   was not run on Linux.
 
+Design and implementation review round 4 (fresh agent on bc8e719, design
+procedure for the design section and the code; verdict "fix first",
+documentation only): the text said the lock came before every wait, but an
+unreadable env file is waited out before it, since the env file sets the
+state directory, and that wait slept 60 s rather than `--every` (fixed in
+code and text); the `--print` text said every worker `env` value was
+redacted, but a worker `env` name on the shown lists (`CLAUDE_CONFIG_DIR`,
+the two URLs) is printed (text corrected; a URL with credentials in it is
+printed); history phrasing in the design section; `--once` help and two
+unwrapped lines. It found no functional defect in the code and checked the
+coexistence table, budgets and Tests subsection against the code.
+
 ## Verification
 
 `cargo test -p autobahn-client --test supervisor service` runs the nine
@@ -149,9 +161,7 @@ live job reported as left).
 
 ## Left to do
 
-- One fresh review of the head covering the design section, with the
-  design procedure, and the code. The revised design (990b0a5 and later)
-  has so far been read only as part of implementation reviews.
+- A review of the round-4 fixes before merge.
 - `notices` reporting a stopped service (stale `service/heartbeat`) and an
   env file missing a variable the workers need.
 - Loading the units on a real launchd and systemd; a worker's limits under

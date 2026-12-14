@@ -35,7 +35,7 @@ and a `v<digit>` tag builds the server's Debian package.
   unit (`autobahn-client-<name>.service`), and prints the commands that
   load it; run it in the shell environment of the profile the service serves.
   `service install --print` shows what it would write, with the tokens and
-  every worker `env` value redacted.
+  every value outside the base environment and the captured list redacted.
   A rotated token needs `service install` again. See docs/design.md, "The
   client service".
 

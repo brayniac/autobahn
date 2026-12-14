@@ -5809,9 +5809,8 @@ The 2026-12-11 entry `docs/journal/2026-12-11-experiment-resume-loop.md`
 ruled out "a LaunchAgent/systemd installer with a token file", because the
 token needs writing once per machine and keeping rotated, and a resumed
 attempt waits for a lead's review anyway. Its reopen condition was that
-leads need work done on a machine where no session is connected for hours.
-The owner's rescope of AB-51 on 2026-12-14 asks for this service, which
-meets that condition. The rotation cost stays: a rotated token must be
+leads need work done on a machine where no session is connected for hours,
+which is the case this service is for. The rotation cost stays: a rotated token must be
 written to the env file again (Install, below). A resumed dispatch from the
 service spends the worker's billing with no lead present; its attempt still
 waits for a lead's review.
@@ -5849,8 +5848,9 @@ then client.toml's `server`). It:
    a pass. Passes run one after another; a long pass delays the next.
 
 With `--once` it runs one pass, one `[resume.projects]` pass (none when
-`[resume] interval_minutes = 0`, as the loop) and one sweep, then exits 0. That form is for a launchd `StartInterval` job or a systemd
-timer (Ruled out, below).
+`[resume] interval_minutes = 0`, as the loop) and one sweep, then exits 0.
+That form is for a launchd `StartInterval` job or a systemd timer (Ruled
+out, below).
 
 A pass (`service::pass`) is the MCP client's start-up work:
 
@@ -5861,7 +5861,7 @@ A pass (`service::pass`) is the MCP client's start-up work:
    (`Dispatcher::recover_dead_jobs_with_tokens`) and logs it once: a
    recovery without the token pushes, releases and uploads nothing (S5
    step 4) and ends the job, so an MCP client that has the token would
-   never get it. An MCP client still recovers every job, as before;
+   never get it. An MCP client recovers every such job;
 2. complete the checkpoint records of the service's server and actor
    (`checkpoints::resume`);
 3. send kept releases (`release.pending.json`);
@@ -5873,16 +5873,15 @@ budget cut to 10 s (`RUNNING_RESUME_BUDGET`, as the running client's
 kept-release loop does), at start as well as later: the pass repeats every
 minute, and at boot the service can start before the network is up, where
 the 15-minute supervisor budget would hold the pass for 15 minutes per
-pending file. An MCP client's start runs the same function
-(`Mode::ClientStart`) with its own budgets, unchanged.
+pending file. An MCP client's start runs the same function, in the same
+order (`Mode::ClientStart`), with the supervisor's budgets.
 
 After each pass the service writes the time to
 `<state_dir>/service/heartbeat`, so a person or a later check can tell a
 service that has stopped passing.
 
-The MCP client otherwise is unchanged: it still does its start-up work and
-runs its loops. A machine without the service behaves as before. With both,
-the work is done by whichever process gets each lock first (Coexistence,
+The MCP client does its start-up work and runs its loops whether or not a
+service runs. With both, the work is done by whichever process gets each lock first (Coexistence,
 below).
 
 #### Configuration, state directory and token
@@ -5912,11 +5911,13 @@ so the service acts as the same actor. Checkpoint records are completed only
 for the actor that wrote them, and the resume pass reads tasks with this
 token; the workers claim with their own tokens from `[workers]`.
 
-What the service cannot use is waited out, not exited on, after it holds
-`service.lock` (The command, step 3): with no token,
-with a client.toml that does not parse, or with an env file that cannot be
-read, it logs the error once and tries again every interval, until the file
-is fixed or the binary or env file changes (which restarts it). An exit
+What the service cannot use is waited out, not exited on. With no token or
+a client.toml that does not parse, it holds `service.lock` (The command,
+step 3), logs the error once and tries again every interval. An env file
+that cannot be read is waited out the same way before the lock is taken,
+because the env file can set `AUTOBAHN_STATE_DIR`, which locates the lock.
+Each wait ends when the file is fixed or the binary or env file changes
+(which restarts it). An exit
 would make launchd or systemd start it again every 10 s. With `--once` it
 exits 1 instead, so a timer's next run can start. The command line is
 parsed before the env file is read, so `--help` and usage errors are
@@ -5976,10 +5977,11 @@ existing unit that does not name this state directory's env file, unless
 `--force`. `--print` writes nothing and prints the env file, then the unit.
 In the env file it prints, `<redacted>` replaces the value of
 `AUTOBAHN_TOKEN`, of every worker's `token_env`, and of every variable
-outside `dispatch::BASE_ENV` and the fixed list in step 2 (so every
-worker's `env` value and every `--env` value, which may hold API keys). The
-values shown are paths, URLs and names. The env file on disk holds every
-value.
+outside `dispatch::BASE_ENV` and the fixed list in step 2. A worker's
+`env` name or an `--env` name outside those lists (an API key, say) is
+redacted; one on them (`CLAUDE_CONFIG_DIR`, `PATH`, `AUTOBAHN_URL`,
+`SYSTEMSLAB_URL`) is shown, so a URL with credentials in it is printed.
+The env file on disk holds every value.
 
 Supervisors and workers started by the service inherit the unit's
 resources. `ProcessType` unset would give the agent launchd's background
@@ -6026,7 +6028,7 @@ clients (The command, pass step 1). Each place:
 | `[resume.projects]` pass | `<state_dir>/experiments/<PROJECT>/lock`; `resumed.json`; the claim `dispatch` makes before it returns; `dispatch` refusing a task with an unfinished job. | One pass per project at a time; the other logs a skip. A task is dispatched once. |
 | Job-directory sweep | `gc.lock` per state directory. | The second sweep does nothing. |
 | Worker slots (`max_jobs`) and the queue | `<state_dir>/locks/worker-<hex>-<n>.lock`, held by a supervisor while its job holds the slot; `queue-<hex>.seq` under a `flock` (Job supervisors, subsection 4). | Shared by every dispatcher on the state directory, the service's resumed dispatches included. |
-| The service itself | `service.lock`, taken before anything else the service waits for. | A second service on the same state directory waits for the lock, trying every interval, and takes over when the first stops. With `--once` it exits 0. |
+| The service itself | `service.lock`, taken before the token and config waits (an env file that cannot be read is waited out before it). | A second service on the same state directory waits for the lock, trying every interval, and takes over when the first stops. With `--once` it exits 0. |
 
 Not start-up work and untouched: `notices` (run by a hook in a session) and
 `mark_reported`. The service reports nothing to sessions.
