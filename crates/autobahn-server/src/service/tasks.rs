@@ -1149,7 +1149,9 @@ impl Service {
             qb.push(" AND w.slug = ")
                 .push_bind(normalize_slug(workstream)?);
         }
-        qb.push(" AND NOT ").push(OPEN_PROPOSED).push(" GROUP BY t.state");
+        qb.push(" AND NOT ")
+            .push(OPEN_PROPOSED)
+            .push(" GROUP BY t.state");
         let counts: Vec<(String, i64)> = qb.build_query_as().fetch_all(&self.pool).await?;
         Ok(counts.into_iter().collect())
     }

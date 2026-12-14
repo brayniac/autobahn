@@ -352,7 +352,14 @@ async fn project_page_shows_board_workstreams_activity_and_docs() {
         .collect();
     assert_eq!(
         titles,
-        ["Inbox", "Backlog", "Ready", "In progress", "Review", "Blocked"]
+        [
+            "Inbox",
+            "Backlog",
+            "Ready",
+            "In progress",
+            "Review",
+            "Blocked"
+        ]
     );
     let wip = card_ref(&data, "WEB-1");
     assert_eq!(wip["reference"], "WEB-1");

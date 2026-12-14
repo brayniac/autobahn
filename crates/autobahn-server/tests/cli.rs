@@ -354,5 +354,9 @@ fn actor_flags_through_the_binary() {
         "{}",
         String::from_utf8_lossy(&missing.stderr)
     );
-    assert!(!run(&db, &["actor-flags", "brian", "maybe"]).status.success());
+    assert!(
+        !run(&db, &["actor-flags", "brian", "maybe"])
+            .status
+            .success()
+    );
 }

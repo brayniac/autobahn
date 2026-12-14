@@ -59,8 +59,7 @@ const EVENT_SELECT: &str = "SELECT e.id, e.at, an.display AS actor, e.kind, c.sl
 /// SQL condition, over a task aliased `t`, for an open proposed task: one
 /// waiting in the inbox for `accept_task` or a decline. A declined task keeps
 /// `proposed = 1` in `canceled` and is not open.
-pub(crate) const OPEN_PROPOSED: &str =
-    "(t.proposed = 1 AND t.state NOT IN ('done', 'canceled'))";
+pub(crate) const OPEN_PROPOSED: &str = "(t.proposed = 1 AND t.state NOT IN ('done', 'canceled'))";
 
 /// The label the research tool files flags with ("Research flags" in the
 /// design). [`OPEN_FLAG`] spells it out in SQL.
