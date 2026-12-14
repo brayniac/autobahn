@@ -21,7 +21,7 @@ autobahn needs more than that, and the design.
 
 ## Current result
 
-Outcome open: the design is written and reviewed in four rounds, and waits
+Outcome open: the design is written and reviewed in five rounds, and waits
 for the owner's decision. `docs/design.md`, "Research flags", weighs seven
 options: a new state; `search_tasks` leaving waiting flags out by default;
 the brief, board and overview leaving them out with `search_tasks`
@@ -39,7 +39,10 @@ the tree; they come from read-only calls: `project_brief` for AB with
 - AB's `project_brief` `open_tasks` (limit 100) held 80 flags and 9 of the
   16 backlog tasks that are not flags; `counts.backlog` read 316. A second
   `project_brief` call later the same day again held 80 flags, and its 20
-  `recent_events` were all work events.
+  `recent_events` were all work events. By then 9 of AB's 16 ready tasks
+  were new flags (AB-524 to AB-532), from `search_tasks` with `label:
+  "research-flag"` and `states: ["ready"]`: flags keep arriving in `ready`
+  until the research tool's change is made.
 - Before the move to backlog the brief held about 89 flags and no backlog
   tasks; that is computed from the counts, not measured.
 - `autobahn-client maintain` reads every task with `limit: 500`
@@ -52,7 +55,7 @@ the tree; they come from read-only calls: `project_brief` for AB with
 
 - Recommended option 3: `project_brief`, the board and the overview leave
   `research-flag` tasks in `backlog` or `ready` out, and the brief's events
-  leave out events of flag tasks, through a `TaskFilter` field only the
+  and the web `/activity` page leave out events of flag tasks, through a `TaskFilter` field only the
   server sets. `search_tasks` and `GET /api/tasks` are unchanged. Earlier
   drafts recommended a default exclusion inside `search_tasks` with an
   `include_flags` parameter (55afe2c); the fourth review asked for the
@@ -62,7 +65,7 @@ the tree; they come from read-only calls: `project_brief` for AB with
   what `search_tasks` with `states` returns; `research_flags` is added.
   Reopen if a reader uses `counts.backlog` as planned work and cannot read
   `research_flags`.
-- `catch_up` keeps flag events: it pages by id from the caller's mark, so
+- The MCP `catch_up` tool keeps flag events: it pages by id from the caller's mark, so
   nothing is lost. Reopen if a lead reports it unusable after a research
   run.
 
@@ -71,7 +74,8 @@ the tree; they come from read-only calls: `project_brief` for AB with
 The owner chooses among these in the design's question 1; none is ruled out
 until then.
 
-- A new state (option 1): a migration that rebuilds `tasks` (its state has a
+- A new state (option 1), not offered in owner question 1 because it needs
+  every change option 3 makes and more: a migration that rebuilds `tasks` (its state has a
   `CHECK` constraint, `crates/autobahn-server/migrations/0001_init.sql`), new
   arms in the client's release fallbacks, and the same brief, board and
   activity changes. Same reasons as `2026-12-08-experiment-tasks.md`.
@@ -134,9 +138,25 @@ recommendation moved from the default exclusion (now option 2) to option 3.
 The finding said `lead-suspend` uses `mine: true`; its step 5 tells the
 lead not to, but option 2's rule exempts `mine` anyway.
 
+Round 5 on 8988b3d (fresh agent, 2026-12-14, fix first): the web
+`/activity` page keeps only the newest 1000 events of its window
+(`ACTIVITY_LIMIT` in `crates/autobahn-server/src/web/mod.rs`), so flag
+events do push work events off it; owner question 1 had five options and
+question 3 mixed expiry into the cadence choice; "emptied the ready queue"
+was no longer true; the brief's event filter did not say it runs before
+`LIMIT`, keeps task-less events, or what it costs; option 3 said "all in the
+server" though the overview and board need Svelte and generated-type
+changes, and left out `ProjectBriefShort`; option 3 had no "what a caller
+can no longer do"; the comparison table stated options 4, 6 and 7 without
+their conditions; the board flags section's filters under `?ws=` and
+`?state=` and its overlap with claimed flags were unstated. All are answered
+in the commit after 8988b3d: the `/activity` page joins the activity
+criterion and option 3, question 1 drops option 1, expiry is question 4,
+and the board section reads `states: ["backlog", "ready"]`.
+
 ## Left to do
 
-- Owner decisions on the option, the overview badge, and a cadence or
-  expiry for answering flags (design section, "Questions for the owner").
+- Owner decisions on the option, the overview badge, a cadence for
+  answering flags, and expiry (design section, "Questions for the owner").
 - File the implementation tasks listed under "Recommendation", including
   the paging task for `maintain`'s read.
