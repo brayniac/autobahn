@@ -1,7 +1,7 @@
 # Attempt groups
 
-Status: design (AB-518). Nothing here is implemented. The owner approves it
-before the implementation tasks at the end are started. Bare file names are
+Status: design (AB-518), approved by the owner on 2026-12-14 (see "Owner
+decisions"). Nothing here is implemented yet. Bare file names are
 `dispatch.rs`, `supervisor.rs` and `complete.rs` in
 `crates/autobahn-client/src`, `tasks.rs`, `handoffs.rs`, `training.rs` and
 `attention.rs` in `crates/autobahn-server/src/service`, and `dataset.rs` in
@@ -1434,13 +1434,29 @@ its acceptance criteria when filed.
    skills' handoff fields for groups.
    Depends on 5.
 
-Stage 2 is not filed until the owner decides on it (owner questions 1
-and 2). Option 2 of owner question 3, if chosen, is added to task 3.
+Stage 2 is not filed until the trigger in owner decision 2 is met.
+
+## Owner decisions
+
+The owner answered the four questions below on 2026-12-14, each with the
+recommended option:
+
+1. Build stage 1 first.
+2. Build stage 2 when the median saving per group exceeds a limit the owner
+   sets, checked over the twin pairs and again over the first 20 stage 1
+   groups. The limit is not set yet; the lead asks for it when it reports
+   the first median, with the number of pairs behind it.
+3. Accept stage 1 with controls: `slot` and `started_at` on every attempt,
+   the lead alternating worker order between groups, and `sibling_refs`
+   with section 3's reopen condition. Option 2 is not added to task 3.
+4. Default to `[[chosen], [every other accepted attempt]]`, and require a
+   full ranking when three or more attempts are accepted.
 
 ## Owner questions
 
-Each question lists its options, recommended first, with what each costs.
-Question 2 is asked only if question 1's answer is stage 1.
+The questions as they were put to the owner. Each lists its options,
+recommended first, with what each costs. Question 2 was asked only because
+question 1's answer was stage 1.
 
 ### 1. Which stage to build first
 

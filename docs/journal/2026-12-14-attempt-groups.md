@@ -269,7 +269,15 @@ design goes to the owner.
   matches three entries on 2026-12-14, each incidentally ("contextWindow"
   contains "twin"; the memory-growth no-go says "several workers were").
 
-## Decisions (proposed, for the owner)
+## Decisions
+
+The owner approved the design on 2026-12-14 and answered its four
+questions with the recommended options (`docs/attempt-groups.md`, "Owner
+decisions"): stage 1 first; stage 2 when the median saving per group
+exceeds a limit the owner sets, which is not set yet; stage 1 accepted with
+controls (`slot`, `started_at`, alternating worker order, `sibling_refs`);
+a full ranking required only with three or more accepted attempts.
+
 
 - Two stages. Stage 1 runs a group's jobs one after another, each under the
   ordinary task lease, so leases and task locks do not change, and
@@ -340,6 +348,7 @@ design goes to the owner.
 
 ## Left to do
 
-- A design review of the head that returns approve, then owner approval,
-  including whether to build stage 2.
-- File the eight stage 1 implementation tasks in the doc's last section.
+- File the eight stage 1 implementation tasks in the doc's
+  "Implementation tasks" section, in the dispatch workstream.
+- Ask the owner for the stage 2 limit when the first median saving over the
+  twin pairs is computed.
