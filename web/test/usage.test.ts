@@ -28,6 +28,31 @@ const spend = (cost: number, tokens: number): Spend => ({
 
 const NONE = spend(0, 0);
 
+const ROW: ScorecardRow = {
+  kind: "bug",
+  kind_source: "label",
+  worker: "pi",
+  model: "m",
+  tasks: 12,
+  small_sample: false,
+  attempts: 14,
+  unreviewed: 2,
+  first_accepted: 6,
+  first_acceptance_rate: 0.5,
+  ever_accepted: 9,
+  ever_acceptance_rate: 0.75,
+  mean_attempts_to_accept: 1.25,
+  timed_attempts: 14,
+  median_ms: 45_000,
+  p90_ms: 960_000,
+  attempts_with_tokens: 14,
+  attempts_with_cost: 3,
+  tokens_per_accepted_task: 1234.6,
+  cost_per_accepted_task_usd: 0.5,
+  first_seen: "2026-12-08",
+  last_seen: "2026-12-10",
+};
+
 const REPORT: Report = {
   days: 3,
   from: "2026-12-08",
@@ -83,6 +108,37 @@ const COLOURS = {
 afterEach(() => {
   document.documentElement.removeAttribute("style");
 });
+
+const DATA: UsageData = {
+  ...REPORT,
+  scorecard: {
+    from: "2026-12-08",
+    rows: [
+      ROW,
+      {
+        ...ROW,
+        kind: "web-ui",
+        kind_source: "workstream",
+        model: null,
+        tasks: 0,
+        small_sample: true,
+        first_accepted: 0,
+        first_acceptance_rate: null,
+        ever_accepted: 0,
+        ever_acceptance_rate: null,
+        mean_attempts_to_accept: null,
+        median_ms: null,
+        p90_ms: null,
+        tokens_per_accepted_task: null,
+        cost_per_accepted_task_usd: null,
+      },
+    ],
+    reviewed_attempts: 14,
+    unreviewed_attempts: 2,
+    min_tasks: 10,
+    note: "How it is counted.",
+  },
+};
 
 describe("chart data mapping", () => {
   it("lists every day of the period, zero where there is no usage", () => {
@@ -155,7 +211,7 @@ describe("Usage page", () => {
     }));
     HTMLCanvasElement.prototype.getContext = (() =>
       null) as unknown as typeof HTMLCanvasElement.prototype.getContext;
-    const { container } = render(Usage, { data: REPORT });
+    const { container } = render(Usage, { data: DATA });
     expect(screen.getByText("Cost is notional.")).toBeTruthy();
     expect(screen.getByText("Not counted: nothing.")).toBeTruthy();
     expect(
@@ -172,6 +228,32 @@ describe("Usage page", () => {
     // 0.125 is an exact tie: Rust's {:.2} gives 0.12, toFixed(2) 0.13.
     expect(container.textContent).toContain("0.12");
     expect(container.textContent).not.toContain("0.13");
+    vi.unstubAllGlobals();
+  });
+
+  it("shows the model scorecard with a sample beside every rate", () => {
+    vi.stubGlobal("matchMedia", () => ({
+      matches: false,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }));
+    const { container } = render(Usage, { data: DATA });
+    const rows = [...container.querySelectorAll("tr")]
+      .map((tr) => tr.textContent!.replace(/\s+/g, " ").trim())
+      .filter((t) => t.startsWith("bug") || t.startsWith("web-ui"));
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toContain("50% (6/12)");
+    expect(rows[0]).toContain("75% (9/12)");
+    expect(rows[0]).toContain("1.3 (n=9)");
+    expect(rows[0]).toContain("45 s (n=14)");
+    expect(rows[0]).toContain("16 min (n=14)");
+    expect(rows[0]).toContain("1,235 (n=9)");
+    expect(rows[0]).toContain("0.50 (n=9, 3/14 attempts counted)");
+    expect(rows[0]).not.toContain("few");
+    expect(rows[1]).toContain("web-ui (workstream)");
+    expect(rows[1]).toContain("unknown");
+    expect(rows[1]).toContain("few");
+    expect(container.textContent).toContain("How it is counted.");
     vi.unstubAllGlobals();
   });
 });
