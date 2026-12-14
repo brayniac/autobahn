@@ -96,7 +96,7 @@ text findings are answered in 328e812: a twin job's span also ends at a
 with `interval_minutes = 0` waits while a job runs.
 
 Who ran the reviews: the lead ran the reviews of 231e7ec and e12d5bb.
-They are recorded on AB-518 as attempt reviews by `brian/claude-code`
+They are recorded on AB-518 as attempt reviews by the lead's actor
 with verdict `reject`: review 01a2761c-24a7-73f9-8b85-57e199a01f14 of
 attempt 01a27615-a9f0-7434-ad78-0b2e99faab51 (231e7ec), and review
 01a2765d-5abb-7471-8e86-a346ae9a9f0b of attempt
@@ -253,9 +253,10 @@ read: a span containing a `lease_expired` is listed apart; a
 what it finds in a matching trajectory at review time, since gc may have
 removed the trajectory by the 20th group.
 
-Outcome open: the last reviewed head is 80808dc (the worker's
-self-review, nothing blocking). The lead reviews the head before the
-design goes to the owner.
+The lead's review of 09fc167 found nothing blocking; its two text
+findings are fixed in 2b9d758. The owner approved the design on 2026-12-14
+with the recommended option on all four questions ("Decisions"). Outcome
+open: the stage 1 implementation tasks are to be filed.
 
 ## Prior work
 
@@ -277,7 +278,6 @@ decisions"): stage 1 first; stage 2 when the median saving per group
 exceeds a limit the owner sets, which is not set yet; stage 1 accepted with
 controls (`slot`, `started_at`, alternating worker order, `sibling_refs`);
 a full ranking required only with three or more accepted attempts.
-
 
 - Two stages. Stage 1 runs a group's jobs one after another, each under the
   ordinary task lease, so leases and task locks do not change, and
