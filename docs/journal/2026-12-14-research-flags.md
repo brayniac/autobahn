@@ -27,7 +27,8 @@ Outcome open: the design is revised for the owner's decisions of
 2026-12-14, through three self-review rounds (9 to 11 below) and the lead's
 review of 4b46b54 (round 12, fix first, answered in 806c946), and a fresh
 review of b22b304 (round 13, fix first, answered in f3f8e3e); round 14 on
-f65ef68 is ready for the owner, its nits answered in c1cbeaf. It waits for
+f65ef68 and round 15 on e8c04df are ready for the owner, their nits
+answered in c1cbeaf and c02a36a. It waits for
 the remaining owner questions. No code changed.
 
 The first draft, reviewed in eight rounds, weighed seven options and
@@ -322,6 +323,10 @@ flag; task 6 ships only once task 1 is on every server its leads read, and
 the step answers only flags `get_task` shows proposed; the design says it
 builds the owner's "`maintain` sweep" as its own command; the "judges"
 wording; line wrapping.
+
+Round 15 on e8c04df (the same agent): all six fixes hold; verdict ready for
+the owner. One nit, answered in c02a36a: the `proposed: true` check
+was only in the upgrade order, not in the lead step or task 6.
 
 ## Left to do
 
