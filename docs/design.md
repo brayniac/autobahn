@@ -3977,7 +3977,12 @@ never by its arguments:
 - "the worker left N process(es) on the [sweep] keep list; kept running:
   pid 2050 /opt/homebrew/bin/sccache in ..." (AB-80).
 - "processes the worker started were still running after the job-end kill:
-  ..." when the rounds ran out.
+  ..." holds only processes the sweep did not signal — those outside its
+  scope — and that still run under the start time the last scan found
+  (AB-195). A process the sweep signalled cannot survive SIGKILL, however
+  long its exit takes, and one that exited between a scan's read and the
+  signal's re-read is not reported as still running; neither is in this
+  warning.
 - "processes not found to be this job's (...) have their working directory
   in the job directory and were left running: ..." for the rest.
 

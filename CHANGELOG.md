@@ -57,6 +57,12 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ### Fixed
 
+- autobahn-client: the job-end sweep no longer warns "processes the worker
+  started were still running after the job-end kill" about a process it
+  killed itself. A process the sweep signalled cannot survive SIGKILL, and
+  one that exited between a scan's read and the signal's re-read is not
+  reported as still running; a process outside the sweep's scope that
+  survives the kill is (AB-195).
 - The web UI's project board showed no backlog cards in projects with more
   than about 100 open tasks, in 0.1.26 and earlier. Its cards came from the
   first 100 open tasks, ordered by state, so backlog was cut first (AB-521).
