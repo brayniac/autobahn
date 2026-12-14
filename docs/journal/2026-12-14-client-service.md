@@ -1,0 +1,119 @@
+---
+status: open
+opened: 2026-12-14
+updated: 2026-12-14
+task: AB-51
+branch: task/ab-51
+prs: []
+---
+# The client service: start-up work with no MCP session
+
+Status: open. Designed in `docs/design.md`, "The client service (AB-51)"
+(87f7266), revised for design review round 1 (990b0a5), implemented on
+`task/ab-51` (9cd5c28, 6477c4b) with every test the section lists passing.
+The revised design has not had a second review, and the owner has not
+answered the questions under "Open questions" below. Not merged.
+
+## Goal
+
+Recovery of a job whose supervisor died, the completion of pending records
+(checkpoint records, `release.pending.json`, `attempt.pending.json`) and
+the `[resume.projects]` re-dispatch of parked experiment tasks ran only in
+a connected MCP client: at its start, on `job_status`, `wait_job` and
+`dispatch`, and in its loops (`crates/autobahn-client/src/main.rs` before
+9cd5c28). With no session open none of it runs. AB-51, as rescoped on
+2026-12-14 after AB-52 (`2026-12-13-recovery-finishes-jobs.md`), asks for a
+mode that runs it with no session, installed as a launchd agent or systemd
+user unit.
+
+## Prior work
+
+`2026-12-11-experiment-resume-loop.md` ruled out "a LaunchAgent/systemd
+installer with a token file", reopen condition "leads need resumes on a
+machine where no session is connected for hours and the delay matters".
+The owner's rescope of AB-51 asks for it, which is taken as meeting that
+condition. The token-rotation cost that entry named remains: a rotated
+token needs `service install` again.
+
+The task body says a reboot on 2026-12-13 left jobs unrecovered for hours.
+`2026-12-13-client-memory-growth.md` ("No job supervisor was killed")
+records recovery marking those jobs 2 minutes after the reboot, because a
+session started. The design states the cost of the gap without that
+figure.
+
+## Decisions
+
+- A long-lived process, `autobahn-client service`
+  (`crates/autobahn-client/src/service.rs`), that runs one pass at start and
+  then every `--every` seconds (default 60), plus the `[resume.projects]`
+  loop and the hourly sweep. A pass is the MCP client's start-up work, now
+  one function, `service::pass`, which the MCP client also calls
+  (`Mode::ClientStart`). Long-lived because the review-panel runner (AB-43)
+  needs one; `--once` exists for a timer.
+- One service per state directory, because each directory has its own
+  client.toml, token and `CLAUDE_CONFIG_DIR`, and every lock is per
+  directory.
+- Configuration through a 0600 env file read by the binary, not the unit's
+  environment, so the token is not in a plist and worker `env` and
+  `token_env` variables reach dispatch and recovery
+  (`Dispatcher::worker_env`, `WorkerConfig::resolve_token`).
+- The service's finder leaves a job whose worker token does not resolve
+  (`Dispatcher::recover_dead_jobs_with_tokens`), because a recovery without
+  the token finishes the job with nothing pushed or uploaded (design review
+  finding 3). Test
+  `the_service_leaves_a_job_whose_worker_token_it_lacks`, seen red with
+  the plain finder.
+- A config the service cannot use is waited out; a change to the binary or
+  env file exits 75 for launchd (`KeepAlive.SuccessfulExit = false`) or
+  systemd (`Restart=on-failure`) to start it again (finding 5).
+- Releases and uploads in a pass use the 10 s `RUNNING_RESUME_BUDGET`,
+  including at start, since the service may start before the network.
+- The plist sets `ProcessType Interactive` and 65536 open files; the
+  systemd unit `KillMode=process` and `LimitNOFILE=65536` (findings 6 and
+  the cgroup kill).
+- A recovery's "the server did not respond to whoami" warning replaces the
+  previous one, since the service starts a recovery every pass while the
+  server is down (finding 11; `supervisor::replace_warning`).
+
+## Ruled out
+
+Recorded in the design section's "Ruled out", with reopen conditions: a
+timer as the default, an RPC target for dispatch and status, the MCP
+client deferring to the service, one service for several state
+directories, a LaunchDaemon, and install loading the unit.
+
+## Review findings
+
+Design review round 1 (fresh agent, 13 findings, verdict "fix design
+first"). Answered in 6477c4b and 990b0a5: the problem statement's evidence
+(1), the timer alternative (2, ruled out as default, `--once` added), the
+token-less finder (3), upgrade on macOS (4, kills restart under
+`KeepAlive`; heartbeat file added; reporting a stopped service left out),
+the restart loop on config errors (5), launchd resource defaults (6),
+linger (7, stated, install prints it), the capture list (8, now
+`BASE_ENV`, `RUST_LOG` only with `--env`, no `SSH_AUTH_SOCK`), the token in
+shell history (9, `--token-stdin`), timing and log volume (10, figures
+corrected, recovery first, stderr emptied past 16 MiB), warning growth
+(11), the env-file format (12, specified), and text fixes (13).
+
+## Verification
+
+`cargo test -p autobahn-client --test supervisor service` runs the seven
+service tests; `cargo test -p autobahn-client --test service_install` the
+six install tests. Mutations seen red: the pass without
+`recover_dead_jobs` and the service without the resume loop fail the two
+acceptance tests; the plain finder in place of the token-checking one
+fails the token test.
+
+## Left to do
+
+- A second design review of 990b0a5 and the owner's answers below.
+- `notices` reporting a stopped service (stale `service/heartbeat`) and an
+  env file missing a variable the workers need.
+- Loading the units on a real launchd and systemd; a worker's limits under
+  launchd; linger.
+
+## Open questions
+
+- Long-lived service (built) or a timer running `service --once` as the
+  default.

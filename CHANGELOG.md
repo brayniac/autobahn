@@ -17,6 +17,24 @@ and a `v<digit>` tag builds the server's Debian package.
 - autobahn-client: on Linux, dispatch refuses a kernel older than 5.3,
   which has no `pidfd_open` for recovery to watch a worker with.
 
+### Added
+
+- autobahn-client: `autobahn-client service` runs recovery of jobs whose
+  supervisor died, kept releases, pending attempt uploads, checkpoint
+  records, the `[resume.projects]` re-dispatch of parked experiment tasks
+  and the job-directory sweep every 60 s with no MCP session open (AB-51).
+  Before, that work ran only while some session's client was connected, so
+  after a reboot it waited for the next session. One service per state
+  directory; MCP clients on the same directory keep doing the same work, and
+  the existing per-job and per-record locks keep two processes from doing
+  any of it twice. `autobahn-client service install` writes the service's
+  environment to `<state_dir>/service/env` (mode 0600) and a launchd agent
+  (`~/Library/LaunchAgents/autobahn.client.<name>.plist`) or systemd user
+  unit (`autobahn-client-<name>.service`), and prints the commands that load
+  it; run it in the shell environment of the profile the service serves.
+  A rotated token needs `service install` again. See docs/design.md, "The
+  client service".
+
 ### Changed
 
 - autobahn-client: recovery of a job whose supervisor died now finishes the
