@@ -1,0 +1,354 @@
+---
+status: open
+opened: 2026-12-14
+updated: 2026-12-14
+task: AB-518
+branch: task/ab-518
+prs: []
+---
+# Attempt groups: one task, several workers, one base, a recorded choice
+
+## Goal
+
+Let a lead dispatch one task to several workers from one base commit with
+one prompt, and record which attempt won and why, so that a model trial no
+longer needs a twin task per problem and the attempts become preference
+data. Design only in this entry; the implementation tasks are listed in
+`docs/attempt-groups.md`.
+
+The first draft (224f4bc) ran jobs concurrently under a group lease. Its
+design review returned fix first, which led to the two-stage design
+(7c80f6e). The second review of 7c80f6e also returned fix first. Its
+findings changed stage 1: group calls refused while the task is leased
+(new task events after a job's claim make the client's lease check report
+the lease lost, `lease.rs` `allowed`); server-side slots filled by the
+claim; a client group file holding the rendered prompt, so a client
+upgrade mid-group does not change it; refusals of other claims and of
+`done` while a group is open; `prepare`'s handoff-derived inputs taken from
+the group. Its finding that pi system prompts differ per job directory was
+disputed: the client replaces the worktree path with `/workspace` before
+upload (`WORKDIR_PLACEHOLDER`, `dispatch.rs:113`, applied at
+`dispatch.rs:3090-3091`). The third review of 43f7a85 returned fix first:
+a group job could not re-claim a lapsed lease, and a slot whose job ended
+without a handoff had no state. Both are answered with server-side slot
+transitions; the branch name now carries the group id.
+Reviews 4 (17e7701), 5 (cdbe56d) and 6 (7a22130) each returned fix first
+on narrower points, answered in cdbe56d, 7a22130 and the commit after it:
+releases made before a worker ran carry `job_outcome` (`canceled` or
+`not_started`), so a canceled slot is not re-run and a failed start is
+left for the lead; only a release by the lease holder (`mine`,
+`tasks.rs:747`) moves a slot, so a lead's forced release cannot send a
+running job's slot back to `planned`; a slot left `claimed` with no lease
+and no live job stops the resume pass and is reported by `job_status`; the
+resume pass records every dispatch error in the group file.
+The lead's review of 231e7ec (base 9504eb3) returned fix first with
+twelve findings, answered in the commit after it: a group cancel
+(`cancel_job(<group id>)` and an `abandoning` group state applied when the
+lease ends) closes the race between a job-id cancel and `abandon_group`;
+stage 1 attempts are not independent, since a later job can fetch an
+earlier slot's branch, so attempts carry `slot` and `started_at` and this
+is an owner question; the group file is deleted when `create_group` is
+refused and a retry with other arguments is refused; the group stores the
+repository URL and each job finds its remote by it; the server refuses a
+first slot claim while another slot is `claimed`; abandoned groups with a
+selection are exported; the DPO pass requires `is_good` on the chosen side;
+the `jobfiles::SCHEMA` bump's effect on every job and stage 2's forced
+release are stated. The review of that commit (f6f0a18) returned fix
+first: a plain `SCHEMA` bump would mark recovered schema-2 single jobs
+`stage1_owned` (`jobfiles.rs:402-409`), so only group jobs get schema 3;
+`state.json` already has a `slot` (`jobfiles.rs:207`), so the group slot
+is `group_slot`; a pending abandon is applied by every transaction that
+clears the lease, `update_task` and `complete_task` included
+(`tasks.rs:411-423`, `840-845`); `create_group` answers a known group id
+first and the client deletes the file only after a refused first call; a
+finished group's file does not block a new group; a group needs a
+repository URL.
+The review of 870fe02 returned fix first: `add_group_jobs` gets a
+`request` id, because a repeat after a lost response would add slots twice
+(`tracker.rs` sends such a call again only if unsent); at most one group
+per task is `open` or `abandoning`; a first slot claim is refused while
+`lease_actor_id` is set even when lapsed (`tasks.rs:620-626` takes over a
+lapsed lease); an older client's `settle_interrupted_dispatch`
+(`dispatch.rs:929-931`) does recover a schema-3 job in `dispatching`, and
+the `not_started` default covers it; `release_task` gains `job`; a group
+file stores its hashes; the stage 1 versus stage 2 decision can use the
+twin jobs' recorded durations now.
+The review of 74ad586 returned fix first on consistency: the stage 2
+decision text is aligned across sections (the review of feadcce found one
+section still out of line), with the stage 1
+estimate including the resume interval (default 5 minutes,
+`config.rs:297`) and per-job overhead; `add_group_jobs` answers a known
+`request` first and the client's handling of the id is stated; group-file
+writes take a lock of their own; `create_group`, `add_group_jobs` and a
+first claim all test whether `lease_actor_id` is set.
+The review of feadcce returned fix first on one item: the stage 2
+decision input was stated two ways, and the attempt records cannot give a
+job's full span. The input is now each twin job's span from its
+`task_claimed` event (`agent.session_id` is the job id) to its first
+release or handoff, from `events.at`. `select_attempt` and the replace
+rules also test `lease_actor_id`; `wait_job` on a group returns when the
+group needs the lead; the group lock file's lifetime and a pending
+`request` with other arguments are specified.
+The worker's self-review of e2ba566 returned nothing blocking. Its four
+text findings are answered in 328e812: a twin job's span also ends at a
+`lease_expired`, a `task_completed` or another session's claim;
+`abandon_group` tests `lease_actor_id` like the other group calls; `wait_job`
+with `interval_minutes = 0` waits while a job runs.
+
+Who ran the reviews: the lead ran the reviews of 231e7ec and e12d5bb.
+They are recorded on AB-518 as attempt reviews by the lead's actor
+with verdict `reject`: review 01a2761c-24a7-73f9-8b85-57e199a01f14 of
+attempt 01a27615-a9f0-7434-ad78-0b2e99faab51 (231e7ec), and review
+01a2765d-5abb-7471-8e86-a346ae9a9f0b of attempt
+01a2763b-001e-7241-9abc-8d4929b40d94 (e12d5bb) (`list_attempts AB-518`). The others were self-reviews: `/cs:review` design
+rounds that the worker session started on its own head, answered in the
+commit after each.
+
+The lead's review of e12d5bb returned fix first with five findings,
+answered in fa993c7:
+
+- The owner questions had no options. Each now has two or three options,
+  the recommended one first, with the cost of each.
+- Independence covered only git. A worker also reaches other jobs through
+  the filesystem (job directories are siblings, `jobfiles.rs:616-617`; the
+  worker gets its own as `AUTOBAHN_JOB_DIR`, `dispatch.rs:1182`; no
+  sandbox, `shared_state.rs:9-10`; gc keeps ended jobs' trajectories,
+  `gc.rs:20-38`) and through the server's handoff and attempt reads. The
+  claim that stage 2 removes the cause is dropped. File permissions do not
+  help, because every worker runs as the same user. Detection was added
+  instead: each group attempt records `sibling_refs`, the other jobs' ids
+  found in its trajectory, searched by the client because the server keeps
+  no trajectory for a project not opted in (`training.rs:414-467`).
+- Two claims about worker actors were uncited, and one was wrong: worker
+  actors are not held. `token-create --worker` only sets `can_accept`
+  false (`crates/autobahn-server/src/main.rs:126-131`, `382`), so a worker
+  token can force a release. Stage 2's recovery still does not force the
+  release, now because it cannot see its siblings, and the server refuses
+  that force from a group job's actor.
+- This entry did not say who ran each review (above).
+- A `finished` group with no selection had no `abandon_group` or
+  `cancel_job` transition. `abandon_group` there is applied at once with
+  no lease and refused with one; `add_group_jobs` reopens it, as before.
+
+The worker's self-review of fa993c7 returned fix first with ten findings,
+answered in the commit after it:
+
+- The server route also runs through the Claude Code profile's MCP
+  servers, as the profile's actor (`docs/design.md:1231-1236`), so
+  refusing worker-token reads does not close it. A worker's `cancel_job`
+  on a group is refused, since it would abandon the group with the
+  client's own token.
+- `sibling_refs` matched on routine `get_task` calls, whose history
+  carries every claiming job's id (`tasks.rs:653`). Matches now record
+  their source (`server` or `other`), the reopen condition counts `other`
+  matches among attempts in slot 1 or later, and `null` means the search
+  did not run. Sibling ids come from the state directory's `state.json`
+  files, so an outage at the job's end does not empty the list.
+- The stage 2 trigger was a ratio of stage 1 to stage 2 time, which
+  mostly measures how equal the spans are. It is now the time stage 2
+  saves, at most the shorter span plus one resume interval.
+- Owner question 3's option 2 leaves `worker.log` and Claude Code's saved
+  session; its cost says so.
+- Stale text: `abandon_group` with a lease set, `get_group`'s fields, the
+  reason for the finished-group refusal, and stage 2's build condition.
+
+The worker's self-review of 33015ff returned fix first with nine findings,
+answered in the commit after it:
+
+- The stage 2 saving is an upper bound: it holds only for two workers
+  with their own `max_jobs` capacity and their own inference engines.
+  Same-worker pairs are left out of the median, overlapping twin pairs
+  are reported apart, and stage 1 groups use the measured span.
+- `source` had no rule per trajectory format. `server` is now a tool
+  result from an MCP server named in `autobahn_mcp_servers`; text that
+  is not a tool result, and pi MCP calls until a fixture exists, are
+  `unclassified`.
+- The profile route allows writes too (`abandon_group`, `review_attempt`);
+  the client's `cancel_job` refusal already exists
+  (`crates/autobahn-client/src/mcp.rs:292-301`, `470`) and covers only
+  that client.
+- Stale or wrong text: the `abandon_group` row's reason, the
+  `refuse_in_worker` citation, the ratio bound, option 2's `worker.log`
+  wording, and this entry's citation of the lead's reviews.
+
+The worker's self-review of a0b499c returned fix first with four findings,
+answered in the commit after it:
+
+- The stage 2 pair set was stated two ways and needed data task events do
+  not carry. It is now defined once: pairs on workers that could run at
+  once (different workers, or one with `max_jobs` unset or at least 2,
+  `config.rs:521-526`) and do not share a local engine; overlapped and
+  excluded pairs are listed beside the median.
+- `sibling_refs` sources contradicted each other on subagent results and
+  listed only some pi tools. Every tool result not from a listed MCP
+  server is `other`; `unclassified` is text outside tool results or an
+  unparsed format; the reopen condition counts both.
+- `autobahn_mcp_servers` is in implementation task 3, with its placement
+  and its refusal by older clients (`config.rs:81`).
+- The `max_jobs` citation now points at the field's definition.
+
+The worker's self-review of 96eb82e returned fix first, answered in the
+commit after it:
+
+- No autobahn record names a worker's inference engine (`WorkerConfig`,
+  `config.rs:473-576`), so the lead states it beside the median. The
+  pair rule also requires one machine, covers groups of three or more
+  jobs and twin tasks dispatched more than once, and names the source of
+  each input.
+- `sibling_refs` records each sibling id once, with the source of its
+  first appearance (changed again after the next review, below).
+- The per-worker `autobahn_mcp_servers` override rests on `command`, not
+  on `env`, which copies named variables from the client's environment
+  (`dispatch.rs:721-727`).
+- pi's rule is written from a captured session in task 3, and the search
+  does not ship for pi without it.
+
+The worker's self-review of 7a2f7b7 returned fix first on two findings,
+answered in the commit after it:
+
+- The twin attempts sampled on 2026-12-14 (`list_attempts`) have
+  `job_id` null, since migration 0017 added it, so matching jobs to
+  workers by `job_id` alone found none. The match fell back to the
+  attempt's handoff (replaced after the next review, below).
+- Sourcing by first appearance hid a later `git fetch` of a sibling
+  branch after a `get_task` call, so the reopen condition could not fire
+  in the case it measures. Each entry now lists every source the id
+  appears in; a restatement of an id already seen in a tool result is not
+  `unclassified`.
+
+The worker's self-review of 5db2f79 returned fix first on two findings,
+answered in the commit after it:
+
+- The handoff fallback matched nothing: a handoff's `agent.session_id`
+  holds the job id only from 9504eb3 on (`supervisor.rs:1511`; it was
+  `None` before), so older attempts' handoffs carry none. The pair rule
+  now identifies a job's worker by its `task_claimed` event's `agent`
+  and `model` (`dispatch.rs:1029-1034`), which every dispatched job has.
+- A tool call's input naming a sibling id after a `get_task` call was
+  recorded only as `server`, so a `git show` of a sibling's branch went
+  uncounted. A new source, `input`, records it, and the reopen condition
+  counts it.
+
+The worker's self-review of 6414588 returned fix first on two text
+findings, answered in the commit after it: owner question 3's option 1
+now says the reopen condition does not count the server route (a read of
+an earlier slot's handoff through `list_handoffs` records only `server`)
+and can fire on a bare `git fetch`; the pair rule uses the smallest
+`max_jobs` among entries sharing an agent and model, and lists apart a
+claim with no model, no machine, no session id (claims before f0bd421) or
+no matching entry. Migration 0017 is commit 9ac41e4.
+
+The worker's self-review of 9948512 returned fix first on one finding,
+answered in the commit after it: a re-claim after a swept lease (from
+9504eb3, `lease.rs:392-394`, `476`) followed a `lease_expired`, which
+ended the span, so the span now ends at the first end event after the
+job's last claim. A firing of the reopen condition is read by the lead
+before question 3 is asked again. The rule that lists apart a pair with
+no matching client.toml entry now applies only to same-worker pairs.
+
+The worker's self-review of 80808dc returned nothing blocking. Its three
+recommendations are applied in the commit after it, which no review has
+read: a span containing a `lease_expired` is listed apart; a
+`lease_renewed` with another session id ends a span; the lead records
+what it finds in a matching trajectory at review time, since gc may have
+removed the trajectory by the 20th group.
+
+The lead's review of 09fc167 found nothing blocking; its two text
+findings are fixed in 2b9d758. The owner approved the design on 2026-12-14
+with the recommended option on all four questions ("Decisions"). Outcome
+open: the stage 1 implementation tasks are to be filed.
+
+## Prior work
+
+- `docs/design.md` "Exporting" already says same-prompt pairs cannot come
+  from the client, because each job's handoff goes into the next job's
+  prompt. The design removes that cause for jobs in one group.
+- `2026-11-30-concurrent-dispatch-warnings.md` (shipped) and AB-193 (open)
+  cover branch-config warnings between concurrent jobs. Stage 1's group
+  jobs do not overlap; stage 2's do, so AB-193 is a dependency of stage 2.
+- No `no-go` entry covers multi-worker dispatch. `grep -rli 'twin\|several workers' docs/journal/`
+  matches three entries on 2026-12-14, each incidentally ("contextWindow"
+  contains "twin"; the memory-growth no-go says "several workers were").
+
+## Decisions
+
+The owner approved the design on 2026-12-14 and answered its four
+questions with the recommended options (`docs/attempt-groups.md`, "Owner
+decisions"): stage 1 first; stage 2 when the median saving per group
+exceeds a limit the owner sets, which is not set yet; stage 1 accepted with
+controls (`slot`, `started_at`, alternating worker order, `sibling_refs`);
+a full ranking required only with three or more accepted attempts.
+
+- Two stages. Stage 1 runs a group's jobs one after another, each under the
+  ordinary task lease, so leases and task locks do not change, and
+  recovery (S1-S13) changes only in that a re-claim carries the job's group
+  and slot. Stage 2 (concurrent jobs under job leases) is designed in outline
+  and built only if the owner decides stage 1's wall time or its order
+  effects are a problem; the wall-time input is the twin pairs' task
+  events. Reason: the design
+  review of 224f4bc found that concurrent jobs under a group lease break
+  recovery in four ways (a shared task lock blocks a finder's recovery,
+  `supervisor.rs:618-622` and `4738-4760`; a swept job lease has no
+  re-claim; S1's history check has no job counterpart; the lead's actor
+  could still write as the holder).
+- Group handoffs are never the task's current handoff, so the next job of
+  the group starts from the group's base with the group's prompt; every
+  newest-handoff query skips them.
+- A `handoff: latest | none` argument, required as `none` when `base`
+  differs from the latest handoff's commit, so the prompt never describes
+  work the worktree lacks.
+- Each group job's branch is `task/<ref>-<group id>-<job id>` from the base commit; no
+  group job pushes to `task/<ref>`.
+- `select_attempt` is separate from `review_attempt`, ranks accepted
+  attempts in tiers (a first tier of more than one is a tie), and writes
+  the task's current handoff directly. It deletes nothing; `complete`
+  deletes the not-chosen branches, so a later selection can still name any
+  attempt.
+- Group attempts leave the existing `dpo_attempts.jsonl` pass, which would
+  otherwise pair replaced and failed attempts (`dataset.rs:267-269`), and
+  get a pass driven by the selection.
+- No per-job seed or temperature: neither `pi --help` nor `claude --help`
+  offers one (checked 2026-12-14). Reopen condition in the doc, section 6.
+- No linking of existing `trial-twin` tasks: twins differ in ref, title and
+  body, so they share no prompt and cannot form a group or a pair.
+
+## Ruled out
+
+- No task lease while a group runs: every check that keeps a second actor
+  off a task reads `tasks.lease_actor_id`. Reopen if those checks move to a
+  per-job lease table that a task-level check no longer needs.
+- One task-lock description shared by a concurrent group's supervisors: a
+  finder's recovery takes the lock through a new description and marks
+  its lease lost after 60 s (`supervisor.rs:618-622`, `4738-4760`). Reopen
+  if recovery stops taking the task lock.
+- Re-rendering the prompt for each job and comparing hashes: `TPL_TAIL`
+  changes between client releases, so a group spanning an upgrade could
+  never finish. The rendered text is stored instead. Reopen if the prompt
+  template gets a version that is fixed across client releases.
+- In stage 1, holding the task out of review until the last job ends: each
+  job is an ordinary job and moves the task as today; the group's state
+  says whether the group is complete, and `complete_task` to `done` is
+  refused while it is `open` or `abandoning`. Reopen if leads act on a task in `review`
+  before its group finishes, despite the refusal of `done`.
+- In stage 1, pushing group jobs to a ref outside `refs/heads/` to hide
+  earlier slots' branches from later workers: `git ls-remote` and a fetch
+  by name still reach them, and every reader of `code.branch` assumes a
+  branch (`docs/attempt-groups.md` section 3). Reopen if the first stage 1
+  trajectories show a worker reading an earlier slot's branch.
+- Group dispatch for experiment tasks: park and resume re-dispatch one job.
+  Reopen when a model trial compares experiment workers.
+- Per-group job directories with mode 0700 to hide one slot's files from
+  another: every worker runs as the same user, so permissions do not
+  separate them (`docs/attempt-groups.md` section 3). Reopen if workers run
+  as separate users or in containers.
+- The server refusing a worker actor's reads of an open group's handoffs
+  and attempts: a Claude Code worker also reads through the profile's actor,
+  so it does not close the server route on its own (section 3). Reopen if
+  workers lose access to the profile's MCP servers.
+
+## Left to do
+
+- File the eight stage 1 implementation tasks in the doc's
+  "Implementation tasks" section, in the dispatch workstream.
+- Ask the owner for the stage 2 limit when the first median saving over the
+  twin pairs is computed.

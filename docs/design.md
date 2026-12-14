@@ -809,6 +809,9 @@ Policy, checked before anything is claimed:
 - The task must have no lease, and no job for it may be running in this
   state directory ("Job supervisors", subsection 5).
 
+Dispatching one task to several workers from one base commit with one prompt is
+designed in `docs/attempt-groups.md` and not implemented.
+
 The config may also set a top-level `dispatch_policy` string: free text on how
 to choose a worker, for example `dispatch_policy = "small tasks whose acceptance
 criteria name a test go to pi-local; after one rejection, dispatch to claude"`.
@@ -7063,6 +7066,9 @@ Same-prompt pairs need several attempts at one task state. The client
 cannot produce them: every job ends with a handoff, which goes into the
 next job's prompt, so no two jobs share a prompt and `dpo_attempts.jsonl`
 is empty for attempts the client records.
+
+Attempt groups (`docs/attempt-groups.md`, a design not yet implemented)
+would let one dispatch start several jobs from one base with one prompt.
 
 ## Attention and catch-up
 
