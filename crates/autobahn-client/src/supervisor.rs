@@ -4331,13 +4331,14 @@ async fn finish_job(
     Ok(Ended::Done)
 }
 
-/// The end of a job whose `finish_input` recovery wrote (S7): `timed_out`
-/// or `canceled` from `kill_reason`, else `supervisor_lost`. The job is
+/// The end of a job whose `finish_input` recovery wrote (S7): `timed_out`,
+/// `canceled` or `terminated` from `kill_reason`, else `supervisor_lost`. The job is
 /// failed whatever `finish` returned.
 fn recovered_end(s: &State) -> End {
     match s.kill_reason.as_deref() {
         Some("timed_out") => End::TimedOut,
         Some("canceled") => End::Canceled,
+        Some("terminated") => End::Terminated,
         _ => End::SupervisorLost,
     }
 }
@@ -4660,6 +4661,18 @@ async fn recover_main(layout: Layout, id: String, payload: Payload) -> Result<()
             }
         })?;
     }
+    // A recovery that got a signal while it watched writes `kill_reason =
+    // terminated` before it kills the worker, then runs the stop path, which
+    // writes `stopping`. If it died in between, the job is still at
+    // `running`: finish the stop it started (S24), so the worker's output
+    // goes to the side branch and the task to its lost state, as for a
+    // stopped worker, and the job does not go to `review`.
+    let from = if from == Phase::Running && st.kill_reason.as_deref() == Some("terminated") {
+        sup.save_point(Phase::Stopping, |_| {})?;
+        Phase::Stopping
+    } else {
+        from
+    };
     let st = sup.st();
     let lost_phase = st.lost_phase.clone().unwrap_or_else(|| from.clone());
     let dead_pid = st.owner.as_ref().map(|o| o.pid).unwrap_or(0);
@@ -4806,6 +4819,9 @@ async fn recover_main(layout: Layout, id: String, payload: Payload) -> Result<()
                         if s.kill_reason.is_none() {
                             s.kill_reason = Some("terminated".into());
                         }
+                        if s.stopped_by.is_none() {
+                            s.stopped_by = Some(name.to_string());
+                        }
                     })?;
                     kill_worker(&sup, w, false).await?;
                     let prep = Prepared {
@@ -4898,13 +4914,17 @@ async fn recover_main(layout: Layout, id: String, payload: Payload) -> Result<()
             };
             let _ = std::fs::remove_dir_all(sup.layout.job_dir(&id));
             if claimed {
-                let (_, what) = sup
-                    .release_checked(
+                let (r, what) = sup
+                    .release_checked_r(
                         release_state(&st.prior_state),
                         Some("dispatch died before the supervisor started".into()),
                         None,
                     )
                     .await;
+                if r == Rel::NoResponse {
+                    exit_no_response(&sup, "the release", &what)?;
+                    return Ok(());
+                }
                 did.push(what);
             } else {
                 did.push("found no claim by the job, so released nothing".into());
@@ -5003,10 +5023,14 @@ async fn recover_main(layout: Layout, id: String, payload: Payload) -> Result<()
             if let Some(t) = sup.tracker.clone() {
                 let h = recovery_handoff(&sup, &lost_phase, &written).await;
                 let to = lost_state(&st.prior_state);
-                let (released, w) = sup
-                    .release_checked(to, Some("recovery after finish failed".into()), Some(&h))
+                let (r, w) = sup
+                    .release_checked_r(to, Some("recovery after finish failed".into()), Some(&h))
                     .await;
-                what.push(if released {
+                if r == Rel::NoResponse {
+                    exit_no_response(&sup, "the release", &w)?;
+                    return Ok(());
+                }
+                what.push(if r == Rel::Released {
                     format!("recovery released the task into {to} with a handoff")
                 } else {
                     format!("recovery {w}")
@@ -5119,6 +5143,15 @@ async fn recover_main(layout: Layout, id: String, payload: Payload) -> Result<()
             {
                 e.push_str(&format!(" (stopped by {by})"));
             }
+            // `terminated`: a recovery got a signal while it watched and
+            // died before it finished the stop (S46).
+            let end = recovered_end(s);
+            if end == End::Terminated {
+                e.push_str(&format!(
+                    "; a recovery was stopped by {} while it watched the worker",
+                    s.stopped_by.as_deref().unwrap_or("a signal")
+                ));
+            }
             if let Some(n) = &limit_note {
                 e.push_str("; ");
                 e.push_str(n);
@@ -5127,7 +5160,7 @@ async fn recover_main(layout: Layout, id: String, payload: Payload) -> Result<()
                 e.push_str("; ");
                 e.push_str(&did.join("; "));
             }
-            finish_done(s, End::SupervisorLost, Some(e));
+            finish_done(s, end, Some(e));
         }
     })
 }
@@ -5190,8 +5223,10 @@ impl Drop for AbortOnDrop {
 }
 
 /// Whether `w.pid` is still the worker: its start time reads as recorded.
-/// A start time that cannot be read for another reason counts as the
-/// worker, so the watch goes on to the deadline rather than ending early.
+/// A start time that cannot be read counts as the worker, so the watch goes
+/// on to the deadline rather than ending early, unless `kill(pid, 0)` fails
+/// with `EPERM`: the worker runs as this user, so that pid was reused by
+/// another user's process.
 fn same_process(w: &WorkerProc) -> bool {
     if let (Some(then), Some(now)) = (w.start.boot_id(), procs::current_boot_id())
         && then != now
@@ -5200,7 +5235,7 @@ fn same_process(w: &WorkerProc) -> bool {
     }
     match procs::start_time(w.pid) {
         procs::ProcRead::Found(s) => s == w.start,
-        procs::ProcRead::Failed => true,
+        procs::ProcRead::Failed => !procs::pid_not_ours(w.pid),
         procs::ProcRead::Gone | procs::ProcRead::Zombie => false,
     }
 }
@@ -5317,6 +5352,11 @@ async fn watch_worker(sup: &mut Sup, w: &WorkerProc) -> Result<Option<Observed>>
     // future, so no renewal runs after the stop path's release.
     let mut renewal = AbortOnDrop(None);
     let note = format!("worker running (recovered by pid {})", std::process::id());
+    // AB-80: inference engines the worker starts are stopped while recovery
+    // watches, as while the supervisor did.
+    let engine_every = sup.hooks.engine_every();
+    let mut last_engine = tokio::time::Instant::now();
+    let mut engines = EngineWatch::default();
     loop {
         let exited = match &watch {
             Some(x) => {
@@ -5344,6 +5384,13 @@ async fn watch_worker(sup: &mut Sup, w: &WorkerProc) -> Result<Option<Observed>>
         }
         let extends = apply_extends(sup, &mut dl, "");
         let tnow = tokio::time::Instant::now();
+        if tnow.duration_since(last_engine) >= engine_every {
+            last_engine = tnow;
+            engines.check(sup).await;
+        }
+        if !engines.terminated.is_empty() && tnow >= engines.next_kill() {
+            engines.kill_due(sup);
+        }
         if tnow.duration_since(last_check) >= progress_every {
             last_check = tnow;
             if let Some(k) = probe.check().await {
@@ -5429,9 +5476,12 @@ fn record_finish_input(
     let worker_end = match reason.as_deref() {
         Some("timed_out") => End::TimedOut,
         Some("canceled") => End::Canceled,
+        Some("terminated") => End::Terminated,
         _ => End::WorkerUnknown,
     };
-    let succeeded = worker_end == End::WorkerUnknown && usable;
+    // Any kill reason means recovery or a stop killed the worker, so its
+    // handoff file does not say it finished.
+    let succeeded = reason.is_none() && usable;
     let how = if observed.is_some() {
         "watched the worker until it exited"
     } else {
@@ -5449,6 +5499,7 @@ fn record_finish_input(
     let error = match reason.as_deref() {
         Some("timed_out") => format!("{error}; recovery stopped the worker at its deadline"),
         Some("canceled") => format!("{error}; canceled"),
+        Some("terminated") => format!("{error}; stopped by a signal"),
         _ => error,
     };
     let body = if succeeded {

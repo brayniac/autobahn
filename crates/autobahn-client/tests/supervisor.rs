@@ -8521,3 +8521,145 @@ async fn no_response_on_the_stop_path_leaves_the_job_in_stopping() {
         "{t}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Stage 2, implementation review round 2 (rows S46 to S48).
+
+/// S46: a recovery got a signal while it watched, wrote `kill_reason =
+/// terminated` and killed the worker, then died before the stop path wrote
+/// `stopping`. The next recovery resumes from `running` with the worker
+/// gone and its handoff file present. It finishes the stop: the work goes
+/// to the side branch, the task to `ready` with a handoff naming it, and
+/// the job does not end `succeeded` or send the task to `review`.
+#[tokio::test]
+async fn a_recovery_dead_after_a_terminated_kill_finishes_the_stop() {
+    let s = setup().await;
+    let d = D::new(gated(&s)).build(&s);
+    let job = finished_without_owner(&s, &d).await;
+    edit_state(&s, &job.id, |v| v["kill_reason"] = json!("terminated"));
+    let d2 = D::new(gated(&s)).build(&s);
+    d2.job(&job.id).await.unwrap();
+    let j = wait_done(&d2, &job.id, 60).await;
+    assert_eq!(j.end.as_deref(), Some("terminated"), "{j:?}");
+    let t = task(&s, "WEB-1").await;
+    assert_eq!(t["task"]["state"], "ready", "{t}");
+    let side = format!("task/web-1-{}", job.id);
+    assert!(
+        t["latest_handoff"]["body"]
+            .as_str()
+            .unwrap()
+            .contains(&side),
+        "{}",
+        t["latest_handoff"]
+    );
+    let tip = remote_tip(&s, &side);
+    assert_eq!(
+        git(&s.remote, &["show", &format!("{tip}:work.txt")]),
+        "work"
+    );
+    assert!(!branch_on_remote(&s, "task/web-1"));
+    assert_eq!(attempts(&s, "WEB-1").await.len(), 1);
+}
+
+/// S47: the server gives no response to recovery's release after the dead
+/// supervisor's `finish` failed (`finish_returned` true, `released`
+/// false). Recovery exits at `finishing` without writing `done`; the next
+/// recovery releases the task once the server is back.
+#[tokio::test]
+async fn no_response_to_the_release_after_a_finish_error_is_retried() {
+    let s = setup().await;
+    put_task_in(&s, TaskState::Review).await;
+    let w = worker(&script(&s, "bad.sh", "echo boom\nexit 3"));
+    let mut b = D::new(w.clone());
+    b.hooks.push_error_after_push = true;
+    b.hooks.exit_after = Some("after_finish_error".into());
+    let d = b.build(&s);
+    let id = match d.dispatch("WEB-1", "pi-local", &s.repo).await {
+        Ok(j) => j.id,
+        Err(_) => only_job(&s),
+    };
+    wait_file(&ctl(&s, &id).join("hook-exited-after_finish_error"), 60).await;
+    wait_lock_free(&s, &id, 10).await;
+    let gone = s.tmp.path().join("unreachable");
+    std::fs::write(&gone, "").unwrap();
+    let mut b = D::new(w.clone());
+    b.hooks.retry_budget_ms = Some(2000);
+    b.hooks.retry_first_delay_ms = Some(50);
+    b.hooks.server_unreachable_while = Some(gone.clone());
+    let d2 = b.build(&s);
+    d2.job(&id).await.unwrap();
+    wait_lock_free(&s, &id, 30).await;
+    let st = state(&s, &id);
+    assert_ne!(st["phase"], "done", "{st}");
+    assert_eq!(st["finish_returned"], true, "{st}");
+    assert_eq!(st["released"], false, "{st}");
+    assert!(st["lease_lost"].is_null(), "{st}");
+    assert_eq!(task(&s, "WEB-1").await["task"]["state"], "in_progress");
+    std::fs::remove_file(&gone).unwrap();
+    let d3 = D::new(w).build(&s);
+    d3.job(&id).await.unwrap();
+    let j = wait_done(&d3, &id, 60).await;
+    assert_eq!(j.end.as_deref(), Some("failed"), "{j:?}");
+    assert!(
+        j.warnings
+            .iter()
+            .any(|w| w.contains("recovery released the task into review")),
+        "{:?}",
+        j.warnings
+    );
+    assert_eq!(task(&s, "WEB-1").await["task"]["state"], "review");
+}
+
+/// S48: recovery's watch stops an inference engine the recovered worker
+/// starts (AB-80), as the supervisor's loop does.
+#[tokio::test]
+async fn recovery_stops_an_engine_the_watched_worker_starts() {
+    let s = setup().await;
+    let helper = named_helper(&s, "llama-server");
+    let body = format!(
+        "touch \"$AUTOBAHN_JOB_DIR/started\"\n\
+         while [ ! -f \"$AUTOBAHN_JOB_DIR/start\" ]; do sleep 0.1; done\n\
+         {}{}touch \"$AUTOBAHN_JOB_DIR/gone\"\n\
+         while [ ! -f \"$AUTOBAHN_JOB_DIR/go\" ]; do sleep 0.1; done\n\
+         printf '## Goal\\nx\\n## Done\\nengine\\n' > \"$AUTOBAHN_HANDOFF_PATH\"\n",
+        start_server_sh(&helper, "engine", ""),
+        wait_gone_sh("engine"),
+    );
+    let w = worker(&script(&s, "engine.sh", &body));
+    let mut b = D::new(w.clone());
+    b.hooks.sweep_scope = Some(s.tmp.path().to_path_buf());
+    let d = b.build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let dir = job_dir(&s, &job.id);
+    kill_supervisor(&s, &job.id).await;
+    let mut b = D::new(w);
+    b.hooks.sweep_scope = Some(s.tmp.path().to_path_buf());
+    b.hooks.engine_every_ms = Some(200);
+    let d2 = b.build(&s);
+    d2.job(&job.id).await.unwrap();
+    let t0 = std::time::Instant::now();
+    while state(&s, &job.id)["watch_started_mono_ms"].is_null() {
+        assert!(t0.elapsed() < Duration::from_secs(30));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    std::fs::write(dir.join("start"), "").unwrap();
+    wait_file(&dir.join("engine.port"), 30).await;
+    let pid = read_pid(&dir.join("engine.pid"));
+    let t = std::time::Instant::now();
+    while !dir.join("gone").exists() && t.elapsed() < Duration::from_secs(20) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let stopped = dir.join("gone").exists();
+    std::fs::write(dir.join("go"), "").unwrap();
+    if !stopped {
+        kill(pid, libc::SIGKILL);
+    }
+    let j = wait_done(&d2, &job.id, 60).await;
+    let warnings = warnings_of(&j);
+    assert!(stopped, "recovery did not stop the engine: {warnings}");
+    let note = warnings
+        .lines()
+        .find(|w| w.contains("inference engine while it ran"))
+        .unwrap_or_else(|| panic!("no engine warning: {warnings}"));
+    assert!(note.contains(&format!("pid {pid} ")), "{note}");
+}

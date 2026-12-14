@@ -1738,6 +1738,14 @@ pub fn pid_exists(pid: i32) -> bool {
     r == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 
+/// Whether `kill(pid, 0)` fails with `EPERM`: the pid exists and belongs to
+/// a process this user may not signal, so it is another user's process.
+pub fn pid_not_ours(pid: i32) -> bool {
+    // SAFETY: kill with signal 0 only checks.
+    let r = unsafe { libc::kill(pid, 0) };
+    r != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
 /// 4 random bytes as 8 hex digits, from the OS's entropy source.
 pub fn random_hex() -> String {
     let mut b = [0u8; 4];
@@ -1757,6 +1765,17 @@ pub fn random_hex() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// S49: pid 1 runs as root, so for any other user it is another
+    /// user's process; this process is not.
+    #[test]
+    fn another_users_pid_is_not_ours() {
+        assert!(!pid_not_ours(std::process::id() as i32));
+        // SAFETY: getuid has no preconditions.
+        if unsafe { libc::getuid() } != 0 {
+            assert!(pid_not_ours(1));
+        }
+    }
 
     /// S30: kernel releases are compared by number, not as text.
     #[test]
