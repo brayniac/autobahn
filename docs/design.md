@@ -5956,13 +5956,15 @@ its workers need):
    target (a Homebrew Cellar path, say) and keep running that version after
    the symlink is pointed at a new one. A shell passes `argv[0]` as typed,
    so install resolves it the way the shell did (`resolve_own_path` in
-   `crates/autobahn-client/src/service.rs`):
-   - absolute: `argv[0]`;
-   - a bare name: the first `PATH` entry holding a file of that name with
-     the same device and inode as `current_exe` (following symlinks), by
-     the path found;
-   - relative with a `/`: `argv[0]` joined to the current directory;
-   - otherwise (no match, or the path is not a file): `current_exe`.
+   `crates/autobahn-client/src/service.rs`), checking that the candidate
+   file has the same device and inode as `current_exe` (following
+   symlinks):
+   - absolute: `argv[0]`, when it matches `current_exe`;
+   - a bare name: the first `PATH` entry holding a file of that name that
+     matches `current_exe`, by the path found;
+   - relative with a `/`: `argv[0]` joined to the current directory, when
+     it matches `current_exe`;
+   - otherwise (no match, or not a file): `current_exe`.
 
    The unit, by platform:
    - macOS: `~/Library/LaunchAgents/autobahn.client.<name>.plist` with
@@ -6183,10 +6185,11 @@ the panel actor's token from client.toml's `[panel]`.
   workers need, beyond the per-job log line.
 - Checking at install that a push works from the service's environment.
 - A unit installed on Linux names the symlink's resolved target when
-  `argv[0]` cannot be matched to `current_exe`: a bare name whose `PATH`
-  hit is another file (`PATH` changed between the shell's lookup and
-  install's), or a wrapper that sets `argv[0]` to something else (Install,
-  step 3). Reopen if such an install is reported.
+  `argv[0]` cannot be matched to `current_exe`'s device and inode: a
+  bare name with no matching `PATH` entry (`PATH` changed between the
+  shell's lookup and install's), or a wrapper that sets `argv[0]` to
+  another name or file (Install, step 3). Reopen if such an install is
+  reported.
 
 #### Tests
 
