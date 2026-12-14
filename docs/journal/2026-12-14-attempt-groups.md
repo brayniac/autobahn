@@ -89,9 +89,14 @@ release or handoff, from `events.at`. `select_attempt` and the replace
 rules also test `lease_actor_id`; `wait_job` on a group returns when the
 group needs the lead; the group lock file's lifetime and a pending
 `request` with other arguments are specified.
+The review of e2ba566 returned nothing blocking. Its four text findings
+are answered in the commit after it: a twin job's span also ends at a
+`lease_expired`, a `task_completed` or another session's claim;
+`abandon_group` tests `lease_actor_id` like the other group calls; `wait_job`
+with `interval_minutes = 0` waits while a job runs.
 
-Outcome open: the design is written and waits for a `/cs:review` and the
-owner's approval.
+Outcome open: the design review of e2ba566 found nothing blocking; the
+design waits for the owner's approval.
 
 ## Prior work
 

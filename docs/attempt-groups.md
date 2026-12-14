@@ -67,19 +67,23 @@ training; for the others the criterion rests on `list_groups`.
 Stage 1 runs a group's jobs in sequence. A group's wall time is the sum of
 its jobs' times, each including prepare, queue and finish as well as the
 worker run, plus a gap of up to one resume interval between jobs: the
-resume pass starts the next slot and runs every `interval_minutes`,
-default 5 (`config.rs:297`). The input to the owner's decision on stage 2
-("Not decided here") can be computed from the server's task events before
+resume pass starts the next slot and runs every `interval_minutes`, default
+5 (`config.rs:297`). The input to the owner's decision on stage 2 ("Not
+decided here") can be computed from the server's task events before
 anything is built. A dispatched job's span runs from its `task_claimed`
 event, whose `agent.session_id` is the job id (dispatch claims before
 `prepare` and the queue, `dispatch.rs:1028-1046`; the event is recorded at
-`tasks.rs:645-654`), to the first `task_released` or `handoff_written`
-event by the job's actor after that claim; `events.at` timestamps both.
-The attempt record is not used: `attempts` has `created_at` and
-`duration_ms` and no start time
-(`crates/autobahn-server/migrations/0003_training.sql`), `duration_ms`
-is the worker run only (`supervisor.rs:3695`), and `created_at` is late
-for an attempt uploaded from `attempt.pending.json`. For each twin pair:
+`tasks.rs:645-654`), to the first of these after it: a `task_released` or
+`handoff_written` by the job's actor, a `lease_expired` (the sweeper
+records it with no actor, `tasks.rs:910-917`), a `task_completed`, or a
+`task_claimed` with another session id. A re-claim records a second
+`task_claimed` with the same session id; the span starts at the first.
+`events.at` timestamps every event, and `get_task` with detail `full`
+returns them. The attempt record is not used: `attempts` has `created_at`
+and `duration_ms` and no start time
+(`crates/autobahn-server/migrations/0003_training.sql`), `duration_ms` is
+the worker run only (`supervisor.rs:3695`), and `created_at` is late for an
+attempt uploaded from `attempt.pending.json`. For each twin pair:
 
 - the observed span: the later end minus the earlier start;
 - the stage 1 estimate: the sum of the two jobs' spans, plus up to one
@@ -147,13 +151,13 @@ lease. The client's lease check reads every task event after the job's
 claim and treats any kind outside claims, renewals, `progress`,
 `lease_expired`, `attempt_recorded` and `attempt_reviewed` as the lease
 being lost (`lease.rs`, `allowed`). So every group call that records a task
-event (`create_group`, `add_group_jobs`, `select_attempt`) is refused
-while `tasks.lease_actor_id` is set, live or lapsed and not yet swept (a
-job whose machine slept re-claims a lapsed lease, S2 and S4, and would
-see the event), `abandon_group` on a leased task records
-no event until the lease ends (section 2, "Canceling a group"), and the
-slot a job fills is recorded in its claim event's data, not in an event of
-its own.
+event (`create_group`, `add_group_jobs`, `select_attempt`) is refused while
+`tasks.lease_actor_id` is set, so a lease that lapsed and has not been
+swept is treated as held. After a sweep, a job that wakes treats any group
+event as a lost lease, as it treats any other event today.
+`abandon_group` on a task whose `lease_actor_id` is set records no event
+until the lease ends (section 2, "Canceling a group"). The slot a job
+fills is recorded in its claim event's data, not in an event of its own.
 
 ### Server records
 
@@ -223,7 +227,7 @@ Only a release by the holder moves a slot. The holder is the actor
 `release_task` with `force` by another actor, an `update_task` state
 change and a lease sweep change no slot: the slot stays `claimed` until
 the job's own handoff or attempt ends it, or the lead replaces it once the
-task has no live lease. Otherwise a lead's forced release during a job
+task's `lease_actor_id` is null. Otherwise a lead's forced release during a job
 would send the slot back to `planned`, the job's later attempt would match
 no slot, and the worker would be run again. A job whose lease a lead
 forced away detects the loss and writes its side-path handoff with its job
@@ -331,7 +335,7 @@ handoffs. `list_handoffs` returns group handoffs with their group id.
 | Call | Caller | Effect |
 |---|---|---|
 | `create_group(task, group, repo, base_commit, handoff_id, prompt_sha256, task_text_sha256, workers)` | a trusted actor with `can_claim` | Refused for a proposed, done or canceled task, an experiment task, a task whose `lease_actor_id` is set (live or lapsed and not yet swept), or a task with another `open` or `abandoning` group. Creates the group and one `planned` slot per worker. Idempotent on `group`: a known group id is answered before any other check, and a repeat with the same arguments returns the group and records no event. The first call records `group_created`. |
-| `abandon_group(group, reason)` | the creator or a trusted actor | With no live lease on the task: `open` to `abandoned`, `planned` slots dropped, `group_abandoned` recorded. With a live lease: `open` to `abandoning` with the reason stored on the group row and no task event; the server then refuses every first slot claim and `add_group_jobs`, and applies the abandon (state, dropped slots, `group_abandoned`) in every transaction that clears the task's lease (below). A repeat on an `abandoning` group whose task has no live lease applies it; otherwise idempotent on an `abandoning` or `abandoned` group. |
+| `abandon_group(group, reason)` | the creator or a trusted actor | With the task's `lease_actor_id` null: `open` to `abandoned`, `planned` slots dropped, `group_abandoned` recorded. With it set (a live lease, or a lapsed one not yet swept): `open` to `abandoning` with the reason stored on the group row and no task event; the server then refuses every first slot claim and `add_group_jobs`, and applies the abandon (state, dropped slots, `group_abandoned`) in every transaction that clears the task's lease (below). A repeat on an `abandoning` group whose task's `lease_actor_id` is null applies it; otherwise idempotent on an `abandoning` or `abandoned` group. |
 | `add_group_jobs(group, request, workers, replaces?)` | the creator or a trusted actor | Adds `planned` slots (section 4). Refused while the task's `lease_actor_id` is set, once the group has a selection, on an `abandoning` or `abandoned` group, and on a `finished` group while the task has another `open` or `abandoning` group. `request` is an id the client writes to the group file before the call. A known `request` is answered before any other check: a repeat with the same arguments returns the slots it added and records no event, so a call that got no response can be sent again without adding slots twice; a repeat with other arguments is refused. |
 
 At most one group per task is `open` or `abandoning` at a time.
@@ -349,8 +353,8 @@ A pending abandon is applied by every transaction that sets
 lease. Today those are `release_task`, with or without `force`
 (`tasks.rs:706-787`); the sweeper's expiry (`tasks.rs:868-919`);
 `update_task` with a state or a re-propose (`tasks.rs:411-423`); and
-`complete_task` (`tasks.rs:840-845`). A lease that lapsed and has not been
-swept yet is applied by the sweep, or by a repeated `abandon_group`. A
+`complete_task` (`tasks.rs:840-845`). For a lease that lapsed and has not
+been swept yet, the sweep applies it. A
 re-claim by the slot's own job does not apply it. An `abandoning` group
 always becomes `abandoned`, even when the release that applies the abandon
 also ends its last slot; it never becomes `finished`.
@@ -534,35 +538,35 @@ only those in `[resume.projects]`. For each group file whose `profile` and
 dispatcher id are not compared, so a lead that ends its session leaves the
 group to the next client on the same profile), it dispatches the lowest
 `planned` slot with no `start_failures` when all of these hold: the group
-is `open`; the task is not done or canceled; the task has no lease; no
-slot is `claimed`; and the previous job of the group is `done` with no
-`release.pending.json` or `attempt.pending.json` left. A slot whose start
-failed is left for the lead, who dispatches it with `dispatch(task,
+is `open`; the task is not done or canceled; the task's `lease_actor_id` is
+null; no slot is `claimed`; and the previous job of the group is `done`
+with no `release.pending.json` or `attempt.pending.json` left. A slot whose
+start failed is left for the lead, who dispatches it with `dispatch(task,
 group)` once the cause is fixed, so a failure that repeats (an unreachable
 base, a missing worker program, a branch name over the limit) is not
-retried every interval. A slot still `claimed` while the task has no live
-lease, and whose job is `done` or has no control directory in this state
-directory, stops the pass, and `job_status` on the group names it with its
-`start_failures`; the lead replaces it. The control directory is created
-before the claim (`dispatch.rs:1015`), so a slot claimed with no control
-directory is one whose dispatch abandoned the job after the claim: a claim
-whose response was lost (`dispatch.rs:1042-1045`), or a `release_prior` or
-supervisor-did-not-start release whose result was discarded
-(`dispatch.rs:1063-1068`, `1390-1395`). A release that got no response and
-was not kept leaves the same state with the job `done`.
+retried every interval. A slot still `claimed` while the task's
+`lease_actor_id` is null, and whose job is `done` or has no control
+directory in this state directory, stops the pass, and `job_status` on the
+group names it with its `start_failures`; the lead replaces it. The control
+directory is created before the claim (`dispatch.rs:1015`), so a slot
+claimed with no control directory is one whose dispatch abandoned the job
+after the claim: a claim whose response was lost (`dispatch.rs:1042-1045`),
+or a `release_prior` or supervisor-did-not-start release whose result was
+discarded (`dispatch.rs:1063-1068`, `1390-1395`). A release that got no
+response and was not kept leaves the same state with the job `done`.
 
-Every update of a group file (the resume pass's stop and errors, a
-pending `request`, removal) is a read-modify-write made under a lock file
-of its own, `<state_dir>/groups/<id>.lock`, written to a temporary file
-and renamed, so two clients on one state directory do not overwrite each
+Every update of a group file (the resume pass's stop and errors, a pending
+`request`, removal) is a read-modify-write made under a lock file of its
+own, `<state_dir>/groups/<id>.lock`, written to a temporary file and
+renamed, so two clients on one state directory do not overwrite each
 other's fields. It is not the task lock (`take_task_lock`,
 `dispatch.rs:1246`), because a running job's supervisor holds that until
 the job ends, and a cancel or an added slot must not wait for it. The
-`.lock` file is not deleted with the group file (the client's `gc`
-removes it once the task is done; implementation task 3), so every
-client locks the same file; an update that finds no group file under the
-lock writes nothing, so a removed group file is never recreated. The group lock is never held while taking the
-task lock or while waiting on the server.
+`.lock` file is not deleted with the group file (the client's `gc` removes
+it once the task is done; implementation task 3), so every client locks the
+same file; an update that finds no group file under the lock writes
+nothing, so a removed group file is never recreated. The group lock is
+never held while taking the task lock or while waiting on the server.
 
 For `add_group_jobs`, the client writes a new `request` id with the call's
 arguments into the group file before the call, reuses it when a retried
@@ -607,7 +611,8 @@ base, its state, every job's view and the planned slots. `wait_job` on a
 group id returns when the group is not `open`; when the group needs the
 lead (the resume pass is stopped for it, its lowest `planned` slot has
 `start_failures`, a `claimed` slot has stalled as above, or
-`interval_minutes` is 0); when any job of the group ends after the call;
+`interval_minutes` is 0 with no job of the group running and a `planned`
+slot left); when any job of the group ends after the call;
 or at its timeout, whichever is first. The view says which.
 
 ### Canceling a group
@@ -641,9 +646,9 @@ Group state transitions for a cancel:
 
 | From | Event | To |
 |---|---|---|
-| `open`, no live lease | `abandon_group` | `abandoned`; `planned` slots dropped; `group_abandoned` |
-| `open`, live lease | `abandon_group` | `abandoning`; no task event |
-| `abandoning` | any transaction that clears the task's lease (section 1), or `abandon_group` once the lease has lapsed | `abandoned`, even if the last slot ended in the same transaction; `planned` slots dropped; `group_abandoned` in the same transaction |
+| `open`, `lease_actor_id` null | `abandon_group` | `abandoned`; `planned` slots dropped; `group_abandoned` |
+| `open`, `lease_actor_id` set | `abandon_group` | `abandoning`; no task event |
+| `abandoning` | any transaction that clears the task's lease (section 1), or a repeated `abandon_group` once `lease_actor_id` is null | `abandoned`, even if the last slot ended in the same transaction; `planned` slots dropped; `group_abandoned` in the same transaction |
 | `abandoning` | first claim of a `planned` slot, `add_group_jobs` | refused |
 | `abandoning` | re-claim by the `claimed` slot's own job | accepted |
 
@@ -762,8 +767,8 @@ slots are still planned. The group's state says whether it is complete:
 |---|---|---|
 | `open` | slots planned or running | `create_group`; `add_group_jobs` on a `finished` group |
 | `finished` | every slot `ended`, `canceled` or `replaced` | the server, when the last slot ends |
-| `abandoning` | a job is running; no slot will be started | `abandon_group` while the task has a live lease (section 2, "Canceling a group") |
-| `abandoned` | no more jobs | `abandon_group` with no live lease; an `abandoning` group's lease ending; the task moving to `canceled` |
+| `abandoning` | a job is running; no slot will be started | `abandon_group` while the task's `lease_actor_id` is set (section 2, "Canceling a group") |
+| `abandoned` | no more jobs | `abandon_group` with `lease_actor_id` null; an `abandoning` group's lease ending; the task moving to `canceled` |
 
 While a group is `open`, between jobs the task has no lease, and these are
 refused by the server:
@@ -1018,10 +1023,10 @@ Upgrade notes:
 Build this only if the owner decides that stage 1's wall time or its order
 effects (section 3) are a problem for the trial. The wall-time input is the
 twin pairs' task events ("Success criterion and non-goals"), and the
-decision can be revisited with stage 1's measured group wall times.
-Stage 1's server schema, selection and export are reused; what changes is leasing, locking
-and recovery. Concurrent jobs touch every lease-gated call and the
-recovery design; the rules below are what it needs.
+decision can be revisited with stage 1's measured group wall times. Stage
+1's server schema, selection and export are reused; what changes is
+leasing, locking and recovery. Concurrent jobs touch every lease-gated call
+and the recovery design; the rules below are what it needs.
 
 ### Leases
 
