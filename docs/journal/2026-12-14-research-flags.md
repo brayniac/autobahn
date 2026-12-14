@@ -19,11 +19,11 @@ that, and the design.
 
 ## Current result
 
-Outcome open: the design is written and reviewed once, and waits for the
-owner's decision. `docs/design.md`, "Research flags", weighs a new state, a
-default exclusion of the label from open-task reads, a count only, and a
-separate project per project, and recommends the default exclusion (option
-2). No code changed.
+Outcome open: the design is written and reviewed in three rounds, and waits
+for the owner's decision. `docs/design.md`, "Research flags", weighs a new
+state, a default exclusion of the label from open-task reads, a count only,
+and a separate project per project, and recommends the default exclusion
+(option 2). No code changed.
 
 Measured on the production server on 2026-12-14 (the queries are in the
 design section):
@@ -40,11 +40,12 @@ design section):
 
 - Recommended option 2 with exclusion by default: `search_tasks` leaves
   `research-flag` tasks in `backlog` or `ready` out of calls that list open
-  tasks and give no `label`, unless asked (`include_flags`), so the brief, the board and older skills lose them with
-  no change, and the research tool's recovery search (`open_only: false`) is
-  unaffected. The first draft (15c9ec1) made exclusion opt-in; review found
-  that its claim "an older skill sees flags as today" was false for the
-  brief, and that every reader would have needed a change.
+  tasks and give no `label`, unless asked (`include_flags`), so the brief, the
+  board and older skills lose them with no change, and the research tool's
+  recovery search (`open_only: false`) is unaffected. The first draft
+  (15c9ec1) made exclusion opt-in; review found that its claim "an older skill
+  sees flags as today" was false for the brief, and that every reader would
+  have needed a change.
 - `counts` in `project_brief` keeps counting flags; `research_flags` is
   added. Reopen if a reader uses `counts.backlog` as planned work and cannot
   read `research_flags`.
@@ -52,11 +53,11 @@ design section):
 ## Ruled out
 
 - A new state (option 1): a migration that rebuilds `tasks` (its state has a
-  `CHECK` constraint, `crates/autobahn-server/migrations/0001_init.sql`), new arms in the client's
-  release fallbacks, and the same brief and board changes. Same reasons as
-  `2026-12-08-experiment-tasks.md`. Reopen if the owner wants flags out of
-  every state-filtered list through the state itself, or a second bulk kind
-  of non-dispatchable task appears.
+  `CHECK` constraint, `crates/autobahn-server/migrations/0001_init.sql`), new
+  arms in the client's release fallbacks, and the same brief and board
+  changes. Same reasons as `2026-12-08-experiment-tasks.md`. Reopen if the
+  owner wants flags out of every state-filtered list through the state itself,
+  or a second bulk kind of non-dispatchable task appears.
 - A count only (option 3): meets none of the other criteria. Reopen if every
   lead answers flags daily, so open flags stay few.
 - A separate project per project (option 4): leads must look at two projects
@@ -84,6 +85,11 @@ counted it, and from state searches once claimed; it now applies only with no
 created in `backlog`; the research tool still creates them in `ready`, so the
 overview's ready column and Ready rule also subtract flags. A proposed flag's
 effect on "Needs you" is stated. Path and wording fixes.
+
+Round 3 on c493256 (the round-2 agent checking its findings): all eight
+answered; the board's column counts subtracted claimed flags that the cards
+still show, and one mixed-version bullet stated the old rule. Both fixed,
+with wording fixes.
 
 ## Left to do
 

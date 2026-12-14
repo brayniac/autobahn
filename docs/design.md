@@ -301,12 +301,13 @@ Changes:
   MCP tool's schema that names a state picks it up.
 - A migration. `tasks.state` has a `CHECK` constraint
   (`crates/autobahn-server/migrations/0001_init.sql`), which SQLite cannot
-  alter, so the migration rebuilds `tasks`: its columns added since (`in_progress_from` in
-  0009, `workstream_id` in 0011, `proposed` in 0014), the indexes
-  `tasks_state`, `tasks_lease` and `tasks_workstream`, and the triggers
-  `tasks_workstream_project_insert` and `tasks_workstream_project_update`,
-  with foreign keys from `events`, `handoffs`, `attempts` and `task_labels`
-  pointing at it. None of migrations 0001 to 0017 rebuilds `tasks`.
+  alter, so the migration rebuilds `tasks`: its columns added since
+  (`in_progress_from` in 0009, `workstream_id` in 0011, `proposed` in 0014),
+  the indexes `tasks_state`, `tasks_lease` and `tasks_workstream`, and the
+  triggers `tasks_workstream_project_insert` and
+  `tasks_workstream_project_update`, with foreign keys from `events`,
+  `handoffs`, `attempts` and `task_labels` pointing at it. None of migrations
+  0001 to 0017 rebuilds `tasks`.
 - `service/tasks.rs`: the `ORDER BY` in `search_tasks`; `claim_task`, which
   moves only `backlog`, `ready` and `review` to `in_progress` and records
   `in_progress_from`; the lease sweeper, which returns an expired task to
@@ -369,10 +370,11 @@ What that does to each existing reader, with no change to the reader:
   `created_at` of the oldest. `counts` keeps counting every task, so its
   meaning does not change for an existing reader.
 - The board's per-column calls pass `states`, so they lose the flags. Its
-  column counts subtract `research_flags`; under `?ws=`, where the counts
-  come from `workstream_state_counts`, that query takes the same rule. A
-  new `?label=` filter lists one label's tasks, and the board shows a
-  "Research flags" section with the open count and up to 20 cards from
+  backlog and ready column counts subtract those states' entries in
+  `research_flags`; under `?ws=`, where the counts come from
+  `workstream_state_counts`, that query leaves out flags in `backlog` or
+  `ready`. A new `?label=` filter lists one label's tasks, and the board shows
+  a "Research flags" section with the open count and up to 20 cards from
   `label: "research-flag"`, linking to `?label=research-flag`.
 - The overview's ready and backlog columns subtract the open flags in each
   state (`research_flags`), and a new column gives the open flags. The
@@ -404,9 +406,9 @@ Mixed versions:
 - `SearchTasksArgs` has no `deny_unknown_fields`, and rmcp deserializes tool
   arguments with `serde_json::from_value`, so an older server ignores
   `include_flags` and behaves as now.
-- An older skill against a newer server loses flags from the brief and from
-  its searches, which is the intent, and does not report `research_flags`.
-  The board still shows the count.
+- An older skill against a newer server loses waiting flags from the brief and
+  from its searches that give no `label`, which is the intent, and does not
+  report `research_flags`. The board still shows the count.
 - An older client's `maintain` against a newer server reads flags, as now.
 - The `maintain` skill text is compiled into the client
   (`maintain::SKILL`, `include_str!`) and copied into each sweep task, so a
@@ -483,7 +485,8 @@ The label being a server constant is easy to reverse.
 
 ### Recommendation
 
-Option 2, with flags in `backlog` and excluded by default.
+Option 2, with flags in `backlog` once the research tool's change is made,
+and excluded by default.
 
 - It meets every criterion with no migration, and the research tool needs no
   change.
@@ -498,10 +501,11 @@ Implementation, as tasks to file once the owner has decided:
 
 1. Server: `include_flags` on `search_tasks` and `GET /api/tasks`;
    `research_flags` on `project_brief`; the board's counts, `?label=` filter
-   and flags section; `workstream_state_counts`; the overview column and
-   badge rule; tests for each, including the research tool's two
-   `search_tasks` calls. Update this section, "Workstreams and labels", "Web
-   UI" and the `search_tasks` and `project_brief` tool descriptions.
+   and flags section; `workstream_state_counts`; the overview column and the
+   badge's Ready and Quiet rules; tests for each, including the research
+   tool's two `search_tasks` calls. Update this section, "Workstreams and
+   labels", "Web UI" and the `search_tasks` and `project_brief` tool
+   descriptions.
 2. Client: `maintain`'s all-tasks read passes `include_flags: false`.
    Separately, paging for that read, which this does not replace.
 3. Skills: `lead-resume` and `lead-suspend` report `research_flags` to the
