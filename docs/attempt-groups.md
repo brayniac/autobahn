@@ -100,20 +100,37 @@ this worker run at once on this machine", `config.rs:520-525`), and two
 workers on one local inference engine run slower together than their solo
 spans show.
 
-The pairs that count, for twin pairs and stage 1 groups alike, are those
-whose two jobs ran on workers that could run at once and that do not
-share a local engine, by the client.toml of the time: different workers,
-or one worker whose `max_jobs` was unset or at least 2. Each job's worker
-name is `attempts.worker` (`migrations/0003_training.sql:16`), found with
-`list_attempts` by job id; `max_jobs` and the engine come from
-client.toml, since task events carry only the agent, model, session id and
-machine (`dispatch.rs:1029-1034`). The median is taken over those pairs.
-The pairs left out, and the pairs whose spans overlapped (their spans
-already include any slowdown from running together), are counted and
-listed beside the median, not in it. I have not checked which twin pairs
-overlapped or shared an engine. For a stage 1 group, measured values
-replace the estimate: the saving is the group's span (first slot claim to
-last slot end) minus its longest job span.
+A pair counts when its two jobs ran on one machine (groups do not span
+machines, non-goals) on workers that could run at once there and do not
+share a local engine: different workers, or one worker whose `max_jobs`
+is unset or at least 2. A group of three or more jobs counts when every
+pair of its jobs counts. For a twin pair, `a` and `b` are the first
+dispatched job of each task; later dispatches of either task are listed
+apart.
+
+Where the inputs come from:
+
+- the span and the machine: task events (`agent.machine`,
+  `dispatch.rs:1029-1034`);
+- the worker: `attempts.worker` (`migrations/0003_training.sql:16`), from
+  `list_attempts` on each task, matched by `job_id`. A job released before
+  its worker ran has no attempt and no worker name, and is listed apart;
+- `max_jobs`: client.toml as it is now. No record of an earlier
+  client.toml exists;
+- the engine: no autobahn record names it. `WorkerConfig` has no engine
+  field (`config.rs:473-576`), and a `gateway = true` worker sends its
+  requests to the inference gateway (`config.rs:525-535`), which picks
+  it. The lead states
+  which engine each worker used and lists that mapping, with the
+  client.toml used, beside the median.
+
+The median is taken over the pairs that count and did not overlap, with
+the number of pairs it rests on. The pairs left out and the pairs whose
+spans overlapped (their spans already include any slowdown from running
+together) are counted and listed beside it. I have not checked which twin
+pairs overlapped, ran on two machines or shared an engine. For a stage 1
+group, measured values replace the estimate: the saving is the group's
+span (first slot claim to last slot end) minus its longest job span.
 
 Non-goals:
 
@@ -825,8 +842,11 @@ a listing of `<state_dir>/jobs`, a read of its files and a `get_task` or
 `list_handoffs` result each contain it. The group id is not searched: it
 is in the job's own branch name.
 
-The attempt records each match as `{job, source}` in `sibling_refs`.
-`source` is one of:
+The attempt records one entry `{job, source}` in `sibling_refs` for each
+sibling id found. `source` is where the id first appears in the
+trajectory; later appearances add nothing, so an id first read through
+`get_task` and then restated by the model or used in a `git fetch` stays
+`server`. `source` is one of:
 
 - `server`: the id is in the result of a tool call named
   `mcp__<server>__<tool>`, where `<server>` is in `autobahn_mcp_servers`
@@ -839,8 +859,8 @@ The attempt records each match as `{job, source}` in `sibling_refs`.
   shell command (`git fetch`, `ls`, a `curl` to the server's HTTP API), a
   file read, and an `Agent` or `Task` subagent's result;
 - `unclassified`: the id is in text that is not a tool result (the
-  model's own text), or in a trajectory format the client has no parser
-  for.
+  model's own text, or a tool call's input), or in a trajectory format
+  the client has no parser for.
 
 For pi-session-jsonl the client reads the tool name of each `toolResult`.
 I have not checked how pi names an MCP tool in its session file: the
@@ -848,12 +868,15 @@ repository's only pi fixture
 (`crates/autobahn-types/tests/fixtures/pi-large-tool-result.jsonl`) has no
 MCP call, and the documented pi command passes `--no-mcp`
 (`config.rs:13`). Implementation task 3 captures a pi session with an MCP
-call, from a command without `--no-mcp`, before writing that rule; until
-then every pi match is `other`.
+call, from a command without `--no-mcp`, and writes pi's rule from it;
+the search does not ship for pi-session-jsonl without that rule.
 
 `autobahn_mcp_servers` is a client.toml key at top level, with an optional
-per-worker override, because a worker can run in a profile of its own
-(`CLAUDE_CONFIG_DIR` in its `env`, `config.rs:490-493`). Like every added
+per-worker override, because a worker's `command` can start it in
+another profile (for example through `env CLAUDE_CONFIG_DIR=<dir>`),
+whose MCP servers may have other names. A worker's `env` cannot do this:
+it lists names of variables copied from the client's own environment
+(`dispatch.rs:721-727`). Like every added
 key, a client.toml with it is refused by older clients, since `Config` is
 `deny_unknown_fields` (`config.rs:81`). When a profile registers the
 servers under other names that are not listed, their calls count as
@@ -1387,17 +1410,18 @@ the one prompt but not the simultaneous start.
 The statistic is the median time stage 2 would save per group, over the
 pairs defined in "Success criterion and non-goals": for two jobs, at most
 the shorter job's span plus one resume interval. The lead can compute it
-for the twin pairs now from task events, `list_attempts` and client.toml,
-and for stage 1 groups once they exist, with the same pair rule. A ratio of stage 1 to
-stage 2 time is not used, because it mostly measures how equal the two
-spans are.
+for the twin pairs now from task events, `list_attempts`, client.toml and
+the lead's statement of each worker's engine, and for stage 1 groups once
+they exist, with the same pair rule. A ratio of stage 1 to stage 2 time is
+not used, because it mostly measures how equal the two spans are.
 
 1. Build stage 2 when the median saving over the twin pairs is above a
    limit the owner sets, for example 30 minutes, and check again with the
    median over the first 20 stage 1 groups, both with the pair rule
-   (recommended). Cost: the owner
-   picks the limit; the 30 minutes is a placeholder, not derived from
-   anything.
+   (recommended), each reported with the number of pairs it rests on.
+   Cost: the owner picks the limit; the 30 minutes is a placeholder, not
+   derived from anything. If most twin pairs overlapped, the twin median
+   rests on few pairs.
 2. Build stage 2 when the median stage 1 group span exceeds a fixed limit,
    such as the time the trial allows for one round. Cost: the owner picks
    the limit, and it ignores how much stage 2 would save.
