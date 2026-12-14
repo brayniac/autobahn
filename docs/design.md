@@ -538,23 +538,25 @@ its `docs/design-feedback.md`), and a note written after that read is never
 read (change 2 below). `log_progress` does not move `updated_at`
 (`service/tasks.rs`), so the `updated_at` the lead read still passes
 `accept_task`'s check. If the accept or decline is then refused, the note
-stands with no answer; the lead reads the flag again and answers it, and the
-note already written counts as the reason. A decline replaces the label list
-with the one the lead read plus `not-relevant`, so a label added after the
-read is dropped. Apart from the measurement's `agreement-sample` label,
-written before any lead reads the sample, the judging pass is the only
-automated writer of labels on a flag; a label it writes while a lead step
-runs can be dropped this way, and the lead step then answers that flag
-without the verdict, which is accepted. An accept needs no `relevant` label:
-the `task_accepted` event records it, and the research tool reads that
-(change 2 below). The tool reads the sentence from the newest `progress`
-event by the answering actor at or before the accept or decline.
+stands with no answer; the lead reads the flag again and answers it; the
+note already written counts as the reason if the answer is the same, and a
+lead that now answers the other way writes a new note first. A decline
+replaces the label list with the one the lead read plus `not-relevant`, so a
+label added after the read is dropped. Apart from the measurement's
+`agreement-sample` label, written once when the sample is drawn ("Cadence"),
+the judging pass is the only automated writer of labels on a flag; a label
+it writes while a lead step runs can be dropped this way, and the lead step
+then answers that flag without the verdict, which is accepted. An accept
+needs no `relevant` label: the `task_accepted` event records it, and the
+research tool reads that (change 2 below). The tool reads the sentence from
+the newest `progress` event by the answering actor at or before the accept
+or decline.
 
 Weighed and not chosen: a one-write form, with `labels` and `note` on
 `accept_task` and a new `decline_task(task, updated_at, labels, note)`. It
 saves one call per flag and gives a decline the `updated_at` check that
 `accept_task` has. It adds public tool surface that is hard to remove, and
-the check guards little on a decline: between a lead's read and its
+the check prevents few errors on a decline: between a lead's read and its
 decline, the only writes the research tool makes are a priority raise.
 Reopen if leads' call counts become the limit on how many flags are
 answered, or a decline of changed text produces a wrong answer.
@@ -581,7 +583,7 @@ so steps 1 and 2 apply on each server it posts to.
    An accept is a `task_accepted` event; a decline is a `task_updated`
    event with `declined: true` (`update_task` in `service/tasks.rs`).
    - A task that is open (not `done` or `canceled`) and proposed is
-     waiting, and is not read, as today. This covers an accepted flag that
+     waiting, and has no answer recorded, as today. This covers an accepted flag that
      a held actor's label edit has made proposed again.
    - Otherwise, if the task has an accept or a decline, the newest of them
      at the time of the read is the answer: an accept is relevant, a
@@ -595,21 +597,23 @@ so steps 1 and 2 apply on each server it posts to.
      `feedback` row, so a later change is not seen: a decline reversed by
      `accept_task` after the read stays not relevant, and an accepted flag
      canceled later stays relevant. Decided here as accepted: a reversal is
-     a lead correcting its own answer, and re-reading every answered flag
-     each hour would cost one `get_task` per flag ever answered. Cost: the
+     a lead correcting its own answer, and a re-read would add a
+     `search_tasks` per project per hour, paged, to compare each answered
+     flag's `updated_at` with its `feedback` row. Cost: the
      tool's records keep a wrong answer that autobahn shows corrected, and
      the weekly audit under "Cadence" can measure such errors but not
      correct them. Reopen if the audit or a lead reports wrong answers in
      the tool's records; the change then is a re-read of flags whose
      autobahn `updated_at` is newer than their `feedback` row.
    Precedence in the two cases where answers and edits cross:
-   - A held actor's label edit (the judging sweep's `judged-*` label, under
+   - A held actor's label edit (the judging pass's `judged-*` label, under
      owner question 3's first option) lands on a flag a lead has just
      accepted. The edit re-proposes it (`update_task` re-proposes a task
-     that is not proposed, in `backlog`, unleased). If the tool read the
+     that is not proposed, has no live lease and is not in `review` or
+     `blocked`, and moves it to `backlog`). If the tool read the
      accept first, the accept is final; if not, the flag is waiting again,
      the lead step lists it, and the lead's next accept or decline is the
-     newest answer. Cost: one more lead read of that flag. The sweep reads
+     newest answer. Cost: one more lead read of that flag. The pass reads
      `proposed` before writing, so only a write inside that gap hits it.
    - A lead declines a flag and later accepts it (`accept_task` takes a
      declined task). Before the tool's read the accept is the newest
@@ -619,11 +623,20 @@ so steps 1 and 2 apply on each server it posts to.
    no answer and never reads it again (`run_feedback`), so a decline read by
    the old code is lost for good. An accept read by the old code is not
    lost: the task is still open, so it is read again after the upgrade.
+   The tool already calls `get_task` each hour for every posted task with
+   no answer (`run_feedback`); with no expiry (decision 4) that number
+   grows with the open flags, as it does today. Not changed here; reopen
+   if the hourly run's length becomes a problem, when a `search_tasks` per
+   project would replace the per-task reads.
 3. The flag body (`task_body`): replace "How to answer" (add a label,
    complete the task, a canceled task is no answer) with accept for
    relevant and decline for not relevant, each followed by one sentence as
    a progress note. Flags filed before the change keep the old text; the
-   lead skill's step says to ignore it.
+   lead skill's step says to ignore it. Deploy it on an instance only after
+   that server's actor is held (implementation task 4): a flag filed by a
+   trusted actor is not proposed, so `accept_task` refuses it ("not
+   proposed; nothing to accept") and a cancel records no decline, and a
+   lead following the new text on it would lose the answer.
 4. The priority raise (`raise` in its `src/post.rs`) on a held actor's
    behalf. Checked against `update_task` in `service/tasks.rs`: priority is
    not one of the fields whose change by a held actor re-proposes a task
@@ -706,9 +719,14 @@ Sweep (once trusted). The `maintain` sweep cannot host it as it is:
 - the `maintain` skill text is compiled into the client (`maintain::SKILL`),
   so a skill change reaches a sweep worker only with a client release.
 
-So a sweep is an AB client change: a flag pass in `autobahn-client
-maintain` that runs whether or not the GitHub diff is empty. It is not a
-dispatched agent. The one-MCP-server restriction cannot be enforced on a
+So a sweep is an AB client change: a flag pass, its own client command
+(`autobahn-client flags PROJECT`, name to be settled in the task) run on
+its own timer for each project that receives flags. It is not a step of
+`sweep()` in `maintain`, because `sweep()` returns before reading tasks
+while a sweep task is in progress, before its interval or while retrying,
+and fails on a project with no repository or when no repository can be
+read (`crates/autobahn-client/src/maintain/mod.rs`), so flags would wait on
+GitHub. It is not a dispatched agent either. The one-MCP-server restriction cannot be enforced on a
 non-`claude-code` worker: `triage_worker_problems` refuses any other agent
 because it cannot check that agent's tool allowlist, and a pi worker run
 on untrusted abstracts would have its shell and file tools. So the flag
@@ -737,7 +755,7 @@ question 3:
   `backlog` and unleased; the task stays proposed, and the edit moves its
   `updated_at`. The lead step reads each flag and applies or overrides
   the verdict, so the intake gate keeps a trusted reader on every accept.
-  The pass saves the lead the judgement, not the reading. Cost: the lead
+  The pass removes the lead's judgement; the lead still reads each flag. Cost: the lead
   sees the verdict before answering, so its answer is anchored to the
   model's, and the research tool reads that anchored answer as the
   ground truth for its own judge. The research tool keeps its own judge's
@@ -768,14 +786,25 @@ the SystemsLab experiment prompt, `LABEL` in
 - Who runs it: a dispatched `claude-code` worker writes a script in the
   task's branch and runs it in three steps; leads answer between the
   first and second.
-  1. Draw: pick the sample at random from open flags in projects whose
-     lead ran a lead step in the prior two weeks (a project with no lead
-     answers no flags), in the proportions of strong (priority 2) and
-     weak (priority 3) flags. Copy each flag's title, abstract, priority
-     and the project's brief summary into its own file in the branch, and
-     add the label `agreement-sample` to each flag. The worker's token is
-     not held, so the label does not re-propose anything; a lead decline
-     keeps it, since the decline's label list starts from the one read.
+  1. Draw: pick the sample at random from open flags in projects with at
+     least one flag answered by a trusted actor since task 6 reached
+     leads (a project with no lead answers no flags), in the proportions
+     of strong (priority 2) and weak (priority 3) flags. If the research
+     tool posts recall samples by then (planned in its
+     `docs/design-feedback.md`; their priority is not its judge's
+     verdict), the draw leaves them out, from a list of their refs the
+     tool's owner exports. Copy each flag's title, abstract, priority and
+     the project's brief summary into its own file under the job's state
+     directory, not the repository: AB is public, and the files carry
+     other projects' keys and summaries. The branch holds the script and
+     the aggregate figures only. Then add the label `agreement-sample` to
+     each flag. The flags are proposed already, so the edit cannot
+     re-propose them, whoever makes it (`update_task` re-proposes only a
+     task that is not proposed). It moves `updated_at`, so a lead that
+     read a sampled flag just before the draw is refused by `accept_task`
+     and reads it again, and a decline built from that earlier read drops
+     the label. The script reads answers by ref, so neither affects the
+     measurement.
   2. Model: after the leads have answered, run the model on each file
      through the inference gateway, with the prompt the flag pass would
      use.
@@ -818,10 +847,12 @@ the SystemsLab experiment prompt, `LABEL` in
   least 85% on the sample, no lower than the control's by more than 10
   points, and no more than 3 of the first 30 lead accepts declined.
 - Audit, under either form of question 3: after a pass starts, the pass
-  copies 20 flags a week into files as in step 1 before it judges or
-  answers them, and a lead answers those files blind; pooled over four
+  copies 20 flags a week into files under the client's state directory,
+  as in step 1, before it judges or answers them, and a lead session
+  answers those files blind; pooled over four
   weeks (80 flags, about ±7 points at 90%). If the pooled agreement falls
-  below the bar, the pass stops and the lead step resumes. Under
+  below the bar's agreement threshold (the control and false-decline parts
+  apply only to task 7), the pass stops and the lead step resumes. Under
   "judges" the audit is the unanchored check on the model; the lead's
   own reading corrects each wrong verdict before the research tool reads
   it. Under "answers" the audit is the only check, and it measures wrong
@@ -849,8 +880,9 @@ project; 4 and 5 are admin steps for the owner.
    `project_brief`, `search_tasks` and `attention` tool descriptions.
 2. AB server: `propose-tasks`, if owner question 1 chooses it.
 3. Research tool: the feedback reading, the flag body and the optional
-   raise check (research-tool changes 2 to 4); close its backlog change
-   (5).
+   raise check (research-tool changes 2 to 4), with the flag body
+   deployed separately and later (upgrade order below); close its
+   backlog change (5).
 4. Admin, the owner, on each server: `actor-intake` and `actor-flags` for
    the research tool's actor.
 5. Admin, the owner: `propose-tasks`, if chosen.
@@ -861,17 +893,22 @@ project; 4 and 5 are admin steps for the owner.
 8. AB client and server, unchanged from the earlier draft: paging for
    `maintain`'s all-tasks read (an additive cursor on `search_tasks`, then
    the client loop). Independent of the rest.
-9. AB client, if task 7 meets the bar: the flag pass in `autobahn-client
-   maintain`, run on an empty GitHub diff too, calling the inference
+9. AB client, if task 7 meets the bar: the flag pass as its own client
+   command and timer per project that receives flags, calling the inference
    gateway with no tools and the measured prompt and inputs, in the form
    owner question 3 chooses, with its weekly audit copies; and the admin
    step creating its token (held for "judges", trusted with `can_accept`
    and no claim for "answers"). Released with the client.
 
 Upgrade order, per server: task 1 first, so held flags never reach "Needs
-you" or `attention`; then task 3 on every research-tool instance that posts
-to that server, before any lead declines a flag there; then task 4; then 2
-and 5; then 6, which must not reach leads before 3 is deployed. Older skills
+you" or `attention`; then task 3's feedback reading (change 2) on every
+research-tool instance that posts to that server, before any lead declines
+a flag there; then task 4; then task 3's flag body (change 3), only after
+task 4, so no flag filed by a trusted actor tells a lead to accept it; then
+2 and 5; then 6, which must not reach leads before the feedback reading is
+deployed. Task 7 is drawn after 6 reaches leads; task 9 ships only after 7
+meets the bar, and needs task 1's `proposed` filter on every server it
+reads. Older skills
 against the new server lose proposed tasks from the brief and do not report
 `inbox`; nothing they send changes meaning. Task 8 is independent.
 
@@ -1239,9 +1276,10 @@ Options 2, 4 and 5 are not chosen for the same reason. The paging task
 - Turning `files_flags` off for an actor with open flags: they become
   ordinary proposed tasks, so each one returns to `attention`, the Inbox
   page's list and "Needs you" (about 1,190 items and every project with
-  flags at once). Safe order: make the actor trusted first (no new flag is
-  proposed), answer or decline every open flag it filed, then turn the
-  setting off. Removing the column later is a migration and needs the
+  flags at once). Safe order: stop the research tool posting to that
+  server (making its actor trusted instead brings back the crowding
+  measured above), answer or decline every open flag it filed, then turn
+  the setting off. Removing the column later is a migration and needs the
   same order.
 - Answers are final once the research tool reads them (research-tool
   change 2): a lead's later correction stays in autobahn only.
@@ -1279,8 +1317,8 @@ new for them. `attention` leaving out flags is the reader side of
    - It judges: it labels each flag `judged-relevant` or
      `judged-not-relevant` with a note, and a lead reads each flag and
      applies or overrides the verdict (recommended): every accept still has
-     a trusted reader, and the sweep saves the lead the judgement but not
-     the reading.
+     a trusted reader; the lead no longer has to judge, but still reads
+     each flag.
      Cost: leads see the verdict before answering, so their answers, which
      the research tool reads as ground truth for its own judge, are
      anchored to the model's; the tool keeps its own judge's verdict out
