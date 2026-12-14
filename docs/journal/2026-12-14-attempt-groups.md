@@ -66,7 +66,7 @@ owner's approval.
 - A `handoff: latest | none` argument, required as `none` when `base`
   differs from the latest handoff's commit, so the prompt never describes
   work the worktree lacks.
-- Each group job's branch is `task/<ref>-<job id>` from the base commit; no
+- Each group job's branch is `task/<ref>-<group id>-<job id>` from the base commit; no
   group job pushes to `task/<ref>`.
 - `select_attempt` is separate from `review_attempt`, ranks accepted
   attempts in tiers (a first tier of more than one is a tie), and writes
