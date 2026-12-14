@@ -1,0 +1,1221 @@
+//! Attempt groups, stage 1 (docs/design.md, "Attempt groups"): the
+//! server's group and slot records, the claim and release rules, group
+//! handoffs, and the refusals while a group is open.
+
+use autobahn_server::clock::Clock;
+use autobahn_server::error::Error;
+use autobahn_server::model::{
+    Actor, AgentInfo, AttemptOutcome, CodeRef, Group, GroupState, JobOutcome, NewAttempt,
+    NewHandoff, SlotState, TaskState,
+};
+use autobahn_server::service::{GroupClaim, NewGroup, NewTask, Service, TaskPatch};
+
+const START: i64 = 1_800_000_000_000;
+const MINUTE: i64 = 60_000;
+const BASE: &str = "93d4dfc0123456789abcdef0123456789abcdef0";
+const REPO: &str = "https://example.com/acme/web.git";
+
+struct World {
+    svc: Service,
+    clock: Clock,
+    /// A person: member of acme.
+    alice: Actor,
+    /// The lead: alice's agent, which creates and abandons groups.
+    lead: Actor,
+    /// Worker actors.
+    pi: Actor,
+    claude: Actor,
+}
+
+async fn world() -> World {
+    let clock = Clock::manual(START);
+    let svc = Service::open_with_clock("sqlite::memory:", clock.clone())
+        .await
+        .unwrap();
+    let alice = svc.create_user("alice", "Alice", false).await.unwrap();
+    let (lead, _) = svc
+        .create_token("alice", Some("claude-code"), "laptop")
+        .await
+        .unwrap();
+    let (pi, _) = svc
+        .create_token("alice", Some("pi-local"), "worker")
+        .await
+        .unwrap();
+    let (claude, _) = svc
+        .create_token("alice", Some("claude-worker"), "worker")
+        .await
+        .unwrap();
+    svc.create_customer(None, "acme", "Acme").await.unwrap();
+    svc.add_member("acme", "alice").await.unwrap();
+    svc.create_project(&alice, "acme", "web", "Website", "", None)
+        .await
+        .unwrap();
+    World {
+        svc,
+        clock,
+        alice,
+        lead,
+        pi,
+        claude,
+    }
+}
+
+async fn task(w: &World) -> String {
+    w.svc
+        .create_task(
+            &w.alice,
+            NewTask {
+                project: "WEB".into(),
+                title: "Fix the footer".into(),
+                state: Some(TaskState::Ready),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .reference
+}
+
+fn job(n: u32) -> String {
+    format!("19a2b3c4-100-{n}-0a1b2c3d")
+}
+
+fn gid(n: u32) -> String {
+    format!("g19a2b3c4-100-{n}-0a1b2c3d")
+}
+
+fn agent(job: &str) -> AgentInfo {
+    AgentInfo {
+        agent: "pi".into(),
+        model: Some("qwen".into()),
+        session_id: Some(job.into()),
+        machine: None,
+    }
+}
+
+fn new_group(reference: &str, id: &str, workers: &[&str]) -> NewGroup {
+    NewGroup {
+        task: reference.into(),
+        group: id.into(),
+        repo: REPO.into(),
+        base_commit: BASE.into(),
+        handoff_id: None,
+        prompt_sha256: "a".repeat(64),
+        task_text_sha256: "b".repeat(64),
+        workers: workers.iter().map(|w| w.to_string()).collect(),
+    }
+}
+
+async fn create(w: &World, reference: &str, id: &str, workers: &[&str]) -> Group {
+    w.svc
+        .create_group(&w.lead, &new_group(reference, id, workers))
+        .await
+        .unwrap()
+}
+
+async fn claim(
+    w: &World,
+    actor: &Actor,
+    reference: &str,
+    group: &str,
+    slot: i64,
+    job: &str,
+) -> Result<(), Error> {
+    w.svc
+        .claim_task_in(
+            actor,
+            reference,
+            None,
+            Some(&agent(job)),
+            Some(&GroupClaim {
+                group: group.into(),
+                slot,
+            }),
+        )
+        .await
+        .map(|_| ())
+}
+
+fn handoff(job: &str, body: &str) -> NewHandoff {
+    NewHandoff {
+        body: body.into(),
+        code: Some(CodeRef {
+            repo: REPO.into(),
+            branch: Some(format!("task/web-1-{job}")),
+            commit: "abcdef1".into(),
+        }),
+        agent: Some(agent(job)),
+    }
+}
+
+/// A release by the holder as a group job makes it: `job` set, with or
+/// without a handoff and a job outcome.
+async fn release(
+    w: &World,
+    actor: &Actor,
+    reference: &str,
+    job: &str,
+    outcome: Option<JobOutcome>,
+    with_handoff: bool,
+) -> Result<(), Error> {
+    let h = with_handoff.then(|| handoff(job, "## Done\nwork"));
+    w.svc
+        .release_task_job(
+            actor,
+            reference,
+            Some(TaskState::Review),
+            None,
+            h.as_ref(),
+            false,
+            Some(job),
+            outcome,
+        )
+        .await
+        .map(|_| ())
+}
+
+async fn group_of(w: &World, reference: &str) -> Group {
+    w.svc
+        .get_task(&w.alice, reference)
+        .await
+        .unwrap()
+        .group
+        .expect("the task has a group")
+}
+
+async fn states(w: &World, reference: &str) -> (GroupState, Vec<SlotState>) {
+    let g = group_of(w, reference).await;
+    (g.state, g.slots.iter().map(|s| s.state).collect())
+}
+
+async fn events(w: &World, reference: &str, kind: &str) -> usize {
+    w.svc
+        .get_task(&w.alice, reference)
+        .await
+        .unwrap()
+        .history
+        .iter()
+        .filter(|e| e.kind == kind)
+        .count()
+}
+
+async fn sweep_after_expiry(w: &World) {
+    w.clock.advance(31 * MINUTE);
+    w.svc.sweep_expired_leases().await.unwrap();
+}
+
+fn conflict(r: Result<impl std::fmt::Debug, Error>, needle: &str) {
+    match r {
+        Err(Error::Conflict(m)) => assert!(m.contains(needle), "{m:?} lacks {needle:?}"),
+        other => panic!("expected a conflict containing {needle:?}, got {other:?}"),
+    }
+}
+
+fn attempt(reference: &str, job: Option<&str>, outcome: AttemptOutcome) -> NewAttempt {
+    NewAttempt {
+        task: reference.into(),
+        agent: agent(job.unwrap_or("x")),
+        worker: Some("pi-local".into()),
+        outcome,
+        error: None,
+        base_commit: BASE.into(),
+        code: None,
+        handoff_id: None,
+        duration_ms: Some(1000),
+        prompt: "prompt".into(),
+        prompt_sources: vec![],
+        prompt_template: None,
+        prompt_template_version: None,
+        trajectory: None,
+        trajectory_format: None,
+        diff: None,
+        usage: None,
+        job_id: job.map(String::from),
+        served_models: None,
+        idempotency_key: None,
+    }
+}
+
+// ---- create_group ---------------------------------------------------------
+
+#[tokio::test]
+async fn create_group_makes_planned_slots_and_is_idempotent() {
+    let w = world().await;
+    let t = task(&w).await;
+    let g = create(&w, &t, &gid(1), &["claude", "pi-local"]).await;
+    assert_eq!(g.state, GroupState::Open);
+    assert_eq!(g.task, t);
+    assert_eq!(
+        g.slots.iter().map(|s| (s.slot, s.worker.as_str(), s.state)).collect::<Vec<_>>(),
+        [(0, "claude", SlotState::Planned), (1, "pi-local", SlotState::Planned)]
+    );
+    assert_eq!(events(&w, &t, "group_created").await, 1);
+
+    // A repeat with the same arguments returns the group and records nothing,
+    // even while slot 0's job holds the lease.
+    claim(&w, &w.claude, &t, &gid(1), 0, &job(1)).await.unwrap();
+    let again = create(&w, &t, &gid(1), &["claude", "pi-local"]).await;
+    assert_eq!(again.id, g.id);
+    assert_eq!(events(&w, &t, "group_created").await, 1);
+
+    // A repeat with other arguments is refused.
+    conflict(
+        w.svc
+            .create_group(&w.lead, &new_group(&t, &gid(1), &["pi-local"]))
+            .await,
+        "exists with other arguments",
+    );
+}
+
+#[tokio::test]
+async fn create_group_refusals() {
+    let w = world().await;
+
+    // A malformed group id.
+    let t = task(&w).await;
+    match w
+        .svc
+        .create_group(&w.lead, &new_group(&t, &job(1), &["pi"]))
+        .await
+    {
+        Err(Error::Invalid(_)) => {}
+        other => panic!("a job id is not a group id: {other:?}"),
+    }
+
+    // A task with a lease, live or lapsed and not yet swept.
+    w.svc.claim_task(&w.pi, &t, None, None).await.unwrap();
+    conflict(
+        w.svc.create_group(&w.lead, &new_group(&t, &gid(1), &["pi"])).await,
+        "has a lease",
+    );
+    w.clock.advance(31 * MINUTE);
+    conflict(
+        w.svc.create_group(&w.lead, &new_group(&t, &gid(1), &["pi"])).await,
+        "has a lease",
+    );
+    w.svc.sweep_expired_leases().await.unwrap();
+    create(&w, &t, &gid(1), &["pi"]).await;
+
+    // Another open group on the task.
+    conflict(
+        w.svc.create_group(&w.lead, &new_group(&t, &gid(2), &["pi"])).await,
+        "already has attempt group",
+    );
+
+    // Done and canceled tasks.
+    for state in [TaskState::Done, TaskState::Canceled] {
+        let t = task(&w).await;
+        w.svc
+            .update_task(
+                &w.alice,
+                &t,
+                TaskPatch {
+                    state: Some(state),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        conflict(
+            w.svc.create_group(&w.lead, &new_group(&t, &gid(3), &["pi"])).await,
+            state.as_str(),
+        );
+    }
+
+    // An experiment task.
+    let t = task(&w).await;
+    w.svc
+        .update_task(
+            &w.alice,
+            &t,
+            TaskPatch {
+                labels: Some(vec!["experiment".into()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    match w.svc.create_group(&w.lead, &new_group(&t, &gid(4), &["pi"])).await {
+        Err(Error::Invalid(m)) => assert!(m.contains("experiment"), "{m}"),
+        other => panic!("an experiment task takes no group: {other:?}"),
+    }
+
+    // A proposed task.
+    let (held, _) = w
+        .svc
+        .create_token_with_intake("alice", Some("triage"), "held", true)
+        .await
+        .unwrap();
+    let t = w
+        .svc
+        .create_task(
+            &held,
+            NewTask {
+                project: "WEB".into(),
+                title: "proposed".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .reference;
+    conflict(
+        w.svc.create_group(&w.lead, &new_group(&t, &gid(5), &["pi"])).await,
+        "proposed",
+    );
+    // A held actor cannot create one.
+    let t = task(&w).await;
+    match w.svc.create_group(&held, &new_group(&t, &gid(6), &["pi"])).await {
+        Err(Error::Forbidden(_)) => {}
+        other => panic!("a held actor creates no group: {other:?}"),
+    }
+}
+
+// ---- claims ----------------------------------------------------------------
+
+#[tokio::test]
+async fn a_claim_without_the_group_is_refused_while_it_is_live() {
+    let w = world().await;
+    let t = task(&w).await;
+    create(&w, &t, &gid(1), &["pi", "claude"]).await;
+    // pickup and a single dispatch claim without a group.
+    conflict(
+        w.svc.claim_task_with_handoff(&w.alice, &t, None, None).await,
+        "only its jobs claim the task",
+    );
+    conflict(
+        w.svc.claim_task(&w.pi, &t, None, Some(&agent(&job(9)))).await,
+        "only its jobs claim the task",
+    );
+    // A group claim needs the job id as session id.
+    match w
+        .svc
+        .claim_task_in(
+            &w.pi,
+            &t,
+            None,
+            None,
+            Some(&GroupClaim {
+                group: gid(1),
+                slot: 0,
+            }),
+        )
+        .await
+    {
+        Err(Error::Invalid(_)) => {}
+        other => panic!("a group claim with no session id: {other:?}"),
+    }
+    // Once abandoned, a claim without the group is accepted again.
+    w.svc.abandon_group(&w.lead, &gid(1), "no").await.unwrap();
+    w.svc.claim_task(&w.alice, &t, None, None).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_first_claim_is_refused_while_the_task_has_a_lease() {
+    let w = world().await;
+    let t = task(&w).await;
+    create(&w, &t, &gid(1), &["pi", "pi"]).await;
+    claim(&w, &w.pi, &t, &gid(1), 0, &job(1)).await.unwrap();
+    // Slot 0's job writes its handoff (the slot ends) and still holds the
+    // lease. Slot 1's first claim is refused, though no slot is claimed and
+    // the caller is the same worker actor as the holder.
+    w.svc
+        .write_handoff(&w.pi, &t, &handoff(&job(1), "checkpoint"))
+        .await
+        .unwrap();
+    assert_eq!(
+        states(&w, &t).await.1,
+        [SlotState::Ended, SlotState::Planned]
+    );
+    conflict(claim(&w, &w.pi, &t, &gid(1), 1, &job(2)).await, "has a lease");
+    // Lapsed and not yet swept: still refused.
+    w.clock.advance(31 * MINUTE);
+    conflict(claim(&w, &w.pi, &t, &gid(1), 1, &job(2)).await, "has a lease");
+    w.svc.sweep_expired_leases().await.unwrap();
+    claim(&w, &w.pi, &t, &gid(1), 1, &job(2)).await.unwrap();
+    let g = group_of(&w, &t).await;
+    assert_eq!(g.slots[1].state, SlotState::Claimed);
+    assert_eq!(g.slots[1].job_id.as_deref(), Some(job(2).as_str()));
+    assert!(g.slots[1].claimed_at.is_some());
+    // The claim event names the group and the slot.
+    let d = w.svc.get_task(&w.alice, &t).await.unwrap();
+    let last = d.history.iter().rev().find(|e| e.kind == "task_claimed").unwrap();
+    assert_eq!(last.data["group"], serde_json::json!(gid(1)));
+    assert_eq!(last.data["slot"], serde_json::json!(1));
+}
+
+#[tokio::test]
+async fn a_first_claim_is_refused_while_another_slot_is_claimed() {
+    let w = world().await;
+    let t = task(&w).await;
+    create(&w, &t, &gid(1), &["pi", "claude"]).await;
+    claim(&w, &w.pi, &t, &gid(1), 0, &job(1)).await.unwrap();
+    // The sweep clears the lease and leaves slot 0 claimed.
+    sweep_after_expiry(&w).await;
+    assert_eq!(
+        states(&w, &t).await,
+        (GroupState::Open, vec![SlotState::Claimed, SlotState::Planned])
+    );
+    conflict(
+        claim(&w, &w.claude, &t, &gid(1), 1, &job(2)).await,
+        "slot 0 of group",
+    );
+    // The slot's own job re-claims its lapsed lease.
+    claim(&w, &w.pi, &t, &gid(1), 0, &job(1)).await.unwrap();
+    let g = group_of(&w, &t).await;
+    assert_eq!(g.slots[0].state, SlotState::Claimed);
+    // Another job cannot take a claimed slot.
+    sweep_after_expiry(&w).await;
+    conflict(
+        claim(&w, &w.claude, &t, &gid(1), 0, &job(3)).await,
+        "is claimed by another job",
+    );
+}
+
+#[tokio::test]
+async fn a_claim_of_the_next_slot_is_refused_between_cancel_and_release() {
+    let w = world().await;
+    let t = task(&w).await;
+    create(&w, &t, &gid(1), &["pi", "claude"]).await;
+    claim(&w, &w.pi, &t, &gid(1), 0, &job(1)).await.unwrap();
+    // cancel_job on the group: abandon_group while the job holds the lease.
+    let g = w
+        .svc
+        .abandon_group(&w.lead, &gid(1), "canceled by lead")
+        .await
+        .unwrap();
+    assert_eq!(g.state, GroupState::Abandoning);
+    // No task event while the lease is held.
+    assert_eq!(events(&w, &t, "group_abandoned").await, 0);
+    // Between the cancel and the release, the next slot is refused.
+    conflict(
+        claim(&w, &w.claude, &t, &gid(1), 1, &job(2)).await,
+        "is abandoning",
+    );
+    // So is add_group_jobs.
+    conflict(
+        w.svc
+            .add_group_jobs(&w.lead, &gid(1), "r1", &["pi".into()], None)
+            .await,
+        "abandoning",
+    );
+    // The job re-claims its own slot while abandoning.
+    w.clock.advance(31 * MINUTE);
+    claim(&w, &w.pi, &t, &gid(1), 0, &job(1)).await.unwrap();
+    // The canceled job releases; the abandon is applied in that transaction.
+    release(&w, &w.pi, &t, &job(1), Some(JobOutcome::Canceled), false)
+        .await
+        .unwrap();
+    let g = group_of(&w, &t).await;
+    assert_eq!(g.state, GroupState::Abandoned);
+    assert_eq!(g.abandon_reason.as_deref(), Some("canceled by lead"));
+    // Slot 1 (planned) was dropped; slot 0 is canceled.
+    assert_eq!(
+        g.slots.iter().map(|s| (s.slot, s.state)).collect::<Vec<_>>(),
+        [(0, SlotState::Canceled)]
+    );
+    assert_eq!(events(&w, &t, "group_abandoned").await, 1);
+    // group_abandoned follows task_released.
+    let d = w.svc.get_task(&w.alice, &t).await.unwrap();
+    let kinds: Vec<&str> = d.history.iter().map(|e| e.kind.as_str()).collect();
+    assert_eq!(&kinds[kinds.len() - 2..], ["task_released", "group_abandoned"]);
+    conflict(
+        claim(&w, &w.claude, &t, &gid(1), 1, &job(2)).await,
+        "is abandoned",
+    );
+}
+
+// ---- slot transitions -------------------------------------------------------
+
+#[tokio::test]
+async fn release_moves_the_holders_slot() {
+    let w = world().await;
+    let t = task(&w).await;
+    create(&w, &t, &gid(1), &["pi", "pi", "pi", "pi"]).await;
+
+    // job_outcome not_started: back to planned with a start failure.
+    claim(&w, &w.pi, &t, &gid(1), 0, &job(1)).await.unwrap();
+    release(&w, &w.pi, &t, &job(1), Some(JobOutcome::NotStarted), true)
+        .await
+        .unwrap();
+    let g = group_of(&w, &t).await;
+    assert_eq!(g.slots[0].state, SlotState::Planned);
+    assert_eq!(g.slots[0].start_failures, 1);
+    assert_eq!(g.slots[0].job_id, None);
+    assert_eq!(g.slots[0].claimed_at, None);
+
+    // No handoff and no job outcome: taken as not_started.
+    claim(&w, &w.pi, &t, &gid(1), 0, &job(2)).await.unwrap();
+    release(&w, &w.pi, &t, &job(2), None, false).await.unwrap();
+    assert_eq!(group_of(&w, &t).await.slots[0].start_failures, 2);
+
+    // A release with neither job nor handoff session id is attributed to
+    // the holder's newest claim.
+    claim(&w, &w.pi, &t, &gid(1), 0, &job(3)).await.unwrap();
+    w.svc
+        .release_task(&w.pi, &t, Some(TaskState::Ready), None, None, false)
+        .await
+        .unwrap();
+    let g = group_of(&w, &t).await;
+    assert_eq!(g.slots[0].state, SlotState::Planned);
+    assert_eq!(g.slots[0].start_failures, 3);
+
+    // job_outcome canceled.
+    claim(&w, &w.pi, &t, &gid(1), 0, &job(4)).await.unwrap();
+    release(&w, &w.pi, &t, &job(4), Some(JobOutcome::Canceled), false)
+        .await
+        .unwrap();
+    assert_eq!(group_of(&w, &t).await.slots[0].state, SlotState::Canceled);
+
+    // A handoff from the job ends the slot.
+    claim(&w, &w.pi, &t, &gid(1), 1, &job(5)).await.unwrap();
+    release(&w, &w.pi, &t, &job(5), None, true).await.unwrap();
+    assert_eq!(group_of(&w, &t).await.slots[1].state, SlotState::Ended);
+
+    // A handoff without `job` ends the slot of its session id.
+    claim(&w, &w.pi, &t, &gid(1), 2, &job(6)).await.unwrap();
+    w.svc
+        .release_task(
+            &w.pi,
+            &t,
+            Some(TaskState::Review),
+            None,
+            Some(&handoff(&job(6), "done")),
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(group_of(&w, &t).await.slots[2].state, SlotState::Ended);
+}
+
+#[tokio::test]
+async fn only_the_holders_release_moves_a_slot() {
+    let w = world().await;
+    let t = task(&w).await;
+    create(&w, &t, &gid(1), &["pi", "pi"]).await;
+    let claimed = || async { group_of(&w, &t).await.slots[0].state };
+
+    // A forced release by another actor.
+    claim(&w, &w.pi, &t, &gid(1), 0, &job(1)).await.unwrap();
+    w.svc
+        .release_task(&w.alice, &t, None, None, None, true)
+        .await
+        .unwrap();
+    assert_eq!(claimed().await, SlotState::Claimed);
+
+    // An update_task state change.
+    claim(&w, &w.pi, &t, &gid(1), 0, &job(1)).await.unwrap();
+    w.svc
+        .update_task(
+            &w.alice,
+            &t,
+            TaskPatch {
+                state: Some(TaskState::Blocked),
+                force: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(claimed().await, SlotState::Claimed);
+
+    // A lease sweep.
+    claim(&w, &w.pi, &t, &gid(1), 0, &job(1)).await.unwrap();
+    sweep_after_expiry(&w).await;
+    assert_eq!(claimed().await, SlotState::Claimed);
+
+    // The job's handoff after it lost the lease (its side-path handoff, as
+    // the last claimant) ends the slot.
+    w.svc
+        .write_handoff(&w.pi, &t, &handoff(&job(1), "lost the lease"))
+        .await
+        .unwrap();
+    assert_eq!(claimed().await, SlotState::Ended);
+}
+
+#[tokio::test]
+async fn an_attempt_upload_ends_the_slot_and_carries_the_group() {
+    let w = world().await;
+    let t = task(&w).await;
+    create(&w, &t, &gid(1), &["pi", "claude"]).await;
+    claim(&w, &w.pi, &t, &gid(1), 0, &job(1)).await.unwrap();
+    // The attempt arrives before any handoff or release.
+    let a = w
+        .svc
+        .record_attempt(&w.pi, &attempt(&t, Some(&job(1)), AttemptOutcome::Failed))
+        .await
+        .unwrap();
+    assert_eq!(a.group.as_deref(), Some(gid(1).as_str()));
+    assert_eq!(group_of(&w, &t).await.slots[0].state, SlotState::Ended);
+    // No task event besides attempt_recorded, so the job's lease check
+    // still passes.
+    let d = w.svc.get_task(&w.alice, &t).await.unwrap();
+    assert_eq!(d.history.last().unwrap().kind, "attempt_recorded");
+    // An attempt outside a group has none.
+    let t2 = task(&w).await;
+    w.svc.claim_task(&w.pi, &t2, None, None).await.unwrap();
+    let a = w
+        .svc
+        .record_attempt(&w.pi, &attempt(&t2, Some(&job(7)), AttemptOutcome::Failed))
+        .await
+        .unwrap();
+    assert_eq!(a.group, None);
+}
+
+#[tokio::test]
+async fn two_samples_of_one_worker_actor_keep_their_own_slots() {
+    let w = world().await;
+    let t = task(&w).await;
+    create(&w, &t, &gid(1), &["pi", "pi"]).await;
+    claim(&w, &w.pi, &t, &gid(1), 0, &job(1)).await.unwrap();
+    release(&w, &w.pi, &t, &job(1), None, true).await.unwrap();
+    claim(&w, &w.pi, &t, &gid(1), 1, &job(2)).await.unwrap();
+    // Slot 0's late attempt does not touch slot 1.
+    let a0 = w
+        .svc
+        .record_attempt(&w.pi, &attempt(&t, Some(&job(1)), AttemptOutcome::Succeeded))
+        .await
+        .unwrap();
+    assert_eq!(a0.group.as_deref(), Some(gid(1).as_str()));
+    assert_eq!(
+        states(&w, &t).await,
+        (GroupState::Open, vec![SlotState::Ended, SlotState::Claimed])
+    );
+    release(&w, &w.pi, &t, &job(2), None, true).await.unwrap();
+    assert_eq!(
+        states(&w, &t).await,
+        (GroupState::Finished, vec![SlotState::Ended, SlotState::Ended])
+    );
+    let hs = w.svc.list_handoffs(&w.alice, &t, 10).await.unwrap();
+    assert_eq!(hs.len(), 2);
+    assert!(hs.iter().all(|h| h.group.as_deref() == Some(gid(1).as_str())));
+}
+
+// ---- group handoffs ---------------------------------------------------------
+
+#[tokio::test]
+async fn newest_handoff_queries_skip_group_handoffs() {
+    let w = world().await;
+    let t = task(&w).await;
+    // The task's own handoff, before the group.
+    w.svc.claim_task(&w.alice, &t, None, None).await.unwrap();
+    let h0 = w
+        .svc
+        .write_handoff(
+            &w.alice,
+            &t,
+            &NewHandoff {
+                body: "## Open questions\nnone".into(),
+                code: None,
+                agent: None,
+            },
+        )
+        .await
+        .unwrap();
+    w.svc
+        .release_task(&w.alice, &t, None, None, None, false)
+        .await
+        .unwrap();
+    create(&w, &t, &gid(1), &["pi", "claude"]).await;
+    claim(&w, &w.pi, &t, &gid(1), 0, &job(1)).await.unwrap();
+    w.svc
+        .release_task_job(
+            &w.pi,
+            &t,
+            Some(TaskState::Review),
+            None,
+            Some(&handoff(&job(1), "## Open questions\nWhich colour?")),
+            false,
+            Some(&job(1)),
+            None,
+        )
+        .await
+        .unwrap();
+    let hs = w.svc.list_handoffs(&w.alice, &t, 10).await.unwrap();
+    assert_eq!(hs[0].group.as_deref(), Some(gid(1).as_str()));
+    assert_eq!(hs[1].id, h0.id);
+    assert_eq!(hs[1].group, None);
+
+    // get_task's latest handoff.
+    let d = w.svc.get_task(&w.alice, &t).await.unwrap();
+    assert_eq!(d.latest_handoff.unwrap().id, h0.id);
+    // The next slot's claim: the handoff the dispatch prompt would carry.
+    let (_, latest) = w
+        .svc
+        .claim_task_with_handoff_in(
+            &w.claude,
+            &t,
+            None,
+            Some(&agent(&job(2))),
+            Some(&GroupClaim {
+                group: gid(1),
+                slot: 1,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(latest.unwrap().id, h0.id);
+    release(&w, &w.claude, &t, &job(2), None, true).await.unwrap();
+    // pickup's claim once the group is finished.
+    assert_eq!(group_of(&w, &t).await.state, GroupState::Finished);
+    let (_, latest) = w
+        .svc
+        .claim_task_with_handoff(&w.alice, &t, None, None)
+        .await
+        .unwrap();
+    assert_eq!(latest.unwrap().id, h0.id);
+    // Attention's open questions come from the task's handoff, not the
+    // group's.
+    let items = w
+        .svc
+        .attention(&w.alice, None)
+        .await
+        .unwrap();
+    assert!(
+        !items
+            .iter()
+            .any(|i| i.detail.as_deref().is_some_and(|d| d.contains("colour"))),
+        "a group handoff's open questions reached attention"
+    );
+}
+
+// ---- section 4 refusals and cancel -----------------------------------------
+
+#[tokio::test]
+async fn done_is_refused_while_a_group_is_open_or_abandoning() {
+    let w = world().await;
+    let t = task(&w).await;
+    create(&w, &t, &gid(1), &["pi", "claude"]).await;
+    let done = TaskPatch {
+        state: Some(TaskState::Done),
+        force: true,
+        ..Default::default()
+    };
+    // Open, between jobs.
+    conflict(
+        w.svc.update_task(&w.alice, &t, done.clone()).await,
+        "cannot move to done",
+    );
+    // A job holds the lease: complete_task, a release to done (forced and
+    // not) and update_task are refused.
+    claim(&w, &w.pi, &t, &gid(1), 0, &job(1)).await.unwrap();
+    conflict(
+        w.svc.complete_task(&w.pi, &t, "done", None, None).await,
+        "cannot move to done",
+    );
+    conflict(
+        w.svc
+            .release_task(&w.pi, &t, Some(TaskState::Done), None, None, false)
+            .await,
+        "cannot move to done",
+    );
+    conflict(
+        w.svc
+            .release_task(&w.alice, &t, Some(TaskState::Done), None, None, true)
+            .await,
+        "cannot move to done",
+    );
+    conflict(
+        w.svc.update_task(&w.alice, &t, done.clone()).await,
+        "cannot move to done",
+    );
+    // Abandoning.
+    w.svc.abandon_group(&w.lead, &gid(1), "stop").await.unwrap();
+    conflict(
+        w.svc.complete_task(&w.pi, &t, "done", None, None).await,
+        "cannot move to done",
+    );
+    // Once abandoned, done is allowed.
+    release(&w, &w.pi, &t, &job(1), None, true).await.unwrap();
+    w.svc.update_task(&w.alice, &t, done).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_move_to_canceled_abandons_the_group() {
+    let w = world().await;
+    // update_task with state canceled, while a job holds the lease.
+    let t = task(&w).await;
+    create(&w, &t, &gid(1), &["pi", "claude"]).await;
+    claim(&w, &w.pi, &t, &gid(1), 0, &job(1)).await.unwrap();
+    w.svc
+        .update_task(
+            &w.alice,
+            &t,
+            TaskPatch {
+                state: Some(TaskState::Canceled),
+                force: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        states(&w, &t).await,
+        (GroupState::Abandoned, vec![SlotState::Claimed])
+    );
+    assert_eq!(events(&w, &t, "group_abandoned").await, 1);
+
+    // release_task to canceled, by the holder.
+    let t = task(&w).await;
+    create(&w, &t, &gid(2), &["pi", "claude"]).await;
+    claim(&w, &w.pi, &t, &gid(2), 0, &job(2)).await.unwrap();
+    w.svc
+        .release_task(&w.alice, &t, Some(TaskState::Canceled), None, None, true)
+        .await
+        .unwrap();
+    assert_eq!(group_of(&w, &t).await.state, GroupState::Abandoned);
+}
+
+// ---- group state transitions ----------------------------------------------
+
+#[tokio::test]
+async fn abandon_an_open_group_without_a_lease() {
+    let w = world().await;
+    let t = task(&w).await;
+    create(&w, &t, &gid(1), &["pi", "claude"]).await;
+    let g = w.svc.abandon_group(&w.lead, &gid(1), "wrong base").await.unwrap();
+    assert_eq!(g.state, GroupState::Abandoned);
+    assert!(g.slots.is_empty(), "planned slots are dropped");
+    assert_eq!(events(&w, &t, "group_abandoned").await, 1);
+    // Idempotent once abandoned.
+    w.svc.abandon_group(&w.lead, &gid(1), "again").await.unwrap();
+    assert_eq!(events(&w, &t, "group_abandoned").await, 1);
+    // add_group_jobs on an abandoned group.
+    conflict(
+        w.svc
+            .add_group_jobs(&w.lead, &gid(1), "r1", &["pi".into()], None)
+            .await,
+        "abandoned",
+    );
+    // A new group may follow.
+    create(&w, &t, &gid(2), &["pi"]).await;
+}
+
+/// `abandoning` becomes `abandoned` in each transaction that clears the
+/// task's lease.
+#[tokio::test]
+async fn a_pending_abandon_is_applied_when_the_lease_clears() {
+    #[derive(Debug, Clone, Copy)]
+    enum Clear {
+        Release,
+        ForcedRelease,
+        Sweep,
+        UpdateState,
+        CompleteToReview,
+        RepeatAbandonWithoutLease,
+    }
+    for (n, how) in [
+        Clear::Release,
+        Clear::ForcedRelease,
+        Clear::Sweep,
+        Clear::UpdateState,
+        Clear::CompleteToReview,
+        Clear::RepeatAbandonWithoutLease,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let w = world().await;
+        let t = task(&w).await;
+        let g = gid(n as u32);
+        create(&w, &t, &g, &["pi", "claude"]).await;
+        claim(&w, &w.pi, &t, &g, 0, &job(1)).await.unwrap();
+        w.svc.abandon_group(&w.lead, &g, "stop").await.unwrap();
+        // A repeat while the lease is held changes nothing.
+        let again = w.svc.abandon_group(&w.lead, &g, "stop").await.unwrap();
+        assert_eq!(again.state, GroupState::Abandoning, "{how:?}");
+        match how {
+            Clear::Release => release(&w, &w.pi, &t, &job(1), None, true).await.unwrap(),
+            Clear::ForcedRelease => {
+                w.svc
+                    .release_task(&w.alice, &t, None, None, None, true)
+                    .await
+                    .unwrap();
+            }
+            Clear::Sweep => sweep_after_expiry(&w).await,
+            Clear::UpdateState => {
+                w.svc
+                    .update_task(
+                        &w.alice,
+                        &t,
+                        TaskPatch {
+                            state: Some(TaskState::Blocked),
+                            force: true,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+            Clear::CompleteToReview => {
+                w.svc
+                    .complete_task(&w.pi, &t, "over to review", Some(TaskState::Review), None)
+                    .await
+                    .unwrap();
+            }
+            Clear::RepeatAbandonWithoutLease => {
+                // A lease cleared outside the transactions above (none
+                // exists today): the repeated abandon_group applies it.
+                sqlx::query("UPDATE tasks SET lease_actor_id = NULL, lease_expires_at = NULL")
+                    .execute(w.svc.pool())
+                    .await
+                    .unwrap();
+                w.svc.abandon_group(&w.lead, &g, "stop").await.unwrap();
+            }
+        }
+        let grp = group_of(&w, &t).await;
+        assert_eq!(grp.state, GroupState::Abandoned, "{how:?}");
+        assert_eq!(grp.slots.len(), 1, "{how:?}: the planned slot is dropped");
+        assert_eq!(events(&w, &t, "group_abandoned").await, 1, "{how:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_abandoning_group_never_finishes() {
+    let w = world().await;
+    let t = task(&w).await;
+    create(&w, &t, &gid(1), &["pi"]).await;
+    claim(&w, &w.pi, &t, &gid(1), 0, &job(1)).await.unwrap();
+    w.svc.abandon_group(&w.lead, &gid(1), "stop").await.unwrap();
+    // The release ends the last slot and applies the abandon.
+    release(&w, &w.pi, &t, &job(1), None, true).await.unwrap();
+    assert_eq!(
+        states(&w, &t).await,
+        (GroupState::Abandoned, vec![SlotState::Ended])
+    );
+}
+
+#[tokio::test]
+async fn a_finished_group() {
+    let w = world().await;
+    let t = task(&w).await;
+    create(&w, &t, &gid(1), &["pi"]).await;
+    claim(&w, &w.pi, &t, &gid(1), 0, &job(1)).await.unwrap();
+    release(&w, &w.pi, &t, &job(1), None, true).await.unwrap();
+    assert_eq!(group_of(&w, &t).await.state, GroupState::Finished);
+    // No event marks the finish.
+    assert_eq!(events(&w, &t, "group_finished").await, 0);
+
+    // A finished group allows a single claim (pickup), and while that lease
+    // is set, abandon_group is refused.
+    w.svc.claim_task(&w.alice, &t, None, None).await.unwrap();
+    conflict(
+        w.svc.abandon_group(&w.lead, &gid(1), "close").await,
+        "has a lease",
+    );
+    // add_group_jobs is refused while the task has a lease.
+    conflict(
+        w.svc
+            .add_group_jobs(&w.lead, &gid(1), "r1", &["claude".into()], None)
+            .await,
+        "has a lease",
+    );
+    w.svc
+        .release_task(&w.alice, &t, None, None, None, false)
+        .await
+        .unwrap();
+
+    // add_group_jobs reopens it.
+    let added = w
+        .svc
+        .add_group_jobs(&w.lead, &gid(1), "r1", &["claude".into()], None)
+        .await
+        .unwrap();
+    assert_eq!(added.slots, [1]);
+    assert_eq!(added.group.state, GroupState::Open);
+    claim(&w, &w.claude, &t, &gid(1), 1, &job(2)).await.unwrap();
+    release(&w, &w.claude, &t, &job(2), None, true).await.unwrap();
+    assert_eq!(group_of(&w, &t).await.state, GroupState::Finished);
+
+    // A finished group with no selection is abandoned with no lease.
+    let g = w.svc.abandon_group(&w.lead, &gid(1), "close").await.unwrap();
+    assert_eq!(g.state, GroupState::Abandoned);
+    assert_eq!(events(&w, &t, "group_abandoned").await, 1);
+}
+
+#[tokio::test]
+async fn a_finished_group_does_not_reopen_beside_a_live_group() {
+    let w = world().await;
+    let t = task(&w).await;
+    create(&w, &t, &gid(1), &["pi"]).await;
+    claim(&w, &w.pi, &t, &gid(1), 0, &job(1)).await.unwrap();
+    release(&w, &w.pi, &t, &job(1), None, true).await.unwrap();
+    // A finished group with no selection does not block a new group.
+    create(&w, &t, &gid(2), &["claude"]).await;
+    conflict(
+        w.svc
+            .add_group_jobs(&w.lead, &gid(1), "r1", &["claude".into()], None)
+            .await,
+        "has another attempt group",
+    );
+}
+
+#[tokio::test]
+async fn a_group_with_a_selection_takes_no_abandon_or_jobs() {
+    let w = world().await;
+    let t = task(&w).await;
+    create(&w, &t, &gid(1), &["pi"]).await;
+    claim(&w, &w.pi, &t, &gid(1), 0, &job(1)).await.unwrap();
+    release(&w, &w.pi, &t, &job(1), None, true).await.unwrap();
+    // select_attempt is a later task; insert its row directly.
+    let actor_id: String = sqlx::query_scalar("SELECT created_by FROM attempt_groups")
+        .fetch_one(w.svc.pool())
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO group_selections (id, group_id, actor_id, ranking, reason, created_at) \
+         VALUES ('s1', ?, ?, '[]', 'none fit', 0)",
+    )
+    .bind(gid(1))
+    .bind(actor_id)
+    .execute(w.svc.pool())
+    .await
+    .unwrap();
+    assert!(group_of(&w, &t).await.selected);
+    conflict(
+        w.svc.abandon_group(&w.lead, &gid(1), "close").await,
+        "has a selection",
+    );
+    conflict(
+        w.svc
+            .add_group_jobs(&w.lead, &gid(1), "r1", &["pi".into()], None)
+            .await,
+        "has a selection",
+    );
+}
+
+// ---- add_group_jobs ---------------------------------------------------------
+
+#[tokio::test]
+async fn add_group_jobs_is_idempotent_on_request() {
+    let w = world().await;
+    let t = task(&w).await;
+    create(&w, &t, &gid(1), &["pi"]).await;
+    let a = w
+        .svc
+        .add_group_jobs(&w.lead, &gid(1), "r1", &["claude".into(), "pi".into()], None)
+        .await
+        .unwrap();
+    assert_eq!(a.slots, [1, 2]);
+    // A repeat returns the same slots and adds none.
+    let b = w
+        .svc
+        .add_group_jobs(&w.lead, &gid(1), "r1", &["claude".into(), "pi".into()], None)
+        .await
+        .unwrap();
+    assert_eq!(b.slots, [1, 2]);
+    assert_eq!(b.group.slots.len(), 3);
+    assert_eq!(events(&w, &t, "group_jobs_added").await, 1);
+    // Other arguments under the same request are refused.
+    conflict(
+        w.svc
+            .add_group_jobs(&w.lead, &gid(1), "r1", &["claude".into()], None)
+            .await,
+        "other arguments",
+    );
+    // The repeat is answered before the lease check.
+    claim(&w, &w.pi, &t, &gid(1), 0, &job(1)).await.unwrap();
+    w.svc
+        .add_group_jobs(&w.lead, &gid(1), "r1", &["claude".into(), "pi".into()], None)
+        .await
+        .unwrap();
+    // A new request while the lease is set is refused.
+    conflict(
+        w.svc
+            .add_group_jobs(&w.lead, &gid(1), "r2", &["pi".into()], None)
+            .await,
+        "has a lease",
+    );
+}
+
+#[tokio::test]
+async fn replaces_moves_a_slot_to_replaced() {
+    let w = world().await;
+    let t = task(&w).await;
+    create(&w, &t, &gid(1), &["pi", "pi", "pi", "pi"]).await;
+
+    // claimed, with the lease null: a dead supervisor whose lease was swept.
+    claim(&w, &w.pi, &t, &gid(1), 0, &job(1)).await.unwrap();
+    sweep_after_expiry(&w).await;
+    let a = w
+        .svc
+        .add_group_jobs(&w.lead, &gid(1), "r1", &["pi".into()], Some(&job(1)))
+        .await
+        .unwrap();
+    assert_eq!(a.group.slots[0].state, SlotState::Replaced);
+    let new = a.group.slots.iter().find(|s| s.slot == a.slots[0]).unwrap();
+    assert_eq!(new.replaces_job_id.as_deref(), Some(job(1).as_str()));
+    assert_eq!(new.state, SlotState::Planned);
+
+    // canceled.
+    claim(&w, &w.pi, &t, &gid(1), 1, &job(2)).await.unwrap();
+    release(&w, &w.pi, &t, &job(2), Some(JobOutcome::Canceled), false)
+        .await
+        .unwrap();
+    let a = w
+        .svc
+        .add_group_jobs(&w.lead, &gid(1), "r2", &["pi".into()], Some(&job(2)))
+        .await
+        .unwrap();
+    assert_eq!(a.group.slots[1].state, SlotState::Replaced);
+
+    // ended with a failed attempt.
+    claim(&w, &w.pi, &t, &gid(1), 2, &job(3)).await.unwrap();
+    w.svc
+        .record_attempt(&w.pi, &attempt(&t, Some(&job(3)), AttemptOutcome::Failed))
+        .await
+        .unwrap();
+    release(&w, &w.pi, &t, &job(3), None, true).await.unwrap();
+    let a = w
+        .svc
+        .add_group_jobs(&w.lead, &gid(1), "r3", &["pi".into()], Some(&job(3)))
+        .await
+        .unwrap();
+    assert_eq!(a.group.slots[2].state, SlotState::Replaced);
+
+    // ended with a succeeded attempt: refused.
+    claim(&w, &w.pi, &t, &gid(1), 3, &job(4)).await.unwrap();
+    w.svc
+        .record_attempt(&w.pi, &attempt(&t, Some(&job(4)), AttemptOutcome::Succeeded))
+        .await
+        .unwrap();
+    release(&w, &w.pi, &t, &job(4), None, true).await.unwrap();
+    conflict(
+        w.svc
+            .add_group_jobs(&w.lead, &gid(1), "r4", &["pi".into()], Some(&job(4)))
+            .await,
+        "succeeded attempt",
+    );
+    // replaces with two workers is refused.
+    match w
+        .svc
+        .add_group_jobs(
+            &w.lead,
+            &gid(1),
+            "r5",
+            &["pi".into(), "pi".into()],
+            Some(&job(3)),
+        )
+        .await
+    {
+        Err(Error::Invalid(_)) => {}
+        other => panic!("replaces takes one worker: {other:?}"),
+    }
+}
+
+// ---- get_task --------------------------------------------------------------
+
+#[tokio::test]
+async fn get_task_shows_the_live_group_before_older_ones() {
+    let w = world().await;
+    let t = task(&w).await;
+    assert!(w.svc.get_task(&w.alice, &t).await.unwrap().group.is_none());
+    create(&w, &t, &gid(1), &["pi"]).await;
+    w.svc.abandon_group(&w.lead, &gid(1), "x").await.unwrap();
+    w.clock.advance(MINUTE);
+    create(&w, &t, &gid(2), &["claude"]).await;
+    let g = group_of(&w, &t).await;
+    assert_eq!(g.id, gid(2));
+    assert_eq!(g.base_commit, BASE);
+    assert_eq!(g.repo, REPO);
+}

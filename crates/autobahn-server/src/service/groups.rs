@@ -396,7 +396,16 @@ pub(crate) async fn check_slot_claim(
             .bind(slot)
             .fetch_optional(&mut *conn)
             .await?;
-    let (state, job) = row.ok_or_else(|| Error::NotFound(format!("slot {slot} of group {group}")))?;
+    let Some((state, job)) = row else {
+        // An abandoned group's planned slots are dropped.
+        if g.state() != GroupState::Open {
+            return Err(Error::Conflict(format!(
+                "group {group} is {}; no slot of it is started",
+                g.state
+            )));
+        }
+        return Err(Error::NotFound(format!("slot {slot} of group {group}")));
+    };
     match slot_state(&state) {
         SlotState::Claimed if job.as_deref() == Some(session) && g.state().is_live() => {
             Ok(SlotClaim::Reclaim)
