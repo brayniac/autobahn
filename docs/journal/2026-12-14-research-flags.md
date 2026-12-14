@@ -340,7 +340,57 @@ Round 15 on e8c04df (the same agent): all six fixes hold; verdict ready for
 the owner. One nit, answered in c02a36a: the `proposed: true` check
 was only in the upgrade order, not in the lead step or task 6.
 
+## Implementation task 1 (AB-545, branch task/ab-545)
+
+The server and web UI changes of the design's "Server and web UI", built
+as written. Where the code settled a detail, `docs/design.md` "Server and
+web UI" now lists it.
+
+- `files_flags`: migration `0018_files_flags.sql`,
+  `Service::set_actor_files_flags`, `autobahn-admin actor-flags`
+  (`crates/autobahn-server/src/main.rs`). Not on `Actor` or `whoami`: no
+  check reads it from the caller, only from a task's creator in SQL
+  (`OPEN_FLAG` in `service/mod.rs`).
+- `proposed` on `TaskFilter`, `search_tasks` and `GET /api/tasks`.
+- `project_brief`: `counts` and `inbox` (`Inbox` in `model.rs`, also in
+  `ProjectBriefShort`); `open_tasks` read with `proposed: false`;
+  `PROJECT_SELECT` and `WORKSTREAM_SELECT` count `proposed = 0` only;
+  `workstream_state_counts` leaves out `OPEN_PROPOSED`.
+- `recent_activity` gains `hide_proposed`, true for the brief only;
+  `activity_data` drops events whose task ref is in
+  `proposed_task_refs`, before `ACTIVITY_LIMIT`.
+- `attention` kind `proposed` adds `AND NOT OPEN_FLAG`; `status_badge`
+  takes the open-flag count for the Quiet reason only.
+- Board Inbox column and `?proposed=`, overview `research_flags`, Inbox
+  page `flags` (`open_flags_by_project`); `web/app.rs`, regenerated
+  `web/src/lib/types/api.ts`, the three Svelte pages and `web-dist`.
+
+Decided in the build:
+
+- `?proposed=true` shows the Inbox column alone and `?proposed=false`
+  hides it; an unknown value empties the board with a note, as an
+  unknown `?state=` does. The column is left out under `?ws=` or
+  `?state=`, as the design says, so `?proposed=true&state=ready` is an
+  empty board. Reopen if a lead needs the inbox filtered by workstream.
+- The Quiet reason names flags only when the project has no other open
+  task, as the design states; a project with backlog work and flags keeps
+  "N in backlog, nothing started".
+
+Tests: `crates/autobahn-server/tests/research_flags.rs` (9 tests,
+including the acceptance criterion and the research tool's two
+`search_tasks` calls), `actor_flags_through_the_binary` in `tests/cli.rs`,
+and the web tests in `web/test/`. Existing tests in `tests/intake.rs` and
+`tests/web.rs` were changed where they read a proposed task in the brief,
+the backlog column or the activity feed. Mutation check: removing the
+`attention` exclusion or the brief's event filter fails three of the nine
+tests.
+
+Measured once, debug build, in-memory SQLite: `project_brief` with 3,000
+hidden flag events and 25 work tasks took 16 ms. Not measured on the
+production database.
+
 ## Left to do
 
-- File the implementation tasks listed in the design, in its order; the
-  research tool's task goes in its own project.
+- Implementation tasks 2 to 9 in the design's order: `propose-tasks`, the
+  research tool's changes, the admin steps, the skills, the measurement,
+  `maintain` paging and the flag pass.

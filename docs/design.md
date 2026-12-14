@@ -197,8 +197,9 @@ can call.
 
 ## Research flags
 
-Status: design (AB-523), approved by the owner on 2026-12-14, not
-implemented. The owner chose to use proposed tasks as the inbox for flags
+Status: design (AB-523), approved by the owner on 2026-12-14. Implementation
+task 1, the server and web UI, is built (AB-545): the rest of "Server and
+web UI" below describes the code. Tasks 2 to 9 are not done. The owner chose to use proposed tasks as the inbox for flags
 and answered the remaining questions ("Owner decisions" below). The design
 for that choice follows the measured problem; the options weighed before
 the decision are kept after it as background, and the questions as put to
@@ -433,7 +434,28 @@ treatment under a label and actor setting of their own.
 
 ### Server and web UI
 
-All in `crates/autobahn-server` and the web UI it serves.
+All in `crates/autobahn-server` and the web UI it serves. Built in AB-545
+as described here, with these details settled in the code:
+
+- `files_flags` is migration 0018; `actor-flags` prints "files research
+  flags" or "does not file research flags". The flag test is `OPEN_FLAG`
+  and the open-proposed test `OPEN_PROPOSED` (`service/mod.rs`); the label
+  is `RESEARCH_FLAG_LABEL` there, not in `web/mod.rs`.
+- `inbox` is `{tasks, oldest_task, flags, oldest_flag}` (`Inbox` in
+  `model.rs`); the two times are RFC 3339 or null.
+- `recent_activity` takes `hide_proposed`; the brief passes true and
+  `GET /api/activity` false.
+- The board's Inbox column is the first column. `?proposed=true` shows it
+  alone, with up to 500 cards and a note past that; `?proposed=false`
+  leaves it out; any other value empties the board with a note. The
+  column is left out whenever `?ws=` or `?state=` is given.
+- The Inbox page's flags rows link to `/p/{KEY}?proposed=true`.
+- The Quiet reason with open flags and no open tasks reads "no open tasks,
+  N research flags" ("1 research flag" for one).
+- Measured once, debug build, in-memory database: `project_brief` past
+  3,000 hidden flag events took 16 ms
+  (`the_brief_gets_twenty_events_past_thousands_of_hidden_ones` in
+  `tests/research_flags.rs`, which prints it).
 
 - `search_tasks` and `GET /api/tasks` gain an additive `proposed` filter:
   `true` returns only proposed tasks, `false` only tasks that are not,
@@ -1433,7 +1455,8 @@ lease while the task is open and assigned to the viewer.
 Agents the owner did not start (a paper finder, the maintainer's triage
 worker) create tasks. Their tokens are for `held` actors, so no lead
 session or worker picks up such a task before someone trusted has looked at
-it (AB-155). it. The gate covers text as well as creation: nothing a held actor
+it (AB-155). The paper finder is not held yet: making it held is
+research-flags implementation task 4 ("Research flags"). The gate covers text as well as creation: nothing a held actor
 wrote into a task's title, body, acceptance or labels is claimable until a
 trusted actor has accepted it.
 
@@ -1533,14 +1556,20 @@ trusted actor has accepted it.
   reopen it.
 - `attention` lists open proposed tasks under kind `proposed`, oldest
   first by creation, with the creator in `why`. A declined task is not
-  listed.
+  listed, nor is a research flag (AB-545, "Research flags").
+- Open proposed tasks are the inbox (AB-545): `project_brief` leaves them
+  out of `open_tasks`, `by_workstream`, `counts` and every open-task count
+  and counts them in `inbox`; its `recent_events` leave out events of
+  proposed tasks, open or declined. `search_tasks` with `proposed: true`
+  lists them.
 - `get_task`, `search_tasks`, `project_brief` and the task write
   acknowledgements carry `proposed`. `whoami` shows the caller's `intake`.
 - Changing an actor's intake (`actor-intake`) affects tasks created and
   edits made after it. Tasks already proposed stay proposed until accepted.
 
 The setting is per actor, not per project. The web UI (AB-6) is read-only
-and will show proposed tasks as an inbox; triage is through MCP.
+and shows proposed tasks on the Inbox page and the board's Inbox column;
+triage is through MCP.
 
 ## Handoffs
 
@@ -10627,24 +10656,24 @@ The app:
 
 | Route | Page |
 |---|---|
-| `/` | One row per project, active or not: a status badge, tasks in backlog, ready, in progress, review and blocked, proposed tasks, attention items, last activity as a relative time, and notional spend over the period (`?days=`, default 30). Below the table, the three heatmaps across every visible project. Served by the Svelte app (`web/src/pages/Overview.svelte`, heatmaps in `web/src/lib/Heatmap.svelte`); the badge, its reason and the relative last-activity time are decided in Rust (`status_badge`, `rel_age`) and reach the page as data. |
-| `/p/{KEY}` | Board by state (backlog, ready, in_progress, review, blocked) with ref, title, priority, labels, assignee or lease holder, a `proposed` tag, and the creator when that actor is held; workstreams; recent activity; docs. A task with a workstream shows the workstream's name as a coloured label linking to `/p/{KEY}?ws={slug}`; the colour is the workstream's position by creation time (then slug) in a fixed ten-colour palette, the same on the board, legend and task page, so the first ten workstreams of a project never share one. `?ws={slug}` shows only that workstream's tasks, with a heading that links back to the unfiltered board; `?ws=-` shows the tasks with no workstream (`-` cannot be a slug, so `?ws=none` is a workstream whose slug is `none`); a slug that names no workstream in the project gives an empty board with a note, not an error. Each column shows up to 20 cards, by priority then last update, from one `search_tasks` call per column (not the brief's 100-task list); a column with more ends in a "+N more" link to `?state={state}`. `?state=` shows that one column with up to 500 cards and says so when it has more; it combines with `?ws=`, and a value that is not a column gives an empty board with a note. Column counts are the project's tasks per state, or the workstream's under `?ws=`. The workstreams table is a legend: each workstream's coloured label (goal on hover) with open and done counts, linking to the filtered board. Below the board and the legend, a usage section for the period (`?days=`, default 30; the period links keep a known `?ws=` and `?state=`): spend per day by kind (chart), spend by kind, by model and worker, the top 10 tasks by spend, and the three heatmaps for the project. Served by the Svelte app (`web/src/pages/Project.svelte`); the shell carries `ProjectData` (the board's columns and cards with each workstream's palette index, the legend, the usage `Report`, the heatmaps, the period links, the recent events and the docs). `workstream_colors` stays in Rust. |
+| `/` | One row per project, active or not: a status badge, tasks in backlog, ready, in progress, review and blocked (open proposed tasks left out), proposed tasks that are not research flags, open research flags, attention items, last activity as a relative time, and notional spend over the period (`?days=`, default 30). Below the table, the three heatmaps across every visible project. Served by the Svelte app (`web/src/pages/Overview.svelte`, heatmaps in `web/src/lib/Heatmap.svelte`); the badge, its reason and the relative last-activity time are decided in Rust (`status_badge`, `rel_age`) and reach the page as data. |
+| `/p/{KEY}` | Board by state (backlog, ready, in_progress, review, blocked), after an Inbox column of the open proposed tasks (left out of backlog), with ref, title, priority, labels, assignee or lease holder, a `proposed` tag, and the creator when that actor is held; workstreams; recent activity; docs. A task with a workstream shows the workstream's name as a coloured label linking to `/p/{KEY}?ws={slug}`; the colour is the workstream's position by creation time (then slug) in a fixed ten-colour palette, the same on the board, legend and task page, so the first ten workstreams of a project never share one. `?ws={slug}` shows only that workstream's tasks, with a heading that links back to the unfiltered board; `?ws=-` shows the tasks with no workstream (`-` cannot be a slug, so `?ws=none` is a workstream whose slug is `none`); a slug that names no workstream in the project gives an empty board with a note, not an error. Each column shows up to 20 cards, by priority then last update, from one `search_tasks` call per column (not the brief's 100-task list); a column with more ends in a "+N more" link to `?state={state}`. `?state=` shows that one column with up to 500 cards and says so when it has more; it combines with `?ws=`, and a value that is not a column gives an empty board with a note. The Inbox column shows only with neither `?ws=` nor `?state=`; its "+N more" links to `?proposed=true`, which shows the Inbox column alone with up to 500 cards; `?proposed=false` leaves it out. Recent activity leaves out events of proposed tasks. Column counts are the project's tasks per state, or the workstream's under `?ws=`. The workstreams table is a legend: each workstream's coloured label (goal on hover) with open and done counts, linking to the filtered board. Below the board and the legend, a usage section for the period (`?days=`, default 30; the period links keep a known `?ws=` and `?state=`): spend per day by kind (chart), spend by kind, by model and worker, the top 10 tasks by spend, and the three heatmaps for the project. Served by the Svelte app (`web/src/pages/Project.svelte`); the shell carries `ProjectData` (the board's columns and cards with each workstream's palette index, the legend, the usage `Report`, the heatmaps, the period links, the recent events and the docs). `workstream_colors` stays in Rust. |
 | `/p/{KEY}/about` | The project's summary, rendered as markdown, and a link back to `/p/{KEY}`. Linked from the project page only when the summary is not empty. With an empty summary the page says "No summary." Served by the Svelte app (`web/src/pages/About.svelte`); the server renders the markdown and the page inserts it with `{@html}`. |
-| `/inbox` | Proposed tasks, newest first, across projects, with creator and the first 300 characters of the body. Served by the Svelte app (`web/src/pages/Inbox.svelte`). |
+| `/inbox` | Proposed tasks that are not research flags, newest first, across projects, with creator and the first 300 characters of the body; then a "Research flags" table, one row per project with its open flags, the age of the oldest and a link to `/p/{KEY}?proposed=true`. Served by the Svelte app (`web/src/pages/Inbox.svelte`). |
 | `/t/{KEY-N}` | Body, acceptance, handoffs (markdown), attempts with review verdicts and findings and each attempt's tokens and notional cost, usage totals with a link to the attempts table, history. A task with a workstream shows the workstream's label next to its state and priority, linking to the filtered board. |
 | `/d/{KEY}/{path}` | One project doc, rendered. Served by the Svelte app (`web/src/pages/Doc.svelte`) like the about page. |
-| `/activity?hours=N` | The catch-up feed for the last N hours (default 24, at most 720), newest first, 1000 events at most. `catch_up` pages oldest first and the page reads at most 20 pages of 1000: when the window has more events than that, it shows the 1000 events up to the last one read, not the newest, and says so. A `?hours=` that is not an integer answers 400; one outside 1 to 720 is clamped. Served by the Svelte app (`web/src/pages/Activity.svelte`). |
+| `/activity?hours=N` | The catch-up feed for the last N hours (default 24, at most 720), newest first, 1000 events at most, leaving out events of proposed tasks (open or declined) before that limit. `catch_up` pages oldest first and the page reads at most 20 pages of 1000: when the window has more events than that, it shows the 1000 events up to the last one read, not the newest, and says so. A `?hours=` that is not an integer answers 400; one outside 1 to 720 is clamped. Served by the Svelte app (`web/src/pages/Activity.svelte`). |
 | `/usage?days=N` | Notional spend over the last N UTC days, today included (default 30; 7, 30, 90 and 365 offered; 1 to 365 accepted): by project (attempts, reviews, lead sessions, the unattributed part of lead), per day by kind (chart), by kind, by model and worker, and the top 20 tasks by spend, each linked to `/t/{REF}`; and the model scorecard for the same period (see "Rollups"). |
 
 JSON endpoints, beside the pages and under the same Host check, no token:
 
 | Route | Data |
 |---|---|
-| `/inbox.json` | The inbox's data, as embedded in `/inbox`: `items`, each with `reference`, `project`, `title`, `creator`, `created` and `excerpt`. |
+| `/inbox.json` | The inbox's data, as embedded in `/inbox`: `items`, each with `reference`, `project`, `title`, `creator`, `created` and `excerpt`, and `flags`, each with `project`, `count`, `oldest`, `oldest_age` and `href`. |
 | `/activity.json?hours=N` | The activity page's data, as embedded in `/activity`: `hours` (after clamping), `dropped_older`, `stopped_at` (the time of the newest event shown when the read stopped early, else null), `events_read_max`, `limit`, and `items`, each with `at`, `actor`, `kind`, `project`, `task`, `task_title`, `data`, `handoff_title` and `left_to_do`. Hidden projects' events are left out. |
 | `/p/{KEY}/about.json` | The about page's data: `key`, `name` and `summary_html` (the summary through `markdown::render`, or null when the summary is empty). A hidden or missing key answers 404. |
 | `/d.json/{KEY}/{path}` | The doc page's data: `title`, `project`, `path`, `version`, `updated_by`, `updated_at` and `html` (the body through `markdown::render`). The prefix is `/d.json/` because a doc path may itself end in `.json`. A hidden project or a missing doc answers 404. |
-| `/overview.json?days=N` | The overview's data, as embedded in `/`: `period` (`days`, `from`, `to`), `projects` (in page order; each with `key`, `name`, `customer`, `badge` with `label`, `class` and `reason`, the task counts, `proposed`, `attention`, `last_activity`, `last_activity_at` or null, and `spend_usd`) and `heatmaps` (as `/heatmaps.json`). Hidden projects are left out of the rows and the heatmap sums. |
+| `/overview.json?days=N` | The overview's data, as embedded in `/`: `period` (`days`, `from`, `to`), `projects` (in page order; each with `key`, `name`, `customer`, `badge` with `label`, `class` and `reason`, the task counts, `proposed`, `research_flags`, `attention`, `last_activity`, `last_activity_at` or null, and `spend_usd`) and `heatmaps` (as `/heatmaps.json`). Hidden projects are left out of the rows and the heatmap sums. |
 | `/usage.json?days=N` | The `/usage` page's figures. |
 | `/heatmaps.json` | The overview's heatmaps: events, completions, notional cost and tokens per UTC day over the last 365 days, across visible projects. |
 | `/p/{KEY}/usage.json?days=N` | The project page's usage section: `usage` (as `/usage.json`, for the one project, top 10 tasks) and `heatmaps`. A hidden key answers 404, like a missing one. |
@@ -10711,7 +10740,8 @@ in this order:
    waits on something else, so the owner cannot act on it yet: it counts
    once it is unblocked. The reason counts them as "N owner decision(s)" and
    "N proposed", in that order. `blocked` is not one of them; it is a later
-   rule.
+   rule. A research flag is not a `proposed` item (AB-545), so open flags do
+   not set this badge.
 3. With lead (indigo): no kind above, and at least one item of kind
    `review`, `failed_attempt`, `open_questions` or `lease_expired`, in that
    order in the reason. An `open_questions` item is a handoff's Open
@@ -10729,7 +10759,9 @@ in this order:
 4. Moving (green): at least one task in progress.
 5. Waiting (amber): at least one blocked task and nothing above.
 6. Ready (blue): at least one ready task with nobody on it.
-7. Quiet (grey): none of the above.
+7. Quiet (grey): none of the above. The counts these rules read leave out
+   open proposed tasks; a project whose only open tasks are research flags
+   reads "no open tasks, N research flags".
 
 Needs you and With lead count the attention list the page already reads,
 plus the tasks labelled `needs-owner` that are not done, canceled or
