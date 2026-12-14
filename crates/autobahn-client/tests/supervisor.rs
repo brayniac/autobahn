@@ -442,16 +442,23 @@ async fn wait_file(p: &Path, secs: u64) {
     }
 }
 
-/// Wait for a file outside the job's directory, such as a pause point's
-/// `.paused`, and say where job `id` is if it does not appear.
-async fn wait_job_file(s: &Setup, id: &str, p: &Path, secs: u64) {
+/// Call `d`'s finder for job `id` until the recovery it starts reaches a
+/// pause point (`<tmp>/pause.paused`). One call is not enough: the finder
+/// takes `supervisor.lock` with a non-blocking `flock` and starts nothing if
+/// the lock is held at that instant, for example by a supervisor that a
+/// test hook has not finished killing yet. A client's next `job_status` or
+/// `wait` would find the job again; a test that waits for the pause must
+/// do the same.
+async fn find_until_paused(d: &Dispatcher, s: &Setup, id: &str, secs: u64) {
+    let paused = s.tmp.path().join("pause.paused");
     let t = std::time::Instant::now();
-    while !p.exists() {
+    while !paused.exists() {
         if t.elapsed() >= Duration::from_secs(secs) {
             let report = job_report(&s.tmp.path().join("state"), id);
-            panic!("{} did not appear in {secs} s{report}", p.display());
+            panic!("{} did not appear in {secs} s{report}", paused.display());
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        let _ = d.job(id).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 
@@ -475,7 +482,16 @@ fn job_report(state: &Path, id: &str) -> String {
         .chars()
         .skip(log.chars().count().saturating_sub(2000))
         .collect();
-    format!("\njob {id}: phase {phase}, error {error}; supervisor.log ends:\n{tail}")
+    let more = st
+        .as_ref()
+        .map(|v| {
+            format!(
+                "owner {}, recovering_from {}, warnings {}",
+                v["owner"], v["recovering_from"], v["job"]["warnings"]
+            )
+        })
+        .unwrap_or_default();
+    format!("\njob {id}: phase {phase}, error {error}, {more}; supervisor.log ends:\n{tail}")
 }
 
 /// Whether `pid` is a running process. A zombie counts as gone: on Linux the
@@ -7467,8 +7483,7 @@ async fn a_same_actor_claim_racing_the_reclaim_is_left_alone() {
     let mut b = D::new(gated(&s));
     b.hooks.pause = Some(("after_reclaim".into(), p.clone()));
     let d2 = b.build(&s);
-    d2.job(&job.id).await.unwrap();
-    wait_file(&s.tmp.path().join("pause.paused"), 30).await;
+    find_until_paused(&d2, &s, &job.id, 30).await;
     let c: Value = worker_tracker(&s)
         .call(
             "claim_task",
@@ -7642,25 +7657,9 @@ async fn sigterm_to_a_recovery_outside_the_watch_is_recorded() {
     };
     // Dispatch's own wait may already have started the recovery.
     wait_file(&ctl(&s, &id).join("hook-exited-after_handoff_removed"), 30).await;
-    // The hook creates its file before it SIGKILLs the supervisor. A finder
-    // that runs in between finds `supervisor.lock` held, takes the job for
-    // live and starts no recovery, and nothing else starts one before the
-    // wait below ends. Call the finder once the supervisor has died, unless
-    // dispatch's wait has already started the recovery.
-    let paused = s.tmp.path().join("pause.paused");
-    let t = std::time::Instant::now();
-    while !paused.exists()
-        && autobahn_client::procs::try_lock_existing(&ctl(&s, &id).join("supervisor.lock"))
-            .unwrap()
-            .is_none()
-    {
-        assert!(t.elapsed() < Duration::from_secs(30), "the supervisor never died");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    if !paused.exists() {
-        let _ = d.job(&id).await;
-    }
-    wait_job_file(&s, &id, &paused, 30).await;
+    // The hook creates its file before it SIGKILLs the supervisor, so a
+    // finder can still find the lock held.
+    find_until_paused(&d, &s, &id, 30).await;
     kill(owner_pid(&s, &id), libc::SIGTERM);
     tokio::time::sleep(Duration::from_millis(300)).await;
     std::fs::write(&p, "").unwrap();
@@ -8077,8 +8076,7 @@ async fn a_schema1_job_is_upgraded_before_recovery() {
     let mut b = D::new(gated(&s));
     b.hooks.pause = Some(("before_watch".into(), pause.clone()));
     let d2 = b.build(&s);
-    d2.job(&job.id).await.unwrap();
-    wait_file(&s.tmp.path().join("pause.paused"), 30).await;
+    find_until_paused(&d2, &s, &job.id, 30).await;
     let st = state(&s, &job.id);
     assert_eq!(st["schema"], 2, "{st}");
     assert_eq!(st["stage1_owned"], true, "{st}");
@@ -8106,8 +8104,7 @@ async fn no_response_at_the_side_handoff_is_retried_by_the_next_recovery() {
     b.hooks.retry_first_delay_ms = Some(50);
     b.hooks.server_unreachable_while = Some(gone.clone());
     let d2 = b.build(&s);
-    d2.job(&job.id).await.unwrap();
-    wait_file(&s.tmp.path().join("pause.paused"), 30).await;
+    find_until_paused(&d2, &s, &job.id, 30).await;
     std::fs::write(&gone, "").unwrap();
     std::fs::write(&pause, "").unwrap();
     wait_lock_free(&s, &job.id, 10).await;
@@ -8473,8 +8470,7 @@ async fn no_response_during_recovery_from_stopping_is_retried() {
     b.hooks.retry_first_delay_ms = Some(50);
     b.hooks.server_unreachable_while = Some(gone.clone());
     let d2 = b.build(&s);
-    d2.job(&job.id).await.unwrap();
-    wait_file(&s.tmp.path().join("pause.paused"), 30).await;
+    find_until_paused(&d2, &s, &job.id, 30).await;
     std::fs::write(&gone, "").unwrap();
     std::fs::write(&pause, "").unwrap();
     wait_lock_free(&s, &job.id, 30).await;
@@ -8619,8 +8615,7 @@ async fn no_response_to_the_release_after_a_finish_error_is_retried() {
     b.hooks.retry_first_delay_ms = Some(50);
     b.hooks.server_unreachable_while = Some(gone.clone());
     let d2 = b.build(&s);
-    d2.job(&id).await.unwrap();
-    wait_file(&s.tmp.path().join("pause.paused"), 30).await;
+    find_until_paused(&d2, &s, &id, 30).await;
     std::fs::write(&gone, "").unwrap();
     std::fs::write(&pause, "").unwrap();
     wait_lock_free(&s, &id, 30).await;
@@ -8720,8 +8715,7 @@ async fn no_response_to_the_release_from_dispatching_is_retried() {
     b.hooks.retry_first_delay_ms = Some(50);
     b.hooks.server_unreachable_while = Some(gone.clone());
     let d2 = b.build(&s);
-    d2.job(&id).await.unwrap();
-    wait_file(&s.tmp.path().join("pause.paused"), 30).await;
+    find_until_paused(&d2, &s, &id, 30).await;
     std::fs::write(&gone, "").unwrap();
     std::fs::write(&pause, "").unwrap();
     wait_lock_free(&s, &id, 30).await;
