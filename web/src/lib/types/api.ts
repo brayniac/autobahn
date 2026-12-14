@@ -1,7 +1,11 @@
 // Generated from crates/autobahn-server/src/web/app.rs by ts-rs. Do not edit.
 // Regenerate: UPDATE_TS_BINDINGS=1 cargo test -p autobahn-server --lib ts_bindings
 
-export type InboxData = { items: Array<InboxItem>, };
+export type InboxData = { items: Array<InboxItem>, 
+/**
+ * Projects with open research flags, by key.
+ */
+flags: Array<InboxFlags>, };
 
 export type InboxItem = { 
 /**
@@ -24,6 +28,28 @@ created: string,
  * The body's first characters, trimmed (`EXCERPT_CHARS`).
  */
 excerpt: string, };
+
+export type InboxFlags = { 
+/**
+ * The project key.
+ */
+project: string, 
+/**
+ * Open research flags.
+ */
+count: number, 
+/**
+ * The oldest flag's creation time, formatted by `ts::fmt` (UTC).
+ */
+oldest: string, 
+/**
+ * `rel_age` of `oldest`.
+ */
+oldest_age: string, 
+/**
+ * The project's board with only its Inbox column, `/p/KEY?proposed=true`.
+ */
+href: string, };
 
 export type ActivityData = { 
 /**
@@ -277,7 +303,15 @@ export type OverviewRow = { key: string, name: string,
 /**
  * The customer's slug, in the project link's `title`.
  */
-customer: string, badge: OverviewBadge, backlog: number, ready: number, in_progress: number, review: number, blocked: number, proposed: number, attention: number, 
+customer: string, badge: OverviewBadge, backlog: number, ready: number, in_progress: number, review: number, blocked: number, 
+/**
+ * Open proposed tasks that are not research flags, from `attention`.
+ */
+proposed: number, 
+/**
+ * Open research flags, from the brief's `inbox`.
+ */
+research_flags: number, attention: number, 
 /**
  * `rel_age` of the last event: "just now", "N min ago", ... or "never".
  */
@@ -329,7 +363,22 @@ state_clear_href: string,
  * Set when `?state=` names no column (the board is empty), or has more
  * tasks than the board lists.
  */
-state_note: string | null, columns: Array<BoardColumn>, 
+state_note: string | null, 
+/**
+ * `?proposed=` as shown above the board: "Inbox only" for `true`,
+ * "Inbox hidden" for `false`, or an unknown value as given. `None`
+ * without `?proposed=`.
+ */
+proposed_filter: string | null, 
+/**
+ * The board without `?proposed=`, keeping a known `?ws=` and `?state=`.
+ */
+proposed_clear_href: string, 
+/**
+ * Set when `?proposed=` is not `true` or `false` (the board is empty),
+ * or the inbox has more tasks than the board lists.
+ */
+proposed_note: string | null, columns: Array<BoardColumn>, 
 /**
  * The workstream legend, in creation order.
  */
@@ -343,10 +392,15 @@ usage: Report, heatmaps: Heatmaps,
  */
 period_links: Array<PeriodLink>, events: Array<EventRow>, docs: Array<DocRow>, };
 
-export type BoardColumn = { title: string, 
+export type BoardColumn = { 
+/**
+ * The state's title, or "Inbox" for the open proposed tasks (first,
+ * on a board with neither `?ws=` nor `?state=`).
+ */
+title: string, 
 /**
  * Tasks in this state (and in the `?ws=` workstream), which may exceed
- * `cards.len()`.
+ * `cards.len()`. Open proposed tasks count only in the Inbox column.
  */
 count: number, cards: Array<BoardCard>, 
 /**
@@ -361,7 +415,8 @@ export type MoreLink = {
  */
 count: number, 
 /**
- * `/p/KEY?state=<state>`, with `ws=` when the board has one.
+ * `/p/KEY?state=<state>`, with `ws=` when the board has one; for the
+ * Inbox column, `/p/KEY?proposed=true`.
  */
 href: string, };
 

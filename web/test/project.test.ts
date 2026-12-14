@@ -57,6 +57,9 @@ const DATA: ProjectData = {
   state_filter: null,
   state_clear_href: "/p/WEB",
   state_note: null,
+  proposed_filter: null,
+  proposed_clear_href: "/p/WEB",
+  proposed_note: null,
   columns: [
     {
       title: "Backlog",
@@ -239,6 +242,46 @@ describe("Project page", () => {
     const a = screen.getByRole("link", { name: "State: nope ✕" });
     expect(a.getAttribute("href")).toBe("/p/WEB?ws=log-in");
     expect(screen.getByText('no board column for state "nope"')).toBeTruthy();
+  });
+
+  it("draws the Inbox column and links to the rest of the inbox", () => {
+    const { container } = render(Project, {
+      data: {
+        ...DATA,
+        columns: [
+          {
+            title: "Inbox",
+            count: 25,
+            cards: [],
+            more: { count: 25, href: "/p/WEB?proposed=true" },
+          },
+          ...DATA.columns,
+        ],
+      },
+    });
+    expect(screen.getByText("Inbox (25)")).toBeTruthy();
+    const [inbox] = container.querySelectorAll(".col");
+    expect(
+      within(inbox as HTMLElement)
+        .getByRole("link", { name: "+25 more" })
+        .getAttribute("href"),
+    ).toBe("/p/WEB?proposed=true");
+  });
+
+  it("says the board shows only the inbox, with its note, and links back", () => {
+    render(Project, {
+      data: {
+        ...DATA,
+        proposed_filter: "Inbox only",
+        proposed_clear_href: "/p/WEB",
+        proposed_note: "Only the first 500 of 600 tasks are shown",
+      },
+    });
+    const a = screen.getByRole("link", { name: "Inbox only ✕" });
+    expect(a.getAttribute("href")).toBe("/p/WEB");
+    expect(
+      screen.getByText("Only the first 500 of 600 tasks are shown"),
+    ).toBeTruthy();
   });
 
   it("omits the About link without a summary and the repo without one", () => {

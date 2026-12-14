@@ -309,6 +309,17 @@ impl Service {
         Ok(qb.build_query_as().fetch_all(&self.pool).await?)
     }
 
+    /// The refs (`KEY-N`) of every proposed task `actor` can see, open or
+    /// declined. The web `/activity` page hides their events.
+    pub async fn proposed_task_refs(&self, actor: &Actor) -> Result<Vec<String>> {
+        let mut qb = QueryBuilder::<Sqlite>::new(
+            "SELECT p.key || '-' || t.number FROM tasks t \
+             JOIN projects p ON p.id = t.project_id WHERE t.proposed = 1",
+        );
+        push_visible(&mut qb, actor, "p.customer_id");
+        Ok(qb.build_query_scalar().fetch_all(&self.pool).await?)
+    }
+
     /// Everything waiting on a person, across the projects the caller can
     /// see (or just `project`). Ordered by kind in the order of
     /// [`ATTENTION_KINDS`], then oldest `since` first, then task reference.

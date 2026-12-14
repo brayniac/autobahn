@@ -102,11 +102,16 @@ fn workstream_colors(workstreams: &[Workstream]) -> HashMap<String, usize> {
 /// project leaves the board empty with a note. `?state=<state>` narrows the
 /// board to one column and lists up to [`BOARD_STATE_CARDS`] of its tasks; a
 /// value that names no column leaves the board empty with a note. The two
-/// combine.
+/// combine. `?proposed=true` shows only the Inbox column (the open proposed
+/// tasks) and up to [`BOARD_STATE_CARDS`] of its tasks; `?proposed=false`
+/// leaves the Inbox column out; another value leaves the board empty with a
+/// note. The Inbox column is shown only with neither `?ws=` nor `?state=`,
+/// so its count and its cards cover the same tasks.
 #[derive(Deserialize, Default)]
 struct ProjectQuery {
     ws: Option<String>,
     state: Option<String>,
+    proposed: Option<String>,
     /// The usage section's period in days (default 30); see
     /// [`usage::lenient_days`].
     #[serde(default, deserialize_with = "usage::lenient_days")]
@@ -432,10 +437,16 @@ const KIND_PHRASES: [(&str, &str, &str); 7] = [
 /// 5. "Waiting", when a task is blocked;
 /// 6. "Ready", when a task is ready and nobody is on it;
 /// 7. "Quiet".
+///
+/// `counts` leave out open proposed tasks, and `attention` leaves out
+/// research flags, so open flags change no rule. `flags`, the project's
+/// open research flags, only adds to the Quiet reason of a project with no
+/// open tasks.
 fn status_badge(
     status: &str,
     attention: &std::collections::HashMap<String, usize>,
     counts: &std::collections::BTreeMap<String, i64>,
+    flags: i64,
 ) -> app::OverviewBadge {
     let n = |s: &str| counts.get(s).copied().unwrap_or(0);
     let kinds = |ks: &[&str]| -> Vec<String> {
@@ -505,6 +516,9 @@ fn status_badge(
         .sum();
     let reason = if open > 0 {
         format!("{backlog} in backlog, nothing started")
+    } else if flags > 0 {
+        let noun = if flags == 1 { "flag" } else { "flags" };
+        format!("no open tasks, {flags} research {noun}")
     } else {
         "no open tasks".to_string()
     };
@@ -613,6 +627,7 @@ async fn overview_data(
             review: n("review"),
             blocked: n("blocked"),
             proposed,
+            research_flags: brief.inbox.flags,
             attention: attn,
             last_activity: match brief.recent_events.first() {
                 Some(e) => rel_age(now, e.at),
@@ -624,7 +639,7 @@ async fn overview_data(
             name: p.name,
             customer: p.customer,
             inactive: p.status != "active",
-            badge: status_badge(&p.status, &kinds, &brief.counts),
+            badge: status_badge(&p.status, &kinds, &brief.counts, brief.inbox.flags),
         });
     }
     // Active projects first, then paused and done ones, each group by key.
@@ -741,9 +756,18 @@ async fn project(
     let state_known: Option<(TaskState, &str)> = state_sel
         .as_deref()
         .and_then(|sel| BOARD_STATES.into_iter().find(|(s, _)| s.as_str() == sel));
-    // An unknown ?ws= or ?state= selects no tasks.
-    let no_tasks =
-        (ws_sel.is_some() && !ws_known) || (state_sel.is_some() && state_known.is_none());
+    // ?proposed=true: the Inbox column only; false: no Inbox column.
+    let proposed_sel = selection(q.proposed.as_deref());
+    let proposed_known: Option<bool> = match proposed_sel.as_deref() {
+        Some("true") => Some(true),
+        Some("false") => Some(false),
+        _ => None,
+    };
+    // An unknown ?ws=, ?state= or ?proposed= selects no tasks.
+    let no_tasks = (ws_sel.is_some() && !ws_known)
+        || (state_sel.is_some() && state_known.is_none())
+        || (proposed_sel.is_some() && proposed_known.is_none());
+    let inbox_only = proposed_known == Some(true);
     let counts: BTreeMap<String, i64> = if no_tasks {
         BTreeMap::new()
     } else {
@@ -762,8 +786,58 @@ async fn project(
     };
     let ws_known_sel = ws_sel.as_deref().filter(|_| ws_known);
     let mut columns = Vec::new();
+    // The Inbox column: open proposed tasks, which are always in backlog and
+    // are left out of the Backlog column. Not under ?ws= or ?state=.
+    let show_inbox =
+        !no_tasks && ws_sel.is_none() && state_sel.is_none() && proposed_known != Some(false);
+    let mut proposed_note = None;
+    if show_inbox {
+        let count = brief.inbox.tasks;
+        let tasks = if count == 0 {
+            Vec::new()
+        } else {
+            svc.search_tasks(
+                &v,
+                &TaskFilter {
+                    project: Some(p.key.clone()),
+                    states: vec![TaskState::Backlog],
+                    proposed: Some(true),
+                    limit: Some(if inbox_only {
+                        BOARD_STATE_CARDS
+                    } else {
+                        BOARD_CARDS
+                    }),
+                    ..TaskFilter::default()
+                },
+            )
+            .await?
+        };
+        let rest = count - tasks.len() as i64;
+        let more = (!inbox_only && rest > 0).then(|| app::MoreLink {
+            count: rest,
+            href: format!("/p/{}?proposed=true", p.key),
+        });
+        if inbox_only && count > BOARD_STATE_CARDS {
+            proposed_note = Some(format!(
+                "Only the first {BOARD_STATE_CARDS} of {count} tasks are shown: \
+                 that is the most the board lists."
+            ));
+        }
+        columns.push(app::BoardColumn {
+            title: "Inbox",
+            count,
+            cards: tasks
+                .into_iter()
+                .map(|t| app::BoardCard::new(t, &held, &ws_names, &colors))
+                .collect(),
+            more,
+        });
+    }
+    if let (Some(v), None) = (proposed_sel.as_deref(), proposed_known) {
+        proposed_note = Some(format!("no board filter proposed={v:?}"));
+    }
     for (state, title) in BOARD_STATES {
-        if state_known.is_some_and(|(s, _)| s != state) {
+        if inbox_only || state_known.is_some_and(|(s, _)| s != state) {
             continue;
         }
         let count = counts.get(state.as_str()).copied().unwrap_or(0);
@@ -776,6 +850,7 @@ async fn project(
                     project: Some(p.key.clone()),
                     states: vec![state],
                     workstream: ws_filter_value.clone(),
+                    proposed: Some(false),
                     limit: Some(limit),
                     ..TaskFilter::default()
                 },
@@ -825,9 +900,13 @@ async fn project(
     if let Some(s) = state_known_sel {
         filter_params.push_str(&format!("state={s}&"));
     }
+    if let Some(b) = proposed_known {
+        filter_params.push_str(&format!("proposed={b}&"));
+    }
     // Removing one filter keeps the other.
     let ws_clear_href = board_href(&p.key, None, state_known_sel);
     let state_clear_href = board_href(&p.key, ws_known_sel, None);
+    let proposed_clear_href = board_href(&p.key, ws_known_sel, state_known_sel);
     let state_filter = state_sel
         .as_ref()
         .map(|s| state_known.map_or_else(|| s.clone(), |(_, title)| title.to_string()));
@@ -880,6 +959,13 @@ async fn project(
             state_filter,
             state_clear_href,
             state_note,
+            proposed_filter: proposed_sel.map(|s| match proposed_known {
+                Some(true) => "Inbox only".to_string(),
+                Some(false) => "Inbox hidden".to_string(),
+                None => s,
+            }),
+            proposed_clear_href,
+            proposed_note,
             usage,
             heatmaps,
             period_links: periods,
@@ -964,6 +1050,22 @@ async fn inbox_data(svc: &Service, ui: &Ui) -> Result<app::InboxData, Error> {
         tasks.push(svc.resolve_task(&v, &item.task).await?);
     }
     tasks.sort_by(|a, b| (b.created_at, &b.reference).cmp(&(a.created_at, &a.reference)));
+    // Research flags are not in attention: one row per project, from one
+    // grouped query.
+    let now = svc.clock().now();
+    let flags = svc
+        .open_flags_by_project(&v)
+        .await?
+        .into_iter()
+        .filter(|(key, _, _)| !hidden.has(key))
+        .map(|(project, count, oldest)| app::InboxFlags {
+            href: format!("/p/{project}?proposed=true"),
+            project,
+            count,
+            oldest: ts::fmt(oldest),
+            oldest_age: rel_age(now, oldest),
+        })
+        .collect();
     let items = tasks
         .into_iter()
         .map(|t| app::InboxItem {
@@ -975,7 +1077,7 @@ async fn inbox_data(svc: &Service, ui: &Ui) -> Result<app::InboxData, Error> {
             creator: t.created_by,
         })
         .collect();
-    Ok(app::InboxData { items })
+    Ok(app::InboxData { items, flags })
 }
 
 async fn inbox(State(svc): State<Service>, Extension(ui): Extension<Arc<Ui>>) -> Page {
@@ -1290,6 +1392,9 @@ async fn activity_data(
     // An empty project list means every project to catch_up, so with every
     // project hidden there is nothing to ask for.
     let since = svc.clock().now() - hours * 60 * 60 * 1000;
+    // Events of proposed tasks (open or declined) are left out before the
+    // limit, so a research run's flags do not push other events off.
+    let proposed: HashSet<String> = svc.proposed_task_refs(&v).await?.into_iter().collect();
     let mut events: Vec<CatchUpEvent> = Vec::new();
     let mut dropped_older = false;
     let mut stopped_at = None;
@@ -1297,6 +1402,7 @@ async fn activity_data(
     // reach the newest events and keep the last ACTIVITY_LIMIT of them.
     if !projects.is_empty() {
         let mut after_event = None;
+        let mut last_read_at = None;
         let mut complete = false;
         for _ in 0..ACTIVITY_PAGES {
             let c = svc
@@ -1311,7 +1417,14 @@ async fn activity_data(
                 )
                 .await?;
             after_event = c.events.last().map(|e| e.id);
-            events.extend(c.events);
+            if let Some(e) = c.events.last() {
+                last_read_at = Some(e.at);
+            }
+            events.extend(
+                c.events
+                    .into_iter()
+                    .filter(|e| !e.task.as_ref().is_some_and(|t| proposed.contains(t))),
+            );
             if events.len() > ACTIVITY_LIMIT {
                 events.drain(..events.len() - ACTIVITY_LIMIT);
                 dropped_older = true;
@@ -1322,7 +1435,7 @@ async fn activity_data(
             }
         }
         if !complete {
-            stopped_at = events.last().map(|e| ts::fmt(e.at));
+            stopped_at = last_read_at.map(ts::fmt);
         }
     }
     let items = events
