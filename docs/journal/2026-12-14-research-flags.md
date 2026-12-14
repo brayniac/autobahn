@@ -39,8 +39,8 @@ design section):
 ## Decisions
 
 - Recommended option 2 with exclusion by default: `search_tasks` leaves
-  `research-flag` tasks out of calls that list open tasks unless asked
-  (`include_flags`), so the brief, the board and older skills lose them with
+  `research-flag` tasks in `backlog` or `ready` out of calls that list open
+  tasks and give no `label`, unless asked (`include_flags`), so the brief, the board and older skills lose them with
   no change, and the research tool's recovery search (`open_only: false`) is
   unaffected. The first draft (15c9ec1) made exclusion opt-in; review found
   that its claim "an older skill sees flags as today" was false for the
@@ -52,7 +52,7 @@ design section):
 ## Ruled out
 
 - A new state (option 1): a migration that rebuilds `tasks` (its state has a
-  `CHECK` constraint, `migrations/0001_init.sql`), new arms in the client's
+  `CHECK` constraint, `crates/autobahn-server/migrations/0001_init.sql`), new arms in the client's
   release fallbacks, and the same brief and board changes. Same reasons as
   `2026-12-08-experiment-tasks.md`. Reopen if the owner wants flags out of
   every state-filtered list through the state itself, or a second bulk kind
@@ -75,8 +75,15 @@ older; readers that still count flags (`list_projects`, the overview backlog
 column, `workstream_state_counts`) were not listed; the board's flags
 section assumed a sort and a `?label=` filter that do not exist; the
 `maintain` skill ships in the client binary; the design named another
-project's task keys and private file paths. All are answered in the
-revision.
+project's task keys and private file paths. All are answered in 55afe2c.
+
+Round 2 on 55afe2c (fresh agent, 2026-12-14): the default rule dropped a
+flag from a `needs-owner` or other label search while the overview still
+counted it, and from state searches once claimed; it now applies only with no
+`label` and only to flags in `backlog` or `ready`. The design said flags are
+created in `backlog`; the research tool still creates them in `ready`, so the
+overview's ready column and Ready rule also subtract flags. A proposed flag's
+effect on "Needs you" is stated. Path and wording fixes.
 
 ## Left to do
 

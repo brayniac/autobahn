@@ -211,8 +211,10 @@ project with `create_task`:
 - labels `research-flag` and `research-<profile>`;
 - priority 2 for a strong verdict and 3 otherwise; a weak flag whose verdict
   later turns strong is raised to 2 with `update_task`;
-- created by the tool's own actor, in `backlog` since the owner's decision of
-  2026-12-14 (in `ready` before it).
+- created by the tool's own actor, which is trusted (the flags in AB have
+  `proposed: false`), in `ready`. The owner decided on 2026-12-14 that new
+  flags go to `backlog`; that is a change in the research tool, not yet
+  made.
 
 A lead answers a flag by adding the label `relevant` or `not-relevant` and
 completing the task with one sentence. That takes two calls, `update_task`
@@ -265,8 +267,9 @@ after that move:
 Moving flags to `backlog` emptied the ready queue of them. It did not change
 the brief, the board's backlog column or the maintain read, which read open
 tasks, or all tasks, with a limit. The AB-523 task body gives the intake as
-about 45 flags a weekday across projects; that figure is not measured here. A project's
-open flags grow by the flags that arrive less the ones its lead answers.
+about 45 flags a weekday across projects under the old profiles; that
+figure is not measured here. A project's open flags grow by the flags that
+arrive less the ones its lead answers.
 
 ### Criteria and non-goals
 
@@ -275,8 +278,8 @@ A design meets the problem when, in a project with flags:
 - `project_brief`'s `open_tasks` lists every open task that is not a flag
   whenever there are 100 or fewer of them, and the brief reports how many
   flags are open;
-- the board's column counts and cards leave flags out, and the board shows
-  the open flags apart;
+- the board's column counts and cards leave out flags waiting in `backlog`
+  or `ready`, and the board shows the open flags apart;
 - `maintain`'s read covers every task that is not a flag while there are 500
   or fewer;
 - the research tool reads every answer and recovers every lost ref, with no
@@ -297,7 +300,7 @@ Changes:
 - `TaskState` in `crates/autobahn-types/src/lib.rs` gains a variant. Every
   MCP tool's schema that names a state picks it up.
 - A migration. `tasks.state` has a `CHECK` constraint
-  (`migrations/0001_init.sql`), which SQLite cannot alter, so the migration
+  (`crates/autobahn-server/migrations/0001_init.sql`), which SQLite cannot alter, so the migration
   rebuilds `tasks`: its columns added since (`in_progress_from` in 0009,
   `workstream_id` in 0011, `proposed` in 0014), the indexes `tasks_state`,
   `tasks_lease` and `tasks_workstream`, and the triggers
@@ -336,20 +339,28 @@ An older client or the research tool:
   state in `create_task`.
 - `maintain` can leave flags out by listing every other state in `states`.
 
-The journal has rejected a new state once before for the same costs: parked
-experiments reuse `blocked` with a label
-(`docs/journal/2026-12-08-experiment-tasks.md`, Decisions).
+Parked experiments reuse `blocked` with a label instead of a new state, for
+the same costs (`docs/journal/2026-12-08-experiment-tasks.md`, Decisions).
 
 ### Option 2: the server leaves `research-flag` tasks out of open-task reads
 
-Flags keep their state, `backlog`. `search_tasks` (and `GET /api/tasks`)
-gains `include_flags`:
+Flags keep their state, `backlog` (or `ready` until the research tool's
+change is made). `search_tasks` (and `GET /api/tasks`) gains
+`include_flags`:
 
-- Unset: a call that lists open tasks (`open_only` true, the default, or
-  `states` given) leaves out tasks labelled `research-flag`, unless `label`
-  is `research-flag`. A call with `open_only: false` and no `states`
-  returns them, as now.
-- `true` returns them in every case; `false` leaves them out in every case.
+- Unset: a call that gives no `label`, and either leaves `open_only` true
+  (the default) or gives `states`, leaves out tasks labelled
+  `research-flag` that are in `backlog` or `ready`. A call with any `label`,
+  or with `open_only: false` and no `states`, returns them, as now.
+- `true` returns them in every case; `false` leaves out every task labelled
+  `research-flag`, in any state.
+
+A flag someone has claimed, or sent to review or done, is no longer waiting
+for an answer in a queue, so it shows wherever its state shows. A call with
+a `label` (`needs-owner`, `experiment`, `research-<profile>`) sees flags
+carrying that label, so the lead skills' `needs-owner` search and the
+overview's "Needs you" rule, which reads `open_tasks_labelled` in
+`service/attention.rs`, agree.
 
 What that does to each existing reader, with no change to the reader:
 
@@ -363,24 +374,29 @@ What that does to each existing reader, with no change to the reader:
   new `?label=` filter lists one label's tasks, and the board shows a
   "Research flags" section with the open count and up to 20 cards from
   `label: "research-flag"`, linking to `?label=research-flag`.
-- The overview's backlog column subtracts flags and a new column gives the
-  open flags. The badge's last rule counts open tasks without flags, and a
+- The overview's ready and backlog columns subtract the open flags in each
+  state (`research_flags`), and a new column gives the open flags. The
+  badge's Ready and Quiet rules count open tasks without flags, and a
   project whose only open tasks are flags reads "no open tasks, N research
-  flags".
-- A skill or agent that looks for work with `project_brief` or
-  `search_tasks` (the `autobahn` skill, the MCP server's instructions, the
-  `needs-owner` search in `lead-resume` and `lead-suspend`) no longer sees
-  flags.
+  flags". A proposed flag (one filed by a held actor) counts toward "Needs
+  you" as any proposed task does; the research tool's actor is trusted, so
+  none are proposed today.
+- A skill or agent that looks for work with `project_brief`, or with
+  `search_tasks` and no `label` (the `autobahn` skill, the MCP server's
+  instructions, `maintain`'s search for an existing task before filing
+  one), no longer sees waiting flags.
 - The research tool's recovery search (`open_only: false`) and its
   readability check see what they see now. `get_task` is unchanged.
 - `maintain`'s all-tasks read (`open_only: false`) still returns flags. It
   needs `include_flags: false`, a client change.
 
-`research-flag` is a constant in one place in the server, as
+`research-flag` would be a constant in one place in the server, as
 `NEEDS_OWNER_LABEL` is for the badge (`web/mod.rs`).
 
-What a caller can no longer do by default: list open flags together with
-other open work in one call. It passes `include_flags: true`.
+What a caller can no longer do by default: list waiting flags together with
+other open work in one call, or find a waiting flag by text with `query`
+and the default `open_only`. It passes `include_flags: true` or `label:
+"research-flag"`.
 `list_projects`' `open_tasks` keeps counting flags.
 
 Mixed versions:
@@ -452,7 +468,7 @@ recorded.
 | Maintain read meets the criterion | with a client change | with a client change | no | yes |
 | Client change | release fallbacks, `maintain` | `maintain` | none | none |
 | Research tool change | none if the server sets the state | none | none | config per profile, and recreating filed flags |
-| A reader that does nothing | excluded if it filters by state, or by default if `open_only` is redefined | excluded if it lists open tasks | sees flags | excluded |
+| A reader that does nothing | excluded if it filters by state, or by default if `open_only` is redefined | excluded if it lists open tasks with no `label` | sees flags | excluded |
 
 ### Choices that are hard to reverse
 
