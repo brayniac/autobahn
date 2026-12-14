@@ -1,10 +1,10 @@
 ---
-status: open
+status: shipped
 opened: 2026-12-13
 updated: 2026-12-13
 task: AB-149
 branch: task/ab-149
-prs: []
+prs: [148]
 ---
 # Review tiers: choose review depth from the diff
 
@@ -129,7 +129,15 @@ cost.
   identifier rule moved no doc-and-test-only change to T2 ("Calibration").
 
 
+## Outcome
+
+Shipped in #148 with `[review] tiers` off. On 2026-12-13 the owner accepted
+the recommendation to keep it off; the decision is recorded in the
+autobahn doc `decisions/2026-12-13-review-tiers`. Reopen when test-only
+attempts pass about 10 a month, or when a T1 review on a smaller model
+(`t1_model`) has been calibrated.
+
 ## Left to do
 
-- The owner's decision on the recommendation in the autobahn doc
-  `decisions/2026-12-13-review-tiers`.
+Nothing until a reopen condition holds: test-only attempts at about 10 a
+month, or a calibrated T1 review on a smaller model (`t1_model`).
