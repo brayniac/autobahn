@@ -29,6 +29,9 @@ use autobahn_client::tracker::Tracker;
 /// their SystemsLab experiments finish; `autobahn-client resume <PROJECT>`
 /// runs one such pass; see `resume --help`. `autobahn-client review-tier
 /// <BASE> [HEAD]` prints the review tier of a diff; see `review-tier --help`.
+/// `autobahn-client service` runs recovery, pending uploads and resume on
+/// an interval with no MCP session, and `service install` installs it as a
+/// launchd agent or systemd user unit; see `service --help`.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
@@ -72,6 +75,9 @@ fn main() -> Result<()> {
         Some("maintain") => std::process::exit(autobahn_client::maintain::main(&args[2..])),
         // By hand or from a timer, with its own token; see `resume --help`.
         Some("resume") => std::process::exit(autobahn_client::experiment::main(&args[2..])),
+        // The start-up work on an interval, with no MCP session; see
+        // `service --help`.
+        Some("service") => std::process::exit(autobahn_client::service::main(&args[2..])),
         // Offline: classifies a diff without the tracker.
         Some("review-tier") => std::process::exit(autobahn_client::review_tier::main(&args[2..])),
         _ => {}
@@ -178,22 +184,19 @@ async fn serve() -> Result<()> {
         if in_worker {
             return;
         }
-        // Record the handoffs of checkpoints a client was stopped between
-        // their push and the server call.
+        // Recover jobs whose supervisor died, complete checkpoint records,
+        // then complete the releases and upload the attempts that are
+        // pending (docs/design.md, "The client service": the service runs
+        // the same pass on an interval).
         let (dir, server, tracker) = checkpoints;
-        for what in autobahn_client::checkpoints::resume(&dir, &server, &tracker).await {
-            tracing::info!("{what}");
-        }
-        // Recover jobs whose supervisor died, then complete the releases and
-        // upload the attempts that are pending.
-        resumed.recover_dead_jobs().await;
-        for what in resumed.resume_pending_releases().await {
-            tracing::info!("completed a pending release: {what}");
-        }
-        let ids = resumed.resume_pending_attempts().await;
-        if !ids.is_empty() {
-            tracing::info!("recorded {} pending attempt(s): {ids:?}", ids.len());
-        }
+        autobahn_client::service::pass(
+            &resumed,
+            &dir,
+            &server,
+            &tracker,
+            autobahn_client::service::Mode::ClientStart,
+        )
+        .await;
         // A job that ends while this client runs can keep its release; send
         // it before the job's lease expires (AB-100).
         let kept = resumed.clone();
@@ -209,18 +212,7 @@ async fn serve() -> Result<()> {
         ));
         // Then bound the job directories' disk use, now and hourly
         // (docs/design.md, "Job directories").
-        loop {
-            if let Some(r) = resumed.sweep_job_dirs().await {
-                let removed = r.removed().count();
-                if removed > 0 {
-                    tracing::info!(
-                        "gc: removed {removed} path(s), {}",
-                        autobahn_client::gc::human(r.freed())
-                    );
-                }
-            }
-            tokio::time::sleep(autobahn_client::gc::SWEEP_EVERY).await;
-        }
+        autobahn_client::service::sweep_every(resumed).await;
     });
     let tracker = Tracker::with_policy(&server, &cli.token, policy);
     let client = Client {
