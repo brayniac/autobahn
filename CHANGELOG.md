@@ -5,6 +5,14 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ## Unreleased
 
+### Fixed
+
+- The web UI's project board showed no backlog cards in projects with more
+  than about 100 open tasks, in 0.1.26 and earlier. Its cards came from the
+  first 100 open tasks, ordered by state, so backlog was cut first (AB-521).
+  Each column now shows up to 20 cards and a "+N more" link to
+  `?state=<state>`, which lists up to 500 of that state's tasks.
+
 ## 0.1.26 - 2026-12-13
 
 ### Upgrading from 0.1.25

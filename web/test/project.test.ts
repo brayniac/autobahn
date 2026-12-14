@@ -52,8 +52,11 @@ const DATA: ProjectData = {
   repo: "https://example.com/web",
   has_summary: true,
   ws_filter: null,
+  ws_clear_href: "/p/WEB",
   ws_note: null,
-  missing: 0,
+  state_filter: null,
+  state_clear_href: "/p/WEB",
+  state_note: null,
   columns: [
     {
       title: "Backlog",
@@ -70,8 +73,14 @@ const DATA: ProjectData = {
           held_creator: "bot",
         },
       ],
+      more: null,
     },
-    { title: "Ready", count: 4, cards: [] },
+    {
+      title: "Ready",
+      count: 4,
+      cards: [],
+      more: { count: 4, href: "/p/WEB?state=ready" },
+    },
   ],
   workstreams: [
     {
@@ -181,10 +190,10 @@ describe("Project page", () => {
     );
   });
 
-  it("shows no filter heading, note or truncation line when unfiltered", () => {
+  it("shows no filter heading or note when unfiltered", () => {
     const { container } = render(Project, { data: DATA });
     expect(container.textContent).not.toContain("Workstream: ");
-    expect(container.textContent).not.toContain("are not shown");
+    expect(container.textContent).not.toContain("State: ");
   });
 
   it("says which workstream filters the board and links back", () => {
@@ -207,13 +216,29 @@ describe("Project page", () => {
     ).toBeTruthy();
   });
 
-  it("says how many open tasks a truncated board leaves out", () => {
-    render(Project, { data: { ...DATA, missing: 7 } });
+  it("links a column with tasks it leaves out to all of them", () => {
+    const { container } = render(Project, { data: DATA });
+    const [backlog, ready] = container.querySelectorAll(".col");
     expect(
-      screen.getByText(
-        "7 open tasks are not shown: the board lists the first 100 open tasks.",
-      ),
-    ).toBeTruthy();
+      within(ready as HTMLElement)
+        .getByRole("link", { name: "+4 more" })
+        .getAttribute("href"),
+    ).toBe("/p/WEB?state=ready");
+    expect(backlog.textContent).not.toContain("more");
+  });
+
+  it("says which state narrows the board, with its note", () => {
+    render(Project, {
+      data: {
+        ...DATA,
+        state_filter: "nope",
+        state_clear_href: "/p/WEB?ws=log-in",
+        state_note: 'no board column for state "nope"',
+      },
+    });
+    const a = screen.getByRole("link", { name: "State: nope ✕" });
+    expect(a.getAttribute("href")).toBe("/p/WEB?ws=log-in");
+    expect(screen.getByText('no board column for state "nope"')).toBeTruthy();
   });
 
   it("omits the About link without a summary and the repo without one", () => {

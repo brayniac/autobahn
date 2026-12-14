@@ -259,17 +259,25 @@ pub(super) struct ProjectData {
     /// The heading above the board when it is filtered: a workstream's name,
     /// "(none)" or an unknown slug. `None` when the board is unfiltered.
     pub ws_filter: Option<String>,
+    /// The board without `?ws=`, keeping a known `?state=`.
+    pub ws_clear_href: String,
     /// Set when `?ws=` names no workstream in the project; the board is empty.
     pub ws_note: Option<String>,
-    /// Open tasks the board leaves out (the brief returns at most 100).
-    pub missing: i64,
+    /// The column `?state=` narrows the board to, by title, or an unknown
+    /// value as given. `None` without `?state=`.
+    pub state_filter: Option<String>,
+    /// The board without `?state=`, keeping a known `?ws=`.
+    pub state_clear_href: String,
+    /// Set when `?state=` names no column (the board is empty), or has more
+    /// tasks than the board lists.
+    pub state_note: Option<String>,
     pub columns: Vec<BoardColumn>,
     /// The workstream legend, in creation order.
     pub workstreams: Vec<WsRow>,
     /// The usage section's report over the whole project.
     pub usage: Report,
     pub heatmaps: Heatmaps,
-    /// The offered periods as links that keep a known `?ws=`.
+    /// The offered periods as links that keep a known `?ws=` and `?state=`.
     pub period_links: Vec<PeriodLink>,
     pub events: Vec<EventRow>,
     pub docs: Vec<DocRow>,
@@ -280,10 +288,23 @@ pub(super) struct ProjectData {
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub(super) struct BoardColumn {
     pub title: &'static str,
-    /// Tasks in this state, which may exceed `cards.len()` when the brief's
-    /// open-task list is truncated.
+    /// Tasks in this state (and in the `?ws=` workstream), which may exceed
+    /// `cards.len()`.
     pub count: i64,
     pub cards: Vec<BoardCard>,
+    /// The link to the tasks the column leaves out. `None` when it shows them
+    /// all, and on a `?state=` board.
+    pub more: Option<MoreLink>,
+}
+
+/// A column's "+N more" link.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct MoreLink {
+    /// Tasks in the column's state that have no card.
+    pub count: i64,
+    /// `/p/KEY?state=<state>`, with `ws=` when the board has one.
+    pub href: String,
 }
 
 /// A workstream's label: its name, its slug for the `?ws=` link and its
@@ -399,6 +420,7 @@ mod tests {
             PeriodLink::decl(&cfg),
             ProjectData::decl(&cfg),
             BoardColumn::decl(&cfg),
+            MoreLink::decl(&cfg),
             WsTag::decl(&cfg),
             BoardCard::decl(&cfg),
             WsRow::decl(&cfg),
