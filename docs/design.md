@@ -8302,6 +8302,46 @@ usage from a UTC day on by kind, by kind, worker and model, and by task, on
 the same days as `usage_by_day`; see "Usage pages and heatmaps" under "Web
 UI".
 
+`model_scorecard(project?, from?)` (MCP, AB-543; `service/scorecard.rs`) is
+the model scorecard: one row per task kind, worker and model, over one project
+or every project the caller can see. The web `/usage` page and `/usage.json`
+show the same figures, under `scorecard`, over the visible (not hidden)
+projects and the page's period. There is no JSON API route.
+
+- Kind: the task's `design`, `experiment`, `feature`, `bug` or `docs` label,
+  the first of these if it has several (`kind_source` `label`); else its
+  workstream's slug (`workstream`); else `other` (`none`). Labels and
+  workstream are read when the report is made, not as they were when the
+  attempt ran.
+- An attempt with no review is left out of every rate, time and cost, and
+  counted in `unreviewed`. This includes failed jobs nobody reviewed, so a
+  worker whose jobs often fail can show a higher acceptance rate than its
+  share of jobs that produced accepted work. An attempt's verdict is its
+  latest review's.
+- The unit is one task for one worker and model. `tasks` counts the units
+  with a reviewed attempt and is the denominator of `first_acceptance_rate`
+  (the first reviewed attempt was accepted) and `ever_acceptance_rate` (any
+  was). `mean_attempts_to_accept` is over the accepted units: the reviewed
+  attempts up to and including the first accepted one. Attempts are ordered by
+  the time the server recorded them.
+- `median_ms` and `p90_ms` are nearest-rank percentiles of `duration_ms` over
+  reviewed attempts that have one.
+- Tokens and cost per accepted task sum every reviewed attempt, accepted or
+  not, and divide by the accepted units. They leave out review and lead-session
+  usage, unlike `project_usage`'s cost per accepted task, so that the reviewer's
+  model does not change the worker's figure. `attempts_with_tokens` and
+  `attempts_with_cost` say how many reviewed attempts had the figure; with
+  none, or no accepted unit, it is absent rather than 0.
+- `from` keeps a unit, with all its attempts, when its first attempt was
+  recorded on or after that day. Filtering single attempts instead would
+  report a retry as a first attempt.
+- A row with fewer than 10 tasks has `small_sample` set, and every rate and
+  mean is shown with its sample size.
+
+The rates confound task difficulty with the model, because dispatch chooses
+the model by the kind of task. Ranking models from paired attempts is a
+follow-up (part 2 of AB-543).
+
 `autobahn-admin training-backfill-usage` recomputes these columns and the
 breakdown for attempts that have a stored trajectory and either no usage or
 no breakdown, which is every attempt recorded before AB-146. It reaches only
@@ -8970,7 +9010,7 @@ The app:
 | `/t/{KEY-N}` | Body, acceptance, handoffs (markdown), attempts with review verdicts and findings and each attempt's tokens and notional cost, usage totals with a link to the attempts table, history. A task with a workstream shows the workstream's label next to its state and priority, linking to the filtered board. |
 | `/d/{KEY}/{path}` | One project doc, rendered. Served by the Svelte app (`web/src/pages/Doc.svelte`) like the about page. |
 | `/activity?hours=N` | The catch-up feed for the last N hours (default 24, at most 720), newest first, 1000 events at most. `catch_up` pages oldest first and the page reads at most 20 pages of 1000: when the window has more events than that, it shows the 1000 events up to the last one read, not the newest, and says so. A `?hours=` that is not an integer answers 400; one outside 1 to 720 is clamped. Served by the Svelte app (`web/src/pages/Activity.svelte`). |
-| `/usage?days=N` | Notional spend over the last N UTC days, today included (default 30; 7, 30, 90 and 365 offered; 1 to 365 accepted): by project (attempts, reviews, lead sessions, the unattributed part of lead), per day by kind (chart), by kind, by model and worker, and the top 20 tasks by spend, each linked to `/t/{REF}`. |
+| `/usage?days=N` | Notional spend over the last N UTC days, today included (default 30; 7, 30, 90 and 365 offered; 1 to 365 accepted): by project (attempts, reviews, lead sessions, the unattributed part of lead), per day by kind (chart), by kind, by model and worker, and the top 20 tasks by spend, each linked to `/t/{REF}`; and the model scorecard for the same period (see "Rollups"). |
 
 JSON endpoints, beside the pages and under the same Host check, no token:
 
@@ -9084,7 +9124,8 @@ Limits: a board column shows 20 cards, and a `?state=` board 500; per project th
 
 ### Usage pages and heatmaps
 
-The usage pages are `/usage`, a usage section on `/p/{KEY}`, heatmaps and a
+The usage pages are `/usage` (which also has the model scorecard,
+`Scorecard.svelte`), a usage section on `/p/{KEY}`, heatmaps and a
 spend column on `/`, the JSON endpoints in the table above, and per-attempt
 cost on the task page. The code is `crates/autobahn-server/src/web/usage.rs`
 and the Svelte components `web/src/lib/UsageChart.svelte`, `UsageTables.svelte`
