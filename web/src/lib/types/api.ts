@@ -140,6 +140,107 @@ daily: Array<DaySpend>, note: string, not_covered: string, days: number,
  */
 from: string, to: string, };
 
+export type KindSource = "label" | "workstream" | "none";
+
+export type ScorecardRow = { kind: string, kind_source: KindSource, worker: string | null, model: string | null, 
+/**
+ * Tasks with a reviewed attempt: the denominator of both rates. 0 when
+ * every attempt is unreviewed.
+ */
+tasks: number, 
+/**
+ * `tasks` is under [`SCORECARD_MIN_TASKS`].
+ */
+small_sample: boolean, 
+/**
+ * Reviewed attempts.
+ */
+attempts: number, 
+/**
+ * Attempts left out for having no review.
+ */
+unreviewed: number, 
+/**
+ * Tasks whose first attempt was accepted.
+ */
+first_accepted: number, 
+/**
+ * `first_accepted / tasks`; absent with no task.
+ */
+first_acceptance_rate: number | null, 
+/**
+ * Tasks with any accepted attempt.
+ */
+ever_accepted: number, 
+/**
+ * `ever_accepted / tasks`; absent with no task.
+ */
+ever_acceptance_rate: number | null, 
+/**
+ * Over the `ever_accepted` tasks, the mean number of attempts up to and
+ * including the first accepted one.
+ */
+mean_attempts_to_accept: number | null, 
+/**
+ * Reviewed attempts with a duration: the sample of the two times.
+ */
+timed_attempts: number, median_ms: number | null, p90_ms: number | null, 
+/**
+ * Reviewed attempts with a token count. With fewer than `attempts`,
+ * `tokens_per_accepted_task` is an undercount.
+ */
+attempts_with_tokens: number, 
+/**
+ * The same for cost.
+ */
+attempts_with_cost: number, 
+/**
+ * Input, output, cache read and cache write tokens per accepted task.
+ * Absent with no accepted task or no attempt with a token count.
+ */
+tokens_per_accepted_task: number | null, cost_per_accepted_task_usd: number | null, 
+/**
+ * The UTC days, `YYYY-MM-DD`, of the first and last attempt, reviewed or
+ * not.
+ */
+first_seen: string, last_seen: string, };
+
+export type Scorecard = { 
+/**
+ * First day counted, `YYYY-MM-DD` (UTC); absent for all time.
+ */
+from: string | null, 
+/**
+ * Ordered by kind source, kind, worker, then model.
+ */
+rows: Array<ScorecardRow>, 
+/**
+ * Attempts counted and left out, over all rows.
+ */
+reviewed_attempts: number, unreviewed_attempts: number, 
+/**
+ * Rows with fewer tasks than this have `small_sample` set.
+ */
+min_tasks: number, note: string, };
+
+export type UsageData = { scorecard: Scorecard, 
+/**
+ * Per project, most spend first; on a project page, the one project.
+ */
+projects: Array<ProjectSpend>, 
+/**
+ * Across `projects`.
+ */
+kinds: Kinds, by_model: Array<ModelRow>, top_tasks: Array<TaskRow>, 
+/**
+ * Days with any usage, oldest first.
+ */
+daily: Array<DaySpend>, note: string, not_covered: string, days: number, 
+/**
+ * First and last day, `YYYY-MM-DD`.
+ */
+from: string, to: string, };
+
 export type HeatDay = { day: string, events: number, completed: number, cost_usd: number, tokens: number, };
 
 export type Heatmaps = { from: string, to: string, days: Array<HeatDay>, note: string, not_covered: string, };

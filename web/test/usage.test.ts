@@ -7,7 +7,12 @@ import {
   palette,
   projectsConfig,
 } from "../src/lib/usageChart";
-import type { Report, Spend } from "../src/lib/types/api";
+import type {
+  Report,
+  ScorecardRow,
+  Spend,
+  UsageData,
+} from "../src/lib/types/api";
 
 const spend = (cost: number, tokens: number): Spend => ({
   records: 2,

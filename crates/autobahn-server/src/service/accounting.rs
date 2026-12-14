@@ -436,14 +436,14 @@ fn attributed(spans: &[Span], start: i64, end: i64) -> Option<&str> {
 }
 
 /// `YYYY-MM-DD` of the UTC day `day` days after the epoch.
-fn day_string(day: i64) -> String {
+pub(super) fn day_string(day: i64) -> String {
     chrono::DateTime::from_timestamp_millis(day.saturating_mul(DAY_MS))
         .map(|t| t.format("%Y-%m-%d").to_string())
         .unwrap_or_default()
 }
 
 /// Days since the epoch of a `YYYY-MM-DD` date.
-fn parse_day(s: &str) -> Result<i64> {
+pub(super) fn parse_day(s: &str) -> Result<i64> {
     let d = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
         .map_err(|_| Error::Invalid(format!("not a YYYY-MM-DD date: {s:?}")))?;
     Ok(d.and_hms_opt(0, 0, 0)

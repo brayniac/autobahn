@@ -9,6 +9,7 @@ pub mod daily;
 mod docs;
 mod handoffs;
 mod projects;
+pub mod scorecard;
 mod tasks;
 mod training;
 mod workstreams;
