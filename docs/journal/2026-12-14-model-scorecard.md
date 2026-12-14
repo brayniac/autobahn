@@ -5,7 +5,7 @@ updated: 2026-12-14
 task: AB-543
 branch: task/ab-543
 prs: []
-commits: [296403d, fa3389a, af44284]
+commits: [296403d, fa3389a, af44284, 7767128]
 ---
 
 # Model scorecard: acceptance, speed and cost by model and task kind
