@@ -131,6 +131,10 @@ pub struct Handoff {
     pub code: Option<CodeRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<AgentInfo>,
+    /// The attempt group whose job wrote it, for a group handoff. A group
+    /// handoff is never the task's current handoff.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
     /// RFC 3339.
     pub created_at: String,
 }
@@ -332,6 +336,10 @@ pub struct Attempt {
     /// the endpoint returned them; None when they were not recorded.
     #[serde(default)]
     pub served_models: Option<Vec<String>>,
+    /// The attempt group the job belonged to, from the job id; None outside
+    /// a group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
     pub outcome: AttemptOutcome,
     pub error: Option<String>,
     pub base_commit: String,
@@ -480,6 +488,37 @@ pub fn valid_branch_name(name: &str) -> bool {
 /// Whether `sha` is 7-64 hex characters.
 pub fn valid_commit_sha(sha: &str) -> bool {
     (7..=64).contains(&sha.len()) && sha.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// Whether `id` has the form of a dispatch job id (autobahn-client's
+/// `new_job_id`): `{unix seconds in hex}-{pid}-{counter}-{8 hex digits}`,
+/// or the three-part form without the random part that clients before job
+/// supervisors wrote.
+pub fn is_job_id(id: &str) -> bool {
+    let mut parts = id.split('-');
+    let (Some(t), Some(pid), Some(n), rnd, None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return false;
+    };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let hex = |s: &str| s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    !t.is_empty()
+        && hex(t)
+        && digits(pid)
+        && digits(n)
+        && rnd.is_none_or(|r| r.len() == 8 && hex(r))
+}
+
+/// Whether `id` has the form of an attempt group id: `g` followed by a job
+/// id's form (docs/design.md, "Attempt groups"). The `g` keeps a group id
+/// apart from a job id, whose first part is hex.
+pub fn is_group_id(id: &str) -> bool {
+    id.strip_prefix('g').is_some_and(is_job_id)
 }
 
 /// Remove credentials from a repository URL: all userinfo from http(s)

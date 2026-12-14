@@ -7,6 +7,7 @@ mod auth;
 pub mod content;
 pub mod daily;
 mod docs;
+mod groups;
 mod handoffs;
 mod projects;
 mod tasks;
@@ -18,8 +19,9 @@ pub use attention::{
 };
 pub use auth::{ActorSettings, LAST_USED_INTERVAL_MS, TokenInfo};
 pub use docs::DocScope;
+pub use groups::{GroupJobsAdded, MAX_GROUP_SLOTS, NewGroup};
 pub use projects::validate_key as validate_project_key;
-pub use tasks::{NewTask, TaskFilter, TaskPatch};
+pub use tasks::{GroupClaim, NewTask, TaskFilter, TaskPatch};
 pub use training::{
     MAX_DIFF_BYTES, MAX_PROMPT_BYTES, MAX_TRAJECTORY_BYTES, TrainingAttempt, unsupported,
 };
@@ -125,12 +127,25 @@ impl Service {
         kind: &str,
         data: serde_json::Value,
     ) -> Result<()> {
+        self.record_by(conn, actor.map(|a| a.id.as_str()), scope, kind, data)
+            .await
+    }
+
+    /// [`Service::record`] with the actor given by id.
+    pub(crate) async fn record_by(
+        &self,
+        conn: &mut SqliteConnection,
+        actor_id: Option<&str>,
+        scope: EventScope<'_>,
+        kind: &str,
+        data: serde_json::Value,
+    ) -> Result<()> {
         sqlx::query(
             "INSERT INTO events (at, actor_id, customer_id, project_id, task_id, doc_id, kind, data) \
              VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(self.clock.now())
-        .bind(actor.map(|a| a.id.as_str()))
+        .bind(actor_id)
         .bind(scope.customer_id)
         .bind(scope.project_id)
         .bind(scope.task_id)

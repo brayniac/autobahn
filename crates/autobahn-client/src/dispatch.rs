@@ -3807,6 +3807,7 @@ pub fn prompt_template_version_of(name: &str) -> String {
         body: pad("handoff"),
         code: None,
         agent: None,
+        group: None,
         created_at: String::new(),
     };
     // An optional field is absent (None), whitespace only, or a padded value.

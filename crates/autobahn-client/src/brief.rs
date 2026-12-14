@@ -160,6 +160,7 @@ mod tests {
                 body: BODY.into(),
                 code: None,
                 agent: None,
+                group: None,
                 created_at: "t".into(),
             }),
             base_commit: "def5678".into(),

@@ -6103,6 +6103,7 @@ mod tests {
             body: body.into(),
             code: code(commit),
             agent: None,
+            group: None,
             created_at: "2026-12-07T00:00:00Z".into(),
         };
         assert_eq!(
