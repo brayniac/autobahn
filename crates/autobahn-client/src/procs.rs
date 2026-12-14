@@ -681,7 +681,11 @@ pub struct SweepReport {
     /// the `keep` list.
     pub kept: Vec<Leftover>,
     /// The job's processes still running after the last round, or left
-    /// alone because they were outside the scope the sweep was given.
+    /// alone because they were outside the scope the sweep was given. A
+    /// process the sweep signalled is never here: SIGKILL ends it, however
+    /// long its exit takes. A process whose start time no longer reads as
+    /// the process the scan found has exited or had its pid reused, and is
+    /// not here either (AB-195).
     pub left: Vec<Leftover>,
     /// Processes that are not the job's with their working directory in
     /// the job directory. Not signalled: one may be someone else's, such
@@ -766,10 +770,22 @@ pub fn sweep_job_processes(
         std::thread::sleep(KILL_ROUND_GAP);
         scan = scan_job_processes(job_id, job_dir, worker_start)?;
     }
+    // A process the sweep signalled cannot survive SIGKILL, however long
+    // its exit takes; under load a killed process can still be in the
+    // process table when the rounds end. A process whose start time no
+    // longer reads as the process the scan found has exited or had its pid
+    // reused since the scan. Only a process the sweep did not signal — one
+    // outside the scope — that still runs under the start time it was found
+    // with is left running. Reporting either of the others as still running
+    // is the false warning AB-195 fixed.
     report.left = scan
         .jobs
         .iter()
-        .filter(|(p, _)| !kept.contains(p))
+        .filter(|(p, start)| {
+            !kept.contains(p)
+                && !signalled.contains(p)
+                && start_time(*p) == ProcRead::Found(start.clone())
+        })
         .map(|(p, _)| scan.leftover(*p))
         .collect();
     report.in_dir = std::mem::take(&mut scan.in_dir);

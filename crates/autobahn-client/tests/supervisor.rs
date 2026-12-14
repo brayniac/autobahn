@@ -286,6 +286,14 @@ fn sleeper() {
         std::fs::write(portfile, l.local_addr().unwrap().port().to_string()).unwrap();
         l
     });
+    // Exit after a delay of a few milliseconds (AB-195): the process ends
+    // by itself while a sweep is running, so one exiting between a scan's
+    // read and the signal's re-read is common.
+    if let Some(ms) = std::env::var_os("AUTOBAHN_TEST_EXIT_AFTER_MS") {
+        let ms = ms.to_string_lossy().parse::<u64>().unwrap_or(0);
+        std::thread::sleep(Duration::from_millis(ms));
+        std::process::exit(0);
+    }
     if std::env::var_os("AUTOBAHN_TEST_SLEEP").is_some() {
         // Longer than any test waits, for a helper a test expects something
         // else to end.
@@ -2663,6 +2671,107 @@ fn the_job_end_sweep_takes_only_the_jobs_processes() {
         alive_after.len() == 6,
         "a process outside the job was killed: {r:?}"
     );
+}
+
+/// AB-195: a process the sweep signalled cannot survive SIGKILL, however
+/// long its exit takes. Under load a killed or self-exiting process is still
+/// in the process table for a while (on macOS it lingers as a zombie until
+/// its parent reaps it, and under background QoS its exit can take
+/// seconds), and the sweep's rounds can end while one is still exiting. The
+/// sweep must not report it as left running: `SweepReport::left` holds only
+/// processes the sweep did not signal and that still run under the start
+/// time it was found with. Each round spawns 24 sleepers that end by
+/// themselves after a staggered delay of 0 to 400 ms, so processes exit
+/// between a scan and the signal's re-read; `left` must be empty every
+/// round.
+#[test]
+fn a_process_killed_but_not_yet_exited_is_not_reported_left_running() {
+    use autobahn_client::procs::sweep_job_processes;
+    let id = "6b0dd479-195-0-0badcafe";
+    let tmp = tempfile::tempdir().unwrap();
+    let mine = tmp.path().join("worktree");
+    std::fs::create_dir_all(&mine).unwrap();
+    let argv = sleeper_argv();
+    for round in 0..25 {
+        let mut children = Vec::new();
+        for i in 0..24 {
+            let mut c = Command::new(&argv[0]);
+            c.args(&argv[1..])
+                .current_dir(&mine)
+                .env("AUTOBAHN_WORKER", id)
+                .env(
+                    "AUTOBAHN_TEST_EXIT_AFTER_MS",
+                    ((round * 24 + i) % 16 * 25).to_string(),
+                )
+                .env("HYGIENE_SKIP", "1");
+            children.push(c.spawn().unwrap());
+        }
+        // No worker start time: every sleeper's environment is readable, so
+        // rule 1 alone takes each of them.
+        let r = sweep_job_processes(id, &mine, None, &[], Some(&mine)).unwrap();
+        assert!(
+            r.left.is_empty(),
+            "round {round}: left reported {:?}, but every process was signalled",
+            r.left.iter().map(|l| l.pid).collect::<Vec<_>>()
+        );
+        let spawned: Vec<i32> = children.iter().map(|c| c.id() as i32).collect();
+        for l in &r.killed {
+            assert!(spawned.contains(&l.pid), "round {round}: killed {l}");
+        }
+        for mut c in children {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+/// AB-195, the other half: a process the sweep does not signal — one whose
+/// working directory is outside the scope it was given — survives the kill
+/// and must still be reported as left running. The three in the scope are
+/// killed and never reported; the three outside it survive and are reported.
+#[test]
+fn a_process_that_survives_the_kill_is_reported_left_running() {
+    use autobahn_client::procs::sweep_job_processes;
+    let id = "6b0dd479-195-1-0badcafe";
+    let tmp = tempfile::tempdir().unwrap();
+    let t = tmp.path();
+    let mine = t.join("worktree");
+    std::fs::create_dir_all(&mine).unwrap();
+    let argv = sleeper_argv();
+    let spawn = |cwd: &Path| {
+        let mut c = Command::new(&argv[0]);
+        c.args(&argv[1..])
+            .current_dir(cwd)
+            .env("AUTOBAHN_WORKER", id)
+            .env("AUTOBAHN_TEST_SLEEP", "1")
+            .env("HYGIENE_SKIP", "1");
+        c.spawn().unwrap()
+    };
+    let in_scope: Vec<std::process::Child> = (0..3).map(|_| spawn(&mine)).collect();
+    let outside: Vec<std::process::Child> = (0..3).map(|_| spawn(t)).collect();
+    let r = sweep_job_processes(id, &mine, None, &[], Some(&mine)).unwrap();
+    let sorted = |mut v: Vec<i32>| {
+        v.sort_unstable();
+        v
+    };
+    let pids = |cs: &[std::process::Child]| sorted(cs.iter().map(|c| c.id() as i32).collect());
+    let killed = sorted(r.killed.iter().map(|l| l.pid).collect());
+    let left = sorted(r.left.iter().map(|l| l.pid).collect());
+    assert_eq!(killed, pids(&in_scope), "{r:?}");
+    assert_eq!(left, pids(&outside), "{r:?}");
+    // The ones left running really are.
+    for c in &outside {
+        assert!(
+            alive(c.id() as i32),
+            "pid {} was reported left running but is not",
+            c.id()
+        );
+    }
+    // End them all, and reap them, so the test leaves nothing behind.
+    for mut c in in_scope.into_iter().chain(outside) {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
 }
 
 /// AB-186: an unmarked `/bin/bash` in the job's worktree, with a
