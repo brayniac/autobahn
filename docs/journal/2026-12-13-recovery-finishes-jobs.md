@@ -235,7 +235,7 @@ warning). All six turned their test red.
 ## Implementation review round 2
 
 Round 2 (attempt 01a271b2) reviewed b655d52 and confirmed the round-1
-fixes. Its findings, fixed in 6803f5d and d645faa:
+fixes. Its findings, fixed in 6803f5d, d645faa and 37085f4:
 
 - Blocking, confirmed by probe: `kill_reason = terminated` was not honoured.
   A recovery that got a signal while it watched wrote the reason and killed
