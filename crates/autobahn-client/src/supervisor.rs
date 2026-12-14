@@ -4914,6 +4914,7 @@ async fn recover_main(layout: Layout, id: String, payload: Payload) -> Result<()
             };
             let _ = std::fs::remove_dir_all(sup.layout.job_dir(&id));
             if claimed {
+                sup.pause_point("recovery_before_dispatching_release").await;
                 let (r, what) = sup
                     .release_checked_r(
                         release_state(&st.prior_state),
@@ -5023,6 +5024,7 @@ async fn recover_main(layout: Layout, id: String, payload: Payload) -> Result<()
             if let Some(t) = sup.tracker.clone() {
                 let h = recovery_handoff(&sup, &lost_phase, &written).await;
                 let to = lost_state(&st.prior_state);
+                sup.pause_point("recovery_before_finish_release").await;
                 let (r, w) = sup
                     .release_checked_r(to, Some("recovery after finish failed".into()), Some(&h))
                     .await;
