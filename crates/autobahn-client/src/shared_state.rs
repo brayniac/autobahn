@@ -354,8 +354,9 @@ static JOB_BRANCHES: std::sync::Mutex<BTreeMap<(PathBuf, String), (String, Strin
 ///
 /// Two marks keep concurrent jobs from reporting each other. A dispatch adds a
 /// third line to its record with the millisecond it writes the branch's
-/// upstream entries ([`mark_job_branch_upstreams_set`]), and
-/// [`forget_job_branch`] leaves a removal marker beside the record it removes.
+/// upstream entries ([`mark_job_branch_upstreams_set`]), and a cleanup that
+/// runs `git branch -D` leaves a removal marker before it does
+/// ([`mark_branch_removed`]).
 /// Another job reports neither the entries appearing nor their removal when
 /// the mark is from during that job.
 ///
@@ -1346,10 +1347,10 @@ impl Snapshot {
     /// the job together with their local branch, as
     /// `<branch> (<remote> <merge>)` with the values they had. A branch with a
     /// removal marker from during the job is not here: a job's own cleanup,
-    /// `complete` or a sweep removed it ([`forget_job_branch`]). A branch with
-    /// no such marker is, whether or not its record is still there. That
-    /// includes a cleanup caught between deleting the branch and writing the
-    /// marker, and a cleanup by an autobahn that predates the marker.
+    /// `complete` or a sweep deleted it, and wrote the marker before its
+    /// `git branch -D` ([`mark_branch_removed`]). A branch with no such marker
+    /// is, whether or not its record is still there: a worker deleted it, or a
+    /// cleanup by an autobahn that predates the marker did.
     pub fn removed_since(&self, before: &Snapshot) -> Vec<String> {
         self.removed_branches(before)
             .into_iter()
@@ -1396,7 +1397,8 @@ pub fn report_recorded(branches: &[String]) -> String {
 }
 
 /// The note for branch upstreams removed during the job that matched another
-/// autobahn job's record, with no removal marker from during the job.
+/// autobahn job's record, with no removal marker from during the job: no
+/// cleanup of this repository deleted that branch while the job ran.
 pub fn report_removed(branches: &[String]) -> String {
     format!(
         "Job-branch upstreams removed during the job that matched another autobahn job's record \

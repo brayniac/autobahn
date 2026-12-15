@@ -2236,10 +2236,18 @@ Two marks tell a job that autobahn made a change (AB-193):
   a third line `set <millis>`, the current time, immediately before the two
   config writes and again immediately after them. The second write covers a
   job whose first snapshot fell between the first stamp and the config writes.
-- A removal marker. Removing a record, by a job's own cleanup, `complete` or
-  the sweep, first writes `<record file name>.removed` holding
-  `removed <millis>`. Markers older than seven days are deleted the next time a
-  record is removed.
+- A removal marker. A cleanup that runs `git branch -D` on a job branch — the
+  job's own, `complete`'s or the sweep's — writes
+  `<record file name>.removed` holding `removed <millis>` immediately before
+  that command, and deletes it again if the command fails. Removing a record
+  on its own writes no marker: a cleanup that deleted no branch has nothing to
+  say, and a marker for a branch that is still there would silence a later
+  removal of it by a worker. Markers older than seven days are deleted the next
+  time one is written. A process that dies between the marker and the
+  `git branch -D` leaves the marker with the branch, its config and its record
+  all still there. Nothing is lost: a job that starts later does not read the
+  marker, because it predates that job's first snapshot, and the cleanup that
+  would have run again still finds the branch.
 
 A mark counts for a job when it is no earlier than the millisecond that job's
 first snapshot began. A worker can write records, stamps and markers. With them
@@ -2281,11 +2289,9 @@ them. Entries are handled by who created the branch:
   removal is listed on its own line: "Job-branch upstreams removed during the
   job that matched another autobahn job's record and that no job's cleanup
   removed: `<branch> (<remote> <merge>)`". A worker that deleted the branch,
-  with or without its record, gives that line, unless an autobahn cleanup of
-  the same branch also ran during the job: that cleanup writes a marker even
-  when the branch was already gone (AB-556). So does a cleanup by an autobahn
-  that predates the marker, or one caught between `git branch -D` and the
-  marker. A key or the local branch left is "config: changed".
+  with or without its record, gives that line. So does a cleanup by an autobahn
+  that predates the marker, or one that removed the branch another way than
+  `git branch -D`. A key or the local branch left is "config: changed".
   Dispatch never changes an existing value.
 
 A record matches only when the recorded merge is `refs/heads/<branch>` or the

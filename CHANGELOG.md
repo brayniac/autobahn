@@ -165,6 +165,16 @@ and a `v<digit>` tag builds the server's Debian package.
   can write a stamp or a marker, and with it keep an upstream it planted, or a
   job branch it deleted, out of these two lines. A changed value or a partial
   removal is still `config: changed` (AB-193).
+- autobahn-client: the removal marker that keeps a job branch's removal off
+  the line "Job-branch upstreams removed during the job ..." is now written
+  only by a cleanup that runs `git branch -D` itself, and before that command
+  rather than after it (AB-556). Before, `forget_job_branch` wrote a marker
+  whenever the branch's record was there, so a job was told nothing when a
+  worker deleted another job's branch by hand and the hourly sweep then removed
+  that kept worktree; and a job whose last snapshot fell between a cleanup's
+  `git branch -D` and its marker reported a removal autobahn had not made
+  visible to it. A cleanup whose `git branch -D` fails removes the marker again,
+  so a later removal of that branch is still reported.
 - The web UI's project board showed no backlog cards in projects with more
   than about 100 open tasks, in 0.1.26 and earlier. Its cards came from the
   first 100 open tasks, ordered by state, so backlog was cut first (AB-521).

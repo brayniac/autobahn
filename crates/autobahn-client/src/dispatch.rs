@@ -4255,7 +4255,11 @@ mod tests {
         )
         .unwrap();
         git(&["config", &format!("branch.{branch}.remote"), "origin"]);
-        git(&["config", &format!("branch.{branch}.merge"), &format!("refs/heads/{branch}")]);
+        git(&[
+            "config",
+            &format!("branch.{branch}.merge"),
+            &format!("refs/heads/{branch}"),
+        ]);
         git(&["branch", branch]);
         (t, repo)
     }
@@ -4270,12 +4274,11 @@ mod tests {
         let before = shared_state::Snapshot::take(&repo).await.unwrap();
         // The worker's own deletion, and then the cleanup, which finds the
         // branch gone and removes only the worktree parts.
-        assert!(repo
-            .git(&["branch", "-D", "task/other"])
-            .await
-            .is_ok());
+        assert!(repo.git(&["branch", "-D", "task/other"]).await.is_ok());
         let nowhere = std::path::Path::new("/nonexistent-worktree-of-this-test");
-        remove_worktree_parts(&repo, nowhere, "task/other").await.unwrap();
+        remove_worktree_parts(&repo, nowhere, "task/other")
+            .await
+            .unwrap();
         shared_state::forget_job_branch(&repo, "task/other").await;
         let after = shared_state::Snapshot::take(&repo).await.unwrap();
         assert_eq!(
@@ -4293,15 +4296,18 @@ mod tests {
         // A branch a worktree has checked out cannot be deleted: `git branch
         // -D` refuses it.
         let wt = t.path().join("linked");
-        assert!(repo
-            .git(&["worktree", "add", "-q", wt.to_str().unwrap(), "task/other"])
-            .await
-            .is_ok());
+        assert!(
+            repo.git(&["worktree", "add", "-q", wt.to_str().unwrap(), "task/other"])
+                .await
+                .is_ok()
+        );
         // A path with no worktree of its own, so only the branch deletion
         // can fail here.
         let nowhere = std::path::Path::new("/nonexistent-worktree-of-this-test");
         assert!(
-            remove_worktree_parts(&repo, nowhere, "task/other").await.is_err(),
+            remove_worktree_parts(&repo, nowhere, "task/other")
+                .await
+                .is_err(),
             "`git branch -D` on a branch a worktree has checked out fails"
         );
         // The marker written before the deletion is taken back: nothing was
@@ -4312,10 +4318,11 @@ mod tests {
         );
         // And a later deletion by hand is reported to a job running now.
         let before = shared_state::Snapshot::take(&repo).await.unwrap();
-        assert!(repo
-            .git(&["worktree", "remove", "--force", wt.to_str().unwrap()])
-            .await
-            .is_ok());
+        assert!(
+            repo.git(&["worktree", "remove", "--force", wt.to_str().unwrap()])
+                .await
+                .is_ok()
+        );
         assert!(repo.git(&["branch", "-D", "task/other"]).await.is_ok());
         shared_state::forget_job_branch(&repo, "task/other").await;
         let after = shared_state::Snapshot::take(&repo).await.unwrap();
