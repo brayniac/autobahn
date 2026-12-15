@@ -239,7 +239,7 @@ A 401 from `autobahn` means the token is wrong or revoked.
 | Claude Code marketplace | `autobahn` (this repository's `.claude-plugin/marketplace.json`) |
 | Claude Code plugin | installed as `autobahn-skills@autobahn`; its skills use the prefix `au` |
 | Antigravity plugin | `autobahn-skills` (`plugins/autobahn-skills/.antigravity-plugin/plugin.json` and `plugins/autobahn-skills/hooks.json`) |
-| Skills | `autobahn`, `delegate`, `lead-suspend` and `lead-resume`; in Claude Code, `au:autobahn`, `au:delegate`, `au:lead-suspend` and `au:lead-resume` |
+| Skills | `autobahn`, `delegate`, `experiment`, `lead-resume`, `lead-suspend` and `maintain`; in Claude Code, prefixed with `au:` |
 | Skill source | `plugins/autobahn-skills/skills/<name>/SKILL.md` |
 | pi package | this repository; the root `package.json` points pi at the skills directory and the notices extension |
 | MCP servers | `autobahn` (shared server) and `autobahn-client` (local) |
@@ -261,9 +261,9 @@ After a `git pull` that changes the skills:
   profile's token.
 - pi records the checkout's path, so a pull is enough.
 - Antigravity keeps a copy when installed with `agy plugin install`; re-run
-  `agy plugin uninstall autobahn-skills && agy plugin install /path/to/autobahn/plugins/autobahn-skills`
-  after a pull, or use `~/.gemini/config/plugins.json` to load from the
-  checkout in place.
+  `agy plugin install /path/to/autobahn/plugins/autobahn-skills` after a pull
+  (it replaces the installed copy in place), or use
+  `~/.gemini/config/plugins.json` to load from the checkout in place.
 
 ## Using it
 
@@ -531,9 +531,9 @@ its recovery ends it `supervisor_lost`. Each line gives the task, the job
 id, the worker, the state, the error and the attempt id. The last line tells the lead to handle each job as
 `au:delegate` describes: check it with `job_status`, review its attempt,
 then re-dispatch the task, take it over, or release it. Nothing is printed
-when there is nothing new. The command
-always exits 0, and prints nothing when `AUTOBAHN_WORKER` is set, so a
-dispatched worker is not told about other jobs.
+when there is nothing new (or `{}` with `--hook antigravity`). The command
+always exits 0, and prints nothing (`{}` with `--hook antigravity`) when
+`AUTOBAHN_WORKER` is set, so a dispatched worker is not told about other jobs.
 
 Each notice is printed once per `--session <id>` (default `default`). The
 notices already printed for a session are listed in
@@ -600,11 +600,13 @@ still reaches someone when the dispatching session ended or was resumed under
 another id. A record with no `dispatcher.session` is told to every session in
 the profile. `--any-profile` and `--all` ignore the dispatching session.
 
-The `Stop`, `UserPromptSubmit` and `SessionStart` hooks read the state
-directory from `AUTOBAHN_STATE_DIR`. A profile whose client uses another
-one (`--state-dir`, for example `~/.local/state/autobahn-work` with
-`client-work.toml`) sets `AUTOBAHN_STATE_DIR` in the `env` of that
-profile's `settings.json`. client.toml has no state directory key, so
+The Claude Code (`SessionStart`, `UserPromptSubmit`, `Stop`) and Antigravity
+(`SessionStart`, `PreInvocation`, `Stop`) hooks read the state directory from
+`AUTOBAHN_STATE_DIR`. A Claude Code profile whose client uses another one
+(`--state-dir`, for example `~/.local/state/autobahn-work` with
+`client-work.toml`) sets `AUTOBAHN_STATE_DIR` in the `env` of that profile's
+`settings.json` (for Antigravity, export `AUTOBAHN_STATE_DIR` in the
+environment `agy` starts in). client.toml has no state directory key, so
 `notices` cannot read it from there.
 
 `--session` can also be set with `AUTOBAHN_SESSION`. `--hook claude` and
@@ -660,9 +662,11 @@ The plugin's root `plugins/autobahn-skills/hooks.json` runs
 A notice shown at one event is not shown again in that `conversationId`. A
 `Stop` with `continuationActive: true` or a non-`NO_TOOL_CALL`
 `terminationReason` (such as `USER_CANCELED` or `ERROR`) returns `{}` and lets
-the turn stop. Like pi, Antigravity's notices count as the profile in
-`CLAUDE_CONFIG_DIR`, else `~/.claude`, matching the `autobahn-client` MCP
-server started in the same environment.
+the turn stop. The hooks need an `autobahn-client` released after 0.1.27 on
+`PATH`; with an older one, or none, they exit 0 and print `{}`. Like pi,
+Antigravity's notices count as the profile in `CLAUDE_CONFIG_DIR`, else
+`~/.claude`, matching the `autobahn-client` MCP server started in the same
+environment.
 
 ### pi
 

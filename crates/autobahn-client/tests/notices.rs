@@ -434,9 +434,18 @@ fn antigravity_hook_cli_skips_workers_with_empty_json_and_reports_to_lead() {
         assert_eq!(code, 0);
         assert_eq!(out.trim(), "{}", "worker stdout: {out:?}");
     }
+    // Malformed stdin or unsupported hookEventName: exits 0 with `{}` and consumes nothing.
+    for input in [
+        "not json",
+        r#"{"hookEventName":"PostToolUse","conversationId":"c1"}"#,
+    ] {
+        let (code, out) = run(dir, &["--hook", "antigravity"], input, None);
+        assert_eq!(code, 0);
+        assert_eq!(out.trim(), "{}", "fallback stdout for {input}: {out:?}");
+    }
     assert!(
         !dir.join("notices").exists(),
-        "a worker's call wrote a seen-marker"
+        "a worker or unsupported call wrote a seen-marker"
     );
 
     // Lead PreInvocation at invocationNum 0 gets injectSteps; second call gets `{}`.

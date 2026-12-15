@@ -750,11 +750,9 @@ pub fn main(args: &[String]) -> i32 {
             let mut input = String::new();
             let _ = std::io::stdin().read_to_string(&mut input);
             let v: Value = serde_json::from_str(&input).unwrap_or(Value::Null);
-            if let Some(out) =
-                run_antigravity_hook(&v, &layout, &scope, a.session.as_deref(), a.all, now)
-            {
-                let _ = writeln!(std::io::stdout(), "{out}");
-            }
+            let out = run_antigravity_hook(&v, &layout, &scope, a.session.as_deref(), a.all, now)
+                .unwrap_or_else(|| json!({}));
+            let _ = writeln!(std::io::stdout(), "{out}");
         }
         Some(_) => {}
         None => {

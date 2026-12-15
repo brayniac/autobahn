@@ -165,7 +165,6 @@ pi)
 agy)
     echo "==> installing the autobahn-skills plugin"
     agy plugin validate "$repo/plugins/autobahn-skills" >/dev/null
-    agy plugin uninstall autobahn-skills >/dev/null 2>&1 || true
     agy plugin install "$repo/plugins/autobahn-skills" >/dev/null
     ;;
 esac
