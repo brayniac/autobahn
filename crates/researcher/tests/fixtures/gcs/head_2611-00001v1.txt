@@ -1,0 +1,23 @@
+# captured 2026-12-08T20:46:47Z
+# HEAD https://storage.googleapis.com/arxiv-dataset/arxiv/arxiv/pdf/2611/2611.00001v1.pdf
+HTTP/2 200 
+content-type: application/pdf
+x-guploader-uploadid: AFy3sg0w0ENuS1RCJyBIHpP_lWdI9WgftaF0zI81wqhQSFqTTUl0BNBW4OkH9fGWeqNDlzlV
+expires: Tue, 08 Dec 2026 21:46:47 GMT
+date: Tue, 08 Dec 2026 20:46:47 GMT
+cache-control: public, max-age=3600
+last-modified: Sun, 08 Nov 2026 10:06:01 GMT
+etag: "78a85fb204f460b48959996c91cd0076"
+x-goog-generation: 1794132361536869
+x-goog-metageneration: 1
+x-goog-stored-content-encoding: identity
+x-goog-stored-content-length: 1284786
+x-goog-meta-goog-reserved-file-mtime: 1794080908
+x-goog-hash: crc32c=ESjdbw==
+x-goog-hash: md5=eKhfsgT0YLSJWZlskc0Adg==
+x-goog-storage-class: STANDARD
+accept-ranges: bytes
+content-length: 1284786
+server: UploadServer
+alt-svc: h3=":443"; ma=2592000,h3-29=":443"; ma=2592000
+

@@ -1,0 +1,1479 @@
+use anyhow::{Context, Result, bail};
+use chrono::{Duration as Days, NaiveDate, Utc};
+use clap::{Parser, Subcommand};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use researcher::autobahn;
+use researcher::db::Db;
+use researcher::digest;
+use researcher::extract::{self, ExtractPlan};
+use researcher::gcs::{DEFAULT_DOWNLOAD_URL, DEFAULT_LIST_URL};
+use researcher::harvest::{
+    DEFAULT_BASE_URL, DEFAULT_REFRESH_DAYS, FetchPlan, Harvester, run_fetch,
+};
+use researcher::instance::{self, Overrides, Settings, Source};
+use researcher::judge;
+use researcher::mirror::{self, Bucket, DEFAULT_CATEGORIES, IndexPlan};
+use researcher::plan::{
+    ANNOUNCE_DAYS, DayState, day_state, gaps, ranges, set_contains, stats_until,
+};
+use researcher::post;
+use researcher::profile;
+use researcher::stream;
+
+#[derive(Parser)]
+#[command(
+    version,
+    about = "Harvest arXiv metadata into SQLite and count submissions"
+)]
+struct Cli {
+    /// Instance directory: read <dir>/config.toml and keep the database,
+    /// profiles, digests and logs there unless config.toml or a flag says
+    /// otherwise. Without it, paths are relative to the current directory
+    /// as below.
+    #[arg(long, env = "RESEARCHER_INSTANCE", global = true)]
+    instance: Option<PathBuf>,
+    /// SQLite database file. Default: researcher.db, or the instance's.
+    #[arg(long, env = "RESEARCHER_DB", global = true)]
+    db: Option<PathBuf>,
+    /// Profiles directory. Default: profiles, or the instance's.
+    #[arg(
+        long = "profiles",
+        id = "profiles_dir",
+        value_name = "DIR",
+        global = true
+    )]
+    profiles_dir: Option<PathBuf>,
+    /// Digest directory, printed by `instance get digest` for the scripts.
+    /// Default: the instance's.
+    #[arg(long, global = true)]
+    digest_dir: Option<PathBuf>,
+    /// Log directory, printed by `instance get logs` for the scripts.
+    /// Default: the instance's.
+    #[arg(long, global = true)]
+    log_dir: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Harvest paper metadata from arXiv's OAI-PMH endpoint into the
+    /// database, or, with --from <URL> or an instance whose config.toml sets
+    /// `from`, pull it from another researcher's `serve`.
+    ///
+    /// Pulling: requests <URL>/stream after the cursor stored for that URL
+    /// until the producer reports no more rows. Each page is applied in one
+    /// transaction together with the new cursor, so an interrupted pull
+    /// resumes where it stopped. The harvest options below (--set, --until,
+    /// a date --from, ...) do not apply to a pull.
+    ///
+    /// Harvesting:
+    /// Works one datestamp day at a time (the day a record last changed, which
+    /// includes revisions of old papers). A set with category sets under it
+    /// in arXiv's ListSets answer is harvested one category at a time: for
+    /// cs, 40 requests per day (one page each) instead of 2 or 3 for the
+    /// whole set, about 2.5 minutes per day at the 3 s delay. For a day on
+    /// which no category has records stored, the whole set's first page is
+    /// requested first; if it has no records (a weekend day), the day is
+    /// complete after that one request. A first harvest of 60 days takes
+    /// about 2.5 hours, less about 2.5 minutes for each day without records.
+    /// A daily run harvests again every day less than --refresh-days old
+    /// plus the day that becomes final: with the
+    /// defaults 4 days, about 160 requests and 10 minutes when all 4 have
+    /// records. The day is complete when every category is, and a later run
+    /// requests only the categories that are not. The ListSets answer is
+    /// stored and asked for again after 24 hours; if that request fails, the
+    /// stored answer is used however old it is.
+    /// A day already harvested is skipped
+    /// unless its oldest stored responseDate is less than --refresh-days after
+    /// the day. The responseDate is used, not the time of the request, because
+    /// arXiv serves OAI-PMH through a CDN that returns responses generated
+    /// hours or weeks earlier.
+    ///
+    /// A day that fails is recorded as incomplete and the remaining days are
+    /// still harvested; the command then exits non-zero. The run stops at a
+    /// day if the endpoint is unreachable after retries, answers 401, 403 or
+    /// 404, or asks (Retry-After) for a wait over 600 s. The days are
+    /// requested newest first, from --until back to --from, one day at a time,
+    /// each written before the next starts: a run stopped early therefore
+    /// leaves the newest days done. A run that stops at a day as above records
+    /// the older days it did not try, so the next fetch without --from reaches
+    /// them. A process killed outright records nothing for them: run it again
+    /// with the same --from.
+    /// Takes a lock on <db>.fetch-lock: one fetch at a time per database.
+    Fetch {
+        /// OAI-PMH set, e.g. `cs` or `cs:cs:DC`. Repeat for several. A set
+        /// with sets under it is harvested as the ones with none under them
+        /// (`cs`: `cs:cs:AI` ... `cs:cs:SY`).
+        #[arg(long = "set", default_value = "cs")]
+        sets: Vec<String>,
+        /// First datestamp day (YYYY-MM-DD). Default: 7 days before --until,
+        /// or the earliest stored day that is incomplete, not yet refreshed,
+        /// or recorded as not attempted by an aborted run, if that is earlier. Or an http(s) base URL of a `researcher serve`
+        /// to pull from instead of harvesting.
+        #[arg(long, value_parser = parse_fetch_from)]
+        from: Option<FetchFrom>,
+        /// Last datestamp day (YYYY-MM-DD). Default: today (UTC).
+        #[arg(long)]
+        until: Option<NaiveDate>,
+        /// Re-harvest a day if its oldest stored responseDate is less than
+        /// this many days after it.
+        #[arg(long, default_value_t = DEFAULT_REFRESH_DAYS)]
+        refresh_days: i64,
+        /// Record a day as complete even if some of its records failed to
+        /// parse. Without this, such a day stays incomplete and is harvested
+        /// again on every run.
+        #[arg(long)]
+        accept_skipped: bool,
+        /// Seconds to wait between requests. A set harvested as its categories
+        /// takes one request per category per day (40 for cs). A day whose later
+        /// page is generated more than 300 s after an earlier one is recorded
+        /// as incomplete, so a delay near 300 s fails a multi-page day
+        /// whenever its later pages are generated fresh.
+        #[arg(long, default_value_t = 3)]
+        delay_secs: u64,
+        #[arg(long, default_value = DEFAULT_BASE_URL, hide = true)]
+        base_url: String,
+        /// Rows to request per page when pulling (the server caps it at
+        /// 10000).
+        #[arg(long, default_value_t = stream::MAX_LIMIT)]
+        page_size: u64,
+        /// When pulling, forget the cursor stored for the source and pull
+        /// every row from seq 0. Needed after the producer's database was
+        /// created again or restored from an earlier copy. Fetch reports it
+        /// when the producer's id changed or its counter is behind the
+        /// cursor; a restored copy that has written past the cursor is not
+        /// detected (see the README).
+        /// Rows this database has that the producer no longer has are kept.
+        #[arg(long)]
+        restart: bool,
+    },
+    /// Serve the papers table as a stream for other researcher instances,
+    /// and progress pages for a browser.
+    ///
+    /// GET /stream?after=<seq>&limit=<n> returns JSON lines: one paper per
+    /// line (every papers column and its categories) in seq order after
+    /// <seq>, then {"end":{"last":<seq>,"more":<bool>}}. limit defaults to
+    /// 1000 and is capped at 10000.
+    ///
+    /// GET / (or /days) shows the judge's activity; papers, flags and flags
+    /// with a task for the last 7 and 30 days and all time; heatmaps of
+    /// papers and flags per submission day over the last weeks=<n> weeks
+    /// (default 26) to until=<YYYY-MM-DD> (default today, UTC); and a table
+    /// of every strong and weak flag with its project and task, sorted by
+    /// sort=<project|verdict|title|submitted|task> and order=<asc|desc>,
+    /// filtered by project=, verdict=<strong|weak>,
+    /// task=<posted|awaiting|none> and q=<title text>, 200 rows per
+    /// page=<n>. GET /day/<YYYY-MM-DD> lists every strong and weak flag of
+    /// that day by profile. The pages reload every 30 s, except a filtered,
+    /// sorted or paged /. They read profiles from the profiles directory on
+    /// every request, and answer 503 when no model is set.
+    ///
+    /// The database is opened read-only and must already be at this
+    /// binary's schema version. Runs until killed.
+    Serve {
+        /// Address to listen on. Anyone who can reach it can read the
+        /// paper metadata, verdicts and task refs; it has no authentication.
+        #[arg(long, default_value = stream::DEFAULT_LISTEN)]
+        listen: String,
+        /// Model whose verdicts the progress pages count. Default: the
+        /// instance's [judge] model.
+        #[arg(long, env = "RESEARCHER_LLM_MODEL")]
+        model: Option<String>,
+    },
+    /// Print the resolved settings of the instance (or of the flags and
+    /// defaults without --instance), for scripts.
+    #[command(subcommand)]
+    Instance(InstanceCommand),
+    /// Count new submissions per day, by v1 submission date (UTC).
+    ///
+    /// Counts papers in the database whose v1 date falls in the range, so
+    /// revisions of older papers are excluded. A paper submitted on day D gets
+    /// datestamp D+1 or later. Of the cs papers submitted 2026-11-02 to
+    /// 2026-11-06 that still had only a v1, 96.6% had a datestamp by D+4. The
+    /// command warns about datestamp days in [--from + 1, --until + 4] that
+    /// are not harvested, incomplete, or not yet refreshed.
+    ///
+    /// A paper listed under an aliased category (cs.SY and eess.SY, cs.NA and
+    /// math.NA, cs.IT and math.IT, ...) is counted under both names.
+    Stats {
+        /// First submission day. Default: 30 days before --until.
+        #[arg(long)]
+        from: Option<NaiveDate>,
+        /// Last submission day. Default: the latest day D for which datestamp
+        /// days D+1 through D+4 are harvested and refreshed in every set.
+        #[arg(long)]
+        until: Option<NaiveDate>,
+        /// Category to report, e.g. cs.DC. Repeat for several. Default: every
+        /// category inside the harvested sets (for set `cs`, the cs.*
+        /// categories). A category outside the harvested sets would count only
+        /// the papers cross-listed into a harvested set.
+        #[arg(long = "category")]
+        categories: Vec<String>,
+        /// Count each paper only under its primary category (both names for an
+        /// aliased primary), not cross-lists.
+        #[arg(long)]
+        primary: bool,
+        /// Print a day-by-category table as well as the summary.
+        #[arg(long)]
+        daily: bool,
+        /// Set whose harvests decide the default --until and the warnings.
+        /// Repeat for several. Default: every harvested set with at least one
+        /// complete, refreshed day. The default --until needs 4 refreshed days
+        /// in every chosen set, so a set harvested on few days moves it.
+        #[arg(long = "set")]
+        sets: Vec<String>,
+        /// The --refresh-days value fetch used; decides which days count as
+        /// refreshed.
+        #[arg(long, default_value_t = DEFAULT_REFRESH_DAYS)]
+        refresh_days: i64,
+    },
+    /// Work with research profiles (profiles/*.toml).
+    #[command(subcommand)]
+    Profile(ProfileCommand),
+    /// Mirror the PDFs of chosen categories from arXiv's public GCS bucket
+    /// (gs://arxiv-dataset).
+    #[command(subcommand)]
+    Mirror(MirrorCommand),
+    /// Judge papers against the research profiles with a language model.
+    #[command(subcommand)]
+    Match(MatchCommand),
+}
+
+#[derive(Subcommand)]
+enum InstanceCommand {
+    /// Print one setting: db, profiles, digest or logs, source (`oai` or
+    /// the URL pulled from), or post-from (the [autobahn] post_from date, or
+    /// an empty line when posting is not configured). A path taken from config.toml or an instance
+    /// default is absolute; a path given by a flag or environment variable
+    /// (--db, RESEARCHER_DB, --profiles, ...) is printed as given, relative
+    /// to the current directory if it was relative.
+    Get {
+        #[arg(value_enum)]
+        key: InstanceKey,
+    },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum InstanceKey {
+    Db,
+    Profiles,
+    Digest,
+    Logs,
+    Source,
+    PostFrom,
+}
+
+#[derive(Clone, Debug)]
+enum FetchFrom {
+    Date(NaiveDate),
+    Url(String),
+}
+
+fn parse_fetch_from(s: &str) -> Result<FetchFrom, String> {
+    let lower = s.get(..8).unwrap_or(s).to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        stream::normalise_source(s)
+            .map(FetchFrom::Url)
+            .map_err(|e| format!("{e:#}"))
+    } else {
+        NaiveDate::parse_from_str(s, "%Y-%m-%d")
+            .map(FetchFrom::Date)
+            .map_err(|_| format!("not a date (YYYY-MM-DD) or an http(s) URL: {s:?}"))
+    }
+}
+
+/// Where the model is served and what it is called.
+#[derive(clap::Args)]
+struct ModelArgs {
+    /// OpenAI-compatible API root (llama-server, vLLM).
+    /// Default: the instance's [judge] url, else the inference gateway,
+    /// http://127.0.0.1:8090/v1, which requires a token (see `match judge`).
+    #[arg(long, env = "RESEARCHER_LLM_URL")]
+    url: Option<String>,
+    /// Model name to request; verdicts are stored under it. Default: the
+    /// instance's [judge] model.
+    #[arg(long, env = "RESEARCHER_LLM_MODEL")]
+    model: Option<String>,
+    /// Profiles to use, by name. Default: every *.toml in the profiles
+    /// directory.
+    #[arg(long = "profile")]
+    profiles: Vec<String>,
+}
+
+#[derive(Subcommand)]
+enum MatchCommand {
+    /// Ask the model, for each paper and profile, whether the paper would
+    /// help the project, and store the verdict (strong, weak or none) with
+    /// the matching problem and implementation names and a reason.
+    ///
+    /// Judges papers first posted between --since and --until, or the pairs
+    /// listed in --labels. A pair already judged by this model with the
+    /// current profile is skipped; editing a profile changes its prompt, so
+    /// its pairs are judged again. Stops after 10 consecutive failed
+    /// requests. Takes a lock on <db>.judge-lock. If the environment
+    /// variable RESEARCHER_LLM_TOKEN is set and not blank, its trimmed value
+    /// is sent as a bearer token, as the inference gateway requires;
+    /// otherwise the contents of the instance's [judge] token_file, if set.
+    /// Against the default URL, the gateway, a run with no token fails
+    /// before its first request.
+    Judge {
+        #[command(flatten)]
+        model: ModelArgs,
+        /// First posting day (YYYY-MM-DD). Default: 7 days before --until.
+        #[arg(long)]
+        since: Option<NaiveDate>,
+        /// Day after the last posting day (YYYY-MM-DD). Default: tomorrow (UTC).
+        #[arg(long)]
+        until: Option<NaiveDate>,
+        /// Judge the (paper, profile) pairs in this labels file instead of a
+        /// date range. Format: see `match eval`.
+        #[arg(long, conflicts_with_all = ["since", "until"])]
+        labels: Option<PathBuf>,
+        /// Requests in parallel.
+        #[arg(long, default_value_t = 1)]
+        jobs: usize,
+        /// Stop after this many pairs. Pairs are taken profile by profile
+        /// within each batch of up to 500 papers, skipping pairs already
+        /// judged, so a small limit may judge only the first profile. With
+        /// --labels, pairs are taken in file order.
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+    /// Compare stored verdicts from one model with hand labels.
+    ///
+    /// The labels file has one `<paper id> <profile> <yes|no>` per line;
+    /// `#` starts a comment. Only verdicts made with the current profiles
+    /// count; run `match judge --labels` first.
+    Eval {
+        #[command(flatten)]
+        model: ModelArgs,
+        #[arg(long)]
+        labels: PathBuf,
+    },
+    /// Write a markdown digest of the papers flagged strong or weak that no
+    /// earlier digest reported. With --out, record them as reported;
+    /// without it, print the digest and record nothing.
+    ///
+    /// Reports every stored verdict from --model, whatever its profile or
+    /// submission date. A (paper, profile) pair is reported once as weak,
+    /// and again if a later verdict is strong. Only the model's most recent
+    /// verdict on a pair counts. Papers with a strong verdict come first,
+    /// with each of their pairs in this digest; the rest are grouped by
+    /// profile and by the first problem or implementation the verdict names.
+    /// The pairs are recorded in a transaction that commits only after the
+    /// file is written. If the write or the commit fails, the files this run
+    /// wrote are removed and the pairs are reported in the next digest.
+    /// Takes a lock on <db>.digest-lock.
+    Digest {
+        /// Model whose verdicts to report. Default: the instance's [judge]
+        /// model.
+        #[arg(long, env = "RESEARCHER_LLM_MODEL")]
+        model: Option<String>,
+        /// Write the digest to this file (its directory is created) and
+        /// record its pairs. An existing file is an error, and nothing is
+        /// recorded. If the commit fails, the file is removed.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Also write each profile's flags to <dir>/<profile>/<name>, where
+        /// <dir> and <name> are --out's directory and file name. Only
+        /// profiles with flags get a file. Requires --out. An existing
+        /// profile file is an error: the files this run wrote, --out's
+        /// included, are removed and nothing is recorded.
+        #[arg(long, requires = "out")]
+        by_profile: bool,
+        /// With --out: when there is nothing to report, write no file and
+        /// record nothing.
+        #[arg(long, requires = "out")]
+        skip_empty: bool,
+    },
+    /// Create an autobahn task for each strong or weak verdict the model
+    /// gave under its profile's current prompt, in the project named by the
+    /// profile's `autobahn` key, from the instance's [autobahn] post_from
+    /// (a UTC date) on.
+    ///
+    /// Profiles without the key get no tasks. A pair a digest dated before
+    /// post_from reported, at its verdict or a stronger one, gets none. A
+    /// flag under an earlier prompt, or from another model, is not posted;
+    /// the summary line counts the other models' flags. Each (paper, profile) pair
+    /// gets a `ready` task labelled `research-flag` and
+    /// `research-<profile>`, priority 2 for a strong flag and 3 for a weak
+    /// one. The body has the arXiv link, the title, the abstract and how to
+    /// answer, and nothing the judge wrote. A pair is posted at most once,
+    /// provided that a task whose create_task response was lost can still
+    /// be found in its project by its `research: ` title prefix and its
+    /// arXiv link; one that was retitled, had the link edited out or was
+    /// relabelled with another profile's `research-<profile>` label is
+    /// created again. A weak flag whose pair is later judged strong
+    /// under the current prompt has its task raised to priority 2 if it is at 3, unless
+    /// `match feedback` has recorded the task's answer; a priority a lead
+    /// set to 2 or lower is left alone, and a task is not raised until 30
+    /// minutes after it was created, found or last tried. A failed call skips the pair, which is
+    /// tried again by a run 30 minutes or more later, not sooner; the
+    /// command then exits 1. A pair whose judgement is more than 7 days old
+    /// does not make the command exit 1 when its call fails, unless
+    /// autobahn is unreachable. Requires an instance with [autobahn] url,
+    /// token_file and post_from. Takes a lock on <db>.post-lock; if another
+    /// run holds it, the command does nothing and exits 1, or 3 with
+    /// --if-free. Without the judgements_flags index, which opening the
+    /// database creates, it warns and reads every judgement.
+    Post {
+        /// Model whose flags to post: the one the judge uses. Flags from
+        /// other models are counted in the summary line and not posted.
+        /// Default: the instance's [judge] model.
+        #[arg(long, env = "RESEARCHER_LLM_MODEL")]
+        model: Option<String>,
+        /// Print what the run would create, search for and raise, and make
+        /// no call to autobahn and no change to the database.
+        #[arg(long)]
+        dry_run: bool,
+        /// Do not retry or raise a pair whose judgement is more than 7 days
+        /// old. A pair never attempted before is attempted whatever its age.
+        #[arg(long)]
+        skip_old: bool,
+        /// Exit 3, not 1, if another match post run holds the lock. For
+        /// the timer and daily.sh, which treat it as a skipped run.
+        #[arg(long)]
+        if_free: bool,
+    },
+    /// Read each posted task that has no answer recorded with autobahn's
+    /// get_task, and record the answer of each one that is done or
+    /// canceled.
+    ///
+    /// A done task labelled `relevant` or `not-relevant` is that answer,
+    /// with its completion summary as the reason; one with neither label
+    /// (or both), and a canceled task, is recorded as no answer (`none`).
+    /// Open tasks, proposed ones included, are read again next run. A task
+    /// is read until its first answer is recorded and not after: a label
+    /// added later, or a reopened task, is not read. A task autobahn
+    /// reports `not found` in a project the token can read is recorded as
+    /// no answer from `missing`. A task that cannot be read for another
+    /// reason, or whose project cannot be read either, is skipped and the
+    /// command exits 1. Requires an instance with [autobahn] url and token_file
+    /// (post_from is not needed). Takes a lock on <db>.feedback-lock, so it
+    /// can run beside match post; if another run holds it, the command does
+    /// nothing and exits 1, or 3 with --if-free.
+    Feedback {
+        /// Exit 3, not 1, if another match feedback run holds the lock.
+        /// For the timer and daily.sh, which treat it as a skipped run.
+        #[arg(long)]
+        if_free: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum MirrorCommand {
+    /// List the bucket folders that hold wanted papers into the database.
+    ///
+    /// A paper is wanted when the database has it, not deleted, in one of
+    /// the mirror categories. A month folder is listed whole the first time,
+    /// and again once its listing is --relist-days old if that listing was
+    /// made less than 60 days after the month ended. Once a month's listing
+    /// was made 60 or more days after the month ended, a wanted paper in it
+    /// whose metadata names a version the listings lack, posted no more than
+    /// 45 days before the later of the month's and the paper's last listing,
+    /// has its own versions listed, at most once per --relist-days.
+    ///
+    /// Takes a lock on <db>.mirror-lock: one index or fetch at a time per
+    /// database.
+    Index {
+        /// Mirror category. Repeat for several. Default: cs.AI, cs.AR,
+        /// cs.CL, cs.CR, cs.DB, cs.DC, cs.DS, cs.LG, cs.NI, cs.OS, cs.PF.
+        #[arg(long = "category")]
+        categories: Vec<String>,
+        #[arg(long, default_value_t = 6)]
+        relist_days: i64,
+        /// List again every month folder that holds a wanted paper, however
+        /// recently listed.
+        #[arg(long)]
+        all: bool,
+        #[arg(long, default_value = DEFAULT_LIST_URL, hide = true)]
+        list_url: String,
+    },
+    /// Count wanted papers, the bytes of their newest listed versions, and
+    /// how many the mirror holds.
+    Status {
+        /// Mirror category. Repeat for several. Default as for index.
+        #[arg(long = "category")]
+        categories: Vec<String>,
+    },
+    /// Download the newest listed version of each wanted paper the mirror
+    /// does not hold, newest submissions first.
+    ///
+    /// Each file is written beside its final name with a `.part.<pid>` suffix and
+    /// renamed when its length and MD5 match the listing. When the bucket
+    /// answers 404 or has another generation of an object, the paper's
+    /// versions are listed again and its newest version tried once more.
+    /// The root must contain a `.researcher-mirror` file, so that an
+    /// unmounted share is not mistaken for the mirror. The run stops after
+    /// 20 consecutive failed or missing downloads, and exits non-zero if any
+    /// download failed. Takes the same lock as index.
+    Fetch {
+        /// Mirror root: the mounted share.
+        #[arg(long, env = "RESEARCHER_MIRROR")]
+        root: PathBuf,
+        /// Mirror category. Repeat for several. Default as for index.
+        #[arg(long = "category")]
+        categories: Vec<String>,
+        /// Downloads in parallel.
+        #[arg(long, default_value_t = 4)]
+        jobs: usize,
+        /// Stop after this many downloads.
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Skip PDFs larger than this many MB (10^6 bytes).
+        #[arg(long)]
+        max_size_mb: Option<u64>,
+        #[arg(long, default_value = DEFAULT_DOWNLOAD_URL, hide = true)]
+        download_url: String,
+    },
+    /// Extract the text of mirrored PDFs with poppler's pdftotext.
+    ///
+    /// For the newest stored version of each paper not yet extracted (or
+    /// stored again since), newest submissions first, writes pdftotext's
+    /// UTF-8 output to `<root>/text/<pdf path>.txt` (one form feed after
+    /// each page) and records the result in the database: ok, empty (the
+    /// file is written but has fewer than 200 non-whitespace characters per
+    /// page) or failed (no file). Stops with an error if the first 20
+    /// results all fail, not counting PDFs that failed before. Takes a lock
+    /// on <db>.extract-lock, so it can run beside a fetch.
+    Extract {
+        /// Mirror root: the mounted share.
+        #[arg(long, env = "RESEARCHER_MIRROR")]
+        root: PathBuf,
+        /// Extractions in parallel. Default: the number of CPUs.
+        #[arg(long)]
+        jobs: Option<usize>,
+        /// Stop after this many PDFs.
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Kill pdftotext after this many seconds and record the PDF as
+        /// failed.
+        #[arg(long, default_value_t = 120)]
+        timeout_secs: u64,
+        /// Try again the PDFs recorded as failed or empty.
+        #[arg(long)]
+        retry: bool,
+        /// The pdftotext program to run.
+        #[arg(long, default_value = "pdftotext")]
+        pdftotext: PathBuf,
+    },
+}
+
+fn mirror_categories(given: Vec<String>) -> Vec<String> {
+    if given.is_empty() {
+        DEFAULT_CATEGORIES.iter().map(|c| c.to_string()).collect()
+    } else {
+        given
+    }
+}
+
+#[derive(Subcommand)]
+enum ProfileCommand {
+    /// Validate profiles and print a summary of each. Exits non-zero if any
+    /// profile fails.
+    Check {
+        /// Profile files. Default: every *.toml in the profiles directory.
+        files: Vec<PathBuf>,
+    },
+}
+
+/// Exit status of `match post --if-free` and `match feedback --if-free`
+/// when another run holds the lock. The post and feedback units and
+/// daily.sh do not treat it as a failure.
+const EXIT_LOCK_HELD: i32 = 3;
+
+/// The lock `match post` or `match feedback` runs under. With `if_free`, a
+/// lock another run holds ends the process with [`EXIT_LOCK_HELD`]; any
+/// other lock error is returned either way.
+fn post_lock(db_path: &Path, what: &str, if_free: bool) -> Result<std::fs::File> {
+    if !if_free {
+        return mirror::lock_runs(db_path, what);
+    }
+    match mirror::try_lock_runs(db_path, what)? {
+        Some(file) => Ok(file),
+        None => {
+            eprintln!(
+                "another {what} run is using this database ({} is locked); \
+                 skipping",
+                mirror::lock_path(db_path, what)?.display()
+            );
+            std::process::exit(EXIT_LOCK_HELD);
+        }
+    }
+}
+
+fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "researcher=info".into()),
+        )
+        .with_writer(std::io::stderr)
+        .init();
+
+    let cli = Cli::parse();
+    let settings = instance::resolve(
+        cli.instance.as_deref(),
+        Overrides {
+            db: cli.db,
+            profiles: cli.profiles_dir,
+            digest: cli.digest_dir,
+            logs: cli.log_dir,
+        },
+    )?;
+    match &cli.command {
+        Command::Profile(ProfileCommand::Check { files }) => {
+            return profile_check(&settings.profiles, files);
+        }
+        Command::Instance(InstanceCommand::Get { key }) => {
+            return instance_get(&settings, *key);
+        }
+        Command::Serve { listen, model } => {
+            let portal = researcher::portal::Portal {
+                profiles: settings.profiles.clone(),
+                model: model.clone().or_else(|| settings.judge_model.clone()),
+                post_from: settings.autobahn.as_ref().and_then(|a| a.post_from),
+                autobahn_url: settings.autobahn.as_ref().map(|a| a.url.clone()),
+            };
+            let server = stream::Server::start_with(&settings.db, listen, Some(portal))?;
+            eprintln!(
+                "serving {} on http://{1}/stream and progress pages on http://{1}/",
+                settings.db.display(),
+                server.addr()
+            );
+            server.join();
+            return Ok(());
+        }
+        _ => {}
+    }
+    let db_path = settings.db.clone();
+    let mut db = Db::open(&db_path)?;
+    let today = Utc::now().date_naive();
+
+    match cli.command {
+        Command::Serve { .. } | Command::Instance(_) => unreachable!("handled above"),
+        Command::Fetch {
+            sets,
+            from,
+            until,
+            refresh_days,
+            accept_skipped,
+            delay_secs,
+            base_url,
+            page_size,
+            restart,
+        } => {
+            let _lock = mirror::lock_runs(&db_path, "fetch")?;
+            let (source, from) = match from {
+                Some(FetchFrom::Url(u)) => (Source::Stream(u), None),
+                Some(FetchFrom::Date(d)) => (settings.source.clone(), Some(d)),
+                None => (settings.source.clone(), None),
+            };
+            if let Source::Stream(url) = source {
+                if from.is_some() || until.is_some() {
+                    bail!(
+                        "this fetch pulls from {url}; a date --from or --until applies only to \
+                         OAI harvests"
+                    );
+                }
+                if restart && stream::forget_cursor(&db, &url)? {
+                    eprintln!("forgot the cursor for {url}; pulling from seq 0");
+                }
+                let started = std::time::Instant::now();
+                let plan = stream::PullPlan {
+                    source: url.clone(),
+                    limit: page_size,
+                    max_pages: None,
+                };
+                let r = stream::pull(&mut db, &plan)?;
+                println!(
+                    "pulled {} papers in {} page(s), {} bytes, from {url} (seq {} to {}) in {:.1} s; \
+                     database holds {} papers",
+                    r.papers,
+                    r.pages,
+                    r.bytes,
+                    r.from,
+                    r.to,
+                    started.elapsed().as_secs_f64(),
+                    db.paper_count()?
+                );
+                return Ok(());
+            }
+            if restart {
+                bail!("--restart applies only to a pull from another instance's serve");
+            }
+            let harvester = Harvester::new(&base_url, Duration::from_secs(delay_secs))?;
+            let plan = FetchPlan {
+                sets,
+                from,
+                until: until.unwrap_or(today),
+                refresh_days,
+                accept_skipped,
+            };
+            let report = run_fetch(&mut db, &harvester, &plan, today)?;
+            println!(
+                "harvested {} records over {} set-day(s) from {}; database holds {} papers",
+                report.records,
+                report.days_attempted,
+                report.from.map(|d| d.to_string()).unwrap_or_default(),
+                db.paper_count()?
+            );
+            let mut stale: BTreeMap<&str, Vec<NaiveDate>> = BTreeMap::new();
+            for (set, day) in &report.stale {
+                stale.entry(set).or_default().push(*day);
+            }
+            for (set, days) in stale {
+                eprintln!(
+                    "stale: set {set}: {}: oldest page dated less than --refresh-days after \
+                     the day (a cached response, or no responseDate); fetch will try again",
+                    ranges(&days)
+                );
+            }
+            for f in &report.incomplete {
+                eprintln!("incomplete: {f}");
+            }
+            if let Some(reason) = report.aborted {
+                bail!("stopped early, endpoint unreachable: {reason}");
+            }
+            if !report.incomplete.is_empty() {
+                bail!(
+                    "{} set or category day(s) incomplete; fetch will try them again",
+                    report.incomplete.len()
+                );
+            }
+        }
+        Command::Stats {
+            from,
+            until,
+            categories,
+            primary,
+            daily,
+            sets,
+            refresh_days,
+        } => {
+            let sets = if sets.is_empty() {
+                let mut chosen = Vec::new();
+                for set in db.harvested_sets()? {
+                    let finals = db
+                        .harvests(&set)?
+                        .iter()
+                        .any(|r| day_state(Some(r), refresh_days) == DayState::Final);
+                    if finals {
+                        chosen.push(set);
+                    } else {
+                        eprintln!("note: set {set} has no complete, refreshed day; ignored");
+                    }
+                }
+                chosen
+            } else {
+                let harvested = db.harvested_sets()?;
+                for set in &sets {
+                    if !harvested.contains(set) {
+                        bail!("set {set} has no harvests in {}", db_path.display());
+                    }
+                }
+                sets
+            };
+            if sets.is_empty() && db.harvested_sets()?.is_empty() {
+                let sources = stream::sources(&db)?;
+                if !sources.is_empty() {
+                    bail!(
+                        "{} is filled by pulls from {}, which copy papers but not the harvest \
+                         log stats needs; run stats on the producer's database",
+                        db_path.display(),
+                        sources.join(" and ")
+                    );
+                }
+            }
+            if sets.is_empty() {
+                bail!(
+                    "no complete, refreshed harvests in {}; run fetch first",
+                    db_path.display()
+                );
+            }
+            let rows = sets
+                .iter()
+                .map(|s| db.harvests(s))
+                .collect::<Result<Vec<_>>>()?;
+            let until = match until.or_else(|| stats_until(&rows, refresh_days)) {
+                Some(u) => u,
+                None => {
+                    let last = rows
+                        .iter()
+                        .filter_map(|r| r.iter().rev().find(|r| r.attempts > 0))
+                        .map(|r| r.day)
+                        .max();
+                    let u = last.unwrap_or(today) - Days::days(ANNOUNCE_DAYS);
+                    eprintln!(
+                        "warning: no day has {ANNOUNCE_DAYS} refreshed datestamp days after it \
+                         in every set ({}; choose with --set); using --until {u}",
+                        sets.join(" ")
+                    );
+                    u
+                }
+            };
+            let from = from.unwrap_or(until - Days::days(30));
+            if from > until {
+                bail!("--from {from} is after --until {until}");
+            }
+            for (set, set_rows) in sets.iter().zip(&rows) {
+                let window_end = until + Days::days(ANNOUNCE_DAYS);
+                for (label, days) in gaps(set_rows, from + Days::days(1), window_end, refresh_days)
+                {
+                    eprintln!(
+                        "warning: set {set}: datestamp days {label}: {}",
+                        ranges(&days)
+                    );
+                }
+            }
+            let categories = if categories.is_empty() {
+                db.categories()?
+                    .into_iter()
+                    .filter(|c| sets.iter().any(|s| set_contains(s, c)))
+                    .collect()
+            } else {
+                categories
+            };
+            let counts = db.submissions_per_day(from, until, &categories, primary)?;
+            println!("sets: {}", sets.join(" "));
+            print_stats(from, until, &categories, &counts, daily);
+        }
+        Command::Profile(_) => unreachable!("handled before opening the database"),
+        Command::Match(MatchCommand::Judge {
+            model,
+            since,
+            until,
+            labels,
+            jobs,
+            limit,
+        }) => {
+            let _lock = mirror::lock_runs(&db_path, "judge")?;
+            let prompts = judge::load_prompts(&settings.profiles, &model.profiles)?;
+            let scope = match labels {
+                Some(path) => {
+                    let text = std::fs::read_to_string(&path)
+                        .with_context(|| format!("reading {}", path.display()))?;
+                    let pairs = labels_for(&settings.profiles, &text, &prompts, &model.profiles)?
+                        .into_iter()
+                        .map(|l| (l.paper_id, l.profile))
+                        .collect();
+                    judge::Scope::Pairs(pairs)
+                }
+                None => {
+                    let until = until.unwrap_or(today + chrono::Days::new(1));
+                    let since = since.unwrap_or(until - chrono::Days::new(7));
+                    judge::Scope::Window {
+                        since: since.to_string(),
+                        until: until.to_string(),
+                    }
+                }
+            };
+            let token = match std::env::var("RESEARCHER_LLM_TOKEN")
+                .ok()
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+            {
+                Some(t) => Some(t),
+                None => settings
+                    .judge_token_file
+                    .as_deref()
+                    .map(instance::read_token)
+                    .transpose()?,
+            };
+            let url = judge_url(&settings, &model);
+            check_token(&url, token.as_deref())?;
+            let model_name = judge_model(&settings, model.model.as_deref())?;
+            let server = judge::Server::new(&url, &model_name)?.with_token(token);
+            let plan = judge::JudgePlan { scope, jobs, limit };
+            let r = judge::run_judge(&mut db, &server, &prompts, &plan)?;
+            println!(
+                "judged {}: {} strong, {} weak, {} none; {} failed; {} not in the database",
+                r.strong + r.weak + r.none,
+                r.strong,
+                r.weak,
+                r.none,
+                r.failed,
+                r.missing
+            );
+            if r.stopped {
+                bail!(
+                    "stopped after 10 consecutive failed requests to {}; last error: {}",
+                    url,
+                    r.last_error.unwrap_or_default()
+                );
+            }
+            if r.failed > 0 {
+                bail!("{} requests failed; run match judge again", r.failed);
+            }
+        }
+        Command::Match(MatchCommand::Eval { model, labels }) => {
+            let prompts = judge::load_prompts(&settings.profiles, &model.profiles)?;
+            let text = std::fs::read_to_string(&labels)
+                .with_context(|| format!("reading {}", labels.display()))?;
+            let labels = labels_for(&settings.profiles, &text, &prompts, &model.profiles)?;
+            let model_name = judge_model(&settings, model.model.as_deref())?;
+            let r = judge::evaluate(&db, &prompts, &model_name, &labels)?;
+            let [rs, rw, rn] = r.relevant;
+            let [is, iw, inone] = r.irrelevant;
+            println!(
+                "model {}, {} labels, {} not judged",
+                model_name,
+                labels.len(),
+                r.unjudged
+            );
+            println!(
+                "relevant ({}):     {rs} strong, {rw} weak, {rn} none",
+                rs + rw + rn
+            );
+            println!(
+                "not relevant ({}): {is} strong, {iw} weak, {inone} none",
+                is + iw + inone
+            );
+            for (id, prof) in &r.missed {
+                println!("missed:       {id} {prof}");
+            }
+            for (id, prof) in &r.false_strong {
+                println!("false strong: {id} {prof}");
+            }
+        }
+        Command::Match(MatchCommand::Digest {
+            model,
+            out,
+            by_profile,
+            skip_empty,
+        }) => {
+            let _lock = mirror::lock_runs(&db_path, "digest")?;
+            let model = judge_model(&settings, model.as_deref())?;
+            let flags = digest::run(
+                &mut db,
+                &model,
+                out.as_deref(),
+                by_profile,
+                skip_empty,
+                Utc::now(),
+            )?;
+            let strong = flags.iter().filter(|f| f.verdict == "strong").count();
+            let weak = flags.len() - strong;
+            match &out {
+                Some(p) if skip_empty && flags.is_empty() => {
+                    eprintln!("nothing to report; {} not written", p.display())
+                }
+                Some(p) => eprintln!(
+                    "reported {strong} strong and {weak} weak verdicts in {}",
+                    p.display()
+                ),
+                None => eprintln!("{strong} strong and {weak} weak verdicts; none recorded"),
+            }
+        }
+        Command::Match(MatchCommand::Post {
+            model,
+            dry_run,
+            skip_old,
+            if_free,
+        }) => {
+            let _lock = post_lock(&db_path, "post", if_free)?;
+            let ab = autobahn_settings(&settings, "url, token_file and post_from")?;
+            let Some(post_from) = ab.post_from else {
+                bail!(
+                    "[autobahn] post_from is not set in the instance's config.toml; \
+                     set it to the first date to post flags from"
+                );
+            };
+            let projects = judge::profile_projects(&settings.profiles)?;
+            let prompts = judge::load_prompts(&settings.profiles, &[])?
+                .into_iter()
+                .map(|p| (p.profile, p.hash))
+                .collect();
+            let model = judge_model(&settings, model.as_deref())?;
+            let token = instance::read_token(&ab.token_file)?;
+            let plan = post::PostPlan {
+                post_from,
+                projects,
+                prompts,
+                model,
+                skip_old,
+                dry_run,
+            };
+            let connect = || autobahn::Client::connect(&ab.url, &token);
+            let r = post::run_post(&mut db, connect, &plan, Utc::now)?;
+            if dry_run {
+                println!(
+                    "would create {} tasks, search for {} tasks whose create response was \
+                     lost, and raise {} to priority 2; {} pairs flagged by models other \
+                     than {} are not posted",
+                    r.would_create, r.would_recover, r.would_raise, r.other_model, plan.model
+                );
+                return Ok(());
+            }
+            println!(
+                "created {} tasks, found {} created by an earlier run, raised {} to priority 2 \
+                 ({} already at 2 or lower, {} not found); {} failed, {} raises failed; \
+                 {} pairs flagged by models other than {} are not posted",
+                r.created,
+                r.recovered,
+                r.raised,
+                r.already_high,
+                r.missing,
+                r.failed,
+                r.raise_failed,
+                r.other_model,
+                plan.model
+            );
+            if r.failed + r.raise_failed > 0 {
+                bail!(
+                    "{} calls to {} failed; run match post again in 30 minutes or later. \
+                     Last error: {}",
+                    r.failed + r.raise_failed,
+                    ab.url,
+                    r.last_error.unwrap_or_default()
+                );
+            }
+        }
+        Command::Match(MatchCommand::Feedback { if_free }) => {
+            let _lock = post_lock(&db_path, "feedback", if_free)?;
+            let ab = autobahn_settings(&settings, "url and token_file")?;
+            let mut client =
+                autobahn::Client::connect(&ab.url, &instance::read_token(&ab.token_file)?)?;
+            let r = post::run_feedback(&mut db, &mut client, Utc::now())?;
+            println!(
+                "read {} tasks: {} relevant, {} not relevant, {} no answer, {} still open; \
+                 {} not found (recorded as no answer); {} failed",
+                r.read, r.relevant, r.not_relevant, r.none, r.open, r.missing, r.failed
+            );
+            if r.failed > 0 {
+                bail!(
+                    "{} tasks could not be read from {}; run match feedback again. Last error: {}",
+                    r.failed,
+                    ab.url,
+                    r.last_error.unwrap_or_default()
+                );
+            }
+        }
+        Command::Mirror(MirrorCommand::Index {
+            categories,
+            relist_days,
+            all,
+            list_url,
+        }) => {
+            let _lock = mirror::lock_runs(&db_path, "mirror")?;
+            let bucket = Bucket::new(&list_url, DEFAULT_DOWNLOAD_URL)?;
+            let plan = IndexPlan {
+                categories: mirror_categories(categories),
+                relist_days,
+                all,
+            };
+            let r = mirror::run_index(&mut db, &bucket, &plan)?;
+            println!(
+                "listed {} month folders and {} papers: {} objects ({} not paper PDFs), {} listings failed",
+                r.months_listed, r.papers_listed, r.objects, r.other_objects, r.failed
+            );
+            if r.failed > 0 {
+                bail!("{} listings failed; run mirror index again", r.failed);
+            }
+        }
+        Command::Mirror(MirrorCommand::Status { categories }) => {
+            let s = mirror::status(&db, &mirror_categories(categories))?;
+            let gb = |b: u64| b as f64 / 1e9;
+            println!("wanted papers:              {}", s.wanted);
+            println!(
+                "  in the bucket:            {} ({:.1} GB, newest version each)",
+                s.in_bucket,
+                gb(s.bucket_bytes)
+            );
+            println!("  listed folder lacks it:   {}", s.not_in_bucket);
+            println!("  folder not listed yet:    {}", s.not_listed);
+            println!("  newer version not listed: {}", s.newer_version_pending);
+            println!(
+                "mirrored:                   {} ({:.1} GB); {:.1} GB to fetch",
+                s.fetched,
+                gb(s.fetched_bytes),
+                gb(s.bucket_bytes - s.fetched_bytes)
+            );
+            let t = extract::text_status(&db)?;
+            println!(
+                "text:                       {} ok ({:.1} GB), {} empty, {} failed, {} to extract",
+                t.ok,
+                gb(t.ok_bytes),
+                t.empty,
+                t.failed,
+                t.pending
+            );
+        }
+        Command::Mirror(MirrorCommand::Extract {
+            root,
+            jobs,
+            limit,
+            timeout_secs,
+            retry,
+            pdftotext,
+        }) => {
+            let _lock = mirror::lock_runs(&db_path, "extract")?;
+            let plan = ExtractPlan {
+                root,
+                pdftotext,
+                jobs: jobs
+                    .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get())),
+                limit,
+                timeout: Duration::from_secs(timeout_secs),
+                retry,
+            };
+            let r = extract::run_extract(&mut db, &plan)?;
+            println!(
+                "extracted {} ({:.2} GB of text, empty included); {} empty, {} failed",
+                r.ok,
+                r.bytes as f64 / 1e9,
+                r.empty,
+                r.failed
+            );
+        }
+        Command::Mirror(MirrorCommand::Fetch {
+            root,
+            categories,
+            jobs,
+            limit,
+            max_size_mb,
+            download_url,
+        }) => {
+            let _lock = mirror::lock_runs(&db_path, "mirror")?;
+            let bucket = Bucket::new(DEFAULT_LIST_URL, &download_url)?;
+            let plan = mirror::FetchPlan {
+                root,
+                categories: mirror_categories(categories),
+                jobs,
+                limit,
+                max_size: max_size_mb.map(|m| m * 1_000_000),
+            };
+            let r = mirror::run_fetch(&mut db, &bucket, &plan)?;
+            println!(
+                "fetched {} PDFs ({:.2} GB); {} gone from the bucket, {} changed since listed, {} failed, {} over the size limit",
+                r.fetched,
+                r.bytes as f64 / 1e9,
+                r.missing,
+                r.changed,
+                r.failed,
+                r.too_large
+            );
+            if r.stopped {
+                bail!("stopped after 20 consecutive failed or missing downloads");
+            }
+            if r.failed > 0 {
+                bail!("{} downloads failed; run mirror fetch again", r.failed);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Parse a labels file and keep the labels for the loaded profiles. A label
+/// naming a profile with no file in the profiles directory is an error; one
+/// naming a profile left out by --profile is skipped and counted.
+fn labels_for(
+    dir: &Path,
+    text: &str,
+    prompts: &[judge::Prompt],
+    named: &[String],
+) -> Result<Vec<judge::Label>> {
+    let all = judge::parse_labels(text)?;
+    let total = all.len();
+    let mut kept = Vec::new();
+    for l in all {
+        if prompts.iter().any(|p| p.profile == l.profile) {
+            kept.push(l);
+        } else if named.is_empty() || !dir.join(format!("{}.toml", l.profile)).exists() {
+            bail!(
+                "label {} {}: no profile named {:?}",
+                l.paper_id,
+                l.profile,
+                l.profile
+            );
+        }
+    }
+    if kept.len() < total {
+        eprintln!(
+            "skipped {} labels for profiles not given with --profile",
+            total - kept.len()
+        );
+    }
+    Ok(kept)
+}
+
+/// The instance's [autobahn] table, or an error naming what to set:
+/// `keys` is the list the command needs.
+fn autobahn_settings(settings: &Settings, keys: &str) -> Result<instance::Autobahn> {
+    match &settings.autobahn {
+        Some(a) => Ok(a.clone()),
+        None if settings.instance.is_none() => {
+            bail!("autobahn settings come from an instance: pass --instance")
+        }
+        None => {
+            bail!("the instance's config.toml has no [autobahn] table; this command needs {keys}")
+        }
+    }
+}
+
+/// The judge URL when neither --url, RESEARCHER_LLM_URL nor the instance
+/// sets one: the inference gateway on this host.
+const GATEWAY_URL: &str = "http://127.0.0.1:8090/v1";
+
+/// The judge URL: --url or RESEARCHER_LLM_URL, else the instance's, else
+/// the inference gateway.
+fn judge_url(settings: &Settings, model: &ModelArgs) -> String {
+    model
+        .url
+        .clone()
+        .or_else(|| settings.judge_url.clone())
+        .unwrap_or_else(|| GATEWAY_URL.to_string())
+}
+
+/// Refuse to judge against the gateway without a token: every request would
+/// get HTTP 401.
+fn check_token(url: &str, token: Option<&str>) -> Result<()> {
+    if token.is_none() && url.trim_end_matches('/') == GATEWAY_URL {
+        bail!(
+            "{GATEWAY_URL} is the inference gateway, which requires a token: set \
+             RESEARCHER_LLM_TOKEN or the instance's [judge] token_file, or pass --url"
+        );
+    }
+    Ok(())
+}
+
+/// The model name: --model or RESEARCHER_LLM_MODEL, else the instance's.
+fn judge_model(settings: &Settings, given: Option<&str>) -> Result<String> {
+    match given
+        .map(str::to_string)
+        .or_else(|| settings.judge_model.clone())
+    {
+        Some(m) => Ok(m),
+        None => bail!(
+            "no model: pass --model, set RESEARCHER_LLM_MODEL, or set [judge] model in the instance's config.toml"
+        ),
+    }
+}
+
+fn instance_get(settings: &Settings, key: InstanceKey) -> Result<()> {
+    let path = |p: &Option<PathBuf>, what: &str, flag: &str| -> Result<String> {
+        match p {
+            Some(p) => Ok(p.display().to_string()),
+            None => bail!("no {what} directory: give --instance or {flag}"),
+        }
+    };
+    let value = match key {
+        InstanceKey::Db => settings.db.display().to_string(),
+        InstanceKey::Profiles => settings.profiles.display().to_string(),
+        InstanceKey::Digest => path(&settings.digest, "digest", "--digest-dir")?,
+        InstanceKey::Logs => path(&settings.logs, "log", "--log-dir")?,
+        InstanceKey::Source => match &settings.source {
+            Source::Oai => "oai".to_string(),
+            Source::Stream(url) => url.clone(),
+        },
+        InstanceKey::PostFrom => settings
+            .autobahn
+            .as_ref()
+            .and_then(|a| a.post_from)
+            .map(|d| d.to_string())
+            .unwrap_or_default(),
+    };
+    println!("{value}");
+    Ok(())
+}
+
+fn profile_check(dir: &Path, files: &[PathBuf]) -> Result<()> {
+    let files = if files.is_empty() {
+        judge::toml_files(dir)?
+    } else {
+        files.to_vec()
+    };
+    if files.is_empty() {
+        bail!("no profiles given and none in {}", dir.display());
+    }
+    let mut failed = 0;
+    for path in &files {
+        let errors = match profile::load(path) {
+            Ok(p) => {
+                let stem = path.file_stem().and_then(|s| s.to_str());
+                let errors = profile::check(&p, stem);
+                let keywords: usize = p.problems.iter().map(|pr| pr.keywords.len()).sum::<usize>()
+                    + p.implementations
+                        .iter()
+                        .map(|im| im.keywords.len())
+                        .sum::<usize>();
+                let follows: usize = p.implementations.iter().map(|im| im.follows.len()).sum();
+                println!(
+                    "{}: {} problems, {} implementations, {} keywords, categories {}, {} seeds, {} followed papers",
+                    path.display(),
+                    p.problems.len(),
+                    p.implementations.len(),
+                    keywords,
+                    p.categories.join(" "),
+                    p.seeds.len(),
+                    follows
+                );
+                errors
+            }
+            Err(e) => vec![format!("{e:#}")],
+        };
+        for e in &errors {
+            println!("  error: {e}");
+        }
+        if !errors.is_empty() {
+            failed += 1;
+        }
+    }
+    if failed > 0 {
+        bail!("{failed} of {} profile(s) failed", files.len());
+    }
+    Ok(())
+}
+
+fn print_stats(
+    from: NaiveDate,
+    until: NaiveDate,
+    categories: &[String],
+    rows: &[(NaiveDate, String, i64)],
+    daily: bool,
+) {
+    let days: Vec<NaiveDate> = from.iter_days().take_while(|d| *d <= until).collect();
+    let mut by_cat: BTreeMap<&str, BTreeMap<NaiveDate, i64>> = BTreeMap::new();
+    // Every requested category gets a row, zero or not.
+    for c in categories {
+        by_cat.entry(c.as_str()).or_default();
+    }
+    for (d, c, n) in rows {
+        by_cat.entry(c.as_str()).or_default().insert(*d, *n);
+    }
+
+    println!(
+        "new submissions per day by v1 date, {from} to {until} ({} days)",
+        days.len()
+    );
+    println!(
+        "{:<12} {:>8} {:>8} {:>6} {:>6}",
+        "category", "total", "mean/day", "min", "max"
+    );
+    let mut summary: Vec<(&str, i64, f64, i64, i64)> = by_cat
+        .iter()
+        .map(|(c, m)| {
+            let counts: Vec<i64> = days.iter().map(|d| *m.get(d).unwrap_or(&0)).collect();
+            let total: i64 = counts.iter().sum();
+            (
+                *c,
+                total,
+                total as f64 / days.len() as f64,
+                *counts.iter().min().unwrap_or(&0),
+                *counts.iter().max().unwrap_or(&0),
+            )
+        })
+        .collect();
+    summary.sort_by_key(|s| std::cmp::Reverse(s.1));
+    for (c, total, mean, min, max) in &summary {
+        println!("{c:<12} {total:>8} {mean:>8.1} {min:>6} {max:>6}");
+    }
+
+    if daily {
+        let cats: BTreeSet<&str> = by_cat.keys().copied().collect();
+        println!();
+        print!("{:<14}", "day");
+        for c in &cats {
+            print!(" {c:>8}");
+        }
+        println!();
+        for d in &days {
+            print!(
+                "{:<14}",
+                format!("{d} {}", &d.format("%a").to_string()[..2])
+            );
+            for c in &cats {
+                print!(" {:>8}", by_cat[c].get(d).unwrap_or(&0));
+            }
+            println!();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_gateway_needs_a_token_and_other_urls_do_not() {
+        assert!(check_token(GATEWAY_URL, None).is_err());
+        assert!(check_token("http://127.0.0.1:8090/v1/", None).is_err());
+        assert!(check_token(GATEWAY_URL, Some("t")).is_ok());
+        assert!(check_token("http://127.0.0.1:8081/v1", None).is_ok());
+    }
+
+    fn judge_profiles(cli: &Cli) -> &[String] {
+        match &cli.command {
+            Command::Match(MatchCommand::Judge { model, .. })
+            | Command::Match(MatchCommand::Eval { model, .. }) => &model.profiles,
+            _ => panic!("not match judge or eval"),
+        }
+    }
+
+    // `--profiles DIR` (global) and `--profile NAME` (match judge/eval)
+    // are separate arguments; reading one must not touch the other's value.
+    #[test]
+    fn profiles_dir_and_profile_names_parse_together() {
+        let cli = Cli::try_parse_from([
+            "researcher",
+            "match",
+            "judge",
+            "--profile",
+            "a",
+            "--model",
+            "m",
+        ])
+        .unwrap();
+        assert_eq!(judge_profiles(&cli), ["a"]);
+        assert_eq!(cli.profiles_dir, None);
+
+        let cli = Cli::try_parse_from([
+            "researcher",
+            "--profiles",
+            "d",
+            "match",
+            "eval",
+            "--profile",
+            "a",
+            "--profile",
+            "b",
+            "--labels",
+            "l",
+        ])
+        .unwrap();
+        assert_eq!(judge_profiles(&cli), ["a", "b"]);
+        assert_eq!(cli.profiles_dir, Some(PathBuf::from("d")));
+
+        let cli = Cli::try_parse_from([
+            "researcher",
+            "match",
+            "judge",
+            "--profiles",
+            "d",
+            "--profile",
+            "a",
+        ])
+        .unwrap();
+        assert_eq!(judge_profiles(&cli), ["a"]);
+        assert_eq!(cli.profiles_dir, Some(PathBuf::from("d")));
+    }
+
+    #[test]
+    fn fetch_from_accepts_a_url_scheme_in_any_case() {
+        for s in ["HTTP://host:8095", "Https://host/", "http://host"] {
+            assert!(
+                matches!(parse_fetch_from(s), Ok(FetchFrom::Url(_))),
+                "{s} was not taken as a URL"
+            );
+        }
+        assert!(matches!(
+            parse_fetch_from("2026-12-01"),
+            Ok(FetchFrom::Date(_))
+        ));
+        assert!(parse_fetch_from("ftp://host").is_err());
+    }
+}
