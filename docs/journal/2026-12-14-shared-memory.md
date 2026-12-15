@@ -97,8 +97,7 @@ Summary of the revised design in `docs/memory.md`:
   local read-only cache, and import) rather than a smaller first version.
 - **Owner (2026-12-14)**: Only the owner (under `actors.kind = 'human'`) may
   activate an `authority = 'owner'` memory; any agent, trusted or not, can only
-  propose one. This replaces the first draft's
-  proposal.
+  propose one. This replaces the first draft's proposal.
 - **Lead (2026-12-14)**: Extend the same `actors.kind = 'human'` activation
   requirement to `scope = 'user'` memories because they reach every customer's
   work.
