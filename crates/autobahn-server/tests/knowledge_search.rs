@@ -11,7 +11,7 @@ use autobahn_server::model::{
     NewHandoff, NewReview, TaskState, Verdict,
 };
 use autobahn_server::service::{
-    DocScope, GroupClaim, NewGroup, NewSelection, NewTask, Service, TaskPatch,
+    DocScope, GroupClaim, MergeOptions, NewGroup, NewSelection, NewTask, Service, TaskPatch,
 };
 
 #[path = "../../../test-support/hygiene.rs"]
@@ -2595,4 +2595,132 @@ async fn startup_backfill_uses_corrected_handoff_for_selection_and_matches_lates
             .unwrap()
             .is_empty()
     );
+}
+
+#[tokio::test]
+async fn project_merge_updates_doc_path_and_task_refs_without_reindex() {
+    let w = world().await;
+    w.svc
+        .create_project(&w.alice, "acme", "DST", "Destination", "", None)
+        .await
+        .unwrap();
+    // Create one task in DST first so merged WEB tasks are renumbered (WEB-1 -> DST-2, WEB-2 -> DST-3).
+    let dst_existing = create_ready_task(&w.svc, &w.alice, "DST", "Existing Dest Task").await;
+    assert_eq!(dst_existing, "DST-1");
+
+    let web_scope = DocScope {
+        project: Some("WEB".into()),
+        customer: None,
+    };
+    w.svc
+        .write_doc(
+            &w.alice,
+            &web_scope,
+            "guides/deploy",
+            "Deploy Guide",
+            "## Merge\nmerge_doc_unique_token",
+            "",
+            None,
+        )
+        .await
+        .unwrap();
+
+    let t1 = create_ready_task(&w.svc, &w.alice, "WEB", "Merge Handoff Task").await;
+    assert_eq!(t1, "WEB-1");
+    w.svc.claim_task(&w.worker, &t1, None, None).await.unwrap();
+    w.svc
+        .write_handoff(
+            &w.worker,
+            &t1,
+            &NewHandoff {
+                body: "## Decisions\nmerge_handoff_unique_token".into(),
+                code: None,
+                agent: None,
+            },
+        )
+        .await
+        .unwrap();
+    w.svc
+        .release_task(&w.worker, &t1, Some(TaskState::Review), None, None, false)
+        .await
+        .unwrap();
+
+    let t2 = create_ready_task(&w.svc, &w.alice, "WEB", "Merge Review Task").await;
+    assert_eq!(t2, "WEB-2");
+    w.svc.claim_task(&w.worker, &t2, None, None).await.unwrap();
+    w.svc
+        .release_task(&w.worker, &t2, Some(TaskState::Review), None, None, false)
+        .await
+        .unwrap();
+    let att = w
+        .svc
+        .record_attempt(&w.worker, &sample_attempt(&t2, None, None, None))
+        .await
+        .unwrap();
+    w.svc
+        .review_attempt(
+            &w.bob,
+            &t2,
+            &att.id,
+            &sample_review(
+                Verdict::Reject,
+                vec!["merge_finding_unique_token".into()],
+                vec![],
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+
+    let report = w
+        .svc
+        .merge_project("WEB", "DST", &MergeOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(report.tasks, 2);
+    assert_eq!(report.docs, 1);
+
+    // Without any reindex, unscoped, destination key, and merged old key all return the new
+    // project key, new doc path (`web/guides/deploy`), and renumbered task refs (`DST-2`, `DST-3`).
+    for scope in [
+        DocScope::default(),
+        DocScope {
+            project: Some("DST".into()),
+            customer: None,
+        },
+        DocScope {
+            project: Some("WEB".into()),
+            customer: None,
+        },
+    ] {
+        let d_hits = w
+            .svc
+            .search_knowledge(&w.alice, "merge_doc_unique_token", &scope, 10)
+            .await
+            .unwrap();
+        assert_eq!(d_hits.len(), 1, "{scope:?}: {d_hits:?}");
+        assert_eq!(d_hits[0].source, KnowledgeSource::Doc);
+        assert_eq!(d_hits[0].project.as_deref(), Some("DST"));
+        assert_eq!(d_hits[0].path, "web/guides/deploy");
+
+        let h_hits = w
+            .svc
+            .search_knowledge(&w.alice, "merge_handoff_unique_token", &scope, 10)
+            .await
+            .unwrap();
+        assert_eq!(h_hits.len(), 1, "{scope:?}: {h_hits:?}");
+        assert_eq!(h_hits[0].source, KnowledgeSource::Handoff);
+        assert_eq!(h_hits[0].project.as_deref(), Some("DST"));
+        assert_eq!(h_hits[0].task.as_deref(), Some("DST-2"));
+
+        let r_hits = w
+            .svc
+            .search_knowledge(&w.alice, "merge_finding_unique_token", &scope, 10)
+            .await
+            .unwrap();
+        assert_eq!(r_hits.len(), 1, "{scope:?}: {r_hits:?}");
+        assert_eq!(r_hits[0].source, KnowledgeSource::Review);
+        assert_eq!(r_hits[0].project.as_deref(), Some("DST"));
+        assert_eq!(r_hits[0].task.as_deref(), Some("DST-3"));
+    }
 }
