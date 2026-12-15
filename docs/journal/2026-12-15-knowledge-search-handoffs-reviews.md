@@ -4,7 +4,7 @@ opened: 2026-12-15
 updated: 2026-12-15
 task: AB-583
 branch: task/ab-583
-prs: []
+prs: [176]
 commits: [e624ee41, 4304747f, e90292ef, 97427b20, 0ebcf517, e0e23540]
 ---
 
@@ -124,7 +124,6 @@ Each filter was broken individually in `crates/autobahn-server/src/service/docs.
 - **`select_attempt` copied an uncorrected group handoff body into the index**: `select_attempt` creates a new non-group handoff whose body copies the chosen attempt's group handoff, while `attempts.handoff_id` still points at the group handoff. Fixed in `e90292ef` by extending the tie rule with `group_selections (handoff_id, chosen_attempt_id)` across `select_attempt`, `index_review_in_tx`, and `latest_corrected_handoff`, with three tests.
 - **Latest-handoff tie-break mismatch**: `service/docs.rs` initially ordered handoffs by `created_at DESC, rowid DESC`, whereas `Service::latest_handoff`, `base_handoff`, and `attention` use `created_at DESC, id DESC`. Aligned to `created_at DESC, id DESC` in `e90292ef`.
 - **Full-table FTS delete scan inside `write_handoff` and `write_doc`**: measured 10.18 ms median at 2,000 tasks; fixed in `0ebcf517` with `knowledge_fts_rowids` (2.68-3.21 ms median).
-
 - **Selecting none brought a corrected claim back**: `base_handoff` copies the base handoff's original body, and no tie rule covered the copy. The startup fill had the same error. Rule 4 fixes both, and `index_review_in_tx` now calls `latest_corrected_handoff` instead of holding its own copy of the rule. Tests: `selecting_none_keeps_the_correction_of_the_base_handoff`, `startup_backfill_applies_every_correction_rule`.
 - **The fill and incremental writes disagreed** when a newer handoff had the same session id and actor as one a review had corrected before. Rule 2 now requires that the review is not older than the handoff.
 - **Rules without a test**: a late review of an older attempt, group handoffs in the review path and in the fill, the job tie and the actor check in the fill, and the newest of two corrections. Each now has one, and breaking each rule fails it.

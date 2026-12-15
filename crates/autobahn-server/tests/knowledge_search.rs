@@ -2664,9 +2664,10 @@ async fn startup_backfill_applies_every_correction_rule() {
             ('t4', 'p1', 4, 'T', '', '', 'review', 2, 'a1', 0, 1000, 1000), \
             ('t5', 'p1', 5, 'T', '', '', 'review', 2, 'a1', 0, 1000, 1000), \
             ('t6', 'p1', 6, 'T', '', '', 'review', 2, 'a1', 0, 1000, 1000)",
-        // t1: two corrections. t2: tied by job. t3: the job belongs to another
-        // actor. t4: a newer handoff of the same job. t5: a newer group
-        // handoff. t6: a selection of none.
+        // t1: two corrections. t2: tied by job, reviewed in the handoff's
+        // millisecond. t3: the job belongs to another actor. t4: a newer
+        // handoff of the same job. t5: a newer group handoff. t6: a selection
+        // of none.
         "INSERT INTO handoffs (id, task_id, actor_id, body, session_id, created_at) VALUES \
             ('h1', 't1', 'a1', 'twice_original', NULL, 2000), \
             ('h2', 't2', 'a1', 'job_original', 'j2', 2000), \
@@ -2689,7 +2690,7 @@ async fn startup_backfill_applies_every_correction_rule() {
         "INSERT INTO reviews (id, attempt_id, actor_id, verdict, findings, claims, corrected_handoff, created_at) VALUES \
             ('r1a', 'att1', 'a1', 'accept', '[]', '[]', 'twice_older', 2200), \
             ('r1b', 'att1', 'a1', 'accept', '[]', '[]', 'twice_newer', 2300), \
-            ('r2', 'att2', 'a1', 'accept', '[]', '[]', 'job_corrected', 2200), \
+            ('r2', 'att2', 'a1', 'accept', '[]', '[]', 'job_corrected', 2000), \
             ('r3', 'att3', 'a1', 'accept', '[]', '[]', 'actor_corrected', 2200), \
             ('r4', 'att4', 'a1', 'accept', '[]', '[]', 'same_job_corrected', 2200), \
             ('r6', 'att6', 'a1', 'accept', '[]', '[]', 'none_corrected', 2200)",

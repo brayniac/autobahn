@@ -10,9 +10,9 @@ package when that version is new.
 ### Upgrading from 0.1.27
 
 - Back up the server's database first (with the backup snippet under "Upgrading
-  from 0.1.25" below and `v=0.1.27`). This release adds migrations 0022 and 0023. On a
-  migrated database a 0.1.27 `autobahn-server` refuses to start, so rolling
-  back requires the backup.
+  from 0.1.25" below and `v=0.1.27`). This release adds migrations
+  0022 and 0023. On a migrated database a 0.1.27 `autobahn-server` refuses to
+  start, so rolling back requires the backup.
 - Stop the 0.1.27 `serve` process before running any command from the new
   binary against the database. Migration 0023 rebuilds `doc_sections_fts` with
   `source`, `source_id` and `task_id` columns (preserving existing `doc` rows
