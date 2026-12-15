@@ -1,11 +1,11 @@
 ---
 status: shipped
 opened: 2026-12-14
-updated: 2026-12-14
+updated: 2026-12-15
 task: AB-582
 branch: task/ab-582
 prs: []
-commits: [d5e4549]
+commits: [d5e4549, 90343f6, 080a58a]
 ---
 
 # Knowledge search: OR matching, BM25 ranking and section indexing
@@ -25,7 +25,7 @@ upgrade, and keep `search_tasks` AND behaviour and visibility rules unchanged.
 
 ## What shipped
 
-Landed in `d5e4549`:
+Landed in `d5e4549`, `90343f6` and `080a58a`:
 
 - Migration `0020_doc_sections_fts.sql`
   (`crates/autobahn-server/migrations/0020_doc_sections_fts.sql`): drops
@@ -46,36 +46,80 @@ Landed in `d5e4549`:
   path so subsequent starts take no write lock and do nothing.
 - `write_doc` (`service/docs.rs`) replaces the doc's rows in `doc_sections_fts`
   in the same transaction as the write.
-- Knowledge query builder (`knowledge_fts_query` in `service/docs.rs`): drops an
-  86-word sorted list of common English stopwords (falling back to the original
-  words when every word is a stopword), deduplicates case-insensitively, quotes
-  every term, appends `*` only for terms of 3+ characters, and joins with `OR`.
-  `fts_query` in `service/mod.rs` and `search_tasks` are unchanged.
+- Knowledge query builder (`knowledge_fts_query` in `service/docs.rs`): drops
+  English contraction remainders (`'s`, `'t`, `'d`, `'m`, `'ll`, `'re`, `'ve`),
+  drops a sorted list of common English stopwords and negative `'t`
+  contractions (falling back to the extracted words when every word is a
+  stopword), deduplicates case-insensitively, caps at 64 distinct terms
+  (`MAX_QUERY_TERMS`), quotes every term, appends `*` only for terms of 3+
+  characters, and joins with `OR`. `fts_query` in `service/mod.rs` and
+  `search_tasks` are unchanged.
 - `search_knowledge` (`service/docs.rs`): queries `doc_sections_fts` inside a
-  CTE with `bm25(doc_sections_fts, 0.0, 0.0, 5.0, 2.0, 1.0)`, applies
-  `push_visible` and project/customer scope inside the CTE before deduplication,
-  deduplicates with `ROW_NUMBER() OVER (PARTITION BY doc_id ORDER BY score ASC,
-  position ASC)` so at most one hit per doc is returned, and applies `LIMIT`
-  over docs. `snippet()` prefers column 4 (`body`) and falls back to `-1` when
-  the section body is empty.
+  CTE selecting only `rowid`, `doc_id`, `bm25(doc_sections_fts, 0.0, 0.0, 5.0,
+  2.0, 1.0)` and `position`, with `push_visible` and project/customer scope
+  inside the CTE before deduplication. Deduplicates with `ROW_NUMBER() OVER
+  (PARTITION BY doc_id ORDER BY score ASC, position ASC)` so at most one hit
+  per doc is returned and applies `LIMIT` over docs. After dedup and `LIMIT`,
+  the outer query joins `doc_sections_fts` by `rowid` with a second `MATCH` on
+  the same query in the same statement (`EXPLAIN QUERY PLAN`: `VIRTUAL TABLE
+  INDEX 0:=M5`) to fetch `heading`, `body` and `snippet()` only for the chosen
+  rows. `snippet()` prefers column 4 (`body`) and falls back to `-1` when the
+  section body is empty.
 - `DocHit` (`crates/autobahn-server/src/model.rs`) keeps `customer`, `project`,
-  `path`, `title` and `snippet`, and adds `section_heading: Option<String>`,
+  `path`, `title` and `snippet`, and adds `section_heading: Option<String>`
+  (capped at 200 characters, `MAX_SECTION_HEADING_CHARS`),
   `section_text: String` (capped at 1,500 characters, `MAX_SECTION_TEXT_CHARS`)
-  and `section_truncated: bool`.
-- `search_knowledge` tool description updated in
-  `crates/autobahn-server/src/mcp.rs`.
-- 10 unit tests in `service/docs.rs`, 9 integration tests in
-  `crates/autobahn-server/tests/service.rs`, and structured response assertions
-  in `crates/autobahn-server/tests/mcp.rs`.
+  and `section_truncated: bool`. Comments and the `search_knowledge` tool
+  description (`crates/autobahn-server/src/mcp.rs`) note the 64-term cap, the
+  heading cap, that a match can lie past the `section_text` cut (shown only in
+  `snippet`), and that a piece of a split section is not marked as cut unless
+  that piece itself exceeds 1,500 characters.
+- 15 unit tests in `service/docs.rs`, 13 integration tests and 1 ignored
+  benchmark in `crates/autobahn-server/tests/service.rs`, and structured
+  response assertions in `crates/autobahn-server/tests/mcp.rs`.
 
-Verified on 2026-12-14:
+Verified on 2026-12-15:
 
 - `cargo fmt --all -- --check`: passed.
 - `cargo clippy --locked --workspace --all-targets -- -D warnings`: passed (0
   warnings).
+- `cargo test --locked -p autobahn-types`: passed (24 lib unit tests, 4
+  `tests/turns.rs`).
 - `cargo test --locked -p autobahn-server`: all test suites passed (including
-  51 lib unit tests, 50 `tests/service.rs` tests, 6 `tests/mcp.rs` tests, and
-  all remaining integration suites).
+  56 lib unit tests, 54 `tests/service.rs` tests with 1 ignored benchmark, 6
+  `tests/mcp.rs` tests, and all remaining integration suites).
+- Mutation checks verified red: removing the project filter or customer filter
+  fails `search_knowledge_respects_project_customer_and_unscoped_filters`;
+  lowering heading BM25 weight from `2.0` to `1.0` fails
+  `search_knowledge_weights_section_heading_above_body`; removing the
+  `still_empty` re-check inside `write_tx()` fails
+  `two_processes_opening_unfilled_db_backfill_once` (1,200 rows instead of
+  600); truncating the loop in `split_oversized_line` fails
+  `split_sections_splits_oversized_paragraph_without_losing_text`; removing
+  `level <= 6` in `split_sections` fails
+  `split_sections_does_not_treat_seven_hashes_as_heading`.
+
+### Benchmark (two-phase query)
+
+Synthetic corpus in `search_knowledge_bench_common_words`
+(`crates/autobahn-server/tests/service.rs`): 400 docs, 15 sections per doc
+(6,000 sections total, 2,400 characters per section), with both query words
+(`"throughput latency"`) present in every section, `limit = 10`, 5 timed runs
+after 1 warmup.
+
+Command:
+
+```sh
+cargo test --release --locked -p autobahn-server --test service search_knowledge_bench_common_words -- --ignored --nocapture
+```
+
+- Before `90343f6` (`heading`, `body` and `snippet()` evaluated in the CTE for
+  all 6,000 matching sections): median `0.6696 s` (min `0.3553 s`, max
+  `0.8222 s`; runs `0.8222 s`, `0.6696 s`, `0.3553 s`, `0.7639 s`, `0.6592 s`).
+- After `90343f6` (CTE selects `rowid`, `doc_id`, `score`, `position`; outer
+  `CROSS JOIN doc_sections_fts` fetches `heading`, `body` and `snippet()` for
+  only the 10 chosen rowids): median `0.0681 s` (min `0.0270 s`, max
+  `0.0856 s`; runs `0.0681 s`, `0.0826 s`, `0.0270 s`, `0.0856 s`, `0.0641 s`).
 
 ## Decisions
 
@@ -83,18 +127,38 @@ Verified on 2026-12-14:
   heading, body)`**: `doc_id` and `position` are `UNINDEXED` (`0.0`). Weighting
   `title` at `5.0` and `heading` at `2.0` above `body` (`1.0`) puts docs whose
   title or section heading names the topic above incidental mentions in body
-  text and selects the dedicated section within a long doc. Because SQLite FTS5
-  applies BM25 term-frequency saturation (`k1 = 1.2`) after multiplying column
-  counts by column weights, a single match in a title saturates below `2.2 *
-  idf` and does not overwhelm a concise section matching multiple rarer query
-  terms in its body.
+  text and selects the dedicated section within a long doc. A one-word title
+  match scores up to about `2 * idf` and can outrank two rarer words in the
+  body of a section longer than average; this is accepted until ranking is
+  measured on real questions with AB-581's tool.
+- **Defer `heading`, `body` and `snippet()` until after dedup and `LIMIT`**:
+  under OR, common query words match a large fraction of the table; computing
+  `snippet()` and reading `body` inside the CTE before deduplicating and
+  limiting scaled with total matching sections instead of `limit`. A single
+  statement with a second `MATCH` joined on `rowid` keeps both reads on the
+  same SQLite snapshot and cuts median query time on the 6,000-section common-word
+  corpus from `0.6696 s` to `0.0681 s`.
 - **Exact match for 1-2 character terms under OR; prefix `*` for 3+ characters
   (`MIN_PREFIX_CHARS = 3`)**: under AND, a short prefix narrowed results; under
-  OR, `"c"*` or `"pr"*` matches nearly every doc in the corpus, flooding
-  results with noise and scanning huge posting lists. Exact quoting keeps short
-  technical tokens (`io`, `db`, `c`, `go`, `pr`, `ci`, `fd`, `s3`) searchable
-  without fan-out while 3+ character terms keep prefix matching for stems and
-  abbreviations (`lat` -> `latency`).
+  OR, a 1- or 2-character prefix such as `"c"*` or `"pr"*` expands to every
+  word starting with those letters, widening the match set and scanning large
+  posting lists. Exact quoting keeps short technical tokens (`io`, `db`, `c`,
+  `go`, `pr`, `ci`, `fd`, `s3`) searchable without prefix expansion while 3+
+  character terms keep prefix matching for stems and abbreviations (`lat` ->
+  `latency`).
+- **Drop English contraction remainders (`'s`, `'t`, `'d`, `'m`, `'ll`, `'re`,
+  `'ve`)**: splitting strictly on non-alphanumerics turned `"doesn't"` into
+  `doesn` + `t` and `"it's"` into `it` + `s`, leaving bare `"t"` and `"s"`
+  terms that matched every contraction or possessive in the index. Stripping
+  the suffix on apostrophe-bearing tokens removes those orphan tokens while
+  keeping standalone `"t"`/`"s"` searchable, and checking negative `'t`
+  contraction stems (`doesn't`, `don't`, `won't`, etc.) only when written with
+  `'t` drops them as stopwords without dropping standalone words like `"won"`.
+- **Cap distinct query terms at 64 (`MAX_QUERY_TERMS`) and `section_heading` at
+  200 characters (`MAX_SECTION_HEADING_CHARS`)**: bounding distinct terms after
+  stopword removal prevents pathologically long queries from building huge FTS5
+  OR trees, and capping `section_heading` prevents an oversized ATX heading line
+  from bloating responses.
 - **Punctuation-only queries return an empty list**: after validating any
   explicit customer or project scope, a query with no alphanumeric/`_` tokens
   (such as a lone `-` or `*`) returns `Ok(vec![])` rather than an error, so
@@ -105,7 +169,7 @@ Verified on 2026-12-14:
   re-checks inside a single `BEGIN IMMEDIATE` transaction so concurrent openers
   cannot duplicate rows and a crash rolls back cleanly. Running it inside
   `Service::open_with` guarantees both `serve` and CLI subcommands (such as
-  `search-eval`) see an indexed table immediately after upgrade.
+  `export`) see an indexed table immediately after upgrade.
 - **Snippet column preference**: `snippet(doc_sections_fts, -1, ...)` chose the
   earliest column on a tie (`title`), repeating the doc title instead of showing
   a body excerpt (caught by `former_keys_resolve_over_mcp_and_the_api` in
@@ -115,9 +179,9 @@ Verified on 2026-12-14:
 
 ## Ruled out
 
-- **Prefix matching on 1-2 character terms under OR**: matches too many
-  unrelated docs and weakens ranking precision. Reopen if short-prefix search is
-  ever needed and paired with a length penalty or minimum match threshold.
+- **Prefix matching on 1-2 character terms under OR**: expands to too many
+  unrelated words and widens posting-list scans. Reopen if short-prefix search
+  is ever needed and paired with a length penalty or minimum match threshold.
 - **Keeping `docs_fts` alongside `doc_sections_fts`**: nothing reads `docs_fts`
   after moving `search_knowledge`, so keeping it doubles write work and storage.
   Reopen if a whole-doc query needs cross-section proximity (`NEAR`).
@@ -127,10 +191,10 @@ Verified on 2026-12-14:
   backfill. Reopen if a database grows so large that startup backfill takes
   noticeably long.
 - **Embeddings or an external search engine**: out of scope for the single-file
-  SQLite deployment. Reopen if `search-eval` shows lexical BM25 misses too many
-  conceptual or synonym queries.
+  SQLite deployment. Reopen if evaluation with AB-581's tool shows lexical BM25
+  misses too many conceptual or synonym queries.
 
 ## Left to do
 
 Nothing for AB-582. Evaluate ranking quality and tune weights or stopwords once
-Knowledge 1's `search-eval` harness is available.
+AB-581's evaluation tool is available.

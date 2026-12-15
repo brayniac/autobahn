@@ -3135,7 +3135,10 @@ async fn search_knowledge_bench_common_words() {
     use std::time::Instant;
 
     let dir = tempfile::tempdir().unwrap();
-    let url = format!("sqlite://{}?mode=rwc", dir.path().join("bench.db").display());
+    let url = format!(
+        "sqlite://{}?mode=rwc",
+        dir.path().join("bench.db").display()
+    );
     let svc = Service::open(&url).await.unwrap();
     let alice = svc.create_user("alice", "Alice", false).await.unwrap();
     svc.create_customer(None, "acme", "Acme").await.unwrap();
@@ -3204,5 +3207,8 @@ async fn search_knowledge_bench_common_words() {
         times.push(dt.as_secs_f64());
     }
     times.sort_by(|a, b| a.total_cmp(b));
-    eprintln!("median: {:.4} s (min {:.4} s, max {:.4} s)", times[2], times[0], times[4]);
+    eprintln!(
+        "median: {:.4} s (min {:.4} s, max {:.4} s)",
+        times[2], times[0], times[4]
+    );
 }

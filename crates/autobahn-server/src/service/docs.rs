@@ -978,7 +978,9 @@ Deep body.
         );
         // Curly apostrophe and other English contractions.
         assert_eq!(
-            knowledge_fts_query("we\u{2019}re sure they'll see he'd I've can't won\u{2019}t timeout"),
+            knowledge_fts_query(
+                "we\u{2019}re sure they'll see he'd I've can't won\u{2019}t timeout"
+            ),
             Some("\"sure\"* OR \"see\"* OR \"timeout\"*".into())
         );
         // Standalone "won" (without 't) is not dropped as a contraction.
