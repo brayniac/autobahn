@@ -2816,6 +2816,52 @@ async fn usage_json_carries_the_page_figures() {
     assert_eq!(h["tokens"], 1700, "{p}");
 }
 
+/// The `model_scorecard` MCP tool's result, called as alice.
+async fn mcp_scorecard(w: &World, args: serde_json::Value) -> serde_json::Value {
+    use rmcp::ServiceExt;
+    use rmcp::transport::StreamableHttpClientTransport;
+    use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+    let cfg = StreamableHttpClientTransportConfig::with_uri(format!("{}/mcp", w.base))
+        .auth_header(w.token.clone());
+    let client = rmcp::model::ClientConfig::default()
+        .serve(StreamableHttpClientTransport::from_config(cfg))
+        .await
+        .unwrap();
+    let params = rmcp::model::CallToolRequestParams::new("model_scorecard")
+        .with_arguments(args.as_object().unwrap().clone());
+    let r = client.call_tool(params).await.unwrap();
+    r.structured_content.expect("a structured result")
+}
+
+#[tokio::test]
+async fn the_usage_page_and_the_mcp_call_give_the_same_scorecard() {
+    let w = usage_world().await;
+    let u = json(&w, "/usage.json?days=7").await;
+    let card = &u["scorecard"];
+    // The base world's rejected attempt by m1 and usage_world's unreviewed
+    // one by m-usage; the hidden project's is not listed.
+    assert_eq!(card["reviewed_attempts"], 1, "{u}");
+    assert_eq!(card["unreviewed_attempts"], 1, "{u}");
+    let models: Vec<&str> = card["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["model"].as_str().unwrap())
+        .collect();
+    assert_eq!(models, ["m1", "m-usage"], "{u}");
+    assert!(!card.to_string().contains("m-secret"), "{u}");
+    assert_eq!(card["from"], u["from"], "{u}");
+
+    // The MCP call sees every project of the actor's, hidden or not, so it
+    // is compared project by project.
+    let from = u["from"].as_str().unwrap();
+    let web = mcp_scorecard(&w, serde_json::json!({"project": "WEB", "from": from})).await;
+    assert_eq!(&web, card);
+
+    let p = json_and_shell(&w, "/usage?days=7", "/usage.json?days=7").await;
+    assert_eq!(p["scorecard"], *card);
+}
+
 #[tokio::test]
 async fn heatmaps_count_events_completions_and_spend_per_day() {
     let w = usage_world().await;
