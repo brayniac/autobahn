@@ -592,6 +592,44 @@ async fn kill_supervisor_and_worker(s: &Setup, id: &str) -> i32 {
     pid
 }
 
+/// Wait until every job in the state directory is done and the process
+/// that last owned it (its supervisor or a recovery process) has exited.
+///
+/// A test whose jobs a child process dispatched or recovered (a service or
+/// an MCP client) calls this before it returns. The attempt is on the
+/// server before the supervisor reads the response to its upload, so a
+/// test that waits only for the attempt can return while the supervisor
+/// still runs; the test's server stops with the test's runtime, and the
+/// supervisor then retries its calls for `RetryPolicy::SUPERVISOR`'s
+/// 15 minutes and outlives the test binary's hygiene check (AB-554).
+async fn wait_jobs_exited(s: &Setup, secs: u64) {
+    let dir = s.tmp.path().join("state/supervisors");
+    let ids: Vec<String> = std::fs::read_dir(&dir)
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .filter(|n| !n.starts_with('.'))
+                .collect()
+        })
+        .unwrap_or_default();
+    for id in ids {
+        let t0 = std::time::Instant::now();
+        while state(s, &id)["phase"] != "done" {
+            assert!(
+                t0.elapsed() < Duration::from_secs(secs),
+                "job {id} did not finish{}",
+                job_report(&s.tmp.path().join("state"), &id)
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let pid = owner_pid(s, &id);
+        assert!(
+            wait_gone(pid, secs).await,
+            "the owner {pid} of job {id} did not exit after done"
+        );
+    }
+}
+
 /// Wait until a job's phase is done. The supervisor writes `done` before
 /// it exits, so its lock can still be held.
 async fn wait_done(d: &Dispatcher, id: &str, secs: u64) -> autobahn_client::dispatch::Job {
@@ -6966,6 +7004,7 @@ async fn a_running_client_resumes_parked_experiment_tasks_with_the_configured_wo
     }
     assert_eq!(attempts(&s, &running).await.len(), 1);
     assert_eq!(attempts(&s, &done).await.len(), 1);
+    wait_jobs_exited(&s, 60).await;
     client.stdin = None;
     let _ = client.child.wait().await;
 }
@@ -8914,6 +8953,7 @@ async fn the_service_resumes_a_parked_experiment_task_with_no_mcp_client() {
     let a = attempts(&s, &parked).await;
     assert_eq!(a.len(), 1);
     assert_eq!(a[0].worker.as_deref(), Some("writeup"));
+    wait_jobs_exited(&s, 60).await;
     svc.stop().await;
 }
 
@@ -9155,6 +9195,7 @@ async fn service_once_leaves_resume_off_when_its_interval_is_0() {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    wait_jobs_exited(&s, 60).await;
 }
 
 /// AB-51: a service whose env file lacks a job's worker token does not
