@@ -20,6 +20,11 @@ pub const CLAUDE_STREAM: &str = "claude-stream-json";
 /// writes under its `projects/<cwd>/` directory. Read by autobahn-client for
 /// review usage; never uploaded as a trajectory.
 pub const CLAUDE_TRANSCRIPT: &str = "claude-transcript-jsonl";
+/// The trajectory format autobahn-client records for Antigravity (`agy`)
+/// run with `--output-format stream-json`. Usage-only: autobahn-client
+/// extracts token and turn counts from the stream and does not upload the
+/// transcript content.
+pub const ANTIGRAVITY_STREAM: &str = "antigravity-stream-json";
 
 /// Starts the text of a tool error the server returns when a statement
 /// failed with SQLITE_BUSY or SQLITE_LOCKED. The statement did not write and

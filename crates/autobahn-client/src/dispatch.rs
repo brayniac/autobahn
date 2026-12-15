@@ -3405,6 +3405,17 @@ pub(crate) async fn release_after_finish(
     })
 }
 
+/// Whether a worker is an Antigravity (`agy`) worker whose transcript must
+/// never be sent to the server (neither as an attempt trajectory nor in a
+/// fallback handoff). Covers both `trajectory_format =
+/// "antigravity-stream-json"` and workers configured with `agent =
+/// "antigravity"` without a trajectory format (whose stream goes to
+/// `worker.log`).
+pub(crate) fn is_antigravity_worker(agent: &str, trajectory_format: Option<&str>) -> bool {
+    trajectory_format == Some(autobahn_types::ANTIGRAVITY_STREAM)
+        || agent.eq_ignore_ascii_case("antigravity")
+}
+
 /// Read the trajectory into `attempt`, dropping it if the request would be
 /// over the server's body limit. Returns notes for the job's warnings.
 pub(crate) fn attach_trajectory(
@@ -3424,6 +3435,16 @@ pub(crate) fn attach_trajectory(
     // model than the one asked for.
     attempt.served_models =
         served_models_of_files(&dir, only, attempt.trajectory_format.as_deref());
+    // Antigravity streams are usage-only: record counts without uploading
+    // transcript content (AB-592).
+    if is_antigravity_worker(&attempt.agent.agent, attempt.trajectory_format.as_deref()) {
+        if attempt.trajectory_format.as_deref() == Some(autobahn_types::ANTIGRAVITY_STREAM) {
+            attempt.usage = usage_of_files(&dir, only, attempt.trajectory_format.as_deref());
+        }
+        attempt.trajectory = None;
+        attempt.trajectory_format = None;
+        return notes;
+    }
     match read_trajectory(
         &dir,
         only,
@@ -3461,9 +3482,10 @@ pub(crate) fn attach_trajectory(
 }
 
 /// Usage read from the trajectory files, one line at a time. A line over
-/// `MAX_USAGE_LINE` bytes is skipped, so memory use is at most one such line
-/// however large the files are. `None` if the format has none or a file is
-/// not a readable regular file with UTF-8 lines.
+/// `MAX_USAGE_LINE` bytes or not valid UTF-8 is skipped, so memory use is at
+/// most one such line however large the files are and a truncated line from a
+/// killed process does not drop earlier counts. `None` if the format has none
+/// or a file is not a readable regular file.
 fn usage_of_files(dir: &Path, only: Option<&str>, format: Option<&str>) -> Option<usage::Usage> {
     let mut ex = usage::LineExtractor::new(format?)?;
     feed_trajectory_files(dir, only, &mut |l| ex.feed(l)).and_then(|_| ex.finish())
@@ -3495,8 +3517,8 @@ pub(crate) fn trajectory_files(job_dir: &Path, stdout_only: bool) -> Vec<PathBuf
 }
 
 /// Feed every trajectory file's lines to `ex`, skipping lines over
-/// `MAX_USAGE_LINE` bytes. `None` when a file is not a readable regular file
-/// or a line is not UTF-8.
+/// `MAX_USAGE_LINE` bytes or not valid UTF-8. `None` when a file is not a
+/// readable regular file.
 fn feed_trajectory_files(dir: &Path, only: Option<&str>, ex: &mut impl FnMut(&str)) -> Option<()> {
     use std::os::unix::fs::OpenOptionsExt;
     for (path, _) in list_trajectory_files(dir, only) {
@@ -3515,8 +3537,8 @@ fn feed_trajectory_files(dir: &Path, only: Option<&str>, ex: &mut impl FnMut(&st
 
 /// Pass each line of `r` to `feed`, without its `\n` or `\r\n`, skipping
 /// lines over `max` bytes (counting a `\r` before the newline) without
-/// holding them. `None` on a read error or a
-/// line that is not UTF-8.
+/// holding them, and skipping lines that are not valid UTF-8 (for example a
+/// mid-character truncation when a worker is killed). `None` on a read error.
 fn feed_lines(mut r: impl std::io::BufRead, max: usize, mut feed: impl FnMut(&str)) -> Option<()> {
     use std::io::{BufRead, Read};
     let mut buf = Vec::new();
@@ -3539,7 +3561,10 @@ fn feed_lines(mut r: impl std::io::BufRead, max: usize, mut feed: impl FnMut(&st
             r.skip_until(b'\n').ok()?;
             continue;
         }
-        feed(std::str::from_utf8(&buf).ok()?);
+        let Ok(line) = std::str::from_utf8(&buf) else {
+            continue;
+        };
+        feed(line);
     }
 }
 
@@ -3847,12 +3872,66 @@ fn stream_result(p: &Path) -> Option<String> {
     })
 }
 
+/// How to build a fallback handoff when the worker wrote none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FallbackKind {
+    /// Standard worker: include the Claude `result` text or tail of stdout/stderr.
+    Standard,
+    /// Antigravity (`agy`) worker: never include raw stdout or `worker.log`
+    /// text; include only the last `result` event's `status` and
+    /// `finished_reason`, the exit status, and the local path of the log.
+    Antigravity,
+}
+
+/// From the last `{"event":"result"}` line in an Antigravity stream-json
+/// file: only its `result.status` and `result.finished_reason`. `response`
+/// and `error` are intentionally omitted because either can hold transcript
+/// text. Bounded to the last `STREAM_RESULT_TAIL_BYTES`.
+fn agy_stream_result(p: &Path) -> Option<(Option<String>, Option<String>)> {
+    let mut b = tail_regular(p, STREAM_RESULT_TAIL_BYTES + 1)?;
+    let mut skip_first = false;
+    if b.len() as u64 > STREAM_RESULT_TAIL_BYTES {
+        let before = b.remove(0);
+        skip_first = before != b'\n';
+    }
+    let text = String::from_utf8_lossy(&b);
+    let mut lines = text.lines();
+    if skip_first {
+        lines.next();
+    }
+    let v = lines.rev().find_map(|l| {
+        if !l.contains("\"result\"") {
+            return None;
+        }
+        let v: serde_json::Value = serde_json::from_str(l).ok()?;
+        (v["event"] == "result").then_some(v)
+    })?;
+    // Only a short token is passed on: these fields go to the server, and
+    // free text in them could quote the transcript.
+    let clean = |s: Option<&str>| {
+        s.map(str::trim).filter(|s| !s.is_empty()).map(|s| {
+            let token = s.len() <= 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b));
+            if token { s } else { "unrecognised" }.to_string()
+        })
+    };
+    let status = clean(v["result"]["status"].as_str());
+    let finished_reason = clean(v["result"]["finished_reason"].as_str());
+    Some((status, finished_reason))
+}
+
 /// The handoff the worker wrote. If it wrote none (or its handoff file was
 /// too long to use, in which case `written_note` replaces the first
-/// sentence): the tail of `log`, preceded,
-/// when `stdout` is given, by the `result` text of its last result line, or
-/// `Claude Code ended with <subtype>` if that line has no `result`, or the
-/// tail of `stdout` if it has no result line or is not a regular file.
+/// sentence):
+/// - For [`FallbackKind::Standard`]: the tail of `log`, preceded,
+///   when `stdout` is given, by the `result` text of its last result line, or
+///   `Claude Code ended with <subtype>` if that line has no `result`, or the
+///   tail of `stdout` if it has no result line or is not a regular file.
+/// - For [`FallbackKind::Antigravity`]: never tails `stdout` or `log`; builds
+///   the text only from the last `result` event's `status` and
+///   `finished_reason`, `exit_code`, and the local path(s) of the log.
+///
 /// Capped at the server's limit.
 pub(crate) fn handoff_body(
     written: Option<&str>,
@@ -3860,34 +3939,79 @@ pub(crate) fn handoff_body(
     stdout: Option<&Path>,
     error: Option<&str>,
     written_note: Option<&str>,
+    fallback: FallbackKind,
+    exit_code: Option<i32>,
 ) -> String {
     let mut body = match written {
         Some(s) if !s.trim().is_empty() => s.to_string(),
         _ => {
             let lead = written_note.unwrap_or("The worker wrote no handoff.");
-            let mut parts = Vec::new();
-            if let Some(out) = stdout {
-                let r = stream_result(out).unwrap_or_else(|| file_tail(out));
-                if !r.trim().is_empty() {
-                    parts.push(format!(
-                        "The end of its output:\n\n```\n{}\n```\n",
-                        truncated(&r, LOG_TAIL_BYTES)
-                    ));
+            match fallback {
+                FallbackKind::Antigravity => {
+                    let stream = stdout.unwrap_or(log);
+                    let mut details = Vec::new();
+                    match agy_stream_result(stream) {
+                        Some((status, finished_reason)) => {
+                            let mut fields = Vec::new();
+                            if let Some(s) = status {
+                                fields.push(format!("status={s}"));
+                            }
+                            if let Some(r) = finished_reason {
+                                fields.push(format!("finished_reason={r}"));
+                            }
+                            if fields.is_empty() {
+                                details.push(
+                                    "Antigravity result event had no status or finished_reason."
+                                        .to_string(),
+                                );
+                            } else {
+                                details.push(format!("Antigravity result: {}.", fields.join(", ")));
+                            }
+                        }
+                        None => {
+                            details.push("No Antigravity result event was recorded.".to_string());
+                        }
+                    }
+                    if let Some(code) = exit_code {
+                        details.push(format!("Exit status: {code}."));
+                    }
+                    if let Some(out) = stdout {
+                        details.push(format!(
+                            "Local log: {} (stderr: {}).",
+                            out.display(),
+                            log.display()
+                        ));
+                    } else {
+                        details.push(format!("Local log: {}.", log.display()));
+                    }
+                    format!("{lead}\n\n{}\n", details.join("\n"))
                 }
-            }
-            let tail = file_tail(log);
-            if !tail.trim().is_empty() {
-                let what = if stdout.is_some() {
-                    "The end of its stderr"
-                } else {
-                    "The end of its output"
-                };
-                parts.push(format!("{what}:\n\n```\n{tail}\n```\n"));
-            }
-            if parts.is_empty() {
-                format!("{lead} It left no output.\n")
-            } else {
-                format!("{lead}\n\n{}", parts.join("\n"))
+                FallbackKind::Standard => {
+                    let mut parts = Vec::new();
+                    if let Some(out) = stdout {
+                        let r = stream_result(out).unwrap_or_else(|| file_tail(out));
+                        if !r.trim().is_empty() {
+                            parts.push(format!(
+                                "The end of its output:\n\n```\n{}\n```\n",
+                                truncated(&r, LOG_TAIL_BYTES)
+                            ));
+                        }
+                    }
+                    let tail = file_tail(log);
+                    if !tail.trim().is_empty() {
+                        let what = if stdout.is_some() {
+                            "The end of its stderr"
+                        } else {
+                            "The end of its output"
+                        };
+                        parts.push(format!("{what}:\n\n```\n{tail}\n```\n"));
+                    }
+                    if parts.is_empty() {
+                        format!("{lead} It left no output.\n")
+                    } else {
+                        format!("{lead}\n\n{}", parts.join("\n"))
+                    }
+                }
             }
         }
     };
@@ -3976,7 +4100,8 @@ pub(crate) async fn worktree_present(repo: &Repo, worktree: &Path) -> bool {
 
 /// Remove a job's worktree and local branch, skipping parts already gone:
 /// `git worktree remove --force` only if the worktree is still registered,
-/// `git branch -D` only if the branch exists.
+/// and `git branch -D` only if the branch exists, with the removal marker
+/// written before and after it ([`shared_state::delete_job_branch`]).
 pub(crate) async fn remove_worktree_parts(
     repo: &Repo,
     worktree: &Path,
@@ -3988,19 +4113,7 @@ pub(crate) async fn remove_worktree_parts(
     } else {
         let _ = repo.git(&["worktree", "prune"]).await;
     }
-    if repo
-        .git(&[
-            "show-ref",
-            "--verify",
-            "--quiet",
-            &format!("refs/heads/{branch}"),
-        ])
-        .await
-        .is_ok()
-    {
-        repo.git(&["branch", "--quiet", "-D", branch]).await?;
-    }
-    Ok(())
+    shared_state::delete_job_branch(repo, branch).await
 }
 
 /// Remove a job's worktree and the local branch it was created with.
@@ -4009,8 +4122,7 @@ async fn remove_worktree(repo_root: &Path, worktree: &Path, branch: &str) -> Res
     let repo = Repo::open(repo_root).await?;
     let wt = worktree.to_str().context("worktree path is not UTF-8")?;
     repo.git(&["worktree", "remove", "--force", wt]).await?;
-    repo.git(&["branch", "--quiet", "-D", branch]).await?;
-    Ok(())
+    shared_state::delete_job_branch(&repo, branch).await
 }
 
 pub(crate) async fn find_remote(repo: &Repo, url: &str) -> Result<String> {
@@ -4485,7 +4597,9 @@ mod tests {
             .read_dir()
             .unwrap()
             .count();
-        assert_eq!(gone, 1, "the record is replaced by its removal marker");
+        // Nothing else is left: the removal marker is the branch delete's work,
+        // and this cleanup removed no branch.
+        assert_eq!(gone, 0);
         assert!(!shared_state::has_job_branch_record(&repo, "task/k").await);
         assert!(
             shared_state::job_branch_values(&repo, "task/k")
@@ -4549,16 +4663,46 @@ mod tests {
         );
     }
 
-    /// A line over the cap is skipped and the next one read whole; `\r\n` is
-    /// stripped, and a last line of exactly the cap with no newline is kept.
+    /// A line over the cap or not valid UTF-8 is skipped and the rest read
+    /// whole; `\r\n` is stripped, and a last line of exactly the cap with no
+    /// newline is kept.
     #[test]
-    fn an_over_long_usage_line_is_skipped() {
-        let input = b"short\r\n0123456789abcdef-over\nlast\nexact-len-16byte";
+    fn an_over_long_or_non_utf8_usage_line_is_skipped() {
+        let input = b"short\r\n0123456789abcdef-over\n\xffbad\nlast\nexact-len-16byte";
         let mut fed = Vec::new();
         feed_lines(&input[..], 16, |l| fed.push(l.to_string())).unwrap();
         assert_eq!(fed, ["short", "last", "exact-len-16byte"]);
-        // A line that is not UTF-8 gives None.
-        assert!(feed_lines(&b"ok\n\xff\n"[..], 16, |_| {}).is_none());
+    }
+
+    /// A non-UTF-8 line (e.g. a killed worker truncated mid-character) does not
+    /// drop the usage extracted from valid lines before or after it.
+    #[test]
+    fn non_utf8_line_in_agy_log_keeps_step_usage() {
+        let dir = tempfile::tempdir().unwrap();
+        let tdir = dir.path().join(TRAJECTORY_DIR);
+        std::fs::create_dir_all(&tdir).unwrap();
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(
+            br#"{"event":"step_update","step_update":{"usage":{"input_tokens":110,"output_tokens":25,"cache_read_tokens":300}}}"#,
+        );
+        bytes.extend_from_slice(b"\n");
+        bytes.extend_from_slice(b"truncated \xff\xfe bytes\n");
+        bytes.extend_from_slice(
+            br#"{"event":"step_update","step_update":{"usage":{"input_tokens":40,"output_tokens":15,"cache_read_tokens":200}}}"#,
+        );
+        bytes.extend_from_slice(b"\n");
+        bytes.extend_from_slice(b"partial final \xc3");
+        std::fs::write(tdir.join(TRAJECTORY_STDOUT_FILE), &bytes).unwrap();
+        let u = usage_of_files(
+            &tdir,
+            Some(TRAJECTORY_STDOUT_FILE),
+            Some(autobahn_types::ANTIGRAVITY_STREAM),
+        )
+        .expect("step usage preserved across non-UTF-8 lines");
+        assert_eq!(u.input_tokens, Some(150));
+        assert_eq!(u.output_tokens, Some(40));
+        assert_eq!(u.cache_read_tokens, Some(500));
+        assert_eq!(u.turns, Some(2));
     }
 
     /// A trajectory over the upload cap is left out, and its usage is sent
@@ -4619,6 +4763,47 @@ mod tests {
         assert!(attempt.trajectory.is_none());
         let u = attempt.usage.unwrap();
         assert_eq!((u.output_tokens, u.turns), (Some(77), Some(4)));
+    }
+
+    /// Antigravity streams upload usage only: transcript content is never
+    /// attached, and no `TRAJECTORY_LEFT_OUT` warning is emitted.
+    #[test]
+    fn antigravity_stream_attaches_usage_only_without_transcript() {
+        let dir = tempfile::tempdir().unwrap();
+        let tdir = dir.path().join(TRAJECTORY_DIR);
+        std::fs::create_dir_all(&tdir).unwrap();
+        let text = concat!(
+            r#"{"event":"init","conversation_id":"conv-1","init":{"model":"gemini-synth"}}"#,
+            "\n",
+            r#"{"event":"step_update","step_update":{"usage":{"input_tokens":100,"output_tokens":20,"thinking_tokens":5,"cache_read_tokens":400,"total_tokens":120}}}"#,
+            "\n",
+            r#"{"event":"step_update","step_update":{"usage":{"input_tokens":50,"output_tokens":30,"thinking_tokens":10,"cache_read_tokens":600,"total_tokens":80}}}"#,
+            "\n",
+            r#"{"event":"result","result":{"status":"completed","duration_seconds":5.5,"num_turns":1,"usage":{"input_tokens":150,"output_tokens":50,"thinking_tokens":15,"cache_read_tokens":1000,"total_tokens":200}}}"#,
+            "\n",
+        );
+        std::fs::write(tdir.join(TRAJECTORY_STDOUT_FILE), text).unwrap();
+        let mut attempt: NewAttempt = serde_json::from_value(serde_json::json!({
+            "task": "AB-1",
+            "agent": {"agent": "antigravity"},
+            "outcome": "succeeded",
+            "base_commit": "93d4dfc",
+            "prompt": "p",
+            "trajectory_format": autobahn_types::ANTIGRAVITY_STREAM,
+        }))
+        .unwrap();
+        let notes = attach_trajectory(&mut attempt, dir.path(), dir.path(), true);
+        assert!(notes.is_empty(), "{notes:?}");
+        assert!(attempt.trajectory.is_none());
+        assert!(attempt.trajectory_format.is_none());
+        let u = attempt.usage.unwrap();
+        assert_eq!(u.input_tokens, Some(150));
+        assert_eq!(u.output_tokens, Some(50));
+        assert_eq!(u.cache_read_tokens, Some(1000));
+        assert_eq!(u.cache_write_tokens, None);
+        assert_eq!(u.turns, Some(2));
+        assert_eq!(u.api_ms, None);
+        assert_eq!(u.cost_usd, None);
     }
 
     #[test]
@@ -4780,11 +4965,131 @@ mod tests {
         let log = dir.path().join("worker.log");
         std::fs::write(&log, b"some stderr\n").unwrap();
         let note = "The worker's handoff file was over 262144 bytes and was not used.";
-        let body = handoff_body(None, &log, None, None, Some(note));
+        let body = handoff_body(
+            None,
+            &log,
+            None,
+            None,
+            Some(note),
+            FallbackKind::Standard,
+            None,
+        );
         assert!(body.starts_with(note), "{body}");
         assert!(!body.contains("wrote no handoff"), "{body}");
         assert!(body.contains(note), "{body}");
         assert!(body.contains("some stderr"), "{body}");
+    }
+
+    #[test]
+    fn antigravity_workers_are_matched_by_agent_in_any_case_or_by_format() {
+        assert!(is_antigravity_worker("Antigravity", None));
+        assert!(is_antigravity_worker(
+            "other",
+            Some(autobahn_types::ANTIGRAVITY_STREAM)
+        ));
+        assert!(!is_antigravity_worker("pi", Some("pi-session-jsonl")));
+    }
+
+    #[test]
+    fn agy_stream_result_drops_free_text() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("stdout.jsonl");
+        std::fs::write(
+            &p,
+            "{\"event\":\"result\",\"result\":{\"status\":\"ERROR\",\"finished_reason\":\"read the secret file\"}}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            agy_stream_result(&p),
+            Some((Some("ERROR".into()), Some("unrecognised".into())))
+        );
+    }
+
+    #[test]
+    fn agy_fallback_handoff_omits_transcript_and_keeps_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("worker.log");
+        let out = dir.path().join("stdout.jsonl");
+        let stream = concat!(
+            r#"{"event":"step_update","step_update":{"tool_info":{"output":"SECRET_TOOL_MARKER"}}}"#,
+            "\n",
+            r#"{"event":"result","result":{"status":"error","finished_reason":"quota","response":"SECRET_RESPONSE_MARKER","error":"SECRET_ERROR_MARKER"}}"#,
+            "\n",
+        );
+        std::fs::write(&out, stream).unwrap();
+        std::fs::write(&log, "SECRET_STDERR_MARKER\n").unwrap();
+
+        let body = handoff_body(
+            None,
+            &log,
+            Some(&out),
+            Some("worker exited with exit status: 1"),
+            None,
+            FallbackKind::Antigravity,
+            Some(1),
+        );
+        assert!(body.contains("status=error"), "{body}");
+        assert!(body.contains("finished_reason=quota"), "{body}");
+        assert!(body.contains("Exit status: 1."), "{body}");
+        assert!(body.contains(&out.display().to_string()), "{body}");
+        assert!(body.contains(&log.display().to_string()), "{body}");
+        for marker in [
+            "SECRET_TOOL_MARKER",
+            "SECRET_RESPONSE_MARKER",
+            "SECRET_ERROR_MARKER",
+            "SECRET_STDERR_MARKER",
+        ] {
+            assert!(!body.contains(marker), "{marker} leaked into {body}");
+        }
+
+        // Same when trajectory_stdout is off and the stream is in worker.log.
+        std::fs::write(&log, stream).unwrap();
+        let body_log = handoff_body(
+            None,
+            &log,
+            None,
+            Some("worker exited with exit status: 1"),
+            None,
+            FallbackKind::Antigravity,
+            Some(1),
+        );
+        assert!(body_log.contains("status=error"), "{body_log}");
+        assert!(body_log.contains("finished_reason=quota"), "{body_log}");
+        assert!(body_log.contains(&log.display().to_string()), "{body_log}");
+        for marker in [
+            "SECRET_TOOL_MARKER",
+            "SECRET_RESPONSE_MARKER",
+            "SECRET_ERROR_MARKER",
+        ] {
+            assert!(
+                !body_log.contains(marker),
+                "{marker} leaked into {body_log}"
+            );
+        }
+
+        // Killed before any result event.
+        std::fs::write(
+            &out,
+            r#"{"event":"step_update","step_update":{"tool_info":{"output":"SECRET_KILLED_MARKER"}}}"#,
+        )
+        .unwrap();
+        let body_killed = handoff_body(
+            None,
+            &log,
+            Some(&out),
+            Some("canceled"),
+            None,
+            FallbackKind::Antigravity,
+            None,
+        );
+        assert!(
+            body_killed.contains("No Antigravity result event"),
+            "{body_killed}"
+        );
+        assert!(
+            !body_killed.contains("SECRET_KILLED_MARKER"),
+            "{body_killed}"
+        );
     }
 
     #[test]

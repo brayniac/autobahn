@@ -31,9 +31,18 @@ struct Setup {
     repo: PathBuf,
     base: String,
     token: String,
+    requests: Arc<std::sync::Mutex<Vec<(String, String)>>>,
 }
 
 async fn setup() -> Setup {
+    setup_inner(false).await
+}
+
+async fn setup_recording() -> Setup {
+    setup_inner(true).await
+}
+
+async fn setup_inner(record_requests: bool) -> Setup {
     let tmp = tempfile::tempdir().unwrap();
     // A file database: a supervisor process that exits with a request in
     // flight closes its connection, the server drops the query, and with
@@ -45,7 +54,9 @@ async fn setup() -> Setup {
     ))
     .await
     .unwrap();
-    let app = api::router(
+    let requests: Arc<std::sync::Mutex<Vec<(String, String)>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut app = api::router(
         svc.clone(),
         api::Config {
             allowed_hosts: vec![],
@@ -53,6 +64,26 @@ async fn setup() -> Setup {
             ui_exclude_projects: vec![],
         },
     );
+    if record_requests {
+        let log_reqs = requests.clone();
+        app = app.layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let log_reqs = log_reqs.clone();
+                async move {
+                    let (parts, body) = req.into_parts();
+                    let path = parts.uri.path().to_string();
+                    let bytes = axum::body::to_bytes(body, 64 * 1024 * 1024)
+                        .await
+                        .unwrap_or_default();
+                    let text = String::from_utf8_lossy(&bytes).into_owned();
+                    log_reqs.lock().unwrap().push((path, text));
+                    let req =
+                        axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes));
+                    next.run(req).await
+                }
+            },
+        ));
+    }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -117,6 +148,7 @@ async fn setup() -> Setup {
         repo,
         base,
         token,
+        requests,
     }
 }
 
@@ -2342,7 +2374,7 @@ fn job_branch_records(s: &Setup) -> Vec<String> {
         .map(|rd| {
             rd.flatten()
                 .map(|e| e.file_name().to_string_lossy().into_owned())
-                // Removing a record leaves a `<record>.removed` marker.
+                // Deleting a job branch leaves a `<record>.removed` marker.
                 .filter(|n| !n.ends_with(".removed"))
                 .collect()
         })
@@ -3207,6 +3239,255 @@ printf '## Done\nadded feature.txt\n' > "$AUTOBAHN_HANDOFF_PATH""#;
     let log = std::fs::read_to_string(&job.log).unwrap();
     assert!(log.contains("warning on stderr"), "{log}");
     assert!(!log.contains("\"result\""), "{log}");
+}
+
+/// A stub agy (`antigravity-stream-json`) worker with `trajectory_stdout`
+/// records usage on its attempt without uploading transcript content, even
+/// when the project is opted in to training.
+#[tokio::test]
+async fn agy_worker_records_usage_without_transcript_content() {
+    let s = setup_recording().await;
+    s.svc.set_training_opt_in("acme", true).await.unwrap();
+    let body = r#"printf '{"event":"init","conversation_id":"conv-sup-1","init":{"model":"gemini-synth"}}\n'
+printf '{"event":"step_update","step_update":{"tool_info":{"output":"SECRET_AGY_TRANSCRIPT_MARKER"},"usage":{"input_tokens":120,"output_tokens":30,"thinking_tokens":10,"cache_read_tokens":500,"total_tokens":150}}}\n'
+printf 'root agent idle; heartbeat\n'
+printf '{"event":"step_update","step_update":{"usage":{"input_tokens":80,"output_tokens":70,"thinking_tokens":20,"cache_read_tokens":700,"total_tokens":150}}}\n'
+printf '{"event":"result","result":{"status":"completed","duration_seconds":11.2,"num_turns":1,"usage":{"input_tokens":200,"output_tokens":100,"thinking_tokens":30,"cache_read_tokens":1200,"total_tokens":300}}}\n'
+echo 'agy stderr note' >&2
+echo feature > feature.txt
+printf '## Done\nadded feature.txt\n' > "$AUTOBAHN_HANDOFF_PATH""#;
+    let sj = script(&s, "agy.sh", body);
+    let mut w = worker(&sj);
+    w.agent = "antigravity".into();
+    w.model = Some("gemini-synth".into());
+    w.trajectory_format = Some(autobahn_types::ANTIGRAVITY_STREAM.into());
+    w.trajectory_stdout = true;
+    let d = dispatcher(&s, vec![("agy", w)]);
+    let job = d.dispatch("WEB-1", "agy", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    assert!(job.warnings.is_empty(), "{:?}", job.warnings);
+    let attempt_id = job.attempt.as_deref().expect("attempt recorded");
+
+    // Check what the client actually sent over HTTP: no trajectory, no
+    // trajectory_format, no transcript marker, and usage populated.
+    let reqs = s.requests.lock().unwrap().clone();
+    for (path, req_body) in &reqs {
+        assert!(
+            !req_body.contains("SECRET_AGY_TRANSCRIPT_MARKER"),
+            "client sent agy transcript content to {path}: {req_body}"
+        );
+    }
+    let attempt_req = reqs
+        .iter()
+        .find(|(path, _)| path == "/api/attempts")
+        .map(|(_, body)| body)
+        .expect("POST /api/attempts recorded");
+    let sent: serde_json::Value = serde_json::from_str(attempt_req).unwrap();
+    assert!(
+        sent.get("trajectory")
+            .is_none_or(serde_json::Value::is_null),
+        "client sent trajectory field: {sent}"
+    );
+    assert!(
+        sent.get("trajectory_format")
+            .is_none_or(serde_json::Value::is_null),
+        "client sent trajectory_format field: {sent}"
+    );
+    assert_eq!(sent["usage"]["input_tokens"], 200, "{sent}");
+    assert_eq!(sent["usage"]["output_tokens"], 100, "{sent}");
+    assert_eq!(sent["usage"]["cache_read_tokens"], 1200, "{sent}");
+    assert_eq!(sent["usage"]["turns"], 2, "{sent}");
+    assert!(sent["usage"]["cost_usd"].is_null(), "{sent}");
+
+    // Usage is stored on the attempt, with no invented cost.
+    let au = s
+        .svc
+        .attempt_usage(&s.admin, attempt_id, false)
+        .await
+        .unwrap();
+    let u = au.usage.expect("usage recorded");
+    assert_eq!(u.input_tokens, Some(200));
+    assert_eq!(u.output_tokens, Some(100));
+    assert_eq!(u.cache_read_tokens, Some(1200));
+    assert_eq!(u.cache_write_tokens, None);
+    assert_eq!(u.turns, Some(2));
+    assert_eq!(u.api_ms, None);
+    assert_eq!(u.cost_usd, None);
+
+    // No transcript content is stored, even though the project is opted in.
+    let stored = s.svc.training_attempts().await.unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].id, attempt_id);
+    assert_eq!(stored[0].trajectory, None);
+    assert_eq!(stored[0].trajectory_format, None);
+
+    let log = std::fs::read_to_string(&job.log).unwrap();
+    assert!(log.contains("agy stderr note"), "{log}");
+    assert!(!log.contains("\"step_update\""), "{log}");
+}
+
+/// An agy worker with `trajectory_stdout = true` that writes no handoff and
+/// exits 1 never sends `tool_info.output`, `response`, `error`, or stderr to
+/// the server in any request; the fallback handoff keeps only status,
+/// finished_reason, exit status and local log paths, while usage is recorded.
+#[tokio::test]
+async fn agy_worker_without_handoff_stdout_leaks_no_transcript() {
+    let s = setup_recording().await;
+    s.svc.set_training_opt_in("acme", true).await.unwrap();
+    let body = r#"printf '{"event":"init","conversation_id":"conv-fail-1","init":{"model":"gemini-synth"}}\n'
+printf '{"event":"step_update","step_update":{"tool_info":{"output":"SECRET_TOOL_STDOUT"},"usage":{"input_tokens":90,"output_tokens":20,"cache_read_tokens":300,"total_tokens":110}}}\n'
+printf '{"event":"result","result":{"status":"error","finished_reason":"quota","response":"SECRET_RESPONSE_STDOUT","error":"SECRET_ERROR_STDOUT","duration_seconds":4.2,"num_turns":1,"usage":{"input_tokens":90,"output_tokens":20,"cache_read_tokens":300,"total_tokens":110}}}\n'
+echo 'SECRET_STDERR_STDOUT' >&2
+exit 1"#;
+    let sj = script(&s, "agy-fail-stdout.sh", body);
+    let mut w = worker(&sj);
+    w.agent = "antigravity".into();
+    w.model = Some("gemini-synth".into());
+    w.trajectory_format = Some(autobahn_types::ANTIGRAVITY_STREAM.into());
+    w.trajectory_stdout = true;
+    let d = dispatcher(&s, vec![("agy", w)]);
+    let job = d.dispatch("WEB-1", "agy", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Failed);
+    assert_eq!(job.exit_code, Some(1));
+
+    let reqs = s.requests.lock().unwrap().clone();
+    assert!(!reqs.is_empty());
+    for marker in [
+        "SECRET_TOOL_STDOUT",
+        "SECRET_RESPONSE_STDOUT",
+        "SECRET_ERROR_STDOUT",
+        "SECRET_STDERR_STDOUT",
+    ] {
+        for (path, req_body) in &reqs {
+            assert!(
+                !req_body.contains(marker),
+                "{marker} leaked to server at {path}: {req_body}"
+            );
+        }
+    }
+
+    let hs = s.svc.list_handoffs(&s.admin, "WEB-1", 5).await.unwrap();
+    assert_eq!(hs.len(), 1);
+    let h = &hs[0].body;
+    assert!(h.contains("status=error"), "{h}");
+    assert!(h.contains("finished_reason=quota"), "{h}");
+    assert!(h.contains("Exit status: 1."), "{h}");
+    assert!(h.contains("stdout.jsonl"), "{h}");
+    assert!(h.contains("worker.log"), "{h}");
+
+    let attempt_id = job.attempt.as_deref().expect("attempt recorded");
+    let au = s
+        .svc
+        .attempt_usage(&s.admin, attempt_id, false)
+        .await
+        .unwrap();
+    let u = au.usage.expect("usage recorded on quota error");
+    assert_eq!(u.input_tokens, Some(90));
+    assert_eq!(u.output_tokens, Some(20));
+    assert_eq!(u.cache_read_tokens, Some(300));
+    assert_eq!(u.turns, Some(1));
+}
+
+/// An agy worker configured without `trajectory_stdout` (stream in
+/// `worker.log`, `agent = "antigravity"`) that writes no handoff and exits 1
+/// leaks none of `tool_info.output`, `response`, or `error` to the server.
+#[tokio::test]
+async fn agy_worker_without_handoff_worker_log_leaks_no_transcript() {
+    let s = setup_recording().await;
+    let body = r#"printf '{"event":"init","conversation_id":"conv-fail-log","init":{"model":"gemini-synth"}}\n'
+printf '{"event":"step_update","step_update":{"tool_info":{"output":"SECRET_TOOL_LOG"}}}\n'
+printf '{"event":"result","result":{"status":"error","finished_reason":"quota","response":"SECRET_RESPONSE_LOG","error":"SECRET_ERROR_LOG"}}\n'
+exit 1"#;
+    let sj = script(&s, "agy-fail-log.sh", body);
+    let mut w = worker(&sj);
+    w.agent = "antigravity".into();
+    w.model = Some("gemini-synth".into());
+    w.trajectory_format = None;
+    w.trajectory_stdout = false;
+    let d = dispatcher(&s, vec![("agy-log", w)]);
+    let job = d.dispatch("WEB-1", "agy-log", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Failed);
+    assert_eq!(job.exit_code, Some(1));
+
+    let reqs = s.requests.lock().unwrap().clone();
+    assert!(!reqs.is_empty());
+    for marker in ["SECRET_TOOL_LOG", "SECRET_RESPONSE_LOG", "SECRET_ERROR_LOG"] {
+        for (path, req_body) in &reqs {
+            assert!(
+                !req_body.contains(marker),
+                "{marker} leaked to server at {path}: {req_body}"
+            );
+        }
+    }
+
+    let hs = s.svc.list_handoffs(&s.admin, "WEB-1", 5).await.unwrap();
+    assert_eq!(hs.len(), 1);
+    let h = &hs[0].body;
+    assert!(h.contains("status=error"), "{h}");
+    assert!(h.contains("finished_reason=quota"), "{h}");
+    assert!(h.contains("Exit status: 1."), "{h}");
+    assert!(h.contains(&job.log.display().to_string()), "{h}");
+}
+
+/// An agy worker killed before any `result` event leaks no transcript text
+/// and still records the sum of its `step_update` usage.
+#[tokio::test]
+async fn agy_worker_killed_before_result_leaks_no_transcript() {
+    let s = setup_recording().await;
+    let ready = s.tmp.path().join("agy-ready");
+    let body = format!(
+        r#"printf '{{"event":"init","conversation_id":"conv-kill","init":{{"model":"gemini-synth"}}}}\n'
+printf '{{"event":"step_update","step_update":{{"tool_info":{{"output":"SECRET_KILLED_TOOL"}},"usage":{{"input_tokens":75,"output_tokens":25,"cache_read_tokens":250,"total_tokens":100}}}}}}\n'
+: > '{}'
+exec sleep 30"#,
+        ready.display()
+    );
+    let sj = script(&s, "agy-kill.sh", &body);
+    let mut w = worker(&sj);
+    w.agent = "antigravity".into();
+    w.model = Some("gemini-synth".into());
+    w.trajectory_format = Some(autobahn_types::ANTIGRAVITY_STREAM.into());
+    w.trajectory_stdout = true;
+    let d = dispatcher(&s, vec![("agy", w)]);
+    let job = d.dispatch("WEB-2", "agy", &s.repo).await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while !ready.exists() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(ready.exists(), "stub worker did not reach sleep");
+    let job = d.cancel(&job.id).await.unwrap();
+    assert_eq!(job.state, JobState::Failed);
+    assert_eq!(job.error.as_deref(), Some("canceled"));
+
+    let reqs = s.requests.lock().unwrap().clone();
+    assert!(!reqs.is_empty());
+    for (path, req_body) in &reqs {
+        assert!(
+            !req_body.contains("SECRET_KILLED_TOOL"),
+            "SECRET_KILLED_TOOL leaked to server at {path}: {req_body}"
+        );
+    }
+
+    let hs = s.svc.list_handoffs(&s.admin, "WEB-2", 5).await.unwrap();
+    assert_eq!(hs.len(), 1);
+    let h = &hs[0].body;
+    assert!(h.contains("No Antigravity result event"), "{h}");
+    assert!(h.contains("stdout.jsonl"), "{h}");
+
+    let attempt_id = job.attempt.as_deref().expect("attempt recorded");
+    let au = s
+        .svc
+        .attempt_usage(&s.admin, attempt_id, false)
+        .await
+        .unwrap();
+    let u = au.usage.expect("step usage recorded on killed agy run");
+    assert_eq!(u.input_tokens, Some(75));
+    assert_eq!(u.output_tokens, Some(25));
+    assert_eq!(u.cache_read_tokens, Some(250));
+    assert_eq!(u.turns, Some(1));
 }
 
 /// A `trajectory_stdout` worker that writes no handoff is handed off with

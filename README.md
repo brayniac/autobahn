@@ -83,7 +83,41 @@ command = ["claude", "-p", "--output-format", "stream-json", "--verbose", "--mod
 trajectory_format = "claude-stream-json"   # the format the uploaded trajectory is labelled with
 trajectory_stdout = true                   # upload stdout as the trajectory; needs autobahn-client 0.1.2 or later
 token_env = "AUTOBAHN_TOKEN_CLAUDE_WORKER"
+
+[workers.agy]
+agent = "antigravity"
+model = "gemini-example"
+billing = "subscription"
+headless = true
+command = ["agy", "--output-format", "stream-json", "--model", "{model}", "{prompt}"]
+trajectory_format = "antigravity-stream-json"  # usage-only: extracts counts, never uploads transcript content
+trajectory_stdout = true                       # capture stdout into trajectory/stdout.jsonl (stderr stays in worker.log)
+token_env = "AUTOBAHN_TOKEN_AGY_WORKER"
 ```
+
+`trajectory_format` names the format of the worker's stream or session files
+(`pi-session-jsonl`, `claude-stream-json` or `antigravity-stream-json`).
+`trajectory_stdout = true` writes the worker's stdout to
+`trajectory/stdout.jsonl` (leaving stderr in `worker.log`) and requires
+`trajectory_format`; `antigravity-stream-json` requires
+`trajectory_stdout = true`. For `pi-session-jsonl` and `claude-stream-json`,
+the client uploads the trajectory with the attempt (kept by the server only
+for projects opted in to training). For Antigravity workers
+(`trajectory_format = "antigravity-stream-json"` or `agent = "antigravity"`),
+no transcript content is sent to the server: the client extracts only
+aggregate token and turn counts (`input_tokens`, `output_tokens`,
+`cache_read_tokens`, `turns`) from `stdout.jsonl` and leaves `trajectory`,
+`trajectory_format` and `cost_usd` unset on the attempt; if the worker writes
+no `.autobahn-handoff.md`, the fallback handoff includes only the last
+`result` event's `status` and `finished_reason` (never `response`, `error`,
+or any tail of `stdout.jsonl` or `worker.log`), the exit status and the local
+log path(s). `gc` keeps `trajectory/stdout.jsonl` for
+`job_dir_retention_days` rather than `uploaded_retention_days`. Counts are
+extracted only when `trajectory_format` is set. Without
+`trajectory_format = "antigravity-stream-json"`, `agent` must be `antigravity`
+(any case); another name is handled as a standard worker, and its log tail can
+reach the server. See "Antigravity headless" in `docs/agents.md` for running
+`agy` without a terminal.
 
 Without the `--no-*` flags, pi's system prompt lists the skills,
 extensions and prompt templates installed on the machine, with their
@@ -661,6 +695,7 @@ handoff with no park lines.
 | `project-training PROJECT in\|out\|inherit` | Set a project's training setting, overriding its customer's in either direction; `inherit` follows the customer. PROJECT may be a former key. Prints the effective value and where it comes from. `get_project` and `list_projects` show the same as `training` and `training_source`. |
 | `training-export DIR [--exclude-model GLOB]... [--label-map-file FILE] [--map-label OLD=NEW]...` | Write reviewed attempts from opted-in projects to `DIR` as JSONL for SFT and DPO. Flags records whose served model differs from the requested one, and renames model labels from `/etc/autobahn/label-map` or FILE. See the design doc. |
 | `training-backfill-usage` | Fill token, turn and timing columns of attempts that have a stored trajectory and no usage yet. `GET /metrics` (no token; see the design doc) serves them as Prometheus text. |
+| `attempt-backfill-usage --jobs-dir DIR \| --jsonl FILE [--dry-run] [--print-jsonl]` | Fill token and turn usage on attempts that currently have none, matching each job id to its attempt (`attempts.job_id`, falling back to `handoffs.session_id` when `job_id` is NULL). Reads either saved `<DIR>/<job-id>/worker.log` (or `trajectory/stdout.jsonl`) files as `antigravity-stream-json`, or a JSON-lines file (`-` for stdin, e.g. piped over SSH) of `{job, model, conversation_id, duration_seconds, turns, usage}` (`turns` may also be inside `usage`; records without `turns` print a warning because `turns` cannot be refilled later). With `--jobs-dir DIR --print-jsonl`, prints those JSON-lines records (counts and ids only, no transcript text) to stdout without opening the database, for piping to `--jsonl -` on the server. Refuses to overwrite attempts that already have usage recorded, skips any record with negative or over-limit counts (so it can be corrected and rerun), warns when the record's model differs from the attempt's, is safe to repeat, and records a `usage_backfilled` event per filled attempt. Run with `--dry-run` first. |
 
 ## Web UI
 

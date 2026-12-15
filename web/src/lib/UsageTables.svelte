@@ -1,12 +1,12 @@
 <script lang="ts">
   import { taskHref } from "./data";
-  import { usd } from "./format";
+  import { costSummary } from "./format";
   import type { Report, Spend } from "./types/api";
 
   // The three usage tables shared by /usage and the project page.
   let { report: data }: { report: Report } = $props();
 
-  const cost = (s: Spend) => usd(s.cost_usd);
+  const cost = (s: Spend) => costSummary(s.cost_usd, s.with_cost, s.records);
   const withoutUsage = (s: Spend) => s.records - s.with_usage;
   const KIND_LABEL = {
     attempt: "worker attempts",

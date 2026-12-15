@@ -135,7 +135,7 @@ Verified on 2026-12-15:
 
 - `cargo fmt --all -- --check`: passed.
 - `cargo clippy --locked --workspace --all-targets -- -D warnings`: passed (0 warnings).
-- `cargo test --locked -p autobahn-server`: passed (472 passed, 0 failed, 5 ignored across all test targets, after merging main at `54a0adc6`, including 19 passed / 1 ignored in `tests/knowledge_search.rs`, 8 passed in `tests/mcp.rs`, 8 passed in `tests/search_eval.rs`, 19 passed in `tests/merge.rs`, and 55 passed / 1 ignored in `tests/service.rs`).
+- `cargo test --locked -p autobahn-server`: passed (481 passed, 0 failed, 5 ignored across all test targets, after merging main at `899786f1`, including 19 passed / 1 ignored in `tests/knowledge_search.rs`, 8 passed in `tests/mcp.rs`, 8 passed in `tests/search_eval.rs`, 19 passed in `tests/merge.rs`, and 55 passed / 1 ignored in `tests/service.rs`).
 
 ## Left to do
 

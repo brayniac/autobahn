@@ -1274,6 +1274,35 @@ impl Sup {
         })
     }
 
+    fn fallback_kind(&self) -> dispatch::FallbackKind {
+        if dispatch::is_antigravity_worker(
+            &self.spec.worker_config.agent,
+            self.spec.worker_config.trajectory_format.as_deref(),
+        ) {
+            dispatch::FallbackKind::Antigravity
+        } else {
+            dispatch::FallbackKind::Standard
+        }
+    }
+
+    fn handoff_body(
+        &self,
+        written: Option<&str>,
+        error: Option<&str>,
+        written_note: Option<&str>,
+        exit_code: Option<i32>,
+    ) -> String {
+        handoff_body(
+            written,
+            &self.log(),
+            self.stdout_file().as_deref(),
+            error,
+            written_note,
+            self.fallback_kind(),
+            exit_code,
+        )
+    }
+
     fn machine(&self) -> &str {
         self.spec.machine.as_deref().unwrap_or("this machine")
     }
@@ -3518,13 +3547,7 @@ async fn stop(
             let body = cap(format!(
                 "**The job was stopped by {name}** (job {}). {what_happens}\n\n{}",
                 sup.id,
-                handoff_body(
-                    written.0.as_deref(),
-                    &sup.log(),
-                    sup.stdout_file().as_deref(),
-                    None,
-                    written.1.as_deref(),
-                )
+                sup.handoff_body(written.0.as_deref(), None, written.1.as_deref(), None)
             ));
             let h = NewHandoff {
                 body,
@@ -3602,13 +3625,7 @@ async fn stop(
             let st = sup.st();
             if !st.released && st.lease_lost.is_some() && no_response.is_none() {
                 let c = code.as_ref().map(|c| c.commit.clone());
-                let tail = handoff_body(
-                    written.0.as_deref(),
-                    &sup.log(),
-                    sup.stdout_file().as_deref(),
-                    None,
-                    written.1.as_deref(),
-                );
+                let tail = sup.handoff_body(written.0.as_deref(), None, written.1.as_deref(), None);
                 match side_handoff(sup, &target, &side, c.as_deref(), &tail).await {
                     Ok(n) => {
                         not_released = Some(match not_released {
@@ -3795,16 +3812,14 @@ async fn after_worker(sup: &mut Sup, sig: &Signals, lr: LoopResult, prep: &Prepa
     // 2.
     let handoff_path = sup.worktree().join(HANDOFF_FILE);
     let (written, written_note) = read_handoff_file(&handoff_path);
-    let stdout_file = sup.stdout_file();
     let compute = |error: Option<&str>| {
         let is_workers =
             error.is_none() && written.as_deref().is_some_and(|s| !s.trim().is_empty());
-        let body = handoff_body(
+        let body = sup.handoff_body(
             written.as_deref(),
-            &sup.log(),
-            stdout_file.as_deref(),
             error,
             written_note.as_deref(),
+            lr.exit_code,
         );
         let body = match &lr.stop_note {
             Some(n) => cap(format!("{n}\n\n{body}")),
@@ -3888,12 +3903,11 @@ async fn after_worker(sup: &mut Sup, sig: &Signals, lr: LoopResult, prep: &Prepa
         }
     })?;
     in_finishing_git_hook(sup);
-    let tail = handoff_body(
+    let tail = sup.handoff_body(
         written.as_deref(),
-        &sup.log(),
-        stdout_file.as_deref(),
         None,
         written_note.as_deref(),
+        lr.exit_code,
     );
     let tail = match &lr.stop_note {
         Some(n) => format!("{n}\n\n{tail}"),
@@ -4777,7 +4791,7 @@ async fn forget_group_branch(sup: &Sup) -> Option<String> {
                     wt.git(&["update-ref", "--no-deref", "HEAD", t]).await?;
                 }
             }
-            repo.git(&["branch", "--quiet", "-D", &spec.branch]).await?;
+            shared_state::delete_job_branch(&repo, &spec.branch).await?;
             shared_state::forget_job_branch(&repo, &spec.branch).await;
         }
         let tracking = format!("refs/remotes/{}/{}", spec.remote, spec.branch);
@@ -5700,12 +5714,11 @@ fn record_finish_input(
     } else {
         cap(format!(
             "{note}\n\n{}",
-            handoff_body(
+            sup.handoff_body(
                 written.as_deref(),
-                &sup.log(),
-                sup.stdout_file().as_deref(),
                 Some(&error),
                 written_note.as_deref(),
+                None,
             )
         ))
     };
@@ -5770,12 +5783,11 @@ async fn finishing_args(
     let body = match &fi.body {
         Some(b) => b.clone(),
         None => {
-            let b = handoff_body(
+            let b = sup.handoff_body(
                 written.0.as_deref(),
-                &sup.log(),
-                sup.stdout_file().as_deref(),
                 fi.error.as_deref(),
                 written.1.as_deref(),
+                fi.exit_code,
             );
             // The live supervisor puts its stop note before the body when it
             // saves it; the note was not saved, so recovery writes its own.
@@ -5832,13 +5844,7 @@ async fn recover_stopping(
     let side = target.as_ref().map(|t| side_branch_name(t, &sup.id));
     let blocked = sup.check_git_blocked();
     let name = st.stopped_by.clone().unwrap_or_else(|| "a signal".into());
-    let body_tail = handoff_body(
-        written.0.as_deref(),
-        &sup.log(),
-        sup.stdout_file().as_deref(),
-        None,
-        written.1.as_deref(),
-    );
+    let body_tail = sup.handoff_body(written.0.as_deref(), None, written.1.as_deref(), None);
     sup.pause_point("recovery_before_stop_release").await;
     let mut no_response: Option<String> = None;
     if !st.released && sup.tracker.is_some() {
@@ -6206,12 +6212,11 @@ async fn recovery_handoff(
     }
     let tail = match saved {
         Some(b) => b,
-        None => handoff_body(
+        None => sup.handoff_body(
             written.0.as_deref(),
-            &sup.log(),
-            sup.stdout_file().as_deref(),
             None,
             written.1.as_deref(),
+            st.finish_input.as_ref().and_then(|f| f.exit_code),
         ),
     };
     NewHandoff {

@@ -492,3 +492,89 @@ async fn projects_narrow_the_report_and_stay_within_what_the_actor_sees() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn tokens_without_cost_are_shown_and_cost_stays_absent() {
+    let w = world().await;
+    let t = task(&w, "WEB", &["bug"], None).await;
+    w.svc.claim_task(&w.worker, &t, None, None).await.unwrap();
+    w.svc
+        .release_task(&w.worker, &t, None, None, None, false)
+        .await
+        .unwrap();
+    let id = w
+        .svc
+        .record_attempt(
+            &w.worker,
+            &NewAttempt {
+                task: t.clone(),
+                agent: AgentInfo {
+                    agent: "antigravity".into(),
+                    model: Some("gemini-synth".into()),
+                    ..Default::default()
+                },
+                worker: Some("agy".into()),
+                outcome: AttemptOutcome::Succeeded,
+                error: None,
+                base_commit: "93d4dfc".into(),
+                code: None,
+                handoff_id: None,
+                duration_ms: Some(60_000),
+                prompt: "p".into(),
+                prompt_sources: vec![],
+                prompt_template: None,
+                prompt_template_version: None,
+                trajectory: None,
+                trajectory_format: None,
+                diff: None,
+                usage: Some(Usage {
+                    input_tokens: Some(400),
+                    output_tokens: Some(100),
+                    cache_read_tokens: Some(1500),
+                    turns: Some(3),
+                    cost_usd: None,
+                    ..Default::default()
+                }),
+                job_id: None,
+                served_models: None,
+                sibling_refs: None,
+                default_branch_commit: None,
+                idempotency_key: None,
+            },
+        )
+        .await
+        .unwrap()
+        .id;
+    w.svc
+        .review_attempt(
+            &w.reviewer,
+            &t,
+            &id,
+            &NewReview {
+                verdict: Accept,
+                findings: vec![],
+                claims: vec![],
+                corrected_handoff: None,
+                corrected_by: None,
+                agent: Some(AgentInfo {
+                    agent: "claude-code".into(),
+                    model: Some("claude-opus-5-5".into()),
+                    ..Default::default()
+                }),
+                prompt_template: None,
+                prompt_template_version: None,
+                usage: None,
+                usage_window: None,
+                usage_omitted: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let s = scorecard(&w, None, None).await;
+    let r = row(&s, "bug", "gemini-synth");
+    assert_eq!(r.attempts_with_tokens, 1);
+    assert_eq!(r.attempts_with_cost, 0);
+    assert_eq!(r.tokens_per_accepted_task, Some(2000.0));
+    assert_eq!(r.cost_per_accepted_task_usd, None);
+}

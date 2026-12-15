@@ -31,9 +31,15 @@ vi.mock("chart.js", () => {
 import Project from "../src/pages/Project.svelte";
 import type { ProjectData, Spend } from "../src/lib/types/api";
 
-const spend = (cost: number, tokens: number): Spend => ({
-  records: 2,
-  with_usage: 1,
+const spend = (
+  cost: number | null,
+  tokens: number,
+  records = 2,
+  withCost = cost === null ? 0 : records,
+): Spend => ({
+  records,
+  with_usage: tokens > 0 || cost !== null ? records : 0,
+  with_cost: withCost,
   input_tokens: tokens,
   output_tokens: 0,
   cache_read_tokens: 0,
@@ -42,7 +48,7 @@ const spend = (cost: number, tokens: number): Spend => ({
   cost_usd: cost,
   tokens,
 });
-const NONE = spend(0, 0);
+const NONE = spend(null, 0, 0, 0);
 
 const DATA: ProjectData = {
   key: "WEB",
@@ -123,6 +129,8 @@ const DATA: ProjectData = {
         events: 1,
         completed: 0,
         cost_usd: 0.125,
+        records: 1,
+        with_cost: 1,
         tokens: 1,
       },
     ],
