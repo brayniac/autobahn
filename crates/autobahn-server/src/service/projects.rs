@@ -5,15 +5,19 @@ use std::collections::BTreeMap;
 use serde_json::json;
 use sqlx::{QueryBuilder, Sqlite, SqliteConnection};
 
-use super::{EventScope, Service, TaskFilter, new_id, push_visible, unique_to_conflict};
+use super::{
+    EventScope, OPEN_FLAG, OPEN_PROPOSED, Service, TaskFilter, new_id, push_visible,
+    unique_to_conflict,
+};
 use crate::error::{Error, Result, after_commit};
 use crate::model::{
-    Actor, Customer, Project, ProjectBrief, ProjectRename, ProjectStatus, Task, Workstream,
+    Actor, Customer, Inbox, Project, ProjectBrief, ProjectRename, ProjectStatus, Task, Workstream,
     WorkstreamTasks,
 };
 
+/// `open_tasks` leaves out open proposed tasks, which wait in the inbox.
 pub(super) const PROJECT_SELECT: &str = "SELECT p.id, c.slug AS customer, p.key, p.name, p.summary, p.repo, p.repos, p.status, \
-    (SELECT COUNT(*) FROM tasks t WHERE t.project_id = p.id AND t.state NOT IN ('done', 'canceled')) AS open_tasks, \
+    (SELECT COUNT(*) FROM tasks t WHERE t.project_id = p.id AND t.state NOT IN ('done', 'canceled') AND t.proposed = 0) AS open_tasks, \
     p.created_at, p.updated_at, \
     COALESCE(p.training, c.training_opt_in) != 0 AS training, \
     CASE WHEN p.training IS NULL THEN 'customer' ELSE 'project' END AS training_source \
@@ -418,24 +422,30 @@ impl Service {
     /// Everything an agent or person needs to orient on a project in one call.
     pub async fn project_brief(&self, actor: &Actor, key: &str) -> Result<ProjectBrief> {
         let project = self.get_project(actor, key).await?;
-        let counts: Vec<(String, i64)> =
-            sqlx::query_as("SELECT state, COUNT(*) FROM tasks WHERE project_id = ? GROUP BY state")
-                .bind(&project.id)
-                .fetch_all(&self.pool)
-                .await?;
+        // Open proposed tasks wait in the inbox: they are not counted with
+        // the work, and are counted in `inbox` instead.
+        let counts: Vec<(String, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT t.state, COUNT(*) FROM tasks t WHERE t.project_id = ? \
+             AND NOT {OPEN_PROPOSED} GROUP BY t.state"
+        )))
+        .bind(&project.id)
+        .fetch_all(&self.pool)
+        .await?;
+        let inbox = self.inbox_of(&project.id).await?;
         let open_tasks = self
             .search_tasks(
                 actor,
                 &TaskFilter {
                     project: Some(project.key.clone()),
                     open_only: true,
+                    proposed: Some(false),
                     limit: Some(100),
                     ..Default::default()
                 },
             )
             .await?;
         let recent_events = self
-            .recent_activity(actor, None, Some(&project.key), 20)
+            .recent_activity(actor, None, Some(&project.key), 20, true)
             .await?;
         let docs = self
             .list_docs(
@@ -450,6 +460,7 @@ impl Service {
         let (by_workstream, paused_workstreams) = group_by_workstream(workstreams, &open_tasks);
         Ok(ProjectBrief {
             counts: counts.into_iter().collect::<BTreeMap<_, _>>(),
+            inbox,
             project,
             open_tasks,
             by_workstream,
@@ -457,6 +468,40 @@ impl Service {
             recent_events,
             docs,
         })
+    }
+
+    /// The open proposed tasks of the project with id `project_id`, and
+    /// how many of them are research flags.
+    async fn inbox_of(&self, project_id: &str) -> Result<Inbox> {
+        let (tasks, oldest_task, flags, oldest_flag): (i64, Option<i64>, i64, Option<i64>) =
+            sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "SELECT COUNT(*), MIN(t.created_at), \
+                 COALESCE(SUM(CASE WHEN {OPEN_FLAG} THEN 1 ELSE 0 END), 0), \
+                 MIN(CASE WHEN {OPEN_FLAG} THEN t.created_at END) \
+                 FROM tasks t WHERE t.project_id = ? AND {OPEN_PROPOSED}"
+            )))
+            .bind(project_id)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(Inbox {
+            tasks,
+            oldest_task,
+            flags,
+            oldest_flag,
+        })
+    }
+
+    /// Open research flags per project, for the web UI's Inbox page:
+    /// `(project key, count, created_at of the oldest)` for every project
+    /// `actor` can see that has one, by key.
+    pub async fn open_flags_by_project(&self, actor: &Actor) -> Result<Vec<(String, i64, i64)>> {
+        let mut qb = QueryBuilder::<Sqlite>::new(format!(
+            "SELECT p.key, COUNT(*), MIN(t.created_at) FROM tasks t \
+             JOIN projects p ON p.id = t.project_id WHERE {OPEN_FLAG}"
+        ));
+        push_visible(&mut qb, actor, "p.customer_id");
+        qb.push(" GROUP BY p.key ORDER BY p.key");
+        Ok(qb.build_query_as().fetch_all(&self.pool).await?)
     }
 
     /// Change a project's key from `old` to `new`. Admin CLI only: there is

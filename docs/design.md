@@ -26,6 +26,12 @@ same audit record whichever interface it came through.
   git checkpoint and pickup, and dispatches headless workers under the
   person's billing policy (see "Local client" and "Dispatch" below).
 - `autobahn-types` holds the types both serialize.
+- `researcher` (`crates/researcher`) is a separate program, the research
+  tool: it harvests arXiv metadata, judges new papers against research
+  profiles with a local model, and files the ones it flags as tasks. It
+  talks to the server only through `/mcp`, with its own agent token, and has
+  its own version, `.deb`, database and upgrade steps
+  (`crates/researcher/README.md`). See "Research flags".
 
 ## Data model
 
@@ -70,7 +76,9 @@ same audit record whichever interface it came through.
   model, session id and machine that wrote it. Append-only; the newest one is
   current. See "Handoffs" below.
 - **doc**: markdown scoped to a customer or a project, addressed by a path such
-  as `architecture/overview`. Every write creates a `doc_version`.
+  as `architecture/overview`. Every write creates a `doc_version`. Atomic
+  cross-agent memories are designed separately in
+  [docs/memory.md](memory.md) (AB-585, design only).
 - **event**: append-only log of every mutation, with actor, scope and a JSON
   payload. Activity feeds, project briefs and task history are read from it.
 
@@ -195,6 +203,1239 @@ There is no `autobahn-admin` subcommand for workstreams; they are managed
 through the MCP tools above, which any member of the project's customer
 can call.
 
+## Research flags
+
+Status: design (AB-523), approved by the owner on 2026-12-14.
+Implementation task 1, the server and web UI, is built (AB-545), and task 8,
+paging ("Paging `search_tasks`" below), is built (AB-549): the rest of
+"Server and web UI" below describes the code. Tasks 2 to 7 and 9 are not
+done. The owner chose to use proposed tasks as the inbox for flags and
+answered the remaining questions ("Owner decisions" below). The design for
+that choice follows the measured problem; the options weighed before the
+decision are kept after it as background, and the questions as put to the
+owner are at the end of this section.
+
+### What a flag is
+
+The research tool (`crates/researcher`) judges arXiv papers against a
+project's profile and files each paper it flags as a task in that project
+with `create_task`:
+
+- title `research: <paper title>`; the body holds the arXiv link, the
+  abstract and the question "Is this paper relevant to KEY";
+- labels `research-flag` and `research-<profile>`;
+- priority 2 for a strong verdict and 3 otherwise; a weak flag whose verdict
+  later turns strong is raised to 2 with `update_task`;
+- created by the tool's own actor, which is trusted (the flags in AB have
+  `proposed: false`), in `ready`. The owner decided on 2026-12-14 that new
+  flags go to `backlog`; the research tool's change for that is not made,
+  and making its actor held supersedes it ("Research-tool changes").
+
+Until this design ships, a lead answers a flag by adding the label
+`relevant` or `not-relevant` and completing the task with one sentence, as
+the flag's body asks (`task_body` in the tool's `src/post.rs`). That takes
+two calls, `update_task` with the whole new label list and then
+`complete_task`.
+
+The tool reads answers by calling `get_task` on each task ref it recorded. A
+task is answered only when `state` is `done` or `canceled`, compared as a
+string; any other state is open. A canceled task is recorded as no answer.
+Once an answer is recorded, including no answer, the task is not read again
+(`run_feedback` in its `src/post.rs`). If the ref of a task it created was
+lost, it recovers it with `search_tasks` given `query` (the paper id),
+`open_only: false`, `detail: "full"`, no label or state filter and `limit:
+500` (`find` in its `src/post.rs`). It also calls `search_tasks` with only
+`project` and `limit: 1` to check the project is readable.
+
+### Effect on the brief, the board, activity and maintain
+
+On 2026-12-14 the tool's first run filed about 1,190 flags across 14 projects
+in `ready`, 319 in AB. AB's lead answered the 19 strong ones and moved the
+300 weak ones to `backlog`. Measured on the production server on 2026-12-14
+after that move, with read-only calls only (`project_brief` for AB with
+`detail: "full"`; `search_tasks` for AB with `label: "research-flag"`,
+`open_only: false` and `limit: 500`); the figures are not in the tree:
+
+- AB's counts: 316 backlog, 5 ready, 5 in progress, 1 blocked, 181 done, 15
+  canceled, 523 in all. The label search returned 300 in backlog (all
+  priority 3) and 19 done (9 `relevant`, 10 `not-relevant`). AB has 16
+  backlog tasks and 204 tasks in all that are not flags.
+- `project_brief`'s `open_tasks` is one `search_tasks` call with a limit of
+  100, in state order (backlog last among open states), then priority, then
+  `updated_at` descending (`Service::project_brief` in
+  `service/projects.rs`, `Service::search_tasks` in `service/tasks.rs`). For
+  AB it returned 100 tasks: 80 flags and 9 of the 16 backlog tasks that are
+  not flags. The other 7 are priority 3 and sort after the flags shown.
+  `by_workstream`'s group with no workstream holds the 80 flags. A second
+  call later the same day again held 80 flags; by then 9 of AB's 16 ready
+  tasks were new flags (AB-524 to AB-532, priority 3), filed in `ready`
+  because the research tool's change is not made.
+- `counts` keeps flags while `open_tasks` leaves most of them out of reach:
+  `counts.backlog` reads 316 where the brief lists 9 backlog tasks that are
+  not flags.
+- The board (`/p/{KEY}`) takes up to 20 cards per column from its own
+  `search_tasks` call with the same order, so the backlog column shows
+  priority 1 and 2 work first, then flags ahead of older priority 3 work. Its
+  count, from `project_brief`'s `counts`, reads 316.
+- The overview's backlog column and its badge's last rule ("N in backlog,
+  nothing started", `status_badge` in `web/mod.rs`) count flags.
+  `list_projects`' `open_tasks` (`PROJECT_SELECT` in
+  `service/projects.rs`) counts them too: 327 for AB.
+- Activity. `Service::recent_activity` (`service/mod.rs`) returns every
+  event of the project, newest first. The brief takes 20 of them
+  (`service/projects.rs`; `detail: "brief"` keeps 5, `BRIEF_EVENTS` in
+  `brief.rs`), the board lists them, and the overview's "last activity" is
+  the first (`web/mod.rs`, the `OverviewRow` it builds). Each flag adds a
+  `task_created` event when filed, a `task_updated` event when the research
+  tool raises its priority, and one per lead change (a bulk move of 300 flags
+  is 300 `task_updated` events), then `task_updated` and `task_completed`
+  when answered. During and after a research run those events can fill
+  the brief's 20 and set the overview's last activity, so a project with no
+  work reads as active. That is inferred from these event counts, not
+  observed: at the time of the second brief call above, AB's 20 newest
+  events were all work events. `catch_up`
+  (`service/attention.rs`) includes `task_created`, `task_updated` and
+  `task_completed` (`CATCH_UP_KINDS`), returns 200 events by default and
+  pages by event id from the caller's mark, so a run's flag events take
+  pages but do not hide other events.
+- `autobahn-client maintain` links GitHub items to tasks by reading every
+  task in the project. When this was measured it made one `search_tasks`
+  call with `open_only: false`, `detail: "full"` and `limit: 500`. Done and
+  canceled tasks sort last, so 23 of AB's 523 were not read, and a GitHub
+  item linked only from one of them was reported as untracked. The limit was
+  older than the flags; the flags took AB past it. `maintain` now reads every
+  page ("Paging `search_tasks`").
+
+Moving flags to `backlog` emptied `ready` of flags until the research tool's
+next run filed more there. It did not fix
+the brief: with the flags in `ready`, which sorts before `backlog`, the brief
+held about 89 flags and no backlog tasks (computed from the counts, not
+measured: 100 less the 11 open tasks that are not flags and are not in
+`backlog`); after the move it held 80 flags and 9 of the 16 backlog tasks
+that are not flags. It did not fix the board's backlog column, the activity
+list or the maintain read either. The AB-523 task body gives the intake as
+about 45 flags a weekday across projects under the old profiles; that figure
+is not measured here. A project's open flags grow by the flags that arrive
+less the ones its lead answers.
+
+No skill mentions research flags (`plugins/autobahn-skills/skills`), so
+nothing tells a lead to answer them. The research tool's body for a flag
+says that a canceled task is recorded as no answer (`task_body` in its
+`src/post.rs`).
+
+### Owner decisions (2026-12-14)
+
+The design first weighed seven options and recommended option 3, a
+label-based exclusion (kept below as background). The owner chose an
+untriaged inbox instead: flags wait in it, accepted ones move to backlog,
+and declined ones are recorded as not relevant. autobahn already has that
+shape as proposed tasks ("Intake gate"): a held actor's tasks are created
+proposed, in `backlog`; `claim_task`, `release_task` and `complete_task`
+refuse a proposed task; `attention` lists open ones under kind `proposed`
+and the web UI's Inbox page shows them; `accept_task` moves one to
+`backlog` or `ready`; `update_task` with state `canceled` declines one and
+needs `can_accept`.
+
+1. Proposed tasks are the inbox for flags. The research tool's actor becomes
+   held, so its flags arrive proposed; the tool's own design allows that
+   (its `docs/design-feedback.md`, the paragraph on the token, which says a
+   held actor's `create_task` returns the task proposed, in backlog, and
+   that its feedback reading treats a proposed task as open). Accepting a
+   flag means it is relevant, and it becomes a backlog task. Declining it
+   means it is not relevant, recorded as `canceled` plus the label
+   `not-relevant`.
+2. Open flags have no effect on the overview badge, including the "Needs
+   you" badge that proposed tasks set today. They add a count column to the
+   overview.
+3. Cadence: a `maintain` sweep answers flags if a local worker's relevance
+   judgements can be trusted; otherwise a `lead-resume` step answers them
+   when the lead is out of other work. The design says how trust is
+   established.
+4. Flags do not expire. Each stays open until answered.
+5. No new task state and no separate declined state (option 1 is not
+   chosen).
+
+The owner then answered the three questions at the end of this section,
+each with the recommended option:
+
+6. The flags already filed as ordinary tasks are marked proposed by a
+   one-off admin subcommand (`propose-tasks`), run after the research
+   tool's actor is held.
+7. A sweep is trusted when the model agrees with the leads on at least 85%
+   of the sample, is no more than 10 points below the lead-lead control,
+   and declines no more than 3 of the first 30 flags leads accepted.
+8. A trusted sweep judges: it labels each flag `judged-relevant` or
+   `judged-not-relevant` with a note, and a lead applies or overrides the
+   verdict.
+
+### Criteria
+
+A design meets the problem when, in a project with flags:
+
+- `project_brief`'s `open_tasks` lists every open task that is not proposed
+  whenever there are 100 or fewer of them, and the brief reports how many
+  tasks and how many flags are in the inbox;
+- the board's backlog column and its count leave out proposed tasks, and
+  the board shows the inbox apart;
+- the overview's backlog column and badge leave out flags, and the overview
+  has a flags column;
+- the brief's `recent_events`, the board's activity list, the overview's
+  last activity and the web `/activity` page are not filled by events of
+  flags that wait in the inbox or were declined;
+- `attention` and the Inbox page stay usable with hundreds of open flags;
+- answering a flag takes a fixed, small number of calls, stated below;
+- the research tool reads an accept as relevant and a decline as not
+  relevant, and keeps reading the flags answered the old way.
+
+Not covered: answering flags; moving flags between projects; the 100 and
+500 limits themselves; how the research tool batches or caps what it files;
+the MCP `catch_up` tool and `GET /api/activity`, which keep every event
+(reopen if a lead reports that `catch_up` after a research run is too long
+to use). The `maintain` read limit is not changed by this design: an open
+flag is a task whether proposed or not, so the read still misses AB's oldest
+done tasks; paging it stays a separate task (implementation task 8).
+
+### Which proposed tasks are the inbox
+
+Every proposed task leaves the backlog readers and goes to the inbox, not
+only flags. A proposed task cannot be claimed, dispatched or completed until
+a trusted actor accepts it, so counting it as backlog misreports the
+dispatchable work whoever filed it. Today the other source is the
+maintainer's triage worker, whose actor is held ("Intake gate"). On
+2026-12-14 `attention` over every project returned no item of kind
+`proposed`, so outside flags the change moves nothing that exists today.
+
+Flags differ from other proposed tasks in two places only, both because of
+the owner's decision 2 and their volume (about 1,190 filed on 2026-12-14):
+
+- the badge: open flags do not set "Needs you"; other proposed tasks still
+  do;
+- `attention` and the Inbox page list other proposed tasks one by one, and
+  flags as counts.
+
+A flag is a proposed task that carries the label `research-flag`, was
+created by an actor whose `files_flags` setting is on, and whose title,
+body, acceptance and labels no actor other than its creator has changed.
+`files_flags` is a per-actor setting like `can_claim` and `can_accept`: a
+column on `actors` added with `ALTER TABLE ... ADD COLUMN` (as migration
+0014 added those two), default off, set by `autobahn-admin actor-flags
+HANDLE [--agent NAME] on|off`, needing no restart. It is on for the
+research tool's actor on each server. The label alone is not enough: a held
+actor may change the labels of any proposed task it can see without
+re-proposing it (`update_task` in `service/tasks.rs` re-proposes only a
+task that is not proposed, and does not check who created it), so the
+maintainer's triage worker, which is held because it reads untrusted GitHub
+text, could otherwise label any proposed task `research-flag` and take it
+out of `attention` and "Needs you". The creator test alone is not enough
+either: the triage worker could rewrite an open flag, or edit an accepted
+one, which re-proposes it, and the task would match again. So any
+`task_updated` event on the task by an actor other than its creator that
+set the title, body or acceptance (even to the same text) or changed the
+labels makes it an ordinary proposed task from then on. `accept_task`
+records `task_accepted`, and a priority, state, assignee or workstream
+change is not a text change, so neither counts. A decline that adds a label
+does count, but a declined task is not open. Tested in
+`a_flag_edited_by_another_actor_returns_to_attention`,
+`an_accepted_flag_its_creator_edits_is_still_a_flag` and
+`a_declined_and_reopened_flag_its_creator_edits_is_still_a_flag`
+(`tests/research_flags.rs`). The label name is a constant in the server, as
+`NEEDS_OWNER_LABEL` is (`web/mod.rs`).
+
+An open proposed task is always in `backlog`: `create_task` by a held actor
+puts it there, a re-proposing edit moves it there, `update_task` can set no
+state on it but `canceled`, and `claim_task` refuses it
+(`service/tasks.rs`). A declined task keeps `proposed = 1` in state
+`canceled`, so "open proposed" below means `proposed = 1` and a state other
+than `done` or `canceled`.
+
+Decided here: other proposed tasks keep setting "Needs you". The intake
+gate exists so a trusted person looks at what an agent the owner did not
+start has filed, and none are waiting today. Reopen when another held actor
+files more than a few tasks a day; its tasks would then need the flags'
+treatment under a label and actor setting of their own.
+
+### Server and web UI
+
+All in `crates/autobahn-server` and the web UI it serves. Built in AB-545
+as described here, with these details settled in the code:
+
+- `files_flags` is migration 0019; `actor-flags` prints "files research
+  flags" or "does not file research flags". The flag test is `OPEN_FLAG`
+  and the open-proposed test `OPEN_PROPOSED` (`service/mod.rs`); the label
+  is `RESEARCH_FLAG_LABEL` there, not in `web/mod.rs`.
+- `inbox` is `{tasks, oldest_task, flags, oldest_flag}` (`Inbox` in
+  `model.rs`); the two times are RFC 3339 or null.
+- `recent_activity` takes `hide_proposed`; the brief passes true and
+  `GET /api/activity` false.
+- The board's Inbox column is the first column. `?proposed=true` shows it
+  alone, with up to 500 cards and a note past that; `?proposed=false`
+  leaves it out; any other value empties the board with a note. The
+  column is left out whenever `?ws=` or `?state=` is given.
+- The Inbox page's flags rows link to `/p/{KEY}?proposed=true`.
+- The Quiet reason with open flags and no open tasks reads "no open tasks,
+  N research flags" ("1 research flag" for one).
+- Measured once, debug build, in-memory database: `project_brief` past
+  3,000 hidden flag events took 16 ms
+  (`the_brief_gets_twenty_events_past_thousands_of_hidden_ones` in
+  `tests/research_flags.rs`, which prints it).
+
+- `search_tasks` and `GET /api/tasks` gain an additive `proposed` filter:
+  `true` returns only proposed tasks, `false` only tasks that are not,
+  omitted returns both, as now. It is a field of `TaskFilter`. The lead's
+  flag step lists the inbox with it, and the server's own readers below set
+  it.
+- `project_brief`:
+  - `open_tasks` is read with `proposed: false`, so `by_workstream`, built
+    from it, loses proposed tasks too. AB's 16 backlog tasks that are not
+    flags all fit in its 100 once the open flags are proposed.
+  - `counts` leaves out open proposed tasks (its `GROUP BY state` query
+    gains `AND NOT (proposed = 1 AND state NOT IN ('done', 'canceled'))`),
+    so `counts.backlog` is the backlog that can be dispatched and equals
+    `search_tasks` with `states: ["backlog"]` and `proposed: false`.
+    Declined tasks stay in `counts.canceled`.
+  - The brief adds `inbox`: the number of open proposed tasks, how many of
+    them are flags, and the `created_at` of the oldest of each.
+    It is in the full brief and in `ProjectBriefShort` (`brief.rs`), the
+    default `detail: "brief"` shape the lead skills read.
+  - The brief's own `project.open_tasks` and `list_projects`' `open_tasks`
+    (both `PROJECT_SELECT` in `service/projects.rs`), and each
+    workstream's `open_tasks` in `by_workstream` and `list_workstreams`
+    (`service/workstreams.rs`; a held actor may set a task's workstream),
+    leave out open proposed tasks too, so every open-task count in the
+    brief agrees. This changes what public numbers mean (see "Choices that
+    are hard to reverse").
+- Activity: the brief's `recent_activity` call leaves out events whose task
+  is proposed when read (`tasks.proposed = 1`, whatever the state), in the
+  SQL before `LIMIT`, so the brief still gets 20 events after a research
+  run. Events with no task are kept. An open flag and a declined one (which
+  keeps the marker in `canceled`) are both proposed, so neither a research
+  run's `task_created` events nor a batch of declines fills the list; an
+  accepted flag is no longer proposed, so its events, the `task_accepted`
+  one included, show as any task's do. A held actor's edit of an accepted
+  task's text or labels makes it proposed again ("Intake gate"), and its
+  whole history then leaves these views until it is accepted again; decided
+  here as accepted, because that task is back waiting for a trusted reader.
+  Reopen if a re-proposed task's lost history is reported. The test is a
+  join to `tasks` on its primary key, one lookup per event scanned; the scan
+  runs past every hidden event to reach 20 others, once per project on the
+  overview. Measured on a debug build with an in-memory database and 23,000
+  events, 3 runs each: `recent_activity` took 28-36 ms with the filter and
+  29-31 ms without. The board's activity list and the overview's
+  last activity come from the brief and follow. The `/activity` page applies
+  the same rule in `activity_data` before it keeps the newest 1000
+  (`ACTIVITY_LIMIT` in `web/mod.rs`), from one query for the proposed tasks
+  of the projects it reads.
+- `attention`: kind `proposed` leaves out flags.
+  `attention` has no limit (`Service::attention` in
+  `service/attention.rs`), and one item per flag would put about 1,190
+  items in every call after one research run. The flag counts are in the
+  brief's `inbox` and on the overview. The overview's "Needs you" count is
+  built from `attention` items, so flags leave that badge with no change to
+  its rule.
+- The Inbox page (`inbox_data` in `web/mod.rs`) reads `attention` and
+  calls `resolve_task` once per item, so it follows: it lists other
+  proposed tasks as now, and adds a "Research flags" table with one row per
+  project, its count of open flags and the age of the oldest, each linking
+  to that project's board. The page reads no brief, so the counts come
+  from one grouped query over open flags.
+- The board (`/p/{KEY}`):
+  - the backlog column's cards are read with `proposed: false`, and its
+    count is `counts.backlog`, which leaves them out already;
+  - under `?ws=`, `workstream_state_counts` (`service/tasks.rs`) leaves out
+    open proposed tasks;
+  - a new Inbox column, on the unfiltered board only, shows the brief's
+    inbox count and up to 20 cards from `search_tasks` with `proposed:
+    true` and `states: ["backlog"]`, in the usual order (priority, then
+    newest change first), so strong flags come first. It links to a new
+    `?proposed=true` filter for the rest. It is hidden under `?ws=` and
+    `?state=`, as option 3's flags section was, so its count and cards
+    cover the same tasks.
+- The overview: the backlog column is `counts.backlog`, so it loses
+  proposed tasks; the existing `proposed` column, from `attention`, keeps
+  counting other proposed tasks; a new `research_flags` column gives the
+  open flags from the brief's `inbox`. The badge's Ready and Quiet rules
+  read `counts`, so they ignore the inbox, and a project whose only open
+  tasks are flags reads Quiet with the reason "no open tasks, N research
+  flags". `status_badge` (`web/mod.rs`) reads only `attention` and `counts`
+  today, so it gains the open-flag count as an argument for that reason;
+  its rules do not change.
+- The new fields go in `OverviewRow`, the board data and `InboxData` in
+  `web/app.rs`, which `ts_rs` generates into `web/src/lib/types/api.ts`,
+  rendered by `Overview.svelte`, `Project.svelte` and `Inbox.svelte`.
+
+The web UI stays read-only; accepting and declining are MCP calls.
+
+What a caller can no longer do: read open proposed tasks from
+`project_brief`'s `open_tasks` or `by_workstream`, or count them in
+`counts` or `open_tasks`; read the events of any proposed task, open or
+declined, from `recent_events`, over MCP or `GET /api/projects/{key}`; and
+list open flags through `attention`. It reads them
+with `search_tasks` and `proposed: true`, or `catch_up` for their events.
+`search_tasks` with no `proposed` returns what it returns today.
+
+An older client or skill: the brief it reads has no open proposed tasks and
+no events of proposed tasks, and it does not report `inbox`. Nothing it
+sends changes meaning. An older server ignores `proposed` in `search_tasks`
+(`SearchTasksArgs` has no `deny_unknown_fields`), so a skill that relies on
+the filter needs the new server.
+
+### Answering a flag
+
+Per flag, with the actor held and no server change:
+
+| Answer | Calls | What each does |
+|---|---|---|
+| read | one `search_tasks` with `detail: "full"` per batch, or `get_task` | the body (abstract) and `updated_at`, which `accept_task` needs |
+| accept (relevant) | 2 | `log_progress` with one sentence; then `accept_task` with `updated_at` |
+| decline (not relevant) | 2 | `log_progress` with one sentence; then `update_task` with `state: "canceled"` and the whole label list plus `not-relevant`, in one call |
+
+`complete_task` refuses a proposed task, and an accepted flag is not
+finished but new backlog work, so the sentence goes in a progress note.
+`log_progress` needs no lease. The note is written first: the research tool
+reads an answer as soon as it exists (hourly, by its feedback timer, per
+its `docs/design-feedback.md`), and a note written after that read is never
+read (change 2 below). `log_progress` does not move `updated_at`
+(`service/tasks.rs`), so the `updated_at` the lead read still passes
+`accept_task`'s check. If the accept or decline is then refused, the note
+stands with no answer; the lead reads the flag again and answers it; the
+note already written counts as the reason if the answer is the same, and a
+lead that now answers the other way writes a new note first. A decline
+replaces the label list with the one the lead read plus `not-relevant`, so a
+label added after the read is dropped. Apart from the measurement's
+`agreement-sample` label, written when each draw of the sample is made
+("Cadence"), the judging pass is the only automated writer of labels on a
+flag; a label it writes while a lead step runs can be dropped this way, and
+the lead step then answers that flag without the verdict, which is accepted.
+An accept needs no `relevant` label: the `task_accepted` event records it,
+and the research tool reads that (change 2 below). The tool reads the
+sentence from the newest `progress` event by the answering actor at or
+before the accept or decline.
+
+Weighed and not chosen: a one-write form, with `labels` and `note` on
+`accept_task` and a new `decline_task(task, updated_at, labels, note)`. It
+saves one call per flag and gives a decline the `updated_at` check that
+`accept_task` has. It adds public tool surface that is hard to remove, and
+the check prevents few errors on a decline: between a lead's read and its
+decline, the only writes the research tool makes are a priority raise.
+Reopen if leads' call counts become the limit on how many flags are
+answered, or a decline of changed text produces a wrong answer.
+
+### Research-tool changes
+
+Each is a change to `crates/researcher`, except the admin step. The research tool runs one token per instance, and each
+instance posts to its own autobahn server (its `docs/design-feedback.md`),
+so steps 1 and 2 apply on each server it posts to.
+
+1. Make its actor held. On each autobahn server host it posts to, an
+   autobahn admin (the owner) runs `sudo autobahn-admin actor-intake <actor>
+   held` (README, the admin table and "Intake gate" row), with `--agent` if
+   its token was created for an agent, where `<actor>` is the handle its
+   token was created with, and runs `sudo autobahn-admin actor-flags <actor>
+   on` with the same `--agent`. Flags it already filed stay as they are
+   ("Changing an actor's intake" in "Intake gate"). Its token keeps
+   `--worker --no-claim`. Run it only after implementation task 1 is
+   released on that server: before it, each new flag counts toward "Needs
+   you" in every project it reaches, and the Inbox page and `attention` list
+   each one.
+2. Its feedback reading (`answer` and `run_feedback` in its `src/post.rs`).
+   An accept is a `task_accepted` event; a decline is a `task_updated`
+   event with `declined: true` (`update_task` in `service/tasks.rs`).
+   - A task that is open (not `done` or `canceled`) and proposed is waiting,
+     and has no answer recorded, as today. This covers an accepted flag that
+     a held actor's label edit has made proposed again.
+   - Otherwise, if the task has an accept or a decline, the newest of them
+     at the time of the read is the answer: an accept is relevant, a
+     decline not relevant, whether or not it carries `not-relevant`. Source
+     and time are that event's actor and time.
+   - The reason is the newest `progress` note by the same actor at or
+     before that event; with none, the answer is recorded with no reason.
+   - A task that is `done` or `canceled` and has neither event is read as
+     today, so the flags answered the old way keep their answers.
+   - An answer once read is final. `run_feedback` reads only tasks with no
+     `feedback` row, so a later change is not seen: a decline reversed by
+     `accept_task` after the read stays not relevant, and an accepted flag
+     canceled later stays relevant. Decided here as accepted: a reversal is
+     a lead correcting its own answer, and a re-read would add a
+     `search_tasks` per project per hour (paged, which needs task 8) to find
+     answered flags whose `updated_at` is newer than their `feedback` row,
+     then a `get_task` for each of those, since a search returns no event
+     history. Cost: the tool's records keep a wrong answer that autobahn
+     shows corrected, and the weekly audit under "Cadence" can measure such
+     errors but not correct them. Reopen if the audit or a lead reports
+     wrong answers in the tool's records; the change then is a re-read of
+     flags whose autobahn `updated_at` is newer than their `feedback` row.
+
+   Precedence in the two cases where answers and edits cross:
+
+   - A held actor's label edit (the judging pass's `judged-*` label, under
+     owner question 3's first option) lands on a flag a lead has just
+     accepted. The edit re-proposes it (`update_task` re-proposes a task
+     that is not proposed, has no live lease and is not in `review` or
+     `blocked`, and moves it to `backlog`). If the tool read the
+     accept first, the accept is final; if not, the flag is waiting again,
+     the lead step lists it, and the lead's next accept or decline is the
+     newest answer. Cost: one more lead read of that flag. The pass reads
+     `proposed` before writing, so only a write inside that gap hits it.
+   - A lead declines a flag and later accepts it (`accept_task` takes a
+     declined task). Before the tool's read the accept is the newest answer;
+     after it, the decline stands, as above.
+
+   It must be deployed on every instance before any lead declines a flag on
+   that instance's server: the current reading records a canceled task as no
+   answer and never reads it again (`run_feedback`), so a decline read by
+   the old code is lost for good. An accept read by the old code is not
+   lost: the task is still open, so it is read again after the upgrade. The
+   tool already calls `get_task` each hour for every posted task with no
+   answer (`run_feedback`); with no expiry (decision 4) that number grows
+   with the open flags, as it does today. Not changed here; reopen if the
+   hourly run's length becomes a problem, when a `search_tasks` per project
+   would cut the per-task reads to the tasks that changed.
+3. The flag body (`task_body`): replace "How to answer" (add a label,
+   complete the task, a canceled task is no answer) with accept for
+   relevant and decline for not relevant, each followed by one sentence as
+   a progress note. Flags filed before the change keep the old text; the
+   lead skill's step says to ignore it. Deploy it on an instance only after
+   that server's actor is held (implementation task 4): a flag filed by a
+   trusted actor is not proposed, so `accept_task` refuses it ("not
+   proposed; nothing to accept") and a cancel records no decline, and a
+   lead following the new text on it would lose the answer.
+4. The priority raise (`raise` in its `src/post.rs`) on a held actor's
+   behalf. Checked against `update_task` in `service/tasks.rs`: priority is
+   not one of the fields whose change by a held actor re-proposes a task
+   (title, body, acceptance, labels), and a held actor may set it. So a
+   raise on a proposed flag succeeds and leaves it proposed; on an accepted
+   flag it succeeds and does not re-propose it; on a declined one it
+   succeeds and changes nothing that matters. A write to a proposed task
+   moves its `updated_at` into the next second, so a lead who read the flag
+   before a raise is refused by `accept_task` and reads it again. A raise on
+   a task leased by another actor is refused, as now (the tool passes no
+   `force`, and a held actor cannot). Optional: skip the raise on a `done`
+   or `canceled` task.
+5. The research tool's pending change that files new flags in `backlog`
+   instead of `ready` is superseded once its actor is held: a held actor's
+   `create_task` puts the task in `backlog` whatever state it asks for.
+   Close it when step 1 is done.
+
+### Existing flags
+
+About 1,190 flags are filed as ordinary tasks; AB's 300 open ones are in
+`backlog`, and flags filed since are in `ready` (9 in AB at the second
+brief call above). Making the actor held does not change them. Three ways
+were weighed; the owner chose the first (decision 6).
+
+- A one-off admin subcommand, `autobahn-admin propose-tasks --label
+  research-flag [--project KEY] [--dry-run]` (name to be settled in the
+  task). It selects tasks that carry the label, were created by an actor
+  with `files_flags` on, are in `backlog` or `ready` with no live lease, have
+  `proposed = 0`, have no `task_accepted` event, and carry neither
+  `relevant` nor `not-relevant` (those are answered or half-answered the
+  old way). For each it sets `proposed = 1` and state `backlog`, moves
+  `updated_at` to the next second as a re-proposing edit does ("Intake
+  gate"), and records a `task_updated` event with `reproposed: true`. It
+  runs one transaction per project. A second run, or a run after a partial
+  failure, selects only the tasks not yet done: the first run's tasks are
+  proposed, and accepted ones are excluded by their `task_accepted` event.
+  Run it after step 1 above, so no trusted flag is filed after it. The
+  flags then join the inbox and are answered like new ones. Cost: a
+  subcommand with tests, and one event per flag on one day, which the
+  activity filter above hides; `catch_up` callers page through them.
+  Recommended.
+- Leave them as they are and answer them the old way (label and
+  `complete_task`). No server work, but they stay in `backlog` and `ready`,
+  so every measured effect above stays until they are answered, and leads
+  follow two procedures.
+- The research tool re-proposes them itself, once held, by changing each
+  flag's labels. That needs a label change with no other use and about
+  1,190 `update_task` calls. Not recommended.
+
+### Cadence
+
+The owner's decision 3 has two branches. The lead step comes first,
+because trust in a local model's judgements has to be measured, and the
+measurement needs lead answers.
+
+Lead step (until a sweep is trusted). `lead-resume` gains a step run when
+nothing is in review, no dispatch is waiting and no job has finished
+unreviewed: read the brief's `inbox`; if it has open flags, list up to 10
+with `search_tasks` (`project`, `label: "agreement-sample"`, `proposed:
+true`, `detail: "full"`, `limit: 10`), then fill the rest of the 10 with the
+same call on `label: "research-flag"`, skipping refs already listed; read
+each, and answer it as in "Answering a flag", note first, only if the task
+as read shows `proposed: true`. Stop as soon as other work arrives.
+`lead-suspend` carries the inbox count into the lead handoff. `search_tasks`
+orders by priority and then by newest change, so strong flags come first
+and, within a priority, the newest; while flags arrive faster than leads
+answer them, the oldest weak flags wait indefinitely (no expiry, decision
+4). Decided here: accepted, because the research tool reads an answer
+whenever it is given and an old flag is not more likely to be relevant than
+a new one. Reopen if the owner wants flags answered oldest first, which
+needs an order option on `search_tasks`.
+
+Sweep (once trusted). The design implements the owner's "`maintain` sweep"
+as its own client command rather than inside `maintain`, for the reasons
+below; the decision is otherwise unchanged. The `maintain` sweep cannot host
+it as it is:
+
+- `autobahn-client maintain` creates a sweep task only when the GitHub diff
+  is not empty, so a project with no new GitHub items would get no flag
+  pass (`crates/autobahn-client/src/maintain/mod.rs`, its doc comment);
+- the sweep's worker must be `claude-code` with no built-in tools
+  (`triage_worker_problems` in the same file), so a local-model worker is
+  refused;
+- the `maintain` skill text is compiled into the client (`maintain::SKILL`),
+  so a skill change reaches a sweep worker only with a client release.
+
+So a sweep is an AB client change: a flag pass, its own client command
+(`autobahn-client flags PROJECT`, name to be settled in the task) run on its
+own timer for each project that receives flags. It is not a step of
+`sweep()` in `maintain`, because `sweep()` returns before reading tasks
+while a sweep task is in progress, before its interval or while retrying,
+and fails on a project with no repository or when no repository can be read
+(`crates/autobahn-client/src/maintain/mod.rs`), so flags would wait on
+GitHub. It is not a dispatched agent either. The one-MCP-server restriction
+cannot be enforced on a non-`claude-code` worker: `triage_worker_problems`
+refuses any other agent because it cannot check that agent's tool allowlist,
+and a pi worker run on untrusted abstracts would have its shell and file
+tools. So the flag pass gives the model no tools. The client reads the open
+flags with `search_tasks`, sends each flag's inputs (as in the measurement
+below) to the inference gateway the local workers use, with a fixed prompt,
+parses a verdict and a sentence from the reply, and makes the autobahn calls
+itself with its own token. A reply that does not parse leaves the flag for
+the lead step. Because the model has no tools, the worst an abstract written
+to mislead it can do is produce a wrong verdict; and the pass sends the
+model exactly the inputs the measurement used, so the measured agreement is
+the agreement of the pass.
+
+A dispatched worker could not accept or decline in any case: its token is
+held or a worker token, and accepting or declining needs a trusted actor
+with `can_accept` ("Intake gate"). A dedicated trusted triage actor does
+not fix that under dispatch: dispatch records attempts with the worker's
+token, and `record_attempt` sets `can_accept` false for the recording
+actor (`service/training.rs`), so such an actor loses it after its first
+run. The client command records no attempt. What the pass does was owner
+question 3; the owner chose the first form (decision 8):
+
+- It judges, with a held token of its own: it writes a progress note, then
+  adds a label (`judged-relevant` or `judged-not-relevant`) to each flag. A
+  held actor may change a proposed task's labels while it is in `backlog`
+  and unleased; the task stays proposed, and the edit moves its
+  `updated_at`. The lead step reads each flag and applies or overrides the
+  verdict, so the intake gate keeps a trusted reader on every accept. The
+  lead checks the model's verdict instead of judging from the abstract
+  alone, and still reads each flag. Cost: the lead sees the verdict before
+  answering, so its answer is anchored to the model's, and the research tool
+  reads that anchored answer as the ground truth for its own judge. The
+  research tool keeps its own judge's output out of the flag body for this
+  reason (`task_body` in its `src/post.rs`; its `docs/design-feedback.md`,
+  task shape). The weekly audit below is then the only unanchored measure of
+  the model.
+- It judges, hidden: the pass records its verdicts in the client's own
+  state, not on the task, and the lead answers without seeing them. This
+  keeps the lead's answers unanchored and turns every lead answer into a
+  measurement of the model, but saves the lead nothing; it is the
+  measurement run continuously. Listed as a variant, not recommended for
+  that reason.
+- It answers, with a trusted token of its own (`actor-accept ... allow`,
+  `actor-claim ... deny`): no lead time. Its accepts put third-party text
+  into claimable backlog with no trusted reader, which is what the intake
+  gate exists to prevent. The research tool reads the model's answers as
+  the leads' (`feedback.source` records the pass's actor, so they can be
+  told apart and left out), so its feedback stops measuring its judge
+  against a lead. A wrong decline is final once the tool reads it
+  ("Research-tool changes", change 2); the audit measures such errors and
+  corrects none.
+
+Measuring agreement before a sweep is trusted (implementation task 7, an
+ordinary AB task; not labelled `experiment`, which would dispatch it with
+the SystemsLab experiment prompt, `LABEL` in
+`crates/autobahn-client/src/experiment.rs`):
+
+- Who runs it: a dispatched `claude-code` worker writes a script in the
+  task's branch and runs it in three steps; leads answer between the
+  first and second.
+  1. Draw: pick the sample at random from open flags in projects with at
+     least one flag answered by a trusted actor since task 6 reached leads
+     (a project with no lead answers no flags), in the proportions of strong
+     (priority 2) and weak (priority 3) flags. If the research tool posts
+     recall samples by then (planned in its `docs/design-feedback.md`; their
+     priority is not its judge's verdict), the draw leaves them out, from a
+     list of their refs the tool's owner exports. Copy each flag's title,
+     abstract, priority and the project's brief summary into its own file
+     under `<client state_dir>/agreement/<task ref>/` on the dispatching
+     machine. Not the repository, because AB is public and the files carry
+     other projects' keys and summaries; not the job's directory, because
+     steps 2 and 3 run in later dispatches and the control session reads the
+     same files. The branch holds the script and the aggregate figures only.
+     Then add the label `agreement-sample` to each flag. The flags are
+     proposed already, so the edit cannot re-propose them, whoever makes it
+     (`update_task` re-proposes only a task that is not proposed). It moves
+     `updated_at`, so a lead that read a sampled flag just before the draw
+     is refused by `accept_task` and reads it again, and a decline built
+     from that earlier read drops the label. The script reads answers by
+     ref, so neither affects the measurement.
+  2. Model: after the leads have answered, run the model on each file
+     through the inference gateway, with the prompt the flag pass would
+     use.
+  3. Control and report: a second lead session answers 50 of the first
+     150 files blind, and the script computes the figures below from the
+     leads' answers (read with `get_task`), the model's, and the
+     control's.
+- How leads answer the sample first: the `lead-resume` flag step lists
+  flags labelled `agreement-sample` before any others, in every project.
+  The step is written that way from the start (task 6), so no lead needs
+  to be told; with no sample open the list is empty. A lead sees the
+  label, so it knows the flag is measured; that is accepted.
+- Sample size: AB's 19 answered flags were all strong, so the share of
+  weak flags that are relevant is not known. The sample starts at 150 and
+  grows in draws of 50 until it holds 30 lead accepts, up to 300 flags:
+  150 at a relevant share of 20%, 300 at 10%. If 300 flags hold fewer than
+  30 accepts, the false-decline rate is reported with its wider interval
+  and the owner decides on it.
+- Duration: the lead step answers up to 10 flags when a lead has no
+  other work, and I do not know how often leads reach that point. At two
+  such steps a day across the sampled projects (20 answers a day), 150
+  answers take about 8 days and 300 about 15. The task records the rate
+  it sees, and if it is far slower, the owner can ask a lead session to
+  answer the sample as its own work.
+- Inputs and asymmetry: the model sees only its file. The file includes
+  the priority, which is the research tool's own verdict (strong or weak),
+  because the lead sees it on the task and the flag pass would see it
+  too; so both are anchored to it equally. The lead also has its session
+  context, the flag's labels and the task history, which the model does
+  not, so the comparison measures the model on less context than the
+  lead had. The control lead answers from the same files as the model.
+- Report, each with a 95% interval: the agreement rate; Cohen's kappa; and
+  the false-decline rate, the share of the lead's accepts the model
+  declined, which is the error nothing later corrects.
+- Precision: at 90% agreement, 150 flags give about ±5 points and the
+  50-flag control about ±8; their difference about ±10, so a gap between
+  model and control smaller than about 10 points cannot be resolved. A
+  false-decline rate of 3 in 30 has an interval of about 4 to 26%.
+- The bar (owner decision 7): model agreement of at
+  least 85% on the sample, no lower than the control's by more than 10
+  points, and no more than 3 of the first 30 lead accepts declined.
+- Audit, under either form of question 3: after a pass starts, the pass
+  copies 20 flags a week into files under the client's state directory,
+  as in step 1, before it judges or answers them, and a lead session
+  answers those files blind; pooled over four
+  weeks (80 flags, about ±7 points at 90%). If the pooled agreement falls
+  below the bar's agreement threshold (the control and false-decline parts
+  apply only to task 7), the pass stops and the lead step resumes. Under
+  "judges" the audit is the unanchored check on the model; the lead's
+  own reading corrects each wrong verdict before the research tool reads
+  it. Under "answers" the audit is the only check, and it measures wrong
+  answers without correcting them: an answer is final once the research
+  tool reads it, which is within the hour.
+
+### Paging `search_tasks`
+
+The MCP tool `search_tasks` takes an optional `cursor`. `""` asks for the
+first page, and each result's `next_cursor` asks for the one after it; a
+`next_cursor` of `""` means there is none. `limit` is the page size (default
+50, at most 500), and the other arguments must be the same on every call:
+the cursor records only a position. A string that is neither `""` nor a cursor
+in the form `next_cursor` returns is refused.
+
+Without `cursor` the tool returns what it returned before: the first `limit`
+matches in state, priority and newest-change order, with no `next_cursor`
+field.
+
+A paged read is in task id order instead (`Service::search_tasks_page` in
+`service/tasks.rs`). Ids are UUIDv7, so that is creation order. State,
+priority and `updated_at` change while a read is under way, and a cursor over
+them would skip a task or return it twice. A task id never changes, so a task
+that matches the filters for the whole read is returned exactly once. A task
+created during the read, or one that starts or stops matching, may or may
+not be returned.
+
+`autobahn-client maintain` reads all of a project's tasks in pages of 500
+(`Live::tasks` in `maintain/mod.rs`). A server without paging ignores
+`cursor` and returns no `next_cursor`, so a newer client reads one page from
+it, as an older client does. `GET /api/tasks` takes no cursor, because it
+returns a bare array with no place for `next_cursor`.
+
+### Implementation tasks to file
+
+In order. Tasks 1, 2, 6, 7, 8 and 9 are AB; 3 is in
+`crates/researcher`; 4 and 5 are admin steps for the owner.
+
+1. AB server and web UI: the `files_flags` actor setting, its migration
+   and `actor-flags`; the `proposed` filter on
+   `search_tasks` and `GET /api/tasks`; `project_brief`'s `open_tasks`,
+   `counts`, `inbox` (full and `ProjectBriefShort`) and open-task counts,
+   with `list_projects`' and the workstream counts; the activity filter for
+   the brief and the `/activity` page; `attention` leaving out flags; the
+   Inbox page's flags table; the board's backlog column,
+   `workstream_state_counts`, Inbox column and `?proposed=` filter; the
+   overview's `research_flags` column; the `web/app.rs` fields, generated
+   types and Svelte pages; tests for each, including that the research
+   tool's two `search_tasks` calls return what they return today. Update
+   this section, "Intake gate" (it calls the paper finder held, which it is
+   not yet, and has a stray "it."), "Web UI", the README and the
+   `project_brief`, `search_tasks` and `attention` tool descriptions.
+2. AB server: `propose-tasks` (decision 6).
+3. Research tool: the feedback reading, the flag body and the optional
+   raise check (research-tool changes 2 to 4), with the flag body
+   deployed separately and later (upgrade order below); close its
+   backlog change (5).
+4. Admin, the owner, on each server: `actor-intake` and `actor-flags` for
+   the research tool's actor.
+5. Admin, the owner: `propose-tasks`.
+6. AB skills: the `lead-resume` step, with the `agreement-sample` flags
+   first and the `proposed: true` check, and the count in `lead-suspend`.
+7. AB task (not labelled `experiment`): the agreement measurement above,
+   drawn once task 6 has reached leads.
+8. AB client and server, unchanged from the earlier draft: paging for
+   `maintain`'s all-tasks read (an additive cursor on `search_tasks`, then
+   the client loop). Independent of the rest.
+9. AB client, if task 7 meets the bar: the flag pass as its own client
+   command and timer per project that receives flags, calling the inference
+   gateway with no tools and the measured prompt and inputs, as a judging
+   pass (decision 8), with its weekly audit copies; and the admin step
+   creating its held token. Released with the client.
+
+Upgrade order, per server: task 1 first, so held flags never reach "Needs
+you" or `attention`; then task 3's feedback reading (change 2) on every
+research-tool instance that posts to that server, before any lead declines a
+flag there; then task 4; then task 3's flag body (change 3), only after task
+4, so no flag filed by a trusted actor tells a lead to accept it; then 2 and
+5; then 6, which must not reach leads before the feedback reading is
+deployed. Task 7 is drawn after 6 reaches leads; task 9 ships only after 7
+meets the bar, and needs task 1's `proposed` filter on every server it
+reads. A skill release reaches every lead on a machine at once, so task 6
+ships only once task 1 is on every server those leads read: an older server
+ignores `proposed`, so the step would list trusted flags, and canceling one
+records no decline. The step answers a flag only if the task as read shows
+`proposed: true` ("Cadence"). Older skills against the new server lose
+proposed tasks from the brief and do not report `inbox`; nothing they send
+changes meaning. Task 8 is independent.
+
+### Options weighed before the owner's decision
+
+The options below were written before the owner chose and are kept as
+background; the owner chose none of them. Options 2 to 5 keep flags as
+ordinary tasks and exclude them by label in some readers; the owner chose
+the proposed-task inbox, which autobahn already has. Option 1, a new state,
+is ruled out by the owner's decision 5. Options 6 and 7 move flags to
+another project.
+
+#### Option 1: a new task state
+
+A state such as `question` (not `inbox`: `/inbox` already lists proposed
+tasks), between `backlog` and `done`.
+
+Changes:
+
+- `TaskState` in `crates/autobahn-types/src/lib.rs` gains a variant. Every
+  MCP tool's schema that names a state picks it up.
+- A migration. `tasks.state` has a `CHECK` constraint
+  (`crates/autobahn-server/migrations/0001_init.sql`), which SQLite cannot
+  alter, so the migration rebuilds `tasks`: its columns added since
+  (`in_progress_from` in 0009, `workstream_id` in 0011, `proposed` in 0014),
+  the indexes `tasks_state`, `tasks_lease` and `tasks_workstream`, and the
+  triggers `tasks_workstream_project_insert` and
+  `tasks_workstream_project_update`, with foreign keys from `events`,
+  `handoffs`, `attempts` and `task_labels` pointing at it. None of migrations
+  0001 to 0017 rebuilds `tasks`.
+- `service/tasks.rs`: the `ORDER BY` in `search_tasks`; `claim_task`, which
+  moves only `backlog`, `ready` and `review` to `in_progress` and records
+  `in_progress_from`; the lease sweeper, which returns an expired task to
+  `ready` unless it came from `review` (0009); `update_task`'s rule that
+  moving to `ready` or `backlog` unassigns; `accept_task`'s target states.
+  If `open_only` is redefined to leave the new state out, every caller using
+  the default excludes flags without a change; if not, only callers that
+  filter by state do.
+- The client: `lease.rs`, `dispatch.rs` and `supervisor.rs` map a prior
+  state they do not know to `ready` when they release a task, so each needs
+  the new state added.
+- The web UI: `BOARD_STATES` and `status_badge` in `web/mod.rs`, the overview
+  row struct in `web/app.rs`, the generated `web/src/lib/types/api.ts`,
+  `Overview.svelte` and `Project.svelte`.
+- The skills that name states: `autobahn`, `delegate`, `experiment`,
+  `lead-resume`, `lead-suspend`, `maintain`.
+- The research tool creates flags in the new state, or the server puts a
+  `research-flag` task there when it is created.
+- Activity is not changed by a state; it needs the same event filter as
+  option 3.
+
+An older client or the research tool:
+
+- autobahn-client uses `TaskState` only for its own tool arguments
+  (`release_state` in `crates/autobahn-client/src/lib.rs` and
+  `checkpoints.rs`) and reads states in server responses as strings, so an
+  older client does not fail on a task in the new state. An older client
+  that releases such a task sends it to `ready`.
+- The research tool keeps reading answers: the new state is neither `done`
+  nor `canceled`, so it counts as open. If it sets the state itself, it must
+  be deployed after the server, because an older server refuses an unknown
+  state in `create_task`.
+- `maintain` can leave flags out by listing every other state in `states`.
+
+Lead skills: `lead-resume` and `lead-suspend` read the brief and search
+`review`, `in_progress`, `blocked` and `needs-owner`, so they lose waiting
+flags if `open_only` is redefined, and otherwise see them in the brief in the
+new state.
+
+Parked experiments reuse `blocked` with a label instead of a new state, for
+the same costs (`docs/journal/2026-12-08-experiment-tasks.md`, Decisions).
+
+#### Option 2: `search_tasks` leaves waiting flags out by default
+
+Flags keep their state, `backlog` (or `ready` until the research tool's
+change is made). `search_tasks` (and `GET /api/tasks`) gains
+`include_flags`. With it unset, the rule depends on the states the call asks
+for, whether through `open_only` or `states`:
+
+- A call that gives no `label`, does not set `mine`, and asks only for open
+  states (the default `open_only`, or `states` with no `done` or
+  `canceled`) leaves out tasks labelled `research-flag` that are in
+  `backlog` or `ready`.
+- Any other call returns them, as now: one with a `label` or `mine: true`,
+  or one that asks for `done` or `canceled` (`open_only: false` with no
+  `states`, or `states` naming either). Asking for all seven states and
+  `open_only: false` therefore return the same tasks.
+- `include_flags: true` returns them in every case; `false` leaves out every
+  task labelled `research-flag`, in any state.
+
+A flag someone has claimed, or sent to review or done, is no longer waiting
+for an answer in a queue, so it shows wherever its state shows. A call with
+a `label` (`needs-owner`, `experiment`, `research-<profile>`) sees flags
+carrying that label, so the lead skills' `needs-owner` search and the
+overview's "Needs you" rule, which reads `open_tasks_labelled` in
+`service/attention.rs`, agree. `mine: true` lists a caller's own tasks, so a
+flag assigned to the caller shows there.
+
+What that does to each existing reader, with no change to the reader:
+
+- `project_brief`'s `open_tasks` and `by_workstream` lose the flags, and the
+  brief adds `research_flags` as in option 3.
+- The board and the overview change as in option 3.
+- A skill or agent that looks for work with `search_tasks`, no `label` and
+  open states (the `autobahn` skill's "find a task", the MCP server's
+  instructions, `maintain`'s search for an existing task before filing one)
+  no longer sees waiting flags.
+- The research tool's recovery search (`open_only: false`) and its
+  readability check (`limit: 1`, no other filter) keep working: the first
+  sees flags, and the second checks only that the call succeeds (`visible`
+  in its `src/post.rs`), so an empty result is fine. `get_task` is
+  unchanged.
+- `maintain`'s all-tasks read (`open_only: false`) still returns flags. It
+  needs `include_flags: false`, a client change.
+- Activity: needs option 3's event filter as well.
+
+What a caller can no longer do by default: list waiting flags together with
+other open work in one call, or find a waiting flag by text with `query`
+and the default `open_only`. It passes `include_flags: true` or `label:
+"research-flag"`.
+
+Mixed versions:
+
+- `SearchTasksArgs` has no `deny_unknown_fields`, and rmcp deserializes tool
+  arguments with `serde_json::from_value`, so an older server ignores
+  `include_flags` and behaves as now.
+- An older skill against a newer server loses waiting flags from the brief
+  and from its open-state searches that give no `label`, which is the
+  intent, and does not report `research_flags`.
+- An older client's `maintain` against a newer server reads flags, as now.
+- The `maintain` skill text is compiled into the client
+  (`maintain::SKILL`, `include_str!`) and copied into each sweep task, so a
+  change to it reaches a sweep worker only with a client release.
+- Order: server first; client and skills after, in any order.
+
+`include_flags` is a public parameter, and the default changes what every
+open-state search returns; both are hard to reverse.
+
+#### Option 3: leave waiting flags out of the brief, the board and the overview only
+
+The server's own readers leave flags out; `search_tasks` and `GET
+/api/tasks` keep their defaults and return what they return today. The
+exclusion is a field of `TaskFilter` that only the server sets, not an MCP
+or REST argument. The paging task filed with this option (see
+"Earlier recommendation") adds an additive cursor parameter to `search_tasks`.
+
+Changes, all in `crates/autobahn-server` and the web UI it serves:
+
+- `Service::project_brief`: its `open_tasks` read leaves out tasks labelled
+  `research-flag` in `backlog` or `ready`, so `by_workstream`, which is
+  built from `open_tasks`, loses them too. A flag that is claimed, in
+  review, blocked or done shows as any task does. The brief adds
+  `research_flags`: the open flags' count per state and the `created_at` of
+  the oldest, in both the full brief and `ProjectBriefShort` (`brief.rs`),
+  the default `detail: "brief"` shape that the lead skills read.
+- Activity: the brief's `recent_activity` call leaves out events whose task
+  carries `research-flag` when read. The filter is in the SQL, before
+  `LIMIT`, so the brief still gets 20 events after a run; events with no
+  task are kept. It adds one `task_labels` lookup per event scanned, by its
+  `(task_id, label)` primary key (`migrations/0011_workstreams.sql`), and
+  the scan runs past every flag event to reach 20 others, once per project
+  on the overview; the cost is not measured, and the implementation needs a
+  test with a few thousand flag events. The board's activity list and the
+  overview's last activity come from the brief, so both follow. A flag a
+  lead turns into work by removing the label gets its events back.
+- The `/activity` page: `activity_data` drops events whose task currently
+  carries `research-flag` before keeping the newest 1000, from one query
+  for the flag tasks of the projects it reads. The REST activity feed (`GET
+  /api/activity`, `api.rs`) and the MCP `catch_up` tool are unchanged and
+  keep every event.
+- The board: the per-column calls set the same field. The backlog and ready
+  column counts subtract those states' entries in `research_flags`; under
+  `?ws=`, where the counts come from `workstream_state_counts`, that query
+  leaves out flags in `backlog` or `ready`. A "Research flags" section shows
+  the count of flags in `backlog` and `ready` and up to 20 cards from
+  `search_tasks` with `label: "research-flag"` and `states: ["backlog",
+  "ready"]`, so a claimed flag shows only in its state's column. The states
+  are set explicitly: the board builds its filters from
+  `TaskFilter::default()`, whose `open_only` is false. The section shows
+  only on the unfiltered board, so its count and cards cover the whole
+  project; it is hidden under `?ws=` and `?state=`. It links to a new
+  `?label=research-flag` filter.
+- The web UI: the overview column and the board section are new fields of
+  `OverviewRow` and the board data in `web/app.rs`, which `ts_rs` generates
+  into `web/src/lib/types/api.ts`, rendered by `Overview.svelte` and
+  `Project.svelte`.
+- The overview: the ready and backlog columns subtract the open flags in
+  each state, and a new column gives the open flags. The badge's Ready and
+  Quiet rules count open tasks without flags, and a project whose only open
+  tasks are flags reads "no open tasks, N research flags". A proposed flag
+  (one filed by a held actor) counts toward "Needs you" as any proposed
+  task does; the research tool's actor is trusted, so none are proposed
+  today.
+- `counts`, `list_projects`' `open_tasks` and the brief's own
+  `project.open_tasks` (both from `PROJECT_SELECT`) keep counting flags, so
+  `counts` stays equal to what `search_tasks` with `states` returns.
+
+`research-flag` would be a constant in one place in the server, as
+`NEEDS_OWNER_LABEL` is for the badge (`web/mod.rs`).
+
+What each other reader sees, with no change to it:
+
+- `search_tasks` returns what it returns today, to every caller. The skills'
+  calls ask for `review`, `in_progress` or `blocked`, or for a label
+  (`needs-owner`, `experiment`, the maintain sweep label), so flags in
+  `backlog` or `ready` do not reach them. The `autobahn` skill's "find a
+  task" and `maintain`'s text search before filing a task can match a flag;
+  its title starts with `research:` and its body asks whether a paper is
+  relevant, and whether an agent tells that apart from work is not tested.
+- An agent listing `ready` with `search_tasks` sees flags while the research
+  tool still files in `ready`, and not after its change to `backlog`.
+- The research tool: no change at all, in what it calls or what it reads.
+- `maintain`'s all-tasks read returns flags and keeps missing AB's oldest
+  done tasks, so this option fails that criterion until the read is paged.
+  Paging is needed anyway once a project has 500 tasks that are not flags;
+  with it, `maintain` reads flags too and links them as any task.
+- An older client or skill: the brief it reads has no waiting flags and no
+  flag events, and it does not report `research_flags`. Nothing it sends
+  changes meaning.
+
+What a caller can no longer do: read waiting flags from `project_brief`'s
+`open_tasks` or `by_workstream`, or flag events from its `recent_events`,
+over MCP or `GET /api/projects/{key}` (`api.rs`). It gets them from
+`search_tasks` with `label: "research-flag"`, or from `GET /api/activity`
+or `catch_up`.
+
+Lead skills: `lead-resume` orients with the brief, so it no longer sees
+waiting flags; once they leave the brief, `research_flags` is the only
+signal a lead gets, which is why the earlier draft asked about a cadence.
+`lead-suspend` searches only states flags do not wait in and the
+`needs-owner` label. `maintain` is as above.
+
+Order: a server release (the web UI ships in it). Skills that report
+`research_flags` follow it, in any order with the client.
+
+#### Option 4: order flags last within their state
+
+`search_tasks` sorts a task labelled `research-flag` after the tasks of the
+same state that are not, before priority. No parameter and no new field.
+
+- The brief: AB's 16 backlog tasks that are not flags come before its 300
+  backlog flags, so the brief lists every open task that is not a flag
+  while there are 100 or fewer, and fills the rest of its 100 with flags.
+  It reports no flag count unless `research_flags` is added as in option 3.
+  This holds only while flags are in `backlog`: flags in `ready` sort before
+  every `backlog` task, so the 9 in AB's `ready` still come first.
+- The board: each column shows work before flags, but its counts include
+  flags and the flags are not shown apart.
+- Activity is unchanged.
+- `maintain`: the order is by state first, so done tasks still come after
+  every open flag, and the 23 are still missed.
+- Every `search_tasks` caller sees the new order, including the research
+  tool, which does not depend on order.
+
+It fails the board, activity and maintain criteria.
+
+#### Option 5: keep `backlog`, add a count
+
+`project_brief` adds `research_flags` as in option 3; nothing else changes.
+
+This tells a lead how many flags wait. It meets none of the other criteria:
+AB's brief still misses 7 of its 16 backlog tasks that are not flags, the
+board's backlog column still interleaves flags with priority 3 work, flag
+events still fill the activity list, and `maintain` still misses done tasks.
+Each of those gets worse as unanswered flags accumulate. It is enough only
+if every lead answers its flags every day.
+
+#### Option 6: a separate project per project
+
+The research tool's profile setting names the project a profile's flags go
+to. Pointing it at a second project per project (`ABR` beside `AB`) needs no
+change in autobahn: each work project's brief, board, activity and maintain
+read lose the flags, and the overview shows a row per flag project with its
+count.
+
+Against it: a flag is a question about the work project, and a lead oriented
+on `AB` does not see `ABR` unless the skills are taught to look; 14 projects
+would gain a sibling; and the question's project, its docs and its
+`search_knowledge` scope are no longer the same. Moving the flags already
+filed means recreating them, which loses the refs the research tool has
+recorded; leaving them in place leaves today's 300 in AB.
+
+#### Option 7: one shared project for every project's flags
+
+The same research-tool setting points every profile at one project (`RF`).
+No autobahn change; the work projects lose flags as in option 6, and only
+one project is added.
+
+- A lead finds their project's flags in `RF` with `label:
+  "research-<profile>"`; the count per work project is that search's
+  length, not a field of the work project's brief, and the overview shows
+  one row for all of them.
+- A project belongs to one customer, and visibility is per customer
+  (`push_visible`), so whoever can see `RF` sees every project's flags, and
+  an actor that cannot see `RF`'s customer sees none. Whether the 14
+  projects span customers is not checked here.
+- `RF`'s own brief and board have the problem this section describes, with
+  every row a flag.
+- The question's project, docs and `search_knowledge` scope differ from the
+  work project's, and the filed flags have to be recreated or left in place,
+  as in option 6.
+
+#### Other options considered
+
+- A typed column on `tasks` (`kind`, added with `ALTER TABLE ... ADD COLUMN`
+  as `proposed` was in 0014): no rebuild, and `update_task` cannot clear it
+  by replacing labels. It still needs a migration, a `create_task` field the
+  research tool must set (a change in `crates/researcher`, released after the server), and
+  the same reader changes as option 3. Resistance to removal is not wanted
+  here: a lead who removes `research-flag` means the task is now work. The
+  intake gate chose a column over a label for the opposite reason
+  (`docs/journal/2026-12-09-intake-gate.md`, Ruled out).
+- Changes in the research tool alone: stop filing into a project with more
+  than N open flags, or file one digest task per project per day. Both need
+  no autobahn change. The digest changes how answers are recorded (one task,
+  many papers), which the tool's feedback reading does not support. Both are
+  the research tool's design, outside this task.
+
+#### Comparison
+
+| | 1: state | 2: `search_tasks` default | 3: server readers | 4: sort | 5: count | 6: project each | 7: shared project |
+|---|---|---|---|---|---|---|---|
+| Migration | rebuild `tasks` | none | none | none | none | none | none |
+| Brief criterion | yes | yes | yes | with the count, and only while flags are in `backlog` | no | for new flags; filed ones stay unless recreated | for new flags; filed ones stay unless recreated |
+| Board criterion | yes | yes | yes | no | no | as for the brief | as for the brief |
+| Activity criterion | with option 3's filter | with option 3's filter | yes | no | no | as for the brief | as for the brief |
+| Maintain criterion | with a client change | with a client change | with paging | no | no | as for the brief | as for the brief |
+| New public parameter | a state | `include_flags` | a paging cursor on `search_tasks`, additive | none | none | none | none |
+| Client change | release fallbacks, `maintain` | `maintain` | `maintain`'s paging loop | none | none | none | none |
+| Research tool change | none if the server sets the state | none | none | none | none | config per profile; filed flags recreated or left | config; filed flags recreated or left |
+| A `search_tasks` caller that does nothing | excluded if it filters by state, or by default if `open_only` is redefined | excluded if it asks for open states only with no `label` | sees flags, as now | sees flags last | sees flags | excluded | excluded |
+
+#### Earlier recommendation: option 3 (not chosen)
+
+The earlier draft recommended option 3 (the brief, the board and the
+overview leave flags in `backlog` or `ready` out by label, through a
+`TaskFilter` field only the server sets), with `maintain`'s read paged as a
+separate task. It met the brief, board and activity criteria with no
+migration and no research-tool change. The owner chose the proposed-task
+inbox instead: flags wait untriaged, an accept turns one into backlog work
+and a decline records it as not relevant, using the intake gate autobahn
+already has rather than a second exclusion mechanism keyed on a label.
+Parts of option 3 carry over to the design above: the brief's count of
+waiting flags, the activity filter (keyed on the proposed marker instead of
+the label), the overview column, and the board's separate section.
+Options 2, 4 and 5 are not chosen for the same reason. The paging task
+(task 8) is kept.
+
+### Choices that are hard to reverse
+
+- `proposed` on `search_tasks` and `GET /api/tasks`, `inbox` on
+  `project_brief`, and the `research_flags` overview field: public fields.
+  Removing one later breaks readers that use it.
+- `counts`, the brief's `project.open_tasks`, `list_projects`' and the
+  workstreams' `open_tasks` leaving out open proposed tasks: a change in
+  what existing public numbers mean. A reader that summed `counts` to get
+  every task now misses the open proposed ones.
+- `propose-tasks`: it records a re-proposal on about 1,190 tasks.
+  It can be undone only by accepting or declining each.
+- A sweep that answers through a trusted triage actor (question 3's third
+  option, not chosen): its accepts are in backlog and its declines are read by the
+  research tool, and neither is undone by stopping the sweep.
+- Making the research tool's actor held is easy to reverse (`actor-intake
+  ... trusted`), but flags filed while it was held stay proposed.
+- Turning `files_flags` off for an actor with open flags: they become
+  ordinary proposed tasks, so each one returns to `attention`, the Inbox
+  page's list and "Needs you" (about 1,190 items and every project with
+  flags at once). Safe order: stop the research tool posting to that
+  server (making its actor trusted instead brings back the crowding
+  measured above), answer or decline every open flag it filed, then turn
+  the setting off. Removing the column later is a migration and needs the
+  same order.
+- Answers are final once the research tool reads them (research-tool
+  change 2): a lead's later correction stays in autobahn only.
+
+Easy to reverse: the server's own readers leaving proposed tasks out of the
+brief's lists, the board and the activity views; no caller passes anything
+new for them. `attention` leaving out flags is the reader side of
+`files_flags`, above.
+
+### Questions for the owner
+
+Answered on 2026-12-14 (owner decisions 6 to 8); kept as asked.
+
+1. What happens to the about 1,190 flags already filed as ordinary tasks?
+   - A one-off admin subcommand marks the open ones proposed, after the
+     research tool's actor is held (recommended): one AB server task and one
+     admin run; the measured effects end at once, and every flag is
+     answered one way.
+   - Leave them and answer them the old way (label, then `complete_task`):
+     no server work, but the brief, board, overview and activity stay
+     crowded until they are answered, and leads follow two procedures.
+   - The research tool re-proposes them by editing each flag's labels: no
+     AB work, about 1,190 calls and a label change with no other use.
+2. What agreement between a local model and the leads makes a sweep
+   trusted ("Cadence", measuring agreement)?
+   - Model agreement of at least 85% on the sample, no lower than the
+     lead-lead control's by more than 10 points, and no more than 3 of the
+     first 30 lead accepts declined (recommended): 150 to 300 lead answers,
+     depending on how many flags are relevant, and 50 control answers
+     before a sweep can start; a gap under about 10 points between model
+     and leads goes undetected.
+   - The same with no control: 50 fewer lead answers, but a bar the leads
+     themselves may not meet.
+   - No sweep: leads answer every flag. No experiment and no client work;
+     each flag costs a lead one read and two calls.
+3. Once trusted, does the sweep answer flags or only judge them?
+   - It judges: it labels each flag `judged-relevant` or
+     `judged-not-relevant` with a note, and a lead reads each flag and
+     applies or overrides the verdict (recommended): every accept still has
+     a trusted reader; the lead checks the model's verdict instead of
+     judging from the abstract alone, and still reads each flag. Cost: leads
+     see the verdict before answering, so their answers, which the research
+     tool reads as ground truth for its own judge, are anchored to the
+     model's; the tool keeps its own judge's verdict out of the flag body
+     for this reason. The weekly blind audit is the only unanchored measure
+     of the model.
+   - It judges, hidden: verdicts stay in the client's state and leads
+     answer blind. Answers stay unanchored and each one measures the
+     model, but the pass saves the lead nothing.
+   - It answers, through a client command with a trusted triage token: no
+     lead time, but third-party text reaches claimable backlog with no
+     trusted reader; the research tool's feedback becomes the model's
+     output instead of a lead's (`feedback.source` names the pass's actor,
+     so those rows can be left out of the tool's evaluation); a wrong
+     decline is final once the tool reads it, so the weekly audit measures
+     such errors but corrects none; and the token can accept any proposed
+     task its user can see.
+
 ## Task leases
 
 An actor claims a task before working on it. A claim sets
@@ -261,11 +1502,13 @@ lease while the task is open and assigned to the viewer.
 ## Intake gate
 
 Agents the owner did not start (a paper finder, the maintainer's triage
-worker) create tasks. Their tokens are for `held` actors, so no lead
-session or worker picks up such a task before someone trusted has looked at
-it (AB-155). it. The gate covers text as well as creation: nothing a held actor
-wrote into a task's title, body, acceptance or labels is claimable until a
-trusted actor has accepted it.
+worker) create tasks. The triage worker's token is for a `held` actor, so
+no lead session or worker picks up its tasks before someone trusted has
+looked at them (AB-155). The paper finder is not held yet: making it held
+is research-flags implementation task 4 ("Research flags"). The gate covers
+text as well as creation: nothing a held actor wrote into a task's title,
+body, acceptance or labels is claimable until a trusted actor has accepted
+it.
 
 - `create_task` by a held actor sets `tasks.proposed = 1` and puts the task
   in `backlog` whatever state it asked for. The `task_created` event carries
@@ -363,14 +1606,20 @@ trusted actor has accepted it.
   reopen it.
 - `attention` lists open proposed tasks under kind `proposed`, oldest
   first by creation, with the creator in `why`. A declined task is not
-  listed.
+  listed, nor is a research flag (AB-545, "Research flags").
+- Open proposed tasks are the inbox (AB-545): `project_brief` leaves them
+  out of `open_tasks`, `by_workstream`, `counts` and every open-task count
+  and counts them in `inbox`; its `recent_events` leave out events of
+  proposed tasks, open or declined. `search_tasks` with `proposed: true`
+  lists them.
 - `get_task`, `search_tasks`, `project_brief` and the task write
   acknowledgements carry `proposed`. `whoami` shows the caller's `intake`.
 - Changing an actor's intake (`actor-intake`) affects tasks created and
   edits made after it. Tasks already proposed stay proposed until accepted.
 
 The setting is per actor, not per project. The web UI (AB-6) is read-only
-and will show proposed tasks as an inbox; triage is through MCP.
+and shows proposed tasks on the Inbox page and the board's Inbox column;
+triage is through MCP.
 
 ## Handoffs
 
@@ -809,6 +2058,10 @@ Policy, checked before anything is claimed:
 - The task must have no lease, and no job for it may be running in this
   state directory ("Job supervisors", subsection 5).
 
+Dispatching one task to several workers from one base commit with one prompt is
+designed in "Attempt groups". The server records groups (AB-535); the
+client does not dispatch them yet.
+
 The config may also set a top-level `dispatch_policy` string: free text on how
 to choose a worker, for example `dispatch_policy = "small tasks whose acceptance
 criteria name a test go to pi-local; after one rejection, dispatch to claude"`.
@@ -984,8 +2237,24 @@ sweep removes the record with the kept worktree ("Job directories"), and
 `complete` removes the record of each local branch it deletes. A branch deleted
 any other way keeps its record.
 
-A worker can write record files, so a record never makes a change silent.
-Entries are handled by who created the branch:
+Two marks tell a job that autobahn made a change (AB-193):
+
+- A stamp. After `git worktree add -b`, the supervisor rewrites the record with
+  a third line `set <millis>`, the current time, immediately before the two
+  config writes and again immediately after them. The second write covers a
+  job whose first snapshot fell between the first stamp and the config writes.
+- A removal marker. Removing a record, by a job's own cleanup, `complete` or
+  the sweep, first writes `<record file name>.removed` holding
+  `removed <millis>`. Markers older than seven days are deleted the next time a
+  record is removed.
+
+A mark counts for a job when it is no earlier than the millisecond that job's
+first snapshot began. A worker can write records, stamps and markers. With them
+it can keep an upstream it planted for another job's branch, or a job branch it
+deleted, off the two warning lines described below. It cannot keep a changed
+value or a partial removal off "config: changed". The marks are there so that
+autobahn's own writes are not reported; they do not catch a worker that forges
+them. Entries are handled by who created the branch:
 
 - A branch this process created is compared against the values held in this
   process's memory, which a worker cannot change. When they match, the entries
@@ -993,32 +2262,37 @@ Entries are handled by who created the branch:
   process created are silent; entries matching only a record are listed on the
   informational line.
 - Another process's branch is matched against its record. An entry that appeared
-  during the job and matches is not reported as "config: changed". It is listed
-  on its own warning line: "Branch upstreams set during the job that match
-  another autobahn job's record (check if you did not expect another dispatch):
-  `<branch> -> <remote> <merge>`". A branch with only one of the two keys is
-  labelled ("remote <r>, merge not set"). If the local branch already existed
-  before the job with no record file, the entry is reported as "config: changed"
-  instead, because dispatch writes upstreams only for branches it has just
-  created. The supervisor writes the record before `git worktree add -b` creates
-  the branch and sets the upstream after it, so another job's snapshot never
-  sees a job branch without its record. It writes nothing if a local branch of
-  that name already exists (someone made it after dispatch chose the name), and
-  the start fails. When `worktree add` fails, the failed-start cleanup removes
-  the record only if no local branch of that name exists: a branch that does is
-  not this job's, and its record may be another job's.
+  during the job and matches is not reported as "config: changed". When the
+  record is stamped for this job, nothing is reported. Otherwise (a record from
+  an autobahn that predates the stamp, or one written by hand) the entry is
+  listed on its own warning line: "Branch upstreams set during the job that
+  match another autobahn job's record and that no dispatch set (check if you
+  did not expect this): `<branch> -> <remote> <merge>`". A branch with only one
+  of the two keys is labelled ("remote <r>, merge not set"). If the local
+  branch already existed before the job with no record file, the entry is
+  reported as "config: changed" instead, because dispatch writes upstreams only
+  for branches it has just created. The supervisor writes the record before `git
+  worktree add -b` creates the branch, so another job's snapshot never sees a
+  job branch without its record. It writes nothing if a local branch of that
+  name already exists (someone made it after dispatch chose the name), and the
+  start fails. When `worktree add` fails, the failed-start cleanup removes the
+  record only if no local branch of that name exists: a branch that does is not
+  this job's, and its record may be another job's.
 - A `branch.<b>.remote` or `.merge` key present both before and after with a
-  different value is reported as "config: changed", whatever the records say.
-  So is the removal of a key that is not in this process's memory, with one
-  exception: if every entry the branch had before was matched only by a record,
-  and after the job both keys and the local branch are gone, that matches what
-  another job's cleanup does. The record file may remain, because cleanup runs
-  `git branch -D`, which removes the branch and its config section, before it
-  removes the record. It is listed on its own line:
-  "Job-branch upstreams removed during the job that matched another autobahn
-  job's record: `<branch> (<remote> <merge>)`". A worker can forge such a
-  removal, and it then appears on that line. A key or the local branch left
-  is "config: changed".
+  different value is reported as "config: changed", whatever the records and
+  marks say. So is the removal of a key that is not in this process's memory,
+  with one exception: every entry the branch had before was matched only by a
+  record, and after the job both keys and the local branch are gone. With a
+  removal marker for this job, that is autobahn's cleanup and nothing is
+  reported. Without one, whether or not the record file is still there, the
+  removal is listed on its own line: "Job-branch upstreams removed during the
+  job that matched another autobahn job's record and that no job's cleanup
+  removed: `<branch> (<remote> <merge>)`". A worker that deleted the branch,
+  with or without its record, gives that line, unless an autobahn cleanup of
+  the same branch also ran during the job: that cleanup writes a marker even
+  when the branch was already gone (AB-556). So does a cleanup by an autobahn
+  that predates the marker, or one caught between `git branch -D` and the
+  marker. A key or the local branch left is "config: changed".
   Dispatch never changes an existing value.
 
 A record matches only when the recorded merge is `refs/heads/<branch>` or the
@@ -1523,7 +2797,8 @@ would let two processes hold it.
 Not covered: a `checkpoint` made with no state directory (`Client` with
 `state_dir: None`, as library callers construct it) keeps no record, so only
 a retry completes it, and a retry after a recorded handoff writes a second
-one. A record is completed only at client start; a client that stays up
+one. A record is completed at client start, and on every pass of
+`autobahn-client service` (The client service); an MCP client that stays up
 does not look for records another client left. A retry with a different
 body records a new handoff.
 
@@ -3641,6 +4916,12 @@ see; and a worker running as the same user can create a control directory
 and hold a `flock` in it, so a live lock does not show that the record is
 genuine. The warning is informational and never blocks a job.
 
+Superseded by AB-193 (journal `2026-12-14-concurrent-job-branch-notes.md`):
+the extra warnings appeared on most overlapping jobs and are no longer
+accepted. They are silenced by the stamp and removal marker in "Shared
+repository state" above, not by a supervisor lock. A record without a stamp
+still exempts nothing from the warning line.
+
 #### Worker deadlines
 
 Added in AB-65 (journal `2026-12-03-worker-deadlines.md`). The supervisor
@@ -4276,7 +5557,10 @@ Existing tests whose assertions or helpers change (every other test in
   warning for its sibling ("Shared repository state with one supervisor
   per job"), whose text (`shared_state.rs:857-863`) does not contain
   "config". Its doc comment, "neither reports it", becomes "neither
-  reports a change". I have not run this; it is read from the code.
+  reports a change". I have not run this; it is read from the code. AB-193
+  later showed the filter cannot see this bug at all, since no
+  branch-upstream warning contains "config", and added
+  `two_jobs_in_one_repository_do_not_report_each_others_branch` beside it.
 
 `a_dispatched_worker_cannot_pickup_checkpoint_or_dispatch`
 (`tests/worker_guard.rs:86-101`) calls `job_status` without an id in a
@@ -5193,9 +6477,10 @@ supervisors and workers included, then SIGKILL after a grace period. A
 supervisor in the worker stage starts the stop path; one in `finishing` or
 `uploading` records `stopped_by` and continues; one queued releases. Each
 gets as far as the grace period lets it. After the restart nothing runs
-until a client starts, which can be hours later; the client's startup scan
-then finds every job not `done` with a free lock and starts a recovery for
-each (subsection 2, "Who finds dead jobs").
+until a client starts, which can be hours later, or until
+`autobahn-client service` starts at login (The client service, AB-51); the
+startup scan then finds every job not `done` with a free lock and starts a
+recovery for each (subsection 2, "Who finds dead jobs").
 
 What each recovery finds:
 
@@ -5788,6 +7073,439 @@ build output in kept worktrees, worktrees of jobs that ended over three days
 ago with no unpushed work, and job directories that ended over fourteen days
 ago. On a machine with old jobs the first sweep can free most of `jobs/`.
 
+### The client service (AB-51)
+
+Job supervisors outlive the client (stage 1), and recovery finishes a dead
+supervisor's job (stage 2, AB-52). What starts that work is a running MCP
+client: its start-up task (`main.rs`), its `job_status`, `wait_job` and
+`dispatch` calls, and its loops. With no session open, after a reboot or
+when a supervisor crashes, nothing:
+
+- recovers a dead job. A worker still running after its supervisor died is
+  not watched: its deadline is not enforced and its lease is not renewed,
+  so the sweeper returns the task to `ready`, where it can be dispatched
+  again while the first worker runs;
+- sends a kept release, so the task's lease lapses instead;
+- uploads a pending attempt, so its usage is missing from the server;
+- completes a checkpoint record;
+- resumes a parked experiment task.
+
+Each waits for the next session, which can be hours away on a machine where
+no lead is working. `autobahn-client service` runs that work with no session.
+
+The 2026-12-11 entry `docs/journal/2026-12-11-experiment-resume-loop.md`
+ruled out "a LaunchAgent/systemd installer with a token file", because the
+token needs writing once per machine and keeping rotated, and a resumed
+attempt waits for a lead's review anyway. Its reopen condition was that
+leads need work done on a machine where no session is connected for hours,
+which is the case this service is for. The rotation cost stays: a rotated
+token must be written to the env file again (Install, below). A resumed
+dispatch from the service spends the worker's billing with no lead present;
+its attempt still waits for a lead's review.
+
+#### The command
+
+`autobahn-client service [--env-file F] [--config C] [--state-dir D]
+[--server URL] [--token T] [--machine M] [--every SECS] [--once]` is not an
+MCP server: it reads nothing on stdin and takes no `--agent`. `--config`,
+`--state-dir`, `--server` and `--token` default as the MCP client's do
+(`AUTOBAHN_CONFIG`, `AUTOBAHN_STATE_DIR`, `AUTOBAHN_URL`, `AUTOBAHN_TOKEN`,
+then client.toml's `server`). It:
+
+1. Reads `--env-file`, if given, in `main` before the runtime starts (so
+   `set_var` runs with one thread), and sets each variable in its own
+   environment.
+2. Exits 2 in a dispatched worker's environment (`AUTOBAHN_WORKER` set), as
+   the MCP client skips its start-up work there.
+3. Takes `<state_dir>/service.lock` (`procs::try_lock`, held for the
+   process's life), before it checks its token or reads client.toml. If
+   another process holds it, it logs that once and tries again every
+   interval, checking its binary and env file between tries (Upgrade,
+   below); with `--once` it exits 0. It does not exit 0 without `--once`:
+   neither launchd (`KeepAlive.SuccessfulExit = false`) nor systemd
+   (`Restart=on-failure`) restarts a successful exit, so a second service
+   that exited would stay down after the first one stopped.
+4. Runs one pass (below), then spawns two loops: the `[resume.projects]`
+   passes (`experiment::resume_configured_every`, every `[resume]
+   interval_minutes`) and the hourly job-directory sweep
+   (`Dispatcher::sweep_job_dirs`). The MCP client's third loop, for kept
+   releases (`resume_kept_releases_every`), is not needed: every pass sends
+   them.
+5. Every `--every` seconds (default 60): checks its binary and env file
+   (Upgrade, below), re-reads client.toml (`Dispatcher::refresh`), and runs
+   a pass. Passes run one after another; a long pass delays the next.
+
+With `--once` it runs one pass, one `[resume.projects]` pass (none when
+`[resume] interval_minutes = 0`, as the loop) and one sweep, then exits 0.
+That form is for a launchd `StartInterval` job or a systemd timer (Ruled
+out, below).
+
+A pass (`service::pass`) is the MCP client's start-up work:
+
+1. start a recovery for every job whose supervisor lock is free and whose
+   phase is not `done`. The service leaves such a job (lock free, phase
+   not `done` and known, schema not newer) whose worker's token does not
+   resolve from its config and environment
+   (`Dispatcher::recover_dead_jobs_with_tokens`) and logs it once: a
+   recovery without the token pushes, releases and uploads nothing (S5
+   step 4) and ends the job, so an MCP client that has the token would
+   never get it. An MCP client recovers every such job;
+2. complete the checkpoint records of the service's server and actor
+   (`checkpoints::resume`);
+3. send kept releases (`release.pending.json`);
+4. upload pending attempts (`attempt.pending.json`).
+
+Recovery comes first because starting it needs no response from the
+server. Steps 2 to 4 are retried under the supervisor's policy with its
+budget cut to 10 s (`RUNNING_RESUME_BUDGET`, as the running client's
+kept-release loop does), at start as well as later: the pass repeats every
+minute, and at boot the service can start before the network is up, where
+the 15-minute supervisor budget would hold the pass for 15 minutes per
+pending file. An MCP client's start runs the same function, in the same
+order (`Mode::ClientStart`), with the supervisor's budgets.
+
+After each pass the service writes the time to
+`<state_dir>/service/heartbeat`, so a person or a later check can tell a
+service that has stopped passing.
+
+The MCP client does its start-up work and runs its loops whether or not a
+service runs. With both, the work is done by whichever process gets each
+lock first (Coexistence, below).
+
+#### Configuration, state directory and token
+
+The service is configured by the same variables as the MCP client of the
+profile it serves, plus the ones a worker needs. `--env-file` holds them.
+Format: one `NAME=VALUE` per line, split at the first `=`; `NAME` is
+`[A-Za-z_][A-Za-z0-9_]*`; the value is the rest of the line with no quoting,
+escaping or trimming; blank lines and lines whose first non-blank character
+is `#` are skipped; any other line without `=` makes the file unreadable. It
+is not a systemd `EnvironmentFile=`, which unquotes. A variable in the file
+replaces the inherited one. An env file, rather than the unit's own
+environment settings, because:
+
+- launchd has no environment-file directive, and its `EnvironmentVariables`
+  would put the token in the plist under `~/Library/LaunchAgents`, which
+  other software reads as configuration. The env file is mode 0600 in the
+  state directory.
+- Dispatch and recovery take a worker's variables from the client's
+  environment (`Dispatcher::worker_env`, `WorkerConfig::resolve_token`): a
+  worker's `env` names (`CLAUDE_CONFIG_DIR` among them) and `token_env`.
+  The service needs them for a resumed dispatch to run, and for a recovery
+  or a kept release to act with the worker's token.
+
+The token is `AUTOBAHN_TOKEN`: the token of the profile's MCP registration,
+so the service acts as the same actor. Checkpoint records are completed only
+for the actor that wrote them, and the resume pass reads tasks with this
+token; the workers claim with their own tokens from `[workers]`.
+
+What the service cannot use is waited out, not exited on. With no token or a
+client.toml that does not parse, it holds `service.lock` (The command, step
+3), logs the error once and tries again every interval. An env file that
+cannot be read is waited out the same way before the lock is taken, because
+the env file can set `AUTOBAHN_STATE_DIR`, which locates the lock. Each wait
+ends when the file is fixed or the binary or env file changes (which
+restarts it). An exit would make launchd or systemd start it again every 10
+s. With `--once` it exits 1 instead, so a timer's next run can start. The
+command line is parsed before the env file is read, so `--help` and usage
+errors are answered whatever the file holds.
+
+#### Install
+
+`autobahn-client service install [--name N] [--every SECS] [--env NAME]...
+[--token-stdin] [--print] [--force] [--kind launchd|systemd]`, run in the
+environment of the profile it serves (a shell with that profile's
+`AUTOBAHN_CONFIG`, `AUTOBAHN_STATE_DIR`, `CLAUDE_CONFIG_DIR` and the `PATH`
+its workers need):
+
+1. Loads client.toml and refuses without a token: `AUTOBAHN_TOKEN`, or the
+   first line of stdin with `--token-stdin` (so the token is not in the
+   shell's history).
+2. Writes `<state_dir>/service/env`, mode 0600, with the variables set in
+   its environment out of: `dispatch::BASE_ENV` (what every worker gets:
+   `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LC_ALL`, `LC_CTYPE`,
+   `TERM`, `TMPDIR` and the `XDG_*_HOME` four), `AUTOBAHN_TOKEN`,
+   `AUTOBAHN_URL`, `AUTOBAHN_CONFIG`, `AUTOBAHN_STATE_DIR`,
+   `AUTOBAHN_MACHINE`, `CLAUDE_CONFIG_DIR`, `SYSTEMSLAB_URL`, every worker's
+   `env` names and `token_env`, and each `--env` name. `AUTOBAHN_CONFIG` and
+   `AUTOBAHN_STATE_DIR` are written as the resolved absolute paths even when
+   unset. `RUST_LOG` is written only when named with `--env`, since
+   supervisors inherit the service's environment. It prints the names it
+   wrote (no values) and the names a worker lists that are not set.
+   `SSH_AUTH_SOCK` is not written: on macOS its path changes at each boot.
+   Install prints a reminder to check that a push works from the service's
+   environment.
+3. Writes the unit for the platform, naming the binary by the path install
+   was started with, not its resolved target. On Linux `current_exe`
+   resolves symlinks, so a unit written from it would name a versioned
+   target (a Homebrew Cellar path, say) and keep running that version after
+   the symlink is pointed at a new one. A shell passes `argv[0]` as typed,
+   so install resolves it the way the shell did (`resolve_own_path` in
+   `crates/autobahn-client/src/service.rs`), checking that the candidate
+   file has the same device and inode as `current_exe` (following
+   symlinks):
+   - absolute: `argv[0]`, when it matches `current_exe`;
+   - a bare name: the first `PATH` entry holding a file of that name that
+     matches `current_exe`, by the path found;
+   - relative with a `/`: `argv[0]` joined to the current directory, when
+     it matches `current_exe`;
+   - otherwise (no match, or not a file): `current_exe`.
+
+   The unit, by platform:
+   - macOS: `~/Library/LaunchAgents/autobahn.client.<name>.plist` with
+     `ProgramArguments` = the binary, `service`, `--env-file <file>` (and
+     `--every` when given); `RunAtLoad` true; `KeepAlive` =
+     `{ SuccessfulExit = false }`; `AbandonProcessGroup` true;
+     `ProcessType` `Interactive`; `SoftResourceLimits.NumberOfFiles`
+     65536; and `StandardOutPath` and `StandardErrorPath` =
+     `<state_dir>/service/service.log`.
+   - Linux: `~/.config/systemd/user/autobahn-client-<name>.service` (or
+     under `$XDG_CONFIG_HOME`) with `ExecStart` the same command,
+     `Restart=on-failure`, `RestartSec=10`, `KillMode=process`,
+     `LimitNOFILE=65536`, and `WantedBy=default.target`.
+4. Prints the commands that load it (`launchctl bootout` then `launchctl
+   bootstrap gui/<uid> <plist>`; `systemctl --user daemon-reload`,
+   `systemctl --user enable --now <unit>`, and `loginctl enable-linger`).
+   It does not run them, so install changes only files and can be re-run.
+
+`--name` defaults to the state directory's last path component (`autobahn`
+for `~/.local/state/autobahn`). Install refuses to replace an existing unit
+that does not name this state directory's env file, unless `--force`.
+`--print` writes nothing and prints the env file, then the unit. In the env
+file it prints, `<redacted>` replaces the value of `AUTOBAHN_TOKEN`, of
+every worker's `token_env`, and of every variable outside
+`dispatch::BASE_ENV` and the fixed list in step 2. A worker's `env` name or
+an `--env` name outside those lists (an API key, say) is redacted; one on
+them (for example `CLAUDE_CONFIG_DIR`, `PATH`, `AUTOBAHN_URL` or
+`SYSTEMSLAB_URL`) is shown, so a URL with credentials in it is printed. The
+env file on disk holds every value.
+
+Supervisors and workers started by the service inherit the unit's
+resources. `ProcessType` unset would give the agent launchd's background
+limits, which throttle CPU and I/O (`man launchd.plist`), and launchd's
+default soft open-file limit for an agent is 256 (`launchctl limit
+maxfiles`), too few for a build. The MCP client's workers inherit the
+session's limits instead.
+
+`AbandonProcessGroup` and `KillMode=process` keep the service's stop from
+killing what it started. Supervisors and recoveries call `setsid`, so they
+are outside the service's process group and launchd's group kill does not
+reach them. systemd kills by cgroup, which they stay in, so the default
+`KillMode=control-group` would kill every job a resumed dispatch or a
+recovery started whenever the service stops or restarts for an upgrade.
+
+When it runs. macOS: at login, in the `gui/<uid>` domain, until logout. A
+LaunchDaemon would run before login, but in the system domain, without the
+user's login keychain; I don't know whether Claude Code's subscription
+credentials on macOS can be read from there, so the design does not use one.
+Linux: when the user's systemd manager starts, at the first login, or at
+boot with `loginctl enable-linger`. Without linger the user manager stops
+at the last logout and, I expect (not tested), takes the unit's cgroup with
+it, including the supervisors and workers the service started; jobs
+started from a session survive logout under the default
+`KillUserProcesses=no`. Install prints `loginctl enable-linger` for that
+reason.
+
+#### Coexistence with MCP clients
+
+The service and any number of MCP clients run on one state directory. Every
+piece of start-up work already runs in several processes at once whenever
+two sessions of one profile are open, and each is guarded per job, per
+record or per project. The service adds a third process that takes the same
+locks. It differs from an MCP client in one way, its environment, which is
+the env file: a job whose worker token the service lacks is left to MCP
+clients (The command, pass step 1). Each place:
+
+| Work | Guard | Two processes at once |
+| --- | --- | --- |
+| Checkpoint records (`checkpoints::resume`) | Each record's `.lock`, held by `checkpoint` for its whole call; `resume` skips a record whose lock is held (`try_lock`). | One completes the record. A `checkpoint` in progress holds the lock, so the service never completes a record under it. A retried `checkpoint` after the service completed its record finds the handoff recorded and returns it, as after a client start. |
+| Recovery (`recover_dead_jobs`, `job_status`, `wait_job`, `dispatch`) | `supervisor.lock`, taken with `flock(LOCK_NB)` by the finder and passed to the recovery process, which holds it to the end; then the task lock, waited for up to 60 s. | One recovery per job. A finder that loses the lock starts nothing. |
+| Kept releases (start, `resume_kept_releases_every`, each pass) | `supervisor.lock`, held for the release's calls; a held lock is retried for `RESUME_LOCK_WAIT` (1 s), then left. | One sends it. The other skips the job, or finds the file gone. |
+| Pending attempts (`resume_pending_attempts`) | `supervisor.lock` only to read that the job is `done`; the upload runs without it. | Both can send one file. The server stores one attempt per idempotency key and returns it to the second send; each removes the file, and a missing file is ignored. `clean_stale_tmp` removes only temporary files older than 600 s; a writer renames its temporary file within one call. |
+| `[resume.projects]` pass | `<state_dir>/experiments/<PROJECT>/lock`; `resumed.json`; the claim `dispatch` makes before it returns; `dispatch` refusing a task with an unfinished job. | One pass per project at a time; the other logs a skip. A task is dispatched once. |
+| Job-directory sweep | `gc.lock` per state directory. | The second sweep does nothing. |
+| Worker slots (`max_jobs`) and the queue | `<state_dir>/locks/worker-<hex>-<n>.lock`, held by a supervisor while its job holds the slot; `queue-<hex>.seq` under a `flock` (Job supervisors, subsection 4). | Shared by every dispatcher on the state directory, the service's resumed dispatches included. |
+| The service itself | `service.lock`, taken before the token and config waits (an env file that cannot be read is waited out before it). | A second service on the same state directory waits for the lock, trying every interval, and takes over when the first stops. With `--once` it exits 0. |
+
+Not start-up work and untouched: `notices` (run by a hook in a session) and
+`mark_reported`. The service reports nothing to sessions.
+
+A recovery that gets no response to `whoami` records a warning on the job.
+The service starts one each pass while the server is down, so the warning
+replaces the previous one of its kind instead of adding another.
+
+#### Several profiles
+
+One service per state directory. The owner's two Claude profiles have
+separate state directories, and each directory comes with its own
+client.toml, token and `CLAUDE_CONFIG_DIR`. A service covering several
+directories would hold a set of those per directory, which is several
+services in one process, and a fault in one (a client.toml that does not
+parse, a revoked token, a pass stuck on a hung `systemslab`) would delay the
+others' passes and mix their logs. Every lock and record is already per
+state directory. Two services cost two launchd agents or two user units;
+`service install --name` keeps them apart.
+
+#### Billing
+
+A resumed dispatch from the service runs the worker in
+`[resume.projects.<KEY>] worker` of that state directory's client.toml,
+with `CLAUDE_CONFIG_DIR` and the other `env` names from the service's
+environment, which is the env file. So it bills the profile whose
+environment `service install` was run in: the profile that owns the state
+directory, which is also the profile whose MCP client resumes the task when
+the service is not running. A worker that lists `CLAUDE_CONFIG_DIR` in
+`env` when the env file has none is refused before the project lock
+(`Dispatcher::require_env`), as for the MCP client; the pass logs it and
+counts no try. The resumed job records the service's profile
+(`JobOptions::no_session` keeps it from recording a session), so `notices`
+tells every session of that profile. A recovery starts no worker and bills
+nothing new.
+
+#### Logs
+
+Logs go to stderr, filtered by `RUST_LOG`, default `info` for the service
+(the MCP client's default is `warn`, since its stderr goes to the agent's
+log). A pass logs each checkpoint record, release and attempt it
+completes, and each job it leaves for want of a token once; recoveries log
+to their job's `supervisor.log`; a resume pass logs as described in "Park
+and resume". On macOS launchd appends stderr to
+`<state_dir>/service/service.log`. Before each pass the service empties
+that file when it is over 16 MiB (`LOG_LIMIT`), and only when stderr is a
+regular file opened with `O_APPEND`, so the next line starts the file
+again. On Linux the journal keeps the log.
+
+With the server down, each server call of a pass logs a warning per retry
+(`Tracker::retrying`), several per call, and an unreachable host costs at
+least the 30 s first-try timeout (`tracker::try_timeout`) even under the
+10 s budget. A pass with N pending files then takes about N × 30 s and logs
+about 1 KB per file. With ten pending files that is about 14 MB a day,
+which the 16 MiB limit bounds.
+
+#### Upgrade
+
+At start, before it reads the env file, the service records the path of
+its binary and of its env file, with each file's device, inode, size and
+modification time. The binary's path is found as install finds it (step 3);
+launchd and systemd start it by the absolute path the unit names. The
+identity is read through a symlink, so pointing the unit's symlink at a new
+binary is a change.
+Before each pass it reads them again from those paths; if any differs, or a
+file is gone, it logs which and exits with status 75. launchd
+(`KeepAlive.SuccessfulExit = false`, restarted after its 10 s throttle) and
+systemd (`Restart=on-failure`, `RestartSec=10`) start it again, with the
+new binary and env file. The identity is recorded at start, so a file
+renamed over the path (as `cargo install` does) is a change.
+The exit happens between passes; the `[resume.projects]` and sweep loops
+run concurrently and can be stopped in the middle of a step, each of which
+is safe to repeat (Interrupted tool calls), and the next service repeats
+it.
+
+Recoveries and resumed dispatches start the supervisor from
+`supervisor::own_program`: on Linux `/proc/self/exe`, the running image; on
+macOS the path. A recovery started by an old service runs the old binary to
+its end. On Linux, later ones from the same old service run the old image
+too, until it exits at the next pass.
+
+A binary replaced in place, or one macOS kills for its code signature
+after the file changes, ends the service without the exit-75 path. launchd
+restarts it, since a kill is not a successful exit; the step it was in is
+repeated by the next pass. If launchd fails to spawn the new binary, the
+service stays down; `service/heartbeat` stops advancing and nothing
+reports it yet (Left out, below).
+
+#### When the server is unreachable
+
+The service does not exit. Each step leaves its file or job for the next
+pass: a checkpoint record stays; a recovery exits at its resume point after
+its retry budget (S2 step 5), and a later pass starts another, one at a
+time per job by the lock; a kept release or pending attempt is tried under
+the 10 s budget per pass; a resume pass that cannot list tasks logs it. The
+sweep needs no server. The work completes within one interval of the
+server coming back, plus the time of the pass.
+
+#### Review panels
+
+The service is not the panel runner (docs/review-panel.md, "One runner and
+resume"; AB-43), and does not run panels. It is where the runner can go: a
+long-lived process per state directory that has the repositories, the
+config and a loop. The runner protocol already lets several runners
+coexist (a conditional take-over on `panels.runner` and
+`panels.heartbeat_at`), so it can run in the service and in MCP clients
+alike. The hook is `service::spawn_loops`, which spawns the loops the
+service runs beside its passes: the panel runner would be one more, with
+the panel actor's token from client.toml's `[panel]`.
+
+#### Ruled out
+
+- A launchd `StartInterval` job or systemd timer running one pass and
+  exiting, as the default. It would read the binary and env file afresh
+  each run, removing the exit-75 check and the long-lived log. It is not
+  the default because the panel runner needs a long-lived process (it
+  writes a heartbeat every minute and holds leases across rounds), and
+  `[resume] interval_minutes` and the hourly sweep would need their own
+  timestamps between runs. `--once` exists, so switching is a change to
+  the unit file. Reopen if the long-lived form shows restart or upgrade
+  trouble on macOS.
+- Moving `dispatch`, `wait_job` and `job_status` into the service as an RPC
+  target. Supervisors own jobs and the MCP client calls them directly;
+  nothing in this design needs a call to go through the service. Reopen if
+  a piece of work is found that two processes on one state directory cannot
+  share.
+- The MCP client skipping its start-up work while `service.lock` is held.
+  It would save repeated work that the locks above already make safe, and
+  a machine whose service is stopped or broken would then lose its start-up
+  recovery. Reopen if the duplicated work is measured to cost something.
+- One service for several state directories (Several profiles, above).
+- A macOS LaunchDaemon, to run before login (When it runs, above).
+- `service install` loading the unit. It would make install depend on
+  `launchctl` and `systemctl` and be untestable without them. Reopen if
+  people forget the load step.
+
+#### Left out
+
+- Reporting a stopped service: `notices` could warn when a unit is
+  installed and `service/heartbeat` is older than a few intervals.
+- Reporting an env file that lacks a variable the current client.toml's
+  workers need, beyond the per-job log line.
+- Checking at install that a push works from the service's environment.
+- A unit installed on Linux names the symlink's resolved target when
+  `argv[0]` cannot be matched to `current_exe`'s device and inode: a
+  bare name with no matching `PATH` entry (`PATH` changed between the
+  shell's lookup and install's), or a wrapper that sets `argv[0]` to
+  another name or file (Install, step 3). Reopen if such an install is
+  reported.
+
+#### Tests
+
+In `crates/autobahn-client/tests/supervisor.rs`:
+
+- A job whose supervisor was SIGKILLed is recovered by a service started
+  afterwards with no MCP client and its tokens in an env file, and its
+  attempt is uploaded.
+- A parked experiment task in `[resume.projects]` is dispatched again by the
+  service with no MCP client.
+- The service and an MCP client started on one state directory with a dead
+  supervisor's job: one release after the job's claim, one attempt.
+- A service whose env file lacks the worker's token leaves the job, logs it
+  once, and an MCP client then recovers it in full.
+- A client.toml that does not parse is waited out, and a change to the env
+  file exits 75; a changed binary exits 75, and so does a symlink pointed
+  at another binary; a second service without a token waits on the lock,
+  not the token, and takes the lock when the first stops; `--once` with the
+  lock held exits 0; the service exits 2 in a worker's environment.
+- `service --once` with `[resume] interval_minutes = 0` dispatches nothing;
+  without the line, the same run dispatches the parked task.
+
+In `crates/autobahn-client/tests/service_install.rs`: `--print` writes
+nothing and redacts the profile's token, a worker's `token_env`, a worker's
+`env` value and an `--env` value; install writes the env file mode 0600 and a
+unit naming it, for both kinds; `--token-stdin`; refusing a unit for
+another state directory without `--force`; refusing without a token.
+
+Not tested: loading either unit into launchd or systemd, a worker's limits
+under launchd, and linger.
+
 ## Maintainer
 
 The lead triages and dispatches, and workers build. The maintainer watches a
@@ -5849,7 +7567,7 @@ sweeps"). One run:
 
    With no open sweep task, a leftover `cursor.pending.json` is deleted,
    since the run that wrote it created no task.
-4. Reads the project (`project_brief`) and up to 500 of its tasks, done ones
+4. Reads the project (`project_brief`) and all of its tasks, done ones
    included (`search_tasks`), then sweeps each repository with `gh api`,
    GET only:
    - `repos/{r}`: visibility and default branch.
@@ -6157,10 +7875,11 @@ for a machine where no client stays connected. `--worker`, `--repo`,
 `--systemslab` and `--systemslab-url` default to the project's
 `[resume.projects]` table; it needs `AUTOBAHN_TOKEN` or `--token`.
 
-The client loop runs only while some session's MCP client is connected.
-An experiment that finishes with no session open is dispatched at the next
-client start, which is also when a lead is there to review the resumed
-attempt. Two passes at once, from two sessions or a session and a timer, do
+The client loop runs only while some session's MCP client is connected,
+or `autobahn-client service` runs on the state directory (The client
+service, AB-51), which runs the same loop. Without the service, an
+experiment that finishes with no session open is dispatched at the next
+client start. Two passes at once, from two sessions or a session and a timer, do
 not dispatch a task twice: passes on one state directory take the project
 lock and share `resumed.json`; dispatch claims the task before it returns,
 so a later pass sees the lease and skips the task; and dispatch refuses a
@@ -6701,6 +8420,50 @@ usage from a UTC day on by kind, by kind, worker and model, and by task, on
 the same days as `usage_by_day`; see "Usage pages and heatmaps" under "Web
 UI".
 
+`model_scorecard(project?, from?)` (MCP, AB-543; `service/scorecard.rs`) is
+the model scorecard: one row per task kind, worker and model, over one project
+or every project the caller can see. The web `/usage` page and `/usage.json`
+show the same figures, under `scorecard`, over the visible (not hidden)
+projects and the page's period. There is no `/api` route.
+
+- Kind: the first, in the order design, experiment, feature, bug, docs, of
+  the kind labels the task has (`kind_source` `label`); else its
+  workstream's slug (`workstream`); else `other` (`none`). Labels and
+  workstream are read when the report is made, not as they were when the
+  attempt ran.
+- An attempt with no review is left out of every rate and time, and counted in
+  `unreviewed`. An attempt's verdict is its latest review's, and of two reviews
+  made at the same time the one with the greater id.
+- Failed attempts are counted and shown in `failed`, reviewed or not. They are
+  not treated as rejections, because many are infrastructure failures: a
+  canceled job, a 503 from an engine host, a reboot. A worker whose jobs often
+  fail can therefore show a higher acceptance rate than its share of jobs that
+  produced accepted work.
+- The unit is one task for one worker and model. `tasks` counts the units
+  with a reviewed attempt and is the denominator of `first_acceptance_rate`
+  (the first reviewed attempt was accepted) and `ever_acceptance_rate` (any
+  was). `mean_attempts_to_accept` is over the accepted units: the reviewed
+  attempts up to and including the first accepted one. Attempts are ordered by
+  the time the server recorded them.
+- `median_ms` and `p90_ms` are nearest-rank percentiles of `duration_ms` over
+  reviewed attempts that have one.
+- Tokens and cost per accepted task sum all attempts by the worker and model
+  on the row's tasks (reviewed, unreviewed and failed, including a task with
+  no reviewed attempt) and divide by the accepted units. They leave out review and lead-session
+  usage, unlike `project_usage`'s cost per accepted task, so that the reviewer's
+  model does not change the worker's figure. `attempts_with_tokens` and
+  `attempts_with_cost` say how many of all attempts had the figure; with
+  none, or no accepted unit, it is absent rather than 0.
+- `from` keeps a unit, with all its attempts, when its first attempt was
+  recorded on or after that day. Filtering single attempts instead would
+  report a retry as a first attempt.
+- A row with fewer than 10 tasks has `small_sample` set, and every rate and
+  mean is shown with its sample size.
+
+The rates confound task difficulty with the model, because dispatch chooses
+the model by the kind of task. Ranking models from paired attempts is a
+follow-up (part 2 of AB-543).
+
 `autobahn-admin training-backfill-usage` recomputes these columns and the
 breakdown for attempts that have a stored trajectory and either no usage or
 no breakdown, which is every attempt recorded before AB-146. It reaches only
@@ -7069,6 +8832,1662 @@ cannot produce them: every job ends with a handoff, which goes into the
 next job's prompt, so no two jobs share a prompt and `dpo_attempts.jsonl`
 is empty for attempts the client records.
 
+Attempt groups ("Attempt groups"; the server part is implemented, the
+client and the export are not) let one dispatch start several jobs from one
+base with one prompt.
+
+## Attempt groups
+
+Status: approved by the owner on 2026-12-14 ("Owner decisions" below). The
+server part of stage 1 (implementation task 1, AB-535) is implemented:
+migration 0018, `crates/autobahn-server/src/service/groups.rs`, the group
+rules in `claim_task`, `release_task`, `update_task`, `complete_task` and
+the sweeper (`tasks.rs`), and group handoffs (`handoffs.rs`). So is task 2
+(AB-536): `select_attempt`, `list_groups`, `get_group` and the `catch_up`
+kinds (`selections.rs`). Tasks 3 to 8 (the client, the export, the web UI
+and the skills) are not. The text moved here from `docs/attempt-groups.md`
+(AB-518, PR #152). Bare file names are `dispatch.rs`, `supervisor.rs` and
+`complete.rs` in `crates/autobahn-client/src`, `tasks.rs`, `handoffs.rs`,
+`training.rs`, `attention.rs` and `groups.rs` in
+`crates/autobahn-server/src/service`, and `dataset.rs` in
+`crates/autobahn-server/src`, and `mcp.rs` is the server's
+`crates/autobahn-server/src/mcp.rs`; the client's `mcp.rs` is named with
+its full path. Section names in quotes are sections of this document.
+Line numbers in the design text are to commit 9504eb3; the "As built"
+subsection cites the code by name.
+
+An attempt group is several dispatched jobs of one task, each started from
+the same base commit with the same prompt, followed by a recorded choice
+among their attempts. A lead running a model trial uses it to compare
+workers on the same problem. The training export uses it for preference
+pairs.
+
+The design has two stages. Stage 1 runs a group's jobs one after another,
+each under the task's ordinary lease, and needs no change to leases,
+locks or recovery. Stage 2 runs them at the same time under per-job leases.
+Sections 1 to 8 answer the task's questions for stage 1 and say where stage
+2 differs; "Stage 2: concurrent jobs" has the lease design. The owner chose
+stage 1 first; stage 2 is built when the median saving per group exceeds
+30 minutes (owner decision 2).
+
+### As built: the server (AB-535)
+
+Where the implementation adds to or settles the design text below:
+
+- Tables: `attempt_groups`, `group_jobs`, `group_selections` (written by
+  `select_attempt`, task 2), and one table the design text does not name,
+  `group_requests`: one row per `add_group_jobs` request with its
+  arguments and the slots it added, so a repeat is answered even after an
+  abandon dropped those slots. `attempt_groups` also keeps `workers` (the
+  JSON list `create_group` was called with, compared on a repeat),
+  `abandoned_by` (the actor whose `abandon_group` a pending abandon came
+  from, recorded on `group_abandoned` when the lease clears) and
+  `updated_at`. `group_jobs.request` names the request that added a slot.
+  A partial unique index keeps one `open` or `abandoning` group per task,
+  and another keeps a job id in at most one slot.
+- A group id is `g` followed by a job id's form (`autobahn_types::is_group_id`;
+  the job id check moved to `autobahn_types::is_job_id`, which the client's
+  `shared_state::is_job_id` calls). A claim with `group` and `slot`
+  requires `agent.session_id` in a job id's form.
+- `create_group` takes a trusted actor with `can_claim`; a held actor is
+  refused. `handoff_id` must be a non-group handoff of the task. A group
+  has at most 32 slots, replaced ones included (`MAX_GROUP_SLOTS`).
+  `add_group_jobs` with `replaces` takes exactly one worker.
+- Events: `group_created` (group, workers, repo, base commit, handoff id),
+  `group_jobs_added` (group, request, workers, replaces, slots) and
+  `group_abandoned` (group, reason, the dropped slots). A claim with a
+  group records `group` and `slot` in its `task_claimed` or
+  `lease_renewed` data, and a group handoff's `handoff_written` carries
+  `group`. A group becoming `finished` records no event: it can happen on
+  an attempt upload while the job still holds the lease, and the client's
+  lease check would read the event as a lost lease.
+- The job a release belongs to is `job`, else the handoff's
+  `agent.session_id`, else the `agent.session_id` of the holder's newest
+  `task_claimed`. With `job_outcome` set, it decides the slot's move even
+  when the release carries a handoff; without it, a handoff ends the slot
+  and a release with none returns it to `planned`.
+- A handoff's group comes from its `agent.session_id`, else, on a release,
+  the release's job as resolved above, matched against every slot of the
+  task's groups in any state, so a late handoff of a replaced job still
+  counts as a group handoff. A
+  `write_handoff` from the job (a checkpoint, or the side-path handoff
+  after a lost lease) ends a `claimed` slot.
+- `get_task` returns `group`: the task's `open` or `abandoning` group,
+  else its newest, with its slots. `list_handoffs` and `list_attempts`
+  return `group` on group handoffs and group attempts.
+- A move to `canceled` abandons an `open` or `abandoning` group with the
+  reason "task canceled" (or the pending abandon's reason). A move to
+  `done` is refused by `update_task`, `complete_task` and `release_task`
+  (forced or not) while the task has an `open` or `abandoning` group.
+- `attempts.sibling_refs` exists; `record_attempt` does not take it yet.
+  The request field comes with the client's search (task 3).
+- The web UI's task page lists every handoff, group handoffs included;
+  marking them is task 7.
+
+### As built: choosing and the reads (AB-536)
+
+Where `selections.rs` adds to or settles "Choosing":
+
+- An accepted attempt is one that succeeded, whose slot is not `replaced`
+  and whose newest review is `accept`. Only an accepted attempt can be
+  `chosen` or ranked, so a failed or replaced attempt is refused even with
+  an accept review.
+- A `ranking` lists every accepted attempt, whatever their number; a
+  partial one is refused. It is required when three or more are accepted,
+  with `chosen` null too. The default is `[[chosen], [the other]]`; with
+  `chosen` null it is one tier of every accepted attempt, and it is empty
+  when none is accepted.
+- `agent` and `model` are required. `chosen` must be present, as a string or
+  null.
+- Refused also for a held actor, a `done` or `canceled` task, a proposed
+  task, and a chosen attempt with no pushed commit.
+- "An actor of a job" is one that claimed a slot of the group or recorded
+  one of its attempts.
+- The chosen attempt's handoff is the one the attempt names, else the newest
+  group handoff with its job id as session id. The selection handoff's agent
+  has no session id, which keeps it out of the group. The reason is joined
+  to one line in its first line.
+- A selection changes `tasks.updated_at` only when it changes the state.
+- With `chosen` null a handoff is written only when the task's current
+  handoff is the one this group's previous selection wrote. Its code is the
+  group's repository, the base handoff's branch and the base commit; its
+  body is a first line with the reason, then the base handoff's body. A
+  newer handoff stays current.
+- Refused while the task has another `open` or `abandoning` group.
+- `select_attempt` returns an acknowledgement without the reason.
+  `list_groups` returns the newest 100 groups with their slots; `get_group`
+  returns `{group, attempts, selection}`.
+
+### What happens today
+
+- One task has one lease (`tasks.lease_actor_id`, "Task leases").
+  `dispatch` refuses a task with a lease or with an unfinished job in the
+  state directory (`dispatch.rs:932-960`).
+- A job starts from the latest handoff's commit, else the tip of the
+  remote's default branch, else `HEAD` with a warning
+  (`dispatch.rs:1754-1855`). It pushes to the handoff's branch, else
+  `task/<ref>`. A second dispatch after the first job ends therefore starts
+  from the first job's pushed commit, and its prompt carries the first
+  job's handoff.
+- The prompt is `render_prompt(reference, task, latest handoff)`
+  (`dispatch.rs:3871`), so it contains the task's ref and title, and the
+  handoff's body whenever there is a handoff.
+- `dpo_attempts.jsonl` pairs an accepted and a rejected attempt with the
+  same task, base commit and `prompt_sha256` (`dataset.rs:933-940`). Each
+  job's handoff goes into the next job's prompt, so no two dispatched jobs
+  share a prompt and the file is empty for client-recorded attempts
+  ("Exporting").
+
+A model trial works around this with a twin task per problem: the same
+body, the label `trial-twin`, and " (trial twin of X-N)" in the title. The
+lead pins the base by claiming each task and releasing it with a handoff
+whose code is `{branch: "main", commit: <base>}`, and dispatch fails if that
+branch is not on the remote. On 2026-12-14 there were 23 such tasks across
+six projects (`search_tasks label=trial-twin`). The twins cost a duplicate
+task per problem, a pinning handoff that also lands in both prompts, labels
+removed by hand, the result recorded in a doc outside autobahn, and
+branch-config warnings between concurrent jobs (AB-193). A twin's prompt
+differs from its original's in the ref, the title and the body's first
+line, so twin attempts can never form a same-prompt pair.
+
+### Success criterion and non-goals
+
+The design has worked when a round of the model trial runs with no new
+`trial-twin` task, the choice and its reason are on the task, and
+`list_groups` returns one group with a selection per problem in the round.
+`groups.jsonl` has the same records only for projects opted in to
+training; for the others the criterion rests on `list_groups`.
+
+Stage 1 runs a group's jobs in sequence. A group's wall time is the sum of
+its jobs' times, each including prepare, queue and finish as well as the
+worker run, plus a gap of up to one resume interval between jobs: the
+resume pass starts the next slot and runs every `interval_minutes`, default
+5 (`config.rs:297`). The input to the owner's decision on stage 2 ("Owner
+questions") can be computed from the server's task events before
+anything is built. A dispatched job's span runs from its `task_claimed`
+event, whose `agent.session_id` is the job id (dispatch claims before
+`prepare` and the queue, `dispatch.rs:1028-1046`; the event is recorded at
+`tasks.rs:645-654`), to the first of these after its last claim: a
+`task_released` or `handoff_written` by the job's actor, a
+`lease_expired` (the sweeper records it with no actor,
+`tasks.rs:910-917`), a `task_completed`, or a `task_claimed` or
+`lease_renewed` whose `agent.session_id` is missing or is not the job id
+(a same-actor claim of a live lease records `lease_renewed`,
+`tasks.rs:640-652`). A `lease_expired` followed by a `task_claimed` with
+the same session id does not end the span: from 9504eb3 the supervisor,
+and a recovery finishing a dead supervisor's job, re-claim a swept lease
+with the job id (`lease.rs:392-394`, `476`). Before 9504eb3 no client
+re-claimed with the job id, so earlier spans have one claim. A span that
+contains a `lease_expired`, or ends at one, is listed apart with the time
+from the sweep to the re-claim: in that time the job may not have run
+(a dead supervisor or a sleeping machine), or may have run unrecorded (a
+worker that kept running after the sweep, before 9504eb3).
+Dispatch's claims carry the job id as `session_id` from f0bd421
+(2026-12-02) on; a twin job claimed before that has no session id and is
+listed apart.
+`events.at` timestamps every event, and `get_task` with detail `full`
+returns them. The attempt record is not used: `attempts` has `created_at`
+and `duration_ms` and no start time
+(`crates/autobahn-server/migrations/0003_training.sql`), `duration_ms` is
+the worker run only (`supervisor.rs:3695`), and `created_at` is late for an
+attempt uploaded from `attempt.pending.json`. For each twin pair, with job
+spans `a` and `b` and `G` the full resume interval (5 minutes by default,
+the most the gap can be):
+
+- the stage 1 estimate: `a + b + G`;
+- the stage 2 estimate: `max(a, b)`;
+- the time stage 2 saves: the difference, `min(a, b) + G`.
+
+The saving is an upper bound. It holds only when the two jobs run at once
+at the speed they ran alone. Two jobs of one worker run at once only if
+the worker's `max_jobs` is unset or at least 2 ("At most this many jobs of
+this worker run at once on this machine", `config.rs:521-526`), and two
+workers on one local inference engine run slower together than their solo
+spans show.
+
+A pair counts when its two jobs ran on one machine (groups do not span
+machines, non-goals) on workers that could run at once there and do not
+share a local engine: different workers, or one worker whose `max_jobs`
+is unset or at least 2. `max_jobs` counts per state directory
+(`config.rs:522`) and no record names the state directory a job ran from,
+so a pair from two state directories on one machine, each with
+`max_jobs` 1, is excluded although it could run at once. A group of three
+or more jobs counts when every pair of its jobs counts. For a twin pair, `a` and `b` are the first
+dispatched job of each task; later dispatches of either task are listed
+apart.
+
+Where the inputs come from:
+
+- the span, the machine and the worker: the job's `task_claimed` event,
+  whose `agent` holds `agent`, `model`, `session_id` and `machine`
+  (`dispatch.rs:1029-1034`). Two jobs are on the same worker when their
+  claims have the same `agent` and `model`. The worker's name
+  (`attempts.worker`) is not used: it is reached only through
+  `attempts.job_id`, which migration 0017
+  (`crates/autobahn-server/migrations/0017_attempt_job_and_served_models.sql`)
+  added and which is null on the twin attempts sampled on 2026-12-14, and
+  a handoff's `agent.session_id` holds the job id only from 9504eb3 on
+  (`supervisor.rs:1511`). A claim with no `model` or no `machine`
+  (`machine` is unset when the hostname cannot be read) is listed apart;
+- `max_jobs`: client.toml as it is now. No record of an earlier
+  client.toml exists. When several entries share the pair's agent and
+  model, the smallest of their `max_jobs` is used (unset counts as
+  unlimited and 0 as 1, as `config.rs:521-526` says), so a merged entry can
+  only exclude a pair that could have run at once. A same-worker pair
+  whose agent and model match no current entry is listed apart;
+- the engine: no autobahn record names it. `WorkerConfig` has no engine
+  field (`config.rs:473-576`), and a `gateway = true` worker sends its
+  requests to the inference gateway (`config.rs:527-535`), which picks
+  it. The lead states which engine each worker used and lists that
+  mapping, with the client.toml used, beside the median. The claim's
+  `agent.model` names the model and, for pi, the provider, which the
+  lead can check the mapping against. `served_models` also came with
+  migration 0017 and is null on older attempts.
+
+The median is taken over the pairs that count and did not overlap, with
+the number of pairs it rests on. The pairs left out and the pairs whose
+spans overlapped (their spans already include any slowdown from running
+together) are counted and listed beside it. I have not checked which twin
+pairs overlapped, ran on two machines or shared an engine. For a stage 1
+group, measured values replace the estimate: the saving is the group's
+span (first slot claim to last slot end) minus its longest job span.
+
+Non-goals:
+
+- Groups that span state directories or machines.
+- Groups of experiment tasks. Park and resume ("Experiments") re-dispatches
+  one job per task. Reopen when a model trial compares experiment workers.
+- Groups of tasks without a git repository. Dispatch needs one today.
+- Linking existing twin tasks (section 8).
+
+### Alternatives
+
+| Option | What it costs | Why not chosen |
+|---|---|---|
+| Keep twin tasks | Nothing to build | The costs listed above; no same-prompt pairs. |
+| `base` and `handoff` arguments on single dispatch, attempts tagged by a group id, no selection call | Small client and server change | The choice is still kept outside autobahn, and nothing ties the jobs to one prompt or stops a lead from mixing bases in a group. Stage 1 is this plus the group record and `select_attempt`. |
+| Stage 1: sequential jobs under the ordinary lease | Group and slot records, group handoffs, claim and `done` refusals while a group is open, a client group file and a resume-loop pass, `select_attempt`, an export file | Chosen first. Wall time is the sum of the jobs. |
+| Stage 2: concurrent jobs under job leases | New lease kind, every lease-gated call, recovery's lease check, the sweeper | Designed below; built if the owner decides stage 1's wall time or its order effects are a problem ("Owner questions"). |
+| Replay tasks offline, as `docs/journal/2026-12-02-inkling-vs-qwen-pi-local.md` did on SystemsLab | A replay harness | Gives comparisons without attempts on the live task or their reviews; the trial merges the winner's code. |
+
+The choices that are hard to reverse are the server schema (section 1),
+the MCP calls `select_attempt`, `list_groups` and `get_group` and the new
+`dispatch` arguments (sections 2 and 5), the branch name (section 3), and
+the `groups.jsonl` format (section 7). Each is named in its section.
+
+### Overview (stage 1)
+
+```
+dispatch(task, workers: [a, b], base?, handoff?)     lead's client
+  -> create_group on the server: base, prompt hash, planned workers
+  -> job a dispatched as today, from the group's base and prompt
+       branch task/<ref>-<group>-<job a>; its handoff is a group handoff
+  job a ends: task to review (or back to its prior state)
+  -> job b dispatched by the client's group loop, same base, same prompt
+       branch task/<ref>-<group>-<job b>
+  job b ends: task to review; group finished
+lead reviews each attempt (review_attempt)
+lead calls select_attempt(group, chosen, ranking, reason)
+  -> a selection handoff pointing at the chosen commit
+lead merges the chosen branch; complete deletes the other attempts' branches
+```
+
+### 1. Leases
+
+Stage 1 adds no lease. Each job claims the task with its worker's token,
+holds the ordinary task lease, renews it and releases it, as a single job
+does. The recovery design (S1 to S13 of "Stage 2: recovery that finishes
+jobs") applies to each job with one change: a re-claim of a lapsed lease
+(`Secure::claim`, `lease.rs:389-410`, used by S2 and S4) sends the job's
+group id and group slot, which the job's `state.json` records as `group`
+and `group_slot`, and the server accepts it as a re-claim of the job's own
+slot (below). `state.json` already has a `slot` field
+(`jobfiles.rs:207`): the job's `max_jobs` slot, which the queue reads
+(`supervisor.rs:2090`). The group slot gets its own name so the two are
+not confused. In this document "slot" alone means a group slot.
+
+That holds only if no new event lands on the task while a job holds its
+lease. The client's lease check reads every task event after the job's
+claim and treats any kind outside claims, renewals, `progress`,
+`lease_expired`, `attempt_recorded` and `attempt_reviewed` as the lease
+being lost (`lease.rs`, `allowed`). So every group call that records a task
+event (`create_group`, `add_group_jobs`, `select_attempt`) is refused while
+`tasks.lease_actor_id` is set, so a lease that lapsed and has not been
+swept is treated as held. After a sweep, a job that wakes treats any group
+event as a lost lease, as it treats any other event today.
+`abandon_group` on an `open` group whose task's `lease_actor_id` is set
+records no event until the lease ends, and on a `finished` group it is
+refused while the lease is set (section 2, "Canceling a group"). The slot a job
+fills is recorded in its claim event's data, not in an event of its own.
+
+#### Server records
+
+- `attempt_groups`: `id` (chosen by the client: `g` followed by the job
+  id's form, so `wait_job` and `job_status` can tell a group id from a job
+  id),
+  `task_id`, `created_by`, `created_at`, `repo`, `base_commit`,
+  `handoff_id` (the handoff the prompt carries, or null), `prompt_sha256`,
+  `task_text_sha256` (of the title, body and acceptance criteria at
+  creation), `state` (`open`, `abandoning`, `finished`, `abandoned`),
+  `abandon_reason`.
+- `group_jobs`: one row per planned job: `group_id`, `slot` (0, 1, ...),
+  `worker`, `job_id` (null until claimed), `claimed_at`, `replaces_job_id`,
+  `start_failures`, `state` (`planned`, `claimed`, `ended`, `canceled`,
+  `replaced`).
+- `group_selections`: `id`, `group_id`, `actor_id`, `agent`, `model`,
+  `chosen_attempt_id` (nullable), `ranking` (JSON), `reason`,
+  `handoff_id` (the selection handoff), `created_at`.
+- `attempts.group_id` (nullable).
+- `attempts.sibling_refs` (JSON list of `{job, sources}`, null when the
+  search did not run, which includes every attempt outside a group): sent
+  by the client with the attempt (section 3) and kept whether or not the
+  project is opted in to training.
+- `handoffs.group_id` (nullable). A handoff with it set is a group handoff.
+
+`claim_task` takes optional `group` and `slot`, which require
+`agent.session_id` (the job id). The claim is accepted when the slot is
+`planned`, and sets the slot's `job_id` to the session id and its state to
+`claimed` in the same transaction, so two clients cannot fill one slot. A
+first claim of a slot is refused while `tasks.lease_actor_id` is set,
+whether the lease is live or lapsed and not yet swept, and even when it is
+the caller's own: `claim_task`'s update accepts the holder's renewal and
+takes over a lapsed lease (`tasks.rs:620-626`), so without this a second
+sample of the same worker actor could claim while the first job runs, and
+a claim could take over a lapsed lease without the transaction that
+applies a pending abandon (below). A first claim is also refused
+while another slot of the same group is `claimed`, and while the group is
+not `open` (`abandoning` included). The client's resume pass checks the
+same condition before it dispatches, but a second client of the same
+profile, or a lead's `dispatch(task, group)`, does not go through that
+pass, so the server enforces it. A claim is also accepted
+when the slot is `claimed`, its `job_id` equals the session id and the
+group is `open` or `abandoning`: that is the job re-claiming its own lapsed
+lease, which lets a job of a group being canceled finish and upload its
+attempt. Without
+`group`, `claim_task` is refused while the task has an `open` or
+`abandoning` group (section 4).
+
+The group of a handoff or an attempt comes from the job id, not from an
+argument. A handoff whose `agent.session_id` is the `job_id` of a slot
+(every supervisor handoff sets it, `supervisor.rs:1511`) is stored with
+that slot's group; an attempt is matched the same way by its `job_id`.
+Matching by job id keeps two samples of one worker actor apart, which
+matching by actor would not (`last_claimant_without_successor`,
+`handoffs.rs:220-236`, matches by actor). A release with no handoff
+carries no session id today (`mcp.rs:378-389`), so `release_task` gains an
+optional `job` (the job id), sent on every release by a supervisor or by
+dispatch, and the server matches the slot on it. A release with
+neither field, from a client that omits them, is attributed to the
+session of the releasing holder's newest `task_claimed`. That is the job's
+own claim: a re-claim after expiry records `task_claimed` with the job id
+(`tasks.rs:640-652`, `lease.rs:392-394`); the supervisor's checked
+releases refuse once another session has claimed (`release_checked_r`,
+`supervisor.rs:1355-1379`); and dispatch's unchecked releases
+(`dispatch.rs:1052-1070`, `1390-1395`) run before dispatch returns, while
+the job's claim is the newest. A handoff-less release is never kept in
+`release.pending.json`, which always carries a handoff.
+
+Only a release by the holder moves a slot. The holder is the actor
+`release_task` already compares with the lease (`mine`, `tasks.rs:747`). A
+`release_task` with `force` by another actor, an `update_task` state
+change and a lease sweep change no slot: the slot stays `claimed` until
+the job's own handoff or attempt ends it, or the lead replaces it once the
+task's `lease_actor_id` is null. Otherwise a lead's forced release during a job
+would send the slot back to `planned`, the job's later attempt would match
+no slot, and the worker would be run again. A job whose lease a lead
+forced away detects the loss and writes its side-path handoff with its job
+id (`supervisor.rs:4024`), which ends the slot. `forced_over`
+(`tasks.rs:784`) does not identify a forced release: it is also empty for
+a forced release of a task with no lease.
+
+`release_task` gains two optional fields: `job`, the job id, sent by every
+client release (above), and `job_outcome`, sent only by the paths that
+release before a worker ran:
+
+- `canceled`: a cancel by `cancel_job` while queued
+  (`supervisor.rs:2036-2058`) or before the spawn, which ends in
+  `failed_start` with `End::Canceled` (`supervisor.rs:2454-2456`);
+- `not_started`: `failed_start` (`supervisor.rs:2410-2425`) for any other
+  end, a signal stop before the worker started (`supervisor.rs:3466-3476`,
+  reached from the signal race at `supervisor.rs:1937` and `1958`), a
+  supervisor that did not start (`dispatch.rs:1390-1395`), `release_prior`
+  after a failed `prepare` (`dispatch.rs:1050-1070`), recovery of a job in
+  `dispatching`, `queued` or `starting` (`supervisor.rs:4915-4950`),
+  recovery of a job in `stopping` whose worker never started
+  (`supervisor.rs:4952-4970`), and a cancel written by dispatch itself when
+  the supervisor did not report a start in time (`dispatch.rs:1423-1425`).
+  Today that cancel writes the same `CANCEL_FILE` as `cancel_job`
+  (`dispatch.rs:1424` and `1624`), so the supervisor cannot tell them
+  apart. The proposed change: dispatch's start-timeout cancel writes a
+  file of its own name, which the supervisor treats as a cancel and
+  reports as `not_started`; only `CANCEL_FILE` gives `canceled`. For a
+  single job both files end the job as `End::Canceled`, as the one file
+  does today.
+
+A release by the holder with no handoff and no `job_outcome` is taken as
+`not_started`. Only a newer client makes group jobs, and an older client
+does not act on a job whose `state.json` has a newer schema (below), with
+one exception: an older client's retried dispatch settles an interrupted
+dispatch through `settle_interrupted_dispatch` (`dispatch.rs:929-931`,
+`1269-1300`), which recovers a job in `dispatching` with no schema check.
+Its recovery releases without `job_outcome` and rewrites `state.json`
+without `group` and `group_slot` (`State` keeps no unknown fields). The
+default covers that release: the slot returns to `planned` with a start
+failure. If the older recovery re-claims a lapsed lease, the claim has no
+`group` and is refused, and the slot stays `claimed` until the lead
+replaces it. None of these paths uploads an attempt.
+
+The new `state.json` fields (`group`, `group_slot`) need a schema value an
+older client rejects. Today `jobfiles::SCHEMA` (2, `jobfiles.rs:26`) is
+one constant: `State::new` writes it into every job (`jobfiles.rs:360`),
+and `upgrade_schema` (`jobfiles.rs:402-409`), which both recovery entry
+points call (`supervisor.rs:633`, `4649`), raises any older schema to it
+and sets `stage1_owned`. A plain bump to 3 would therefore change single
+jobs too: every new single job would be invisible to an older client, and
+a schema-2 single job recovered by the newer binary would be marked
+`stage1_owned`, which changes its lease classification. The proposed
+change instead:
+
+- `SCHEMA` becomes 3, so every `> SCHEMA` check accepts 3;
+- `State::new` writes 3 only for a job with a group, and 2 for a single
+  job, so single jobs keep today's files;
+- `upgrade_schema` changes only a schema-1 file (to 2, setting
+  `stage1_owned`), and leaves 2 and 3 alone;
+- the test `state_files_from_other_versions_parse` (`jobfiles.rs:949-964`),
+  which uses schema 3 as its newer-than-this-client fixture, moves to 4.
+
+An older client or supervisor sharing the state directory then ignores
+group jobs only. It refuses a dispatch on a task with an unfinished group
+job (`dispatch.rs:943`, "already has a job on this machine"), does not
+recover one (`dispatch.rs:1477`; its queue's recovery,
+`supervisor.rs:2107`, waits; its dead-job finder, `supervisor.rs:2224`,
+skips it), and refuses to cancel or extend one (`dispatch.rs:1617`,
+`1642`); its job-directory sweep keeps it (`gc.rs:1222`). The exception is
+the settling of an interrupted dispatch, above. Implementation task 3
+tests that a schema-2 single job recovered by the newer binary keeps
+`stage1_owned` false, and the older client's settling of a group job in
+`dispatching`.
+
+`write_handoff` and `release.pending.json` (`PendingRelease`) need no new
+field. `record_attempt` gains `sibling_refs` (section 3), which
+`attempt.pending.json` carries with the rest of the attempt.
+
+Slot transitions:
+
+| From | Event | To |
+|---|---|---|
+| `planned` | `claim_task(group, slot)` | `claimed`, `job_id` set |
+| `claimed`, group `open` or `abandoning` | `claim_task(group, slot)` with the same session id | `claimed` (re-claim; `claimed_at` unchanged; a pending abandon is not applied) |
+| `claimed` | a handoff from the job (`release_task` or `write_handoff`) | `ended` |
+| `claimed` | a release by the holder with `job_outcome` `canceled` | `canceled` (not re-run by the resume pass) |
+| `claimed` | a release by the holder with `job_outcome` `not_started` | `planned`, `job_id` cleared, `start_failures` incremented |
+| `claimed` | a forced release by another actor, an `update_task` state change, or a lease sweep | `claimed` (unchanged) |
+| `claimed` | the job's attempt uploaded with no handoff recorded | `ended` |
+| `claimed`, `lease_actor_id` null | `add_group_jobs(replaces: <job id>)` | `replaced` (covers a dead supervisor whose lease was swept and never recovered, and a release that got no response and was not kept; the sweeper writes no handoff) |
+| `ended` or `canceled` | `add_group_jobs(replaces: <job id>)` | `replaced` |
+| `planned` | `abandon_group` (applied at once, or when an `abandoning` group becomes `abandoned`) | removed |
+
+A group handoff is never the task's current handoff. Each query that picks
+the newest handoff skips it: `latest_handoff` (`handoffs.rs:310`),
+attention's open-questions query (`attention.rs:388-394`) and the web UI's
+task page. Without this, the next job of the group would start from the
+previous job's commit and carry its handoff in its prompt. The sweeper's
+`handoff_since_claim` (`tasks.rs:877-886`) is an event check of whether the
+holder wrote any handoff since its claim, and keeps counting group
+handoffs. `list_handoffs` returns group handoffs with their group id.
+
+#### Calls added
+
+| Call | Caller | Effect |
+|---|---|---|
+| `create_group(task, group, repo, base_commit, handoff_id, prompt_sha256, task_text_sha256, workers)` | a trusted actor with `can_claim` | Refused for a proposed, done or canceled task, an experiment task, a task whose `lease_actor_id` is set (live or lapsed and not yet swept), or a task with another `open` or `abandoning` group. Creates the group and one `planned` slot per worker. Idempotent on `group`: a known group id is answered before any other check, and a repeat with the same arguments returns the group and records no event. The first call records `group_created`. |
+| `abandon_group(group, reason)` | the creator or a trusted actor | On a `finished` group with no selection: with `lease_actor_id` null, `finished` to `abandoned` and `group_abandoned` recorded; with it set, refused: the lease may be a `pickup` or a single dispatch (allowed once the group is `finished`), or a group job whose slot ended by its attempt upload while its release has not reached the server, and the event would end that holder's lease check. Refused on a group with a selection. With the task's `lease_actor_id` null: `open` to `abandoned`, `planned` slots dropped, `group_abandoned` recorded. With it set (a live lease, or a lapsed one not yet swept): `open` to `abandoning` with the reason stored on the group row and no task event; the server then refuses every first slot claim and `add_group_jobs`, and applies the abandon (state, dropped slots, `group_abandoned`) in every transaction that clears the task's lease (below). A repeat on an `abandoning` group whose task's `lease_actor_id` is null applies it; otherwise idempotent on an `abandoning` or `abandoned` group. |
+| `add_group_jobs(group, request, workers, replaces?)` | the creator or a trusted actor | Adds `planned` slots (section 4). Refused while the task's `lease_actor_id` is set, once the group has a selection, on an `abandoning` or `abandoned` group, and on a `finished` group while the task has another `open` or `abandoning` group. `request` is an id the client writes to the group file before the call. A known `request` is answered before any other check: a repeat with the same arguments returns the slots it added and records no event, so a call that got no response can be sent again without adding slots twice; a repeat with other arguments is refused. |
+
+At most one group per task is `open` or `abandoning` at a time.
+
+`create_group`, `add_group_jobs` and a first slot claim test whether
+`tasks.lease_actor_id` is set, not whether the lease is live, so a lapsed
+lease the sweeper has not yet cleared refuses them too. The sweeper runs
+every 60 s (`crates/autobahn-server/src/main.rs:318`), so such a refusal
+lasts at most a minute; the resume pass retries at its next interval, and
+a lead repeats the dispatch. A job's re-claim of its own slot is not a
+first claim and is not affected.
+
+A pending abandon is applied by every transaction that sets
+`tasks.lease_actor_id` to null, so an `abandoning` group never outlives the
+lease. Today those are `release_task`, with or without `force`
+(`tasks.rs:706-787`); the sweeper's expiry (`tasks.rs:868-919`);
+`update_task` with a state or a re-propose (`tasks.rs:411-423`); and
+`complete_task` (`tasks.rs:840-845`). For a lease that lapsed and has not
+been swept yet, the sweep applies it. A
+re-claim by the slot's own job does not apply it. An `abandoning` group
+always becomes `abandoned`, even when the release that applies the abandon
+also ends its last slot; it never becomes `finished`.
+
+`create_group`, `abandon_group` and `add_group_jobs` are sent with the
+client's own token (the lead's), as the resume loop's dispatches are
+(`experiment.rs:661-680`), not with the worker's token dispatch uses for
+the claim (`dispatch.rs:893`, `903`). So `created_by` is the lead's
+actor, and "the creator" in the table above never means a worker.
+
+### 2. Dispatch shape
+
+autobahn-client's `dispatch` gains four optional arguments. Called with
+`worker` and none of them, it is unchanged.
+
+```
+dispatch(task, workers: ["claude", "pi-local"], base?: "<sha>", handoff?: "latest" | "none")
+dispatch(task, workers: ["pi-local"], samples: 3)
+dispatch(task, group: "<group id>")                        # next planned slot
+dispatch(task, group: "<group id>", workers: ["pi-local"], replaces?: "<job id>")
+```
+
+- `workers` with two or more entries, or one entry with `samples` of two or
+  more, makes a group. `worker` and `workers` together, or `workers` with
+  one entry and no `samples`, are refused ("use worker").
+- `samples: n` repeats each listed worker `n` times (section 6).
+- `base` is a commit id. It must resolve to a commit reachable from a
+  branch on the task's remote after a fetch, the check `pickup` makes for a
+  handoff's commit. Without it, the base is chosen as today and resolved to
+  a full commit id once. No branch is pinned.
+- `handoff` decides what the prompt carries: `latest` (default) the task's
+  latest handoff, `none` no handoff. When the latest handoff has a commit
+  and `base` differs from it, `handoff` must be given as `none`, else the
+  dispatch is refused: the prompt would describe work the worktree does not
+  have.
+- `group` alone dispatches the group's lowest `planned` slot. `group` with
+  `workers` adds slots or re-runs one (section 4).
+
+#### Order of work for a new group
+
+1. Every check that refuses a single dispatch runs for every listed worker
+   before anything is written: policy, token, environment, gateway,
+   `whoami`, and that the server's tool list has `create_group`. One
+   refusal refuses the group with the task unchanged.
+2. The repository, the base and the handoff are resolved and the prompt is
+   rendered once. A group needs a repository URL: when the task has no
+   handoff, the dispatch has no `repo_url` and the project records no
+   repository, a single dispatch uses the default remote with no URL check
+   (`dispatch.rs:1814-1816`), but a group dispatch is refused with "set the
+   project's repository or pass repo_url".
+3. The client writes its group file, `<state_dir>/groups/<id>.json`: the
+   group id, the task, the local repository path, the repository URL, the
+   base, the handoff id, `prompt_sha256`, `task_text_sha256`, the
+   dispatch's arguments (`workers`, `samples`,
+   `base`, `handoff`, `repo_url`), the rendered prompt text, its template
+   name and version, the prompt's authors, and this client's dispatcher
+   id. It stores no remote name (below).
+4. `create_group` with the prompt's sha256 and the task text's sha256. When
+   the server refuses this first call (the task is leased, has another
+   `open` or `abandoning` group, or is in a refused state), the client
+   deletes the group file it wrote at step 3 and returns the refusal;
+   nothing else was written, so the task and the state directory are as
+   before the call. A JSON-RPC error response, such as an older server's
+   "tool not found", counts as a refusal here, although `is_refusal`
+   (`tracker.rs:79-81`) is true only for a tool error. When the call gets
+   no response, the file is kept, because the server may have created the
+   group.
+5. Slot 0 is dispatched as a single job with that base, prompt and
+   repository, and claims with `group` and `slot`.
+
+`create_group` answers a known group id before any other check: a repeat
+with the same arguments returns the group even while slot 0's job holds
+the lease, and a repeat with other arguments gets a refusal of its own
+("group <id> exists with other arguments"). A client never deletes the
+group file after a repeated `create_group`, only after a refused first
+one, because after a repeat the server may hold the group and the file is
+the only copy of the rendered prompt (the server stores only its hash). A
+repeat sends the `prompt_sha256` and `task_text_sha256` stored in the
+group file, not freshly computed ones, so a task edited between the
+interrupted call and the retry does not make the repeat differ; the
+task-text check before each job (below) refuses the job instead.
+
+A retried `dispatch` after an interruption at any step finds the task's
+group file whose group the server reports `open` or does not know. A file
+whose group is `finished` does not count. A group with a selection takes no
+more slots, so the client removes its file once the server reports the
+selection; after a selection that chose no attempt, a new
+`dispatch(task, workers)` makes a new group. A `finished` group with no
+selection keeps its file for `add_group_jobs`. The server allows a new
+group while the finished one has no selection; `add_group_jobs` on the
+finished group is then refused, so at most one group is `open`. If the
+retry's arguments equal the file's, it repeats
+`create_group` with the same id (idempotent) and goes on from the lowest
+`planned` slot. If they differ, the dispatch is refused with the file's
+path and its arguments: the lead repeats the dispatch with those
+arguments, or calls `cancel_job(<group id>)`, which abandons the group or,
+when the server does not know it, deletes the file. Without this check, a
+later dispatch on the task would silently run the old file's workers and
+prompt. An interruption inside step 5 is the single-job case and is
+settled as today ("Interrupted tool calls"); its release carries
+`not_started`, so the slot returns to `planned` with a start failure, and
+the resume pass leaves it for the lead.
+
+#### Which repository a group pushes to
+
+The repository is chosen once, at step 2, by today's rules for a single
+dispatch (`dispatch.rs:1763-1811`): the latest non-group handoff's `repo`
+when the task has a handoff, else the dispatch's `repo_url`, else the
+project's repository. `repo_url` is accepted with `workers` under the same
+rule as with `worker`: it is refused when it differs from the latest
+handoff's repository (`dispatch.rs:1763-1774`), and used when the task has
+no handoff. `handoff: none` changes only what the prompt carries, not the
+repository: when the latest handoff's repository differs from the
+project's, the group uses the handoff's, as a single dispatch does, and a
+lead who wants the other repository cannot get it through a group.
+
+The group file stores the repository's URL. For each job, `prepare` finds
+the remote whose fetch URL is that URL (`find_remote`,
+`dispatch.rs:3666-3674`), fetches from it, and sets `spec.remote_url` to
+the URL, as it does today for a task with a handoff or a project
+repository. Storing a remote name instead would let a remote that an
+earlier job's worker re-pointed (`git remote set-url`) carry the next job's
+push elsewhere.
+
+In stage 1 every job of a group runs in the same shared repository, so
+each worker after the first runs with whatever the earlier workers left in
+`.git/config`. That is the case AB-191 and AB-192 already cover between
+unrelated jobs on one repository, and each group job goes through the same
+checks, because each is a separate `prepare` and spawn:
+
+- at `prepare`, `find_remote` fails if no remote fetches from the URL (a
+  remote re-pointed by `set-url` or `url.<base>.insteadOf`);
+- at spawn, the supervisor checks that `spec.remote` still fetches from
+  `spec.remote_url` (`supervisor.rs:2353-2362`), then `check_push_config`
+  (`dispatch.rs:2461`, called at `supervisor.rs:2366`) refuses a
+  `pushurl`, `pushInsteadOf`, `remote.pushDefault` or
+  `branch.<b>.pushRemote` that client.toml's `[push]` does not list.
+
+A refusal at `prepare` is a refusal for the resume pass and stops it for
+the group; a refusal at spawn ends in `failed_start`, so the slot returns
+to `planned` with a start failure and is left for the lead.
+
+#### What a group job takes from the group
+
+`prepare` (`dispatch.rs:1737-1930`) reads `claim.latest_handoff` for the
+base, the remote branch, the remote and `remote_url`, the prompt, the
+prompt's sources (`dispatch.rs:1114-1119`), and `base_code`, the `code` of
+every failure handoff the supervisor writes. For a group job each of these
+comes from the group file: the base commit, the repository URL (and from
+it the remote and `remote_url`, above), the stored prompt
+text with its template name and version, the stored prompt authors, and a
+`base_code` of `{repo, commit: <base>}` with no branch. The branch is
+section 3's.
+
+Every job gets the stored prompt text, so a client upgrade during a group
+does not change the prompt. Before each job the client compares the task
+text's sha256 with the group's. If the title, body or acceptance criteria
+changed, the job is refused with that reason, and the lead abandons the
+group or restores the text.
+
+#### The result
+
+```json
+{
+  "group": "<group id>",
+  "task": "AB-518",
+  "base": {"repo": "<url>", "commit": "<sha>"},
+  "jobs": [
+    {"id": "<job id>", "slot": 0, "worker": "claude", "branch": "task/ab-518-<group id>-<job id>", "phase": "running"}
+  ],
+  "planned": [{"slot": 1, "worker": "pi-local"}]
+}
+```
+
+#### The next job
+
+The client's background loop that resumes parked experiment tasks
+(`experiment.rs`, `resume`) gains a second pass, for every project and not
+only those in `[resume.projects]`. For each group file whose `profile` and
+`client_config` match this client's (the session and socket parts of the
+dispatcher id are not compared, so a lead that ends its session leaves the
+group to the next client on the same profile), it dispatches the lowest
+`planned` slot with no `start_failures` when all of these hold: the group
+is `open`; the task is not done or canceled; the task's `lease_actor_id` is
+null; no slot is `claimed`; and the previous job of the group is `done`
+with no `release.pending.json` or `attempt.pending.json` left. A slot whose
+start failed is left for the lead, who dispatches it with `dispatch(task,
+group)` once the cause is fixed, so a failure that repeats (an unreachable
+base, a missing worker program, a branch name over the limit) is not
+retried every interval. A slot still `claimed` while the task's
+`lease_actor_id` is null, and whose job is `done` or has no control
+directory in this state directory, stops the pass, and `job_status` on the
+group names it with its `start_failures`; the lead replaces it. The control
+directory is created before the claim (`dispatch.rs:1015`), so a slot
+claimed with no control directory is one whose dispatch abandoned the job
+after the claim: a claim whose response was lost (`dispatch.rs:1042-1045`),
+or a `release_prior` or supervisor-did-not-start release whose result was
+discarded (`dispatch.rs:1063-1068`, `1390-1395`). A release that got no
+response and was not kept leaves the same state with the job `done`.
+
+Every update of a group file (the resume pass's stop and errors, a pending
+`request`, removal) is a read-modify-write made under a lock file of its
+own, `<state_dir>/groups/<id>.lock`, written to a temporary file and
+renamed, so two clients on one state directory do not overwrite each
+other's fields. It is not the task lock (`take_task_lock`,
+`dispatch.rs:1246`), because a running job's supervisor holds that until
+the job ends, and a cancel or an added slot must not wait for it. The
+`.lock` file is not deleted with the group file (the client's `gc` removes
+it once the task is done; implementation task 3), so every client locks the
+same file; an update that finds no group file under the lock writes
+nothing, so a removed group file is never recreated. The group lock is
+never held while taking the task lock or while waiting on the server.
+
+For `add_group_jobs`, the client writes a new `request` id with the call's
+arguments into the group file before the call, reuses it when a retried
+`dispatch(task, group, workers)` has equal arguments, and removes it when
+a response arrives. A later deliberate call with the same arguments
+therefore gets a new id and adds slots. A `dispatch(task, group, workers)`
+whose arguments differ from a pending `request` is refused, naming the
+pending request and its arguments, because that request may have added
+slots on the server; the lead repeats the pending call first.
+
+The pass records every error its dispatch returns in the group file, with
+the job id when there is one, and `job_status` on the group shows the
+newest. A refusal (the task text's hash changed; a worker's environment,
+token or gateway token file is missing, `dispatch.rs:888-910`; "already
+has a job on this machine", `dispatch.rs:940-956`; no remote fetches
+from the group's repository URL) also stops the pass for
+that group until the lead's next `dispatch(task, group)`. The stop is a
+field in the group file, so every client on the state directory sees it,
+and the lead's `dispatch(task, group)` clears it. An "already has a job"
+refusal that names a job of the same group is not a stop: it means another
+client's pass on the same state directory dispatched the slot first, and
+the pass skips the group for this interval. An error with no
+response from the server, such as a failed `whoami` during an outage, is
+retried at the next interval, as is any other local error, such as "job
+<id> is being recovered" (`dispatch.rs:948`) or a task-lock timeout. A
+group whose task is done or canceled, or
+whose group is abandoned, has its file removed.
+Without a running client, the lead calls `dispatch(task, group)`; any
+client of the same state directory can, because the group file is there.
+With `[resume] interval_minutes = 0` (`config.rs:341-348`) the loop does not
+run, so neither pass runs and the lead dispatches each slot.
+
+When every slot is `ended`, `canceled` or `replaced`, the server sets the
+group `finished`.
+
+`max_jobs`: each job counts against its worker's cap and queues as today
+(subsection 4 of "Job supervisors"). Stage 1 runs one job of a group at a
+time, so a queued job delays only its group.
+
+`wait_job` and `job_status` accept a group id and return the group: its
+base, its state, every job's view and the planned slots. `wait_job` on a
+group id returns when the group is not `open`; when the group needs the
+lead (the resume pass is stopped for it, its lowest `planned` slot has
+`start_failures`, a `claimed` slot has stalled as above, or
+`interval_minutes` is 0 with no job of the group running and a `planned`
+slot left); when any job of the group ends after the call;
+or at its timeout, whichever is first. The view says which.
+
+#### Canceling a group
+
+`cancel_job` accepts a group id. For a group it:
+
+1. calls `abandon_group(group, "canceled by <caller>")`. With a job
+   running, the group becomes `abandoning` and the server refuses the next
+   slot's claim from then on, so no client's resume pass or `dispatch(task,
+   group)` can start another job, whichever machine or session it runs in;
+2. cancels the group's running job, if its control directory is in this
+   state directory, as `cancel_job` does for a job id, and waits up to 60 s;
+3. returns the group's view. When the job has released, the server has
+   already applied the abandon in the release's transaction, and the group
+   is `abandoned`.
+
+On a `finished` group with no selection, `cancel_job(<group id>)` calls
+`abandon_group` and has no job to cancel. With the task's `lease_actor_id`
+null the group becomes `abandoned` and every client removes its group
+file. With it set the refusal is returned and the file is kept; the lead
+repeats the cancel after the lease ends. A lead uses this to close a
+group it will not select from: the group then takes no `add_group_jobs`,
+and `select_attempt` is still allowed on it (section 5). On a group with a
+selection, `cancel_job` is refused; there is nothing left to cancel.
+
+A running job on another machine's state directory is not canceled; the
+returned view names it, and the group stays `abandoning` until that job
+releases or its lease is swept. When a sweep applies the abandon, the
+`group_abandoned` event follows `lease_expired`, so the job's lease check
+(`lease.rs`, `allowed`) reports the lease lost and the job does not
+re-claim; it ends as a job whose lease was lost does today. A canceled
+job's release carries
+`job_outcome: canceled` if its worker had not started, else the worker's
+handoff ends the slot as today. Every client removes its group file once
+the server reports the group `abandoned`. A group id the server does not
+know (a group file whose `create_group` never got a response and was never
+repeated) has its file deleted.
+
+Group state transitions for a cancel, and for a `finished` group:
+
+| From | Event | To |
+|---|---|---|
+| `open`, `lease_actor_id` null | `abandon_group` | `abandoned`; `planned` slots dropped; `group_abandoned` |
+| `open`, `lease_actor_id` set | `abandon_group` | `abandoning`; no task event |
+| `abandoning` | any transaction that clears the task's lease (section 1), or a repeated `abandon_group` once `lease_actor_id` is null | `abandoned`, even if the last slot ended in the same transaction; `planned` slots dropped; `group_abandoned` in the same transaction |
+| `abandoning` | first claim of a `planned` slot, `add_group_jobs` | refused |
+| `abandoning` | re-claim by the `claimed` slot's own job | accepted |
+| `finished`, no selection, `lease_actor_id` null | `abandon_group` | `abandoned`; `group_abandoned` (no slot is `planned`, so none is dropped) |
+| `finished`, no selection, `lease_actor_id` set | `abandon_group` | refused; the lease may be a `pickup` or a single dispatch (allowed once the group is `finished`), or a group job whose slot ended by its attempt upload while its release has not reached the server, and the event would end that holder's lease check |
+| `finished`, no selection, `lease_actor_id` null, no other `open` or `abandoning` group | `add_group_jobs` | `open` (section 4) |
+| `finished` or `abandoned`, with a selection | `abandon_group`, `add_group_jobs` | refused |
+| `abandoned` | `add_group_jobs` | refused |
+
+The race this closes: with only a job-id cancel and an `abandon_group`
+refused while the task is leased, a lead's `cancel_job(job)` followed by
+`abandon_group` leaves a gap after the job releases, in which a resume pass
+dispatches the next `planned` slot.
+
+### 3. Branches
+
+Every group job's local and remote branch is `task/<ref>-<group id>-<job
+id>`, created at the group's base with `git worktree add -b <branch>
+<base>`. A group job never pushes to `task/<ref>` or to the handoff's
+branch. Job ids are unique, so two jobs of one task never collide, and
+every push makes a new branch, so `choose_push`'s `Replace` and `Side`
+plans (`dispatch.rs:2598-2617`) do not arise.
+
+The group id in the name, which starts with `g`, separates a group job's
+branch from a single job's side branch, `<remote_branch>-<job id>`, which a
+single job pushes when the remote branch moved. With group and job ids of
+about 30 bytes each, the name stays under `MAX_JOB_BRANCH_LEN`, 120 bytes
+(`shared_state.rs:569`), for a ref of up to about 50 bytes; a longer ref
+fails the dispatch as today. `side_branch_name` (`supervisor.rs:3608-3617`)
+calls `strip_job_suffix` (`supervisor.rs:3621-3629`) in a loop, then
+appends the job's id. On `task/<ref>-<group id>-<job id>` the first call
+strips the trailing job id. The second call stops at the group id: its
+last four `-`-separated parts have the job id's form, but `is_job_id`
+(`shared_state.rs:750-768`) requires the first part to be hex, and the
+group id's first part starts with `g`. So the loop leaves
+`task/<ref>-<group id>`, and appending the job id gives back the group
+job's own branch: every side push (the stop path, finish and recovery)
+goes to that branch. That is the right target for a group job, which owns
+its branch; implementation task 3 tests it. The job-branch record's merge is
+`refs/heads/<branch>`, which the record rule's first clause
+(`shared_state.rs:782`, `branch == m`) already matches. `complete`'s local
+deletes already cover `task/<ref>-*`.
+
+#### Attempts are not independent
+
+A worker can read what another job of its group produced, by three routes.
+None of them is closed in either stage.
+
+Git. A later job of a group runs after the earlier jobs have pushed, in the
+same shared repository. After its push, a group job's supervisor, in its
+end-of-job cleanup after the release and the attempt upload, detaches its
+worktree's HEAD if the worktree is kept, and deletes the local branch and
+its remote-tracking ref; git refuses to delete a branch checked out in a
+worktree. That removes the branch from `git branch -a` until the next
+fetch, and no further. A later worker's `git fetch` with the default
+refspec (`+refs/heads/*:refs/remotes/<r>/*`) brings every earlier slot's
+branch back; `git ls-remote` lists them; and a kept worktree's HEAD keeps
+its commits visible to `git log --all` until the worktree is removed.
+
+The filesystem. Every job's directory is a sibling under
+`<state_dir>/jobs/<id>` (`jobfiles.rs:616-617`), and the worker is given its
+own as `AUTOBAHN_JOB_DIR` (`dispatch.rs:1182`), so its parent lists every
+other job. The worktree and `trajectory/` are inside the job directory
+(`dispatch.rs:974`, `1880`). The worker runs as the user with no sandbox
+(`shared_state.rs:9-10`), and an ended job's worktree and `trajectory/`
+stay on disk until the gc retention removes them (`gc.rs:20-38`, rules 4
+and 5). So a later worker can read an earlier worker's whole transcript,
+not only its code. In stage 2 it can also read a running sibling's
+transcript as it is written.
+
+The server. A worker's token reads the task's history, handoffs and
+attempts (`get_task`, `list_handoffs`, `list_attempts`; these check only
+the caller's customer visibility, `tasks.rs:141-154`), and would read
+`get_group`, so a later worker can read an earlier job's handoff and its
+branch name. A Claude Code worker also has the MCP servers of the profile
+it runs in, and calls them as the profile's actor, which can be the lead's
+own (`docs/design.md:1231-1236`), so the server cannot tell those reads
+from the lead's. The same route allows writes: a worker running in the
+lead's profile can call the `autobahn` server's `abandon_group` as the
+group's creator, or `review_attempt` on an earlier slot's attempt. The
+worker's own autobahn-client refuses `cancel_job` (section 2,
+implementation task 3), which covers only that client. `select_attempt`
+is refused while a job holds the lease (section 5).
+
+So in stage 1 the order of the jobs can change their results: the second
+worker can see, and copy or avoid, the first worker's solution. Stage 2
+starts the jobs together, which removes the git and server routes until the
+first sibling ends and pushes, and opens the live filesystem route. The
+existing twin pairs have the same exposure: their jobs are siblings in one
+state directory and push to one repository.
+
+What was considered to narrow it, and why it is not in stage 1:
+
+- Per-group job directories with mode 0700. Every worker runs as the same
+  user as every other job and as the client, so file permissions do not
+  separate them. Separating them needs a user or a container per job,
+  which autobahn does not have. That is a sandbox, outside this design.
+- Removing an ended slot's worktree and `trajectory/` before the resume
+  pass starts the next slot. It narrows the filesystem route in stage 1
+  only, leaves the git and server routes, and does nothing in stage 2.
+  Other copies stay: the job's `worker.log`, which gc keeps (`KEEP`,
+  `gc.rs:70-77`), and, for a Claude Code worker, the session Claude Code
+  saves under its profile's `projects/` directory, named from the working
+  directory, which contains the job id; the documented worker command
+  (`config.rs:23`) does not pass `--no-session-persistence`. I have not
+  checked that Claude Code saves the session in `-p` mode. The worktree can
+  be removed only after gc rule 5's check for uncommitted or unpushed work
+  (`gc.rs:22-31`). For a project not opted in to training the server
+  stores no trajectory (`training.rs:414-467`), so the removed trajectory
+  would be gone before anyone had read it. Owner question 3 offers it as
+  an option.
+- Pushing group jobs to a ref outside `refs/heads/` (for example
+  `refs/autobahn/groups/<group id>/<job id>`), which the default fetch
+  refspec does not cover. It stops only a fetch with the default refspec:
+  `git ls-remote` lists every ref, and `git fetch <remote> <ref>` fetches
+  one by name. Every reader of an attempt's `code.branch` assumes a branch
+  under `refs/heads/`: `prepare`'s fetch refspec (`dispatch.rs:1778-1781`),
+  `pickup`'s fetch, the job-branch record and `complete`'s deletes, so the
+  chosen attempt would have to be pushed again as a branch for its pull
+  request. I don't know whether every remote the client pushes to accepts
+  pushes outside `refs/heads/` and `refs/tags/`.
+- Refusing a worker actor's reads of an open group's handoffs and
+  attempts on the server. It does not close the server route: a Claude
+  Code worker reads through the profile's actor as well as its worker
+  token (above). It would close it only together with a rule that keeps a
+  worker from the profile's MCP servers.
+
+Detection instead. When the supervisor builds a group job's attempt, in
+the shared builder that finish and recovery both call (the
+`attach_trajectory` call at `supervisor.rs:1448`), it searches the job's
+trajectory files for the job id of every other job of the group. It reads
+those ids from the `group` field of every job's `state.json` in the state
+directory, which needs no server and covers every job of the group, since
+groups do not span state directories (non-goals). A sibling's job id is
+part of its branch name and its job directory's path, so a fetch's output,
+a listing of `<state_dir>/jobs`, a read of its files and a `get_task` or
+`list_handoffs` result each contain it. The group id is not searched: it
+is in the job's own branch name.
+
+The attempt records one entry `{job, sources}` in `sibling_refs` for each
+sibling id found, where `sources` lists each source in which the id
+appears at least once. A worker that reads a sibling's id through
+`get_task` and later fetches the sibling's branch gets `server` and
+`other`, and also `input` when the fetch names the branch. The sources
+are:
+
+- `input`: the id is in the input of a tool call that is not to a listed
+  MCP server (below), whatever came before it. `git show
+  origin/task/<ref>-<group>-<job>:src/x.rs` or a `cat` of a path under a
+  sibling's job directory names the id in its input even when its output
+  does not;
+- `server`: the id is in the result of a tool call named
+  `mcp__<server>__<tool>`, where `<server>` is in `autobahn_mcp_servers`
+  (default `["autobahn", "autobahn-client"]`, the names docs/agents.md
+  registers and the `mcp__autobahn__<tool>` naming it states at line
+  217). The client's own `job_status`, which lists recently finished
+  jobs, counts as `server`;
+- `other`: the id is in the result of any other tool call: every tool
+  whose name does not match the rule above, in any format, including a
+  shell command (`git fetch`, `ls`, a `curl` to the server's HTTP API), a
+  file read, and an `Agent` or `Task` subagent's result;
+- `unclassified`: the id is in the model's own text and no tool result
+  earlier in the trajectory contains it, or it is in a trajectory format
+  the client has no parser for. A restatement of an id the worker already
+  read in a tool result is not `unclassified`.
+
+A bare `git fetch` or `git pull` prints every new remote branch, earlier
+slots' branches included, so a worker that runs one gets `other` without
+reading the sibling's work. The reopen condition counts it, so it can fire
+on routine fetches. `other` alone cannot tell fetch output from a
+deliberate `ls` or a decorated `git log`; a deliberate `git show` of a
+sibling's branch or a `cat` under its job directory also records
+`input`.
+
+For pi-session-jsonl the client reads the tool name of each `toolResult`.
+I have not checked how pi names an MCP tool in its session file: the
+repository's only pi fixture
+(`crates/autobahn-types/tests/fixtures/pi-large-tool-result.jsonl`) has no
+MCP call, and the documented pi command passes `--no-mcp`
+(`config.rs:13`). Implementation task 3 captures a pi session with an MCP
+call, from a command without `--no-mcp`, and writes pi's rule from it;
+the search does not ship for pi-session-jsonl without that rule.
+
+`autobahn_mcp_servers` is a client.toml key at top level, with an optional
+per-worker override, because a worker's `command` can start it in
+another profile (for example through `env CLAUDE_CONFIG_DIR=<dir>`),
+whose MCP servers may have other names. A worker's `env` cannot do this:
+it lists names of variables copied from the client's own environment
+(`dispatch.rs:721-727`). Like every added
+key, a client.toml with it is refused by older clients, since `Config` is
+`deny_unknown_fields` (`config.rs:81`). When a profile registers the
+servers under other names that are not listed, their calls count as
+`other`, so the error over-reports `other`.
+
+`server` matches are expected: `get_task` returns the task's history by default
+(`mcp.rs:634`), and every `task_claimed` event carries the claiming job's
+id as `agent.session_id` (`tasks.rs:653`), so a worker that orients with
+`get_task` sees every earlier slot's job id. `sibling_refs` is `[]` when
+the search ran and found nothing, and `null` when it did not run (no
+trajectory, or an attempt outside a group). `get_group` and `groups.jsonl`
+carry it. The search runs in the client because the server keeps no
+trajectory for a project that is not opted in. A match means the
+sibling's id reached the worker's transcript, not that the worker used the
+sibling's work; a read whose input and output both lack a job id (`git
+log --all` without decoration, `git show <sha>`) is not found. In stage 1
+only earlier slots exist when a job ends, so an attempt in slot 0 cannot match.
+
+Reopen condition: among the attempts in slot 1 or later of the first 20
+groups, if more than one in ten has `input`, `other` or `unclassified` in
+any entry's `sources`, owner question 3 is asked again with the counts of
+attempts with each source and the lead's records of them. The lead reads
+each matching trajectory when it reviews the attempt and records what it
+found on the group. gc removes an uploaded job's `trajectory/` after
+`uploaded_retention_days` (gc rules 4 and 7, `gc.rs:15-21`, `40-49`),
+which is 1 day by default (`config.rs:398`). Every group job uploads an
+attempt, and rule 7 counts a job as uploaded whether or not the server
+stored the content, so for a project not opted in to training (where the
+server keeps no trajectory) a matching trajectory is gone about a day after
+its job ends. The lead therefore reads it when it reviews the attempt,
+within that day, or `uploaded_retention_days` is raised for the trial's
+projects.
+
+What stage 1 gives a consumer besides `sibling_refs`: each attempt in
+`get_group` and in `groups.jsonl` carries its `slot` and `started_at` (the
+slot's `claimed_at`, the time its job claimed it), so a consumer can
+detect order effects and compare first-slot attempts only. A lead can
+alternate the order of `workers` from one group to the next, so that each
+worker runs first in half of the groups.
+
+In stage 1 the jobs of a group do not overlap, so AB-193's warnings do not
+arise between them. In stage 2 they do, and AB-193 lands first.
+
+What `complete` with state `done` deletes, in addition to what it deletes
+today:
+
+- For every attempt of the task's groups that is not the chosen attempt of
+  the newest selection across the task's groups: the remote branch with
+  `git push --force-with-lease=<branch>:<attempt's commit> --delete`, and
+  the job worktree when clean. A branch whose tip moved since the attempt
+  was recorded is kept and named in a warning.
+- The chosen attempt's remote branch, when its work is in the default
+  branch by the three tests `complete` uses for `task/<ref>`.
+
+`select_attempt` deletes nothing, so a later selection can still name any
+attempt and `pickup` can fetch its branch. A task whose selection chose no
+attempt goes back to `ready` with its group branches in place; a later
+group adds more, and `complete` deletes all of them. A project that is not
+opted in to training stores no diff, so after `complete` a not-chosen
+attempt's code is gone from the remote's branches.
+
+### 4. Task state
+
+Each job moves the task as a single job does today: `claim_task` to
+`in_progress`, then to `review` when it succeeded, else to `lost_state` of
+the state it was dispatched from (`supervisor.rs:1024-1029`: `review` and
+`blocked` stay, anything else goes to `ready`). A `blocked` task can be
+dispatched and stays `blocked`, as today.
+
+So the task is in `review` after the first successful job, while later
+slots are still planned. The group's state says whether it is complete:
+
+| Group state | Meaning | Changes on |
+|---|---|---|
+| `open` | slots planned or running | `create_group`; `add_group_jobs` on a `finished` group |
+| `finished` | every slot `ended`, `canceled` or `replaced` | the server, when the last slot ends |
+| `abandoning` | a job is running; no slot will be started | `abandon_group` while the task's `lease_actor_id` is set (section 2, "Canceling a group") |
+| `abandoned` | no more jobs | `abandon_group` with `lease_actor_id` null, on an `open` group or a `finished` one with no selection; an `abandoning` group's lease ending; the task moving to `canceled` |
+
+While a group is `open`, between jobs the task has no lease, and these are
+refused by the server:
+
+- `claim_task` without the group's `group` and `slot`, so neither a single
+  `dispatch` nor a `pickup` claims the task between the group's jobs;
+- a move to `done` by any call (`complete_task`, `update_task`,
+  `release_task` with `force`).
+
+The same calls are refused while a group is `abandoning`; it becomes
+`abandoned` in the transaction that ends the job's lease, so no call can
+land between the two.
+
+A move to `canceled` by any call abandons the group in the same
+transaction. `get_task` shows the group and its state. These refusals
+apply only to a task with an `open` or `abandoning` group, which no task
+has today, so a
+single `dispatch` of any other task is unchanged. A lead who needs the task
+back abandons the group first.
+
+#### Re-running a job
+
+A job that failed for a reason outside the worker (a gateway outage, a full
+disk, a lost lease) is re-run with `dispatch(task, group, workers: [w],
+replaces: <job id>)`, which calls `add_group_jobs` and then dispatches the
+new slot:
+
+- Allowed while the group has no selection, and the replaced job's slot is
+  `ended` with a `failed` attempt or no attempt uploaded yet, `canceled`,
+  or `claimed` while `lease_actor_id` is null (the table in section 1).
+- The replaced slot becomes `replaced`, and the new slot records
+  `replaces_job_id`. The new job starts from the group's base with the
+  group's stored prompt.
+- The replaced job's attempt is kept, including one uploaded later from
+  `attempt.pending.json`; the export finds it replaced through its job id's
+  slot. It is still listed and can still be reviewed, and the export
+  leaves it out of pairs (section 7).
+- `group` with `workers` and no `replaces` adds slots for more samples and
+  reopens a `finished` group.
+
+Whether a failure was outside the worker is the lead's judgement. The
+server records only that the lead replaced the job.
+
+### 5. Choosing
+
+A new call, `select_attempt`, on the server and in autobahn-client. It is
+separate from `review_attempt` because a review judges one attempt and a
+selection compares the attempts of a group.
+
+```
+select_attempt(
+  group,
+  chosen: "<attempt id>" | null,
+  ranking?: [["<attempt id>"], ["<attempt id>", "<attempt id>"]],
+  reason: "<text>",
+  agent, model
+)
+```
+
+Rules, checked by the server:
+
+- The group is `finished`, or `abandoned` with at least one attempt.
+- The task's `lease_actor_id` is null (section 1).
+- The task has no other `open` or `abandoning` group.
+- Every attempt of the group that succeeded and is not replaced has a
+  review. Failed attempts need none.
+- `chosen`, when set, is an attempt of the group whose newest review is
+  `accept`. `null` means no attempt goes forward. It is allowed when no
+  attempt is accepted, and when the lead decides against every accepted
+  one; the reason says why.
+- `ranking` is an ordered list of tiers of accepted attempts, best first.
+  `chosen` must be in the first tier. A first tier with more than one
+  attempt is a tie: the attempts were judged equally good, and `chosen` is
+  the one that goes forward for another reason, which the reason gives.
+  Without `ranking`, the default is `[[chosen], [every other accepted
+  attempt]]`. Rejected and failed attempts rank below every accepted one
+  and are not listed.
+- `reason` is required, at most 4 KiB.
+- The caller has `can_accept` and is not an actor of any job in the group.
+  `can_accept` is false for an actor created with `token-create --worker`
+  (`crates/autobahn-server/src/main.rs:126-131`, `382`) and for any actor
+  that has recorded an attempt (`training.rs:484-491`), so a worker token
+  that recorded any attempt is refused by the first test. The second test
+  covers a worker token whose actor has not recorded one yet, and any
+  other actor that ran a job of the group.
+
+Effects, in one database transaction:
+
+- A row in `group_selections`. A later `select_attempt` on the same group
+  records a new row and the newest one counts, as for reviews, until the
+  task is `done` or `canceled`.
+- With a chosen attempt, a task handoff inserted directly (not through
+  `write_handoff`, whose lease rules do not fit a task nobody holds),
+  authored by the selecting actor: its code is the chosen attempt's
+  `{repo, branch, commit}`, and its body is a first line naming the group,
+  the chosen attempt and the reason, followed by the chosen attempt's
+  handoff body, cut to fit `MAX_HANDOFF_BYTES` (64 KiB, `handoffs.rs:65`)
+  with a line saying so. It is not a group handoff, so it is the task's
+  current handoff, and `pickup` and a later `dispatch` start from the
+  chosen commit with no change to either.
+- With `chosen` null, the task goes to `ready`. If the task's current
+  handoff is the one this group's previous selection wrote, a handoff at the
+  group's base replaces it, so the next job starts from the base.
+- An `attempt_selected` event with the group, chosen, ranking and reason.
+
+#### Reviewing the attempts
+
+The lead reviews each attempt without claiming the task: it fetches the
+attempt's branch from `get_group` or `list_attempts` and checks it out in a
+worktree of its own, then records `review_attempt` as today. `pickup` is
+refused while the group is `open`, and after it finishes `pickup` checks
+out the latest non-group handoff, not an attempt, so the delegate skill's
+review step that starts with `pickup` changes for a group (implementation
+task 8). A lead that claims the task anyway must release it before
+`select_attempt`, which is refused on a leased task.
+
+The lead then merges the chosen branch through a pull request from
+`task/<ref>-<group id>-<job id>`, and completes the task as today.
+
+### 6. Same-worker samples
+
+`samples: n` dispatches each listed worker `n` times. The jobs share an
+actor and a worker config; each has its own job directory, trajectory
+directory and branch.
+
+No per-job seed or temperature. `pi --help` lists `--model` and
+`--thinking` and nothing for sampling, and `claude --help` lists neither
+(checked 2026-12-14). Variation between samples comes from the inference
+server's own sampling. I don't know whether that is enough for useful pairs
+from local models at their configured temperature, and I have not checked
+whether a pi extension (`--extension`) can set sampling parameters.
+
+Reopen condition: after the first 20 same-worker groups, if more than a
+quarter of same-worker pairs have identical diffs, add per-job sampling.
+The likely route is the inference gateway (`docs/inference-gateway.md`),
+which already receives the job and task as headers and could set a seed
+per job.
+
+### 7. Export
+
+`training-export` writes a new file, `groups.jsonl`, one record per group
+with a selection, for opted-in projects:
+
+```json
+{
+  "group": "<id>", "project": "AB", "task": "AB-518", "state": "finished",
+  "base": {"repo": "<url>", "commit": "<sha>"},
+  "prompt": "<text>", "prompt_sha256": "<hex>",
+  "prompt_template": {"name": "autobahn-dispatch", "version": "<hex>"},
+  "selection": {
+    "chosen": "<attempt id>",
+    "ranking": [["<id>"], ["<id>"]],
+    "reason": "<text>", "selected_by": {"agent": "...", "model": "..."}
+  },
+  "attempts": [
+    {
+      "attempt": "<id>", "job": "<id>", "worker": "pi-local",
+      "slot": 1, "started_at": "<rfc3339>", "sibling_refs": [],
+      "agent": "pi", "model": "<model>", "served_models": [], "model_mismatch": false,
+      "outcome": "succeeded", "error": null, "replaced_by": null,
+      "commit": "<sha>", "branch": "task/ab-518-<group id>-<job id>",
+      "verdict": "accept", "unsupported_claims": 0,
+      "chosen": true, "tier": 0, "excluded": false,
+      "trajectory_format": "pi-session-jsonl",
+      "system": "...", "tools": [], "messages": [],
+      "conversion_skipped": null,
+      "diff": "<text>"
+    }
+  ]
+}
+```
+
+- `messages`, `system` and `tools` come from the converters `sft.jsonl`
+  uses, so pi trajectories (`pi-session-jsonl`) and Claude Code streams
+  (`claude-stream-json`) are both handled, with the skip rules in
+  "Exporting". A trajectory the converter skips is exported with `messages`
+  null and `conversion_skipped` set to the same reason as the manifest's
+  `sft:` keys. `--raw-trajectories` adds the stored trajectory text. One
+  attempt that fails to convert does not drop the group.
+- `sibling_refs` is section 3's list of entries (`{job, sources}`) for other
+  jobs' ids in the attempt's trajectory, `null` when the search did not
+  run.
+- `tier` is the attempt's index in the ranking, null for a rejected or
+  failed attempt.
+- `--exclude-model` and the prompt check apply per attempt: an excluded
+  attempt is listed with its metadata, without `messages` or `diff`, and
+  with `excluded` true.
+- A group is written when it has a selection, whatever its state. An
+  `abandoned` group can have one (section 5 allows `select_attempt` on an
+  abandoned group with at least one attempt), and its record carries
+  `"state": "abandoned"`, so a consumer can drop it; its attempts are as
+  comparable as a finished group's, since they share the base and prompt.
+- The manifest counts groups written and groups skipped by reason (`no
+  selection`).
+
+`dpo_attempts.jsonl`: attempts with a `group_id` leave the existing pass,
+which pairs by task, base and `prompt_sha256` and would otherwise pair
+replaced and failed attempts (`is_bad` counts any rejected attempt,
+`dataset.rs:267-269`). A second pass makes their pairs from the newest
+selection: the higher of two attempts in different tiers, or an accepted
+attempt against a rejected one that succeeded and is not replaced, is
+`chosen`. The chosen side must also pass `is_good` (`dataset.rs:258-264`),
+as in the existing pass: succeeded, accepted by its newest review, its
+handoff's claims checked, none unsupported. The verdict alone is not
+enough, because a selection says which attempt was better, not that its
+handoff's claims hold. The rejected side needs only its place in the
+ranking, or a `reject` verdict. A selection whose higher attempt was
+reviewed without claims therefore gives no DPO pair; `groups.jsonl` still
+has it. Ties, replaced attempts and failed attempts form no pair. The
+existing requirement that both conversations start with the same system
+prompt, user message and tools still applies, so a Claude Code attempt and
+a pi attempt never form a pair there. `groups.jsonl` carries those
+comparisons for a consumer that builds its own pairs.
+
+Two pi attempts share a system prompt only if the paths in it match. pi's
+system message includes the working directory, and the client replaces the
+job's worktree path with `/workspace` before upload
+(`WORKDIR_PLACEHOLDER`, `dispatch.rs:113`, applied at
+`dispatch.rs:3090-3091`), so attempts from different job directories
+compare equal. Implementation task 6 tests this.
+
+For reading without the admin export, the server's MCP gains
+`list_groups(project?, task?, state?)` and `get_group(group)`, returning the
+group, its slots (with `slot` and `claimed_at`) and jobs, their attempts'
+ids, outcomes, code (repository, branch and commit), `slot`, `started_at`,
+`sibling_refs` and newest verdicts, and the newest selection, with no prompt, trajectory or diff. `catch_up` gains the
+kinds `group_created`, `group_abandoned` and `attempt_selected`. The web
+UI's task page shows the group.
+
+### 8. Migration
+
+The existing `trial-twin` tasks stay as they are, and no tool links them. A
+twin and its original are two tasks whose prompts differ in the ref, the
+title and the body's first line, and whose attempts have different
+`task_id`s, so a link could not make them a group under the rules above and
+they could not form pairs in either export file. The label and the title
+suffix already identify a pair for the trial's own records. Reopen
+condition: if the twin results are needed as `groups.jsonl` records, write a
+one-off script that builds them from the twins' attempts by title.
+
+New trial problems use group dispatch once stage 1 ships, and the trial
+stops creating twins.
+
+Rollout: the server first, then the clients. An older client ignores
+groups: it dispatches single jobs as today, and its `complete` does not
+delete group branches. A newer client against an older server fails at
+`create_group` before any claim; the server's refusal is a response, so
+the client deletes the group file it wrote at step 3, and the task and the
+state directory are unchanged.
+
+Upgrade notes:
+
+- Upgrade the server before any client.
+- Restart every client that shares a state directory together, lead
+  sessions included, and let supervisors started by the older binary
+  finish their jobs. Group jobs are written with schema 3 (section 1); an
+  older client or supervisor does not cancel, extend or recover them.
+  Single jobs keep schema 2 and are unaffected.
+
+### Stage 2: concurrent jobs
+
+Whether and when to build this is owner questions 1 and 2. Stage 2 starts the jobs
+together, so no job starts with a sibling's finished work already pushed;
+section 3's routes stay open between running siblings and after the first
+one pushes. The wall-time input is the
+twin pairs' task events ("Success criterion and non-goals"), and the
+decision can be revisited with stage 1's measured group wall times. Stage
+1's server schema, selection and export are reused; what changes is
+leasing, locking and recovery. Concurrent jobs touch every lease-gated call
+and the recovery design; the rules below are what it needs.
+
+#### Leases
+
+The task gets `lease_group_id`. Each `group_jobs` row gains `actor_id`,
+`lease_expires_at` (60 minutes, as `LEASE_MINUTES` in `dispatch.rs:80`),
+`handoff_id` and `attempt_id`. Stage 1's `claimed` state splits into
+`running` and `lost`, and `ended` records its outcome (`succeeded`,
+`failed`, `canceled`).
+
+`claim_group(task, group, jobs: [{job, slot, actor}])`, called by the
+dispatching client with the lead's token, claims every planned slot at once
+and takes the task's lease for the group. The task's `lease_actor_id` is
+that caller, which must not be any of the group's worker actors.
+
+- Every lease-gated call is refused on a task with `lease_group_id` set,
+  for every actor including the holder: `claim_task`, `write_handoff`,
+  `release_task` without `force`, `complete_task`, `log_progress` without
+  `job`, and `update_task` with a state. `release_task` with `force` by a
+  trusted actor that is not an actor of a job in the group ends every
+  running job as `lost` ("Interrupted dispatch").
+- `log_progress(task, note, job)` by the job's actor renews the job's
+  lease and sets the task's `lease_expires_at` to the latest live job
+  lease.
+- `end_job(task, job, outcome, handoff, idempotency_key)` writes the job's
+  group handoff and ends its lease. A repeat with the same key returns the
+  stored handoff id, so a lost response does not lead to a second handoff.
+  It is accepted from the job's actor for a `running` job, and for a `lost`
+  job whose group has no selection.
+- `reclaim_job(task, job)` by the job's actor revives a `lost` job whose
+  group has no selection, for a supervisor whose lease was swept while the
+  machine slept (the case S2 and S4 cover for single jobs).
+- The sweeper skips tasks with `lease_group_id` in its task pass, sweeps
+  job leases in a job pass (`running` to `lost`, event
+  `job_lease_expired`), and ends the group lease when no job is `running`.
+
+#### The lease check
+
+S1's classification from the task's history is rewritten
+over job events: own when the job's `job_claimed` event exists, no later
+`job_claimed` for the job by another session, no `job_ended` or
+`job_lease_expired` for it, and its row's actor is `worker_actor`;
+released when its `job_ended` exists (recorded by this job's key); only
+swept when the only later event is `job_lease_expired`. Every S13 row that
+involves a release gets a group counterpart in the tests.
+
+#### Locks
+
+Group jobs hold no task lock after `dispatch` returns. `dispatch`
+holds `task-<hex>.lock` from the unfinished-job scan until every job's
+control directory exists (each in phase `dispatching`, with the group id)
+and `claim_group` has returned. After that the server's group lease refuses
+a second dispatch, and the scan finds the group's unfinished jobs. A
+recovery process of a group job does not take the task lock. Sharing one
+lock description across the group's supervisors was considered and
+rejected: a recovery process started by a finder takes the lock through a
+new description (`supervisor.rs:618-622`) and would wait on the live
+siblings, then mark its own lease lost (`supervisor.rs:4738-4760`).
+
+#### Interrupted dispatch
+
+Control directories are written before
+`claim_group`. A retried `dispatch` finds jobs in `dispatching`. If
+`claim_group` was recorded and no job of the group started, the retried
+`dispatch` itself calls `release_task` with `force`, with the lead's
+token, the one that called `claim_group`, then goes on as today. A
+supervisor's recovery process does not make this call. It holds only its
+worker's token, and that token could make it: a worker actor is created
+with `token-create --worker`, which sets `can_accept` false and leaves the
+actor trusted unless `--held` is also given
+(`crates/autobahn-server/src/main.rs:120-137`, `378-384`), and
+`release_task` refuses `force` only to a held actor (`tasks.rs:748-752`).
+It must not, because a recovery process reads only its own job's state: it
+cannot tell that a sibling started, and a forced release ends every running
+job of the group as `lost` (above). So the server refuses `release_task`
+with `force` on a task with `lease_group_id` set from an actor of any job
+in the group, and the client does not send it from recovery. Recovery of
+such a job marks it not started and leaves the group lease to the retried
+`dispatch`, to the lead, or to the sweeper once no job lease is live.
+
+#### Task state
+
+The task moves when the last job ends: to `review` if any
+succeeded, else to `lost_state` of its prior state.
+
+### Implementation tasks
+
+To file in the dispatch workstream, in this order. Each gets its tests in
+its acceptance criteria when filed.
+
+1. Server: groups. Migration with `attempt_groups`, `group_jobs`,
+   `group_selections`, `attempts.group_id`, `attempts.sibling_refs` and
+   `handoffs.group_id`;
+   `create_group` and `add_group_jobs` (with `request` for idempotency),
+   each refused while `tasks.lease_actor_id` is set, and at most one `open`
+   or `abandoning` group per task; `abandon_group` with the `abandoning`
+   state, applied in the transactions that clear the task's lease (release,
+   forced release, sweep, `update_task` with a state, `complete_task`),
+   with a test that a first claim of the next slot is refused between a
+   job's cancel and its release; `group` and `slot` on `claim_task`, with
+   `claimed_at`, and a first claim refused while `lease_actor_id` is set,
+   while another slot of the group is `claimed`, or while the group is not
+   `open`; `job` and `job_outcome` on `release_task` and the slot
+   transitions; group handoffs and the group of an attempt derived from the
+   job id; the newest-handoff queries skipping group handoffs; the refusals
+   and the cancel rule of section 4; `abandon_group` on a `finished` group
+   with no selection (section 2's table); `get_task` showing the group. The
+   design text moves into `docs/design.md`.
+2. Server: `select_attempt` with the selection handoff, `attempt_selected`,
+   `list_groups`, `get_group`, the `catch_up` kinds.
+3. Client: group dispatch. `workers`, `samples`, `base`, `handoff`,
+   `repo_url` and `group`; the group file with the repository URL and the
+   dispatch's arguments, deleted when `create_group` is refused and kept
+   when it gets no response, and a retry with other arguments refused;
+   group-file updates under `groups/<id>.lock`, and `gc` removing the
+   lock file once the task is done;
+   every `prepare` input of section 2 taken from it, the remote found by
+   URL for each job; `cancel_job` on a group id (section 2, "Canceling a
+   group"), with a test that no next slot is dispatched by a resume pass
+   that runs between the cancel and the release; branch `task/<ref>-<group
+   id>-<job id>` from a commit, with the worktree detached and the local
+   branch and tracking ref deleted in end-of-job cleanup; `job` and
+   `job_outcome` on every release made before a worker ran, with dispatch's
+   start-timeout cancel marked apart from `cancel_job`'s; the resume pass's
+   recorded errors, its stop on refusals and retry on other errors, and its
+   stall report for a `claimed` slot whose job is `done` or has no control
+   directory; `group` and `group_slot` in `state.json` (schema 3 for group
+   jobs only, `upgrade_schema` limited to schema 1, and a test that a
+   schema-2 single job recovered by the newer binary keeps `stage1_owned`
+   false, and a test of an older client settling a group job in
+   `dispatching`) and on `Secure::claim`'s re-claim, with S2 and S4
+   re-claim rows in the tests; the next slot in the resume loop; `wait_job`
+   and `job_status` on a group id; `cancel_job` on a `finished` group; the
+   supervisor's `sibling_refs` search in the shared attempt builder, with
+   sibling ids from the state directory's `state.json` files; the
+   `autobahn_mcp_servers` key (top level and per worker), with a test
+   that a name outside the default is classified `server` once listed; a
+   captured pi session with an MCP call as the fixture for pi's rule; and
+   tests
+   that a trajectory containing an earlier slot's job id records it with
+   its sources, an id read through `get_task` and then restated by the
+   model records only `server`, `get_task` followed by a `git show` of a
+   sibling's branch records `server` and `input`, one containing only its
+   own branch name records `[]`, the
+   search runs for an attempt built by recovery, and an attempt built
+   while the server is unreachable still gets the full list; a test
+   that `cancel_job` with a group id is refused in a worker's client by
+   the existing `refuse_in_worker` check
+   (`crates/autobahn-client/src/mcp.rs:292-301`, called at `470`). Tests for
+   each release path (finish, the
+   fallback `write_handoff`, the stop path, recovery, a resumed
+   `release.pending.json`, an interrupted dispatch) showing the handoff
+   stored as a group handoff, including two samples of one worker actor.
+   Depends on 1.
+4. Client: re-run and added slots (`replaces`). Depends on 3.
+5. Client: `select_attempt`, and `complete`'s deletes for group branches.
+   Depends on 2 and 3.
+6. Export: `groups.jsonl`, group attempts out of the existing
+   `dpo_attempts.jsonl` pass and into the selection pass with `is_good` on
+   the chosen side, `slot`, `started_at`, `sibling_refs` and the group's
+   `state` on each
+   record, abandoned groups with a selection written, manifest counts,
+   and a test that two pi attempts from different job directories convert
+   to the same system prompt. Depends on 2.
+7. Web UI: the group on the task page. Depends on 2.
+8. Skills: the `delegate` skill's procedure for a group (dispatch, review
+   each attempt from its branch without `pickup`, select) and the lead
+   skills' handoff fields for groups.
+   Depends on 5.
+
+Stage 2 is not filed until the trigger in owner decision 2 (a median
+saving per group over 30 minutes) is met.
+
+### Owner decisions
+
+The owner answered the four questions below on 2026-12-14, each with the
+recommended option:
+
+1. Build stage 1 first.
+2. Build stage 2 when the median saving per group exceeds a limit the owner
+   sets, checked over the twin pairs and again over the first 20 stage 1
+   groups. The owner set the limit at 30 minutes (recorded with AB-535,
+   2026-12-14): stage 2 is built when the median saving per group, by the
+   pair rule of "Success criterion and non-goals", exceeds 30 minutes. The
+   lead reports each median with the number of pairs behind it.
+3. Accept stage 1 with controls: `slot` and `started_at` on every attempt,
+   the lead alternating worker order between groups, and `sibling_refs`
+   with section 3's reopen condition. Option 2 is not added to task 3.
+4. Default to `[[chosen], [every other accepted attempt]]`, and require a
+   full ranking when three or more attempts are accepted.
+
+### Owner questions
+
+The questions as they were put to the owner. Each lists its options,
+recommended first, with what each costs. Question 2 was asked only because
+question 1's answer was stage 1.
+
+#### 1. Which stage to build first
+
+AB-518 asks for attempts started together. Stage 1 meets the one base and
+the one prompt but not the simultaneous start.
+
+1. Build stage 1 (recommended). Cost: a group's wall time is the sum of
+   its jobs' spans plus up to one resume interval per job after the first
+   ("Success criterion and non-goals"), and the order effects of section
+   3. It changes no lease, lock or recovery path, and the twin workaround
+   stops once it ships.
+2. Build stage 2 directly. Cost: all of stage 1's server schema, selection
+   and export, plus a second lease kind (`lease_group_id` and per-job
+   leases, with `claim_group`, `end_job`, `reclaim_job` and `log_progress`
+   with `job`); a refusal added to every lease-gated call; the sweeper's
+   job pass; the S1 lease check rewritten over job events, with a group
+   counterpart for every S13 row that involves a release; the lock change;
+   and AB-193 landed first. The trial keeps twin tasks until all of it
+   ships.
+
+#### 2. When to build stage 2
+
+The statistic is the median time stage 2 would save per group, over the
+pairs defined in "Success criterion and non-goals": for two jobs, at most
+the shorter job's span plus one resume interval. The lead can compute it
+for the twin pairs now from task events, client.toml and
+the lead's statement of each worker's engine, and for stage 1 groups once
+they exist, with the same pair rule. A ratio of stage 1 to stage 2 time is
+not used, because it mostly measures how equal the two spans are.
+
+1. Build stage 2 when the median saving over the twin pairs is above a
+   limit the owner sets, for example 30 minutes, and check again with the
+   median over the first 20 stage 1 groups, both with the pair rule
+   (recommended), each reported with the number of pairs it rests on.
+   Cost: the owner picks the limit; the 30 minutes is a placeholder, not
+   derived from anything. If most twin pairs overlapped, the twin median
+   rests on few pairs.
+2. Build stage 2 when the median stage 1 group span exceeds a fixed limit,
+   such as the time the trial allows for one round. Cost: the owner picks
+   the limit, and it ignores how much stage 2 would save.
+3. No wall-time trigger; build stage 2 only if question 3's answer
+   requires it. Cost: every group takes the sum of its jobs for as long as
+   groups are in use.
+
+#### 3. Whether stage 1's attempts are independent enough
+
+A worker can read another job's work through git, the filesystem (an
+earlier job's whole transcript, and in stage 2 a running sibling's) and the
+server (section 3, "Attempts are not independent"). Neither stage closes
+any of the three routes, and the existing twin pairs have the same
+exposure.
+
+1. Accept stage 1 with controls (recommended): `slot` and `started_at` on
+   every attempt, the lead alternating the worker order between groups,
+   and `sibling_refs` on every attempt with section 3's reopen condition.
+   Cost: a comparison can favour the later slot, and `sibling_refs` is the
+   only measure of it. It records that a sibling's id reached the
+   transcript and by which route, not whether the worker used the
+   sibling's work. The reopen condition does not count the server route:
+   a later worker that reads an earlier slot's handoff through
+   `list_handoffs` records only `server`, as one that called `get_task` to
+   orient does. A bare `git fetch` records `other` without any read of
+   the sibling's work, so the condition can fire on routine fetches. It
+   misses a read whose input and output both lack
+   a sibling job id (`git log --all` without decoration, `git show <sha>`).
+2. Option 1, and remove an ended slot's worktree and `trajectory/` before
+   the resume pass starts the next slot. Cost: it narrows the filesystem
+   route in stage 1 only, not git or the server, and not in stage 2.
+   `worker.log` stays unless the option also removes it, and a Claude
+   Code worker's saved session stays unless the worker command gets
+   `--no-session-persistence` (section 3). The
+   earlier trajectory is deleted before the gc retention, and for a project
+   not opted in to training the server has no copy, so it is lost.
+3. Require per-job isolation (a separate user or container per job, with
+   no access to the profile's MCP servers, and the server refusing worker
+   reads and writes of an open group) before the trial uses groups. Cost: a
+   sandbox design that does not exist and is not part of this one; the trial keeps twin tasks, with the same exposure, until
+   it ships.
+
+#### 4. How much ranking `select_attempt` requires
+
+1. Default to `[[chosen], [every other accepted attempt]]`, and require a
+   ranking that lists every accepted attempt when a group has three or
+   more accepted (recommended). Cost: one more refusal path, which a group
+   of two never meets; the lead ranks the larger groups.
+2. Always default. Cost: with three or more accepted attempts, every one
+   but the chosen lands in one tied tier, so no DPO pair forms among them
+   and `groups.jsonl` records no order among them.
+3. Always require a ranking of every accepted attempt. Cost: the lead
+   lists the attempts on every selection, including groups of two, where
+   the default is already a full ranking, and the refusal path applies to
+   every call.
+
 ## Attention and catch-up
 
 Two queries for someone returning to the tracker. Both are scoped
@@ -7159,10 +10578,11 @@ heading, the text of the first heading that has text, else empty; and
 `handoff.left_to_do`), `attempt_recorded` (outcome in `data`),
 `attempt_reviewed` (verdict in `data`), `lease_expired`, `doc_written`,
 `project_created`, `project_updated`, `project_renamed`,
-`workstream_created` and `workstream_updated`. The other
+`workstream_created`, `workstream_updated`, `group_created`,
+`group_abandoned` and `attempt_selected`. The other
 recorded kinds, `progress`, `lease_renewed`, `customer_created`,
-`training_opt_in_changed`, `training_changed` and `model_changed`, are left
-out. `holding` lists tasks with a live lease at `until`, with the holder.
+`training_opt_in_changed`, `training_changed`, `model_changed` and
+`group_jobs_added`, are left out. `holding` lists tasks with a live lease at `until`, with the holder.
 
 The window depends on `since` and `after_event`:
 
@@ -7206,14 +10626,17 @@ project, newest first and including progress notes, are in
 `GET /api/activity?customer=&project=&limit=` and in `project_brief`.
 
 There is no CLI subcommand for either query. `autobahn-server`'s CLI
-administers the database and has no caller identity; use the MCP tools or the
-JSON API with a token.
+administers the database and has no caller identity (the exception is
+`search-eval --user`, which evaluates search as a named user); use the MCP
+tools or the JSON API with a token.
 
 ## Docs and concurrency
 
 `write_doc` takes an optional `base_version`. If it is given and does not
 match the current version, the write fails with a conflict and the caller
-must re-read. Agents are told to always pass it.
+must re-read. Agents are told to always pass it. The design for shared
+agent memories on top of the same SQLite store is in
+[docs/memory.md](memory.md) (AB-585, not yet implemented).
 
 The server opens a pool of connections (8) over one SQLite file in WAL
 mode. Readers do not block the writer, but only one connection writes at
@@ -7238,6 +10661,73 @@ fails, the server logs a warning, serves the request, and the next request
 tries again. `token-list` shows the value: up to a minute behind, and more
 while writes fail.
 
+### Retrieval evaluation (`search-eval`)
+
+`autobahn-server search-eval` measures `Service::search_knowledge` retrieval
+against a TOML question file, running as `--user <HANDLE>` so admin status and
+customer visibility apply just as they do over MCP.
+
+Flags:
+- `--questions <FILE>`: path to the TOML question file.
+- `--user <HANDLE>`: user handle to search as.
+- `--k <N>`: cutoff rank `k` for recall@k and MRR@k (1..=100, default 5).
+- `--json`: print per-question results and totals as one JSON object instead of
+  a tab-separated table and summary.
+- `--db <DB>`: SQLite database path (global flag; refused if the file does not
+  exist so a typo does not create an empty database).
+
+Question file format:
+
+```toml
+[[question]]
+id = "deploy-steps"
+query = "how do I deploy the server"
+# optional scope, as in search_knowledge (`project` or `customer`)
+project = "WEB"
+# a hit on any one of these counts as found
+expect = [{ project = "WEB", path = "runbooks/deploy" }]
+
+[[question]]
+id = "onboarding-vpn"
+query = "new engineer vpn certificate"
+# customer-level doc
+expect = [{ customer = "acme", path = "onboarding/access" }]
+
+[[question]]
+id = "control-unrelated"
+query = "iOS push notification certificate"
+# empty expect marks a control: reported separately, not counted in recall
+expect = []
+```
+
+Unknown keys anywhere in the file, duplicate question `id` values, empty `id` or
+`query` fields, questions that set both `project` and `customer`, and `expect`
+entries that do not set exactly one of `project` or `customer` with a non-empty
+`path` are refused.
+
+Before running searches, `search-eval` resolves each question's scope
+(`Service::resolve_project` or `Service::resolve_customer`) and reads every
+expected doc (`Service::read_doc`) as `--user`, resolving project aliases to
+canonical keys. An expected doc that does not exist, that `--user` cannot
+see, or that falls outside the question's own `project` or `customer` scope
+fails as an error in the question file rather than being scored as a miss.
+
+`search-eval` asks `Service::search_knowledge` for `k` hits (`limit = k`), so
+repeated hits for one doc (for example section-level hits) consume slots in the
+returned list and reduce the number of distinct docs scored. Scoring
+(`autobahn_server::search_eval::score`) reads only `customer`, `project` and
+`path` from each `DocHit` and ranks by distinct doc (first appearance wins), so
+repeated hits for the same doc do not shift later distinct docs down. Per
+question it reports the 1-based distinct-doc rank of the first expected doc
+within top `k` (or `miss` / `control`) and the returned hit count; totals report
+scored question count, recall@1, recall@k, MRR@k, scored questions with zero
+hits, control count, and controls that returned hits.
+
+`search-eval` performs no database writes itself (it looks up `--user`'s human
+actor read-only via `Service::human_actor`), but opening the database through
+`Service::open` sets WAL mode and runs any pending migrations, so run it against
+a copy of a live database rather than the live file.
+
 ## MCP tools
 
 | Tool | Purpose |
@@ -7251,9 +10741,11 @@ while writes fail.
 | `create_task`, `update_task` | Task edits, including workstream and labels. Return an acknowledgement. A held actor's tasks and text edits are proposed; see "Intake gate". |
 | `accept_task` | Accept a proposed task at the `updated_at` the caller read, to `backlog` or `ready`. Refused for held actors and actors that cannot accept. See "Intake gate". |
 | `create_workstream`, `update_workstream`, `list_workstreams` | A project's goals. See "Workstreams and labels". Writes are refused for held actors; see "Intake gate". |
-| `claim_task`, `log_progress`, `release_task`, `complete_task` | Work on a task under a lease. `claim_task` returns the latest handoff; `release_task` accepts one. |
+| `claim_task`, `log_progress`, `release_task`, `complete_task` | Work on a task under a lease. `claim_task` returns the latest handoff; `release_task` accepts one. A dispatched job of an attempt group claims with `group` and `slot`, and releases with `job` (and `job_outcome` when its worker never ran); see "Attempt groups". |
+| `create_group`, `add_group_jobs`, `abandon_group` | An attempt group's record and slots, called by autobahn-client's dispatch. See "Attempt groups". |
 | `write_handoff`, `list_handoffs` | Checkpoint a task you hold, and read a task's handoffs. |
 | `list_attempts`, `review_attempt` | A task's worker runs, and a structured review of one. |
+| `select_attempt`, `list_groups`, `get_group` | Choose among an attempt group's attempts, and read groups, their attempts and the selection. See "Attempt groups". |
 | `search_knowledge`, `list_docs`, `read_doc`, `write_doc` | Knowledge base. |
 | `attention` | Everything waiting on a person across visible projects. See "Attention and catch-up". |
 | `catch_up` | Structured events since a time, an event id or your last catch-up, plus who holds what. See "Attention and catch-up". |
@@ -7272,6 +10764,7 @@ Write tools return an acknowledgement and never the text the caller sent:
 | `create_task`, `complete_task`, `accept_task` | `ref`, `project`, `title`, `state`, `priority`, `assignee`, `workstream`, `labels`, `lease_holder`, `lease_expires_at`, `updated_at`, `proposed`. No `body`, no `acceptance`. |
 | `update_task` | The same, and `changed`: the names of the fields the call set. |
 | `write_handoff` | `id`, `task`, `author`, `code`, `agent`, `created_at`. No `body`. |
+| `select_attempt` | `id`, `group`, `task`, `chosen`, `ranking`, `handoff_id`, `task_state`, `created_at`. No reason. |
 | `review_attempt` | `id`, `attempt`, `reviewer`, `verdict`, `findings` and `claims` as counts, `created_at`. No findings, claims or corrected handoff. |
 | `write_doc` | The doc summary (path, title, version). The body is not in the result. |
 | `claim_task`, `release_task`, `log_progress` | The whole task (`claim_task` also the latest handoff). The client reads the lease from them. |
@@ -7359,24 +10852,24 @@ The app:
 
 | Route | Page |
 |---|---|
-| `/` | One row per project, active or not: a status badge, tasks in backlog, ready, in progress, review and blocked, proposed tasks, attention items, last activity as a relative time, and notional spend over the period (`?days=`, default 30). Below the table, the three heatmaps across every visible project. Served by the Svelte app (`web/src/pages/Overview.svelte`, heatmaps in `web/src/lib/Heatmap.svelte`); the badge, its reason and the relative last-activity time are decided in Rust (`status_badge`, `rel_age`) and reach the page as data. |
-| `/p/{KEY}` | Board by state (backlog, ready, in_progress, review, blocked) with ref, title, priority, labels, assignee or lease holder, a `proposed` tag, and the creator when that actor is held; workstreams; recent activity; docs. A task with a workstream shows the workstream's name as a coloured label linking to `/p/{KEY}?ws={slug}`; the colour is the workstream's position by creation time (then slug) in a fixed ten-colour palette, the same on the board, legend and task page, so the first ten workstreams of a project never share one. `?ws={slug}` shows only that workstream's tasks, with a heading that links back to the unfiltered board; `?ws=-` shows the tasks with no workstream (`-` cannot be a slug, so `?ws=none` is a workstream whose slug is `none`); a slug that names no workstream in the project gives an empty board with a note, not an error. Each column shows up to 20 cards, by priority then last update, from one `search_tasks` call per column (not the brief's 100-task list); a column with more ends in a "+N more" link to `?state={state}`. `?state=` shows that one column with up to 500 cards and says so when it has more; it combines with `?ws=`, and a value that is not a column gives an empty board with a note. Column counts are the project's tasks per state, or the workstream's under `?ws=`. The workstreams table is a legend: each workstream's coloured label (goal on hover) with open and done counts, linking to the filtered board. Below the board and the legend, a usage section for the period (`?days=`, default 30; the period links keep a known `?ws=` and `?state=`): spend per day by kind (chart), spend by kind, by model and worker, the top 10 tasks by spend, and the three heatmaps for the project. Served by the Svelte app (`web/src/pages/Project.svelte`); the shell carries `ProjectData` (the board's columns and cards with each workstream's palette index, the legend, the usage `Report`, the heatmaps, the period links, the recent events and the docs). `workstream_colors` stays in Rust. |
+| `/` | One row per project, active or not: a status badge, tasks in backlog, ready, in progress, review and blocked (open proposed tasks left out), proposed tasks that are not research flags, open research flags, attention items, last activity as a relative time, and notional spend over the period (`?days=`, default 30). Below the table, the three heatmaps across every visible project. Served by the Svelte app (`web/src/pages/Overview.svelte`, heatmaps in `web/src/lib/Heatmap.svelte`); the badge, its reason and the relative last-activity time are decided in Rust (`status_badge`, `rel_age`) and reach the page as data. |
+| `/p/{KEY}` | Board by state (backlog, ready, in_progress, review, blocked), after an Inbox column of the open proposed tasks (left out of backlog), with ref, title, priority, labels, assignee or lease holder, a `proposed` tag, and the creator when that actor is held; workstreams; recent activity; docs. A task with a workstream shows the workstream's name as a coloured label linking to `/p/{KEY}?ws={slug}`; the colour is the workstream's position by creation time (then slug) in a fixed ten-colour palette, the same on the board, legend and task page, so the first ten workstreams of a project never share one. `?ws={slug}` shows only that workstream's tasks, with a heading that links back to the unfiltered board; `?ws=-` shows the tasks with no workstream (`-` cannot be a slug, so `?ws=none` is a workstream whose slug is `none`); a slug that names no workstream in the project gives an empty board with a note, not an error. Each column shows up to 20 cards, by priority then last update, from one `search_tasks` call per column (not the brief's 100-task list); a column with more ends in a "+N more" link to `?state={state}`. `?state=` shows that one column with up to 500 cards and says so when it has more; it combines with `?ws=`, and a value that is not a column gives an empty board with a note. The Inbox column shows only with neither `?ws=` nor `?state=`; its "+N more" links to `?proposed=true`, which shows the Inbox column alone with up to 500 cards; `?proposed=false` leaves it out. The links that clear `?ws=` or `?state=`, and a column's "+N more", keep a known `?proposed=`. Recent activity leaves out events of proposed tasks. Column counts are the project's tasks per state, or the workstream's under `?ws=`. The workstreams table is a legend: each workstream's coloured label (goal on hover) with open and done counts, linking to the filtered board. Below the board and the legend, a usage section for the period (`?days=`, default 30; the period links keep a known `?ws=`, `?state=` and `?proposed=`): spend per day by kind (chart), spend by kind, by model and worker, the top 10 tasks by spend, and the three heatmaps for the project. Served by the Svelte app (`web/src/pages/Project.svelte`); the shell carries `ProjectData` (the board's columns and cards with each workstream's palette index, the legend, the usage `Report`, the heatmaps, the period links, the recent events and the docs). `workstream_colors` stays in Rust. |
 | `/p/{KEY}/about` | The project's summary, rendered as markdown, and a link back to `/p/{KEY}`. Linked from the project page only when the summary is not empty. With an empty summary the page says "No summary." Served by the Svelte app (`web/src/pages/About.svelte`); the server renders the markdown and the page inserts it with `{@html}`. |
-| `/inbox` | Proposed tasks, newest first, across projects, with creator and the first 300 characters of the body. Served by the Svelte app (`web/src/pages/Inbox.svelte`). |
+| `/inbox` | Proposed tasks that are not research flags, newest first, across projects, with creator and the first 300 characters of the body; then a "Research flags" table, one row per project with its open flags, the age of the oldest and a link to `/p/{KEY}?proposed=true`. Served by the Svelte app (`web/src/pages/Inbox.svelte`). |
 | `/t/{KEY-N}` | Body, acceptance, handoffs (markdown), attempts with review verdicts and findings and each attempt's tokens and notional cost, usage totals with a link to the attempts table, history. A task with a workstream shows the workstream's label next to its state and priority, linking to the filtered board. |
 | `/d/{KEY}/{path}` | One project doc, rendered. Served by the Svelte app (`web/src/pages/Doc.svelte`) like the about page. |
-| `/activity?hours=N` | The catch-up feed for the last N hours (default 24, at most 720), newest first, 1000 events at most. `catch_up` pages oldest first and the page reads at most 20 pages of 1000: when the window has more events than that, it shows the 1000 events up to the last one read, not the newest, and says so. A `?hours=` that is not an integer answers 400; one outside 1 to 720 is clamped. Served by the Svelte app (`web/src/pages/Activity.svelte`). |
-| `/usage?days=N` | Notional spend over the last N UTC days, today included (default 30; 7, 30, 90 and 365 offered; 1 to 365 accepted): by project (attempts, reviews, lead sessions, the unattributed part of lead), per day by kind (chart), by kind, by model and worker, and the top 20 tasks by spend, each linked to `/t/{REF}`. |
+| `/activity?hours=N` | The catch-up feed for the last N hours (default 24, at most 720), newest first, 1000 events at most, leaving out events of proposed tasks (open or declined) before that limit. `catch_up` pages oldest first and the page reads at most 20 pages of 1000: when the window has more events than that, it shows the 1000 events up to the last one read, not the newest, and says so. A `?hours=` that is not an integer answers 400; one outside 1 to 720 is clamped. Served by the Svelte app (`web/src/pages/Activity.svelte`). |
+| `/usage?days=N` | Notional spend over the last N UTC days, today included (default 30; 7, 30, 90 and 365 offered; 1 to 365 accepted): by project (attempts, reviews, lead sessions, the unattributed part of lead), per day by kind (chart), by kind, by model and worker, and the top 20 tasks by spend, each linked to `/t/{REF}`; and the model scorecard for the same period (see "Rollups"). |
 
 JSON endpoints, beside the pages and under the same Host check, no token:
 
 | Route | Data |
 |---|---|
-| `/inbox.json` | The inbox's data, as embedded in `/inbox`: `items`, each with `reference`, `project`, `title`, `creator`, `created` and `excerpt`. |
+| `/inbox.json` | The inbox's data, as embedded in `/inbox`: `items`, each with `reference`, `project`, `title`, `creator`, `created` and `excerpt`, and `flags`, each with `project`, `count`, `oldest`, `oldest_age` and `href`. |
 | `/activity.json?hours=N` | The activity page's data, as embedded in `/activity`: `hours` (after clamping), `dropped_older`, `stopped_at` (the time of the newest event shown when the read stopped early, else null), `events_read_max`, `limit`, and `items`, each with `at`, `actor`, `kind`, `project`, `task`, `task_title`, `data`, `handoff_title` and `left_to_do`. Hidden projects' events are left out. |
 | `/p/{KEY}/about.json` | The about page's data: `key`, `name` and `summary_html` (the summary through `markdown::render`, or null when the summary is empty). A hidden or missing key answers 404. |
 | `/d.json/{KEY}/{path}` | The doc page's data: `title`, `project`, `path`, `version`, `updated_by`, `updated_at` and `html` (the body through `markdown::render`). The prefix is `/d.json/` because a doc path may itself end in `.json`. A hidden project or a missing doc answers 404. |
-| `/overview.json?days=N` | The overview's data, as embedded in `/`: `period` (`days`, `from`, `to`), `projects` (in page order; each with `key`, `name`, `customer`, `badge` with `label`, `class` and `reason`, the task counts, `proposed`, `attention`, `last_activity`, `last_activity_at` or null, and `spend_usd`) and `heatmaps` (as `/heatmaps.json`). Hidden projects are left out of the rows and the heatmap sums. |
+| `/overview.json?days=N` | The overview's data, as embedded in `/`: `period` (`days`, `from`, `to`), `projects` (in page order; each with `key`, `name`, `customer`, `badge` with `label`, `class` and `reason`, the task counts, `proposed`, `research_flags`, `attention`, `last_activity`, `last_activity_at` or null, and `spend_usd`) and `heatmaps` (as `/heatmaps.json`). Hidden projects are left out of the rows and the heatmap sums. |
 | `/usage.json?days=N` | The `/usage` page's figures. |
 | `/heatmaps.json` | The overview's heatmaps: events, completions, notional cost and tokens per UTC day over the last 365 days, across visible projects. |
 | `/p/{KEY}/usage.json?days=N` | The project page's usage section: `usage` (as `/usage.json`, for the one project, top 10 tasks) and `heatmaps`. A hidden key answers 404, like a missing one. |
@@ -7443,7 +10936,8 @@ in this order:
    waits on something else, so the owner cannot act on it yet: it counts
    once it is unblocked. The reason counts them as "N owner decision(s)" and
    "N proposed", in that order. `blocked` is not one of them; it is a later
-   rule.
+   rule. A research flag is not a `proposed` item (AB-545), so open flags do
+   not set this badge.
 3. With lead (indigo): no kind above, and at least one item of kind
    `review`, `failed_attempt`, `open_questions` or `lease_expired`, in that
    order in the reason. An `open_questions` item is a handoff's Open
@@ -7461,7 +10955,9 @@ in this order:
 4. Moving (green): at least one task in progress.
 5. Waiting (amber): at least one blocked task and nothing above.
 6. Ready (blue): at least one ready task with nobody on it.
-7. Quiet (grey): none of the above.
+7. Quiet (grey): none of the above. The counts these rules read leave out
+   open proposed tasks; a project whose only open tasks are research flags
+   reads "no open tasks, N research flags".
 
 Needs you and With lead count the attention list the page already reads,
 plus the tasks labelled `needs-owner` that are not done, canceled or
@@ -7480,7 +10976,8 @@ Limits: a board column shows 20 cards, and a `?state=` board 500; per project th
 
 ### Usage pages and heatmaps
 
-The usage pages are `/usage`, a usage section on `/p/{KEY}`, heatmaps and a
+The usage pages are `/usage` (which also has the model scorecard,
+`Scorecard.svelte`), a usage section on `/p/{KEY}`, heatmaps and a
 spend column on `/`, the JSON endpoints in the table above, and per-attempt
 cost on the task page. The code is `crates/autobahn-server/src/web/usage.rs`
 and the Svelte components `web/src/lib/UsageChart.svelte`, `UsageTables.svelte`

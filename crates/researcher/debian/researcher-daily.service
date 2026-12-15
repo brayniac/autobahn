@@ -1,0 +1,59 @@
+[Unit]
+Description=researcher daily run: fetch, judge, digest, feedback and post (daily.sh)
+Documentation=https://github.com/brayniac/autobahn/tree/main/crates/researcher
+After=network-online.target
+Wants=network-online.target
+# Start only with the instance disk mounted, when it is a mount unit (an
+# fstab entry). A digest directory outside /var/lib/researcher (config.toml's
+# digest) needs a drop-in that adds it to RequiresMountsFor and
+# ReadWritePaths; see the README, "Debian package". match digest creates its
+# directory, so a run with a digest share unmounted would write the digest
+# to the root file system, under the mount point, and record its flags as
+# reported.
+RequiresMountsFor=/var/lib/researcher
+
+[Service]
+Type=oneshot
+User=researcher
+Group=researcher
+# The instance directory: config.toml, the database, logs and, usually, the
+# profiles checkout. config.toml names the profiles and digest directories.
+Environment=INSTANCE=/var/lib/researcher
+# git reads its configuration from HOME. ssh reads keys, known_hosts and
+# its config from the home directory in the passwd entry instead, and
+# ProtectHome hides /home: for a pull over ssh, that home must be
+# /var/lib/researcher, or the checkout's core.sshCommand must name the key
+# and UserKnownHostsFile under /var/lib/researcher.
+Environment=HOME=/var/lib/researcher
+# Host settings for daily.sh (START, JOBS, WINDOW_DAYS). Not shipped by the
+# package, so upgrades never touch it.
+EnvironmentFile=-/etc/researcher/daily.env
+# Update the profiles before the run, for at most 10 minutes:
+# pull-profiles.sh runs git pull --ff-only in the git checkout that holds
+# the instance's profiles directory. The leading - ignores a failure or a
+# timeout: git's error goes to the journal and the run uses the profiles it
+# has.
+ExecStartPre=-/usr/bin/timeout 10m /usr/share/researcher/scripts/pull-profiles.sh
+ExecStart=/usr/share/researcher/scripts/daily.sh
+# A digest share mounted hard blocks I/O during an NFS outage until it
+# returns. A run is stopped 23 h after it starts, so a run started at 14:00 is
+# stopped before the next day's 14:00 start. A run started later (the retry
+# timer, a catch-up at boot, a manual start) that is still going at 14:00
+# makes that start do nothing. Verdicts stored before the stop are kept, and
+# the next run's digest reports the flags this one did not.
+TimeoutStartSec=23h
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/researcher
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native

@@ -210,12 +210,36 @@ pub struct ProjectRename {
     pub forced: bool,
 }
 
+/// A project's inbox: its open proposed tasks, which wait for accept_task
+/// or a decline and are left out of the brief's other lists and counts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct Inbox {
+    /// Open proposed tasks, research flags included.
+    pub tasks: i64,
+    /// When the oldest of them was created (RFC 3339); null if none.
+    #[serde(serialize_with = "ts::ser_opt")]
+    #[schemars(with = "Option<String>")]
+    pub oldest_task: Option<i64>,
+    /// How many of them are research flags: labelled `research-flag`,
+    /// created by an actor that files flags, and with a title, body,
+    /// acceptance and labels that no other actor has changed.
+    pub flags: i64,
+    /// When the oldest flag was created (RFC 3339); null if none.
+    #[serde(serialize_with = "ts::ser_opt")]
+    #[schemars(with = "Option<String>")]
+    pub oldest_flag: Option<i64>,
+}
+
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct ProjectBrief {
     pub project: Project,
-    /// Count of tasks in each state.
+    /// Count of tasks in each state, open proposed tasks left out (they are
+    /// in `inbox`).
     pub counts: std::collections::BTreeMap<String, i64>,
-    /// Open tasks ordered by state then priority.
+    /// The open proposed tasks; list them with search_tasks and
+    /// `proposed: true`.
+    pub inbox: Inbox,
+    /// Open tasks ordered by state then priority, proposed ones left out.
     pub open_tasks: Vec<Task>,
     /// The refs of `open_tasks` grouped by workstream: active workstreams by
     /// name (including ones with no open tasks), then done workstreams that
@@ -290,4 +314,218 @@ pub struct TaskDetail {
     /// The newest handoff, if any. Read this before starting work.
     pub latest_handoff: Option<Handoff>,
     pub history: Vec<Event>,
+    /// The task's attempt group: the one that is open or abandoning, else
+    /// the newest. None when the task has never had one.
+    pub group: Option<Group>,
+}
+
+/// State of an attempt group (docs/design.md, "Attempt groups").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupState {
+    /// Slots planned or running.
+    Open,
+    /// A job is running and no slot will be started; becomes abandoned when
+    /// the task's lease ends.
+    Abandoning,
+    /// Every slot ended, canceled or replaced.
+    Finished,
+    /// No more jobs.
+    Abandoned,
+}
+
+impl GroupState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GroupState::Open => "open",
+            GroupState::Abandoning => "abandoning",
+            GroupState::Finished => "finished",
+            GroupState::Abandoned => "abandoned",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "open" => GroupState::Open,
+            "abandoning" => GroupState::Abandoning,
+            "finished" => GroupState::Finished,
+            "abandoned" => GroupState::Abandoned,
+            _ => return None,
+        })
+    }
+
+    /// Open or abandoning: at most one such group per task.
+    pub fn is_live(self) -> bool {
+        matches!(self, GroupState::Open | GroupState::Abandoning)
+    }
+}
+
+/// State of one planned job of a group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SlotState {
+    /// Waiting for a job to claim it.
+    Planned,
+    /// A job claimed it and has not ended.
+    Claimed,
+    /// The job wrote its handoff or uploaded its attempt.
+    Ended,
+    /// The job was canceled before its worker started.
+    Canceled,
+    /// A later slot re-runs it.
+    Replaced,
+}
+
+impl SlotState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SlotState::Planned => "planned",
+            SlotState::Claimed => "claimed",
+            SlotState::Ended => "ended",
+            SlotState::Canceled => "canceled",
+            SlotState::Replaced => "replaced",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "planned" => SlotState::Planned,
+            "claimed" => SlotState::Claimed,
+            "ended" => SlotState::Ended,
+            "canceled" => SlotState::Canceled,
+            "replaced" => SlotState::Replaced,
+            _ => return None,
+        })
+    }
+}
+
+/// How a job that released before its worker ran ended. Sent on
+/// `release_task` by the client paths that release before a worker ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum JobOutcome {
+    /// Canceled by `cancel_job` before the worker started: the slot is
+    /// canceled and not run again.
+    Canceled,
+    /// The job did not start for another reason: the slot returns to
+    /// planned with a start failure.
+    NotStarted,
+}
+
+/// One planned job of an attempt group.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct GroupSlot {
+    pub slot: i64,
+    /// Worker name from the dispatching client's config.
+    pub worker: String,
+    pub state: SlotState,
+    /// The job that claimed the slot; None while planned.
+    pub job_id: Option<String>,
+    /// When the job claimed the slot (RFC 3339).
+    pub claimed_at: Option<String>,
+    /// The job this slot re-runs.
+    pub replaces_job_id: Option<String>,
+    /// Starts that failed before a worker ran.
+    pub start_failures: i64,
+}
+
+/// An attempt group: several dispatched jobs of one task from one base
+/// commit and one prompt.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct Group {
+    pub id: String,
+    /// Task reference, e.g. "WEB-12".
+    pub task: String,
+    pub state: GroupState,
+    /// Display name of the actor that created it.
+    pub created_by: String,
+    /// RFC 3339.
+    pub created_at: String,
+    pub repo: String,
+    pub base_commit: String,
+    /// The handoff the prompt carries, if any.
+    pub handoff_id: Option<String>,
+    pub prompt_sha256: String,
+    pub task_text_sha256: String,
+    /// Why it was abandoned, for an abandoning or abandoned group.
+    pub abandon_reason: Option<String>,
+    /// Whether a selection has been recorded.
+    pub selected: bool,
+    pub slots: Vec<GroupSlot>,
+}
+
+/// A group with its attempts and its newest selection.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct GroupDetail {
+    pub group: Group,
+    /// By slot. Read an attempt's content with list_attempts or the export.
+    pub attempts: Vec<GroupAttempt>,
+    /// The selection that counts; None until select_attempt records one.
+    pub selection: Option<Selection>,
+}
+
+/// One attempt of a group, without its prompt, trajectory or diff.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct GroupAttempt {
+    /// The attempt id, for review_attempt and select_attempt.
+    pub id: String,
+    pub job_id: Option<String>,
+    pub worker: Option<String>,
+    /// The slot its job filled.
+    pub slot: Option<i64>,
+    /// When its job claimed the slot (RFC 3339).
+    pub started_at: Option<String>,
+    pub outcome: AttemptOutcome,
+    pub code: Option<CodeRef>,
+    /// Other jobs' ids found in its trajectory; None when the search did not
+    /// run.
+    pub sibling_refs: Option<Vec<SiblingRef>>,
+    /// The newest review's verdict; None when unreviewed.
+    pub verdict: Option<Verdict>,
+}
+
+/// A sibling job's id found in an attempt's trajectory.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SiblingRef {
+    pub job: String,
+    /// Where it appeared.
+    pub sources: Vec<String>,
+}
+
+/// A recorded choice among a group's attempts.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct Selection {
+    /// The attempt that goes forward; None for none.
+    pub chosen: Option<String>,
+    /// Tiers of accepted attempt ids, best first; a tier of more than one is
+    /// a tie.
+    pub ranking: Vec<Vec<String>>,
+    pub reason: String,
+    /// Display name of the actor that selected.
+    pub selected_by: String,
+    pub agent: Option<String>,
+    pub model: Option<String>,
+    /// The task handoff written for the chosen attempt.
+    pub handoff_id: Option<String>,
+    /// RFC 3339.
+    pub created_at: String,
+}
+
+/// What select_attempt recorded. The reason is not repeated.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct SelectionAck {
+    pub id: String,
+    pub group: String,
+    /// Task reference, e.g. "WEB-12".
+    pub task: String,
+    pub chosen: Option<String>,
+    pub ranking: Vec<Vec<String>>,
+    /// The task's new current handoff: from the chosen attempt, or, with
+    /// none, at the group's base when this group's previous selection wrote
+    /// the current one.
+    pub handoff_id: Option<String>,
+    /// The task's state after the selection.
+    pub task_state: String,
+    /// RFC 3339.
+    pub created_at: String,
 }

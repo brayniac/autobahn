@@ -8,7 +8,7 @@ use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::model::{
-    DocSummary, Event, Handoff, HandoffAck, Project, ProjectBrief, Task, TaskDetail,
+    DocSummary, Event, Group, Handoff, HandoffAck, Inbox, Project, ProjectBrief, Task, TaskDetail,
     WorkstreamTasks, ts,
 };
 
@@ -140,6 +140,10 @@ pub struct TaskView {
     /// Brief only: events per kind over the whole history.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub history_counts: Option<BTreeMap<String, usize>>,
+    /// The task's attempt group: the open or abandoning one, else the
+    /// newest. Omitted when the task has never had one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<Group>,
 }
 
 impl TaskView {
@@ -150,6 +154,7 @@ impl TaskView {
             history: d.history,
             history_total: None,
             history_counts: None,
+            group: d.group,
         }
     }
 
@@ -172,6 +177,7 @@ impl TaskView {
             history,
             history_total: Some(total),
             history_counts: Some(counts),
+            group: d.group,
         }
     }
 }
@@ -182,6 +188,7 @@ impl TaskView {
 pub struct ProjectBriefShort {
     pub project: Project,
     pub counts: BTreeMap<String, i64>,
+    pub inbox: Inbox,
     pub open_tasks: Vec<TaskBrief>,
     pub by_workstream: Vec<WorkstreamTasks>,
     pub paused_workstreams: Vec<WorkstreamTasks>,
@@ -194,6 +201,7 @@ impl ProjectBriefShort {
         ProjectBriefShort {
             project: b.project,
             counts: b.counts,
+            inbox: b.inbox,
             open_tasks: b.open_tasks.into_iter().map(TaskBrief::from).collect(),
             by_workstream: b.by_workstream,
             paused_workstreams: b.paused_workstreams,

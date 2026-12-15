@@ -1,0 +1,25 @@
+# received 2026-12-07T20:47:21Z
+# GET https://oaipmh.arxiv.org/oai?verb=ListRecords&metadataPrefix=arXiv&set=cs&from=2026-12-06&until=2026-12-06
+HTTP/2 200 
+via: 1.1 google, 1.1 varnish, 1.1 varnish, 1.1 varnish
+content-type: text/xml
+server: Google Frontend
+x-cloud-trace-context: 61abd4487290a4ad9b1be40464fadd4f
+accept-ranges: bytes
+age: 74689
+date: Mon, 07 Dec 2026 20:47:22 GMT
+x-served-by: cache-lga-kjfk8660054-LGA, cache-lga-kjfk8660054-LGA, cache-lga-kjfk8660054-LGA, cache-bfi-kbfi7400043-BFI
+x-cache: MISS, HIT, HIT
+x-timer: S1796676442.036913,VS0,VE2
+content-length: 640
+
+<?xml version="1.0" encoding="UTF-8"?>
+<OAI-PMH xmlns="http://www.openarchives.org/OAI/2.0/" 
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://www.openarchives.org/OAI/2.0/ http://www.openarchives.org/OAI/2.0/OAI-PMH.xsd">
+    <responseDate>2026-12-07T00:02:33Z</responseDate>
+                <request verb="ListRecords" metadataPrefix="arXiv" from="2026-12-06" until="2026-12-06" set="cs">http://oaipmh.arxiv.org/oai</request>
+
+
+    <error code='noRecordsMatch'>The combination of the values of the from, until, set and metadataPrefix arguments results in an empty list.</error>
+</OAI-PMH>

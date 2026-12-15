@@ -66,11 +66,35 @@ fn claim_word(can_claim: bool) -> &'static str {
     }
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum OnOff {
+    On,
+    Off,
+}
+
+fn flags_word(files_flags: bool) -> &'static str {
+    if files_flags {
+        "files research flags"
+    } else {
+        "does not file research flags"
+    }
+}
+
 fn accept_word(can_accept: bool) -> &'static str {
     if can_accept {
         "can accept tasks"
     } else {
         "cannot accept tasks"
+    }
+}
+
+fn parse_k(s: &str) -> Result<usize, String> {
+    let k: usize = s.parse().map_err(|_| format!("invalid integer: {s:?}"))?;
+    let max = autobahn_server::search_eval::MAX_K;
+    if (1..=max).contains(&k) {
+        Ok(k)
+    } else {
+        Err(format!("k must be between 1 and {max}, got {k}"))
     }
 }
 
@@ -146,6 +170,21 @@ enum Cmd {
         agent: Option<String>,
         #[arg(value_enum)]
         claim: Claim,
+    },
+    /// Set whether an actor files research flags: on, and a proposed task it
+    /// created that carries the research-flag label, and whose title, body,
+    /// acceptance and labels no other actor has changed, is a flag, left out
+    /// of attention and the "Needs you" badge and counted in the brief's inbox
+    /// and the overview's research flags column. Off by default. Takes
+    /// effect on the next request; turning it off returns the actor's open
+    /// flags to attention as ordinary proposed tasks.
+    ActorFlags {
+        handle: String,
+        /// Agent name, e.g. claude-code. Omit for the user's own actor.
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(value_enum)]
+        flags: OnOff,
     },
     /// Set whether an actor may accept proposed tasks with accept_task:
     /// allow, or deny (for worker actors).
@@ -284,6 +323,25 @@ enum Cmd {
         #[arg(long)]
         commit: bool,
     },
+    /// Measure `search_knowledge` retrieval (recall@1, recall@k and MRR@k)
+    /// against a TOML question file, running as `--user` so customer
+    /// visibility applies. Does not write to the database itself, though
+    /// opening the database runs any pending migrations (and sets WAL mode),
+    /// so run this on a copy of a live database.
+    SearchEval {
+        /// Path to the TOML question file.
+        #[arg(long, value_name = "FILE")]
+        questions: PathBuf,
+        /// Handle of the user to search as (determines admin status and customer visibility).
+        #[arg(long, value_name = "HANDLE")]
+        user: String,
+        /// Cutoff rank k for recall@k and MRR@k (1..=100).
+        #[arg(long, default_value_t = 5, value_name = "N", value_parser = parse_k)]
+        k: usize,
+        /// Print per-question results and totals as one JSON object.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[tokio::main]
@@ -294,6 +352,27 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
     let cli = Cli::parse();
+    if let Cmd::SearchEval {
+        questions,
+        user,
+        k,
+        json,
+    } = cli.cmd
+    {
+        let qs = autobahn_server::search_eval::load_questions(&questions)?;
+        if !cli.db.exists() {
+            anyhow::bail!("database file does not exist: {}", cli.db.display());
+        }
+        let url = format!("sqlite://{}", cli.db.display());
+        let svc = Service::open(&url).await?;
+        let report = autobahn_server::search_eval::evaluate(&svc, &user, &qs, k).await?;
+        if json {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            print!("{}", autobahn_server::search_eval::format_text(&report));
+        }
+        return Ok(());
+    }
     let url = format!("sqlite://{}", cli.db.display());
     let svc = Service::open(&url).await?;
 
@@ -413,6 +492,16 @@ async fn main() -> anyhow::Result<()> {
                 .set_actor_can_claim(&handle, agent.as_deref(), matches!(claim, Claim::Allow))
                 .await?;
             println!("{} {}", actor.display, claim_word(actor.can_claim));
+        }
+        Cmd::ActorFlags {
+            handle,
+            agent,
+            flags,
+        } => {
+            let (actor, on) = svc
+                .set_actor_files_flags(&handle, agent.as_deref(), matches!(flags, OnOff::On))
+                .await?;
+            println!("{} {}", actor.display, flags_word(on));
         }
         Cmd::ActorIntake {
             handle,
@@ -536,6 +625,7 @@ async fn main() -> anyhow::Result<()> {
             let n = autobahn_server::export::export(&svc, &dir, commit).await?;
             println!("exported {n} docs to {}", dir.display());
         }
+        Cmd::SearchEval { .. } => unreachable!("handled above"),
     }
     Ok(())
 }

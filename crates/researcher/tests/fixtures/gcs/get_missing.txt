@@ -1,0 +1,14 @@
+# captured 2026-12-08T20:46:47Z
+# GET https://storage.googleapis.com/arxiv-dataset/arxiv/arxiv/pdf/2611/2611.99999v1.pdf
+HTTP/2 404 
+content-type: application/xml; charset=UTF-8
+x-guploader-uploadid: AFy3sg3rn1I5k7WGInpS2mnzFOW_1YttWMcYywRmUtytLjwvFhEPY9Xt0f_mXXLKuYLvaSQg
+content-length: 215
+date: Tue, 08 Dec 2026 20:46:47 GMT
+expires: Tue, 08 Dec 2026 20:46:47 GMT
+cache-control: private, max-age=0
+server: UploadServer
+alt-svc: h3=":443"; ma=2592000,h3-29=":443"; ma=2592000
+
+<?xml version="1.0" encoding="UTF-8"?>
+<Error><Code>NoSuchKey</Code><Message>The specified key does not exist.</Message><Details>No such object: arxiv-dataset/arxiv/arxiv/pdf/2611/2611.99999v1.pdf</Details></Error>

@@ -156,7 +156,7 @@ async fn non_members_cannot_see_a_customer() {
     assert!(tasks.is_empty());
     let events = w
         .svc
-        .recent_activity(&w.carol, None, None, 100)
+        .recent_activity(&w.carol, None, None, 100, false)
         .await
         .unwrap();
     assert!(events.iter().all(|e| e.customer == "globex"), "{events:?}");
@@ -1688,7 +1688,7 @@ async fn rename_changes_refs_and_old_refs_keep_resolving() {
     // The rename is recorded.
     let events = w
         .svc
-        .recent_activity(&w.admin, None, Some("SITE"), 100)
+        .recent_activity(&w.admin, None, Some("SITE"), 100, false)
         .await
         .unwrap();
     let e = events
@@ -1779,7 +1779,7 @@ async fn rename_is_refused_during_a_live_lease_unless_forced() {
     assert_eq!(r.leased, ["WEB-1", "WEB-3"]);
     let events = w
         .svc
-        .recent_activity(&w.admin, None, Some("SITE"), 100)
+        .recent_activity(&w.admin, None, Some("SITE"), 100, false)
         .await
         .unwrap();
     let e = events.iter().find(|e| e.kind == "project_renamed").unwrap();
@@ -1884,3 +1884,148 @@ async fn a_former_key_stays_reserved_across_customers_and_case() {
 
 #[path = "../../../test-support/hygiene.rs"]
 mod hygiene;
+
+/// Page `f` to the end, calling `between` after each page that has a
+/// successor. Returns the refs in the order read.
+async fn read_pages(
+    w: &World,
+    f: &TaskFilter,
+    mut between: impl AsyncFnMut(&[String]),
+) -> Vec<String> {
+    let mut cursor = String::new();
+    let mut seen = Vec::new();
+    for _ in 0..100 {
+        let (page, next) = w.svc.search_tasks_page(&w.alice, f, &cursor).await.unwrap();
+        assert!(page.len() as i64 <= f.limit.unwrap_or(50));
+        seen.extend(page.into_iter().map(|t| t.reference));
+        if next.is_empty() {
+            return seen;
+        }
+        between(&seen).await;
+        cursor = next;
+    }
+    panic!("the cursor never emptied: {seen:?}");
+}
+
+#[tokio::test]
+async fn a_cursor_reads_every_task_once_while_tasks_are_added_and_changed() {
+    let w = world().await;
+    let mut before = Vec::new();
+    for i in 0..10 {
+        before.push(task(&w, &format!("task {i}")).await);
+    }
+    let f = TaskFilter {
+        limit: Some(3),
+        ..web()
+    };
+    // The limit still bounds a read without a cursor.
+    assert_eq!(w.svc.search_tasks(&w.alice, &f).await.unwrap().len(), 3);
+
+    let mut added = Vec::new();
+    let seen = read_pages(&w, &f, async |seen| {
+        // Priority 0 sorts first in search_tasks' order, which would shift
+        // every later task down one place.
+        let t = w
+            .svc
+            .create_task(
+                &w.alice,
+                NewTask {
+                    project: "WEB".into(),
+                    title: "added during the read".into(),
+                    priority: Some(0),
+                    state: Some(TaskState::Ready),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        added.push(t.reference);
+        // Change the order keys of a task already read and of one not yet
+        // read.
+        let unread = before.iter().rfind(|r| !seen.contains(r));
+        for reference in [Some(&seen[0]), unread].into_iter().flatten() {
+            w.svc
+                .update_task(
+                    &w.alice,
+                    reference,
+                    TaskPatch {
+                        priority: Some(if added.len() % 2 == 0 { 3 } else { 0 }),
+                        state: Some(TaskState::Backlog),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        // Stop adding, so the read ends.
+    })
+    .await;
+
+    let mut unique = seen.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), seen.len(), "repeats in {seen:?}");
+    // Every task present at the start comes first, in creation order; what
+    // was added is after them.
+    assert_eq!(seen[..before.len()], before[..], "{seen:?}");
+    assert!(
+        seen[before.len()..].iter().all(|r| added.contains(r)),
+        "{seen:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_cursor_applies_the_filter_and_visibility_to_every_page() {
+    let w = world().await;
+    let mut open = Vec::new();
+    for i in 0..5 {
+        let r = task(&w, &format!("task {i}")).await;
+        if i == 2 {
+            w.svc.claim_task(&w.alice, &r, None, None).await.unwrap();
+            w.svc
+                .complete_task(&w.alice, &r, "done", None, None)
+                .await
+                .unwrap();
+        } else {
+            open.push(r);
+        }
+    }
+    // Another customer's task, which alice must not see on any page.
+    w.svc
+        .create_task(
+            &w.carol,
+            NewTask {
+                project: "OPS".into(),
+                title: "hidden".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let f = TaskFilter {
+        open_only: true,
+        limit: Some(2),
+        ..Default::default()
+    };
+    // A last page that is exactly full is still the last.
+    let (_, next) = w.svc.search_tasks_page(&w.alice, &f, "").await.unwrap();
+    assert!(!next.is_empty());
+    let (second, end) = w.svc.search_tasks_page(&w.alice, &f, &next).await.unwrap();
+    assert_eq!((second.len(), end.as_str()), (2, ""));
+    assert_eq!(read_pages(&w, &f, async |_| {}).await, open);
+
+    // Nor is another spelling of a task id: ids compare as text, so it would
+    // be a different position. `next` has a hex letter or not by chance, so
+    // the uppercase case uses an id that always has one.
+    for cursor in [
+        "WEB-2".to_string(),
+        "0199ABCD-0000-7000-8000-000000000000".to_string(),
+        next.replace('-', ""),
+        format!("{{{next}}}"),
+        format!("urn:uuid:{next}"),
+    ] {
+        let e = w.svc.search_tasks_page(&w.alice, &f, &cursor).await;
+        assert!(matches!(e, Err(Error::Invalid(_))), "{cursor}: {e:?}");
+    }
+}

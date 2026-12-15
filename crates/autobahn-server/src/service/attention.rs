@@ -6,7 +6,7 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use sqlx::{QueryBuilder, Sqlite};
 
-use super::{Service, push_visible};
+use super::{OPEN_FLAG, Service, push_visible};
 use crate::error::Result;
 use crate::model::{Actor, ts};
 use autobahn_types::markdown::{atx_heading, section};
@@ -27,12 +27,13 @@ pub const DEFAULT_CATCH_UP_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
 const MAX_DETAIL_CHARS: usize = 2000;
 
 /// Event kinds `catch_up` reports. `progress`, `lease_renewed`,
-/// `customer_created`, `training_opt_in_changed`, `training_changed` and
-/// `model_changed` are left out. Progress notes and renewals are frequent and
-/// say little about what changed. The other four record account,
-/// data-retention and attempt-label changes that no task or doc depends on;
-/// `get_project` reports a project's effective training setting.
-const CATCH_UP_KINDS: [&str; 16] = [
+/// `customer_created`, `training_opt_in_changed`, `training_changed`,
+/// `model_changed` and `group_jobs_added` are left out. Progress notes and
+/// renewals are frequent and say little about what changed.
+/// `group_jobs_added` repeats what `get_group` shows. The other four record
+/// account, data-retention and attempt-label changes that no task or doc
+/// depends on; `get_project` reports a project's effective training setting.
+const CATCH_UP_KINDS: [&str; 19] = [
     "project_created",
     "project_updated",
     "project_renamed",
@@ -49,6 +50,9 @@ const CATCH_UP_KINDS: [&str; 16] = [
     "attempt_recorded",
     "attempt_reviewed",
     "lease_expired",
+    "group_created",
+    "group_abandoned",
+    "attempt_selected",
 ];
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -309,6 +313,17 @@ impl Service {
         Ok(qb.build_query_as().fetch_all(&self.pool).await?)
     }
 
+    /// The refs (`KEY-N`) of every proposed task `actor` can see, open or
+    /// declined. The web `/activity` page hides their events.
+    pub async fn proposed_task_refs(&self, actor: &Actor) -> Result<Vec<String>> {
+        let mut qb = QueryBuilder::<Sqlite>::new(
+            "SELECT p.key || '-' || t.number FROM tasks t \
+             JOIN projects p ON p.id = t.project_id WHERE t.proposed = 1",
+        );
+        push_visible(&mut qb, actor, "p.customer_id");
+        Ok(qb.build_query_scalar().fetch_all(&self.pool).await?)
+    }
+
     /// Everything waiting on a person, across the projects the caller can
     /// see (or just `project`). Ordered by kind in the order of
     /// [`ATTENTION_KINDS`], then oldest `since` first, then task reference.
@@ -330,7 +345,10 @@ impl Service {
     ///   "blocked on a decision" state or tag, so every blocked task is listed.
     /// - `proposed`: open tasks created by a held actor and not yet accepted;
     ///   since is the task's creation, and `why` names the creator. A
-    ///   declined (canceled) proposed task is not listed.
+    ///   declined (canceled) proposed task is not listed, nor is a research
+    ///   flag (`OPEN_FLAG`: labelled `research-flag`, created by an actor
+    ///   with `files_flags` on, and with a title, body, acceptance and labels
+    ///   that no other actor has changed).
     pub async fn attention(
         &self,
         actor: &Actor,
@@ -391,7 +409,7 @@ impl Service {
         );
         let cond = format!(
             "{open} AND h.id = (SELECT h2.id FROM handoffs h2 WHERE h2.task_id = t.id \
-             ORDER BY h2.created_at DESC, h2.id DESC LIMIT 1)"
+             AND h2.group_id IS NULL ORDER BY h2.created_at DESC, h2.id DESC LIMIT 1)"
         );
         for mut r in self.rows(actor, &projects, &sel, &cond).await? {
             let Some(text) = section(r.extra.as_deref().unwrap_or(""), "Open questions") else {
@@ -452,7 +470,9 @@ impl Service {
             "{TASK_COLS}, t.created_at AS since, cn.display AS extra{TASK_FROM} \
              JOIN actor_names cn ON cn.id = t.created_by"
         );
-        let cond = format!("t.proposed = 1 AND {open}");
+        // Research flags are counted in the brief's inbox and on the Inbox
+        // page, not listed one by one: a research run files hundreds.
+        let cond = format!("t.proposed = 1 AND {open} AND NOT {OPEN_FLAG}");
         for r in self.rows(actor, &projects, &sel, &cond).await? {
             let who = r.extra.clone().unwrap_or_else(|| "a held actor".into());
             items.push(item(

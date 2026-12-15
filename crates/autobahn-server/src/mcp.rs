@@ -13,16 +13,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::brief::{ProjectBriefShort, ProjectBriefView, TaskAck, TaskItem, TaskView};
 use crate::model::{
-    Actor, AgentInfo, Attempt, Customer, Detail, Doc, DocHit, DocSummary, Handoff, HandoffAck,
-    NewHandoff, NewReview, Project, ProjectStatus, ReviewAck, Task, TaskState, Workstream,
-    WorkstreamState,
+    Actor, AgentInfo, Attempt, Customer, Detail, Doc, DocHit, DocSummary, Group, GroupDetail,
+    GroupState, Handoff, HandoffAck, JobOutcome, NewHandoff, NewReview, Project, ProjectStatus,
+    ReviewAck, SelectionAck, Task, TaskState, Workstream, WorkstreamState,
 };
 use crate::service::accounting::{
     AttemptUsage, LeadMark, NewLeadUsage, ProjectUsage, RecordedLeadUsage, TaskUsage, UsageByDay,
 };
+use crate::service::scorecard::Scorecard;
 use crate::service::{
-    AttentionItem, CatchUp, CatchUpQuery, DocScope, NewTask, NewWorkstream, Service, TaskFilter,
-    TaskPatch, WorkstreamPatch,
+    AttentionItem, CatchUp, CatchUpQuery, DocScope, GroupClaim, GroupJobsAdded, NewGroup,
+    NewSelection, NewTask, NewWorkstream, Service, TaskFilter, TaskPatch, WorkstreamPatch,
 };
 
 const INSTRUCTIONS: &str = "autobahn tracks tasks and project knowledge for a team of people and agents.
@@ -81,6 +82,16 @@ pub struct List<T> {
 
 fn list<T>(r: crate::error::Result<Vec<T>>) -> Out<List<T>> {
     out(r.map(|items| List { items }))
+}
+
+/// `search_tasks`' result.
+#[derive(Serialize, JsonSchema)]
+pub struct TaskList {
+    pub items: Vec<TaskItem>,
+    /// Only when `cursor` was given: the cursor for the next page, "" after
+    /// the last one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -170,11 +181,18 @@ pub struct SearchTasksArgs {
     pub workstream: Option<String>,
     /// Only tasks carrying this label.
     pub label: Option<String>,
-    /// Default 50.
+    /// true: only proposed tasks (waiting for accept_task, or declined);
+    /// false: only tasks that are not proposed. Omitted: both.
+    pub proposed: Option<bool>,
+    /// Default 50, at most 500. With `cursor`, the page size.
     pub limit: Option<i64>,
     /// `brief` (default): ref, title, state, priority, assignee and a
     /// 200-character body excerpt. `full`: whole tasks.
     pub detail: Option<Detail>,
+    /// Read every match in pages: "" for the first page, then the previous
+    /// result's next_cursor with the same filters, until next_cursor is "".
+    /// Pages are in creation order, not state and priority order.
+    pub cursor: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -288,6 +306,11 @@ pub struct ClaimArgs {
     pub lease_minutes: Option<i64>,
     /// Your agent name, model and session id.
     pub agent: Option<AgentInfo>,
+    /// Attempt group id, for a dispatched job filling a group slot. Needs
+    /// slot, and agent.session_id set to the job id.
+    pub group: Option<String>,
+    /// The group slot the job fills.
+    pub slot: Option<i64>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -322,6 +345,16 @@ pub struct UsageByDayArgs {
     pub from: Option<String>,
     /// Last day, `YYYY-MM-DD` (UTC), inclusive. Default: the latest.
     pub to: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct ScorecardArgs {
+    /// Project key, e.g. "WEB". Default: every project you can see.
+    pub project: Option<String>,
+    /// First day, `YYYY-MM-DD` (UTC), inclusive: a worker and model's task is
+    /// counted when its first attempt on the task was recorded on or after
+    /// it. Default: all time.
+    pub from: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -386,6 +419,33 @@ pub struct ReleaseArgs {
     /// Release a lease held by another actor.
     #[serde(default)]
     pub force: bool,
+    /// The releasing dispatch job's id. Sent by autobahn-client on every
+    /// release a job makes.
+    pub job: Option<String>,
+    /// For a release made before the job's worker ran: canceled (by
+    /// cancel_job) or not_started.
+    pub job_outcome: Option<JobOutcome>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct AddGroupJobsArgs {
+    /// Attempt group id.
+    pub group: String,
+    /// An id the client chooses for this call and sends unchanged on a
+    /// retry, so a retry does not add slots twice.
+    pub request: String,
+    /// Workers to add, one planned slot each.
+    pub workers: Vec<String>,
+    /// The job id this call re-runs. Needs exactly one worker.
+    pub replaces: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct AbandonGroupArgs {
+    /// Attempt group id.
+    pub group: String,
+    /// Why, at most 4 KiB.
+    pub reason: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -452,6 +512,22 @@ pub struct WriteDocArgs {
     /// Version you read before editing (0 for a new doc). The write fails if
     /// the doc changed since. Always set this when updating.
     pub base_version: Option<i64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct ListGroupsArgs {
+    /// Project key. Omit for every project you can see.
+    pub project: Option<String>,
+    /// Task reference, e.g. "WEB-12".
+    pub task: Option<String>,
+    /// Only groups in this state.
+    pub state: Option<GroupState>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct GetGroupArgs {
+    /// The group id.
+    pub group: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -530,7 +606,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Orientation for a project in one call: summary, task counts by state, open tasks (ordered by state then priority), the same tasks grouped by workstream, recent events and the doc index. by_workstream lists active workstreams by name (with open and done task counts, even if nothing is open), then done workstreams that still have open tasks, then a group with workstream null for tasks with no workstream; paused_workstreams lists paused ones separately. Each group's tasks are refs into open_tasks. Call this before working on a project. detail brief (default) gives open tasks as ref, title, state, priority, assignee and a 200-character body excerpt and the 5 newest events; full gives whole tasks and the 20 newest events."
+        description = "Orientation for a project in one call: summary, task counts by state, open tasks (ordered by state then priority), the same tasks grouped by workstream, recent events, the inbox and the doc index. Open proposed tasks (waiting for accept_task) are left out of open_tasks, by_workstream, counts and every open-task count, and events of proposed tasks (open or declined) are left out of the recent events; inbox gives the number of open proposed tasks and how many of them are research flags, with the created_at of the oldest of each. List the inbox with search_tasks and proposed true. by_workstream lists active workstreams by name (with open and done task counts, even if nothing is open), then done workstreams that still have open tasks, then a group with workstream null for tasks with no workstream; paused_workstreams lists paused ones separately. Each group's tasks are refs into open_tasks. Call this before working on a project. detail brief (default) gives open tasks as ref, title, state, priority, assignee and a 200-character body excerpt and the 5 newest events; full gives whole tasks and the 20 newest events."
     )]
     async fn project_brief(
         &self,
@@ -600,13 +676,13 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Find tasks by text, project, customer, state, assignment, workstream or label. Results are ordered in_progress, review, blocked, ready, backlog, then by priority. detail brief (default) returns ref, title, state, priority, assignee and a 200-character body excerpt; full returns whole tasks (body and acceptance); use get_task for one task."
+        description = "Find tasks by text, project, customer, state, assignment, workstream, label or whether they are proposed. proposed true lists proposed tasks (the inbox of tasks waiting for accept_task, and declined ones); false leaves them out; omitted returns both. Results are ordered in_progress, review, blocked, ready, backlog, then by priority. detail brief (default) returns ref, title, state, priority, assignee and a 200-character body excerpt; full returns whole tasks (body and acceptance); use get_task for one task. At most limit tasks are returned; to read every match, pass cursor \"\" and then each result's next_cursor until it is \"\" (pages are in creation order)."
     )]
     async fn search_tasks(
         &self,
         Extension(parts): Extension<Parts>,
         Parameters(p): Parameters<SearchTasksArgs>,
-    ) -> Out<List<TaskItem>> {
+    ) -> Out<TaskList> {
         let a = actor(&parts)?;
         let detail = p.detail.unwrap_or(Detail::Brief);
         let f = TaskFilter {
@@ -618,15 +694,26 @@ impl Mcp {
             mine: p.mine,
             workstream: p.workstream,
             label: p.label,
+            proposed: p.proposed,
             limit: p.limit,
         };
-        list(self.svc.search_tasks(&a, &f).await.map(|v| {
-            v.into_iter()
+        let found = match p.cursor {
+            None => self.svc.search_tasks(&a, &f).await.map(|v| (v, None)),
+            Some(cursor) => self
+                .svc
+                .search_tasks_page(&a, &f, &cursor)
+                .await
+                .map(|(v, next)| (v, Some(next))),
+        };
+        out(found.map(|(v, next_cursor)| TaskList {
+            items: v
+                .into_iter()
                 .map(|t| match detail {
                     Detail::Full => TaskItem::Full(t),
                     Detail::Brief => TaskItem::Brief(t.into()),
                 })
-                .collect()
+                .collect(),
+            next_cursor,
         }))
     }
 
@@ -807,9 +894,20 @@ impl Mcp {
         Parameters(p): Parameters<ClaimArgs>,
     ) -> Out<Claim> {
         let a = actor(&parts)?;
+        let group = match (p.group, p.slot) {
+            (None, None) => None,
+            (Some(group), Some(slot)) => Some(GroupClaim { group, slot }),
+            _ => return Err("group and slot are given together".to_string()),
+        };
         out(self
             .svc
-            .claim_task_with_handoff(&a, &p.task, p.lease_minutes, p.agent.as_ref())
+            .claim_task_with_handoff_in(
+                &a,
+                &p.task,
+                p.lease_minutes,
+                p.agent.as_ref(),
+                group.as_ref(),
+            )
             .await
             .map(|(task, latest_handoff)| Claim {
                 task,
@@ -913,6 +1011,22 @@ impl Mcp {
     }
 
     #[tool(
+        description = "Model scorecard: one row per task kind, worker and model, with tasks attempted, first-attempt and ever acceptance, mean attempts until accepted, median and p90 run time, failed attempts, tokens and notional cost per accepted task (over all attempts), and first and last date seen. Attempts with no review are left out of the rates and times and counted. Rows with fewer than 10 tasks have small_sample set. Kind comes from the task's labels, else its workstream (kind_source says which). Read note for the exact definitions."
+    )]
+    async fn model_scorecard(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<ScorecardArgs>,
+    ) -> Out<Scorecard> {
+        let a = actor(&parts)?;
+        let one = p.project.map(|k| [k]);
+        out(self
+            .svc
+            .model_scorecard(&a, one.as_ref().map(|k| &k[..]), p.from.as_deref())
+            .await)
+    }
+
+    #[tool(
         description = "Where a lead session's recorded usage ends, for its own transcript or, with agent_id, one subagent's: the time (Unix ms) of the last message in its recorded windows, or none; for a subagent also review_mark, the last message counted on one of its reviews. autobahn-client's record_lead_usage calls this; a lead calls the client's tool, not this one."
     )]
     async fn lead_usage_mark(
@@ -976,15 +1090,96 @@ impl Mcp {
         let a = actor(&parts)?;
         out(self
             .svc
-            .release_task(
+            .release_task_job(
                 &a,
                 &p.task,
                 p.state,
                 p.note.as_deref(),
                 p.handoff.as_ref(),
                 p.force,
+                p.job.as_deref(),
+                p.job_outcome,
             )
             .await)
+    }
+
+    #[tool(
+        description = "Create an attempt group: several dispatched jobs of one task from one base commit and one prompt, run one after another, one planned slot per worker. autobahn-client's dispatch calls it; a person or lead does not. Refused for a proposed, done or canceled task, an experiment task, a task with a lease (live or lapsed), or a task that already has an open or abandoning group. A repeat with the same group id and arguments returns the group."
+    )]
+    async fn create_group(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<NewGroup>,
+    ) -> Out<Group> {
+        let a = actor(&parts)?;
+        out(self.svc.create_group(&a, &p).await)
+    }
+
+    #[tool(
+        description = "Add planned slots to an attempt group, or re-run one job with replaces. Reopens a finished group. Refused while the task has a lease, once the group has a selection, on an abandoning or abandoned group, and on a finished group while the task has another open or abandoning group. A repeat with the same request id and arguments returns the slots it added."
+    )]
+    async fn add_group_jobs(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<AddGroupJobsArgs>,
+    ) -> Out<GroupJobsAdded> {
+        let a = actor(&parts)?;
+        out(self
+            .svc
+            .add_group_jobs(&a, &p.group, &p.request, &p.workers, p.replaces.as_deref())
+            .await)
+    }
+
+    #[tool(
+        description = "Abandon an attempt group: no more of its slots start. With the task's lease set, an open group becomes abandoning and is abandoned when the lease ends; a finished group is refused until the lease ends. Refused once the group has a selection."
+    )]
+    async fn abandon_group(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<AbandonGroupArgs>,
+    ) -> Out<Group> {
+        let a = actor(&parts)?;
+        out(self.svc.abandon_group(&a, &p.group, &p.reason).await)
+    }
+
+    #[tool(
+        description = "Record which attempt of a finished (or abandoned) attempt group goes forward. chosen is an attempt id, or null for none. Review every succeeded attempt first (review_attempt); only attempts that succeeded, were not replaced and whose newest review is accept can be chosen or ranked. ranking is tiers of attempt ids, best first, listing every accepted attempt with chosen in the first tier; it is required when three or more are accepted. With a chosen attempt, its commit and handoff become the task's current handoff, so pickup and dispatch start from it; with null the task goes to ready, and if the handoff of this group's earlier selection is still the current one, a handoff at the group's base replaces it. Deletes nothing; calling again records a new selection that replaces the last. Refused while the task has a lease or another open group, and for an actor that cannot accept or that ran a job of the group."
+    )]
+    async fn select_attempt(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<NewSelection>,
+    ) -> Out<SelectionAck> {
+        let a = actor(&parts)?;
+        out(self.svc.select_attempt(&a, &p).await)
+    }
+
+    #[tool(
+        description = "Attempt groups, newest first, with their slots, optionally of one project, task or state. At most 100. get_group adds a group's attempts and selection."
+    )]
+    async fn list_groups(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<ListGroupsArgs>,
+    ) -> Out<List<Group>> {
+        let a = actor(&parts)?;
+        list(
+            self.svc
+                .list_groups(&a, p.project.as_deref(), p.task.as_deref(), p.state)
+                .await,
+        )
+    }
+
+    #[tool(
+        description = "One attempt group: its slots, each attempt's id, job, worker, slot, start time, outcome, code, sibling_refs and newest verdict, and the newest selection. No prompt, trajectory or diff."
+    )]
+    async fn get_group(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<GetGroupArgs>,
+    ) -> Out<GroupDetail> {
+        let a = actor(&parts)?;
+        out(self.svc.get_group(&a, &p.group).await)
     }
 
     #[tool(
@@ -1074,7 +1269,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Everything waiting on a person, across every project you can see (or one project). Each item has kind, project, task, title, why it is waiting and since when (RFC 3339). Order is fixed: kind in the order review (tasks in review), failed_attempt (the task is open, was not claimed after its latest failed attempt was recorded, and no one holds it), open_questions (the latest handoff has a non-empty Open questions section; detail holds it), lease_expired (an in-progress task whose lease ran out), blocked (tasks in state blocked; there is no separate blocked-on-a-decision state), proposed (open tasks created by a held actor, waiting for accept_task or a decline; why names the creator); within a kind, oldest first. A task can appear under several kinds."
+        description = "Everything waiting on a person, across every project you can see (or one project). Each item has kind, project, task, title, why it is waiting and since when (RFC 3339). Order is fixed: kind in the order review (tasks in review), failed_attempt (the task is open, was not claimed after its latest failed attempt was recorded, and no one holds it), open_questions (the latest handoff has a non-empty Open questions section; detail holds it), lease_expired (an in-progress task whose lease ran out), blocked (tasks in state blocked; there is no separate blocked-on-a-decision state), proposed (open tasks created by a held actor, waiting for accept_task or a decline; why names the creator; research flags, proposed tasks labelled research-flag by an actor that files flags and whose title, body, acceptance and labels no other actor has changed, are left out and counted in project_brief's inbox); within a kind, oldest first. A task can appear under several kinds."
     )]
     async fn attention(
         &self,
@@ -1086,7 +1281,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Structured events in a time window for one project, a list of projects or every project you can see: tasks created, claimed, released, completed, updated or accepted, handoffs (title line and Left to do), attempts and review verdicts, expired leases; plus which tasks are held now and by whom. Events are oldest first. This returns data only: summarise it and pick out themes yourself. With neither since nor after_event, the window starts after your mark (24 hours back if you have none). A call with no since and no after_event over all visible projects moves that mark: to the last event returned if the result is truncated (call again for the rest), otherwise to the newest event. A call that names projects, or gives since or after_event, leaves the mark alone; continue a truncated one by repeating it with after_event set to the last event's id. The mark is shared by every session of your actor; another session's catch-up moves it. Event kinds also include doc_written, project_created, project_updated, project_renamed, workstream_created and workstream_updated."
+        description = "Structured events in a time window for one project, a list of projects or every project you can see: tasks created, claimed, released, completed, updated or accepted, handoffs (title line and Left to do), attempts and review verdicts, expired leases, attempt groups created, abandoned and selected from; plus which tasks are held now and by whom. Events are oldest first. This returns data only: summarise it and pick out themes yourself. With neither since nor after_event, the window starts after your mark (24 hours back if you have none). A call with no since and no after_event over all visible projects moves that mark: to the last event returned if the result is truncated (call again for the rest), otherwise to the newest event. A call that names projects, or gives since or after_event, leaves the mark alone; continue a truncated one by repeating it with after_event set to the last event's id. The mark is shared by every session of your actor; another session's catch-up moves it. Event kinds also include doc_written, project_created, project_updated, project_renamed, workstream_created and workstream_updated."
     )]
     async fn catch_up(
         &self,

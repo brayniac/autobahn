@@ -2,14 +2,24 @@
 # targets (pi, x86, gpu); this file picks. See brayniac/infra
 # docs/guides/ci.md.
 #
+# Two programs live here: autobahn (the server, the client, their types and the
+# web UI) and the research tool (crates/researcher). The lint, test and web
+# checks cover autobahn and the researcher check covers the research tool. A
+# pull request that cannot affect a check's program skips it (paths_ignore,
+# applied to pull requests only; tags run every check). CHANGELOG.md and
+# docs/journal/ are read by no test, and most pull requests change them, so
+# every check ignores them; Cargo.lock and Cargo.toml are ignored by none.
+#
 # fmt and clippy run in one check, and clippy runs even when fmt fails.
+# `cargo fmt` has no --exclude; --all checks the research tool too.
 
 [checks.lint]
 target = "pi"
+paths_ignore = ["crates/researcher/**", "CHANGELOG.md", "docs/journal/**"]
 run = """
 bad=0
 cargo fmt --all -- --check || bad=1
-cargo clippy --locked --workspace --all-targets -- -D warnings || bad=1
+cargo clippy --locked --workspace --exclude researcher --all-targets -- -D warnings || bad=1
 exit $bad
 """
 
@@ -20,16 +30,51 @@ exit $bad
 # The pi target is a 4 GiB guest (3918 MiB, no swap, 3 CPUs) that links up to
 # three test binaries at once with GNU ld. With full debug info those links
 # can exceed the guest's memory and ld is OOM-killed, so this check builds
-# with line-tables-only debug info (measured peak 3104 MiB). Backtraces keep
-# file:line. Local builds keep full debug info. Measurements:
-# docs/journal/2026-12-02-ci-link-oom.md.
+# with line-tables-only debug info (measured peaks 3289 to 3660 MiB).
+# Backtraces keep file:line. Local builds keep full debug info. Measurements:
+# docs/journal/2026-12-02-ci-link-oom.md and
+# docs/journal/2026-12-14-researcher-crate.md.
 [checks.test]
 target = "pi"
-run = "CARGO_PROFILE_DEV_DEBUG=line-tables-only SIM_SEEDS=50 cargo test --locked --workspace --all-targets"
+paths_ignore = ["crates/researcher/**", "CHANGELOG.md", "docs/journal/**"]
+run = "CARGO_PROFILE_DEV_DEBUG=line-tables-only SIM_SEEDS=50 cargo test --locked --workspace --exclude researcher --all-targets"
 
-# v* tags only: build autobahn-server's .deb into dist/ for the [release] job
-# to publish to delta's internal apt repo. Only the server is packaged; the
-# client runs on the agent's machine.
+# The research tool: fmt, clippy, its tests and its scripts' tests, each run
+# even after one fails. tests/contract.rs runs the tool against
+# crates/autobahn-server, so a change to the server or to autobahn-types runs
+# this check too; a change to the client, the plugins or the web UI does not.
+# line-tables-only for the same reason as the test check.
+[checks.researcher]
+target = "pi"
+paths_ignore = [
+    "crates/autobahn-client/**",
+    "crates/autobahn-server/web-dist/**",
+    "web/**",
+    "plugins/**",
+    ".claude-plugin/**",
+    ".autobahn/**",
+    "experiments/**",
+    "prompts/**",
+    "scripts/**",
+    "docs/**",
+    "README.md",
+    "AGENTS.md",
+    "CLAUDE.md",
+    "CHANGELOG.md",
+]
+run = """
+bad=0
+cargo fmt -p researcher -- --check || bad=1
+cargo clippy --locked -p researcher --all-targets -- -D warnings || bad=1
+CARGO_PROFILE_DEV_DEBUG=line-tables-only cargo test --locked --no-fail-fast -p researcher || bad=1
+bash crates/researcher/tests/scripts.sh || bad=1
+exit $bad
+"""
+
+# v* tags only: build autobahn-server's .deb, and researcher's when its version
+# is not published yet, into dist/ for the [release] job to publish to delta's
+# internal apt repo. The client is not packaged; it runs on the agent's
+# machine.
 [release]
 target = "x86"
 run = "bash .rack-release.sh"
@@ -42,4 +87,5 @@ run = "bash .rack-release.sh"
 # See docs/journal/2026-12-10-web-ui-svelte.md.
 [checks.web]
 target = "pi"
+paths_ignore = ["crates/researcher/**", "CHANGELOG.md", "docs/journal/**"]
 run = "bash scripts/ci-web.sh"

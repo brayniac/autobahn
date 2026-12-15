@@ -1,7 +1,9 @@
 # Changelog
 
-Changes to autobahn-server and autobahn-client. Both are versioned together,
-and a `v<digit>` tag builds the server's Debian package.
+Changes to autobahn-server, autobahn-client and researcher. The first two are
+versioned together, and a `v<digit>` tag builds the server's Debian package.
+researcher has its own version, named in its entries, and the tag builds its
+package when that version is new.
 
 ## Unreleased
 
@@ -16,6 +18,116 @@ and a `v<digit>` tag builds the server's Debian package.
   first.
 - autobahn-client: on Linux, dispatch refuses a kernel older than 5.3,
   which has no `pidfd_open` for recovery to watch a worker with.
+- autobahn-server: migration 0018 adds the attempt group tables and a
+  nullable `group_id` to `attempts` and `handoffs`. It changes no existing
+  row. Upgrade the server before any client that dispatches groups.
+- autobahn-server: open proposed tasks (created or edited by a held actor
+  and not yet accepted) are now counted apart from the work (AB-545).
+  `project_brief`'s `open_tasks`, `by_workstream` and `counts`, the
+  project's and `list_projects`' `open_tasks`, the workstreams' `open_tasks`
+  and the web UI's backlog column and overview backlog count leave them
+  out; a declined task stays in `counts.canceled`. A reader that summed
+  `counts` to get every task now misses the open proposed ones. The brief's
+  new `inbox` field counts them. `search_tasks` and `GET /api/tasks` with no
+  `proposed` return what they did before, proposed tasks included.
+- autobahn-server: the brief's `recent_events` (MCP and
+  `GET /api/projects/{KEY}`) and the web `/activity` page leave out events
+  of proposed tasks, open or declined. `catch_up` and `GET /api/activity`
+  keep every event.
+- autobahn-server: migration 0019 adds `actors.files_flags`, off for every
+  actor, so nothing counts as a research flag until an admin runs
+  `actor-flags`. Deploy this release before the research tool's actor is
+  made held (docs/design.md, "Research flags", upgrade order).
+- researcher: 0.9.1 is the first version built from this repository. It
+  behaves as 0.9.0 does and opens the same database, so an instance on 0.9.0
+  need not upgrade. Upgrading autobahn-server does not install or restart it.
+  As for any researcher upgrade, stop its timers and services and copy its
+  database first; the package does neither, and restarts nothing.
+
+### Added
+
+- researcher 0.9.1: the research tool, which judges new arXiv papers against
+  research profiles and files the ones it flags as tasks, is now
+  `crates/researcher`, with its own version and Debian package (AB-553). See
+  the README's "Research tool".
+- autobahn-server: attempt groups, the server part of stage 1 (AB-535;
+  `docs/design.md`, "Attempt groups"). A group is several dispatched jobs
+  of one task from one base commit and one prompt, run one after another.
+  New MCP tools `create_group`, `add_group_jobs` and `abandon_group`;
+  `claim_task` takes `group` and `slot`, and `release_task` takes `job` and
+  `job_outcome`. While a task has an open or abandoning group, a claim
+  without the group (`pickup`, a single `dispatch`) and a move to `done`
+  are refused, and a move to `canceled` abandons the group. A handoff
+  written by a group's job is a group handoff: `list_handoffs` shows it
+  with its group, and the task's latest handoff (`get_task`, `claim_task`,
+  `pickup`, the dispatch prompt, attention's open questions) skips it.
+  `get_task` shows the task's group. No client creates groups yet, so a
+  task without one behaves as before.
+- autobahn-server: research flags (AB-545). A research flag is an open
+  proposed task labelled `research-flag` whose creator has the new
+  per-actor `files_flags` setting on (`actor-flags HANDLE [--agent NAME]
+  on|off`), and whose title, body, acceptance and labels no other actor has
+  changed. `attention` leaves flags out, so they do not set the overview's
+  "Needs you" badge; other proposed tasks still do. `search_tasks` and
+  `GET /api/tasks` take `proposed` (true: only proposed tasks, open or
+  declined; false: none; omitted: both). `project_brief` (full and brief)
+  has `inbox`: the open proposed tasks, how many are flags, and the
+  `created_at` of the oldest of each. The web UI's board has an Inbox
+  column with a `?proposed=true` view of the whole inbox (`?proposed=false`
+  hides the column); the overview has a research flags column, and a
+  project whose only open tasks are flags reads Quiet, "no open tasks, N
+  research flags"; the Inbox page lists open flags per project.
+- autobahn-server: choosing among an attempt group's attempts (AB-536). New
+  MCP tools `select_attempt`, `list_groups` and `get_group`.
+  `select_attempt` records a chosen attempt (or none) and ranked tiers of
+  the accepted ones; a full ranking is required with three or more. With a
+  chosen attempt, its commit and handoff become the task's current handoff;
+  with none, the task goes to ready, and a handoff at the group's base
+  replaces one an earlier selection wrote. `catch_up` reports `group_created`,
+  `group_abandoned` and `attempt_selected`.
+- autobahn-client: `autobahn-client service` runs recovery of jobs whose
+  supervisor died, checkpoint records, kept releases and pending attempt
+  uploads every 60 s, and the `[resume.projects]` re-dispatch of parked
+  experiment tasks and the hourly job-directory sweep on their own
+  intervals, with no MCP session open (AB-51).
+  Before, that work ran only while some session's client was connected, so
+  after a reboot it waited for the next session. One service per state
+  directory; MCP clients on the same directory keep doing the same work, and
+  the existing locks keep two processes from completing any of it twice
+  (both may send a pending attempt; the server stores one).
+  `autobahn-client service install` writes the service's environment to
+  `<state_dir>/service/env` (mode 0600) and a launchd agent
+  (`~/Library/LaunchAgents/autobahn.client.<name>.plist`) or systemd user
+  unit (`autobahn-client-<name>.service`), and prints the commands that
+  load it; run it in the shell environment of the profile the service serves.
+  `service install --print` shows what it would write, with the tokens and
+  every value redacted except the standard variables (`PATH`, `HOME`, the
+  locale and `XDG_*` variables, the `AUTOBAHN_*` settings,
+  `CLAUDE_CONFIG_DIR` and `SYSTEMSLAB_URL`).
+  A rotated token needs `service install` again. See docs/design.md, "The
+  client service".
+- autobahn-server: a model scorecard (AB-543), as the `model_scorecard` MCP
+  tool and a section on the web `/usage` page. One row per worker, model and
+  task kind: tasks attempted, first-attempt and ever acceptance, mean attempts
+  until accepted, median and p90 run time, failed attempts, tokens and
+  notional cost per accepted task over all attempts, and first and last date
+  seen. The kind is the task's
+  `design`, `experiment`, `feature`, `bug` or `docs` label, else its
+  workstream, else `other`. Attempts with no review are left out of the rates
+  and times and counted.
+  `/usage.json` has the same figures under `scorecard`.
+- autobahn-server: the `search_tasks` MCP tool takes a `cursor` to read more
+  matches than `limit` (AB-549). Pass `""`, then each result's `next_cursor`
+  until it is `""`. Pages are in creation order. A call without `cursor`
+  returns what it did before.
+- autobahn-server: `autobahn-server search-eval` measures `search_knowledge`
+  retrieval (recall@1, recall@k, MRR@k, zero-hit questions and controls) from a
+  TOML question file, running as `--user` so customer visibility applies, with
+  `--k` (default 5) and `--json` output (AB-581). Missing, invisible, or
+  out-of-scope expected docs fail as question-file errors rather than misses,
+  and scoring ranks by distinct doc (`customer`, `project`, `path`). Run against a copy of a live
+  database because opening runs pending migrations. See `docs/design.md`,
+  "Retrieval evaluation (`search-eval`)".
 
 ### Changed
 
@@ -63,11 +175,30 @@ and a `v<digit>` tag builds the server's Debian package.
   when sending it the signal had failed; it now lists it only as still
   running. An inference engine is no longer named as stopped when sending it
   SIGTERM failed (AB-195).
+- autobahn-client: jobs that overlapped in one repository named each other's
+  branch in their warnings, in 0.1.26 and earlier. The lines were `Branch
+  upstreams set during the job that match another autobahn job's record (check
+  if you did not expect another dispatch): ...`, from the other job's
+  dispatch, and `Job-branch upstreams removed during the job that matched
+  another autobahn job's record: ...`, from its cleanup or from `complete`.
+  Neither is reported now for autobahn's own changes. A dispatch stamps its job-branch record with the
+  time it sets the upstream, and removing the record leaves a marker file
+  `<record>.removed`. The two lines remain for entries without such a mark
+  from during the job, and their texts now say so: `... and that no dispatch
+  set` and `... and that no job's cleanup removed`. Dispatches and cleanups by
+  an older client leave no mark, so a newer job still reports them. A worker
+  can write a stamp or a marker, and with it keep an upstream it planted, or a
+  job branch it deleted, out of these two lines. A changed value or a partial
+  removal is still `config: changed` (AB-193).
 - The web UI's project board showed no backlog cards in projects with more
   than about 100 open tasks, in 0.1.26 and earlier. Its cards came from the
   first 100 open tasks, ordered by state, so backlog was cut first (AB-521).
   Each column now shows up to 20 cards and a "+N more" link to
   `?state=<state>`, which lists up to 500 of that state's tasks.
+- `autobahn-client maintain` read at most 500 of a project's tasks, in
+  0.1.26 and earlier, so a GitHub item linked only from a task past those
+  (the oldest done ones first) was reported as untracked (AB-549). It now
+  reads every task. This needs the new server as well as the new client.
 
 ## 0.1.26 - 2026-12-13
 

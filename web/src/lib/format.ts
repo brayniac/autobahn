@@ -13,3 +13,17 @@ export function usd(v: number): string {
 export function num(v: number): string {
   return v.toLocaleString("en-US");
 }
+
+/** A run time: seconds under a minute, else whole minutes. */
+export function duration(ms: number): string {
+  return ms < 60_000
+    ? `${Math.round(ms / 1000)} s`
+    : `${Math.round(ms / 60_000)} min`;
+}
+
+/** A rate with its sample: "50% (1/2)", or "-" with no sample. */
+export function rate(part: number, whole: number): string {
+  return whole === 0
+    ? "-"
+    : `${Math.round((100 * part) / whole)}% (${part}/${whole})`;
+}

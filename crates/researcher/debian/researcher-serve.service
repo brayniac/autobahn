@@ -1,0 +1,45 @@
+[Unit]
+Description=researcher serve: the paper stream and progress pages on the LAN address in serve.env
+Documentation=https://github.com/brayniac/autobahn/tree/main/crates/researcher
+# The address in LISTEN must be configured before serve can bind it.
+After=network-online.target
+Wants=network-online.target
+# Start only with the instance disk mounted, when it is a mount unit.
+RequiresMountsFor=/var/lib/researcher
+
+[Service]
+User=researcher
+Group=researcher
+# config.toml and the database are under the instance directory.
+WorkingDirectory=/var/lib/researcher
+# LISTEN=<address>:<port>. Not shipped by the package. The leading - lets the
+# check below report a missing file.
+EnvironmentFile=-/etc/researcher/serve.env
+# There is no default address: without LISTEN the start fails here. $$ is a
+# literal $ for the shell.
+ExecStartPre=/bin/sh -c 'test -n "$$LISTEN" || { echo "researcher-serve: LISTEN is not set; put LISTEN=<address>:<port> in /etc/researcher/serve.env" >&2; exit 1; }'
+ExecStart=/usr/bin/researcher --instance /var/lib/researcher serve --listen ${LISTEN}
+Restart=on-failure
+RestartSec=5
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+# serve opens the database read-only, but it is in WAL mode: SQLite creates
+# and writes researcher.db-shm and -wal beside it, also for a reader.
+ReadWritePaths=/var/lib/researcher
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+# The package installs this unit disabled: systemctl enable --now
+# researcher-serve.service starts it.
+[Install]
+WantedBy=multi-user.target

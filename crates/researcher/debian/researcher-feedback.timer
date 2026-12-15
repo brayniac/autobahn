@@ -1,0 +1,12 @@
+[Unit]
+Description=Start researcher-feedback.service every hour
+Documentation=https://github.com/brayniac/autobahn/tree/main/crates/researcher
+
+[Timer]
+# On the hour. No Persistent=: the next start covers one missed while the
+# machine was off.
+OnCalendar=hourly
+
+# Installed disabled: systemctl enable --now researcher-feedback.timer.
+[Install]
+WantedBy=timers.target

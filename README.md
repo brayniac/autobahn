@@ -14,6 +14,7 @@ handoffs and the MCP tool list.
 | `crates/autobahn-server` | Shared team server: MCP, JSON API, storage, lease sweeper. Binary `autobahn-server`. |
 | `crates/autobahn-client` | Local stdio MCP for one agent on one machine: git checkpoint and pickup coupled with the server, and dispatch of headless workers under a billing policy. Binary `autobahn-client`. |
 | `crates/autobahn-types` | Types both sides serialize. |
+| `crates/researcher` | The research tool, a separate program that files arXiv papers as `research-flag` tasks. Binary `researcher`. See [Research tool](#research-tool). |
 | `plugins/autobahn-skills` | The `autobahn` and `delegate` agent skills, packaged for Claude Code, pi and Codex. |
 
 ## Quickstart
@@ -601,9 +602,10 @@ handoff with no park lines.
 |---|---|
 | `serve` | HTTP server: MCP at `/mcp`, JSON API at `/api`, the read-only web UI at `/`, `/healthz`, unauthenticated `/metrics`. Also runs the lease sweeper. |
 | `user-add`, `token-create`, `token-list`, `token-revoke` | Users and bearer tokens. `token-list` shows each token's id, user, agent, label and times, never the token; `token-revoke` takes the token, `--id` or a unique `--label`. |
-| `token-create --held`, `actor-intake HANDLE [--agent NAME] trusted\|held` | An actor's intake setting. A new actor is `trusted` unless `token-create` is given `--held`, so existing bootstrap scripts are unchanged. A held actor's tasks are created proposed, in `backlog`, and cannot be claimed or dispatched until a trusted actor accepts them with the MCP tool `accept_task` (or declines them with `update_task` state `canceled`, which needs `can_accept`, as `accept_task` does); `attention` lists them as kind `proposed`. A held actor cannot change any task's state or use `force`, and its edit of a task's title, body, acceptance or labels makes that task proposed again (refused while anyone holds the task's lease, and on a task in `review` or `blocked`). `accept_task` takes the `updated_at` the accepter read and is refused if the task changed since. `--held` is refused for an actor that already exists as trusted; `actor-intake` changes an existing actor, and tasks it already proposed stay proposed. See "Intake gate" in the design doc. |
+| `token-create --held`, `actor-intake HANDLE [--agent NAME] trusted\|held` | An actor's intake setting. A new actor is `trusted` unless `token-create` is given `--held`, so existing bootstrap scripts are unchanged. A held actor's tasks are created proposed, in `backlog`, and cannot be claimed or dispatched until a trusted actor accepts them with the MCP tool `accept_task` (or declines them with `update_task` state `canceled`, which needs `can_accept`, as `accept_task` does); `attention` lists them as kind `proposed` (research flags apart, see `actor-flags`), and `project_brief` counts them in `inbox`, not with the work. A held actor cannot change any task's state or use `force`, and its edit of a task's title, body, acceptance or labels makes that task proposed again (refused while anyone holds the task's lease, and on a task in `review` or `blocked`). `accept_task` takes the `updated_at` the accepter read and is refused if the task changed since. `--held` is refused for an actor that already exists as trusted; `actor-intake` changes an existing actor, and tasks it already proposed stay proposed. See "Intake gate" in the design doc. |
 | `token-create --worker`, `actor-accept HANDLE [--agent NAME] allow\|deny` | Whether an actor may call `accept_task`. Create worker tokens (the ones in autobahn-client's `client.toml`) with `--worker` so a worker cannot accept a proposed task. A new actor can accept unless given `--worker`. The 0014 migration sets every actor that has recorded an attempt to cannot-accept, and recording an attempt does the same for an actor created later. `whoami` shows `can_accept`. |
 | `token-create --no-claim`, `actor-claim HANDLE [--agent NAME] allow\|deny` | Whether an actor may call `claim_task` (and so `dispatch` or `pickup` a task). A new or existing actor can claim unless given `--no-claim`. Use it for a held actor that only proposes tasks, such as a paper finder; leave it on for a held actor that works on accepted tasks, such as the maintainer's triage worker. `--no-claim` is refused for an actor that already exists and can claim; `actor-claim` changes it. `whoami` shows `can_claim`. |
+| `actor-flags HANDLE [--agent NAME] on\|off` | Whether an actor files research flags (off for every actor). A proposed task created by an actor with it on that carries the label `research-flag`, and whose title, body, acceptance and labels no other actor has changed, is a flag: `attention` and the Inbox page's list leave it out, so it does not set "Needs you", and the brief's `inbox`, the overview's research flags column and the Inbox page's flags table count it. Turn it on for the research tool's actor, together with `actor-intake ... held`. Turning it off with flags open returns each one to `attention`. See "Research flags" in the design doc. |
 | `customer-add`, `member-add` | Customers and who can see them. Non-admin users see only customers they are members of. |
 | `project-rename OLD NEW [--force]` | Change a project's key, e.g. `AB` to `AUTOBAHN`. Task refs change with it (`AB-12` becomes `AUTOBAHN-12`). The old key stays an alias: `AB` and `AB-12` keep resolving everywhere, and responses use the new key. Refused if NEW is in use as a key or former key, or while a task in the project holds a live lease (the error names them) unless `--force`. Text mentioning old refs, git branches (work continues on the handoff's `task/ab-12`), client job records and external config are not rewritten. See "Renaming a project" in the design doc. |
 | `export DIR [--commit]` | Write every doc's current version to `DIR` as markdown and optionally commit it. |
@@ -625,13 +627,13 @@ as Host). Limit access with the listen address or a firewall.
 
 | Page | Shows |
 |---|---|
-| `/` | Every project: a status badge naming the reason (needs you, with lead, moving, waiting, ready, quiet, or the project's own status), open tasks by state, proposed tasks, attention items, last activity as a relative time, notional spend over the period (`?days=N`, default 30); heatmaps of events, completed tasks and spend per day across the listed projects |
-| `/p/KEY` | The project's board, workstreams, usage over the period (`?days=N`: spend by kind and by model and worker, top tasks, and the three heatmaps), recent activity and docs |
+| `/` | Every project: a status badge naming the reason (needs you, with lead, moving, waiting, ready, quiet, or the project's own status), open tasks by state (open proposed tasks left out), proposed tasks, open research flags, attention items, last activity as a relative time, notional spend over the period (`?days=N`, default 30); heatmaps of events, completed tasks and spend per day across the listed projects |
+| `/p/KEY` | The project's board (an Inbox column of open proposed tasks first, all of them under `?proposed=true`), workstreams, usage over the period (`?days=N`: spend by kind and by model and worker, top tasks, and the three heatmaps), recent activity and docs |
 | `/p/KEY/about` | The project summary, rendered as markdown; linked from `/p/KEY` when there is one |
-| `/inbox` | Proposed tasks waiting for `accept_task`, newest first |
+| `/inbox` | Proposed tasks waiting for `accept_task`, newest first, research flags left out; then open research flags as a count per project |
 | `/t/KEY-N` | A task: body, acceptance, handoffs, attempts and reviews with each attempt's tokens and cost, usage, history |
 | `/d/KEY/path` | A project doc |
-| `/activity?hours=N` | The catch-up feed for the last N hours (default 24, at most 720), the newest 1000 events; a window with more than 20,000 events is shown only up to the 20,000th, and the page says so |
+| `/activity?hours=N` | The catch-up feed for the last N hours (default 24, at most 720), the newest 1000 events, events of proposed tasks left out; a window with more than 20,000 events is shown only up to the 20,000th, and the page says so |
 | `/usage?days=N` | Notional spend over the last N days (default 30; 7, 90 and 365 linked) by project, by kind (worker attempts, reviews, lead sessions, unattributed lead), by model and worker, per day, and the top tasks |
 
 `/overview.json?days=N`, `/inbox.json`, `/activity.json?hours=N`,
@@ -669,7 +671,7 @@ All routes need `Authorization: Bearer <token>`.
 | `GET /api/projects?customer=&include_inactive=` | Projects |
 | `GET /api/projects/{KEY}` | Project brief |
 | `GET /api/projects/{KEY}/workstreams` | The project's workstreams with open and done task counts |
-| `GET /api/tasks?query=&project=&customer=&states=a,b&all=&mine=&workstream=&label=&limit=` | Tasks (`workstream=` with an empty value: tasks with no workstream) |
+| `GET /api/tasks?query=&project=&customer=&states=a,b&all=&mine=&workstream=&label=&proposed=&limit=` | Tasks (`workstream=` with an empty value: tasks with no workstream; `proposed=true` only proposed tasks, `proposed=false` only tasks that are not, omitted both) |
 | `GET /api/tasks/{KEY-N}` | Task, latest handoff and history |
 | `GET /api/tasks/{KEY-N}/handoffs?limit=` | Handoffs, newest first |
 | `GET /api/docs?customer=&project=` | Doc index |
@@ -746,13 +748,44 @@ Remove them by hand to delete the data.
 Once rack-ci's configuration on delta lists `brayniac/autobahn` with
 `release = true`, a `v*` tag builds the package on rack-ci (`.rack-ci.toml`,
 `.rack-release.sh`) and publishes it to the rack's internal apt repository.
+The same tag builds and publishes the research tool's package when its
+version is not published yet.
+
+## Research tool
+
+`crates/researcher` harvests arXiv metadata into its own SQLite database,
+judges new papers against research profiles with a local model, and, when
+configured to, files each paper it flags as a `research-flag` task through
+this server's `/mcp` endpoint (`create_task`, `get_task`, `search_tasks`,
+`update_task`). Its [README](crates/researcher/README.md) covers running it,
+its configuration and its package. Real profiles are kept outside this
+repository; `crates/researcher/profiles/examples/` has made-up ones.
+
+It is released apart from the server:
+
+- It has its own version, in `crates/researcher/Cargo.toml`. A `v*` tag
+  builds `researcher_<version>-1_amd64.deb` only when the apt repository does
+  not have that version, so a change to the tool ships only if its pull
+  request raises the version.
+- Installing or upgrading `autobahn-server` enables and restarts its service.
+  The `researcher` package leaves its units disabled on install and does not
+  restart them on upgrade: a new version can migrate the tool's database, an
+  older binary cannot open it afterwards, and so the units must be stopped
+  and the database copied before the upgrade.
 
 ## Development
 
 ```sh
-cargo test
-cargo clippy --all-targets
+cargo test --workspace --exclude researcher
+cargo test -p researcher
+bash crates/researcher/tests/scripts.sh
+cargo clippy --workspace --all-targets
 ```
+
+rack-ci runs the research tool's tests in a check of their own
+(`.rack-ci.toml`, `[checks.researcher]`). `crates/researcher/tests/contract.rs`
+runs the tool against the server, so a change to the four tools it calls can
+fail there.
 
 These need no Node: the web UI's built files are committed in
 `crates/autobahn-server/web-dist/` and embedded by `build.rs`.

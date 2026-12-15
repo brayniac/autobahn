@@ -5,12 +5,16 @@ use std::collections::BTreeMap;
 use serde_json::json;
 use sqlx::{QueryBuilder, Sqlite, SqliteConnection};
 
+use super::groups::{
+    SlotClaim, after_lease_cleared, check_slot_claim, fill_slot, group_claim_conflict, live_group,
+    refuse_done, release_slot,
+};
 use super::handoffs::{agent_json, insert_handoff, validate_agent};
 use super::projects::push_key_match;
 use super::workstreams::{normalize_labels, normalize_slug, set_labels};
-use super::{EventScope, Service, fts_query, new_id, push_visible};
+use super::{EventScope, OPEN_PROPOSED, Service, fts_query, new_id, push_visible};
 use crate::error::{Error, Result};
-use crate::model::{Actor, AgentInfo, NewHandoff, Task, TaskDetail, TaskState, ts};
+use crate::model::{Actor, AgentInfo, JobOutcome, NewHandoff, Task, TaskDetail, TaskState, ts};
 
 const TASK_SELECT: &str = "SELECT p.key || '-' || t.number AS ref, t.id, t.project_id, p.customer_id, \
     p.key AS project, t.title, t.body, t.acceptance, t.state, t.priority, \
@@ -59,6 +63,14 @@ pub struct TaskPatch {
     pub force: bool,
 }
 
+/// The group slot a dispatched job claims (docs/design.md, "Attempt
+/// groups"). The claim's `agent.session_id` is the job id.
+#[derive(Debug, Clone)]
+pub struct GroupClaim {
+    pub group: String,
+    pub slot: i64,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct TaskFilter {
     pub query: Option<String>,
@@ -73,7 +85,16 @@ pub struct TaskFilter {
     pub workstream: Option<String>,
     /// Tasks carrying this label.
     pub label: Option<String>,
+    /// `Some(true)`: only proposed tasks (open or declined); `Some(false)`:
+    /// only tasks that are not proposed; `None`: both.
+    pub proposed: Option<bool>,
     pub limit: Option<i64>,
+}
+
+impl TaskFilter {
+    fn page_size(&self) -> i64 {
+        self.limit.unwrap_or(50).clamp(1, 500)
+    }
 }
 
 fn check_priority(p: Option<i64>) -> Result<()> {
@@ -157,10 +178,12 @@ impl Service {
         let task = self.resolve_task(actor, reference).await?;
         let history = self.task_history(&task.id).await?;
         let latest_handoff = self.latest_handoff(&task.id).await?;
+        let group = self.task_group(&task.id).await?;
         Ok(TaskDetail {
             task,
             latest_handoff,
             history,
+            group,
         })
     }
 
@@ -356,6 +379,9 @@ impl Service {
                 "{msg}; pass force=true to override"
             )));
         }
+        if patch.state == Some(TaskState::Done) {
+            refuse_done(&mut tx, &before).await?;
+        }
         // accept_task compares the updated_at its caller read, at the
         // second precision it is shown with. No write to a task moves
         // updated_at back (every UPDATE takes the MAX), and every write to a
@@ -472,6 +498,11 @@ impl Service {
             changed.into(),
         )
         .await?;
+        // A state change or a re-proposal clears the lease.
+        if patch.state.is_some() || reproposes {
+            let canceled = (patch.state == Some(TaskState::Canceled)).then_some(actor);
+            after_lease_cleared(self, &mut tx, &id, canceled).await?;
+        }
         tx.commit().await?;
         Ok(task)
     }
@@ -599,6 +630,41 @@ impl Service {
         lease_minutes: Option<i64>,
         agent: Option<&AgentInfo>,
     ) -> Result<Task> {
+        self.claim_task_in(actor, reference, lease_minutes, agent, None)
+            .await
+    }
+
+    /// [`Service::claim_task`] with the group slot a dispatched job fills.
+    /// Without `group`, the claim is refused while the task has an open or
+    /// abandoning attempt group.
+    pub async fn claim_task_in(
+        &self,
+        actor: &Actor,
+        reference: &str,
+        lease_minutes: Option<i64>,
+        agent: Option<&AgentInfo>,
+        group: Option<&GroupClaim>,
+    ) -> Result<Task> {
+        let session = match group {
+            None => None,
+            Some(_) => {
+                let s = agent
+                    .and_then(|a| a.session_id.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        Error::Invalid(
+                            "a claim with group and slot needs agent.session_id, the job id".into(),
+                        )
+                    })?;
+                if !autobahn_types::is_job_id(s) {
+                    return Err(Error::Invalid(format!(
+                        "agent.session_id must be the job id with group and slot: {s:?}"
+                    )));
+                }
+                Some(s)
+            }
+        };
         let minutes = lease_minutes
             .unwrap_or(DEFAULT_LEASE_MINUTES)
             .clamp(1, MAX_LEASE_MINUTES);
@@ -616,6 +682,17 @@ impl Service {
         if before.proposed {
             return Err(proposed_conflict(&before));
         }
+        let slot_claim = match (group, session) {
+            (Some(gc), Some(job)) => {
+                Some(check_slot_claim(&mut tx, &before, &gc.group, gc.slot, job).await?)
+            }
+            _ => {
+                if let Some(g) = live_group(&mut tx, &id).await? {
+                    return Err(group_claim_conflict(&before, &g));
+                }
+                None
+            }
+        };
         let now = self.clock.now();
         let n = sqlx::query(
             "UPDATE tasks SET lease_actor_id = ?1, lease_expires_at = ?2, assignee_actor_id = ?1, \
@@ -637,11 +714,19 @@ impl Service {
                 .unwrap_or_else(|| format!("{} is {}", before.reference, before.state));
             return Err(Error::Conflict(reason));
         }
+        if let (Some(SlotClaim::First), Some(gc), Some(job)) = (&slot_claim, group, session) {
+            fill_slot(&mut tx, &gc.group, gc.slot, job, now).await?;
+        }
         let task = fetch_task(&mut tx, &id).await?;
         // Reclaiming your own lease after it expired is a new claim, not a
         // renewal: work after the gap is a separate stretch.
         let renewed = before.lease_actor_id.as_deref() == Some(actor.id.as_str())
             && before.lease_expires_at.is_some_and(|e| e > now);
+        let mut data = json!({ "lease_minutes": minutes, "from_state": before.state, "agent": agent_json(agent) });
+        if let Some(gc) = group {
+            data["group"] = json!(gc.group);
+            data["slot"] = json!(gc.slot);
+        }
         self.record(
             &mut tx,
             Some(actor),
@@ -651,7 +736,7 @@ impl Service {
             } else {
                 "task_claimed"
             },
-            json!({ "lease_minutes": minutes, "from_state": before.state, "agent": agent_json(agent) }),
+            data,
         )
         .await?;
         tx.commit().await?;
@@ -712,6 +797,29 @@ impl Service {
         handoff: Option<&NewHandoff>,
         force: bool,
     ) -> Result<Task> {
+        self.release_task_job(actor, reference, state, note, handoff, force, None, None)
+            .await
+    }
+
+    /// [`Service::release_task`] with the releasing job's id and, for a
+    /// release made before the worker ran, how the job ended. Only a release
+    /// by the lease holder moves the job's group slot.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn release_task_job(
+        &self,
+        actor: &Actor,
+        reference: &str,
+        state: Option<TaskState>,
+        note: Option<&str>,
+        handoff: Option<&NewHandoff>,
+        force: bool,
+        job: Option<&str>,
+        job_outcome: Option<JobOutcome>,
+    ) -> Result<Task> {
+        let job = job.map(str::trim).filter(|j| !j.is_empty());
+        if let Some(j) = job {
+            super::handoffs::check_len("job", j)?;
+        }
         let state = state.unwrap_or(TaskState::Ready);
         if state == TaskState::InProgress {
             return Err(Error::Invalid(
@@ -761,10 +869,47 @@ impl Service {
             };
             return Err(Error::Conflict(msg));
         }
-        let handoff_id = match handoff {
-            Some(h) => Some(insert_handoff(self, &mut tx, actor, &before, h).await?.id),
+        if state == TaskState::Done {
+            refuse_done(&mut tx, &before).await?;
+        }
+        // The releasing job: the `job` field, else the handoff's session
+        // id, else the session of the holder's newest claim.
+        let job_id: Option<String> = match job
+            .map(String::from)
+            .or_else(|| handoff.and_then(|h| h.agent.as_ref()?.session_id.clone()))
+        {
+            Some(j) => Some(j),
+            None if mine => sqlx::query_scalar(
+                "SELECT json_extract(data, '$.agent.session_id') FROM events \
+                 WHERE task_id = ? AND actor_id = ? AND kind = 'task_claimed' \
+                 ORDER BY id DESC LIMIT 1",
+            )
+            .bind(&id)
+            .bind(&actor.id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .flatten(),
             None => None,
         };
+        let handoff_id = match handoff {
+            Some(h) => Some(
+                insert_handoff(self, &mut tx, actor, &before, h, job_id.as_deref())
+                    .await?
+                    .id,
+            ),
+            None => None,
+        };
+        if mine && let Some(j) = &job_id {
+            release_slot(
+                &mut tx,
+                &id,
+                j,
+                job_outcome,
+                handoff.is_some(),
+                self.clock.now(),
+            )
+            .await?;
+        }
         sqlx::query(
             "UPDATE tasks SET lease_actor_id = NULL, lease_expires_at = NULL, state = ?1, \
              assignee_actor_id = CASE WHEN ?1 IN ('ready', 'backlog') THEN NULL ELSE assignee_actor_id END, \
@@ -784,6 +929,8 @@ impl Service {
             json!({ "state": state.as_str(), "note": note, "handoff_id": handoff_id, "forced_over": if mine { None } else { before.lease_holder } }),
         )
         .await?;
+        let canceled = (state == TaskState::Canceled).then_some(actor);
+        after_lease_cleared(self, &mut tx, &id, canceled).await?;
         tx.commit().await?;
         Ok(task)
     }
@@ -837,6 +984,9 @@ impl Service {
                 before.reference, before.state
             )));
         }
+        if state == TaskState::Done {
+            refuse_done(&mut tx, &before).await?;
+        }
         sqlx::query(
             "UPDATE tasks SET lease_actor_id = NULL, lease_expires_at = NULL, state = ?, \
              assignee_actor_id = COALESCE(assignee_actor_id, ?), updated_at = MAX(updated_at, ?) \
@@ -857,6 +1007,7 @@ impl Service {
             json!({ "state": state.as_str(), "summary": summary, "agent": agent_json(agent) }),
         )
         .await?;
+        after_lease_cleared(self, &mut tx, &id, None).await?;
         tx.commit().await?;
         Ok(task)
     }
@@ -915,12 +1066,75 @@ impl Service {
                 json!({ "holder": before.lease_holder, "state": before.state, "to": to, "handoff_since_claim": handoff_since_claim }),
             )
             .await?;
+            // After lease_expired, so a job that wakes sees the abandon as a
+            // lost lease and does not re-claim.
+            after_lease_cleared(self, &mut tx, id, None).await?;
         }
         tx.commit().await?;
         Ok(expired.len() as u64)
     }
 
+    /// The first `f.limit` matching tasks: in_progress, review, blocked,
+    /// ready, backlog, then done and canceled; by priority, then newest change
+    /// first. [`Service::search_tasks_page`] reads past the limit.
     pub async fn search_tasks(&self, actor: &Actor, f: &TaskFilter) -> Result<Vec<Task>> {
+        let mut qb = self.task_query(actor, f).await?;
+        qb.push(
+            " ORDER BY CASE t.state WHEN 'in_progress' THEN 0 WHEN 'review' THEN 1 WHEN 'blocked' THEN 2 \
+             WHEN 'ready' THEN 3 WHEN 'backlog' THEN 4 ELSE 5 END, t.priority, t.updated_at DESC LIMIT ",
+        )
+        .push_bind(f.page_size());
+        Ok(qb.build_query_as().fetch_all(&self.pool).await?)
+    }
+
+    /// One page of at most `f.limit` matching tasks, and the cursor for the
+    /// next page, empty when this is the last one. An empty `cursor` reads the
+    /// first page.
+    ///
+    /// Pages are in task id order, not in [`Service::search_tasks`]' order:
+    /// an id never changes, and state, priority and `updated_at` do, which
+    /// would move a task across a page boundary between two calls. A task that
+    /// matches the filter for the whole read is returned exactly once. One
+    /// created, or starting or ceasing to match, during the read may or may
+    /// not be returned.
+    pub async fn search_tasks_page(
+        &self,
+        actor: &Actor,
+        f: &TaskFilter,
+        cursor: &str,
+    ) -> Result<(Vec<Task>, String)> {
+        // The comparison with ids is on text, so only the form ids are stored
+        // in is accepted. Any other string, another spelling of a UUID
+        // included, compares as some other position and would repeat or skip
+        // tasks without an error.
+        let canonical =
+            uuid::Uuid::try_parse(cursor).is_ok_and(|u| u.hyphenated().to_string() == cursor);
+        if !cursor.is_empty() && !canonical {
+            return Err(Error::Invalid(format!(
+                "unknown cursor {cursor:?}: pass \"\" for the first page, then each result's next_cursor"
+            )));
+        }
+        let limit = f.page_size();
+        let mut qb = self.task_query(actor, f).await?;
+        // Every id sorts after "". One row past the page tells whether another
+        // page follows.
+        qb.push(" AND t.id > ")
+            .push_bind(cursor.to_string())
+            .push(" ORDER BY t.id LIMIT ")
+            .push_bind(limit + 1);
+        let mut tasks: Vec<Task> = qb.build_query_as().fetch_all(&self.pool).await?;
+        let limit = limit as usize;
+        let next = if tasks.len() > limit {
+            tasks.truncate(limit);
+            tasks[limit - 1].id.clone()
+        } else {
+            String::new()
+        };
+        Ok((tasks, next))
+    }
+
+    /// The task rows `actor` can see that match `f`, without order or limit.
+    async fn task_query(&self, actor: &Actor, f: &TaskFilter) -> Result<QueryBuilder<Sqlite>> {
         let mut qb = QueryBuilder::<Sqlite>::new(TASK_SELECT);
         push_visible(&mut qb, actor, "p.customer_id");
         if let Some(key) = &f.project {
@@ -962,6 +1176,9 @@ impl Service {
             .push_bind(label.trim().to_lowercase())
             .push(")");
         }
+        if let Some(p) = f.proposed {
+            qb.push(" AND t.proposed = ").push_bind(p);
+        }
         if f.mine {
             qb.push(" AND (t.assignee_actor_id IN (SELECT id FROM actors WHERE user_id = ")
                 .push_bind(actor.user_id.clone())
@@ -969,16 +1186,12 @@ impl Service {
                 .push_bind(actor.user_id.clone())
                 .push("))");
         }
-        qb.push(
-            " ORDER BY CASE t.state WHEN 'in_progress' THEN 0 WHEN 'review' THEN 1 WHEN 'blocked' THEN 2 \
-             WHEN 'ready' THEN 3 WHEN 'backlog' THEN 4 ELSE 5 END, t.priority, t.updated_at DESC LIMIT ",
-        )
-        .push_bind(f.limit.unwrap_or(50).clamp(1, 500));
-        Ok(qb.build_query_as().fetch_all(&self.pool).await?)
+        Ok(qb)
     }
 
     /// Task counts by state for one workstream of a project. An empty
-    /// `workstream` counts the tasks with none, as in [`TaskFilter`].
+    /// `workstream` counts the tasks with none, as in [`TaskFilter`]. Open
+    /// proposed tasks are left out, as in the brief's `counts`.
     pub async fn workstream_state_counts(
         &self,
         actor: &Actor,
@@ -997,7 +1210,9 @@ impl Service {
             qb.push(" AND w.slug = ")
                 .push_bind(normalize_slug(workstream)?);
         }
-        qb.push(" GROUP BY t.state");
+        qb.push(" AND NOT ")
+            .push(OPEN_PROPOSED)
+            .push(" GROUP BY t.state");
         let counts: Vec<(String, i64)> = qb.build_query_as().fetch_all(&self.pool).await?;
         Ok(counts.into_iter().collect())
     }
