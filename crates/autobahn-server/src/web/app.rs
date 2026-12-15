@@ -243,8 +243,8 @@ pub(super) struct OverviewRow {
 }
 
 /// `/p/KEY`: one project's board, workstream legend, usage section, recent
-/// activity and docs. `?ws=` narrows the board only; the usage section covers
-/// the whole project.
+/// activity and docs. `?ws=` and `?state=` narrow the board only; the usage
+/// section covers the whole project.
 #[derive(Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub(super) struct ProjectData {
@@ -261,8 +261,16 @@ pub(super) struct ProjectData {
     pub ws_filter: Option<String>,
     /// Set when `?ws=` names no workstream in the project; the board is empty.
     pub ws_note: Option<String>,
-    /// Open tasks the board leaves out (the brief returns at most 100).
-    pub missing: i64,
+    /// The state the board is narrowed to by `?state=`, else `None`.
+    pub state_filter: Option<String>,
+    /// The board with `?state=` removed and a known `?ws=` kept: the target of
+    /// the chip that clears the state filter.
+    pub state_href: Option<String>,
+    /// Set when `?state=` names no column of the board; the board is empty.
+    pub state_note: Option<String>,
+    /// A `?state=` board whose state has more tasks than it shows (the
+    /// `BOARD_STATE_CAP` of them).
+    pub board_capped: bool,
     pub columns: Vec<BoardColumn>,
     /// The workstream legend, in creation order.
     pub workstreams: Vec<WsRow>,
@@ -280,9 +288,16 @@ pub(super) struct ProjectData {
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub(super) struct BoardColumn {
     pub title: &'static str,
-    /// Tasks in this state, which may exceed `cards.len()` when the brief's
-    /// open-task list is truncated.
+    /// Open tasks in this state: the project's, or the workstream's under
+    /// `?ws=`. More than `cards.len()` when the column is capped.
     pub count: i64,
+    /// Tasks the column does not show, so it can end with "N more". Zero on a
+    /// board already narrowed to one column, which shows its state up to the
+    /// cap and says so itself.
+    pub more: i64,
+    /// The board narrowed to this column (`?state=`), keeping a known `?ws=`.
+    /// Empty when there is nothing more to show.
+    pub more_href: String,
     pub cards: Vec<BoardCard>,
 }
 

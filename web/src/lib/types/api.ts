@@ -201,9 +201,23 @@ ws_filter: string | null,
  */
 ws_note: string | null, 
 /**
- * Open tasks the board leaves out (the brief returns at most 100).
+ * The state the board is narrowed to by `?state=`, else `None`.
  */
-missing: number, columns: Array<BoardColumn>, 
+state_filter: string | null, 
+/**
+ * The board with `?state=` removed and a known `?ws=` kept: the target of
+ * the chip that clears the state filter.
+ */
+state_href: string | null, 
+/**
+ * Set when `?state=` names no column of the board; the board is empty.
+ */
+state_note: string | null, 
+/**
+ * A `?state=` board whose state has more tasks than it shows (the
+ * `BOARD_STATE_CAP` of them).
+ */
+board_capped: boolean, columns: Array<BoardColumn>, 
 /**
  * The workstream legend, in creation order.
  */
@@ -219,10 +233,21 @@ period_links: Array<PeriodLink>, events: Array<EventRow>, docs: Array<DocRow>, }
 
 export type BoardColumn = { title: string, 
 /**
- * Tasks in this state, which may exceed `cards.len()` when the brief's
- * open-task list is truncated.
+ * Open tasks in this state: the project's, or the workstream's under
+ * `?ws=`. More than `cards.len()` when the column is capped.
  */
-count: number, cards: Array<BoardCard>, };
+count: number, 
+/**
+ * Tasks the column does not show, so it can end with "N more". Zero on a
+ * board already narrowed to one column, which shows its state up to the
+ * cap and says so itself.
+ */
+more: number, 
+/**
+ * The board narrowed to this column (`?state=`), keeping a known `?ws=`.
+ * Empty when there is nothing more to show.
+ */
+more_href: string, cards: Array<BoardCard>, };
 
 export type WsTag = { name: string, slug: string, color: number, };
 

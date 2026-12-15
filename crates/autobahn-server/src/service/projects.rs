@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use serde_json::json;
 use sqlx::{QueryBuilder, Sqlite, SqliteConnection};
 
+use super::workstreams::normalize_slug;
 use super::{EventScope, Service, TaskFilter, new_id, push_visible, unique_to_conflict};
 use crate::error::{Error, Result, after_commit};
 use crate::model::{
@@ -457,6 +458,44 @@ impl Service {
             recent_events,
             docs,
         })
+    }
+
+    /// Open tasks in one project counted per state, optionally narrowed to one
+    /// workstream. `workstream` follows [`TaskFilter::workstream`]: a slug, or
+    /// empty for the tasks with no workstream.
+    ///
+    /// The board needs this under `?ws=`: it fetches at most
+    /// [`BOARD_CAP`](crate::web::BOARD_CAP) cards per column, so its card list
+    /// cannot say how many tasks a column really holds. Nothing else does this
+    /// count: `project_brief`'s `counts` covers the whole project, and a
+    /// workstream's legend row its own total, not its split by state.
+    pub async fn tasks_per_state(
+        &self,
+        actor: &Actor,
+        key: &str,
+        workstream: Option<&str>,
+    ) -> Result<BTreeMap<String, i64>> {
+        let project = self.get_project(actor, key).await?;
+        let mut qb = QueryBuilder::<Sqlite>::new(
+            "SELECT t.state, COUNT(*) FROM tasks t JOIN projects p ON p.id = t.project_id \
+             LEFT JOIN workstreams w ON w.id = t.workstream_id WHERE t.project_id = ",
+        );
+        qb.push_bind(project.id.clone())
+            .push(" AND t.state NOT IN ('done', 'canceled')");
+        push_visible(&mut qb, actor, "p.customer_id");
+        match workstream.map(str::trim) {
+            None => {}
+            Some("") => {
+                qb.push(" AND t.workstream_id IS NULL");
+            }
+            Some(slug) => {
+                let slug = normalize_slug(slug)?;
+                qb.push(" AND w.slug = ").push_bind(slug);
+            }
+        }
+        qb.push(" GROUP BY t.state");
+        let rows: Vec<(String, i64)> = qb.build_query_as().fetch_all(&self.pool).await?;
+        Ok(rows.into_iter().collect())
     }
 
     /// Change a project's key from `old` to `new`. Admin CLI only: there is
