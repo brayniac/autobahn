@@ -1,7 +1,7 @@
 ---
 status: shipped
 opened: 2026-12-14
-updated: 2026-12-14
+updated: 2026-12-15
 task: AB-581
 branch: task/ab-581
 prs: []
@@ -86,8 +86,7 @@ cargo test --locked -p autobahn-server --test search_eval fixture_baseline_eval 
   evaluate a copy of a live database out of the box, while refusing a missing
   `--db` path before opening avoids creating stray empty files. `search-eval`
   itself executes no writes.
-- **Validate question scopes and all expected docs up front via
-  `Service::read_doc`**: checking each question's scope (refusing questions that
+- **Validate question scopes and expected docs up front**: checking each question's scope (refusing questions that
   set both `project` and `customer`) and resolving each expected doc before
   running searches reports every missing, invisible, or out-of-scope expected
   doc as a question-file error (never a miss) and resolves project aliases and

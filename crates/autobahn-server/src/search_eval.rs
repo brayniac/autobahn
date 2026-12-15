@@ -449,7 +449,7 @@ pub async fn evaluate(
     }
     if !bad_expected.is_empty() {
         bail!(
-            "question file has missing, invisible, or out-of-scope expected docs for user {user_handle:?}:\n{}",
+            "question file has scopes or expected docs that are missing, invisible, or out of scope for user {user_handle:?}:\n{}",
             bad_expected.join("\n")
         );
     }
