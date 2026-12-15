@@ -1,12 +1,60 @@
 # Changelog
 
-Changes to autobahn-server and autobahn-client. Both are versioned together,
-and a `v<digit>` tag builds the server's Debian package.
+Changes to autobahn-server, autobahn-client and researcher. The first two are
+versioned together, and a `v<digit>` tag builds the server's Debian package.
+researcher has its own version, named in its entries, and the tag builds its
+package when that version is new.
 
 ## Unreleased
 
+### Upgrading from 0.1.27
+
+- autobahn-server: migration 0022 adds a nullable
+  `attempts.default_branch_commit`. It changes no existing row.
+- autobahn-client: the job of an attempt group has a schema-3 `state.json`
+  (AB-537). Single jobs stay at schema 2. A client older than this release
+  does not recover, cancel or extend a group's job, so restart every client
+  that shares a state directory together before dispatching a group.
+- autobahn-client: a client.toml with the new `autobahn_mcp_servers` key is
+  refused by older clients.
+
+### Added
+
+- autobahn-client: `dispatch` runs an attempt group (AB-537). It takes
+  `workers` (and `samples`, `base`, `handoff`, `repo_url`) in place of
+  `worker`, starts (or queues, under `max_jobs`) the first job and returns a
+  group id; a running client starts each later job once the one before it has
+  ended, every `[resume] interval_minutes`, retrying pending attempt uploads
+  of the group's finished jobs and warning in group views while a finished
+  job still has a pending release or attempt upload or had its attempt upload
+  permanently refused (`attempt.rejected.json`). `wait_job`, `job_status`
+  and `cancel_job` take the group id, and `dispatch` with `group` starts the
+  next job by hand after a failed start. Group and lock files record their
+  server URL (compared as text, ignoring a trailing slash) so clients of
+  different servers sharing a state directory skip (logging once per group at
+  `warn` in the resume pass) or refuse each other's groups. Each job pushes
+  to `task/<ref>-<group id>-<job id>`.
+- autobahn-client, autobahn-server: an attempt of a group records
+  `default_branch_commit`, the head of the remote's default branch when its
+  job started, and `sibling_refs`, the other jobs of the group whose ids
+  appear in its trajectory and where (AB-537). `get_group` returns both. The
+  client.toml key `autobahn_mcp_servers`, at the top level or per worker,
+  names the autobahn MCP servers for that search when the agent registers
+  them under other names than `autobahn` and `autobahn-client`.
+
+## 0.1.27 - 2026-12-15
+
 ### Upgrading from 0.1.26
 
+- Back up the server's database first, with the backup snippet under
+  "Upgrading from 0.1.25" below and `v=0.1.26`. This release adds
+  migrations 0018 to 0021. On the migrated database a 0.1.26
+  `autobahn-server` refuses to start, `serve` and every `autobahn-admin`
+  command included, so going back needs the backup and the rollback
+  snippet there, also with `v=0.1.26`.
+- Upgrade the server before the clients. A 0.1.26 client works with a
+  0.1.27 server. With a 0.1.26 server, a 0.1.27 client's `maintain` still
+  reads at most 500 of a project's tasks (AB-549).
 - autobahn-client: a job's `state.json` is now schema 2 (AB-52). A 0.1.26
   or older client lists a schema-2 job with a warning that a newer client
   wrote it, and does not recover or cancel it. Upgrade every client that
@@ -18,7 +66,7 @@ and a `v<digit>` tag builds the server's Debian package.
   which has no `pidfd_open` for recovery to watch a worker with.
 - autobahn-server: migration 0018 adds the attempt group tables and a
   nullable `group_id` to `attempts` and `handoffs`. It changes no existing
-  row. Upgrade the server before any client that dispatches groups.
+  row.
 - autobahn-server: open proposed tasks (created or edited by a held actor
   and not yet accepted) are now counted apart from the work (AB-545).
   `project_brief`'s `open_tasks`, `by_workstream` and `counts`, the
@@ -36,17 +84,53 @@ and a `v<digit>` tag builds the server's Debian package.
   actor, so nothing counts as a research flag until an admin runs
   `actor-flags`. Deploy this release before the research tool's actor is
   made held (docs/design.md, "Research flags", upgrade order).
-- autobahn-server: migration 0020 adds a nullable
-  `attempts.default_branch_commit`. It changes no existing row.
-- autobahn-client: the job of an attempt group has a schema-3 `state.json`
-  (AB-537). Single jobs stay at schema 2. A client older than this release
-  does not recover, cancel or extend a group's job, so restart every client
-  that shares a state directory together before dispatching a group.
-- autobahn-client: a client.toml with the new `autobahn_mcp_servers` key is
-  refused by older clients.
+- autobahn-server: migration 0020 drops `docs_fts` and adds `doc_sections_fts`,
+  indexing each doc's current version by markdown section (AB-582). No manual
+  step is needed: on the first start after upgrading, `Service::open` indexes
+  all existing docs in one transaction, and subsequent starts do nothing.
+  Any 0.1.27 command that opens the database migrates it. A 0.1.26
+  `serve` still running then fails `search_knowledge` and `write_doc`
+  with "no such table: docs_fts" until it is replaced by 0.1.27.
+  `DocHit` keeps `customer`, `project`, `path`, `title` and `snippet`, and adds
+  `section_heading`, `section_text` and `section_truncated`. A query with no
+  searchable words now returns an empty list instead of an error, and one- and
+  two-character terms no longer match as prefixes (which also affects text
+  written without spaces between words).
+- autobahn-server: migration 0021 adds the `task_ref_aliases` and
+  `workstream_slug_aliases` tables and columns on `projects`,
+  `project_key_aliases` and `tasks` for `project-merge`. It changes no
+  existing row. Refs can resolve to the wrong task only
+  if a 0.1.26 `serve` process is still running during the merge; upgrade and
+  restart `serve` before running `project-merge` (including `--dry-run`,
+  which applies pending migrations and fills the doc search index). Upgrade
+  the clients before merging too: a 0.1.26 client's `dispatch` does not find
+  an unfinished job recorded under a merged task's old ref.
+- researcher: 0.9.1 is the first version built from this repository. It
+  opens the same database as 0.9.0. Upgrading autobahn-server does not install
+  or restart it. As for any researcher upgrade, stop its timers and services
+  and copy its database first; the package does neither, and restarts nothing.
+  `match post` now files new flags in `backlog`. Flags already filed keep
+  their state, so find open flags by the `research-flag` label, not by
+  `ready` (AB-580).
 
 ### Added
 
+- autobahn-server: `project-merge SOURCE DEST [--workstream SLUG]
+  [--doc-prefix PREFIX] [--force-training] [--dry-run]` moves a project's
+  tasks, docs, workstreams, events and usage into another project, and leaves
+  the source empty and `done` under the key `SOURCE_MERGED` (AB-586). Moved
+  tasks get new numbers from the destination. `SOURCE-N` keeps resolving in
+  every tool and endpoint, to the task's new ref, and `SOURCE` to the
+  destination. Refused while a task in the source holds a live lease or has an
+  attempt group that can still run jobs, across customers, on a doc path that
+  is taken, and when the effective training settings differ unless
+  `--force-training`; tasks from an opted-out source never have content stored
+  or exported for training. There is no undo. See "Merging a project into
+  another" in `docs/design.md`.
+- researcher 0.9.1: the research tool, which judges new arXiv papers against
+  research profiles and files the ones it flags as tasks, is now
+  `crates/researcher`, with its own version and Debian package (AB-553). See
+  the README's "Research tool".
 - autobahn-server: attempt groups, the server part of stage 1 (AB-535;
   `docs/design.md`, "Attempt groups"). A group is several dispatched jobs
   of one task from one base commit and one prompt, run one after another.
@@ -58,26 +142,8 @@ and a `v<digit>` tag builds the server's Debian package.
   written by a group's job is a group handoff: `list_handoffs` shows it
   with its group, and the task's latest handoff (`get_task`, `claim_task`,
   `pickup`, the dispatch prompt, attention's open questions) skips it.
-  `get_task` shows the task's group. A task without one behaves as before.
-- autobahn-client: `dispatch` runs an attempt group (AB-537). It takes
-  `workers` (and `samples`, `base`, `handoff`, `repo_url`) in place of
-  `worker`, starts (or queues, under `max_jobs`) the first job and returns a
-  group id; a running client starts each later job once the one before it has
-  ended, every `[resume] interval_minutes`, retrying pending attempt uploads
-  of the group's finished jobs and warning in group views while a finished
-  job still has a pending release or attempt upload. `wait_job`, `job_status`
-  and `cancel_job` take the group id, and `dispatch` with `group` starts the
-  next job by hand after a failed start. Group and lock files record their
-  server URL so clients of different servers sharing a state directory skip
-  or refuse each other's groups. Each job pushes to
-  `task/<ref>-<group id>-<job id>`.
-- autobahn-client, autobahn-server: an attempt of a group records
-  `default_branch_commit`, the head of the remote's default branch when its
-  job started, and `sibling_refs`, the other jobs of the group whose ids
-  appear in its trajectory and where (AB-537). `get_group` returns both. The
-  client.toml key `autobahn_mcp_servers`, at the top level or per worker,
-  names the autobahn MCP servers for that search when the agent registers
-  them under other names than `autobahn` and `autobahn-client`.
+  `get_task` shows the task's group. No client creates groups yet, so a
+  task without one behaves as before.
 - autobahn-server: research flags (AB-545). A research flag is an open
   proposed task labelled `research-flag` whose creator has the new
   per-actor `files_flags` setting on (`actor-flags HANDLE [--agent NAME]
@@ -98,8 +164,11 @@ and a `v<digit>` tag builds the server's Debian package.
   the accepted ones; a full ranking is required with three or more. With a
   chosen attempt, its commit and handoff become the task's current handoff;
   with none, the task goes to ready, and a handoff at the group's base
-  replaces one an earlier selection wrote. `catch_up` reports `group_created`,
-  `group_abandoned` and `attempt_selected`.
+  replaces one an earlier selection wrote when that handoff is still current.
+  A group older than the task's newest group (ignoring a newer group
+  abandoned with no attempt and every slot canceled) takes no selection and
+  cannot be reopened with `add_group_jobs`. `catch_up` reports
+  `group_created`, `group_abandoned` and `attempt_selected`.
 - autobahn-client: `autobahn-client service` runs recovery of jobs whose
   supervisor died, checkpoint records, kept releases and pending attempt
   uploads every 60 s, and the `[resume.projects]` re-dispatch of parked
@@ -123,21 +192,51 @@ and a `v<digit>` tag builds the server's Debian package.
   client service".
 - autobahn-server: a model scorecard (AB-543), as the `model_scorecard` MCP
   tool and a section on the web `/usage` page. One row per worker, model and
-  task kind: tasks attempted, first-attempt and ever acceptance, mean attempts
+  task kind: tasks with a reviewed attempt, first-attempt and ever acceptance, mean attempts
   until accepted, median and p90 run time, failed attempts, tokens and
   notional cost per accepted task over all attempts, and first and last date
   seen. The kind is the task's
   `design`, `experiment`, `feature`, `bug` or `docs` label, else its
   workstream, else `other`. Attempts with no review are left out of the rates
-  and times and counted.
+  and times and counted. A failed attempt is counted as failed, and is not a
+  rejection unless a review rejected it.
   `/usage.json` has the same figures under `scorecard`.
 - autobahn-server: the `search_tasks` MCP tool takes a `cursor` to read more
   matches than `limit` (AB-549). Pass `""`, then each result's `next_cursor`
   until it is `""`. Pages are in creation order. A call without `cursor`
   returns what it did before.
+- autobahn-server: `autobahn-server search-eval` measures `search_knowledge`
+  retrieval (recall@1, recall@k, MRR@k, zero-hit questions and controls) from a
+  TOML question file, running as `--user` so customer visibility applies, with
+  `--k` (default 5) and `--json` output (AB-581). Missing, invisible, or
+  out-of-scope expected docs fail as question-file errors rather than misses,
+  and scoring ranks by distinct doc (`customer`, `project`, `path`). Run against a copy of a live
+  database because opening runs pending migrations. See `docs/design.md`,
+  "Retrieval evaluation (`search-eval`)".
 
 ### Changed
 
+- autobahn-server: `search_knowledge` now matches any significant query word
+  (OR instead of AND), drops English contraction remainders (`'s`, `'t`, etc.)
+  and common English stopwords unless every word is a stopword, caps queries at
+  64 distinct terms after stopword removal, returns an empty list instead of an
+  error for queries with no searchable words, matches 1-2 character terms
+  exactly rather than as prefixes (which also affects text written without
+  spaces between words) while keeping prefix matching for 3+ character terms,
+  and ranks sections by FTS5 BM25 with title (5.0) and section heading (2.0)
+  weighted above body (1.0) (AB-582; `docs/design.md`, "Knowledge search").
+  Docs are split into sections on markdown ATX headings outside fenced code
+  blocks (with preamble as its own section and sections over 4,000 characters
+  split at paragraph boundaries). Results return at most one hit per doc (its
+  best-matching section), `limit` counts docs, and each `DocHit` includes
+  `section_heading` (capped at 200 characters), `section_text` (capped at 1,500
+  characters; the match can lie past the cut so only `snippet` shows it) and
+  `section_truncated` (a piece of a split section is not marked as cut unless
+  that piece itself exceeds 1,500 characters). `search_tasks` keeps its AND
+  behavior.
+- researcher 0.9.1: `match post` now creates flag tasks in `backlog` instead of
+  `ready`, so new flags do not fill projects' ready queues before the tool's
+  actor is held (AB-580).
 - autobahn-client: recovery of a job whose supervisor died now finishes the
   job (AB-52). Before, it released the task with a note and uploaded no
   attempt, so a worker that had finished lost its work; on 2026-12-13 a
@@ -176,6 +275,12 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ### Fixed
 
+- autobahn-client: in 0.1.26, a job could end with the warning "processes the
+  worker started were still running after the job-end kill" naming a process
+  that had already exited. The job-end sweep also listed a process as killed
+  when sending it the signal had failed; it now lists it only as still
+  running. An inference engine is no longer named as stopped when sending it
+  SIGTERM failed (AB-195).
 - autobahn-client: jobs that overlapped in one repository named each other's
   branch in their warnings, in 0.1.26 and earlier. The lines were `Branch
   upstreams set during the job that match another autobahn job's record (check

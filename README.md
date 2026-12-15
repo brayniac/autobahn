@@ -14,6 +14,7 @@ handoffs and the MCP tool list.
 | `crates/autobahn-server` | Shared team server: MCP, JSON API, storage, lease sweeper. Binary `autobahn-server`. |
 | `crates/autobahn-client` | Local stdio MCP for one agent on one machine: git checkpoint and pickup coupled with the server, and dispatch of headless workers under a billing policy. Binary `autobahn-client`. |
 | `crates/autobahn-types` | Types both sides serialize. |
+| `crates/researcher` | The research tool, a separate program that files arXiv papers as `research-flag` tasks. Binary `researcher`. See [Research tool](#research-tool). |
 | `plugins/autobahn-skills` | The `autobahn` and `delegate` agent skills, packaged for Claude Code, pi and Codex. |
 
 ## Quickstart
@@ -651,6 +652,7 @@ handoff with no park lines.
 | `actor-flags HANDLE [--agent NAME] on\|off` | Whether an actor files research flags (off for every actor). A proposed task created by an actor with it on that carries the label `research-flag`, and whose title, body, acceptance and labels no other actor has changed, is a flag: `attention` and the Inbox page's list leave it out, so it does not set "Needs you", and the brief's `inbox`, the overview's research flags column and the Inbox page's flags table count it. Turn it on for the research tool's actor, together with `actor-intake ... held`. Turning it off with flags open returns each one to `attention`. See "Research flags" in the design doc. |
 | `customer-add`, `member-add` | Customers and who can see them. Non-admin users see only customers they are members of. |
 | `project-rename OLD NEW [--force]` | Change a project's key, e.g. `AB` to `AUTOBAHN`. Task refs change with it (`AB-12` becomes `AUTOBAHN-12`). The old key stays an alias: `AB` and `AB-12` keep resolving everywhere, and responses use the new key. Refused if NEW is in use as a key or former key, or while a task in the project holds a live lease (the error names them) unless `--force`. Text mentioning old refs, git branches (work continues on the handoff's `task/ab-12`), client job records and external config are not rewritten. See "Renaming a project" in the design doc. |
+| `project-merge SOURCE DEST [--workstream SLUG] [--doc-prefix PREFIX] [--force-training] [--dry-run]` | Move SOURCE's tasks, docs, workstreams, events and usage into DEST, and leave SOURCE empty and `done` under the key `SOURCE_MERGED`. Moved tasks get new numbers; `SOURCE-N` keeps resolving everywhere, to the moved task, and `SOURCE` to DEST. Docs move under `--doc-prefix` (default: SOURCE in lower case). `--workstream` is for moved tasks that have none. Refused while a task in SOURCE holds a live lease or has an attempt group that can still run jobs, across customers, on a doc path that is taken, and when the effective training settings differ unless `--force-training`. There is no undo: upgrade the server, back up the database, and run it with `--dry-run` first, which prints the rows changed per table and the new refs, applies pending migrations, fills the doc search index if an upgrade left it empty, and changes nothing else. Before the merge, remove SOURCE from client.toml's `[resume.projects]` and from `maintain` timers. If SOURCE is in an exclusion list (`AUTOBAHN_METRICS_EXCLUDE_PROJECTS`, `AUTOBAHN_UI_EXCLUDE_PROJECTS`), the merge hides DEST too. See "Merging a project into another" in the design doc. |
 | `export DIR [--commit]` | Write every doc's current version to `DIR` as markdown and optionally commit it. |
 | `training-opt-in CUSTOMER [--off]` | Opt a customer in to (or out of) training, the default for its projects. Attempt prompts, trajectories and diffs are stored only for projects whose effective setting is in (see `project-training`). |
 | `project-training PROJECT in\|out\|inherit` | Set a project's training setting, overriding its customer's in either direction; `inherit` follows the customer. PROJECT may be a former key. Prints the effective value and where it comes from. `get_project` and `list_projects` show the same as `training` and `training_source`. |
@@ -791,13 +793,44 @@ Remove them by hand to delete the data.
 Once rack-ci's configuration on delta lists `brayniac/autobahn` with
 `release = true`, a `v*` tag builds the package on rack-ci (`.rack-ci.toml`,
 `.rack-release.sh`) and publishes it to the rack's internal apt repository.
+The same tag builds and publishes the research tool's package when its
+version is not published yet.
+
+## Research tool
+
+`crates/researcher` harvests arXiv metadata into its own SQLite database,
+judges new papers against research profiles with a local model, and, when
+configured to, files each paper it flags as a `research-flag` task through
+this server's `/mcp` endpoint (`create_task`, `get_task`, `search_tasks`,
+`update_task`). Its [README](crates/researcher/README.md) covers running it,
+its configuration and its package. Real profiles are kept outside this
+repository; `crates/researcher/profiles/examples/` has made-up ones.
+
+It is released apart from the server:
+
+- It has its own version, in `crates/researcher/Cargo.toml`. A `v*` tag
+  builds `researcher_<version>-1_amd64.deb` only when the apt repository does
+  not have that version, so a change to the tool ships only if its pull
+  request raises the version.
+- Installing or upgrading `autobahn-server` enables and restarts its service.
+  The `researcher` package leaves its units disabled on install and does not
+  restart them on upgrade: a new version can migrate the tool's database, an
+  older binary cannot open it afterwards, and so the units must be stopped
+  and the database copied before the upgrade.
 
 ## Development
 
 ```sh
-cargo test
-cargo clippy --all-targets
+cargo test --workspace --exclude researcher
+cargo test -p researcher
+bash crates/researcher/tests/scripts.sh
+cargo clippy --workspace --all-targets
 ```
+
+rack-ci runs the research tool's tests in a check of their own
+(`.rack-ci.toml`, `[checks.researcher]`). `crates/researcher/tests/contract.rs`
+runs the tool against the server, so a change to the four tools it calls can
+fail there.
 
 These need no Node: the web UI's built files are committed in
 `crates/autobahn-server/web-dist/` and embedded by `build.rs`.

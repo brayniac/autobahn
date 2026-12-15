@@ -1,0 +1,121 @@
+# Synthetic retrieval evaluation fixture for `search_knowledge`.
+# All customers, projects, doc paths and questions here are invented.
+
+[[question]]
+id = "kw-canary-rollback"
+query = "canary rollback"
+project = "CORE"
+expect = [{ project = "CORE", path = "runbooks/deploy" }]
+
+[[question]]
+id = "kw-ed25519-rotation"
+query = "Ed25519 JWKS rotation"
+expect = [{ project = "CORE", path = "architecture/auth-tokens" }]
+
+[[question]]
+id = "kw-dunning-schedule"
+query = "dunning schedule declines"
+project = "BILL"
+expect = [{ project = "BILL", path = "runbooks/invoice-retry" }]
+
+[[question]]
+id = "kw-ledger-idempotency"
+query = "immutable ledger idempotency"
+expect = [{ project = "BILL", path = "architecture/ledger" }]
+
+[[question]]
+id = "kw-incident-sev"
+query = "SEV1 rotation postmortem"
+customer = "northstar"
+expect = [{ customer = "northstar", path = "policies/incident-response" }]
+
+[[question]]
+id = "kw-backup-restore"
+query = "WAL snapshot restore"
+expect = [{ project = "CORE", path = "runbooks/database-backup" }]
+
+[[question]]
+id = "nl-deploy-steps"
+query = "how do I deploy the server to production"
+project = "CORE"
+expect = [{ project = "CORE", path = "runbooks/deploy" }]
+
+[[question]]
+id = "nl-cache-hit-drop"
+query = "why did the cache hit ratio drop"
+expect = [{ project = "CORE", path = "postmortems/cache-hit-drop" }]
+
+[[question]]
+id = "nl-webhook-drop"
+query = "why did webhook throughput drop at month end"
+project = "BILL"
+expect = [{ project = "BILL", path = "postmortems/throughput-drop" }]
+
+[[question]]
+id = "nl-new-hire-vpn"
+query = "how does a new engineer get VPN access"
+expect = [{ customer = "northstar", path = "onboarding/access" }]
+
+[[question]]
+id = "nl-rate-limit-429"
+query = "what happens when a tenant hits the rate limit"
+expect = [{ project = "CORE", path = "architecture/rate-limiter" }]
+
+[[question]]
+id = "nl-tax-calculation"
+query = "why did we pick snapshots for VAT tax calculation"
+expect = [{ project = "BILL", path = "decisions/tax-engine" }]
+
+[[question]]
+id = "nl-refund-or-dispute"
+query = "how do we handle chargeback disputes or failed charges"
+customer = "northstar"
+expect = [
+    { project = "BILL", path = "runbooks/refund-reconciliation" },
+    { project = "BILL", path = "runbooks/invoice-retry" },
+]
+
+# Competing-doc and synonym questions: common words appear in several docs and
+# only one answers the question, or the question uses synonyms absent from the
+# expected doc.
+
+[[question]]
+id = "comp-key-rollover"
+query = "how long are old and new cryptographic keys kept active during a rollover"
+expect = [{ project = "CORE", path = "architecture/auth-tokens" }]
+
+[[question]]
+id = "comp-edge-traffic-retry"
+query = "how does the edge enforce per-client traffic limits and tell callers when to retry"
+expect = [{ project = "CORE", path = "architecture/rate-limiter" }]
+
+[[question]]
+id = "comp-unpaid-account-pause"
+query = "when does billing pause an unpaid account after a rejected card invoice"
+expect = [{ project = "BILL", path = "runbooks/invoice-retry" }]
+
+[[question]]
+id = "comp-database-copy-retention"
+query = "how long are periodic full database copies kept before purging"
+expect = [{ project = "CORE", path = "runbooks/database-backup" }]
+
+[[question]]
+id = "syn-critical-advisory"
+query = "how quickly must responders publish a public advisory during a critical production disruption"
+expect = [{ customer = "northstar", path = "policies/incident-response" }]
+
+[[question]]
+id = "syn-money-whole-pennies"
+query = "why must currency values use whole pennies instead of floating point decimals"
+expect = [{ project = "BILL", path = "architecture/ledger" }]
+
+[[question]]
+id = "control-mobile-push"
+query = "iOS push notification certificate"
+expect = []
+
+[[question]]
+id = "control-ml-training"
+query = "GPU cluster checkpoint sharding"
+project = "CORE"
+expect = []

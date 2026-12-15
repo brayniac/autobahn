@@ -886,15 +886,16 @@ impl Dispatcher {
 
     /// As [`Self::unfinished_on_task`], with `task` the server's current ref,
     /// and also jobs recorded under a former ref of the same task (a job
-    /// dispatched as AB-12 before AB was renamed). A recorded ref that
-    /// differs from `task` but has the same number is resolved with
-    /// `get_task`; one that cannot be resolved is not counted.
+    /// dispatched as AB-12 before AB was renamed, or before it was merged
+    /// into another project, which changes the number too). A recorded ref
+    /// with another key than `task`'s is resolved with `get_task`; one that
+    /// cannot be resolved is not counted.
     pub(crate) async fn unfinished_on_resolved_task(
         &self,
         task: &str,
         tracker: &Tracker,
     ) -> Vec<(String, Phase)> {
-        let number = |r: &str| r.rsplit_once('-').map(|(_, n)| n.to_string());
+        let key = |r: &str| r.rsplit_once('-').map(|(k, _)| k.to_ascii_uppercase());
         let layout = self.layout();
         let mut out = Vec::new();
         for id in layout.job_ids() {
@@ -906,7 +907,7 @@ impl Dispatcher {
             }
             let same = if s.job.task.eq_ignore_ascii_case(task) {
                 true
-            } else if number(&s.job.task) == number(task) {
+            } else if key(&s.job.task) != key(task) {
                 match tracker
                     .call::<Value>("get_task", json!({ "task": s.job.task, "detail": "full" }))
                     .await

@@ -10,7 +10,7 @@ use super::groups::{
     refuse_done, release_slot,
 };
 use super::handoffs::{agent_json, insert_handoff, newest_claim_session, slot_job, validate_agent};
-use super::projects::push_key_match;
+use super::projects::refuse_merged;
 use super::workstreams::{normalize_labels, normalize_slug, set_labels};
 use super::{EventScope, OPEN_PROPOSED, Service, fts_query, new_id, push_visible};
 use crate::error::{Error, Result};
@@ -158,15 +158,31 @@ pub(crate) fn scope(t: &Task) -> EventScope<'_> {
 impl Service {
     /// Look up a task by reference ("WEB-12"), checking visibility. The key
     /// may be the project's current key or a former one; the returned task's
-    /// `reference` always uses the current key.
+    /// `reference` always uses the current key. A ref under a key that was
+    /// merged into another project is looked up in `task_ref_aliases` only:
+    /// the number is not the task's number in the project the key names now.
     pub async fn resolve_task(&self, actor: &Actor, reference: &str) -> Result<Task> {
         let not_found = || Error::NotFound(format!("task {reference:?}"));
         let (key, number) = reference.rsplit_once('-').ok_or_else(not_found)?;
         let number: i64 = number.parse().map_err(|_| not_found())?;
         let mut qb = QueryBuilder::<Sqlite>::new(TASK_SELECT);
-        qb.push(" AND ");
-        push_key_match(&mut qb, &key.to_ascii_uppercase());
-        qb.push(" AND t.number = ").push_bind(number);
+        let key = key.to_ascii_uppercase();
+        qb.push(" AND t.id = COALESCE((SELECT task_id FROM task_ref_aliases WHERE key = ")
+            .push_bind(key.clone())
+            .push(" AND number = ")
+            .push_bind(number)
+            .push(
+                "), (SELECT id FROM tasks WHERE project_id = \
+             (SELECT id FROM projects WHERE key = ",
+            )
+            .push_bind(key.clone())
+            .push(
+                " UNION ALL SELECT project_id FROM project_key_aliases WHERE merged = 0 AND key = ",
+            )
+            .push_bind(key)
+            .push(") AND number = ")
+            .push_bind(number)
+            .push("))");
         push_visible(&mut qb, actor, "p.customer_id");
         qb.build_query_as()
             .fetch_optional(&self.pool)
@@ -209,10 +225,11 @@ impl Service {
         };
         let p = self.resolve_project(actor, &new.project).await?;
         let mut tx = self.write_tx().await?;
+        refuse_merged(&mut tx, &p.id).await?;
         let workstream_id = match new.workstream.as_deref().map(str::trim) {
             None | Some("") => None,
             Some(slug) => Some(
-                self.workstream_for_task(&mut tx, actor, &p.id, &p.key, slug)
+                self.workstream_for_task(&mut tx, actor, &p.id, &p.key, &new.project, slug)
                     .await?,
             ),
         };
@@ -403,12 +420,22 @@ impl Service {
             )),
         };
 
+        let ref_key = reference
+            .rsplit_once('-')
+            .map_or(before.project.as_str(), |(k, _)| k);
         let workstream_id = match patch.workstream.as_deref().map(str::trim) {
             None => None,
             Some("") => Some(None),
             Some(slug) => Some(Some(
-                self.workstream_for_task(&mut tx, actor, &before.project_id, &before.project, slug)
-                    .await?,
+                self.workstream_for_task(
+                    &mut tx,
+                    actor,
+                    &before.project_id,
+                    &before.project,
+                    ref_key,
+                    slug,
+                )
+                .await?,
             )),
         };
 
@@ -1130,13 +1157,17 @@ impl Service {
     async fn task_query(&self, actor: &Actor, f: &TaskFilter) -> Result<QueryBuilder<Sqlite>> {
         let mut qb = QueryBuilder::<Sqlite>::new(TASK_SELECT);
         push_visible(&mut qb, actor, "p.customer_id");
-        if let Some(key) = &f.project {
+        let project = if let Some(key) = &f.project {
             let p = self.resolve_project(actor, key).await?;
-            qb.push(" AND t.project_id = ").push_bind(p.id);
-        } else if let Some(slug) = &f.customer {
-            let c = self.resolve_customer(actor, slug).await?;
-            qb.push(" AND p.customer_id = ").push_bind(c.id);
-        }
+            qb.push(" AND t.project_id = ").push_bind(p.id.clone());
+            Some((key.as_str(), p.id))
+        } else {
+            if let Some(slug) = &f.customer {
+                let c = self.resolve_customer(actor, slug).await?;
+                qb.push(" AND p.customer_id = ").push_bind(c.id);
+            }
+            None
+        };
         if let Some(q) = f.query.as_deref().and_then(fts_query) {
             qb.push(" AND t.id IN (SELECT task_id FROM tasks_fts WHERE tasks_fts MATCH ")
                 .push_bind(q)
@@ -1159,7 +1190,22 @@ impl Service {
             }
             Some(slug) => {
                 let slug = normalize_slug(slug)?;
-                qb.push(" AND w.slug = ").push_bind(slug);
+                let aliased = match &project {
+                    Some((key, project_id)) => {
+                        let mut conn = self.pool.acquire().await?;
+                        super::workstreams::workstream_alias(&mut conn, project_id, key, &slug)
+                            .await?
+                    }
+                    None => None,
+                };
+                match aliased {
+                    Some(id) => {
+                        qb.push(" AND t.workstream_id = ").push_bind(id);
+                    }
+                    None => {
+                        qb.push(" AND w.slug = ").push_bind(slug);
+                    }
+                }
             }
         }
         if let Some(label) = &f.label {
@@ -1196,12 +1242,23 @@ impl Service {
             "SELECT t.state, COUNT(*) FROM tasks t \
              LEFT JOIN workstreams w ON w.id = t.workstream_id WHERE t.project_id = ",
         );
-        qb.push_bind(p.id);
+        qb.push_bind(p.id.clone());
         if workstream.is_empty() {
             qb.push(" AND t.workstream_id IS NULL");
         } else {
-            qb.push(" AND w.slug = ")
-                .push_bind(normalize_slug(workstream)?);
+            let slug = normalize_slug(workstream)?;
+            let mut conn = self.pool.acquire().await?;
+            let aliased =
+                super::workstreams::workstream_alias(&mut conn, &p.id, project, &slug).await?;
+            drop(conn);
+            match aliased {
+                Some(id) => {
+                    qb.push(" AND t.workstream_id = ").push_bind(id);
+                }
+                None => {
+                    qb.push(" AND w.slug = ").push_bind(slug);
+                }
+            }
         }
         qb.push(" AND NOT ")
             .push(OPEN_PROPOSED)

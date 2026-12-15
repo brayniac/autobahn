@@ -297,11 +297,28 @@ base when the earlier selection's handoff is still current; a newer handoff
 is left alone. The same review added the refusal of a selection while the
 task has another open or abandoning group.
 
+Follow-up AB-557 (branch `task/ab-557`): `select_attempt` now refuses a
+group older than the task's newest group (`groups.rs`, `newer_group`),
+ending the error with what to do next (`select on <id>`, or `select on <id>
+once it ends` for an `open` or `abandoning` group), and `add_group_jobs`
+refuses to reopen an older `finished` group under the same rule. A newer
+group that never ran (`abandoned`, with no attempt, and whose every
+remaining slot is `canceled`) is ignored. `task_group` (`groups.rs`) is
+also ordered by `rowid`, as `newer_group` is, but `get_task` still shows a
+newest group that never ran, which `select_attempt` refuses. AB-536's review showed that a selection of none on an earlier
+group wrote a handoff at that group's base although a later group's attempts
+built on its chosen commit; the 2026-12-15 review of 41fca6d changed the
+rule to ignore never-ran abandoned groups and block reopening older
+finished groups. The same change adds tests for the `group_id IS NULL`
+clause of `base_handoff`'s current-handoff query, the task filter and
+`rowid` ordering of `newer_group`, the never-ran exception and its refusal
+cases, and the `add_group_jobs` refusal.
+
 Implementation task 3 (AB-537, branch `task/ab-537`), the client, is done on
 its branch: `crates/autobahn-client/src/groups.rs` (the group file, dispatch,
 resume pass, cancel, sweep), `sibling_refs.rs` (the trajectory search), and
 the changes in `dispatch.rs`, `supervisor.rs`, `lease.rs` and `jobfiles.rs`
-for a job's slot. Server migration 0020 adds `default_branch_commit`, an
+for a job's slot. Server migration 0022 adds `default_branch_commit`, an
 addition to the task made after the design merged. What the implementation
 settled is in `docs/design.md`, "As built: the client". The tests are in
 `crates/autobahn-client/tests/supervisor/groups.rs` and in the two new
@@ -320,8 +337,20 @@ resume pass started the slot first; five new tests in
 `crates/autobahn-client/tests/supervisor/groups.rs` cover those fixes plus
 the `start_slot` same-group refusal exemption and a cancel landing at
 `group_pass_before_dispatch` (each seen red under mutation); stale text in
-`docs/design.md` and `README.md` was corrected. `origin/main` was checked
-at migration 0019, so migration 0020 kept its number.
+`docs/design.md` and `README.md` was corrected. A second review of `a0d3116`
+on 2026-12-15 returned fix first; `74a9ea6` answered its findings:
+`dispatch_next` now returns the group view on a `Refusal` only when the
+named job fills the requested slot (fixing a regression where a previous
+slot still in `uploading` caused `dispatch(task, group)` for the next slot
+to return `Ok` with nothing dispatched; new test seen red at `a0d3116`);
+`resume_groups` logs skipped-server group files once per `(group, server)`
+at `warn` naming both URLs and empty-`server` messages report that the file
+records no server; `group_view` warns on jobs with `attempt.rejected.json`;
+and `allow_claimed` was removed from `dispatch_next` because `has_claimed &&
+running_here` plus the slot-matching refusal check cover live slots while
+refusing stalled ones. Merging `origin/main` (which added migrations
+`0020_doc_sections_fts.sql` and `0021_project_merge.sql`) moved this
+branch's migration to `0022_attempt_default_branch.sql`.
 
 ## Prior work
 
@@ -398,6 +427,14 @@ owner set the stage 2 limit at 30 minutes (recorded with AB-535).
   offers one (checked 2026-12-14). Reopen condition in the doc, section 6.
 - No linking of existing `trial-twin` tasks: twins differ in ref, title and
   body, so they share no prompt and cannot form a group or a pair.
+- Newer-group rule (AB-557, lead 2026-12-15): `select_attempt` refuses a
+  group older than the task's newest group (`rowid` order, matching
+  `task_group`), except that a newer group that never ran (`abandoned`, no
+  attempt, and every remaining slot `canceled`) is ignored so a group
+  created by mistake does not trap an accepted earlier attempt behind a
+  third group. `add_group_jobs` refuses to reopen an older `finished` group
+  under the same condition, so it cannot run jobs whose attempts can never
+  be selected.
 
 ## Ruled out
 
@@ -437,6 +474,11 @@ owner set the stage 2 limit at 30 minutes (recorded with AB-535).
   start, so the group's remaining slots would never begin without a service
   or restart. Reopen if MCP clients run the periodic pending-attempt pass
   for every job on their own.
+- Ignoring a newer group in `newer_group` (AB-557) because it has no
+  attempt alone: an attempt upload can arrive after the group is abandoned,
+  so a newer group is ignored only when it is `abandoned`, has no attempt,
+  and every remaining slot is `canceled` (`groups.rs`, `newer_group`).
+  Reopen if the server refuses late attempt uploads for abandoned groups.
 
 ## Left to do
 

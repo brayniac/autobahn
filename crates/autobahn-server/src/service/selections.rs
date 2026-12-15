@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use serde_json::json;
 use sqlx::{QueryBuilder, Sqlite, SqliteConnection};
 
-use super::groups::{GroupRow, fetch_group, group_row, live_group, visible_group};
+use super::groups::{GroupRow, fetch_group, group_row, live_group, newer_group, visible_group};
 use super::handoffs::{MAX_HANDOFF_BYTES, check_len, insert_handoff};
 use super::tasks::{fetch_task, scope};
 use super::{Service, new_id, push_visible};
@@ -360,6 +360,27 @@ async fn check_selectable(
             "{} has a lease (held by {}); select once the task has none",
             task.reference,
             task.lease_holder.as_deref().unwrap_or("?")
+        )));
+    }
+    // Its jobs' base predates the newer group, which may build on an earlier
+    // selection, so a selection here would not account for that work.
+    if let Some(newer) = newer_group(conn, &task.id, &g.id).await? {
+        let next = match newer.state {
+            GroupState::Finished => format!("select on {}", newer.id),
+            GroupState::Open | GroupState::Abandoning => {
+                format!("select on {} once it ends", newer.id)
+            }
+            GroupState::Abandoned if newer.has_attempt => format!("select on {}", newer.id),
+            GroupState::Abandoned => format!(
+                "select on {} once its attempt arrives, or start a new group",
+                newer.id
+            ),
+        };
+        return Err(Error::Conflict(format!(
+            "{} has a newer attempt group {} ({}); {next}",
+            task.reference,
+            newer.id,
+            newer.state.as_str()
         )));
     }
     match g.state() {

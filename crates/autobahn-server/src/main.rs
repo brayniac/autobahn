@@ -4,7 +4,8 @@ use std::time::Duration;
 use clap::{Parser, Subcommand, ValueEnum};
 
 use autobahn_server::api;
-use autobahn_server::service::Service;
+use autobahn_server::model::ProjectMerge;
+use autobahn_server::service::{MergeOptions, Service};
 
 #[derive(Parser)]
 #[command(
@@ -85,6 +86,16 @@ fn accept_word(can_accept: bool) -> &'static str {
         "can accept tasks"
     } else {
         "cannot accept tasks"
+    }
+}
+
+fn parse_k(s: &str) -> Result<usize, String> {
+    let k: usize = s.parse().map_err(|_| format!("invalid integer: {s:?}"))?;
+    let max = autobahn_server::search_eval::MAX_K;
+    if (1..=max).contains(&k) {
+        Ok(k)
+    } else {
+        Err(format!("k must be between 1 and {max}, got {k}"))
     }
 }
 
@@ -306,12 +317,62 @@ enum Cmd {
         #[arg(long)]
         force: bool,
     },
+    /// Move SOURCE's tasks, docs, workstreams, events and usage into DEST,
+    /// and leave SOURCE empty and done. Moved tasks get new numbers from
+    /// DEST's sequence. SOURCE and SOURCE-N keep resolving, to DEST and to
+    /// the moved task, in every tool and endpoint; responses use the new
+    /// ref. Docs move to SOURCE/<path> in lower case. Text that mentions
+    /// SOURCE-N, git branches and external config are not rewritten. There
+    /// is no undo: back up the database, then run it with --dry-run first.
+    /// Refused while a task in SOURCE holds a live lease or has an attempt
+    /// group that can still run jobs, and across customers.
+    ProjectMerge {
+        source: String,
+        dest: String,
+        /// Put moved tasks that have no workstream into this one. It must
+        /// exist in DEST, or move there from SOURCE.
+        #[arg(long, value_name = "SLUG")]
+        workstream: Option<String>,
+        /// Path prefix for moved docs [default: SOURCE in lower case].
+        #[arg(long, value_name = "PREFIX")]
+        doc_prefix: Option<String>,
+        /// Merge although the projects' effective training settings differ.
+        /// New attempts at moved tasks follow DEST's setting, except that
+        /// content of tasks from an opted-out SOURCE is never stored or
+        /// exported.
+        #[arg(long)]
+        force_training: bool,
+        /// Make the same checks and print the same report; applies pending
+        /// migrations, fills the doc search index if an upgrade left it
+        /// empty, and changes nothing else.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Write all docs to a directory as markdown.
     Export {
         dir: PathBuf,
         /// Commit the result (initialises a git repo if needed).
         #[arg(long)]
         commit: bool,
+    },
+    /// Measure `search_knowledge` retrieval (recall@1, recall@k and MRR@k)
+    /// against a TOML question file, running as `--user` so customer
+    /// visibility applies. Does not write to the database itself, though
+    /// opening the database runs any pending migrations (and sets WAL mode),
+    /// so run this on a copy of a live database.
+    SearchEval {
+        /// Path to the TOML question file.
+        #[arg(long, value_name = "FILE")]
+        questions: PathBuf,
+        /// Handle of the user to search as (determines admin status and customer visibility).
+        #[arg(long, value_name = "HANDLE")]
+        user: String,
+        /// Cutoff rank k for recall@k and MRR@k (1..=100).
+        #[arg(long, default_value_t = 5, value_name = "N", value_parser = parse_k)]
+        k: usize,
+        /// Print per-question results and totals as one JSON object.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -323,6 +384,27 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
     let cli = Cli::parse();
+    if let Cmd::SearchEval {
+        questions,
+        user,
+        k,
+        json,
+    } = cli.cmd
+    {
+        let qs = autobahn_server::search_eval::load_questions(&questions)?;
+        if !cli.db.exists() {
+            anyhow::bail!("database file does not exist: {}", cli.db.display());
+        }
+        let url = format!("sqlite://{}", cli.db.display());
+        let svc = Service::open(&url).await?;
+        let report = autobahn_server::search_eval::evaluate(&svc, &user, &qs, k).await?;
+        if json {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            print!("{}", autobahn_server::search_eval::format_text(&report));
+        }
+        return Ok(());
+    }
     let url = format!("sqlite://{}", cli.db.display());
     let svc = Service::open(&url).await?;
 
@@ -571,10 +653,28 @@ async fn main() -> anyhow::Result<()> {
                 println!("forced past live leases on: {}", r.leased.join(", "));
             }
         }
+        Cmd::ProjectMerge {
+            source,
+            dest,
+            workstream,
+            doc_prefix,
+            force_training,
+            dry_run,
+        } => {
+            let opts = MergeOptions {
+                workstream,
+                doc_prefix,
+                force_training,
+                dry_run,
+            };
+            let m = svc.merge_project(&source, &dest, &opts).await?;
+            print!("{}", format_merge(&m));
+        }
         Cmd::Export { dir, commit } => {
             let n = autobahn_server::export::export(&svc, &dir, commit).await?;
             println!("exported {n} docs to {}", dir.display());
         }
+        Cmd::SearchEval { .. } => unreachable!("handled above"),
     }
     Ok(())
 }
@@ -645,6 +745,80 @@ async fn sqlx_keys(svc: &Service) -> anyhow::Result<Vec<String>> {
             .fetch_all(svc.pool())
             .await?;
     Ok(rows.into_iter().map(|r| r.0).collect())
+}
+
+/// project-merge's output: what changed, or with --dry-run what would.
+fn format_merge(m: &ProjectMerge) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{} {} into {}",
+        if m.dry_run {
+            "dry run, nothing written except pending migrations and the doc search index: would merge"
+        } else {
+            "merged project"
+        },
+        m.from,
+        m.to
+    );
+    for r in &m.refs {
+        let _ = writeln!(out, "refs: {r}");
+    }
+    let _ = writeln!(out, "keys that resolve to {}: {}", m.to, m.keys.join(", "));
+    let _ = writeln!(out, "rows:");
+    for (table, n) in [
+        ("tasks", m.tasks),
+        ("task_ref_aliases", m.ref_aliases),
+        ("docs", m.docs),
+        ("workstreams", m.workstreams),
+        ("events", m.events),
+        ("lead_usage", m.lead_usage),
+        ("project_key_aliases", m.keys.len() as u64),
+    ] {
+        let _ = writeln!(out, "  {table}: {n}");
+    }
+    if m.docs > 0 {
+        let _ = writeln!(out, "docs are under {}/", m.doc_prefix);
+    }
+    for w in &m.renamed_workstreams {
+        let _ = writeln!(out, "workstream {} is now {}", w.from, w.to);
+    }
+    if let Some(w) = &m.workstream {
+        let _ = writeln!(out, "tasks put in workstream {w}: {}", m.workstream_set);
+    }
+    let [from, to] = &m.training;
+    let _ = writeln!(out, "training: {from}; {to}");
+    if m.withheld_tasks > 0 {
+        let _ = writeln!(
+            out,
+            "tasks whose content training never stores or exports: {}",
+            m.withheld_tasks
+        );
+    }
+    if let [Some(from), to] = &m.repos
+        && to.as_ref() != Some(from)
+    {
+        let _ = writeln!(
+            out,
+            "note: {}'s repository is {from} and {}'s is {}; to dispatch a moved task with no \
+             handoff in the former, pass repo_url",
+            m.from,
+            m.to,
+            to.as_deref().unwrap_or("not set")
+        );
+    }
+    let _ = writeln!(
+        out,
+        "{} is {} and done",
+        if m.dry_run {
+            "afterwards the source project"
+        } else {
+            "the source project"
+        },
+        m.source_key
+    );
+    out
 }
 
 /// token-list's output: a header and one tab-separated line per token.

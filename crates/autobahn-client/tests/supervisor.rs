@@ -382,6 +382,14 @@ fn sleeper() {
         std::fs::write(portfile, l.local_addr().unwrap().port().to_string()).unwrap();
         l
     });
+    // Exit after a delay of a few milliseconds (AB-195): the process ends
+    // by itself while a sweep is running, so one exiting between a scan's
+    // read and the signal's re-read is common.
+    if let Some(ms) = std::env::var_os("AUTOBAHN_TEST_EXIT_AFTER_MS") {
+        let ms = ms.to_string_lossy().parse::<u64>().unwrap_or(0);
+        std::thread::sleep(Duration::from_millis(ms));
+        std::process::exit(0);
+    }
     if std::env::var_os("AUTOBAHN_TEST_SLEEP").is_some() {
         // Longer than any test waits, for a helper a test expects something
         // else to end.
@@ -2761,6 +2769,117 @@ fn the_job_end_sweep_takes_only_the_jobs_processes() {
     );
 }
 
+/// AB-195: a process that exits between a scan's read and the signal's
+/// re-read is not signalled, so the loop can end with it in the last scan.
+/// The sweep must not report it as left running. Each round spawns 24
+/// sleepers that end by themselves after a staggered delay of 0 to 375 ms,
+/// while the sweep runs; `left` must be empty every round. The race is
+/// timing: the old code failed this in some runs under
+/// `taskpolicy -c background`, not in every run.
+#[test]
+fn a_process_that_exits_after_the_last_scan_is_not_reported_left_running() {
+    use autobahn_client::procs::sweep_job_processes;
+    let id = "6b0dd479-195-0-0badcafe";
+    let tmp = tempfile::tempdir().unwrap();
+    let mine = tmp.path().join("worktree");
+    std::fs::create_dir_all(&mine).unwrap();
+    let argv = sleeper_argv();
+    for round in 0..25 {
+        let mut children = Vec::new();
+        for i in 0..24 {
+            let mut c = Command::new(&argv[0]);
+            c.args(&argv[1..])
+                .current_dir(&mine)
+                .env("AUTOBAHN_WORKER", id)
+                .env(
+                    "AUTOBAHN_TEST_EXIT_AFTER_MS",
+                    ((round * 24 + i) % 16 * 25).to_string(),
+                )
+                .env("HYGIENE_SKIP", "1");
+            children.push(c.spawn().unwrap());
+        }
+        // No worker start time: every sleeper's environment is readable, so
+        // rule 1 alone takes each of them.
+        let r = sweep_job_processes(id, &mine, None, &[], Some(&mine)).unwrap();
+        assert!(
+            r.left.is_empty(),
+            "round {round}: left reported {:?}",
+            r.left.iter().map(|l| l.pid).collect::<Vec<_>>()
+        );
+        let spawned: Vec<i32> = children.iter().map(|c| c.id() as i32).collect();
+        for l in &r.killed {
+            assert!(spawned.contains(&l.pid), "round {round}: killed {l}");
+        }
+        for mut c in children {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+/// AB-195, the other half: a process that survives is still reported as left
+/// running. One sleeper is signalled but the signal is not sent
+/// (`skip_kill_for_test`), so it is in both `killed` and `left`; one is
+/// outside the scope, so it is only in `left`; one is killed and only in
+/// `killed`.
+#[cfg(debug_assertions)]
+#[test]
+fn a_process_that_survives_the_kill_is_reported_left_running() {
+    use autobahn_client::procs::{skip_kill_for_test, sweep_job_processes};
+    let id = "6b0dd479-195-1-0badcafe";
+    let tmp = tempfile::tempdir().unwrap();
+    let t = tmp.path();
+    let mine = t.join("worktree");
+    std::fs::create_dir_all(&mine).unwrap();
+    let argv = sleeper_argv();
+    let spawn = |cwd: &Path| {
+        let mut c = Command::new(&argv[0]);
+        c.args(&argv[1..])
+            .current_dir(cwd)
+            .env("AUTOBAHN_WORKER", id)
+            .env("AUTOBAHN_TEST_SLEEP", "1")
+            .env("HYGIENE_SKIP", "1");
+        c.spawn().unwrap()
+    };
+    let mut dies = spawn(&mine);
+    let mut survives = spawn(&mine);
+    let mut outside = spawn(t);
+    let pid = |c: &std::process::Child| c.id() as i32;
+    skip_kill_for_test(pid(&survives));
+    let r = sweep_job_processes(id, &mine, None, &[], Some(&mine)).unwrap();
+    let sorted = |mut v: Vec<i32>| {
+        v.sort_unstable();
+        v
+    };
+    let killed = sorted(r.killed.iter().map(|l| l.pid).collect());
+    let left = sorted(r.left.iter().map(|l| l.pid).collect());
+    assert_eq!(killed, sorted(vec![pid(&dies), pid(&survives)]), "{r:?}");
+    assert_eq!(left, sorted(vec![pid(&survives), pid(&outside)]), "{r:?}");
+    // The ones left running really are.
+    for c in [&survives, &outside] {
+        assert!(alive(pid(c)), "pid {} is not running", c.id());
+    }
+    // End them all, and reap them, so the test leaves nothing behind.
+    for c in [&mut dies, &mut survives, &mut outside] {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+}
+
+/// `signal_process` returns false when `kill` fails. An invalid signal
+/// number makes it fail with EINVAL and sends nothing.
+#[test]
+fn signal_process_reports_a_failed_kill() {
+    use autobahn_client::procs::{ProcRead, Scope, signal_process, start_time};
+    let me = std::process::id() as i32;
+    let ProcRead::Found(start) = start_time(me) else {
+        panic!("no start time for this process");
+    };
+    let scope = Scope::new(None).unwrap();
+    assert!(signal_process(me, &start, 0, &scope));
+    assert!(!signal_process(me, &start, 10_000, &scope));
+}
+
 /// AB-186: an unmarked `/bin/bash` in the job's worktree, with a
 /// `/bin/sleep` child, whose nearest ancestor with a readable environment
 /// has no `AUTOBAHN_WORKER` entry, is not the job's. That is a shell the
@@ -3340,6 +3459,56 @@ async fn a_job_under_a_former_key_is_found_by_the_task_scan() {
         .unwrap_err();
     assert!(
         format!("{err:#}").contains(&format!("job {} on SITE-1 is being recovered", job.id)),
+        "{err:#}"
+    );
+    let j = wait_done(&d2, &job.id, 60).await;
+    assert_eq!(j.end.as_deref(), Some("supervisor_lost"), "{j:?}");
+}
+
+/// The same after WEB is merged into another project, where the task's
+/// number changes with its key.
+#[tokio::test]
+async fn a_job_under_a_merged_key_is_found_by_the_task_scan() {
+    let s = setup().await;
+    let d = D::new(gated(&s)).build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    kill_supervisor_and_finish(&s, &job.id).await;
+    expire_leases(&s).await;
+    s.svc.sweep_expired_leases().await.unwrap();
+    let web = s.svc.get_project(&s.admin, "WEB").await.unwrap();
+    s.svc
+        .create_project(
+            &s.admin,
+            &web.customer,
+            "SITE",
+            "Site",
+            "",
+            web.repo.as_deref(),
+        )
+        .await
+        .unwrap();
+    s.svc
+        .create_task(
+            &s.admin,
+            autobahn_server::service::NewTask {
+                project: "SITE".into(),
+                title: "first".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    s.svc
+        .merge_project("WEB", "SITE", &Default::default())
+        .await
+        .unwrap();
+    let d2 = D::new(gated(&s)).build(&s);
+    let err = d2
+        .dispatch("SITE-2", "pi-local", &s.repo)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains(&format!("job {} on SITE-2 is being recovered", job.id)),
         "{err:#}"
     );
     let j = wait_done(&d2, &job.id, 60).await;
@@ -7559,8 +7728,12 @@ async fn recovery_stops_an_idle_worker() {
     let d2 = b2.build(&s);
     let t = std::time::Instant::now();
     d2.job(&job.id).await.unwrap();
-    let j = wait_done(&d2, &job.id, 10).await;
-    assert!(t.elapsed() < Duration::from_secs(10));
+    // 60 s, as most recovery tests wait. The finish runs about 40 short git
+    // processes, which took about 1 s on an idle machine and 7.5 to 9.8 s
+    // under load (AB-562). The limit still tests the idle deadline: without
+    // it the job would run to its 5 minute cap.
+    let j = wait_done(&d2, &job.id, 60).await;
+    assert!(t.elapsed() < Duration::from_secs(60));
     assert_eq!(j.end.as_deref(), Some("timed_out"), "{j:?}");
     assert!(wait_gone(wp, 2).await);
 }

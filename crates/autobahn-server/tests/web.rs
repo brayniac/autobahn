@@ -997,6 +997,151 @@ async fn an_exclusion_survives_a_project_rename() {
     }
 }
 
+/// A hidden project's merged rows name it, so they are hidden with it,
+/// whichever of the two keys is listed.
+#[tokio::test]
+async fn an_exclusion_hides_projects_merged_into_a_hidden_one() {
+    for listed in ["SECRET", "GONE"] {
+        let w = world(&[listed]).await;
+        let root = w.svc.create_user("merger", "M", true).await.unwrap();
+        let customer = w.svc.get_project(&root, "SECRET").await.unwrap().customer;
+        w.svc
+            .create_project(&root, &customer, "GONE", "Gone", "", None)
+            .await
+            .unwrap();
+        w.svc
+            .merge_project("GONE", "SECRET", &Default::default())
+            .await
+            .unwrap();
+        for path in ["/p/GONE_MERGED", "/p/GONE", "/p/SECRET"] {
+            let (status, _) = get_with(&w.base, path, None).await;
+            assert_eq!(status, 404, "{listed}: {path}");
+        }
+        let body = page(&w, "/").await;
+        assert!(!body.contains("GONE"), "{listed}: {body}");
+    }
+}
+
+/// Web doc pages under a merged key apply its `doc_prefix`, including when a
+/// path exists in both projects, and fall back to the destination's own doc.
+#[tokio::test]
+async fn web_doc_pages_under_a_merged_key_read_the_moved_doc() {
+    let w = world(&[]).await;
+    let root = w.svc.create_user("merger", "M", true).await.unwrap();
+    let customer = w.svc.get_project(&root, "WEB").await.unwrap().customer;
+    w.svc
+        .create_project(&root, &customer, "GONE", "Gone", "", None)
+        .await
+        .unwrap();
+    let write = |project: &'static str, path: &'static str, body: &'static str| {
+        let svc = &w.svc;
+        let root = &root;
+        let scope = autobahn_server::service::DocScope {
+            project: Some(project.into()),
+            customer: None,
+        };
+        async move {
+            svc.write_doc(root, &scope, path, path, body, "", None)
+                .await
+                .unwrap();
+        }
+    };
+    write("WEB", "notes", "dst notes").await;
+    write("WEB", "only-dst", "dst only").await;
+    write("GONE", "notes", "gone notes").await;
+    write("GONE", "only-gone", "gone only").await;
+    w.svc
+        .merge_project("GONE", "WEB", &Default::default())
+        .await
+        .unwrap();
+
+    for (key, path, want_path, want_body, forbid_body) in [
+        ("GONE", "notes", "gone/notes", "gone notes", "dst notes"),
+        ("gone", "notes", "gone/notes", "gone notes", "dst notes"),
+        ("GONE", "only-gone", "gone/only-gone", "gone only", "dst"),
+        ("GONE", "only-dst", "only-dst", "dst only", "gone"),
+        ("WEB", "notes", "notes", "dst notes", "gone notes"),
+    ] {
+        let html_url = format!("/d/{key}/{path}");
+        let html_body = page(&w, &html_url).await;
+        let html_data = page_data(&html_url, &html_body);
+        let json_url = format!("/d.json/{key}/{path}");
+        let (status, json_body) = get_with(&w.base, &json_url, None).await;
+        assert_eq!(status, 200, "{json_url}: {json_body}");
+        let json_data: serde_json::Value = serde_json::from_str(&json_body).unwrap();
+        for (label, data) in [(&html_url, html_data), (&json_url, json_data)] {
+            assert_eq!(data["project"], "WEB", "{label}: {data}");
+            assert_eq!(data["path"], want_path, "{label}: {data}");
+            let rendered = data["html"].as_str().unwrap();
+            assert!(rendered.contains(want_body), "{label}: {rendered}");
+            assert!(!rendered.contains(forbid_body), "{label}: {rendered}");
+        }
+    }
+}
+
+/// The web board's `?ws=` filter under a merged key resolves a colliding
+/// workstream slug to the moved workstream, not the destination's.
+#[tokio::test]
+async fn web_board_workstream_filter_under_a_merged_key_selects_the_moved_workstream() {
+    let w = world(&[]).await;
+    let root = w.svc.create_user("merger", "M", true).await.unwrap();
+    let customer = w.svc.get_project(&root, "WEB").await.unwrap().customer;
+    w.svc
+        .create_project(&root, &customer, "GONE", "Gone", "", None)
+        .await
+        .unwrap();
+    for (project, name) in [("WEB", "Dest Core"), ("GONE", "Gone Core")] {
+        w.svc
+            .create_workstream(
+                &root,
+                autobahn_server::service::NewWorkstream {
+                    project: project.into(),
+                    slug: "core".into(),
+                    name: name.into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+    task(
+        &w.svc,
+        &root,
+        NewTask {
+            project: "WEB".into(),
+            title: "dest-core-task".into(),
+            state: Some(TaskState::Ready),
+            workstream: Some("core".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    task(
+        &w.svc,
+        &root,
+        NewTask {
+            project: "GONE".into(),
+            title: "gone-core-task".into(),
+            state: Some(TaskState::Ready),
+            workstream: Some("core".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    w.svc
+        .merge_project("GONE", "WEB", &Default::default())
+        .await
+        .unwrap();
+
+    let body = page(&w, "/p/GONE?ws=core").await;
+    let data = page_data("/p/GONE?ws=core", &body);
+    assert_eq!(data["ws_filter"], "Gone Core", "{data}");
+    assert!(data["ws_note"].is_null(), "{data}");
+    let columns = data["columns"].to_string();
+    assert!(columns.contains("gone-core-task"), "{columns}");
+    assert!(!columns.contains("dest-core-task"), "{columns}");
+}
+
 #[tokio::test]
 async fn without_an_exclusion_every_project_shows() {
     let w = world(&[]).await;

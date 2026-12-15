@@ -1,0 +1,19 @@
+[Unit]
+Description=Start researcher-daily.service again at 20:00 UTC, for pairs the 14:00 run left pending
+Documentation=https://github.com/brayniac/autobahn/tree/main/crates/researcher
+
+[Timer]
+# A second daily run judges the pairs the 14:00 run could not, for example
+# when the judge's gateway answered 503 while its model server was away.
+# The judge skips pairs already judged and the fetch skips final days, so a
+# retry after a complete run costs little, but it writes a second digest,
+# <date>T<HHMMSS>Z.md (the UTC time its digest step started), which says
+# there are no new flags if there are none.
+# If the 14:00 run is still running, this start does nothing. No
+# Persistent=: a retry missed while the machine was off is not made up.
+OnCalendar=*-*-* 20:00:00 UTC
+Unit=researcher-daily.service
+
+# Installed disabled: systemctl enable --now researcher-daily-retry.timer.
+[Install]
+WantedBy=timers.target

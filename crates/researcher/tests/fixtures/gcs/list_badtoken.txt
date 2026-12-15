@@ -1,0 +1,29 @@
+# captured 2026-12-08T20:46:47Z
+# GET https://storage.googleapis.com/storage/v1/b/arxiv-dataset/o?prefix=arxiv/arxiv/pdf/0704/&maxResults=3&fields=items(name,size,md5Hash,generation),nextPageToken&pageToken=garbage
+HTTP/2 400 
+content-type: application/json; charset=UTF-8
+x-guploader-uploadid: AFy3sg2ndQ3TBE2GsYoaKYNnX8lIgAc5tDDpVETD0MzSttID0SCVmSwPHliKhxsZwJuhr5PZ
+date: Tue, 08 Dec 2026 20:46:47 GMT
+vary: Origin
+vary: X-Origin
+cache-control: no-cache, no-store, max-age=0, must-revalidate
+expires: Mon, 01 Jan 1990 00:00:00 GMT
+pragma: no-cache
+x-goog-gcs-base-ts: 1a25768ac59
+content-length: 242
+server: UploadServer
+alt-svc: h3=":443"; ma=2592000,h3-29=":443"; ma=2592000
+
+{
+  "error": {
+    "code": 400,
+    "message": "Next page token not valid: garbage",
+    "errors": [
+      {
+        "message": "Next page token not valid: garbage",
+        "domain": "global",
+        "reason": "invalid"
+      }
+    ]
+  }
+}
