@@ -680,8 +680,10 @@ pub struct SweepReport {
     /// The job's processes left running because their executable name is on
     /// the `keep` list.
     pub kept: Vec<Leftover>,
-    /// The job's processes still running after the last round, or left
-    /// alone because they were outside the scope the sweep was given.
+    /// The job's processes, not on the `keep` list, that the last scan
+    /// found and whose start time still read as found afterwards: SIGKILL
+    /// did not end them within the rounds, `kill` failed, or they were
+    /// outside the scope the sweep was given. One can also be in `killed`.
     pub left: Vec<Leftover>,
     /// Processes that are not the job's with their working directory in
     /// the job directory. Not signalled: one may be someone else's, such
@@ -766,10 +768,13 @@ pub fn sweep_job_processes(
         std::thread::sleep(KILL_ROUND_GAP);
         scan = scan_job_processes(job_id, job_dir, worker_start)?;
     }
+    // The last scan can list a process that exited after the scan read it:
+    // `signal_process` then sends nothing, the loop ends, and no later scan
+    // drops it. Reading the start time again does (AB-195).
     report.left = scan
         .jobs
         .iter()
-        .filter(|(p, _)| !kept.contains(p))
+        .filter(|(p, start)| !kept.contains(p) && start_time(*p) == ProcRead::Found(start.clone()))
         .map(|(p, _)| scan.leftover(*p))
         .collect();
     report.in_dir = std::mem::take(&mut scan.in_dir);
@@ -792,7 +797,7 @@ impl Scope {
 
 /// Send `sig` to `pid` if it is in `scope` and its start time is still
 /// `start`, so that a pid reused since it was found is not signalled.
-/// Returns whether the signal was sent.
+/// Returns whether `kill` reported success.
 pub fn signal_process(pid: i32, start: &StartTime, sig: libc::c_int, scope: &Scope) -> bool {
     let in_scope = match &scope.0 {
         None => true,
@@ -801,11 +806,25 @@ pub fn signal_process(pid: i32, start: &StartTime, sig: libc::c_int, scope: &Sco
     if !in_scope || start_time(pid) != ProcRead::Found(start.clone()) {
         return false;
     }
-    // SAFETY: kill has no memory-safety preconditions.
-    unsafe {
-        libc::kill(pid, sig);
+    #[cfg(debug_assertions)]
+    if SKIP_KILL.with_borrow(|s| s.contains(&pid)) {
+        return true;
     }
-    true
+    // SAFETY: kill has no memory-safety preconditions.
+    unsafe { libc::kill(pid, sig) == 0 }
+}
+
+#[cfg(debug_assertions)]
+thread_local! {
+    static SKIP_KILL: std::cell::RefCell<std::collections::HashSet<i32>> = Default::default();
+}
+
+/// Test hook, debug builds only: from now on, [`signal_process`] on this
+/// thread reports success for `pid` without sending anything, as for a
+/// process that SIGKILL does not end.
+#[cfg(debug_assertions)]
+pub fn skip_kill_for_test(pid: i32) {
+    SKIP_KILL.with_borrow_mut(|s| s.insert(pid));
 }
 
 /// The names `pid` can be listed by: its executable's file name and, for

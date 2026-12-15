@@ -169,6 +169,12 @@ package when that version is new.
 
 ### Fixed
 
+- autobahn-client: in 0.1.26, a job could end with the warning "processes the
+  worker started were still running after the job-end kill" naming a process
+  that had already exited. The job-end sweep also listed a process as killed
+  when sending it the signal had failed; it now lists it only as still
+  running. An inference engine is no longer named as stopped when sending it
+  SIGTERM failed (AB-195).
 - autobahn-client: jobs that overlapped in one repository named each other's
   branch in their warnings, in 0.1.26 and earlier. The lines were `Branch
   upstreams set during the job that match another autobahn job's record (check

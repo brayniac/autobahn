@@ -5258,7 +5258,12 @@ never by its arguments:
 - "the worker left N process(es) on the [sweep] keep list; kept running:
   pid 2050 /opt/homebrew/bin/sccache in ..." (AB-80).
 - "processes the worker started were still running after the job-end kill:
-  ..." when the rounds ran out.
+  ..." names the processes of the last scan whose start time still reads as
+  found: ones that SIGKILL did not end within the rounds (at least 5 s, for
+  example a process in uninterruptible sleep, which is also in the "killed"
+  warning) and ones it could not be sent to (for example EPERM for another
+  user's process). One that exited after the last scan read it is not listed
+  (AB-195).
 - "processes not found to be this job's (...) have their working directory
   in the job directory and were left running: ..." for the rest.
 
