@@ -20,9 +20,9 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::dispatch::{
-    Dispatcher, GroupJob, Job, JobOptions, MAX_ARG_PROMPT, PENDING_ATTEMPT_FILE, Refusal,
-    prompt_sources_of, prompt_template_name, prompt_template_version_of, render_command,
-    render_prompt,
+    Dispatcher, GroupJob, Job, JobOptions, MAX_ARG_PROMPT, PENDING_ATTEMPT_FILE,
+    REJECTED_ATTEMPT_FILE, Refusal, prompt_sources_of, prompt_template_name,
+    prompt_template_version_of, render_command, render_prompt,
 };
 use crate::git::Repo;
 use crate::jobfiles::{self, DispatcherId, Layout, Phase, State};
@@ -248,7 +248,17 @@ struct LockInfo {
 }
 
 fn same_server(recorded: &str, current: &str) -> bool {
+    let recorded = recorded.trim();
     !recorded.is_empty() && recorded.trim_end_matches('/') == current.trim_end_matches('/')
+}
+
+fn wrong_server_error(group: &str, recorded: &str, current: &str) -> String {
+    let recorded = recorded.trim();
+    if recorded.is_empty() {
+        format!("group {group}'s file records no server, but this client uses {current}")
+    } else {
+        format!("group {group} was created for server {recorded}, but this client uses {current}")
+    }
 }
 
 /// Write a new group's file. Its lock file names the task and server, so
@@ -637,7 +647,7 @@ impl Dispatcher {
                 format!("repeating create_group for {} (its file is kept)", f.id)
             })?;
             update(&layout, &f.id, |g| g.stopped = None).await?;
-            return self.dispatch_next(lead, &f.id, true, warnings).await;
+            return self.dispatch_next(lead, &f.id, warnings).await;
         }
         // 1. What refuses a single dispatch, for every worker, before
         // anything is written.
@@ -774,7 +784,7 @@ impl Dispatcher {
         }
         crate::faults::pause("group_after_create").await;
         // 5.
-        self.dispatch_next(lead, &id, true, warnings).await
+        self.dispatch_next(lead, &id, warnings).await
     }
 
     async fn create_on_server(&self, lead: &Tracker, f: &GroupFile) -> Result<()> {
@@ -836,10 +846,7 @@ impl Dispatcher {
         };
         let server = self.server();
         if !same_server(&f.server, &server) {
-            bail!(
-                "group {group} was created for server {}, but this client uses {server}",
-                f.server
-            );
+            bail!("{}", wrong_server_error(group, &f.server, &server));
         }
         if !f.task.eq_ignore_ascii_case(task) {
             let now = task_now(lead, task).await?;
@@ -855,18 +862,18 @@ impl Dispatcher {
             })?;
         }
         update(&layout, group, |g| g.stopped = None).await?;
-        self.dispatch_next(lead, group, false, warnings).await
+        self.dispatch_next(lead, group, warnings).await
     }
 
     /// Dispatch the lowest planned slot of `group` and return its view. An
     /// error of the job's dispatch is recorded in the group file. When a slot
-    /// is already claimed — from a retried `dispatch`, or because a resume
-    /// pass started it first — returns the group view without dispatching.
+    /// is already claimed and running here — from a retried `dispatch`, or
+    /// because a resume pass started it first — returns the group view
+    /// without dispatching.
     async fn dispatch_next(
         self: &Arc<Self>,
         lead: &Tracker,
         group: &str,
-        allow_claimed: bool,
         warnings: Vec<String>,
     ) -> Result<GroupView> {
         // A dispatch of a slot that was interrupted: its recovery returns
@@ -886,7 +893,7 @@ impl Dispatcher {
         let running_here = local_jobs(&self.layout(), group)
             .iter()
             .any(|(_, st)| st.phase != Phase::Done);
-        if has_claimed && (allow_claimed || running_here) {
+        if has_claimed && running_here {
             return self.group_view(lead, group, warnings).await;
         }
         let Some(next) = g.next() else {
@@ -895,7 +902,10 @@ impl Dispatcher {
         crate::faults::pause("group_before_start_slot").await;
         if let Err(e) = self.start_slot(group, next.slot, &next.worker, false).await {
             if let Some(j) = e.downcast_ref::<Refusal>().and_then(|r| r.job.as_ref())
-                && self.group_of(j).as_deref() == Some(group)
+                && jobfiles::read_state(&self.layout().ctl(j))
+                    .ok()
+                    .and_then(|s| s.group_job())
+                    == Some((group.to_string(), next.slot))
             {
                 return self.group_view(lead, group, warnings).await;
             }
@@ -923,10 +933,7 @@ impl Dispatcher {
         let file = read(&layout, group)?.with_context(|| format!("no group file for {group}"))?;
         let server = self.server();
         if !same_server(&file.server, &server) {
-            bail!(
-                "group {group} was created for server {}, but this client uses {server}",
-                file.server
-            );
+            bail!("{}", wrong_server_error(group, &file.server, &server));
         }
         let before: Vec<String> = local_jobs(&layout, group)
             .into_iter()
@@ -992,10 +999,18 @@ impl Dispatcher {
         let server_now = self.server();
         let file = match read(&layout, group)? {
             Some(f) if !same_server(&f.server, &server_now) => {
-                warnings.push(format!(
-                    "local group file for {group} belongs to server {}, not {server_now}; ignored",
-                    f.server
-                ));
+                let recorded = f.server.trim();
+                if recorded.is_empty() {
+                    warnings.push(format!(
+                        "local group file for {group} records no server (this client uses \
+                         {server_now}); ignored"
+                    ));
+                } else {
+                    warnings.push(format!(
+                        "local group file for {group} belongs to server {recorded}, not \
+                         {server_now}; ignored"
+                    ));
+                }
                 None
             }
             other => other,
@@ -1082,6 +1097,12 @@ impl Dispatcher {
         for (id, st) in &local {
             if let Some(why) = unsettled_reason(&layout, id, st) {
                 warnings.push(why);
+            }
+            if layout.ctl(id).join(REJECTED_ATTEMPT_FILE).exists() {
+                warnings.push(format!(
+                    "job {id}: the server refused its attempt upload (moved to \
+                     {REJECTED_ATTEMPT_FILE}); it will not be retried"
+                ));
             }
             self.note_delivered(&st.job_view()).await;
         }
@@ -1238,10 +1259,7 @@ impl Dispatcher {
         if let Some(f) = read(&layout, group)?
             && !same_server(&f.server, &server)
         {
-            bail!(
-                "group {group} was created for server {}, but this client uses {server}",
-                f.server
-            );
+            bail!("{}", wrong_server_error(group, &f.server, &server));
         }
         let who: Result<Value> = lead.call("whoami", json!({})).await;
         let by = who
@@ -1342,6 +1360,22 @@ pub async fn resume_groups(dispatcher: &Arc<Dispatcher>, token: &str) -> Vec<(St
     let mut out = Vec::new();
     for f in files(&layout) {
         if !same_server(&f.server, &server) {
+            if dispatcher.note_skipped_server_group(&f.id, &server) {
+                let recorded = f.server.trim();
+                if recorded.is_empty() {
+                    tracing::warn!(
+                        "group {}: skipped because its file records no server (this client uses \
+                         {server})",
+                        f.id
+                    );
+                } else {
+                    tracing::warn!(
+                        "group {}: skipped because it was created for server {recorded}, not \
+                         {server}",
+                        f.id
+                    );
+                }
+            }
             continue;
         }
         let same = match (&mine, &f.dispatcher) {

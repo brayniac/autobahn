@@ -8984,19 +8984,25 @@ design text below:
   `prepare` after the claim leaves one too, so the lead dispatches that slot.
 - `dispatch` (a first call, a repeated call with the same arguments, or
   `dispatch(task, group)`) returns the group's view without error when a
-  slot is already claimed by a job of the group, including when a concurrent
-  resume pass started it first.
-- Each group file and lock file records `server`. `sweep` and the resume
-  pass skip files of another server; `dispatch` and `cancel_group` refuse
-  them.
+  slot is already claimed and running here, or when a concurrent resume pass
+  started the requested slot first; while an earlier slot has released on the
+  server but is still `uploading`, `dispatch(task, group)` for the next slot
+  returns an error.
+- Each group file and lock file records `server`, compared as text (ignoring
+  a trailing slash, as pending attempts are). `sweep` and the resume pass
+  skip files of another server (or with no `server`), the resume pass logging
+  each skipped group once at `warn` naming both URLs; `dispatch` and
+  `cancel_group` refuse them.
 - The pass dispatches only for groups made by a client with the same profile
   and client.toml path. It retries pending attempt uploads
   (`attempt.pending.json`) of its group's `done` jobs under
   `running_resume_policy()`, and `group_view` warns on any `done` job that
-  still has a pending release or pending attempt upload. It runs after the
-  `[resume.projects]` checks, in MCP clients and in `autobahn-client
-  service`. The job directory sweep's interval also removes the group and
-  lock files of done and canceled tasks; `autobahn-client gc` does not.
+  still has a pending release or pending attempt upload, and on any job whose
+  attempt upload was permanently refused (`attempt.rejected.json`). It runs
+  after the `[resume.projects]` checks, in MCP clients and in
+  `autobahn-client service`. The job directory sweep's interval also removes
+  the group and lock files of done and canceled tasks; `autobahn-client gc`
+  does not.
 - A group job's end detaches the HEAD of a kept worktree, then deletes the
   local branch and its remote-tracking ref, if the tip was pushed. The next
   job's `git fetch` brings the tracking ref back, so dispatch deletes the

@@ -1129,6 +1129,7 @@ async fn a_pending_attempt_upload_is_retried_by_the_pass_and_warned_in_view() {
     wait_done(&d, &job0, 60).await;
     wait_lock_free(&s, &job0, 10).await;
     assert!(ctl(&s, &job0).join("attempt.pending.json").is_file());
+    let pending_copy = std::fs::read(ctl(&s, &job0).join("attempt.pending.json")).unwrap();
     proxy.restart().await;
     assert!(attempts(&s, "WEB-1").await.is_empty());
     assert_eq!(slots(&s, &g).await[0].0, "ended");
@@ -1165,6 +1166,47 @@ async fn a_pending_attempt_upload_is_retried_by_the_pass_and_warned_in_view() {
     assert_eq!(attempts(&s, "WEB-1").await.len(), 2);
     let final_view = d_ok.group_view(&lead, &g, vec![]).await.unwrap();
     assert!(final_view.warnings.is_empty(), "{:?}", final_view.warnings);
+    // A pending attempt the server refuses for good becomes
+    // `attempt.rejected.json`, and `group_view` warns naming the job.
+    let mut bad_pending: Value = serde_json::from_slice(&pending_copy).unwrap();
+    bad_pending["attempt"]["base_commit"] = json!("not-a-sha");
+    std::fs::write(
+        ctl(&s, &job1).join("attempt.pending.json"),
+        serde_json::to_vec(&bad_pending).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(pass(&d_ok, &s).await, Outcome::Waiting(_)));
+    assert!(!ctl(&s, &job1).join("attempt.pending.json").exists());
+    assert!(ctl(&s, &job1).join("attempt.rejected.json").is_file());
+    let rejected_view = d_ok.group_view(&lead, &g, vec![]).await.unwrap();
+    assert!(
+        rejected_view
+            .warnings
+            .iter()
+            .any(|w| w.contains(&job1) && w.contains("attempt.rejected.json")),
+        "{:?}",
+        rejected_view.warnings
+    );
+}
+
+#[derive(Clone, Default)]
+struct LogBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuf {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+    type Writer = Self;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
 }
 
 /// Group files and lock files record their server: a client of another server
@@ -1198,8 +1240,37 @@ async fn another_servers_group_is_skipped_and_refused() {
     assert!(groups::sweep(&d2, &s2.other_token).await.is_empty());
     assert!(layout(&s1).group_file(&v.group).is_file());
     assert!(layout(&s1).group_lock(&v.group).is_file());
-    // The resume pass on server 2 skips server 1's group.
-    assert!(groups::resume_groups(&d2, &s2.other_token).await.is_empty());
+    // The resume pass on server 2 skips server 1's group and logs it once at
+    // `warn` naming both server URLs.
+    let buf = LogBuf::default();
+    let dispatch = tracing::Dispatch::new(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(buf.clone())
+            .finish(),
+    );
+    {
+        use tracing::instrument::WithSubscriber;
+        assert!(
+            groups::resume_groups(&d2, &s2.other_token)
+                .with_subscriber(dispatch.clone())
+                .await
+                .is_empty()
+        );
+        assert!(
+            groups::resume_groups(&d2, &s2.other_token)
+                .with_subscriber(dispatch.clone())
+                .await
+                .is_empty()
+        );
+    }
+    let logged = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    assert_eq!(logged.matches(&v.group).count(), 1, "{logged}");
+    assert!(
+        logged.contains(&s1.base) && logged.contains(&s2.base),
+        "{logged}"
+    );
     // `dispatch` and `cancel_group` on server 2 refuse and leave the file alone.
     let lead2 = other_tracker(&s2);
     let e = d2
@@ -1210,6 +1281,53 @@ async fn another_servers_group_is_skipped_and_refused() {
     let e = d2.cancel_group(&lead2, &v.group).await.unwrap_err();
     assert!(format!("{e:#}").contains(&s1.base), "{e:#}");
     assert!(layout(&s1).group_file(&v.group).is_file());
+    // A group file with no `server` field says it records no server (not
+    // "created for server , but"), in refusals, `group_view` and the pass log.
+    let mut no_server = f.clone();
+    no_server.id = OTHER_GROUP.to_string();
+    no_server.server.clear();
+    std::fs::write(
+        layout(&s1).group_file(OTHER_GROUP),
+        serde_json::to_vec(&no_server).unwrap(),
+    )
+    .unwrap();
+    let e = d2
+        .dispatch_slot(&lead2, "WEB-1", OTHER_GROUP)
+        .await
+        .unwrap_err();
+    let msg = format!("{e:#}");
+    assert!(
+        msg.contains("records no server") && !msg.contains("server ,"),
+        "{msg}"
+    );
+    let e = d2.cancel_group(&lead2, OTHER_GROUP).await.unwrap_err();
+    let msg = format!("{e:#}");
+    assert!(
+        msg.contains("records no server") && !msg.contains("server ,"),
+        "{msg}"
+    );
+    {
+        use tracing::instrument::WithSubscriber;
+        assert!(
+            groups::resume_groups(&d2, &s2.other_token)
+                .with_subscriber(dispatch.clone())
+                .await
+                .is_empty()
+        );
+        assert!(
+            groups::resume_groups(&d2, &s2.other_token)
+                .with_subscriber(dispatch.clone())
+                .await
+                .is_empty()
+        );
+    }
+    let logged = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    assert_eq!(logged.matches(OTHER_GROUP).count(), 1, "{logged}");
+    assert!(
+        logged.contains("records no server") && logged.contains(&s2.base),
+        "{logged}"
+    );
+    std::fs::remove_file(layout(&s1).group_file(OTHER_GROUP)).unwrap();
     // Server 1's own client still finishes the group.
     let (n, job1) = dispatched(pass(&d1, &s1).await);
     assert_eq!(n, 1);
@@ -1465,4 +1583,40 @@ async fn a_cancel_between_a_pass_read_and_claim_starts_no_job() {
         c.stdin = None;
         let _ = c.child.wait().await;
     }
+}
+
+/// When slot 0 has released on the server (`ended`) but its local job is still
+/// `uploading`, `dispatch(task, group)` for slot 1 must return an error rather
+/// than `Ok` with slot 1 still planned.
+#[tokio::test]
+async fn dispatch_slot_refuses_while_previous_slot_is_still_uploading() {
+    let s = setup().await;
+    let p = s.tmp.path().join("upload-pause");
+    let mut b = two(quick(&s));
+    b.hooks.pause = Some(("in_uploading".into(), p.clone()));
+    let d = b.build(&s);
+    let v = start(&d, &s).await;
+    let g = v.group;
+    let job0 = v.jobs[0].id.clone();
+    wait_file(&s.tmp.path().join("upload-pause.paused"), 30).await;
+    assert_eq!(slots(&s, &g).await[0].0, "ended");
+    assert_eq!(state(&s, &job0)["phase"], "uploading");
+    let lead = other_tracker(&s);
+    let e = d.dispatch_slot(&lead, "WEB-1", &g).await.unwrap_err();
+    assert!(
+        format!("{e:#}").contains(&job0) && format!("{e:#}").contains("uploading"),
+        "{e:#}"
+    );
+    assert_eq!(local_job_count(&s), 1);
+    let f = groups::read(&layout(&s), &g).unwrap().unwrap();
+    assert_eq!(f.stopped, None, "{:?}", f.stopped);
+    std::fs::write(&p, "").unwrap();
+    wait_done(&d, &job0, 60).await;
+    let (n, job1) = dispatched(pass(&d, &s).await);
+    assert_eq!(n, 1);
+    wait_done(&d, &job1, 60).await;
+    assert_eq!(
+        slots(&s, &g).await,
+        vec![slot("ended", 0), slot("ended", 0)]
+    );
 }

@@ -485,6 +485,9 @@ pub struct Dispatcher {
     supervisor_program: PathBuf,
     hooks: Hooks,
     dispatch_hooks: DispatchHooks,
+    /// `(group_id, current_server)` pairs already logged as skipped by
+    /// `groups::resume_groups` because the group file's server differs.
+    skipped_server_groups: std::sync::Mutex<std::collections::HashSet<(String, String)>>,
 }
 
 #[derive(Deserialize)]
@@ -615,7 +618,18 @@ impl Dispatcher {
                 .unwrap_or_else(supervisor::own_program),
             hooks: opts.hooks,
             dispatch_hooks: opts.dispatch_hooks,
+            skipped_server_groups: std::sync::Mutex::new(std::collections::HashSet::new()),
         })
+    }
+
+    /// Record that `groups::resume_groups` skipped `group` for `server`;
+    /// returns `true` the first time for this `(group, server)` pair so the
+    /// caller logs it once.
+    pub(crate) fn note_skipped_server_group(&self, group: &str, server: &str) -> bool {
+        self.skipped_server_groups
+            .lock()
+            .unwrap()
+            .insert((group.to_string(), server.to_string()))
     }
 
     pub(crate) fn layout(&self) -> Layout {
