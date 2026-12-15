@@ -2355,6 +2355,23 @@ async fn select_attempt_indexes_corrected_handoff_when_review_precedes_selection
         .await
         .unwrap();
 
+    // A group handoff is not the task's latest handoff, so correcting it
+    // leaves the base handoff in the index until the attempt is selected.
+    for (marker, hits) in [
+        ("base_before_selection", 1),
+        ("selection_pre_corrected_truth", 0),
+    ] {
+        assert_eq!(
+            w.svc
+                .search_knowledge(&w.alice, marker, &scope, 10)
+                .await
+                .unwrap()
+                .len(),
+            hits,
+            "{marker}"
+        );
+    }
+
     w.svc
         .select_attempt(
             &w.alice,
@@ -2474,6 +2491,237 @@ async fn review_with_corrected_handoff_after_select_attempt_replaces_selection_h
     assert_eq!(hits[0].source, KnowledgeSource::Handoff);
     assert_eq!(hits[0].task.as_deref(), Some(t.as_str()));
     assert_eq!(hits[0].section_heading.as_deref(), Some("Decisions"));
+}
+
+#[tokio::test]
+async fn selecting_none_keeps_the_correction_of_the_base_handoff() {
+    let w = world().await;
+    let scope = DocScope {
+        project: Some("WEB".into()),
+        customer: None,
+    };
+    let group = "g19a2b3c4-400-1-0a1b2c3d";
+    let t = create_ready_task(&w.svc, &w.alice, "WEB", "Selection None").await;
+    let chosen = setup_single_attempt_group(
+        &w,
+        &t,
+        group,
+        "19a2b3c4-400-2-0a1b2c3e",
+        "## Decisions\ngroup_attempt_text",
+    )
+    .await;
+    let base = w.svc.get_task(&w.alice, &t).await.unwrap().latest_handoff;
+    let base_attempt = w
+        .svc
+        .record_attempt(
+            &w.worker,
+            &sample_attempt(&t, Some(base.unwrap().id), None, None),
+        )
+        .await
+        .unwrap();
+    w.svc
+        .review_attempt(
+            &w.bob,
+            &t,
+            &base_attempt.id,
+            &sample_review(
+                Verdict::Accept,
+                vec![],
+                vec![],
+                Some("## Decisions\nbase_corrected_truth".into()),
+            ),
+        )
+        .await
+        .unwrap();
+    w.svc
+        .review_attempt(
+            &w.bob,
+            &t,
+            &chosen,
+            &sample_review(Verdict::Accept, vec![], vec![], None),
+        )
+        .await
+        .unwrap();
+    for chosen in [Some(chosen), None] {
+        w.svc
+            .select_attempt(
+                &w.alice,
+                &NewSelection {
+                    group: group.into(),
+                    chosen,
+                    ranking: None,
+                    reason: "changed".into(),
+                    agent: "lead".into(),
+                    model: "model-l".into(),
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    // The task's handoff is now a copy of the uncorrected base handoff.
+    let latest = w.svc.get_task(&w.alice, &t).await.unwrap().latest_handoff;
+    assert!(latest.unwrap().body.contains("base_before_selection"));
+    for (marker, hits) in [
+        ("base_before_selection", 0),
+        ("group_attempt_text", 0),
+        ("base_corrected_truth", 1),
+    ] {
+        assert_eq!(
+            w.svc
+                .search_knowledge(&w.alice, marker, &scope, 10)
+                .await
+                .unwrap()
+                .len(),
+            hits,
+            "{marker}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn late_review_of_an_older_attempt_keeps_the_newer_handoff() {
+    let w = world().await;
+    let t = create_ready_task(&w.svc, &w.alice, "WEB", "Late Review").await;
+    w.svc.claim_task(&w.worker, &t, None, None).await.unwrap();
+    let mut first = None;
+    for body in ["## Done\nfirst_run_text", "## Done\nsecond_run_text"] {
+        let h = w
+            .svc
+            .write_handoff(
+                &w.worker,
+                &t,
+                &NewHandoff {
+                    body: body.into(),
+                    code: None,
+                    agent: None,
+                },
+            )
+            .await
+            .unwrap();
+        first.get_or_insert(h.id);
+    }
+    let attempt = w
+        .svc
+        .record_attempt(&w.worker, &sample_attempt(&t, first, None, None))
+        .await
+        .unwrap();
+    w.svc
+        .review_attempt(
+            &w.bob,
+            &t,
+            &attempt.id,
+            &sample_review(
+                Verdict::Accept,
+                vec![],
+                vec![],
+                Some("## Done\nfirst_run_corrected".into()),
+            ),
+        )
+        .await
+        .unwrap();
+    for (marker, hits) in [("second_run_text", 1), ("first_run_corrected", 0)] {
+        assert_eq!(
+            w.svc
+                .search_knowledge(&w.alice, marker, &DocScope::default(), 10)
+                .await
+                .unwrap()
+                .len(),
+            hits,
+            "{marker}"
+        );
+    }
+}
+
+/// Every correction rule, applied by the startup fill to rows that an older
+/// version wrote.
+#[tokio::test]
+async fn startup_backfill_applies_every_correction_rule() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}?mode=rwc", dir.path().join("db").display());
+    let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+    let mut m = sqlx::migrate!("./migrations");
+    let before: Vec<_> = m
+        .migrations
+        .iter()
+        .filter(|x| x.version <= 21)
+        .cloned()
+        .collect();
+    m.migrations = Cow::Owned(before);
+    m.run(&pool).await.unwrap();
+    for sql in [
+        "INSERT INTO users (id, handle, display_name, is_admin, created_at) VALUES ('u1', 'alice', 'Alice', 0, 1000)",
+        "INSERT INTO actors (id, user_id, kind, name, created_at) VALUES ('a1', 'u1', 'human', 'alice', 1000), ('a2', 'u1', 'agent', 'other', 1000)",
+        "INSERT INTO customers (id, slug, name, created_at) VALUES ('c1', 'acme', 'Acme', 1000)",
+        "INSERT INTO customer_members (customer_id, user_id) VALUES ('c1', 'u1')",
+        "INSERT INTO projects (id, customer_id, key, name, created_at, updated_at) VALUES ('p1', 'c1', 'WEB', 'Website', 1000, 1000)",
+        "INSERT INTO tasks (id, project_id, number, title, body, acceptance, state, priority, created_by, proposed, created_at, updated_at) VALUES \
+            ('t1', 'p1', 1, 'T', '', '', 'review', 2, 'a1', 0, 1000, 1000), \
+            ('t2', 'p1', 2, 'T', '', '', 'review', 2, 'a1', 0, 1000, 1000), \
+            ('t3', 'p1', 3, 'T', '', '', 'review', 2, 'a1', 0, 1000, 1000), \
+            ('t4', 'p1', 4, 'T', '', '', 'review', 2, 'a1', 0, 1000, 1000), \
+            ('t5', 'p1', 5, 'T', '', '', 'review', 2, 'a1', 0, 1000, 1000), \
+            ('t6', 'p1', 6, 'T', '', '', 'review', 2, 'a1', 0, 1000, 1000)",
+        // t1: two corrections. t2: tied by job. t3: the job belongs to another
+        // actor. t4: a newer handoff of the same job. t5: a newer group
+        // handoff. t6: a selection of none.
+        "INSERT INTO handoffs (id, task_id, actor_id, body, session_id, created_at) VALUES \
+            ('h1', 't1', 'a1', 'twice_original', NULL, 2000), \
+            ('h2', 't2', 'a1', 'job_original', 'j2', 2000), \
+            ('h3', 't3', 'a1', 'actor_original', 'j3', 2000), \
+            ('h4a', 't4', 'a1', 'same_job_first', 'j4', 2000), \
+            ('h4b', 't4', 'a1', 'same_job_second', 'j4', 4000), \
+            ('h5', 't5', 'a1', 'ungrouped_text', NULL, 2000), \
+            ('h6', 't6', 'a1', 'none_original', NULL, 2000), \
+            ('h6n', 't6', 'a1', 'none_original', NULL, 5000)",
+        "INSERT INTO attempt_groups (id, task_id, created_by, created_at, repo, base_commit, handoff_id, prompt_sha256, task_text_sha256, workers, state, updated_at) VALUES \
+            ('g5', 't5', 'a1', 2500, 'https://example.invalid/r.git', '1111111', 'h5', 'aa', 'bb', '[\"w1\"]', 'finished', 2500), \
+            ('g6', 't6', 'a1', 2500, 'https://example.invalid/r.git', '1111111', 'h6', 'aa', 'bb', '[\"w1\"]', 'finished', 2500)",
+        "INSERT INTO handoffs (id, task_id, actor_id, body, group_id, created_at) VALUES ('h5g', 't5', 'a1', 'grouped_text', 'g5', 3000)",
+        "INSERT INTO attempts (id, task_id, actor_id, agent, outcome, base_commit, handoff_id, job_id, prompt_sha256, created_at) VALUES \
+            ('att1', 't1', 'a1', 'w', 'succeeded', '1111111', 'h1', NULL, 'aa', 2100), \
+            ('att2', 't2', 'a1', 'w', 'succeeded', '1111111', NULL, 'j2', 'aa', 2100), \
+            ('att3', 't3', 'a2', 'w', 'succeeded', '1111111', NULL, 'j3', 'aa', 2100), \
+            ('att4', 't4', 'a1', 'w', 'succeeded', '1111111', NULL, 'j4', 'aa', 2100), \
+            ('att6', 't6', 'a1', 'w', 'succeeded', '1111111', 'h6', NULL, 'aa', 2100)",
+        "INSERT INTO reviews (id, attempt_id, actor_id, verdict, findings, claims, corrected_handoff, created_at) VALUES \
+            ('r1a', 'att1', 'a1', 'accept', '[]', '[]', 'twice_older', 2200), \
+            ('r1b', 'att1', 'a1', 'accept', '[]', '[]', 'twice_newer', 2300), \
+            ('r2', 'att2', 'a1', 'accept', '[]', '[]', 'job_corrected', 2200), \
+            ('r3', 'att3', 'a1', 'accept', '[]', '[]', 'actor_corrected', 2200), \
+            ('r4', 'att4', 'a1', 'accept', '[]', '[]', 'same_job_corrected', 2200), \
+            ('r6', 'att6', 'a1', 'accept', '[]', '[]', 'none_corrected', 2200)",
+        "INSERT INTO group_selections (id, group_id, actor_id, chosen_attempt_id, ranking, reason, handoff_id, created_at) VALUES ('s6', 'g6', 'a1', NULL, '[]', 'none fits', 'h6n', 5000)",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    pool.close().await;
+
+    let svc = Service::open(&url).await.unwrap();
+    let alice = svc.actor_by_id("a1").await.unwrap();
+    for (marker, task) in [
+        ("twice_newer", Some("WEB-1")),
+        ("twice_older", None),
+        ("twice_original", None),
+        ("job_corrected", Some("WEB-2")),
+        ("job_original", None),
+        ("actor_original", Some("WEB-3")),
+        ("actor_corrected", None),
+        ("same_job_second", Some("WEB-4")),
+        ("same_job_corrected", None),
+        ("ungrouped_text", Some("WEB-5")),
+        ("grouped_text", None),
+        ("none_corrected", Some("WEB-6")),
+        ("none_original", None),
+    ] {
+        // FTS5 splits a marker at `_` and matches it as a phrase.
+        let hits = svc
+            .search_knowledge(&alice, marker, &DocScope::default(), 10)
+            .await
+            .unwrap();
+        let refs: Vec<_> = hits.iter().filter_map(|h| h.task.as_deref()).collect();
+        assert_eq!(refs, Vec::from_iter(task), "{marker}");
+    }
 }
 
 #[tokio::test]

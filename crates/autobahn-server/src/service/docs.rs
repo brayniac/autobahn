@@ -589,17 +589,19 @@ async fn insert_review_findings(
 /// 1. If `attempts.handoff_id` is set, the attempt is tied to that handoff.
 /// 2. Otherwise, if `attempts.job_id` is set, the attempt is tied to a handoff
 ///    on the same task whose `session_id = attempts.job_id` and
-///    `actor_id = attempts.actor_id`.
+///    `actor_id = attempts.actor_id`, unless the review is older than the
+///    handoff.
 /// 3. In addition, a selection handoff written by `select_attempt` is tied to
 ///    the chosen attempt recorded in `group_selections` (`handoff_id = h.id`
 ///    and `chosen_attempt_id = a.id`).
-/// 4. Otherwise the attempt cannot be tied to a handoff, and the original
+/// 4. A handoff written by a selection of none copies the group's base
+///    handoff, so the attempts tied to the base handoff are tied to the copy.
+/// 5. Otherwise the attempt cannot be tied to a handoff, and the original
 ///    handoff text stays indexed.
 pub(crate) async fn index_review_in_tx(
     conn: &mut SqliteConnection,
     task_id: &str,
     review_id: &str,
-    attempt_id: &str,
     findings: &[String],
     corrected_handoff: Option<&str>,
     now: i64,
@@ -608,7 +610,7 @@ pub(crate) async fn index_review_in_tx(
     if inserted > 0 {
         mark_backfill_done(conn, "review", now).await?;
     }
-    if let Some(corrected) = corrected_handoff {
+    if corrected_handoff.is_some() {
         let latest: Option<(String, String, Option<String>)> = sqlx::query_as(
             "SELECT id, actor_id, session_id FROM handoffs \
              WHERE task_id = ? AND group_id IS NULL \
@@ -617,38 +619,17 @@ pub(crate) async fn index_review_in_tx(
         .bind(task_id)
         .fetch_optional(&mut *conn)
         .await?;
-        if let Some((latest_id, latest_actor_id, latest_session_id)) = latest {
-            let attempt: Option<(Option<String>, Option<String>, String)> =
-                sqlx::query_as("SELECT handoff_id, job_id, actor_id FROM attempts WHERE id = ?")
-                    .bind(attempt_id)
-                    .fetch_optional(&mut *conn)
-                    .await?;
-            if let Some((attempt_handoff_id, attempt_job_id, attempt_actor_id)) = attempt {
-                let direct_tie = match attempt_handoff_id.as_deref() {
-                    Some(ah) => ah == latest_id,
-                    None => attempt_job_id.as_deref().is_some_and(|j| {
-                        latest_session_id.as_deref() == Some(j)
-                            && attempt_actor_id == latest_actor_id
-                    }),
-                };
-                let selection_tie = if direct_tie {
-                    false
-                } else {
-                    sqlx::query_scalar(
-                        "SELECT EXISTS ( \
-                             SELECT 1 FROM group_selections \
-                             WHERE handoff_id = ? AND chosen_attempt_id = ? \
-                         )",
-                    )
-                    .bind(&latest_id)
-                    .bind(attempt_id)
-                    .fetch_one(&mut *conn)
-                    .await?
-                };
-                if direct_tie || selection_tie {
-                    replace_handoff_sections(conn, task_id, &latest_id, corrected, now).await?;
-                }
-            }
+        if let Some((latest_id, latest_actor_id, latest_session_id)) = latest
+            && let Some(text) = latest_corrected_handoff(
+                conn,
+                task_id,
+                &latest_id,
+                latest_session_id.as_deref(),
+                &latest_actor_id,
+            )
+            .await?
+        {
+            replace_handoff_sections(conn, task_id, &latest_id, &text, now).await?;
         }
     }
     Ok(())
@@ -663,6 +644,26 @@ pub(crate) async fn latest_corrected_handoff(
     session_id: Option<&str>,
     actor_id: &str,
 ) -> Result<Option<String>> {
+    let mut source = (
+        handoff_id.to_string(),
+        session_id.map(String::from),
+        actor_id.to_string(),
+    );
+    // A selection of none copies the group's base handoff, so a correction of
+    // the base handoff applies to the copy.
+    while let Some(base) = sqlx::query_as(
+        "SELECT b.id, b.session_id, b.actor_id FROM group_selections gs \
+         JOIN attempt_groups g ON g.id = gs.group_id \
+         JOIN handoffs b ON b.id = g.handoff_id \
+         WHERE gs.handoff_id = ? AND gs.chosen_attempt_id IS NULL",
+    )
+    .bind(&source.0)
+    .fetch_optional(&mut *conn)
+    .await?
+    {
+        source = base;
+    }
+    let (handoff_id, session_id, actor_id) = source;
     Ok(sqlx::query_scalar(
         "SELECT r.corrected_handoff \
          FROM reviews r \
@@ -677,6 +678,7 @@ pub(crate) async fn latest_corrected_handoff(
                    AND ?3 IS NOT NULL \
                    AND a.job_id = ?3 \
                    AND a.actor_id = ?4 \
+                   AND r.created_at >= (SELECT created_at FROM handoffs WHERE id = ?2) \
                ) \
                OR EXISTS ( \
                    SELECT 1 FROM group_selections gs \

@@ -23,9 +23,8 @@ FROM doc_sections_fts_old;
 DROP TABLE doc_sections_fts_old;
 
 -- Tracks which sources (`doc`, `handoff`, `review`) have already been
--- backfilled or written, so startup checks stay O(1) and never repeat a fill
--- when existing rows produce no index entries (such as reviews with empty
--- findings).
+-- backfilled or written, so a fill is not repeated when the rows it read
+-- produced no index entries (reviews whose findings are only whitespace).
 CREATE TABLE knowledge_backfill (
     source  TEXT PRIMARY KEY,
     done_at INTEGER NOT NULL

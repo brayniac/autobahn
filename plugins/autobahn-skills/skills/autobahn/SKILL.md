@@ -54,7 +54,7 @@ recorded for a commit that was not pushed.
 | `complete_task` | autobahn | finish a task with no git repository |
 | `create_task` | autobahn | add a task |
 | `update_task` | autobahn | edit a task's body or acceptance criteria |
-| `search_knowledge` | autobahn | search project docs |
+| `search_knowledge` | autobahn | search docs, each task's latest handoff and review findings |
 | `write_doc` | autobahn | record something the next person needs beyond this task |
 
 `list_workers`, `dispatch`, `wait_job`, `job_status`, `cancel_job`,

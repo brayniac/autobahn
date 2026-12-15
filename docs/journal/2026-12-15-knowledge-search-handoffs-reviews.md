@@ -34,28 +34,29 @@ Landed across `e624ee41`, `4304747f`, `e90292ef`, `97427b20`, and `0ebcf517`:
   - Latest handoff selection in `index_review_in_tx` and `ensure_doc_sections_indexed` orders by `created_at DESC, id DESC`, matching `Service::latest_handoff` (`service/handoffs.rs`), `base_handoff` (`service/selections.rs`), and `attention` (`service/attention.rs`).
 - **Startup backfill** (`Service::ensure_doc_sections_indexed` in `service/docs.rs`, called from `Service::open_with`):
   - Checks `doc`, `handoff`, and `review` independently in a read-only query (`BACKFILL_CHECK`), then re-checks inside one `BEGIN IMMEDIATE` transaction before filling any unindexed source and marking `knowledge_backfill`.
-  - A database already populated by AB-582 keeps its doc rows and fills only handoffs and reviews. Sources whose existing rows emit zero FTS rows (such as reviews with empty or whitespace-only `findings`) are marked in `knowledge_backfill` so subsequent starts take no write lock and do nothing.
+  - A database already populated by AB-582 keeps its doc rows and fills only handoffs and reviews. Sources whose existing rows emit zero FTS rows (such as reviews with whitespace-only `findings`) are marked in `knowledge_backfill` so subsequent starts take no write lock and do nothing.
 - **Two-step query and `DocHit`** (`service/docs.rs`, `model.rs`, `mcp.rs`, `api.rs`, `search_eval.rs`):
   - `Service::search_knowledge_sources` keeps the two-step CTE query: `ranked` selects only `rowid`, `source`, `source_id`, `task_id`, `bm25(doc_sections_fts, 0.0, 0.0, 0.0, 0.0, 5.0, 2.0, 1.0)` and `position`, with `push_visible` on `COALESCE(d.customer_id, tp.customer_id)`, `t.proposed = 0`, optional `sources`, and project/customer scope inside `ranked`.
   - `deduped` partitions by `CASE WHEN source = 'doc' THEN 'd:' || source_id ELSE 't:' || task_id END` so each doc and each task contributes at most one hit; `chosen` joins base tables to derive live `customer`, `project`, `path`, `title`, `task` (`tp.key || '-' || t.number`), `task_state`, `author`, and `created_at` and applies `ORDER BY ... LIMIT`.
   - The outer query `CROSS JOIN`s `doc_sections_fts` with `ch.rowid = +doc_sections_fts.rowid` so SQLite scans the FTS matches once and reads `heading`, `body`, and `snippet()` (column 6 `body` preferred, falling back to `-1`) only for the chosen rows.
   - `DocHit` (`model.rs`) adds `source: KnowledgeSource` (`doc`, `handoff`, `review`), skips empty `path` in JSON for handoff/review hits, and skips `None` `task`, `task_state`, `author`, and `created_at` in JSON for doc hits.
   - MCP `search_knowledge` (`mcp.rs`) accepts optional `sources: Vec<KnowledgeSource>` (default empty = all). HTTP `GET /api/search` (`api.rs`) accepts optional comma-separated `sources=`. `web/` has no `/api/search` caller. `search-eval` (`search_eval.rs`) calls `search_knowledge_sources` with `&[KnowledgeSource::Doc]`.
-- **Tests**: 16 integration tests and 1 ignored benchmark in `crates/autobahn-server/tests/knowledge_search.rs`, plus MCP/HTTP tests in `crates/autobahn-server/tests/mcp.rs` and doc-only scoring tests in `crates/autobahn-server/tests/search_eval.rs`.
+- **Tests**: 19 integration tests and 1 ignored benchmark in `crates/autobahn-server/tests/knowledge_search.rs`, plus MCP/HTTP tests in `crates/autobahn-server/tests/mcp.rs` and doc-only scoring tests in `crates/autobahn-server/tests/search_eval.rs`.
 
 ## Attempt-to-handoff tie rule
 
 When a review carries a `corrected_handoff`, its text replaces the original handoff body in `doc_sections_fts` only when the reviewed attempt `a` is tied to the task's latest non-group handoff `h` (`group_id IS NULL`, ordered by `created_at DESC, id DESC`):
 
 1. **Direct id tie**: `a.handoff_id = h.id`.
-2. **Job/session fallback**: `a.handoff_id IS NULL`, `a.job_id` and `h.session_id` are non-null and equal, and `a.actor_id = h.actor_id` (same task).
+2. **Job/session fallback**: `a.handoff_id IS NULL`, `a.job_id` and `h.session_id` are non-null and equal, `a.actor_id = h.actor_id` (same task), and the review is not older than `h`.
 3. **Attempt-group selection tie**: a `group_selections` row has `handoff_id = h.id` and `chosen_attempt_id = a.id`.
-4. **Untied fallback**: if none of 1-3 holds, the attempt is not tied to `h` and `h.body` remains indexed.
+4. **Selection of none**: a `group_selections` row has `handoff_id = h.id` and no chosen attempt. `h` is then a copy of the group's base handoff, and rules 1-3 are applied to the base handoff.
+5. **Untied fallback**: if none of 1-4 holds, the attempt is not tied to `h` and `h.body` remains indexed.
 
-The same rule runs in all three places:
-- `select_attempt` (`service/selections.rs`): inserts the selection handoff, inserts the `group_selections` row (which references `handoffs(id)`), then queries `latest_corrected_handoff` and replaces the handoff's FTS sections if the chosen attempt already has a `corrected_handoff`.
-- `review_attempt` -> `index_review_in_tx` (`service/docs.rs`): checks direct tie, job/session fallback, and `group_selections` tie against the task's latest non-group handoff, replacing its FTS sections if tied.
-- `Service::ensure_doc_sections_indexed` -> `latest_corrected_handoff` (`service/docs.rs`): selects the newest non-null `corrected_handoff` (`ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1`) matching any of rules 1-3 for each task's latest non-group handoff.
+`latest_corrected_handoff` (`service/docs.rs`) holds the rule. Three places call it:
+- `select_attempt` (`service/selections.rs`): inserts the selection handoff, inserts the `group_selections` row (which references `handoffs(id)`), then queries `latest_corrected_handoff` and replaces the handoff's FTS sections if it returns a correction.
+- `review_attempt` -> `index_review_in_tx` (`service/docs.rs`): when the review has a `corrected_handoff`, calls it for the task's latest non-group handoff and replaces its FTS sections if it returns a correction.
+- `Service::ensure_doc_sections_indexed` -> `latest_corrected_handoff` (`service/docs.rs`): selects the newest non-null `corrected_handoff` (`ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1`) matching the rule for each task's latest non-group handoff.
 
 ## Code paths and their effect on the index
 
@@ -63,7 +64,7 @@ The same rule runs in all three places:
 | --- | --- | --- |
 | Write handoff (checkpoint) | `Service::write_handoff` -> `insert_handoff` (`service/handoffs.rs`) | When `group_id IS NULL`, deletes prior handoff rowids for `task_id` via `knowledge_fts_rowids` and inserts sections of the new handoff in the same tx; marks `'handoff'` in `knowledge_backfill`. Group handoffs (`group_id IS NOT NULL`) are not indexed. |
 | Write handoff (release) | `Service::release_task` / `release_task_job` -> `insert_handoff` (`service/tasks.rs`, `service/handoffs.rs`) | Same as above when a handoff is provided: replaces indexed handoff sections if `group_id IS NULL`, skips group handoffs. |
-| Write handoff (selection) | `Service::select_attempt` -> `insert_handoff` (`service/selections.rs`) | Selection handoffs have `group_id IS NULL`, so `insert_handoff` replaces prior handoff sections. After `INSERT INTO group_selections`, if `chosen` is `Some(a)` and `latest_corrected_handoff` returns a `corrected_handoff` for `a`, replaces the selection handoff's indexed sections with that corrected text in the same tx. When `chosen` is `None` and `base_handoff` writes a reset handoff, `insert_handoff` indexes the reset body. |
+| Write handoff (selection) | `Service::select_attempt` -> `insert_handoff` (`service/selections.rs`) | Selection handoffs have `group_id IS NULL`, so `insert_handoff` replaces prior handoff sections. After `INSERT INTO group_selections`, if `latest_corrected_handoff` returns a correction of the copied handoff (the chosen attempt's, or the base handoff when `chosen` is `None`), replaces the selection handoff's indexed sections with that corrected text in the same tx. |
 | Remove handoff | None (handoffs are append-only; no `DELETE FROM handoffs` in codebase) | N/A. |
 | Write review | `Service::review_attempt` -> `index_review_in_tx` (`service/training.rs`, `service/docs.rs`) | Appends FTS rows for each non-empty string in `findings` (marks `'review'` in `knowledge_backfill` when rows are inserted). Leaves out `claims` and trajectories. If `corrected_handoff` is set and the attempt is tied to the task's latest non-group handoff under the tie rule, replaces that task's handoff rows in the same tx. |
 | Remove review | None (reviews are append-only; no `DELETE FROM reviews` in codebase) | N/A. |
@@ -90,7 +91,7 @@ cargo test --release --locked -p autobahn-server --test knowledge_search write_h
   - Run set 1 (11 runs): `20.93, 2.51, 5.18, 1.68, 20.04, 46.46, 3.21, 3.67, 1.96, 1.30, 1.91` ms — median **3.21 ms** (min 1.30 ms, max 46.46 ms)
   - Run set 2 (11 runs): `3.13, 2.22, 1.80, 2.00, 6.82, 27.16, 5.43, 64.51, 1.98, 2.14, 2.68` ms — median **2.68 ms** (min 1.80 ms, max 64.51 ms)
 
-Occasional 20-65 ms outliers are SQLite WAL disk checkpoints; steady-state `write_handoff` dropped from ~10 ms (scaling linearly with total FTS rows) to ~2.7-3.2 ms (scaling with only the replaced item's section count). The same `knowledge_fts_rowids` path is used for `write_doc`.
+The cause of the 20-65 ms outliers was not measured. The median dropped from about 10 ms to 2.7-3.2 ms at 20,000 FTS rows; other sizes were not measured. The same `knowledge_fts_rowids` path is used for `write_doc`.
 
 ## Mutation checks
 
@@ -108,7 +109,7 @@ Each filter was broken individually in `crates/autobahn-server/src/service/docs.
 
 - **Single FTS table for all sources**: keeps BM25 scores comparable across docs, handoffs, and review findings and preserves the single-scan two-step query.
 - **Empty FTS `title` for handoffs and reviews**: task titles are still returned in `DocHit.title` (via join to `tasks`), but leaving FTS `title` empty prevents a task's title from making unrelated review findings or handoff sections match with 5.0 title weight.
-- **Separate `knowledge_backfill` markers per source**: an AB-582 database already has doc rows in `doc_sections_fts`, and a database with only empty-findings reviews produces zero review FTS rows; per-source markers let startup backfill each source once and skip write locks on every subsequent start.
+- **Separate `knowledge_backfill` markers per source**: an AB-582 database already has doc rows in `doc_sections_fts`, and a database whose reviews have only whitespace findings produces zero review FTS rows; per-source markers let startup backfill each source once and skip write locks on every subsequent start.
 - **`knowledge_fts_rowids` `WITHOUT ROWID` table for replaceable items (`doc`, `handoff`)**: avoids O(N) full-table FTS scans on UNINDEXED columns inside write transactions while keeping review rows append-only with no extra rowid rows.
 - **`DocHit` JSON representation**: `source` is always serialized; `path` uses `skip_serializing_if = "String::is_empty"` (omitted on handoff/review hits); `task`, `task_state`, `author`, and `created_at` use `skip_serializing_if = "Option::is_none"` (omitted on doc hits). Existing doc-hit callers see every field they previously read plus `source: "doc"`.
 
@@ -116,7 +117,7 @@ Each filter was broken individually in `crates/autobahn-server/src/service/docs.
 
 - **Separate FTS tables for handoffs and reviews**: BM25 scores from tables with different document counts and term frequencies are not comparable, and a merged top-k query would need multiple scans and cross-table score calibration. Reopen if per-source tokenizers or ranking weights diverge enough that a unified FTS index cannot serve them.
 - **Storing task refs or doc paths inside `doc_sections_fts`**: leaves stale refs or paths after `rename_project` or `project-merge` unless those operations reindex. Reopen only if query-time joins to `docs`/`tasks`/`projects` become a measured bottleneck.
-- **Deleting old FTS rows by `WHERE source = ... AND task_id = ...` without a rowid index**: scanned all 20,000 FTS rows inside `write_handoff`'s write transaction (10.18 ms median at 2,000 tasks, growing linearly). Reopen if SQLite FTS5 gains secondary indexes on UNINDEXED columns.
+- **Deleting old FTS rows by `WHERE source = ... AND task_id = ...` without a rowid index**: scanned all 20,000 FTS rows inside `write_handoff`'s write transaction (10.18 ms median at 2,000 tasks). Reopen if SQLite FTS5 gains secondary indexes on UNINDEXED columns.
 
 ## Review findings
 
@@ -124,13 +125,18 @@ Each filter was broken individually in `crates/autobahn-server/src/service/docs.
 - **Latest-handoff tie-break mismatch**: `service/docs.rs` initially ordered handoffs by `created_at DESC, rowid DESC`, whereas `Service::latest_handoff`, `base_handoff`, and `attention` use `created_at DESC, id DESC`. Aligned to `created_at DESC, id DESC` in `e90292ef`.
 - **Full-table FTS delete scan inside `write_handoff` and `write_doc`**: measured 10.18 ms median at 2,000 tasks; fixed in `0ebcf517` with `knowledge_fts_rowids` (2.68-3.21 ms median).
 
+- **Selecting none brought a corrected claim back**: `base_handoff` copies the base handoff's original body, and no tie rule covered the copy. The startup fill had the same error. Rule 4 fixes both, and `index_review_in_tx` now calls `latest_corrected_handoff` instead of holding its own copy of the rule. Tests: `selecting_none_keeps_the_correction_of_the_base_handoff`, `startup_backfill_applies_every_correction_rule`.
+- **The fill and incremental writes disagreed** when a newer handoff had the same session id and actor as one a review had corrected before. Rule 2 now requires that the review is not older than the handoff.
+- **Rules without a test**: a late review of an older attempt, group handoffs in the review path and in the fill, the job tie and the actor check in the fill, and the newest of two corrections. Each now has one, and breaking each rule fails it.
+- **Effect on doc ranking**, measured by the reviewer on a synthetic corpus (100 docs, 1,500 handoffs, 1,500 reviews; one run, loaded machine): a question made from a doc's goal sentence found the doc in the top 5 for 98 of 100 docs with docs only, and 92 of 100 with all sources. Median search time went from 3.6 ms to 74.7 ms. A caller that wants docs only passes `sources = ["doc"]` (97 of 100, 27.9 ms).
+
 ## Verification
 
 Verified on 2026-12-15:
 
 - `cargo fmt --all -- --check`: passed.
 - `cargo clippy --locked --workspace --all-targets -- -D warnings`: passed (0 warnings).
-- `cargo test --locked -p autobahn-server`: passed (466 passed, 0 failed, 5 ignored across all 23 test targets, including 16 passed / 1 ignored in `tests/knowledge_search.rs`, 8 passed in `tests/mcp.rs`, 8 passed in `tests/search_eval.rs`, 19 passed in `tests/merge.rs`, and 55 passed / 1 ignored in `tests/service.rs`).
+- `cargo test --locked -p autobahn-server`: passed (469 passed, 0 failed, 5 ignored across all 23 test targets, including 19 passed / 1 ignored in `tests/knowledge_search.rs`, 8 passed in `tests/mcp.rs`, 8 passed in `tests/search_eval.rs`, 19 passed in `tests/merge.rs`, and 55 passed / 1 ignored in `tests/service.rs`).
 
 ## Left to do
 

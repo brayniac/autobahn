@@ -236,7 +236,9 @@ pub struct DocHit {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task_state: Option<String>,
     /// Author display name (handoff author or reviewer) for `handoff` and
-    /// `review` hits; omitted for `doc` hits.
+    /// `review` hits; omitted for `doc` hits. For a handoff that a review
+    /// corrected, the hit shows the corrected text, and this and `created_at`
+    /// are still the original handoff's.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub author: Option<String>,
     /// Creation time (RFC 3339) of the handoff or review; omitted for `doc`

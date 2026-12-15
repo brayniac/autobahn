@@ -878,7 +878,6 @@ impl Service {
             &mut tx,
             &task.id,
             &id,
-            &attempt_id,
             &r.findings,
             r.corrected_handoff.as_deref(),
             now,

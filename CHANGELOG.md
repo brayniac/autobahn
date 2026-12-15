@@ -19,12 +19,18 @@ package when that version is new.
   from 0020), adds `knowledge_backfill` and `knowledge_fts_rowids` (populated
   for migrated doc rows), and adds the `group_selections_handoff` index. A
   0.1.27 `serve` still running against a migrated database fails
-  `search_knowledge` and `write_doc` because the FTS columns changed.
+  `search_knowledge` and `write_doc` because the FTS columns changed. Handoffs
+  and reviews it records after the migration are not indexed.
 - No manual backfill step is needed: on the first start after upgrading,
   `Service::open` indexes each task's latest non-group handoff (using a tied
   review's `corrected_handoff` when present) and all non-empty review findings
   in one transaction, and records completion in `knowledge_backfill` so
-  subsequent starts take no write lock and do nothing.
+  subsequent starts take no write lock and do nothing. The server does not
+  answer until that first fill ends: 20 s for 1,500 handoffs and 1,500 reviews
+  on a loaded test machine.
+- Reconnect MCP clients after upgrading. `path` was a required field of a
+  `search_knowledge` hit and no longer is, so a client that checks results
+  against the old schema could refuse them.
 - `DocHit` adds `source` (`doc`, `handoff` or `review`) and optional `task`,
   `task_state`, `author` and `created_at` fields (omitted in JSON for `doc`
   hits). `path` is omitted in JSON for `handoff` and `review` hits. Existing

@@ -168,8 +168,10 @@ undo: back up the database first. Below, SOURCE is
 
 `attempts`, `attempt_turns`, `reviews`, `handoffs`, `task_labels`,
 `attempt_groups`, `group_jobs`, `group_requests`, `group_selections` and
-`tasks_fts` refer to tasks, attempts or groups by id, and `doc_versions` and
-`doc_sections_fts` to docs by id. They follow their parent with no write.
+`tasks_fts` refer to tasks, attempts or groups by id. `doc_versions` refers to
+docs by id, `doc_sections_fts` to docs, tasks, handoffs and reviews by id, and
+`knowledge_fts_rowids` to docs and tasks by id. They follow their parent with
+no write.
 `tasks`, `docs`, `events`, `lead_usage`, `workstreams` and
 `project_key_aliases` are the only tables with a `project_id`.
 
@@ -10940,9 +10942,13 @@ reviews so a task title does not make unrelated findings match), `heading` and
   the handoff's original body; recording a later non-group handoff replaces it.
   An attempt `a` is tied to a non-group handoff `h` on the same task when
   (1) `a.handoff_id = h.id`, or (2) `a.handoff_id IS NULL`, `a.job_id` and
-  `h.session_id` are non-null and equal, and `a.actor_id = h.actor_id`, or
-  (3) a `group_selections` row has `handoff_id = h.id` and
-  `chosen_attempt_id = a.id`. If an attempt cannot be tied to the latest
+  `h.session_id` are non-null and equal, `a.actor_id = h.actor_id`, and the
+  review is not older than `h`, or (3) a `group_selections` row has
+  `handoff_id = h.id` and `chosen_attempt_id = a.id`. A selection of none
+  copies the group's base handoff, so an attempt tied to the base handoff is
+  tied to the copy. If several reviews have a `corrected_handoff`, the newest
+  is indexed. A hit on corrected text keeps the original handoff's `author` and
+  `created_at`, and `get_task` returns the uncorrected body. If an attempt cannot be tied to the latest
   handoff, the original handoff body stays indexed.
 - **Indexing, rowid tracking and startup fill**: `knowledge_fts_rowids`
   (`WITHOUT ROWID`, primary key `(source, item_key, fts_rowid)`) maps each
@@ -10952,7 +10958,8 @@ reviews so a task title does not make unrelated findings match), `heading` and
   table. `write_doc` replaces the doc's rows; `write_handoff`, `release_task`
   (when given a handoff), and `select_attempt` replace the task's handoff rows
   when `group_id IS NULL` (`select_attempt` also applies any existing
-  `corrected_handoff` of the chosen attempt after writing `group_selections`);
+  `corrected_handoff` of the chosen attempt, or of the base handoff for a
+  selection of none, after writing `group_selections`);
   `review_attempt` appends finding rows and replaces the task's handoff rows
   when a tied `corrected_handoff` is present. `rename_project` and
   `project-merge` need no reindex because customer slug, project key, doc path,
@@ -10963,8 +10970,9 @@ reviews so a task title does not make unrelated findings match), `heading` and
   table and `doc_sections_fts` in a read-only query, then re-checks and fills
   any unindexed source inside one `BEGIN IMMEDIATE` transaction before marking
   `knowledge_backfill`. Subsequent starts take no write lock and do nothing,
-  even when existing rows produce no FTS rows (such as reviews with empty
-  findings).
+  even when existing rows produce no FTS rows (such as reviews whose
+  findings are only whitespace). The server does not answer requests until the
+  fill ends.
 - **Query building** (`knowledge_fts_query`): splits on characters other than
   alphanumerics, `_` and apostrophes, drops English contraction remainders
   (`'s`, `'t`, `'d`, `'m`, `'ll`, `'re`, `'ve`), drops a fixed list of common
