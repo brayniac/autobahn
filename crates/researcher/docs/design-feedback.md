@@ -308,8 +308,8 @@ database read-only.
   task (pairs that `match post` takes as candidates, of a profile with an
   `autobahn` key, whose task has not been made, including a pair whose
   `create_task` failed; none before `post_from`; "posting off" without
-  `post_from`); and how
-  many flags a digest has reported at their verdict or a stronger one.
+  `post_from`); and how many flags a digest has reported at their verdict or
+  a stronger one.
 - Up to 3 strong flags per day (`?highlights=N`): most matched problems and
   implementations first, ties to the most recently judged.
 - A "now" line from `judgements.judged_at`: verdicts in the last 10 minutes,

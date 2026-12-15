@@ -413,10 +413,9 @@ fn other_models(
 /// A pair whose `posted` row cannot be written, and a call that fails, skip
 /// the pair: the run goes on to the next one, the summary counts the
 /// failure, and the pair is left for a later run. `posted.posted_at` is set
-/// from `clock`
-/// before each `create_task`, recovery search and raise, and a row is
-/// retried or raised only once it is 30 minutes old. A row whose judgement
-/// is more than 7 days old is left alone with [`PostPlan::skip_old`];
+/// from `clock` before each `create_task`, recovery search and raise, and a
+/// row is retried or raised only once it is 30 minutes old. A row whose
+/// judgement is more than 7 days old is left alone with [`PostPlan::skip_old`];
 /// without it, its failures are counted apart ([`PostReport::old_failed`])
 /// unless autobahn was unreachable.
 ///
