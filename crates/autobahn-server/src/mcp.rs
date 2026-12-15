@@ -84,6 +84,16 @@ fn list<T>(r: crate::error::Result<Vec<T>>) -> Out<List<T>> {
     out(r.map(|items| List { items }))
 }
 
+/// `search_tasks`' result.
+#[derive(Serialize, JsonSchema)]
+pub struct TaskList {
+    pub items: Vec<TaskItem>,
+    /// Only when `cursor` was given: the cursor for the next page, "" after
+    /// the last one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
 #[derive(Serialize, JsonSchema)]
 pub struct WhoAmI {
     pub actor: Actor,
@@ -171,11 +181,15 @@ pub struct SearchTasksArgs {
     pub workstream: Option<String>,
     /// Only tasks carrying this label.
     pub label: Option<String>,
-    /// Default 50.
+    /// Default 50, at most 500. With `cursor`, the page size.
     pub limit: Option<i64>,
     /// `brief` (default): ref, title, state, priority, assignee and a
     /// 200-character body excerpt. `full`: whole tasks.
     pub detail: Option<Detail>,
+    /// Read every match in pages: "" for the first page, then the previous
+    /// result's next_cursor with the same filters, until next_cursor is "".
+    /// Pages are in creation order, not state and priority order.
+    pub cursor: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -611,13 +625,13 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Find tasks by text, project, customer, state, assignment, workstream or label. Results are ordered in_progress, review, blocked, ready, backlog, then by priority. detail brief (default) returns ref, title, state, priority, assignee and a 200-character body excerpt; full returns whole tasks (body and acceptance); use get_task for one task."
+        description = "Find tasks by text, project, customer, state, assignment, workstream or label. Results are ordered in_progress, review, blocked, ready, backlog, then by priority. detail brief (default) returns ref, title, state, priority, assignee and a 200-character body excerpt; full returns whole tasks (body and acceptance); use get_task for one task. At most limit tasks are returned; to read every match, pass cursor \"\" and then each result's next_cursor until it is \"\" (pages are in creation order)."
     )]
     async fn search_tasks(
         &self,
         Extension(parts): Extension<Parts>,
         Parameters(p): Parameters<SearchTasksArgs>,
-    ) -> Out<List<TaskItem>> {
+    ) -> Out<TaskList> {
         let a = actor(&parts)?;
         let detail = p.detail.unwrap_or(Detail::Brief);
         let f = TaskFilter {
@@ -631,13 +645,23 @@ impl Mcp {
             label: p.label,
             limit: p.limit,
         };
-        list(self.svc.search_tasks(&a, &f).await.map(|v| {
-            v.into_iter()
+        let found = match p.cursor {
+            None => self.svc.search_tasks(&a, &f).await.map(|v| (v, None)),
+            Some(cursor) => self
+                .svc
+                .search_tasks_page(&a, &f, &cursor)
+                .await
+                .map(|(v, next)| (v, Some(next))),
+        };
+        out(found.map(|(v, next_cursor)| TaskList {
+            items: v
+                .into_iter()
                 .map(|t| match detail {
                     Detail::Full => TaskItem::Full(t),
                     Detail::Brief => TaskItem::Brief(t.into()),
                 })
-                .collect()
+                .collect(),
+            next_cursor,
         }))
     }
 

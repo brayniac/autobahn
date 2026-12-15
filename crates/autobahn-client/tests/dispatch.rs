@@ -6441,3 +6441,45 @@ async fn park_lines_park_only_an_experiment_job_outside_a_fence() {
         assert_eq!(t.state, "review", "{task}");
     }
 }
+
+/// The maintainer's linking read takes every task of a project with more
+/// than one `search_tasks` page (500), done ones included.
+#[tokio::test]
+async fn the_maintain_live_backend_reads_every_page_of_tasks() {
+    use autobahn_client::maintain::{Backend, Live};
+    let s = setup().await;
+    // setup() made WEB-1 and WEB-2.
+    for n in 3..=1001 {
+        s.svc
+            .create_task(
+                &s.admin,
+                NewTask {
+                    project: "WEB".into(),
+                    title: format!("task {n}"),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+    // Done tasks sort last in search_tasks' order.
+    s.svc
+        .claim_task(&s.admin, "WEB-1", None, None)
+        .await
+        .unwrap();
+    s.svc
+        .complete_task(&s.admin, "WEB-1", "done", None, None)
+        .await
+        .unwrap();
+    let live = Live {
+        tracker: autobahn_client::tracker::Tracker::new(&s.base, &s.token),
+        dispatcher: dispatcher(&s, vec![]),
+        worker: "pi-local".into(),
+        repo_dir: s.repo.clone(),
+    };
+    let tasks = live.tasks("WEB").await.unwrap();
+    let refs: std::collections::BTreeSet<String> =
+        tasks.iter().map(|t| t.reference.clone()).collect();
+    assert_eq!((tasks.len(), refs.len()), (1001, 1001));
+    assert!((1..=1001).all(|n| refs.contains(&format!("WEB-{n}"))));
+}
