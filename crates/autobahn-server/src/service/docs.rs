@@ -1,7 +1,7 @@
 //! Knowledge docs: versioned markdown scoped to a customer or a project.
 
 use serde_json::json;
-use sqlx::{QueryBuilder, Sqlite};
+use sqlx::{QueryBuilder, Sqlite, SqliteConnection};
 
 use super::{EventScope, Service, fts_query, new_id, push_visible};
 use crate::error::{Error, Result};
@@ -24,6 +24,9 @@ pub struct DocScope {
 struct ResolvedScope {
     customer_id: String,
     project_id: Option<String>,
+    /// Set when the project was named by a key merged into it: where that
+    /// project's docs are now.
+    doc_prefix: Option<String>,
 }
 
 /// Paths are lowercase segments of a-z, 0-9, '-', '_' joined by '/'. They
@@ -50,15 +53,23 @@ impl Service {
     async fn resolve_scope(&self, actor: &Actor, scope: &DocScope) -> Result<ResolvedScope> {
         if let Some(key) = &scope.project {
             let p = self.resolve_project(actor, key).await?;
+            let doc_prefix: Option<String> = sqlx::query_scalar(
+                "SELECT doc_prefix FROM project_key_aliases WHERE key = ? AND merged = 1",
+            )
+            .bind(key.to_ascii_uppercase())
+            .fetch_optional(&self.pool)
+            .await?;
             Ok(ResolvedScope {
                 customer_id: p.customer_id,
                 project_id: Some(p.id),
+                doc_prefix,
             })
         } else if let Some(slug) = &scope.customer {
             let c = self.resolve_customer(actor, slug).await?;
             Ok(ResolvedScope {
                 customer_id: c.id,
                 project_id: None,
+                doc_prefix: None,
             })
         } else {
             Err(Error::Invalid(
@@ -88,7 +99,29 @@ impl Service {
         Ok(qb.build_query_as().fetch_all(&self.pool).await?)
     }
 
-    /// Read a doc at its current version, or at `version`.
+    /// The path of the doc `path` means in scope `s`. Under a merged
+    /// project's key that is the doc at the prefix its docs moved to, or
+    /// `None` if there is none there. Otherwise `path` itself.
+    async fn moved_path(
+        conn: &mut SqliteConnection,
+        s: &ResolvedScope,
+        path: &str,
+    ) -> Result<Option<String>> {
+        let Some(prefix) = &s.doc_prefix else {
+            return Ok(Some(path.to_string()));
+        };
+        Ok(
+            sqlx::query_scalar("SELECT path FROM docs WHERE project_id = ? AND path = ?")
+                .bind(&s.project_id)
+                .bind(format!("{prefix}/{path}"))
+                .fetch_optional(conn)
+                .await?,
+        )
+    }
+
+    /// Read a doc at its current version, or at `version`. With a merged
+    /// project's key, `path` is first taken as a path in that project, then
+    /// as one in the project it was merged into.
     pub async fn read_doc(
         &self,
         actor: &Actor,
@@ -97,6 +130,11 @@ impl Service {
         version: Option<i64>,
     ) -> Result<Doc> {
         let s = self.resolve_scope(actor, scope).await?;
+        let mut conn = self.pool.acquire().await?;
+        let at = Self::moved_path(&mut conn, &s, path)
+            .await?
+            .unwrap_or_else(|| path.to_string());
+        drop(conn);
         let mut qb = QueryBuilder::<Sqlite>::new(
             "SELECT c.slug AS customer, p.key AS project, d.path, v.title, v.version, an.display AS updated_by, \
              v.created_at AS updated_at, v.body \
@@ -104,7 +142,7 @@ impl Service {
              JOIN doc_versions v ON v.doc_id = d.id \
              JOIN actor_names an ON an.id = v.actor_id WHERE d.path = ",
         );
-        qb.push_bind(path.to_string());
+        qb.push_bind(at);
         Self::push_scope(&mut qb, &s);
         match version {
             Some(n) => qb.push(" AND v.version = ").push_bind(n),
@@ -118,6 +156,9 @@ impl Service {
 
     /// Create or update a doc. If `base_version` is given it must equal the
     /// current version (0 for a new doc), or the write fails with a conflict.
+    /// With a merged project's key, `path` is a path in that project, so the
+    /// doc is written at the prefix its docs moved to, unless `path` already
+    /// starts with it.
     #[allow(clippy::too_many_arguments)]
     pub async fn write_doc(
         &self,
@@ -135,6 +176,18 @@ impl Service {
         }
         let s = self.resolve_scope(actor, scope).await?;
         let mut tx = self.write_tx().await?;
+        if let Some(id) = &s.project_id {
+            super::projects::refuse_merged(&mut tx, id).await?;
+        }
+        let at = match (Self::moved_path(&mut tx, &s, path).await?, &s.doc_prefix) {
+            (Some(at), _) => at,
+            (None, Some(prefix)) if !path.starts_with(&format!("{prefix}/")) => {
+                format!("{prefix}/{path}")
+            }
+            (None, _) => path.to_string(),
+        };
+        let path = at.as_str();
+        validate_path(path)?;
         let existing: Option<(String, i64)> = sqlx::query_as(
             "SELECT id, current_version FROM docs WHERE customer_id = ?1 AND path = ?2 \
              AND ((?3 IS NULL AND project_id IS NULL) OR project_id = ?3)",

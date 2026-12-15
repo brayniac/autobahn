@@ -1034,6 +1034,7 @@ impl Service {
             }
         }
         let mut tx = self.write_tx().await?;
+        super::projects::refuse_merged(&mut tx, &p.id).await?;
         let (mark, _) = stream_mark(&mut tx, actor, session, agent).await?;
         let mut recorded = 0;
         let mut skipped = 0;

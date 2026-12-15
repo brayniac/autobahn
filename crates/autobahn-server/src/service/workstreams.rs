@@ -190,6 +190,7 @@ impl Service {
         let state = new.state.unwrap_or(WorkstreamState::Active);
         let p = self.resolve_project(actor, &new.project).await?;
         let mut tx = self.write_tx().await?;
+        super::projects::refuse_merged(&mut tx, &p.id).await?;
         let id = new_id();
         let now = self.clock.now();
         sqlx::query(
@@ -246,6 +247,7 @@ impl Service {
         let slug = normalize_slug(slug)?;
         let p = self.resolve_project(actor, project).await?;
         let mut tx = self.write_tx().await?;
+        super::projects::refuse_merged(&mut tx, &p.id).await?;
         let id: String =
             sqlx::query_scalar("SELECT id FROM workstreams WHERE project_id = ? AND slug = ?")
                 .bind(&p.id)

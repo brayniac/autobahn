@@ -263,7 +263,8 @@ type Page = std::result::Result<Html<String>, WebError>;
 
 /// Current keys of the projects the UI hides. Each configured key may be a
 /// project's current key or a former one; both are hidden, along with the
-/// project's current key, so an exclusion survives `project-rename`.
+/// project's current key, so an exclusion survives `project-rename`. A
+/// project merged into a hidden one is hidden too.
 struct Hidden(HashSet<String>);
 
 impl Hidden {
@@ -279,6 +280,9 @@ impl Hidden {
                 Err(e) => return Err(e),
             }
         }
+        // A merged project's row names the project it went into.
+        let list: Vec<String> = keys.iter().cloned().collect();
+        keys.extend(svc.keys_merged_into(&list).await?);
         Ok(Hidden(keys))
     }
 

@@ -3342,6 +3342,56 @@ async fn a_job_under_a_former_key_is_found_by_the_task_scan() {
     assert_eq!(j.end.as_deref(), Some("supervisor_lost"), "{j:?}");
 }
 
+/// The same after WEB is merged into another project, where the task's
+/// number changes with its key.
+#[tokio::test]
+async fn a_job_under_a_merged_key_is_found_by_the_task_scan() {
+    let s = setup().await;
+    let d = D::new(gated(&s)).build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    kill_supervisor_and_finish(&s, &job.id).await;
+    expire_leases(&s).await;
+    s.svc.sweep_expired_leases().await.unwrap();
+    let web = s.svc.get_project(&s.admin, "WEB").await.unwrap();
+    s.svc
+        .create_project(
+            &s.admin,
+            &web.customer,
+            "SITE",
+            "Site",
+            "",
+            web.repo.as_deref(),
+        )
+        .await
+        .unwrap();
+    s.svc
+        .create_task(
+            &s.admin,
+            autobahn_server::service::NewTask {
+                project: "SITE".into(),
+                title: "first".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    s.svc
+        .merge_project("WEB", "SITE", &Default::default())
+        .await
+        .unwrap();
+    let d2 = D::new(gated(&s)).build(&s);
+    let err = d2
+        .dispatch("SITE-2", "pi-local", &s.repo)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains(&format!("job {} on SITE-2 is being recovered", job.id)),
+        "{err:#}"
+    );
+    let j = wait_done(&d2, &job.id, 60).await;
+    assert_eq!(j.end.as_deref(), Some("supervisor_lost"), "{j:?}");
+}
+
 /// Row 51, under stage 2: a live supervisor whose lease was swept re-claims
 /// the task (S4 at its next renewal, or S2 before the push) and finishes
 /// the job as if the lease had never lapsed.

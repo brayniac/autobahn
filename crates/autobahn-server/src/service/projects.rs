@@ -35,6 +35,25 @@ pub(crate) fn push_key_match(qb: &mut QueryBuilder<Sqlite>, key: &str) {
         .push("))");
 }
 
+/// Refuse a write to a project that was merged into another. Called inside
+/// the write transaction, because a merge can commit between a request's
+/// `resolve_project` and its transaction.
+pub(super) async fn refuse_merged(conn: &mut SqliteConnection, project_id: &str) -> Result<()> {
+    let into: Option<(String, String)> = sqlx::query_as(
+        "SELECT p.key, d.key FROM projects p JOIN projects d ON d.id = p.merged_into \
+         WHERE p.id = ?",
+    )
+    .bind(project_id)
+    .fetch_optional(conn)
+    .await?;
+    match into {
+        None => Ok(()),
+        Some((key, into)) => Err(Error::Conflict(format!(
+            "{key} was merged into {into} and takes no writes; send this again with project {into}"
+        ))),
+    }
+}
+
 /// Ids needed to scope a query or an event to a project.
 #[derive(Debug, Clone)]
 pub(crate) struct ProjectRef {
@@ -292,7 +311,7 @@ impl Service {
         let mut tx = self.write_tx().await?;
         if alias_owner(&mut tx, &key).await?.is_some() {
             return Err(Error::Conflict(format!(
-                "project key {key:?} is taken (a renamed project's former key)"
+                "project key {key:?} is taken (the former key of a renamed or merged project)"
             )));
         }
         let id = new_id();
@@ -348,6 +367,7 @@ impl Service {
             Some(r) => Some(normalize_repo(Some(r))?),
         };
         let mut tx = self.write_tx().await?;
+        refuse_merged(&mut tx, &p.id).await?;
         sqlx::query(
             "UPDATE projects SET name = COALESCE(?, name), summary = COALESCE(?, summary), \
              status = COALESCE(?, status), repo = CASE WHEN ? THEN ? ELSE repo END, \
@@ -526,6 +546,7 @@ impl Service {
             .fetch_optional(&mut *tx)
             .await?
             .ok_or_else(|| Error::NotFound(format!("project {old:?}")))?;
+        refuse_merged(&mut tx, &id).await?;
         if new == from {
             return Err(Error::Invalid(format!("project key is already {new:?}")));
         }
@@ -543,6 +564,19 @@ impl Service {
         {
             return Err(Error::Conflict(format!(
                 "project key {new:?} is a former key of another project"
+            )));
+        }
+        // The project would number its own tasks under a key whose refs
+        // already name other tasks.
+        let merged: Option<i64> =
+            sqlx::query_scalar("SELECT 1 FROM project_key_aliases WHERE key = ? AND merged = 1")
+                .bind(&new)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if merged.is_some() {
+            return Err(Error::Conflict(format!(
+                "project key {new:?} belongs to a project merged into {from}; its refs name merged \
+                 tasks"
             )));
         }
         let leased: Vec<String> = sqlx::query_scalar(

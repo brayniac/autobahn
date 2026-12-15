@@ -3,10 +3,10 @@
 //! Every series is labelled `model` (the attempt's worker model, empty if
 //! unknown), `agent` and `project` (key); review usage series are labelled
 //! by the reviewed attempt's and add `reviewer_model`. Rows are never deleted, so the
-//! sums only grow and are exposed as counters, with one exception:
+//! sums only grow and are exposed as counters, with two exceptions:
 //! `attempt-set-model` moves an attempt's counts from its old `model` label
 //! to the new one, and Prometheus reads the drop on the old label as a
-//! counter reset.
+//! counter reset. `project-merge` does the same to the `project` label.
 
 use std::fmt::Write;
 
@@ -21,7 +21,8 @@ const ATTEMPT_JOIN: &str =
 
 /// Binds one parameter (`?1`, used twice): a JSON array of excluded project
 /// keys. A key matches the project's current key or a former key, so an
-/// exclusion survives `project-rename`.
+/// exclusion survives `project-rename`. A key merged into another project
+/// excludes that project.
 const NOT_EXCLUDED: &str = "p.key NOT IN (SELECT value FROM json_each(?1)) \
     AND p.id NOT IN (SELECT project_id FROM project_key_aliases \
     WHERE key IN (SELECT value FROM json_each(?1)))";

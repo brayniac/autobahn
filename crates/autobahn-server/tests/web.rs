@@ -995,6 +995,31 @@ async fn an_exclusion_survives_a_project_rename() {
     }
 }
 
+/// A hidden project's merged rows name it, so they are hidden with it,
+/// whichever of the two keys is listed.
+#[tokio::test]
+async fn an_exclusion_hides_projects_merged_into_a_hidden_one() {
+    for listed in ["SECRET", "GONE"] {
+        let w = world(&[listed]).await;
+        let root = w.svc.create_user("merger", "M", true).await.unwrap();
+        let customer = w.svc.get_project(&root, "SECRET").await.unwrap().customer;
+        w.svc
+            .create_project(&root, &customer, "GONE", "Gone", "", None)
+            .await
+            .unwrap();
+        w.svc
+            .merge_project("GONE", "SECRET", &Default::default())
+            .await
+            .unwrap();
+        for path in ["/p/GONE_MERGED", "/p/GONE", "/p/SECRET"] {
+            let (status, _) = get_with(&w.base, path, None).await;
+            assert_eq!(status, 404, "{listed}: {path}");
+        }
+        let body = page(&w, "/").await;
+        assert!(!body.contains("GONE"), "{listed}: {body}");
+    }
+}
+
 #[tokio::test]
 async fn without_an_exclusion_every_project_shows() {
     let w = world(&[]).await;

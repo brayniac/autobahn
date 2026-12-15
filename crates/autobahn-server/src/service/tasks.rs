@@ -10,7 +10,7 @@ use super::groups::{
     refuse_done, release_slot,
 };
 use super::handoffs::{agent_json, insert_handoff, validate_agent};
-use super::projects::push_key_match;
+use super::projects::refuse_merged;
 use super::workstreams::{normalize_labels, normalize_slug, set_labels};
 use super::{EventScope, OPEN_PROPOSED, Service, fts_query, new_id, push_visible};
 use crate::error::{Error, Result};
@@ -158,15 +158,31 @@ pub(crate) fn scope(t: &Task) -> EventScope<'_> {
 impl Service {
     /// Look up a task by reference ("WEB-12"), checking visibility. The key
     /// may be the project's current key or a former one; the returned task's
-    /// `reference` always uses the current key.
+    /// `reference` always uses the current key. A ref under a key that was
+    /// merged into another project is looked up in `task_ref_aliases` only:
+    /// the number is not the task's number in the project the key names now.
     pub async fn resolve_task(&self, actor: &Actor, reference: &str) -> Result<Task> {
         let not_found = || Error::NotFound(format!("task {reference:?}"));
         let (key, number) = reference.rsplit_once('-').ok_or_else(not_found)?;
         let number: i64 = number.parse().map_err(|_| not_found())?;
         let mut qb = QueryBuilder::<Sqlite>::new(TASK_SELECT);
-        qb.push(" AND ");
-        push_key_match(&mut qb, &key.to_ascii_uppercase());
-        qb.push(" AND t.number = ").push_bind(number);
+        let key = key.to_ascii_uppercase();
+        qb.push(" AND t.id = COALESCE((SELECT task_id FROM task_ref_aliases WHERE key = ")
+            .push_bind(key.clone())
+            .push(" AND number = ")
+            .push_bind(number)
+            .push(
+                "), (SELECT id FROM tasks WHERE project_id = \
+             (SELECT id FROM projects WHERE key = ",
+            )
+            .push_bind(key.clone())
+            .push(
+                " UNION ALL SELECT project_id FROM project_key_aliases WHERE merged = 0 AND key = ",
+            )
+            .push_bind(key)
+            .push(") AND number = ")
+            .push_bind(number)
+            .push("))");
         push_visible(&mut qb, actor, "p.customer_id");
         qb.build_query_as()
             .fetch_optional(&self.pool)
@@ -209,6 +225,7 @@ impl Service {
         };
         let p = self.resolve_project(actor, &new.project).await?;
         let mut tx = self.write_tx().await?;
+        refuse_merged(&mut tx, &p.id).await?;
         let workstream_id = match new.workstream.as_deref().map(str::trim) {
             None | Some("") => None,
             Some(slug) => Some(
