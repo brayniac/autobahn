@@ -391,7 +391,7 @@ impl Service {
         );
         let cond = format!(
             "{open} AND h.id = (SELECT h2.id FROM handoffs h2 WHERE h2.task_id = t.id \
-             ORDER BY h2.created_at DESC, h2.id DESC LIMIT 1)"
+             AND h2.group_id IS NULL ORDER BY h2.created_at DESC, h2.id DESC LIMIT 1)"
         );
         for mut r in self.rows(actor, &projects, &sel, &cond).await? {
             let Some(text) = section(r.extra.as_deref().unwrap_or(""), "Open questions") else {

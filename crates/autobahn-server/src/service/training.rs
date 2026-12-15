@@ -41,7 +41,7 @@ const MAX_CLAIMS: usize = 200;
 const ATTEMPT_SELECT: &str = "SELECT a.id, p.key || '-' || t.number AS task, an.display AS recorded_by, \
     a.agent, a.model, a.machine, a.worker, a.outcome, a.error, a.base_commit, a.repo, a.branch, \
     a.commit_sha, a.handoff_id, a.duration_ms, a.prompt_template, a.prompt_template_version, (a.prompt IS NOT NULL OR a.trajectory IS NOT NULL OR a.diff IS NOT NULL) AS content_stored, \
-    a.content_notes, a.job_id, a.served_models, a.created_at \
+    a.content_notes, a.job_id, a.served_models, a.group_id, a.created_at \
     FROM attempts a JOIN tasks t ON t.id = a.task_id JOIN projects p ON p.id = t.project_id \
     JOIN actor_names an ON an.id = a.actor_id WHERE 1=1";
 
@@ -74,6 +74,7 @@ struct AttemptRow {
     content_notes: String,
     job_id: Option<String>,
     served_models: Option<String>,
+    group_id: Option<String>,
     created_at: i64,
 }
 
@@ -112,6 +113,7 @@ impl AttemptRow {
             served_models: self
                 .served_models
                 .map(|s| serde_json::from_str(&s).unwrap_or_default()),
+            group: self.group_id,
             created_at: ts::fmt(self.created_at),
             reviews,
         }
@@ -421,6 +423,13 @@ impl Service {
         fn keep<T>(opted_in: bool, v: Option<T>) -> Option<T> {
             if opted_in { v } else { None }
         }
+        // The attempt's group comes from its job id (docs/design.md,
+        // "Attempt groups"), not from an argument.
+        let slot = match &a.job_id {
+            Some(j) => super::groups::slot_of_job(&mut tx, &task.id, j).await?,
+            None => None,
+        };
+        let group_id = slot.as_ref().map(|(g, _, _)| g.clone());
         let id = new_id();
         // Model ids are metadata, not content: stored for every project.
         // Capped and truncated rather than rejected: the client treats a 4xx
@@ -439,9 +448,9 @@ impl Service {
              prompt_sha256, prompt_sources, content_notes, trajectory, trajectory_format, diff, \
              created_at, idempotency_key, input_tokens, output_tokens, cache_read_tokens, \
              cache_write_tokens, turns, api_ms, cost_usd, prompt_template, prompt_template_version, \
-             job_id, served_models) \
+             job_id, served_models, group_id) \
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
-             ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(&task.id)
@@ -478,8 +487,13 @@ impl Service {
         .bind(&a.prompt_template_version)
         .bind(&a.job_id)
         .bind(served_models)
+        .bind(&group_id)
         .execute(&mut *tx)
         .await?;
+        // The job's attempt ends its slot when no handoff did.
+        if let Some(j) = &a.job_id {
+            super::groups::end_job_slot(&mut tx, &task.id, j, self.clock.now()).await?;
+        }
         // The actor that records an attempt is the token a worker runs
         // with. A worker may not accept proposed tasks (AB-155), so this
         // applies migration 0014's rule to actors created after it ran.

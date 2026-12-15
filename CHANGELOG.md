@@ -16,6 +16,25 @@ and a `v<digit>` tag builds the server's Debian package.
   first.
 - autobahn-client: on Linux, dispatch refuses a kernel older than 5.3,
   which has no `pidfd_open` for recovery to watch a worker with.
+- autobahn-server: migration 0018 adds the attempt group tables and a
+  nullable `group_id` to `attempts` and `handoffs`. It changes no existing
+  row. Upgrade the server before any client that dispatches groups.
+
+### Added
+
+- autobahn-server: attempt groups, the server part of stage 1 (AB-535;
+  `docs/design.md`, "Attempt groups"). A group is several dispatched jobs
+  of one task from one base commit and one prompt, run one after another.
+  New MCP tools `create_group`, `add_group_jobs` and `abandon_group`;
+  `claim_task` takes `group` and `slot`, and `release_task` takes `job` and
+  `job_outcome`. While a task has an open or abandoning group, a claim
+  without the group (`pickup`, a single `dispatch`) and a move to `done`
+  are refused, and a move to `canceled` abandons the group. A handoff
+  written by a group's job is a group handoff: `list_handoffs` shows it
+  with its group, and the task's latest handoff (`get_task`, `claim_task`,
+  `pickup`, the dispatch prompt, attention's open questions) skips it.
+  `get_task` shows the task's group. No client creates groups yet, so a
+  task without one behaves as before.
 
 ### Added
 

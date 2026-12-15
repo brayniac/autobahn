@@ -255,8 +255,34 @@ removed the trajectory by the 20th group.
 
 The lead's review of 09fc167 found nothing blocking; its two text
 findings are fixed in 2b9d758. The owner approved the design on 2026-12-14
-with the recommended option on all four questions ("Decisions"). Outcome
-open: the stage 1 implementation tasks are to be filed.
+with the recommended option on all four questions ("Decisions"), and set
+the stage 2 limit at 30 minutes of median saving per group.
+
+Implementation task 1, the server (AB-535, branch `task/ab-535`), is
+done on its branch: migration 0018
+(`crates/autobahn-server/migrations/0018_attempt_groups.sql`),
+`crates/autobahn-server/src/service/groups.rs`, and the group rules in
+`tasks.rs`, `handoffs.rs` and `training.rs`. The design text moved into
+`docs/design.md`, "Attempt groups", with an "As built" subsection for what
+the implementation settled; `docs/attempt-groups.md` is a pointer.
+`crates/autobahn-server/tests/groups.rs` has 24 tests: each refusal of
+sections 1 and 4, every group-state transition of section 2's table
+(`abandoning` cleared by each of release, forced release, sweep,
+`update_task`, `complete_task` and a repeated `abandon_group`), the first
+claim of the next slot refused between a job's cancel and its release,
+and newest-handoff queries skipping a group handoff. The tests for
+`latest_handoff`, attention's open questions, the first-claim lease check
+and the pending abandon in the sweep and in `complete_task` were each seen
+red with the code removed. Migration 0018 was applied to a copy of a
+current server database (migration 17, 188 tasks): `integrity_check` ok,
+`foreign_key_check` empty, every existing handoff and attempt with a null
+group. A review of 1b06923 found that a release with neither `job` nor a
+handoff session id stored the slot holder's handoff without a group, so it
+became the next slot's prompt handoff; 65ff6f3 passes the resolved job id.
+The same commit refuses a job's re-claim of its slot of an abandoned group
+with the group's state, and adds a test that a forced release naming a
+slot's job leaves the slot claimed. Each of the three tests was seen red
+with its code reverted. Outcome open: implementation tasks 2 to 8.
 
 ## Prior work
 
@@ -277,7 +303,18 @@ questions with the recommended options (`docs/attempt-groups.md`, "Owner
 decisions"): stage 1 first; stage 2 when the median saving per group
 exceeds a limit the owner sets, which is not set yet; stage 1 accepted with
 controls (`slot`, `started_at`, alternating worker order, `sibling_refs`);
-a full ranking required only with three or more accepted attempts.
+a full ranking required only with three or more accepted attempts. The
+owner set the stage 2 limit at 30 minutes (recorded with AB-535).
+
+- Server, as built (AB-535): an extra table, `group_requests`, keeps each
+  `add_group_jobs` request with its arguments and added slots, because an
+  abandon deletes planned slots and a repeat must still be answered. A
+  group becoming `finished` records no event, since it can happen on an
+  attempt upload while the job holds the lease and the client's lease
+  check reads any unexpected event as a lost lease. A release's
+  `job_outcome` decides the slot's move even when the release carries a
+  handoff, because the paths that send it (failed starts, cancels) may
+  carry a failure handoff.
 
 - Two stages. Stage 1 runs a group's jobs one after another, each under the
   ordinary task lease, so leases and task locks do not change, and
@@ -348,7 +385,9 @@ a full ranking required only with three or more accepted attempts.
 
 ## Left to do
 
-- File the eight stage 1 implementation tasks in the doc's
-  "Implementation tasks" section, in the dispatch workstream.
-- Ask the owner for the stage 2 limit when the first median saving over the
-  twin pairs is computed.
+- Implementation tasks 2 to 8 (`docs/design.md`, "Attempt groups",
+  "Implementation tasks"). Task 1 (AB-535) is on its branch.
+- `record_attempt` accepting `sibling_refs`: the column exists; the field
+  comes with the client's search in task 3.
+- Compute the first median saving over the twin pairs and compare it with
+  the owner's 30-minute limit.
