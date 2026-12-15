@@ -108,6 +108,29 @@ pub(crate) async fn group_row(conn: &mut SqliteConnection, id: &str) -> Result<O
         .await?)
 }
 
+/// The task's group created after `g`, whatever its state, oldest of them
+/// first. A group newer than the one being selected builds on that group's
+/// outcome, so a selection on the older group would put the task's handoff
+/// back behind work that is already current.
+pub(crate) async fn newer_group(
+    conn: &mut SqliteConnection,
+    task_id: &str,
+    g: &GroupRow,
+) -> Result<Option<GroupRow>> {
+    Ok(sqlx::query_as(
+        "SELECT n.id, n.task_id, n.created_by, n.repo, n.base_commit, n.handoff_id, \
+         n.prompt_sha256, n.task_text_sha256, n.workers, n.state, n.abandon_reason, \
+         n.abandoned_by FROM attempt_groups n JOIN attempt_groups o ON o.id = ?2 \
+         WHERE n.task_id = ?1 AND n.task_id = o.task_id \
+         AND (n.created_at > o.created_at OR (n.created_at = o.created_at AND n.id > o.id)) \
+         ORDER BY n.created_at, n.id LIMIT 1",
+    )
+    .bind(task_id)
+    .bind(&g.id)
+    .fetch_optional(&mut *conn)
+    .await?)
+}
+
 /// The task's `open` or `abandoning` group, if any.
 pub(crate) async fn live_group(
     conn: &mut SqliteConnection,

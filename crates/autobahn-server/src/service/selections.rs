@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use serde_json::json;
 use sqlx::{QueryBuilder, Sqlite, SqliteConnection};
 
-use super::groups::{GroupRow, fetch_group, group_row, live_group, visible_group};
+use super::groups::{GroupRow, fetch_group, group_row, live_group, newer_group, visible_group};
 use super::handoffs::{MAX_HANDOFF_BYTES, check_len, insert_handoff};
 use super::tasks::{fetch_task, scope};
 use super::{Service, new_id, push_visible};
@@ -383,6 +383,16 @@ async fn check_selectable(
         return Err(Error::Conflict(format!(
             "{} has attempt group {} ({}); select once it is finished or abandoned",
             task.reference, live.id, live.state
+        )));
+    }
+    // A newer group's jobs start from what this group's selection would
+    // produce, so a selection here would put the task's handoff back behind
+    // that work, and a selection on the newer group could bring it forward
+    // again.
+    if let Some(newer) = newer_group(conn, &task.id, g).await? {
+        return Err(Error::Conflict(format!(
+            "{} has a newer attempt group {} ({}); select on it, not on the older group {}",
+            task.reference, newer.id, newer.state, g.id
         )));
     }
     if ran_a_job(conn, &task.id, &g.id, &actor.id).await? {

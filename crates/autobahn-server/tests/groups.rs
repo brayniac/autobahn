@@ -1421,12 +1421,24 @@ fn commit(n: u32) -> String {
     format!("abcdef{n}")
 }
 
-/// Run slot `n` as job `n`: claim, release with a handoff, upload a succeeded
-/// attempt, and review it with `verdict`. Returns the attempt id.
+/// Run slot `n` of group 1 as job `n`: claim, release with a handoff, upload
+/// a succeeded attempt, and review it with `verdict`. Returns the attempt id.
 async fn run_slot(w: &World, t: &str, n: u32, verdict: Option<Verdict>) -> String {
-    claim(w, &w.pi, t, &gid(1), i64::from(n), &job(n))
-        .await
-        .unwrap();
+    run_slot_of(w, t, &gid(1), i64::from(n), n, verdict).await
+}
+
+/// Run slot `slot` of `group` as job `n`, whose attempt is at `commit(n)`.
+/// A group's jobs need their own job ids, so this takes both the slot and
+/// the job number.
+async fn run_slot_of(
+    w: &World,
+    t: &str,
+    group: &str,
+    slot: i64,
+    n: u32,
+    verdict: Option<Verdict>,
+) -> String {
+    claim(w, &w.pi, t, group, slot, &job(n)).await.unwrap();
     let mut h = handoff(&job(n), &format!("## Done\nwork of job {n}"));
     h.code.as_mut().unwrap().commit = commit(n);
     let code = h.code.clone();
@@ -1468,8 +1480,12 @@ async fn finished_group(w: &World, verdicts: &[Verdict]) -> (String, Vec<String>
 }
 
 fn selection(chosen: Option<&str>, ranking: Option<&[&[&str]]>) -> NewSelection {
+    selection_of(&gid(1), chosen, ranking)
+}
+
+fn selection_of(group: &str, chosen: Option<&str>, ranking: Option<&[&[&str]]>) -> NewSelection {
     NewSelection {
-        group: gid(1),
+        group: group.into(),
         chosen: chosen.map(String::from),
         ranking: ranking.map(|r| {
             r.iter()
@@ -2077,11 +2093,126 @@ async fn a_selection_beside_another_open_group_is_refused() {
             &gid(2),
         );
     }
+    // Abandoning the newer group does not make the older one selectable:
+    // the task's newest group is the one that takes a selection.
     w.svc.abandon_group(&w.lead, &gid(2), "x").await.unwrap();
+    conflict(
+        w.svc
+            .select_attempt(&w.lead, &selection(Some(&ids[0]), None))
+            .await,
+        "newer attempt group",
+    );
+    assert_eq!(events(&w, &t, "attempt_selected").await, 0);
+}
+
+/// The task's newest group is the one a selection belongs to: an older
+/// group's attempts are what the newer group started from, so a selection
+/// there would put the task's handoff back behind the newer group's work.
+#[tokio::test]
+async fn a_selection_on_an_older_group_is_refused() {
+    let w = world().await;
+    // The first group selects attempt A, whose commit is the task's handoff.
+    let (t, ids) = finished_group(&w, &[Verdict::Accept]).await;
     w.svc
         .select_attempt(&w.lead, &selection(Some(&ids[0]), None))
         .await
         .unwrap();
+    assert_eq!(current(&w, &t).await.1.commit, commit(0));
+
+    // A second group on A's commit finishes and is not selected.
+    w.clock.advance(MINUTE);
+    let mut g2 = new_group(&t, &gid(2), &["pi"]);
+    g2.base_commit = commit(0);
+    w.svc.create_group(&w.lead, &g2).await.unwrap();
+    let b = run_slot_of(&w, &t, &gid(2), 0, 2, Some(Verdict::Accept)).await;
+    assert_eq!(group_of(&w, &t).await.state, GroupState::Finished);
+
+    // The older group takes no selection, with a chosen attempt or with none.
+    for chosen in [Some(ids[0].as_str()), None] {
+        conflict(
+            w.svc
+                .select_attempt(&w.lead, &selection(chosen, None))
+                .await,
+            "newer attempt group",
+        );
+        conflict(
+            w.svc
+                .select_attempt(&w.lead, &selection(chosen, None))
+                .await,
+            &gid(2),
+        );
+    }
+    // Nothing moved: A's handoff is still current and the task is in review.
+    let d = w.svc.get_task(&w.alice, &t).await.unwrap();
+    assert_eq!(d.task.state, "review");
+    assert_eq!(current(&w, &t).await.1.commit, commit(0));
+    assert_eq!(events(&w, &t, "attempt_selected").await, 1);
+
+    // The newest group does select.
+    w.clock.advance(MINUTE);
+    w.svc
+        .select_attempt(&w.lead, &selection_of(&gid(2), Some(&b), None))
+        .await
+        .unwrap();
+    assert_eq!(current(&w, &t).await.1.commit, commit(2));
+}
+
+/// A selection of none replaces the handoff this group's previous selection
+/// wrote, so looking for it must skip the group's own handoffs: a job's late
+/// handoff is the task's newest handoff but not its current one.
+#[tokio::test]
+async fn a_selection_of_none_looks_past_the_group_own_handoffs() {
+    let w = world().await;
+    let (t, ids) = finished_group(&w, &[Verdict::Accept]).await;
+    w.svc
+        .select_attempt(&w.lead, &selection(Some(&ids[0]), None))
+        .await
+        .unwrap();
+    let written = w
+        .svc
+        .get_task(&w.alice, &t)
+        .await
+        .unwrap()
+        .latest_handoff
+        .unwrap();
+    assert_eq!(written.group, None);
+
+    // The job's handoff arrives after the selection: the task's newest
+    // handoff, but a group handoff.
+    w.clock.advance(MINUTE);
+    let late = w
+        .svc
+        .write_handoff(&w.pi, &t, &handoff(&job(0), "## Done\nlate"))
+        .await
+        .unwrap();
+    assert_eq!(late.group.as_deref(), Some(gid(1).as_str()));
+
+    // So the previous selection's handoff is still current, and a selection
+    // of none replaces it with one at the group's base.
+    w.clock.advance(MINUTE);
+    let ack = w
+        .svc
+        .select_attempt(&w.lead, &selection(None, None))
+        .await
+        .unwrap();
+    let latest = w
+        .svc
+        .get_task(&w.alice, &t)
+        .await
+        .unwrap()
+        .latest_handoff
+        .unwrap();
+    assert_eq!(ack.handoff_id, Some(latest.id.clone()));
+    assert_ne!(ack.handoff_id.as_deref(), Some(written.id.as_str()));
+    let (body, code) = current(&w, &t).await;
+    assert_eq!((code.branch, code.commit), (None, BASE.to_string()));
+    assert!(
+        body.starts_with(&format!(
+            "Attempt group {}: no attempt was selected. Reason: smaller diff",
+            gid(1)
+        )),
+        "{body}"
+    );
 }
 
 /// One slot run as job 0 that leaves two group handoffs, then an attempt that
