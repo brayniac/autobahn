@@ -50,6 +50,23 @@ package when that version is new.
   names the autobahn MCP servers for that search when the agent registers
   them under other names than `autobahn` and `autobahn-client`.
 
+### Fixed
+
+- autobahn-client: in 0.1.27, the informational warning `Job-branch upstreams
+  removed during the job that matched another autobahn job's record and that no
+  job's cleanup removed:` had two gaps. First, a cleanup whose job branch was
+  already gone still wrote a removal marker when removing the record, so a
+  worker deleting another job's kept branch went unreported if a later cleanup
+  (such as the gc sweep) ran before the worker's job ended. Second, the marker
+  was written after `git branch -D`, so an overlapping job whose last snapshot
+  fell between the delete and the marker reported autobahn's own cleanup. Only
+  a cleanup that runs `git branch -D` itself now writes the marker, before the
+  delete and again after it succeeds (covering both a job whose last snapshot
+  falls right after `branch -D` and one whose first snapshot falls between the
+  first marker and the delete); if `branch -D` fails, the marker is removed
+  only when the branch still exists, leaving another cleanup's marker when the
+  branch is already gone (AB-560).
+
 ## 0.1.27 - 2026-12-15
 
 ### Upgrading from 0.1.26
