@@ -3906,10 +3906,15 @@ fn agy_stream_result(p: &Path) -> Option<(Option<String>, Option<String>)> {
         let v: serde_json::Value = serde_json::from_str(l).ok()?;
         (v["event"] == "result").then_some(v)
     })?;
+    // Only a short token is passed on: these fields go to the server, and
+    // free text in them could quote the transcript.
     let clean = |s: Option<&str>| {
-        s.map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| truncated(s, 128).to_string())
+        s.map(str::trim).filter(|s| !s.is_empty()).map(|s| {
+            let token = s.len() <= 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b));
+            if token { s } else { "unrecognised" }.to_string()
+        })
     };
     let status = clean(v["result"]["status"].as_str());
     let finished_reason = clean(v["result"]["finished_reason"].as_str());
@@ -4095,7 +4100,8 @@ pub(crate) async fn worktree_present(repo: &Repo, worktree: &Path) -> bool {
 
 /// Remove a job's worktree and local branch, skipping parts already gone:
 /// `git worktree remove --force` only if the worktree is still registered,
-/// `git branch -D` only if the branch exists.
+/// and `git branch -D` only if the branch exists, with the removal marker
+/// written before and after it ([`shared_state::delete_job_branch`]).
 pub(crate) async fn remove_worktree_parts(
     repo: &Repo,
     worktree: &Path,
@@ -4107,19 +4113,7 @@ pub(crate) async fn remove_worktree_parts(
     } else {
         let _ = repo.git(&["worktree", "prune"]).await;
     }
-    if repo
-        .git(&[
-            "show-ref",
-            "--verify",
-            "--quiet",
-            &format!("refs/heads/{branch}"),
-        ])
-        .await
-        .is_ok()
-    {
-        repo.git(&["branch", "--quiet", "-D", branch]).await?;
-    }
-    Ok(())
+    shared_state::delete_job_branch(repo, branch).await
 }
 
 /// Remove a job's worktree and the local branch it was created with.
@@ -4128,8 +4122,7 @@ async fn remove_worktree(repo_root: &Path, worktree: &Path, branch: &str) -> Res
     let repo = Repo::open(repo_root).await?;
     let wt = worktree.to_str().context("worktree path is not UTF-8")?;
     repo.git(&["worktree", "remove", "--force", wt]).await?;
-    repo.git(&["branch", "--quiet", "-D", branch]).await?;
-    Ok(())
+    shared_state::delete_job_branch(&repo, branch).await
 }
 
 pub(crate) async fn find_remote(repo: &Repo, url: &str) -> Result<String> {
@@ -4604,7 +4597,9 @@ mod tests {
             .read_dir()
             .unwrap()
             .count();
-        assert_eq!(gone, 1, "the record is replaced by its removal marker");
+        // Nothing else is left: the removal marker is the branch delete's work,
+        // and this cleanup removed no branch.
+        assert_eq!(gone, 0);
         assert!(!shared_state::has_job_branch_record(&repo, "task/k").await);
         assert!(
             shared_state::job_branch_values(&repo, "task/k")
@@ -4983,6 +4978,31 @@ mod tests {
         assert!(!body.contains("wrote no handoff"), "{body}");
         assert!(body.contains(note), "{body}");
         assert!(body.contains("some stderr"), "{body}");
+    }
+
+    #[test]
+    fn antigravity_workers_are_matched_by_agent_in_any_case_or_by_format() {
+        assert!(is_antigravity_worker("Antigravity", None));
+        assert!(is_antigravity_worker(
+            "other",
+            Some(autobahn_types::ANTIGRAVITY_STREAM)
+        ));
+        assert!(!is_antigravity_worker("pi", Some("pi-session-jsonl")));
+    }
+
+    #[test]
+    fn agy_stream_result_drops_free_text() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("stdout.jsonl");
+        std::fs::write(
+            &p,
+            "{\"event\":\"result\",\"result\":{\"status\":\"ERROR\",\"finished_reason\":\"read the secret file\"}}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            agy_stream_result(&p),
+            Some((Some("ERROR".into()), Some("unrecognised".into())))
+        );
     }
 
     #[test]

@@ -1086,6 +1086,14 @@ async fn gc_asks_the_remote_about_a_group_jobs_worktree() {
             "the kept worktree is on a branch"
         );
         assert_eq!(local_branches(&s), "");
+        // The group cleanup deleted the local branch, so it left the marker
+        // that keeps the removal off another job's informational line.
+        let markers = std::fs::read_dir(s.repo.join(".git/autobahn-job-branches"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".removed"))
+            .count();
+        assert_eq!(markers, 1, "no removal marker for {}", j.branch);
         if !on_remote {
             git(
                 &s.remote,

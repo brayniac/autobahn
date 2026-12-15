@@ -20,10 +20,21 @@ package when that version is new.
 - autobahn-client, autobahn-server: upgrade the server and every client
   before setting `trajectory_format = "antigravity-stream-json"` in
   `client.toml` (AB-592); a 0.1.27 client does not treat that format as
-  usage-only and would upload the whole transcript.
+  usage-only and would upload the whole transcript. With any configuration, a
+  0.1.27 client sends the last 8 KiB of `worker.log` as the handoff of an
+  Antigravity worker that wrote none, and a release it saved before the
+  upgrade is sent unchanged.
 
 ### Added
 
+- autobahn-client: `autobahn-client notices --hook antigravity` reads
+  Antigravity's hook JSON (`SessionStart`, `PreInvocation` on
+  `invocationNum == 0`, and `Stop` on `NO_TOOL_CALL` when
+  `continuationActive` is not true), keys seen-markers on `conversationId`,
+  and prints `{}` when there is nothing to report. `plugins/autobahn-skills`
+  adds `.antigravity-plugin/plugin.json` and `hooks.json` alongside the Claude
+  Code plugin files, and `scripts/connect-agent agy <label>` installs the
+  plugin and registers both MCP servers for Antigravity.
 - autobahn-client: `dispatch` runs an attempt group (AB-537). It takes
   `workers` (and `samples`, `base`, `handoff`, `repo_url`) in place of
   `worker`, starts (or queues, under `max_jobs`) the first job and returns a
@@ -80,6 +91,23 @@ package when that version is new.
   cost. The usage tables, overview, heatmaps and `/t/REF` render `-` or
   `unknown` when no record is costed and append `(costed/total)` when only
   some records have a cost.
+
+### Fixed
+
+- autobahn-client: in 0.1.27, the informational warning `Job-branch upstreams
+  removed during the job that matched another autobahn job's record and that no
+  job's cleanup removed:` had two gaps. First, a cleanup whose job branch was
+  already gone still wrote a removal marker when removing the record, so a
+  worker deleting another job's kept branch went unreported if a later cleanup
+  (such as the gc sweep) ran before the worker's job ended. Second, the marker
+  was written after `git branch -D`, so an overlapping job whose last snapshot
+  fell between the delete and the marker reported autobahn's own cleanup. Only
+  a cleanup that runs `git branch -D` itself now writes the marker, before the
+  delete and again after it succeeds (covering both a job whose last snapshot
+  falls right after `branch -D` and one whose first snapshot falls between the
+  first marker and the delete); if `branch -D` fails, the marker is removed
+  only when the branch still exists, leaving another cleanup's marker when the
+  branch is already gone (AB-560).
 
 ## 0.1.27 - 2026-12-15
 

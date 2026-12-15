@@ -2490,10 +2490,24 @@ Two marks tell a job that autobahn made a change (AB-193):
   a third line `set <millis>`, the current time, immediately before the two
   config writes and again immediately after them. The second write covers a
   job whose first snapshot fell between the first stamp and the config writes.
-- A removal marker. Removing a record, by a job's own cleanup, `complete` or
-  the sweep, first writes `<record file name>.removed` holding
-  `removed <millis>`. Markers older than seven days are deleted the next time a
-  record is removed.
+- A removal marker. The cleanup that deletes a job branch (a job's own
+  cleanup, a group job's after a failure, `complete` or the sweep) writes `<record file name>.removed` holding
+  `removed <millis>` before its `git branch -D` and again after the delete
+  succeeds. The write before covers a job whose last snapshot falls right after
+  `branch -D`; the write after covers a job whose first snapshot fell between
+  the first marker and `branch -D`. When `branch -D` fails, the marker is
+  removed only if the branch still exists; if the branch is gone, another
+  cleanup normally deleted it, and the marker stays. If a worker deleted it
+  just before the failed `branch -D`, that marker hides the worker's deletion
+  from the informational line. A cleanup that finds the branch
+  already gone deletes nothing and writes no marker. Markers older than seven
+  days are deleted the next time a pre-delete marker is written. A process that
+  dies between the first marker and the delete leaves the branch, its config
+  and its record where they are, and the marker with them: a job that starts
+  later ignores that marker, because it predates that job's first snapshot, and
+  one already running keeps the entries, since nothing was removed. If the
+  worker of a job already running deletes that branch later, the marker keeps
+  the deletion off the informational line.
 
 A mark counts for a job when it is no earlier than the millisecond that job's
 first snapshot began. A worker can write records, stamps and markers. With them
@@ -2535,12 +2549,10 @@ them. Entries are handled by who created the branch:
   removal is listed on its own line: "Job-branch upstreams removed during the
   job that matched another autobahn job's record and that no job's cleanup
   removed: `<branch> (<remote> <merge>)`". A worker that deleted the branch,
-  with or without its record, gives that line, unless an autobahn cleanup of
-  the same branch also ran during the job: that cleanup writes a marker even
-  when the branch was already gone (AB-556). So does a cleanup by an autobahn
-  that predates the marker, or one caught between `git branch -D` and the
-  marker. A key or the local branch left is "config: changed".
-  Dispatch never changes an existing value.
+  with or without its record, gives that line even if a later autobahn cleanup
+  finds the branch already gone and removes its kept worktree and record; so
+  does a cleanup by an autobahn that predates the marker. A key or the local
+  branch left is "config: changed". Dispatch never changes an existing value.
 
 A record matches only when the recorded merge is `refs/heads/<branch>` or the
 branch is `<merge branch>-<job id>`, where the job id is dispatch's, in the
@@ -2824,7 +2836,8 @@ it at its deadline (Worker deadlines) or kills it when any client on the
 machine calls `cancel_job`.
 When the worker exits, the supervisor commits what it left, pushes, and
 releases the task with the worker's handoff: to `review` if it exited 0, else `ready`. If the worker
-wrote no handoff, the client writes one from the tail of its log. The
+wrote no handoff, the client writes one from the tail of its log (an
+Antigravity worker's is built without log text; see `trajectory_format`). The
 client reads `$AUTOBAHN_HANDOFF_PATH` only if it is a regular file, then
 tries to remove whatever is at that path, a directory with its contents; if a
 directory cannot be removed, the job fails. A process that left the worker's
@@ -8250,7 +8263,8 @@ The content:
   "antigravity-stream-json"` or `agent = "antigravity"`), no transcript text
   is sent to the server: the client extracts only aggregate token and turn
   counts (`input_tokens`, `output_tokens`, `cache_read_tokens`, `turns`)
-  from `stdout.jsonl`, leaves `trajectory`, `trajectory_format`,
+  from `stdout.jsonl` (only when `trajectory_format` is set), leaves
+  `trajectory`, `trajectory_format`,
   `cache_write_tokens`, `api_ms` and `cost_usd` unset on the attempt (and the
   server drops any trajectory sent with that format or agent), and builds any
   fallback handoff (when the worker wrote no `.autobahn-handoff.md`) solely

@@ -411,3 +411,60 @@ async fn deleting_a_job_branch_removes_its_record() {
     assert_eq!(g.deleted_local_branches, vec!["task/web-1"]);
     assert!(!autobahn_client::shared_state::has_job_branch_record(&repo, "task/web-1").await);
 }
+
+/// `complete` writes a removal marker for a job branch it deletes, so an
+/// overlapping job does not report the removal on its informational line
+/// (AB-560).
+#[tokio::test]
+async fn complete_writes_a_removal_marker_for_a_deleted_job_branch() {
+    let s = setup().await;
+    work(&s, "a.txt").await;
+    git(
+        &s.alice_dir,
+        &["push", "--quiet", "origin", "task/web-1:main"],
+    );
+    git(&s.alice_dir, &["switch", "--quiet", "main"]);
+    let repo = autobahn_client::git::Repo::open(&s.alice_dir)
+        .await
+        .unwrap();
+    autobahn_client::shared_state::register_job_branch(
+        &repo,
+        "task/web-1",
+        "origin",
+        "refs/heads/task/web-1",
+    )
+    .await
+    .unwrap();
+    let before = autobahn_client::shared_state::Snapshot::take(&repo)
+        .await
+        .unwrap();
+    let g = complete(&s).await.git.unwrap();
+    assert_eq!(g.deleted_local_branches, vec!["task/web-1"]);
+    assert!(!autobahn_client::shared_state::has_job_branch_record(&repo, "task/web-1").await);
+    let hex: String = "task/web-1".bytes().map(|b| format!("{b:02x}")).collect();
+    let common = PathBuf::from(git(
+        &s.alice_dir,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    ));
+    let marker = common
+        .join("autobahn-job-branches")
+        .join(format!("{hex}.removed"));
+    let body = std::fs::read_to_string(&marker).expect("complete wrote no removal marker");
+    assert!(
+        body.starts_with("removed "),
+        "unexpected removal marker body: {body:?}"
+    );
+    let after = autobahn_client::shared_state::Snapshot::take(&repo)
+        .await
+        .unwrap();
+    assert!(
+        after.changes_since(&before).is_empty(),
+        "{:?}",
+        after.changes_since(&before)
+    );
+    assert!(
+        after.removed_since(&before).is_empty(),
+        "{:?}",
+        after.removed_since(&before)
+    );
+}

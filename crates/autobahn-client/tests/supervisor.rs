@@ -5543,6 +5543,120 @@ async fn gc_removes_a_kept_worktree_after_its_retention() {
     assert!(!jd.exists());
 }
 
+/// A worker deletes another job's kept branch by hand, and the real `gc::sweep`
+/// cleans up that kept job's worktree and record before the worker's job ends.
+/// Because the branch was already gone, the sweep runs no `branch -D` and
+/// writes no removal marker, so the running job still reports the worker's
+/// deletion on its informational line (AB-560).
+#[tokio::test]
+async fn a_gc_sweep_after_a_worker_deletes_a_kept_branch_still_reports_it() {
+    let s = setup().await;
+    let deleted = s.tmp.path().join("deleted");
+    let swept = s.tmp.path().join("swept");
+    // Job 1 detaches its worktree so another worker can delete its local
+    // branch, then fails so its worktree, branch, config and record are kept.
+    let keep_script = script(
+        &s,
+        "keep.sh",
+        "git checkout --quiet --detach HEAD\nexit 3\n",
+    );
+    let delete_script = script(
+        &s,
+        "delete-and-wait.sh",
+        &format!(
+            "git branch --quiet -D task/web-1\n\
+             touch '{deleted}'\n\
+             i=0\n\
+             while [ ! -e '{swept}' ] && [ \"$i\" -lt 300 ]; do\n\
+               sleep 0.1\n\
+               i=$((i + 1))\n\
+             done\n\
+             if [ ! -e '{swept}' ]; then\n\
+               echo 'sweep did not finish' >&2\n\
+               exit 1\n\
+             fi\n\
+             printf '## Goal\\nx\\n' > \"$AUTOBAHN_HANDOFF_PATH\"\n",
+            deleted = deleted.display(),
+            swept = swept.display(),
+        ),
+    );
+    let mut builder = D::new(worker(&keep_script));
+    builder
+        .workers
+        .push(("deleter".into(), worker(&delete_script)));
+    let d = builder.build(&s);
+
+    let j1 = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let j1 = wait_done(&d, &j1.id, 60).await;
+    assert_eq!(j1.state, JobState::Failed, "{j1:?}");
+    assert_eq!(j1.branch, "task/web-1");
+    let wt1 = job_dir(&s, &j1.id).join("worktree");
+    assert!(wt1.exists(), "failed job's worktree must be kept");
+    assert!(branch_exists(&s, "task/web-1"));
+    let repo = autobahn_client::git::Repo::open(&s.repo).await.unwrap();
+    assert!(autobahn_client::shared_state::has_job_branch_record(&repo, "task/web-1").await);
+    wait_jobs_unused(&s).await;
+    let ended = ended_ms(&s, &j1.id);
+
+    // Start job 2, wait until its worker has deleted task/web-1, then run the
+    // real gc::sweep over job 1's kept worktree while job 2 is still running.
+    let j2 = d.dispatch("WEB-2", "deleter", &s.repo).await.unwrap();
+    let t0 = std::time::Instant::now();
+    while !deleted.exists() {
+        assert!(
+            t0.elapsed() < Duration::from_secs(30),
+            "job 2 never deleted task/web-1"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!branch_exists(&s, "task/web-1"));
+
+    // Retry briefly if job 1's supervisor has not yet dropped its lock.
+    let opts = gc_options(ended + 4 * DAY_MS);
+    let t0 = std::time::Instant::now();
+    let report = loop {
+        let r = sweep_now(&s, &opts).await;
+        if !wt1.exists() || t0.elapsed() >= Duration::from_secs(10) {
+            break r;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    // Unblock job 2 before asserting so a failing assertion never leaves the
+    // worker polling for `swept`.
+    std::fs::write(&swept, "").unwrap();
+    let j2 = wait_done(&d, &j2.id, 60).await;
+    assert!(
+        removed_paths(&report).contains(&wt1),
+        "sweep did not remove job 1's kept worktree: {}",
+        report.render()
+    );
+    assert!(!wt1.exists());
+    assert!(
+        !autobahn_client::shared_state::has_job_branch_record(&repo, "task/web-1").await,
+        "sweep did not remove job 1's branch record"
+    );
+    assert_eq!(j2.state, JobState::Succeeded, "{j2:?}");
+    assert!(
+        j2.warnings.iter().any(|w| {
+            w.contains(
+                "Job-branch upstreams removed during the job that matched another autobahn \
+                 job's record and that no job's cleanup removed:",
+            ) && w.contains("task/web-1")
+        }),
+        "expected informational line naming task/web-1, got: {:?}",
+        j2.warnings
+    );
+    let hex: String = "task/web-1".bytes().map(|b| format!("{b:02x}")).collect();
+    let marker = s
+        .repo
+        .join(".git/autobahn-job-branches")
+        .join(format!("{hex}.removed"));
+    assert!(
+        !marker.exists(),
+        "sweep wrote a removal marker even though task/web-1 was already gone"
+    );
+}
+
 fn mkfifo_at(path: &Path) {
     let _ = std::fs::remove_file(path);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();

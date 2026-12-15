@@ -2114,6 +2114,24 @@ async fn antigravity_trajectory_is_never_stored_or_exported_even_when_sent() {
     assert_eq!(c.skipped["sft: no trajectory"], 1);
 }
 
+/// The agent's name alone, in any case, is enough for the server to drop a
+/// trajectory, whatever format it is labelled with.
+#[tokio::test]
+async fn antigravity_agent_with_another_format_stores_no_trajectory() {
+    let w = world().await;
+    w.svc.set_training_opt_in("acme", true).await.unwrap();
+    let t = task(&w, "Agy by name").await;
+    let id = attempt_with(&w, &t, "p", "a", "## Done\n- f", |a| {
+        a.agent.agent = "Antigravity".into();
+        assert!(a.trajectory.is_some() && a.trajectory_format.is_some());
+    })
+    .await;
+    let stored = w.svc.training_attempts().await.unwrap();
+    let row = stored.iter().find(|a| a.id == id).unwrap();
+    assert_eq!(row.trajectory, None);
+    assert_eq!(row.trajectory_format, None);
+}
+
 #[tokio::test]
 async fn backfill_attempt_usage_dry_run_no_overwrite_repeat_and_missing() {
     use autobahn_server::service::{BackfillStatus, parse_backfill_jsonl, read_backfill_jobs_dir};

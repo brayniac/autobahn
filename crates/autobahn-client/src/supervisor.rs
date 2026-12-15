@@ -4791,7 +4791,7 @@ async fn forget_group_branch(sup: &Sup) -> Option<String> {
                     wt.git(&["update-ref", "--no-deref", "HEAD", t]).await?;
                 }
             }
-            repo.git(&["branch", "--quiet", "-D", &spec.branch]).await?;
+            shared_state::delete_job_branch(&repo, &spec.branch).await?;
             shared_state::forget_job_branch(&repo, &spec.branch).await;
         }
         let tracking = format!("refs/remotes/{}/{}", spec.remote, spec.branch);

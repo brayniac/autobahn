@@ -15,11 +15,11 @@ handoffs and the MCP tool list.
 | `crates/autobahn-client` | Local stdio MCP for one agent on one machine: git checkpoint and pickup coupled with the server, and dispatch of headless workers under a billing policy. Binary `autobahn-client`. |
 | `crates/autobahn-types` | Types both sides serialize. |
 | `crates/researcher` | The research tool, a separate program that files arXiv papers as `research-flag` tasks. Binary `researcher`. See [Research tool](#research-tool). |
-| `plugins/autobahn-skills` | The `autobahn` and `delegate` agent skills, packaged for Claude Code, pi and Codex. |
+| `plugins/autobahn-skills` | The `autobahn` and `delegate` agent skills, packaged for Claude Code, Antigravity, pi and Codex. |
 
 ## Quickstart
 
-To connect Claude Code, Codex or pi to a running server, see
+To connect Claude Code, Antigravity, Codex or pi to a running server, see
 [docs/agents.md](docs/agents.md).
 
 ```sh
@@ -112,7 +112,12 @@ no `.autobahn-handoff.md`, the fallback handoff includes only the last
 `result` event's `status` and `finished_reason` (never `response`, `error`,
 or any tail of `stdout.jsonl` or `worker.log`), the exit status and the local
 log path(s). `gc` keeps `trajectory/stdout.jsonl` for
-`job_dir_retention_days` rather than `uploaded_retention_days`.
+`job_dir_retention_days` rather than `uploaded_retention_days`. Counts are
+extracted only when `trajectory_format` is set. Without
+`trajectory_format = "antigravity-stream-json"`, `agent` must be `antigravity`
+(any case); another name is handled as a standard worker, and its log tail can
+reach the server. See "Antigravity headless" in `docs/agents.md` for running
+`agy` without a terminal.
 
 Without the `--no-*` flags, pi's system prompt lists the skills,
 extensions and prompt templates installed on the machine, with their
@@ -370,6 +375,9 @@ agent (paths are relative to a checkout of this repository):
 # Claude Code
 claude plugin marketplace add ./
 claude plugin install autobahn-skills@autobahn
+
+# Antigravity (or point ~/.gemini/config/plugins.json at ./plugins to load in place)
+agy plugin install ./plugins/autobahn-skills
 
 # pi (the root package.json points pi at the skills directory)
 pi install ./

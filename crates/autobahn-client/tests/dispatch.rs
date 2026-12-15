@@ -2374,7 +2374,7 @@ fn job_branch_records(s: &Setup) -> Vec<String> {
         .map(|rd| {
             rd.flatten()
                 .map(|e| e.file_name().to_string_lossy().into_owned())
-                // Removing a record leaves a `<record>.removed` marker.
+                // Deleting a job branch leaves a `<record>.removed` marker.
                 .filter(|n| !n.ends_with(".removed"))
                 .collect()
         })
