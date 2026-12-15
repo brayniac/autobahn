@@ -7,6 +7,42 @@ package when that version is new.
 
 ## Unreleased
 
+### Upgrading from 0.1.27
+
+- Back up the server's database first (with the backup snippet under "Upgrading
+  from 0.1.25" below and `v=0.1.27`). This release adds migration 0022. On a
+  migrated database a 0.1.27 `autobahn-server` refuses to start, so rolling
+  back requires the backup.
+- Stop the 0.1.27 `serve` process before running any command from the new
+  binary against the database. Migration 0022 rebuilds `doc_sections_fts` with
+  `source`, `source_id` and `task_id` columns (preserving existing `doc` rows
+  from 0020), adds `knowledge_backfill` and `knowledge_fts_rowids` (populated
+  for migrated doc rows), and adds the `group_selections_handoff` index. A
+  0.1.27 `serve` still running against a migrated database fails
+  `search_knowledge` and `write_doc` because the FTS columns changed.
+- No manual backfill step is needed: on the first start after upgrading,
+  `Service::open` indexes each task's latest non-group handoff (using a tied
+  review's `corrected_handoff` when present) and all non-empty review findings
+  in one transaction, and records completion in `knowledge_backfill` so
+  subsequent starts take no write lock and do nothing.
+- `DocHit` adds `source` (`doc`, `handoff` or `review`) and optional `task`,
+  `task_state`, `author` and `created_at` fields (omitted in JSON for `doc`
+  hits). `path` is omitted in JSON for `handoff` and `review` hits. Existing
+  callers reading doc hits keep all previous fields.
+
+### Added
+
+- autobahn-server: `search_knowledge` (MCP and `GET /api/search`) now searches
+  each task's latest non-group handoff (by markdown section, indexing a tied
+  review's `corrected_handoff` in place of the original body) and each review's
+  `findings` (excluding `claims` and trajectories) alongside knowledge docs
+  (AB-583). Adds an optional `sources` filter (`doc`, `handoff`, `review`,
+  default all; comma-separated on `GET /api/search`), caps results at one hit
+  per doc and one hit per task, enforces customer visibility and unaccepted
+  proposed-task exclusion (`t.proposed = 0`) at query time before `LIMIT`, and
+  derives task refs and doc paths at query time so `project-rename` and
+  `project-merge` need no reindex. `search-eval` queries `sources = ["doc"]`.
+
 ## 0.1.27 - 2026-12-15
 
 ### Upgrading from 0.1.26

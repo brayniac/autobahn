@@ -10911,24 +10911,60 @@ tools or the JSON API with a token.
 
 ## Knowledge search
 
-Knowledge docs are indexed by markdown section in `doc_sections_fts`
-(migration 0020). Each row holds one section of a doc's current version:
-`doc_id` (UNINDEXED), `position` (UNINDEXED), `title`, `heading` and `body`.
+Knowledge docs, each task's latest non-group handoff, and review findings are
+indexed together in `doc_sections_fts` (migration 0022). Each row holds one
+section or finding piece: `source` (UNINDEXED: `'doc'`, `'handoff'` or
+`'review'`), `source_id` (UNINDEXED: `docs.id`, `handoffs.id` or `reviews.id`),
+`task_id` (UNINDEXED: empty for docs, `tasks.id` for handoffs and reviews),
+`position` (UNINDEXED), `title` (doc title for docs; empty for handoffs and
+reviews so a task title does not make unrelated findings match), `heading` and
+`body`.
 
-- **Section splitting** (`service/docs.rs`, `split_sections`): a doc's body is
-  split on CommonMark ATX headings (`#` through `######`) outside fenced code
-  blocks (`autobahn_types::markdown::{atx_heading, fence_marker}`). Text before
-  the first heading is its own section with an empty heading. Sections longer
-  than 4,000 characters (`MAX_SECTION_CHARS`) are split at paragraph boundaries
+- **Section splitting** (`service/docs.rs`, `split_sections`): a doc body, a
+  handoff body, or each non-empty review finding is split on CommonMark ATX
+  headings (`#` through `######`) outside fenced code blocks
+  (`autobahn_types::markdown::{atx_heading, fence_marker}`). Text before the
+  first heading is its own section with an empty heading. Sections longer than
+  4,000 characters (`MAX_SECTION_CHARS`) are split at paragraph boundaries
   (falling back to lines and characters for a single oversized block), keeping
-  the same heading with sequential positions. An empty body emits one empty
+  the same heading with sequential positions. An empty doc body emits one empty
   section so the doc remains searchable by title.
-- **Indexing and upgrade**: `write_doc` deletes and re-inserts the doc's
-  section rows in the same transaction as the write. On startup,
-  `Service::open_with` runs `ensure_doc_sections_indexed`, which checks whether
-  `doc_sections_fts` is empty while `docs` has rows; if so, it indexes every
-  doc's current version in one `BEGIN IMMEDIATE` transaction. Subsequent starts
-  see the table populated and do nothing without taking a write lock.
+- **Handoffs, reviews and the attempt-to-handoff tie rule**: only a task's
+  latest non-group handoff (`group_id IS NULL`, ordered by `created_at DESC,
+  id DESC`, matching `latest_handoff`) is indexed; recording a newer non-group
+  handoff replaces the previous one in the index, and group handoffs
+  (`group_id IS NOT NULL`) are not indexed. For reviews, only non-empty entries
+  in `findings` are indexed; `claims` and attempt trajectories are excluded.
+  When a review supplies a `corrected_handoff` for an attempt tied to the
+  task's latest non-group handoff, the corrected text is indexed in place of
+  the handoff's original body; recording a later non-group handoff replaces it.
+  An attempt `a` is tied to a non-group handoff `h` on the same task when
+  (1) `a.handoff_id = h.id`, or (2) `a.handoff_id IS NULL`, `a.job_id` and
+  `h.session_id` are non-null and equal, and `a.actor_id = h.actor_id`, or
+  (3) a `group_selections` row has `handoff_id = h.id` and
+  `chosen_attempt_id = a.id`. If an attempt cannot be tied to the latest
+  handoff, the original handoff body stays indexed.
+- **Indexing, rowid tracking and startup fill**: `knowledge_fts_rowids`
+  (`WITHOUT ROWID`, primary key `(source, item_key, fts_rowid)`) maps each
+  replaceable item (`('doc', doc_id)` and `('handoff', task_id)`) to its
+  `doc_sections_fts` rowids so replacing a doc or a task's handoff deletes old
+  sections by `rowid` inside the write transaction without scanning the FTS
+  table. `write_doc` replaces the doc's rows; `write_handoff`, `release_task`
+  (when given a handoff), and `select_attempt` replace the task's handoff rows
+  when `group_id IS NULL` (`select_attempt` also applies any existing
+  `corrected_handoff` of the chosen attempt after writing `group_selections`);
+  `review_attempt` appends finding rows and replaces the task's handoff rows
+  when a tied `corrected_handoff` is present. `rename_project` and
+  `project-merge` need no reindex because customer slug, project key, doc path,
+  task ref (`tp.key || '-' || t.number`), task state, author and creation time
+  are read from the base tables at query time. On startup, `Service::open_with`
+  runs `ensure_doc_sections_indexed`, which checks each source (`doc`,
+  `handoff`, `review`) separately against `knowledge_backfill`, the source
+  table and `doc_sections_fts` in a read-only query, then re-checks and fills
+  any unindexed source inside one `BEGIN IMMEDIATE` transaction before marking
+  `knowledge_backfill`. Subsequent starts take no write lock and do nothing,
+  even when existing rows produce no FTS rows (such as reviews with empty
+  findings).
 - **Query building** (`knowledge_fts_query`): splits on characters other than
   alphanumerics, `_` and apostrophes, drops English contraction remainders
   (`'s`, `'t`, `'d`, `'m`, `'ll`, `'re`, `'ve`), drops a fixed list of common
@@ -10942,25 +10978,36 @@ Knowledge docs are indexed by markdown section in `doc_sections_fts`
   searchable words (such as `-`) returns an empty list after validating any
   explicit scope. `search_tasks` keeps its separate `fts_query` with AND
   semantics.
-- **Ranking, visibility and results**: `search_knowledge` ranks matching
-  sections in a CTE with `bm25(doc_sections_fts, 0.0, 0.0, 5.0, 2.0, 1.0)`
-  (title 5.0, section heading 2.0, body 1.0), selecting only `rowid`, `doc_id`,
-  `score` and `position` during the first scan. Visibility (`push_visible`) and
-  project or customer scope filters apply inside the CTE before deduplication
-  and `LIMIT`, so docs of customers the actor is not a member of never enter
-  the result set. `ROW_NUMBER() OVER (PARTITION BY doc_id ORDER BY score ASC,
-  position ASC)` keeps at most one hit per doc (its best-matching section), and
-  `limit` counts docs. After deduplication and `LIMIT`, the outer query joins
-  `doc_sections_fts` by `rowid` with a second `MATCH` on the same query in the
-  same statement to read `heading`, `body` and `snippet()` only for the chosen
-  rows. Each `DocHit` carries `customer`, `project`, `path`, `title`,
+- **Ranking, visibility and results**: `search_knowledge` (and
+  `search_knowledge_sources`, exposed via the MCP `sources` array and
+  `GET /api/search?sources=`) ranks matching rows in a CTE with
+  `bm25(doc_sections_fts, 0.0, 0.0, 0.0, 0.0, 5.0, 2.0, 1.0)` (title 5.0,
+  section heading 2.0, body 1.0), selecting only `rowid`, `source`,
+  `source_id`, `task_id`, `score` and `position` during the first scan.
+  Customer visibility (`push_visible` on `COALESCE(d.customer_id,
+  tp.customer_id)`), proposed-task exclusion (`t.proposed = 0`, checked at
+  query time so accepting a task makes its handoff and reviews findable without
+  reindexing), `sources` filtering (`doc`, `handoff`, `review`; empty means
+  all), and project or customer scope filters apply inside the CTE before
+  deduplication and `LIMIT`. `ROW_NUMBER() OVER (PARTITION BY CASE WHEN source
+  = 'doc' THEN 'd:' || source_id ELSE 't:' || task_id END ORDER BY score ASC,
+  ...)` keeps at most one hit per doc and at most one hit per task across its
+  handoff and reviews, and `limit` (clamped to 1..=100; default 10 over MCP,
+  20 over HTTP API) counts returned hits. After deduplication and `LIMIT`, the
+  outer query joins `doc_sections_fts` with `CROSS JOIN` and a unary `+` on
+  `rowid` so SQLite scans the matches once to read `heading`, `body` and
+  `snippet()` (preferring column 6 `body`, falling back to `-1` when empty)
+  only for the chosen rows. Each `DocHit` carries `source`, `customer`,
+  `project`, `title` (doc title for docs, task title for handoffs and reviews),
   `snippet`, `section_heading` (`null` for preamble text before the first
-  heading; capped at 200 characters, `MAX_SECTION_HEADING_CHARS`),
-  `section_text` (capped at 1,500 characters, `MAX_SECTION_TEXT_CHARS`) and
-  `section_truncated`. When `section_text` is cut, the match can lie past the
-  cut so only `snippet` shows it; a piece of a section split at 4,000
-  characters is not marked as cut unless that piece itself exceeds 1,500
-  characters.
+  heading or a headingless finding; capped at 200 characters,
+  `MAX_SECTION_HEADING_CHARS`), `section_text` (capped at 1,500 characters,
+  `MAX_SECTION_TEXT_CHARS`) and `section_truncated`. Doc hits carry `path`
+  (omitted in JSON for handoff and review hits); handoff and review hits carry
+  `task`, `task_state`, `author` and `created_at` (omitted in JSON for doc
+  hits). When `section_text` is cut, the match can lie past the cut so only
+  `snippet` shows it; a piece of a section split at 4,000 characters is not
+  marked as cut unless that piece itself exceeds 1,500 characters.
 
 ## Docs and concurrency
 
@@ -11044,8 +11091,9 @@ canonical keys. An expected doc that does not exist, that `--user` cannot
 see, or that falls outside the question's own `project` or `customer` scope
 fails as an error in the question file rather than being scored as a miss.
 
-`search-eval` asks `Service::search_knowledge` for `k` hits (`limit = k`), which
-returns at most one hit per doc. Scoring
+`search-eval` calls `Service::search_knowledge_sources` with `sources = [Doc]`
+and `limit = k`, so handoff and review hits do not displace docs and each doc
+appears at most once. Scoring
 (`autobahn_server::search_eval::score`) reads only `customer`, `project` and
 `path` from each `DocHit` and ranks by distinct doc (first appearance wins), so
 repeated hits for the same doc do not shift later distinct docs down. Per
@@ -11077,7 +11125,7 @@ a copy of a live database rather than the live file.
 | `write_handoff`, `list_handoffs` | Checkpoint a task you hold, and read a task's handoffs. |
 | `list_attempts`, `review_attempt` | A task's worker runs, and a structured review of one. |
 | `select_attempt`, `list_groups`, `get_group` | Choose among an attempt group's attempts, and read groups, their attempts and the selection. See "Attempt groups". |
-| `search_knowledge` | Full-text search over knowledge docs by markdown section (OR with stopwords, weighted BM25, best section per doc). See "Knowledge search". |
+| `search_knowledge` | Full-text search over knowledge docs, each task's latest handoff, and review findings (OR with stopwords, weighted BM25, optional `sources` filter, at most one hit per doc and one per task). See "Knowledge search". |
 | `list_docs`, `read_doc`, `write_doc` | Knowledge base docs. |
 | `attention` | Everything waiting on a person across visible projects. See "Attention and catch-up". |
 | `catch_up` | Structured events since a time, an event id or your last catch-up, plus who holds what. See "Attention and catch-up". |

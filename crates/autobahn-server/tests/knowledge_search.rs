@@ -2221,10 +2221,7 @@ async fn setup_single_attempt_group(
     job_id: &str,
     group_handoff_body: &str,
 ) -> String {
-    w.svc
-        .claim_task(&w.worker, task, None, None)
-        .await
-        .unwrap();
+    w.svc.claim_task(&w.worker, task, None, None).await.unwrap();
     let base_h = w
         .svc
         .write_handoff(
