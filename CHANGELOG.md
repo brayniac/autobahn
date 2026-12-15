@@ -7,6 +7,13 @@ package when that version is new.
 
 ## Unreleased
 
+### Added
+
+- researcher: `match labels --from-feedback` writes the answered pairs in the
+  `feedback` table as a labels file for `match eval --labels`, one `<paper id>
+  <profile> <yes|no>` line per pair, the pair's latest answer that is not
+  `none` (AB-574).
+
 ## 0.1.27 - 2026-12-15
 
 ### Upgrading from 0.1.26

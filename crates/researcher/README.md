@@ -514,6 +514,14 @@ a restore from before the project existed, fails on every run until its
 `token_file`, not `post_from`. A pair may have several answers, for example
 a task's and one from a web form.
 
+`match labels --from-feedback` turns those answers into a labels file for
+`match eval`: it prints one `<paper id> <profile> <yes|no>` line per
+(paper, profile) pair to stdout, the pair's latest answer that is not
+`none`, so a pair answered twice uses the later answer and a `none` answer
+is skipped. It reads only the `feedback` table, whatever the source of an
+answer; a pair whose every answer is `none` gets no line. Redirect it to a
+file and hand it to `match eval --labels`.
+
 Deployment hazards:
 
 - `Profile` rejects unknown keys, and a packaged instance pulls its
