@@ -441,6 +441,35 @@ async fn mark_backfill_done(conn: &mut SqliteConnection, source: &str, now: i64)
     Ok(())
 }
 
+async fn delete_indexed_sections(
+    conn: &mut SqliteConnection,
+    source: &str,
+    item_key: &str,
+) -> Result<()> {
+    let rowids: Vec<i64> = sqlx::query_scalar(
+        "SELECT fts_rowid FROM knowledge_fts_rowids WHERE source = ? AND item_key = ?",
+    )
+    .bind(source)
+    .bind(item_key)
+    .fetch_all(&mut *conn)
+    .await?;
+    if rowids.is_empty() {
+        return Ok(());
+    }
+    for rowid in rowids {
+        sqlx::query("DELETE FROM doc_sections_fts WHERE rowid = ?")
+            .bind(rowid)
+            .execute(&mut *conn)
+            .await?;
+    }
+    sqlx::query("DELETE FROM knowledge_fts_rowids WHERE source = ? AND item_key = ?")
+        .bind(source)
+        .bind(item_key)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
 async fn insert_doc_sections(
     conn: &mut SqliteConnection,
     doc_id: &str,
@@ -448,7 +477,7 @@ async fn insert_doc_sections(
     body: &str,
 ) -> Result<()> {
     for (pos, sec) in split_sections(body).into_iter().enumerate() {
-        sqlx::query(
+        let res = sqlx::query(
             "INSERT INTO doc_sections_fts \
              (source, source_id, task_id, position, title, heading, body) \
              VALUES ('doc', ?, '', ?, ?, ?, ?)",
@@ -458,6 +487,14 @@ async fn insert_doc_sections(
         .bind(title)
         .bind(&sec.heading)
         .bind(&sec.body)
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query(
+            "INSERT INTO knowledge_fts_rowids (source, item_key, fts_rowid) \
+             VALUES ('doc', ?, ?)",
+        )
+        .bind(doc_id)
+        .bind(res.last_insert_rowid())
         .execute(&mut *conn)
         .await?;
     }
@@ -471,7 +508,7 @@ async fn insert_handoff_sections(
     body: &str,
 ) -> Result<()> {
     for (pos, sec) in split_sections(body).into_iter().enumerate() {
-        sqlx::query(
+        let res = sqlx::query(
             "INSERT INTO doc_sections_fts \
              (source, source_id, task_id, position, title, heading, body) \
              VALUES ('handoff', ?, ?, ?, '', ?, ?)",
@@ -481,6 +518,14 @@ async fn insert_handoff_sections(
         .bind(pos as i64)
         .bind(&sec.heading)
         .bind(&sec.body)
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query(
+            "INSERT INTO knowledge_fts_rowids (source, item_key, fts_rowid) \
+             VALUES ('handoff', ?, ?)",
+        )
+        .bind(task_id)
+        .bind(res.last_insert_rowid())
         .execute(&mut *conn)
         .await?;
     }
@@ -497,10 +542,7 @@ pub(crate) async fn replace_handoff_sections(
     body: &str,
     now: i64,
 ) -> Result<()> {
-    sqlx::query("DELETE FROM doc_sections_fts WHERE source = 'handoff' AND task_id = ?")
-        .bind(task_id)
-        .execute(&mut *conn)
-        .await?;
+    delete_indexed_sections(conn, "handoff", task_id).await?;
     insert_handoff_sections(conn, task_id, handoff_id, body).await?;
     mark_backfill_done(conn, "handoff", now).await?;
     Ok(())
@@ -945,10 +987,7 @@ impl Service {
         .bind(now)
         .execute(&mut *tx)
         .await?;
-        sqlx::query("DELETE FROM doc_sections_fts WHERE source = 'doc' AND source_id = ?")
-            .bind(&doc_id)
-            .execute(&mut *tx)
-            .await?;
+        delete_indexed_sections(&mut tx, "doc", &doc_id).await?;
         insert_doc_sections(&mut tx, &doc_id, title, body).await?;
         mark_backfill_done(&mut tx, "doc", now).await?;
         let scope = EventScope {

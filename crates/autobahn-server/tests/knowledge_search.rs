@@ -1833,6 +1833,50 @@ async fn upgrade_from_migration_0021_with_filled_docs_backfills_handoffs_and_rev
         .await
         .unwrap();
     assert_eq!(rows_after_second, rows_after_first);
+
+    // Updating the migrated AB-582 doc replaces its migrated FTS row via `knowledge_fts_rowids`.
+    let alice2 = svc2.actor_by_id("a1").await.unwrap();
+    svc2.write_doc(
+        &alice2,
+        &DocScope {
+            project: Some("WEB".into()),
+            customer: None,
+        },
+        "notes/pre",
+        "Pre Upgrade Doc",
+        "## Intro\npost_upgrade_replaced_doc_token",
+        "v2",
+        Some(1),
+    )
+    .await
+    .unwrap();
+    assert!(
+        svc2.search_knowledge(
+            &alice2,
+            "existing_ab582_doc_token",
+            &DocScope::default(),
+            10
+        )
+        .await
+        .unwrap()
+        .is_empty(),
+        "migrated doc's old FTS row must be deleted when the doc is updated"
+    );
+    let updated_doc = svc2
+        .search_knowledge(
+            &alice2,
+            "post_upgrade_replaced_doc_token",
+            &DocScope::default(),
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated_doc.len(), 1, "{updated_doc:?}");
+    let rows_after_doc_update: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM doc_sections_fts")
+        .fetch_one(svc2.pool())
+        .await
+        .unwrap();
+    assert_eq!(rows_after_doc_update, rows_after_first);
 }
 
 #[tokio::test]
@@ -2723,4 +2767,145 @@ async fn project_merge_updates_doc_path_and_task_refs_without_reindex() {
         assert_eq!(r_hits[0].project.as_deref(), Some("DST"));
         assert_eq!(r_hits[0].task.as_deref(), Some("DST-3"));
     }
+}
+
+#[tokio::test]
+#[ignore = "a measurement; 2,000 tasks with 10-section handoffs"]
+async fn write_handoff_bench_2000_tasks() {
+    use std::time::Instant;
+
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!(
+        "sqlite://{}?mode=rwc",
+        dir.path().join("bench-handoffs.db").display()
+    );
+    let mut body = String::new();
+    for s in 0..10 {
+        body.push_str(&format!(
+            "## Section {s}\nDecision record for section {s}: verified lock ordering, query plan, \
+             index selectivity, migration idempotency, and retry backoff across worker nodes \
+             with synthetic payload tokens alpha beta gamma delta epsilon zeta eta theta.\n\n"
+        ));
+    }
+
+    // Seed 2,000 tasks and their 10-section handoffs before opening Service so startup backfill
+    // populates `doc_sections_fts` cleanly in one transaction.
+    {
+        let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query(
+            "INSERT INTO users (id, handle, display_name, is_admin, created_at) \
+             VALUES ('u1', 'alice', 'Alice', 0, 1000)",
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO actors (id, user_id, kind, name, created_at) \
+             VALUES ('a1', 'u1', 'human', 'alice', 1000)",
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO customers (id, slug, name, created_at) VALUES ('c1', 'acme', 'Acme', 1000)",
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO customer_members (customer_id, user_id) VALUES ('c1', 'u1')")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO projects (id, customer_id, key, name, next_number, created_at, updated_at) \
+             VALUES ('p1', 'c1', 'WEB', 'Website', 2001, 1000, 1000)",
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        for i in 1..=2_000i64 {
+            let tid = format!("t-{i:04}");
+            let hid = format!("h-{i:04}");
+            sqlx::query(
+                "INSERT INTO tasks (id, project_id, number, title, body, acceptance, state, priority, created_by, proposed, created_at, updated_at) \
+                 VALUES (?, 'p1', ?, ?, '', '', 'ready', 2, 'a1', 0, 1000, 1000)",
+            )
+            .bind(&tid)
+            .bind(i)
+            .bind(format!("Task {i}"))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO handoffs (id, task_id, actor_id, body, created_at) \
+                 VALUES (?, ?, 'a1', ?, 2000)",
+            )
+            .bind(&hid)
+            .bind(&tid)
+            .bind(&body)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+        pool.close().await;
+    }
+
+    let open_start = Instant::now();
+    let svc = Service::open(&url).await.unwrap();
+    let open_s = open_start.elapsed().as_secs_f64();
+    let fts_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM doc_sections_fts")
+        .fetch_one(svc.pool())
+        .await
+        .unwrap();
+    assert_eq!(fts_count, 20_000);
+    eprintln!("backfilled 2,000 tasks ({fts_count} FTS rows) in {open_s:.3} s");
+
+    let alice = svc.actor_by_id("a1").await.unwrap();
+    svc.claim_task(&alice, "WEB-1000", None, None)
+        .await
+        .unwrap();
+
+    // Warmup
+    svc.write_handoff(
+        &alice,
+        "WEB-1000",
+        &NewHandoff {
+            body: body.clone(),
+            code: None,
+            agent: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let runs = 11;
+    let mut times_ms = Vec::with_capacity(runs);
+    for i in 0..runs {
+        let updated = format!("{body}\nIteration {i}.\n");
+        let t0 = Instant::now();
+        svc.write_handoff(
+            &alice,
+            "WEB-1000",
+            &NewHandoff {
+                body: updated,
+                code: None,
+                agent: None,
+            },
+        )
+        .await
+        .unwrap();
+        let ms = t0.elapsed().as_secs_f64() * 1_000.0;
+        eprintln!("run {i:2}: {ms:.2} ms");
+        times_ms.push(ms);
+    }
+    times_ms.sort_by(|a, b| a.total_cmp(b));
+    eprintln!(
+        "write_handoff over 20,000 FTS rows ({runs} runs): median {:.2} ms (min {:.2} ms, max {:.2} ms)",
+        times_ms[runs / 2],
+        times_ms[0],
+        times_ms[runs - 1]
+    );
 }
