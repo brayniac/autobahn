@@ -996,7 +996,7 @@ here; data only flows from the producer to it.
 ## Debian package
 
 `cargo deb` builds `researcher_<version>-1_<arch>.deb` on Linux, and
-`.rack-release.sh` builds it into `dist/` (see Test for releases). It
+`.rack-release.sh` builds it into `dist/` (see Releasing). It
 installs:
 
 - `/usr/bin/researcher`;

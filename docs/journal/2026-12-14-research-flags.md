@@ -11,9 +11,9 @@ prs: []
 
 ## Goal
 
-A research tool, kept in a separate private repository, files arXiv papers it
-flags as tasks labelled `research-flag`. Its first run on 2026-12-14 filed
-about 1,190 across 14 projects in `ready`, and they crowded the brief, the
+A research tool (`crates/researcher` since AB-553; in a separate private
+repository when this was written) files arXiv papers it flags as tasks
+labelled `research-flag`. Its first run on 2026-12-14 filed about 1,190 across 14 projects in `ready`, and they crowded the brief, the
 board and the activity views. This entry records the design for where flags
 wait and how they are answered. The owner's first decision that day, that
 new flags go to `backlog` (a research-tool change not yet made; it still

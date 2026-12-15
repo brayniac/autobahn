@@ -1,7 +1,9 @@
 # Changelog
 
-Changes to autobahn-server and autobahn-client. Both are versioned together,
-and a `v<digit>` tag builds the server's Debian package.
+Changes to autobahn-server, autobahn-client and researcher. The first two are
+versioned together, and a `v<digit>` tag builds the server's Debian package.
+researcher has its own version, named in its entries, and the tag builds its
+package when that version is new.
 
 ## Unreleased
 
@@ -36,9 +38,18 @@ and a `v<digit>` tag builds the server's Debian package.
   actor, so nothing counts as a research flag until an admin runs
   `actor-flags`. Deploy this release before the research tool's actor is
   made held (docs/design.md, "Research flags", upgrade order).
+- researcher: 0.9.1 is the first version built from this repository. It
+  behaves as 0.9.0 does and opens the same database, so an instance on 0.9.0
+  need not upgrade. Upgrading autobahn-server does not install or restart it.
+  As for any researcher upgrade, stop its timers and services and copy its
+  database first; the package does neither, and restarts nothing.
 
 ### Added
 
+- researcher 0.9.1: the research tool, which judges new arXiv papers against
+  research profiles and files the ones it flags as tasks, is now
+  `crates/researcher`, with its own version and Debian package (AB-553). See
+  the README's "Research tool".
 - autobahn-server: attempt groups, the server part of stage 1 (AB-535;
   `docs/design.md`, "Attempt groups"). A group is several dispatched jobs
   of one task from one base commit and one prompt, run one after another.
